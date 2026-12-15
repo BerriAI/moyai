@@ -144,10 +144,12 @@ function PasswordDialog({ onClose }: { onClose: () => void }) {
 function TeamSettings() {
   const { data: team, error } = useLoad<TeamView>(api.team)
   return <section className="settings-section">
-    <PanelHeader eyebrow="LiteLLM team" title={team ? team.id ?? "No team" : "Team"}
-      description="People who share your LiteLLM team, its models, and its tools. Your identity provider decides team membership." />
+    <PanelHeader eyebrow="LiteLLM team" title={team?.id ?? "Team"}
+      description="People who share your LiteLLM team, its models, and its tools." />
     {error && <ErrorNotice>{error}</ErrorNotice>}
-    {team && <div className="settings-card">
+    {team && !team.id && <EmptyState icon={Users} title="You’re not on a team yet"
+      description="Your team comes from your identity provider’s group claim. For password accounts, an admin sets it under Users." />}
+    {team?.id && <div className="settings-card">
       <table className="settings-table">
         <thead><tr><th>Name</th><th>Role</th><th>Sign-in</th><th>Last active</th></tr></thead>
         <tbody>{team.members.map(member => <tr key={member.id}>
@@ -324,6 +326,7 @@ function SsoSettings() {
   const [saveError, setSaveError] = React.useState("")
   const [saved, setSaved] = React.useState("")
   const [confirmRemove, setConfirmRemove] = React.useState(false)
+  const [editing, setEditing] = React.useState(false)
 
   async function save(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -341,7 +344,7 @@ function SsoSettings() {
 
   async function remove() {
     setBusy(true)
-    try { setData(await api.clearSso()); setConfirmRemove(false); setSaved("") } catch (err) { setSaveError(errorMessage(err)) } finally { setBusy(false) }
+    try { setData(await api.clearSso()); setConfirmRemove(false); setSaved(""); setEditing(false) } catch (err) { setSaveError(errorMessage(err)) } finally { setBusy(false) }
   }
 
   return <section className="settings-section">
@@ -349,7 +352,11 @@ function SsoSettings() {
       {settings?.configured && <span className="management-status active">Enabled</span>}
     </PanelHeader>
     {error && <ErrorNotice>{error}</ErrorNotice>}
-    {settings && <>
+    {settings && !settings.configured && !editing && <EmptyState icon={KeyRound} title="No SSO connection yet"
+      description="Connect an OIDC identity provider so your team can sign in with their work accounts. Password accounts keep working.">
+      <Button onClick={() => setEditing(true)}><Plus size={14} /> Set up SSO</Button>
+    </EmptyState>}
+    {settings && (settings.configured || editing) && <>
       <div className="settings-card">
         <div className="settings-card-body">
           <h2>1. Create an OIDC app in your identity provider</h2>
@@ -360,6 +367,7 @@ function SsoSettings() {
       <form className="settings-card" onSubmit={save} key={settings.updatedAt ?? "new"}>
         <div className="settings-card-body">
           <h2>2. Connect it to Moyai</h2>
+          {saveError && <ErrorNotice>{saveError}</ErrorNotice>}
           <div className="settings-form-grid">
             <Field label="Issuer URL" hint="For Okta, this is your org URL or authorization server, such as https://example.okta.com.">
               <input className="management-input" name="issuer" type="url" required defaultValue={settings.issuer} placeholder="https://example.okta.com" />
@@ -381,8 +389,8 @@ function SsoSettings() {
           </details>
         </div>
         <footer className="settings-card-footer">
-          {saveError && <ErrorNotice>{saveError}</ErrorNotice>}
           <span role="status" className="management-muted">{saved}</span>
+          {!settings.configured && <Button type="button" variant="outline" disabled={busy} onClick={() => { setEditing(false); setSaveError("") }}>Cancel</Button>}
           {settings.configured && <Button type="button" variant="outline" disabled={busy} onClick={() => setConfirmRemove(true)}>Turn off SSO</Button>}
           <Button type="submit" disabled={busy}>{busy ? "Checking…" : settings.configured ? "Save changes" : "Enable SSO"}</Button>
         </footer>
