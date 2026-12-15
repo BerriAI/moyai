@@ -1,6 +1,6 @@
 replicaCount: 1
 
-# Inherited by Moyai, the bundled Temporal services and their setup Jobs.
+# Moyai pod placement. See values-rds.yaml to share it with Temporal in one file.
 nodeSelector: {}
 podLabels: {}
 
@@ -58,37 +58,42 @@ temporal:
   enabled: true
   # bundled: false
   address: ""
-  namespace: default
+  # Existing namespace when connecting to a separately managed service.
+  # Bundled installs use the first namespace in server.config.namespaces.namespace.
+  namespace: ""
   # Defaults to <release namespace>-<moyai fullname>-sessions. Replicas share this queue.
   taskQueue: ""
 
-  # Shared SQL settings for the two pre-created Temporal databases. The password
-  # Secret must exist before Helm runs the pre-install and pre-upgrade schema Job.
-  sql:
-    connectAddr: postgresql:5432
-    user: temporal
-    existingSecret: moyai-temporal-db
-    secretKey: password
-    pluginName: postgres12
-    connectProtocol: tcp
-    createDatabase: false
-    manageSchema: true
-
-  # Upstream chart settings. Per-store SQL values take precedence over the shared ones.
+  # Official Temporal chart values. Provision both databases and the password
+  # Secret before Helm runs the pre-install and pre-upgrade schema Job.
   server:
     config:
       persistence:
         datastores:
           default:
-            sql:
+            sql: &postgres
+              pluginName: postgres12
               databaseName: moyai_temporal
+              connectAddr: postgresql:5432
+              connectProtocol: tcp
+              user: temporal
+              existingSecret: moyai-temporal-db
+              secretKey: password
+              # Per SQL pool. Budget for all services and replicas on RDS.
+              maxConns: 10
+              maxIdleConns: 10
+              createDatabase: false
+              manageSchema: true
           visibility:
             sql:
+              <<: *postgres
               databaseName: moyai_temporal_visibility
       namespaces:
         create: true
         # A post-install hook would wait for Moyai, which needs the namespace to start.
         useHelmHooks: false
+        namespace:
+          - name: default
   web:
     enabled: false
   admintools:
@@ -96,8 +101,6 @@ temporal:
 
 # LiteLLM AI Gateway
 gateway:
-  # Allow HTTP MCP through the configured LiteLLM gateway for compatible harnesses.
-  mcp: false
   # Required for auth.mode=litellm, e.g. https://gateway.example.com.
   # Other modes use the in-cluster gateway when this is empty.
   apiBase: ""

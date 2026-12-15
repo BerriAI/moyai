@@ -65,34 +65,9 @@ Helm installs Temporal by default. Before installing or upgrading, create the `m
 | Moyai application database | `moyai-db` with `DATABASE_URL` | Moyai creates its application tables on startup. |
 | `moyai_temporal` and `moyai_temporal_visibility` | `moyai-temporal-db` with `password` | The official Temporal chart initializes and updates both schemas before install and upgrade. |
 
-The bundled services use `postgresql:5432` and the `temporal` role by default. For RDS, save the following as `values.yaml` with your endpoint and role. This example mounts an RDS CA bundle from the `db-ca` ConfigMap, key `ca.crt`, for both the schema Job and the servers.
+The bundled services use `postgresql:5432` and the `temporal` role by default. For RDS, copy [values-rds.yaml](charts/moyai/values-rds.yaml) to `values.yaml`. Replace both occurrences of `db.example.com` with your RDS hostname, set the role, and edit the placement fields for your cluster. Mount the RDS CA bundle by creating a `db-ca` ConfigMap with key `ca.crt` in the release namespace.
 
-```yaml
-nodeSelector:
-  pool: agents
-podLabels:
-  team: platform
-temporal:
-  sql:
-    connectAddr: db.example.com:5432
-    user: temporal
-    tls:
-      enabled: true
-      enableHostVerification: true
-      serverName: db.example.com
-      caFile: /etc/postgres/ca.crt
-  server:
-    additionalVolumes: &volumes
-      - name: db-ca
-        configMap: {name: db-ca}
-    additionalVolumeMounts: &mounts
-      - name: db-ca
-        mountPath: /etc/postgres
-        readOnly: true
-  admintools:
-    additionalVolumes: *volumes
-    additionalVolumeMounts: *mounts
-```
+The example uses YAML aliases to share `nodeSelector` and `podLabels` across Moyai, the Temporal services, setup Jobs and Helm test. Edit the anchors in that file to change placement everywhere. Helm resolves aliases before applying overrides, so a later top-level `--set nodeSelector.pool=...` affects only Moyai. For separate placement, use `temporal.server` for the services, `temporal.admintools.nodeSelector` and `temporal.schema.podLabels` for the Jobs, and `temporal.test` for the health test.
 
 ```bash
 helm repo add temporal https://go.temporal.io/helm-charts
@@ -100,7 +75,11 @@ helm dependency build charts/moyai
 helm upgrade --install moyai charts/moyai --namespace moyai -f values.yaml --wait --wait-for-jobs
 ```
 
-`temporal.sql` supplies shared connection settings. Override individual fields under `temporal.server.config.persistence.datastores.{default,visibility}.sql`, including `databaseName`, `existingSecret` and `secretKey`. The defaults use `createDatabase: false` and `manageSchema: true`. Helm runs the namespace Job alongside the services. Moyai waits for `temporal.namespace` before starting its worker. `nodeSelector` and `podLabels` apply to Moyai, the bundled servers and both setup Jobs.
+Helm passes `temporal.server.config.persistence.datastores.{default,visibility}.sql` directly to the [official Temporal chart](https://github.com/temporalio/helm-charts). Both stores default to `createDatabase: false` and `manageSchema: true`. Set shared connection options under `&rds` in the example, or configure each store separately. Keep their database names distinct.
+
+`maxConns` and `maxIdleConns` both default to `10` per SQL pool. This limits connection spikes when Temporal starts. When sizing RDS, budget for pools across both stores, services and replicas, plus Moyai and the schema Job.
+
+Moyai uses the first namespace in `temporal.server.config.namespaces.namespace` (default `default`). The namespace Job runs alongside the services with `useHelmHooks: false` so Moyai can wait for the namespace during `helm --wait`. If you provision the namespace yourself, set `temporal.server.config.namespaces.create=false` and `temporal.namespace` to its name.
 
 ### Kubernetes with an existing Temporal service
 
@@ -156,18 +135,22 @@ After a worker exits, a replacement reconnects to the same sandbox and reads fro
 
 OpenSandbox renews active leases every minute, including during permission waits. The idle reaper uses the blueprint timeout after activity stops. Warm pool counts reflect the local SDK pool on the responding replica. Each replica manages its own warm pool.
 
-Set `gateway.mcp: true` (`MOYAI_GATEWAY_MCP=true`) to offer LiteLLM's `/mcp` endpoint to harnesses that advertise HTTP MCP. The gateway enforces the configured key or signed-in user's grant. Moyai's approval button selects an offered one-time permission. The runner cancels requests that offer only persistent access.
+Moyai's approval button selects an offered one-time permission. The runner cancels requests that offer only persistent access.
 
 ## Sign in with LiteLLM Gateway
 
-Set the authentication mode and the public URL of your LiteLLM gateway. Users sign in, choose a team, and use that team's models and MCP server list without creating a virtual key.
+Set the authentication mode and the public URL of your LiteLLM gateway. Users sign in, choose a team, and use that team's models and MCP tools without creating a virtual key.
 
 ```sh
 MOYAI_AUTH_MODE=litellm
 LITELLM_API_URL=https://gateway.example.com
 ```
 
-`LITELLM_API_URL` is required in this mode. Moyai accepts the gateway URL with or without `/v1` and uses it for both sign-in and inference. The gateway must publish `/.well-known/litellm-cli-auth` and support hosted sign-in. Moyai registers automatically or accepts an existing `MOYAI_GATEWAY_LOGIN_REGISTRATION` for the same gateway and callback.
+`LITELLM_API_URL` is required in this mode. Moyai accepts the gateway URL with or without `/v1` and uses it for sign-in, inference and MCP. The gateway must publish `/.well-known/litellm-cli-auth` and support hosted sign-in. Moyai registers automatically or accepts an existing `MOYAI_GATEWAY_LOGIN_REGISTRATION` for the same gateway and callback.
+
+Open **Integrations → Connections** to see the MCP servers LiteLLM lists for your team. After changing access in LiteLLM, click **Refresh** in Moyai.
+
+In new and resumed interactive chats, ACP v1 adapters that support HTTP MCP receive one server named `litellm`. Moyai relays tool discovery and calls to the gateway's `/mcp` endpoint with the signed-in user's team permissions. The adapter decides when to ask for approval, and Moyai displays those requests in chat. Only interactive, non-bot turns receive an MCP credential.
 
 Set `MOYAI_PUBLIC_URL` to Moyai's HTTPS origin, reachable from browsers and runners. Connect this URL in the LiteLLM dashboard (`moyai_url`). The callback is `/auth/litellm/callback`. Supply a random `MOYAI_SESSION_SECRET` of at least 32 characters, identical across replicas. Use a shared `DATABASE_URL` for persistent encrypted grants. In-memory mode keeps sign-ins for the lifetime of one process.
 

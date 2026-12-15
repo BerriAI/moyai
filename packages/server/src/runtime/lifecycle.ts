@@ -36,6 +36,7 @@ interface NewSession {
 }
 
 interface TurnInput {
+  interactive?: boolean
   sessionId: string
   prompt: string
   modelId?: string
@@ -44,16 +45,28 @@ interface TurnInput {
   teamId?: string | null
 }
 
+interface TurnActor {
+  userId: string
+  teamId: string | null
+  interactive: boolean
+}
+
 interface Recovery {
   workerId: string
   signal: AbortSignal
-  attempt: number
   submitted: boolean
   cursor: number
   restore: boolean
 }
 
 class LostOwnership extends Error {}
+export class RunnerDisconnected extends Error {
+  constructor(readonly workerId: string) {
+    super("Runner stream disconnected")
+  }
+}
+
+const unavailable = "Runner result unavailable. Review the workspace and any external actions before retrying."
 
 export class SessionOrchestrator {
   private readonly durable?: PostgresStore
@@ -204,7 +217,7 @@ export class SessionOrchestrator {
     })
     if (task && !task.deduplicated && !this.durable) {
       if (notification) this.bus.emit(`session:${notification.sessionId}`, notification)
-      void this.executeRun(task.run, userId, teamId)
+      void this.executeRun(task.run, { userId, teamId, interactive: false })
     }
     return task
   }
@@ -231,7 +244,7 @@ export class SessionOrchestrator {
     if (!this.durable) this.bus.emit(`session:${session.id}`, event)
     const teamId = params.teamId ?? session.teamId
     if (this.durable && store instanceof PostgresStore) {
-      await store.enqueue({ id: run.id, kind: "turn", sessionId: session.id, runId: run.id }, params.userId, teamId)
+      await store.enqueue({ id: run.id, kind: "turn", sessionId: session.id, runId: run.id }, params.userId, teamId, params.interactive)
     }
     return { run, deduplicated: false }
   }
@@ -243,7 +256,7 @@ export class SessionOrchestrator {
     if (!session) throw new Error(`Session ${params.sessionId} not found`)
     const result = await enqueue(this.store, session)
     if (!result.deduplicated) {
-      void this.executeRun(result.run, params.userId, params.teamId ?? session.teamId)
+      void this.executeRun(result.run, { userId: params.userId, teamId: params.teamId ?? session.teamId, interactive: params.interactive === true })
     }
     return result
   }
@@ -253,7 +266,7 @@ export class SessionOrchestrator {
     return this.emitEvent(sessionId, runId, kind, payload)
   }
 
-  async recoverTurn(command: SessionCommand, attempt: number, signal: AbortSignal) {
+  async recoverTurn(command: SessionCommand, signal: AbortSignal) {
     if (!await this.durable?.hasCommand(command)) return
     const workerId = randomUUID()
     const claim = await this.durable!.withSession(command.sessionId, async (tx, session) => {
@@ -272,7 +285,17 @@ export class SessionOrchestrator {
       }
       return { run, ...state }
     })
-    if (claim) await this.executeRun(claim.run, claim.userId, claim.teamId, { ...claim, workerId, signal, attempt })
+    if (claim) await this.executeRun(claim.run, claim, { ...claim, workerId, signal })
+  }
+
+  async failDisconnectedTurn(command: SessionCommand, workerId: string) {
+    if (!this.durable || !await this.durable.hasCommand(command)) return
+    await this.durable.withSession(command.sessionId, async tx => {
+      if (!await tx.ownsTurn(command.runId, workerId)) return
+      const run = await tx.getRun(command.runId)
+      if (!run || run.finishedAt || run.sessionId !== command.sessionId) return
+      await this.finishRun(tx, run, "failed", unavailable)
+    })
   }
 
   private async runner(session: Session): Promise<RunnerEndpoint> {
@@ -342,11 +365,12 @@ export class SessionOrchestrator {
   }
 
   private async runnerRequest(
-    session: Session, run: Run, blueprint: Blueprint, userId: string, teamId: string | null,
+    session: Session, run: Run, blueprint: Blueprint, actor: TurnActor,
     traceparent: string, restoreUrl: string | null, secrets: string[],
   ) {
     const { sessionId } = run
-    const access = await this.gateway.runnerAccess(userId, run.id, traceparent)
+    const { userId, teamId, interactive } = actor
+    const access = await this.gateway.runnerAccess(userId, run.id, traceparent, interactive && !session.botId)
     const harness = this.getHarness(run.harnessId)
     const attribution = this.gateway.buildAttributionHeaders({
       userId, teamId: this.gateway.login ? access.teamId : teamId,
@@ -355,6 +379,7 @@ export class SessionOrchestrator {
     const handoff = await this.buildHarnessHandoff(session, run)
     const repositories = await this.github.workspaceContext(session.userId)
     secrets.push(repositories.env.GH_TOKEN ?? "", access.gatewayApiKey)
+    if (access.gatewayMcpToken) secrets.push(access.gatewayMcpToken)
     const events = await this.store.listEvents(run.sessionId)
     const history = this.history(run, events)
     const botId = session.isBotChat || session.taskKey ? session.botId : null
@@ -372,7 +397,7 @@ export class SessionOrchestrator {
       prompt: [repositories.promptPrefix, bot?.systemPrompt, context, handoff.prompt].filter(Boolean).join("\n\n"),
       history, harness, modelId: run.modelId, nativeSessionId: session.nativeSessionId,
       gatewayBaseUrl: access.gatewayBaseUrl, gatewayApiKey: access.gatewayApiKey,
-      gatewayMcp: this.config.gatewayMcp, attribution, restoreUrl,
+      gatewayMcpToken: access.gatewayMcpToken, attribution, restoreUrl,
       workspaceFiles: { ...handoff.workspaceFiles, ...repositories.workspaceFiles },
       env: {
         ...blueprint.env, ...repositories.env,
@@ -381,7 +406,20 @@ export class SessionOrchestrator {
     })
   }
 
-  private async executeRun(run: Run, userId: string, teamId: string | null, recovery?: Recovery): Promise<void> {
+  private async finishRun(store: Store, run: Run, status: "completed" | "interrupted" | "failed", text: string) {
+    const { sessionId } = run
+    const failed = status === "failed"
+    if (failed) moyaiMetrics.runFailures.add(1, { harness: run.harnessId })
+    if (status === "completed") await this.record(store, sessionId, run.id, "assistant_message", { text })
+    else await this.record(store, sessionId, run.id, failed ? "error" : "status", { message: text })
+    await store.updateRun(run.id, { status, error: failed ? text : null, finishedAt: new Date().toISOString() })
+    await store.updateSession(sessionId, { status: failed ? "failed" : "idle" })
+    const report = await reportTask(store, run, status, text)
+    if (report && !this.durable) this.bus.emit(`session:${report.sessionId}`, report)
+    if (this.durable && store instanceof PostgresStore) await store.finishTurn(run.id)
+  }
+
+  private async executeRun(run: Run, actor: TurnActor, recovery?: Recovery): Promise<void> {
     const { sessionId } = run
     await withSpan("moyai.session.run", {
       "moyai.session_id": sessionId, "moyai.run_id": run.id,
@@ -397,15 +435,7 @@ export class SessionOrchestrator {
         await this.writeRun(run, recovery, async store => {
           const current = await store.getRun(run.id)
           if (!current || current.finishedAt) return
-          const failed = status === "failed"
-          if (failed) moyaiMetrics.runFailures.add(1, { harness: run.harnessId })
-          if (status === "completed") await this.record(store, sessionId, run.id, "assistant_message", { text })
-          else await this.record(store, sessionId, run.id, failed ? "error" : "status", { message: text })
-          await store.updateRun(run.id, { status, error: failed ? text : null, finishedAt: new Date().toISOString() })
-          await store.updateSession(sessionId, { status: failed ? "failed" : "idle" })
-          const report = await reportTask(store, run, status, text)
-          if (report && !recovery) this.bus.emit(`session:${report.sessionId}`, report)
-          if (recovery && store instanceof PostgresStore) await store.finishTurn(run.id)
+          await this.finishRun(store, current, status, text)
         })
       }
 
@@ -413,7 +443,7 @@ export class SessionOrchestrator {
         const current = await this.store.getSession(sessionId)
         if (!current) return
         const blueprint = this.getBlueprint(current.blueprintId)
-        if (this.gateway.login && current.userId !== userId) throw new Error("Session owner mismatch")
+        if (this.gateway.login && current.userId !== actor.userId) throw new Error("Session owner mismatch")
         const { session, target, restoreUrl } = await this.bindWorkspace(
           current, blueprint, run, span.spanContext().traceId, recovery,
         )
@@ -433,8 +463,10 @@ export class SessionOrchestrator {
           // is ambiguous even if the sandbox itself appears healthy.
           const query = new URLSearchParams({ sessionId, epoch: String(run.writerEpoch), after: String(recovery.cursor) })
           response = await fetch(`${endpoint}/turns/${run.id}/events?${query}`, { headers, redirect: "error", signal })
+          // The runner has discarded the requested cursor. Retrying cannot recover it.
+          if (response.status === 409) return await finish("failed", unavailable)
         } else {
-          const body = await this.runnerRequest(session, run, blueprint, userId, teamId, traceparent, restoreUrl, secrets)
+          const body = await this.runnerRequest(session, run, blueprint, actor, traceparent, restoreUrl, secrets)
           if (recovery) {
             await this.writeRun(run, recovery, async store => {
               if (store instanceof PostgresStore) await store.markSubmitted(run.id)
@@ -483,11 +515,8 @@ export class SessionOrchestrator {
       } catch (error) {
         if (error instanceof LostOwnership) return
         if (recovery?.signal.aborted) throw error
-        if (recovery && submitted && recovery.attempt < 4) throw error
-        const message = recovery && submitted
-          ? "Runner result unavailable. Review the workspace and any external actions before retrying."
-          : redactTokens(error instanceof Error ? error.message : String(error), ...secrets)
-        await finish("failed", message)
+        if (recovery && submitted) throw new RunnerDisconnected(recovery.workerId)
+        await finish("failed", redactTokens(error instanceof Error ? error.message : String(error), ...secrets))
       } finally {
         clearInterval(renewal)
         await response?.body?.cancel().catch(() => {})

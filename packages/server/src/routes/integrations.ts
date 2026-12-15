@@ -4,6 +4,7 @@ import { ConnectionSchema, IntegrationProviderSchema } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
+import { SignInRequired } from "../gateway/login.js"
 import type { AutomationScheduler } from "./automations.js"
 import { getRequestUser } from "../auth/auth.js"
 
@@ -45,7 +46,8 @@ export function registerIntegrationRoutes(
     try {
       const mcps = await gateway.listMcpServers(user.id)
       return { mcps, gatewayBaseUrl: gateway.baseUrl }
-    } catch {
+    } catch (error) {
+      if (error instanceof SignInRequired) throw error
       return reply.status(502).send({
         error: "Could not load MCP servers from the AI gateway. Check its URL, availability, and MCP access permissions, then retry.",
       })

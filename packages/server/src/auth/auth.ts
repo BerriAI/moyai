@@ -50,7 +50,7 @@ export function registerProxyApiAuthentication(app: FastifyInstance, config: App
     if (path === "/api/internal/delegation/:runId") return
     if (login) {
       if (path === "/api/auth/litellm/start" || path === "/api/auth/logout") return
-      // Model relays authenticate a run capability separately from browser sessions.
+      // Model and MCP relays authenticate a run capability separately from browser sessions.
       if (path.startsWith("/api/internal/gateway/")) return
       reply.header("cache-control", "no-store")
       gatewayUsers.set(request, await login.identify(request.cookies[login.sessionCookie]))

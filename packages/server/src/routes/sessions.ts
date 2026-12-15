@@ -62,6 +62,7 @@ export function registerSessionRoutes(
     let run = null
     if (input.prompt?.trim()) {
       const started = await orchestrator.startTurn({
+        interactive: true,
         sessionId: session.id,
         prompt: input.prompt,
         modelId: input.modelId,
@@ -102,6 +103,7 @@ export function registerSessionRoutes(
     const { id } = request.params as { id: string }
     const input = SendMessageInputSchema.parse(request.body)
     const result = await orchestrator.startTurn({
+      interactive: true,
       sessionId: id,
       prompt: input.content,
       modelId: input.modelId,
