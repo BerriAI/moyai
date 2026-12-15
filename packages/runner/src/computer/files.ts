@@ -11,19 +11,31 @@ export class CaptureFiles {
 
   constructor(private readonly dir: string) {}
 
-  async save(kind: ComputerMedia["kind"], write: (path: string) => Promise<unknown>) {
+  // Prepare the path before recording so publishing a finished clip works
+  // even if there is no disk space left to join it with other clips.
+  async prepare(kind: ComputerMedia["kind"]) {
     const id = randomUUID()
     const name = id + (kind === "screenshot" ? ".png" : ".mp4")
     const path = join(this.dir, name)
     await mkdir(this.dir, { recursive: true })
+    return {
+      name, path,
+      publish: () => {
+        this.saved.set(id, { name, item: { id, kind, createdAt: new Date().toISOString() } })
+        return path
+      },
+    }
+  }
+
+  async save(kind: ComputerMedia["kind"], write: (path: string) => Promise<unknown>) {
+    const file = await this.prepare(kind)
     try {
-      await write(path)
+      await write(file.path)
+      return file.publish()
     } catch (error) {
-      await rm(path, { force: true })
+      await rm(file.path, { force: true })
       throw error
     }
-    this.saved.set(id, { name, item: { id, kind, createdAt: new Date().toISOString() } })
-    return path
   }
 
   async list() {

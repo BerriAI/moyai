@@ -30,7 +30,9 @@ Computer blocks agent desktop actions and pauses screen capture during a handoff
 
 Use **Screenshot** or **Record** in view-only mode. Choose **Stop recording** to finish the video, then open a capture to preview or download it. Saved captures stay on the active desktop until you or the agent remove them, or until you release the sandbox. Download any you need before choosing **Pause**. Checkpointing preserves workspace files and native conversation state. A released sandbox loses its browser profile, open programs and captures.
 
-For a benchmark, ask the agent to copy the screenshots you want to keep into a workspace folder. The capture tool returns a sandbox file path for each saved screenshot or finished recording. The agent can use its regular file tools to organize them. Screen inspections leave no file behind. Available disk space depends on the sandbox host. Recordings need room for both the video segments and the finished MP4.
+For a benchmark, ask the agent to copy the screenshots you want to keep into a workspace folder. The capture tool returns a sandbox file path for each saved screenshot or finished recording. The agent can use its regular file tools to organize them. Screen inspections leave no file behind.
+
+Available disk space depends on the sandbox host. If you run out of space while recording, the last clip may be incomplete. After a handoff, Computer joins the recorded clips into one MP4. If the join fails, you can download the clips separately.
 
 ## Test the runner without a model
 

@@ -112,8 +112,9 @@ export function computerMcp(computer: Computer, signal: AbortSignal) {
       return text("Recording the visible desktop.")
     }
     if (action === "stop_recording") {
-      const path = await capture.stop()
-      return text("Video ready in Computer. Saved in the sandbox at " + path)
+      const paths = await capture.stop()
+      const message = capture.recordingError ?? "Video ready in Computer."
+      return text(message + (paths.length === 1 ? " Saved in the sandbox at " + paths[0] : "\nClips in order:\n" + paths.join("\n")))
     }
     const { data, path } = await capture.screenshot(action === "screenshot")
     const result: CallToolResult = { content: [{ type: "image", data: data.toString("base64"), mimeType: "image/png" }] }

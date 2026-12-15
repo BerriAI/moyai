@@ -1,8 +1,8 @@
 import { execFile, spawn } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { once } from "node:events"
-import { rm, stat, statfs, writeFile } from "node:fs/promises"
-import { join } from "node:path"
+import { rm, stat, writeFile } from "node:fs/promises"
+import { dirname, join } from "node:path"
 import { promisify } from "node:util"
 import { CaptureFiles } from "./files.js"
 import { type Display, resolution } from "./display.js"
@@ -12,11 +12,16 @@ const flags = ["-loglevel", "error", "-nostdin"]
 const input = ["-f", "x11grab", "-video_size", resolution, "-framerate", "15", "-i"]
 const format = ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-pix_fmt", "yuv420p", "-threads", "2"]
 
+// Write playable fragments throughout the recording. There is no second
+// pass over the entire video when stopping an uninterrupted recording.
+const mp4 = ["-movflags", "+frag_keyframe+empty_moov+default_base_moof"]
+type Part = Awaited<ReturnType<CaptureFiles["prepare"]>>
+
 export class Capture {
   readonly files: CaptureFiles
   recordingError?: string
   private recorder?: { stop: () => Promise<void> }
-  private clip?: { source: "agent" | "user"; parts: string[]; remaining: number }
+  private clip?: { source: "agent" | "user"; parts: Part[] }
 
   constructor(
     private readonly display: Display,
@@ -38,13 +43,14 @@ export class Capture {
 
   async start(source: "agent" | "user") {
     if (this.recording) throw new Error("Already recording")
-    // Joining needs room for the original segments and a second copy of the video.
-    const { bavail, bsize } = await statfs(this.display.dir)
-    const remaining = Math.floor(bavail * bsize / 2)
-    if (!remaining) throw new Error("Not enough disk space to record.")
     this.recordingError = undefined
-    this.clip = { source, parts: [], remaining }
-    await this.resume()
+    this.clip = { source, parts: [] }
+    try {
+      await this.resume()
+    } catch (error) {
+      this.clip = undefined
+      throw error
+    }
   }
 
   // Close the encoder before any private input. Pausing a live encoder would
@@ -68,7 +74,7 @@ export class Capture {
     }
     try {
       await this.stop()
-      if (action === "resume") this.recordingError = "Recording could not resume. Only the earlier part was saved."
+      if (action === "resume") this.recordingError ??= "Recording could not resume. Only the earlier part was saved."
     } catch {
       this.clip = undefined
       this.recordingError = "Could not save the recording."
@@ -78,14 +84,10 @@ export class Capture {
   private async resume() {
     const clip = this.clip
     if (!clip || this.recorder) return
-    if (clip.remaining <= 0) {
-      await this.stop()
-      return
-    }
     const { env, dir } = this.display
-    const name = randomUUID() + ".mp4"
+    const part = await this.files.prepare("recording")
     const child = spawn("ffmpeg", [
-      ...flags, "-progress", "pipe:1", ...input, env.DISPLAY, ...format, "-fs", String(clip.remaining), name,
+      ...flags, "-progress", "pipe:1", ...input, env.DISPLAY, ...format, "-g", "30", ...mp4, part.path,
     ], { env, cwd: dir, stdio: ["ignore", "pipe", "ignore"] })
     const closed = once(child, "close").catch(() => [1])
     const recorder = { stop: async () => {
@@ -93,24 +95,20 @@ export class Capture {
       const timeout = setTimeout(() => child.kill("SIGKILL"), 4000)
       const [code] = await closed
       clearTimeout(timeout)
-      const file = join(dir, name)
-      const size = (await stat(file).catch(() => null))?.size
-      if (size && (code === 0 || code === 255)) {
-        clip.remaining -= size
-        clip.parts.push(name)
-      } else {
-        await rm(file, { force: true })
-      }
+      const size = (await stat(part.path).catch(() => null))?.size
+      const finished = code === 0 || code === 255
+      if (!finished) this.recordingError = "Recording stopped early. The last clip may be incomplete."
+      if (size && (finished || await this.hasVideo(part.path))) clip.parts.push(part)
+      else await rm(part.path, { force: true })
     } }
     this.recorder = recorder
     // A successful spawn alone does not mean there is a frame to save.
     const ready = once(child.stdout, "data", { signal: AbortSignal.timeout(5000) }).catch(() => null)
     if (!await Promise.race([ready, closed.then(() => null)])) {
       await this.pause()
-      if (!clip.parts.length) this.clip = undefined
       throw new Error("Could not start the screen recorder")
     }
-    // Reaching the file limit must finish the clip and unblock idle release.
+    // A recorder that exits on its own must not block idle release.
     void closed.then(() => {
       if (this.recorder === recorder) this.enqueue(async () => {
         if (this.recorder !== recorder) return
@@ -120,21 +118,49 @@ export class Capture {
     })
   }
 
+  // Check for a video packet before keeping a clip interrupted by a write error.
+  private async hasVideo(path: string) {
+    const probe = await run("ffprobe", [
+      "-v", "error", "-select_streams", "v:0", "-read_intervals", "%+#1",
+      "-show_entries", "packet=size", "-of", "csv=p=0", path,
+    ], { env: this.display.env, timeout: 5000 }).catch(() => null)
+    return Number(probe?.stdout) > 0
+  }
+
   async stop() {
-    if (!this.clip) throw new Error("No recording in progress")
+    if (!this.clip) throw new Error(this.recordingError ?? "No recording in progress")
     await this.pause()
-    const { env, dir } = this.display
     const { parts } = this.clip
     this.clip = undefined
     if (!parts.length) throw new Error("Recording contained no frames")
-    const list = join(dir, randomUUID() + ".txt")
+    if (parts.length === 1) return [parts[0].publish()]
+
+    let path: string
     try {
-      await writeFile(list, parts.map(name => "file " + name).join("\n") + "\n")
-      return await this.files.save("recording", output =>
-        run("ffmpeg", [...flags, "-f", "concat", "-safe", "1", "-i", list, "-c", "copy",
-          "-movflags", "+faststart", output], { env, cwd: dir, timeout: 15000 }))
+      path = await this.files.save("recording", output => this.combine(parts, output))
+    } catch {
+      this.recordingError = "Could not join the recording. Saved the clips as separate videos."
+      return parts.map(part => part.publish())
+    }
+    await Promise.all(parts.map(part => rm(part.path, { force: true })))
+    return [path]
+  }
+
+  private async combine(parts: Part[], output: string) {
+    const { env, dir } = this.display
+    const list = join(dirname(output), randomUUID() + ".txt")
+    try {
+      await writeFile(list, parts.map(part => "file " + part.name).join("\n") + "\n")
+      const child = spawn("ffmpeg", [
+        ...flags, "-xerror", "-progress", "pipe:1", "-f", "concat", "-safe", "1", "-i", list, "-c", "copy", ...mp4, output,
+      ], { env, cwd: dir, stdio: ["ignore", "pipe", "ignore"] })
+      // Bound a stalled encoder without cutting off a large, progressing join.
+      const stalled = setTimeout(() => child.kill("SIGKILL"), 15000)
+      child.stdout.on("data", () => stalled.refresh())
+      const [code] = await once(child, "close").finally(() => clearTimeout(stalled))
+      if (code !== 0) throw new Error("Could not join the recording")
     } finally {
-      await Promise.all([list, ...parts.map(name => join(dir, name))].map(path => rm(path, { force: true })))
+      await rm(list, { force: true })
     }
   }
 }

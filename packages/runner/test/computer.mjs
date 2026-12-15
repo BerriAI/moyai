@@ -3,7 +3,7 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { once } from "node:events"
-import { readdir, writeFile } from "node:fs/promises"
+import { readFile, readdir, writeFile } from "node:fs/promises"
 import { createServer } from "node:http"
 import { join } from "node:path"
 import { it } from "node:test"
@@ -26,20 +26,26 @@ async function eventually(read, condition) {
   assert.fail("Desktop state did not converge")
 }
 
-it("removes unfinished output when joining a recording fails", async t => {
+it("keeps the original clips and removes unfinished output when joining fails", async t => {
   const display = await Display.start()
   t.after(() => display.close())
   const capture = new Capture(display, () => {})
   await capture.start("agent")
   await capture.pause()
+  await capture.endPause("resume")
+  await capture.pause()
   // Fail only the join, after writing to FFmpeg's output (the last argument).
   await writeFile(join(display.dir, "ffmpeg"), '#!/bin/sh\nfor file do :; done\nprintf partial > "$file"\nexit 42\n', { mode: 0o700 })
   display.env.PATH = display.dir
-  await assert.rejects(capture.stop(), { code: 42 })
+  const paths = await capture.stop()
   assert.equal(capture.recording, false)
-  assert.deepEqual(await capture.files.list(), [])
-  assert.deepEqual(await readdir(join(display.dir, "captures")), [])
-  assert.deepEqual((await readdir(display.dir)).filter(name => name.endsWith(".mp4")), [])
+  assert.match(capture.recordingError, /separate/)
+  const saved = await capture.files.list()
+  assert.deepEqual(saved.map(f => f.kind), ["recording", "recording"])
+  const names = saved.map(f => f.id + ".mp4")
+  assert.deepEqual(paths, names.map(name => join(display.dir, "captures", name)))
+  assert.deepEqual((await readdir(join(display.dir, "captures"))).sort(), names.sort())
+  for (const path of paths) assert.equal((await readFile(path)).toString("ascii", 4, 8), "ftyp")
 })
 
 it("operates a shared browser and editor, pauses for handoff and discards a recycled desktop", async t => {
