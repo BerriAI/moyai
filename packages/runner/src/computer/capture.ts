@@ -16,15 +16,15 @@ const format = ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency
 export class Capture {
   readonly media: ComputerMedia[] = []
   private recorder?: { stop: () => Promise<void> }
-  private parts?: string[]
-  private remaining = maxBytes
+  private clip?: { source: "agent" | "user"; parts: string[]; remaining: number }
 
   constructor(
     private readonly display: Display,
     private readonly enqueue: (work: () => Promise<void>) => void,
   ) {}
 
-  get recording() { return !!this.parts }
+  get recording() { return !!this.clip }
+  get startedByAgent() { return this.clip?.source === "agent" }
 
   path(id: string) {
     const item = this.media.find(m => m.id === id)
@@ -53,10 +53,9 @@ export class Capture {
     return stdout
   }
 
-  async start() {
+  async start(source: "agent" | "user") {
     if (this.recording) throw new Error("Already recording")
-    this.parts = []
-    this.remaining = maxBytes
+    this.clip = { source, parts: [], remaining: maxBytes }
     await this.resume()
   }
 
@@ -69,15 +68,16 @@ export class Capture {
   }
 
   async resume() {
-    if (!this.parts || this.recorder) return
-    if (this.remaining <= 0) {
+    const clip = this.clip
+    if (!clip || this.recorder) return
+    if (clip.remaining <= 0) {
       await this.stop()
       return
     }
     const { env, dir } = this.display
     const name = randomUUID() + ".mp4"
     const child = spawn("ffmpeg", [
-      ...flags, "-progress", "pipe:1", ...input, env.DISPLAY, ...format, "-fs", String(this.remaining), name,
+      ...flags, "-progress", "pipe:1", ...input, env.DISPLAY, ...format, "-fs", String(clip.remaining), name,
     ], { env, cwd: dir, stdio: ["ignore", "pipe", "ignore"] })
     const closed = once(child, "close").catch(() => [1])
     const recorder = { stop: async () => {
@@ -88,8 +88,8 @@ export class Capture {
       const file = join(dir, name)
       const size = (await stat(file).catch(() => null))?.size
       if (size && (code === 0 || code === 255)) {
-        this.remaining -= size
-        this.parts?.push(name)
+        clip.remaining -= size
+        clip.parts.push(name)
       } else {
         await rm(file, { force: true })
       }
@@ -99,7 +99,7 @@ export class Capture {
     const ready = once(child.stdout, "data", { signal: AbortSignal.timeout(5000) }).catch(() => null)
     if (!await Promise.race([ready, closed.then(() => null)])) {
       await this.pause()
-      if (!this.parts.length) this.parts = undefined
+      if (!clip.parts.length) this.clip = undefined
       throw new Error("Could not start the screen recorder")
     }
     // Reaching the file limit must finish the clip and unblock idle release.
@@ -111,11 +111,11 @@ export class Capture {
   }
 
   async stop() {
-    if (!this.parts) throw new Error("No recording in progress")
+    if (!this.clip) throw new Error("No recording in progress")
     await this.pause()
     const { env, dir } = this.display
-    const parts = this.parts
-    this.parts = undefined
+    const { parts } = this.clip
+    this.clip = undefined
     if (!parts.length) throw new Error("Recording contained no frames")
     const id = randomUUID()
     const list = join(dir, id + ".txt")

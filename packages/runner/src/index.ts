@@ -348,8 +348,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           message: redactRunnerText(err instanceof Error ? err.message : String(err), secrets),
         }
       })
-      .finally(() => {
-        computer?.end()
+      .finally(async () => {
+        await computer?.end().catch(() => {
+          terminal = { type: "error", message: "Could not finish the screen recording." }
+        })
         activity.finishRun(parsed.runId)
         if (controller.signal.aborted) terminal = { type: "interrupted" }
         stream.emit(terminal ?? { type: "error", message: "Adapter exited without a result" }, secrets)

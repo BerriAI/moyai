@@ -41,16 +41,20 @@ it("operates a shared browser and editor, pauses for handoff and discards a recy
   const base = await app.listen({ port: 0, host: "localhost" })
   const computerKey = randomUUID()
   const headers = { "x-moyai-computer": computerKey }
-  const local = computer.begin({ computerKey, writerEpoch: 1 }, new AbortController().signal)
-  const client = new Client({ name: "smoke", version: "1" })
+  async function startTurn() {
+    const local = computer.begin({ computerKey, writerEpoch: 1 }, new AbortController().signal)
+    const client = new Client({ name: "smoke", version: "1" })
+    await client.connect(new StreamableHTTPClientTransport(new URL(local.url), {
+      requestInit: { headers: { authorization: "Bearer " + local.token } },
+    }))
+    return client
+  }
+  let client = await startTurn()
   t.after(async () => {
-    computer.end()
+    await computer.end()
     await client.close()
     await app.close()
   })
-  await client.connect(new StreamableHTTPClientTransport(new URL(local.url), {
-    requestInit: { headers: { authorization: "Bearer " + local.token } },
-  }))
   const call = (name, args) => client.callTool({ name, arguments: args })
   const tool = async (name, action, args) => {
     const result = await call(name, { action, ...args })
@@ -150,10 +154,32 @@ it("operates a shared browser and editor, pauses for handoff and discards a recy
     assert.equal(after.request, null)
   })
 
+  await t.test("ending a turn publishes an agent clip and leaves manual recording alone", async () => {
+    const before = (await state()).media.length
+    await tool("capture", "inspect")
+    await tool("capture", "start_recording")
+    await computer.end()
+    await client.close()
+    const after = await state()
+    assert.equal(after.recording, false)
+    assert.equal(after.media.length, before + 1)
+    assert.equal(after.media.at(-1).kind, "recording")
+    assert.equal(computer.busy, false)
+
+    await command({ action: "record" })
+    client = await startTurn()
+    await computer.end()
+    await client.close()
+    assert.equal((await state()).recording, true)
+    await command({ action: "stop" })
+    assert.equal((await state()).media.length, before + 2)
+    client = await startTurn()
+  })
+
   await t.test("an interrupted request and a warm reset leave no pending control or media", async () => {
     const pending = call("request_handoff", { reason: "Wait for the user" })
     await eventually(state, s => s.request)
-    computer.end()
+    await computer.end()
     await pending
     await eventually(state, s => !s.request)
     assert.equal(computer.busy, false)

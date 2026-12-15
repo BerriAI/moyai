@@ -87,7 +87,11 @@ async function native(display: Display, { action, ...args }: z.infer<typeof desk
 }
 
 export function computerMcp(computer: Computer, signal: AbortSignal) {
-  const server = new McpServer({ name: "computer", version: "1.0.0" })
+  const server = new McpServer({ name: "computer", version: "1.0.0" }, {
+    instructions: "For a screen recording or demo video, use the computer browser or desktop with capture " +
+      "(start_recording before the steps, stop_recording when finished). This publishes a downloadable MP4 " +
+      "in Moyai’s Computer panel. Recordings made with shell commands stay in the workspace.",
+  })
   server.registerTool("browser", {
     description: "Use Playwright in the shared visible Chromium. Returns tabs and a fresh snapshot with refs. Use request_handoff for sign-in or human input.",
     inputSchema: browserInput.shape,
@@ -99,11 +103,11 @@ export function computerMcp(computer: Computer, signal: AbortSignal) {
   }, input => computer.agent(input.action === "get_app_state", signal, display => native(display, input)))
 
   server.registerTool("capture", {
-    description: "Inspect the shared screen or save a screenshot or video for the user in Computer. Stop recording to publish it. Never capture private data.",
+    description: "Inspect the screen, save a screenshot or record a demo video of the shared browser or desktop. Stop recording to publish the MP4 in Computer. Never capture private data.",
     inputSchema: { action: z.enum(["inspect", "screenshot", "start_recording", "stop_recording"]) },
   }, ({ action }) => computer.agent(action === "inspect", signal, async (_, capture) => {
     if (action === "start_recording") {
-      await capture.start()
+      await capture.start("agent")
       return text("Recording the visible desktop.")
     }
     if (action === "stop_recording") {

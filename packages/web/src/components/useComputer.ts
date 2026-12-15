@@ -44,20 +44,23 @@ export function useComputer(session: Session | null) {
     return () => { generation.current++ }
   }, [id, session?.writerEpoch])
 
+  // Closing the panel can race the control socket's disconnect. Keep checking
+  // until the runner confirms release, including changes made in another tab.
+  const watch = active || open || !!state?.controlled || !!state?.recording
   useEffect(() => {
     if (!id || busy) return
     let disposed = false
     let timer: number
     const read = async () => {
       await sync()
-      if (!disposed && (active || open)) timer = window.setTimeout(read, 1500)
+      if (!disposed && watch) timer = window.setTimeout(read, 1500)
     }
     void read()
     return () => {
       disposed = true
       window.clearTimeout(timer)
     }
-  }, [sync, id, busy, active, open])
+  }, [sync, id, busy, watch])
 
   useEffect(() => {
     if (state?.request || (state?.running && active && window.innerWidth > 1000)) setOpen(true)

@@ -163,10 +163,17 @@ export class Computer {
         const { capture } = await this.open()
         if (command.action !== "open" && (this.owner || this.handoff)) busy("Capture is paused during handoff.")
         if (command.action === "screenshot") await capture.screenshot(true)
-        if (command.action === "record") await capture.start()
+        if (command.action === "record") await capture.start("user")
         if (command.action === "stop") await capture.stop()
       }
       return this.state()
+    })
+  }
+
+  // Finish after any in-flight tool. A manual recording may span several turns.
+  finishTurn() {
+    return this.serial(async () => {
+      if (this.capture?.startedByAgent) await this.capture.stop()
     })
   }
 

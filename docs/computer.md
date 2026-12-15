@@ -2,6 +2,14 @@
 
 Start a chat with **Codex** or **Claude Code** using the runner image from this branch. The agent and the **Computer** panel share one Linux desktop inside the sandbox. They cannot control your local desktop through this feature.
 
+## Record a demo
+
+Ask for a video in the same message as the task. For example, with your app running in the sandbox, send this prompt.
+
+> Open my app, record a short demo of adding a task and marking it complete, and save the video for me.
+
+Watch the steps in **Computer**. When the agent finishes, open the recording below the desktop to play it or choose **Download** to save the MP4. The video contains the visible sandbox screen without audio. **Stop task** saves the portion recorded so far. If you started the recording yourself, use **Stop recording** to finish it.
+
 ## Try a handoff
 
 Send this message in a new chat.

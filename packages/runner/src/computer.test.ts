@@ -30,6 +30,7 @@ it("allows MCP discovery only inside the current turn and never starts a desktop
   const headers = { authorization: "Bearer " + local.token }
   const client = new Client({ name: "test-client", version: "1" })
   await client.connect(new StreamableHTTPClientTransport(new URL(local.url), { requestInit: { headers } }))
+  assert.match(client.getInstructions() ?? "", /start_recording.*stop_recording.*Computer panel/)
   assert.deepEqual((await client.listTools()).tools.map(t => t.name), ["browser", "desktop", "capture", "request_handoff"])
   await client.close()
   assert.equal((await app.inject({ method: "GET", url: "/computer", headers })).statusCode, 403)
@@ -39,11 +40,11 @@ it("allows MCP discovery only inside the current turn and never starts a desktop
   const probe = () => app.inject({ method: "POST", url: "/computer/mcp", headers, payload: {} })
   first.abort()
   assert.equal((await probe()).statusCode, 403)
-  computer.end()
+  await computer.end()
   const next = computer.begin({ ...req, runId: "second" }, new AbortController().signal)!
   assert.ok(next.token !== local.token)
   assert.equal((await probe()).statusCode, 403)
-  computer.end()
+  await computer.end()
   assert.throws(() => computer.begin({ ...req, computerKey: randomUUID() }, first.signal), /binding changed/)
   await computer.reset()
   assert.equal((await app.inject({ method: "GET", url: "/computer", headers: owner })).statusCode, 403)

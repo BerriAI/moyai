@@ -83,9 +83,11 @@ export function registerComputer(app: FastifyInstance) {
       current = { token: randomBytes(32).toString("hex"), signal: AbortSignal.any([signal, turn.signal]), end: () => turn.abort() }
       return { url: `http://localhost:${addr.port}/computer/mcp`, token: current.token }
     },
-    end() {
-      current?.end()
+    async end() {
+      if (!current) return
+      current.end()
       current = undefined
+      await computer.finishTurn()
     },
   }
 }
