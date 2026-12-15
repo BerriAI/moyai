@@ -12,8 +12,9 @@ if [ "$(git hash-object "$profile")" != fddc05fb520affb145404e6f6f647ca96af8087d
   exit 1
 fi
 
-image=$(docker build --quiet --target runner .)
+image=$(docker build --quiet --target moyai .)
 docker run --rm --init --network none --shm-size=512m \
+  --env HOME=/workspace \
   --security-opt "seccomp=$profile" \
   --mount "type=bind,src=$PWD/packages/runner/test,dst=/app/packages/runner/test,readonly" \
   "$image" node --test packages/runner/test/computer.mjs

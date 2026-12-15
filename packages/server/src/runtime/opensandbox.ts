@@ -114,6 +114,7 @@ export class OpenSandboxProvider implements SandboxProvider {
         },
         env: {
           PORT: String(this.config.sandboxRunnerPort),
+          HOME: "/workspace",
           ...(this.config.otelEndpoint
             ? {
                 OTEL_EXPORTER_OTLP_ENDPOINT: this.config.otelEndpoint,

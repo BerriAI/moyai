@@ -25,9 +25,9 @@ const user = { id: "litellm-member", teamId: "team" }
 
 function slackEvent(
   text: string,
-    channelType: "im" | "channel" | "group" = "im",
+  channelType: "im" | "channel" | "group" = "im",
   sender = "U2",
-  opts?: { ts?: string; threadTs?: string; teamId?: string; type?: string },
+  opts?: { ts?: string; threadTs?: string; teamId?: string; type?: string; subtype?: string; botId?: string },
 ) {
   const ts = opts?.ts ?? `${Date.now()}.${randomUUID().slice(0, 6)}`
   const channel = channelType === "im" ? "D1" : "C1"
@@ -43,6 +43,8 @@ function slackEvent(
       text: channelType !== "im" && opts?.type !== "message" ? `<@U1> ${text}` : text,
       ts,
       ...(opts?.threadTs ? { thread_ts: opts.threadTs } : {}),
+      ...(opts?.subtype ? { subtype: opts.subtype } : {}),
+      ...(opts?.botId ? { bot_id: opts.botId } : {}),
     },
   }
 }
@@ -544,6 +546,72 @@ test("plain channel replies continue only the sender's existing Slack session", 
     assert.deepEqual(delivered.slice(-3).map(({ target }) => target.threadTs), [root, root, root])
   } finally {
     await workspace.close()
+  }
+})
+
+test("user-authored Slack broadcast and file-share replies continue the thread, unlike edits, deletions and bots", async () => {
+  const { send, link, starts, delivered, signIn, workspace } = await setup()
+  try {
+    await signIn("first")
+    const code = (await send(slackEvent("link")))!.split("`")[1]
+    await link(code, false)
+    const root = "1700.100"
+    await send(slackEvent("start", "channel", "U2", { ts: root }))
+    const reply = (subtype: string, botId?: string) =>
+      slackEvent(subtype, "channel", "U2", { type: "message", threadTs: root, subtype, botId })
+    for (const subtype of ["message_changed", "message_deleted", "bot_message"]) {
+      assert.equal(await send(reply(subtype)), undefined)
+    }
+    assert.equal(await send(reply("file_share", "B1")), undefined)
+    assert.equal(await send(reply("thread_broadcast")), "answer")
+    assert.equal(await send(reply("file_share")), "answer")
+    assert.deepEqual(starts.map(turn => turn.prompt), ["start", "thread_broadcast", "file_share"])
+    assert.equal(new Set(starts.map(turn => turn.sessionId)).size, 1)
+    assert.deepEqual(delivered.slice(-2).map(({ target }) => target.threadTs), [root, root])
+  } finally {
+    await workspace.close()
+  }
+})
+
+test("a different Slack replica waits for the starting mention before routing a plain reply", async t => {
+  const { store, send, link, starts, delivered, signIn, workspace, makeWorkspace } = await setup()
+  const replica = makeWorkspace()
+  let resumeStart!: () => void
+  const paused = new Promise<void>(resolve => { resumeStart = resolve })
+  try {
+    await signIn("first")
+    const code = (await send(slackEvent("link")))!.split("`")[1]
+    await link(code, false)
+    const readGrant = store.getGatewayGrant.bind(store)
+    let senderRead!: () => void
+    const readingSender = new Promise<void>(resolve => { senderRead = resolve })
+    let pauseSenderRead = true
+    t.mock.method(store, "getGatewayGrant", async (key: string) => {
+      if (pauseSenderRead && key.startsWith("slack:sender:")) {
+        pauseSenderRead = false
+        senderRead()
+        await paused
+      }
+      return readGrant(key)
+    })
+
+    const root = "1700.100"
+    const mention = workspace.handleEvent(slackEvent("start", "channel", "U2", { ts: root }))
+    await readingSender
+    const followUp = replica.handleEvent(slackEvent("continue", "channel", "U2", {
+      type: "message", threadTs: root, ts: "1700.101",
+    }))
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.equal(starts.length, 0)
+    resumeStart()
+    await Promise.all([mention, followUp])
+
+    assert.deepEqual(starts.map(turn => turn.prompt), ["start", "continue"])
+    assert.equal(starts[0].sessionId, starts[1].sessionId)
+    assert.deepEqual(delivered.slice(-2).map(({ target }) => target.threadTs), [root, root])
+  } finally {
+    resumeStart()
+    await Promise.all([workspace.close(), replica.close()])
   }
 })
 

@@ -13,7 +13,7 @@ You need:
 - An identity-aware proxy that admits only the intended organization's users. Configure the verified proxy authentication described below before adding repository credentials.
 - A GitHub organization owner who can install and manage the app. GitHub also allows some repository administrators to install apps when organization policy and the requested permissions permit it; an organization owner is the simplest path for an organization-wide grant. See [GitHub's installation requirements](https://docs.github.com/en/apps/using-github-apps/installing-a-github-app-from-a-third-party#requirements-to-install-a-github-app).
 - A deployment administrator who can configure the Moyai server and store the app's private key as a secret.
-- A runner image with Git and the coding harness you use. Install the GitHub CLI (`gh`) in that image if agents will use CLI commands to inspect or open pull requests.
+- The Moyai image includes Git and the Claude Code and Codex harnesses. Install the GitHub CLI (`gh`) in a custom sandbox image if agents will use it to inspect or open pull requests.
 - Network access from the server and runner to `api.github.com` and `github.com`.
 
 The current integration supports GitHub.com and one organization per Moyai deployment. GitHub Enterprise Server and custom GitHub API hosts are not implemented.
