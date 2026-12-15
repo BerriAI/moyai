@@ -1,7 +1,7 @@
 import { z } from "zod"
 
-export const slackBotScopes = ["app_mentions:read", "chat:write", "im:history"]
-export const slackBotEvents = ["app_mention", "message.im"]
+export const slackBotScopes = ["app_mentions:read", "chat:write", "im:history", "channels:history", "groups:history"]
+export const slackBotEvents = ["app_mention", "message.im", "message.channels", "message.groups"]
 const strings = z.array(z.string()).default([])
 
 // Only inspect the fields Moyai uses. Preserve other app features and permissions on export.

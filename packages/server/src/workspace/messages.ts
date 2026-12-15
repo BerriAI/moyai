@@ -57,6 +57,8 @@ export interface WorkspaceContext {
   message: { id: string; text: string; metadata: Readonly<Record<string, unknown>> }
   conversation: { id: string }
   signal: AbortSignal
+  followUpOnly?: boolean
+  reportProgress?: boolean
   reply(text: string): Promise<unknown>
 }
 
@@ -279,25 +281,28 @@ export class WorkspaceMessages {
     }
     const link = this.box.open<SenderLink>(key, await this.store.getGatewayGrant(key))
     const instruction = "Send me `link` in a direct message to connect your Moyai account."
-    if (!link?.account) {
-      if (!await dedupe()) return
+    if (!link?.account || (this.login && !link.account.revision)) {
+      if (context.followUpOnly || !await dedupe()) return
       return instruction
     }
     const { userId, teamId, revision } = link.account
-    if (this.login && !revision) {
-      if (!await dedupe()) return
-      return instruction
-    }
     try {
+      const conversationKey = `${this.channel.id}:conversation:${installation}:${sender.id}:${userId}:${context.conversation.id}`
+      const binding = context.followUpOnly
+        ? this.box.open<{ id: string }>(conversationKey, await this.store.getGatewayGrant(conversationKey))
+        : null
+      const existing = binding && await this.store.getSession(binding.id)
+      if (context.followUpOnly && (!existing || existing.userId !== userId || existing.teamId !== teamId)) return
       if (!prompt) {
-        if (!await dedupe()) return
+        if (context.followUpOnly || !await dedupe()) return
         return "Send a text prompt to start a task."
       }
       if (await this.hasSeen(installation, message.id)) return
-      const session = await this.sessions.createSession({
+      if (existing && this.login && (await this.login.account(userId, revision)).user.teamId !== existing.teamId) return
+      const session = existing ?? await this.sessions.createSession({
         userId, teamId: teamId ?? undefined, title: `${this.channel.name} · ${prompt.slice(0, 48)}`, harnessId: preferredHarness(this.defaultModel),
         conversation: {
-          key: `${this.channel.id}:conversation:${installation}:${sender.id}:${userId}:${context.conversation.id}`,
+          key: conversationKey,
           loginRevision: revision,
         },
       })
@@ -321,10 +326,16 @@ export class WorkspaceMessages {
         channel, threadTs, senderId: sender.id, userId, revision, createdAt: Date.now(),
       }).then(() => true, () => false)
       this.watching.add(run.id)
+      const progress = context.reportProgress ? setTimeout(() => {
+        void this.canDeliver(installation, sender.id, userId, revision).then(allowed => {
+          if (allowed && this.watching.has(run.id) && !signal.aborted) return context.reply("Working on it in Moyai.")
+        }).catch(() => {})
+      }, 3000).unref() : undefined
       let answer: string | undefined
       try {
         answer = await this.waitForReply(installation, context, session.id, run.id, session.latestEventSeq)
       } finally {
+        clearTimeout(progress)
         this.watching.delete(run.id)
       }
       if (signal.aborted) return
@@ -350,7 +361,7 @@ export class WorkspaceMessages {
       if (pendingSaved) await this.clearPending(installation, run.id).catch(() => {})
     } catch (error) {
       if (error instanceof WatchError) return
-      if (error instanceof SignInRequired) return instruction
+      if (error instanceof SignInRequired) return context.followUpOnly ? undefined : instruction
       if (error instanceof SessionBusy) return error.message
       if (!signal.aborted) return "I couldn’t finish this task. Check the session in Moyai."
     }
