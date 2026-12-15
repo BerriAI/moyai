@@ -564,10 +564,10 @@ export class PostgresStore implements Store {
       const [row] = await tx.select().from(automationsTable).where(eq(automationsTable.id, id))
       try {
         await apply(row ? mapAutomation(row) : null)
-      } catch {
+      } catch (error) {
         // Give other schedules a chance to sync even when a batch keeps failing.
         await tx.execute(sql`UPDATE schedule_changes SET changed_at = now() + interval '10 seconds' WHERE automation_id = ${id}`)
-        console.warn(`Moyai will retry syncing schedule ${id}`)
+        console.warn(`Moyai will retry syncing schedule ${id}: ${error instanceof Error ? error.message : String(error)}`)
         return
       }
       await tx.execute(sql`DELETE FROM schedule_changes WHERE automation_id = ${id}`)
