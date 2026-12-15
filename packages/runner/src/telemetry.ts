@@ -181,18 +181,27 @@ export async function withRunnerSpan<T>(
 
 export function registerRunnerHttpTelemetry(
   app: FastifyInstance,
-  options: { ignoredPaths?: string[] } = {},
+  options: {
+    ignoredPaths?: string[]
+    resolveBodyTraceContext?: (
+      request: FastifyRequest,
+    ) => { traceparent?: string; tracestate?: string } | undefined
+  } = {},
 ): void {
   const ignored = new Set(options.ignoredPaths ?? ["/health", "/activity"])
   const spans = new WeakMap<FastifyRequest, Span>()
 
-  app.addHook("onRequest", (request, reply, done) => {
+  const startHttpSpan = (
+    request: FastifyRequest,
+    reply: { raw: { once: (event: string, cb: () => void) => void; statusCode?: number } },
+    fallback?: { traceparent?: string; tracestate?: string },
+  ): { span: Span; parentCtx: Context } => {
     const path = request.url.split("?")[0]
-    if (ignored.has(path)) {
-      done()
-      return
-    }
-    const parentCtx = extractRunnerTraceContext(request.headers)
+    const parentCtx = extractRunnerTraceContext(
+      request.headers,
+      fallback?.traceparent,
+      fallback?.tracestate,
+    )
     const route = request.routeOptions?.url || path
     const span = getRunnerTracer().startSpan(
       `${request.method} ${route}`,
@@ -217,8 +226,35 @@ export function registerRunnerHttpTelemetry(
         pending.end()
       }
     })
+    return { span, parentCtx }
+  }
+
+  app.addHook("onRequest", (request, reply, done) => {
+    const path = request.url.split("?")[0]
+    if (ignored.has(path)) {
+      done()
+      return
+    }
+    if (!request.headers.traceparent && options.resolveBodyTraceContext && request.method === "POST") {
+      done()
+      return
+    }
+    const { span, parentCtx } = startHttpSpan(request, reply)
     context.with(trace.setSpan(parentCtx, span), () => done())
   })
+
+  if (options.resolveBodyTraceContext) {
+    app.addHook("preHandler", (request, reply, done) => {
+      const path = request.url.split("?")[0]
+      if (ignored.has(path) || spans.has(request)) {
+        done()
+        return
+      }
+      const fallback = options.resolveBodyTraceContext?.(request)
+      const { span, parentCtx } = startHttpSpan(request, reply, fallback)
+      context.with(trace.setSpan(parentCtx, span), () => done())
+    })
+  }
 
   app.addHook("onError", (request, _reply, error, done) => {
     const span = spans.get(request)

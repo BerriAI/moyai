@@ -16,7 +16,6 @@ import { ActivityTracker, StaleWriterError } from "./activity.js"
 import { TurnStream } from "./turn-stream.js"
 import { AcpBridge } from "./acp-bridge.js"
 import {
-  extractRunnerTraceContext,
   initRunnerTelemetry,
   redactRunnerText,
   registerRunnerHttpTelemetry,
@@ -78,7 +77,14 @@ function collectTurnSecrets(req: {
 export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const workspaceDir = options.workspaceDir ?? process.env.MOYAI_WORKSPACE_DIR ?? "/workspace"
   const app = Fastify({ logger: false })
-  registerRunnerHttpTelemetry(app)
+  registerRunnerHttpTelemetry(app, {
+    resolveBodyTraceContext: (request) => {
+      const body = request.body as { attribution?: { traceparent?: string; tracestate?: string } } | null | undefined
+      const attribution = body?.attribution
+      if (!attribution?.traceparent) return undefined
+      return { traceparent: attribution.traceparent, tracestate: attribution.tracestate }
+    },
+  })
   void app.register(fastifyRateLimit, { max: 300, timeWindow: "1 minute" })
   const activity = new ActivityTracker()
   const bridge = new AcpBridge()
@@ -241,15 +247,6 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       }
     }
 
-    const parentContext =
-      !request.headers.traceparent && parsed.attribution.traceparent
-        ? extractRunnerTraceContext(
-            undefined,
-            parsed.attribution.traceparent,
-            parsed.attribution.tracestate,
-          )
-        : undefined
-
     // Claim the workspace before the first await, including checkpoint restore.
     const controller = activity.startRun(parsed.runId)
     started.add(parsed.runId)
@@ -321,7 +318,6 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           controller.signal.throwIfAborted()
           await bridge.runTurn(parsed, workspaceDir, controller.signal, emit)
         },
-        { parentContext },
       ),
     )
       .catch((err) => {

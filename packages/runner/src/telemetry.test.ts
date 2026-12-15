@@ -181,11 +181,16 @@ describe("@moyai/runner OTel trace propagation", () => {
       await res.text()
 
       const spans = exporter.getFinishedSpans()
+      const httpSpan = spans.find((s) => s.name === "POST /turns")
       const turnSpan = spans.find((s) => s.name === "moyai.runner.turn")
       const gwSpan = spans.find((s) => s.name === "moyai.runner.gateway_direct")
+      assert.ok(httpSpan, "expected POST /turns span")
       assert.ok(turnSpan)
       assert.ok(gwSpan)
+      assert.equal(httpSpan.spanContext().traceId, fallbackTraceId)
+      assert.equal(httpSpan.parentSpanId, fallbackParentId)
       assert.equal(turnSpan.spanContext().traceId, fallbackTraceId)
+      assert.equal(turnSpan.parentSpanId, httpSpan.spanContext().spanId)
       assert.equal(gwSpan.spanContext().traceId, fallbackTraceId)
       assert.match(String(receivedHeaders[0]?.traceparent ?? ""), new RegExp(`^00-${fallbackTraceId}-`))
     } finally {

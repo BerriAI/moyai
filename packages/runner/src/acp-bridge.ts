@@ -10,7 +10,7 @@ import {
 } from "@agentclientprotocol/sdk/unstable"
 import type { RunnerStreamEvent, RunnerTurnRequest } from "@moyai/shared"
 import { withGitHubCredentials } from "./github-credentials.js"
-import { getRunnerTracer, injectRunnerTraceHeaders, withRunnerSpan } from "./telemetry.js"
+import { getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, withRunnerSpan } from "./telemetry.js"
 
 const ALLOWED_HARNESS_COMMANDS = new Set([
   "claude-agent-acp",
@@ -263,7 +263,7 @@ export class AcpBridge {
                     "moyai.session_id": req.sessionId,
                     "moyai.run_id": req.runId,
                     "moyai.tool.call_id": update.toolCallId,
-                    "moyai.tool.name": update.title,
+                    "moyai.tool.name": redactRunnerText(update.title),
                   },
                 },
                 promptContext,
@@ -299,7 +299,7 @@ export class AcpBridge {
                   "moyai.session_id": req.sessionId,
                   "moyai.run_id": req.runId,
                   "moyai.approval_id": approvalId,
-                  "moyai.tool.name": toolName,
+                  "moyai.tool.name": redactRunnerText(toolName),
                 },
               },
               promptContext,
