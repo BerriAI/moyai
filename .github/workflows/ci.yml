@@ -22,21 +22,23 @@ jobs:
       - run: npm test
       - run: npm run build
       - uses: azure/setup-helm@v4
-      - run: helm repo add temporal https://go.temporal.io/helm-charts
-      - run: helm dependency build charts/moyai --skip-refresh
       - run: helm lint charts/moyai
-      - name: Check Temporal migrations, placement and external mode
+      - name: Check Helm chart external Temporal and placement values
         run: |
-          helm template demo charts/moyai --set nodeSelector.pool=agents,podLabels.team=dev,temporal.namespace=team \
-            | yq -o=json | jq -se '
-              [ .[] | select(.kind == "Deployment" or .kind == "Job") | .spec.template ] as $pods
-              | all($pods[]; .spec.nodeSelector.pool == "agents" and .metadata.labels.team == "dev")
-                and any($pods[]; .metadata.labels["app.kubernetes.io/component"] == "frontend")
-                and any($pods[]; [.spec.initContainers[]?.name] == ["manage-schema-default-store", "manage-schema-visibility-store"])
-                and any($pods[]; .spec.initContainers[]?.args[]? | contains("namespace create -n team"))
-            '
-          helm template demo charts/moyai --set temporal.bundled=false,temporal.address=remote:7233 \
+          helm template demo charts/moyai \
             | yq -o=json | jq -se '
               all(.[]; .kind != "Job" and .metadata.labels["app.kubernetes.io/name"] == "moyai")
-              and any(.[] | .spec.template.spec.containers[]?.env[]?; .name == "MOYAI_TEMPORAL_ADDRESS" and .value == "remote:7233")
+              and any(.[] | .spec.template.spec.containers[]?.env[]?; .name == "MOYAI_TEMPORAL_ENABLED" and .value == "false")
+            '
+          helm template demo charts/moyai \
+            --set temporal.address=remote:7233,temporal.namespace=team,nodeSelector.pool=agents,podLabels.team=platform \
+            | yq -o=json | jq -se '
+              [ .[] | select(.kind == "Deployment") | .spec.template ] as $pods
+              | all(.[]; .kind != "Job" and .metadata.labels["app.kubernetes.io/name"] == "moyai")
+              and ($pods | length == 1)
+              and all($pods[]; .spec.nodeSelector.pool == "agents" and .metadata.labels.team == "platform")
+              and any($pods[] | .spec.containers[]?.env[]?; .name == "MOYAI_TEMPORAL_ENABLED" and .value == "true")
+              and any($pods[] | .spec.containers[]?.env[]?; .name == "MOYAI_TEMPORAL_ADDRESS" and .value == "remote:7233")
+              and any($pods[] | .spec.containers[]?.env[]?; .name == "MOYAI_TEMPORAL_NAMESPACE" and .value == "team")
+              and any($pods[] | .spec.containers[]?.env[]?; .name == "MOYAI_TEMPORAL_TASK_QUEUE" and .value == "default-demo-moyai-sessions")
             '

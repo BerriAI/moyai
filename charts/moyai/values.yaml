@@ -1,6 +1,6 @@
 replicaCount: 1
 
-# Inherited by Moyai, the bundled Temporal services and their setup Jobs.
+# Moyai server pod placement and extra labels.
 nodeSelector: {}
 podLabels: {}
 
@@ -46,53 +46,21 @@ opensandbox:
 
 # External PostgreSQL / Aurora database (users bring their own DB)
 database:
-  # With Temporal enabled and no URL, defaults to <moyai fullname>-db (e.g. moyai-db).
+  # Existing Kubernetes Secret with key DATABASE_URL (recommended for production / Aurora)
   existingSecret: ""
   secretKey: "DATABASE_URL"
   # Non-secret URL override for local/dev only (leave empty when using existingSecret)
   url: ""
 
-# Set bundled: false and supply address to use an existing Temporal service.
-# Set enabled: false for single-process development without Temporal.
+# External Temporal service parameters (installed separately by the cluster operator)
 temporal:
-  enabled: true
-  # bundled: false
+  # Temporal frontend gRPC address, e.g. "temporal-frontend.temporal.svc.cluster.local:7233".
+  # Leave empty to run turns in-process without Temporal (single-process dev only).
   address: ""
-  namespace: default
+  # Existing Temporal namespace to use when temporal.address is set.
+  namespace: "default"
   # Defaults to <release namespace>-<moyai fullname>-sessions. Replicas share this queue.
   taskQueue: ""
-
-  # Shared SQL settings for the two pre-created Temporal databases. The password
-  # Secret must exist before Helm runs the pre-install and pre-upgrade schema Job.
-  sql:
-    connectAddr: postgresql:5432
-    user: temporal
-    existingSecret: moyai-temporal-db
-    secretKey: password
-    pluginName: postgres12
-    connectProtocol: tcp
-    createDatabase: false
-    manageSchema: true
-
-  # Upstream chart settings. Per-store SQL values take precedence over the shared ones.
-  server:
-    config:
-      persistence:
-        datastores:
-          default:
-            sql:
-              databaseName: moyai_temporal
-          visibility:
-            sql:
-              databaseName: moyai_temporal_visibility
-      namespaces:
-        create: true
-        # A post-install hook would wait for Moyai, which needs the namespace to start.
-        useHelmHooks: false
-  web:
-    enabled: false
-  admintools:
-    enabled: false
 
 # LiteLLM AI Gateway
 gateway:
