@@ -15,6 +15,20 @@ export function registerSessionRoutes(
   store: Store,
   orchestrator: SessionOrchestrator,
 ): void {
+  if (config.authMode === "litellm") {
+    // All operations on a session, including replay, switching and approvals, use its owner's grant.
+    app.addHook("preHandler", async (request, reply) => {
+      const path = request.routeOptions.url
+      if (!path?.startsWith("/api/sessions/:id") && path !== "/api/approvals/:id/decide") return
+      const { id } = request.params as { id: string }
+      const sessionId = path === "/api/approvals/:id/decide" ? (await store.getApproval(id))?.sessionId : id
+      const session = sessionId && await store.getSession(sessionId)
+      if (!session || session.userId !== getRequestUser(request, config)?.id) {
+        return reply.status(404).send({ error: "Session not found" })
+      }
+    })
+  }
+
   app.get("/api/sessions", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
@@ -184,7 +198,9 @@ export function registerSessionRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const query = request.query as { sessionId?: string }
     const approvals = await store.listApprovals(query.sessionId)
-    return { approvals }
+    if (config.authMode !== "litellm") return { approvals }
+    const owned = new Set((await store.listSessions(user.id)).map((session) => session.id))
+    return { approvals: approvals.filter((approval) => owned.has(approval.sessionId)) }
   })
 
   app.post("/api/approvals/:id/decide", async (request, reply) => {

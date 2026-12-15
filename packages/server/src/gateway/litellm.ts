@@ -1,4 +1,6 @@
 import type { AttributionHeaders, GatewayMcpServer } from "@moyai/shared"
+import { SignInRequired, type GatewayLogin } from "./login.js"
+import { stripTrailingSlashes } from "./url.js"
 import type { AppConfig } from "../config.js"
 
 export interface ModelEntry {
@@ -8,14 +10,35 @@ export interface ModelEntry {
 }
 
 export class LiteLLMGateway {
-  constructor(private readonly config: AppConfig) {}
+  constructor(private readonly config: AppConfig, readonly login?: GatewayLogin) {
+    if (config.authMode === "litellm" && !login) throw new SignInRequired()
+  }
 
   get baseUrl(): string {
     return this.config.litellmApiBase
   }
 
-  get apiKey(): string {
-    return this.config.litellmApiKey
+  async runnerAccess(userId: string, runId: string, traceparent: string) {
+    if (!this.login) return { gatewayBaseUrl: this.baseUrl, gatewayApiKey: this.config.litellmApiKey }
+    const { revision, user } = await this.login.account(userId)
+    return {
+      gatewayBaseUrl: `${this.login.publicUrl}/api/internal/gateway/v1`,
+      gatewayApiKey: this.login.seal("run", { userId, revision, runId, traceparent, expires: Date.now() + 3600000 }),
+      teamId: user.teamId,
+    }
+  }
+
+  private async catalog(userId: string | undefined, path: string, revision?: string) {
+    const signal = AbortSignal.timeout(4000)
+    if (this.login) {
+      if (!userId) throw new SignInRequired()
+      return this.login.request(userId, path, { signal }, revision)
+    }
+    const base = stripTrailingSlashes(this.baseUrl.trim())
+    const url = path === "/v1/models" ? `${base}/models` : base.replace(/\/v1$/, "") + path
+    const headers = new Headers()
+    if (this.config.litellmApiKey) headers.set("authorization", `Bearer ${this.config.litellmApiKey}`)
+    return fetch(url, { headers, signal })
   }
 
   buildAttributionHeaders(params: {
@@ -36,24 +59,17 @@ export class LiteLLMGateway {
     }
   }
 
-  async listModels(): Promise<ModelEntry[]> {
-    let base = this.config.litellmApiBase.trim()
-    while (base.endsWith("/")) base = base.slice(0, -1)
-    const url = `${base}/models`
+  async listModels(userId?: string, revision?: string): Promise<ModelEntry[]> {
     try {
-      const res = await fetch(url, {
-        headers: this.config.litellmApiKey
-          ? { authorization: `Bearer ${this.config.litellmApiKey}` }
-          : {},
-        signal: AbortSignal.timeout(4000),
-      })
-      if (!res.ok) return this.fallbackModels()
+      const res = await this.catalog(userId, "/v1/models", revision)
+      if (!res.ok) throw new Error("Unable to load models")
       const data = (await res.json()) as { data?: Array<{ id: string; owned_by?: string }> }
       const models: ModelEntry[] = (data.data ?? []).map((m) => ({
         id: m.id,
         provider: m.owned_by ?? "litellm",
         ownedBy: m.owned_by,
       }))
+      if (this.login) return models.filter(({ id }) => id && id !== "default" && !id.includes("*"))
       let isOpenAiDirect = false
       try {
         isOpenAiDirect = new URL(this.config.litellmApiBase).hostname === "api.openai.com"
@@ -70,7 +86,9 @@ export class LiteLLMGateway {
         }
       }
       return models.length > 0 ? models : this.fallbackModels()
-    } catch {
+    } catch (error) {
+      if (error instanceof SignInRequired) throw error
+      if (this.login) throw Object.assign(new Error("Could not load your LiteLLM models."), { statusCode: 502 })
       return this.fallbackModels()
     }
   }
@@ -79,20 +97,10 @@ export class LiteLLMGateway {
    * Lists MCP servers registered on the LiteLLM / AI Gateway so agents can use
    * gateway-managed MCP tools without per-provider integration boilerplate.
    */
-  async listMcpServers(): Promise<GatewayMcpServer[]> {
-    let base = this.config.litellmApiBase.trim()
-    while (base.endsWith("/")) base = base.slice(0, -1)
-    const root = base.replace(/\/v1$/, "")
-    const headers: Record<string, string> = this.config.litellmApiKey
-      ? { authorization: `Bearer ${this.config.litellmApiKey}` }
-      : {}
-
+  async listMcpServers(userId?: string): Promise<GatewayMcpServer[]> {
     for (const path of ["/v1/mcp/server", "/mcp/server"]) {
       try {
-        const res = await fetch(`${root}${path}`, {
-          headers,
-          signal: AbortSignal.timeout(4000),
-        })
+        const res = await this.catalog(userId, path)
         if (!res.ok) continue
         const raw = (await res.json()) as unknown
         const items = Array.isArray(raw)

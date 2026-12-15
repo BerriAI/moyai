@@ -1,5 +1,6 @@
 import { z } from "zod"
 import { DEFAULT_BLUEPRINTS, RuntimeProfileSchema } from "@moyai/shared"
+import { signInEndpoint } from "./gateway/url.js"
 
 const CpuLimit = z.union([z.number(), z.string()])
   .transform(String)
@@ -44,6 +45,7 @@ const ConfigSchema = z.object({
 
   // AI Gateway (LiteLLM default)
   litellmApiBase: z.string().default("http://litellm-gateway.litellm.svc.cluster.local:4000/v1"),
+  gatewayLoginRegistration: z.string().optional(),
   litellmApiKey: z.string().default(""),
   anthropicApiKey: z.string().optional(),
   defaultModel: z.string().default("gpt-6.2-sol"),
@@ -67,7 +69,7 @@ const ConfigSchema = z.object({
   localCheckpointDir: z.string().default("/tmp/moyai-checkpoints"),
 
   // Proxy mode verifies a shared secret from the deployment's identity-aware access proxy.
-  authMode: z.enum(["proxy", "oidc", "local", "dev"]).default("dev"),
+  authMode: z.enum(["litellm", "proxy", "oidc", "local", "dev"]).default("dev"),
   authProxySecret: z.string().min(32).optional(),
   oidcIssuer: z.string().optional(),
   oidcClientId: z.string().optional(),
@@ -85,6 +87,16 @@ const ConfigSchema = z.object({
 export type AppConfig = z.infer<typeof ConfigSchema>
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
+  let litellmApiBase = env.LITELLM_API_BASE
+  if (env.MOYAI_AUTH_MODE === "litellm") {
+    const url = env.LITELLM_API_URL?.trim()
+    if (!url) throw new Error("MOYAI_AUTH_MODE=litellm requires LITELLM_API_URL, e.g. https://gateway.example.com.")
+    const gateway = signInEndpoint(url, "LITELLM_API_URL")
+    litellmApiBase = gateway.endsWith("/v1") ? gateway : `${gateway}/v1`
+  } else if (env.MOYAI_GATEWAY_LOGIN?.trim().toLowerCase() === "true") {
+    // A stale v1 deployment must not fall through to unauthenticated dev mode.
+    throw new Error("Replace MOYAI_GATEWAY_LOGIN with MOYAI_AUTH_MODE=litellm and set LITELLM_API_URL.")
+  }
   return ConfigSchema.parse({
     port: env.PORT,
     host: env.HOST,
@@ -99,7 +111,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     sandboxEndpoints: env.MOYAI_SANDBOX_ENDPOINTS,
     sandboxRunnerPort: env.MOYAI_SANDBOX_RUNNER_PORT,
     sandboxIdleTimeoutSeconds: env.MOYAI_SANDBOX_IDLE_TIMEOUT_SECONDS,
-    litellmApiBase: env.LITELLM_API_BASE,
+    litellmApiBase,
+    gatewayLoginRegistration: env.MOYAI_GATEWAY_LOGIN_REGISTRATION || undefined,
     litellmApiKey: env.LITELLM_API_KEY,
     anthropicApiKey: env.ANTHROPIC_API_KEY,
     defaultModel: env.MOYAI_DEFAULT_MODEL,

@@ -10,6 +10,7 @@ export default defineConfig({
   resolve: { alias: { "@": resolve(__dirname, "../ui") } },
   server: {
     proxy: {
+      "/auth/litellm/callback": "http://127.0.0.1:8787",
       "/api": "http://127.0.0.1:8787",
       "/hooks": "http://127.0.0.1:8787",
     },

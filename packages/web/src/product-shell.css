@@ -4,6 +4,8 @@
 .header-controls { flex-wrap: wrap; min-width: 0; max-width: 100%; }
 .header-controls > .session-select { flex: 1 1 140px; }
 .chat { position: relative; isolation: isolate; }
+.login .moyai-brand { padding-inline: 0; }
+.login > button { min-height: 40px; font-size: 14px; }
 .login-password { display: grid; gap: 20px; }
 .login-password label { display: grid; gap: 8px; }
 .live-action > span:nth-child(2) { min-width: 0; overflow-wrap: anywhere; }

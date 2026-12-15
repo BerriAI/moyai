@@ -3,7 +3,7 @@ import { join } from "node:path"
 import { S3Client, PutObjectCommand, GetObjectCommand } from "@aws-sdk/client-s3"
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner"
 import type { AppConfig } from "../config.js"
-import { signCheckpointUrl } from "./checkpoint-auth.js"
+import { checkpointSecret, signCheckpointUrl } from "./checkpoint-auth.js"
 
 export interface CheckpointStorage {
   getUploadUrl(key: string): Promise<string>
@@ -34,15 +34,16 @@ export function createCheckpointStorage(config: AppConfig): CheckpointStorage {
   }
 
   if (config.openSandboxDomain || (config.sandboxEndpoints && config.publicUrl !== "http://localhost:8787")) {
+    const secret = checkpointSecret(config)
     let baseUrl = config.publicUrl
     while (baseUrl.endsWith("/")) baseUrl = baseUrl.slice(0, -1)
     return {
       async getUploadUrl(key: string): Promise<string> {
-        if (config.authMode === "proxy") return signCheckpointUrl(baseUrl, key, "PUT", config.authProxySecret)
+        if (secret) return signCheckpointUrl(baseUrl, key, "PUT", secret)
         return `${baseUrl}/api/internal/checkpoints/${encodeURIComponent(key)}`
       },
       async getDownloadUrl(key: string): Promise<string> {
-        if (config.authMode === "proxy") return signCheckpointUrl(baseUrl, key, "GET", config.authProxySecret)
+        if (secret) return signCheckpointUrl(baseUrl, key, "GET", secret)
         return `${baseUrl}/api/internal/checkpoints/${encodeURIComponent(key)}`
       },
     }
