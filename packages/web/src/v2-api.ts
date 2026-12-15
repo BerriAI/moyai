@@ -83,7 +83,7 @@ export const api = {
     req<{ user: MoyaiUser }>(`/api/admin/users/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(change) }),
   deleteUser: (id: string) => req<{ ok: true }>(`/api/admin/users/${encodeURIComponent(id)}`, { method: "DELETE" }),
   ssoSettings: () => req<SsoSettingsView>("/api/admin/sso"),
-  saveSso: (body: { issuer: string; clientId: string; clientSecret?: string; scopes?: string; teamClaim?: string; audience?: string }) =>
+  saveSso: (body: { issuer: string; clientId: string; clientSecret?: string; removeClientSecret?: boolean; scopes?: string; teamClaim?: string; audience?: string }) =>
     req<SsoSettingsView>("/api/admin/sso", { method: "PUT", body: JSON.stringify(body) }),
   clearSso: () => req<SsoSettingsView>("/api/admin/sso", { method: "DELETE" }),
   startGatewayLogin: () => req<{ url: string }>("/api/auth/litellm/start", { method: "POST" }),

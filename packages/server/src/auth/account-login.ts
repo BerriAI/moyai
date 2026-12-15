@@ -4,6 +4,7 @@ import type { Store } from "../db/store.js"
 import { SignInRequired, type DelegatedGatewayLogin } from "../gateway/login.js"
 import { signInEndpoint } from "../gateway/url.js"
 import type { AuthUser } from "./auth.js"
+import { directoryId } from "./accounts.js"
 
 export interface LoginProvider {
   startPath: string
@@ -71,17 +72,27 @@ export class AccountLogin implements DelegatedGatewayLogin {
   async account(userId: string, expectedRevision?: string): Promise<{ user: AuthUser; revision: string }> {
     const local = await this.passwordAccount(userId, expectedRevision)
     if (local) return local
-    return (await this.login()).account(userId, expectedRevision)
+    const account = await (await this.login()).account(userId, expectedRevision)
+    await this.assertActive(account.user)
+    return account
   }
 
   async request(userId: string, path: string, init: RequestInit = {}, revision?: string): Promise<Response> {
-    if (!(await this.passwordAccount(userId, revision))) return (await this.login()).request(userId, path, init, revision)
+    if (!(await this.passwordAccount(userId, revision))) {
+      const login = await this.login()
+      await this.assertActive((await login.account(userId, revision)).user)
+      return login.request(userId, path, init, revision)
+    }
     if (!this.gatewayRoot || !this.config.litellmApiKey) {
       throw new SignInRequired("Sign in with single sign-on to use your team's LiteLLM models.")
     }
     const headers = new Headers(init.headers)
     headers.set("authorization", `Bearer ${this.config.litellmApiKey}`)
     return fetch(this.gatewayRoot + path, { ...init, headers, redirect: "error" })
+  }
+
+  private async assertActive(identity: AuthUser) {
+    if ((await this.store.getUser(directoryId(identity)))?.disabled) throw new SignInRequired("Your Moyai account is disabled.")
   }
 
   private async passwordAccount(userId: string, expectedRevision?: string) {

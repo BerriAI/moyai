@@ -119,6 +119,9 @@ describe("accounts, roles and settings", () => {
     const team = (await call("GET", "/api/settings/team", member)).json()
     assert.equal(team.id, "team-alpha")
     assert.deepEqual(team.members.map((m: { email: string }) => m.email), ["grace@example.test"])
+    await call("POST", "/api/admin/users", admin, { name: "Solo", email: "solo@example.test", role: "member", password: memberPassword })
+    const solo = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "solo@example.test", password: memberPassword }), "__Host-moyai_account")
+    assert.deepEqual((await call("GET", "/api/settings/team", solo)).json(), { id: null, members: [] })
 
     const promoted = await call("PATCH", `/api/admin/users/${grace.id}`, admin, { role: "admin" })
     assert.equal(promoted.json().user.role, "admin")
@@ -137,7 +140,7 @@ describe("accounts, roles and settings", () => {
 
     assert.equal((await call("DELETE", `/api/admin/users/${grace.id}`, admin)).statusCode, 200)
     assert.deepEqual((await call("GET", "/api/admin/users", admin)).json().users.map((u: { email: string }) => u.email),
-      ["ada@example.test", "linus@example.test"])
+      ["ada@example.test", "linus@example.test", "solo@example.test"])
   })
 
   it("rotates the session when a password user changes their password", async (t) => {
@@ -171,6 +174,8 @@ describe("accounts, roles and settings", () => {
     assert.doesNotMatch(saved.body, /idp-client-value/)
     const kept = await call("PUT", "/api/admin/sso", admin, { issuer: idpIssuer, clientId: "moyai-web", teamClaim: "groups" })
     assert.equal(kept.json().hasClientSecret, true)
+    const removedSecret = await call("PUT", "/api/admin/sso", admin, { issuer: idpIssuer, clientId: "moyai-web", removeClientSecret: true })
+    assert.equal(removedSecret.json().hasClientSecret, false)
     assert.equal((await call("GET", "/api/auth/config")).json().ssoSignIn, true)
 
     const signInWithSso = async () => {
@@ -207,8 +212,22 @@ describe("accounts, roles and settings", () => {
     await call("PATCH", `/api/admin/users/${aliceRow.id}`, admin, { disabled: true })
     assert.equal((await call("GET", "/api/me", alice)).statusCode, 401)
     assert.equal((await signInWithSso()).headers.location, "/?signin=disabled")
+    idp.groups = ["team-beta"]
+    assert.equal((await signInWithSso()).headers.location, "/?signin=disabled")
+    assert.equal((await call("GET", "/api/admin/users", admin)).json().users.length, 2)
 
-    await call("DELETE", "/api/admin/sso", admin)
+    await call("PATCH", `/api/admin/users/${aliceRow.id}`, admin, { disabled: false })
+    const ssoAdmin = cookieFrom(await signInWithSso(), "__Host-moyai_session")
+    assert.equal((await call("GET", "/api/settings/team", ssoAdmin)).json().id, "team-beta")
+    const adaId = (await call("GET", "/api/me", admin)).json().user.id
+    assert.equal((await call("PATCH", `/api/admin/users/${adaId}`, ssoAdmin, { role: "member" })).statusCode, 200)
+    assert.equal((await call("DELETE", "/api/admin/sso", ssoAdmin)).statusCode, 409)
+    assert.equal((await call("GET", "/api/auth/config")).json().ssoSignIn, true)
+    await call("PATCH", `/api/admin/users/${adaId}`, ssoAdmin, { role: "admin" })
+
+    assert.equal((await call("DELETE", "/api/admin/sso", admin)).statusCode, 200)
     assert.equal((await call("GET", "/api/auth/config")).json().ssoSignIn, false)
+    await call("PUT", "/api/admin/sso", admin, { issuer: idpIssuer, clientId: "moyai-web" })
+    assert.equal((await call("GET", "/api/me", ssoAdmin)).statusCode, 401)
   })
 })

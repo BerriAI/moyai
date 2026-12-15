@@ -12,8 +12,14 @@ export interface GatewayAccount {
   teamId: string | null
   role: UserRole
   signIn: "password" | "sso" | null
+  mode: AuthOptions["mode"]
   gatewaySignIn?: boolean
   canSignOut?: boolean
+}
+
+/** Modes where people sign in elsewhere first, so the first person to arrive claims the admin role. */
+function claimsSetup(mode: AuthOptions["mode"]) {
+  return mode === "proxy" || mode === "litellm"
 }
 
 const SIGNIN_MESSAGES: Record<string, string> = {
@@ -22,25 +28,29 @@ const SIGNIN_MESSAGES: Record<string, string> = {
   disabled: "Your Moyai account is disabled. Ask an admin to restore access.",
 }
 
-export function GatewaySignIn({ children }: { children: (account?: GatewayAccount) => React.ReactNode }) {
+export type AccountUpdate = (patch: Partial<GatewayAccount>) => void
+
+export function GatewaySignIn({ children }: { children: (account: GatewayAccount | undefined, update: AccountUpdate) => React.ReactNode }) {
   const [status, setStatus] = React.useState<"loading" | "ready" | "login" | "setup" | "error">("loading")
   const [options, setOptions] = React.useState<AuthOptions>()
   const [account, setAccount] = React.useState<GatewayAccount>()
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState(() => SIGNIN_MESSAGES[new URLSearchParams(location.search).get("signin") ?? ""] ?? "")
 
+  const updateAccount = React.useCallback<AccountUpdate>(patch => setAccount(current => current && { ...current, ...patch }), [])
+
   const load = React.useCallback(async () => {
     const config = await api.authConfig()
     setOptions(config)
     const signedIn = config.mode === "accounts" || config.mode === "litellm" || config.mode === "proxy"
     const response = await fetch("/api/me").catch(() => null)
-    if (signedIn && response?.status === 401) return setStatus(config.setupRequired && config.mode !== "litellm" ? "setup" : "login")
+    if (signedIn && response?.status === 401) return setStatus(config.setupRequired && config.mode === "accounts" ? "setup" : "login")
     if (signedIn && !response?.ok) throw new Error()
     if (response?.ok) {
       const { user, signIn } = await response.json()
-      setAccount({ ...user, signIn, gatewaySignIn: config.mode === "litellm", canSignOut: config.mode === "accounts" || config.mode === "litellm" })
+      setAccount({ ...user, signIn, mode: config.mode, gatewaySignIn: config.mode === "litellm", canSignOut: config.mode === "accounts" || config.mode === "litellm" })
     }
-    setStatus(config.setupRequired && config.mode === "proxy" ? "setup" : "ready")
+    setStatus(config.setupRequired && claimsSetup(config.mode) ? "setup" : "ready")
   }, [])
 
   React.useEffect(() => {
@@ -76,7 +86,7 @@ export function GatewaySignIn({ children }: { children: (account?: GatewayAccoun
     }
   }
 
-  if (status === "ready") return children(account)
+  if (status === "ready") return children(account, updateAccount)
   if (status === "loading") return <main className="center" aria-busy="true"><MoyaiBrand /></main>
   if (status === "error") return <main className="center"><div className="login">
     <MoyaiBrand />
@@ -88,12 +98,12 @@ export function GatewaySignIn({ children }: { children: (account?: GatewayAccoun
     <MoyaiBrand />
     <div className="login-heading">
       <h1>Set up Moyai</h1>
-      <p className="muted">{options?.mode === "proxy"
+      <p className="muted">{options && claimsSetup(options.mode)
         ? "Become the first admin of this workspace. You can invite your team and assign roles next."
         : "Create the admin account for this workspace. Next, you can connect single sign-on and invite your team."}</p>
     </div>
     {error && <ErrorNotice>{error}</ErrorNotice>}
-    {options?.mode === "proxy"
+    {options && claimsSetup(options.mode)
       ? <Button className="login-submit" disabled={busy} onClick={() => void run(api.claimAdmin)}>
           {busy ? "Setting up…" : "Become admin"}
         </Button>

@@ -60,3 +60,4 @@
   .settings-form-grid { grid-template-columns: minmax(0, 1fr); }
   .settings-card { overflow-x: auto; }
 }
+.settings-checkbox { display: flex; align-items: center; gap: 8px; margin-top: 8px; color: var(--ui-muted); font-size: 13px; cursor: pointer; }

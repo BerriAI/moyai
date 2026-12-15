@@ -1,4 +1,4 @@
-import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:crypto"
+import { createCipheriv, createDecipheriv, hkdfSync, randomBytes, randomUUID } from "node:crypto"
 import { z } from "zod"
 import type { SsoSettingsView } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
@@ -17,6 +17,7 @@ const StoredSso = z.object({
   scopes: z.string(),
   teamClaim: z.string(),
   audience: z.string().nullable(),
+  connectionId: z.string().optional(),
 })
 type StoredSso = z.infer<typeof StoredSso>
 
@@ -27,6 +28,7 @@ export const SsoInput = z.object({
   scopes: z.string().trim().max(1024).optional(),
   teamClaim: z.string().trim().max(256).optional(),
   audience: z.string().trim().max(2048).optional(),
+  removeClientSecret: z.boolean().optional(),
 })
 export type SsoInput = z.infer<typeof SsoInput>
 
@@ -83,9 +85,10 @@ export class SsoConfiguration {
     } catch {
       throw new AccountError("Enter the issuer as an HTTPS URL, for example https://example.okta.com.", 400)
     }
+    const sameClient = previous?.issuer === issuer && previous.clientId === input.clientId
     const clientSecret = input.clientSecret?.trim()
       ? input.clientSecret.trim()
-      : previous && previous.issuer === issuer && previous.clientId === input.clientId ? this.decrypt(previous.clientSecret) : null
+      : sameClient && !input.removeClientSecret ? this.decrypt(previous.clientSecret) : null
     const settings = {
       issuer,
       clientId: input.clientId,
@@ -93,6 +96,7 @@ export class SsoConfiguration {
       scopes: input.scopes || DEFAULT_SCOPES,
       teamClaim: input.teamClaim || DEFAULT_TEAM_CLAIM,
       audience: input.audience || null,
+      connectionId: sameClient && previous.connectionId ? previous.connectionId : randomUUID(),
     }
     try {
       await this.build(settings).check()
@@ -104,7 +108,12 @@ export class SsoConfiguration {
     return this.view()
   }
 
+  /** Admins who only sign in with SSO would be locked out, so a password admin must remain. */
   async clear(): Promise<SsoSettingsView> {
+    const users = await this.store.listUsers()
+    if (!users.some(user => user.role === "admin" && !user.disabled && user.passwordHash)) {
+      throw new AccountError("Add an admin who signs in with a password before turning off single sign-on.", 409)
+    }
     await this.store.putSetting(SETTING_KEY, null)
     this.cached = undefined
     return this.view()

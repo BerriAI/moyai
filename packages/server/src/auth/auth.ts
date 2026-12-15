@@ -3,7 +3,7 @@ import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify"
 import { SignInRequired, type SessionLogin } from "../gateway/login.js"
 import type { AppConfig } from "../config.js"
 import { z } from "zod"
-import type { Accounts } from "./accounts.js"
+import { AccountError, type Accounts } from "./accounts.js"
 
 export interface AuthUser {
   id: string
@@ -11,6 +11,8 @@ export interface AuthUser {
   name: string
   role: "admin" | "member"
   teamId: string | null
+  /** Stable key for the person across teams; the directory stores one row per person. Defaults to `id`. */
+  subject?: string
 }
 
 const verifiedUsers = new WeakMap<FastifyRequest, AuthUser>()
@@ -56,7 +58,13 @@ export function createAuthenticator(config: AppConfig, accounts?: Accounts, logi
       if (error instanceof SignInRequired) return null
       throw error
     }
-    return accounts ? accounts.resolve(user) : user
+    if (!accounts) return user
+    try {
+      return await accounts.resolve(user)
+    } catch (error) {
+      if (error instanceof AccountError && error.statusCode === 403) return null
+      throw error
+    }
   }
 }
 

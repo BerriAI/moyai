@@ -4,7 +4,7 @@ import { Check, Hash, KeyRound, Minus, MoreHorizontal, Plus, ShieldCheck, UserRo
 import type { MoyaiUser, SsoSettingsView, TeamView, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
-import type { GatewayAccount } from "./GatewaySignIn"
+import type { AccountUpdate, GatewayAccount } from "./GatewaySignIn"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import { CopyValue } from "./IntegrationsPanel"
 import "./settings.css"
@@ -15,18 +15,24 @@ export type SettingsSection = "profile" | "team" | "roles" | "members" | "sso" |
 
 const ROLE_LABEL: Record<UserRole, string> = { admin: "Admin", member: "Member" }
 
-export default function Settings({ account, section, onSelectSection }: {
+export default function Settings({ account, onAccountChange, section, onSelectSection }: {
   account?: GatewayAccount
+  onAccountChange: AccountUpdate
   section: SettingsSection
   onSelectSection: (section: SettingsSection) => void
 }) {
   const admin = account?.role === "admin"
+  const directory = account?.mode !== "dev"
+  const passwordAccounts = account?.mode === "accounts" || account?.mode === "litellm"
+  const organization: Array<[SettingsSection, string, LucideIcon]> = [
+    ...(directory ? [["members", "Users", UsersRound] as [SettingsSection, string, LucideIcon]] : []),
+    ...(account?.mode === "accounts" ? [["sso", "Single sign-on", KeyRound] as [SettingsSection, string, LucideIcon]] : []),
+    ["slack", "Slack", Hash],
+  ]
   const groups: Array<{ label: string; items: Array<[SettingsSection, string, LucideIcon]> }> = [
     { label: "Account", items: [["profile", "Profile", UserRound]] },
-    { label: "Team", items: [["team", "Members", Users], ["roles", "Roles & permissions", ShieldCheck]] },
-    ...(admin ? [{ label: "Organization", items: [
-      ["members", "Users", UsersRound], ["sso", "Single sign-on", KeyRound], ["slack", "Slack", Hash],
-    ] as Array<[SettingsSection, string, LucideIcon]> }] : []),
+    ...(directory ? [{ label: "Team", items: [["team", "Members", Users], ["roles", "Roles & permissions", ShieldCheck]] as Array<[SettingsSection, string, LucideIcon]> }] : []),
+    ...(admin ? [{ label: "Organization", items: organization }] : []),
   ]
   const visible = groups.flatMap(group => group.items.map(([id]) => id))
   const active = visible.includes(section) ? section : "profile"
@@ -42,10 +48,10 @@ export default function Settings({ account, section, onSelectSection }: {
         </div>)}
       </nav>
       <div className="settings-content">
-        {active === "profile" && <ProfileSettings account={account} />}
+        {active === "profile" && <ProfileSettings account={account} onAccountChange={onAccountChange} />}
         {active === "team" && <TeamSettings />}
         {active === "roles" && <RolesSettings />}
-        {active === "members" && admin && <UsersSettings currentUserId={account?.id} />}
+        {active === "members" && admin && <UsersSettings currentUserId={account?.id} passwordAccounts={passwordAccounts} />}
         {active === "sso" && admin && <SsoSettings />}
         {active === "slack" && admin && <React.Suspense fallback={<p role="status">Loading Slack settings…</p>}><WorkspaceIntegrations /></React.Suspense>}
       </div>
@@ -83,7 +89,7 @@ function useLoad<T>(load: () => Promise<T>) {
   return { data, setData, error, refresh }
 }
 
-function ProfileSettings({ account }: { account?: GatewayAccount }) {
+function ProfileSettings({ account, onAccountChange }: { account?: GatewayAccount; onAccountChange: AccountUpdate }) {
   const password = account?.signIn === "password"
   const [name, setName] = React.useState(account?.name ?? "")
   const [saved, setSaved] = React.useState("")
@@ -93,7 +99,11 @@ function ProfileSettings({ account }: { account?: GatewayAccount }) {
   async function save(event: React.FormEvent) {
     event.preventDefault()
     setBusy(true); setError(""); setSaved("")
-    try { await api.updateProfile(name); setSaved("Profile saved.") } catch (err) { setError(errorMessage(err)) } finally { setBusy(false) }
+    try {
+      const { user } = await api.updateProfile(name)
+      onAccountChange({ name: user.name })
+      setSaved("Profile saved.")
+    } catch (err) { setError(errorMessage(err)) } finally { setBusy(false) }
   }
   return <section className="settings-section">
     <PanelHeader title="Profile" description={password ? "Your name and sign-in details for Moyai." : "Your identity provider manages your name, email, and team."} />
@@ -192,7 +202,7 @@ function RolesSettings() {
 
 type UserDialog = { kind: "add" } | { kind: "edit"; user: MoyaiUser } | { kind: "remove"; user: MoyaiUser }
 
-function UsersSettings({ currentUserId }: { currentUserId?: string }) {
+function UsersSettings({ currentUserId, passwordAccounts }: { currentUserId?: string; passwordAccounts: boolean }) {
   const { data, setData, error, refresh } = useLoad(api.listUsers)
   const [search, setSearch] = React.useState("")
   const [dialog, setDialog] = React.useState<UserDialog | null>(null)
@@ -212,7 +222,7 @@ function UsersSettings({ currentUserId }: { currentUserId?: string }) {
 
   return <section className="settings-section">
     <PanelHeader title="Users" description="Everyone who can sign in to Moyai. People who sign in with SSO are added automatically as members of their LiteLLM team.">
-      <Button onClick={() => setDialog({ kind: "add" })}><Plus size={14} /> Add user</Button>
+      {passwordAccounts && <Button onClick={() => setDialog({ kind: "add" })}><Plus size={14} /> Add user</Button>}
     </PanelHeader>
     {(error || actionError) && <ErrorNotice>{error || actionError}</ErrorNotice>}
     <div className="management-toolbar">
@@ -253,13 +263,13 @@ function UsersSettings({ currentUserId }: { currentUserId?: string }) {
       </table>
     </div> : <EmptyState icon={UsersRound} title="No matching users" description="Try another name, email, or team." />)}
     <datalist id="settings-teams">{teams.map(team => <option key={team} value={team} />)}</datalist>
-    {dialog?.kind === "add" && <UserEditor onClose={() => setDialog(null)} onSaved={() => { setDialog(null); void refresh() }} />}
-    {dialog?.kind === "edit" && <UserEditor user={dialog.user} onClose={() => setDialog(null)} onSaved={() => { setDialog(null); void refresh() }} />}
+    {dialog?.kind === "add" && <UserEditor passwordAccounts={passwordAccounts} onClose={() => setDialog(null)} onSaved={() => { setDialog(null); void refresh() }} />}
+    {dialog?.kind === "edit" && <UserEditor user={dialog.user} passwordAccounts={passwordAccounts} onClose={() => setDialog(null)} onSaved={() => { setDialog(null); void refresh() }} />}
     {dialog?.kind === "remove" && <RemoveUser user={dialog.user} onClose={() => setDialog(null)} onRemoved={() => { setDialog(null); void refresh() }} />}
   </section>
 }
 
-function UserEditor({ user, onClose, onSaved }: { user?: MoyaiUser; onClose: () => void; onSaved: () => void }) {
+function UserEditor({ user, passwordAccounts, onClose, onSaved }: { user?: MoyaiUser; passwordAccounts: boolean; onClose: () => void; onSaved: () => void }) {
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
   const sso = user?.signIn === "sso"
@@ -296,7 +306,7 @@ function UserEditor({ user, onClose, onSaved }: { user?: MoyaiUser; onClose: () 
       <Field label="Role">
         <select name="role" defaultValue={user?.role ?? "member"}><option value="member">Member</option><option value="admin">Admin</option></select>
       </Field>
-      {!sso && <Field label={user ? "New password" : "Password"} hint={user ? "Leave blank to keep the current password. Setting one signs them out everywhere." : "At least 12 characters. Share it with them securely."}>
+      {!sso && passwordAccounts && <Field label={user ? "New password" : "Password"} hint={user ? "Leave blank to keep the current password. Setting one signs them out everywhere." : "At least 12 characters. Share it with them securely."}>
         <input name="password" type="password" autoComplete="new-password" required={!user} minLength={12} maxLength={256} />
       </Field>}
       {error && <ErrorNotice>{error}</ErrorNotice>}
@@ -336,6 +346,7 @@ function SsoSettings() {
     try {
       setData(await api.saveSso({
         issuer: text("issuer"), clientId: text("clientId"), clientSecret: text("clientSecret") || undefined,
+        removeClientSecret: form.get("removeClientSecret") === "on",
         teamClaim: text("teamClaim"), scopes: text("scopes"), audience: text("audience"),
       }))
       setSaved("Single sign-on is ready. People can now choose Sign in with SSO.")
@@ -375,6 +386,7 @@ function SsoSettings() {
             <Field label="Client ID"><input className="management-input" name="clientId" required defaultValue={settings.clientId} autoComplete="off" /></Field>
             <Field label="Client secret" hint={settings.hasClientSecret ? "Saved. Leave blank to keep it." : "Leave blank for a public client that uses PKCE only."}>
               <input className="management-input" name="clientSecret" type="password" autoComplete="off" placeholder={settings.hasClientSecret ? "••••••••••••" : ""} />
+              {settings.hasClientSecret && <label className="settings-checkbox"><input type="checkbox" name="removeClientSecret" /> Remove the saved secret</label>}
             </Field>
             <Field label="Team claim" hint="The ID token claim that holds the LiteLLM team ID.">
               <input className="management-input" name="teamClaim" defaultValue={settings.teamClaim} required />

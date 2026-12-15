@@ -5,7 +5,7 @@ import "@/theme.css"
 import "./style.css"
 import "./product-shell.css"
 import { initializeAppearance } from "./appearance"
-import { GatewaySignIn, type GatewayAccount } from "./components/GatewaySignIn"
+import { GatewaySignIn, type AccountUpdate, type GatewayAccount } from "./components/GatewaySignIn"
 import { Sidebar, type NavTab } from "./components/Sidebar"
 import type { SettingsSection } from "./components/Settings"
 import { SidebarToggle } from "./brand"
@@ -21,7 +21,7 @@ const Settings = React.lazy(() => import("./components/Settings"))
 
 initializeAppearance()
 
-function App({ account }: { account?: GatewayAccount }) {
+function App({ account, onAccountChange }: { account?: GatewayAccount; onAccountChange: AccountUpdate }) {
   const [automationTrigger, setAutomationTrigger] = React.useState<"slack" | "webhook" | undefined>()
   const [collapsed, setCollapsed] = React.useState(false)
   const [mobileOpen, setMobileOpen] = React.useState(false)
@@ -295,7 +295,7 @@ function App({ account }: { account?: GatewayAccount }) {
         {activeTab === "integrations" && <IntegrationsPanel gatewaySignIn={Boolean(account?.gatewaySignIn)} onCreateAutomation={(provider) => { setAutomationTrigger(provider); setActiveTab("automations") }} />}
         {activeTab === "settings" && account && (
           <React.Suspense fallback={<p role="status">Loading settings…</p>}>
-            <Settings account={account} section={settingsSection} onSelectSection={setSettingsSection} />
+            <Settings account={account} onAccountChange={onAccountChange} section={settingsSection} onSelectSection={setSettingsSection} />
           </React.Suspense>
         )}
       </main>
@@ -304,5 +304,5 @@ function App({ account }: { account?: GatewayAccount }) {
 }
 
 createRoot(document.getElementById("root")!).render(
-  <GatewaySignIn>{(account) => <App account={account} />}</GatewaySignIn>,
+  <GatewaySignIn>{(account, update) => <App account={account} onAccountChange={update} />}</GatewaySignIn>,
 )

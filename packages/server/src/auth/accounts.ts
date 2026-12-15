@@ -50,6 +50,10 @@ export interface NewUser { email: string; name: string; role: UserRole; teamId: 
 export interface UserChange { name?: string; role?: UserRole; teamId?: string | null; disabled?: boolean; password?: string }
 
 /** The user directory: roles, teams and password accounts. Identity providers only add members. */
+export function directoryId(identity: AuthUser): string {
+  return identity.subject ?? identity.id
+}
+
 export class Accounts {
   readonly cookie: string
   private readonly key: Buffer
@@ -111,7 +115,7 @@ export class Accounts {
 
   /** Applies the directory role to an identity from SSO, LiteLLM or a proxy, adding new people as members. */
   async resolve(identity: AuthUser): Promise<AuthUser> {
-    const user = (await this.store.getUser(identity.id)) ?? await this.store.ensureUser(this.member(identity))
+    const user = (await this.store.getUser(directoryId(identity))) ?? await this.store.ensureUser(this.member(identity))
     if (user.disabled) throw new AccountError("Your Moyai account is disabled. Ask an admin to restore access.", 403)
     return { ...identity, role: user.role }
   }
@@ -129,6 +133,7 @@ export class Accounts {
   }
 
   async team(teamId: string | null): Promise<TeamView> {
+    if (!teamId) return { id: null, members: [] }
     const users = await this.store.listUsers()
     return { id: teamId, members: users.filter(user => user.teamId === teamId).map(publicUser) }
   }
@@ -182,8 +187,8 @@ export class Accounts {
     return this.issue(updated.id, updated.sessionEpoch)
   }
 
-  async me(id: string): Promise<MoyaiUser | null> {
-    const user = await this.store.getUser(id)
+  async me(identity: AuthUser): Promise<MoyaiUser | null> {
+    const user = await this.store.getUser(directoryId(identity))
     return user ? publicUser(user) : null
   }
 
@@ -204,7 +209,7 @@ export class Accounts {
 
   private member(identity: AuthUser): DirectoryUser {
     return {
-      id: identity.id,
+      id: directoryId(identity),
       email: identity.email,
       name: identity.name,
       role: "member",

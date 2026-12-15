@@ -164,6 +164,8 @@ export interface OidcOptions {
   teamClaim?: string | null
   audience?: string | null
   litellmApiUrl?: string
+  /** Changes whenever the connection is replaced, so sessions from an earlier connection stop opening. */
+  connectionId?: string
 }
 
 /** OIDC authorization-code client that forwards IdP-issued JWTs directly to LiteLLM. */
@@ -212,7 +214,7 @@ export class OidcLogin implements DelegatedGatewayLogin {
       "sha256",
       options.sessionSecret,
       "moyai-oidc-v2",
-      JSON.stringify([this.issuer, this.clientId, this.callback, this.gatewayRoot ?? ""]),
+      JSON.stringify([this.issuer, this.clientId, this.callback, this.gatewayRoot ?? "", options.connectionId ?? ""]),
       32,
     ))
   }
@@ -538,6 +540,7 @@ export class OidcLogin implements DelegatedGatewayLogin {
       name: (verified.name ?? verified.email ?? verified.sub).slice(0, 160),
       role: "member",
       teamId,
+      subject: `oidc-${digest(JSON.stringify([this.issuer, verified.sub]))}`,
     }
     const tokens = this.hasGatewayExchange ? this.buildTokenState(tokenRes, verified.exp) : null
     const grant: OidcGrant = {

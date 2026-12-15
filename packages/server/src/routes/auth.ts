@@ -37,7 +37,7 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
   app.get("/api/me", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    const account = await accounts?.me(user.id)
+    const account = await accounts?.me(user)
     return { user, signIn: account?.signIn ?? null }
   })
 
@@ -68,8 +68,10 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
   if (accounts) {
     const rateLimit = { rateLimit: { max: 10, timeWindow: "1 minute" } }
     app.post("/api/auth/setup", { config: rateLimit }, async (request, reply) => {
-      if (config.authMode === "proxy") {
-        const user = getRequestUser(request, config)
+      if (config.authMode === "proxy" || config.authMode === "litellm") {
+        const user = config.authMode === "proxy"
+          ? getRequestUser(request, config)
+          : await login?.identify(request.cookies[login.sessionCookie]).catch(() => null)
         if (!user) return reply.status(401).send({ error: "Not authenticated" })
         return { user: publicUser(await accounts.claimAdmin(user)) }
       }

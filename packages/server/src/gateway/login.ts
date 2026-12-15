@@ -197,6 +197,7 @@ export class GatewayLogin implements DelegatedGatewayLogin {
       id: `litellm-${digest(JSON.stringify([this.issuer, token.user_id, teamId]))}`,
       email: token.user_email ?? "", name: (token.user_alias?.trim() || token.user_email || token.user_id).slice(0, 160),
       teamId, role: token.user_role === "proxy_admin" ? "admin" : "member",
+      subject: `litellm-${digest(JSON.stringify([this.issuer, token.user_id]))}`,
     }
     const bound = token.token_type === "DPoP"
     if (!bound && !loopback(new URL(this.callback))) throw new SignInRequired()

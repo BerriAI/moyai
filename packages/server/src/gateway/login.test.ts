@@ -143,6 +143,29 @@ describe("delegated LiteLLM sign-in", () => {
     await assert.rejects(gateway.runnerAccess(user.id, "run-b", "trace"), SignInRequired)
   })
 
+  it("lets the first person signed in through LiteLLM claim the admin role, which follows them across teams", async (t) => {
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const login = new GatewayLogin(config, server.store)
+    let team = "engineering"
+    t.mock.method(globalThis, "fetch", async () => Response.json({ ...token, team_id: team, user_role: "internal_user" }))
+    const signIn = async () => {
+      const { url, flow } = await login.begin()
+      return { [login.sessionCookie]: await login.finish(flow, new URL(url).searchParams.get("state"), "code") }
+    }
+    const first = await signIn()
+    assert.equal((await server.app.inject({ url: "/api/auth/config" })).json().setupRequired, true)
+    assert.equal((await server.app.inject({ url: "/api/me", cookies: first })).json().user.role, "member")
+    const claimed = await server.app.inject({ method: "POST", url: "/api/auth/setup", cookies: first, headers: { origin: publicUrl } })
+    assert.equal(claimed.json().user.role, "admin")
+    assert.equal((await server.app.inject({ url: "/api/auth/config" })).json().setupRequired, false)
+    assert.equal((await server.app.inject({ method: "POST", url: "/api/auth/setup", cookies: first, headers: { origin: publicUrl } })).statusCode, 409)
+    team = "finance"
+    const second = await signIn()
+    const me = (await server.app.inject({ url: "/api/me", cookies: second })).json().user
+    assert.deepEqual([me.role, me.teamId], ["admin", "finance"])
+  })
+
   it("keeps team sessions separate and ends runner access at logout", async (t) => {
     const server = await createServer({ config })
     t.after(() => server.close())
