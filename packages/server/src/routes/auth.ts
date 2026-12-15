@@ -1,9 +1,9 @@
 import type { FastifyInstance } from "fastify"
 import type { AppConfig } from "../config.js"
-import { SESSION_SECONDS, type GatewayLogin } from "../gateway/login.js"
+import { SESSION_SECONDS, type SessionLogin } from "../gateway/login.js"
 import { clearSessionCookie, getRequestUser, setSessionCookie } from "../auth/auth.js"
 
-export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, login?: GatewayLogin): void {
+export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, login?: SessionLogin): void {
   app.get("/api/health", async () => ({
     status: "ok",
     version: "2.0.0",
@@ -41,17 +41,21 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, logi
 
   if (login) {
     const options = { path: "/", httpOnly: true, sameSite: "lax" as const, secure: login.publicUrl.startsWith("https:") }
-    const cookie = options.secure ? "__Host-moyai_gateway_login" : "moyai_gateway_login"
-    app.post("/api/auth/litellm/start", { config: { rateLimit: { max: 20, timeWindow: "1 minute" } } }, async (_request, reply) => {
+    const flowBase = config.authMode === "oidc" ? "moyai_oidc_login" : "moyai_gateway_login"
+    const cookie = options.secure ? `__Host-${flowBase}` : flowBase
+    const unavailableError = config.authMode === "oidc"
+      ? "OIDC sign-in is temporarily unavailable."
+      : "LiteLLM Gateway sign-in is temporarily unavailable."
+    app.post(login.startPath, { config: { rateLimit: { max: 20, timeWindow: "1 minute" } } }, async (_request, reply) => {
       try {
         const { url, flow, maxAge } = await login.begin()
         reply.header("cache-control", "no-store").setCookie(cookie, flow, { ...options, maxAge })
         return { url }
       } catch {
-        return reply.status(503).send({ error: "LiteLLM Gateway sign-in is temporarily unavailable." })
+        return reply.status(503).send({ error: unavailableError })
       }
     })
-    app.get("/auth/litellm/callback", async (request, reply) => {
+    app.get(login.callbackPath, async (request, reply) => {
       reply.header("cache-control", "no-store").header("referrer-policy", "no-referrer").clearCookie(cookie, options)
       const { code, state, error } = request.query as Record<string, unknown>
       if (error) return reply.redirect("/?signin=cancelled", 303)

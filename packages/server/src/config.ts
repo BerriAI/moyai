@@ -65,6 +65,7 @@ const ConfigSchema = z.object({
 
   // AI Gateway (LiteLLM default)
   litellmApiBase: z.string().default("http://litellm-gateway.litellm.svc.cluster.local:4000/v1"),
+  litellmApiUrl: z.string().optional(),
   gatewayLoginRegistration: z.string().optional(),
   litellmApiKey: z.string().default(""),
   anthropicApiKey: z.string().optional(),
@@ -95,6 +96,9 @@ const ConfigSchema = z.object({
   oidcIssuer: z.string().optional(),
   oidcClientId: z.string().optional(),
   oidcClientSecret: z.string().optional(),
+  oidcScopes: z.string().default("openid profile email offline_access"),
+  oidcTeamClaim: z.string().default("groups"),
+  oidcAudience: z.string().optional(),
   sessionSecret: z.string().default(DEFAULT_SESSION_SECRET),
 
   // OpenTelemetry
@@ -109,11 +113,25 @@ export type AppConfig = z.infer<typeof ConfigSchema>
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   let litellmApiBase = env.LITELLM_API_BASE
+  let litellmApiUrl: string | undefined
+  let oidcIssuer = env.MOYAI_OIDC_ISSUER?.trim() || undefined
+  const oidcClientId = env.MOYAI_OIDC_CLIENT_ID?.trim() || undefined
   if (env.MOYAI_AUTH_MODE === "litellm") {
     const url = env.LITELLM_API_URL?.trim()
     if (!url) throw new Error("MOYAI_AUTH_MODE=litellm requires LITELLM_API_URL, e.g. https://gateway.example.com.")
     const gateway = signInEndpoint(url, "LITELLM_API_URL")
+    litellmApiUrl = gateway
     litellmApiBase = gateway.endsWith("/v1") ? gateway : `${gateway}/v1`
+  } else if (env.MOYAI_AUTH_MODE === "oidc") {
+    if (!oidcIssuer) throw new Error("MOYAI_AUTH_MODE=oidc requires MOYAI_OIDC_ISSUER, e.g. https://idp.example.com.")
+    oidcIssuer = signInEndpoint(oidcIssuer, "MOYAI_OIDC_ISSUER")
+    if (!oidcClientId) throw new Error("MOYAI_AUTH_MODE=oidc requires MOYAI_OIDC_CLIENT_ID.")
+    const url = env.LITELLM_API_URL?.trim()
+    if (url) {
+      const gateway = signInEndpoint(url, "LITELLM_API_URL")
+      litellmApiUrl = gateway
+      litellmApiBase = gateway.endsWith("/v1") ? gateway : `${gateway}/v1`
+    }
   } else if (env.MOYAI_GATEWAY_LOGIN?.trim().toLowerCase() === "true") {
     // A stale v1 deployment must not fall through to unauthenticated dev mode.
     throw new Error("Replace MOYAI_GATEWAY_LOGIN with MOYAI_AUTH_MODE=litellm and set LITELLM_API_URL.")
@@ -143,6 +161,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     sandboxRunnerPort: env.MOYAI_SANDBOX_RUNNER_PORT,
     sandboxIdleTimeoutSeconds: env.MOYAI_SANDBOX_IDLE_TIMEOUT_SECONDS,
     litellmApiBase,
+    litellmApiUrl,
     gatewayLoginRegistration: env.MOYAI_GATEWAY_LOGIN_REGISTRATION || undefined,
     litellmApiKey: env.LITELLM_API_KEY,
     anthropicApiKey: env.ANTHROPIC_API_KEY,
@@ -164,9 +183,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     adminEmails: env.MOYAI_ADMIN_EMAILS
       ? env.MOYAI_ADMIN_EMAILS.split(",").map(email => email.trim().toLowerCase()).filter(Boolean)
       : undefined,
-    oidcIssuer: env.MOYAI_OIDC_ISSUER,
-    oidcClientId: env.MOYAI_OIDC_CLIENT_ID,
-    oidcClientSecret: env.MOYAI_OIDC_CLIENT_SECRET,
+    oidcIssuer,
+    oidcClientId,
+    oidcClientSecret: env.MOYAI_OIDC_CLIENT_SECRET || undefined,
+    oidcScopes: env.MOYAI_OIDC_SCOPES || undefined,
+    oidcTeamClaim: env.MOYAI_OIDC_TEAM_CLAIM || undefined,
+    oidcAudience: env.MOYAI_OIDC_AUDIENCE?.trim() || undefined,
     sessionSecret: env.MOYAI_SESSION_SECRET,
     otelEndpoint: env.OTEL_EXPORTER_OTLP_ENDPOINT,
     otelServiceName: env.OTEL_SERVICE_NAME,

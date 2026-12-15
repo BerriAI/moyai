@@ -6,7 +6,7 @@ import type { Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { SignInRequired } from "../gateway/login.js"
 import type { AutomationScheduler } from "./automations.js"
-import { getRequestUser } from "../auth/auth.js"
+import { getRequestUser, isUserScopedAuth } from "../auth/auth.js"
 
 function hookVerificationRequired(config: AppConfig): boolean {
   return config.authMode !== "dev" || [config.githubOrganization, config.githubAppId, config.githubAppSlug, config.githubAppPrivateKey].some(Boolean)
@@ -85,7 +85,7 @@ export function registerIntegrationRoutes(
     const now = new Date().toISOString()
     const body = (request.body ?? {}) as Record<string, unknown>
     const conn = ConnectionSchema.parse({
-      id: config.authMode === "litellm" ? `conn-${randomUUID()}` : body.id ?? `conn-${randomUUID()}`,
+      id: isUserScopedAuth(config) ? `conn-${randomUUID()}` : body.id ?? `conn-${randomUUID()}`,
       provider: body.provider,
       scope: body.scope ?? "user",
       ownerId: user.id,
@@ -103,7 +103,7 @@ export function registerIntegrationRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
-    if (config.authMode === "litellm" && !(await store.listConnections(user.id)).some((item) => item.id === id)) {
+    if (isUserScopedAuth(config) && !(await store.listConnections(user.id)).some((item) => item.id === id)) {
       return reply.status(404).send({ error: "Connection not found" })
     }
     const ok = await store.deleteConnection(id)

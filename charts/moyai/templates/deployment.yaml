@@ -56,6 +56,9 @@ spec:
             {{- if eq .Values.auth.mode "litellm" }}
             - name: LITELLM_API_URL
               value: {{ required "auth.mode=litellm requires gateway.apiBase" (.Values.gateway.apiBase | default "" | trim) | quote }}
+            {{- else if and (eq .Values.auth.mode "oidc") .Values.gateway.apiBase }}
+            - name: LITELLM_API_URL
+              value: {{ .Values.gateway.apiBase | quote }}
             {{- else if .Values.gateway.apiBase }}
             - name: LITELLM_API_BASE
               value: {{ .Values.gateway.apiBase | quote }}
@@ -118,7 +121,7 @@ spec:
             - name: DATABASE_URL
               value: {{ .Values.database.url | quote }}
             {{- end }}
-            {{- if and (ne .Values.auth.mode "litellm") .Values.gateway.existingSecret }}
+            {{- if and (ne .Values.auth.mode "litellm") (not (and (eq .Values.auth.mode "oidc") .Values.gateway.apiBase)) .Values.gateway.existingSecret }}
             - name: LITELLM_API_KEY
               valueFrom:
                 secretKeyRef:
@@ -189,6 +192,25 @@ spec:
               value: {{ .Values.auth.oidcIssuer | quote }}
             - name: MOYAI_OIDC_CLIENT_ID
               value: {{ .Values.auth.oidcClientId | quote }}
+            {{- end }}
+            {{- if .Values.auth.oidcClientSecretExistingSecret }}
+            - name: MOYAI_OIDC_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.oidcClientSecretExistingSecret | quote }}
+                  key: MOYAI_OIDC_CLIENT_SECRET
+            {{- end }}
+            {{- if .Values.auth.oidcScopes }}
+            - name: MOYAI_OIDC_SCOPES
+              value: {{ .Values.auth.oidcScopes | quote }}
+            {{- end }}
+            {{- if .Values.auth.oidcTeamClaim }}
+            - name: MOYAI_OIDC_TEAM_CLAIM
+              value: {{ .Values.auth.oidcTeamClaim | quote }}
+            {{- end }}
+            {{- if .Values.auth.oidcAudience }}
+            - name: MOYAI_OIDC_AUDIENCE
+              value: {{ .Values.auth.oidcAudience | quote }}
             {{- end }}
             {{- if .Values.auth.sessionSecretExistingSecret }}
             - name: MOYAI_SESSION_SECRET

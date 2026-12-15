@@ -42,3 +42,4 @@ jobs:
               and any($pods[] | .spec.containers[]?.env[]?; .name == "MOYAI_TEMPORAL_NAMESPACE" and .value == "team")
               and any($pods[] | .spec.containers[]?.env[]?; .name == "MOYAI_TEMPORAL_TASK_QUEUE" and .value == "default-demo-moyai-sessions")
             '
+      - run: node --test charts/moyai/chart.test.mjs
