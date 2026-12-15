@@ -4,7 +4,7 @@ import { slackBotScopes, type SlackStatus } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { GatewayLogin } from "../gateway/login.js"
-import { SecretBox, WorkspaceError, WorkspaceMessages, type WorkspaceContext, type WorkspaceSessions } from "../workspace/messages.js"
+import { assertWorkspaceEncryptionSecret, SecretBox, WorkspaceError, WorkspaceMessages, type PendingReply, type WorkspaceContext, type WorkspaceSessions } from "../workspace/messages.js"
 
 const settingsKey = "slack:workspace"
 type Credentials = { botToken: string; appToken: string }
@@ -19,13 +19,29 @@ interface Settings extends Credentials {
 
 async function testSlack({ botToken, appToken }: Credentials) {
   const options = { timeout: 10_000, retryConfig: { retries: 0 }, rejectRateLimitedCalls: true }
-  const bot = await new WebClient(botToken, options).auth.test().catch(() => null)
+  const client = new WebClient(botToken, options)
+  const bot = await client.auth.test().catch(() => null)
   if (!bot?.bot_id || !bot.team_id || !bot.user_id) throw new WorkspaceError("Could not verify the Slack bot token. Check the installation under OAuth & Permissions.")
   const missing = slackBotScopes.filter(scope => !bot.response_metadata?.scopes?.includes(scope))
   if (missing.length) throw new WorkspaceError(`Add ${missing.join(", ")} and reinstall the Slack app.`)
   const socket = await new WebClient(appToken, options).apps.connections.open({}).catch(() => null)
   if (!socket?.url) throw new WorkspaceError("Could not open Socket Mode. Check the app-level token and its connections:write scope.")
+  const socketAppId = (() => {
+    try { return new URL(socket.url).searchParams.get("app_id") } catch { return null }
+  })() ?? appToken.split("-")[2] ?? null
+  const botAppId = bot.app_id ?? (await client.bots.info({ bot: bot.bot_id }).catch(() => null))?.bot?.app_id ?? null
+  if (!botAppId || !socketAppId || botAppId !== socketAppId) {
+    throw new WorkspaceError("The bot token and app-level token must belong to the same Slack app.")
+  }
   return { workspaceId: bot.team_id, workspace: bot.team || bot.team_id, botUserId: bot.user_id, bot: bot.user || bot.user_id }
+}
+
+async function deliverSlackReply(settings: Settings, target: PendingReply, text: string) {
+  await new WebClient(settings.botToken, { timeout: 10_000 }).chat.postMessage({
+    channel: target.channel,
+    ...(target.threadTs ? { thread_ts: target.threadTs } : {}),
+    text,
+  })
 }
 
 type Handler = (context: WorkspaceContext) => Promise<string | undefined>
@@ -47,11 +63,12 @@ async function createChat(settings: Settings): Promise<Chat> {
   }
 }
 
-interface Runtime { revision: string; chat: Chat; failed: boolean }
+interface Runtime { revision: string; chat: Chat; abort: AbortController; failed: boolean }
 
 export class SlackWorkspace {
   readonly messages: WorkspaceMessages
   private readonly box: SecretBox
+  private readonly sessionSecret: string
   private active?: Runtime
   private pending = Promise.resolve()
   private timer?: NodeJS.Timeout
@@ -63,7 +80,9 @@ export class SlackWorkspace {
     login?: GatewayLogin,
     private readonly verify = testSlack,
     private readonly create = createChat,
+    private readonly deliver = deliverSlackReply,
   ) {
+    this.sessionSecret = config.sessionSecret
     this.box = new SecretBox(config.sessionSecret)
     this.messages = new WorkspaceMessages({ id: "slack", name: "Slack" }, store, config, sessions, login)
   }
@@ -81,6 +100,9 @@ export class SlackWorkspace {
   async status(): Promise<SlackStatus> {
     const settings = await this.current()
     if (!settings) return { revision: null, state: "disconnected" }
+    if (this.active?.revision !== settings.revision) {
+      await this.sync().catch(() => {})
+    }
     const { revision, workspace, bot } = settings
     if (this.active?.revision !== revision || this.active.failed) {
       return { revision, workspace, bot, state: "error", error: "Slack delivery stopped. Check the credentials and reconnect." }
@@ -89,6 +111,7 @@ export class SlackWorkspace {
   }
 
   async change(revision: string | null, credentials: Credentials | null) {
+    if (credentials) assertWorkspaceEncryptionSecret(this.sessionSecret)
     const identity = credentials && await this.verify(credentials)
     let prepared: Runtime | undefined
     try {
@@ -121,7 +144,7 @@ export class SlackWorkspace {
 
   private async prepare(settings: Settings): Promise<Runtime> {
     const chat = await this.create(settings)
-    const active = { revision: settings.revision, chat, failed: false }
+    const active = { revision: settings.revision, chat, abort: new AbortController(), failed: false }
     chat.onMessage(async context => {
       const { team_id, channel_type } = context.message.metadata
       if (team_id !== settings.workspaceId || (await this.current())?.revision !== active.revision) return
@@ -134,13 +157,27 @@ export class SlackWorkspace {
   private sync(prepared?: Runtime) {
     const next = this.pending.then(async () => {
       const settings = await this.current()
-      if (settings?.revision === this.active?.revision) return
+      if (settings?.revision === this.active?.revision) {
+        if (settings && this.active) {
+          void this.messages.resumePending(
+            settings.installation,
+            (target, text) => this.deliver(settings, target, text),
+            this.active.abort.signal,
+          ).catch(() => {})
+        }
+        return
+      }
       await this.stop()
       if (!settings) return
       const active = prepared?.revision === settings.revision ? prepared : await this.prepare(settings)
       this.active = active
       const stopped = () => { active.failed = true }
       void active.chat.run().then(stopped, stopped)
+      void this.messages.resumePending(
+        settings.installation,
+        (target, text) => this.deliver(settings, target, text),
+        active.abort.signal,
+      ).catch(() => {})
     })
     this.pending = next.catch(() => {})
     return next
@@ -149,6 +186,7 @@ export class SlackWorkspace {
   private async stop() {
     const previous = this.active
     this.active = undefined
+    previous?.abort.abort()
     await previous?.chat.close()
   }
 

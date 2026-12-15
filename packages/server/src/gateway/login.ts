@@ -268,6 +268,11 @@ export class GatewayLogin implements DelegatedGatewayLogin {
     return { user, revision }
   }
 
+  async hasActiveGrant(userId: string, expectedRevision?: string): Promise<boolean> {
+    const current = this.open<Grant>(`grant:${userId}`, await this.store.getGatewayGrant(userId))
+    return Boolean(current && current.expires > Date.now() && (!expectedRevision || current.revision === expectedRevision))
+  }
+
   async request(userId: string, path: string, init: RequestInit = {}, revision?: string) {
     const grant = await this.grant(userId, revision)
     const headers = new Headers(init.headers)

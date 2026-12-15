@@ -27,22 +27,33 @@ async function setup() {
     config, store, createSandboxProvider(config), createCheckpointStorage(config), new LiteLLMGateway(config, login),
   )
   const starts: Parameters<SessionOrchestrator["startTurn"]>[0][] = []
+  const runsByOp = new Map<string, ReturnType<typeof RunSchema.parse>>()
   const now = new Date().toISOString()
   const turns: WorkspaceSessions = {
     createSession: sessions.createSession.bind(sessions),
     watchEvents: sessions.watchEvents.bind(sessions),
     async startTurn(params) {
+      if (params.operationKey) {
+        const existing = runsByOp.get(`${params.sessionId}:${params.operationKey}`)
+        if (existing) return { run: existing, deduplicated: true }
+      }
       starts.push(params)
       const run = RunSchema.parse({
         ...params, id: randomUUID(), status: "completed", modelId: config.defaultModel,
         harnessId: "codex", writerEpoch: 1, startedAt: now,
       })
+      if (params.operationKey) runsByOp.set(`${params.sessionId}:${params.operationKey}`, run)
       // A fast result can arrive before the caller subscribes. Only return this run's text.
       await store.appendEvent(params.sessionId, "unrelated", "assistant_message", { text: "other" })
       await store.appendEvent(params.sessionId, run.id, "status", { message: "Working" })
       if (params.prompt === "interrupt") {
         await store.appendEvent(params.sessionId, run.id, "status", { status: "interrupted" })
       } else {
+        if (params.prompt === "expire-renewal") {
+          await store.updateGatewayGrant(user.id, async () => login.seal(`grant:${user.id}`, {
+            user, revision: params.loginRevision ?? "first", expires: Date.now() + 60_000, renewAt: Date.now() - 1000,
+          }))
+        }
         await store.appendEvent(params.sessionId, run.id, "assistant_message", { text: "answer" })
       }
       return { run, deduplicated: false }
@@ -166,8 +177,6 @@ test("encrypted settings survive restart, reject stale edits, and retire the old
   await workspace.close()
   const restored = makeWorkspace()
   try {
-    restored.start()
-    await new Promise(resolve => setImmediate(resolve))
     assert.deepEqual(await restored.status(), status)
     const rotated = await restored.change(status.revision, { ...tokens, botToken: "replacement" })
     await assert.rejects(restored.change(status.revision, null), /changed/)
@@ -229,5 +238,123 @@ test("Slack workspace setup, account linking and conversations work without Lite
     assert.equal(starts[0].sessionId, starts[1].sessionId)
   } finally {
     await workspace.close()
+  }
+})
+
+test("completed Slack replies are delivered even if LiteLLM token renewal is due during the run", async () => {
+  const { send, link, signIn, workspace } = await setup()
+  try {
+    await signIn("first")
+    const code = (await send(event("link")))!.split("`")[1]
+    await link(code, false)
+    assert.equal(await send(event("expire-renewal")), "answer")
+  } finally {
+    await workspace.close()
+  }
+})
+
+test("refuses to save Slack credentials when MOYAI_SESSION_SECRET uses the public default", async () => {
+  const store = new MemoryStore()
+  const weakConfig = loadConfig({
+    MOYAI_TEMPORAL_ENABLED: "false",
+    MOYAI_AUTH_MODE: "proxy",
+    MOYAI_AUTH_PROXY_SECRET: "proxy-secret-that-is-at-least-32-characters",
+    MOYAI_PUBLIC_URL: "https://moyai.example.test",
+  })
+  const sessions = new SessionOrchestrator(
+    weakConfig, store, createSandboxProvider(weakConfig), createCheckpointStorage(weakConfig), new LiteLLMGateway(weakConfig),
+  )
+  const workspace = new SlackWorkspace(store, weakConfig, sessions, undefined, async () => (
+    { workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Moyai" }
+  ))
+  await assert.rejects(
+    workspace.change(null, tokens),
+    err => err instanceof WorkspaceError && err.statusCode === 503 && /MOYAI_SESSION_SECRET/.test(err.message),
+  )
+  assert.equal(await workspace.current(), null)
+})
+
+test("resumes and delivers pending Slack replies after a server restart without starting the task twice", async () => {
+  const store = new MemoryStore()
+  const devConfig = loadConfig({
+    MOYAI_TEMPORAL_ENABLED: "false",
+    MOYAI_AUTH_MODE: "dev",
+    MOYAI_SESSION_SECRET: "test-only-session-secret-32-characters",
+    MOYAI_PUBLIC_URL: "https://moyai.example.test",
+  })
+  const sessions = new SessionOrchestrator(
+    devConfig, store, createSandboxProvider(devConfig), createCheckpointStorage(devConfig), new LiteLLMGateway(devConfig),
+  )
+  const starts: Parameters<SessionOrchestrator["startTurn"]>[0][] = []
+  let activeRun: { sessionId: string; runId: string } | undefined
+  const turns: WorkspaceSessions = {
+    createSession: sessions.createSession.bind(sessions),
+    watchEvents: sessions.watchEvents.bind(sessions),
+    async startTurn(params) {
+      starts.push(params)
+      const run = RunSchema.parse({
+        ...params, id: randomUUID(), status: "running", modelId: devConfig.defaultModel,
+        harnessId: "codex", writerEpoch: 1, startedAt: new Date().toISOString(),
+      })
+      activeRun = { sessionId: params.sessionId, runId: run.id }
+      return { run, deduplicated: false }
+    },
+  }
+  const delivered: Array<{ channel: string; threadTs?: string; text: string }> = []
+  let send!: (context: WorkspaceContext) => Promise<string | undefined>
+  const makeWorkspace = () => new SlackWorkspace(
+    store,
+    devConfig,
+    turns,
+    undefined,
+    async () => ({ workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Moyai" }),
+    async () => ({
+      onMessage(handler) { send = handler },
+      async run() { await new Promise(() => {}) },
+      async close() {},
+    }),
+    async (_settings, target, text) => {
+      delivered.push({ channel: target.channel, threadTs: target.threadTs, text })
+    },
+  )
+  const first = makeWorkspace()
+  const controller = new AbortController()
+  try {
+    await first.change(null, tokens)
+    const { installation } = (await first.current())!
+    const code = (await send(event("link")))!.split("`")[1]
+    await first.messages.link(installation, code, { id: "user-dev", teamId: "team-default" }, false)
+    const msg: WorkspaceContext = {
+      sender: { id: "U2" },
+      signal: controller.signal,
+      conversation: { id: "C123:1700.001" },
+      message: {
+        id: randomUUID(),
+        text: "run durable task",
+        metadata: { team_id: "T1", channel_type: "channel", channel: "C123", ts: "1700.001" },
+      },
+      async reply() {},
+    }
+    const inFlight = send(msg)
+    while (!activeRun) await new Promise(resolve => setTimeout(resolve, 5))
+    controller.abort()
+    assert.equal(await inFlight, undefined)
+  } finally {
+    await first.close()
+  }
+
+  // Worker finishes the turn while the server is down.
+  await store.appendEvent(activeRun!.sessionId, activeRun!.runId, "assistant_message", { text: "recovered-answer" })
+
+  const restarted = makeWorkspace()
+  try {
+    await restarted.status()
+    for (let i = 0; i < 40 && delivered.length === 0; i++) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    assert.deepEqual(delivered, [{ channel: "C123", threadTs: "1700.001", text: "recovered-answer" }])
+    assert.equal(starts.length, 1)
+  } finally {
+    await restarted.close()
   }
 })

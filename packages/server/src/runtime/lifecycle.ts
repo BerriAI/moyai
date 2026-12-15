@@ -560,6 +560,10 @@ export class SessionOrchestrator {
       let firstTokenRecorded = false
       const secrets: string[] = []
       let renewal: NodeJS.Timeout | undefined
+      const heartbeat = !this.durable && this.store instanceof PostgresStore
+        ? setInterval(() => void (this.store as PostgresStore).touchSession(sessionId).catch(() => {}), 30_000)
+        : undefined
+      heartbeat?.unref()
       let submitted = recovery?.submitted ?? false
       let boundSession: Session | undefined
       let response: Response | undefined
@@ -682,6 +686,7 @@ export class SessionOrchestrator {
           await this.interruptRunner(boundSession, run.id)
         }
       } finally {
+        clearInterval(heartbeat)
         clearInterval(renewal)
         await response?.body?.cancel().catch(() => {})
       }
