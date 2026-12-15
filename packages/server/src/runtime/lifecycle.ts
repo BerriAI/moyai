@@ -441,11 +441,29 @@ export class SessionOrchestrator {
         if (!response.ok || !response.body) {
           throw new Error(`Runner error (${response.status}): ${await response.text().catch(() => "")}`)
         }
+        let gotHarnessEvent = (recovery?.cursor ?? 0) > 0
+        const unbindIfUnrestored = async () => {
+          if (gotHarnessEvent || (!restoreUrl && !recovery?.restore) || !session.sandboxId || !session.sandboxEndpoint) return
+          await this.writeRun(run, recovery, async store => {
+            const latest = await store.getSession(sessionId)
+            if (latest?.sandboxId === session.sandboxId) {
+              await store.updateSession(sessionId, { sandboxId: null, sandboxEndpoint: null })
+            }
+          }).catch(() => {})
+          await this.sandboxes.release(session.sandboxId, session.sandboxEndpoint, sessionId).catch(() => {})
+        }
         let finalText = ""
         for await (const event of runnerEvents(response.body, secrets)) {
           if (event.type === "complete") return await finish("completed", event.text || finalText)
-          if (event.type === "interrupted") return await finish("interrupted", "Run interrupted by user")
-          if (event.type === "error") return await finish("failed", event.message)
+          if (event.type === "interrupted") {
+            await unbindIfUnrestored()
+            return await finish("interrupted", "Run interrupted by user")
+          }
+          if (event.type === "error") {
+            await unbindIfUnrestored()
+            return await finish("failed", event.message)
+          }
+          gotHarnessEvent = true
           if (event.type === "delta") {
             finalText += event.text
             if (!firstTokenRecorded) {

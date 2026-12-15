@@ -44,6 +44,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const activity = new ActivityTracker()
   const bridge = new AcpBridge()
   let turn: TurnStream | undefined
+  let restorePending = false
   const started = new Set<string>()
   const decisions = new Map<string, boolean>()
 
@@ -75,6 +76,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     resetting = true
     try {
       turn = undefined
+      restorePending = false
       started.clear()
       decisions.clear()
       await mkdir(workspaceDir, { recursive: true })
@@ -141,6 +143,9 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     if (resetting || started.has(parsed.runId) || !activity.getActivity().canRelease) {
       throw new StaleWriterError("Turn already started or workspace busy")
     }
+    if (restorePending && !parsed.restoreUrl) {
+      throw new StaleWriterError("Workspace restore did not complete")
+    }
     activity.assertEpoch(parsed.sessionId, parsed.writerEpoch)
     const wsRoot = resolve(workspaceDir)
     const files = Object.entries(parsed.workspaceFiles)
@@ -166,23 +171,29 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       if (event.type === "complete" || event.type === "error") terminal = event
       else stream.emit(event, secrets)
     }
+    if (parsed.restoreUrl) restorePending = true
     try {
       if (parsed.restoreUrl) {
         const bundle = await abortable(downloadBundle(parsed.restoreUrl), controller.signal)
         controller.signal.throwIfAborted()
-        await extractWorkspaceBundle(workspaceDir, bundle, controller.signal)
+        await extractWorkspaceBundle(workspaceDir, bundle)
+        restorePending = false
       }
+      controller.signal.throwIfAborted()
       for (const [relPath, content] of files) {
-        controller.signal.throwIfAborted()
         const fullPath = resolve(wsRoot, relPath)
         await mkdir(dirname(fullPath), { recursive: true })
-        await writeFile(fullPath, content, { encoding: "utf8", signal: controller.signal })
+        await writeFile(fullPath, content, "utf8")
       }
       controller.signal.throwIfAborted()
       await bridge.runTurn(parsed, workspaceDir, controller.signal, emit)
     } catch (err) {
       terminal = { type: "error", message: err instanceof Error ? err.message : String(err) }
     } finally {
+      if (restorePending) {
+        const entries = await readdir(workspaceDir).catch(() => [])
+        await Promise.all(entries.map((entry) => rm(join(workspaceDir, entry), { recursive: true, force: true }).catch(() => {})))
+      }
       activity.finishRun(parsed.runId)
       if (controller.signal.aborted) terminal = { type: "interrupted" }
       stream.emit(terminal ?? { type: "error", message: "Adapter exited without a result" }, secrets)
