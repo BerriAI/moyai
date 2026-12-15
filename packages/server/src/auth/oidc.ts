@@ -170,6 +170,7 @@ export class OidcLogin implements DelegatedGatewayLogin {
   private readonly key: Buffer
   private cachedDiscovery?: { metadata: OidcDiscovery; until: number }
   private cachedJwks?: { keys: Record<string, unknown>[]; fetchedAt: number; until: number }
+  private resolvedClientAuthMethod?: "client_secret_basic" | "client_secret_post"
 
   constructor(config: AppConfig, private readonly store: Store) {
     if (config.sessionSecret.trim().length < 32) {
@@ -402,9 +403,21 @@ export class OidcLogin implements DelegatedGatewayLogin {
     }
   }
 
+  private preferredClientAuthMethods(supportedMethods?: string[]): ("client_secret_basic" | "client_secret_post")[] {
+    if (!this.clientSecret) return ["client_secret_post"]
+    const supportsBasic = !supportedMethods || supportedMethods.includes("client_secret_basic")
+    const supportsPost = !supportedMethods || supportedMethods.includes("client_secret_post")
+    const methods: ("client_secret_basic" | "client_secret_post")[] = []
+    if (this.resolvedClientAuthMethod === "client_secret_basic" && supportsBasic) methods.push("client_secret_basic")
+    if (this.resolvedClientAuthMethod === "client_secret_post" && supportsPost) methods.push("client_secret_post")
+    if (supportsBasic && !methods.includes("client_secret_basic")) methods.push("client_secret_basic")
+    if (supportsPost && !methods.includes("client_secret_post")) methods.push("client_secret_post")
+    return methods.length > 0 ? methods : ["client_secret_basic", "client_secret_post"]
+  }
+
   private clientAuth(
     params: Record<string, string>,
-    supportedMethods?: string[],
+    method: "client_secret_basic" | "client_secret_post",
   ): { headers: Record<string, string>; body: URLSearchParams } {
     const headers: Record<string, string> = { "content-type": "application/x-www-form-urlencoded" }
     const body = new URLSearchParams(params)
@@ -412,8 +425,7 @@ export class OidcLogin implements DelegatedGatewayLogin {
       body.set("client_id", this.clientId)
       return { headers, body }
     }
-    const useBasic = !supportedMethods || supportedMethods.includes("client_secret_basic")
-    if (useBasic) {
+    if (method === "client_secret_basic") {
       const credentials = `${encodeURIComponent(this.clientId)}:${encodeURIComponent(this.clientSecret)}`
       headers.authorization = `Basic ${Buffer.from(credentials).toString("base64")}`
     } else {
@@ -424,24 +436,33 @@ export class OidcLogin implements DelegatedGatewayLogin {
   }
 
   private async requestIdpToken(metadata: OidcDiscovery, params: Record<string, string>) {
-    const { headers, body } = this.clientAuth(params, metadata.tokenEndpointAuthMethods)
-    const response = await fetch(metadata.tokenEndpoint, {
-      method: "POST",
-      redirect: "error",
-      signal: AbortSignal.timeout(15000),
-      headers,
-      body,
-    })
-    if (!response.ok) {
+    const methods = this.preferredClientAuthMethods(metadata.tokenEndpointAuthMethods)
+    for (let i = 0; i < methods.length; i++) {
+      const method = methods[i]
+      const { headers, body } = this.clientAuth(params, method)
+      const response = await fetch(metadata.tokenEndpoint, {
+        method: "POST",
+        redirect: "error",
+        signal: AbortSignal.timeout(15000),
+        headers,
+        body,
+      })
+      if (response.ok) {
+        if (this.clientSecret) this.resolvedClientAuthMethod = method
+        return OidcTokenResponseSchema.parse(await response.json())
+      }
       if (response.status === 400 || response.status === 401) {
         const parsed = z.object({ error: z.string() }).safeParse(await response.json().catch(() => null))
         if (parsed.success && (parsed.data.error === "invalid_grant" || parsed.data.error === "invalid_token")) {
           throw new SignInRequired("Sign in with your organization identity provider again.")
         }
+        if (parsed.success && parsed.data.error === "invalid_client" && i + 1 < methods.length) {
+          continue
+        }
       }
       throw new Error("OIDC token request failed")
     }
-    return OidcTokenResponseSchema.parse(await response.json())
+    throw new Error("OIDC token request failed")
   }
 
   async begin() {
@@ -610,10 +631,10 @@ export class OidcLogin implements DelegatedGatewayLogin {
     try {
       const metadata = await this.discovery()
       if (!metadata.revocationEndpoint) return
-      const { headers, body } = this.clientAuth(
-        { token: grant.tokens.refreshToken },
+      const method = this.preferredClientAuthMethods(
         metadata.revocationEndpointAuthMethods ?? metadata.tokenEndpointAuthMethods,
-      )
+      )[0]
+      const { headers, body } = this.clientAuth({ token: grant.tokens.refreshToken }, method)
       await fetch(metadata.revocationEndpoint, {
         method: "POST",
         redirect: "error",
