@@ -170,25 +170,26 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
       await assert.rejects(login.finish(flow1.flow, state1, "code-1"), SignInRequired)
     }
 
-    // Valid RS256 ID token succeeds and extracts teamId from groups claim.
+    // Valid RS256 ID token succeeds and extracts deterministic teamId independent of group order.
     issuedIdToken = signJwt(rsaKey, baseClaims(nonce1, nowSec))
     const session1 = await login.finish(flow1.flow, state1, "code-1")
     const user1 = await login.identify(session1)
     assert.equal(user1.email, "alice@example.test")
     assert.equal(user1.name, "Alice Example")
-    assert.equal(user1.teamId, "eng-platform")
+    assert.equal(user1.teamId, "all-staff")
 
-    // Simulate IdP rotating to ES256 key after JWKS cooldown -> forces JWKS refresh and succeeds.
+    // Simulate IdP rotating to ES256 key and permuting group order -> same user.id and teamId.
     now += 15_000
     jwksKeys = [ecKey.jwk]
     const flow2 = await login.begin()
     const params2 = new URL(flow2.url).searchParams
-    issuedIdToken = signJwt(ecKey, baseClaims(params2.get("nonce")!, Math.floor(now / 1000)))
+    issuedIdToken = signJwt(ecKey, baseClaims(params2.get("nonce")!, Math.floor(now / 1000), { groups: ["all-staff", "eng-platform"] }))
     const fetchesBefore = jwksFetches
     const session2 = await login.finish(flow2.flow, params2.get("state"), "code-2")
     assert.equal(jwksFetches, fetchesBefore + 1)
     const user2 = await login.identify(session2)
     assert.equal(user2.id, user1.id)
+    assert.equal(user2.teamId, user1.teamId)
   })
 
   it("forwards IdP JWT directly to LiteLLM without /token exchange or x-litellm-team-id, and refreshes once concurrently", async (t) => {
@@ -218,7 +219,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
           assert.equal(body.get("client_secret"), "test-client-value")
           accessJwt1 = signJwt(key, {
             iss: idpIssuer, sub: "oidc-user-1", aud: "litellm-gateway",
-            iat: nowSec, exp: nowSec + 600, groups: ["eng-platform"],
+            iat: nowSec, exp: nowSec + 600, groups: ["all-staff", "eng-platform"],
           })
           return Response.json({
             id_token: signJwt(key, baseClaims(expectedNonce, nowSec)),
@@ -233,7 +234,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
           assert.equal(body.get("refresh_token"), "oidc-refresh-1")
           accessJwt2 = signJwt(key, {
             iss: idpIssuer, sub: "oidc-user-1", aud: "litellm-gateway",
-            iat: nowSec, exp: nowSec + 600, groups: ["eng-platform"],
+            iat: nowSec, exp: nowSec + 600, groups: ["all-staff", "eng-platform"],
           })
           return Response.json({
             id_token: signJwt(key, baseClaims("ignored-on-refresh", nowSec)),
@@ -470,9 +471,110 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
       })
       assert.equal(me.statusCode, 200)
       assert.equal(me.json().user.email, "alice@example.test")
-      assert.equal(me.json().user.teamId, "eng-platform")
+      assert.equal(me.json().user.teamId, "all-staff")
     } finally {
       await server.close()
+    }
+  })
+
+  it("handles reused refresh tokens on re-login, omitted id_token on refresh, and access-JWT continuity checks", async (t) => {
+    const key = makeKeyPair("ES256", "ec-continuity")
+    let now = Date.now()
+    t.mock.method(Date, "now", () => now)
+
+    const revokedTokens: string[] = []
+    let expectedNonce = ""
+    let loginRefreshToken = "reused-refresh-token"
+    let refreshMode: "opaque-no-id" | "jwt-bad-team" | "jwt-bad-sub" = "opaque-no-id"
+    let initialIdToken = ""
+    const gatewayAuthHeaders: string[] = []
+
+    t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+      if (url === `${idpIssuer}/.well-known/openid-configuration`) return Response.json(discoveryDoc())
+      if (url === `${idpIssuer}/oauth2/jwks`) return Response.json({ keys: [key.jwk] })
+      if (url === `${idpIssuer}/oauth2/revoke`) {
+        const body = init?.body as URLSearchParams
+        revokedTokens.push(body.get("token") ?? "")
+        return new Response(null, { status: 200 })
+      }
+      if (url === `${idpIssuer}/oauth2/token`) {
+        const body = init?.body as URLSearchParams
+        const nowSec = Math.floor(now / 1000)
+        if (body.get("grant_type") === "authorization_code") {
+          initialIdToken = signJwt(key, baseClaims(expectedNonce, nowSec, { groups: ["team-b", "team-a"] }))
+          return Response.json({
+            id_token: initialIdToken,
+            access_token: "opaque-access-token",
+            refresh_token: loginRefreshToken,
+          })
+        }
+        if (refreshMode === "opaque-no-id") {
+          return Response.json({ access_token: "opaque-access-2", refresh_token: loginRefreshToken })
+        }
+        if (refreshMode === "jwt-bad-team") {
+          return Response.json({
+            access_token: signJwt(key, {
+              iss: idpIssuer, sub: "oidc-user-1", aud: "litellm-gateway",
+              iat: nowSec, exp: nowSec + 600, groups: ["team-other"],
+            }),
+            refresh_token: "rotated-refresh",
+          })
+        }
+        return Response.json({
+          access_token: signJwt(key, {
+            iss: idpIssuer, sub: "different-user", aud: "litellm-gateway",
+            iat: nowSec, exp: nowSec + 600, groups: ["team-a", "team-b"],
+          }),
+          refresh_token: "rotated-refresh",
+        })
+      }
+      if (new URL(url).origin === gatewayUrl) {
+        const headers = new Headers(init?.headers)
+        gatewayAuthHeaders.push(headers.get("authorization") ?? "")
+        return Response.json({ data: [{ id: "claude-opus-4-6", owned_by: "anthropic" }] })
+      }
+      throw new Error(`Unexpected fetch: ${url}`)
+    })
+
+    const store = new MemoryStore()
+    const login = new OidcLogin(oidcWithGatewayConfig, store)
+    const gateway = new LiteLLMGateway(oidcWithGatewayConfig, login)
+
+    // 1. Re-login with identical refresh token must NOT revoke it; re-login with a new token DOES revoke the old one.
+    const flow1 = await login.begin()
+    expectedNonce = new URL(flow1.url).searchParams.get("nonce")!
+    const session1 = await login.finish(flow1.flow, new URL(flow1.url).searchParams.get("state"), "code-1")
+    const user1 = await login.identify(session1)
+    assert.equal(user1.teamId, "team-a")
+
+    const flow2 = await login.begin()
+    expectedNonce = new URL(flow2.url).searchParams.get("nonce")!
+    await login.finish(flow2.flow, new URL(flow2.url).searchParams.get("state"), "code-2")
+    assert.deepEqual(revokedTokens, [])
+
+    loginRefreshToken = "new-refresh-token"
+    const flow3 = await login.begin()
+    expectedNonce = new URL(flow3.url).searchParams.get("nonce")!
+    const session3 = await login.finish(flow3.flow, new URL(flow3.url).searchParams.get("state"), "code-3")
+    assert.deepEqual(revokedTokens, ["reused-refresh-token"])
+    const user3 = await login.identify(session3)
+
+    // 2. Refresh returning opaque access_token without id_token keeps the unexpired ID token until exp, then fails.
+    now += 550_000
+    await gateway.listModels(user3.id)
+    assert.equal(gatewayAuthHeaders[0], `Bearer ${initialIdToken}`)
+    now += 60_000
+    await assert.rejects(gateway.listModels(user3.id), SignInRequired)
+
+    // 3. Refresh returning a JWT access_token without id_token still rejects changed team or subject.
+    for (const mode of ["jwt-bad-team", "jwt-bad-sub"] as const) {
+      refreshMode = mode
+      const flow = await login.begin()
+      expectedNonce = new URL(flow.url).searchParams.get("nonce")!
+      const session = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), `code-${mode}`)
+      const user = await login.identify(session)
+      now += 550_000
+      await assert.rejects(gateway.listModels(user.id), SignInRequired)
     }
   })
 })
