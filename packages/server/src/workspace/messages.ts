@@ -1,4 +1,5 @@
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:crypto"
+import { setTimeout as delay } from "node:timers/promises"
 import { preferredHarness, type SessionEvent } from "@moyai/shared"
 import type { AuthUser } from "../auth/auth.js"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
@@ -90,6 +91,7 @@ export interface PendingReply {
 
 const pendingReplyTtlMs = 2 * 60 * 60 * 1000
 const pendingClaimLeaseMs = 60_000
+const threadStartLeaseMs = 30_000
 
 export class WorkspaceMessages {
   private readonly box: SecretBox
@@ -153,6 +155,25 @@ export class WorkspaceMessages {
       next[messageId] = now
       return this.box.seal(key, next)
     })
+  }
+
+  private async updateThreadStarts(key: string, id: string, starting: boolean) {
+    await this.store.updateGatewayGrant(key, async raw => {
+      const starts = this.box.open<Record<string, number>>(key, raw) ?? {}
+      const now = Date.now()
+      const active = Object.fromEntries(Object.entries(starts).filter(([entry, expires]) => entry !== id && expires > now))
+      if (starting) active[id] = now + threadStartLeaseMs
+      return Object.keys(active).length ? this.box.seal(key, active) : null
+    })
+  }
+
+  private async waitForThreadStart(key: string, signal: AbortSignal) {
+    const deadline = Date.now() + threadStartLeaseMs
+    while (!signal.aborted && Date.now() < deadline) {
+      const starts = this.box.open<Record<string, number>>(key, await this.store.getGatewayGrant(key))
+      if (!starts || Object.values(starts).every(expires => expires <= Date.now())) return
+      await delay(100, undefined, { signal }).catch(() => {})
+    }
   }
 
   private pendingKey(installation: string) {
@@ -279,14 +300,30 @@ export class WorkspaceMessages {
       })
       return `Open ${this.publicUrl} → Integrations → Link ${this.channel.name}. Paste this private code within five minutes: \`${code}\``
     }
-    const link = this.box.open<SenderLink>(key, await this.store.getGatewayGrant(key))
     const instruction = "Send me `link` in a direct message to connect your Moyai account."
-    if (!link?.account || (this.login && !link.account.revision)) {
-      if (context.followUpOnly || !await dedupe()) return
-      return instruction
+    const threadStartKey = `${this.channel.id}:starting:${installation}:${sender.id}:${context.conversation.id}`
+    let claim: string | undefined
+    const release = async () => {
+      if (!claim) return
+      const id = claim
+      claim = undefined
+      await this.updateThreadStarts(threadStartKey, id, false).catch(() => {})
     }
-    const { userId, teamId, revision } = link.account
     try {
+      if (context.followUpOnly) {
+        await this.waitForThreadStart(threadStartKey, signal)
+        if (signal.aborted) return
+      } else if (!direct && prompt) {
+        // Publish before reading the sender link so a reply on another replica can wait for admission.
+        claim = randomBytes(16).toString("hex")
+        await this.updateThreadStarts(threadStartKey, claim, true)
+      }
+      const link = this.box.open<SenderLink>(key, await this.store.getGatewayGrant(key))
+      if (!link?.account || (this.login && !link.account.revision)) {
+        if (context.followUpOnly || !await dedupe()) return
+        return instruction
+      }
+      const { userId, teamId, revision } = link.account
       const conversationKey = `${this.channel.id}:conversation:${installation}:${sender.id}:${userId}:${context.conversation.id}`
       const binding = context.followUpOnly
         ? this.box.open<{ id: string }>(conversationKey, await this.store.getGatewayGrant(conversationKey))
@@ -313,6 +350,7 @@ export class WorkspaceMessages {
         userId, sessionId: session.id, teamId: session.teamId, prompt, operationKey: message.id,
         interactive: Boolean(this.login && direct && link.allowTools === true), loginRevision: revision,
       })
+      await release()
       if (deduplicated) return
       await this.markSeen(installation, message.id).catch(() => {})
       const channel = typeof message.metadata.channel === "string"
@@ -364,6 +402,8 @@ export class WorkspaceMessages {
       if (error instanceof SignInRequired) return context.followUpOnly ? undefined : instruction
       if (error instanceof SessionBusy) return error.message
       if (!signal.aborted) return "I couldn’t finish this task. Check the session in Moyai."
+    } finally {
+      await release()
     }
   }
 

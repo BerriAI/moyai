@@ -366,7 +366,9 @@ export class SlackWorkspace {
     const isChannelReply = eventType === "message" && (channelType === "channel" || channelType === "group")
       && typeof event.thread_ts === "string" && event.thread_ts !== event.ts
     if (!isMention && !isDirectMessage && !isChannelReply) return
-    if (event.subtype || event.bot_id) return
+    const isUserReplySubtype = isChannelReply
+      && (event.subtype === "thread_broadcast" || event.subtype === "file_share")
+    if ((event.subtype && !isUserReplySubtype) || event.bot_id) return
     const userId = typeof event.user === "string" ? event.user : ""
     const channel = typeof event.channel === "string" ? event.channel : ""
     const ts = typeof event.ts === "string" ? event.ts : ""
