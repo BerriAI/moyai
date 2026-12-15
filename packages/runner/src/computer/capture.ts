@@ -28,7 +28,7 @@ export class Capture {
 
   path(id: string) {
     const item = this.media.find(m => m.id === id)
-    if (item) return join(this.display.dir, id + (item.kind === "screenshot" ? ".png" : ".mp4"))
+    if (item) return join(this.display.dir, item.id + (item.kind === "screenshot" ? ".png" : ".mp4"))
   }
 
   private async publish(id: string, kind: ComputerMedia["kind"]) {

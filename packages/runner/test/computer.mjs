@@ -113,6 +113,10 @@ it("operates a shared browser and editor, pauses for handoff and discards a recy
     await tool("capture", "screenshot")
     const { media } = await state()
     assert.deepEqual(media.map(item => item.kind), ["recording", "screenshot"])
+    // Only published IDs can resolve a path, even inside a valid session.
+    for (const id of [randomUUID(), media[0].id + ".mp4", encodeURIComponent("../" + media[0].id)]) {
+      assert.equal((await app.inject({ url: "/computer/media/" + id, headers })).statusCode, 404)
+    }
     for (const item of media) {
       const result = await app.inject({ url: "/computer/media/" + item.id, headers })
       assert.equal(result.statusCode, 200)
