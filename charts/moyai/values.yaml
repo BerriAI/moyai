@@ -1,5 +1,9 @@
 replicaCount: 1
 
+# Shared by the API and the optional session worker in each Moyai Pod.
+nodeSelector: {}
+podLabels: {}
+
 # External browser URL. Empty preserves the internal service URL for local/dev.
 publicUrl: ""
 
@@ -48,8 +52,16 @@ database:
   # Non-secret URL override for local/dev only (leave empty when using existingSecret)
   url: ""
 
+# Optional existing Temporal service. Workers share the Moyai server Deployment.
+temporal:
+  address: ""
+  namespace: default
+  taskQueue: moyai-sessions
+
 # LiteLLM AI Gateway
 gateway:
+  # Allow HTTP MCP through the configured LiteLLM gateway for compatible harnesses.
+  mcp: false
   # Required for auth.mode=litellm, e.g. https://gateway.example.com.
   # Other modes use the in-cluster gateway when this is empty.
   apiBase: ""

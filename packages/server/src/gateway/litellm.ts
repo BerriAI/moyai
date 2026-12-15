@@ -14,6 +14,10 @@ export class LiteLLMGateway {
     if (config.authMode === "litellm" && !login) throw new SignInRequired()
   }
 
+  get mcpEnabled() {
+    return this.config.gatewayMcp
+  }
+
   get baseUrl(): string {
     return this.config.litellmApiBase
   }

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 import pg from "pg"
-import { drizzle } from "drizzle-orm/node-postgres"
+import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
 import { and, asc, desc, eq, gt, sql } from "drizzle-orm"
 import type {
   Approval,
@@ -107,13 +107,88 @@ function toIso(d: Date | string | null | undefined): string {
   return d instanceof Date ? d.toISOString() : d
 }
 
+export type SessionCommand = {
+  id: string
+  sessionId: string
+  runId: string
+  kind: "turn" | "approval" | "interrupt"
+}
+
 export class PostgresStore implements Store {
   private pool: pg.Pool
-  private db: ReturnType<typeof drizzle>
+  private db: NodePgDatabase<Record<string, unknown>>
 
-  constructor(databaseUrl: string) {
-    this.pool = new pg.Pool({ connectionString: databaseUrl, max: 10 })
-    this.db = drizzle(this.pool)
+  constructor(connection: string | pg.Pool, db?: NodePgDatabase<Record<string, unknown>>) {
+    this.pool = typeof connection === "string" ? new pg.Pool({ connectionString: connection, max: 10 }) : connection
+    this.db = db ?? drizzle(this.pool)
+  }
+
+  // Use the same lock order as changeApproval. Network operations stay outside
+  // this transaction so an idle agent never occupies a database connection.
+  async withSession<T>(id: string, fn: (tx: PostgresStore, session: Session) => Promise<T>): Promise<T> {
+    return this.db.transaction(async tx => {
+      const [row] = await tx.select().from(sessionsTable).where(eq(sessionsTable.id, id)).for("update")
+      if (!row) throw new Error(`Session ${id} not found`)
+      return fn(new PostgresStore(this.pool, tx), mapSession(row))
+    })
+  }
+
+  async enqueue(command: SessionCommand, userId: string, teamId: string | null) {
+    await this.db.execute(sql`INSERT INTO session_commands (id, session_id, run_id, kind, user_id, team_id)
+      VALUES (${command.id}, ${command.sessionId}, ${command.runId}, ${command.kind}, ${userId}, ${teamId})
+      ON CONFLICT (id) DO NOTHING`)
+  }
+
+  async pendingCommands(): Promise<SessionCommand[]> {
+    // Never let a second relay deliver a later command before the first is acknowledged.
+    const result = await this.db.execute(sql`SELECT id, "sessionId", "runId", kind FROM (
+      SELECT DISTINCT ON (session_id) id, session_id AS "sessionId", run_id AS "runId", kind, seq
+      FROM session_commands WHERE NOT delivered ORDER BY session_id, seq
+    ) pending ORDER BY seq LIMIT 50`)
+    return result.rows as SessionCommand[]
+  }
+
+  async hasCommand(command: SessionCommand) {
+    const result = await this.db.execute(sql`SELECT 1 FROM session_commands
+      WHERE id = ${command.id} AND run_id = ${command.runId} AND session_id = ${command.sessionId} AND kind = ${command.kind}`)
+    return result.rows.length === 1
+  }
+
+  async countBoundSandboxes() {
+    const result = await this.db.execute(sql`SELECT count(*) FROM sessions WHERE sandbox_id IS NOT NULL`)
+    return Number(result.rows[0].count)
+  }
+
+  async markDelivered(id: string) {
+    await this.db.execute(sql`UPDATE session_commands SET delivered = true WHERE id = ${id}`)
+  }
+
+  async claimTurn(runId: string, workerId: string) {
+    const result = await this.db.execute(sql`UPDATE session_commands SET worker_id = ${workerId}
+      WHERE id = ${runId} AND kind = 'turn'
+      RETURNING user_id AS "userId", team_id AS "teamId", submitted, restore, runner_cursor AS cursor`)
+    return result.rows[0] as { userId: string; teamId: string | null; submitted: boolean; restore: boolean; cursor: number } | undefined
+  }
+
+  async ownsTurn(runId: string, workerId: string) {
+    const result = await this.db.execute(sql`SELECT 1 FROM session_commands WHERE id = ${runId} AND worker_id = ${workerId}`)
+    return result.rows.length === 1
+  }
+
+  async needRestore(runId: string) {
+    await this.db.execute(sql`UPDATE session_commands SET restore = true WHERE id = ${runId}`)
+  }
+
+  async markSubmitted(runId: string) {
+    await this.db.execute(sql`UPDATE session_commands SET submitted = true WHERE id = ${runId}`)
+  }
+
+  async advanceCursor(runId: string) {
+    await this.db.execute(sql`UPDATE session_commands SET runner_cursor = runner_cursor + 1 WHERE id = ${runId}`)
+  }
+
+  async finishTurn(runId: string) {
+    await this.db.execute(sql`DELETE FROM session_commands WHERE run_id = ${runId}`)
   }
 
   async init(): Promise<void> {
@@ -261,31 +336,20 @@ export class PostgresStore implements Store {
     kind: SessionEventKind,
     payload: Record<string, unknown>,
   ): Promise<SessionEvent> {
-    const [updated] = await this.db
-      .update(sessionsTable)
-      .set({
-        latestEventSeq: sql`${sessionsTable.latestEventSeq} + 1`,
-        lastActiveAt: new Date(),
-        updatedAt: new Date(),
-      })
-      .where(eq(sessionsTable.id, sessionId))
-      .returning({ seq: sessionsTable.latestEventSeq })
-    if (!updated) throw new Error(`Session ${sessionId} not found`)
-    const now = new Date()
-    const event: SessionEvent = {
-      id: `evt-${randomUUID()}`,
-      sessionId,
-      runId,
-      seq: updated.seq,
-      kind,
-      payload,
-      createdAt: now.toISOString(),
-    }
-    await this.db.insert(sessionEventsTable).values({
-      ...event,
-      createdAt: now,
-    })
-    return event
+    const id = `evt-${randomUUID()}`
+    // A replica must never see sequence N+1 before N has committed.
+    const result = await this.db.execute(sql`
+      WITH next AS (
+        UPDATE sessions SET latest_event_seq = latest_event_seq + 1,
+          last_active_at = now(), updated_at = now() WHERE id = ${sessionId}
+        RETURNING latest_event_seq
+      )
+      INSERT INTO session_events (id, session_id, run_id, seq, kind, payload)
+      SELECT ${id}, ${sessionId}, ${runId}, latest_event_seq, ${kind}, ${JSON.stringify(payload)}::jsonb FROM next
+      RETURNING seq, created_at`)
+    const row = result.rows[0]
+    if (!row) throw new Error(`Session ${sessionId} not found`)
+    return { id, sessionId, runId, seq: Number(row.seq), kind, payload, createdAt: toIso(row.created_at as Date) }
   }
 
   async listEvents(sessionId: string, afterSeq = 0): Promise<SessionEvent[]> {

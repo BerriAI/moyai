@@ -55,10 +55,11 @@ const finish = (id) => {
 createInterface({ input: process.stdin }).on("line", (line) => {
   const request = JSON.parse(line)
   if (request.id === "permission-probe" && request.result) {
-    if (request.result.outcome.optionId !== "once-option") send({ jsonrpc: "2.0", id: promptRequestId, error: { message: "Permission was broader than one-time approval" } })
+    if (process.env.MOYAI_RUN_ID === "persistent-only" && request.result.outcome.outcome === "cancelled") finish(promptRequestId)
+    else if (request.result.outcome.optionId !== "once-option") send({ jsonrpc: "2.0", id: promptRequestId, error: { message: "Permission was broader than one-time approval" } })
     else finish(promptRequestId)
   }
-  else if (request.method === "initialize") send({ jsonrpc: "2.0", id: request.id, result: { agentCapabilities: { loadSession: true }, authMethods: [{ id: "openai-api-key" }] } })
+  else if (request.method === "initialize") send({ jsonrpc: "2.0", id: request.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true }, authMethods: [{ id: "openai-api-key", name: "API key" }] } })
   else if (request.method === "authenticate") {
     authenticated = request.params.methodId === "openai-api-key" && process.env.OPENAI_API_KEY === "test-gateway-key" && process.env.CODEX_API_KEY === process.env.OPENAI_API_KEY
     send({ jsonrpc: "2.0", id: request.id, result: {} })
@@ -80,9 +81,11 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       const credentials = execFileSync("git", ["credential", "fill"], { input: "protocol=https\\nhost=github.com\\n\\n", encoding: "utf8" })
       if (!process.env.GITHUB_TOKEN || process.env.GH_TOKEN !== process.env.GITHUB_TOKEN || !credentials.includes("password=" + process.env.GITHUB_TOKEN)) throw new Error("Missing GitHub credential")
       if (process.env.MOYAI_RUN_ID === "run-github-resume" && !process.env.GITHUB_TOKEN.endsWith("-refreshed")) throw new Error("Stale GitHub credential")
-      if (process.env.MOYAI_RUN_ID === "permission-once") {
+      if (["persistent-only", "permission-once"].includes(process.env.MOYAI_RUN_ID)) {
         promptRequestId = request.id
-        send({ jsonrpc: "2.0", id: "permission-probe", method: "session/request_permission", params: { sessionId: "native-test", toolCall: { title: "Clone repository" }, options: [{ optionId: "always-option", kind: "allow_always" }, { optionId: "once-option", kind: "allow_once" }] } })
+        const options = [{ optionId: "always-option", name: "Always", kind: "allow_always" }]
+        if (process.env.MOYAI_RUN_ID === "permission-once") options.push({ optionId: "once-option", name: "Once", kind: "allow_once" })
+        send({ jsonrpc: "2.0", id: "permission-probe", method: "session/request_permission", params: { sessionId: "native-test", toolCall: { toolCallId: "clone-1", title: "Clone repository" }, options } })
       } else finish(request.id)
     } catch { send({ jsonrpc: "2.0", id: request.id, error: { message: "Harness Git authentication failed" } }) }
   }
@@ -116,6 +119,13 @@ createInterface({ input: process.stdin }).on("line", (line) => {
         }
       })
       assert.equal(approvals, 1)
+      await permissionBridge.runTurn({ ...request, runId: "persistent-only" }, root, new AbortController().signal, event => {
+        if (event.type === "approval_request") {
+          approvals++
+          permissionBridge.resolveApproval(event.approvalId, true)
+        }
+      })
+      assert.equal(approvals, 1, "a persistent-only grant cannot be presented as one-time consent")
 
       for (const runId of ["exit-on-load", "exit-on-model"]) {
         let timer: NodeJS.Timeout | undefined

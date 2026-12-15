@@ -30,6 +30,10 @@ const ConfigSchema = z.object({
   host: z.string().default("0.0.0.0"),
   publicUrl: z.string().default("http://localhost:8787"),
   databaseUrl: z.string().optional(),
+  temporalAddress: z.string().trim().min(1).optional(),
+  temporalNamespace: z.string().trim().min(1).default("default"),
+  temporalTaskQueue: z.string().trim().min(1).default("moyai-sessions"),
+  gatewayMcp: z.boolean().default(false),
   runtimeProfile: RuntimeProfileSchema.default("portable"),
 
   // OpenSandbox control plane
@@ -102,6 +106,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     host: env.HOST,
     publicUrl: env.MOYAI_PUBLIC_URL,
     databaseUrl: env.DATABASE_URL,
+    temporalAddress: env.MOYAI_TEMPORAL_ADDRESS || undefined,
+    temporalNamespace: env.MOYAI_TEMPORAL_NAMESPACE,
+    temporalTaskQueue: env.MOYAI_TEMPORAL_TASK_QUEUE,
+    gatewayMcp: env.MOYAI_GATEWAY_MCP === "true",
     runtimeProfile: env.MOYAI_RUNTIME_PROFILE,
     openSandboxDomain: env.OPENSANDBOX_DOMAIN,
     openSandboxApiKey: env.OPENSANDBOX_API_KEY,

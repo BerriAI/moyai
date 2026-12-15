@@ -20,6 +20,8 @@ export const SECRET_EXCLUDE_PATTERNS = [
   "*credentials*",
   "*secret*",
   ".git/credentials",
+  ".codex/auth.json",
+  ".codex/.tmp",
   ".netrc",
   ".npmrc",
   "node_modules",

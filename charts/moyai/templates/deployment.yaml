@@ -13,9 +13,14 @@ spec:
   template:
     metadata:
       labels:
-        {{- include "moyai.labels" . | nindent 8 }}
-        app.kubernetes.io/component: server
+        {{- $labels := include "moyai.labels" . | fromYaml }}
+        {{- $_ := set $labels "app.kubernetes.io/component" "server" }}
+        {{- merge $labels .Values.podLabels | toYaml | nindent 8 }}
     spec:
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       serviceAccountName: {{ default (include "moyai.fullname" .) .Values.serviceAccount.name }}
       securityContext:
         runAsNonRoot: true
@@ -51,6 +56,21 @@ spec:
             {{- else if .Values.gateway.apiBase }}
             - name: LITELLM_API_BASE
               value: {{ .Values.gateway.apiBase | quote }}
+            {{- end }}
+            {{- if .Values.temporal.address }}
+            {{- if not (or .Values.database.existingSecret .Values.database.url) }}
+            {{- fail "temporal.address requires database.existingSecret or database.url" }}
+            {{- end }}
+            - name: MOYAI_TEMPORAL_ADDRESS
+              value: {{ .Values.temporal.address | quote }}
+            - name: MOYAI_TEMPORAL_NAMESPACE
+              value: {{ .Values.temporal.namespace | quote }}
+            - name: MOYAI_TEMPORAL_TASK_QUEUE
+              value: {{ .Values.temporal.taskQueue | quote }}
+            {{- end }}
+            {{- if .Values.gateway.mcp }}
+            - name: MOYAI_GATEWAY_MCP
+              value: "true"
             {{- end }}
             - name: MOYAI_DEFAULT_MODEL
               value: {{ .Values.gateway.defaultModel | quote }}

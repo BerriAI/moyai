@@ -73,6 +73,29 @@ with `GET /api/blueprints`. Existing sandboxes pick up the new size on their nex
 The chart's top-level `resources` sets the Moyai server size. If you use
 `opensandbox.staticEndpoints`, set resources on the runner Pods directly.
 
+### Recover turns after a worker restart
+
+By default the API runs turns in process. For durable execution, deploy the matching runner image and point Moyai at PostgreSQL and an existing Temporal namespace on a trusted network. Use a dedicated task queue for each Moyai deployment.
+
+```yaml
+database:
+  existingSecret: moyai-db # DATABASE_URL
+temporal:
+  address: temporal-frontend.temporal.svc.cluster.local:7233
+  namespace: default
+  taskQueue: moyai-sessions
+```
+
+The corresponding variables are `DATABASE_URL`, `MOYAI_TEMPORAL_ADDRESS`, `MOYAI_TEMPORAL_NAMESPACE` and `MOYAI_TEMPORAL_TASK_QUEUE`. The client uses plaintext gRPC. Each Moyai Pod runs a worker alongside the API, sharing `nodeSelector` and `podLabels`. Moyai creates `session_commands` in its application database on startup. The operator of the external Temporal service manages its storage, schema and scheduling.
+
+Moyai commits each run, user message and pending command together. The relay signals one workflow per session. Turns execute in order and approval and interrupt signals can reach the current turn. Temporal receives command identifiers and the action kind. The worker loads credentials at dispatch and reads output from the runner. API replicas serve the committed Postgres event log over SSE. Use shared checkpoint storage and the same session secret across replicas.
+
+After a worker exits, a replacement reconnects to the same sandbox and reads from the last committed event. The runner retains up to 8 MiB of the current or most recent turn. If the runner or cursor is gone, Moyai reports an uncertain outcome. Check the workspace and external actions before submitting a new turn. A portable checkpoint restores files and native conversation state on a later allocation. It cannot restore an interrupted process. The local checkpoint relay accepts archives up to 64 MiB. Use S3 for larger workspaces.
+
+OpenSandbox renews active leases every minute, including during permission waits. The idle reaper uses the blueprint timeout after activity stops. Warm pool counts reflect the local SDK pool on the responding replica. Each replica manages its own warm pool.
+
+Set `gateway.mcp: true` (`MOYAI_GATEWAY_MCP=true`) to offer LiteLLM's `/mcp` endpoint to harnesses that advertise HTTP MCP. The gateway enforces the configured key or signed-in user's grant. Moyai's approval button selects an offered one-time permission. The runner cancels requests that offer only persistent access.
+
 ## Sign in with LiteLLM Gateway
 
 Set the authentication mode and the public URL of your LiteLLM gateway. Users sign in, choose a team, and use that team's models and MCP server list without creating a virtual key.

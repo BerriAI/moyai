@@ -57,11 +57,17 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   await store.init()
 
   const storage = deps.storage ?? createCheckpointStorage(config)
-  const sandboxes = deps.sandboxes ?? createSandboxProvider(config)
+  const countBound = async () => store instanceof PostgresStore
+    ? store.countBoundSandboxes()
+    : (await store.listSessions()).filter(session => session.sandboxId).length
+  const sandboxes = deps.sandboxes ?? createSandboxProvider(config, countBound)
   const gateway = new LiteLLMGateway(config, login)
   const github = deps.github ?? new GitHubAccess(config)
   const orchestrator = new SessionOrchestrator(config, store, sandboxes, storage, gateway, github)
   const scheduler = new AutomationScheduler(store, orchestrator)
+  const stopWorker = config.temporalAddress && store instanceof PostgresStore
+    ? await (await import("./runtime/temporal.js")).startSessionWorker(config, store, orchestrator)
+    : undefined
 
   const app = Fastify({ logger: false })
   await app.register(fastifyRateLimit, { max: 600, timeWindow: "1 minute" })
@@ -104,7 +110,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     { parseAs: "buffer" },
     (_req, body, done) => done(null, body),
   )
-  app.put<{ Params: { key: string } }>("/api/internal/checkpoints/:key", async (req, reply) => {
+  app.put<{ Params: { key: string } }>("/api/internal/checkpoints/:key", { bodyLimit: 64 * 1024 * 1024 }, async (req, reply) => {
     if (secret && !verifyCheckpointSignature(req.params.key, req.method, req.query, secret)) {
       return reply.status(401).send({ error: "A valid, unexpired checkpoint transfer signature is required." })
     }
@@ -148,6 +154,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
       orchestrator.stopIdleReaper()
       scheduler.stopAll()
       await app.close()
+      await stopWorker?.()
       await sandboxes.close()
       await store.close()
       await shutdownTelemetry()
