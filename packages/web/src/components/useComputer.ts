@@ -12,28 +12,37 @@ export function useComputer(session: Session | null) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
   const generation = useRef(0)
+  const pending = useRef(false)
 
   const sync = useCallback(async (action?: ComputerAction) => {
-    if (!id) return
+    // A second click, keyboard shortcut or socket refresh can arrive before React renders.
+    if (!id || pending.current) return false
     if (action?.action === "paste" && action.text.length > 20000) {
       setError("Paste up to 20,000 characters at a time.")
-      return
+      return false
     }
     const current = ++generation.current
     if (action) {
+      pending.current = true
       setBusy(true)
       setError("")
     }
     try {
       const next = await api.computer(id, action)
-      if (current === generation.current) setState(next)
+      if (current !== generation.current) return false
+      setState(next)
+      setError("")
       return true
     } catch (e) {
       if (action && current === generation.current) {
         setError(e instanceof Error ? e.message : "Could not reach the computer.")
       }
+      return false
     } finally {
-      if (action) setBusy(false)
+      if (action && current === generation.current) {
+        pending.current = false
+        setBusy(false)
+      }
     }
   }, [id])
 
@@ -41,6 +50,8 @@ export function useComputer(session: Session | null) {
     setOpen(false)
     setExpanded(false)
     setState(undefined)
+    pending.current = false
+    setBusy(false)
     setError("")
     return () => { generation.current++ }
   }, [id, session?.writerEpoch])
@@ -49,7 +60,7 @@ export function useComputer(session: Session | null) {
   // until the runner confirms release, including changes made in another tab.
   const watch = active || open || !!state?.controlled || !!state?.recording
   useEffect(() => {
-    if (!id || busy) return
+    if (!id) return
     let disposed = false
     let timer: number
     let delay = 1500
@@ -64,7 +75,7 @@ export function useComputer(session: Session | null) {
       disposed = true
       window.clearTimeout(timer)
     }
-  }, [sync, id, session?.writerEpoch, busy, watch])
+  }, [sync, id, session?.writerEpoch, watch])
 
   useEffect(() => {
     if (state?.running && active && window.innerWidth > 1000) setOpen(true)

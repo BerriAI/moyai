@@ -44,9 +44,10 @@ export function ComputerPanel({ computer, session }: { computer: Computer; sessi
   }, [sync])
 
   const finish = async (action: "release" | "confirm" | "cancel") => {
-    if (action === "release") await sync({ action, clientId })
-    else if (request) await sync({ action, clientId, requestId: request.id })
-    setMode("view")
+    const done = action === "release"
+      ? await sync({ action, clientId })
+      : request && await sync({ action, clientId, requestId: request.id })
+    if (done) setMode("view")
   }
 
   return (
