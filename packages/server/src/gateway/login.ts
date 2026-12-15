@@ -43,12 +43,30 @@ interface Grant {
 }
 export interface LoginRef { userId: string; revision: string }
 
-export class SignInRequired extends Error {
-  statusCode = 401
-  constructor() { super("Sign in to LiteLLM Gateway again.") }
+export interface SessionLogin {
+  readonly publicUrl: string
+  readonly sessionCookie: string
+  readonly startPath: string
+  readonly callbackPath: string
+  begin(): Promise<{ url: string; flow: string; maxAge: number }>
+  finish(cookie: string | undefined, state: unknown, code: unknown): Promise<string>
+  identify(cookie?: string): Promise<AuthUser>
+  logout(cookie?: string): Promise<void>
 }
 
-function proof(pem: string, method: string, url: string, token?: string): string {
+export interface DelegatedGatewayLogin extends SessionLogin {
+  seal(purpose: string, value: object): string
+  open<T>(purpose: string, sealed?: string | null): T | null
+  account(userId: string): Promise<{ user: AuthUser; revision: string }>
+  request(userId: string, path: string, init?: RequestInit, revision?: string): Promise<Response>
+}
+
+export class SignInRequired extends Error {
+  statusCode = 401
+  constructor(message = "Sign in to LiteLLM Gateway again.") { super(message) }
+}
+
+export function dpopProof(pem: string, method: string, url: string, token?: string): string {
   const key = createPrivateKey(pem)
   const jwk = createPublicKey(key).export({ format: "jwk" })
   const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url")
@@ -63,10 +81,12 @@ function proof(pem: string, method: string, url: string, token?: string): string
 }
 
 /** LiteLLM's hosted authorization-code client. Only the control plane opens grants. */
-export class GatewayLogin {
+export class GatewayLogin implements DelegatedGatewayLogin {
   readonly root: string
   readonly publicUrl: string
   readonly sessionCookie: string
+  readonly startPath = "/api/auth/litellm/start"
+  readonly callbackPath = "/auth/litellm/callback"
   private readonly callback: string
   private readonly issuer: string
   private readonly key: Buffer
@@ -160,7 +180,7 @@ export class GatewayLogin {
   private async exchange(clientId: string, privateKey: string, params: Record<string, string>) {
     const response = await fetch(`${this.root}/token`, {
       method: "POST", redirect: "error", signal: AbortSignal.timeout(15000),
-      headers: { DPoP: proof(privateKey, "POST", `${this.issuer}/token`) },
+      headers: { DPoP: dpopProof(privateKey, "POST", `${this.issuer}/token`) },
       body: new URLSearchParams({ ...params, client_id: clientId, resource: this.issuer }),
     })
     if (!response.ok) {
@@ -253,7 +273,7 @@ export class GatewayLogin {
     const headers = new Headers(init.headers)
     const token = grant.accessToken
     headers.set("authorization", `${grant.bound ? "DPoP" : "Bearer"} ${token}`)
-    if (grant.bound) headers.set("dpop", proof(grant.privateKey, init.method ?? "GET", this.issuer + path, token))
+    if (grant.bound) headers.set("dpop", dpopProof(grant.privateKey, init.method ?? "GET", this.issuer + path, token))
     return fetch(this.root + path, { ...init, headers, redirect: "error" })
   }
 

@@ -155,7 +155,7 @@ export function Sidebar({
           {account && <Button variant="ghost" size="icon" aria-label="Sign out" title="Sign out" onClick={async () => {
             try {
               await api.logout()
-              location.replace("/")
+              location.replace("/?signin=signed_out")
             } catch {
               setLogoutFailed(true)
             }

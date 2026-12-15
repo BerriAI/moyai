@@ -10,44 +10,83 @@ export interface GatewayAccount {
 
 export function GatewaySignIn({ children }: { children: (account?: GatewayAccount) => React.ReactNode }) {
   const [status, setStatus] = React.useState<"loading" | "ready" | "login" | "error">("loading")
+  const [authMode, setAuthMode] = React.useState<"litellm" | "oidc">("litellm")
   const [account, setAccount] = React.useState<GatewayAccount>()
   const [busy, setBusy] = React.useState(false)
+  const signinParam = React.useMemo(() => new URLSearchParams(location.search).get("signin"), [])
   const [error, setError] = React.useState(() => {
-    const result = new URLSearchParams(location.search).get("signin")
-    if (result === "cancelled") return "Sign-in cancelled."
-    return result === "failed" ? "Sign-in failed. Please try again." : ""
+    if (signinParam === "cancelled") return "Sign-in cancelled."
+    return signinParam === "failed" ? "Sign-in failed. Please try again." : ""
   })
 
   React.useEffect(() => {
-    const signIn = () => setStatus("login")
+    let cancelled = false
+    let activeMode: "litellm" | "oidc" | undefined
+    let redirecting = false
+    const skipAutoOidc = signinParam === "cancelled" || signinParam === "failed" || signinParam === "signed_out"
+    const signIn = () => { if (!cancelled) setStatus("login") }
+    const startOidc = async () => {
+      if (cancelled || redirecting) return
+      redirecting = true
+      setBusy(true)
+      try {
+        const { url } = await api.startOidcLogin()
+        if (!cancelled) location.assign(url)
+      } catch {
+        redirecting = false
+        if (cancelled) return
+        setError("Could not reach your identity provider. Please try again.")
+        setBusy(false)
+        setStatus("login")
+      }
+    }
+    const onSessionEnded = () => {
+      if (activeMode === "oidc") return void startOidc()
+      signIn()
+    }
     async function load() {
       const { mode } = await api.authConfig()
-      if (mode === "litellm") {
-        window.addEventListener("moyai-session-ended", signIn)
+      if (cancelled) return
+      if (mode === "litellm" || mode === "oidc") {
+        activeMode = mode
+        setAuthMode(mode)
+        window.addEventListener("moyai-session-ended", onSessionEnded)
         const response = await fetch("/api/me")
-        if (response.status === 401) return signIn()
+        if (cancelled) return
+        if (response.status === 401) {
+          if (mode === "oidc" && !skipAutoOidc) return startOidc()
+          return signIn()
+        }
         if (!response.ok) throw new Error()
-        setAccount((await response.json()).user)
+        const { user } = await response.json()
+        if (cancelled) return
+        setAccount(user)
       }
       setStatus("ready")
     }
-    void load().catch(() => setStatus("error"))
-    return () => window.removeEventListener("moyai-session-ended", signIn)
-  }, [])
+    void load().catch(() => { if (!cancelled) setStatus("error") })
+    return () => {
+      cancelled = true
+      window.removeEventListener("moyai-session-ended", onSessionEnded)
+    }
+  }, [signinParam])
 
   async function begin() {
     setBusy(true)
     try {
-      const { url } = await api.startGatewayLogin()
+      const { url } = authMode === "oidc" ? await api.startOidcLogin() : await api.startGatewayLogin()
       location.assign(url)
     } catch {
-      setError("Could not reach LiteLLM Gateway. Please try again.")
+      setError(authMode === "oidc"
+        ? "Could not reach your identity provider. Please try again."
+        : "Could not reach LiteLLM Gateway. Please try again.")
       setBusy(false)
     }
   }
 
   if (status === "ready") return children(account)
   if (status === "loading") return <main className="center" aria-busy="true"><MoyaiBrand /></main>
+  const isOidc = authMode === "oidc"
   return (
     <main className="center">
       <div className="login">
@@ -57,9 +96,15 @@ export function GatewaySignIn({ children }: { children: (account?: GatewayAccoun
           <Button onClick={() => location.reload()}>Try again</Button>
         </> : <>
           <h1>Sign in to Moyai</h1>
-          <p className="muted">Use your team’s models and tools through LiteLLM Gateway.</p>
+          <p className="muted">
+            {isOidc
+              ? "Sign in with your organization’s identity provider."
+              : "Use your team’s models and tools through LiteLLM Gateway."}
+          </p>
           {error && <p role="alert">{error}</p>}
-          <Button onClick={begin} disabled={busy}>{busy ? "Connecting…" : "Sign in with LiteLLM Gateway"}</Button>
+          <Button onClick={begin} disabled={busy}>
+            {busy ? "Connecting…" : isOidc ? "Sign in with SSO" : "Sign in with LiteLLM Gateway"}
+          </Button>
         </>}
       </div>
     </main>
