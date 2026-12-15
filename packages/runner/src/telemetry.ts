@@ -190,6 +190,7 @@ export function registerRunnerHttpTelemetry(
 ): void {
   const ignored = new Set(options.ignoredPaths ?? ["/health", "/activity"])
   const spans = new WeakMap<FastifyRequest, Span>()
+  const ended = new WeakSet<FastifyRequest>()
 
   const startHttpSpan = (
     request: FastifyRequest,
@@ -220,6 +221,7 @@ export function registerRunnerHttpTelemetry(
       const pending = spans.get(request)
       if (pending) {
         spans.delete(request)
+        ended.add(request)
         if (reply.raw.statusCode) {
           pending.setAttribute("http.response.status_code", reply.raw.statusCode)
         }
@@ -246,7 +248,7 @@ export function registerRunnerHttpTelemetry(
   if (options.resolveBodyTraceContext) {
     app.addHook("preHandler", (request, reply, done) => {
       const path = request.url.split("?")[0]
-      if (ignored.has(path) || spans.has(request)) {
+      if (ignored.has(path) || spans.has(request) || ended.has(request)) {
         done()
         return
       }
@@ -258,7 +260,7 @@ export function registerRunnerHttpTelemetry(
 
   app.addHook("onError", (request, reply, error, done) => {
     const path = request.url.split("?")[0]
-    if (ignored.has(path)) {
+    if (ignored.has(path) || ended.has(request)) {
       done()
       return
     }
@@ -271,12 +273,13 @@ export function registerRunnerHttpTelemetry(
 
   app.addHook("onResponse", (request, reply, done) => {
     const path = request.url.split("?")[0]
-    if (ignored.has(path)) {
+    if (ignored.has(path) || ended.has(request)) {
       done()
       return
     }
     const span = spans.get(request) ?? startHttpSpan(request, reply).span
     spans.delete(request)
+    ended.add(request)
     span.setAttribute("http.response.status_code", reply.statusCode)
     if (reply.statusCode >= 500) {
       span.setStatus({ code: SpanStatusCode.ERROR, message: `HTTP ${reply.statusCode}` })
