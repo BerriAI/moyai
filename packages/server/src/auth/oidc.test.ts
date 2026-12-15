@@ -216,7 +216,10 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
         const body = init?.body as URLSearchParams
         const nowSec = Math.floor(now / 1000)
         if (body.get("grant_type") === "authorization_code") {
-          assert.equal(body.get("client_secret"), "test-client-value")
+          const headers = new Headers(init?.headers)
+          const expectedBasic = `Basic ${Buffer.from("moyai-web-client:test-client-value").toString("base64")}`
+          assert.equal(headers.get("authorization"), expectedBasic)
+          assert.equal(body.get("client_secret"), null)
           accessJwt1 = signJwt(key, {
             iss: idpIssuer, sub: "oidc-user-1", aud: "litellm-gateway",
             iat: nowSec, exp: nowSec + 600, groups: ["all-staff", "eng-platform"],
@@ -632,5 +635,87 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     refreshAccessSub = "bob@example.test"
     now += 550_000
     await assert.rejects(gateway.listModels(user.id), SignInRequired)
+  })
+
+  it("supports distinct access_token issuer, ID-token-only groups, client_secret_post, and non-refreshable tokens until expiry", async (t) => {
+    const key = makeKeyPair("ES256", "ec-interop")
+    const accessIssuer = "https://sts.windows.net/tenant-1"
+    let now = Date.now()
+    t.mock.method(Date, "now", () => now)
+
+    let expectedNonce = ""
+    let refreshMode: "ok" | "wrong-iss" | "no-refresh" = "ok"
+    const tokenAuthMethods: string[] = ["client_secret_post"]
+    t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+      if (url === `${idpIssuer}/.well-known/openid-configuration`) {
+        return Response.json({ ...discoveryDoc(), token_endpoint_auth_methods_supported: tokenAuthMethods })
+      }
+      if (url === `${idpIssuer}/oauth2/jwks`) return Response.json({ keys: [key.jwk] })
+      if (url === `${idpIssuer}/oauth2/token`) {
+        const body = init?.body as URLSearchParams
+        const headers = new Headers(init?.headers)
+        assert.equal(headers.get("authorization"), null)
+        assert.equal(body.get("client_secret"), "test-client-value")
+        const nowSec = Math.floor(now / 1000)
+        if (body.get("grant_type") === "authorization_code") {
+          return Response.json({
+            id_token: signJwt(key, baseClaims(expectedNonce, nowSec, { sub: "entra-user", groups: ["team-entra"] })),
+            access_token: signJwt(key, {
+              iss: `${accessIssuer}/`, sub: "entra-access-sub", aud: "litellm-gateway",
+              iat: nowSec, exp: nowSec + 600,
+            }),
+            ...(refreshMode === "no-refresh" ? {} : { refresh_token: "entra-refresh-1" }),
+          })
+        }
+        return Response.json({
+          access_token: signJwt(key, {
+            iss: refreshMode === "wrong-iss" ? "https://sts.windows.net/other-tenant/" : `${accessIssuer}/`,
+            sub: "entra-access-sub",
+            aud: "litellm-gateway",
+            iat: nowSec,
+            exp: nowSec + 600,
+          }),
+          refresh_token: "entra-refresh-2",
+        })
+      }
+      if (new URL(url).origin === gatewayUrl) {
+        return Response.json({ data: [{ id: "claude-opus-4-6", owned_by: "anthropic" }] })
+      }
+      throw new Error(`Unexpected fetch: ${url}`)
+    })
+
+    const login = new OidcLogin(oidcWithGatewayConfig, new MemoryStore())
+    const gateway = new LiteLLMGateway(oidcWithGatewayConfig, login)
+
+    // 1. Login succeeds when access_token has a different issuer and omits groups (groups only in id_token).
+    const flow1 = await login.begin()
+    expectedNonce = new URL(flow1.url).searchParams.get("nonce")!
+    const session1 = await login.finish(flow1.flow, new URL(flow1.url).searchParams.get("state"), "code-entra-1")
+    const user1 = await login.identify(session1)
+    assert.equal(user1.teamId, "team-entra")
+
+    // 2. Refresh without id_token and without groups in access_token keeps saved teamId.
+    now += 550_000
+    const models = await gateway.listModels(user1.id)
+    assert.deepEqual(models.map((m) => m.id), ["claude-opus-4-6"])
+
+    // 3. Refresh that changes access_token issuer is rejected.
+    refreshMode = "wrong-iss"
+    now += 550_000
+    await assert.rejects(gateway.listModels(user1.id), SignInRequired)
+
+    // 4. Without a refresh_token, the bearer remains usable past renewAt until its actual expiry.
+    refreshMode = "no-refresh"
+    const flow2 = await login.begin()
+    expectedNonce = new URL(flow2.url).searchParams.get("nonce")!
+    const session2 = await login.finish(flow2.flow, new URL(flow2.url).searchParams.get("state"), "code-entra-2")
+    const user2 = await login.identify(session2)
+
+    now += 570_000 // Within the final 30s (past standard 60s renewAt window), still unexpired.
+    const stillValid = await gateway.listModels(user2.id)
+    assert.deepEqual(stillValid.map((m) => m.id), ["claude-opus-4-6"])
+
+    now += 40_000 // Past actual 600s expiry.
+    await assert.rejects(gateway.listModels(user2.id), SignInRequired)
   })
 })

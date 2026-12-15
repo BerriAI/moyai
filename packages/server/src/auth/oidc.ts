@@ -28,6 +28,8 @@ const OidcDiscoverySchema = z.object({
   jwks_uri: z.string(),
   revocation_endpoint: z.string().optional(),
   code_challenge_methods_supported: z.array(z.string()).optional(),
+  token_endpoint_auth_methods_supported: z.array(z.string()).optional(),
+  revocation_endpoint_auth_methods_supported: z.array(z.string()).optional(),
 })
 
 const OidcTokenResponseSchema = z.object({
@@ -48,6 +50,8 @@ interface OidcDiscovery {
   tokenEndpoint: string
   jwksUri: string
   revocationEndpoint?: string
+  tokenEndpointAuthMethods?: string[]
+  revocationEndpointAuthMethods?: string[]
 }
 
 interface OidcFlow {
@@ -67,6 +71,8 @@ interface OidcGrant {
   user: AuthUser
   sub: string
   accessSub?: string | null
+  accessIss?: string | null
+  accessHasTeamClaim?: boolean
   revision: string
   expires: number
   tokens: OidcTokenState | null
@@ -243,6 +249,8 @@ export class OidcLogin implements DelegatedGatewayLogin {
       revocationEndpoint: parsed.revocation_endpoint
         ? signInEndpoint(parsed.revocation_endpoint, "OIDC revocation_endpoint")
         : undefined,
+      tokenEndpointAuthMethods: parsed.token_endpoint_auth_methods_supported,
+      revocationEndpointAuthMethods: parsed.revocation_endpoint_auth_methods_supported,
     }
     this.cachedDiscovery = { metadata, until: Date.now() + DISCOVERY_TTL_MS }
     return metadata
@@ -265,7 +273,11 @@ export class OidcLogin implements DelegatedGatewayLogin {
     return parsed.keys
   }
 
-  private async verifyJwtClaims(token: string, jwksUri: string): Promise<Record<string, unknown>> {
+  private async verifyJwtClaims(
+    token: string,
+    jwksUri: string,
+    expectedIssuer: string | null = this.issuer,
+  ): Promise<Record<string, unknown>> {
     if (!isJwtShape(token)) {
       throw new SignInRequired("Invalid OIDC token.")
     }
@@ -310,7 +322,10 @@ export class OidcLogin implements DelegatedGatewayLogin {
     if (!verified) throw new SignInRequired("OIDC token signature verification failed.")
 
     const claims = decodeJwtPart<Record<string, unknown>>(rawPayload)
-    if (typeof claims.iss !== "string" || stripTrailingSlashes(claims.iss) !== this.issuer) {
+    if (typeof claims.iss !== "string" || !claims.iss.trim()) {
+      throw new SignInRequired("OIDC token missing issuer.")
+    }
+    if (expectedIssuer !== null && stripTrailingSlashes(claims.iss) !== expectedIssuer) {
       throw new SignInRequired("OIDC token issuer mismatch.")
     }
     if (typeof claims.sub !== "string" || !claims.sub.trim() || claims.sub.length > 255) {
@@ -379,21 +394,42 @@ export class OidcLogin implements DelegatedGatewayLogin {
         : fallbackIdTokenExpSec !== null
           ? fallbackIdTokenExpSec * 1000
           : now + 300_000
+    const refreshToken = tokenRes.refresh_token ?? existingTokens?.refreshToken ?? null
     return {
       bearerToken,
-      refreshToken: tokenRes.refresh_token ?? existingTokens?.refreshToken ?? null,
-      renewAt: reusedExisting ? expiresAtMs : computeRenewAt(now, expiresAtMs),
+      refreshToken,
+      renewAt: reusedExisting || !refreshToken ? expiresAtMs : computeRenewAt(now, expiresAtMs),
     }
   }
 
-  private async requestIdpToken(tokenEndpoint: string, params: Record<string, string>) {
-    const body = new URLSearchParams({ ...params, client_id: this.clientId })
-    if (this.clientSecret) body.set("client_secret", this.clientSecret)
-    const response = await fetch(tokenEndpoint, {
+  private clientAuth(
+    params: Record<string, string>,
+    supportedMethods?: string[],
+  ): { headers: Record<string, string>; body: URLSearchParams } {
+    const headers: Record<string, string> = { "content-type": "application/x-www-form-urlencoded" }
+    const body = new URLSearchParams(params)
+    if (!this.clientSecret) {
+      body.set("client_id", this.clientId)
+      return { headers, body }
+    }
+    const useBasic = !supportedMethods || supportedMethods.includes("client_secret_basic")
+    if (useBasic) {
+      const credentials = `${encodeURIComponent(this.clientId)}:${encodeURIComponent(this.clientSecret)}`
+      headers.authorization = `Basic ${Buffer.from(credentials).toString("base64")}`
+    } else {
+      body.set("client_id", this.clientId)
+      body.set("client_secret", this.clientSecret)
+    }
+    return { headers, body }
+  }
+
+  private async requestIdpToken(metadata: OidcDiscovery, params: Record<string, string>) {
+    const { headers, body } = this.clientAuth(params, metadata.tokenEndpointAuthMethods)
+    const response = await fetch(metadata.tokenEndpoint, {
       method: "POST",
       redirect: "error",
       signal: AbortSignal.timeout(15000),
-      headers: { "content-type": "application/x-www-form-urlencoded" },
+      headers,
       body,
     })
     if (!response.ok) {
@@ -439,7 +475,7 @@ export class OidcLogin implements DelegatedGatewayLogin {
       throw new SignInRequired("Sign in with your organization identity provider again.")
     }
     const metadata = await this.discovery()
-    const tokenRes = await this.requestIdpToken(metadata.tokenEndpoint, {
+    const tokenRes = await this.requestIdpToken(metadata, {
       grant_type: "authorization_code",
       code,
       redirect_uri: this.callback,
@@ -457,15 +493,21 @@ export class OidcLogin implements DelegatedGatewayLogin {
     }
     const revision = random()
     let accessSub: string | null = null
+    let accessIss: string | null = null
+    let accessHasTeamClaim = false
     if (this.hasGatewayExchange && tokenRes.access_token && isJwtShape(tokenRes.access_token)) {
-      const accessClaims = await this.verifyJwtClaims(tokenRes.access_token, metadata.jwksUri)
+      const accessClaims = await this.verifyJwtClaims(tokenRes.access_token, metadata.jwksUri, null)
       accessSub = (accessClaims.sub as string).trim()
+      accessIss = stripTrailingSlashes(accessClaims.iss as string)
+      accessHasTeamClaim = this.teamClaim in accessClaims
     }
     const tokens = this.hasGatewayExchange ? this.buildTokenState(tokenRes, verified.exp) : null
     const grant: OidcGrant = {
       user,
       sub: verified.sub,
       accessSub,
+      accessIss,
+      accessHasTeamClaim,
       revision,
       expires: Date.now() + SESSION_SECONDS * 1000,
       tokens,
@@ -504,7 +546,7 @@ export class OidcLogin implements DelegatedGatewayLogin {
       if (!saved.tokens.refreshToken) return null
       try {
         const metadata = await this.discovery()
-        const tokenRes = await this.requestIdpToken(metadata.tokenEndpoint, {
+        const tokenRes = await this.requestIdpToken(metadata, {
           grant_type: "refresh_token",
           refresh_token: saved.tokens.refreshToken,
         })
@@ -517,12 +559,13 @@ export class OidcLogin implements DelegatedGatewayLogin {
           idExp = verified.exp
         }
         if (tokenRes.access_token && isJwtShape(tokenRes.access_token)) {
-          const accessClaims = await this.verifyJwtClaims(tokenRes.access_token, metadata.jwksUri)
+          const expectedAccessIss = saved.accessIss ?? this.issuer
+          const accessClaims = await this.verifyJwtClaims(tokenRes.access_token, metadata.jwksUri, expectedAccessIss)
           const expectedAccessSub = saved.accessSub ?? saved.sub
           if ((accessClaims.sub as string).trim() !== expectedAccessSub) {
             return null
           }
-          if (!tokenRes.id_token || this.teamClaim in accessClaims) {
+          if (this.teamClaim in accessClaims || saved.accessHasTeamClaim) {
             if (extractTeamClaim(accessClaims, this.teamClaim) !== saved.user.teamId) {
               return null
             }
@@ -567,13 +610,15 @@ export class OidcLogin implements DelegatedGatewayLogin {
     try {
       const metadata = await this.discovery()
       if (!metadata.revocationEndpoint) return
-      const body = new URLSearchParams({ token: grant.tokens.refreshToken, client_id: this.clientId })
-      if (this.clientSecret) body.set("client_secret", this.clientSecret)
+      const { headers, body } = this.clientAuth(
+        { token: grant.tokens.refreshToken },
+        metadata.revocationEndpointAuthMethods ?? metadata.tokenEndpointAuthMethods,
+      )
       await fetch(metadata.revocationEndpoint, {
         method: "POST",
         redirect: "error",
         signal: AbortSignal.timeout(4000),
-        headers: { "content-type": "application/x-www-form-urlencoded" },
+        headers,
         body,
       }).catch(() => {})
     } catch {
