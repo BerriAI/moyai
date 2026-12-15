@@ -101,6 +101,7 @@ export class WorkspaceMessages {
   private readonly publicUrl: string
   private readonly defaultModel: string
   private readonly watching = new Set<string>()
+  private readonly followUpAdmissions = new Map<string, Promise<void>>()
 
   constructor(
     private readonly channel: { id: string; name: string },
@@ -305,6 +306,7 @@ export class WorkspaceMessages {
     const instruction = "Send me `link` in a direct message to connect your Moyai account."
     const threadStartKey = `${this.channel.id}:starting:${installation}:${sender.id}:${context.conversation.id}`
     let claim: string | undefined
+    let releaseAdmission: (() => void) | undefined
     const release = async () => {
       if (!claim) return
       const id = claim
@@ -313,6 +315,21 @@ export class WorkspaceMessages {
     }
     try {
       if (context.followUpOnly) {
+        const preceding = this.followUpAdmissions.get(threadStartKey)
+        let resolveAdmission!: () => void
+        const admission = new Promise<void>(resolve => {
+          resolveAdmission = resolve
+        })
+        this.followUpAdmissions.set(threadStartKey, admission)
+        releaseAdmission = () => {
+          resolveAdmission()
+          if (this.followUpAdmissions.get(threadStartKey) === admission) {
+            this.followUpAdmissions.delete(threadStartKey)
+          }
+          releaseAdmission = undefined
+        }
+        await preceding
+        if (preceding && (signal.aborted || await context.isCurrentInstallation?.() === false)) return
         await this.waitForThreadStart(threadStartKey, signal)
         if (signal.aborted) return
       } else if (!direct && prompt) {
@@ -368,6 +385,7 @@ export class WorkspaceMessages {
           session = current
         }
       }
+      releaseAdmission?.()
       await release()
       const { run, deduplicated } = started
       if (deduplicated) return
@@ -422,6 +440,7 @@ export class WorkspaceMessages {
       if (error instanceof SessionBusy) return error.message
       if (!signal.aborted) return "I couldn’t finish this task. Check the session in Moyai."
     } finally {
+      releaseAdmission?.()
       await release()
     }
   }

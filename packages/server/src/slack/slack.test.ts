@@ -619,7 +619,7 @@ test("a different Slack replica waits for the starting mention before routing a 
   }
 })
 
-test("a Slack follow-up that arrives during startup waits for the unfinished first turn", async t => {
+test("a Slack follow-up that waits for the unfinished first turn is admitted before a newer reply", async t => {
   let enteredStart!: () => void
   let admit!: () => void
   let sawClaim!: () => void
@@ -660,10 +660,14 @@ test("a Slack follow-up that arrives during startup waits for the unfinished fir
     await Promise.race([busy, followUp.then(() => assert.fail("The follow-up did not wait for turn admission"))])
     assert.deepEqual(starts.map(turn => turn.prompt), ["start"])
     firstTurnUnfinished = false
-    await Promise.all([mention, followUp])
-    assert.deepEqual(starts.map(turn => turn.prompt), ["start", "continue"])
-    assert.equal(starts[0].sessionId, starts[1].sessionId)
-    assert.deepEqual(delivered.slice(-2).map(({ target, text }) => [target.threadTs, text]), [[root, "answer"], [root, "answer"]])
+    const newerReply = workspace.handleEvent(slackEvent("newer", "channel", "U2", {
+      type: "message", threadTs: root, ts: "1700.102",
+    }))
+    await Promise.all([mention, followUp, newerReply])
+    assert.deepEqual(starts.map(turn => turn.prompt), ["start", "continue", "newer"])
+    assert.ok(starts.every(turn => turn.sessionId === starts[0].sessionId))
+    assert.deepEqual(delivered.slice(-3).map(({ target, text }) => [target.threadTs, text]),
+      [[root, "answer"], [root, "answer"], [root, "answer"]])
   } finally {
     admit()
     await workspace.close()
