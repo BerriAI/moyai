@@ -164,26 +164,47 @@ export class PostgresStore implements Store {
   }
 
   async hasUnfinishedRun(sessionId: string) {
+    await this.recoverAbandonedRuns(sessionId)
     const result = await this.db.execute(sql`SELECT 1 FROM runs WHERE session_id = ${sessionId} AND finished_at IS NULL LIMIT 1`)
     return result.rows.length > 0
   }
 
-  async recoverAbandonedRuns() {
+  async touchSession(sessionId: string) {
+    await this.db.execute(sql`UPDATE sessions SET updated_at = now() WHERE id = ${sessionId}`)
+  }
+
+  async recoverAbandonedRuns(sessionId?: string) {
     await this.db.transaction(async tx => {
-      const abandoned = await tx.execute(sql`
-        UPDATE runs
-        SET status = 'failed',
-            error = COALESCE(error, 'Interrupted by server restart'),
-            finished_at = now()
-        WHERE finished_at IS NULL
-        RETURNING session_id
-      `)
+      const abandoned = sessionId
+        ? await tx.execute(sql`
+            UPDATE runs r
+            SET status = 'failed',
+                error = COALESCE(r.error, 'Interrupted by server restart'),
+                finished_at = now()
+            FROM sessions s
+            WHERE r.session_id = s.id
+              AND r.session_id = ${sessionId}
+              AND r.finished_at IS NULL
+              AND s.updated_at < now() - interval '2 minutes'
+            RETURNING r.session_id
+          `)
+        : await tx.execute(sql`
+            UPDATE runs r
+            SET status = 'failed',
+                error = COALESCE(r.error, 'Interrupted by server restart'),
+                finished_at = now()
+            FROM sessions s
+            WHERE r.session_id = s.id
+              AND r.finished_at IS NULL
+              AND s.updated_at < now() - interval '2 minutes'
+            RETURNING r.session_id
+          `)
       const sessionIds = [...new Set(abandoned.rows.map(row => String(row.session_id)))]
-      for (const sessionId of sessionIds) {
+      for (const id of sessionIds) {
         await tx.execute(sql`
           UPDATE sessions
           SET status = 'failed', updated_at = now()
-          WHERE id = ${sessionId} AND status IN ('queued', 'starting', 'running')
+          WHERE id = ${id} AND status IN ('queued', 'starting', 'running')
         `)
       }
     })

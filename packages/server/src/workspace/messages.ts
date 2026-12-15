@@ -176,7 +176,9 @@ export class WorkspaceMessages {
           )
           if (signal.aborted) return
           if (answer && await this.canDeliver(installation, entry.senderId, entry.userId, entry.revision)) {
-            await deliver(entry, answer)
+            if (await this.store.recordWebhookDelivery(`${installation}:reply:${entry.runId}`, this.channel.id)) {
+              await deliver(entry, answer)
+            }
           }
           await this.clearPending(installation, entry.runId)
         } catch (error) {
@@ -249,7 +251,9 @@ export class WorkspaceMessages {
       if (signal.aborted) return
       const allowed = await this.canDeliver(installation, sender.id, userId, revision)
       await this.clearPending(installation, run.id)
-      if (allowed) return answer
+      if (allowed && answer && await this.store.recordWebhookDelivery(`${installation}:reply:${run.id}`, this.channel.id)) {
+        return answer
+      }
     } catch (error) {
       if (error instanceof SignInRequired) return instruction
       if (error instanceof SessionBusy) return error.message
