@@ -1,5 +1,5 @@
 import type { AttributionHeaders, GatewayMcpServer } from "@moyai/shared"
-import { SignInRequired, type GatewayLogin } from "./login.js"
+import { SignInRequired, type DelegatedGatewayLogin } from "./login.js"
 import { stripTrailingSlashes } from "./url.js"
 import type { AppConfig } from "../config.js"
 
@@ -10,7 +10,7 @@ export interface ModelEntry {
 }
 
 export class LiteLLMGateway {
-  constructor(private readonly config: AppConfig, readonly login?: GatewayLogin) {
+  constructor(private readonly config: AppConfig, readonly login?: DelegatedGatewayLogin) {
     if (config.authMode === "litellm" && !login) throw new SignInRequired()
   }
 

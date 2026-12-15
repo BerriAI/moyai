@@ -9,7 +9,7 @@ packages/
   shared/   # Zod schemas, ACP/runner protocol, harness & blueprint catalogs
   runner/   # In-sandbox TypeScript ACP v1 runner, activity probe, workspace checkpointing
   server/   # Fastify API, Temporal session worker, Drizzle/Postgres, OpenSandbox SDK, LiteLLM, OTel
-  web/      # Preserved Moyai React 19 / Vite / Tailwind / shadcn UI
+  web/      # Moyai React 19 / Vite / Tailwind / shadcn UI
 charts/
   moyai/    # Portable Kubernetes (default) and Fast Sandbox (Firecracker KVM) Helm chart
 ```
@@ -46,7 +46,6 @@ npm run dev:web   # Vite dev server with /api proxy on http://127.0.0.1:5173
 
 For single-process development, `MOYAI_TEMPORAL_ENABLED=false npm run dev` runs turns in process and uses memory when `DATABASE_URL` is unset. In this mode a server restart can strand a turn.
 
-<<<<<<< HEAD
 ### Bot chats and automations
 
 Open **Bots → Chat** to resume your private conversation with a bot. Moyai keeps one chat per user and bot. The ACP harness owns the conversation and resumes its native session. Bot instructions apply on each turn.
@@ -160,6 +159,22 @@ Use Moyai with PostgreSQL and a public HTTPS `MOYAI_PUBLIC_URL`. An admin can op
 Save the app's **Client ID**, **Client Secret**, and **Signing Secret** in Moyai (which enables `POST /hooks/slack/events` to answer Slack's `url_verification` challenge), then click **Add to Slack** to install the bot via Slack OAuth v2. Moyai stores the encrypted credentials and bot token in PostgreSQL, automatically refreshes rotated OAuth tokens when `refresh_token` is issued, and verifies `X-Slack-Signature` on every incoming event. **Disconnect** removes the encrypted credentials and stops delivery.
 
 Send `link` in a DM to the bot, then paste the five-minute code into **Integrations → Link Slack**. Mentions and DMs run as your linked Moyai user and team. Mention the bot again in the same thread to continue. When LiteLLM sign-in is enabled, you can also opt in to personal Gateway MCP tools for DMs and review approvals in Moyai (link again after signing in with a new Gateway session). Send `unlink` in a DM to remove the link.
+
+## Sign in with OIDC
+
+Set `MOYAI_AUTH_MODE=oidc` with your organization's OIDC issuer and client ID. Moyai discovers endpoints from `/.well-known/openid-configuration`, authenticates users with Authorization Code + S256 PKCE + `nonce`, and verifies ID tokens against `jwks_uri`.
+
+```sh
+MOYAI_AUTH_MODE=oidc
+MOYAI_OIDC_ISSUER=https://idp.example.com
+MOYAI_OIDC_CLIENT_ID=moyai-web
+MOYAI_OIDC_CLIENT_SECRET=...   # Optional for public PKCE clients
+LITELLM_API_URL=https://gateway.example.com   # Optional: forward the IdP JWT directly to LiteLLM
+```
+
+Register `${MOYAI_PUBLIC_URL}/auth/oidc/callback` as a redirect URI with your identity provider and set a random `MOYAI_SESSION_SECRET` (at least 32 characters). When `LITELLM_API_URL` is configured, Moyai forwards the user's IdP-issued JWT directly to LiteLLM (`Authorization: Bearer <jwt>`) through `/api/internal/gateway/*`, renews it with the OIDC `refresh_token`, and reads the team ID from the configured group claim (`MOYAI_OIDC_TEAM_CLAIM`, default `groups`). Optional settings: `MOYAI_OIDC_SCOPES` (default `openid profile email offline_access`) and `MOYAI_OIDC_AUDIENCE`.
+
+In Helm, set `auth.mode=oidc`, `auth.oidcIssuer`, `auth.oidcClientId`, `auth.sessionSecretExistingSecret`, and optionally `auth.oidcClientSecretExistingSecret`, `auth.oidcTeamClaim`, `auth.oidcScopes`, `auth.oidcAudience`, and `gateway.apiBase`.
 
 ## GitHub organization access
 

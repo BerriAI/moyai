@@ -15,7 +15,8 @@ import { createCheckpointStorage, type CheckpointStorage } from "./runtime/stora
 import { checkpointSecret, verifyCheckpointSignature } from "./runtime/checkpoint-auth.js"
 import { createSandboxProvider, type SandboxProvider } from "./runtime/opensandbox.js"
 import { SessionOrchestrator } from "./runtime/lifecycle.js"
-import { GatewayLogin } from "./gateway/login.js"
+import { GatewayLogin, type DelegatedGatewayLogin, type SessionLogin } from "./gateway/login.js"
+import { OidcLogin } from "./auth/oidc.js"
 import { registerGatewayRelay } from "./routes/gateway-relay.js"
 import { LiteLLMGateway } from "./gateway/litellm.js"
 import { registerAuthRoutes } from "./routes/auth.js"
@@ -56,7 +57,17 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
 
   const store =
     deps.store ?? (config.databaseUrl ? new PostgresStore(config.databaseUrl) : new MemoryStore())
-  const login = config.authMode === "litellm" ? new GatewayLogin(config, store) : undefined
+  let sessionLogin: SessionLogin | undefined
+  let gatewayLogin: DelegatedGatewayLogin | undefined
+  if (config.authMode === "litellm") {
+    const litellmLogin = new GatewayLogin(config, store)
+    sessionLogin = litellmLogin
+    gatewayLogin = litellmLogin
+  } else if (config.authMode === "oidc") {
+    const oidcLogin = new OidcLogin(config, store)
+    sessionLogin = oidcLogin
+    if (oidcLogin.hasGatewayExchange) gatewayLogin = oidcLogin
+  }
   await store.init()
 
   const storage = deps.storage ?? createCheckpointStorage(config)
@@ -64,7 +75,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     ? store.countBoundSandboxes()
     : (await store.listSessions()).filter(session => session.sandboxId).length
   const sandboxes = deps.sandboxes ?? createSandboxProvider(config, countBound)
-  const gateway = new LiteLLMGateway(config, login)
+  const gateway = new LiteLLMGateway(config, gatewayLogin)
   const github = deps.github ?? new GitHubAccess(config)
   const orchestrator = new SessionOrchestrator(config, store, sandboxes, storage, gateway, github)
   const scheduler = new AutomationScheduler(store, orchestrator, config.temporalEnabled)
@@ -78,9 +89,9 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const app = Fastify({ logger: false })
   await app.register(fastifyRateLimit, { max: 600, timeWindow: "1 minute" })
   await app.register(fastifyCookie)
-  await app.register(fastifyCors, { origin: config.authMode === "proxy" || login ? applicationOrigin(config) : true, credentials: true })
+  await app.register(fastifyCors, { origin: config.authMode === "proxy" || sessionLogin ? applicationOrigin(config) : true, credentials: true })
   registerProxyOriginProtection(app, config)
-  registerProxyApiAuthentication(app, config, login)
+  registerProxyApiAuthentication(app, config, sessionLogin)
 
   app.setErrorHandler((err, _req, reply) => {
     if (err instanceof ZodError) {
@@ -91,8 +102,8 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     return reply.status(status).send({ error: message })
   })
 
-  registerAuthRoutes(app, config, login)
-  if (login) registerGatewayRelay(app, login, store, gateway)
+  registerAuthRoutes(app, config, sessionLogin)
+  if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
   registerSessionRoutes(app, config, store, orchestrator)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config)
   registerBotRoutes(app, config, store, orchestrator)

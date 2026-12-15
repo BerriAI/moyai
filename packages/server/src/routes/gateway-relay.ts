@@ -2,7 +2,7 @@ import { Readable } from "node:stream"
 import type { FastifyInstance } from "fastify"
 import type { Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
-import type { GatewayLogin, LoginRef } from "../gateway/login.js"
+import type { DelegatedGatewayLogin, LoginRef } from "../gateway/login.js"
 
 interface RunAccess extends LoginRef {
   runId: string
@@ -12,7 +12,7 @@ interface RunAccess extends LoginRef {
 
 // Rebuild gateway authentication and attribution for the live run. Neither
 // model adapters nor MCP clients choose the upstream URL or identity.
-export function registerGatewayRelay(app: FastifyInstance, login: GatewayLogin, store: Store, gateway: LiteLLMGateway) {
+export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatewayLogin, store: Store, gateway: LiteLLMGateway) {
   // Stream replies on the originating POST. A standalone notification stream
   // could outlive the turn and its authorization.
   app.get("/api/internal/gateway/mcp", async (_request, reply) =>
