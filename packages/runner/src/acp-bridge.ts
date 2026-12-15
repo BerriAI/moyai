@@ -24,7 +24,7 @@ function stripTrailingSlashes(value: string): string {
   return out
 }
 
-function assertHttpUrl(raw: string): URL {
+function assertHttpUrl(raw: string, options?: { allowlist?: boolean }): URL {
   const parsed = new URL(raw)
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error(`Unsupported URL protocol: ${parsed.protocol}`)
@@ -38,11 +38,13 @@ function assertHttpUrl(raw: string): URL {
   ) {
     throw new Error(`Disallowed gateway host: ${parsed.hostname}`)
   }
-  const allowlist = process.env.MOYAI_ALLOWED_GATEWAY_HOSTS?.split(",")
-    .map((h) => h.trim().toLowerCase())
-    .filter(Boolean)
-  if (allowlist && allowlist.length > 0 && !allowlist.includes(host)) {
-    throw new Error(`Gateway host '${parsed.hostname}' is not in MOYAI_ALLOWED_GATEWAY_HOSTS`)
+  if (options?.allowlist !== false) {
+    const allowlist = process.env.MOYAI_ALLOWED_GATEWAY_HOSTS?.split(",")
+      .map((h) => h.trim().toLowerCase())
+      .filter(Boolean)
+    if (allowlist && allowlist.length > 0 && !allowlist.includes(host)) {
+      throw new Error(`Gateway host '${parsed.hostname}' is not in MOYAI_ALLOWED_GATEWAY_HOSTS`)
+    }
   }
   return parsed
 }
@@ -60,6 +62,31 @@ export function gatewayMcpServers(
     url: new URL("mcp", base).href,
     headers: [{ name: "Authorization", value: `Bearer ${req.gatewayMcpToken}` }],
   }]
+}
+
+export function turnMcpServers(
+  req: Pick<RunnerTurnRequest, "gatewayMcpToken" | "gatewayBaseUrl" | "delegation" | "hindsight">,
+  capabilities?: AgentCapabilities,
+): McpServer[] {
+  const mcpServers = gatewayMcpServers(req, capabilities)
+  if (!capabilities?.mcpCapabilities?.http) return mcpServers
+  if (req.delegation) {
+    const parsed = assertHttpUrl(req.delegation.url, { allowlist: false })
+    if (!parsed.pathname.includes("/api/internal/delegation/")) {
+      throw new Error(`Invalid delegation MCP path: ${parsed.pathname}`)
+    }
+    mcpServers.push({
+      name: "moyai", type: "http", url: parsed.href,
+      headers: [{ name: "Authorization", value: `Bearer ${req.delegation.token}` }],
+    })
+  }
+  if (req.hindsight) {
+    mcpServers.push({
+      name: "hindsight", type: "http", url: assertHttpUrl(req.hindsight.url).href,
+      headers: [{ name: "Authorization", value: `Bearer ${req.hindsight.token}` }],
+    })
+  }
+  return mcpServers
 }
 
 export type ApprovalResolver = (decision: { approved: boolean; reason?: string }) => void
@@ -231,16 +258,7 @@ export class AcpBridge {
               })
             }
           }
-          const mcpServers = gatewayMcpServers(req, caps)
-          if (caps?.mcpCapabilities?.http) {
-            for (const [name, endpoint] of Object.entries({ moyai: req.delegation, hindsight: req.hindsight })) {
-              if (!endpoint) continue
-              mcpServers.push({
-                name, type: "http", url: assertHttpUrl(endpoint.url).href,
-                headers: [{ name: "Authorization", value: `Bearer ${endpoint.token}` }],
-              })
-            }
-          }
+          const mcpServers = turnMcpServers(req, caps)
           const setup = { cwd: workspaceDir, mcpServers }
           let options: SessionConfigOption[] | null | undefined
           if (sessionId) {
