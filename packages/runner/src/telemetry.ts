@@ -256,28 +256,34 @@ export function registerRunnerHttpTelemetry(
     })
   }
 
-  app.addHook("onError", (request, _reply, error, done) => {
-    const span = spans.get(request)
-    if (span) {
-      const safeErr = redactRunnerError(error)
-      span.recordException(safeErr)
-      span.setStatus({ code: SpanStatusCode.ERROR, message: safeErr.message })
+  app.addHook("onError", (request, reply, error, done) => {
+    const path = request.url.split("?")[0]
+    if (ignored.has(path)) {
+      done()
+      return
     }
+    const span = spans.get(request) ?? startHttpSpan(request, reply).span
+    const safeErr = redactRunnerError(error)
+    span.recordException(safeErr)
+    span.setStatus({ code: SpanStatusCode.ERROR, message: safeErr.message })
     done()
   })
 
   app.addHook("onResponse", (request, reply, done) => {
-    const span = spans.get(request)
-    if (span) {
-      spans.delete(request)
-      span.setAttribute("http.response.status_code", reply.statusCode)
-      if (reply.statusCode >= 500) {
-        span.setStatus({ code: SpanStatusCode.ERROR, message: `HTTP ${reply.statusCode}` })
-      } else {
-        span.setStatus({ code: SpanStatusCode.OK })
-      }
-      span.end()
+    const path = request.url.split("?")[0]
+    if (ignored.has(path)) {
+      done()
+      return
     }
+    const span = spans.get(request) ?? startHttpSpan(request, reply).span
+    spans.delete(request)
+    span.setAttribute("http.response.status_code", reply.statusCode)
+    if (reply.statusCode >= 500) {
+      span.setStatus({ code: SpanStatusCode.ERROR, message: `HTTP ${reply.statusCode}` })
+    } else {
+      span.setStatus({ code: SpanStatusCode.OK })
+    }
+    span.end()
     done()
   })
 }
