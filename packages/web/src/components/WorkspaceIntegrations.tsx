@@ -139,7 +139,7 @@ function SlackDialog({ status, disconnect, onSaved, onClose, onInstall, installi
           {!status.revision && <div className="integration-setup-notice"><div>
             <strong>Create an app for this Moyai deployment</strong>
             <p>Slack opens with your bot’s settings already filled in. Choose your workspace and create the app, then come back here.</p>
-            <a className="integration-doc-link" href={createUrl} target="_blank" rel="noreferrer">Create Slack app <ExternalLink size={13} /></a>
+            <a className="integration-doc-link" href={createUrl} target="_blank" rel="noopener noreferrer">Create Slack app <ExternalLink size={13} /></a>
           </div></div>}
           <Field label="Client ID">
             <input type="text" name="clientId" defaultValue={status.clientId ?? ""} autoComplete="off" required maxLength={256} />
