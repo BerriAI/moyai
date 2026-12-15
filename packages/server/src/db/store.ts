@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto"
 import pg from "pg"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
-import { and, asc, desc, eq, gt, sql } from "drizzle-orm"
+import { and, asc, desc, eq, gt, isNotNull, sql } from "drizzle-orm"
 import type {
   Approval,
   Automation,
   Bot,
   Connection,
+  UserRole,
   Run,
   Session,
   SessionEvent,
@@ -21,11 +22,42 @@ import {
   runsTable,
   sessionEventsTable,
   sessionsTable,
+  usersTable,
+  appSettingsTable,
   webhookDeliveriesTable,
 } from "./schema.js"
 
 // Refresh tokens rotate. Serialize refresh, replacement and logout for the same account.
 type GrantUpdate = (encrypted: string | null, sessions: Pick<Store, "getSession" | "createSession">) => Promise<string | null>
+
+export interface DirectoryUser {
+  id: string
+  email: string
+  name: string
+  role: UserRole
+  teamId: string | null
+  passwordHash: string | null
+  disabled: boolean
+  sessionEpoch: number
+  createdAt: string
+  lastSignInAt: string | null
+}
+
+export type UserPatch = Partial<Pick<DirectoryUser, "email" | "name" | "role" | "teamId" | "passwordHash" | "disabled" | "lastSignInAt">>
+  & { revokeSessions?: boolean }
+
+export interface StoredSetting {
+  value: Record<string, unknown>
+  updatedAt: string
+}
+
+export class DirectoryConflict extends Error {
+  statusCode = 409
+}
+
+const LAST_ADMIN = "Keep at least one active admin."
+const isActiveAdmin = (user: Pick<DirectoryUser, "role" | "disabled"> | null) => user?.role === "admin" && !user.disabled
+const DUPLICATE_EMAIL = "A password account with this email already exists."
 
 type ApprovalDecision = Pick<Approval, "status" | "decidedBy" | "decidedAt">
 
@@ -106,6 +138,21 @@ export interface Store {
   listConnections(ownerId?: string): Promise<Connection[]>
   deleteConnection(id: string): Promise<boolean>
   recordWebhookDelivery(deliveryId: string, provider: string): Promise<boolean>
+
+  // User directory. Changes that would leave no active admin throw DirectoryConflict.
+  // createFirstAdmin promotes an existing row with the same id, and returns null once an admin exists.
+  getUser(id: string): Promise<DirectoryUser | null>
+  findPasswordUser(email: string): Promise<DirectoryUser | null>
+  listUsers(): Promise<DirectoryUser[]>
+  ensureUser(user: DirectoryUser): Promise<DirectoryUser>
+  createUser(user: DirectoryUser): Promise<DirectoryUser>
+  createFirstAdmin(user: DirectoryUser): Promise<DirectoryUser | null>
+  updateUser(id: string, patch: UserPatch): Promise<DirectoryUser | null>
+  deleteUser(id: string): Promise<boolean>
+  hasActiveAdmin(): Promise<boolean>
+
+  getSetting(key: string): Promise<StoredSetting | null>
+  putSetting(key: string, value: Record<string, unknown> | null): Promise<void>
 }
 
 function toIso(d: Date | string | null | undefined): string {
@@ -703,6 +750,109 @@ export class PostgresStore implements Store {
       .returning()
     return res.length > 0
   }
+
+  async getUser(id: string): Promise<DirectoryUser | null> {
+    const [row] = await this.db.select().from(usersTable).where(eq(usersTable.id, id))
+    return row ? mapUser(row) : null
+  }
+
+  async findPasswordUser(email: string): Promise<DirectoryUser | null> {
+    const [row] = await this.db.select().from(usersTable)
+      .where(and(sql`lower(${usersTable.email}) = ${email.toLowerCase()}`, isNotNull(usersTable.passwordHash)))
+    return row ? mapUser(row) : null
+  }
+
+  async listUsers(): Promise<DirectoryUser[]> {
+    const rows = await this.db.select().from(usersTable).orderBy(asc(usersTable.createdAt), asc(usersTable.id))
+    return rows.map(mapUser)
+  }
+
+  async ensureUser(user: DirectoryUser): Promise<DirectoryUser> {
+    await this.db.insert(usersTable).values(userRow(user)).onConflictDoNothing({ target: usersTable.id })
+    const stored = await this.getUser(user.id)
+    if (!stored) throw new Error("Could not save the user.")
+    return stored
+  }
+
+  async createUser(user: DirectoryUser): Promise<DirectoryUser> {
+    try {
+      await this.db.insert(usersTable).values(userRow(user))
+    } catch (error) {
+      if ((error as { code?: string }).code === "23505") throw new DirectoryConflict(DUPLICATE_EMAIL)
+      throw error
+    }
+    return user
+  }
+
+  // Admin changes serialize on one lock so concurrent edits cannot remove every admin.
+  private withAdminLock<T>(fn: (tx: PostgresStore) => Promise<T>): Promise<T> {
+    return this.db.transaction(async tx => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('moyai-directory-admins', 0))`)
+      return fn(new PostgresStore(this.pool, tx))
+    })
+  }
+
+  async hasActiveAdmin(): Promise<boolean> {
+    const result = await this.db.execute(sql`SELECT 1 FROM users WHERE role = 'admin' AND NOT disabled LIMIT 1`)
+    return result.rows.length > 0
+  }
+
+  async createFirstAdmin(user: DirectoryUser): Promise<DirectoryUser | null> {
+    return this.withAdminLock(async tx => {
+      if (await tx.hasActiveAdmin()) return null
+      const [row] = await tx.db.insert(usersTable).values(userRow(user)).onConflictDoUpdate({
+        target: usersTable.id,
+        set: { role: "admin", disabled: false },
+      }).returning().catch((error: { code?: string }) => {
+        if (error.code === "23505") throw new DirectoryConflict(DUPLICATE_EMAIL)
+        throw error
+      })
+      return mapUser(row)
+    })
+  }
+
+  async updateUser(id: string, patch: UserPatch): Promise<DirectoryUser | null> {
+    const { revokeSessions, lastSignInAt, ...fields } = patch
+    return this.withAdminLock(async tx => {
+      const removesAdmin = (patch.role !== undefined && patch.role !== "admin") || patch.disabled === true
+      const wasActiveAdmin = removesAdmin && isActiveAdmin(await tx.getUser(id))
+      const [row] = await tx.db.update(usersTable).set({
+        ...fields,
+        ...(lastSignInAt !== undefined ? { lastSignInAt: lastSignInAt ? new Date(lastSignInAt) : null } : {}),
+        ...(revokeSessions ? { sessionEpoch: sql`${usersTable.sessionEpoch} + 1` } : {}),
+      }).where(eq(usersTable.id, id)).returning().catch((error: { code?: string }) => {
+        if (error.code === "23505") throw new DirectoryConflict(DUPLICATE_EMAIL)
+        throw error
+      })
+      if (!row) return null
+      if (wasActiveAdmin && !(await tx.hasActiveAdmin())) throw new DirectoryConflict(LAST_ADMIN)
+      return mapUser(row)
+    })
+  }
+
+  async deleteUser(id: string): Promise<boolean> {
+    return this.withAdminLock(async tx => {
+      const removed = await tx.db.delete(usersTable).where(eq(usersTable.id, id)).returning()
+      if (isActiveAdmin(removed[0] ?? null) && !(await tx.hasActiveAdmin())) {
+        throw new DirectoryConflict(LAST_ADMIN)
+      }
+      return removed.length > 0
+    })
+  }
+
+  async getSetting(key: string): Promise<StoredSetting | null> {
+    const [row] = await this.db.select().from(appSettingsTable).where(eq(appSettingsTable.key, key))
+    return row ? { value: row.value, updatedAt: toIso(row.updatedAt) } : null
+  }
+
+  async putSetting(key: string, value: Record<string, unknown> | null): Promise<void> {
+    if (!value) {
+      await this.db.delete(appSettingsTable).where(eq(appSettingsTable.key, key))
+      return
+    }
+    await this.db.insert(appSettingsTable).values({ key, value })
+      .onConflictDoUpdate({ target: appSettingsTable.key, set: { value, updatedAt: new Date() } })
+  }
 }
 
 export class MemoryStore implements Store {
@@ -938,6 +1088,86 @@ export class MemoryStore implements Store {
     this.webhooks.add(deliveryId)
     return true
   }
+
+  private users = new Map<string, DirectoryUser>()
+  private settings = new Map<string, StoredSetting>()
+
+  async getUser(id: string): Promise<DirectoryUser | null> {
+    const user = this.users.get(id)
+    return user ? { ...user } : null
+  }
+
+  async findPasswordUser(email: string): Promise<DirectoryUser | null> {
+    const user = [...this.users.values()].find(u => u.passwordHash && u.email.toLowerCase() === email.toLowerCase())
+    return user ? { ...user } : null
+  }
+
+  async listUsers(): Promise<DirectoryUser[]> {
+    return [...this.users.values()]
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
+      .map(user => ({ ...user }))
+  }
+
+  async ensureUser(user: DirectoryUser): Promise<DirectoryUser> {
+    if (!this.users.has(user.id)) this.users.set(user.id, { ...user })
+    return { ...this.users.get(user.id)! }
+  }
+
+  private assertUniqueEmail(user: DirectoryUser) {
+    if (user.passwordHash && [...this.users.values()].some(u =>
+      u.id !== user.id && u.passwordHash && u.email.toLowerCase() === user.email.toLowerCase())) {
+      throw new DirectoryConflict(DUPLICATE_EMAIL)
+    }
+  }
+
+  async createUser(user: DirectoryUser): Promise<DirectoryUser> {
+    this.assertUniqueEmail(user)
+    this.users.set(user.id, { ...user })
+    return { ...user }
+  }
+
+  async hasActiveAdmin(): Promise<boolean> {
+    return [...this.users.values()].some(u => u.role === "admin" && !u.disabled)
+  }
+
+  async createFirstAdmin(user: DirectoryUser): Promise<DirectoryUser | null> {
+    if (await this.hasActiveAdmin()) return null
+    const existing = this.users.get(user.id)
+    if (existing) return this.updateUser(user.id, { role: "admin", disabled: false })
+    return this.createUser(user)
+  }
+
+  async updateUser(id: string, patch: UserPatch): Promise<DirectoryUser | null> {
+    const current = this.users.get(id)
+    if (!current) return null
+    const { revokeSessions, ...fields } = patch
+    const next = { ...current, ...fields, sessionEpoch: current.sessionEpoch + (revokeSessions ? 1 : 0) }
+    this.assertUniqueEmail(next)
+    this.users.set(id, next)
+    if (isActiveAdmin(current) && !(await this.hasActiveAdmin())) {
+      this.users.set(id, current)
+      throw new DirectoryConflict(LAST_ADMIN)
+    }
+    return { ...next }
+  }
+
+  async deleteUser(id: string): Promise<boolean> {
+    const current = this.users.get(id)
+    if (!current) return false
+    const othersActive = [...this.users.values()].some(u => u.id !== id && isActiveAdmin(u))
+    if (isActiveAdmin(current) && !othersActive) throw new DirectoryConflict(LAST_ADMIN)
+    return this.users.delete(id)
+  }
+
+  async getSetting(key: string): Promise<StoredSetting | null> {
+    const setting = this.settings.get(key)
+    return setting ? { value: structuredClone(setting.value), updatedAt: setting.updatedAt } : null
+  }
+
+  async putSetting(key: string, value: Record<string, unknown> | null): Promise<void> {
+    if (value) this.settings.set(key, { value: structuredClone(value), updatedAt: new Date().toISOString() })
+    else this.settings.delete(key)
+  }
 }
 
 function mapSession(r: typeof sessionsTable.$inferSelect): Session {
@@ -977,5 +1207,21 @@ function mapAutomation(r: typeof automationsTable.$inferSelect): Automation {
     lastRunAt: r.lastRunAt ? toIso(r.lastRunAt) : null,
     createdAt: toIso(r.createdAt),
     updatedAt: toIso(r.updatedAt),
+  }
+}
+
+function mapUser(r: typeof usersTable.$inferSelect): DirectoryUser {
+  return {
+    ...r,
+    createdAt: toIso(r.createdAt),
+    lastSignInAt: r.lastSignInAt ? toIso(r.lastSignInAt) : null,
+  }
+}
+
+function userRow(user: DirectoryUser): typeof usersTable.$inferInsert {
+  return {
+    ...user,
+    createdAt: new Date(user.createdAt),
+    lastSignInAt: user.lastSignInAt ? new Date(user.lastSignInAt) : null,
   }
 }

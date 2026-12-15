@@ -175,7 +175,11 @@
 .login { width: min(360px, calc(100vw - 48px)); display: flex; flex-direction: column; gap: 20px; }
 .login h1 { font-size: 28px; }
 .login label { font-size: 13px; }
-.login p { margin-top: -8px; }
+.login-heading p { margin-top: 8px; line-height: 1.6; }
+.login-form { display: grid; gap: 16px; }
+.login .login-submit { min-height: 40px; font-size: 13px; }
+.login-divider { display: flex; align-items: center; gap: 12px; color: var(--ui-muted); font-size: 12px; }
+.login-divider::before, .login-divider::after { content: ""; flex: 1; height: 1px; background: var(--ui-border); }
 .connections-dialog { width: min(560px, calc(100vw - 32px)) !important; }
 .connection-form { display: grid; gap: 16px; margin-top: 24px; }
 .connection-form p { font-size: 12px; }

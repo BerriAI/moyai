@@ -2,16 +2,15 @@ import { Readable } from "node:stream"
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import { createWebSocketStream, WebSocket } from "ws"
 import { ComputerActionSchema, ComputerStreamSchema } from "@moyai/shared"
-import { applicationOrigin, getRequestUser } from "../auth/auth.js"
+import { applicationOrigin, getRequestUser, type Authenticator } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
-import type { SessionLogin } from "../gateway/login.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 
 const path = "/api/sessions/:id/computer"
 
 export function registerComputerRoutes(
-  app: FastifyInstance, config: AppConfig, store: Store, orchestrator: SessionOrchestrator, login?: SessionLogin,
+  app: FastifyInstance, config: AppConfig, store: Store, orchestrator: SessionOrchestrator, authenticate: Authenticator,
 ) {
   // Recheck the session binding before forwarding and while streaming.
   async function target(request: FastifyRequest) {
@@ -114,7 +113,7 @@ export function registerComputerRoutes(
       socket.ping()
       try {
         const current = await store.getSession(id)
-        const viewer = login ? await login.identify(request.cookies[login.sessionCookie]) : getRequestUser(request, config)
+        const viewer = await authenticate(request)
         if (!current || current.userId !== viewer?.id || current.sandboxId !== session.sandboxId ||
             current.writerEpoch !== session.writerEpoch) close()
       } catch { close() }

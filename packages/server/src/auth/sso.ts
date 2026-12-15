@@ -1,0 +1,137 @@
+import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:crypto"
+import { z } from "zod"
+import type { SsoSettingsView } from "@moyai/shared"
+import type { AppConfig } from "../config.js"
+import type { Store } from "../db/store.js"
+import { signInEndpoint } from "../gateway/url.js"
+import { DEFAULT_SCOPES, DEFAULT_TEAM_CLAIM, OidcLogin } from "./oidc.js"
+import { AccountError } from "./accounts.js"
+
+const SETTING_KEY = "sso"
+const CACHE_MS = 10_000
+
+const StoredSso = z.object({
+  issuer: z.string(),
+  clientId: z.string(),
+  clientSecret: z.string().nullable(),
+  scopes: z.string(),
+  teamClaim: z.string(),
+  audience: z.string().nullable(),
+})
+type StoredSso = z.infer<typeof StoredSso>
+
+export const SsoInput = z.object({
+  issuer: z.string().trim().min(1).max(2048),
+  clientId: z.string().trim().min(1).max(512),
+  clientSecret: z.string().max(4096).optional(),
+  scopes: z.string().trim().max(1024).optional(),
+  teamClaim: z.string().trim().max(256).optional(),
+  audience: z.string().trim().max(2048).optional(),
+})
+export type SsoInput = z.infer<typeof SsoInput>
+
+/** OIDC sign-in configured by an admin in Settings. The client secret is encrypted at rest. */
+export class SsoConfiguration {
+  private readonly key: Buffer
+  private cached?: { login: OidcLogin | null; revision: string | null; until: number }
+
+  constructor(private readonly config: AppConfig, private readonly store: Store) {
+    this.key = Buffer.from(hkdfSync("sha256", config.sessionSecret, "moyai-settings-v1", SETTING_KEY, 32))
+  }
+
+  get callbackUrl(): string {
+    return `${signInEndpoint(this.config.publicUrl, "MOYAI_PUBLIC_URL")}/auth/oidc/callback`
+  }
+
+  /** The active client. Replicas pick up saved changes within a few seconds. */
+  async login(): Promise<OidcLogin | null> {
+    if (this.cached && this.cached.until > Date.now()) return this.cached.login
+    const stored = await this.store.getSetting(SETTING_KEY)
+    const revision = stored?.updatedAt ?? null
+    if (this.cached && this.cached.revision === revision) {
+      this.cached.until = Date.now() + CACHE_MS
+      return this.cached.login
+    }
+    const settings = stored ? StoredSso.parse(stored.value) : null
+    const login = settings ? this.build({ ...settings, clientSecret: this.decrypt(settings.clientSecret) }) : null
+    this.cached = { login, revision, until: Date.now() + CACHE_MS }
+    return login
+  }
+
+  async view(): Promise<SsoSettingsView> {
+    const stored = await this.store.getSetting(SETTING_KEY)
+    const settings = stored ? StoredSso.parse(stored.value) : null
+    return {
+      configured: Boolean(settings),
+      issuer: settings?.issuer ?? "",
+      clientId: settings?.clientId ?? "",
+      hasClientSecret: Boolean(settings?.clientSecret),
+      scopes: settings?.scopes ?? DEFAULT_SCOPES,
+      teamClaim: settings?.teamClaim ?? DEFAULT_TEAM_CLAIM,
+      audience: settings?.audience ?? "",
+      callbackUrl: this.callbackUrl,
+      updatedAt: stored?.updatedAt ?? null,
+    }
+  }
+
+  async save(input: SsoInput): Promise<SsoSettingsView> {
+    const stored = await this.store.getSetting(SETTING_KEY)
+    const previous = stored ? StoredSso.parse(stored.value) : null
+    let issuer: string
+    try {
+      issuer = signInEndpoint(input.issuer, "Issuer URL")
+    } catch {
+      throw new AccountError("Enter the issuer as an HTTPS URL, for example https://example.okta.com.", 400)
+    }
+    const clientSecret = input.clientSecret?.trim()
+      ? input.clientSecret.trim()
+      : previous && previous.issuer === issuer && previous.clientId === input.clientId ? this.decrypt(previous.clientSecret) : null
+    const settings = {
+      issuer,
+      clientId: input.clientId,
+      clientSecret,
+      scopes: input.scopes || DEFAULT_SCOPES,
+      teamClaim: input.teamClaim || DEFAULT_TEAM_CLAIM,
+      audience: input.audience || null,
+    }
+    try {
+      await this.build(settings).check()
+    } catch {
+      throw new AccountError("Moyai could not read OpenID Connect discovery from this issuer. Check the issuer URL.", 400)
+    }
+    await this.store.putSetting(SETTING_KEY, { ...settings, clientSecret: this.encrypt(clientSecret) } satisfies StoredSso)
+    this.cached = undefined
+    return this.view()
+  }
+
+  async clear(): Promise<SsoSettingsView> {
+    await this.store.putSetting(SETTING_KEY, null)
+    this.cached = undefined
+    return this.view()
+  }
+
+  private build(settings: Omit<StoredSso, "clientSecret"> & { clientSecret: string | null }): OidcLogin {
+    return new OidcLogin({
+      ...settings,
+      publicUrl: this.config.publicUrl,
+      sessionSecret: this.config.sessionSecret,
+      litellmApiUrl: this.config.litellmApiUrl,
+    }, this.store)
+  }
+
+  private encrypt(value: string | null): string | null {
+    if (!value) return null
+    const iv = randomBytes(12)
+    const cipher = createCipheriv("aes-256-gcm", this.key, iv)
+    const ciphertext = Buffer.concat([cipher.update(value, "utf8"), cipher.final()])
+    return Buffer.concat([iv, cipher.getAuthTag(), ciphertext]).toString("base64url")
+  }
+
+  private decrypt(value: string | null): string | null {
+    if (!value) return null
+    const data = Buffer.from(value, "base64url")
+    const decipher = createDecipheriv("aes-256-gcm", this.key, data.subarray(0, 12))
+    decipher.setAuthTag(data.subarray(12, 28))
+    return Buffer.concat([decipher.update(data.subarray(28)), decipher.final()]).toString("utf8")
+  }
+}

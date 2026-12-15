@@ -14,6 +14,11 @@ import type {
   Session,
   SessionEvent,
   SlackStatus,
+  AuthOptions,
+  MoyaiUser,
+  SsoSettingsView,
+  TeamView,
+  UserRole,
 } from "@moyai/shared"
 
 export type { GitHubRepository, GitHubStatus } from "@moyai/shared"
@@ -61,7 +66,26 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  authConfig: () => req<{ mode: string; oidcEnabled?: boolean; oidcIssuer?: string | null }>("/api/auth/config"),
+  authConfig: () => req<AuthOptions>("/api/auth/config"),
+  setup: (body: { name: string; email: string; password: string }) =>
+    req<{ user: MoyaiUser }>("/api/auth/setup", { method: "POST", body: JSON.stringify(body) }),
+  claimAdmin: () => req<{ user: MoyaiUser }>("/api/auth/setup", { method: "POST" }),
+  passwordSignIn: (email: string, password: string) =>
+    req<{ user: MoyaiUser }>("/api/auth/password", { method: "POST", body: JSON.stringify({ email, password }) }),
+  team: () => req<TeamView>("/api/settings/team"),
+  updateProfile: (name: string) => req<{ user: MoyaiUser }>("/api/settings/profile", { method: "PATCH", body: JSON.stringify({ name }) }),
+  changePassword: (currentPassword: string, password: string) =>
+    req<{ ok: true }>("/api/settings/password", { method: "POST", body: JSON.stringify({ currentPassword, password }) }),
+  listUsers: () => req<{ users: MoyaiUser[] }>("/api/admin/users"),
+  createUser: (body: { name: string; email: string; role: UserRole; teamId: string | null; password: string }) =>
+    req<{ user: MoyaiUser }>("/api/admin/users", { method: "POST", body: JSON.stringify(body) }),
+  updateUser: (id: string, change: { name?: string; role?: UserRole; teamId?: string | null; disabled?: boolean; password?: string }) =>
+    req<{ user: MoyaiUser }>(`/api/admin/users/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(change) }),
+  deleteUser: (id: string) => req<{ ok: true }>(`/api/admin/users/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  ssoSettings: () => req<SsoSettingsView>("/api/admin/sso"),
+  saveSso: (body: { issuer: string; clientId: string; clientSecret?: string; scopes?: string; teamClaim?: string; audience?: string }) =>
+    req<SsoSettingsView>("/api/admin/sso", { method: "PUT", body: JSON.stringify(body) }),
+  clearSso: () => req<SsoSettingsView>("/api/admin/sso", { method: "DELETE" }),
   startGatewayLogin: () => req<{ url: string }>("/api/auth/litellm/start", { method: "POST" }),
   startOidcLogin: () => req<{ url: string }>("/api/auth/oidc/start", { method: "POST" }),
   logout: async () => {

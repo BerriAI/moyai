@@ -7,6 +7,8 @@ import { MemoryStore } from "../db/store.js"
 import { createServer } from "../index.js"
 import { LiteLLMGateway } from "./litellm.js"
 import { GatewayLogin, SignInRequired } from "./login.js"
+import { AccountLogin } from "../auth/account-login.js"
+import type { Store } from "../db/store.js"
 
 const issuer = "https://gateway.example.test"
 const publicUrl = "https://moyai.example.test"
@@ -41,6 +43,9 @@ function checkProof(init: RequestInit, htu: string, access?: string) {
   assert.equal(headers.get("authorization"), access ? `DPoP ${access}` : null)
   return { jwk, jti: payload.jti }
 }
+
+const delegated = (login: GatewayLogin, store: Store) =>
+  new AccountLogin(config, store, { startPath: login.startPath, callbackPath: login.callbackPath, current: async () => login })
 
 describe("delegated LiteLLM sign-in", () => {
   it("requires an explicit gateway URL when the auth mode is litellm", () => {
@@ -88,7 +93,7 @@ describe("delegated LiteLLM sign-in", () => {
   it("rotates once across concurrent callers, signs each request and refuses a changed team", async (t) => {
     const store = new MemoryStore()
     const login = new GatewayLogin(config, store)
-    const gateway = new LiteLLMGateway(config, login)
+    const gateway = new LiteLLMGateway(config, delegated(login, store))
     const { url, flow } = await login.begin()
     const params = new URL(url).searchParams
     const proofs: ReturnType<typeof checkProof>[] = []
@@ -143,7 +148,7 @@ describe("delegated LiteLLM sign-in", () => {
     t.after(() => server.close())
     const { app, store } = server
     const login = new GatewayLogin(config, store)
-    const gateway = new LiteLLMGateway(config, login)
+    const gateway = new LiteLLMGateway(config, delegated(login, store))
     let team = "engineering"
     let revocations = 0
     let forwardedModel: string | undefined
@@ -236,7 +241,7 @@ describe("delegated LiteLLM sign-in", () => {
     t.after(() => server.close())
     const { app, store } = server
     const login = new GatewayLogin(config, store)
-    const gateway = new LiteLLMGateway(config, login)
+    const gateway = new LiteLLMGateway(config, delegated(login, store))
     const proofs = new Set<string>()
     const upstream = "private-session-id"
     const stream = 'event: message\ndata: {"jsonrpc":"2.0","id":1,"result":{}}\n\n'
@@ -341,7 +346,7 @@ describe("delegated LiteLLM sign-in", () => {
     t.after(() => server.close())
     const { app, store, orchestrator } = server
     const login = new GatewayLogin(config, store)
-    const gateway = new LiteLLMGateway(config, login)
+    const gateway = new LiteLLMGateway(config, delegated(login, store))
     const endpoint = "https://runner.example.test"
     let rejectDecision = true
     let resumedStatus: number | undefined
@@ -407,7 +412,7 @@ describe("delegated LiteLLM sign-in", () => {
     const flow = await login.begin()
     t.mock.method(globalThis, "fetch", async () => Response.json({ ...token, token_type: "Bearer" }))
     await assert.rejects(login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code"), SignInRequired)
-    const expired = login.seal("run", { expires: Date.now() - 1 })
+    const expired = delegated(login, store).seal("run", { expires: Date.now() - 1 })
     const relay = await app.inject({ method: "POST", url: "/api/internal/gateway/v1/messages", headers: { "x-api-key": expired }, payload: {} })
     assert.equal(relay.statusCode, 401)
   })

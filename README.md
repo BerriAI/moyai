@@ -158,7 +158,7 @@ Moyai uses authorization code with S256 PKCE and signs hosted requests with a pe
 
 ## Slack workspace bot
 
-Open **Admin → Workspace Integrations → Connect Slack**. If your deployment already has a Slack app, approve the install in Slack and return to Moyai. Otherwise, click **Create Slack app** to open Slack with the app settings prefilled for your deployment. Copy the **Client ID**, **Client Secret**, and **Signing Secret** from the app's **Basic Information** page into Moyai, then click **Save and connect** and approve the install.
+Open **Settings → Slack → Connect Slack**. If your deployment already has a Slack app, approve the install in Slack and return to Moyai. Otherwise, click **Create Slack app** to open Slack with the app settings prefilled for your deployment. Copy the **Client ID**, **Client Secret**, and **Signing Secret** from the app's **Basic Information** page into Moyai, then click **Save and connect** and approve the install.
 
 Moyai verifies incoming Slack events and stores the app credentials and OAuth tokens encrypted in PostgreSQL. If Slack asks you to verify the request URL, retry under **Event Subscriptions** after saving the credentials in Moyai. **Disconnect** removes the stored installation and stops delivery.
 
@@ -166,21 +166,24 @@ Link your account once: send `link` in a DM to the bot, then paste the five-minu
 
 For deployment operators: the Slack callback needs Moyai's public HTTPS URL, and Slack must be able to POST to `/hooks/slack/events` without interactive proxy authentication. PostgreSQL and a persistent `MOYAI_SESSION_SECRET` are required for encrypted storage. To supply an app ahead of time, optionally set `SLACK_CLIENT_ID`, `SLACK_CLIENT_SECRET`, and `SLACK_SIGNING_SECRET` on the server. No Slack environment variables are needed when setting up an app in Moyai.
 
-## Sign in with OIDC
+## Accounts, roles, and single sign-on
 
-Set `MOYAI_AUTH_MODE=oidc` with your organization's OIDC issuer and client ID. Moyai discovers endpoints from `/.well-known/openid-configuration`, authenticates users with Authorization Code + S256 PKCE + `nonce`, and verifies ID tokens against `jwks_uri`.
+Set `MOYAI_AUTH_MODE=accounts`, `MOYAI_PUBLIC_URL`, a random `MOYAI_SESSION_SECRET` of at least 32 characters, and `DATABASE_URL`. Everything else is configured in the app.
 
 ```sh
-MOYAI_AUTH_MODE=oidc
-MOYAI_OIDC_ISSUER=https://idp.example.com
-MOYAI_OIDC_CLIENT_ID=moyai-web
-MOYAI_OIDC_CLIENT_SECRET=...   # Optional for public PKCE clients
-LITELLM_API_URL=https://gateway.example.com   # Optional: forward the IdP JWT directly to LiteLLM
+MOYAI_AUTH_MODE=accounts
+LITELLM_API_URL=https://gateway.example.com   # Optional: forward each SSO user's JWT to LiteLLM
 ```
 
-Register `${MOYAI_PUBLIC_URL}/auth/oidc/callback` as a redirect URI with your identity provider and set a random `MOYAI_SESSION_SECRET` (at least 32 characters). When `LITELLM_API_URL` is configured, Moyai forwards the user's IdP-issued JWT directly to LiteLLM (`Authorization: Bearer <jwt>`) through `/api/internal/gateway/*`, renews it with the OIDC `refresh_token`, and reads the team ID from the configured group claim (`MOYAI_OIDC_TEAM_CLAIM`, default `groups`). Optional settings: `MOYAI_OIDC_SCOPES` (default `openid profile email offline_access`) and `MOYAI_OIDC_AUDIENCE`.
+On a new install, the first visitor sees **Set up Moyai** and creates the platform admin with an email and password. The setup screen closes once an admin exists. The admin then opens **Settings**.
 
-In Helm, set `auth.mode=oidc`, `auth.oidcIssuer`, `auth.oidcClientId`, `auth.sessionSecretExistingSecret`, and optionally `auth.oidcClientSecretExistingSecret`, `auth.oidcTeamClaim`, `auth.oidcScopes`, `auth.oidcAudience`, and `gateway.apiBase`.
+**Settings → Single sign-on** connects an OIDC identity provider such as Okta. Create an OIDC app with the redirect URI shown on the page (`/auth/oidc/callback`), then enter the issuer URL, client ID, and client secret. Moyai checks the issuer's discovery document before saving and stores the client secret encrypted in PostgreSQL. The sign-in page then offers **Sign in with SSO** next to the password form. Moyai uses Authorization Code with S256 PKCE and `nonce`, and verifies ID tokens against `jwks_uri`. The team claim (default `groups`) holds the LiteLLM team ID. When `LITELLM_API_URL` is set, Moyai forwards the user's IdP-issued JWT directly to LiteLLM through `/api/internal/gateway/*` and renews it with the OIDC `refresh_token`.
+
+**Settings → Users** lists everyone who can sign in. People who sign in with SSO for the first time join as members of the team in their claim. Admins can add password accounts, change roles, reset passwords, and disable or remove people. Moyai always keeps at least one active admin. Every user can see their team and its members under **Settings → Members**, and **Settings → Roles & permissions** lists what admins and members can do. Password accounts have no IdP token, so their model and MCP calls use `LITELLM_API_KEY` when it is set.
+
+Roles come only from Moyai's user directory, in every sign-in mode. In `litellm` and `proxy` modes, new people also join as members, and the first person to complete setup becomes the admin.
+
+In Helm, set `auth.mode=accounts`, `auth.sessionSecretExistingSecret`, `database.existingSecret`, and optionally `gateway.apiBase`.
 
 ## GitHub organization access
 

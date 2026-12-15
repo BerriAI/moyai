@@ -6,15 +6,18 @@ import fastifyCors from "@fastify/cors"
 import { loadConfig } from "../config.js"
 import { createServer } from "../index.js"
 import { registerAuthRoutes } from "../routes/auth.js"
-import { applicationOrigin, registerProxyApiAuthentication, registerProxyOriginProtection, signSessionToken, validateDeploymentAuth } from "./auth.js"
+import { MemoryStore } from "../db/store.js"
+import { Accounts } from "./accounts.js"
+import { applicationOrigin, createAuthenticator, registerProxyApiAuthentication, registerProxyOriginProtection, signSessionToken, validateDeploymentAuth } from "./auth.js"
 
 const proxySecret = "test-only-proxy-secret-with-at-least-32-characters"
 const proxyConfig = () => loadConfig({ MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: proxySecret, GITHUB_ORGANIZATION: "example-org" })
-async function proxyApp() {
+async function proxyApp(config = proxyConfig()) {
   const app = Fastify()
   await app.register(fastifyCookie)
-  registerProxyApiAuthentication(app, proxyConfig())
-  registerAuthRoutes(app, proxyConfig())
+  const accounts = new Accounts(config, new MemoryStore())
+  registerProxyApiAuthentication(app, config, createAuthenticator(config, accounts))
+  registerAuthRoutes(app, config, { accounts })
   return app
 }
 
@@ -83,12 +86,10 @@ describe("verified proxy authentication", () => {
   })
 
   it("refuses the development login in every non-development mode", async () => {
-    for (const mode of ["proxy", "oidc", "local"]) {
+    for (const mode of ["proxy", "accounts", "local"]) {
       const app = Fastify()
       await app.register(fastifyCookie)
-      const env = mode === "oidc"
-        ? { MOYAI_AUTH_MODE: mode, MOYAI_OIDC_ISSUER: "https://idp.example.com", MOYAI_OIDC_CLIENT_ID: "moyai" }
-        : { MOYAI_AUTH_MODE: mode, MOYAI_AUTH_PROXY_SECRET: proxySecret }
+      const env = { MOYAI_AUTH_MODE: mode, MOYAI_AUTH_PROXY_SECRET: proxySecret }
       registerAuthRoutes(app, loadConfig(env))
       try {
         const response = await app.inject({ method: "POST", url: "/api/auth/login", payload: { email: "admin@example.com", name: "Admin" } })
@@ -124,10 +125,8 @@ describe("verified proxy authentication", () => {
 
   it("rejects GitHub credentials without verified proxy authentication before startup", async () => {
     const github = { GITHUB_ORGANIZATION: "example-org", GITHUB_APP_ID: "123", GITHUB_APP_SLUG: "example-app", GITHUB_APP_PRIVATE_KEY: "test-key" }
-    for (const mode of ["dev", "local", "oidc"]) {
-      const env = mode === "oidc"
-        ? { ...github, MOYAI_AUTH_MODE: mode, MOYAI_OIDC_ISSUER: "https://idp.example.com", MOYAI_OIDC_CLIENT_ID: "moyai" }
-        : { ...github, MOYAI_AUTH_MODE: mode }
+    for (const mode of ["dev", "local", "accounts"]) {
+      const env = { ...github, MOYAI_AUTH_MODE: mode }
       await assert.rejects(createServer({ config: loadConfig(env) }), /requires MOYAI_AUTH_MODE=proxy/)
     }
     await assert.rejects(createServer({ config: loadConfig({ ...github, MOYAI_AUTH_MODE: "proxy" }) }), /MOYAI_AUTH_PROXY_SECRET/)
@@ -136,32 +135,22 @@ describe("verified proxy authentication", () => {
     assert.doesNotThrow(() => validateDeploymentAuth(loadConfig({ MOYAI_AUTH_MODE: "dev" })))
   })
 
-  it("grants admin role only to emails listed in MOYAI_ADMIN_EMAILS", async () => {
-    const config = loadConfig({
-      MOYAI_AUTH_MODE: "proxy",
-      MOYAI_AUTH_PROXY_SECRET: proxySecret,
-      MOYAI_ADMIN_EMAILS: " Admin@Example.com , second@example.com ",
-    })
-    const app = Fastify()
-    await app.register(fastifyCookie)
-    registerProxyApiAuthentication(app, config)
-    registerAuthRoutes(app, config)
+  it("takes roles from the directory, letting the first proxy user claim admin once", async () => {
+    const app = await proxyApp()
+    const as = (email: string) => ({ "x-moyai-auth-secret": proxySecret, "x-moyai-user-email": email, "x-moyai-user-role": "admin" })
     try {
-      const admin = await app.inject({
-        method: "GET",
-        url: "/api/me",
-        headers: { "x-moyai-auth-secret": proxySecret, "x-moyai-user-email": "admin@example.com" },
-      })
-      assert.equal(admin.statusCode, 200)
-      assert.equal(admin.json().user.role, "admin")
+      assert.equal((await app.inject({ method: "GET", url: "/api/auth/config" })).json().setupRequired, true)
+      assert.equal((await app.inject({ method: "GET", url: "/api/me", headers: as("admin@example.com") })).json().user.role, "member")
+      assert.equal((await app.inject({ method: "POST", url: "/api/auth/setup" })).statusCode, 401)
 
-      const member = await app.inject({
-        method: "GET",
-        url: "/api/me",
-        headers: { "x-moyai-auth-secret": proxySecret, "x-moyai-user-email": "other@example.com", "x-moyai-user-role": "admin" },
-      })
-      assert.equal(member.statusCode, 200)
-      assert.equal(member.json().user.role, "member")
+      const claimed = await app.inject({ method: "POST", url: "/api/auth/setup", headers: as("admin@example.com") })
+      assert.equal(claimed.statusCode, 200)
+      assert.equal(claimed.json().user.role, "admin")
+      assert.equal((await app.inject({ method: "GET", url: "/api/me", headers: as("admin@example.com") })).json().user.role, "admin")
+      assert.equal((await app.inject({ method: "GET", url: "/api/auth/config" })).json().setupRequired, false)
+
+      assert.equal((await app.inject({ method: "POST", url: "/api/auth/setup", headers: as("other@example.com") })).statusCode, 409)
+      assert.equal((await app.inject({ method: "GET", url: "/api/me", headers: as("other@example.com") })).json().user.role, "member")
     } finally {
       await app.close()
     }

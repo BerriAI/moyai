@@ -4,7 +4,6 @@ import {
 } from "node:crypto"
 import { z } from "zod"
 import type { AuthUser } from "./auth.js"
-import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import {
   SESSION_SECONDS, SignInRequired,
@@ -152,6 +151,21 @@ function computeRenewAt(nowMs: number, expiresAtMs: number): number {
   return nowMs + Math.max(0, ttlMs - Math.min(60_000, ttlMs / 2))
 }
 
+export const DEFAULT_SCOPES = "openid profile email offline_access"
+export const DEFAULT_TEAM_CLAIM = "groups"
+
+export interface OidcOptions {
+  publicUrl: string
+  sessionSecret: string
+  issuer: string
+  clientId: string
+  clientSecret?: string | null
+  scopes?: string | null
+  teamClaim?: string | null
+  audience?: string | null
+  litellmApiUrl?: string
+}
+
 /** OIDC authorization-code client that forwards IdP-issued JWTs directly to LiteLLM. */
 export class OidcLogin implements DelegatedGatewayLogin {
   readonly publicUrl: string
@@ -172,28 +186,23 @@ export class OidcLogin implements DelegatedGatewayLogin {
   private cachedJwks?: { keys: Record<string, unknown>[]; fetchedAt: number; until: number }
   private resolvedClientAuthMethod?: "client_secret_basic" | "client_secret_post"
 
-  constructor(config: AppConfig, private readonly store: Store) {
-    if (config.sessionSecret.trim().length < 32) {
-      throw new Error("OIDC sign-in requires MOYAI_SESSION_SECRET with at least 32 characters.")
+  constructor(options: OidcOptions, private readonly store: Store) {
+    if (options.sessionSecret.trim().length < 32) {
+      throw new Error("SSO requires MOYAI_SESSION_SECRET with at least 32 characters.")
     }
-    if (!config.oidcIssuer?.trim()) {
-      throw new Error("MOYAI_AUTH_MODE=oidc requires MOYAI_OIDC_ISSUER.")
-    }
-    if (!config.oidcClientId?.trim()) {
-      throw new Error("MOYAI_AUTH_MODE=oidc requires MOYAI_OIDC_CLIENT_ID.")
-    }
-    this.publicUrl = signInEndpoint(config.publicUrl, "MOYAI_PUBLIC_URL")
+    if (!options.clientId.trim()) throw new Error("Enter the client ID from your identity provider.")
+    this.publicUrl = signInEndpoint(options.publicUrl, "MOYAI_PUBLIC_URL")
     this.sessionCookie = this.publicUrl.startsWith("https:") ? "__Host-moyai_session" : "moyai_session"
     this.callback = `${this.publicUrl}${this.callbackPath}`
-    this.issuer = signInEndpoint(config.oidcIssuer.trim(), "MOYAI_OIDC_ISSUER")
-    this.clientId = config.oidcClientId.trim()
-    this.clientSecret = config.oidcClientSecret?.trim() || undefined
-    this.scopes = normalizeScopes(config.oidcScopes)
-    this.teamClaim = config.oidcTeamClaim.trim() || "groups"
-    this.audience = config.oidcAudience?.trim() || undefined
+    this.issuer = signInEndpoint(options.issuer.trim(), "Issuer URL")
+    this.clientId = options.clientId.trim()
+    this.clientSecret = options.clientSecret?.trim() || undefined
+    this.scopes = normalizeScopes(options.scopes?.trim() || DEFAULT_SCOPES)
+    this.teamClaim = options.teamClaim?.trim() || DEFAULT_TEAM_CLAIM
+    this.audience = options.audience?.trim() || undefined
 
-    if (config.litellmApiUrl?.trim()) {
-      this.gatewayRoot = signInEndpoint(config.litellmApiUrl.trim(), "LITELLM_API_URL").replace(/\/v1$/, "")
+    if (options.litellmApiUrl?.trim()) {
+      this.gatewayRoot = signInEndpoint(options.litellmApiUrl.trim(), "LITELLM_API_URL").replace(/\/v1$/, "")
       this.hasGatewayExchange = true
     } else {
       this.hasGatewayExchange = false
@@ -201,7 +210,7 @@ export class OidcLogin implements DelegatedGatewayLogin {
 
     this.key = Buffer.from(hkdfSync(
       "sha256",
-      config.sessionSecret,
+      options.sessionSecret,
       "moyai-oidc-v2",
       JSON.stringify([this.issuer, this.clientId, this.callback, this.gatewayRoot ?? ""]),
       32,
@@ -227,6 +236,11 @@ export class OidcLogin implements DelegatedGatewayLogin {
     } catch {
       return null
     }
+  }
+
+  /** Confirms the issuer publishes usable OpenID Connect discovery metadata. */
+  async check(): Promise<void> {
+    await this.discovery()
   }
 
   private async discovery(): Promise<OidcDiscovery> {

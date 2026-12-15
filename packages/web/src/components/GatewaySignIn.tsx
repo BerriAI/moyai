@@ -1,121 +1,140 @@
 import React from "react"
+import type { AuthOptions, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { MoyaiBrand } from "../brand"
 import { api } from "../v2-api"
+import { ErrorNotice, Field, errorMessage } from "./ManagementUI"
 
 export interface GatewayAccount {
+  id: string
+  email: string
   name: string
   teamId: string | null
-  role: "member" | "admin"
+  role: UserRole
+  signIn: "password" | "sso" | null
   gatewaySignIn?: boolean
   canSignOut?: boolean
 }
 
+const SIGNIN_MESSAGES: Record<string, string> = {
+  cancelled: "Sign-in cancelled.",
+  failed: "Sign-in failed. Please try again.",
+  disabled: "Your Moyai account is disabled. Ask an admin to restore access.",
+}
+
 export function GatewaySignIn({ children }: { children: (account?: GatewayAccount) => React.ReactNode }) {
-  const [status, setStatus] = React.useState<"loading" | "ready" | "login" | "error">("loading")
-  const [authMode, setAuthMode] = React.useState<"litellm" | "oidc">("litellm")
+  const [status, setStatus] = React.useState<"loading" | "ready" | "login" | "setup" | "error">("loading")
+  const [options, setOptions] = React.useState<AuthOptions>()
   const [account, setAccount] = React.useState<GatewayAccount>()
   const [busy, setBusy] = React.useState(false)
-  const signinParam = React.useMemo(() => new URLSearchParams(location.search).get("signin"), [])
-  const [error, setError] = React.useState(() => {
-    if (signinParam === "cancelled") return "Sign-in cancelled."
-    return signinParam === "failed" ? "Sign-in failed. Please try again." : ""
-  })
+  const [error, setError] = React.useState(() => SIGNIN_MESSAGES[new URLSearchParams(location.search).get("signin") ?? ""] ?? "")
+
+  const load = React.useCallback(async () => {
+    const config = await api.authConfig()
+    setOptions(config)
+    const signedIn = config.mode === "accounts" || config.mode === "litellm" || config.mode === "proxy"
+    const response = await fetch("/api/me").catch(() => null)
+    if (signedIn && response?.status === 401) return setStatus(config.setupRequired && config.mode !== "litellm" ? "setup" : "login")
+    if (signedIn && !response?.ok) throw new Error()
+    if (response?.ok) {
+      const { user, signIn } = await response.json()
+      setAccount({ ...user, signIn, gatewaySignIn: config.mode === "litellm", canSignOut: config.mode === "accounts" || config.mode === "litellm" })
+    }
+    setStatus(config.setupRequired && config.mode === "proxy" ? "setup" : "ready")
+  }, [])
 
   React.useEffect(() => {
-    let cancelled = false
-    let activeMode: "litellm" | "oidc" | undefined
-    let redirecting = false
-    const skipAutoOidc = signinParam === "cancelled" || signinParam === "failed" || signinParam === "signed_out"
-    const signIn = () => { if (!cancelled) setStatus("login") }
-    const startOidc = async () => {
-      if (cancelled || redirecting) return
-      redirecting = true
-      setBusy(true)
-      try {
-        const { url } = await api.startOidcLogin()
-        if (!cancelled) location.assign(url)
-      } catch {
-        redirecting = false
-        if (cancelled) return
-        setError("Could not reach your identity provider. Please try again.")
-        setBusy(false)
-        setStatus("login")
-      }
-    }
-    const onSessionEnded = () => {
-      if (activeMode === "oidc") return void startOidc()
-      signIn()
-    }
-    async function load() {
-      const { mode } = await api.authConfig()
-      if (cancelled) return
-      if (mode === "litellm" || mode === "oidc") {
-        activeMode = mode
-        setAuthMode(mode)
-        window.addEventListener("moyai-session-ended", onSessionEnded)
-        const response = await fetch("/api/me")
-        if (cancelled) return
-        if (response.status === 401) {
-          if (mode === "oidc" && !skipAutoOidc) return startOidc()
-          return signIn()
-        }
-        if (!response.ok) throw new Error()
-        const { user } = await response.json()
-        if (cancelled) return
-        setAccount({ ...user, gatewaySignIn: mode === "litellm", canSignOut: true })
-      } else {
-        const response = await fetch("/api/me").catch(() => null)
-        if (cancelled) return
-        if (response?.ok) {
-          setAccount({ ...(await response.json()).user, gatewaySignIn: false, canSignOut: false })
-        }
-      }
-      setStatus("ready")
-    }
-    void load().catch(() => { if (!cancelled) setStatus("error") })
-    return () => {
-      cancelled = true
-      window.removeEventListener("moyai-session-ended", onSessionEnded)
-    }
-  }, [signinParam])
+    const onSessionEnded = () => setStatus(current => current === "ready" ? "login" : current)
+    window.addEventListener("moyai-session-ended", onSessionEnded)
+    void load().catch(() => setStatus("error"))
+    return () => window.removeEventListener("moyai-session-ended", onSessionEnded)
+  }, [load])
 
-  async function begin() {
+  async function run(action: () => Promise<unknown>) {
     setBusy(true)
+    setError("")
     try {
-      const { url } = authMode === "oidc" ? await api.startOidcLogin() : await api.startGatewayLogin()
+      await action()
+      history.replaceState({}, "", location.pathname)
+      await load()
+    } catch (err) {
+      setError(errorMessage(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function startSso() {
+    setBusy(true)
+    setError("")
+    try {
+      const { url } = options?.mode === "litellm" ? await api.startGatewayLogin() : await api.startOidcLogin()
       location.assign(url)
-    } catch {
-      setError(authMode === "oidc"
-        ? "Could not reach your identity provider. Please try again."
-        : "Could not reach LiteLLM Gateway. Please try again.")
+    } catch (err) {
+      setError(errorMessage(err))
       setBusy(false)
     }
   }
 
   if (status === "ready") return children(account)
   if (status === "loading") return <main className="center" aria-busy="true"><MoyaiBrand /></main>
-  const isOidc = authMode === "oidc"
-  return (
-    <main className="center">
-      <div className="login">
-        <MoyaiBrand />
-        {status === "error" ? <>
-          <p role="alert">Could not load your session.</p>
-          <Button onClick={() => location.reload()}>Try again</Button>
-        </> : <>
-          <h1>Sign in to Moyai</h1>
-          <p className="muted">
-            {isOidc
-              ? "Sign in with your organization’s identity provider."
-              : "Use your team’s models and tools through LiteLLM Gateway."}
-          </p>
-          {error && <p role="alert">{error}</p>}
-          <Button onClick={begin} disabled={busy}>
-            {busy ? "Connecting…" : isOidc ? "Sign in with SSO" : "Sign in with LiteLLM Gateway"}
-          </Button>
-        </>}
-      </div>
-    </main>
-  )
+  if (status === "error") return <main className="center"><div className="login">
+    <MoyaiBrand />
+    <p role="alert">Could not load your session.</p>
+    <Button onClick={() => location.reload()}>Try again</Button>
+  </div></main>
+
+  if (status === "setup") return <main className="center"><div className="login">
+    <MoyaiBrand />
+    <div className="login-heading">
+      <h1>Set up Moyai</h1>
+      <p className="muted">{options?.mode === "proxy"
+        ? "Become the first admin of this workspace. You can invite your team and assign roles next."
+        : "Create the admin account for this workspace. Next, you can connect single sign-on and invite your team."}</p>
+    </div>
+    {error && <ErrorNotice>{error}</ErrorNotice>}
+    {options?.mode === "proxy"
+      ? <Button className="login-submit" disabled={busy} onClick={() => void run(api.claimAdmin)}>
+          {busy ? "Setting up…" : "Become admin"}
+        </Button>
+      : <form className="login-form" onSubmit={event => {
+          event.preventDefault()
+          const form = new FormData(event.currentTarget)
+          void run(() => api.setup({ name: String(form.get("name")), email: String(form.get("email")), password: String(form.get("password")) }))
+        }}>
+          <Field label="Full name"><input className="management-input" name="name" autoComplete="name" required maxLength={160} autoFocus /></Field>
+          <Field label="Work email"><input className="management-input" name="email" type="email" autoComplete="email" required maxLength={254} /></Field>
+          <Field label="Password" hint="At least 12 characters.">
+            <input className="management-input" name="password" type="password" autoComplete="new-password" required minLength={12} maxLength={256} />
+          </Field>
+          <Button className="login-submit" type="submit" disabled={busy}>{busy ? "Creating account…" : "Create admin account"}</Button>
+        </form>}
+  </div></main>
+
+  const sso = options?.ssoSignIn
+  const password = options?.passwordSignIn
+  return <main className="center"><div className="login">
+    <MoyaiBrand />
+    <div className="login-heading">
+      <h1>Sign in to Moyai</h1>
+      <p className="muted">{options?.mode === "litellm"
+        ? "Use your team’s models and tools through LiteLLM Gateway."
+        : sso ? "Continue with your organization’s identity provider." : "Sign in with your Moyai account."}</p>
+    </div>
+    {error && <ErrorNotice>{error}</ErrorNotice>}
+    {sso && <Button className="login-submit" variant={password ? "outline" : "default"} onClick={() => void startSso()} disabled={busy}>
+      {options?.mode === "litellm" ? "Sign in with LiteLLM Gateway" : "Sign in with SSO"}
+    </Button>}
+    {sso && password && <div className="login-divider"><span>or</span></div>}
+    {password && <form className="login-form" onSubmit={event => {
+      event.preventDefault()
+      const form = new FormData(event.currentTarget)
+      void run(() => api.passwordSignIn(String(form.get("email")), String(form.get("password"))))
+    }}>
+      <Field label="Email"><input className="management-input" name="email" type="email" autoComplete="username" required maxLength={254} autoFocus={!sso} /></Field>
+      <Field label="Password"><input className="management-input" name="password" type="password" autoComplete="current-password" required maxLength={256} /></Field>
+      <Button className="login-submit" type="submit" disabled={busy}>{busy ? "Signing in…" : "Sign in"}</Button>
+    </form>}
+    {!sso && !password && <p className="muted">Sign in through your organization’s access proxy.</p>}
+  </div></main>
 }

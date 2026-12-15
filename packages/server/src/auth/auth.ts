@@ -1,8 +1,9 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto"
 import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify"
-import type { SessionLogin } from "../gateway/login.js"
+import { SignInRequired, type SessionLogin } from "../gateway/login.js"
 import type { AppConfig } from "../config.js"
 import { z } from "zod"
+import type { Accounts } from "./accounts.js"
 
 export interface AuthUser {
   id: string
@@ -12,7 +13,7 @@ export interface AuthUser {
   teamId: string | null
 }
 
-const gatewayUsers = new WeakMap<FastifyRequest, AuthUser>()
+const verifiedUsers = new WeakMap<FastifyRequest, AuthUser>()
 const COOKIE_NAME = "moyai_session"
 const ProxyEmailSchema = z.string().trim().max(254).email()
 
@@ -27,8 +28,40 @@ export function applicationOrigin(config: AppConfig): string {
 }
 
 export function isUserScopedAuth(config: AppConfig): boolean {
-  return config.authMode === "litellm" || config.authMode === "oidc"
+  return config.authMode === "litellm" || config.authMode === "accounts"
 }
+
+/** Deployments whose roles and teams come from Moyai's user directory. */
+export function usesDirectory(config: AppConfig): boolean {
+  return isUserScopedAuth(config) || config.authMode === "proxy"
+}
+
+export type Authenticator = (request: FastifyRequest) => Promise<AuthUser | null>
+
+/** Identifies a request from a password session, the identity provider session, or the access proxy. */
+export function createAuthenticator(config: AppConfig, accounts?: Accounts, login?: SessionLogin): Authenticator {
+  return async (request) => {
+    if (config.authMode === "proxy") {
+      const user = getProxyUser(request, config)
+      return user && accounts ? accounts.resolve(user) : user
+    }
+    if (!isUserScopedAuth(config)) return getRequestUser(request, config)
+    const local = await accounts?.identify(request.cookies[accounts.cookie])
+    if (local) return local
+    if (!login) return null
+    let user: AuthUser
+    try {
+      user = await login.identify(request.cookies[login.sessionCookie])
+    } catch (error) {
+      if (error instanceof SignInRequired) return null
+      throw error
+    }
+    return accounts ? accounts.resolve(user) : user
+  }
+}
+
+/** Paths that complete sign-in or setup without an existing session. */
+const PUBLIC_POST_PATHS = new Set(["/api/auth/logout", "/api/auth/password", "/api/auth/setup"])
 
 export function registerProxyOriginProtection(app: FastifyInstance, config: AppConfig): void {
   if (config.authMode !== "proxy" && !isUserScopedAuth(config)) return
@@ -42,8 +75,10 @@ export function registerProxyOriginProtection(app: FastifyInstance, config: AppC
   })
 }
 
-export function registerProxyApiAuthentication(app: FastifyInstance, config: AppConfig, login?: SessionLogin): void {
-  if (config.authMode !== "proxy" && !isUserScopedAuth(config)) return
+export function registerProxyApiAuthentication(
+  app: FastifyInstance, config: AppConfig, authenticate: Authenticator, login?: SessionLogin,
+): void {
+  if (!usesDirectory(config)) return
   app.addHook("onRequest", async (request, reply) => {
     const path = request.routeOptions.url ?? request.url.split("?")[0]
     if (!path.startsWith("/api/")) return
@@ -52,14 +87,13 @@ export function registerProxyApiAuthentication(app: FastifyInstance, config: App
     if (path.startsWith("/api/internal/checkpoints/")) return
     // The delegation MCP server authenticates a single active bot turn.
     if (path === "/api/internal/delegation/:runId") return
-    if (login) {
-      if (path === login.startPath || path === "/api/auth/logout") return
-      // Model and MCP relays authenticate a run capability separately from browser sessions.
-      if (path.startsWith("/api/internal/gateway/")) return
-      reply.header("cache-control", "no-store")
-      gatewayUsers.set(request, await login.identify(request.cookies[login.sessionCookie]))
-    }
-    if (!getRequestUser(request, config)) return reply.status(401).send({ error: "Not authenticated" })
+    // Model and MCP relays authenticate a run capability separately from browser sessions.
+    if (isUserScopedAuth(config) && path.startsWith("/api/internal/gateway/")) return
+    if (request.method === "POST" && (PUBLIC_POST_PATHS.has(path) || path === login?.startPath) && config.authMode !== "proxy") return
+    reply.header("cache-control", "no-store")
+    const user = await authenticate(request)
+    if (user) verifiedUsers.set(request, user)
+    else return reply.status(401).send({ error: "Not authenticated" })
   })
 }
 
@@ -90,7 +124,7 @@ function getProxyUser(request: FastifyRequest, config: AppConfig): AuthUser | nu
     id: `user-${createHash("sha256").update(email).digest("hex").slice(0, 32)}`,
     email,
     name: email.split("@")[0],
-    role: config.adminEmails.includes(email) ? "admin" : "member",
+    role: "member",
     teamId: config.githubOrganization ? `github-org:${config.githubOrganization.trim().toLowerCase()}` : "team-default",
   }
 }
@@ -117,8 +151,7 @@ export function verifySessionToken(token: string, secret: string): AuthUser | nu
 
 export function getRequestUser(request: FastifyRequest, config: AppConfig): AuthUser | null {
   // Do not accept browser-supplied cookies, bearer sessions, or dev fallback in proxy mode.
-  if (isUserScopedAuth(config)) return gatewayUsers.get(request) ?? null
-  if (config.authMode === "proxy") return getProxyUser(request, config)
+  if (usesDirectory(config)) return verifiedUsers.get(request) ?? null
   const cookie = (request.cookies as Record<string, string> | undefined)?.[COOKIE_NAME]
   if (cookie) {
     const verified = verifySessionToken(cookie, config.sessionSecret)

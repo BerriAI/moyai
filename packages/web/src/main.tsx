@@ -7,6 +7,7 @@ import "./product-shell.css"
 import { initializeAppearance } from "./appearance"
 import { GatewaySignIn, type GatewayAccount } from "./components/GatewaySignIn"
 import { Sidebar, type NavTab } from "./components/Sidebar"
+import type { SettingsSection } from "./components/Settings"
 import { SidebarToggle } from "./brand"
 import { SessionView } from "./components/SessionView"
 import {
@@ -16,7 +17,7 @@ import {
 } from "./components/Panels"
 import { api, subscribeSessionEvents, type ModelItem } from "./v2-api"
 
-const WorkspaceIntegrations = React.lazy(() => import("./components/WorkspaceIntegrations"))
+const Settings = React.lazy(() => import("./components/Settings"))
 
 initializeAppearance()
 
@@ -24,13 +25,12 @@ function App({ account }: { account?: GatewayAccount }) {
   const [automationTrigger, setAutomationTrigger] = React.useState<"slack" | "webhook" | undefined>()
   const [collapsed, setCollapsed] = React.useState(false)
   const [mobileOpen, setMobileOpen] = React.useState(false)
-  const [activeTab, setActiveTab] = React.useState<NavTab>(() => {
-    if (account?.role === "admin") {
-      const params = new URLSearchParams(window.location.search)
-      if (params.has("slack") || params.has("slack_error")) return "admin"
-    }
-    return "sessions"
-  })
+  const slackReturn = React.useMemo(() => {
+    const params = new URLSearchParams(window.location.search)
+    return account?.role === "admin" && (params.has("slack") || params.has("slack_error"))
+  }, [account])
+  const [activeTab, setActiveTab] = React.useState<NavTab>(slackReturn ? "settings" : "sessions")
+  const [settingsSection, setSettingsSection] = React.useState<SettingsSection>(slackReturn ? "slack" : "profile")
   const [sessions, setSessions] = React.useState<Session[]>([])
   const [activeSessionId, setActiveSessionId] = React.useState<string | null>(null)
   const [activeSession, setActiveSession] = React.useState<Session | null>(null)
@@ -293,9 +293,9 @@ function App({ account }: { account?: GatewayAccount }) {
           />
         )}
         {activeTab === "integrations" && <IntegrationsPanel gatewaySignIn={Boolean(account?.gatewaySignIn)} onCreateAutomation={(provider) => { setAutomationTrigger(provider); setActiveTab("automations") }} />}
-        {activeTab === "admin" && account?.role === "admin" && (
-          <React.Suspense fallback={<p role="status">Loading workspace integrations…</p>}>
-            <WorkspaceIntegrations />
+        {activeTab === "settings" && account && (
+          <React.Suspense fallback={<p role="status">Loading settings…</p>}>
+            <Settings account={account} section={settingsSection} onSelectSection={setSettingsSection} />
           </React.Suspense>
         )}
       </main>
