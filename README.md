@@ -9,7 +9,7 @@ packages/
   shared/   # Zod schemas, ACP/runner protocol, harness & blueprint catalogs
   runner/   # In-sandbox TypeScript ACP v1 runner, activity probe, workspace checkpointing
   server/   # Fastify API, Temporal session worker, Drizzle/Postgres, OpenSandbox SDK, LiteLLM, OTel
-  web/      # Preserved Moyai React 19 / Vite / Tailwind / shadcn UI
+  web/      # Moyai React 19 / Vite / Tailwind / shadcn UI
 charts/
   moyai/    # Portable Kubernetes (default) and Fast Sandbox (Firecracker KVM) Helm chart
 ```
@@ -46,7 +46,6 @@ npm run dev:web   # Vite dev server with /api proxy on http://127.0.0.1:5173
 
 For single-process development, `MOYAI_TEMPORAL_ENABLED=false npm run dev` runs turns in process and uses memory when `DATABASE_URL` is unset. In this mode a server restart can strand a turn.
 
-<<<<<<< HEAD
 ### Bot chats and automations
 
 Open **Bots → Chat** to resume your private conversation with a bot. Moyai keeps one chat per user and bot. The ACP harness owns the conversation and resumes its native session. Bot instructions apply on each turn.

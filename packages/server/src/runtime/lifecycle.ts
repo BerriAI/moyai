@@ -714,7 +714,7 @@ export class SessionOrchestrator {
 
   /**
    * Checkpoints workspace + native harness state to durable storage and releases the sandbox.
-   * Per spec: checks active-work probe first; retains sandbox if checkpoint fails.
+   * Checks the active-work probe first and retains the sandbox if checkpointing fails.
    */
   async checkpointAndRelease(sessionId: string): Promise<{ checkpointKey: string }> {
     return withSpan("moyai.sandbox.checkpoint", { "moyai.session_id": sessionId }, async () => {
@@ -795,8 +795,8 @@ export class SessionOrchestrator {
   }
 
   /**
-   * Switching harnesses creates a linked session rather than pretending mid-session
-   * compatibility across different native harness runtimes (per Notion spec).
+   * Switching harnesses creates a linked session rather than assuming mid-session
+   * compatibility across different native harness runtimes.
    */
   async switchHarness(params: {
     sessionId: string

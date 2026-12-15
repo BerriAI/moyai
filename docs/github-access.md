@@ -85,7 +85,7 @@ GitHub installation tokens [expire after one hour](https://docs.github.com/en/ap
 3. Choose **All repositories** or **Only select repositories**, then review the app's requested permissions and install it. If GitHub shows **Request**, an organization owner still needs to approve access.
 4. Return to Moyai and refresh GitHub access. The approved repositories should appear in the list.
 
-Installation is enforced by GitHub. Installing the app on a personal account or a different organization does not connect that account to this deployment. This follows the organization-and-repository selection pattern described in [Devin's GitHub setup](https://docs.devin.ai/integrations/gh#setting-up-the-integration).
+Installation is enforced by GitHub. Installing the app on a personal account or a different organization does not connect that account to this deployment.
 
 ## Verify a real repository task
 
