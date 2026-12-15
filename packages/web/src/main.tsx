@@ -21,10 +21,15 @@ const WorkspaceIntegrations = React.lazy(() => import("./components/WorkspaceInt
 initializeAppearance()
 
 function App({ account }: { account?: GatewayAccount }) {
+  const [githubReturn] = React.useState(() => {
+    const params = new URLSearchParams(window.location.search)
+    return { result: params.get("github"), error: params.get("github_error") }
+  })
   const [automationTrigger, setAutomationTrigger] = React.useState<"slack" | "webhook" | undefined>()
   const [collapsed, setCollapsed] = React.useState(false)
   const [mobileOpen, setMobileOpen] = React.useState(false)
   const [activeTab, setActiveTab] = React.useState<NavTab>(() => {
+    if (githubReturn.result || githubReturn.error) return "integrations"
     if (account?.role === "admin") {
       const params = new URLSearchParams(window.location.search)
       if (params.has("slack") || params.has("slack_error")) return "admin"
@@ -278,7 +283,7 @@ function App({ account }: { account?: GatewayAccount }) {
             }}
           />
         )}
-        {activeTab === "integrations" && <IntegrationsPanel gatewaySignIn={Boolean(account?.gatewaySignIn)} onCreateAutomation={(provider) => { setAutomationTrigger(provider); setActiveTab("automations") }} />}
+        {activeTab === "integrations" && <IntegrationsPanel githubReturn={githubReturn} gatewaySignIn={Boolean(account?.gatewaySignIn)} onCreateAutomation={(provider) => { setAutomationTrigger(provider); setActiveTab("automations") }} />}
         {activeTab === "admin" && account?.role === "admin" && (
           <React.Suspense fallback={<p role="status">Loading workspace integrations…</p>}>
             <WorkspaceIntegrations />

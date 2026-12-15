@@ -178,4 +178,4 @@ In Helm, set `auth.mode=oidc`, `auth.oidcIssuer`, `auth.oidcClientId`, `auth.ses
 
 ## GitHub organization access
 
-An organization owner can grant Moyai access to selected GitHub repositories through a GitHub App. Agents discover the approved repositories automatically. See [GitHub organization setup](docs/github-access.md) for permissions, deployment configuration, and verification.
+A Moyai administrator can connect GitHub from **Integrations** and approve repositories in GitHub. Users then link their GitHub accounts so their agents can discover the repositories they can access. See [Connect GitHub](docs/github-access.md).

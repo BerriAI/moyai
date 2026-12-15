@@ -98,7 +98,7 @@ export class SessionOrchestrator {
     private readonly sandboxes: SandboxProvider,
     private readonly storage: CheckpointStorage,
     private readonly gateway: LiteLLMGateway,
-    private readonly github: GitHubAccess = new GitHubAccess(config),
+    private readonly github: GitHubAccess = new GitHubAccess(config, fetch, Date.now, store),
   ) {
     this.box = new SecretBox(config.sessionSecret)
     if (config.temporalEnabled) {

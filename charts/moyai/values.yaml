@@ -75,13 +75,15 @@ gateway:
 hindsight:
   existingSecret: ""
 
-# One organization authorizes repositories through this GitHub App.
+# Optional legacy GitHub overrides. Leave blank to connect GitHub in Moyai.
 github:
   organization: ""
   appId: ""
   appSlug: ""
   existingSecret: ""
   privateKeySecretKey: "GITHUB_APP_PRIVATE_KEY"
+  # Existing Kubernetes Secret with GITHUB_USER_APP_CLIENT_ID and GITHUB_USER_APP_CLIENT_SECRET.
+  userAppExistingSecret: ""
 
 # Optional inbound trigger secrets. Required for the corresponding hook outside dev.
 hooks:
