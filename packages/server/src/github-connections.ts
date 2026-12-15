@@ -163,7 +163,6 @@ export class GitHubConnections {
         callback_urls: [new URL(callbackPath, origin).href],
         setup_url: new URL("/api/github/install/callback", origin).href,
         redirect_url: new URL("/api/github/manifest/callback", origin).href,
-        hook_attributes: { active: false },
         public: true,
         default_permissions: { metadata: "read", contents: "write", pull_requests: "write" },
       }),

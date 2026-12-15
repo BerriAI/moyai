@@ -103,8 +103,11 @@ describe("self-service GitHub access", () => {
     assert.equal(githubAction.origin, "https://github.com")
     assert.equal(githubAction.pathname, "/organizations/Example/settings/apps/new")
     const data = JSON.parse(manifest.manifest)
+    assert.equal(data.url, origin)
+    assert.equal(Object.hasOwn(data, "hook_attributes"), false)
     assert.deepEqual(data.callback_urls, [`${origin}/api/github/oauth/callback`])
     assert.equal(data.setup_url, `${origin}/api/github/install/callback`)
+    assert.equal(data.redirect_url, `${origin}/api/github/manifest/callback`)
     assert.deepEqual(data.default_permissions, { metadata: "read", contents: "write", pull_requests: "write" })
     const convert = `/api/github/manifest/callback?code=manifest-code&state=${githubAction.searchParams.get("state")}`
     assert.match((await app.inject({ url: convert, headers: member })).headers.location!, /^\/\?github_error=/)
