@@ -94,15 +94,13 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerBotRoutes(app, config, store, orchestrator)
   registerAutomationRoutes(app, config, store, scheduler)
   registerIntegrationRoutes(app, config, store, scheduler, gateway)
-  if (login) {
-    const slack = config.databaseUrl
-      ? new SlackWorkspace(store, login, orchestrator, config.defaultModel)
-      : undefined
-    registerSlackRoutes(app, config, slack)
-    if (slack) {
-      app.addHook("onReady", async () => slack.start())
-      app.addHook("onClose", async () => slack.close())
-    }
+  const slack = config.databaseUrl
+    ? new SlackWorkspace(store, config, orchestrator, login)
+    : undefined
+  registerSlackRoutes(app, config, slack)
+  if (slack) {
+    app.addHook("onReady", async () => slack.start())
+    app.addHook("onClose", async () => slack.close())
   }
   registerGitHubRoutes(app, config, github)
 

@@ -59,7 +59,7 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
       if (!settings) throw new WorkspaceError("Connect a Slack workspace first.")
       const parsed = link.safeParse(request.body)
       if (!parsed.success) throw new WorkspaceError("Paste the private code from your Slack DM.")
-      await slack.messages.link(settings.installation, parsed.data.code, getRequestUser(request, config)!.id, parsed.data.allowTools)
+      await slack.messages.link(settings.installation, parsed.data.code, getRequestUser(request, config)!, parsed.data.allowTools)
       return { ok: true }
     })
   })

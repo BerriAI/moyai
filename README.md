@@ -128,11 +128,11 @@ Moyai uses authorization code with S256 PKCE and signs hosted requests with a pe
 
 ## Slack workspace bot
 
-Use the Moyai server image with LiteLLM sign-in and PostgreSQL. A Gateway admin can open **Admin → Workspace Integrations → Connect Slack** to create a prefilled app or check an existing Slack manifest. Manifest review runs in the browser. Save the suggested settings in Slack and reinstall the app if scopes changed. Switching an existing app to Socket Mode reroutes events and interactions away from its HTTP endpoints, including `/hooks/slack` automations.
+Use the Moyai server image with PostgreSQL. An admin can open **Admin → Workspace Integrations → Connect Slack** to create a prefilled app or check an existing Slack manifest. Manifest review runs in the browser. Save the suggested settings in Slack and reinstall the app if scopes changed. Switching an existing app to Socket Mode reroutes events and interactions away from its HTTP endpoints, including `/hooks/slack` automations.
 
 Enter the installed bot token and an app-level token with `connections:write` from the same Slack app. **Test & Connect** checks the credentials with Slack and starts AgentChat. **Manage** replaces the tokens. **Disconnect** removes the encrypted credentials and ends delivery.
 
-Send `link` in a DM to the bot, then paste the five-minute code into **Integrations → Link Slack**. Mentions and DMs run as your linked Moyai user and team. Mention the bot again in the same thread to continue. You can opt in to Gateway MCP tools for DMs and review approvals in Moyai. Send `unlink` in a DM to remove the link. Link again after signing in with a new Gateway session.
+Send `link` in a DM to the bot, then paste the five-minute code into **Integrations → Link Slack**. Mentions and DMs run as your linked Moyai user and team. Mention the bot again in the same thread to continue. When LiteLLM sign-in is enabled, you can also opt in to personal Gateway MCP tools for DMs and review approvals in Moyai (link again after signing in with a new Gateway session). Send `unlink` in a DM to remove the link.
 
 ## GitHub organization access
 

@@ -154,7 +154,7 @@ export function Sidebar({
         </nav>
 
         <div className="sidebar-rail-footer">
-          {account && <Button variant="ghost" size="icon" aria-label="Sign out" title="Sign out" onClick={async () => {
+          {account?.gatewaySignIn && <Button variant="ghost" size="icon" aria-label="Sign out" title="Sign out" onClick={async () => {
             try {
               await api.logout()
               location.replace("/")

@@ -62,7 +62,7 @@ export function CopyValue({ value, label, multiline = false }: { value: string; 
   )
 }
 
-export function IntegrationsPanel({ signedIn, onCreateAutomation }: { signedIn: boolean; onCreateAutomation: (provider: IntegrationProvider) => void }) {
+export function IntegrationsPanel({ gatewaySignIn = false, onCreateAutomation }: { gatewaySignIn?: boolean; onCreateAutomation: (provider: IntegrationProvider) => void }) {
   const [mcps, setMcps] = React.useState<GatewayMcpServer[]>([])
   const [slack, setSlack] = React.useState<Awaited<ReturnType<typeof api.slackBot>> | "error">()
   const [gatewayBaseUrl, setGatewayBaseUrl] = React.useState("")
@@ -84,7 +84,7 @@ export function IntegrationsPanel({ signedIn, onCreateAutomation }: { signedIn: 
     const request = ++toolsRequest.current
     setToolsLoading(true)
     setToolsError("")
-    const [gateway, bot] = await Promise.allSettled([api.listGatewayMcps(), signedIn ? api.slackBot() : undefined])
+    const [gateway, bot] = await Promise.allSettled([api.listGatewayMcps(), api.slackBot()])
     if (request !== toolsRequest.current) return
     setToolsLoading(false)
     setSlack(bot.status === "fulfilled" ? bot.value : "error")
@@ -94,7 +94,7 @@ export function IntegrationsPanel({ signedIn, onCreateAutomation }: { signedIn: 
     } else {
       setToolsError(errorMessage(gateway.reason))
     }
-  }, [signedIn])
+  }, [])
 
   const refreshTriggers = React.useCallback(async () => {
     const request = ++triggersRequest.current
@@ -140,9 +140,9 @@ export function IntegrationsPanel({ signedIn, onCreateAutomation }: { signedIn: 
         </PanelHeader>
 
         <GitHubAccess />
-        {signedIn && category !== "triggers" && (slack === "error"
+        {category !== "triggers" && (slack === "error"
           ? <ErrorNotice>Could not load the Slack workspace. Use Refresh to try again.</ErrorNotice>
-          : slack?.bot && slack.workspace && <SlackAccount key={`${slack.workspace}:${slack.bot}`} bot={slack.bot} workspace={slack.workspace} />)}
+          : slack?.bot && slack.workspace && <SlackAccount key={`${slack.workspace}:${slack.bot}`} bot={slack.bot} workspace={slack.workspace} allowToolChoice={gatewaySignIn} />)}
 
         <div className="integration-toolbar">
           <div className="integration-filters" aria-label="Integration category">

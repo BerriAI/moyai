@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto"
 import { WebClient } from "@slack/web-api"
 import { slackBotScopes, type SlackStatus } from "@moyai/shared"
+import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { GatewayLogin } from "../gateway/login.js"
-import { WorkspaceError, WorkspaceMessages, type WorkspaceContext, type WorkspaceSessions } from "../workspace/messages.js"
+import { SecretBox, WorkspaceError, WorkspaceMessages, type WorkspaceContext, type WorkspaceSessions } from "../workspace/messages.js"
 
 const settingsKey = "slack:workspace"
 type Credentials = { botToken: string; appToken: string }
@@ -50,24 +51,26 @@ interface Runtime { revision: string; chat: Chat; failed: boolean }
 
 export class SlackWorkspace {
   readonly messages: WorkspaceMessages
+  private readonly box: SecretBox
   private active?: Runtime
   private pending = Promise.resolve()
   private timer?: NodeJS.Timeout
 
   constructor(
     private readonly store: Store,
-    private readonly login: GatewayLogin,
+    config: Pick<AppConfig, "sessionSecret" | "publicUrl" | "defaultModel">,
     sessions: WorkspaceSessions,
-    defaultModel: string,
+    login?: GatewayLogin,
     private readonly verify = testSlack,
     private readonly create = createChat,
   ) {
-    this.messages = new WorkspaceMessages({ id: "slack", name: "Slack" }, store, login, sessions, defaultModel)
+    this.box = new SecretBox(config.sessionSecret)
+    this.messages = new WorkspaceMessages({ id: "slack", name: "Slack" }, store, config, sessions, login)
   }
 
   private decode(raw: string | null) {
-    const settings = this.login.open<Settings>(settingsKey, raw)
-    if (raw && !settings) throw new WorkspaceError("Could not decrypt Slack settings. Check the deployment secret and Gateway configuration.", 503)
+    const settings = this.box.open<Settings>(settingsKey, raw)
+    if (raw && !settings) throw new WorkspaceError("Could not decrypt Slack settings. Check MOYAI_SESSION_SECRET.", 503)
     return settings
   }
 
@@ -99,7 +102,7 @@ export class SlackWorkspace {
         const settings = { ...credentials, ...identity, installation: previous?.installation ?? randomUUID(), revision: randomUUID() }
         // Fail before replacing a working configuration if the native SDK cannot load.
         prepared = await this.prepare(settings)
-        return this.login.seal(settingsKey, settings)
+        return this.box.seal(settingsKey, settings)
       })
       await this.sync(prepared)
     } finally {

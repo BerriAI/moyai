@@ -19,6 +19,7 @@ import { moyaiMetrics, withSpan } from "../telemetry.js"
 import { leaseSeconds, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
 import type { CheckpointStorage } from "./storage.js"
 import { GitHubAccess } from "../github.js"
+import { SecretBox } from "../workspace/messages.js"
 
 interface TurnActor {
   userId: string
@@ -51,6 +52,7 @@ export class SessionBusy extends Error {
 
 export class SessionOrchestrator {
   private readonly durable?: PostgresStore
+  private readonly box: SecretBox
   private readonly bus = new EventEmitter()
   private readonly harnesses = new Map<string, HarnessEntry>(
     DEFAULT_HARNESSES.map((h) => [h.id, h]),
@@ -66,6 +68,7 @@ export class SessionOrchestrator {
     private readonly gateway: LiteLLMGateway,
     private readonly github: GitHubAccess = new GitHubAccess(config),
   ) {
+    this.box = new SecretBox(config.sessionSecret)
     if (config.temporalEnabled) {
       if (!(store instanceof PostgresStore)) {
         throw new Error("Temporal session execution requires DATABASE_URL. For single-process development, set MOYAI_TEMPORAL_ENABLED=false.")
@@ -166,7 +169,7 @@ export class SessionOrchestrator {
     parentSessionId?: string | null
     linkedFromSessionId?: string | null
     botId?: string | null
-    conversation?: { key: string; loginRevision: string }
+    conversation?: { key: string; loginRevision?: string }
   }): Promise<Session> {
     const { conversation } = params
     const login = this.gateway.login
@@ -199,19 +202,18 @@ export class SessionOrchestrator {
       updatedAt: now,
     }
     if (!conversation) return this.store.createSession(session)
-    if (!login) throw new SignInRequired()
 
     // Commit the session and its encrypted conversation mapping under one lock.
     const { key } = conversation
     await this.store.updateGatewayGrant(key, async (raw, tx) => {
-      const saved = login.open<{ id: string }>(key, raw)
+      const saved = this.box.open<{ id: string }>(key, raw)
       const existing = saved && await tx.getSession(saved.id)
       if (existing) {
         if (existing.userId !== session.userId || existing.teamId !== session.teamId) throw new SignInRequired()
         session = existing
         return raw
       }
-      const reference = login.seal(key, { id: session.id })
+      const reference = this.box.seal(key, { id: session.id })
       await tx.createSession(session)
       return reference
     })

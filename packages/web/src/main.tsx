@@ -256,7 +256,7 @@ function App({ account }: { account?: GatewayAccount }) {
             }}
           />
         )}
-        {activeTab === "integrations" && <IntegrationsPanel signedIn={Boolean(account)} onCreateAutomation={(provider) => { setAutomationTrigger(provider); setActiveTab("automations") }} />}
+        {activeTab === "integrations" && <IntegrationsPanel gatewaySignIn={Boolean(account?.gatewaySignIn)} onCreateAutomation={(provider) => { setAutomationTrigger(provider); setActiveTab("automations") }} />}
         {activeTab === "admin" && account?.role === "admin" && (
           <React.Suspense fallback={<p role="status">Loading workspace integrations…</p>}>
             <WorkspaceIntegrations />

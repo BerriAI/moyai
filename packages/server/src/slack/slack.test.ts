@@ -9,7 +9,7 @@ import { LiteLLMGateway } from "../gateway/litellm.js"
 import { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { createSandboxProvider } from "../runtime/opensandbox.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
-import { WorkspaceError, type WorkspaceContext, type WorkspaceSessions } from "../workspace/messages.js"
+import { SecretBox, WorkspaceError, type WorkspaceContext, type WorkspaceSessions } from "../workspace/messages.js"
 import { SlackWorkspace } from "./workspace.js"
 
 const config = loadConfig({
@@ -53,7 +53,7 @@ async function setup() {
   }))
   const lifecycle: string[] = []
   let send!: (context: WorkspaceContext) => Promise<string | undefined>
-  const makeWorkspace = () => new SlackWorkspace(store, login, turns, config.defaultModel, async ({ botToken }) => {
+  const makeWorkspace = () => new SlackWorkspace(store, config, turns, login, async ({ botToken }) => {
     if (botToken === "invalid") throw new Error("invalid")
     return { workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Moyai" }
   }, async () => ({
@@ -64,7 +64,7 @@ async function setup() {
   const workspace = makeWorkspace()
   const status = await workspace.change(null, tokens)
   const { installation } = (await workspace.current())!
-  const link = (code: string, allowTools: boolean) => workspace.messages.link(installation, code, user.id, allowTools)
+  const link = (code: string, allowTools: boolean) => workspace.messages.link(installation, code, user, allowTools)
   return { store, login, starts, signIn, send, link, workspace, makeWorkspace, lifecycle, status }
 }
 
@@ -82,7 +82,7 @@ test("only a linked sender's opted-in DM can request interactive Gateway tools",
   await signIn("first")
   assert.match((await send(event("link", "channel")))!, /direct message/)
   const code = (await send(event("link")))!.split("`")[1]
-  await assert.rejects(workspace.messages.link("another-installation", code, user.id, true))
+  await assert.rejects(workspace.messages.link("another-installation", code, user, true))
   await link(code, true)
   await assert.rejects(link(code, true))
   const dm = event("hello")
@@ -159,7 +159,7 @@ test("encrypted settings survive restart, reject stale edits, and retire the old
   assert.doesNotMatch(JSON.stringify(status), /secret|Token/)
   const saved = await store.getGatewayGrant("slack:workspace")
   assert.ok(saved && !saved.includes(tokens.botToken) && !saved.includes(tokens.appToken))
-  assert.equal(login.open("other-purpose", saved), null)
+  assert.equal(new SecretBox(config.sessionSecret).open("other-purpose", saved), null)
   await assert.rejects(workspace.change(null, tokens), /changed/)
   await assert.rejects(workspace.change(status.revision, { ...tokens, botToken: "invalid" }))
   assert.equal(await store.getGatewayGrant("slack:workspace"), saved)
@@ -176,5 +176,58 @@ test("encrypted settings survive restart, reject stale edits, and retire the old
     assert.deepEqual(lifecycle, ["start", "close", "start", "close", "start", "close"])
   } finally {
     await restored.close()
+  }
+})
+
+test("Slack workspace setup, account linking and conversations work without LiteLLM sign-in", async () => {
+  const devConfig = loadConfig({
+    MOYAI_TEMPORAL_ENABLED: "false",
+    MOYAI_AUTH_MODE: "dev",
+    MOYAI_SESSION_SECRET: "test-only-session-secret-32-characters",
+    MOYAI_PUBLIC_URL: "https://moyai.example.test",
+  })
+  const store = new MemoryStore()
+  const sessions = new SessionOrchestrator(
+    devConfig, store, createSandboxProvider(devConfig), createCheckpointStorage(devConfig), new LiteLLMGateway(devConfig),
+  )
+  const starts: Parameters<SessionOrchestrator["startTurn"]>[0][] = []
+  const now = new Date().toISOString()
+  const turns: WorkspaceSessions = {
+    createSession: sessions.createSession.bind(sessions),
+    watchEvents: sessions.watchEvents.bind(sessions),
+    async startTurn(params) {
+      starts.push(params)
+      const run = RunSchema.parse({
+        ...params, id: randomUUID(), status: "completed", modelId: devConfig.defaultModel,
+        harnessId: "codex", writerEpoch: 1, startedAt: now,
+      })
+      await store.appendEvent(params.sessionId, run.id, "assistant_message", { text: "dev-answer" })
+      return { run, deduplicated: false }
+    },
+  }
+  let send!: (context: WorkspaceContext) => Promise<string | undefined>
+  const workspace = new SlackWorkspace(store, devConfig, turns, undefined, async () => (
+    { workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Moyai" }
+  ), async () => ({
+    onMessage(handler) { send = handler },
+    async run() { await new Promise(() => {}) },
+    async close() {},
+  }))
+  try {
+    const status = await workspace.change(null, tokens)
+    assert.equal(status.state, "running")
+    const { installation } = (await workspace.current())!
+    const code = (await send(event("link")))!.split("`")[1]
+    await workspace.messages.link(installation, code, { id: "user-dev", teamId: "team-default" }, true)
+    assert.equal(await send(event("hello")), "dev-answer")
+    assert.equal(await send(event("follow up")), "dev-answer")
+    assert.equal(starts.length, 2)
+    assert.equal(starts[0].userId, "user-dev")
+    assert.equal(starts[0].teamId, "team-default")
+    assert.equal(starts[0].interactive, false)
+    assert.equal(starts[0].loginRevision, undefined)
+    assert.equal(starts[0].sessionId, starts[1].sessionId)
+  } finally {
+    await workspace.close()
   }
 })
