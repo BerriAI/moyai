@@ -157,7 +157,16 @@ export class SlackWorkspace {
   private sync(prepared?: Runtime) {
     const next = this.pending.then(async () => {
       const settings = await this.current()
-      if (settings?.revision === this.active?.revision) return
+      if (settings?.revision === this.active?.revision) {
+        if (settings && this.active) {
+          void this.messages.resumePending(
+            settings.installation,
+            (target, text) => this.deliver(settings, target, text),
+            this.active.abort.signal,
+          ).catch(() => {})
+        }
+        return
+      }
       await this.stop()
       if (!settings) return
       const active = prepared?.revision === settings.revision ? prepared : await this.prepare(settings)
