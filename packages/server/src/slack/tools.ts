@@ -48,7 +48,7 @@ function slackServer(access: SlackToolAccess) {
       inputSchema: z.object({ channel, text }).strict(),
     }, send)
   } else {
-    server.registerTool("send_message", { description: "Send a Slack message as Moyai when asked.", inputSchema: message }, send)
+    server.registerTool("send_message", { description: "Send a Slack message as Moyai to an authorized destination when the task calls for Slack delivery.", inputSchema: message }, send)
   }
   registerSearch(server, access)
   return server
