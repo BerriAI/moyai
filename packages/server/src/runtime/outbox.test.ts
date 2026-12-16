@@ -10,6 +10,7 @@ import { startOutbox } from "./outbox.js"
 it("falls back to polling after a lost wakeup and drains queued commands in order", async () => {
   const queue: SessionCommand[] = []
   const sent: string[] = []
+  const timeout = new AbortController()
   let resolve!: () => void
   const done = new Promise<void>(r => { resolve = r })
   const stop = startOutbox({
@@ -28,9 +29,10 @@ it("falls back to polling after a lost wakeup and drains queued commands in orde
   try {
     await delay(20)
     queue.push(...["1", "2"].map(id => ({ id, sessionId: "session", runId: "run", kind: "interrupt" as const })))
-    await Promise.race([done, delay(2000, undefined, { ref: false }).then(() => assert.fail("outbox did not catch up"))])
+    await Promise.race([done, delay(2000, undefined, { signal: timeout.signal }).then(() => assert.fail("outbox did not catch up"))])
     assert.deepEqual(sent, ["1", "2"])
   } finally {
+    timeout.abort()
     await stop()
   }
 })
