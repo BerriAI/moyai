@@ -22,8 +22,13 @@ export function scheduleExpressions(expression: string) {
   const time = [field(pattern.second), field(pattern.minute), field(pattern.hour)].join(" ")
   const month = field(pattern.month, 1)
   const weekday = field(pattern.dayOfWeek)
-  // The activity verifies the precise last day or nth weekday at the scheduled time.
-  const day = pattern.lastDayOfMonth ? "*" : field(pattern.day, 1)
+  // Narrow last-day candidates to 28-31: every month's last day falls in that window.
+  // Using "*" would wake the workflow every day; AutomationScheduler.fire discards the
+  // non-last days anyway, but firing 28× more often wastes Temporal schedule capacity.
+  // Any explicit calendar days (e.g. L,15) are preserved alongside the 28-31 window.
+  const day = pattern.lastDayOfMonth
+    ? [field(pattern.day, 1), "28,29,30,31"].filter(Boolean).join(",")
+    : field(pattern.day, 1)
   if (!pattern.starDOM && !pattern.starDOW) {
     // Croner combines the day fields with OR. Temporal combines them with AND.
     return [`${time} * ${month} ${weekday} *`, `${time} ${day} ${month} * *`]

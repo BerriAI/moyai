@@ -38,6 +38,15 @@ describe("automation management", () => {
     assert.deepEqual(scheduleExpressions("0 9 1 * 1"), ["0 0 9 * * 1 *", "0 0 9 1 * * *"])
   })
 
+  it("narrows last-day-of-month (L) candidates to days 28-31 instead of scheduling every day", () => {
+    // L-only: should fire only on possible last days, not every day of the month
+    assert.deepEqual(scheduleExpressions("0 0 L * *"), ["0 0 0 28,29,30,31 * * *"])
+    // L combined with an explicit calendar day: both the explicit day and 28-31 must be covered
+    assert.deepEqual(scheduleExpressions("0 0 L,15 * *"), ["0 0 0 15,28,29,30,31 * * *"])
+    // L with a DOW (OR case): DOW expression unchanged; DOM expression narrows to 28-31
+    assert.deepEqual(scheduleExpressions("0 0 L * 1"), ["0 0 0 * * 1 *", "0 0 0 28,29,30,31 * * *"])
+  })
+
   it("rejects stale schedule deliveries after edits, pauses or deletion", async t => {
     const context = setup()
     t.after(context.close)
