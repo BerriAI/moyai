@@ -43,6 +43,7 @@ import {
 } from "./telemetry.js"
 import {
   CheckpointObjectMissing,
+  clearWorkspace,
   createWorkspaceBundle,
   downloadBundle,
   extractWorkspaceBundle,
@@ -59,6 +60,8 @@ export interface RunnerOptions {
   computer?: boolean
   bindPublicKey?: string
   allowedCheckpointOrigins?: string[]
+  /** Test seam: replaces fs.rm for restore workspace cleanup. */
+  removeWorkspaceEntry?: typeof rm
 }
 
 const SECRET_ENV_KEY_RE = /(?:TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL|AUTH)/i
@@ -484,10 +487,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
                     restorePending = true
                     await writeFile(restoreMarker, "1", "utf8")
                   }
-                  const entries = await readdir(workspaceDir)
-                  await Promise.all(
-                    entries.map((entry) => rm(join(workspaceDir, entry), { recursive: true, force: true })),
-                  )
+                  await clearWorkspace(workspaceDir, options.removeWorkspaceEntry)
                   await extract?.()
                   await rm(restoreMarker, { force: true })
                   restorePending = false
