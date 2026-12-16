@@ -128,7 +128,7 @@ export const api = {
   listSessions: () => req<{ sessions: Session[] }>("/api/sessions"),
   getSession: (id: string, metadataOnly = false) =>
     req<{ session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] }>(
-      `/api/sessions/${id}${metadataOnly ? "?metadataOnly=true" : ""}`,
+      `/api/sessions/${encodeURIComponent(id)}${metadataOnly ? "?metadataOnly=true" : ""}`,
     ),
   createSession: (body: {
     title?: string
@@ -140,21 +140,21 @@ export const api = {
     operationKey?: string
   }) => req<{ session: Session; run: Run | null; event: SessionEvent | null }>("/api/sessions", { method: "POST", body: JSON.stringify(body) }),
   computer: (id: string, command?: ComputerAction) =>
-    req<ComputerState>(`/api/sessions/${id}/computer`, command && { method: "POST", body: JSON.stringify(command) }),
-  deleteSession: (id: string) => req<{ ok: boolean }>(`/api/sessions/${id}`, { method: "DELETE" }),
+    req<ComputerState>(`/api/sessions/${encodeURIComponent(id)}/computer`, command && { method: "POST", body: JSON.stringify(command) }),
+  deleteSession: (id: string) => req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }),
   sendMessage: (sessionId: string, content: string, modelId?: string, mentions?: Mention[]) =>
-    req<{ run: Run; deduplicated: boolean }>(`/api/sessions/${sessionId}/messages`, {
+    req<{ run: Run; deduplicated: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
       method: "POST",
       body: JSON.stringify({ content, modelId, mentions, operationKey: `op-${crypto.randomUUID()}` }),
     }),
   interruptSession: (sessionId: string) =>
-    req<{ ok: boolean }>(`/api/sessions/${sessionId}/interrupt`, { method: "POST" }),
+    req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/interrupt`, { method: "POST" }),
   checkpointSession: (sessionId: string) =>
-    req<{ ok: boolean; checkpointKey: string }>(`/api/sessions/${sessionId}/checkpoint`, {
+    req<{ ok: boolean; checkpointKey: string }>(`/api/sessions/${encodeURIComponent(sessionId)}/checkpoint`, {
       method: "POST",
     }),
   switchHarness: (sessionId: string, harnessId: string, modelId?: string) =>
-    req<{ session: Session }>(`/api/sessions/${sessionId}/switch-harness`, {
+    req<{ session: Session }>(`/api/sessions/${encodeURIComponent(sessionId)}/switch-harness`, {
       method: "POST",
       body: JSON.stringify({ harnessId, modelId }),
     }),
@@ -217,7 +217,7 @@ export function subscribeSessionEvents(
   let closedByCaller = false
   let openedOnce = false
   onStateChange?.("connecting")
-  const es = new EventSource(`/api/sessions/${sessionId}/events?afterSeq=${afterSeq}`)
+  const es = new EventSource(`/api/sessions/${encodeURIComponent(sessionId)}/events?afterSeq=${afterSeq}`)
   es.onopen = () => {
     if (closedByCaller) return
     openedOnce = true

@@ -3,7 +3,7 @@ import tailwindcss from "@tailwindcss/vite"
 import { resolve } from "node:path"
 
 export default defineConfig({
-  base: "./",
+  base: "/",
   root: __dirname,
   publicDir: resolve(__dirname, "public"),
   plugins: [tailwindcss()],

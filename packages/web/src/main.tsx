@@ -19,6 +19,7 @@ import {
 } from "./components/Panels"
 import { api, subscribeSessionEvents, type ModelItem, type StreamState } from "./v2-api"
 import { openSessionTranscript, SessionTranscriptCache } from "./sessionTranscript"
+import { buildSessionUrl, parseSessionId } from "./sessionRoute"
 
 const Settings = React.lazy(() => import("./components/Settings"))
 const emptyTimeline = createSessionTimeline().snapshot()
@@ -55,12 +56,27 @@ function App({ account, onAccountChange, initialDraft }: {
   const [{ id: activeSessionId, pendingSkill }, setChat] = React.useState<{
     id: string | null
     pendingSkill?: SkillRef
-  }>({ id: null })
+  }>(() => ({ id: parseSessionId(window.location.pathname) }))
+  const activeSessionIdRef = React.useRef(activeSessionId)
+  activeSessionIdRef.current = activeSessionId
+  const navigateSession = React.useCallback((
+    id: string | null,
+    options?: { replace?: boolean; pendingSkill?: SkillRef },
+  ) => {
+    setChat(options?.pendingSkill ? { id, pendingSkill: options.pendingSkill } : { id })
+    const nextUrl = buildSessionUrl(window.location.href, id)
+    if (!nextUrl) return
+    if (options?.replace) {
+      window.history.replaceState(window.history.state, "", nextUrl)
+    } else {
+      window.history.pushState(window.history.state, "", nextUrl)
+    }
+  }, [])
   const [activeSession, setActiveSession] = React.useState<Session | null>(null)
   const newSession = React.useRef<{ session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] } | null>(null)
   const addSkill = (skill: SkillRef) => {
     const selected = activeSession?.id === activeSessionId ? activeSession : sessions.find(s => s.id === activeSessionId)
-    setChat({ id: selected && !selected.botId ? selected.id : null, pendingSkill: skill })
+    navigateSession(selected && !selected.botId ? selected.id : null, { pendingSkill: skill })
     setActiveTab("sessions")
   }
   const [timeline, setTimeline] = React.useState(emptyTimeline)
@@ -106,13 +122,29 @@ function App({ account, onAccountChange, initialDraft }: {
     if (activeTab !== "sessions") document.title = `${activeTab[0].toUpperCase()}${activeTab.slice(1)} · Moyai`
   }, [activeTab])
 
+  React.useEffect(() => {
+    if (!activeSessionIdRef.current) return
+    const canonical = buildSessionUrl(window.location.href, activeSessionIdRef.current)
+    if (canonical) window.history.replaceState(window.history.state, "", canonical)
+  }, [])
+
+  React.useEffect(() => {
+    const onPopState = () => {
+      setChat({ id: parseSessionId(window.location.pathname) })
+      setActiveTab("sessions")
+      setMobileOpen(false)
+    }
+    window.addEventListener("popstate", onPopState)
+    return () => window.removeEventListener("popstate", onPopState)
+  }, [])
+
   const selectTab = (tab: NavTab) => {
     setMobileOpen(false)
     setActiveTab(tab)
   }
 
   const selectSession = (id: string | null) => {
-    setChat({ id })
+    navigateSession(id)
     setMobileOpen(false)
   }
 
@@ -159,7 +191,7 @@ function App({ account, onAccountChange, initialDraft }: {
           setModelError("No models are available. Ask an admin to check the AI Gateway settings.")
         }
         const preferred = sorted[0]
-        if (preferred) {
+        if (preferred && !activeSessionIdRef.current) {
           setSelectedModel(preferred.id)
           setSelectedHarnessState(preferredHarness(preferred.id))
         }
@@ -173,6 +205,12 @@ function App({ account, onAccountChange, initialDraft }: {
     })
     return () => { cancelled = true }
   }, [refreshSessions, accountId, gatewayRevision])
+
+  React.useEffect(() => {
+    if (activeSessionId || selectedModel || !models.length) return
+    setSelectedModel(models[0].id)
+    setSelectedHarnessState(preferredHarness(models[0].id))
+  }, [activeSessionId, selectedModel, models])
 
   React.useEffect(() => {
     decidedApprovals.current.clear()
@@ -264,7 +302,7 @@ function App({ account, onAccountChange, initialDraft }: {
       onReconnect: () => { wasReconnecting = true },
       onError: (error) => {
         setSessionError(error.message)
-        setChat({ id: null })
+        navigateSession(null, { replace: true })
         void refreshSessions()
       },
     })
@@ -275,7 +313,7 @@ function App({ account, onAccountChange, initialDraft }: {
       reconnectStreamRef.current = null
       transcript.close()
     }
-  }, [activeSessionId, dismissApproval, refreshSessions, transcriptCache])
+  }, [activeSessionId, dismissApproval, navigateSession, refreshSessions, transcriptCache])
 
   const handleSubmitPrompt = async (prompt: string, mentions?: Mention[]) => {
     if (account && !selectedModel) throw new Error(modelError || "Waiting for your LiteLLM models.")
@@ -294,7 +332,7 @@ function App({ account, onAccountChange, initialDraft }: {
         setTimeline(createSessionTimeline([res.event]).snapshot())
         setApprovals([])
       }
-      setChat({ id: res.session.id })
+      navigateSession(res.session.id)
       void refreshSessions().catch(() => setSessionError("Couldn’t update recent sessions."))
     } else {
       const res = await api.sendMessage(activeSessionId, prompt, activeSession?.isBotChat ? undefined : selectedModel, mentions)
@@ -318,7 +356,7 @@ function App({ account, onAccountChange, initialDraft }: {
         onDeleteSession={async (id) => {
           try {
             await api.deleteSession(id)
-            if (activeSessionId === id) setChat({ id: null })
+            if (activeSessionId === id) navigateSession(null, { replace: true })
             await refreshSessions()
           } catch (error) {
             setSessionError(error instanceof Error ? error.message : "Could not delete this session.")
@@ -351,10 +389,10 @@ function App({ account, onAccountChange, initialDraft }: {
             queued={runs.some(r => r.status === "queued" && !r.finishedAt)}
             streamState={streamState}
             onReconnectStream={() => reconnectStreamRef.current?.()}
-            onSelectSession={(id) => { setChat({ id }); void refreshSessions() }}
+            onSelectSession={(id) => { navigateSession(id); void refreshSessions() }}
             onViewBots={() => setActiveTab("bots")}
             pendingSkill={pendingSkill}
-            onSkillInserted={() => setChat({ id: activeSessionId })}
+            onSkillInserted={() => setChat(current => current.pendingSkill ? { id: current.id } : current)}
             mentionsEnabled={Boolean(account?.skillsEnabled && !activeSession?.botId)}
             onOpenSlackSettings={openSlackSettings}
             allowToolChoice={account?.gatewaySignIn}
@@ -391,7 +429,7 @@ function App({ account, onAccountChange, initialDraft }: {
               if (!activeSessionId) return
               const res = await api.switchHarness(activeSessionId, harnessId, modelFor(harnessId))
               await refreshSessions()
-              setChat({ id: res.session.id })
+              navigateSession(res.session.id)
             }}
             onDecideApproval={async (approvalId, approved) => {
               await api.decideApproval(approvalId, approved)
@@ -404,7 +442,7 @@ function App({ account, onAccountChange, initialDraft }: {
           <BotsPanel
             onOpenSession={(id) => {
               setActiveTab("sessions")
-              setChat({ id })
+              navigateSession(id)
               void refreshSessions()
             }}
           />
@@ -416,7 +454,7 @@ function App({ account, onAccountChange, initialDraft }: {
             onNavigateIntegrations={() => setActiveTab("integrations")}
             onOpenSession={(id) => {
               setActiveTab("sessions")
-              setChat({ id })
+              navigateSession(id)
               void refreshSessions()
             }}
           />
