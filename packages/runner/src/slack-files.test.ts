@@ -8,7 +8,8 @@ import { test } from "node:test"
 import Fastify from "fastify"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
-import { openAttachment, saveAttachment } from "./attachments.js"
+import { TurnSteering } from "./steering.js"
+import { openAttachment, prepareInputs, saveAttachment } from "./attachments.js"
 import { CaptureFiles } from "./computer/files.js"
 import { registerSlackFiles } from "./slack-files.js"
 
@@ -136,4 +137,29 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
   files.end()
   files.begin({ url, token: "next" }, new AbortController().signal)
   assert.equal((await probe()).statusCode, 403)
+})
+
+test("a live direction stages its inputs once and keeps text when one file fails", async t => {
+  const root = await mkdtemp(join(tmpdir(), "moyai-inputs-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const read = t.mock.fn(async (_messageId: string, id: string) => id === "F1"
+    ? new Response("plot", { headers: { "content-length": "4", "x-moyai-extension": ".png" } })
+    : new Response(null, { status: 424 }))
+  const prepare = prepareInputs(root, new AbortController().signal, read)
+  const steering = new TurnSteering({ runId: "run", sessionId: "session", writerEpoch: 1 }, prepare)
+  const received: string[] = []
+  steering.connect(async text => { received.push(text); return { outcome: "injected" } })
+  const files = { messageId: "msg", files: [{ id: "F1", name: "../plot.png" }, { id: "F2" }] }
+  const submit = () => steering.submit("update", "review", files)
+  assert.deepEqual(await Promise.all([submit(), submit()]), ["injected", "injected"])
+  assert.equal(await steering.submit("update", "review", { ...files, files: [] }), "uncertain")
+  assert.equal(read.mock.callCount(), 2)
+  const paths = await readdir(root)
+  assert.equal(paths.length, 1)
+  assert.match(paths[0], /^attachment-[-a-f0-9]+\.png$/)
+  const path = join(root, paths[0])
+  assert.equal(await readFile(path, "utf8"), "plot")
+  assert.equal(received.length, 1)
+  assert.ok(received[0].startsWith("review") && received[0].includes(path))
+  assert.match(received[0], /Missing app permissions/)
 })

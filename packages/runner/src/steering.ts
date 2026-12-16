@@ -1,5 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto"
 import { RunnerSteerRequestSchema, type RunnerTurnRequest, type SteeringOutcome } from "@moyai/shared"
+import type { PrepareInputs } from "./attachments.js"
 import type { FastifyInstance } from "fastify"
 
 type Turn = Pick<RunnerTurnRequest, "runId" | "sessionId" | "writerEpoch" | "steeringKey">
@@ -12,7 +13,7 @@ export class TurnSteering {
   private inject?: Inject
   private ended = false
 
-  constructor(readonly turn: Turn) {}
+  constructor(readonly turn: Turn, private prepare?: PrepareInputs) {}
 
   connect(inject: Inject) {
     this.inject = inject
@@ -35,14 +36,19 @@ export class TurnSteering {
     } finally { clearTimeout(timer) }
   }
 
-  submit(id: string, text: string): Promise<SteeringOutcome> {
-    const digest = createHash("sha256").update(text).digest("hex")
+  submit(id: string, text: string, inputs?: RunnerTurnRequest["inputFiles"]): Promise<SteeringOutcome> {
+    const digest = createHash("sha256").update(inputs ? JSON.stringify([text, inputs]) : text).digest("hex")
     const previous = this.receipts.get(id)
     if (previous) return previous.digest === digest ? previous.result : Promise.resolve("uncertain")
     if (this.ended) return Promise.resolve("promptRequired")
     // An unsteerable adapter can still be actively working.
     if (!this.inject) return Promise.resolve("pending")
-    const result = this.inject(text).then<SteeringOutcome>(({ outcome }) =>
+    const deliver = async () => {
+      if (inputs && this.prepare) text = await this.prepare(text, inputs)
+      if (!this.inject || this.ended) return { outcome: "promptRequired" }
+      return this.inject(text)
+    }
+    const result = deliver().then<SteeringOutcome>(({ outcome }) =>
       outcome === "injected" || outcome === "promptRequired" ? outcome : "uncertain",
     ).catch(() => "uncertain" as const)
     this.receipts.set(id, { digest, result })
@@ -63,6 +69,6 @@ export function registerSteering(app: FastifyInstance, current: () => TurnSteeri
     if (!parsed.success) return reply.status(400).send()
     const { sessionId, writerEpoch, operationKey, text } = parsed.data
     if (steering.turn.sessionId !== sessionId || steering.turn.writerEpoch !== writerEpoch) return reply.status(409).send()
-    return { outcome: await steering.submit(operationKey, text) }
+    return { outcome: await steering.submit(operationKey, text, parsed.data.inputFiles) }
   })
 }

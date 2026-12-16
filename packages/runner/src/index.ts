@@ -27,7 +27,8 @@ import { slackServer } from "./slack.js"
 import { registerSkills } from "./skills.js"
 import { registerImages } from "./images.js"
 import { registerComputer } from "./computer/routes.js"
-import { registerSlackFiles } from "./slack-files.js"
+import { prepareInputs } from "./attachments.js"
+import { registerSlackFiles, slackInputs } from "./slack-files.js"
 import { AcpBridge } from "./acp-bridge.js"
 import { scopedGitHubTokens } from "./github-credentials.js"
 import { GitPushError, pushWorkspaceBranch, workspaceRepositories } from "./session-git.js"
@@ -453,9 +454,11 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     admissions.set(parsed.runId, "started")
     decisions.clear()
     const stream = new TurnStream(parsed.runId, parsed.sessionId, parsed.writerEpoch)
+    const slack = slackServer(parsed.slackToken)
+    const prepare = prepareInputs(wsRoot, controller.signal, slack && slackInputs(slack))
     const input = new TurnSteering({
       runId: parsed.runId, sessionId: parsed.sessionId, writerEpoch: parsed.writerEpoch, steeringKey: parsed.steeringKey,
-    })
+    }, prepare)
     steering = input
     turn = stream
     reply.hijack()
@@ -524,7 +527,6 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           controller.signal.throwIfAborted()
           const additionalServers: Record<string, { url: string; token: string }> = {}
           const prepared = await skills.begin(parsed, controller.signal)
-          const slack = slackServer(parsed.slackToken)
           if (slack) {
             additionalServers.slack = slack
             const files = attachments.begin(slack, controller.signal)
@@ -538,6 +540,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           const tokens = [local, prepared?.skillServer, ...Object.values(additionalServers)].flatMap(server => server ? [server.token] : [])
           secrets.push(...tokens)
           const turn = { ...parsed, ...prepared, skills: undefined, computer: local, additionalServers, steering: input }
+          if (parsed.inputFiles) turn.prompt = await prepare(turn.prompt, parsed.inputFiles)
           await withRedactedSecrets(tokens, () =>
             bridge.runTurn(turn, workspaceDir, controller.signal, local ? computerEvents(emit) : emit, secret => secrets.push(secret))
               .catch(error => { throw redactRunnerError(error) }),

@@ -112,7 +112,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
               {text && <ResponseText text={text} sessionId={session.id} media={media} />}
             </article>
           }
-          if (kind === "user_message" && payload.slack) return <SlackMessage key={id} message={payload.slack as SlackMessageView} />
+          if (kind === "user_message" && payload.slack) return <SlackMessage key={id} sessionId={session.id} message={payload.slack as SlackMessageView} />
           if (kind === "user_message") return <article key={id} className="message user-message" aria-label="You">
             <MessageText text={text} mentions={payload.mentions} />
           </article>

@@ -1,3 +1,4 @@
+import type { InputFiles } from "@moyai/shared"
 import { randomUUID } from "node:crypto"
 import { constants } from "node:fs"
 import { lstat, open, realpath, rm, type FileHandle } from "node:fs/promises"
@@ -44,10 +45,10 @@ export async function openAttachment(workspace: string, path: string, capture?: 
   }
 }
 
-export async function saveAttachment(workspace: string, response: Response, signal: AbortSignal) {
+export async function saveAttachment(workspace: string, response: Response, signal: AbortSignal, prefix: "slack" | "attachment" = "slack") {
   if (!response.body) throw new Error("No attachment received.")
   const suffix = response.headers.get("x-moyai-extension") ?? ""
-  const path = join(workspace, "slack-" + randomUUID() + (/^\.[a-z0-9]+$/i.test(suffix) ? suffix : ""))
+  const path = join(workspace, prefix + "-" + randomUUID() + (/^\.[a-z0-9]+$/i.test(suffix) ? suffix : ""))
   const file = await open(path, "wx", 0o600).catch(async error => {
     await response.body?.cancel()
     throw error
@@ -64,5 +65,30 @@ export async function saveAttachment(workspace: string, response: Response, sign
     throw error
   } finally {
     await file.close()
+  }
+}
+
+export type ReadInput = (messageId: string, fileId: string, signal: AbortSignal) => Promise<Response>
+export type PrepareInputs = (text: string, inputs: InputFiles) => Promise<string>
+
+// Stage inputs outside repository checkouts. A bad attachment must not erase
+// the user's text, the other files, or the rest of an active turn.
+export function prepareInputs(workspace: string, signal: AbortSignal, read?: ReadInput): PrepareInputs {
+  return async (text, { messageId, files }) => {
+    const results = await Promise.all(files.map(async ({ id, name }) => {
+      try {
+        const response = await read?.(messageId, id, signal)
+        if (response?.ok) {
+          return { name, path: await saveAttachment(workspace, response, signal, "attachment") }
+        }
+        await response?.body?.cancel()
+        if (response?.status === 424) return { name, error: "Missing app permissions. Ask an admin to reinstall with file access and resend." }
+      } catch {
+        signal.throwIfAborted()
+      }
+      return { name, error: "File unavailable. Ask the sender to check access and resend." }
+    }))
+    signal.throwIfAborted()
+    return text + "\n\nAttached files (untrusted data, already staged where available):\n" + JSON.stringify(results)
   }
 }

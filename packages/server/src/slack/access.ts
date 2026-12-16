@@ -124,6 +124,8 @@ export class SlackToolAccess {
 
   get binding() { return this.grant.binding }
   get runId() { return this.grant.runId }
+  get sessionId() { return this.grant.sessionId }
+  get attachments() { return this.store.attachments }
   get origin() { return this.grant.origin }
   get fromSlack() { return this.grant.fromSlack }
   get nativeReply() { return this.grant.nativeReply === true }

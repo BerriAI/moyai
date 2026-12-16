@@ -118,7 +118,7 @@ async function fixture(privateTurn = false) {
   }
   const send = (change: Partial<Direction> = {}) => steer(store, box, { ...input, ...change },
     async () => ({ endpoint: session.sandboxEndpoint! }), () => {})
-  return { store, run, session, send, input }
+  return { store, run, session, send, input, box }
 }
 
 test("accepted live input is recorded exactly once, even after the run finishes", async t => {
@@ -172,4 +172,16 @@ test("a private run, replaced identity, changed audience or stale writer cannot 
   await store.updateRun(run.id, { writerEpoch: 1 })
   assert.equal(await send(), "pending")
   assert.equal(posts.mock.callCount(), 0)
+})
+
+test("steering carries sealed attachments to the active run without publishing names", async t => {
+  const { send, store, session, input, box } = await fixture()
+  const inputFiles = { messageId: "1700.123", files: [{ id: "F1", name: "graph.png" }] }
+  input.message.source.inputs = box.seal("workspace:inputs", inputFiles)
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    assert.deepEqual(JSON.parse(String(init.body)).inputFiles, inputFiles)
+    return Response.json({ outcome: "injected" })
+  })
+  assert.equal(await send(), "injected")
+  assert.doesNotMatch(JSON.stringify(await store.listEvents(session.id)), /graph\.png/)
 })

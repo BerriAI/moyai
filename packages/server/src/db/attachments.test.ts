@@ -1,0 +1,51 @@
+import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
+import { Readable } from "node:stream"
+import { buffer } from "node:stream/consumers"
+import { test } from "node:test"
+import { SessionSchema } from "@moyai/shared"
+import pg from "pg"
+import { MemoryStore, PostgresStore } from "./store.js"
+
+for (const backend of ["memory", "postgres"] as const) {
+  test(`${backend} publishes complete attachments once per session, even with concurrent readers`, async t => {
+    const database = process.env.MOYAI_TEST_DATABASE_URL
+    if (backend === "postgres" && !database) return t.skip("MOYAI_TEST_DATABASE_URL not set")
+    const pool = backend === "postgres" && database ? new pg.Pool({ connectionString: database }) : undefined
+    const store = pool ? new PostgresStore(pool) : new MemoryStore()
+    const sessionId = randomUUID()
+    t.after(async () => {
+      try { await store.deleteSession(sessionId) }
+      finally { await store.close() }
+    })
+    await store.init()
+    const now = new Date().toISOString()
+    const session = await store.createSession(SessionSchema.parse({
+      id: sessionId, userId: "owner", title: "Test", harnessId: "codex", modelId: "test", blueprintId: "test",
+      writerEpoch: 1, status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
+    }))
+    const replica = pool ? new PostgresStore(pool).attachments : store.attachments
+    const bytes = Buffer.alloc(1024 * 1024, 9)
+    let imports = 0
+    const source = {
+      sessionId, reference: "file", size: bytes.length + 1, signal: new AbortController().signal,
+      read: async () => { imports++; return Readable.from([bytes, Buffer.from("!")]) },
+    }
+    await assert.rejects(store.attachments.open({ ...source, read: async () => Readable.from([bytes]) }), /Incomplete/)
+    if (pool) {
+      await pool.query(`INSERT INTO session_attachments (session_id, reference, id, size, updated_at)
+        VALUES ($1, $2, $3, $4, now() - interval '5 minutes')`, [sessionId, source.reference, randomUUID(), source.size])
+    }
+    const [a, b] = await Promise.all([store.attachments.open(source), replica.open(source)])
+    assert.equal(imports, 1)
+    const expected = Buffer.concat([bytes, Buffer.from("!")])
+    assert.deepEqual(await buffer(a.body), expected)
+    assert.deepEqual(await buffer(b.body), expected)
+    await assert.rejects(replica.open({ ...source, size: 0 }), /changed/)
+    await store.deleteSession(sessionId)
+    await store.createSession(session)
+    const next = await store.attachments.open(source)
+    assert.deepEqual(await buffer(next.body), expected)
+    assert.equal(imports, 2)
+  })
+}

@@ -41,11 +41,20 @@ export const ImageRequestSchema = z.object({
 
 export const GeneratedImageName = z.string().regex(/^image-[a-f0-9-]{36}\.(png|jpeg|webp)$/)
 
+// Only trusted ingress adapters supply attachment references. The provider
+// reads the bytes separately so event replay never carries binary content.
+export const InputFiles = z.object({
+  messageId: z.string().min(1),
+  files: z.array(z.object({ id: z.string().min(1), name: z.string().optional() })),
+})
+export type InputFiles = z.infer<typeof InputFiles>
+
 export const RunnerTurnRequestSchema = z.object({
   sessionId: z.string(),
   runId: z.string(),
   writerEpoch: z.number().int().min(1),
   prompt: z.string().min(1),
+  inputFiles: InputFiles.optional(),
   history: z.array(ConversationMessageSchema).default([]),
   harness: HarnessEntrySchema,
   modelId: z.string(),
@@ -81,6 +90,7 @@ export const RunnerSteerRequestSchema = z.object({
   writerEpoch: z.number().int().positive(),
   operationKey: z.string().min(1),
   text: z.string().min(1),
+  inputFiles: InputFiles.optional(),
 }).strict()
 export type RunnerSteerRequest = z.infer<typeof RunnerSteerRequestSchema>
 export const SteeringOutcome = z.enum(["injected", "promptRequired", "pending", "uncertain"])

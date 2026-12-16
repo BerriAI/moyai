@@ -7,6 +7,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import Fastify from "fastify"
 import { WebAPIPlatformError, WebAPIRateLimitedError, WebClient } from "@slack/web-api"
 import { ApprovalSchema, type RunnerStreamEvent, type RunnerTurnRequest } from "@moyai/shared"
+import { signSessionToken } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
@@ -110,7 +111,7 @@ async function fixture(
     assert.ok(route && typeof route !== "string" && route.beforeSubmit)
     await route.beforeSubmit(runId)
   }
-  const files = { thread: "1700.123", posts: [] as Record<string, unknown>[] }
+  const files = { thread: "1700.123", ts: "1700.123", size: 4, posts: [] as Record<string, unknown>[] }
   t.mock.method(WebClient.prototype, "apiCall", async (method: string, args: Record<string, unknown>) => {
     if (controls.unavailable) throw new Error("private Slack diagnostic")
     switch (method) {
@@ -141,7 +142,9 @@ async function fixture(
         return { ok: true, messages: [{ ts: args.ts, user: "U3", text: "Thread context", files: attachment ? [attachment] : [] }] }
       case "files.info":
         if (controls.missingScope) throw new WebAPIPlatformError({ ok: false, error: "missing_scope" })
-        return { ok: true, file: { ...attachment, size: 4, shares: { private: { C1: [{ thread_ts: files.thread }] } } } }
+        return { ok: true, file: { ...attachment, size: files.size, shares: { private: {
+          [origin === "dm" ? "D1" : "C1"]: [{ ts: files.ts, thread_ts: files.thread }],
+        } } } }
       case "files.getUploadURLExternal":
         if (controls.missingScope) throw new WebAPIPlatformError({ ok: false, error: "missing_scope" })
         return { ok: true, file_id: "F2", upload_url: "https://files.slack.com/upload/example" }
@@ -1154,4 +1157,73 @@ test("recovery never replays a notice to a replaced profile", async t => {
   await complete()
   await worker.recover()
   assert.deepEqual(await store.listGatewayGrants("slack:turn:"), [])
+})
+
+for (const origin of ["dm", "channel"] as const) {
+  test(`a signed ${origin} shares one scoped original between the runner and transcript`, async t => {
+    const attachment = { id: "F1", name: "plot.png", url_private: "https://files.slack.com/files-pri/example/plot.png" }
+    const { start, complete, app, controls, files, workspace } = await fixture(t, attachment, origin)
+    const turn = await start()
+    const messageId = "1700.123"
+    assert.deepEqual(turn.inputFiles, { messageId, files: [{ id: "F1", name: "plot.png" }] })
+    const bytes = Buffer.from("89504e470d0a1a0a", "hex")
+    files.size = bytes.length
+    let reads = 0
+    t.mock.method(globalThis, "fetch", async () => {
+      reads++
+      await delay(5)
+      return new Response(bytes)
+    })
+    const stage = () => app.inject({
+      method: "POST", url: "/api/internal/slack/attachments",
+      headers: { authorization: "Bearer " + turn.slackToken }, payload: { messageId, fileId: "F1" },
+    })
+    const open = (id = actor.userId, ts = messageId, teamId = actor.teamId) => {
+      const user = { id, teamId, role: "member" as const, name: "Example", email: "owner@example.com" }
+      return app.inject({ url: `/api/integrations/slack/threads/${turn.sessionId}/files/${ts}/F1`,
+        headers: { authorization: "Bearer " + signSessionToken(user, config.sessionSecret) } })
+    }
+    assert.equal((await open("other")).statusCode, 404)
+    assert.equal((await open(actor.userId, messageId, "other")).statusCode, 404)
+    assert.ok([403, 404].includes((await open(actor.userId, "1700.99")).statusCode))
+    controls.missingScope = true
+    assert.equal((await stage()).statusCode, 424)
+    assert.equal((await open()).statusCode, 424)
+    controls.missingScope = false
+    assert.equal(reads, 0)
+    const oauth = await workspace.startOAuth("admin")
+    await workspace.completeOAuth("admin", "example", new URL(oauth.url).searchParams.get("state")!, oauth.stateCookie)
+    const [first, second] = await Promise.all([open(), stage()])
+    for (const response of [first, second]) {
+      assert.equal(response.statusCode, 200)
+      assert.equal(response.headers["content-type"], "image/png")
+      assert.equal(response.headers["cache-control"], "private, no-store")
+      assert.equal(response.headers["x-content-type-options"], "nosniff")
+      assert.deepEqual(response.rawPayload, bytes)
+    }
+    await complete()
+    assert.equal((await stage()).statusCode, 403)
+    assert.equal((await open()).statusCode, 200)
+    files.ts = "1700.999"
+    assert.equal((await open()).statusCode, 403)
+    files.ts = messageId
+    if (origin === "channel") {
+      controls.member = false
+      assert.equal((await open()).statusCode, 403)
+    }
+    assert.equal(reads, 1)
+  })
+}
+
+test("a file extension cannot make active content an inline preview", async t => {
+  const attachment = { id: "F1", name: "plot.png", url_private: "https://files.slack.com/files-pri/example/plot.png" }
+  const { start, app } = await fixture(t, attachment)
+  const turn = await start()
+  t.mock.method(globalThis, "fetch", async () => new Response("<svg"))
+  const response = await app.inject({
+    method: "POST", url: "/api/internal/slack/attachments", headers: { authorization: "Bearer " + turn.slackToken },
+    payload: { messageId: "1700.123", fileId: "F1" },
+  })
+  assert.equal(response.headers["content-type"], "application/octet-stream")
+  assert.equal(response.headers["content-disposition"], "attachment")
 })
