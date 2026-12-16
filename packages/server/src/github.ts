@@ -5,6 +5,7 @@ import type { AppConfig } from "./config.js"
 import { MemoryStore, type Store } from "./db/store.js"
 import { GitHubAccessError, GitHubConnections, type AppKey, type Install } from "./github-connections.js"
 import type { AuthUser } from "./auth/auth.js"
+import { withSpan } from "./telemetry.js"
 
 export { GitHubAccessError } from "./github-connections.js"
 
@@ -168,19 +169,21 @@ export class GitHubAccess {
   }
 
   private async userInstallations(token: string): Promise<Install[]> {
-    const installs: Install[] = []
-    for (let page = 1; ; page++) {
-      const response = await this.request(`/user/installations?per_page=100&page=${page}`, token)
-      const parsed = response.ok ? UserInstallationsSchema.safeParse(await this.readJson(response)) : null
-      if (!parsed?.success) throw new GitHubAccessError("GitHub App installations could not be loaded. Try again shortly.")
-      for (const item of parsed.data.installations) {
-        if (item.account.type === "Organization" && !item.suspended_at) {
-          installs.push({ id: item.id, organization: item.account.login })
+    return withSpan("moyai.github.user_installations", {}, async () => {
+      const installs: Install[] = []
+      for (let page = 1; ; page++) {
+        const response = await this.request(`/user/installations?per_page=100&page=${page}`, token)
+        const parsed = response.ok ? UserInstallationsSchema.safeParse(await this.readJson(response)) : null
+        if (!parsed?.success) throw new GitHubAccessError("GitHub App installations could not be loaded. Try again shortly.")
+        for (const item of parsed.data.installations) {
+          if (item.account.type === "Organization" && !item.suspended_at) {
+            installs.push({ id: item.id, organization: item.account.login })
+          }
         }
+        if (parsed.data.installations.length < 100) return installs
+        if (page >= 10_000) throw new GitHubAccessError("The GitHub App installations could not be loaded completely.")
       }
-      if (parsed.data.installations.length < 100) return installs
-      if (page >= 10_000) throw new GitHubAccessError("The GitHub App installations could not be loaded completely.")
-    }
+    })
   }
 
   async repositoryCatalog(userId?: string) {
@@ -495,15 +498,17 @@ export class GitHubAccess {
   }
 
   private async findInstallation(): Promise<Installation | null> {
-    const response = await this.request(`/orgs/${encodeURIComponent(this.organization!)}/installation`, this.appJwt(this.connections.legacyApp!))
-    if (response.status === 404) return null
-    if (!response.ok) throw new GitHubAccessError(`GitHub repository access could not be checked (${response.status}). Ask your organization administrator to check the app installation.`)
-    const parsed = InstallationSchema.safeParse(await this.readJson(response))
-    if (!parsed.success || parsed.data.account.login.toLowerCase() !== this.organization!.toLowerCase()
-      || String(parsed.data.app_id) !== this.config.githubAppId!.trim()) {
-      throw new GitHubAccessError("GitHub returned an installation outside the configured organization or app.")
-    }
-    return parsed.data
+    return withSpan("moyai.github.find_installation", { "moyai.github.organization": this.organization ?? "" }, async () => {
+      const response = await this.request(`/orgs/${encodeURIComponent(this.organization!)}/installation`, this.appJwt(this.connections.legacyApp!))
+      if (response.status === 404) return null
+      if (!response.ok) throw new GitHubAccessError(`GitHub repository access could not be checked (${response.status}). Ask your organization administrator to check the app installation.`)
+      const parsed = InstallationSchema.safeParse(await this.readJson(response))
+      if (!parsed.success || parsed.data.account.login.toLowerCase() !== this.organization!.toLowerCase()
+        || String(parsed.data.app_id) !== this.config.githubAppId!.trim()) {
+        throw new GitHubAccessError("GitHub returned an installation outside the configured organization or app.")
+      }
+      return parsed.data
+    })
   }
 
   private matchesOrganization(login: string): boolean {
@@ -534,50 +539,57 @@ export class GitHubAccess {
   }
 
   private async findInstallationById(app: AppKey, id: number): Promise<Installation | null> {
-    const response = await this.request(`/app/installations/${id}`, this.appJwt(app))
-    if (response.status === 404) return null
-    if (!response.ok) throw new GitHubAccessError("GitHub repository access could not be checked. Try again shortly.")
-    const parsed = InstallationSchema.safeParse(await this.readJson(response))
-    if (!parsed.success || parsed.data.id !== id || String(parsed.data.app_id) !== app.id ||
-      !this.matchesOrganization(parsed.data.account.login)) return null
-    return parsed.data
+    return withSpan("moyai.github.installation_check", { "moyai.github.installation_id": id }, async () => {
+      const response = await this.request(`/app/installations/${id}`, this.appJwt(app))
+      if (response.status === 404) return null
+      if (!response.ok) throw new GitHubAccessError("GitHub repository access could not be checked. Try again shortly.")
+      const parsed = InstallationSchema.safeParse(await this.readJson(response))
+      if (!parsed.success || parsed.data.id !== id || String(parsed.data.app_id) !== app.id ||
+        !this.matchesOrganization(parsed.data.account.login)) return null
+      return parsed.data
+    })
   }
 
   private async createInstallationToken(app: AppKey, installationId: number, scope?: {
     repository_ids?: number[]; repositories?: string[]; permissions: Record<string, string>
   }): Promise<string> {
-    const response = await this.request(`/app/installations/${installationId}/access_tokens`, this.appJwt(app), "POST", JSON.stringify(scope))
-    if (!response.ok) throw new GitHubAccessError(`GitHub repository credentials could not be issued (${response.status}). Ask your organization administrator to check the app installation.`)
-    const parsed = z.object({ token: z.string().min(1), expires_at: z.string().datetime() }).safeParse(await this.readJson(response))
-    if (!parsed.success || Date.parse(parsed.data.expires_at) <= this.now()) {
-      throw new GitHubAccessError("GitHub returned invalid repository credentials. Try again shortly.")
-    }
-    return parsed.data.token
+    return withSpan("moyai.github.create_installation_token", { "moyai.github.installation_id": installationId }, async () => {
+      const response = await this.request(`/app/installations/${installationId}/access_tokens`, this.appJwt(app), "POST", JSON.stringify(scope))
+      if (!response.ok) throw new GitHubAccessError(`GitHub repository credentials could not be issued (${response.status}). Ask your organization administrator to check the app installation.`)
+      const parsed = z.object({ token: z.string().min(1), expires_at: z.string().datetime() }).safeParse(await this.readJson(response))
+      if (!parsed.success || Date.parse(parsed.data.expires_at) <= this.now()) {
+        throw new GitHubAccessError("GitHub returned invalid repository credentials. Try again shortly.")
+      }
+      return parsed.data.token
+    })
   }
 
   private async repositoriesForToken(token: string, path: string, organization: string): Promise<GitHubRepository[]> {
-    const repositories = new Map<string, GitHubRepository>()
-    for (let page = 1; ; page++) {
-      const response = await this.request(`${path}?per_page=100&page=${page}`, token)
-      if (!response.ok) throw new GitHubAccessError(`Authorized GitHub repositories could not be loaded (${response.status}). Try again shortly.`)
-      const parsed = RepositoryPageSchema.safeParse(await this.readJson(response))
-      if (!parsed.success) throw new GitHubAccessError("GitHub returned an invalid repository list. Try again shortly.")
-      for (const repository of parsed.data.repositories) {
-        if (repository.owner.login.toLowerCase() !== organization.toLowerCase()) {
-          throw new GitHubAccessError("GitHub returned a repository outside the configured organization.")
+    return withSpan("moyai.github.repositories", { "moyai.github.organization": organization }, async (span) => {
+      const repositories = new Map<string, GitHubRepository>()
+      for (let page = 1; ; page++) {
+        const response = await this.request(`${path}?per_page=100&page=${page}`, token)
+        if (!response.ok) throw new GitHubAccessError(`Authorized GitHub repositories could not be loaded (${response.status}). Try again shortly.`)
+        const parsed = RepositoryPageSchema.safeParse(await this.readJson(response))
+        if (!parsed.success) throw new GitHubAccessError("GitHub returned an invalid repository list. Try again shortly.")
+        for (const repository of parsed.data.repositories) {
+          if (repository.owner.login.toLowerCase() !== organization.toLowerCase()) {
+            throw new GitHubAccessError("GitHub returned a repository outside the configured organization.")
+          }
+          const fullName = `${repository.owner.login}/${repository.name}`
+          const htmlUrl = `https://github.com/${encodeURIComponent(repository.owner.login)}/${encodeURIComponent(repository.name)}`
+          repositories.set(String(repository.id), {
+            id: String(repository.id), name: repository.name, fullName,
+            description: repository.description ?? "", htmlUrl, cloneUrl: `${htmlUrl}.git`,
+            defaultBranch: repository.default_branch, private: repository.private, archived: repository.archived,
+          })
         }
-        const fullName = `${repository.owner.login}/${repository.name}`
-        const htmlUrl = `https://github.com/${encodeURIComponent(repository.owner.login)}/${encodeURIComponent(repository.name)}`
-        repositories.set(String(repository.id), {
-          id: String(repository.id), name: repository.name, fullName,
-          description: repository.description ?? "", htmlUrl, cloneUrl: `${htmlUrl}.git`,
-          defaultBranch: repository.default_branch, private: repository.private, archived: repository.archived,
-        })
+        if (parsed.data.repositories.length < 100) break
+        if (page >= 10_000) throw new GitHubAccessError("The GitHub repository list could not be loaded completely. Ask your deployment administrator to investigate.")
       }
-      if (parsed.data.repositories.length < 100) break
-      if (page >= 10_000) throw new GitHubAccessError("The GitHub repository list could not be loaded completely. Ask your deployment administrator to investigate.")
-    }
-    return [...repositories.values()].sort((a, b) => a.fullName.localeCompare(b.fullName))
+      span.setAttribute("moyai.github.repository_count", repositories.size)
+      return [...repositories.values()].sort((a, b) => a.fullName.localeCompare(b.fullName))
+    })
   }
 
   private async readJson(response: Response): Promise<unknown> {
