@@ -36,6 +36,7 @@ export function SessionGit({ session, completedTurn, busy }: { session: Session;
 
   const repo = repositories.find(item => item.path === path) ?? repositories[0]
   const matchingPR = opened && repo && matchesPullRequest(repo, opened) ? opened : undefined
+  const draftPR = opened && draft && matchesPullRequest(draft, opened) ? opened : undefined
   const action = repo && pullRequestAction(repo, matchingPR)
   const canOpen = ready && !busy && !failed && Boolean(repo?.branch && repo.lastCommit)
   const ahead = repo?.ahead == null ? "" : ` · ↑${repo.ahead}`
@@ -76,19 +77,22 @@ export function SessionGit({ session, completedTurn, busy }: { session: Session;
     )}
     {draft && <DraftPullRequest id={id} repo={draft} disabled={!ready || busy || failed}
       updating={pullRequestAction(draft, opened) === "Update PR"}
+      initialBaseBranch={draftPR?.baseBranch}
       onClose={() => setDraft(null)}
-      onOpened={url => {
+      onOpened={(url, baseBranch) => {
         if (draft.lastCommit) {
-          setOpened({ path: draft.path, repository: draft.repository, branch: draft.branch, commit: draft.lastCommit.id, url })
+          setOpened({ path: draft.path, repository: draft.repository, branch: draft.branch, commit: draft.lastCommit.id, url, baseBranch })
         }
         setDraft(null)
       }} />}
   </>
 }
 
-function DraftPullRequest({ id, repo, disabled, updating, onClose, onOpened }: {
-  id: string; repo: SessionGitRepository; disabled: boolean; updating: boolean; onClose: () => void; onOpened: (url: string) => void;
+function DraftPullRequest({ id, repo, disabled, updating, initialBaseBranch, onClose, onOpened }: {
+  id: string; repo: SessionGitRepository; disabled: boolean; updating: boolean; initialBaseBranch?: string;
+  onClose: () => void; onOpened: (url: string, baseBranch: string | undefined) => void;
 }) {
+  const [baseBranch, setBaseBranch] = React.useState(initialBaseBranch ?? "")
   const [title, setTitle] = React.useState(repo.lastCommit?.subject || repo.branch || "")
   const [body, setBody] = React.useState(repo.lastCommit?.body || (repo.lastCommit ? `- ${repo.lastCommit.subject}` : ""))
   const [error, setError] = React.useState("")
@@ -100,11 +104,12 @@ function DraftPullRequest({ id, repo, disabled, updating, onClose, onOpened }: {
     setSaving(true)
     setError("")
     try {
+      const base = baseBranch.trim() || undefined
       const { url } = await api.openPullRequest(id, {
         path: repo.path, repository: repo.repository, branch: repo.branch,
-        commit: repo.lastCommit.id, title, body,
+        commit: repo.lastCommit.id, title, body, baseBranch: base,
       })
-      onOpened(url)
+      onOpened(url, base)
     } catch (err) {
       setError(errorMessage(err))
     } finally {
@@ -114,7 +119,7 @@ function DraftPullRequest({ id, repo, disabled, updating, onClose, onOpened }: {
   return <ManagementDialog open onOpenChange={open => { if (!open && !saving) onClose() }}
     title={updating ? "Update pull request" : "Open draft pull request"}
     description={updating ? `Push ${repo.branch} to ${repo.repository} to update the pull request, or open a draft if it was closed.`
-      : `Push ${repo.branch} to ${repo.repository} and open a draft against its default branch.`}
+      : `Push ${repo.branch} to ${repo.repository} and open a draft pull request.`}
     footer={<>
       <Button type="button" variant="ghost" disabled={saving} onClick={onClose}>Cancel</Button>
       <Button type="submit" form={formId} disabled={disabled || saving || !title.trim()}>
@@ -125,6 +130,9 @@ function DraftPullRequest({ id, repo, disabled, updating, onClose, onOpened }: {
       {repo.dirty && <p className="management-muted">Uncommitted changes will not be included.</p>}
       {updating && <p className="management-muted">Title and description are used only if a new draft is opened.</p>}
       {error && <ErrorNotice>{error}</ErrorNotice>}
+      <Field label="Base branch" hint="Leave blank to use the repository’s default branch.">
+        <input value={baseBranch} readOnly={updating} disabled={saving} onChange={event => setBaseBranch(event.target.value)} />
+      </Field>
       <Field label="Title"><input required maxLength={256} value={title} disabled={saving} onChange={event => setTitle(event.target.value)} /></Field>
       <Field label="Description"><textarea rows={5} maxLength={65_536} value={body} disabled={saving} onChange={event => setBody(event.target.value)} /></Field>
     </form>

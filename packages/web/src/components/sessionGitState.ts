@@ -14,6 +14,7 @@ export function upstreamSummary(repo: SessionGitRepository) {
 export type OpenedPullRequest = Pick<SessionGitRepository, "path" | "repository" | "branch"> & {
   commit: string
   url: string
+  baseBranch?: string
 }
 
 export function matchesPullRequest(repo: SessionGitRepository, opened: OpenedPullRequest) {

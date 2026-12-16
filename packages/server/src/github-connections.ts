@@ -241,6 +241,7 @@ export class GitHubConnections {
     if (!existing.expires || existing.expires > this.now() + 30_000) return existing
     const key = linkKey(userId)
     let result: Link | null = null
+    let expired = false
     await this.store.updateGatewayGrant(key, async raw => {
       const current = this.decode<Link>(key, raw)
       if (!current || current.clientId !== client.id) return raw
@@ -248,17 +249,24 @@ export class GitHubConnections {
         result = current
         return raw
       }
-      if (!current.refreshToken || (current.refreshExpires && current.refreshExpires <= this.now())) return null
+      if (!current.refreshToken || (current.refreshExpires && current.refreshExpires <= this.now())) {
+        expired = true
+        return raw
+      }
       try {
         result = this.linkFrom(client.id, current.login, await this.exchange(client, {
           grant_type: "refresh_token", refresh_token: current.refreshToken,
         }))
         return this.box.seal(key, result)
       } catch (error) {
-        if (error instanceof GitHubAccessError && error.statusCode === 401) return null
+        if (error instanceof GitHubAccessError && error.statusCode === 401) {
+          expired = true
+          return this.box.seal(key, { ...current, refreshToken: undefined, refreshExpires: undefined })
+        }
         throw error
       }
     })
+    if (expired) throw new GitHubAccessError("Your GitHub account authorization expired. Connect it again.", 403)
     return result
   }
 

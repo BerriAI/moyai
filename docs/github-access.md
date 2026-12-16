@@ -13,7 +13,7 @@ Use the deployment's existing database, secure browser authentication, and publi
 
 ## Link your GitHub account
 
-In **Settings > GitHub**, click **Connect your GitHub account** and authorize on GitHub. Back in Moyai, confirm your GitHub username and click **View repositories**. The list includes repositories both granted to the Moyai app in a connected organization and accessible to your GitHub user.
+In **Settings > GitHub**, click **Link account** and authorize on GitHub to have Moyai push and open pull requests as you. Back in Moyai, confirm your GitHub username and click **View repositories**. The list includes repositories both granted to the Moyai app in a connected organization and accessible to your GitHub user. When the requester has no usable GitHub account link, Moyai acts as the existing GitHub App and can access repositories granted to its active installations.
 
 Describe a repository task in a session; there is no repository picker required to start. A simple checkout and README summary verifies runner network access, Git authentication, and Contents permissions. When the session finishes a turn, its header shows the GitHub checkout, branch, worktree status, last commit, and commits ahead of the locally known upstream or default branch. Click the indicator to refresh it. Paused sessions show Git status again after the workspace resumes.
 
@@ -32,7 +32,7 @@ Leave the Helm `github` values empty to configure your existing app in Settings.
 | `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_ORGANIZATION` | `github.appId`, `github.appSlug`, `github.existingSecret`, `github.organization` | Legacy shared organization access. The PEM stays in the referenced Secret under `github.privateKeySecretKey`. |
 | `GITHUB_USER_APP_CLIENT_ID`, `GITHUB_USER_APP_CLIENT_SECRET` | `github.userAppExistingSecret` | Use an existing OAuth client for per-user links. Register `/api/github/oauth/callback` at the deployment's public URL with that client. The Secret holds both keys. |
 
-Legacy shared organization access still requires `MOYAI_AUTH_MODE=proxy` and an organization-restricted identity proxy because every admitted session can use the installation's permissions, regardless of the user's personal GitHub access. Configuring an app in Settings uses per-user repository permissions and does not require proxy mode.
+Restrict access to Moyai and grant the app only the repositories and permissions that unlinked sessions should be able to use. Those sessions share the installation's access; they do not inherit the requester's personal GitHub permissions. For legacy shared organization access, use `MOYAI_AUTH_MODE=proxy` and an organization-restricted identity proxy.
 
 ## Inbound triggers behind an identity proxy
 
