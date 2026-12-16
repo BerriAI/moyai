@@ -53,6 +53,21 @@ opensandbox:
   # Optional comma-separated runner endpoints for static/local dev pools when OpenSandbox is not used
   staticEndpoints: ""
 
+# Cache the OpenSandbox runner image on nodes that run Kubernetes sandboxes.
+sandboxImagePrepull:
+  enabled: false
+  # Existing registry Secrets in the release namespace, as a list of name mappings.
+  imagePullSecrets: []
+  # Set placement to match sandbox Pods, not the Moyai server.
+  nodeSelector: {}
+  affinity: {}
+  tolerations: []
+  priorityClassName: ""
+  resources:
+    requests:
+      cpu: 5m
+      memory: 8Mi
+
 # External PostgreSQL / Aurora database (users bring their own DB)
 database:
   # Existing Kubernetes Secret with key DATABASE_URL (recommended for production / Aurora)
