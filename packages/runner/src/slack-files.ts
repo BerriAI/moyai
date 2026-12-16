@@ -12,8 +12,20 @@ const result = (text: string, isError = false) => ({ content: [{ type: "text" as
 
 const unconfirmed = () => result("File delivery is unconfirmed. Check the Slack conversation. Do not resend automatically.", true)
 
-async function failure(response: Response) {
+async function failure(response: Response, upload = false) {
   await response.body?.cancel()
+  if (upload) {
+    const reason = response.headers.get("x-moyai-slack-upload-error")
+    if (response.status === 504 && reason === "transfer_timeout") {
+      return result("Slack’s file upload server timed out. No file was shared.", true)
+    }
+    if (response.status === 502 && reason === "transfer_failed") {
+      return result("Could not transfer the file to Slack. No file was shared.", true)
+    }
+    if (response.status === 502 && reason === "permission_check_failed") {
+      return result("Could not recheck Slack channel permissions. No file was shared.", true)
+    }
+  }
   switch (response.status) {
     case 403: return result("Check Slack access, the file’s conversation and your channel membership.", true)
     case 409: return unconfirmed()
@@ -82,7 +94,7 @@ function fileMcp(
         body,
       } as const
       const response = await fetch(endpoint + "/upload", init)
-      if (!response.ok) return failure(response)
+      if (!response.ok) return failure(response, true)
       const { channel, fileId } = await response.json() as { channel: string; fileId: string }
       return result(JSON.stringify({ channel, fileId }))
     } catch {
