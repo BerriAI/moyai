@@ -29,6 +29,8 @@ export const HarnessEntrySchema = z.object({
 })
 export type HarnessEntry = z.infer<typeof HarnessEntrySchema>
 
+export const PrepareCommands = z.array(z.string().trim().min(1).max(8192)).max(32)
+
 export const BlueprintSchema = z.object({
   id: z.string(),
   name: z.string(),
@@ -41,7 +43,7 @@ export const BlueprintSchema = z.object({
   warmPoolMax: z.number().int().min(1).default(5),
   idleTimeoutSeconds: z.number().int().min(30).default(900),
   repoUrl: z.string().nullable().default(null),
-  prepareCommands: z.array(z.string()).default([]),
+  prepareCommands: PrepareCommands.default([]),
   env: z.record(z.string()).default({}),
 })
 export type Blueprint = z.infer<typeof BlueprintSchema>
