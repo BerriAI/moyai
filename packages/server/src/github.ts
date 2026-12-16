@@ -420,6 +420,7 @@ export class GitHubAccess {
       return linkedAccess(accessibleRepositories, accessibleRepositories.length ? link.token : "")
     }
     if (app && this.appConfigured) {
+      const speculativeBot = requireContents ? this.botGitIdentity(app) : undefined
       const installation = await this.findInstallation()
       if (this.legacyInstallationId !== undefined &&
         (this.legacyInstallationId !== installation?.id || installation.suspended_at || !hasContentsAccess(installation))) {
@@ -435,7 +436,7 @@ export class GitHubAccess {
         return {
           token, scopeLabel: this.organization,
           repositories: await this.installationRepositories(token, installation, requireContents),
-          identity: requireContents ? await this.botGitIdentity(app, token) : undefined,
+          identity: requireContents ? ((await speculativeBot) ?? await this.botGitIdentity(app, token)) : undefined,
           credentialsForRunner: issued ? async () => {
             const fresh = await this.refreshWorkspaceInstallationToken(app, installation, issued)
             return { env: githubEnv(fresh.token) }
@@ -450,6 +451,7 @@ export class GitHubAccess {
       const [appId, id] = key.split(":")
       if (appId === app.id && !configured.has(`${appId}:${id}:`)) this.installationTokens.delete(key)
     }
+    const speculativeBot = requireContents && settings.installations.length > 0 ? this.botGitIdentity(app) : undefined
     const grants = await Promise.all(settings.installations.map(async item => {
       const installation = await this.refreshInstallation(app, item)
       if (!installation || installation.suspended_at || !hasContentsAccess(installation)) {
@@ -475,7 +477,7 @@ export class GitHubAccess {
       token: "", scoped,
       scopeLabel: [...new Set(active.map(grant => grant.installation.account.login))].join(", ") || null,
       repositories: active.flatMap(grant => grant.repositories),
-      identity: scoped.size ? await this.botGitIdentity(app, active[0]!.token) : undefined,
+      identity: scoped.size ? ((await speculativeBot) ?? await this.botGitIdentity(app, active[0]!.token)) : undefined,
       credentialsForRunner: workspaceGrants.length ? async () => {
         const fresh = await Promise.all(workspaceGrants.map(grant =>
           this.refreshWorkspaceInstallationToken(app, grant.installation, grant.issued, grant.scope)))
@@ -504,8 +506,10 @@ export class GitHubAccess {
     }
   }
 
-  /** The commit identity for an app grant: the app's bot user, whose id differs from the App id and the installation id. Best-effort. */
-  private async botGitIdentity(app: AppKey, token: string): Promise<GitIdentity | undefined> {
+  /** The commit identity for an app grant: the app's bot user, whose id differs from the App id and the installation id.
+   *  Called without a token for a speculative unauthenticated lookup; called with a token for the authenticated fallback.
+   *  Both paths share the same validation and per-app cache. Best-effort. */
+  private async botGitIdentity(app: AppKey, token?: string): Promise<GitIdentity | undefined> {
     const key = `${app.id}:${app.slug}`
     const cached = this.botIdentities.get(key)
     if (cached) return cached
@@ -615,14 +619,14 @@ export class GitHubAccess {
     }
   }
 
-  private async request(path: string, token: string, method = "GET", body = "{}", authScheme = "Bearer"): Promise<Response> {
+  private async request(path: string, token?: string, method = "GET", body = "{}", authScheme = "Bearer"): Promise<Response> {
     try {
       const response = await this.fetcher(`https://api.github.com${path}`, {
         method,
         redirect: "error",
         headers: {
           accept: "application/vnd.github+json",
-          authorization: `${authScheme} ${token}`,
+          ...(token !== undefined ? { authorization: `${authScheme} ${token}` } : {}),
           "x-github-api-version": "2026-03-10",
           "user-agent": "Moyai",
           ...(method === "POST" || method === "PATCH" ? { "content-type": "application/json" } : {}),
