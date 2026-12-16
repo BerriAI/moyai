@@ -79,9 +79,11 @@ opensandbox-server:
 EOF
 ```
 
-Moyai uses `opensandbox-server.opensandbox-system.svc.cluster.local:80` over HTTP. Use the default Kubernetes runtime and keep the OpenSandbox service internal. Moyai must be able to reach runner Pods in `opensandbox` on TCP port `8788`; runners must be able to reach Moyai's Service. OpenSandbox pulls the Moyai image and starts its runner automatically, so the sandbox Pods also need permission to pull the image you build below.
+Moyai uses `opensandbox-server.opensandbox-system.svc.cluster.local:80` over HTTP. Use the default Kubernetes runtime and keep the OpenSandbox service internal. Moyai must be able to reach runner Pods in `opensandbox` on TCP port `8788`; runners must be able to reach Moyai's Service. The Moyai and sandbox Pods both need access to `ghcr.io` to pull the published image.
 
 ### Install Moyai
+
+These steps use [Moyai v2026.1216.14](https://github.com/BerriAI/moyai/releases/tag/v2026.1216.14). Its Helm chart defaults to the matching image, `ghcr.io/berriai/moyai:2026.1216.14`, for both the server and sandbox runners. No Moyai checkout or image build is needed.
 
 1. Create these Kubernetes Secrets in the `moyai` namespace:
 
@@ -90,16 +92,7 @@ Moyai uses `opensandbox-server.opensandbox-system.svc.cluster.local:80` over HTT
    | `moyai-db` | `DATABASE_URL` | PostgreSQL connection URL |
    | `moyai-session` | `MOYAI_SESSION_SECRET` | Persistent random value of at least 32 characters, for example from `openssl rand -hex 32` |
 
-2. From the root of your Moyai checkout, build and push its image. Replace the registry with one that the Moyai Pod and OpenSandbox workers can pull from, and use your cluster's architecture. You can skip the build if you already have a published image from the same revision.
-
-   ```bash
-   MOYAI_IMAGE_REPO=registry.example.com/moyai
-   MOYAI_IMAGE_TAG=$(git rev-parse --short HEAD)
-   docker build --platform linux/amd64 -t "$MOYAI_IMAGE_REPO:$MOYAI_IMAGE_TAG" .
-   docker push "$MOYAI_IMAGE_REPO:$MOYAI_IMAGE_TAG"
-   ```
-
-3. Save this as `moyai-values.yaml` and replace the example public URL, gateway URL, and model. The OpenSandbox and Temporal settings match the releases above.
+2. Save this as `moyai-values.yaml` and replace the example public URL, gateway URL, and model. The OpenSandbox and Temporal settings match the releases above.
 
    ```yaml
    publicUrl: https://moyai.example.com
@@ -120,16 +113,15 @@ Moyai uses `opensandbox-server.opensandbox-system.svc.cluster.local:80` over HTT
      defaultModel: my-model
    ```
 
-4. Install the chart with that image. The same image runs the Moyai server and sandboxes. Set up HTTPS using your ingress or load balancer to route your public hostname to the `moyai` Service on port `8787` in the `moyai` namespace. Restrict visitor access until you create the first admin.
+3. Install the published chart. Set up HTTPS using your ingress or load balancer to route your public hostname to the `moyai` Service on port `8787` in the `moyai` namespace. Restrict visitor access until you create the first admin.
 
    ```bash
-   helm upgrade --install moyai charts/moyai -n moyai -f moyai-values.yaml \
-     --set-string image.repository="$MOYAI_IMAGE_REPO" \
-     --set-string image.tag="$MOYAI_IMAGE_TAG"
+   helm upgrade --install moyai oci://ghcr.io/berriai/charts/moyai \
+     --version 2026.1216.14 -n moyai -f moyai-values.yaml
    kubectl -n moyai rollout status deployment/moyai
    ```
 
-5. Open your Moyai URL. On **Set up Moyai**, enter your name, email, and a password of at least 12 characters, then choose **Create admin account**. The setup screen closes once the first admin exists.
+4. Open your Moyai URL. On **Set up Moyai**, enter your name, email, and a password of at least 12 characters, then choose **Create admin account**. The setup screen closes once the first admin exists.
 
 ## 2. Connect Okta
 
