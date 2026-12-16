@@ -2544,6 +2544,29 @@ describe("ACP process reuse", () => {
     assert.ok(!active.some(line => line.method === "session/new" || line.method === "initialize"))
   })
 
+  it("describes Moyai capabilities and Slack slash commands in MOYAI_PRODUCT_PROMPT", () => {
+    for (const token of [
+      "isolated coding sandboxes",
+      "Claude Code",
+      "Codex",
+      "Hermes",
+      "GitHub",
+      "MCP",
+      "Skills Hub",
+      "Computer use",
+      "automations",
+      "/model",
+      "/agent",
+      "/harness",
+      "/allow",
+      "/revoke",
+      "/help",
+      "/commands",
+    ]) {
+      assert.ok(MOYAI_PRODUCT_PROMPT.includes(token), `MOYAI_PRODUCT_PROMPT missing ${token}`)
+    }
+  })
+
   it("surfaces actionable gateway error and logs bounded redacted stderr on opaque Internal error", async (t) => {
     const upstream = createServer((_req, res) => {
       res.writeHead(400, { "content-type": "application/json" })
