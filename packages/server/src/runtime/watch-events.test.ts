@@ -312,12 +312,19 @@ describe("SessionOrchestrator.watchEvents push catch-up", () => {
       (err) => { throw err },
     )
 
-    await store.appendEvent(session.id, "run-1", "assistant_delta", { text: "via poll" })
-    await done
-
-    assert.equal(received.length, 1)
-    assert.equal(received[0].payload.text, "via poll")
-    unsub()
+    const deadline = new AbortController()
+    try {
+      await store.appendEvent(session.id, "run-1", "assistant_delta", { text: "via poll" })
+      await Promise.race([
+        done,
+        delay(2_000, undefined, { signal: deadline.signal }).then(() => assert.fail("fallback poll did not deliver the event")),
+      ])
+      assert.equal(received.length, 1)
+      assert.equal(received[0].payload.text, "via poll")
+    } finally {
+      deadline.abort()
+      unsub()
+    }
   })
 
   it("pushes cross-instance Postgres events via LISTEN/NOTIFY", async (t) => {
