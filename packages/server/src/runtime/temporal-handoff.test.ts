@@ -19,7 +19,7 @@ const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 const temporalAddress = process.env.MOYAI_TEST_TEMPORAL_ADDRESS
 const enabled = Boolean(databaseUrl && temporalAddress)
 
-async function fixture(t: TestContext, holdFirstExecution = false) {
+async function fixture(t: TestContext, holdFirstExecution = false, loseFirstResult = false, stallFirstStream = false) {
   const database = `moyai_handoff_${randomUUID().replaceAll("-", "")}`
   const isolatedUrl = new URL(databaseUrl!)
   if (isolatedUrl.protocol === "socket:") isolatedUrl.searchParams.set("db", database)
@@ -81,15 +81,33 @@ async function fixture(t: TestContext, holdFirstExecution = false) {
   const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-temporal-test-"))
   const runner = createRunnerApp({ workspaceDir, computer: false })
   const admissions: string[] = []
-  runner.addHook("preHandler", async req => {
+  const reattachments: string[] = []
+  let closeStalledStream: (() => void) | undefined
+  runner.addHook("preHandler", async (req, reply) => {
     if (req.method === "POST" && req.routeOptions.url === "/turns") {
       const turn = req.body as RunnerTurnRequest
       turn.harness.command = "fixture-gateway-direct"
       admissions.push(turn.runId)
+      if (stallFirstStream && admissions.length === 1) {
+        reply.hijack()
+        reply.raw.writeHead(200, { "content-type": "application/x-ndjson" })
+        reply.raw.write("\n")
+        closeStalledStream = () => reply.raw.destroy()
+      }
+    }
+  })
+  runner.addHook("preHandler", async (req, reply) => {
+    if (req.method === "GET" && req.routeOptions.url === "/turns/:runId/events") {
+      const { runId } = req.params as { runId: string }
+      reattachments.push(runId)
+      if (loseFirstResult && runId === admissions[0]) {
+        return reply.type("application/x-ndjson").send("\n")
+      }
     }
   })
   const runnerUrl = await runner.listen({ host: "127.0.0.1", port: 0 })
   t.after(async () => {
+    closeStalledStream?.()
     await runner.close()
     await rm(workspaceDir, { recursive: true, force: true })
   })
@@ -112,7 +130,7 @@ async function fixture(t: TestContext, holdFirstExecution = false) {
       once(child, "message", { signal: AbortSignal.timeout(15_000) }).then(([message]) => (message as { url: string }).url),
       exited.then(result => assert.fail(`Replica exited at startup: ${result}`)),
     ])
-    return { url, exited }
+    return { url, exited, stop: () => child.kill("SIGKILL") }
   }
 
   async function createTurn(url: string) {
@@ -128,7 +146,7 @@ async function fixture(t: TestContext, holdFirstExecution = false) {
     return { session, run }
   }
 
-  return { store, pool, client, admissions, executions, replica, createTurn }
+  return { store, pool, client, admissions, executions, reattachments, replica, createTurn, runnerUrl }
 }
 
 async function until<T>(fn: () => Promise<T | undefined>, timeout = 30_000): Promise<T> {
@@ -162,6 +180,117 @@ it("another worker completes a turn after its submitter dies before runner admis
   for (const kind of ["user_message", "assistant_delta", "assistant_message"]) {
     assert.equal(output.filter(event => event.kind === kind).length, 1, kind)
   }
+})
+
+it("finalizes a turn when Temporal exhausts its heartbeat timeout retries", { skip: !enabled, timeout: 60_000 }, async t => {
+  const { store, client, executions, replica, createTurn } = await fixture(t, true)
+  const a = await replica()
+  const { session, run } = await createTurn(a.url)
+  const handle = client.workflow.getHandle(session.id)
+  await until(async () => executions.includes(run.id) ? true : undefined)
+  const pending = (await handle.describe()).raw.pendingActivities?.find(activity => activity.activityType?.name === "executeTurn")
+  assert.ok(pending?.activityId)
+  await client.workflowService.updateActivityOptions({
+    namespace: "default",
+    execution: { workflowId: session.id },
+    id: pending.activityId,
+    activityOptions: { retryPolicy: { maximumAttempts: 1 } },
+    updateMask: { paths: ["retry_policy.maximum_attempts"] },
+  })
+  a.stop()
+  await a.exited
+  await replica()
+  const failed = await until(async () => {
+    const current = await store.getRun(run.id)
+    return current?.finishedAt ? current : undefined
+  })
+  assert.equal(failed.status, "failed")
+  assert.match(failed.error ?? "", /timed out.*retry/i)
+  const history = await handle.fetchHistory()
+  assert.ok(history.events?.some(event => event.activityTaskTimedOutEventAttributes), "Temporal recorded a real activity timeout")
+})
+
+it("persists a retryable error if reattachment after a worker crash never returns a terminal event", { skip: !enabled, timeout: 60_000 }, async t => {
+  const { store, executions, reattachments, admissions, replica, createTurn } = await fixture(t, true, true)
+  const a = await replica()
+  const { session, run } = await createTurn(a.url)
+  await until(async () => executions.includes(run.id) ? true : undefined)
+  a.stop()
+  await a.exited
+  const b = await replica()
+  const failed = await until(async () => {
+    const current = await store.getRun(run.id)
+    return current?.finishedAt ? current : undefined
+  })
+  assert.equal(failed.status, "failed")
+  assert.match(failed.error ?? "", /runner result unavailable.*retry/i)
+  const errors = (await store.listEvents(session.id)).filter(event => event.runId === run.id && event.kind === "error")
+  assert.deepEqual(errors.map(event => event.payload.message), [failed.error])
+  assert.ok(reattachments.includes(run.id))
+  assert.deepEqual(admissions, [run.id], "reattach did not execute the failed turn again")
+  const response = await fetch(b.url + `/api/sessions/${session.id}/messages`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ content: "Try again" }),
+  })
+  assert.equal(response.status, 202)
+  const { run: next } = await response.json() as { run: Run }
+  const completed = await until(async () => {
+    const current = await store.getRun(next.id)
+    return current?.finishedAt ? current : undefined
+  })
+  assert.equal(completed.status, "completed", completed.error ?? undefined)
+})
+
+it("Stop finalizes a durable turn when the runner says it already ended", { skip: !enabled, timeout: 45_000 }, async t => {
+  const { store, executions, replica, createTurn, runnerUrl } = await fixture(t, true, true)
+  const a = await replica()
+  const { session, run } = await createTurn(a.url)
+  await until(async () => executions.includes(run.id) ? true : undefined)
+  a.stop()
+  await a.exited
+  const interrupt = () => fetch(runnerUrl + `/turns/${run.id}/interrupt`, { method: "POST" }).then(res => res.json())
+  assert.deepEqual(await interrupt(), { ok: true })
+  await until(async () => {
+    const state = await fetch(runnerUrl + "/activity").then(res => res.json()) as { activeTurns: number }
+    return state.activeTurns === 0 ? true : undefined
+  })
+  assert.deepEqual(await interrupt(), { ok: false })
+  const b = await replica()
+  const stopped = await fetch(b.url + `/api/sessions/${session.id}/interrupt`, { method: "POST" })
+  assert.equal(stopped.status, 200)
+  assert.deepEqual(await stopped.json(), { ok: true })
+  const finished = await until(async () => {
+    const current = await store.getRun(run.id)
+    return current?.finishedAt ? current : undefined
+  })
+  assert.equal(finished.status, "interrupted")
+  const events = (await store.listEvents(session.id)).filter(event => event.runId === run.id && event.payload.status === "interrupted")
+  assert.equal(events.length, 1)
+})
+
+it("Stop releases a stalled stream when the runner has no active turn", { skip: !enabled, timeout: 30_000 }, async t => {
+  const { store, admissions, replica, createTurn } = await fixture(t, false, false, true)
+  const worker = await replica()
+  const { session, run } = await createTurn(worker.url)
+  await until(async () => admissions.includes(run.id) ? true : undefined)
+  const path = worker.url + `/api/sessions/${session.id}`
+  const stopped = await fetch(path + "/interrupt", { method: "POST", signal: AbortSignal.timeout(5_000) })
+  assert.deepEqual(await stopped.json(), { ok: true })
+  await until(async () => (await store.getRun(run.id))?.status === "interrupted" ? true : undefined, 5_000)
+
+  const next = await fetch(path + "/messages", {
+    method: "POST", headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(5_000),
+    body: JSON.stringify({ content: "Follow-up" }),
+  })
+  assert.equal(next.status, 202)
+  const { run: second } = await next.json() as { run: Run }
+  await until(async () => admissions.includes(second.id) ? true : undefined, 8_000)
+  const completed = await until(async () => {
+    const current = await store.getRun(second.id)
+    return current?.finishedAt ? current : undefined
+  }, 8_000)
+  assert.equal(completed.status, "completed", completed.error ?? undefined)
+  assert.equal((await store.getRun(run.id))?.status, "interrupted")
 })
 
 it("two replicas share turn and interrupt signals in order and stream the committed events", { skip: !enabled, timeout: 45_000 }, async t => {

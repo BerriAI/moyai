@@ -456,6 +456,26 @@ createInterface({ input: process.stdin }).on("line", line => {
     assert.equal(shutdown.reason, "sandbox_shutdown")
   })
 
+  it("rejects a turn admitted after an interrupt found it inactive", async t => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-late-admission-"))
+    const app = createRunnerApp({ workspaceDir })
+    t.after(async () => {
+      await app.close()
+      await rm(workspaceDir, { recursive: true, force: true })
+    })
+    const stopped = await app.inject({ method: "POST", url: "/turns/run/interrupt" })
+    assert.deepEqual(stopped.json(), { ok: false })
+    const response = await app.inject({
+      method: "POST", url: "/turns",
+      payload: {
+        sessionId: "session", runId: "run", writerEpoch: 1, prompt: "test", modelId: "model",
+        harness: DEFAULT_HARNESSES[0], gatewayBaseUrl: "http://127.0.0.1:1/v1", gatewayApiKey: "",
+        attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session", "x-moyai-run-id": "run", "x-moyai-harness-id": "claude-code" },
+      },
+    })
+    assert.equal(response.statusCode, 409)
+  })
+
   it("serves health and activity endpoints", async () => {
     const app = createRunnerApp()
     const res = await app.inject({ method: "GET", url: "/health" })
