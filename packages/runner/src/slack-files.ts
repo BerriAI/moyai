@@ -10,11 +10,13 @@ import { openAttachment, saveAttachment, type ReadCapture, type ReadInput } from
 
 const result = (text: string, isError = false) => ({ content: [{ type: "text" as const, text }], isError })
 
+const unconfirmed = () => result("File delivery is unconfirmed. Check the Slack conversation. Do not resend automatically.", true)
+
 async function failure(response: Response) {
   await response.body?.cancel()
   switch (response.status) {
     case 403: return result("Check Slack access, the file’s conversation and your channel membership.", true)
-    case 409: return result("File delivery is unconfirmed. Check Slack before sending again.", true)
+    case 409: return unconfirmed()
     case 424: return result("Ask a workspace admin to add files:read and files:write and reinstall the Slack app.", true)
     case 429: return result("Slack is rate limiting file requests. Try again later.", true)
     default: return result("Slack could not complete the file transfer.", true)
@@ -84,7 +86,7 @@ function fileMcp(
       const { channel, fileId } = await response.json() as { channel: string; fileId: string }
       return result(JSON.stringify({ channel, fileId }))
     } catch {
-      return result("File delivery is unconfirmed. Check Slack before sending again.", true)
+      return unconfirmed()
     } finally {
       await body.return(undefined).catch(() => {})
       await file.handle.close()
