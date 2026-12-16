@@ -31,10 +31,9 @@ import {
 // Refresh tokens rotate. Serialize refresh, replacement and logout for the same account.
 type GrantUpdate = (encrypted: string | null, sessions: Pick<Store, "getSession" | "createSession">) => Promise<string | null>
 
-const transcriptFields = ["text", "message", "harnessName", "title", "status", "taskId", "name", "callId"]
-const transcriptFieldLimit = 4096
-const truncatedField = " …[truncated]"
+const transcriptFields = ["harnessName", "title", "status", "taskId", "name", "callId", "text", "message"]
 type TranscriptEntry = Pick<SessionEvent, "kind" | "payload">
+type TranscriptContext = { events: TranscriptEntry[]; truncated: boolean }
 
 export interface DirectoryUser {
   id: string
@@ -88,6 +87,8 @@ function canChangeApproval(
 }
 
 export interface Store {
+  withSession<T>(id: string, fn: (store: Store, session: Session) => Promise<T>): Promise<T>
+  hasUnfinishedRun(sessionId: string, recover?: boolean): Promise<boolean>
   getGatewayGrant(userId: string): Promise<string | null>
   updateGatewayGrant(userId: string, update: GrantUpdate): Promise<void>
   init(): Promise<void>
@@ -130,7 +131,7 @@ export interface Store {
   copyTranscript(source: Session, targetId: string, kinds: readonly SessionEventKind[], harnessName: string): Promise<void>
   latestSwitch(sessionId: string): Promise<SessionEvent["payload"] | undefined>
   turnStart(sessionId: string, runId: string): Promise<{ seq: number; mentions: unknown } | undefined>
-  recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], limit: number, inheritedOnly: boolean): Promise<TranscriptEntry[]>
+  recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff"): Promise<TranscriptContext>
 
   // Approvals
   createApproval(approval: Approval): Promise<Approval>
@@ -743,9 +744,13 @@ export class PostgresStore implements Store {
           'harnessName', COALESCE(payload->>'harnessName', CASE
             WHEN COALESCE(payload->>'harnessId', ${source.harnessId}::text) = ${source.harnessId}
             THEN ${harnessName}::text ELSE payload->>'harnessId' END)
-        ) ELSE payload END,
+        ) || CASE WHEN kind = 'assistant_delta' AND run_id IS NOT NULL AND EXISTS (
+          SELECT 1 FROM session_events completed
+          WHERE completed.session_id = original.session_id AND completed.run_id = original.run_id
+            AND completed.kind = 'assistant_message' AND completed.seq <= ${source.latestEventSeq}
+        ) THEN '{"handoffCompleted":true}'::jsonb ELSE '{}'::jsonb END ELSE payload END,
         created_at
-      FROM session_events
+      FROM session_events original
       WHERE session_id = ${source.id} AND seq <= ${source.latestEventSeq}
         AND kind IN (${sql.join(kinds.map(kind => sql`${kind}`), sql`, `)})
     `)
@@ -769,25 +774,45 @@ export class PostgresStore implements Store {
     return result.rows[0]
   }
 
-  async recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], limit: number, inheritedOnly: boolean) {
-    const fields = transcriptFields.map(field => sql`${field}::text, CASE
-      WHEN length(payload->>${field}::text) > ${transcriptFieldLimit}
-      THEN left(payload->>${field}::text, ${transcriptFieldLimit}) || ${truncatedField}
-      ELSE payload->>${field}::text END`)
-    const result = await this.db.execute<TranscriptEntry>(sql`
-      SELECT kind, jsonb_strip_nulls(jsonb_build_object(
-        ${sql.join(fields, sql`, `)}, 'isError', payload->'isError'
-      )) AS payload
-      FROM (
-        SELECT kind, payload, seq FROM session_events
-        WHERE session_id = ${sessionId} AND seq < ${before}
+  async recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff") {
+    const fields = mode === "history" ? ["text"] : transcriptFields
+    const result = await this.db.execute<TranscriptEntry & { truncated: boolean }>(sql`
+      WITH projected AS (
+        SELECT kind, seq, payload->'isError' AS is_error, jsonb_strip_nulls(jsonb_build_object(
+          ${sql.join(fields.map(field => sql`${field}::text, payload->>${field}::text`), sql`, `)}
+        )) AS fields
+        FROM session_events event
+        WHERE session_id = ${sessionId}
           AND kind IN (${sql.join(kinds.map(kind => sql`${kind}`), sql`, `)})
-          ${inheritedOnly ? sql`AND run_id IS NULL` : sql``}
-        ORDER BY seq DESC LIMIT ${limit}
-      ) recent
+          ${mode === "handoff" ? sql`AND seq < ${before} AND run_id IS NULL
+            AND NOT (kind = 'assistant_delta' AND payload @> '{"handoffCompleted":true}')` : sql`
+            AND payload->>'text' <> ''
+            AND ((run_id IS NULL AND seq < ${before}) OR EXISTS (
+              SELECT 1 FROM session_events prompt
+              WHERE prompt.session_id = event.session_id AND prompt.run_id = event.run_id
+                AND prompt.kind = 'user_message' AND prompt.seq < ${before}
+            ))`}
+      ), measured AS (
+        SELECT *, greatest(1, (SELECT sum(length(value)) FROM jsonb_each_text(fields))) AS chars
+        FROM projected
+      ), recent AS (
+        SELECT *, sum(chars) OVER (ORDER BY seq DESC) AS used, sum(chars) OVER () AS total
+        FROM measured
+      )
+      SELECT kind, (CASE WHEN used <= ${budget} THEN fields ELSE COALESCE((
+        SELECT jsonb_object_agg(key, right(value, least(length(value), available)::int))
+        FROM (
+          SELECT *, ${budget} - (used - chars) - coalesce(sum(length(value)) OVER (
+            ORDER BY (key IN ('text', 'message')), key ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+          ), 0) AS available
+          FROM jsonb_each_text(fields)
+        ) boundary WHERE available > 0
+      ), '{}'::jsonb) END) || jsonb_strip_nulls(jsonb_build_object('isError', is_error)) AS payload,
+      total > ${budget} AS truncated
+      FROM recent WHERE used - chars < ${budget}
       ORDER BY seq
     `)
-    return result.rows
+    return { events: result.rows, truncated: result.rows[0]?.truncated ?? false }
   }
 
   async createApproval(a: Approval): Promise<Approval> {
@@ -1159,6 +1184,7 @@ export class MemoryStore implements Store {
   }
 
   private sessions = new Map<string, Session>()
+  private sessionUpdates = new Map<string, Promise<unknown>>()
   private runs = new Map<string, Run>()
   private events = new Map<string, SessionEvent[]>()
   private approvals = new Map<string, Approval>()
@@ -1169,6 +1195,21 @@ export class MemoryStore implements Store {
 
   async init(): Promise<void> {}
   async close(): Promise<void> {}
+
+  async withSession<T>(id: string, fn: (store: MemoryStore, session: Session) => Promise<T>): Promise<T> {
+    const previous = this.sessionUpdates.get(id) ?? Promise.resolve()
+    const pending = previous.catch(() => {}).then(async () => {
+      const session = await this.getSession(id)
+      if (!session) throw new Error(`Session ${id} not found`)
+      return fn(this, session)
+    })
+    this.sessionUpdates.set(id, pending)
+    try {
+      return await pending
+    } finally {
+      if (this.sessionUpdates.get(id) === pending) this.sessionUpdates.delete(id)
+    }
+  }
 
   async createSession(s: Session): Promise<Session> {
     if (s.isBotChat) {
@@ -1235,6 +1276,12 @@ export class MemoryStore implements Store {
     }
     return false
   }
+  async hasUnfinishedRun(sessionId: string) {
+    for (const run of this.runs.values()) {
+      if (run.sessionId === sessionId && !run.finishedAt) return true
+    }
+    return false
+  }
   async updateRun(id: string, patch: Partial<Run>): Promise<Run | null> {
     const existing = this.runs.get(id)
     if (!existing) return null
@@ -1277,7 +1324,9 @@ export class MemoryStore implements Store {
     const target = this.sessions.get(targetId)!
     const transcript = this.events.get(targetId)!
     const visible = new Set(kinds)
-    for (const event of this.events.get(source.id) ?? []) {
+    const events = this.events.get(source.id) ?? []
+    const completed = new Set(events.filter(event => event.seq <= source.latestEventSeq && event.kind === "assistant_message").map(event => event.runId))
+    for (const event of events) {
       if (event.seq > source.latestEventSeq) break
       if (!visible.has(event.kind)) continue
       const seq = ++target.latestEventSeq
@@ -1285,6 +1334,9 @@ export class MemoryStore implements Store {
       if (event.kind === "assistant_delta" || event.kind === "assistant_message") {
         const harnessId = String(payload.harnessId ?? source.harnessId)
         payload = { ...payload, harnessId, harnessName: payload.harnessName ?? (harnessId === source.harnessId ? harnessName : harnessId) }
+      }
+      if (event.kind === "assistant_delta" && event.runId && completed.has(event.runId)) {
+        payload = { ...payload, handoffCompleted: true }
       }
       transcript.push({ ...event, id: `${targetId}:${event.seq}`, sessionId: targetId, runId: null, seq, payload })
     }
@@ -1300,22 +1352,39 @@ export class MemoryStore implements Store {
     if (event) return { seq: event.seq, mentions: event.payload.mentions }
   }
 
-  async recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], limit: number, inheritedOnly: boolean) {
+  async recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff") {
     const events = this.events.get(sessionId) ?? []
     const visible = new Set(kinds)
+    const priorRuns = new Set<string>()
+    if (mode === "history") {
+      for (const event of events) {
+        if (event.seq >= before) break
+        if (event.kind === "user_message" && event.runId) priorRuns.add(event.runId)
+      }
+    }
+    const fields = mode === "history" ? ["text"] : transcriptFields
     const result: TranscriptEntry[] = []
-    for (let i = Math.min(before - 2, events.length - 1); i >= 0 && result.length < limit; i--) {
-      const { kind, payload, runId } = events[i]
-      if (!visible.has(kind) || (inheritedOnly && runId !== null)) continue
-      const fields: SessionEvent["payload"] = { isError: payload.isError }
-      for (const field of transcriptFields) {
+    let truncated = false
+    for (let i = (mode === "handoff" ? Math.min(before - 1, events.length) : events.length) - 1; i >= 0; i--) {
+      const { kind, payload, runId, seq } = events[i]
+      if (!visible.has(kind)) continue
+      if (mode === "history" ? (runId ? !priorRuns.has(runId) : seq >= before) || !payload.text
+        : runId !== null || (kind === "assistant_delta" && payload.handoffCompleted === true)) continue
+      if (budget <= 0) { truncated = true; break }
+      const projected: SessionEvent["payload"] = { isError: payload.isError }
+      let chars = 0
+      for (const field of fields) {
         if (payload[field] == null) continue
         const value = String(payload[field])
-        fields[field] = value.length > transcriptFieldLimit ? value.slice(0, transcriptFieldLimit) + truncatedField : value
+        const remaining = budget - chars
+        if (remaining > 0) projected[field] = value.length > remaining ? value.slice(-remaining) : value
+        chars += value.length
       }
-      result.push({ kind, payload: fields })
+      truncated ||= chars > budget
+      budget -= Math.max(1, chars)
+      result.push({ kind, payload: projected })
     }
-    return result.reverse()
+    return { events: result.reverse(), truncated }
   }
 
   async createApproval(a: Approval): Promise<Approval> {

@@ -15,7 +15,7 @@ import { LiteLLMGateway } from "./gateway/litellm.js"
 import { SessionOrchestrator } from "./runtime/lifecycle.js"
 import { createSandboxProvider } from "./runtime/opensandbox.js"
 
-async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise<void>) {
+async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise<void>, databaseUrl?: string) {
   const directory = await mkdtemp(join(tmpdir(), "moyai-switch-"))
   const runners = ["source", "target"].map(name => {
     const workspace = join(directory, name)
@@ -67,6 +67,7 @@ async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise
     MOYAI_TEMPORAL_ENABLED: "false",
     MOYAI_SANDBOX_ENDPOINTS: runners.map(runner => runner.endpoint).join(","),
     LITELLM_API_BASE: `http://127.0.0.1:${address.port}/v1`,
+    DATABASE_URL: databaseUrl,
     MOYAI_LOCAL_CHECKPOINT_DIR: join(directory, "checkpoints"),
   }) })
   t.after(() => server.close())
@@ -689,6 +690,100 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.doesNotMatch(handoff, /Unrelated decision after the switch/)
   })
 
+  it("includes prior answers emitted after the current prompt was queued", async t => {
+    for (const databaseUrl of [undefined, process.env.MOYAI_TEST_DATABASE_URL].filter((url, i) => i === 0 || url)) {
+      await t.test(databaseUrl ? "Postgres" : "memory", async t => {
+        const { server } = await harnessSwitchFixture(t, undefined, databaseUrl)
+        const session = await server.orchestrator.createSession({ userId: "tester", harnessId: "claude-code" })
+        const append = (runId: string, kind: "user_message" | "assistant_message", text: string) =>
+          server.store.appendEvent(session.id, runId, kind, { text })
+        await append("earlier", "user_message", "Earlier prompt")
+        await append("current", "user_message", "Current prompt")
+        await append("later", "user_message", "Later prompt")
+        await append("earlier", "assistant_message", "Earlier answer")
+        await append("current", "assistant_message", "Current answer")
+        await append("later", "assistant_message", "Later answer")
+
+        const { history } = await server.orchestrator["turnContext"]({ sessionId: session.id, id: "current" } as Parameters<SessionOrchestrator["turnContext"]>[0])
+        assert.deepEqual(history, [
+          { role: "user", content: "Earlier prompt" },
+          { role: "assistant", content: "Earlier answer" },
+        ])
+      })
+    }
+  })
+
+  it("keeps the ending of a long message that fits the handoff budget", async t => {
+    for (const databaseUrl of [undefined, process.env.MOYAI_TEST_DATABASE_URL].filter((url, i) => i === 0 || url)) {
+      await t.test(databaseUrl ? "Postgres" : "memory", async t => {
+        const { createSource, switchToCodex, send, workspaceFor } = await harnessSwitchFixture(t, undefined, databaseUrl)
+        const original = "Beginning " + "x".repeat(5000) + " Original ending"
+        const sourceId = await createSource(original)
+        const linkedId = await switchToCodex(sourceId)
+        await send(linkedId, "Continue")
+        const handoff = await readFile(join(await workspaceFor(linkedId), ".moyai", "handoff-context.md"), "utf8")
+        assert.ok(handoff.includes(original), "the whole message fits the total context budget")
+      })
+    }
+  })
+
+  it("keeps more than 100 short messages that fit the context budget", async t => {
+    for (const databaseUrl of [undefined, process.env.MOYAI_TEST_DATABASE_URL].filter((url, i) => i === 0 || url)) {
+      await t.test(databaseUrl ? "Postgres" : "memory", async t => {
+        const { server, switchToCodex, send, workspaceFor } = await harnessSwitchFixture(t, undefined, databaseUrl)
+        const created = await server.app.inject({ method: "POST", url: "/api/sessions", payload: { harnessId: "claude-code" } })
+        assert.equal(created.statusCode, 201, created.body)
+        const session = created.json().session
+        for (let i = 0; i < 110; i++) await server.store.appendEvent(session.id, null, "user_message", { text: `Short message ${i}.` })
+        const linkedId = await switchToCodex(session.id)
+        const run = await send(linkedId, "Continue")
+        const { history } = await server.orchestrator["turnContext"](run)
+        assert.equal(history.length, 110)
+        const handoff = await readFile(join(await workspaceFor(linkedId), ".moyai", "handoff-context.md"), "utf8")
+        assert.match(handoff, /Short message 0\./)
+        assert.match(handoff, /Short message 109\./)
+        assert.doesNotMatch(handoff, /Earlier transcript content omitted/)
+      })
+    }
+  })
+
+  it("does not checkpoint a memory session changed by a concurrent turn during the activity probe", async t => {
+    let checkpointCalls = 0
+    const { server, createSource, send } = await harnessSwitchFixture(t, async () => { checkpointCalls++ })
+    const id = await createSource("Start on Claude Code")
+    const sandboxes = server.orchestrator["sandboxes"]
+    const checkActivity = sandboxes.checkActivity.bind(sandboxes)
+    let reached!: () => void
+    let release!: () => void
+    const probing = new Promise<void>(resolve => { reached = resolve })
+    const releaseProbe = new Promise<void>(resolve => { release = resolve })
+    let first = true
+    t.mock.method(sandboxes, "checkActivity", async (...args: Parameters<typeof checkActivity>) => {
+      const activity = await checkActivity(...args)
+      if (first) {
+        first = false
+        reached()
+        await releaseProbe
+      }
+      return activity
+    })
+    const switched = server.app.inject({
+      method: "POST",
+      url: `/api/sessions/${id}/switch-harness`,
+      payload: { harnessId: "codex" },
+    })
+    try {
+      await Promise.race([probing, switched.then(response => assert.fail(response.body))])
+      await send(id, "Edit during the switch probe")
+    } finally {
+      release()
+    }
+    const response = await switched
+    assert.equal(response.statusCode, 409, response.body)
+    assert.equal(checkpointCalls, 0)
+    assert.equal((await server.store.getSession(id))?.status, "idle")
+  })
+
   it("stores ACP phase boundaries and carries them through the harness switch", async t => {
     const { server, runnerStreams, workspaceFor, createSource, send, switchToCodex } = await harnessSwitchFixture(t)
     const sourceId = await createSource("Inspect the repo")
@@ -723,6 +818,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const handoff = await readFile(join(await workspaceFor(linkedId), ".moyai", "handoff-context.md"), "utf8")
     assert.equal(handoff.split(text).length - 1, 2)
     assert.doesNotMatch(handoff, /tests\.Renamed/)
+    assert.equal(handoff.split(segments[0]).length - 1, 2, "completed turns must not repeat deltas flushed before tool calls")
   })
 
   it("fails a reclaimed turn and restores its checkpoint on the next turn", async t => {

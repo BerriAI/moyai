@@ -102,7 +102,6 @@ const transcriptKinds: readonly SessionEventKind[] = [
   "task_started", "task_result", "status", "error", "harness_switched",
 ]
 const conversationKinds: readonly SessionEventKind[] = ["user_message", "assistant_message"]
-const handoffEventLimit = 100
 const contextCharLimit = 64_000
 const handoffTruncation = "[Earlier transcript content omitted for length.]"
 
@@ -549,7 +548,7 @@ export class SessionOrchestrator {
     if (!this.durable && session.status === "checkpointing") throw new SessionBusy()
     // With Temporal disabled there is no workflow to serialize these runs.
     // Check under the same session row lock that commits the queued run.
-    if (!this.durable && store instanceof PostgresStore && await store.hasUnfinishedRun(session.id)) {
+    if (!this.durable && await store.hasUnfinishedRun(session.id)) {
       throw new SessionBusy()
     }
     if (session.botId && params.mentions?.length) throw taskError(400, "Mentions require a chat session.")
@@ -590,13 +589,8 @@ export class SessionOrchestrator {
   }
 
   async startTurn(params: TurnInput): Promise<{ run: Run; deduplicated: boolean; event?: SessionEvent }> {
-    const enqueue = async (store: Store, session: Session | null) => {
-      if (!session) throw new Error(`Session ${params.sessionId} not found`)
-      return this.enqueueTurn(store, session, params)
-    }
-    const { run, event, actor, deduplicated } = this.store instanceof PostgresStore
-      ? await this.store.withSession(params.sessionId, enqueue)
-      : await enqueue(this.store, await this.store.getSession(params.sessionId))
+    const { run, event, actor, deduplicated } = await this.store.withSession(params.sessionId,
+      (store, session) => this.enqueueTurn(store, session, params))
     if (deduplicated) return { run, deduplicated: true }
     if (!this.durable && actor) {
       if (event) this.bus.emit(`session:${run.sessionId}`, event)
@@ -1103,13 +1097,14 @@ export class SessionOrchestrator {
     const mentions = prompt?.mentions ? Mentions.parse(prompt.mentions) : undefined
     const history: Array<{ role: "user" | "assistant"; content: string }> = []
     let remaining = contextCharLimit
-    const events = await this.store.recentTranscript(run.sessionId, before, conversationKinds, handoffEventLimit, false)
+    const { events } = await this.store.recentTranscript(run.sessionId, before, conversationKinds, contextCharLimit, "history")
     for (let i = events.length - 1; i >= 0; i--) {
       const { kind, payload } = events[i]
       if (typeof payload.text !== "string") continue
-      remaining -= payload.text.length
-      if (remaining < 0) break
-      history.push({ role: kind === "user_message" ? "user" : "assistant", content: payload.text })
+      if (remaining <= 0) break
+      const content = payload.text.length > remaining ? payload.text.slice(-remaining) : payload.text
+      remaining -= content.length
+      history.push({ role: kind === "user_message" ? "user" : "assistant", content })
     }
     return { history: history.reverse(), mentions, before }
   }
@@ -1295,17 +1290,13 @@ export class SessionOrchestrator {
       }
       if (activity.needsRestore) {
         if (fork) throw new Error("The workspace is unavailable for a fresh checkpoint. Resume the session before switching agents.")
-        if (this.durable) {
-          await this.durable.withSession(sessionId, async (tx, current) => {
-            if (!["idle", "failed"].includes(current.status) || current.writerEpoch !== session.writerEpoch ||
-                current.sandboxId !== session.sandboxId || current.latestEventSeq !== session.latestEventSeq) {
-              throw new Error("Session changed during checkpoint probe")
-            }
-            await tx.updateSession(sessionId, { sandboxId: null, sandboxEndpoint: null, status: "paused" })
-          })
-        } else {
-          await this.store.updateSession(sessionId, { sandboxId: null, sandboxEndpoint: null, status: "paused" })
-        }
+        await this.store.withSession(sessionId, async (tx, current) => {
+          if (!["idle", "failed"].includes(current.status) || current.writerEpoch !== session.writerEpoch ||
+              current.sandboxId !== session.sandboxId || current.latestEventSeq !== session.latestEventSeq) {
+            throw new Error("Session changed during checkpoint probe")
+          }
+          await tx.updateSession(sessionId, { sandboxId: null, sandboxEndpoint: null, status: "paused" })
+        })
         await this.sandboxes.release(session.sandboxId, session.sandboxEndpoint, sessionId)
         await this.emitEvent(sessionId, null, "sandbox_released", { sandboxId: session.sandboxId })
         return { checkpointKey: session.latestCheckpointKey ?? "" }
@@ -1316,18 +1307,15 @@ export class SessionOrchestrator {
       const uploadUrl = await this.storage.getUploadUrl(checkpointKey)
       const started = Date.now()
 
-      if (this.store instanceof PostgresStore) {
-        await this.store.withSession(sessionId, async (tx, current) => {
-          if (!["idle", "failed"].includes(current.status) || current.writerEpoch !== session.writerEpoch ||
-              current.sandboxId !== session.sandboxId || current.latestEventSeq !== session.latestEventSeq ||
-              (fork && await tx.hasUnfinishedRun(sessionId, false))) {
-            throw new SessionBusy()
-          }
-          await tx.updateSession(sessionId, { status: "checkpointing" })
-        })
-      } else {
-        await this.store.updateSession(sessionId, { status: "checkpointing" })
-      }
+      const previousStatus = await this.store.withSession(sessionId, async (tx, current) => {
+        if (!["idle", "failed"].includes(current.status) || current.writerEpoch !== session.writerEpoch ||
+            current.sandboxId !== session.sandboxId || current.sandboxEndpoint !== session.sandboxEndpoint ||
+            current.latestEventSeq !== session.latestEventSeq || (fork && await tx.hasUnfinishedRun(sessionId, false))) {
+          throw new SessionBusy()
+        }
+        await tx.updateSession(sessionId, { status: "checkpointing" })
+        return current.status
+      })
       try {
         const res = await fetch(`${endpoint}/checkpoint`, {
           method: "POST", signal: AbortSignal.timeout(90_000),
@@ -1359,7 +1347,7 @@ export class SessionOrchestrator {
           await fork.publish(store, current, checkpointKey)
         }))
       } catch (err) {
-        if (!(err instanceof LostOwnership)) await this.finishCheckpoint(session, { status: session.status })
+        if (!(err instanceof LostOwnership)) await this.finishCheckpoint(session, { status: previousStatus })
         throw err
       }
 
@@ -1385,10 +1373,7 @@ export class SessionOrchestrator {
       if (publish) await publish(store, current)
       await store.updateSession(session.id, patch)
     }
-    if (this.store instanceof PostgresStore) return this.store.withSession(session.id, finish)
-    const current = await this.store.getSession(session.id)
-    if (!current) throw new LostOwnership()
-    return finish(this.store, current)
+    return this.store.withSession(session.id, finish)
   }
 
   /**
@@ -1402,19 +1387,6 @@ export class SessionOrchestrator {
     blueprintId?: string
     userId: string
   }): Promise<Session> {
-    if (this.store instanceof PostgresStore) return this.forkHarness(params)
-    if (this.switching.has(params.sessionId)) throw new SessionBusy()
-    this.switching.add(params.sessionId)
-    try {
-      return await this.forkHarness(params)
-    } finally {
-      this.switching.delete(params.sessionId)
-    }
-  }
-
-  private readonly switching = new Set<string>()
-
-  private async forkHarness(params: Parameters<SessionOrchestrator["switchHarness"]>[0]): Promise<Session> {
     const source = await this.store.getSession(params.sessionId)
     if (!source) throw new Error(`Session ${params.sessionId} not found`)
 
@@ -1461,15 +1433,13 @@ export class SessionOrchestrator {
         }
         if (source.status !== current.status || source.latestEventSeq !== current.latestEventSeq ||
             current.sandboxId || source.latestCheckpointKey !== current.latestCheckpointKey ||
-            (store instanceof PostgresStore && await store.hasUnfinishedRun(source.id, false))) throw new SessionBusy()
+            await store.hasUnfinishedRun(source.id, false)) throw new SessionBusy()
         if (!current.latestCheckpointKey && current.writerEpoch > 0) {
           throw taskError(409, "Cannot switch agents: the source workspace is unavailable and has no checkpoint.")
         }
         await publish(store, current, current.latestCheckpointKey)
       }
-      const existing = this.store instanceof PostgresStore
-        ? await this.store.withSession(source.id, fork)
-        : await fork(this.store, source)
+      const existing = await this.store.withSession(source.id, fork)
       if (existing) return existing
     }
     this.bus.emit(`session:${source.id}`)
@@ -1502,9 +1472,7 @@ export class SessionOrchestrator {
     const sourceHarness = this.harnesses.get(source.harnessId)
     const sourceHarnessName = sourceHarness?.name ?? source.harnessId
     const statePaths = sourceHarness?.nativeStatePaths ?? []
-    const events = await this.store.recentTranscript(session.id, before, transcriptKinds, handoffEventLimit + 1, true)
-    const truncated = events.length > handoffEventLimit
-    if (truncated) events.shift()
+    const { events, truncated } = await this.store.recentTranscript(session.id, before, transcriptKinds, contextCharLimit, "handoff")
     const transcriptLines: string[] = [
       `# Prior Session Handoff`,
       ``,
