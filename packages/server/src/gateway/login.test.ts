@@ -947,11 +947,14 @@ describe("delegated LiteLLM sign-in", () => {
     const gateway = new LiteLLMGateway(config, delegated(login, store))
     let now = Date.now()
     let imageRequests = 0
+    const modelId = "chat"
     const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIW2P4//8/AwAI/AL+KDvutwAAAABJRU5ErkJggg=="
     t.mock.method(Date, "now", () => now)
     t.mock.method(globalThis, "fetch", async (url: string) => {
       if (url === `${issuer}/token`) return Response.json(token)
-      if (url === `${issuer}/model/info`) return Response.json({ data: [] })
+      if (url === `${issuer}/model/info`) {
+        return Response.json({ data: [{ model_name: modelId, model_info: { supported_endpoints: ["/v1/responses"] } }] })
+      }
       if (url === `${issuer}/v1/responses`) {
         imageRequests++
         return Response.json({ output: [{ type: "image_generation_call", result: png }] })
@@ -962,7 +965,7 @@ describe("delegated LiteLLM sign-in", () => {
     const { url, flow } = await login.begin()
     const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
     const user = await login.identify(cookie)
-    const session = await server.orchestrator.createSession({ userId: user.id })
+    const session = await server.orchestrator.createSession({ userId: user.id, modelId })
     const run = await store.createRun({
       id: `${session.id}-run`, sessionId: session.id, operationKey: "op-long", status: "running", prompt: "long task",
       harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
