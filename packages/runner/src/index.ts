@@ -118,6 +118,11 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const started = new Set<string>()
   const decisions = new Map<string, boolean>()
 
+  app.addHook("preClose", async () => {
+    if (turn) activity.interruptRun(turn.runId)
+    await bridge.close()
+  })
+
   app.setErrorHandler((err, _req, reply) => {
     if (err instanceof StaleWriterError) {
       return reply.status(409).send({ error: err.message, code: "STALE_WRITER" })
@@ -165,6 +170,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     activity.reset()
     resetting = true
     try {
+      await bridge.clear()
       await computer?.reset()
       turn = undefined
       restorePending = false
@@ -185,54 +191,68 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
   app.post("/restore", async (request, reply) => {
     const parsed = RunnerRestoreRequestSchema.parse(request.body)
+    if (resetting || !activity.getActivity().canRelease) throw new StaleWriterError("Workspace busy")
     activity.assertEpoch(parsed.sessionId, parsed.writerEpoch)
-    const bundle = await withRunnerSpan(
-      "moyai.runner.restore",
-      { "moyai.session_id": parsed.sessionId, "moyai.writer_epoch": parsed.writerEpoch },
-      async (span) => {
-        const data = await withRunnerSpan(
-          "moyai.runner.bundle_download",
-          { "moyai.session_id": parsed.sessionId },
-          () => downloadBundle(parsed.downloadUrl),
-        )
-        span.setAttribute("moyai.checkpoint.bytes", data.length)
-        await withRunnerSpan(
-          "moyai.runner.bundle_extract",
-          { "moyai.session_id": parsed.sessionId, "moyai.checkpoint.bytes": data.length },
-          () => extractWorkspaceBundle(workspaceDir, data),
-        )
-        return data
-      },
-    )
-    return reply.send({ ok: true, bytes: bundle.length })
+    resetting = true
+    try {
+      await bridge.clear()
+      const bundle = await withRunnerSpan(
+        "moyai.runner.restore",
+        { "moyai.session_id": parsed.sessionId, "moyai.writer_epoch": parsed.writerEpoch },
+        async (span) => {
+          const data = await withRunnerSpan(
+            "moyai.runner.bundle_download",
+            { "moyai.session_id": parsed.sessionId },
+            () => downloadBundle(parsed.downloadUrl),
+          )
+          span.setAttribute("moyai.checkpoint.bytes", data.length)
+          await withRunnerSpan(
+            "moyai.runner.bundle_extract",
+            { "moyai.session_id": parsed.sessionId, "moyai.checkpoint.bytes": data.length },
+            () => extractWorkspaceBundle(workspaceDir, data),
+          )
+          return data
+        },
+      )
+      return reply.send({ ok: true, bytes: bundle.length })
+    } finally {
+      resetting = false
+    }
   })
 
   app.post("/checkpoint", async (request, reply) => {
     const parsed = RunnerCheckpointRequestSchema.parse(request.body)
+    if (resetting || !activity.getActivity().canRelease) throw new StaleWriterError("Workspace busy")
     if (computer?.busy) throw new StaleWriterError("The desktop is in use")
     if (isRestorePending()) {
       throw new StaleWriterError("Workspace restore did not complete")
     }
     activity.assertEpoch(parsed.sessionId, parsed.writerEpoch)
-    const bundle = await withRunnerSpan(
-      "moyai.runner.checkpoint",
-      { "moyai.session_id": parsed.sessionId, "moyai.writer_epoch": parsed.writerEpoch },
-      async (span) => {
-        const data = await withRunnerSpan(
-          "moyai.runner.bundle_create",
-          { "moyai.session_id": parsed.sessionId },
-          () => createWorkspaceBundle(workspaceDir, parsed.nativeStatePaths),
-        )
-        span.setAttribute("moyai.checkpoint.bytes", data.length)
-        await withRunnerSpan(
-          "moyai.runner.bundle_upload",
-          { "moyai.session_id": parsed.sessionId, "moyai.checkpoint.bytes": data.length },
-          () => uploadBundle(parsed.uploadUrl, data),
-        )
-        return data
-      },
-    )
-    return reply.send({ ok: true, bytes: bundle.length })
+    resetting = true
+    try {
+      await bridge.clear()
+      const bundle = await withRunnerSpan(
+        "moyai.runner.checkpoint",
+        { "moyai.session_id": parsed.sessionId, "moyai.writer_epoch": parsed.writerEpoch },
+        async (span) => {
+          const data = await withRunnerSpan(
+            "moyai.runner.bundle_create",
+            { "moyai.session_id": parsed.sessionId },
+            () => createWorkspaceBundle(workspaceDir, parsed.nativeStatePaths),
+          )
+          span.setAttribute("moyai.checkpoint.bytes", data.length)
+          await withRunnerSpan(
+            "moyai.runner.bundle_upload",
+            { "moyai.session_id": parsed.sessionId, "moyai.checkpoint.bytes": data.length },
+            () => uploadBundle(parsed.uploadUrl, data),
+          )
+          return data
+        },
+      )
+      return reply.send({ ok: true, bytes: bundle.length })
+    } finally {
+      resetting = false
+    }
   })
 
   app.post("/turns/:runId/interrupt", async (request, reply) => {
@@ -310,6 +330,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
         },
         async () => {
           if (parsed.restoreUrl) {
+            await bridge.clear()
             await withRunnerSpan(
               "moyai.runner.restore",
               { "moyai.session_id": parsed.sessionId, "moyai.run_id": parsed.runId },
@@ -363,7 +384,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           secrets.push(...tokens)
           const turn = { ...parsed, ...prepared, skills: undefined, computer: local, additionalServers }
           await withRedactedSecrets(tokens, () =>
-            bridge.runTurn(turn, workspaceDir, controller.signal, local ? computerEvents(emit) : emit)
+            bridge.runTurn(turn, workspaceDir, controller.signal, local ? computerEvents(emit) : emit, secret => secrets.push(secret))
               .catch(error => { throw redactRunnerError(error) }),
           )
         },

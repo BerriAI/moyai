@@ -1,9 +1,427 @@
 import assert from "node:assert/strict"
-import { test } from "node:test"
+import { randomUUID } from "node:crypto"
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { createServer } from "node:http"
+import { tmpdir } from "node:os"
+import { delimiter, join } from "node:path"
+import { after, before, describe, it, test } from "node:test"
+import { setTimeout as delay } from "node:timers/promises"
 import type { ToolCallUpdate } from "@agentclientprotocol/sdk/unstable"
-import { RunnerStreamEventSchema, TOOL_ACTIVITY_LIMITS } from "@moyai/shared"
-import { normalizeToolActivity, ToolActivityOutput } from "./acp-bridge.js"
+import { trace } from "@opentelemetry/api"
+import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
+import { RunnerStreamEventSchema, TOOL_ACTIVITY_LIMITS, DEFAULT_HARNESSES, RunnerTurnRequestSchema, type RunnerStreamEvent } from "@moyai/shared"
+import { AcpBridge, normalizeToolActivity, ToolActivityOutput } from "./acp-bridge.js"
+import { GitHubCredentialLease } from "./github-credentials.js"
+import { createRunnerApp } from "./index.js"
 import { withRedactedSecrets } from "./telemetry.js"
+
+const adapter = `#!${process.execPath}
+const fs = require("node:fs")
+const { execFileSync, spawn } = require("node:child_process")
+const { join } = require("node:path")
+const { createInterface } = require("node:readline")
+const send = value => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...value }) + "\\n")
+let active
+let mcp, mcpId
+let approval
+createInterface({ input: process.stdin }).on("line", async line => {
+  const { id, method, params, result } = JSON.parse(line)
+  if (id === "approve") {
+    if (result?.outcome?.outcome === "selected") send({ id: approval, result: { stopReason: "end_turn" } })
+    return
+  }
+  fs.appendFileSync(process.env.ACP_TEST_LOG, JSON.stringify({ pid: process.pid, method, nativeId: params?.sessionId }) + "\\n")
+  const reply = result => send({ id, result })
+  if (method === "initialize") {
+    const flag = join(process.cwd(), "fault")
+    const fault = fs.existsSync(flag) && fs.readFileSync(flag, "utf8")
+    if (fault) {
+      fs.unlinkSync(flag)
+      if (fault === "crash") process.exit(1)
+      return
+    }
+    reply({ protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} }, mcpCapabilities: { http: true } } })
+  } else if (method === "session/new") {
+    mcp = params.mcpServers.find(server => server.name === "litellm")?.url
+    reply({ sessionId: "native-" + process.pid })
+  } else if (method === "session/resume" || method === "session/set_model") {
+    reply({})
+  } else if (method === "moyai/health") {
+    const flag = join(process.cwd(), "hang-when-probed")
+    if (fs.existsSync(flag)) { fs.unlinkSync(flag); return }
+    send({ id, error: { code: -32601, message: "Method not found" } })
+  } else if (method === "session/prompt") {
+    let text = params.prompt[0].text
+    if (text.startsWith("approve:")) {
+      approval = id
+      send({ id: "approve", method: "session/request_permission", params: {
+        sessionId: params.sessionId, toolCall: { toolCallId: "tool", title: text.slice(8) },
+        options: [{ optionId: "yes", name: "Approve", kind: "allow_once" }],
+      } })
+      return
+    }
+    if (text === "proxy") {
+      const request = (method, sessionId) => fetch(mcp, {
+        method: "POST",
+        headers: { "content-type": "application/json", ...(sessionId && { "mcp-session-id": sessionId }) },
+        body: JSON.stringify({ jsonrpc: "2.0", method }),
+      })
+      if (!mcpId) {
+        const initialized = await request("initialize")
+        mcpId = initialized.headers.get("mcp-session-id")
+        await initialized.text()
+        await (await request("notifications/initialized", mcpId)).text()
+      }
+      const tools = await request("tools/list", mcpId)
+      const model = await fetch(process.env.OPENAI_BASE_URL + "/models")
+      const git = fs.readFileSync(process.env.MOYAI_GITHUB_CREDENTIAL_FILE, "utf8")
+      const credential = execFileSync("git", ["credential", "fill"], {
+        input: "protocol=https\\nhost=github.com\\npath=sample/repo.git\\n\\n", encoding: "utf8",
+      })
+      text = JSON.stringify({ mcp, gateway: process.env.OPENAI_BASE_URL, tools: await tools.text(),
+        model: await model.text(), git: JSON.parse(git).token, gitFile: process.env.MOYAI_GITHUB_CREDENTIAL_FILE,
+        credential,
+        childEnv: process.env.GH_TOKEN ?? null })
+    }
+    if (text === "background") {
+      const helper = spawn(process.execPath, ["-e", 'setTimeout(() => require("node:fs").writeFileSync("background", "ran"), 400)'], { stdio: "ignore" })
+      helper.unref()
+    }
+    active = id
+    send({ method: "session/update", params: { sessionId: params.sessionId,
+      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } })
+    if (text !== "hang") reply({ stopReason: "end_turn" })
+  } else if (method === "session/cancel") {
+    send({ id: active, result: { stopReason: "cancelled" } })
+  }
+})
+`
+
+describe("ACP process reuse", () => {
+  let root: string
+  let log: string
+  let count = 0
+  const originalPath = process.env.PATH
+  const [claude, codex] = DEFAULT_HARNESSES
+
+  before(async () => {
+    root = await mkdtemp(join(tmpdir(), "moyai-acp-test-"))
+    log = join(root, "rpc.log")
+    for (const harness of [claude, codex]) {
+      await writeFile(join(root, harness.command), adapter, { mode: 0o700 })
+    }
+    process.env.PATH = [root, originalPath].filter(Boolean).join(delimiter)
+  })
+
+  after(async () => {
+    if (originalPath === undefined) delete process.env.PATH
+    else process.env.PATH = originalPath
+    await rm(root, { recursive: true, force: true })
+  })
+
+  async function messages() {
+    return (await readFile(log, "utf8")).trim().split("\n")
+      .map(line => JSON.parse(line) as { pid: number; method: string; nativeId?: string })
+  }
+
+  function request() {
+    const sessionId = `session-${++count}`
+    return RunnerTurnRequestSchema.parse({
+      sessionId, runId: "first", writerEpoch: 1, prompt: "hello", harness: claude, modelId: "model",
+      gatewayBaseUrl: "https://gateway.example/v1", gatewayApiKey: "<API_KEY>",
+      attribution: { "x-moyai-user-id": "owner", "x-moyai-session-id": sessionId,
+        "x-moyai-run-id": "first", "x-moyai-harness-id": claude.id },
+      env: { ACP_TEST_LOG: log },
+    })
+  }
+
+  async function turn(bridge: AcpBridge, req: ReturnType<typeof request>, workspace = root) {
+    const events: RunnerStreamEvent[] = []
+    await bridge.runTurn(req, workspace, new AbortController().signal, event => events.push(event))
+    assert.deepEqual(events.at(-1), { type: "complete", text: req.prompt, usage: undefined })
+    return events.find(event => event.type === "native_session")?.nativeSessionId ?? req.nativeSessionId
+  }
+
+  async function waitForExit(pid: number) {
+    for (let i = 0; i < 100; i++) {
+      try { process.kill(pid, 0) } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ESRCH") return
+        throw error
+      }
+      await delay(20)
+    }
+    assert.fail(`ACP process ${pid} did not exit`)
+  }
+
+  it("probes before a warm prompt and replaces the adapter for model, credentials and harness changes", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const req = request()
+    const nativeSessionId = await turn(bridge, req)
+    const initial = (await messages()).slice(-4)
+    assert.deepEqual(initial.map(line => line.method), ["initialize", "session/new", "session/set_model", "session/prompt"])
+    const resumed = { ...req, runId: "follow-up", nativeSessionId }
+    await turn(bridge, resumed)
+    assert.deepEqual((await messages()).slice(initial.length).map(line => [line.method, line.pid]), [
+      ["moyai/health", initial[0].pid], ["session/prompt", initial[0].pid],
+    ])
+    for (const change of [
+      { modelId: "other" },
+      { gatewayApiKey: "<ROTATED_API_KEY>" },
+      { harness: codex, nativeSessionId: null },
+    ]) {
+      const priorPid = (await messages()).at(-1)!.pid
+      await turn(bridge, { ...resumed, ...change })
+      assert.notEqual((await messages()).at(-1)!.pid, priorPid)
+      await waitForExit(priorPid)
+    }
+  })
+
+  it("resumes after an idle crash and retries one crash or hang during setup", async t => {
+    const bridge = new AcpBridge({ setupTimeoutMs: 500 })
+    t.after(() => bridge.close())
+    const req = request()
+    const nativeSessionId = await turn(bridge, req)
+    assert.ok(nativeSessionId)
+    for (const fault of ["crash", "hang"]) {
+      const initialPid = (await messages()).at(-1)!.pid
+      process.kill(initialPid, "SIGKILL")
+      await waitForExit(initialPid)
+      await writeFile(join(root, "fault"), fault)
+      await turn(bridge, { ...req, runId: fault, nativeSessionId })
+      const recent = (await messages()).slice(-5)
+      assert.deepEqual(recent.map(line => line.method), ["initialize", "initialize", "session/resume", "session/set_model", "session/prompt"])
+      assert.notEqual(recent[0].pid, recent[1].pid)
+      assert.equal(recent[2].nativeId, nativeSessionId)
+    }
+  })
+
+  it("replaces an idle adapter that hangs without sending it the prompt", async t => {
+    const bridge = new AcpBridge({ setupTimeoutMs: 500 })
+    t.after(() => bridge.close())
+    const req = request()
+    const nativeSessionId = await turn(bridge, req)
+    const initial = await messages()
+    const pid = initial.at(-1)!.pid
+    await writeFile(join(root, "hang-when-probed"), "")
+    await turn(bridge, { ...req, runId: "after-idle-hang", nativeSessionId })
+    const recent = (await messages()).slice(initial.length)
+    assert.deepEqual(recent.map(line => line.method), ["moyai/health", "initialize", "session/resume", "session/set_model", "session/prompt"])
+    assert.equal(recent[0].pid, pid)
+    assert.notEqual(recent.at(-1)!.pid, pid)
+    assert.equal(recent[2].nativeId, nativeSessionId)
+    await waitForExit(pid)
+  })
+
+  it("redacts the current turn's rotated credential from approval spans on a reused adapter", async t => {
+    const bridge = new AcpBridge()
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => { await bridge.close(); await provider.shutdown(); trace.disable() })
+    const req = request()
+    const nativeSessionId = await withRedactedSecrets([randomUUID()], () => turn(bridge, req))
+    const pid = (await messages()).at(-1)!.pid
+    const rotated = randomUUID()
+    await withRedactedSecrets([rotated], () => bridge.runTurn({
+      ...req, runId: "approve", nativeSessionId, prompt: "approve:" + rotated,
+    }, root, new AbortController().signal, event => {
+      if (event.type === "approval_request") assert.ok(bridge.resolveApproval(event.approvalId, true))
+    }))
+    assert.equal((await messages()).at(-1)!.pid, pid)
+    const approval = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.approval")
+    assert.equal(approval?.attributes["moyai.tool.name"], "[REDACTED]")
+    await turn(bridge, { ...req, runId: "new-model", nativeSessionId, modelId: "other" })
+    const cacheOutcomes = exporter.getFinishedSpans().filter(span => span.name === "moyai.runner.acp")
+      .map(span => span.attributes["moyai.acp.cache.outcome"])
+    assert.deepEqual(cacheOutcomes, ["miss", "hit", "config_changed"])
+  })
+
+  it("cancels a prompt, keeps a responsive process, and never replays a dispatched prompt", async t => {
+    const bridge = new AcpBridge({ promptTimeoutMs: 500 })
+    t.after(() => bridge.close())
+    const req = request()
+    const nativeSessionId = await turn(bridge, req)
+    const pid = (await messages()).at(-1)!.pid
+    const abort = new AbortController()
+    const hang = { ...req, runId: "cancel", prompt: "hang", nativeSessionId }
+    await assert.rejects(bridge.runTurn(hang, root, abort.signal, event => {
+      if (event.type === "delta") abort.abort()
+    }), { name: "AbortError" })
+    await turn(bridge, { ...req, runId: "after-cancel", nativeSessionId })
+    assert.deepEqual((await messages()).slice(-3).map(line => [line.method, line.pid]), [
+      ["session/cancel", pid], ["moyai/health", pid], ["session/prompt", pid],
+    ])
+    const mark = (await messages()).length
+    await assert.rejects(bridge.runTurn(hang, root, new AbortController().signal, () => {}), /timed out during prompt/)
+    assert.deepEqual((await messages()).slice(mark).map(line => line.method), ["moyai/health", "session/prompt"])
+    await turn(bridge, { ...req, runId: "after-timeout", nativeSessionId })
+    assert.notEqual((await messages()).at(-1)!.pid, pid)
+  })
+
+  it("isolates users and sessions, evicts at capacity, and shuts down all remaining processes", async t => {
+    const bridge = new AcpBridge({ maxProcesses: 2 })
+    t.after(() => bridge.close())
+    const req = request()
+    const nativeSessionId = await turn(bridge, req)
+    const firstPid = (await messages()).at(-1)!.pid
+    const otherUser = { ...req, attribution: { ...req.attribution, "x-moyai-user-id": "other" } }
+    await turn(bridge, otherUser)
+    const userPid = (await messages()).at(-1)!.pid
+    assert.notEqual(userPid, firstPid)
+    await turn(bridge, { ...req, runId: "touch", nativeSessionId })
+    assert.equal((await messages()).at(-1)!.pid, firstPid)
+    await turn(bridge, request())
+    const sessionPid = (await messages()).at(-1)!.pid
+    assert.notEqual(sessionPid, firstPid)
+    await waitForExit(userPid)
+    await bridge.close()
+    await Promise.all([waitForExit(firstPid), waitForExit(sessionPid)])
+    await assert.rejects(turn(bridge, req), /bridge is closed/)
+  })
+
+  it("evicts idle processes and resumes on next use", async t => {
+    const bridge = new AcpBridge({ idleMs: 75 })
+    t.after(() => bridge.close())
+    const req = request()
+    const nativeSessionId = await turn(bridge, req)
+    const pid = (await messages()).at(-1)!.pid
+    await waitForExit(pid)
+    await turn(bridge, { ...req, runId: "after-idle", nativeSessionId })
+    assert.notEqual((await messages()).at(-1)!.pid, pid)
+  })
+
+  it("reuses the process while gateway, stateful MCP and GitHub grants rotate", async t => {
+    const bridge = new AcpBridge({ maxProcesses: 1 })
+    t.after(() => bridge.close())
+    const calls: { auth: string | undefined; trace: string | undefined; method: string }[] = []
+    const upstream = createServer(async (request, reply) => {
+      const auth = request.headers.authorization
+      const trace = typeof request.headers.traceparent === "string" ? request.headers.traceparent : undefined
+      if (request.url?.endsWith("/models")) {
+        calls.push({ auth, trace, method: "models" })
+        reply.end(auth)
+        return
+      }
+      const chunks: Buffer[] = []
+      for await (const chunk of request) chunks.push(chunk)
+      const method = request.method === "DELETE" ? "DELETE" : JSON.parse(Buffer.concat(chunks).toString()).method
+      const sessionId = "upstream-session:" + auth
+      if (method === "initialize") reply.setHeader("mcp-session-id", sessionId)
+      else if (request.headers["mcp-session-id"] !== sessionId) {
+        reply.writeHead(403).end()
+        return
+      }
+      calls.push({ auth, trace, method })
+      if (method === "DELETE") { reply.writeHead(204).end(); return }
+      reply.end(auth)
+    })
+    await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+    t.after(() => { upstream.closeAllConnections(); upstream.close() })
+    const origin = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`
+    const req = { ...request(), gatewayBaseUrl: origin + "/api/internal/gateway/v1", prompt: "proxy" }
+    async function run(n: number, nativeSessionId: string | null) {
+      const events: RunnerStreamEvent[] = []
+      const traceparent = `00-${String(n).repeat(32)}-${String(n).repeat(16)}-01`
+      const gatewayApiKey = `<GATEWAY_${n}>`
+      const gatewayMcpToken = `<MCP_${n}>`
+      const git = `<GIT_${n}>`
+      await bridge.runTurn({ ...req, nativeSessionId, runId: `run-${n}`, gatewayApiKey, gatewayMcpToken,
+        env: { ...req.env, GH_TOKEN: git }, attribution: { ...req.attribution, traceparent },
+      }, root, new AbortController().signal, event => events.push(event))
+      const complete = events.find(event => event.type === "complete")
+      assert.ok(complete)
+      const output = JSON.parse(complete.text)
+      assert.equal(output.model, `Bearer ${gatewayApiKey}`)
+      assert.equal(output.tools, `Bearer ${gatewayMcpToken}`)
+      assert.equal(output.git, git)
+      assert.match(output.credential, new RegExp("password=" + git))
+      assert.equal(output.childEnv, null)
+      assert.deepEqual(calls.splice(0), [
+        ...["initialize", "notifications/initialized", "tools/list"].map(method => ({
+          auth: `Bearer ${gatewayMcpToken}`, trace: traceparent, method,
+        })),
+        { auth: `Bearer ${gatewayApiKey}`, trace: traceparent, method: "models" },
+        { auth: `Bearer ${gatewayMcpToken}`, trace: traceparent, method: "DELETE" },
+      ])
+      await assert.rejects(readFile(output.gitFile), { code: "ENOENT" })
+      assert.equal((await fetch(output.gateway + "/models")).status, 403)
+      assert.equal((await fetch(output.mcp)).status, 403)
+      return { output, nativeId: events.find(event => event.type === "native_session")?.nativeSessionId }
+    }
+    const first = await run(1, null)
+    assert.ok(first.nativeId)
+    const pid = (await messages()).at(-1)!.pid
+    const second = await run(2, first.nativeId)
+    assert.equal(second.output.gateway, first.output.gateway)
+    assert.equal(second.output.mcp, first.output.mcp)
+    assert.equal(second.output.gitFile, first.output.gitFile)
+    assert.equal((await messages()).at(-1)!.pid, pid)
+    await turn(bridge, request())
+    assert.equal((await fetch(first.output.gateway + "/models")).status, 404)
+  })
+
+  it("disposes the adapter when GitHub credential cleanup throws", async t => {
+    const bridge = new AcpBridge({ maxProcesses: 1 })
+    t.after(() => bridge.close())
+    const end = GitHubCredentialLease.prototype.end
+    const close = GitHubCredentialLease.prototype.close
+    let failEnd = false
+    t.mock.method(GitHubCredentialLease.prototype, "end", function (this: GitHubCredentialLease) {
+      if (failEnd) throw new Error("credential end failed")
+      end.call(this)
+    })
+    const closeMock = t.mock.method(GitHubCredentialLease.prototype, "close", function (this: GitHubCredentialLease) {
+      close.call(this)
+      if (failEnd) throw new Error("credential close failed")
+    })
+    const req = request()
+    const withCredentials = { ...req, env: { ...req.env, GH_TOKEN: randomUUID() } }
+    let nativeSessionId = req.nativeSessionId
+    await assert.rejects(bridge.runTurn(withCredentials, root, new AbortController().signal, event => {
+      if (event.type === "native_session") nativeSessionId = event.nativeSessionId
+      if (event.type === "complete") failEnd = true
+    }), /credential end failed/)
+    assert.ok(nativeSessionId)
+    assert.equal(closeMock.mock.callCount(), 1)
+    const pid = (await messages()).at(-1)!.pid
+    await waitForExit(pid)
+    failEnd = false
+    await turn(bridge, { ...withCredentials, nativeSessionId, runId: "after-cleanup-failure" })
+    assert.notEqual((await messages()).at(-1)!.pid, pid)
+  })
+
+  it("closes the live adapter before checkpointing and again on runner shutdown", async t => {
+    const workspaceDir = await mkdtemp(join(root, "workspace-"))
+    const app = createRunnerApp({ workspaceDir })
+    t.after(() => app.close())
+    const req = request()
+    const first = await app.inject({ method: "POST", url: "/turns", payload: req })
+    assert.equal(first.statusCode, 200)
+    const initial = first.body.trim().split("\n").map(line => JSON.parse(line) as RunnerStreamEvent)
+    const nativeSessionId = initial.find(event => event.type === "native_session")?.nativeSessionId
+    assert.ok(nativeSessionId)
+    const pid = (await messages()).at(-1)!.pid
+    const snapshot = await app.inject({ method: "POST", url: "/checkpoint", payload: {
+      sessionId: req.sessionId, writerEpoch: req.writerEpoch, uploadUrl: `file://${join(root, "snapshot.tar.gz")}`,
+    } })
+    assert.equal(snapshot.statusCode, 200, snapshot.body)
+    await waitForExit(pid)
+    const second = await app.inject({ method: "POST", url: "/turns", payload: {
+      ...req, runId: "after-checkpoint", nativeSessionId, prompt: "background",
+    } })
+    assert.equal(second.statusCode, 200)
+    assert.match(second.body, /"type":"complete"/)
+    const secondPid = (await messages()).at(-1)!.pid
+    assert.notEqual(secondPid, pid)
+    await app.close()
+    await waitForExit(secondPid)
+    if (process.platform !== "win32") {
+      await delay(800)
+      await assert.rejects(readFile(join(workspaceDir, "background")), { code: "ENOENT" })
+    }
+  })
+})
 
 test("normalizes command input and console output split across ACP updates", async () => {
   const secret = ["sensitive", "example"].join("-")
