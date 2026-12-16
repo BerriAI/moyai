@@ -882,7 +882,7 @@ export class AcpBridge {
       entry = this.spawnProcess(harness, cwd, (relay, git) => {
         const gatewayUrl = relay!.gatewayUrl
         env = withoutGitHubCredentials(relaySpawnEnvironment(harness, computer, restore?.env ?? {}, model, gatewayUrl))
-        if (harness.command === "hermes") profile = hermesRelayProfile(env, model, gatewayUrl)
+        if (!restore && harness.command === "hermes") profile = hermesRelayProfile(env, model, gatewayUrl)
         const spawnEnv = restore ? { ...env, MOYAI_SESSION_ID: restore.sessionId }
           : profile ? { ...env, HERMES_MANAGED_DIR: profile.directory } : env
         return git ? git.environment(spawnEnv) : spawnEnv
