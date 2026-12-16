@@ -564,12 +564,18 @@ describe("SessionOrchestrator.watchEvents push catch-up", () => {
     const userId = `pg-list-${Date.now()}`
     const snapshots: Array<string[]> = []
     let resolveCreated!: () => void
+    let resolveRunning!: () => void
+    let resolveFailed!: () => void
     const createdSeen = new Promise<void>(resolve => { resolveCreated = resolve })
+    const runningSeen = new Promise<void>(resolve => { resolveRunning = resolve })
+    const failedSeen = new Promise<void>(resolve => { resolveFailed = resolve })
     const unsub = readerOrch.watchSessions(
       userId,
       sessions => {
         snapshots.push(sessions.map(s => s.id))
         if (sessions.length === 1) resolveCreated()
+        if (sessions[0]?.status === "running") resolveRunning()
+        if (sessions[0]?.status === "failed") resolveFailed()
       },
       err => { throw err },
     )
@@ -585,6 +591,17 @@ describe("SessionOrchestrator.watchEvents push catch-up", () => {
     const elapsedMs = performance.now() - t0
     assert.equal(snapshots.at(-1)?.[0], created.id)
     assert.ok(elapsedMs < 250, `expected LISTEN/NOTIFY session list push under 250ms, got ${elapsedMs.toFixed(2)}ms`)
+
+    const now = new Date().toISOString()
+    await writer.createRun({
+      id: `${created.id}-run`, sessionId: created.id, operationKey: created.id, status: "failed", prompt: "",
+      harnessId: created.harnessId, modelId: created.modelId, sandboxId: null, writerEpoch: 0,
+      traceId: null, error: null, startedAt: now, finishedAt: now,
+    })
+    await writer.updateSession(created.id, { status: "running" })
+    await runningSeen
+    await writer.reconcileSessionStatusFromNewestRun(created.id)
+    await failedSeen
   })
 
   it("retries Postgres listener reconnect when only session list subscribers are active", async () => {

@@ -2276,6 +2276,28 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(res.statusCode, 401)
   })
 
+  it("closes GET /api/sessions/stream without sending the initial snapshot if login is already revoked", async t => {
+    const config = loadConfig({
+      MOYAI_AUTH_MODE: "dev",
+      MOYAI_CHECKPOINT_STORAGE: "local",
+      MOYAI_TEMPORAL_ENABLED: "false",
+    })
+    const store = new MemoryStore()
+    await store.init()
+    const orchestrator = new SessionOrchestrator(config, store, {} as never, {} as never, {} as never)
+    const app = Fastify()
+    registerSessionRoutes(app, config, store, orchestrator, {} as never, async () => null)
+    t.after(async () => {
+      await app.close()
+      await store.close()
+    })
+
+    const address = await app.listen({ host: "127.0.0.1", port: 0 })
+    const response = await fetch(`${address}/api/sessions/stream`, { signal: AbortSignal.timeout(1000) })
+    assert.equal(response.status, 200)
+    assert.equal((await response.body!.getReader().read()).done, true)
+  })
+
   it("closes GET /api/sessions/stream without sending updates after login is revoked", async t => {
     const config = loadConfig({
       MOYAI_AUTH_MODE: "dev",
