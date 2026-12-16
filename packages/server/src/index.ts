@@ -183,11 +183,11 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   })
 
   registerAuthRoutes(app, config, { login: sessionLogin, accounts, sso, skillsEnabled: Boolean(gatewayLogin), gatewaySettings })
-  if (accounts) registerSettingsRoutes(app, config, accounts, sso, gatewaySettings, gatewayLogin)
+  if (accounts) registerSettingsRoutes(app, config, accounts, store, sso, gatewaySettings, gatewayLogin)
   if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
   registerSessionRoutes(app, config, store, orchestrator, gateway.skills)
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
-  registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config)
+  registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
   registerBotRoutes(app, config, store, orchestrator)
   registerDelegation(app, config, store, orchestrator)
   registerAutomationRoutes(app, config, store, scheduler)

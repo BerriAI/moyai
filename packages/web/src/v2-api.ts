@@ -37,6 +37,17 @@ export interface ModelItem {
   provider: string
 }
 
+export interface SessionDefaults {
+  harnessId: string
+  modelId: string
+}
+
+export interface SessionDefaultsView {
+  harnessId: string | null
+  modelId: string | null
+  fallback: SessionDefaults
+}
+
 export interface PoolStatus {
   provider: string
   profile: string
@@ -112,6 +123,9 @@ export const api = {
   saveGateway: (body: GatewaySettingsInput) =>
     req<GatewaySettingsView>("/api/admin/integrations/gateway", { method: "PUT", body: JSON.stringify(body) }),
   testGateway: () => req<{ modelCount: number }>("/api/admin/integrations/gateway/test", { method: "POST" }),
+  sessionDefaults: () => req<SessionDefaultsView>("/api/admin/settings/session-defaults"),
+  saveSessionDefaults: (body: Partial<Pick<SessionDefaultsView, "harnessId" | "modelId">>) =>
+    req<SessionDefaultsView>("/api/admin/settings/session-defaults", { method: "PUT", body: JSON.stringify(body) }),
   startGatewayLogin: () => req<{ url: string }>("/api/auth/litellm/start", { method: "POST" }),
   startOidcLogin: () => req<{ url: string }>("/api/auth/oidc/start", { method: "POST" }),
   logout: async () => {
@@ -130,7 +144,7 @@ export const api = {
   }),
   disconnectGitHub: () => req<{ ok: true }>("/api/github/disconnect", { method: "POST" }),
   health: () => req<{ status: string; version: string; runtimeProfile: string }>("/api/health"),
-  harnesses: () => req<{ harnesses: HarnessEntry[] }>("/api/harnesses"),
+  harnesses: () => req<{ harnesses: HarnessEntry[]; defaults: SessionDefaults }>("/api/harnesses"),
   blueprints: () => req<{ blueprints: Blueprint[] }>("/api/blueprints"),
   models: () => req<{ models: ModelItem[] }>("/api/models"),
   runtimeStatus: () => req<{ pool: PoolStatus }>("/api/runtime/status"),
@@ -163,9 +177,9 @@ export const api = {
     title?: string
     prompt?: string
     mentions?: Mention[]
-    harnessId: string
+    harnessId?: string
     blueprintId?: string
-    modelId: string
+    modelId?: string
     operationKey?: string
   }) => req<{ session: Session; run: Run | null; event: SessionEvent | null }>("/api/sessions", { method: "POST", body: JSON.stringify(body) }),
   computer: (id: string, command?: ComputerAction) =>
