@@ -238,7 +238,10 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     clearInterval(abandonedTimer)
     orchestrator.stopIdleReaper()
     scheduler.stopAll()
-    const timeout = setTimeout(() => app.server.closeAllConnections(), config.httpDrainSeconds * 1000)
+    const timeout = setTimeout(() => {
+      app.server.closeAllConnections()
+      for (const client of app.websocketServer.clients) client.terminate()
+    }, config.httpDrainSeconds * 1000)
     timeout.unref()
     try {
       await app.close()
