@@ -297,3 +297,213 @@ it("shares bounded recent allocation demand so idle replicas preserve burst capa
   assert.deepEqual(await idle.trim(bounds), [second])
   assert.deepEqual(await busy.take(3), first)
 })
+
+it("never lets a late first-seen compatibility outrank the generation holding tenure", { skip: !databaseUrl }, async t => {
+  const db = new pg.Pool({ connectionString: databaseUrl, max: 4 })
+  const store = new PostgresStore(db)
+  const pool = randomUUID()
+  t.after(async () => {
+    await db.query("DELETE FROM sandbox_warm_slots WHERE pool = $1", [pool])
+    await db.query("DELETE FROM sandbox_warm_generations WHERE pool = $1", [pool])
+    await db.query("DELETE FROM sandbox_warm_cleanup WHERE pool = $1", [pool])
+    await store.close()
+  })
+  await store.init()
+  const bounds = { min: 1, max: 2 }
+  const a = store.warmSlots(pool)
+  const b = store.warmSlots(pool)
+  const ready = async (slots: typeof a, compatibility: string, sandboxId: string) => {
+    const entry = { ...(await slots.reserve(2, 60_000, compatibility))!, sandboxId }
+    assert.equal(await slots.record(entry), true)
+    assert.equal(await slots.publish(entry, 30_000), true)
+    return entry
+  }
+  assert.deepEqual(await a.trim(bounds, "gen-a"), [])
+  const servingA = await ready(a, "gen-a", "a-idle")
+
+  // A late first-seen registration is only a desired candidate: it must not
+  // retire the live pool and must stay fenced from its slot space.
+  assert.deepEqual(await b.trim(bounds, "gen-b"), [])
+  assert.equal(await a.count(2, "gen-a"), 1)
+  assert.equal(await b.reserve(2, 60_000, "gen-b"), undefined)
+
+  // Only quiescence hands over the pool: once a stops heartbeating, b takes it.
+  await db.query("UPDATE sandbox_warm_generations SET last_seen_at = '-infinity' WHERE pool = $1 AND compatibility = 'gen-a'", [pool])
+  assert.deepEqual(await b.trim(bounds, "gen-b"), [servingA])
+  await b.free(servingA)
+  const servingB = await ready(b, "gen-b", "b-idle")
+
+  // And back: after b quiesces, a's trim regains tenure and reclaims the pool.
+  await db.query("UPDATE sandbox_warm_generations SET last_seen_at = '-infinity' WHERE pool = $1 AND compatibility = 'gen-b'", [pool])
+  assert.deepEqual(await a.trim(bounds, "gen-a"), [servingB])
+  await a.free(servingB)
+  const restoredA = await ready(a, "gen-a", "a-restored")
+
+  // The regression: b revives while a is live. b's first-seen insert order is
+  // newer, but tenure wins - b stays a candidate and a's pool is untouched.
+  assert.deepEqual(await b.trim(bounds, "gen-b"), [])
+  assert.equal(await b.reserve(2, 60_000, "gen-b"), undefined)
+  assert.equal(await a.count(2, "gen-a"), 1)
+  assert.deepEqual(await a.take(2, "gen-a"), restoredA)
+  assert.ok(await a.reserve(2, 60_000, "gen-a"), "the tenured generation is never fenced by a reviving candidate")
+})
+
+it("keeps another generation's rollout from dropping ambiguous-create reservation holds", { skip: !databaseUrl }, async t => {
+  const db = new pg.Pool({ connectionString: databaseUrl, max: 4 })
+  const store = new PostgresStore(db)
+  const pool = randomUUID()
+  t.after(async () => {
+    await db.query("DELETE FROM sandbox_warm_slots WHERE pool = $1 OR pool LIKE $2", [pool, `${pool}/warm/%`])
+    await db.query("DELETE FROM sandbox_warm_generations WHERE pool = $1 OR pool LIKE $2", [pool, `${pool}/warm/%`])
+    await db.query("DELETE FROM sandbox_warm_cleanup WHERE pool = $1 OR pool LIKE $2", [pool, `${pool}/warm/%`])
+    await store.close()
+  })
+  await store.init()
+  const bare = store.warmSlots(pool)
+  const scoped = bare.forGeneration?.("new-spec")
+  assert.ok(scoped, "postgres warm slots expose generation-scoped views")
+  assert.deepEqual(await bare.trim({ min: 1, max: 2 }, "active-spec"), [])
+
+  // Two in-flight creates in the new generation's isolated slot space: an
+  // ambiguous one with no sandbox id yet, and one recorded but unpublished.
+  const pendingHold = await scoped.reserve(2, 60_000, "new-spec")
+  assert.ok(pendingHold)
+  const recorded = { ...(await scoped.reserve(2, 60_000, "new-spec"))!, sandboxId: "inflight-1" }
+  assert.equal(await scoped.record(recorded), true)
+
+  // The active generation trims with no demand at all; the other generation's
+  // holds are not freed, so both creates can still complete.
+  assert.deepEqual(await bare.trim({ min: 0, max: 0 }, "active-spec"), [])
+  assert.equal(await scoped.record({ ...pendingHold!, sandboxId: "late-arrival" }), true)
+  assert.equal(await scoped.publish(recorded, 30_000), true)
+  assert.equal(await scoped.count(2, "new-spec"), 1)
+  assert.equal((await db.query("SELECT count(*)::int AS count FROM sandbox_warm_cleanup WHERE pool = $1", [pool])).rows[0].count, 0)
+
+  // In the shared slot space, an unexpired unrecorded hold of another spec
+  // survives the active generation's trim until the hold itself lapses.
+  await db.query(`INSERT INTO sandbox_warm_slots (pool, slot, owner, replica, compatibility, expires_at)
+    VALUES ($1, 1, 'held', 'replica', 'stale-spec', clock_timestamp() + interval '1 minute')`, [pool])
+  assert.deepEqual(await bare.trim({ min: 0, max: 0 }, "active-spec"), [])
+  assert.equal((await db.query("SELECT count(*)::int AS count FROM sandbox_warm_slots WHERE pool = $1 AND owner = 'held'", [pool])).rows[0].count, 1)
+  await db.query("UPDATE sandbox_warm_slots SET expires_at = '-infinity' WHERE pool = $1 AND owner = 'held'", [pool])
+  assert.deepEqual(await bare.trim({ min: 0, max: 0 }, "active-spec"), [])
+  assert.equal((await db.query("SELECT count(*)::int AS count FROM sandbox_warm_slots WHERE pool = $1 AND owner = 'held'", [pool])).rows[0].count, 0)
+  assert.equal((await db.query("SELECT count(*)::int AS count FROM sandbox_warm_cleanup WHERE pool = $1", [pool])).rows[0].count, 0)
+})
+
+it("reproduces the rollout miss: an unexpired previous-generation slot blocks a shared slot space, and generation scoping isolates it", { skip: !databaseUrl }, async t => {
+  const db = new pg.Pool({ connectionString: databaseUrl, max: 4 })
+  const store = new PostgresStore(db)
+  const pool = randomUUID()
+  t.after(async () => {
+    await db.query("DELETE FROM sandbox_warm_slots WHERE pool = $1 OR pool LIKE $2", [pool, `${pool}/warm/%`])
+    await db.query("DELETE FROM sandbox_warm_generations WHERE pool = $1 OR pool LIKE $2", [pool, `${pool}/warm/%`])
+    await db.query("DELETE FROM sandbox_warm_cleanup WHERE pool = $1", [pool])
+    await store.close()
+  })
+  await store.init()
+  const size = 2
+  const old = store.warmSlots(pool)
+  for (const name of ["old-1", "old-2"]) {
+    const entry = { ...(await old.reserve(size, 60_000, "old-image"))!, sandboxId: name }
+    assert.equal(await old.record(entry), true)
+    assert.equal(await old.publish(entry, 30_000), true)
+  }
+  assert.equal(await old.count(size, "old-image"), 2)
+
+  // In the shared slot space, a deployment that changes the image under the
+  // same pool key cannot warm at all: reserve() sees every slot number held by
+  // an unexpired row regardless of compatibility, while take()/count() demand
+  // compatibility - so the new generation reads an empty pool and goes cold.
+  const next = store.warmSlots(pool)
+  assert.equal(await next.reserve(size, 60_000, "new-image"), undefined)
+  assert.equal(await next.count(size, "new-image"), 0)
+  assert.equal(await next.take(size, "new-image"), undefined)
+
+  // A generation-scoped slot space gives the new deployment its own slot
+  // numbers, so it prewarms its full reserve while the old rows stay ready.
+  const scoped = next.forGeneration("new-image")
+  for (const name of ["new-1", "new-2"]) {
+    const entry = { ...(await scoped.reserve(size, 60_000, "new-image"))!, sandboxId: name }
+    assert.equal(await scoped.record(entry), true)
+    assert.equal(await scoped.publish(entry, 30_000), true)
+  }
+  assert.equal(await scoped.count(size, "new-image"), 2)
+  assert.equal(await old.count(size, "old-image"), 2, "the previous generation's ready reserve is untouched")
+  assert.equal((await old.take(size, "old-image"))?.sandboxId, "old-1")
+})
+
+it("prewarms the next generation's minimum while the previous fills every slot, then reclaims quiescent generations", { skip: !databaseUrl }, async t => {
+  const db = new pg.Pool({ connectionString: databaseUrl, max: 4 })
+  const store = new PostgresStore(db)
+  const pool = randomUUID()
+  t.after(async () => {
+    await db.query("DELETE FROM sandbox_warm_slots WHERE pool = $1 OR pool LIKE $2", [pool, `${pool}/warm/%`])
+    await db.query("DELETE FROM sandbox_warm_generations WHERE pool = $1 OR pool LIKE $2", [pool, `${pool}/warm/%`])
+    await db.query("DELETE FROM sandbox_warm_cleanup WHERE pool = $1", [pool])
+    await db.query("DELETE FROM sandbox_warm_demand WHERE pool = $1", [pool])
+    await store.close()
+  })
+  await store.init()
+  const bounds = { min: 2, max: 2 }
+  const serving = store.warmSlots(pool).forGeneration("gen-previous")
+  const next = store.warmSlots(pool).forGeneration("gen-next")
+
+  // The previous generation heartbeats and fills every slot up to the cap.
+  assert.deepEqual(await serving.trim(bounds, "gen-previous"), [])
+  const previous = []
+  for (const name of ["serving-1", "serving-2"]) {
+    const entry = { ...(await serving.reserve(bounds.max, 60_000, "gen-previous"))!, sandboxId: name }
+    assert.equal(await serving.record(entry), true)
+    assert.equal(await serving.publish(entry, 30_000), true)
+    previous.push(entry)
+  }
+  assert.equal(await serving.reserve(bounds.max, 60_000, "gen-previous"), undefined)
+  assert.equal(await serving.count(bounds.max, "gen-previous"), 2)
+
+  // The same slot numbers are free in the next generation's partition, so its
+  // whole minimum prewarms without claiming or evicting the previous leases.
+  const upcoming = []
+  for (const name of ["warming-1", "warming-2"]) {
+    const reserved = await next.reserve(bounds.max, 60_000, "gen-next")
+    upcoming.push({ ...reserved!, sandboxId: name })
+  }
+  assert.deepEqual(upcoming.map(entry => entry.slot).sort(), previous.map(entry => entry.slot).sort())
+  assert.equal(await next.record(upcoming[0]), true)
+
+  // Counting and taking are per generation: a preparing slot is not ready and
+  // the previous generation's ready slots never count for the next one.
+  assert.equal(await next.count(bounds.max, "gen-next"), 0)
+  assert.equal(await next.take(bounds.max, "gen-next"), undefined)
+  assert.equal(await next.take(bounds.max, "gen-previous"), undefined)
+  assert.equal(await next.publish(upcoming[0], 30_000), true)
+  assert.equal(await next.record(upcoming[1]), true)
+  assert.equal(await next.publish(upcoming[1], 30_000), true)
+  assert.equal(await next.count(bounds.max, "gen-next"), 2)
+
+  // Demand is shared through the base pool so a new generation refills to the
+  // current burst level immediately.
+  await serving.recordAllocation(2)
+  assert.equal(await next.target({ min: 1, max: 3 }), 2)
+
+  // Retiring and trimming in the next generation leave the live previous
+  // generation alone, and the previous generation keeps serving claims.
+  assert.deepEqual(await next.retire(false), [])
+  assert.deepEqual(await next.trim(bounds, "gen-next"), [])
+  assert.equal(await serving.count(bounds.max, "gen-previous"), 2)
+  assert.deepEqual(await serving.take(bounds.max, "gen-previous"), previous[0])
+
+  // Once the previous generation stops heartbeating, its leftover sandboxes
+  // are reclaimed through the cleanup queue; a legacy pre-partition row with
+  // no live registration follows suit while the next generation is untouched.
+  await db.query(`INSERT INTO sandbox_warm_slots (pool, slot, owner, replica, compatibility, sandbox_id, expires_at)
+    VALUES ($1, 1, 'legacy', 'replica', 'legacy-compat', 'legacy-idle', clock_timestamp() + interval '1 minute')`, [pool])
+  await db.query("UPDATE sandbox_warm_generations SET last_seen_at = '-infinity' WHERE pool = $1", [`${pool}/warm/gen-previous`])
+  const reclaimed = await next.trim(bounds, "gen-next")
+  assert.deepEqual(reclaimed.map(entry => entry.sandboxId).sort(), ["legacy-idle", "serving-2"])
+  assert.equal(await next.count(bounds.max, "gen-next"), 2, "the next generation's reserve survives the reclaim")
+  for (const entry of reclaimed) await next.free(entry)
+  assert.deepEqual(await next.trim(bounds, "gen-next"), [])
+  assert.equal((await db.query("SELECT count(*)::int AS count FROM sandbox_warm_slots WHERE pool = $1 OR pool = $2",
+    [pool, `${pool}/warm/gen-previous`])).rows[0].count, 0)
+})

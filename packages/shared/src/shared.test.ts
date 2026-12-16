@@ -1,6 +1,7 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import {
+  BlueprintSchema,
   DEFAULT_BLUEPRINTS,
   DEFAULT_HARNESSES,
   CreateSessionInputSchema,
@@ -26,6 +27,21 @@ describe("@moyai/shared schemas", () => {
   it("provides portable default and fast-sandbox optional blueprints", () => {
     assert.equal(DEFAULT_BLUEPRINTS[0]?.runtimeProfile, "portable")
     assert.equal(DEFAULT_BLUEPRINTS[1]?.runtimeProfile, "fast-sandbox")
+  })
+
+  it("allocates the portable-default sandbox a 500m CPU request, 1 CPU limit and 4Gi memory", () => {
+    const portable = DEFAULT_BLUEPRINTS.find((b) => b.id === "portable-default")
+    assert.equal(portable?.cpuLimit, "1")
+    assert.equal(portable?.cpuRequest, "500m")
+    assert.equal(portable?.memoryLimit, "4Gi")
+    const kvm = DEFAULT_BLUEPRINTS.find((b) => b.id === "fast-sandbox-kvm")
+    assert.equal(kvm?.cpuRequest, undefined)
+  })
+
+  it("accepts an optional cpuRequest on blueprints", () => {
+    const base = { id: "bp", name: "Blueprint", imageRef: "img:v1" }
+    assert.equal(BlueprintSchema.parse(base).cpuRequest, undefined)
+    assert.equal(BlueprintSchema.parse({ ...base, cpuRequest: "250m" }).cpuRequest, "250m")
   })
 
   it("validates session creation defaults", () => {

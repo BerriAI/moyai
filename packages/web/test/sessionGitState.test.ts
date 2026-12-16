@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { it } from "node:test"
 import type { SessionGitRepository } from "@moyai/shared"
 import { api } from "../src/v2-api"
-import { currentPullRequest, draftPullRequestState, matchesPullRequest, pullRequestAction, pullRequestBase, updateGitStatus, upstreamSummary } from "../src/components/sessionGitState"
+import { currentPullRequest, draftPullRequestState, matchesPullRequest, pullRequestAction, pullRequestBase, pullRequestBranchGuard, updateGitStatus, upstreamSummary } from "../src/components/sessionGitState"
 
 it("retries an unavailable checkout once without publishing an empty status", async t => {
   const unavailable = () => Response.json({ error: "Workspace not ready" }, { status: 409 })
@@ -32,6 +32,24 @@ it("distinguishes a missing upstream from a known ahead count", () => {
   assert.equal(upstreamSummary({ upstream: "origin/main", ahead: null } as SessionGitRepository), "Upstream gone: origin/main")
   assert.equal(upstreamSummary({ upstream: "origin/main", ahead: 0 } as SessionGitRepository), "0 commits ahead of origin/main")
   assert.equal(upstreamSummary({ upstream: null, ahead: null } as SessionGitRepository), undefined)
+})
+
+it("blocks opening a pull request from the repository's default branch or into its own base", () => {
+  const guidance = "Create a feature branch and commit your changes before opening a pull request."
+  const repo: SessionGitRepository = {
+    path: ".", repository: "example/project", branch: "develop", defaultBranch: "develop",
+    dirty: false, ahead: 0, upstream: null,
+    lastCommit: { id: "a".repeat(40), subject: "Update docs", body: "" },
+  }
+  assert.equal(pullRequestBranchGuard(repo), guidance)
+  assert.equal(pullRequestBranchGuard(repo, "release/1.0"), guidance)
+  assert.equal(pullRequestBranchGuard({ ...repo, branch: "main" }), undefined)
+  assert.equal(pullRequestBranchGuard({ ...repo, branch: "feature/docs" }), undefined)
+  assert.equal(pullRequestBranchGuard({ ...repo, branch: "feature/docs" }, "feature/docs"), guidance)
+  assert.equal(pullRequestBranchGuard({ ...repo, branch: "feature/docs" }, " develop "), undefined)
+  assert.equal(pullRequestBranchGuard({ ...repo, defaultBranch: undefined }), undefined)
+  assert.equal(pullRequestBranchGuard({ ...repo, defaultBranch: undefined }, " develop "), guidance)
+  assert.equal(pullRequestBranchGuard({ ...repo, branch: null }), undefined)
 })
 
 it("keeps the PR link and offers an update only when the same checkout has a different commit", () => {
