@@ -77,6 +77,57 @@ describe("GitHub credentials for a harness turn", () => {
     await assert.rejects(access(credentialFile!), { code: "ENOENT" })
   })
 
+  it("gives cold Hermes an ephemeral GitHub CLI config independent of token environment variables", async () => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-hermes-gh-"))
+    const originalPath = process.env.PATH
+    const bridge = new AcpBridge()
+    const configPathFile = join(root, "gh-config-path")
+    try {
+      await writeFile(join(root, "hermes"), `#!${process.execPath}
+const { readFileSync, writeFileSync } = require("node:fs")
+const { join } = require("node:path")
+const { createInterface } = require("node:readline")
+const send = (id, result) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\\n")
+createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id, method } = JSON.parse(line)
+  if (method === "initialize") send(id, { protocolVersion: 1, agentCapabilities: {} })
+  else if (method === "session/new") send(id, { sessionId: "native-hermes" })
+  else if (method === "session/set_model") send(id, {})
+  else if (method === "session/prompt") {
+    try {
+      delete process.env.GITHUB_TOKEN
+      delete process.env.GH_TOKEN
+      const dir = process.env.GH_CONFIG_DIR
+      if (!dir || readFileSync(join(dir, "config.yml"), "utf8") !== "version: 1\\n") throw new Error()
+      const host = JSON.parse(readFileSync(join(dir, "hosts.yml"), "utf8"))["github.com"]
+      if (host.oauth_token !== ${JSON.stringify(token)} || host.users[host.user].oauth_token !== host.oauth_token) throw new Error()
+      writeFileSync(${JSON.stringify(configPathFile)}, dir)
+      send(id, { stopReason: "end_turn" })
+    } catch {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32603, message: "Missing GitHub CLI config" } }) + "\\n")
+    }
+  }
+})
+`, { mode: 0o700 })
+      process.env.PATH = `${root}${delimiter}${originalPath || ""}`
+      const request = RunnerTurnRequestSchema.parse({
+        sessionId: "session-hermes", runId: "run-hermes", writerEpoch: 1, prompt: "Use an approved repository.",
+        harness: DEFAULT_HARNESSES.find((item) => item.id === "hermes"), modelId: "test-model",
+        gatewayBaseUrl: "https://gateway.example/v1", gatewayApiKey: "test-gateway-key",
+        attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session-hermes", "x-moyai-run-id": "run-hermes", "x-moyai-harness-id": "hermes" },
+        env: { MOYAI_GITHUB_REPO_TOKENS: JSON.stringify({ "approved/first": token }) },
+      })
+      await bridge.runTurn(request, root, new AbortController().signal, () => {})
+      const dir = await readFile(configPathFile, "utf8")
+      await assert.rejects(access(join(dir, "hosts.yml")), { code: "ENOENT" })
+    } finally {
+      await bridge.close()
+      if (originalPath === undefined) delete process.env.PATH
+      else process.env.PATH = originalPath
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
   it("refreshes ephemeral Git authentication in the actual ACP harness on native session resume", async () => {
     const root = await mkdtemp(join(tmpdir(), "moyai-github-acp-"))
     const originalPath = process.env.PATH

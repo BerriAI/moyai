@@ -1,11 +1,11 @@
 import { execFile } from "node:child_process"
 import { constants } from "node:fs"
-import { copyFile, lstat, mkdtemp, open, opendir, realpath, rm } from "node:fs/promises"
+import { copyFile, lstat, mkdtemp, open, opendir, readFile, realpath, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import { promisify } from "node:util"
-import { GitHubRepoName, SESSION_GIT_TIMEOUTS, type RunnerGitPush, type SessionGitRepository, type SessionGitStatus } from "@moyai/shared"
-import type { z } from "zod"
+import { GitHubRepoName, SESSION_GIT_PATCH_LIMITS, SESSION_GIT_TIMEOUTS, type RunnerGitPush, type SessionGitRepository, type SessionGitStatus } from "@moyai/shared"
+import { z } from "zod"
 import { withGitHubCredentials } from "./github-credentials.js"
 
 const exec = promisify(execFile)
@@ -64,16 +64,46 @@ async function directories(path: string) {
   return { paths: paths.sort((a, b) => a.localeCompare(b)), truncated: seen > 256 }
 }
 
-async function repositoryIdentity(cwd: string, signal: AbortSignal) {
-  const dotGit = await lstat(join(cwd, ".git")).catch(() => null)
-  if (!dotGit || (!dotGit.isDirectory() && !dotGit.isFile())) return
-  return githubRepo(await git(cwd, ["config", "--local", "--get", "remote.origin.url"], gitEnv, undefined, signal).catch(() => ""))
+const CatalogRepository = z.object({ fullName: GitHubRepoName, defaultBranch: z.string().min(1).max(255) })
+
+/** The catalog is agent-writable, so its default branches only advise the UI; the server re-checks before opening a pull request. */
+async function catalogDefaultBranches(root: string): Promise<Map<string, string>> {
+  const branches = new Map<string, string>()
+  try {
+    const file = join(root, ".moyai", "repositories.json")
+    const stats = await lstat(file)
+    if (!stats.isFile() || stats.size > 8 * 1024 * 1024) return branches
+    const catalog = z.object({ repositories: z.unknown().array() }).safeParse(JSON.parse(await readFile(file, "utf8")))
+    if (!catalog.success) return branches
+    for (const entry of catalog.data.repositories) {
+      const parsed = CatalogRepository.safeParse(entry)
+      if (parsed.success) branches.set(parsed.data.fullName.toLowerCase(), parsed.data.defaultBranch)
+    }
+  } catch {
+    return branches
+  }
+  return branches
 }
 
-async function inspectRepo(path: string, cwd: string, signal: AbortSignal): Promise<SessionGitRepository | null> {
+async function repositoryIdentity(cwd: string, signal: AbortSignal) {
+  const dotGit = await lstat(join(cwd, ".git")).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error
+    return null
+  })
+  if (!dotGit || (!dotGit.isDirectory() && !dotGit.isFile())) return
+  return githubRepo(await git(cwd, ["config", "--local", "--get", "remote.origin.url"], gitEnv, undefined, signal)
+    .catch((error: { code?: unknown }) => {
+      if (error.code !== 1) throw error
+      return ""
+    }))
+}
+
+async function inspectRepo(
+  path: string, cwd: string, signal: AbortSignal, defaultBranches: Map<string, string>,
+): Promise<SessionGitRepository | null> {
   if (signal.aborted) return null
   const readGit = (args: string[]) => git(cwd, args, gitEnv, undefined, signal)
-  const repository = await repositoryIdentity(cwd, signal)
+  const repository = await repositoryIdentity(cwd, signal).catch(() => undefined)
   if (!repository) return null
   const [output, commit] = await Promise.all([
     readGit(["status", "--porcelain=v2", "--branch", "-z", "--ignore-submodules=dirty"]),
@@ -91,10 +121,16 @@ async function inspectRepo(path: string, cwd: string, signal: AbortSignal): Prom
       }
     }
   }
+  const defaultBranch = defaultBranches.get(repository.toLowerCase())
   return {
     path, repository, ...status,
+    ...(defaultBranch === undefined ? {} : { defaultBranch }),
     lastCommit: id ? { id, subject: subject.slice(0, 256), body: body.trim().slice(0, 8_000) } : null,
   }
+}
+
+function invalidRelativePath(path: string) {
+  return isAbsolute(path) || path.includes("\\") || path.split("/").some(part => !part || part === "." || part === "..")
 }
 
 async function withCheckout<T>(root: string, path: string, use: (cwd: string) => Promise<T>): Promise<T | undefined> {
@@ -103,7 +139,7 @@ async function withCheckout<T>(root: string, path: string, use: (cwd: string) =>
   const prefix = actualRoot.endsWith(sep) ? actualRoot : actualRoot + sep
   let cwd = actualRoot
   if (path !== ".") {
-    if (isAbsolute(path) || path.includes("\\") || path.split("/").some(part => !part || part === "." || part === "..")) return
+    if (invalidRelativePath(path)) return
     const candidate = resolve(actualRoot, path)
     if (!candidate.startsWith(prefix)) return
     const actualCwd = await realpath(candidate).catch(() => undefined)
@@ -125,9 +161,10 @@ async function withCheckout<T>(root: string, path: string, use: (cwd: string) =>
 
 export async function workspaceRepositories(root: string, path?: string): Promise<SessionGitStatus> {
   const signal = AbortSignal.timeout(SESSION_GIT_TIMEOUTS.scanMs)
+  const defaultBranches = await catalogDefaultBranches(root)
   if (path !== undefined) {
     try {
-      const repo = await withCheckout(root, path, cwd => inspectRepo(path, cwd, signal))
+      const repo = await withCheckout(root, path, cwd => inspectRepo(path, cwd, signal, defaultBranches))
       return repo ? { repositories: [repo], truncated: false } : { repositories: [], truncated: signal.aborted }
     } catch {
       return { repositories: [], truncated: true }
@@ -160,7 +197,7 @@ export async function workspaceRepositories(root: string, path?: string): Promis
       truncated = true
       break
     }
-    const batch = await Promise.all(candidates.slice(i, Math.min(i + 8, limit)).map(cwd => inspectRepo(relative(root, cwd) || ".", cwd, signal).catch(() => {
+    const batch = await Promise.all(candidates.slice(i, Math.min(i + 8, limit)).map(cwd => inspectRepo(relative(root, cwd) || ".", cwd, signal, defaultBranches).catch(() => {
       truncated = true
       return null
     })))
@@ -169,23 +206,82 @@ export async function workspaceRepositories(root: string, path?: string): Promis
   return { repositories: repositories.slice(0, 20), truncated: truncated || signal.aborted || repositories.length > 20 }
 }
 
+export class GitPatchError extends Error {
+  constructor(message: string, readonly statusCode: number) { super(message) }
+}
+
+const PATCH_DIFF_FLAGS = ["--no-ext-diff", "--no-textconv", "--no-color", "--no-renames"]
+
+async function fileDiff(cwd: string, file: string, signal: AbortSignal): Promise<Buffer> {
+  const read = async (args: string[], env: NodeJS.ProcessEnv = gitEnv, patchOnExit1 = false): Promise<Buffer> => {
+    try {
+      const { stdout } = await exec("git", ["-c", "core.fsmonitor=false", "--no-optional-locks", ...args], {
+        cwd, env, timeout: SESSION_GIT_TIMEOUTS.commandMs, signal,
+        maxBuffer: SESSION_GIT_PATCH_LIMITS.maxBytes, encoding: "buffer",
+      })
+      return stdout
+    } catch (error) {
+      const failure = error as { code?: unknown; stdout?: Buffer }
+      if (failure.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+        throw new GitPatchError("This file's patch is larger than 1 MiB. Commit and push the branch to review it on GitHub.", 413)
+      }
+      if (patchOnExit1 && failure.code === 1 && Buffer.isBuffer(failure.stdout)) return failure.stdout
+      throw error
+    }
+  }
+  // An unborn HEAD (no commits yet) still has stageable changes; diff those against the empty tree.
+  // `--quiet --verify` exits 1 only for an unverifiable ref; other failures must stay errors.
+  const base = await read(["rev-parse", "--quiet", "--verify", "HEAD"]).then(output => output.toString("latin1").trim(), error => {
+    if ((error as { code?: unknown }).code !== 1) throw error
+    return undefined
+  }) ?? (await read(["hash-object", "-t", "tree", "/dev/null"])).toString("latin1").trim()
+  const index = await read(["rev-parse", "--path-format=absolute", "--git-path", "index"])
+  return withIsolatedGitObjects(cwd, async (bare, isolatedEnv) => {
+    const env = { ...isolatedEnv, GIT_DIR: bare, GIT_WORK_TREE: cwd, GIT_INDEX_FILE: index.toString().trimEnd() }
+    const tracked = await read(["diff", ...PATCH_DIFF_FLAGS, base, "--", `:(literal)${file}`], env)
+    if (tracked.length) return tracked
+    // Read the original ignore rules without invoking the diff machinery.
+    const untracked = await read(["ls-files", "--others", "--exclude-standard", "-z", "--", `:(literal)${file}`])
+    if (untracked.equals(Buffer.from(`${file}\0`))) {
+      const created = await read(["diff", ...PATCH_DIFF_FLAGS, "--no-index", "--", "/dev/null", file], env, true)
+      if (created.length) return created
+    }
+    throw new GitPatchError("This file has no changes in this checkout.", 404)
+  }, signal)
+}
+
+export async function workspaceFilePatch(root: string, path: string, file: string): Promise<Buffer> {
+  if (file.length > 1024 || invalidRelativePath(file)) throw new GitPatchError("Invalid file path.", 400)
+  const signal = AbortSignal.timeout(SESSION_GIT_TIMEOUTS.scanMs)
+  let patch: Buffer | undefined
+  try {
+    patch = await withCheckout(root, path, async cwd =>
+      await repositoryIdentity(cwd, signal) ? fileDiff(cwd, file, signal) : undefined)
+  } catch (error) {
+    if (error instanceof GitPatchError) throw error
+    throw new GitPatchError("Couldn't read the file's changes; try again.", 503)
+  }
+  if (!patch) throw new GitPatchError("The checkout changed. Refresh the Git status and try again.", 409)
+  return patch
+}
+
 export class GitPushError extends Error {
   constructor(message: string, readonly statusCode: number) { super(message) }
 }
 
-export async function withIsolatedGitObjects(cwd: string, push: (bare: string, env: NodeJS.ProcessEnv) => Promise<void>) {
+export async function withIsolatedGitObjects<T>(cwd: string, use: (bare: string, env: NodeJS.ProcessEnv) => Promise<T>, signal?: AbortSignal) {
   const [objects, format, shallow] = await Promise.all([
-    git(cwd, ["rev-parse", "--path-format=absolute", "--git-path", "objects"]),
-    git(cwd, ["rev-parse", "--show-object-format"]),
-    git(cwd, ["rev-parse", "--path-format=absolute", "--git-path", "shallow"]),
+    git(cwd, ["rev-parse", "--path-format=absolute", "--git-path", "objects"], gitEnv, undefined, signal),
+    git(cwd, ["rev-parse", "--show-object-format"], gitEnv, undefined, signal),
+    git(cwd, ["rev-parse", "--path-format=absolute", "--git-path", "shallow"], gitEnv, undefined, signal),
   ])
   const bare = await mkdtemp(join(tmpdir(), "moyai-push-"))
   try {
-    await git(bare, ["init", "--bare", `--object-format=${format.trim()}`])
+    await git(bare, ["init", "--bare", `--object-format=${format.trim()}`], gitEnv, undefined, signal)
     await copyFile(shallow.trimEnd(), join(bare, "shallow")).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== "ENOENT") throw error
     })
-    await push(bare, { ...gitEnv, HOME: bare, GIT_ALTERNATE_OBJECT_DIRECTORIES: objects.trimEnd() })
+    return await use(bare, { ...gitEnv, HOME: bare, GIT_ALTERNATE_OBJECT_DIRECTORIES: objects.trimEnd() })
   } finally {
     await rm(bare, { recursive: true, force: true })
   }
@@ -198,7 +294,7 @@ export async function pushWorkspaceBranch(root: string, input: z.infer<typeof Ru
 
 async function pushCheckout(cwd: string, input: z.infer<typeof RunnerGitPush>) {
   const signal = AbortSignal.timeout(SESSION_GIT_TIMEOUTS.scanMs)
-  const repository = await repositoryIdentity(cwd, signal)
+  const repository = await repositoryIdentity(cwd, signal).catch(() => undefined)
   const [branch, commit] = repository?.toLowerCase() === input.repository.toLowerCase()
     ? await Promise.all([
       git(cwd, ["symbolic-ref", "--quiet", "HEAD"], gitEnv, undefined, signal),

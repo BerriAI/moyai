@@ -1,5 +1,6 @@
 import type { FastifyInstance } from "fastify"
 import type { ServerResponse } from "node:http"
+import { z } from "zod"
 import {
   CreateSessionInputSchema,
   GeneratedImageName,
@@ -26,6 +27,8 @@ function visibleRuns(runs: Run[], events: SessionEvent[]) {
 }
 
 const AUTO_TITLE_MAX_UNITS = 64
+
+const SessionGitPatchQuery = z.object({ path: z.string().min(1).max(512), file: z.string().min(1).max(1024) })
 
 function autoTitle(prompt: string): string {
   const title = prompt.slice(0, AUTO_TITLE_MAX_UNITS)
@@ -257,6 +260,21 @@ export function registerSessionRoutes(
     const session = await store.getSession(id)
     if (!session) return reply.status(404).send({ error: "Session not found" })
     return orchestrator.gitStatus(session)
+  })
+
+  app.get("/api/sessions/:id/git/patch", async (request, reply) => {
+    const { id } = request.params as { id: string }
+    const session = await store.getSession(id)
+    if (!session) return reply.status(404).send({ error: "Session not found" })
+    const query = SessionGitPatchQuery.parse(request.query)
+    const patch = await orchestrator.gitFilePatch(session, query.path, query.file)
+    const name = query.file.split("/").at(-1)!.replace(/[^\w.-]/g, "_").slice(0, 64) || "file"
+    return reply.type("text/x-patch")
+      .header("cache-control", "private, no-store")
+      .header("x-content-type-options", "nosniff")
+      .header("cross-origin-resource-policy", "same-origin")
+      .header("content-disposition", `attachment; filename="${name}.patch"`)
+      .send(patch)
   })
 
   app.post("/api/sessions/:id/pull-requests", async (request, reply) => {

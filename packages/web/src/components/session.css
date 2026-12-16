@@ -17,6 +17,7 @@
 }
 .stream-status button:hover { background: var(--ui-secondary); }
 .header-controls { gap: 4px; flex-wrap: wrap; }
+.session-git-note { font-size: 12px; line-height: 1.4; color: var(--ui-muted); max-width: 26ch; padding-inline: 4px; }
 .workspace { display: grid; flex: 1; min-height: 0; grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
 .workspace.computer-expanded .chat { display: none; }
 .chat { container: chat / inline-size; }
