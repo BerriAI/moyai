@@ -104,7 +104,10 @@ export async function generateImage(
     const direct = await imageModel(request, chat, image_model)
     // Exactly one generation request. A refusal or timeout must not trigger
     // a second charge, a model switch, or a retry under a different account.
-    const body = direct ? { model: direct, prompt, quality } : {
+    // Some providers default to temporary URLs, while GPT Image always
+    // returns bytes and rejects response_format. LiteLLM's image adapter
+    // drops unsupported optional parameters before calling that provider.
+    const body = direct ? { model: direct, prompt, quality, response_format: "b64_json", drop_params: true } : {
       model: chat, input: prompt, store: false,
       tools: [{ type: "image_generation", quality }],
       tool_choice: { type: "image_generation" }, max_tool_calls: 1,

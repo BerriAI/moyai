@@ -344,9 +344,12 @@ describe("delegated LiteLLM sign-in", () => {
         { model_name: "hidden", model_info: { mode: "image_generation" } },
       ] })
       if (url === issuer + "/v1/models") return Response.json({ data: [{ id: "chat" }, { id: "blocked" }, ...(direct ? [{ id: "art" }] : [])] })
-      calls.push({ path: url.slice(issuer.length), body: JSON.parse(String(init.body)), headers: new Headers(init.headers) })
+      const body = JSON.parse(String(init.body))
+      calls.push({ path: url.slice(issuer.length), body, headers: new Headers(init.headers) })
       if (refused) return new Response("private details", { status: 403 })
-      if (invalid) return Response.json({ data: [{ url: "https://example.test/image.png" }] })
+      if (invalid || (url.endsWith("/images/generations") && body.response_format !== "b64_json")) {
+        return Response.json({ data: [{ url: "https://example.test/image.png" }] })
+      }
       if (late) await store.updateRun("one", { status: "interrupted" })
       return Response.json(url.endsWith("/images/generations")
         ? { data: [{ b64_json: png }] }
@@ -408,7 +411,7 @@ describe("delegated LiteLLM sign-in", () => {
     assert.equal(calls.length, 1)
     assert.equal((await relay()).statusCode, 200)
     assert.equal(calls[1].path, "/v1/images/generations")
-    assert.deepEqual(calls[1].body, { model: "art", prompt: "A paper boat" })
+    assert.deepEqual(calls[1].body, { model: "art", prompt: "A paper boat", response_format: "b64_json", drop_params: true })
     assert.equal((await store.getSession(session.id))!.modelId, "chat")
     invalid = true
     assert.equal((await relay({ image_model: "art" })).statusCode, 502)
