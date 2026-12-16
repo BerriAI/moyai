@@ -347,6 +347,7 @@ describe("accounts, roles and settings", () => {
     const sso = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-moyai_session")
     assert.equal((await call("GET", "/api/models", sso)).statusCode, 200)
     assert.equal(idp.gatewayAuth.at(-1), `Bearer ${token}`)
+    assert.equal((await call("GET", "/api/me", sso)).json().gatewaySignIn, false)
 
     const replica = await moyai(t, standalone, store)
     assert.equal((await replica.call("GET", "/api/models", admin)).statusCode, 200)
@@ -367,6 +368,7 @@ describe("accounts, roles and settings", () => {
     const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: idp.email, password: adminPassword }), "__Host-moyai_account")
     assert.equal((await call("PUT", "/api/admin/sso", admin, { issuer: idpIssuer, clientId: "moyai-web" })).statusCode, 200)
     const before = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-moyai_session")
+    assert.equal((await call("GET", "/api/me", before)).json().gatewaySignIn, false)
     const exchange = { url: gatewayUrl, method: "token-exchange" }
     assert.equal((await call("POST", path + "/test", before)).statusCode, 400)
     assert.equal((await call("PUT", path, admin, exchange)).statusCode, 200)
@@ -374,7 +376,10 @@ describe("accounts, roles and settings", () => {
     const alice = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-moyai_session")
     assert.deepEqual((await call("POST", path + "/test", alice)).json(), { modelCount: 1 })
     assert.match(idp.gatewayAuth.at(-1) ?? "", /^Bearer [^.]+\.[^.]+\.[^.]+$/)
-    assert.equal((await call("GET", "/api/me", alice)).json().user.teamId, "team-alpha")
+    const me = (await call("GET", "/api/me", alice)).json()
+    assert.equal(me.user.teamId, "team-alpha")
+    assert.equal(me.gatewaySignIn, true)
+    assert.equal((await call("GET", "/api/me", admin)).json().gatewaySignIn, false)
     assert.equal((await call("PUT", path, admin, { ...exchange, url: nextGatewayUrl })).statusCode, 200)
     assert.equal((await call("GET", "/api/me", alice)).statusCode, 401)
     assert.equal((await call("GET", "/api/me", admin)).statusCode, 200)

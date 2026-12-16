@@ -26,6 +26,7 @@ import { computerEvents } from "./computer/events.js"
 import { slackServer } from "./slack.js"
 import { registerSkills } from "./skills.js"
 import { registerImages } from "./images.js"
+import { registerBackgroundWait } from "./background-wait.js"
 import { registerComputer } from "./computer/routes.js"
 import { prepareInputs } from "./attachments.js"
 import { registerSlackFiles, slackInputs } from "./slack-files.js"
@@ -129,6 +130,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const bridge = new AcpBridge()
   const skills = registerSkills(app)
   const images = registerImages(app, workspaceDir)
+  const waits = registerBackgroundWait(app, workspaceDir)
   const computer = (options.computer ?? process.env.MOYAI_COMPUTER_ENABLED === "true") ? registerComputer(app, workspaceDir) : undefined
   const attachments = registerSlackFiles(app, workspaceDir, computer?.readCapture)
   let turn: TurnStream | undefined
@@ -192,7 +194,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     resetting = true
     try {
       // An idle sandbox has no turn grants yet. Keep the default spawn environment.
-      const prewarmed = await bridge.prewarm(workspaceDir, false, AbortSignal.timeout(3500))
+      const prewarmed = await bridge.prewarm(workspaceDir, false, AbortSignal.timeout(18_000))
       return { prewarmed }
     } finally {
       resetting = false
@@ -367,6 +369,9 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       const result = turn.completedResult()
       if (result !== undefined) return reply.send({ ok: false, result, nativeSessionId: turn.nativeSessionId() })
     }
+    // The ack is a fence: callers persist retryable failures on it and the user's
+    // retry turn must be admissible, so it cannot precede the workspace release.
+    if (interrupted) await activity.whenReleased(runId)
     return reply.send({ ok: interrupted })
   })
 
@@ -536,6 +541,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           const imageServer = images.begin(parsed, controller.signal, emit)
           if (imageServer) additionalServers.images = imageServer
           delete parsed.gatewayImageToken
+          const waitServer = waits.begin(controller.signal)
+          if (waitServer) additionalServers.wait = waitServer
           const local = computer?.begin(parsed, controller.signal)
           const tokens = [local, prepared?.skillServer, ...Object.values(additionalServers)].flatMap(server => server ? [server.token] : [])
           secrets.push(...tokens)
@@ -556,6 +563,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
         }
       })
       .finally(() => images.end())
+      .finally(() => waits.end())
       .finally(async () => {
         await input.disconnect()
         await skills.end().catch(() => {
