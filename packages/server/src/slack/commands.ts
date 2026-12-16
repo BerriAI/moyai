@@ -14,14 +14,15 @@ export type SlackModelCatalog = LiteLLMGateway["listModels"]
 
 export const slackCommandHelp = [
   "Commands for this thread:",
-  "• `@Moyai /model` — show this session’s agent and model, with a dropdown to pick another model",
+  "• `@Moyai /model` — show this session’s agent and model, with a dropdown and Save to pick another model",
   "• `@Moyai /model <model-id>` — use another model from the next turn",
-  "• `@Moyai /agent` — one button per agent, tap to switch (alias `/harness`)",
+  "• `@Moyai /agent` — pick another agent from a dropdown and Save (alias `/harness`)",
   "• `@Moyai /agent <agent> [model-id]` — switch the coding agent; the thread continues in a linked session",
   "• `@Moyai /profile` — your saved agent × model profiles as one-tap buttons",
   "• `@Moyai /profile save <name>`, `/profile <name>`, `/profile delete <name>` — save, apply, or delete a profile",
   "• `@Moyai /allow @teammate` and `@Moyai /revoke @teammate` — change who can steer",
   "• `@Moyai /help` — show this list",
+  "In a linked thread the bare slash form works too, e.g. just `/model`.",
 ].join("\n")
 
 const commandKeywords = new Set<string>(SLACK_COMMAND_KEYWORDS)
@@ -31,14 +32,18 @@ const profileOps = new Map<string, "save" | "delete">([
 const modelIdMax = 512
 
 /**
- * Parses a thread mention into a session command. Only the keywords above are
- * intercepted, so a slash prompt meant for the coding agent still becomes a
- * turn; a malformed known command replies with usage instead of starting one.
+ * Parses a thread mention, or a bare `/command` reply in a linked thread, into
+ * a session command. Only the keywords above are intercepted, so a slash
+ * prompt meant for the coding agent still becomes a turn; a malformed known
+ * command replies with usage instead of starting one. Without the mention only
+ * the slash form counts, so a reply that merely starts with a keyword stays a
+ * prompt.
  */
 export function parseSlackCommand(rawText: string, botUserId: string): SlackCommand | undefined {
-  const mention = /^<@([A-Z0-9]+)>\s+(\S[\s\S]*)$/.exec(rawText.trim())
-  if (!mention || mention[1] !== botUserId) return
-  const [keyword, ...rest] = mention[2].trim().split(/\s+/)
+  const trimmed = rawText.trim()
+  const mention = /^<@([A-Z0-9]+)>\s+(\S[\s\S]*)$/.exec(trimmed)
+  if (mention ? mention[1] !== botUserId : !trimmed.startsWith("/")) return
+  const [keyword, ...rest] = (mention ? mention[2] : trimmed).trim().split(/\s+/)
   const slash = keyword.startsWith("/")
   const action = (slash ? keyword.slice(1) : keyword).toLowerCase()
   if (!commandKeywords.has(action)) return
@@ -292,7 +297,7 @@ export class SlackSessionCommands {
     const target = this.findHarness(pick.harnessId)
     if (!target) return `I don’t know the agent \`${pick.harnessId}\`. Available agents: ${this.available()}.`
     if (target.id === session.harnessId) {
-      return `Already running ${target.name} with model \`${session.modelId}\`. Tap a different agent or pick a model.`
+      return `Already running ${target.name} with model \`${session.modelId}\`. Pick a different agent or a model.`
     }
     return this.switchTo(request, senderId, session, target, undefined)
   }
@@ -306,6 +311,17 @@ export class SlackSessionCommands {
     if (!target) return `This profile uses the agent \`${profile.harnessId}\`, which isn’t available anymore.`
     if (target.id === session.harnessId) return this.setModel(session.id, session.modelId, profile.modelId)
     return this.switchTo(request, senderId, session, target, profile.modelId)
+  }
+
+  /** Saves the session's current agent × model under a name derived from the agent. */
+  async saveCurrentProfile(installation: string, userId: string, session: Session): Promise<string> {
+    if (!this.profiles) return "Profiles aren’t available here."
+    const name = session.harnessId.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^[-_]+/, "").slice(0, 24)
+    if (!profileNamePattern.test(name)) return "Name this profile with `@Moyai /profile save <name>`."
+    const saved: SessionProfile = { harnessId: session.harnessId, modelId: session.modelId }
+    const refusal = await this.profiles.save(installation, userId, name, saved)
+    return refusal ?? `Saved \`${name}\` → ${profileLine("", saved, id => this.harnessName(id))}. ` +
+      `Prefer another name? \`@Moyai /profile save <name>\` stores the current setup under it.`
   }
 
   private async profile(

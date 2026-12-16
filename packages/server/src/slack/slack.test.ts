@@ -2260,14 +2260,14 @@ test("the owner saves, lists, applies and deletes agent × model profiles", asyn
   const source = (await store.getSession(starts[0].sessionId))!
   assert.match((await send(reply("1700.101", "/agent codex", "U2")))!, /Switching agents isn’t available here/)
   assert.match((await send(reply("1700.102", "/profile save fast", "U3")))!, /Only the session owner/)
-  assert.match((await send(reply("1700.103", "/profile save fast", "U2")))!, /Saved `fast` → 🧠 Claude Code · `anthropic\/claude-fable-5`/)
-  assert.match((await send(reply("1700.104", "/profile", "U2")))!, /Now running 🧠 Claude Code/)
+  assert.match((await send(reply("1700.103", "/profile save fast", "U2")))!, /Saved `fast` → Claude Code · `anthropic\/claude-fable-5`/)
+  assert.match((await send(reply("1700.104", "/profile", "U2")))!, /Now running Claude Code/)
   const picker = delivered.at(-1)!
   const actions = (picker.blocks as Array<Record<string, unknown>>).find(block => block.type === "actions")!
   assert.equal(actions.block_id, `moyai_profile:${root}`)
-  const buttons = actions.elements as Array<{ value: string; text: { text: string }; style?: string }>
-  assert.deepEqual(buttons.map(button => [button.value, button.text.text, button.style]),
-    [["fast", "🧠 fast", "primary"]])
+  const buttons = actions.elements as Array<{ action_id: string; value?: string; text: { text: string }; style?: string }>
+  assert.deepEqual(buttons.map(button => [button.action_id, button.value, button.text.text, button.style]),
+    [["apply_profile_0", "fast", "fast", "primary"], ["save_profile", undefined, "Save", undefined]])
   // Applying a profile on the same agent only moves the model back.
   await store.updateSession(source.id, { modelId: "test/drifted" })
   assert.match((await send(reply("1700.105", "/profile fast", "U2")))!, /Switching to `anthropic\/claude-fable-5`/)
@@ -2279,53 +2279,67 @@ test("the owner saves, lists, applies and deletes agent × model profiles", asyn
   })
   assert.match((await send(reply("1700.106", "/agent codex test/model-y", "U2")))!,
     /Switched to Codex with model `test\/model-y`.*continues there/)
-  assert.match((await send(reply("1700.107", "/profile save beast", "U2")))!, /Saved `beast` → 🌀 Codex · `test\/model-y`/)
+  assert.match((await send(reply("1700.107", "/profile save beast", "U2")))!, /Saved `beast` → Codex · `test\/model-y`/)
   assert.match((await send(reply("1700.108", "/profile delete fast", "U2")))!, /Deleted profile `fast`/)
   assert.match((await send(reply("1700.109", "/profile fast", "U2")))!, /No profile named `fast`/)
   assert.equal(starts.length, 1)
 })
 
-test("bare /agent and /model render controls that apply directly", async t => {
+test("bare /agent and /model render dropdowns whose pick applies on Save", async t => {
   const { send, reply, store, starts, turns, workspace, responses, delivered, root } = await sharedThread(t,
     async () => ["anthropic/claude-fable-5", "openai/gpt-5"].map(id => ({ id, provider: "litellm" })))
   const source = (await store.getSession(starts[0].sessionId))!
-  assert.match((await send(reply("1700.101", "/agent", "U2")))!, /Available agents: `claude-code`, `codex`/)
+  // The slash form works without the mention once the thread has a session.
+  assert.match((await send(reply("1700.101", "/agent", "U2", "message")))!, /Available agents: `claude-code`, `codex`/)
   const agents = (delivered.at(-1)!.blocks as Array<Record<string, unknown>>).find(block => block.block_id === `moyai_pick:${root}`)!
-  const buttons = agents.elements as Array<{ value: string; style?: string }>
-  assert.deepEqual(buttons.map(button => button.value), ["claude-code", "codex", "hermes", "custom"])
-  assert.equal(buttons[0].style, "primary")
-  assert.match((await send(reply("1700.102", "/model", "U2")))!, /model `anthropic\/claude-fable-5`/)
+  const [agentSelect, agentSave] = agents.elements as Array<Record<string, any>>
+  assert.equal(agentSelect.action_id, "pick_agent")
+  assert.deepEqual(agentSelect.options.map((option: any) => option.value), ["claude-code", "codex", "hermes", "custom"])
+  assert.equal(agentSelect.initial_option.value, "claude-code")
+  assert.equal(agentSave.action_id, "save_agent")
+  assert.match((await send(reply("1700.102", "/model", "U2", "message")))!, /model `anthropic\/claude-fable-5`/)
   const models = (delivered.at(-1)!.blocks as Array<Record<string, unknown>>).find(block => block.block_id === `moyai_pick_model:${root}`)!
-  const select = (models.elements as Array<{ action_id: string; options: Array<{ value: string }>; initial_option: { value: string } }>)[0]
+  const [select, save] = models.elements as Array<Record<string, any>>
   assert.equal(select.action_id, "pick_model")
-  assert.deepEqual(select.options.map(option => option.value), ["anthropic/claude-fable-5", "openai/gpt-5"])
+  assert.deepEqual(select.option_groups.map((group: any) => [group.label.text, group.options.map((o: any) => o.value)]),
+    [["anthropic", ["anthropic/claude-fable-5"]], ["openai", ["openai/gpt-5"]]])
   assert.equal(select.initial_option.value, "anthropic/claude-fable-5")
-  const pick = (actionTs: string, action: Record<string, unknown>) => ({
+  assert.equal(save.action_id, "save_model")
+  const pick = (actionTs: string, action: Record<string, unknown>, state?: Record<string, unknown>) => ({
     type: "block_actions",
     team: { id: "T1" },
     user: { id: "U2" },
     channel: { id: "C1" },
     response_url: "https://hooks.slack.com/actions/T1/9/z",
     actions: [{ action_ts: actionTs, ...action }],
+    ...(state ? { state: { values: state } } : {}),
   })
-  await workspace.handleInteraction(pick("1701.001", {
+  // The dropdown's own dispatch only stages the pick.
+  await workspace.handleInteraction(pick("1701.000", {
     block_id: `moyai_pick_model:${root}`, action_id: "pick_model", selected_option: { value: "openai/gpt-5" },
   }))
+  assert.equal(responses.length, 0)
+  assert.equal((await store.getSession(source.id))!.modelId, "anthropic/claude-fable-5")
+  // Save without a staged pick asks for one instead of failing.
+  await workspace.handleInteraction(pick("1701.001", { block_id: `moyai_pick_model:${root}`, action_id: "save_model" }))
+  assert.match(responses.at(-1)!.text, /Pick a model from the dropdown first/)
+  await workspace.handleInteraction(pick("1701.002", { block_id: `moyai_pick_model:${root}`, action_id: "save_model" },
+    { [`moyai_pick_model:${root}`]: { pick_model: { selected_option: { value: "openai/gpt-5" } } } }))
   assert.match(responses.at(-1)!.text, /Switching to `openai\/gpt-5`/)
   assert.equal((await store.getSession(source.id))!.modelId, "openai/gpt-5")
   turns.switchHarness = async params => store.createSession({
     ...source, id: `sess-${randomUUID()}`, harnessId: params.harnessId,
     modelId: params.modelId ?? "openai/gpt-5", linkedFromSessionId: source.id,
   })
-  await workspace.handleInteraction(pick("1701.002", {
-    block_id: `moyai_pick:${root}`, action_id: "pick_agent_1", value: "codex",
-  }))
+  const agentState = { [`moyai_pick:${root}`]: { pick_agent: { selected_option: { value: "codex" } } } }
+  await workspace.handleInteraction(pick("1701.003", { block_id: `moyai_pick:${root}`, action_id: "save_agent" }, agentState))
   assert.match(responses.at(-1)!.text, /Switched to Codex with model `openai\/gpt-5`.*continues there/)
-  // The thread now follows the linked session, so the same tap reports no change.
-  await workspace.handleInteraction(pick("1701.003", {
-    block_id: `moyai_pick:${root}`, action_id: "pick_agent_1", value: "codex",
-  }))
+  // The thread now follows the linked session, so the same pick reports no change.
+  await workspace.handleInteraction(pick("1701.004", { block_id: `moyai_pick:${root}`, action_id: "save_agent" }, agentState))
   assert.match(responses.at(-1)!.text, /Already running Codex/)
+  // The profile list's Save button stores the current setup under the agent's name.
+  await workspace.handleInteraction(pick("1701.005", { block_id: `moyai_profile:${root}`, action_id: "save_profile" }))
+  assert.match(responses.at(-1)!.text, /Saved `codex` → Codex · `openai\/gpt-5`/)
   assert.equal(starts.length, 1)
 })
 

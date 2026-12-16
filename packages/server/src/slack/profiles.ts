@@ -22,17 +22,6 @@ const selectOptionLimit = 100
 const selectValueMax = 150
 const selectTextMax = 75
 
-const harnessEmojis: Record<string, string> = {
-  "claude-code": "🧠",
-  codex: "🌀",
-  hermes: "🪽",
-  custom: "🧩",
-}
-
-export function harnessEmoji(harnessId: string) {
-  return harnessEmojis[harnessId] ?? "🤖"
-}
-
 function profilesKey(installation: string, userId: string) {
   return `slack:profiles:${installation}:${userId}`
 }
@@ -78,8 +67,17 @@ export class SlackProfiles {
 }
 
 export function profileLine(name: string, profile: SessionProfile, harnessName: (id: string) => string) {
-  return `${harnessEmoji(profile.harnessId)} ${harnessName(profile.harnessId)} · \`${profile.modelId}\`` +
+  return `${harnessName(profile.harnessId)} · \`${profile.modelId}\`` +
     (name ? ` (\`${name}\`)` : "")
+}
+
+function saveButton(actionId: string, primary = true) {
+  return {
+    type: "button",
+    action_id: actionId,
+    text: { type: "plain_text", text: "Save" },
+    ...(primary ? { style: "primary" } : {}),
+  }
 }
 
 export function profileListReply(
@@ -91,8 +89,8 @@ export function profileListReply(
   const names = Object.keys(profiles).sort((a, b) => a.localeCompare(b, "en"))
   const summary = `Now running ${profileLine("", current, harnessName)}.`
   const hint = names.length
-    ? "One tap sets both the agent and the model from the next turn."
-    : "Save the current setup with `@Moyai /profile save <name>`, then switch back to it with one tap."
+    ? "One tap sets both the agent and the model from the next turn. Save stores the current setup."
+    : "Save stores the current setup as a profile; pick a name with `@Moyai /profile save <name>`."
   const text = [
     summary,
     ...names.map(name => `• ${profileLine(name, profiles[name], harnessName)}`),
@@ -104,25 +102,28 @@ export function profileListReply(
       type: "section",
       fields: names.map(name => ({ type: "mrkdwn", text: profileLine(name, profiles[name], harnessName) })),
     })
-    blocks.push({
-      type: "actions",
-      block_id: `${profileActionBlock}:${threadTs}`,
-      elements: names.map((name, index) => ({
+  }
+  blocks.push({
+    type: "actions",
+    block_id: `${profileActionBlock}:${threadTs}`,
+    elements: [
+      ...names.map((name, index) => ({
         type: "button",
         action_id: `apply_profile_${index}`,
         value: name,
-        text: { type: "plain_text", text: `${harnessEmoji(profiles[name].harnessId)} ${name}`, emoji: true },
+        text: { type: "plain_text", text: name },
         ...(profiles[name].harnessId === current.harnessId && profiles[name].modelId === current.modelId
           ? { style: "primary" }
           : {}),
       })),
-    })
-  }
+      saveButton("save_profile", false),
+    ],
+  })
   blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: hint }] })
   return { text, blocks }
 }
 
-/** The agent control: one button per agent; the tapped agent takes over the thread in a linked session. */
+/** The agent control: a dropdown plus Save; saving moves the thread to a linked session. */
 export function agentPickerReply(
   text: string,
   threadTs: string,
@@ -130,25 +131,37 @@ export function agentPickerReply(
   harnesses: Array<{ id: string; name: string }>,
   harnessName: (id: string) => string,
 ): WorkspaceReply {
+  const options = harnesses.slice(0, selectOptionLimit).map(harness => ({
+    text: { type: "plain_text", text: trimLabel(harness.name) },
+    value: harness.id,
+  }))
+  const active = options.find(option => option.value === current.harnessId)
   const blocks: unknown[] = [
     { type: "section", text: { type: "mrkdwn", text: `Now running ${profileLine("", current, harnessName)}.` } },
     {
       type: "actions",
       block_id: `${pickAgentBlock}:${threadTs}`,
-      elements: harnesses.slice(0, 25).map((harness, index) => ({
-        type: "button",
-        action_id: `pick_agent_${index}`,
-        value: harness.id,
-        text: { type: "plain_text", text: `${harnessEmoji(harness.id)} ${harness.name}`, emoji: true },
-        ...(harness.id === current.harnessId ? { style: "primary" } : {}),
-      })),
+      elements: [
+        {
+          type: "static_select",
+          action_id: "pick_agent",
+          placeholder: { type: "plain_text", text: "Pick an agent…" },
+          options,
+          ...(active ? { initial_option: active } : {}),
+        },
+        saveButton("save_agent"),
+      ],
     },
-    { type: "context", elements: [{ type: "mrkdwn", text: "Tap an agent to switch — the thread continues in a linked session." }] },
+    { type: "context", elements: [{ type: "mrkdwn", text: "Pick an agent and Save — the thread continues in a linked session." }] },
   ]
   return { text, blocks }
 }
 
-/** The model control: a dropdown of the owner's catalog; a pick applies from the next turn. */
+function trimLabel(label: string) {
+  return label.length > selectTextMax ? `…${label.slice(1 - selectTextMax)}` : label
+}
+
+/** The model control: the owner's catalog grouped by provider plus Save; saving applies from the next turn. */
 export function modelPickerReply(
   text: string,
   threadTs: string,
@@ -156,29 +169,39 @@ export function modelPickerReply(
   models: string[],
   harnessName: (id: string) => string,
 ): WorkspaceReply {
-  const options = models
-    .filter(id => id.length <= selectValueMax)
-    .slice(0, selectOptionLimit)
-    .map(id => ({
-      text: { type: "plain_text", text: id.length > selectTextMax ? `…${id.slice(-selectTextMax + 1)}` : id },
-      value: id,
-    }))
-  if (!options.length) return { text }
+  const ids = models.filter(id => id.length <= selectValueMax).slice(0, selectOptionLimit)
+  if (!ids.length) return { text }
+  const groups = new Map<string, Array<{ text: unknown; value: string }>>()
+  const options = ids.map(id => {
+    const slash = id.indexOf("/")
+    const provider = slash > 0 ? id.slice(0, slash) : "models"
+    const option = { text: { type: "plain_text", text: trimLabel(slash > 0 ? id.slice(slash + 1) : id) }, value: id }
+    const group = groups.get(provider)
+    if (group) group.push(option)
+    else groups.set(provider, [option])
+    return option
+  })
   const active = options.find(option => option.value === current.modelId)
   const blocks: unknown[] = [
     { type: "section", text: { type: "mrkdwn", text: `Now running ${profileLine("", current, harnessName)}.` } },
     {
       type: "actions",
       block_id: `${pickModelBlock}:${threadTs}`,
-      elements: [{
-        type: "static_select",
-        action_id: "pick_model",
-        placeholder: { type: "plain_text", text: "Switch model…" },
-        options,
-        ...(active ? { initial_option: active } : {}),
-      }],
+      elements: [
+        {
+          type: "static_select",
+          action_id: "pick_model",
+          placeholder: { type: "plain_text", text: "Pick a model…" },
+          option_groups: [...groups].map(([provider, grouped]) => ({
+            label: { type: "plain_text", text: trimLabel(provider) },
+            options: grouped,
+          })),
+          ...(active ? { initial_option: active } : {}),
+        },
+        saveButton("save_model"),
+      ],
     },
-    { type: "context", elements: [{ type: "mrkdwn", text: "A pick applies from the next turn." }] },
+    { type: "context", elements: [{ type: "mrkdwn", text: "Pick a model and Save. It applies from the next turn." }] },
   ]
   return { text, blocks }
 }
@@ -196,10 +219,22 @@ export type SlackClick = ClickBase & (
   | { kind: "profile"; name: string }
   | { kind: "agent"; harnessId: string }
   | { kind: "model"; modelId: string }
+  | { kind: "save" }
+  | { kind: "incomplete"; control: "agent" | "model" }
 )
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value)
+}
+
+/** Reads the dropdown selection a Save button submits in the interaction's view state. */
+function selectedValue(payload: Record<string, unknown>, blockId: string, actionId: string): string | undefined {
+  const state = isRecord(payload.state) && isRecord(payload.state.values) ? payload.state.values : undefined
+  const block = state && isRecord(state[blockId]) ? state[blockId] as Record<string, unknown> : undefined
+  const element = block && isRecord(block[actionId]) ? block[actionId] : undefined
+  const option = element && isRecord(element.selected_option) ? element.selected_option : undefined
+  const value = option?.value
+  return typeof value === "string" ? value : undefined
 }
 
 /**
@@ -217,7 +252,8 @@ export function parseSlackClick(payload: unknown): SlackClick | undefined {
   if (typeof teamId !== "string" || !/^[A-Z0-9]{1,24}$/.test(teamId)
     || typeof userId !== "string" || !/^[A-Z0-9]{1,24}$/.test(userId)
     || typeof channel !== "string" || !/^[CGD][A-Z0-9]{1,24}$/.test(channel) || !action) return
-  const [block, threadTs, extra] = typeof action.block_id === "string" ? action.block_id.split(":") : []
+  const blockId = typeof action.block_id === "string" ? action.block_id : ""
+  const [block, threadTs, extra] = blockId.split(":")
   if (extra !== undefined || !slackTs.test(threadTs ?? "")) return
   if (typeof action.action_id !== "string") return
   if (typeof action.action_ts !== "string" || !slackTs.test(action.action_ts)) return
@@ -234,21 +270,28 @@ export function parseSlackClick(payload: unknown): SlackClick | undefined {
     teamId, userId, channel, threadTs, responseUrl,
     deliveryKey: `slack:interactive:${channel}:${userId}:${action.action_ts}`,
   }
-  if (block === profileActionBlock && profileActionId.test(action.action_id)) {
+  if (block === profileActionBlock) {
+    if (action.action_id === "save_profile") return { ...base, kind: "save" }
+    if (!profileActionId.test(action.action_id)) return
     const name = typeof action.value === "string" ? action.value.toLowerCase() : ""
     if (profileNamePattern.test(name)) return { ...base, kind: "profile", name }
     return
   }
-  if (block === pickAgentBlock && pickAgentActionId.test(action.action_id)) {
-    const harnessId = typeof action.value === "string" ? action.value : ""
+  if (block === pickAgentBlock) {
+    // Buttons from messages predating the dropdown still carry the agent id.
+    const harnessId = action.action_id === "save_agent"
+      ? selectedValue(payload, blockId, "pick_agent") ?? ""
+      : pickAgentActionId.test(action.action_id) && typeof action.value === "string" ? action.value : undefined
+    if (harnessId === undefined) return
     if (harnessIdPattern.test(harnessId)) return { ...base, kind: "agent", harnessId }
+    if (action.action_id === "save_agent" && !harnessId) return { ...base, kind: "incomplete", control: "agent" }
     return
   }
-  if (block === pickModelBlock && action.action_id === "pick_model") {
-    const modelId = isRecord(action.selected_option) && typeof action.selected_option.value === "string"
-      ? action.selected_option.value
-      : ""
+  if (block === pickModelBlock && action.action_id === "save_model") {
+    const modelId = selectedValue(payload, blockId, "pick_model") ?? ""
     if (modelIdPattern.test(modelId)) return { ...base, kind: "model", modelId }
+    if (!modelId) return { ...base, kind: "incomplete", control: "model" }
   }
+  // Selecting in a dropdown only stages the pick; Save submits it.
   return
 }

@@ -818,6 +818,14 @@ export class SlackWorkspace {
     const session = await this.messages.conversationSession(
       settings.installation, click.userId, sender.account.userId, `${click.channel}:${click.threadTs}`)
     if (!session) return respond("Only the session owner can use these controls in their own thread.")
+    if (click.kind === "incomplete") {
+      return respond(click.control === "agent"
+        ? "Pick an agent from the dropdown first, then tap Save."
+        : "Pick a model from the dropdown first, then tap Save.")
+    }
+    if (click.kind === "save") {
+      return respond(await this.commands.saveCurrentProfile(settings.installation, sender.account.userId, session))
+    }
     const request = { installation: settings.installation, channel: click.channel, threadTs: click.threadTs }
     if (click.kind === "profile") {
       const profile = (await this.profiles.all(settings.installation, sender.account.userId))[click.name]
@@ -860,7 +868,8 @@ export class SlackWorkspace {
     const text = stripBotMention(rawText, settings.botUserId) || (files.length ? "Shared a file" : "")
     const request: SlackRequest = {
       installation: settings.installation, channel, ts, threadTs, userId, isMention, direct, isChannelReply,
-      command: !direct && isMention ? parseSlackCommand(rawText, settings.botUserId) : undefined,
+      // A watched thread accepts the bare slash form too, so `/model` works without the mention.
+      command: !direct && (isMention || isChannelReply) ? parseSlackCommand(rawText, settings.botUserId) : undefined,
       message: {
         id: `${channel}:${ts}`,
         text,

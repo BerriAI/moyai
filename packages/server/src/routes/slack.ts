@@ -80,7 +80,10 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
         done(error as Error)
       }
     })
-    events.post("/hooks/slack/interactive", { bodyLimit: 131_072 }, async (request, reply) => {
+    // A block_actions payload embeds the full source message, so a 100-option
+    // model dropdown easily exceeds 128 KiB once URL-encoded; a 413 here makes
+    // Slack tell the clicker the app returned an error.
+    events.post("/hooks/slack/interactive", { bodyLimit: 1_048_576 }, async (request, reply) => {
       if (!slack) return reply.code(401).send({ error: "Slack integration is not configured." })
       const verified = await slack.verifySignature(request.headers, rawBodies.get(request))
       if (!verified) return reply.code(401).send({ error: "Invalid Slack signature." })

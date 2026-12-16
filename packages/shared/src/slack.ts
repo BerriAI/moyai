@@ -155,7 +155,7 @@ export function slackVisibleText(text: string, botUserId?: string) {
 export const SLACK_COMMAND_KEYWORDS = ["model", "agent", "harness", "profile", "profiles", "help", "commands", "allow", "revoke"] as const
 
 export const SLACK_COMMANDS_SUMMARY =
-  "Slack thread commands require tagging @Moyai first: " +
+  "Slack thread commands work tagged, or as a bare reply (for example just `/model`) in a thread that already has a session: " +
   "`@Moyai /model` (show current agent and model), " +
   "`@Moyai /model <model-id>` (switch model from the next turn), " +
   "`@Moyai /agent` (show current and available agents; alias `/harness`), " +
