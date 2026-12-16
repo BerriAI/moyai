@@ -67,6 +67,8 @@ opensandbox:
   warmPoolSize: null
   # Concurrent prewarm creates per server replica; the pool maximum is shared.
   warmPoolMaxConcurrentCreates: 3
+  # Set to at least 17 when the cluster can hold two reserves during a rollout.
+  readyReserve: null
   # Override CPU and/or memory for new OpenSandbox workspaces by blueprint ID.
   # Omitted fields inherit the built-in defaults. Static runner Pods are sized separately.
   blueprintResources: {}
@@ -118,6 +120,7 @@ temporal:
   namespace: "default"
   # Defaults to <release namespace>-<moyai fullname>-sessions. Replicas share this queue.
   taskQueue: ""
+  commandSequenceEnabled: false
 
 # LiteLLM AI Gateway
 gateway:

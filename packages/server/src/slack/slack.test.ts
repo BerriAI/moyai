@@ -14,6 +14,7 @@ import { SessionBusy, SessionOrchestrator } from "../runtime/lifecycle.js"
 import { createSandboxProvider } from "../runtime/opensandbox.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
 import { SecretBox, WorkspaceError, type WorkspaceSessions } from "../workspace/messages.js"
+import { slackCommandHelp, type SlackWorkspaceSessions } from "./commands.js"
 import { deliverSlackReply, SlackWorkspace, type SlackOAuthToken, type SlackTarget } from "./workspace.js"
 
 const config = loadConfig({
@@ -88,7 +89,7 @@ async function setup(
   const starts: Parameters<SessionOrchestrator["startTurn"]>[0][] = []
   const runsByOp = new Map<string, ReturnType<typeof RunSchema.parse>>()
   const now = new Date().toISOString()
-  const turns: WorkspaceSessions = {
+  const turns: SlackWorkspaceSessions = {
     createSession: sessions.createSession.bind(sessions),
     watchEvents: sessions.watchEvents.bind(sessions),
     async startTurn(params) {
@@ -642,16 +643,10 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
     const previousCalls = calls.mock.callCount()
     await signedEvent(app, mention)
     const newCalls = calls.mock.calls.slice(previousCalls).map(call => call.arguments)
-    assert.deepEqual(newCalls.map(([method]) => method), ["assistant.threads.setStatus", "chat.postEphemeral", "assistant.threads.setStatus"])
+    assert.deepEqual(newCalls.map(([method]) => method), ["chat.postEphemeral"])
     await signedEvent(app, mention)
     assert.equal(calls.mock.calls.slice(previousCalls).filter(call => call.arguments[0] === "chat.postEphemeral").length, 1)
-    for (const index of [0, 2]) {
-      const [, status] = newCalls[index]
-      assert.equal(status?.channel_id, "C1")
-      assert.equal(status?.thread_ts, threadTs ?? mention.event.ts)
-      assert.equal(status?.status, index === 0 ? "is getting ready…" : "")
-    }
-    const [method, body] = newCalls[1]
+    const [method, body] = newCalls[0]
     assert.equal(method, "chat.postEphemeral")
     assert.equal(body?.user, sender)
     assert.equal(body?.channel, "C1")
@@ -1027,7 +1022,7 @@ test("user-authored Slack broadcast and file-share replies continue the thread, 
   }
 })
 
-test("a different Slack replica acknowledges a plain reply while waiting for the starting mention", async t => {
+test("a plain reply on another Slack replica publishes status only after it queues", async t => {
   const statuses: Array<{ threadTs: string; status: string }> = []
   let resumeFollowUp!: () => void
   const pausedFollowUp = new Promise<void>(resolve => { resumeFollowUp = resolve })
@@ -1066,7 +1061,7 @@ test("a different Slack replica acknowledges a plain reply while waiting for the
     }))
     await new Promise<void>(resolve => setImmediate(resolve))
     assert.equal(starts.length, 0)
-    assert.deepEqual(statuses, [{ threadTs: root, status: "is getting ready…" }])
+    assert.deepEqual(statuses, [])
     resumeStart()
     await mention
     assert.deepEqual(statuses.at(-1), { threadTs: root, status: "" })
@@ -1076,8 +1071,10 @@ test("a different Slack replica acknowledges a plain reply while waiting for the
     assert.deepEqual(starts.map(turn => turn.prompt), ["start", "continue"])
     assert.equal(starts[0].sessionId, starts[1].sessionId)
     assert.deepEqual(delivered.filter(({ target }) => target.channel === "C1"), [])
-    assert.equal(statuses.filter(({ status }) => status === "").length, 1)
-    assert.deepEqual(statuses.at(-1), { threadTs: root, status: "" })
+    assert.deepEqual(statuses, [
+      { threadTs: root, status: "is opening the workspace…" }, { threadTs: root, status: "" },
+      { threadTs: root, status: "is getting ready…" }, { threadTs: root, status: "" },
+    ])
   } finally {
     resumeStart()
     resumeFollowUp()
@@ -1096,23 +1093,22 @@ test("a Slack status error does not prevent starting a turn", async () => {
     await link((await send(slackEvent("link")))!.split("`")[1], false)
     assert.equal(await send(slackEvent("start", "channel")), undefined)
     assert.equal(starts.length, 1)
-    assert.equal(statuses[0], "is getting ready…")
+    assert.equal(statuses[0], "is opening the workspace…")
   } finally {
     await workspace.close()
   }
 })
 
-test("a late Slack status clear re-publishes the status of a new follow-up", { timeout: 5000 }, async () => {
+test("a late Slack status clear re-publishes the status of a new follow-up", { timeout: 5000 }, async t => {
   let releaseClear!: () => void
   let clearing!: () => void
-  let resumeFollowUp!: () => void
+  let followUpReady!: () => void
   const clearPaused = new Promise<void>(resolve => { releaseClear = resolve })
   const clearStarted = new Promise<void>(resolve => { clearing = resolve })
-  const followUpPaused = new Promise<void>(resolve => { resumeFollowUp = resolve })
+  const followUpStarted = new Promise<void>(resolve => { followUpReady = resolve })
   const statuses: string[] = []
   let pauseClear = true
-  const { send, link, signIn, workspace, makeWorkspace } = await setup(undefined,
-    async prompt => { if (prompt === "continue") await followUpPaused },
+  const { send, link, signIn, workspace, makeWorkspace, store, turns, starts } = await setup(undefined, undefined,
     async (_token, _channel, _threadTs, status) => {
       if (!status && pauseClear) {
         pauseClear = false
@@ -1120,8 +1116,16 @@ test("a late Slack status clear re-publishes the status of a new follow-up", { t
         await clearPaused
       }
       statuses.push(status)
+      if (status === "is getting ready…") followUpReady()
     },
   )
+  const watchEvents = turns.watchEvents.bind(turns)
+  let receive!: Parameters<WorkspaceSessions["watchEvents"]>[2]
+  t.mock.method(turns, "watchEvents", (...args: Parameters<WorkspaceSessions["watchEvents"]>) => {
+    if (starts.at(-1)?.prompt !== "status-progress") return watchEvents(...args)
+    receive = args[2]
+    return () => {}
+  })
   const replica = makeWorkspace()
   try {
     await signIn("first")
@@ -1129,19 +1133,20 @@ test("a late Slack status clear re-publishes the status of a new follow-up", { t
     const root = "1700.100"
     const initial = workspace.handleEvent(slackEvent("start", "channel", "U2", { ts: root }))
     await clearStarted
-    const followUp = replica.handleEvent(slackEvent("continue", "channel", "U2", {
+    const followUp = replica.handleEvent(slackEvent("status-progress", "channel", "U2", {
       threadTs: root, ts: "1700.101",
     }))
-    await new Promise<void>(resolve => setImmediate(resolve))
+    await followUpStarted
     releaseClear()
     await initial
     assert.deepEqual(statuses.slice(-2), ["", "is getting ready…"])
-    resumeFollowUp()
+    const { sessionId } = starts[1]
+    const runId = (await store.listRuns(sessionId)).find(run => run.prompt === "status-progress")!.id
+    receive(await store.appendEvent(sessionId, runId, "assistant_message", { text: "answer" }))
     await followUp
     assert.equal(statuses.at(-1), "")
   } finally {
     releaseClear()
-    resumeFollowUp()
     await Promise.all([workspace.close(), replica.close()])
   }
 })
@@ -1160,7 +1165,7 @@ test("a Slack watch error clears status without posting a reply", async t => {
     await link((await send(slackEvent("link")))!.split("`")[1], false)
     assert.equal(await send(slackEvent("start", "channel")), undefined)
     assert.equal(starts.length, 1)
-    assert.equal(statuses[0], "is getting ready…")
+    assert.equal(statuses[0], "is opening the workspace…")
     assert.equal(statuses.at(-1), "")
   } finally {
     await workspace.close()
@@ -1168,6 +1173,7 @@ test("a Slack watch error clears status without posting a reply", async t => {
 })
 
 test("Slack updates thread status from run events and a duplicate does not clear it", { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() })
   const statuses: string[] = []
   const { store, turns, send, link, signIn, starts, workspace, makeWorkspace } = await setup(undefined, undefined,
     async (_token, _channel, _threadTs, status) => { statuses.push(status) },
@@ -1188,21 +1194,29 @@ test("Slack updates thread status from run events and a duplicate does not clear
     const runId = (await store.listEvents(sessionId, 0)).find(event => event.kind === "status" && event.runId !== "unrelated")!.runId!
     await replica.handleEvent(event)
     assert.ok(!statuses.includes(""))
-    receive(await store.appendEvent(sessionId, runId, "tool_call", { name: "private task details" }))
+    receive(await store.appendEvent(sessionId, runId, "sandbox_allocated", {}))
+    receive(await store.appendEvent(sessionId, runId, "tool_call", { name: "Read", input: { path: "private.ts" } }))
+    assert.deepEqual(statuses, ["is opening the workspace…"])
+    t.mock.timers.tick(1500)
     await new Promise<void>(resolve => setImmediate(resolve))
-    assert.equal(statuses.at(-1), "is using tools…")
-    receive(await store.appendEvent(sessionId, runId, "tool_result", {}))
+    assert.equal(statuses.at(-1), "Reading files…")
+    receive(await store.appendEvent(sessionId, runId, "status", { code: "internal_error", message: "Private diagnostic" }))
+    receive(await store.appendEvent(sessionId, runId, "assistant_delta", { text: "private draft" }))
+    t.mock.timers.tick(1500)
     await new Promise<void>(resolve => setImmediate(resolve))
-    assert.equal(statuses.at(-1), "is working…")
+    assert.equal(statuses.at(-1), "Writing response…")
+    receive(await store.appendEvent(sessionId, runId, "tool_call", { name: "private tool name" }))
     receive(await store.appendEvent(sessionId, runId, "assistant_message", { text: "answer" }))
     assert.equal(await handling, undefined)
     assert.equal(statuses.at(-1), "")
+    t.mock.timers.tick(1500)
+    assert.deepEqual(statuses, ["is opening the workspace…", "Reading files…", "Writing response…", ""])
   } finally {
     await Promise.all([workspace.close(), replica.close()])
   }
 })
 
-test("a Slack delivery that sets status first cannot clear the duplicate that watches the run", { timeout: 5000 }, async t => {
+test("a Slack delivery delayed before admission cannot clear the duplicate that watches the run", { timeout: 5000 }, async t => {
   const statuses: string[] = []
   const { store, turns, send, link, signIn, starts, workspace, makeWorkspace } = await setup(undefined, undefined,
     async (_token, _channel, _threadTs, status) => { statuses.push(status) },
@@ -1234,7 +1248,7 @@ test("a Slack delivery that sets status first cannot clear the duplicate that wa
     const first = workspace.handleEvent(event)
     await senderRead
     await new Promise<void>(resolve => setImmediate(resolve))
-    assert.deepEqual(statuses, ["is getting ready…"])
+    assert.equal(statuses.length, 0)
     const watching = replica.handleEvent(event)
     await new Promise<void>(resolve => setImmediate(resolve))
     const { sessionId } = starts[0]
@@ -1243,9 +1257,7 @@ test("a Slack delivery that sets status first cannot clear the duplicate that wa
     await first
     assert.equal(starts.length, 1)
     assert.ok(!statuses.includes(""))
-    receive(await store.appendEvent(sessionId, runId, "tool_call", {}))
-    await new Promise<void>(resolve => setImmediate(resolve))
-    assert.equal(statuses.at(-1), "is using tools…")
+    assert.equal(statuses.at(-1), "is opening the workspace…")
     receive(await store.appendEvent(sessionId, runId, "assistant_message", { text: "answer" }))
     await watching
     assert.equal(statuses.at(-1), "")
@@ -1255,7 +1267,7 @@ test("a Slack delivery that sets status first cannot clear the duplicate that wa
   }
 })
 
-test("an unmentioned reply neither signals activity nor masks the active run's progress", { timeout: 5000 }, async t => {
+test("an unmentioned reply waiting for admission does not mask the active run's progress", { timeout: 5000 }, async t => {
   const statuses: string[] = []
   const { store, turns, send, link, signIn, starts, workspace, makeWorkspace } = await setup(undefined, undefined,
     async (_token, _channel, _threadTs, status) => { statuses.push(status) },
@@ -1311,9 +1323,7 @@ test("an unmentioned reply neither signals activity nor masks the active run's p
     await new Promise<void>(resolve => setImmediate(resolve))
     const { sessionId } = starts[0]
     const runId = (await store.listEvents(sessionId, 0)).find(event => event.kind === "status")!.runId!
-    receive(await store.appendEvent(sessionId, runId, "tool_call", {}))
-    await new Promise<void>(resolve => setImmediate(resolve))
-    assert.equal(statuses.at(-1), "is using tools…")
+    assert.equal(statuses.at(-1), "is opening the workspace…")
     receive(await store.appendEvent(sessionId, runId, "assistant_message", { text: "answer" }))
     await Promise.all([initial, followUp])
     assert.equal(statuses.at(-1), "")
@@ -1813,6 +1823,53 @@ test("only the owner can grant steering, and a grant never transfers the session
   assert.equal(directions.length, 2)
   assert.equal(await workspace.steering.authorized(installation, "T1", (await store.getSession(initial.sessionId))!, next.message!.source), false)
   assert.equal(starts.length, 2)
+})
+
+test("session commands show and change the model for the thread owner only", async t => {
+  const { starts, send, reply, store } = await sharedThread(t)
+  const sessionId = starts[0].sessionId
+  assert.equal(await send(reply("1700.101", "/help", "U2")), slackCommandHelp)
+  assert.equal(await send(reply("1700.102", "/help")), slackCommandHelp)
+  assert.match((await send(reply("1700.103", "/model", "U2")))!, /model `anthropic\/claude-fable-5`/)
+  assert.match((await send(reply("1700.104", "/model test/model-x")))!, /Only the session owner can change the agent or model/)
+  assert.match((await send(reply("1700.105", "/model test/model-x", "U2")))!, /Switching to `test\/model-x`/)
+  assert.equal((await store.getSession(sessionId))!.modelId, "test/model-x")
+  assert.match((await send(reply("1700.106", "/model test/model-x", "U2")))!, /Already using/)
+  // A malformed known command replies with usage instead of starting a turn.
+  assert.equal(await send(reply("1700.107", "/model one two", "U2")), slackCommandHelp)
+  assert.equal(starts.length, 1)
+  // A slash prompt for the coding agent still becomes a turn.
+  await send(reply("1700.108", "/compact now", "U2"))
+  assert.equal(starts.length, 2)
+  assert.equal(starts[1].message?.text, "/compact now")
+})
+
+test("the owner can switch the agent and the thread follows the linked session", async t => {
+  const { starts, send, reply, store, turns } = await sharedThread(t)
+  const source = (await store.getSession(starts[0].sessionId))!
+  assert.equal(source.harnessId, "claude-code")
+  assert.match((await send(reply("1700.101", "/agent", "U2")))!, /Available agents: `claude-code`, `codex`/)
+  assert.match((await send(reply("1700.102", "/agent warp", "U2")))!, /don’t know the agent `warp`/)
+  assert.match((await send(reply("1700.103", "/agent claude-code", "U2")))!, /Pick a different agent/)
+  assert.match((await send(reply("1700.104", "/agent codex", "U2")))!, /Switching agents isn’t available here/)
+  assert.match((await send(reply("1700.105", "/agent codex", "U3")))!, /Only the session owner/)
+  turns.switchHarness = async params => {
+    assert.equal(params.sessionId, source.id)
+    assert.equal(params.userId, source.userId)
+    return store.createSession({
+      ...source, id: `sess-${randomUUID()}`, harnessId: params.harnessId,
+      modelId: params.modelId ?? source.modelId, linkedFromSessionId: source.id,
+    })
+  }
+  assert.match((await send(reply("1700.106", "/agent codex test/model-y", "U2")))!, /Switched to Codex with model `test\/model-y`.*continues there/)
+  const linked = (await store.listSessions()).find(session => session.id !== source.id)!
+  assert.equal(linked.harnessId, "codex")
+  assert.equal(linked.modelId, "test/model-y")
+  await send(reply("1700.107", "continue here", "U2", "message"))
+  assert.equal(starts.length, 2)
+  assert.equal(starts.at(-1)?.sessionId, linked.id)
+  turns.switchHarness = async () => { throw new SessionBusy() }
+  assert.match((await send(reply("1700.108", "/agent claude-code", "U2")))!, /busy/)
 })
 
 test("organization steering tracks workspace membership, account state and policy replacement", async t => {

@@ -152,6 +152,8 @@ spec:
               value: {{ $namespace | quote }}
             - name: MOYAI_TEMPORAL_TASK_QUEUE
               value: {{ $temporal.taskQueue | default (printf "%s-%s-sessions" .Release.Namespace (include "moyai.fullname" .)) | quote }}
+            - name: MOYAI_TEMPORAL_COMMAND_SEQUENCE_ENABLED
+              value: {{ $temporal.commandSequenceEnabled | default false | quote }}
             {{- else }}
             - name: MOYAI_TEMPORAL_ENABLED
               value: "false"
@@ -188,6 +190,10 @@ spec:
             {{- end }}
             - name: MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES
               value: {{ .Values.opensandbox.warmPoolMaxConcurrentCreates | quote }}
+            {{- if ne .Values.opensandbox.readyReserve nil }}
+            - name: MOYAI_OPENSANDBOX_READY_RESERVE
+              value: {{ .Values.opensandbox.readyReserve | quote }}
+            {{- end }}
             {{- with .Values.opensandbox.blueprintResources }}
             - name: MOYAI_BLUEPRINT_RESOURCES
               value: {{ . | mustToJson | quote }}
@@ -364,7 +370,7 @@ spec:
             failureThreshold: 60
           readinessProbe:
             httpGet:
-              path: /api/health
+              path: {{ if ne .Values.opensandbox.readyReserve nil }}/readyz{{ else }}/api/health{{ end }}
               port: http
             initialDelaySeconds: 3
             periodSeconds: 10
