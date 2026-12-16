@@ -315,6 +315,34 @@ export class WorkspaceMessages {
     return result
   }
 
+  /** The session this sender's conversation binding points at, if it is still theirs. */
+  async conversationSession(installation: string, senderId: string, userId: string, conversationId: string) {
+    const key = `${this.channel.id}:conversation:${installation}:${senderId}:${userId}:${conversationId}`
+    const binding = this.box.open<{ id: string }>(key, await this.store.getGatewayGrant(key))
+    const session = binding && await this.store.getSession(binding.id)
+    if (!session || session.userId !== userId) return
+    return session
+  }
+
+  /**
+   * Repoints a conversation at a linked session after an agent switch. The
+   * compare-and-swap under the grant lock keeps a concurrent rebind or a
+   * replayed command from moving the thread twice.
+   */
+  async rebindConversation(
+    installation: string, senderId: string, userId: string, conversationId: string,
+    fromSessionId: string, toSessionId: string,
+  ) {
+    const key = `${this.channel.id}:conversation:${installation}:${senderId}:${userId}:${conversationId}`
+    let rebound = false
+    await this.store.updateGatewayGrant(key, async raw => {
+      if (this.box.open<{ id: string }>(key, raw)?.id !== fromSessionId) return raw
+      rebound = true
+      return this.box.seal(key, { id: toSessionId })
+    })
+    return rebound
+  }
+
   async ownsConversation(
     installation: string, senderId: string, conversationId: string,
     session: { id: string; userId: string; teamId: string | null },
