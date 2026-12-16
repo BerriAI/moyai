@@ -122,7 +122,12 @@ export class SlackSteering {
     const chatCommand = !command && this.sessionCommands.isChatCommand(request.message.text)
     const steers = command?.action === "allow" || command?.action === "revoke"
     const thread = await this.thread(request, sender)
-    if (!thread || !threadTs) return command ? "Start a session in this thread first." : undefined
+    if (!thread || !threadTs) {
+      if (command) return "Start a session in this thread first."
+      // A mention without text never opens a thread; answer instead of staying silent.
+      if (isMention && !request.message.text.trim()) return "Send a text prompt to start a task."
+      return
+    }
     if (isOwner(thread.owner, sender)) {
       if (steers) return this.change(request, workspaceId, sender, current)
       return { owner: sender, ...this.sessionCommands.prepare(request, sender, current) }
