@@ -1,3 +1,4 @@
+import pg from "pg"
 import { z } from "zod"
 import { DEFAULT_BLUEPRINTS, McpEndpointSchema, PrepareCommands, RuntimeProfileSchema } from "@moyai/shared"
 import { gatewayRoot, signInEndpoint } from "./gateway/url.js"
@@ -36,6 +37,15 @@ function parseIdList(raw: string | undefined) {
   return raw?.split(",").map(id => id.trim()).filter(Boolean) ?? []
 }
 
+function postgresTarget(connectionString: string): string | undefined {
+  try {
+    const { host, port, database } = new pg.Client({ connectionString })
+    return JSON.stringify([host.startsWith("/") ? host : host.toLowerCase(), port, database])
+  } catch {
+    return undefined
+  }
+}
+
 function sandboxTestServices(env: NodeJS.ProcessEnv) {
   const databaseUrl = env.MOYAI_SANDBOX_TEST_DATABASE_URL?.trim() || undefined
   const temporalAddress = env.MOYAI_SANDBOX_TEST_TEMPORAL_ADDRESS?.trim() || undefined
@@ -45,8 +55,12 @@ function sandboxTestServices(env: NodeJS.ProcessEnv) {
   if (!blueprints.length || !bots.length) {
     throw new Error("Sandbox test services require MOYAI_SANDBOX_TEST_SERVICES_BLUEPRINTS and MOYAI_SANDBOX_TEST_SERVICES_BOTS to opt in blueprint and QA bot IDs.")
   }
-  if (databaseUrl && databaseUrl === env.DATABASE_URL?.trim()) {
-    throw new Error("MOYAI_SANDBOX_TEST_DATABASE_URL must point at a dedicated test database, never the control-plane DATABASE_URL.")
+  const controlPlaneUrl = env.DATABASE_URL?.trim()
+  if (databaseUrl && controlPlaneUrl) {
+    const testTarget = postgresTarget(databaseUrl)
+    if (databaseUrl === controlPlaneUrl || (testTarget !== undefined && testTarget === postgresTarget(controlPlaneUrl))) {
+      throw new Error("MOYAI_SANDBOX_TEST_DATABASE_URL must point at a dedicated test database, never the control-plane DATABASE_URL.")
+    }
   }
   return { blueprints, bots, databaseUrl, temporalAddress }
 }
