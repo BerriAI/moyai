@@ -704,7 +704,7 @@ describe("ACP process reuse", () => {
     assert.ok(active.every(line => line.pid === idle.filter(line => line.command === claude.command).at(-1)!.pid))
   })
 
-  it("defaults relayed Claude startup to no MCP wait and honors an explicit override", async t => {
+  it("defaults relayed Claude startup to a bounded MCP wait and honors an explicit override", async t => {
     const bridge = new AcpBridge({ maxProcesses: 1 })
     t.after(() => bridge.close())
     const key = "CLAUDE_CODE_MCP_STARTUP_WAIT_MS"
@@ -716,7 +716,7 @@ describe("ACP process reuse", () => {
     delete process.env[key]
     const req = { ...request(), modelId: "claude-model", gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
     await turn(bridge, req)
-    assert.equal((await messages()).at(-1)!.mcpStartupWait, "0")
+    assert.equal((await messages()).at(-1)!.mcpStartupWait, "5000")
     await turn(bridge, { ...req, env: { ...req.env, [key]: "500" } })
     assert.equal((await messages()).at(-1)!.mcpStartupWait, "500")
   })
