@@ -17,7 +17,8 @@ const POLL_MS = 250
 const STATUS_BYTES = 256
 const SCAN_BYTES = 256 * 1024
 const TAIL_BYTES = 4096
-export const MAX_WAIT_SECONDS = 600
+const MAX_WAIT_SECONDS = 600
+export const BACKGROUND_WAIT_TRANSPORT_TIMEOUT_MS = (MAX_WAIT_SECONDS + 60) * 1000
 
 const WaitInput = {
   status_file: z.string().min(1).optional()
