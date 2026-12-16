@@ -63,6 +63,10 @@ createInterface({ input: process.stdin }).on("line", async line => {
       : undefined
     reply({ sessionId: "native-" + process.pid, ...(configOptions ? { configOptions } : {}) })
   } else if (method === "session/resume") {
+    if (params?.sessionId === "missing-native") {
+      send({ id, error: { code: -32002, message: "Resource not found" } })
+      return
+    }
     const configOptions = process.env.MOCK_CONFIG_OPTIONS === "1"
       ? [{ id: "model", category: "model", type: "select", currentValue: "default", options: [{ value: "default", name: "Default" }] }]
       : undefined
@@ -82,12 +86,30 @@ createInterface({ input: process.stdin }).on("line", async line => {
     send({ id, error: { code: -32601, message: "Method not found" } })
   } else if (method === "session/prompt") {
     let text = params.prompt[0].text
+    if (text.endsWith("stop before recovery completes")) {
+      reply({ stopReason: "max_tokens" })
+      return
+    }
     if (text.startsWith("approve:")) {
       approval = id
       send({ id: "approve", method: "session/request_permission", params: {
         sessionId: params.sessionId, toolCall: { toolCallId: "tool", title: text.slice(8) },
         options: [{ optionId: "yes", name: "Approve", kind: "allow_once" }],
       } })
+      return
+    }
+    if (text === "gateway-error") {
+      const res = await fetch(process.env.ANTHROPIC_BASE_URL + "/v1/messages", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: process.env.ANTHROPIC_MODEL, messages: [{ role: "user", content: "hi" }] }),
+      })
+      await res.text()
+      const sec = process.env.ACP_TEST_SECRET || ""
+      // Emit a secret crossing the 8 KiB tail boundary plus an inline secret at the end.
+      const padAfterBoundary = "x".repeat(Math.max(0, 8192 - Math.floor(sec.length / 2)))
+      process.stderr.write("lead" + sec + padAfterBoundary + " adapter diagnostic secret=" + sec + " status=" + res.status + "\\n")
+      send({ id, error: { code: -32603, message: "Internal error" } })
       return
     }
     if (text === "proxy") {
@@ -755,7 +777,6 @@ describe("ACP process reuse", () => {
       await assert.rejects(readFile(join(workspaceDir, "background")), { code: "ENOENT" })
     }
   })
-
   it("skips redundant set_model probe on fresh claude-code sessions and streams incremental tool_call_update progress", async (t) => {
     const bridge = new AcpBridge({ toolUpdateIntervalMs: 0 })
     t.after(() => bridge.close())
@@ -788,6 +809,110 @@ describe("ACP process reuse", () => {
     await turn(resumedBridge, { ...req, runId: "resumed-claude", prompt: "ok", nativeSessionId: "native-prev" })
     const resumed = (await messages()).slice(-4)
     assert.deepEqual(resumed.map(line => line.method), ["initialize", "session/resume", "session/set_model", "session/prompt"])
+  })
+
+  it("falls back to session/new when session/resume returns Resource not found", async () => {
+    const bridge = new AcpBridge({ idleMs: 60_000 })
+    try {
+      const events: RunnerStreamEvent[] = []
+      const req = {
+        ...request(),
+        nativeSessionId: "missing-native",
+        history: [
+          { role: "user" as const, content: "earlier question" },
+          { role: "assistant" as const, content: "earlier answer" },
+        ],
+        prompt: "recovered",
+      }
+      await bridge.runTurn(req, root, new AbortController().signal, event => events.push(event))
+      const nativeEvent = events.find(event => event.type === "native_session")
+      assert.ok(nativeEvent && nativeEvent.type === "native_session")
+      assert.notEqual(nativeEvent.nativeSessionId, "missing-native")
+      const complete = events.at(-1)
+      assert.ok(complete && complete.type === "complete")
+      assert.match(complete.text, /Prior conversation history:/)
+      assert.match(complete.text, /earlier question/)
+      assert.match(complete.text, /earlier answer/)
+      assert.match(complete.text, /recovered/)
+    } finally {
+      await bridge.close()
+    }
+  })
+
+  it("keeps the missing native ID until a recovery prompt succeeds with history", async t => {
+    const bridge = new AcpBridge({ idleMs: 60_000 })
+    t.after(() => bridge.close())
+    const req = {
+      ...request(),
+      nativeSessionId: "missing-native",
+      history: [{ role: "user" as const, content: "earlier question" }],
+      prompt: "stop before recovery completes",
+    }
+    let nativeSessionId = req.nativeSessionId
+    await assert.rejects(bridge.runTurn(req, root, new AbortController().signal, event => {
+      if (event.type === "native_session") nativeSessionId = event.nativeSessionId
+    }), /ACP stopped with max_tokens/)
+    assert.equal(nativeSessionId, req.nativeSessionId)
+
+    const events: RunnerStreamEvent[] = []
+    await bridge.runTurn({ ...req, nativeSessionId, runId: "retry", prompt: "retry recovery" }, root,
+      new AbortController().signal, event => events.push(event))
+    const complete = events.at(-1)
+    assert.ok(complete?.type === "complete")
+    assert.match(complete.text, /Prior conversation history:[\s\S]*earlier question[\s\S]*retry recovery/)
+    const nativeEvent = events.at(-2)
+    assert.ok(nativeEvent?.type === "native_session")
+    assert.notEqual(nativeEvent.nativeSessionId, req.nativeSessionId)
+  })
+
+  it("surfaces actionable gateway error and logs bounded redacted stderr on opaque Internal error", async (t) => {
+    const upstream = createServer((_req, res) => {
+      res.writeHead(400, { "content-type": "application/json" })
+      res.end(JSON.stringify({
+        type: "error",
+        error: {
+          type: "invalid_request_error",
+          message: "data retention mode 'default' is not available for this model",
+        },
+      }))
+    })
+    await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", () => resolve()))
+    t.after(() => new Promise<void>(resolve => upstream.close(() => resolve())))
+    const { port } = upstream.address() as { port: number }
+    const secret = ["diag", "token", "987654"].join("-")
+    const logged: string[] = []
+    t.mock.method(console, "error", (...args: unknown[]) => {
+      logged.push(args.map(String).join(" "))
+    })
+    const bridge = new AcpBridge({ idleMs: 60_000 })
+    try {
+      const req = {
+        ...request(),
+        modelId: "bedrock/us.anthropic.claude-fable-5-2",
+        prompt: "gateway-error",
+        gatewayBaseUrl: `http://127.0.0.1:${port}/api/internal/gateway/v1`,
+        env: { ACP_TEST_LOG: log, ACP_TEST_SECRET: secret },
+      }
+      await withRedactedSecrets([secret], async () => {
+        await assert.rejects(
+          () => bridge.runTurn(req, root, new AbortController().signal, () => {}),
+          (err: unknown) => {
+            assert.ok(err instanceof Error)
+            assert.match(err.message, /400/)
+            assert.match(err.message, /data retention mode 'default' is not available for this model/)
+            assert.ok(!err.message.includes(secret), "error must not leak secrets")
+            return true
+          },
+        )
+      })
+      const joined = logged.join("\n")
+      assert.match(joined, /\[REDACTED\]/)
+      assert.ok(!joined.includes(secret), "server-side stderr log must redact secrets")
+      const secretSuffix = secret.slice(Math.floor(secret.length / 2))
+      assert.ok(!joined.includes(secretSuffix), "clipped secret suffix across 8 KiB boundary must not leak")
+    } finally {
+      await bridge.close()
+    }
   })
 })
 

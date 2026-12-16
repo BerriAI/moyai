@@ -829,4 +829,53 @@ describe("delegated LiteLLM Skills Hub", () => {
     assert.equal(events.filter(e => e.kind === "user_message")[1].payload.mentions, undefined)
     assert.deepEqual(events.filter(e => e.kind === "assistant_message").map(e => e.payload.text), ["[REDACTED]", "[REDACTED]"])
   })
+
+  it("relays safe upstream provider error details instead of discarding the body", async t => {
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const { app, store } = server
+    const login = new GatewayLogin(config, store)
+    const gateway = new LiteLLMGateway(config, delegated(login, store))
+    const upstreamSecret = ["gw", "upstream", "secret"].join("-")
+    const bearerCredential = ["eyJ", "opaque", "cred9876"].join(".")
+    const jsonApiKey = ["json", "key", "value5432"].join("-")
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      if (url === `${issuer}/token`) return Response.json(token)
+      if (url === `${issuer}/v1/messages`) {
+        return new Response(JSON.stringify({
+          type: "error",
+          error: {
+            type: "invalid_request_error",
+            message: `litellm.BadRequestError: BedrockException - {"message":"data retention mode 'default' is not available for this model","api_key":"${jsonApiKey}"} Authorization: Bearer ${bearerCredential} (${upstreamSecret})`,
+          },
+        }), { status: 400, headers: { "content-type": "application/json" } })
+      }
+      throw new Error(`unexpected fetch ${url}`)
+    })
+    const flow = await login.begin()
+    const cookie = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code")
+    const user = await login.identify(cookie)
+    const session = await server.orchestrator.createSession({ userId: user.id })
+    const run = await store.createRun({
+      id: "run-err", sessionId: session.id, operationKey: "op-err", status: "running", prompt: "hi",
+      harnessId: session.harnessId, modelId: "bedrock/us.anthropic.claude-fable-5-2",
+      sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    const access = await gateway.runnerAccess(user.id, run.id, "trace")
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/internal/gateway/v1/messages",
+      headers: { authorization: `Bearer ${access.gatewayApiKey}` },
+      payload: { model: run.modelId, messages: [{ role: "user", content: "hi" }] },
+    })
+    assert.equal(res.statusCode, 400)
+    const body = res.json() as { type?: string; error?: { type?: string; message?: string } }
+    assert.equal(body.type, "error")
+    assert.equal(body.error?.type, "invalid_request_error")
+    assert.match(body.error?.message ?? "", /data retention mode 'default' is not available for this model/)
+    assert.match(body.error?.message ?? "", /\[REDACTED\]/)
+    assert.ok(!(body.error?.message ?? "").includes(bearerCredential), "Bearer credential must be fully redacted")
+    assert.ok(!(body.error?.message ?? "").includes(jsonApiKey), "JSON credential fields must be redacted")
+  })
 })
