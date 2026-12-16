@@ -212,6 +212,32 @@ createInterface({ input: process.stdin }).on("line", async line => {
       reply({ stopReason: "end_turn" })
       return
     }
+    if (text === "steady-progress") {
+      for (let i = 1; i <= 5; i++) {
+        await new Promise(resolve => setTimeout(resolve, 120))
+        update({ sessionUpdate: "tool_call", toolCallId: "step-" + i, title: "Step " + i, status: "pending" })
+        update({ sessionUpdate: "tool_call_update", toolCallId: "step-" + i, status: "completed" })
+        chunk("step-" + i)
+      }
+      reply({ stopReason: "end_turn" })
+      return
+    }
+    if (text === "runaway-progress") {
+      const interval = setInterval(() => chunk("tick "), 80)
+      interval.unref()
+      return
+    }
+    if (text === "relay-stream") {
+      const res = await fetch(process.env.ANTHROPIC_BASE_URL + "/v1/messages", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: process.env.ANTHROPIC_MODEL, messages: [{ role: "user", content: "stream" }] }),
+      })
+      const body = await res.text()
+      chunk(body)
+      reply({ stopReason: "end_turn" })
+      return
+    }
     if (text === "segmented" || text === "tool only") {
       if (text === "segmented") chunk("Running tests.")
       else chunk("  ")
@@ -839,10 +865,70 @@ describe("ACP process reuse", () => {
       ["session/cancel", pid], ["moyai/health", pid], ["session/prompt", pid],
     ])
     const mark = (await messages()).length
-    await assert.rejects(bridge.runTurn(hang, root, new AbortController().signal, () => {}), /timed out during prompt/)
+    await assert.rejects(bridge.runTurn(hang, root, new AbortController().signal, () => {}), /timed out during prompt \(no activity\)/)
     assert.deepEqual((await messages()).slice(mark).map(line => line.method), ["moyai/health", "session/prompt"])
     await turn(bridge, { ...req, runId: "after-timeout", nativeSessionId })
     assert.notEqual((await messages()).at(-1)!.pid, pid)
+  })
+
+  it("keeps active prompts alive past promptTimeoutMs, pauses during approval, and enforces maxPromptDurationMs", async t => {
+    const bridge = new AcpBridge({ promptTimeoutMs: 250 })
+    t.after(() => bridge.close())
+    const req = request()
+
+    // Active tool/delta updates spaced well below promptTimeoutMs outlast the inactivity window.
+    const steadyEvents: RunnerStreamEvent[] = []
+    await bridge.runTurn({ ...req, runId: "steady", prompt: "steady-progress" }, root, new AbortController().signal, event => {
+      steadyEvents.push(event)
+    })
+    const steadyComplete = steadyEvents.find(event => event.type === "complete")
+    assert.equal(steadyComplete?.type, "complete")
+    assert.equal(steadyComplete.text, "step-1\n\nstep-2\n\nstep-3\n\nstep-4\n\nstep-5")
+
+    // Waiting on human approval pauses the inactivity timeout.
+    const approvalEvents: RunnerStreamEvent[] = []
+    await bridge.runTurn({ ...req, runId: "approval-wait", prompt: "approve:slow-human" }, root, new AbortController().signal, event => {
+      approvalEvents.push(event)
+      if (event.type === "approval_request") {
+        setTimeout(() => bridge.resolveApproval(event.approvalId, true), 400)
+      }
+    })
+    assert.ok(approvalEvents.some(event => event.type === "complete"))
+
+    // Gateway relay traffic also refreshes the inactivity window before ACP emits updates.
+    const upstream = createServer((_req, reply) => {
+      reply.writeHead(200, { "content-type": "text/plain" })
+      let count = 0
+      const timer = setInterval(() => {
+        count++
+        reply.write(`chunk-${count} `)
+        if (count === 4) {
+          clearInterval(timer)
+          reply.end()
+        }
+      }, 120)
+    })
+    await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+    t.after(() => new Promise<void>(resolve => upstream.close(() => resolve())))
+    const port = (upstream.address() as { port: number }).port
+    const relayEvents: RunnerStreamEvent[] = []
+    await bridge.runTurn(
+      { ...req, runId: "relay-stream", prompt: "relay-stream", gatewayBaseUrl: `http://127.0.0.1:${port}/api/internal/gateway/v1` },
+      root,
+      new AbortController().signal,
+      event => relayEvents.push(event),
+    )
+    const relayComplete = relayEvents.find(event => event.type === "complete")
+    assert.equal(relayComplete?.type, "complete")
+    assert.equal(relayComplete.text.trim(), "chunk-1 chunk-2 chunk-3 chunk-4")
+
+    // A runaway active prompt is still bounded by maxPromptDurationMs.
+    const capped = new AcpBridge({ promptTimeoutMs: 250, maxPromptDurationMs: 450 })
+    t.after(() => capped.close())
+    await assert.rejects(
+      capped.runTurn({ ...req, runId: "runaway", prompt: "runaway-progress" }, root, new AbortController().signal, () => {}),
+      /timed out during prompt \(exceeded max duration\)/,
+    )
   })
 
   it("isolates users and sessions, evicts at capacity, and shuts down all remaining processes", async t => {
