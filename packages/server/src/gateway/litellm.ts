@@ -91,7 +91,7 @@ export class LiteLLMGateway {
     }
   }
 
-  async listModels(userId?: string, revision?: string): Promise<ModelEntry[]> {
+  async listModels(userId?: string, revision?: string, scope?: "sender"): Promise<ModelEntry[]> {
     if (this.settings && !(await this.settings.current())) return []
     return withSpan(
       "moyai.gateway.list_models",
@@ -100,7 +100,12 @@ export class LiteLLMGateway {
         let upstream = false
         let responseStatus: number | undefined
         try {
-          const res = await this.catalog(userId, "/v1/models", revision, () => { upstream = true })
+          let requestRevision = revision
+          if (scope === "sender" && this.login) {
+            if (!userId || !revision) throw new SignInRequired()
+            requestRevision = (await this.login.account(userId, revision)).revision
+          }
+          const res = await this.catalog(userId, "/v1/models", requestRevision, () => { upstream = true })
           upstream = true
           responseStatus = res.status
           if (!res.ok) throw new Error("Unable to load models")
