@@ -139,8 +139,8 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     : undefined
   let abandonedTimer: ReturnType<typeof setInterval> | undefined
   if (!config.temporalEnabled && store instanceof PostgresStore) {
-    await store.recoverAbandonedRuns()
-    abandonedTimer = setInterval(() => void store.recoverAbandonedRuns().catch(() => {}), 60_000)
+    await orchestrator.recoverAbandonedRuns()
+    abandonedTimer = setInterval(() => void orchestrator.recoverAbandonedRuns().catch(() => {}), 60_000)
     abandonedTimer.unref()
   }
   sandboxes.warmup?.(orchestrator.getBlueprint())
@@ -205,7 +205,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerAuthRoutes(app, config, { login: sessionLogin, accounts, sso, skillsEnabled: Boolean(gatewayLogin), gatewaySettings })
   if (accounts) registerSettingsRoutes(app, config, accounts, store, sso, gatewaySettings, gatewayLogin)
   if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
-  registerSessionRoutes(app, config, store, orchestrator, gateway.skills)
+  registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate)
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
   registerBotRoutes(app, config, store, orchestrator)
