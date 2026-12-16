@@ -1,4 +1,4 @@
-import { createCipheriv, createDecipheriv, createHmac, hkdfSync, randomBytes, randomUUID } from "node:crypto"
+import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, randomUUID } from "node:crypto"
 import { z } from "zod"
 import type { SsoSettingsView } from "@moyai/shared"
 import type { AppConfig, SsoSeed } from "../config.js"
@@ -132,11 +132,16 @@ export class SsoConfiguration {
    * Applies the deployment's SSO settings once per distinct set of values, so edits made in Settings (including
    * turning SSO off) stand until the deployment's values change. Settings whose issuer fails discovery are not
    * saved, which leaves first-run setup open and lets a corrected value apply on the next start. Like Settings,
-   * switching to another issuer needs an admin who signs in with a password.
+   * switching to another issuer needs an admin who signs in with a password. Saved settings that can no longer be
+   * read, for example after the session secret changes, are replaced.
    */
   async seed(input: SsoSeed): Promise<"applied" | "unchanged" | "unreachable" | "needs-password-admin"> {
-    const fingerprint = createHmac("sha256", this.key).update(JSON.stringify(input)).digest("base64url")
-    const seeded = async (store: Store) => (await store.getSetting(SEED_KEY))?.value.fingerprint === fingerprint
+    const fingerprint = createHash("sha256").update(JSON.stringify(input)).digest("base64url")
+    const seeded = async (store: Store) => {
+      if ((await store.getSetting(SEED_KEY))?.value.fingerprint !== fingerprint) return false
+      const saved = await store.getSetting(SETTING_KEY)
+      return !saved || Boolean(this.restore(saved.value))
+    }
     if (await seeded(this.store)) return "unchanged"
     const settings = {
       issuer: input.issuer,

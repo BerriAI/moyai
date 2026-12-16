@@ -372,8 +372,12 @@ describe("accounts, roles and settings", () => {
 
     assert.equal(await sso.seed(seed), "applied")
     assert.equal((await sso.view()).issuer, idpIssuer)
+    const rotated = loadConfig({ MOYAI_AUTH_MODE: "accounts", MOYAI_PUBLIC_URL: publicUrl, MOYAI_SESSION_SECRET: `${sessionSecret}-rotated` })
+    assert.equal(await new SsoConfiguration(rotated, store).seed(seed), "applied")
+    assert.equal(await sso.seed(seed), "applied")
     await store.putSetting(SSO_SETTING_KEY, null)
     assert.equal(await sso.seed(seed), "unchanged")
+    assert.equal(await new SsoConfiguration(rotated, store).seed(seed), "unchanged")
     assert.equal((await sso.view()).configured, false)
 
     assert.equal(await sso.seed({ ...seed, teamClaim: "teams" }), "applied")
