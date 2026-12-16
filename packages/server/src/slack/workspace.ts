@@ -27,11 +27,22 @@ async function testSlack({ botToken, appToken }: Credentials) {
   if (missing.length) throw new WorkspaceError(`Add ${missing.join(", ")} and reinstall the Slack app.`)
   const socket = await new WebClient(appToken, options).apps.connections.open({}).catch(() => null)
   if (!socket?.url) throw new WorkspaceError("Could not open Socket Mode. Check the app-level token and its connections:write scope.")
-  const socketAppId = (() => {
-    try { return new URL(socket.url).searchParams.get("app_id") } catch { return null }
-  })() ?? appToken.split("-")[2] ?? null
-  const botAppId = bot.app_id ?? (await client.bots.info({ bot: bot.bot_id }).catch(() => null))?.bot?.app_id ?? null
-  if (!botAppId || !socketAppId || botAppId !== socketAppId) {
+  const tokenAppId = (() => {
+    const part = appToken.split("-")[2]
+    return part && /^A[A-Z0-9]+$/i.test(part) ? part.toUpperCase() : null
+  })()
+  const socketUrlAppId = (() => {
+    try {
+      const val = new URL(socket.url).searchParams.get("app_id")
+      return val && /^A[A-Z0-9]+$/i.test(val) ? val.toUpperCase() : null
+    } catch {
+      return null
+    }
+  })()
+  const socketAppId = tokenAppId ?? socketUrlAppId
+  const rawBotAppId = bot.app_id ?? (await client.bots.info({ bot: bot.bot_id }).catch(() => null))?.bot?.app_id ?? null
+  const botAppId = typeof rawBotAppId === "string" && rawBotAppId ? rawBotAppId.toUpperCase() : null
+  if (botAppId && socketAppId && botAppId !== socketAppId) {
     throw new WorkspaceError("The bot token and app-level token must belong to the same Slack app.")
   }
   return { workspaceId: bot.team_id, workspace: bot.team || bot.team_id, botUserId: bot.user_id, bot: bot.user || bot.user_id }
