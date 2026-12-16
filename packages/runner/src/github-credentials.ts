@@ -1,10 +1,39 @@
+import { execFileSync } from "node:child_process"
 import { mkdtemp, rm, writeFile } from "node:fs/promises"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { appendFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 
 const scopedTokensKey = "MOYAI_GITHUB_REPO_TOKENS"
 const scopedFileKey = "MOYAI_GITHUB_CREDENTIAL_FILE"
+const identityKey = "MOYAI_GIT_COMMITTER"
+const workspaceGitConfig = ".moyai-gitconfig"
+
+function excludeWorkspaceGitConfig(workspaceRoot: string): void {
+  if (!lstatSync(join(workspaceRoot, ".git"), { throwIfNoEntry: false })) return
+  let exclude: string
+  try {
+    exclude = execFileSync("git", ["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"], {
+      cwd: workspaceRoot,
+      env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
+      encoding: "utf8",
+      timeout: 2_000,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).replace(/\n$/, "")
+  } catch {
+    // A .git entry Git itself cannot resolve (e.g. an empty .git directory) is
+    // not a checkout to exclude from; leave the metadata as-is and skip.
+    return
+  }
+  const pattern = `/${workspaceGitConfig}`
+  mkdirSync(dirname(exclude), { recursive: true })
+  const current = readFileSync(exclude, { encoding: "utf8", flag: "a+" })
+  if (current.split(/\r?\n/).includes(pattern)) return
+  appendFileSync(exclude, `${current && !current.endsWith("\n") ? "\n" : ""}${pattern}\n`)
+}
+
+export type GitIdentity = { name: string; email: string }
+export type GitHubTurnFiles = { credentials?: string; gitConfig?: string; gitDefaults?: SessionGitDefaults }
 
 export function hasGitHubCredentials(env: Record<string, string>): boolean {
   return Boolean(env[scopedTokensKey] || env.GITHUB_TOKEN || env.GH_TOKEN)
@@ -16,27 +45,113 @@ export function withoutGitHubCredentials<T extends NodeJS.ProcessEnv>(baseEnv: T
   delete env.GH_TOKEN
   delete env[scopedTokensKey]
   delete env[scopedFileKey]
+  delete env[identityKey]
   return env
 }
 
-function configureCredentialHelper(env: NodeJS.ProcessEnv, command: string, useHttpPath: boolean): void {
-  env.GIT_TERMINAL_PROMPT = "0"
+export function gitIdentity(turnEnv: Record<string, string | undefined>): GitIdentity | undefined {
+  const raw = turnEnv[identityKey]
+  if (!raw) return
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    return
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return
+  const { name, email } = parsed as Record<string, unknown>
+  if (typeof name !== "string" || typeof email !== "string") return
+  if (name !== name.trim() || !name || name.length > 255 || /[<>\p{Cc}]/u.test(name)) return
+  if (email.length > 320 || !/^[A-Za-z0-9._+\[\]-]+@[A-Za-z0-9.-]+$/.test(email)) return
+  return { name, email }
+}
+
+function configValue(value: string): string {
+  return `"${value.replace(/\\/g, "\\\\").replace(/"/g, "\\\"")}"`
+}
+
+function inheritedGitConfig(inheritedEnv: NodeJS.ProcessEnv): string {
+  const { GIT_CONFIG_GLOBAL, XDG_CONFIG_HOME, HOME } = inheritedEnv
+  const inherited = GIT_CONFIG_GLOBAL ? [GIT_CONFIG_GLOBAL] : [
+    ...(XDG_CONFIG_HOME ? [join(XDG_CONFIG_HOME, "git", "config")] : HOME ? [join(HOME, ".config", "git", "config")] : []),
+    ...(HOME ? [join(HOME, ".gitconfig")] : []),
+  ]
+  const includes = inherited.filter(path => !/[\p{Cc}]/u.test(path))
+  const lines = includes.length ? ["[include]", ...includes.map(path => `\tpath = ${configValue(path)}`)] : []
+  return lines.join("\n") + "\n"
+}
+
+function gitIdentityConfig(identity: GitIdentity): string {
+  return ["user", "author", "committer"].map(section =>
+    `[${section}]\n\tname = ${configValue(identity.name)}\n\temail = ${configValue(identity.email)}\n`).join("")
+}
+
+/**
+ * The grant is included at command scope; the workspace-global file stays
+ * writable and is the only file checkpointed.
+ */
+class SessionGitDefaults {
+  private readonly dir = mkdtempSync(join(tmpdir(), "moyai-git-"))
+  private readonly defaultsConfig = join(this.dir, "gitconfig")
+  private readonly identityConfig = join(this.dir, "identity")
+
+  constructor(private readonly workspaceRoot: string) {}
+
+  environment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+    excludeWorkspaceGitConfig(this.workspaceRoot)
+    const noSystem = env.GIT_CONFIG_NOSYSTEM
+    const system = noSystem && !/^(?:false|no|off|0)$/i.test(noSystem) ? undefined : env.GIT_CONFIG_SYSTEM || "/etc/gitconfig"
+    const inheritedConfig = (system && !/[\p{Cc}]/u.test(system) ? `[include]\n\tpath = ${configValue(system)}\n` : "") +
+      inheritedGitConfig(env)
+    writeFileSync(this.defaultsConfig, inheritedConfig, { mode: 0o600 })
+    this.end()
+    delete env.GIT_CONFIG_NOSYSTEM
+    env.GIT_CONFIG_SYSTEM = this.defaultsConfig
+    env.GIT_CONFIG_GLOBAL = join(this.workspaceRoot, workspaceGitConfig)
+    appendGitConfig(env, [["include.path", this.identityConfig]])
+    return env
+  }
+
+  begin(turnEnv: Record<string, string>): void {
+    excludeWorkspaceGitConfig(this.workspaceRoot)
+    const identity = gitIdentity(turnEnv)
+    if (identity) writeFileSync(this.identityConfig, gitIdentityConfig(identity), { mode: 0o600 })
+    else this.end()
+  }
+
+  end(): void {
+    rmSync(this.identityConfig, { force: true })
+  }
+
+  close(): void {
+    rmSync(this.dir, { recursive: true, force: true })
+  }
+}
+
+function appendGitConfig(env: NodeJS.ProcessEnv, entries: Array<[string, string]>): void {
   const count = Number(env.GIT_CONFIG_COUNT || "0")
   if (!Number.isSafeInteger(count) || count < 0 || count > 1000) {
     throw new Error("Invalid runtime Git configuration count")
   }
+  for (const [i, [key, value]] of entries.entries()) {
+    env[`GIT_CONFIG_KEY_${count + i}`] = key
+    env[`GIT_CONFIG_VALUE_${count + i}`] = value
+  }
+  env.GIT_CONFIG_COUNT = String(count + entries.length)
+}
+
+function configureCredentialHelper(env: NodeJS.ProcessEnv, command: string, useHttpPath: boolean): void {
+  env.GIT_TERMINAL_PROMPT = "0"
   // Reset credential helpers for this host so a configured credential-store
   // helper cannot persist the installation token after a successful clone.
-  env[`GIT_CONFIG_KEY_${count}`] = "credential.https://github.com.helper"
-  env[`GIT_CONFIG_VALUE_${count}`] = ""
-  env[`GIT_CONFIG_KEY_${count + 1}`] = "credential.https://github.com.helper"
-  env[`GIT_CONFIG_VALUE_${count + 1}`] = command
-  env.GIT_CONFIG_COUNT = String(count + 2)
+  const entries: Array<[string, string]> = [
+    ["credential.https://github.com.helper", ""],
+    ["credential.https://github.com.helper", command],
+  ]
   if (useHttpPath) {
-    env[`GIT_CONFIG_KEY_${count + 2}`] = "credential.https://github.com.useHttpPath"
-    env[`GIT_CONFIG_VALUE_${count + 2}`] = "true"
-    env.GIT_CONFIG_COUNT = String(count + 3)
+    entries.push(["credential.https://github.com.useHttpPath", "true"])
   }
+  appendGitConfig(env, entries)
 }
 
 export function scopedGitHubTokens(serialized?: string): string[] {
@@ -54,17 +169,30 @@ export function scopedGitHubTokens(serialized?: string): string[] {
 
 export async function withGitHubCredentialFile<T>(
   turnEnv: Record<string, string>,
-  run: (file?: string) => Promise<T>,
+  run: (files?: GitHubTurnFiles) => Promise<T>,
+  workspaceRoot?: string,
 ): Promise<T> {
   const scoped = turnEnv[scopedTokensKey]
-  if (!scoped) return run()
-  if (scopedGitHubTokens(scoped).length === 0) throw new Error("Invalid GitHub installation credentials")
+  const identity = gitIdentity(turnEnv)
+  if (!scoped && !identity && workspaceRoot === undefined) return run()
+  if (scoped && scopedGitHubTokens(scoped).length === 0) throw new Error("Invalid GitHub installation credentials")
   const dir = await mkdtemp(join(tmpdir(), "moyai-github-"))
+  const defaults = workspaceRoot !== undefined ? new SessionGitDefaults(workspaceRoot) : undefined
   try {
-    const file = join(dir, "credentials.json")
-    await writeFile(file, scoped, { mode: 0o600 })
-    return await run(file)
+    const files: GitHubTurnFiles = {}
+    if (scoped) {
+      files.credentials = join(dir, "credentials.json")
+      await writeFile(files.credentials, scoped, { mode: 0o600 })
+    }
+    if (defaults) {
+      files.gitDefaults = defaults
+    } else if (identity) {
+      files.gitConfig = join(dir, "gitconfig")
+      await writeFile(files.gitConfig, gitIdentityConfig(identity), { mode: 0o600 })
+    }
+    return await run(files)
   } finally {
+    defaults?.close()
     await rm(dir, { recursive: true, force: true })
   }
 }
@@ -76,20 +204,25 @@ export async function withGitHubCredentialFile<T>(
 export function withGitHubCredentials(
   baseEnv: NodeJS.ProcessEnv,
   turnEnv: Record<string, string>,
-  scopedFile?: string,
+  files?: GitHubTurnFiles,
 ): NodeJS.ProcessEnv {
   const env = withoutGitHubCredentials(baseEnv)
+  if (files?.gitConfig) appendGitConfig(env, [["include.path", files.gitConfig]])
+  if (files?.gitDefaults) {
+    files.gitDefaults.environment(env)
+    files.gitDefaults.begin(turnEnv)
+  }
   const scoped = turnEnv[scopedTokensKey]
   const token = scoped ? "" : turnEnv.GITHUB_TOKEN || turnEnv.GH_TOKEN
   // A recycled runner must not inherit credentials from its own environment.
   if (!token && !scoped) return env
   const scopedTokens = scopedGitHubTokens(scoped)
-  if (scoped && (!scopedFile || scopedTokens.length === 0)) throw new Error("Invalid GitHub installation credentials")
+  if (scoped && (!files?.credentials || scopedTokens.length === 0)) throw new Error("Invalid GitHub installation credentials")
   if ([token, ...scopedTokens].some(value => typeof value !== "string" || /[\r\n]/.test(value))) {
     throw new Error("Invalid GitHub installation credential")
   }
 
-  if (scopedFile) env[scopedFileKey] = scopedFile
+  if (files?.credentials) env[scopedFileKey] = files.credentials
   const cliToken = token || (scopedTokens.length === 1 ? scopedTokens[0] : undefined)
   if (cliToken) env.GITHUB_TOKEN = env.GH_TOKEN = cliToken
   const helper = scoped ? `!f() { if [ "$1" = get ]; then node -e '
@@ -109,11 +242,17 @@ export class GitHubCredentialLease {
   private readonly dir = mkdtempSync(join(tmpdir(), "moyai-github-"))
   private readonly file = join(this.dir, "credentials.json")
   private readonly hosts = join(this.dir, "hosts.yml")
+  private readonly defaults: SessionGitDefaults
+
+  constructor(workspaceRoot: string) {
+    this.defaults = new SessionGitDefaults(workspaceRoot)
+  }
 
   environment(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
     const env = withoutGitHubCredentials(baseEnv)
     env[scopedFileKey] = this.file
     env.GH_CONFIG_DIR = this.dir
+    this.defaults.environment(env)
     configureCredentialHelper(env, `!f() { if [ "$1" = get ]; then node -e '
       const input = require("node:fs").readFileSync(0, "utf8");
       const path = input.match(/^path=(.*)$/m)?.[1]?.replace(/[.]git$/i, "").toLowerCase();
@@ -140,14 +279,18 @@ export class GitHubCredentialLease {
       writeFileSync(this.hosts, JSON.stringify({ "github.com": { user: "x-access-token", oauth_token: cli, git_protocol: "https" } }),
         { mode: 0o600, flag: "wx" })
     }
+    // Apply the identity only once the turn's credential grant succeeds.
+    this.defaults.begin(turnEnv)
   }
 
   end(): void {
     rmSync(this.file, { force: true })
     rmSync(this.hosts, { force: true })
+    this.defaults.end()
   }
 
   close(): void {
     rmSync(this.dir, { recursive: true, force: true })
+    this.defaults.close()
   }
 }

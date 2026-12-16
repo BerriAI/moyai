@@ -4,7 +4,7 @@ import { slackBotScopes, slackInstallScopes, type Session, type SlackProfileLink
 import { slackifyMarkdown } from "slackify-markdown"
 import { SlackNotices } from "./notices.js"
 import { SlackInbox, type Admission, type SlackRequest } from "./inbox.js"
-import { parseSlackCommand, SlackSessionCommands, type SlackWorkspaceSessions } from "./commands.js"
+import { parseSlackCommand, SlackSessionCommands, type SlackModelCatalog, type SlackWorkspaceSessions } from "./commands.js"
 import { SlackSteering } from "./steering.js"
 import { checkMembership, replyPage, slackFiles, SlackThreadEvents, slackThreadContext, type SlackThread } from "./thread.js"
 import type { AuthUser } from "../auth/auth.js"
@@ -219,7 +219,9 @@ export function formatSlackReply(text: string, link?: string) {
   } catch {
     // An unparseable link must not prevent delivery of the reply.
   }
-  return link ? `${formatted} ${link}` : formatted
+  if (!link) return formatted
+  const body = formatted.trimEnd()
+  return body ? `${body}${body.includes("\n") ? "\n" : " "}${link}` : link
 }
 
 export async function deliverSlackReply(botToken: string, target: SlackTarget, text: string, link?: string): Promise<string | void> {
@@ -339,6 +341,7 @@ export class SlackWorkspace {
     private readonly deliverEphemeral = deliverEphemeralReply,
     private readonly setStatus = setSlackThreadStatus,
     isActive?: (directoryId: string) => Promise<boolean>,
+    listModels?: SlackModelCatalog,
   ) {
     this.sessionSecret = config.sessionSecret
     this.providedApp = config.slackApp
@@ -349,9 +352,9 @@ export class SlackWorkspace {
     this.messages = new WorkspaceMessages({ id: "slack", name: "Slack" }, store, config, sessions, login, isActive)
     this.threads = new SlackThreadEvents(store, this.box, this.messages)
     this.notices = new SlackNotices(store, this.box, this, this.notifyRequester.bind(this))
-    const commands = new SlackSessionCommands(store, this.messages, this.threads, sessions, id => this.sessionLink(id))
+    const commands = new SlackSessionCommands(store, this.messages, this.threads, sessions, id => this.sessionLink(id), listModels)
     this.steering = new SlackSteering(store, this.box, this.messages, this.threads,
-      installation => this.botClient(installation), (request, sender) => commands.run(request, sender))
+      installation => this.botClient(installation), commands)
     this.inbox = new SlackInbox(store, this.box, this.abort.signal, async (request, admission) => {
       const settings = await this.current()
       if (settings?.botToken && settings.installation === request.installation) {
@@ -864,7 +867,10 @@ export class SlackWorkspace {
       conversation: { id: conversationId },
       signal: this.abort.signal,
       followUpOnly: isChannelReply,
-      progress: activity?.update,
+      progress: activity && ((phase, detail) => {
+        activity.update(phase, detail)
+        if (phase === "queued" && isMention && admission?.linkId) activity.start()
+      }),
       isCurrentInstallation: async () => {
         const current = await this.current()
         return Boolean(current?.botToken && current.installation === settings.installation
