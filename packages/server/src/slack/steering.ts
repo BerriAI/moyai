@@ -164,7 +164,7 @@ export class SlackSteering {
         installation, owner.senderId, owner.account.userId, `${channel}:${threadTs}`,
       )
       if (!session) return "Start a session in this thread first."
-      return this.sessionCommands.recordFeedback(session, command.expectations, sender.senderId)
+      return this.sessionCommands.recordFeedback(session, command.expectations, request)
     }
     if (command || chatCommand) {
       return steers ? "Only the session owner can change who can steer."

@@ -1377,8 +1377,14 @@ export class PostgresStore implements Store {
   }
 
   async recordSessionFeedback(feedback: SessionFeedback): Promise<SessionFeedback> {
-    await this.db.insert(sessionFeedbackTable).values({ ...feedback, createdAt: new Date(feedback.createdAt) })
-    return feedback
+    const [inserted] = await this.db.insert(sessionFeedbackTable)
+      .values({ ...feedback, createdAt: new Date(feedback.createdAt) })
+      .onConflictDoNothing({ target: sessionFeedbackTable.id })
+      .returning({ id: sessionFeedbackTable.id })
+    if (inserted) return feedback
+    const existing = await this.getSessionFeedback(feedback.id)
+    if (!existing) throw new Error("Feedback record disappeared after insert")
+    return existing
   }
 
   async listSessionFeedback(): Promise<SessionFeedbackSummary[]> {
@@ -2214,6 +2220,8 @@ export class MemoryStore implements Store {
   private feedback = new Map<string, SessionFeedback>()
 
   async recordSessionFeedback(feedback: SessionFeedback): Promise<SessionFeedback> {
+    const existing = this.feedback.get(feedback.id)
+    if (existing) return { ...existing }
     this.feedback.set(feedback.id, { ...feedback })
     return { ...feedback }
   }

@@ -41,8 +41,9 @@ export function summarizeFeedback({ trajectory: _trajectory, ...summary }: Sessi
 }
 
 export function feedbackCommand(prompt: string): string | undefined {
-  const match = /^\/feedback(?:\s+([\s\S]+))?$/.exec(prompt.trim())
-  return match ? stripFeedbackQuotes(match[1] ?? "") : undefined
+  const trimmed = prompt.trim()
+  const [command] = trimmed.split(/\s/, 1)
+  return command === "/feedback" ? stripFeedbackQuotes(trimmed.slice(command.length)) : undefined
 }
 
 export function stripFeedbackQuotes(text: string): string {

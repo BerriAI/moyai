@@ -3064,3 +3064,16 @@ test("feedback reports identify a thread owner's expired sign-in to a linked tea
   assert.match((await send(reply("1701.101", "/feedback expected a fix", "U3")))!, /owner needs to reconnect/)
   assert.deepEqual(await store.listSessionFeedback(), [])
 })
+
+test("retrying a Slack feedback delivery preserves the original snapshot and status", async t => {
+  const { send, reply, store } = await sharedThread(t)
+  const report = reply("1701.101", "/feedback expected a fix", "U3")
+  await send(report)
+  const [first] = await store.listSessionFeedback()
+  await store.updateSessionFeedback(first.id, { status: "triaged" })
+  await store.appendEvent(first.sessionId, null, "user_message", { text: "later" })
+  await send(report)
+  assert.deepEqual(await store.listSessionFeedback(), [{ ...first, status: "triaged" }])
+  await send(reply("1701.102", "/feedback expected a fix", "U3"))
+  assert.equal((await store.listSessionFeedback()).length, 2)
+})

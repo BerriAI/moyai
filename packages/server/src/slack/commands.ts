@@ -223,7 +223,7 @@ export class SlackSessionCommands {
     const { installation, threadTs } = request
     let { command } = request
     if (command?.action === "feedback") {
-      return session ? this.recordFeedback(session, command.expectations, sender.senderId)
+      return session ? this.recordFeedback(session, command.expectations, request)
         : "Start a session in this thread first."
     }
     if (command && command.action !== "model" && command.action !== "agent" && command.action !== "profile") {
@@ -288,10 +288,12 @@ export class SlackSessionCommands {
   }
 
   /** Files a /feedback report for this thread's session. Any linked sender in the thread may report. */
-  async recordFeedback(session: Session, expectations: string, reporter: string) {
+  async recordFeedback(session: Session, expectations: string, request: SlackRequest) {
     const trimmed = expectations.trim().slice(0, FEEDBACK_EXPECTATIONS_MAX)
     if (!trimmed) return FEEDBACK_USAGE
-    await captureSessionFeedback(this.store, session, { expectations: trimmed, reporter, surface: "slack" })
+    await captureSessionFeedback(this.store, session, {
+      expectations: trimmed, reporter: request.userId, surface: "slack",
+    }, `${request.installation}:${request.message.id}`)
     return FEEDBACK_ACK
   }
 

@@ -469,7 +469,7 @@ function FeedbackSettings() {
         <thead><tr><th>Session</th><th>What was expected</th><th>Reported by</th><th>When</th><th>Status</th><th><span className="sr-only">Export</span></th></tr></thead>
         <tbody>{rows.map(row => <tr key={row.id}>
           <td><div className="settings-person"><span>
-            <strong><a href={`/sessions/${encodeURIComponent(row.sessionId)}`}>{row.sessionTitle || row.sessionId}</a></strong>
+            <strong>{row.sessionTitle || row.sessionId}</strong>
             <small>via {row.surface === "slack" ? "Slack" : "web"} · {row.snapshotSeq} events</small>
           </span></div></td>
           <td className="settings-feedback-cell" title={row.expectations}>
