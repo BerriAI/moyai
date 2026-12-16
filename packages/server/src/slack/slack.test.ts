@@ -2258,6 +2258,26 @@ test("only the owner can grant steering, and a grant never transfers the session
   assert.equal(starts.length, 2)
 })
 
+test("a teammate turn accepted before the default changed keeps its thread grant", async t => {
+  const { workspace, installation, send, reply, starts, store } = await sharedThread(t)
+  const key = `slack:sender:${installation}:U2`
+  const box = new SecretBox(config.sessionSecret)
+  const original = await store.getGatewayGrant(key)
+  // Simulate the previous owner-only default without changing the policy ID.
+  await store.updateGatewayGrant(key, async raw =>
+    box.seal(key, { ...box.open<object>(key, raw), allowOrganization: false }))
+  assert.match((await send(reply("1700.102", "allow <@U3>", "U2")))!, /can now steer/)
+  await send(reply("1700.103", "continue"))
+  const source = starts[1].message!.source
+  const session = (await store.getSession(starts[0].sessionId))!
+  const authorized = () => workspace.steering.authorized(installation, "T1", session, source)
+  assert.equal(await authorized(), true)
+  await store.updateGatewayGrant(key, async () => original)
+  assert.equal(await authorized(), true)
+  await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
+  assert.equal(await authorized(), false)
+})
+
 for (const method of ["DM code", "profile link"]) test(`Only me survives reconnecting the same owner by ${method}`, async t => {
   const { workspace, installation, send, reply, starts, signIn, store, teammate } = await sharedThread(t)
   const { messages } = workspace
