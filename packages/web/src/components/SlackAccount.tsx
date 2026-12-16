@@ -61,9 +61,9 @@ function SlackAccount({ bot, workspace, initiallyLinked, initialChannelTools, in
     setError("")
     try {
       const enabled = Boolean(allowToolChoice && form.has("allowTools"))
-      await api.linkSlack(String(form.get("code")), enabled)
+      const { allowOrganization } = await api.linkSlack(String(form.get("code")), enabled)
       setChannelTools(enabled)
-      setOrganization(false)
+      setOrganization(allowOrganization)
       setOpen(false)
       setLinked(true)
     } catch (err) { setError(errorMessage(err)) }

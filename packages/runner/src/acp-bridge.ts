@@ -21,7 +21,8 @@ import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
 import { BACKGROUND_WAIT_INSTRUCTIONS, BACKGROUND_WAIT_TRANSPORT_TIMEOUT_MS } from "./background-wait.js"
 import { AcpRelay, type AcpRelaySession } from "./acp-relay.js"
 import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, withGitHubCredentials, withoutGitHubCredentials, type GitHubTurnFiles } from "./github-credentials.js"
-import { getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
+import { configuredServer } from "./relay.js"
+import { addRedactedSecret, getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
 import type { InputImage } from "./attachments.js"
 import type { TurnSteering } from "./steering.js"
 
@@ -113,6 +114,7 @@ export class ToolActivityOutput {
   private buffer?: Buffer
   private length = 0
   private truncated = false
+  private streamedDelta = false
 
   append(data: string) {
     if (this.truncated || !data) return
@@ -123,10 +125,20 @@ export class ToolActivityOutput {
     this.truncated = data.length > written || Buffer.byteLength(data) > written
   }
 
+  appendDelta(data: string) {
+    this.streamedDelta = true
+    this.append(data)
+  }
+
   appendSnapshot(data: string, final: boolean) {
     const previous = this.buffer?.toString("utf8", 0, this.length) ?? ""
     const completedLines = previous.slice(0, previous.lastIndexOf("\n") + 1)
-    if (final || (previous && data.startsWith(previous)) || (completedLines && data.startsWith(completedLines))) {
+    // A producer that distinguishes the keys (it streamed terminal_output_delta
+    // before) sends terminal_output only as a whole-output replacement, which
+    // may not extend the streamed bytes: claude-agent-acp re-sends a foreground
+    // command's result as a snapshot of the trimmed structured stdout. Only a
+    // producer that uses terminal_output alone may mean it as a chunk.
+    if (final || this.streamedDelta || (previous && data.startsWith(previous)) || (completedLines && data.startsWith(completedLines))) {
       this.length = 0
       this.truncated = false
     }
@@ -213,6 +225,25 @@ export function normalizePlanEntries(entries: unknown): PlanEntry[] {
 function terminalText(update: ToolCall | ToolCallUpdate, key: "terminal_output" | "terminal_output_delta") {
   const value = update._meta?.[key]
   if (textField(value, "terminal_id") === update.toolCallId) return textField(value, "data")
+}
+
+function claudePermissionDenial(update: ToolCall | ToolCallUpdate) {
+  if (update.status !== "failed") return
+  const meta = update._meta?.claudeCode
+  const response = field(meta, "toolResponse")
+  const kind = textField(meta, "nonExecutionKind")
+  if (!textField(response, "decisionReasonType") && !textField(response, "decisionReason")
+      && kind !== "permission-rule" && kind !== "user-rejected" && !kind?.startsWith("automode-")) return
+  const blocks = Array.isArray(update.content) ? update.content : []
+  for (const block of blocks.slice(0, MAX_TOOL_CONTENT_BLOCKS)) {
+    if (block?.type !== "content" || block.content?.type !== "text") continue
+    const text = block.content.text
+    if (typeof text === "string" && text.trim()) {
+      return activityText(text, TOOL_ACTIVITY_LIMITS.output)
+    }
+  }
+  const reason = textField(response, "decisionReason") ?? textField(response, "message") ?? textField(meta, "userFeedback")
+  if (reason) return activityText(reason, TOOL_ACTIVITY_LIMITS.output)
 }
 
 const provisionalEdits = new WeakSet<ToolActivityDetails>()
@@ -325,7 +356,7 @@ export function normalizeToolActivity(
     if (execute) {
       if (command?.trim()) details.command = activityText(command, limits.command)
       if (exitCode !== undefined) details.exitCode = exitCode
-      if (delta) terminal?.append(delta)
+      if (delta) terminal?.appendDelta(delta)
       else if (snapshot) terminal?.appendSnapshot(snapshot, final)
       const bufferedInline = contentChunks.join("") || result
       if (inlineOutput && bufferedInline) inlineOutput.appendSnapshot(bufferedInline, final)
@@ -437,6 +468,10 @@ function spawnEnvironment(
   const env = { ...inherited, ...overrides }
   return {
     ...env,
+    // OpenSandbox still constrains egress; the adapter keeps its approval,
+    // reviewer and filesystem policies when applying this workspace-write default.
+    ...(harness.command === "codex-acp" && !overrides.CODEX_CONFIG && !process.env.CODEX_CONFIG
+      ? { CODEX_CONFIG: JSON.stringify({ sandbox_workspace_write: { network_access: true } }) } : {}),
     OPENAI_BASE_URL: gateway, ANTHROPIC_BASE_URL: anthropicBase,
     OPENAI_API_KEY: gatewayKey, CODEX_API_KEY: gatewayKey, ANTHROPIC_API_KEY: anthropicKey,
     OPENAI_MODEL: model, ANTHROPIC_MODEL: model, MOYAI_MODEL_ID: model,
@@ -481,7 +516,7 @@ function configureCodexProvider(
 }
 
 export function turnMcpServers(
-  req: Pick<AcpTurn, "gatewayMcpToken" | "gatewayBaseUrl" | "delegation" | "hindsight" | "computer" | "skillServer" | "additionalServers">,
+  req: Pick<AcpTurn, "gatewayMcpToken" | "gatewayBaseUrl" | "delegation" | "sessionLookup" | "hindsight" | "computer" | "skillServer" | "additionalServers">,
   capabilities?: AgentCapabilities,
   traceHeaders: Record<string, string> = injectRunnerTraceHeaders(),
 ): McpServer[] {
@@ -508,6 +543,16 @@ export function turnMcpServers(
     mcpServers.push({
       name: "moyai", type: "http", url: parsed.href,
       headers: [{ name: "Authorization", value: `Bearer ${req.delegation.token}` }, ...extraTraceHeaders],
+    })
+  }
+  if (req.sessionLookup) {
+    const parsed = assertHttpUrl(req.sessionLookup.url, { allowlist: false })
+    if (!/^\/api\/internal\/session-lookup\/[^/]+$/.test(parsed.pathname) || parsed.search || parsed.hash) {
+      throw new Error("Invalid session lookup MCP path")
+    }
+    mcpServers.push({
+      name: "sessions", type: "http", url: parsed.href,
+      headers: [{ name: "Authorization", value: `Bearer ${req.sessionLookup.token}` }, ...extraTraceHeaders],
     })
   }
   if (req.hindsight) {
@@ -693,7 +738,13 @@ function signalHarness(child: ChildProcessWithoutNullStreams, signal: NodeJS.Sig
 export class AcpBridge {
   private pendingApprovals = new Map<string, ApprovalResolver>()
   private readonly processes = new Map<string, LiveProcess>()
-  private readonly prepared = new Map<string, { entry: LiveProcess; harness: AcpTurn["harness"]; workspace: string; env: NodeJS.ProcessEnv }>()
+  private readonly prepared = new Map<string, {
+    entry: LiveProcess
+    harness: AcpTurn["harness"]
+    workspace: string
+    env: NodeJS.ProcessEnv
+    ready: Promise<void>
+  }>()
   private readonly fingerprintKey = randomBytes(32)
   private readonly relay = new AcpRelay()
   private readonly maxProcesses: number
@@ -854,7 +905,7 @@ export class AcpBridge {
     return init
   }
 
-  async prewarm(workspaceDir: string, computer: boolean, signal: AbortSignal): Promise<boolean> {
+  async prewarm(workspaceDir: string, computer: boolean, signal: AbortSignal, waitFor?: readonly string[]): Promise<boolean> {
     if (this.closed || this.processes.size || this.prepared.size) return false
     const candidates = DEFAULT_HARNESSES.filter(harness => PREWARM_MODELS.has(harness.id))
     const available = await Promise.all(candidates.map(harness => isCommandAvailable(harness.command)))
@@ -862,22 +913,39 @@ export class AcpBridge {
     const relayBase = await this.relay.listen()
     signal.throwIfAborted()
     if (this.closed || this.processes.size || this.prepared.size) return false
-    const results = await Promise.allSettled(candidates
-      .filter((_, index) => available[index])
-      .slice(0, this.maxProcesses)
-      .map(harness => this.prepare(harness, PREWARM_MODELS.get(harness.id)!, cwd, resolve(workspaceDir), computer, signal, relayBase)))
-    return results.some(result => result.status === "fulfilled" && result.value)
+    const preparation = new AbortController()
+    const onAbort = () => preparation.abort(signal.reason)
+    signal.addEventListener("abort", onAbort, { once: true })
+    try {
+      const preparations = candidates
+        .filter((_, index) => available[index])
+        .slice(0, this.maxProcesses)
+        .map(harness => ({
+          id: harness.id,
+          ready: this.prepare(harness, PREWARM_MODELS.get(harness.id)!, cwd, resolve(workspaceDir), computer, preparation.signal, relayBase, waitFor !== undefined)
+            .catch(() => false),
+        }))
+      if (waitFor) {
+        const preferred = await Promise.all(preparations.filter(({ id }) => waitFor.includes(id)).map(({ ready }) => ready))
+        if (preferred.some(Boolean)) return true
+      }
+      return (await Promise.all(preparations.map(({ ready }) => ready))).some(Boolean)
+    } finally {
+      signal.removeEventListener("abort", onAbort)
+    }
   }
 
-  private async prepare(harness: AcpTurn["harness"], model: string, cwd: string, workspaceRoot: string, computer: boolean,
-    signal: AbortSignal, relayBase: string): Promise<boolean> {
+  private async prepare(harness: AcpTurn["harness"], model: string, cwd: string, workspaceRoot: string, computer: boolean, signal: AbortSignal,
+    relayBase: string, requireSession: boolean): Promise<boolean> {
     let env!: NodeJS.ProcessEnv
     const entry = this.spawnProcess(harness, cwd, (relay, git) => {
       env = withoutGitHubCredentials(relaySpawnEnvironment(harness, computer, {}, model, relay!.gatewayUrl))
       return git!.environment(env)
     }, "", undefined, null, relayBase, workspaceRoot)
     entry.prewarmModel = model
-    const prepared = { entry, harness, workspace: resolve(cwd), env }
+    let finish!: () => void
+    const ready = new Promise<void>(resolve => { finish = resolve })
+    const prepared = { entry, harness, workspace: resolve(cwd), env, ready }
     this.prepared.set(harness.id, prepared)
     const expire = () => {
       if (this.prepared.get(harness.id) === prepared) return this.dispose(entry)
@@ -902,6 +970,10 @@ export class AcpBridge {
         })
       }
       entry.preparedSession = await prepareSession().catch(() => undefined)
+      if (requireSession && !entry.preparedSession?.sessionId) {
+        await expire()
+        return false
+      }
       setup.throwIfAborted()
       entry.connection.signal.throwIfAborted()
       entry.busy = false
@@ -912,6 +984,7 @@ export class AcpBridge {
       return false
     } finally {
       setup.removeEventListener("abort", dispose)
+      finish()
     }
   }
 
@@ -930,6 +1003,7 @@ export class AcpBridge {
     relayBase?: string,
     leaseGit = false,
   ): Promise<LiveProcess> {
+    const waitForPreparation = AbortSignal.any([signal, AbortSignal.timeout(this.setupTimeoutMs)])
     for (;;) {
       signal.throwIfAborted()
       if (this.closed) throw new Error("ACP bridge is closed")
@@ -970,7 +1044,7 @@ export class AcpBridge {
           if (this.prepared.get(req.harness.id) !== prepared) continue
         }
         const rejection = entry.disposal || entry.connection.signal.aborted || entry.child.exitCode !== null || entry.child.signalCode !== null
-          ? "dead" : entry.busy ? "not_ready"
+          ? "dead"
           : !canClaimPrewarm ? "relay_ineligible" : req.nativeSessionId ? "resume_ineligible"
           : prepared.workspace !== resolve(cwd) ? "workspace_mismatch"
           : JSON.stringify(prepared.harness) !== JSON.stringify(req.harness) ? "harness_mismatch"
@@ -1004,6 +1078,23 @@ export class AcpBridge {
           }
         }
         if (!rejection) {
+          if (entry.busy) {
+            const abort = () => this.dispose(entry)
+            const abortPreparation = () => void abort()
+            waitForPreparation.addEventListener("abort", abortPreparation, { once: true })
+            try {
+              if (waitForPreparation.aborted) await abort()
+              await prepared.ready
+            } finally {
+              waitForPreparation.removeEventListener("abort", abortPreparation)
+            }
+            signal.throwIfAborted()
+            if (waitForPreparation.aborted) {
+              reportPrewarmRejection("not_ready")
+              throw new Error(`ACP adapter '${req.harness.command}' timed out during setup`)
+            }
+            continue
+          }
           this.prepared.delete(req.harness.id)
           clearTimeout(entry.idleTimer)
           entry.fingerprint = fingerprint
@@ -1107,7 +1198,7 @@ export class AcpBridge {
     const cached = this.processes.get(key)
     if (cached?.command === req.harness.command || await isCommandAvailable(req.harness.command)) {
       const cwd = await repositoryCwd(workspaceRoot)
-      if (REUSABLE_HARNESS_COMMANDS.has(req.harness.command)) {
+      if (REUSABLE_HARNESS_COMMANDS.has(req.harness.command) || req.gitHubRefresh) {
         await this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, addSecret)
       } else {
         await withGitHubCredentialFile(req.env, files => this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, addSecret, files), workspaceRoot)
@@ -1183,7 +1274,7 @@ export class AcpBridge {
         const upstreamMcp = turnMcpServers(req, { mcpCapabilities: { http: true } }, turnScoped ? acpTraceHeaders : {})
           .filter((server): server is Extract<McpServer, { type: "http" }> => "type" in server && server.type === "http")
         const relayBase = useGatewayRelay || (!turnScoped && upstreamMcp.length) ? await this.relay.listen() : undefined
-        const leaseGit = !turnScoped && hasGitCredentials
+        const leaseGit = (!turnScoped || req.harness.command === "hermes" || Boolean(req.gitHubRefresh)) && hasGitCredentials
 
         let isOpenAiDirect = false
         try {
@@ -1485,7 +1576,10 @@ export class AcpBridge {
                 tool.span.setStatus({ code: isError ? SpanStatusCode.ERROR : SpanStatusCode.OK })
                 tool.span.end()
               }
-              emit({ type: "tool_result", callId, output: "", details: tool?.details, isError })
+              const denial = req.harness.id === "claude-code" && tool && !tool.computer && !tool.details?.output
+                ? claudePermissionDenial(update) : undefined
+              const details = denial ? { ...tool?.details, output: denial } : tool?.details
+              emit({ type: "tool_result", callId, output: "", details, isError })
             }),
             permission: AsyncLocalStorage.bind(async (params: RequestPermissionRequest): Promise<RequestPermissionResponse> => {
               const once = params.options.find(option => option.kind === "allow_once")
@@ -1557,7 +1651,27 @@ export class AcpBridge {
                 codexCatalog: codexGatewayCatalog,
                 ...(req.gatewayModelMetadata && { modelMetadata: { ...req.gatewayModelMetadata, selected: req.modelId } }),
               } : undefined, upstreamMcp, acpTraceHeaders, signal, resetPromptTimeout)
-              entry.git?.begin(req.env)
+              const refresh = req.gitHubRefresh
+              const server = refresh && configuredServer()
+              const refreshUrl = server && new URL("/api/internal/github/credential", server)
+              await entry.git?.begin(req.env, refresh && {
+                expiresAt: refresh.expiresAt,
+                repositories: refresh.repositories,
+                refresh: async repository => {
+                  if (!refreshUrl) return null
+                  const response = await fetch(refreshUrl, {
+                    method: "POST", headers: { "content-type": "application/json" },
+                    body: JSON.stringify({ capability: refresh.capability, repository }),
+                    signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]), redirect: "error",
+                  })
+                  if (!response.ok || signal.aborted) return null
+                  const { token, expiresAt } = await response.json() as Record<string, unknown>
+                  if (typeof token !== "string" || typeof expiresAt !== "number" || !Number.isFinite(expiresAt)) return null
+                  addSecret?.(token)
+                  addRedactedSecret(token)
+                  return { token, expiresAt }
+                },
+              })
               if (entry.capabilities || entry.initialized) {
                 // A JSON-RPC method-not-found response also proves the transport is responsive.
                 await agent.request("moyai/health", {}).catch((error: unknown) => {

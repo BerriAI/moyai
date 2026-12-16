@@ -67,6 +67,10 @@ function waitMcp(workspace: string, signal: AbortSignal) {
       "working directory. Returns when the status file appears, " +
       "a literal pattern shows up in the log, or the bounded timeout lapses. Regular, non-hidden workspace files only.",
     inputSchema: WaitInput,
+    // Approval routers (Codex MCP Auto mode) treat an absent hint as writable
+    // and hold the call for review, which defeats an unattended wait. The tool
+    // only reads bounded, workspace-validated files, so the hint is truthful.
+    annotations: { readOnlyHint: true },
   }, async ({ status_file, log_file, pattern, timeout_seconds }, extra) => {
     const active = AbortSignal.any([signal, extra.signal])
     if (pattern && !log_file) return failure("Provide log_file with pattern.")

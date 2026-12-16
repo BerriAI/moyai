@@ -7,7 +7,7 @@ import { ErrorNotice, errorMessage } from "./ManagementUI"
 import { Transcript } from "./Transcript"
 import { SearchSelect } from "./SearchSelect"
 import { SessionStatus } from "./SessionStatus"
-import type { SessionTimeline } from "./sessionTimeline"
+import { lastUserPrompt, type SessionTimeline } from "./sessionTimeline"
 import { SessionGit } from "./SessionGit"
 import { SlackAccess } from "./SlackAccount"
 import type { PromptEditor } from "./PromptInput"
@@ -15,6 +15,8 @@ import { useComputer } from "./useComputer"
 import "./session.css"
 import "../home.css"
 import type { ModelItem, StreamState } from "../v2-api"
+import { acceptsSubmission, composerBlocked, composerControls, queueRefusalHint, reconcileQueueRefusal, submissionRefusal, submissionRefusalVisible, type QueueRefusal } from "./composerState"
+import { draftAwaitingModels } from "../modelSelection"
 import { HomeBots, useDelegateTask } from "./BotsPanel"
 import type { MessageDraft } from "./Mention"
 import { GitHubSessionAccess } from "./GitHubAccess"
@@ -28,9 +30,13 @@ interface SessionViewProps {
   approvals: Approval[]
   harnesses: HarnessEntry[]
   models: ModelItem[]
+  modelsLoading?: boolean
   selectedHarness: string
   selectedModel: string
   queued?: boolean
+  /** The active or queued run a refusal would be issued against, from activeOrQueuedRunId. */
+  activeRunId?: string | null
+  queuesFollowUps?: boolean
   streamState?: StreamState
   onReconnectStream?: () => void
   onSelectSession: (id: string) => void
@@ -57,9 +63,12 @@ export function SessionView({
   approvals,
   harnesses,
   models,
+  modelsLoading = false,
   selectedHarness,
   selectedModel,
   queued = false,
+  activeRunId = null,
+  queuesFollowUps,
   streamState = "open",
   onReconnectStream,
   onSelectSession,
@@ -82,19 +91,29 @@ export function SessionView({
   const prompt = draft.text
   const [submitting, setSubmitting] = React.useState(false)
   const [submissionError, setSubmissionError] = React.useState("")
+  /** The queue refusal from submissionRefusal, pinned to the run it described; visibility is derived each render. */
+  const [refusal, setRefusal] = React.useState<QueueRefusal | null>(null)
   const editor = React.useRef<PromptEditor>(null)
   const promptRef = React.useRef<HTMLTextAreaElement>(null)
+  // The transcript echoes sent messages with a delay, so remember the newest one locally too.
+  const sent = React.useRef<{ sessionId?: string; text: string }>(null)
+  const lastSent = (sent.current && sent.current.sessionId === session?.id ? sent.current.text : undefined)
+    ?? lastUserPrompt(timeline)
   const activeStatus = session?.status === "running" || session?.status === "allocating" || session?.status === "waiting_approval"
   const isQueued = Boolean(session && queued && !activeStatus && session.status !== "checkpointing")
   const running = activeStatus || isQueued
   const desktopBusy = computer.open || computer.state?.recording || computer.state?.controlled
   const [busy, setBusy] = React.useState(false)
-  const blocked = busy || submitting || session?.status === "checkpointing"
+  const flags = { running, busy, submitting, checkpointing: session?.status === "checkpointing", queuesFollowUps }
+  const blocked = composerBlocked(flags)
+  const controls = composerControls(prompt, flags)
+  const awaitingModels = draftAwaitingModels(Boolean(session), modelsLoading)
 
   async function perform(action: () => Promise<void>) {
     if (busy) return
     setBusy(true)
     setSubmissionError("")
+    setRefusal(null)
     try { await action() }
     catch (err) { setSubmissionError(errorMessage(err)) }
     finally { setBusy(false) }
@@ -115,9 +134,18 @@ export function SessionView({
   const submit = async (e?: React.FormEvent, background = false) => {
     e?.preventDefault()
     const trimmed = prompt.trim()
-    if (!trimmed || blocked || (running && !background)) return
+    if (awaitingModels) return
+    if (!acceptsSubmission(prompt, flags, background)) {
+      const reason = submissionRefusal(prompt, flags, background)
+      if (reason) {
+        setSubmissionError("")
+        setRefusal({ message: reason, runId: activeRunId })
+      }
+      return
+    }
     setSubmitting(true)
     setSubmissionError("")
+    setRefusal(null)
     try {
       if (background && session?.isBotChat && session.botId) {
         await delegate(session.botId, trimmed, session.id)
@@ -125,6 +153,7 @@ export function SessionView({
         const leading = prompt.length - prompt.trimStart().length
         await onSubmitPrompt(trimmed, draft.mentions.map(item => ({ ...item, start: item.start - leading })))
       }
+      sent.current = { sessionId: session?.id, text: trimmed }
       setDraft(current => current.text === prompt ? { text: "", mentions: [] } : current)
     } catch (error) {
       setSubmissionError(error instanceof Error ? error.message : "Could not send your message. Please try again.")
@@ -139,21 +168,31 @@ export function SessionView({
   const input = mentionsEnabled ? (
     <React.Suspense fallback={<textarea aria-label={label} placeholder={placeholder} disabled />}>
       <PromptInput ref={editor} value={prompt} placement={session ? "top" : "bottom"} onChange={setDraft} onSend={() => void submit()}
-        pendingSkill={pendingSkill} onInserted={onSkillInserted} label={label} placeholder={placeholder} />
+        pendingSkill={pendingSkill} onInserted={onSkillInserted} label={label} placeholder={placeholder} lastSent={lastSent} />
     </React.Suspense>
   ) : (
     <textarea ref={promptRef} aria-label={label} value={prompt} placeholder={placeholder} rows={session ? 1 : 4}
       onChange={e => setDraft({ text: e.target.value, mentions: [] })}
       onKeyDown={e => {
-        if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+        if (e.nativeEvent.isComposing) return
+        if (e.key === "Enter" && !e.shiftKey) {
           e.preventDefault()
           void submit()
+        } else if (e.key === "ArrowUp" && !prompt && lastSent && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+          // An empty composer recalls the last sent message, like a terminal.
+          e.preventDefault()
+          setDraft({ text: lastSent, mentions: [] })
         }
       }} />
   )
 
+  const currentRefusal = reconcileQueueRefusal(refusal, activeRunId, flags)
+  if (currentRefusal !== refusal) setRefusal(currentRefusal)
+  const shownRefusal = currentRefusal && submissionRefusalVisible(currentRefusal, activeRunId, flags) ? currentRefusal.message : ""
+  const hint = submissionError || shownRefusal ? null : queueRefusalHint(prompt, flags)
   const composer = <>
-    {submissionError && <ErrorNotice>{submissionError}</ErrorNotice>}
+    {(submissionError || shownRefusal) && <ErrorNotice>{submissionError || shownRefusal}</ErrorNotice>}
+    {hint && <p className="composer-hint" role="status">{hint}</p>}
     <form className="composer" onSubmit={submit}>
       {input}
       <div className="composer-actions">
@@ -175,13 +214,16 @@ export function SessionView({
           <SearchSelect compact label="Model" value={selectedModel} disabled={blocked}
             options={models.map(m => ({ value: m.id, label: m.isAutoRouter ? `${m.id} (auto router)` : m.id }))} onChange={onChangeModel} />
         </div>}
-        {running
-          ? <button type="button" className="composer-send" aria-label="Stop task" title="Stop task" disabled={busy}
-              onClick={() => void perform(onInterrupt)}><Square size={15} fill="currentColor" /></button>
-          : <button type="submit" className="composer-send" aria-label={submitting ? "Sending…" : "Send message"}
-              title="Send message (Enter)" disabled={blocked || !prompt.trim()}>
-              {submitting ? <LoaderCircle size={19} className="spinning" /> : <ArrowUp size={20} />}
-            </button>}
+        {controls.stop.visible &&
+          <button type="button" className="composer-stop" aria-label="Stop task" title="Stop task" disabled={controls.stop.disabled}
+            onClick={() => void perform(onInterrupt)}><Square size={15} fill="currentColor" /></button>}
+        {controls.send.visible &&
+          <button type="submit" className="composer-send"
+            aria-label={awaitingModels ? "Loading models…" : submitting ? "Sending…" : "Send message"}
+            title={awaitingModels ? "Loading models…" : "Send message (Enter)"}
+            disabled={awaitingModels || controls.send.disabled}>
+            {submitting || awaitingModels ? <LoaderCircle size={19} className="spinning" /> : <ArrowUp size={20} />}
+          </button>}
       </div>
     </form>
   </>
@@ -237,7 +279,7 @@ export function SessionView({
           </details>}
           {!session.isBotChat && <SessionGit key={`git-${session.id}`} session={session}
             completedTurn={timeline.completedTurn}
-            busy={running || busy || Boolean(desktopBusy)} />}
+            busy={busy || Boolean(desktopBusy)} />}
           <ComputerButton computer={computer} />
           {session.sandboxId && session.status === "idle" &&
             <Button variant="ghost" size="sm" disabled={desktopBusy || busy}

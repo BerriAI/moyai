@@ -1,4 +1,6 @@
 import { Readable } from "node:stream"
+import { pipeline } from "node:stream/promises"
+import { withModelRenewal } from "./model-renewal.js"
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace } from "@opentelemetry/api"
 import { z } from "zod"
@@ -11,6 +13,7 @@ import { extractTraceContext, getTracer, injectTraceHeaders } from "../telemetry
 import { observeAnthropicSse } from "./sse-timing.js"
 
 interface RunAccess extends LoginRef {
+  runRevision?: string
   teamId?: string | null
   runId: string
   traceparent: string
@@ -205,10 +208,33 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
           relaySpan.end()
         }
 
+        const abort = new AbortController()
+        if (!closing) {
+          reply.raw.once("close", () => abort.abort())
+          if (reply.raw.destroyed) abort.abort()
+        }
+        // SSE comments keep both the adapter and the runner's inactivity
+        // watchdog alive without fabricating any model output.
+        const keepAlive = () => {
+          if ((request.body as { stream?: unknown } | undefined)?.stream !== true) return
+          if (!reply.raw.headersSent) {
+            reply.hijack()
+            reply.raw.writeHead(200, {
+              "content-type": "text/event-stream", "cache-control": "no-store", "x-accel-buffering": "no",
+            })
+          }
+          reply.raw.write(": waiting for sign-in\n\n")
+        }
+        const streamError = (message: string) => {
+          const data = { type: "error", error: { type: "api_error", message } }
+          reply.raw.end(`event: error\ndata: ${JSON.stringify(data)}\n\n`)
+          return reply
+        }
         try {
           if (catalog) {
             // codex-acp lists the gateway before setting its active provider.
-            const models = await context.with(relayCtx, () => gateway.listModels(access.userId, access.revision))
+            const models = await withModelRenewal(store, login, access, run, session, expires, abort.signal, keepAlive,
+              revision => context.with(relayCtx, () => gateway.listModels(access.userId, revision)))
             const selected = models.filter((model) => model.id === run.modelId)
             reply.header("cache-control", "no-store")
             relaySpan.setAttribute("http.response.status_code", 200)
@@ -234,8 +260,6 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
               return reply.code(403).send({ error: "This run cannot generate images." })
             }
             const input = ImageRequestSchema.parse(request.body)
-            const abort = new AbortController()
-            reply.raw.once("close", () => abort.abort())
             const image = await context.with(relayCtx, () =>
               generateImage(login, access, run.modelId, input, headers, abort.signal))
             // Generation can take minutes. Check revocation and sandbox ownership
@@ -272,36 +296,26 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
             }
             headers.set("mcp-session-id", id)
           }
-          // Some adapters disconnect immediately after sending DELETE. Give the
-          // gateway a bounded chance to release that session even on disconnect.
-          const abort = new AbortController()
-          if (!closing) {
-            reply.raw.once("close", () => abort.abort())
-            if (reply.raw.destroyed) abort.abort()
-          }
-          let body: string | undefined
-          if (!closing) {
-            if (!request.body || typeof request.body !== "object" || Array.isArray(request.body)) {
-              relaySpan.setAttribute("http.response.status_code", 400)
-              endSpan()
-              return reply.code(400).send({ error: mcp ? "Expected an MCP request." : "Expected a model request." })
-            }
-            headers.set("content-type", "application/json")
-            // Pin inference to the selected model. MCP messages are JSON-RPC.
-            const policy = mcp || path === "/v1/messages/count_tokens" ? undefined
-              : await context.with(relayCtx, () => gateway.modelPolicy(run.modelId, access.userId, access.revision))
-            body = JSON.stringify(mcp ? request.body
-              : applyModelPolicy(path.slice("/v1/".length), { ...request.body, model: run.modelId }, policy))
-          }
-          if (abort.signal.aborted) {
+          if (!closing && (!request.body || typeof request.body !== "object" || Array.isArray(request.body))) {
+            relaySpan.setAttribute("http.response.status_code", 400)
             endSpan()
-            return reply
+            return reply.code(400).send({ error: mcp ? "Expected an MCP request." : "Expected a model request." })
           }
-          const response = await context.with(relayCtx, () =>
-            login.request(access.userId, path, {
+          if (!closing) headers.set("content-type", "application/json")
+          const send = (revision: string) => context.with(relayCtx, async () => {
+            // Recompute policy with the restored login. MCP messages are JSON-RPC.
+            const policy = mcp || path === "/v1/messages/count_tokens" ? undefined
+              : await gateway.modelPolicy(run.modelId, access.userId, revision)
+            abort.signal.throwIfAborted()
+            const body = closing ? undefined : JSON.stringify(mcp ? request.body
+              : applyModelPolicy(path.slice("/v1/".length), { ...request.body as object, model: run.modelId }, policy))
+            return login.request(access.userId, path, {
+              // Give MCP DELETE a bounded chance to finish even after disconnect.
               method: request.method, headers, body, signal: closing ? AbortSignal.timeout(4000) : abort.signal,
-            }, access.revision),
-          )
+            }, revision)
+          })
+          const response = mcp ? await send(access.revision)
+            : await withModelRenewal(store, login, access, run, session, expires, abort.signal, keepAlive, send)
           relaySpan.setAttribute("http.response.status_code", response.status)
           if (!response.ok || (!mcp && !response.body)) {
             const rawError = response.ok ? "" : await readBoundedText(response.body, MAX_UPSTREAM_ERROR_BYTES)
@@ -316,6 +330,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
             )
             relaySpan.setStatus({ code: SpanStatusCode.ERROR, message: `HTTP ${status}: ${safeMessage}` })
             endSpan()
+            if (reply.raw.headersSent) return streamError(safeMessage)
             if (mcp) {
               return reply.code(status).send({ error: fallback })
             }
@@ -329,7 +344,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
               error: { message: safeMessage, type: parsed.type ?? "api_error" },
             })
           }
-          reply.header("cache-control", "no-store")
+          if (!reply.raw.headersSent) reply.header("cache-control", "no-store")
           if (mcp) {
             reply.code(response.status)
             const id = response.headers.get("mcp-session-id")
@@ -354,10 +369,19 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
           })
           stream.once("error", (err) => endSpan(err))
           stream.once("close", () => endSpan())
+          if (reply.raw.headersSent) {
+            if (type !== "text/event-stream") {
+              stream.destroy()
+              return streamError("Expected a model stream after sign-in.")
+            }
+            await pipeline(stream, reply.raw)
+            return reply
+          }
           return reply.type(type).header("x-accel-buffering", "no").send(stream)
         } catch (err) {
           if (err instanceof ImageError) reply.header("x-moyai-image-error", err.reason)
           endSpan(err)
+          if (reply.raw.headersSent && !reply.raw.destroyed) return streamError("The task could not continue after sign-in.")
           throw err
         }
       },

@@ -4,6 +4,7 @@ import { resolve, dirname, sep } from "node:path"
 import type { IncomingMessage } from "node:http"
 import type { Duplex } from "node:stream"
 import { fileURLToPath } from "node:url"
+import { setTimeout as delay } from "node:timers/promises"
 import Fastify, { type FastifyInstance } from "fastify"
 import fastifyCookie from "@fastify/cookie"
 import fastifyCors from "@fastify/cors"
@@ -33,6 +34,7 @@ import { registerSessionRoutes } from "./routes/sessions.js"
 import { registerAuthenticatedRateLimits } from "./rate-limits.js"
 import { registerCatalogRoutes } from "./routes/catalog.js"
 import { registerDelegation } from "./routes/delegation.js"
+import { registerSessionLookup } from "./routes/session-lookup.js"
 import { registerBotRoutes } from "./routes/bots.js"
 import { AutomationScheduler, registerAutomationRoutes } from "./routes/automations.js"
 import { registerIntegrationRoutes } from "./routes/integrations.js"
@@ -145,13 +147,33 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     abandonedTimer.unref()
   }
   sandboxes.warmup?.(orchestrator.getBlueprint())
-  const stopWorker = config.temporalEnabled && store instanceof PostgresStore
-    ? await (await import("./runtime/temporal.js")).startSessionWorker(config, store, orchestrator, scheduler)
-    : undefined
+  const isReady = async () => await sandboxes.ready?.().catch(() => false) ?? true
+  const workerStartup = new AbortController()
+  let stopWorker: (() => Promise<void>) | undefined
+  let pendingWorker: Promise<void> | undefined
+  if (config.temporalEnabled && store instanceof PostgresStore) {
+    const { startSessionWorker } = await import("./runtime/temporal.js")
+    const start = () => startSessionWorker(config, store, orchestrator, scheduler, sandboxes)
+    if (config.openSandboxReadyReserve) {
+      pendingWorker = (async () => {
+        while (!workerStartup.signal.aborted && !await isReady()) {
+          await delay(200, undefined, { signal: workerStartup.signal, ref: false }).catch(() => {})
+        }
+        if (!workerStartup.signal.aborted) stopWorker = await start()
+      })().catch(error => {
+        if (workerStartup.signal.aborted) return
+        console.error("Temporal session worker failed to start", error)
+        process.exitCode = 1
+        process.kill(process.pid, "SIGTERM")
+      })
+    } else {
+      stopWorker = await start()
+    }
+  }
 
   const app = Fastify({ logger: false, return503OnClosing: false })
   app.get("/readyz", async (_request, reply) => {
-    const ready = await sandboxes.ready?.().catch(() => false) ?? true
+    const ready = await isReady() && (!pendingWorker || Boolean(stopWorker))
     return reply.code(ready ? 200 : 503).send({ ready })
   })
   if (config.otelEndpoint) {
@@ -211,6 +233,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
   registerBotRoutes(app, config, store, orchestrator)
   registerDelegation(app, config, store, orchestrator)
+  registerSessionLookup(app, config, store)
   registerAutomationRoutes(app, config, store, scheduler)
   registerIntegrationRoutes(app, config, store, scheduler, gateway)
   registerSlackRoutes(app, config, slack)
@@ -285,6 +308,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   let closing: Promise<void> | undefined
   async function close() {
     drainingHttp = true
+    workerStartup.abort()
     clearInterval(abandonedTimer)
     orchestrator.stopIdleReaper()
     scheduler.stopAll()
@@ -298,6 +322,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     } finally {
       clearTimeout(timeout)
     }
+    await pendingWorker
     await stopWorker?.()
     await sandboxes.close()
     await store.close()

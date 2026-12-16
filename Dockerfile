@@ -47,11 +47,15 @@ RUN npm run build
 
 FROM node AS sandbox-tools
 COPY packages/runner/claude-acp-0.118.0.patch packages/runner/src/claude-acp-prepared-mcp.mjs /opt/moyai/
+# codex-acp 2.16.1 constructs the Codex turn sandbox policy from explicit
+# sandbox_workspace_write configuration; the runner relies on that to enable
+# workspace-write network access inside the OpenSandbox boundary (acp-bridge
+# sets CODEX_CONFIG). 2.16.0 ignored it in favor of a hardcoded denial.
 RUN --mount=type=cache,target=/root/.npm \
     apt-get update && apt-get install -y --no-install-recommends ca-certificates patch && \
     npm install -g --no-audit --no-fund \
       @agentclientprotocol/claude-agent-acp@0.118.0 \
-      @agentclientprotocol/codex-acp@2.16.0 \
+      @agentclientprotocol/codex-acp@2.16.1 \
       @anthropic-ai/claude-code@2.1.348 \
       @openai/codex@0.178.0 \
       open-computer-use@1.1.7 && \
