@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Install Moyai on Kubernetes with Helm: Temporal, OpenSandbox, and Moyai itself.
-# See docs/deploy-and-connect.md for what each piece does and how to size it.
+# See docs/deploy.md for what each piece does and how to size it.
 set -euo pipefail
 
 SCRIPT_NAME="${0##*/}"
@@ -69,7 +69,7 @@ OPENSANDBOX_DOMAIN="${OPENSANDBOX_DOMAIN:-}"
 OPENSANDBOX_PROTOCOL="${OPENSANDBOX_PROTOCOL:-http}"
 OPENSANDBOX_VALUES_FILES=()
 
-# Fixed Secret names, matching docs/deploy-and-connect.md.
+# Fixed Secret names, matching docs/deploy.md.
 DB_SECRET="moyai-db"
 SESSION_SECRET="moyai-session"
 MOYAI_OSB_SECRET="moyai-opensandbox"
@@ -795,5 +795,5 @@ if has moyai; then
   esac
   info "The first visitor creates the admin account. Restrict access until you have."
   if [ -z "$GATEWAY_URL" ]; then info "No gateway was set: connect one in Settings before starting a session."; fi
-  info "Then connect Okta, LiteLLM, GitHub and Slack: docs/deploy-and-connect.md"
+  info "Then connect Okta, LiteLLM, GitHub and Slack from Settings: docs/deploy.md"
 fi

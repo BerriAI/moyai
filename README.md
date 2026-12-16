@@ -2,7 +2,7 @@
 
 Self-hosted orchestration layer for coding agents (Claude Code, Codex, Hermes, and custom ACP harnesses) running inside isolated sandboxes on Kubernetes.
 
-**Installing Moyai?** [Deploy and connect Moyai](docs/deploy-and-connect.md) with Helm, Okta, LiteLLM, GitHub, and Slack. The guide also covers adding users and teams. To install everything in one step, use [`scripts/install.sh`](scripts/install.sh).
+**Installing Moyai?** [Deploy Moyai](docs/deploy.md) on Kubernetes with one script, then connect [Okta](docs/connect-okta.md), [LiteLLM](docs/connect-litellm.md), [GitHub](docs/connect-github.md), and [Slack](docs/connect-slack.md), and [add users and teams](docs/users-and-teams.md).
 
 ## Architecture
 
@@ -91,7 +91,7 @@ An ACP adapter with HTTP MCP support exposes these tools to the agent. Memory is
 
 ### Kubernetes
 
-Follow the [Helm deployment guide](docs/deploy-and-connect.md#1-deploy-moyai-with-helm) for installation. For single-process development installs without Temporal, leave `temporal.address` empty.
+Follow the [deployment guide](docs/deploy.md) for installation. For single-process development installs without Temporal, leave `temporal.address` empty.
 
 Roll out the version that adds `temporal.commandSequenceEnabled` with the setting left at its default, `false`. After all workers on the task queue have upgraded to that version or later, set `temporal.commandSequenceEnabled: true` (or `MOYAI_TEMPORAL_COMMAND_SEQUENCE_ENABLED=true` outside Helm) to deduplicate retried signals across continue-as-new. After enabling it, do not roll back to workers that predate the setting: turning it back off does not remove deduplication decisions recorded in workflow history.
 
@@ -250,7 +250,7 @@ Moyai uses authorization code with S256 PKCE and signs hosted requests with a pe
 
 ## Slack workspace bot
 
-Open **Settings → Slack → Connect Slack** and follow [Connect Slack](docs/deploy-and-connect.md#5-connect-slack) to install and test the workspace bot.
+Open **Settings → Slack → Connect Slack** and follow [Connect Slack](docs/connect-slack.md) to install and test the workspace bot.
 
 Moyai verifies incoming Slack events and stores the app credentials and OAuth tokens encrypted in PostgreSQL. **Disconnect** removes the stored installation and stops delivery.
 
@@ -278,7 +278,7 @@ For deployment operators: the Slack callback needs Moyai's public HTTPS URL, and
 
 ## Accounts, roles, and single sign-on
 
-See [Deploy and connect Moyai](docs/deploy-and-connect.md) for Helm installation, Okta single sign-on, and adding users and teams.
+See [Connect Okta](docs/connect-okta.md) for single sign-on and [Add users and teams](docs/users-and-teams.md).
 
 Set `MOYAI_AUTH_MODE=accounts`, `MOYAI_PUBLIC_URL`, a random `MOYAI_SESSION_SECRET` of at least 32 characters, and `DATABASE_URL`. Everything else is configured in the app.
 
@@ -302,4 +302,4 @@ To start with single sign-on already connected, also set `auth.sso.issuer`, `aut
 
 ## GitHub organization access
 
-A Moyai administrator can connect an existing GitHub App from **Settings > Organization > GitHub** and approve repositories in GitHub. Users then link their GitHub accounts so their agents can discover the repositories they can access. See [Connect GitHub](docs/github-access.md).
+A Moyai administrator can connect an existing GitHub App from **Settings > Organization > GitHub** and approve repositories in GitHub. Users then link their GitHub accounts so their agents can discover the repositories they can access. See [Connect GitHub](docs/connect-github.md).
