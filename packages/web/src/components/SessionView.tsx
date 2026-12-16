@@ -37,6 +37,8 @@ interface SessionViewProps {
   /** The active or queued run a refusal would be issued against, from activeOrQueuedRunId. */
   activeRunId?: string | null
   queuesFollowUps?: boolean
+  followUpRuns?: Array<{ id: string }>
+  compactionStartedAt?: string
   streamState?: StreamState
   onReconnectStream?: () => void
   onSelectSession: (id: string) => void
@@ -69,6 +71,8 @@ export function SessionView({
   queued = false,
   activeRunId = null,
   queuesFollowUps,
+  followUpRuns,
+  compactionStartedAt,
   streamState = "open",
   onReconnectStream,
   onSelectSession,
@@ -283,6 +287,8 @@ export function SessionView({
         <div className="chat">
           <Transcript key={session.id} session={session} sessions={sessions} timeline={timeline} approvals={approvals}
             harnesses={harnesses} media={computer.state?.media} running={running} queued={isQueued}
+            followUpRuns={followUpRuns}
+            compactionStartedAt={compactionStartedAt}
             onSelectSession={onSelectSession} onDecideApproval={onDecideApproval} />
           <div className="composer-wrap">{composer}</div>
         </div>
