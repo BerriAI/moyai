@@ -11,7 +11,7 @@ import { PostgresStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { GitHubAccess, GitHubAccessError } from "../github.js"
 import { SecretBox } from "../workspace/messages.js"
-import { SessionOrchestrator, type WorkspaceTools } from "./lifecycle.js"
+import { RunnerDisconnected, SessionOrchestrator, type WorkspaceTools } from "./lifecycle.js"
 import { OpenSandboxProvider, type SandboxProvider } from "./opensandbox.js"
 import { LocalWarmSlots } from "./warm-slots.js"
 
@@ -573,8 +573,10 @@ for (const failure of ["create timeout", "endpoint failure"] as const) {
   })
 }
 
-for (const failure of ["github", "github-rejection", "turn-rejection", "turn-disconnect", "pre-prompt-error", "cancel", "delete-rejection"] as const) {
-it(`tears down prepared MCP on ${failure} after attaching before GitHub resolves`, { skip: !databaseUrl }, async t => {
+for (const failure of ["github", "github-rejection", "turn-rejection", "turn-disconnect", "pre-prompt-error", "cancel", "delete-rejection", "fresh-prompt-disconnect"] as const) {
+it(failure === "fresh-prompt-disconnect"
+  ? "reattaches a fresh ACP fallback after prompt dispatch without deleting the turn"
+  : `tears down prepared MCP on ${failure} after attaching before GitHub resolves`, { skip: !databaseUrl }, async t => {
   const store = new PostgresStore(databaseUrl!)
   t.after(() => store.close())
   await store.init()
@@ -617,6 +619,7 @@ it(`tears down prepared MCP on ${failure} after attaching before GitHub resolves
   let earlyAttachCalled = false
   let earlyAttachCancelCalled = false
   let turnSubmitted = false
+  let reattachedAfter: string | null = null
   const earlyAttachGate = deferred<void>()
   const deleteStarted = deferred<void>()
   const allowDelete = deferred<void>()
@@ -631,6 +634,7 @@ it(`tears down prepared MCP on ${failure} after attaching before GitHub resolves
           assert.equal(body.admissionScope, "test-attach-scope", "POST must carry the admissionScope from checkActivity")
           earlyAttachCalled = true
           earlyAttachGate.resolve()
+          if (failure === "fresh-prompt-disconnect") return Response.json({ attached: false, servers: [] })
           return Response.json({ attached: true, servers: ["gateway-mcp", "slack-mcp"] })
         }
         if (method === "DELETE") {
@@ -645,17 +649,20 @@ it(`tears down prepared MCP on ${failure} after attaching before GitHub resolves
         turnSubmitted = true
         if (failure === "turn-disconnect") throw new TypeError("Disconnected")
         if (failure === "pre-prompt-error") return new Response(JSON.stringify({ type: "error", message: "ACP setup failed" }) + "\n")
+        if (failure === "fresh-prompt-disconnect") return new Response(JSON.stringify({ type: "prepared_mcp_prompt" }) + "\n")
         return new Response(null, { status: 403 })
+      }
+      if (failure === "fresh-prompt-disconnect" && u.pathname === `/turns/${run.id}/events`) {
+        reattachedAfter = u.searchParams.get("after")
+        return new Response(JSON.stringify({ type: "complete", text: "Recovered" }) + "\n")
       }
     }
     return Response.json({})
   })
   const { run } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Test" })
   const cancelled = new AbortController()
-  const executing = sessions.recoverTurn(
-    { id: run.id, runId: run.id, sessionId: session.id, kind: "turn" },
-    cancelled.signal,
-  )
+  const command = { id: run.id, runId: run.id, sessionId: session.id, kind: "turn" } as const
+  const executing = sessions.recoverTurn(command, cancelled.signal)
   void executing.catch(() => {})
   const bounded = (gate: Promise<void>, name: string) => Promise.race([
     gate,
@@ -667,6 +674,17 @@ it(`tears down prepared MCP on ${failure} after attaching before GitHub resolves
   assert.ok(earlyAttachCalled, "POST /acp/prepared-mcp-attach must fire before GitHub unblocks")
   if (failure === "cancel") cancelled.abort(new Error("cancelled"))
   else githubGate.resolve()
+  if (failure === "fresh-prompt-disconnect") {
+    await assert.rejects(executing, RunnerDisconnected)
+    assert.ok(turnSubmitted)
+    assert.equal(earlyAttachCancelCalled, false)
+    assert.equal((await store.getRun(run.id))?.status, "running")
+    await sessions.recoverTurn(command, cancelled.signal)
+    assert.equal(reattachedAfter, "1", "the reattachment cursor must skip the consumed prompt marker")
+    assert.equal(earlyAttachCancelCalled, false)
+    assert.equal((await store.getRun(run.id))?.status, "completed")
+    return
+  }
   await bounded(deleteStarted.promise, "cleanup DELETE")
   assert.equal((await store.getRun(run.id))?.status, "running", "turn must not finish before DELETE acknowledges")
   if (failure === "cancel") githubGate.resolve()

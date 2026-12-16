@@ -130,8 +130,14 @@ export function sessionStatusSettled(
  * live status can equally belong to a later run that completed or failed and
  * whose authoritative status (idle or failed) only a refresh can report.
  * A settlement is retired once a snapshot from a request issued after its event
- * (`revision` greater than the settlement's) accounts for the run as finished;
- * earlier-issued requests can still be reporting pre-interruption state.
+ * (`revision` greater than the settlement's) accounts for the run as finished
+ * and carries a coherent raw session status — one that is not run-driven live,
+ * or that a run the snapshot itself shows live explains; earlier-issued
+ * requests can still be reporting pre-interruption state. Coherence is read on
+ * the raw session row, never the client-rewritten idle, and runs the client
+ * knows finished do not count as live, so a stale-live row keeps every
+ * settlement: a later failure's marker survives alongside an older
+ * interruption and the next stale snapshot cannot borrow its idle override.
  */
 export function settleSessionSnapshot<
   S extends Pick<Session, "id" | "status">,
@@ -140,20 +146,22 @@ export function settleSessionSnapshot<
 >(detail: D, settlements: Map<string, FinishedRunSettlement>, revision = 0): D {
   let runs = detail.runs
   let newest: FinishedRunSettlement | undefined
-  const acknowledged: string[] = []
   for (const settlement of settlements.values()) {
     if (settlement.sessionId !== detail.session.id) continue
     if (!newest || settlement.seq > newest.seq) newest = settlement
     if (settlement.status === "interrupted") runs = settleFinishedRun(runs, settlement)
-    const unfinished = detail.runs.some(run => run.id === settlement.runId && !run.finishedAt)
-    if (revision > settlement.revision && !unfinished) acknowledged.push(settlement.runId)
   }
   if (!newest) return detail
   let session: S = detail.session
   if (newest.status === "interrupted" && settledSessionStatuses.includes(session.status) && !hasLiveRun(runs, session.id)) {
     session = { ...session, status: "idle" }
   }
-  for (const runId of acknowledged) settlements.delete(runId)
+  if (sessionStatusSettled(detail.session, runs)) {
+    for (const settlement of settlements.values()) {
+      if (settlement.sessionId !== detail.session.id || revision <= settlement.revision) continue
+      if (!detail.runs.some(run => run.id === settlement.runId && !run.finishedAt)) settlements.delete(settlement.runId)
+    }
+  }
   if (runs === detail.runs && session === detail.session) return detail
   return { ...detail, runs, session }
 }

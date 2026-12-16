@@ -15,7 +15,7 @@ import { useComputer } from "./useComputer"
 import "./session.css"
 import "../home.css"
 import type { ModelItem, StreamState } from "../v2-api"
-import { acceptsSubmission, composerBlocked, composerControls, submissionRefusal } from "./composerState"
+import { acceptsSubmission, composerBlocked, composerControls, queueRefusalHint, submissionRefusal, submissionRefusalVisible, type QueueRefusal } from "./composerState"
 import { draftAwaitingModels } from "../modelSelection"
 import { HomeBots, useDelegateTask } from "./BotsPanel"
 import type { MessageDraft } from "./Mention"
@@ -34,9 +34,11 @@ interface SessionViewProps {
   selectedHarness: string
   selectedModel: string
   queued?: boolean
+  /** The active or queued run a refusal would be issued against, from activeOrQueuedRunId. */
+  activeRunId?: string | null
   queuesFollowUps?: boolean
   followUpRuns?: Array<{ id: string }>
-  activeRunId?: string
+  runningRunId?: string
   compactionStartedAt?: string
   streamState?: StreamState
   onReconnectStream?: () => void
@@ -69,9 +71,10 @@ export function SessionView({
   selectedHarness,
   selectedModel,
   queued = false,
+  activeRunId = null,
   queuesFollowUps,
   followUpRuns,
-  activeRunId,
+  runningRunId,
   compactionStartedAt,
   streamState = "open",
   onReconnectStream,
@@ -96,6 +99,8 @@ export function SessionView({
   const prompt = draft.text
   const [submitting, setSubmitting] = React.useState(false)
   const [submissionError, setSubmissionError] = React.useState("")
+  /** The queue refusal from submissionRefusal, pinned to the run it described; visibility is derived each render. */
+  const [refusal, setRefusal] = React.useState<QueueRefusal | null>(null)
   const editor = React.useRef<PromptEditor>(null)
   const promptRef = React.useRef<HTMLTextAreaElement>(null)
   const activeStatus = session?.status === "running" || session?.status === "allocating" || session?.status === "waiting_approval"
@@ -112,6 +117,7 @@ export function SessionView({
     if (busy) return
     setBusy(true)
     setSubmissionError("")
+    setRefusal(null)
     try { await action() }
     catch (err) { setSubmissionError(errorMessage(err)) }
     finally { setBusy(false) }
@@ -134,12 +140,18 @@ export function SessionView({
     const trimmed = prompt.trim()
     if (awaitingModels) return
     if (!acceptsSubmission(prompt, flags, background)) {
-      const refusal = submissionRefusal(prompt, flags, background)
-      if (refusal) setSubmissionError(refusal)
+      const reason = submissionRefusal(prompt, flags, background)
+      if (reason) {
+        setSubmissionError("")
+        // Without a run identity nothing is stored: the live queueRefusalHint
+        // already explains the hold, so no banner can outlive this turn.
+        setRefusal(activeRunId ? { message: reason, runId: activeRunId } : null)
+      }
       return
     }
     setSubmitting(true)
     setSubmissionError("")
+    setRefusal(null)
     try {
       if (background && session?.isBotChat && session.botId) {
         await delegate(session.botId, trimmed, session.id)
@@ -174,8 +186,11 @@ export function SessionView({
       }} />
   )
 
+  const shownRefusal = refusal && submissionRefusalVisible(refusal, activeRunId, flags) ? refusal.message : ""
+  const hint = submissionError || shownRefusal ? null : queueRefusalHint(prompt, activeRunId, flags)
   const composer = <>
-    {submissionError && <ErrorNotice>{submissionError}</ErrorNotice>}
+    {(submissionError || shownRefusal) && <ErrorNotice>{submissionError || shownRefusal}</ErrorNotice>}
+    {hint && <p className="composer-hint" role="status">{hint}</p>}
     <form className="composer" onSubmit={submit}>
       {input}
       <div className="composer-actions">
@@ -276,7 +291,7 @@ export function SessionView({
         <div className="chat">
           <Transcript key={session.id} session={session} sessions={sessions} timeline={timeline} approvals={approvals}
             harnesses={harnesses} media={computer.state?.media} running={running} queued={isQueued}
-            followUpRuns={followUpRuns} activeRunId={activeRunId}
+            followUpRuns={followUpRuns} activeRunId={runningRunId}
             compactionStartedAt={compactionStartedAt}
             onSelectSession={onSelectSession} onDecideApproval={onDecideApproval} onSendNow={onSendNow} />
           <div className="composer-wrap">{composer}</div>
