@@ -158,14 +158,17 @@
 .composer-selects .search-select { max-width: 240px; }
 .composer-selects .search-select:first-child { flex-shrink: 0; max-width: min(180px, 46cqi); }
 .composer-selects .search-select:last-child { color: var(--ui-muted); }
-.composer-send {
-  border-radius: 50%; background: var(--ui-primary); color: var(--ui-primary-foreground); flex: none;
+.composer-send, .composer-stop {
+  border-radius: 50%; flex: none;
   width: 38px; height: 38px; margin-left: 7px; display: grid; place-items: center;
   transition: transform 120ms, opacity 120ms;
 }
-.composer-send:disabled { opacity: .5; }
+.composer-send { background: var(--ui-primary); color: var(--ui-primary-foreground); }
+.composer-stop { border: 1px solid var(--ui-border); color: var(--ui-foreground); }
+.composer-send:disabled, .composer-stop:disabled { opacity: .5; }
 .composer-send:enabled:hover { opacity: .86; }
-.composer-send:enabled:active { transform: scale(.93); }
+.composer-stop:enabled:hover { background: var(--ui-hover); }
+.composer-send:enabled:active, .composer-stop:enabled:active { transform: scale(.93); }
 .prompt-anchor { position: absolute; inset: 0 var(--inset); pointer-events: none; }
 .prompt-menu { width: min(480px, var(--radix-popover-trigger-width)); }
 .prompt-menu p { padding: 8px 10px; color: var(--ui-muted); font-size: 13px; }
@@ -178,7 +181,7 @@
   .composer-tools span { display: none; }
   .composer-tools button { min-width: 36px; justify-content: center; }
   .composer-selects, .composer-actions, .composer-tools { gap: 0; }
-  .composer-send { margin-left: 4px; }
+  .composer-send, .composer-stop { margin-left: 4px; }
 }
 @container composer (max-width: 375px) {
   .composer-actions { flex-wrap: wrap; }
@@ -193,7 +196,7 @@
 }
 @media (max-width: 720px) {
   .topbar { padding: 4px 16px; }
-  .composer-tools button, .composer-send, .copy-response, .session-activity summary { min-height: 44px; min-width: 44px; }
+  .composer-tools button, .composer-send, .composer-stop, .copy-response, .session-activity summary { min-height: 44px; min-width: 44px; }
   .prompt-menu button span { display: grid; gap: 2px; }
   .prompt-menu strong { max-width: 100%; }
 }

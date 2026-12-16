@@ -15,6 +15,7 @@ import { useComputer } from "./useComputer"
 import "./session.css"
 import "../home.css"
 import type { ModelItem, StreamState } from "../v2-api"
+import { acceptsSubmission, composerBlocked, composerControls } from "./composerState"
 import { HomeBots, useDelegateTask } from "./BotsPanel"
 import type { MessageDraft } from "./Mention"
 import { GitHubSessionAccess } from "./GitHubAccess"
@@ -89,7 +90,9 @@ export function SessionView({
   const running = activeStatus || isQueued
   const desktopBusy = computer.open || computer.state?.recording || computer.state?.controlled
   const [busy, setBusy] = React.useState(false)
-  const blocked = busy || submitting || session?.status === "checkpointing"
+  const flags = { running, busy, submitting, checkpointing: session?.status === "checkpointing" }
+  const blocked = composerBlocked(flags)
+  const controls = composerControls(prompt, flags)
 
   async function perform(action: () => Promise<void>) {
     if (busy) return
@@ -115,7 +118,7 @@ export function SessionView({
   const submit = async (e?: React.FormEvent, background = false) => {
     e?.preventDefault()
     const trimmed = prompt.trim()
-    if (!trimmed || blocked || (running && !background)) return
+    if (!acceptsSubmission(prompt, flags)) return
     setSubmitting(true)
     setSubmissionError("")
     try {
@@ -175,13 +178,13 @@ export function SessionView({
           <SearchSelect compact label="Model" value={selectedModel} disabled={blocked}
             options={models.map(m => ({ value: m.id, label: m.id }))} onChange={onChangeModel} />
         </div>}
-        {running
-          ? <button type="button" className="composer-send" aria-label="Stop task" title="Stop task" disabled={busy}
-              onClick={() => void perform(onInterrupt)}><Square size={15} fill="currentColor" /></button>
-          : <button type="submit" className="composer-send" aria-label={submitting ? "Sending…" : "Send message"}
-              title="Send message (Enter)" disabled={blocked || !prompt.trim()}>
-              {submitting ? <LoaderCircle size={19} className="spinning" /> : <ArrowUp size={20} />}
-            </button>}
+        {controls.stop.visible &&
+          <button type="button" className="composer-stop" aria-label="Stop task" title="Stop task" disabled={controls.stop.disabled}
+            onClick={() => void perform(onInterrupt)}><Square size={15} fill="currentColor" /></button>}
+        <button type="submit" className="composer-send" aria-label={submitting ? "Sending…" : "Send message"}
+          title="Send message (Enter)" disabled={controls.send.disabled}>
+          {submitting ? <LoaderCircle size={19} className="spinning" /> : <ArrowUp size={20} />}
+        </button>
       </div>
     </form>
   </>
