@@ -29,7 +29,7 @@ import type { AppConfig } from "../config.js"
 import { PostgresStore, type SessionCommand, type Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
-import { currentTracestate, extractTraceContext, injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
+import { currentTracestate, extractTraceContext, getTracer, injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
 import { leaseSeconds, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
 import type { CheckpointStorage } from "./storage.js"
 import {
@@ -100,6 +100,21 @@ interface Recovery {
 
 class LostOwnership extends Error {}
 class RunnerBusy extends Error {}
+function withPreSubmitSpan<T>(stage: string, run: () => Promise<T>): Promise<T> {
+  return getTracer().startActiveSpan(`moyai.session.${stage}`, async span => {
+    try {
+      const result = await run()
+      span.setStatus({ code: SpanStatusCode.OK })
+      return result
+    } catch (error) {
+      span.setStatus({ code: SpanStatusCode.ERROR })
+      throw error
+    } finally {
+      span.end()
+    }
+  })
+}
+
 class SandboxAllocationFailed extends Error {
   constructor(cause: unknown) {
     super(cause instanceof Error ? cause.message : String(cause), { cause })
@@ -988,7 +1003,7 @@ export class SessionOrchestrator {
         }
         target = allocated
         try {
-          session = await this.writeRun(run, recovery, async store => {
+          session = await withPreSubmitSpan("bind_persist", () => this.writeRun(run, recovery, async store => {
             const writerEpoch = await store.incrementWriterEpoch(sessionId)
             const bound = await store.updateSession(sessionId, {
               sandboxId: allocated.sandboxId, sandboxEndpoint: allocated.endpoint, writerEpoch, status: "running",
@@ -1000,7 +1015,7 @@ export class SessionOrchestrator {
               sandboxId: allocated.sandboxId, fromWarmPool: allocated.fromWarmPool, profile: allocated.profile, writerEpoch,
             })
             return bound!
-          })
+          }))
         } catch (error) {
           const current = await this.store.getSession(sessionId)
           if (current?.sandboxId !== allocated.sandboxId) {
@@ -1011,10 +1026,10 @@ export class SessionOrchestrator {
       } else {
         target = await this.runner(session)
         const { sandboxId, writerEpoch } = session
-        await this.writeRun(run, recovery, async store => {
+        await withPreSubmitSpan("bind_persist", () => this.writeRun(run, recovery, async store => {
           await store.updateSession(sessionId, { status: "running" })
           await store.updateRun(run.id, { sandboxId, writerEpoch })
-        })
+        }))
       }
       if (session.latestCheckpointKey && restore) {
         restoreUrl = await this.storage.getDownloadUrl(session.latestCheckpointKey)
@@ -1032,17 +1047,19 @@ export class SessionOrchestrator {
     const { history, mentions, before, source } = await this.turnContext(run)
     // Workspace turns carry a revocable identity. A private chat has its own
     // authenticated actor and can always continue without an optional connector.
-    const workspace = await this.workspaceTools?.(session, run, actor, source).catch(error => {
-      if (error instanceof WorkspaceAccessRevoked) throw error
-      return undefined
+    const workspace = await withPreSubmitSpan("build_request.slack_auth", async () => {
+      return this.workspaceTools?.(session, run, actor, source).catch(error => {
+        if (error instanceof WorkspaceAccessRevoked) throw error
+        return undefined
+      })
     })
     const steeringKey = source && !session.botId ? this.steeringKey(session, run.id) : undefined
     if (steeringKey) secrets.push(steeringKey)
     const allowTools = interactive && !session.botId
-    const access = await this.gateway.runnerAccess(
+    const access = await withPreSubmitSpan("build_request.gateway_access", () => this.gateway.runnerAccess(
       userId, run.id, traceparent, allowTools, actor.loginRevision ?? undefined,
       allowTools && mentions ? selectedSkills(mentions) : undefined,
-    )
+    ))
     const harness = this.getHarness(run.harnessId)
     const attribution = this.gateway.buildAttributionHeaders({
       userId, teamId: this.gateway.login ? access.teamId : teamId,
@@ -1057,7 +1074,7 @@ export class SessionOrchestrator {
       : undefined
     const reply = workspaceReply(source)
     const connectorHint = [selection, reply?.instructions, workspace?.instructions].filter(Boolean).join("\n\n")
-    const repositories = await this.github.workspaceContext(session.userId)
+    const repositories = await withPreSubmitSpan("build_request.github_context", () => this.github.workspaceContext(session.userId))
     secrets.push(repositories.env.GH_TOKEN ?? "", ...(repositories.scopedSecrets ?? []), access.gatewayApiKey)
     if (access.gatewayMcpToken) secrets.push(access.gatewayMcpToken)
     if (access.gatewayImageToken) secrets.push(access.gatewayImageToken)
@@ -1191,7 +1208,8 @@ export class SessionOrchestrator {
             }
             await this.sandboxes.renew!(sandboxId, leaseSeconds(blueprint))
           }
-          await renew().catch(() => console.warn(`Could not renew sandbox ${sandboxId}. Retrying on next interval.`))
+          await withPreSubmitSpan("lease_renew.initial", renew)
+            .catch(() => console.warn(`Could not renew sandbox ${sandboxId}. Retrying on next interval.`))
           renewal = setInterval(() => {
             void renew().catch(() => console.warn(`Could not renew sandbox ${sandboxId}. Retrying on next interval.`))
           }, 60_000)
@@ -1203,8 +1221,9 @@ export class SessionOrchestrator {
         let admissionScope = recovery?.turnAdmissionScope
         if (!recovery?.submitted) {
           let effectiveRestoreUrl = restoreUrl
+          const checkActivity = () => withPreSubmitSpan("activity_probe", () => this.sandboxes.checkActivity(endpoint, headers))
           if (recovery) {
-            const activity = await this.sandboxes.checkActivity(endpoint, headers).catch(err => {
+            const activity = await checkActivity().catch(err => {
               throw new RunnerBusy(err instanceof Error ? err.message : String(err))
             })
             if (!(activity.canStartTurn ?? activity.canRelease)) {
@@ -1221,18 +1240,19 @@ export class SessionOrchestrator {
               effectiveRestoreUrl = await this.storage.getDownloadUrl(session.latestCheckpointKey)
             }
           } else if (!effectiveRestoreUrl && session.latestCheckpointKey) {
-            const activity = await this.sandboxes.checkActivity(endpoint, headers)
+            const activity = await checkActivity()
             if (activity.needsRestore) {
               effectiveRestoreUrl = await this.storage.getDownloadUrl(session.latestCheckpointKey)
             }
           }
-          turnBody = await this.runnerRequest(session, run, blueprint, actor, traceparent, effectiveRestoreUrl, secrets)
+          turnBody = await withPreSubmitSpan("build_request",
+            () => this.runnerRequest(session, run, blueprint, actor, traceparent, effectiveRestoreUrl, secrets))
           if (recovery) {
-            await this.writeRun(run, recovery, async store => {
+            await withPreSubmitSpan("submit_write", () => this.writeRun(run, recovery, async store => {
               if (store instanceof PostgresStore) {
                 await store.markSubmitted(run.id, admissionScope ?? null, Boolean(effectiveRestoreUrl))
               }
-            })
+            }))
           }
           submitted = true
         }
@@ -1273,7 +1293,8 @@ export class SessionOrchestrator {
                 const download = recovery.restore && session.latestCheckpointKey
                   ? await this.storage.getDownloadUrl(session.latestCheckpointKey)
                   : null
-                const body = await this.runnerRequest(session, run, blueprint, actor, traceparent, download, secrets)
+                const body = await withPreSubmitSpan("build_request",
+                  () => this.runnerRequest(session, run, blueprint, actor, traceparent, download, secrets))
                 await this.durable!.withSession(sessionId, tx => this.assertTurnOwnership(tx, run.id, recovery))
                 response = await postTurn(body)
               }
