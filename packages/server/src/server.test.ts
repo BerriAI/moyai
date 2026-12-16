@@ -2314,7 +2314,6 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(final?.sandboxEndpoint, "http://replacement.invalid")
     assert.equal(final?.status, "running")
   })
-
 })
 
 describe("stale approval expiry", () => {
