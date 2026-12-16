@@ -1774,7 +1774,7 @@ test("organization steering tracks workspace membership, account state and polic
   assert.notEqual(starts[2].message!.source.permissionId, source.permissionId)
 })
 
-test("a signed deletion on another replica withdraws a pending grant before Slack lookup returns", async t => {
+for (const stage of ["Slack lookup", "grant lock"]) test(`a signed deletion withdraws a pending allow during ${stage}`, async t => {
   const { workspace, makeWorkspace, controls, reply, send, store, starts } = await sharedThread(t)
   const replica = makeWorkspace()
   const app = Fastify()
@@ -1790,7 +1790,15 @@ test("a signed deletion on another replica withdraws a pending grant before Slac
   let resume!: () => void, ready!: () => void
   const pause = new Promise<void>(resolve => { resume = resolve })
   const started = new Promise<void>(resolve => { ready = resolve })
-  controls.lookup = async () => { ready(); await pause }
+  if (stage === "Slack lookup") {
+    controls.lookup = async () => { ready(); await pause }
+  } else {
+    const update = store.updateGatewayGrant.bind(store)
+    t.mock.method(store, "updateGatewayGrant", async (...args: Parameters<typeof update>) => {
+      if (args[0].startsWith("slack:steering:")) { ready(); await pause }
+      return update(...args)
+    })
+  }
   await workspace.handleEvent(command, (await workspace.current())!)
   await started
   try {

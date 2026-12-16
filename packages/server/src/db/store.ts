@@ -29,7 +29,7 @@ import {
 } from "./schema.js"
 
 // Refresh tokens rotate. Serialize refresh, replacement and logout for the same account.
-type GrantUpdate = (encrypted: string | null, sessions: Pick<Store, "getSession" | "createSession" | "appendEvent" | "recordWebhookDelivery">) => Promise<string | null>
+type GrantUpdate = (encrypted: string | null, sessions: Pick<Store, "getSession" | "createSession" | "appendEvent" | "recordWebhookDelivery" | "updateGatewayGrant">) => Promise<string | null>
 
 const transcriptFields = ["harnessName", "title", "status", "taskId", "name", "callId", "sourceRunId", "text", "message"]
 type TranscriptEntry = Pick<SessionEvent, "kind" | "payload">
@@ -879,7 +879,8 @@ export class PostgresStore implements Store {
     const result = await this.db.execute<TranscriptEntry & { truncated: boolean }>(sql`
       WITH projected AS (
         SELECT kind, seq, payload->'isError' AS is_error,
-          CASE WHEN kind = 'user_message' AND payload ? 'steered' THEN payload->'source' END AS speaker,
+          CASE WHEN kind = 'user_message' AND (payload ? 'steered' OR payload->'source' ? 'ownerId')
+            THEN payload->'source' END AS speaker,
           CASE WHEN kind = 'user_message' THEN payload->'steered' END AS steered, jsonb_strip_nulls(jsonb_build_object(
           ${sql.join(fields.map(field => field === "text"
             ? sql`'text', COALESCE((SELECT prompt FROM runs WHERE id = event.payload->>'contextRunId'
@@ -909,7 +910,8 @@ export class PostgresStore implements Store {
         SELECT *, sum(chars) OVER (ORDER BY seq DESC) AS used, sum(chars) OVER () AS total
         FROM measured
       )
-      SELECT kind, (CASE WHEN used <= ${budget} THEN fields ELSE COALESCE((
+      SELECT kind, (CASE WHEN used <= ${budget} THEN fields
+        WHEN speaker IS NOT NULL THEN '{}'::jsonb ELSE COALESCE((
         SELECT jsonb_object_agg(key, right(value, least(length(value), available)::int))
         FROM (
           SELECT *, ${budget} - (used - chars) - coalesce(sum(length(value)) OVER (
@@ -922,7 +924,8 @@ export class PostgresStore implements Store {
       FROM recent WHERE used - chars < ${budget}
       ORDER BY seq
     `)
-    return { events: result.rows, truncated: result.rows[0]?.truncated ?? false }
+    const events = result.rows.filter(({ payload }) => !payload.speaker || payload.text !== undefined)
+    return { events, truncated: result.rows[0]?.truncated ?? false }
   }
 
   async createApproval(a: Approval): Promise<Approval> {
@@ -1527,7 +1530,7 @@ export class MemoryStore implements Store {
           || e.kind === "tool_call" || e.kind === "assistant_delta" || e.kind === "approval_request")))) continue
       }
       const projected: SessionEvent["payload"] = { isError: payload.isError }
-      if (kind === "user_message" && payload.steered) {
+      if (kind === "user_message" && (payload.steered || (payload.source as { ownerId?: string } | undefined)?.ownerId)) {
         projected.steered = payload.steered
         projected.speaker = payload.source
       }
@@ -1543,6 +1546,7 @@ export class MemoryStore implements Store {
         chars += value.length
       }
       truncated ||= chars > budget
+      if (projected.speaker && chars > budget) break
       budget -= Math.max(1, chars)
       result.push({ kind, payload: projected })
     }

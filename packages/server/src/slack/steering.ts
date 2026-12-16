@@ -3,7 +3,7 @@ import { WebAPIPlatformError, type WebClient } from "@slack/web-api"
 import type { Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import { WorkspaceError, type ConversationRoute, type SecretBox, type SenderProfile, type WorkspaceMessages } from "../workspace/messages.js"
-import type { SlackRequest } from "./inbox.js"
+import type { Admission, SlackRequest } from "./inbox.js"
 import { checkMembership, type SlackThreadEvents } from "./thread.js"
 
 type Owner = { senderId: string; userId: string; teamId: string | null }
@@ -83,7 +83,7 @@ export class SlackSteering {
     }
   }
 
-  private async change(request: SlackRequest, workspaceId: string, sender: SenderProfile, current?: () => Promise<boolean>) {
+  private async change(request: SlackRequest, workspaceId: string, sender: SenderProfile, current?: Admission["current"]) {
     const { installation, channel, threadTs, ts, command } = request
     if (!threadTs || !command) return
     const { target, action } = command
@@ -95,10 +95,11 @@ export class SlackSteering {
     }
     // Slack I/O can overlap a withdrawal, unlink, or a change in policy.
     const latest = await this.messages.profile(installation, sender.senderId)
-    if (latest?.linkId !== sender.linkId || latest.policyId !== sender.policyId || await current?.() === false) return
+    if (latest?.linkId !== sender.linkId || latest.policyId !== sender.policyId) return
     const id = key(installation, channel, threadTs)
     let changed = false
-    await this.store.updateGatewayGrant(id, async raw => {
+    await this.store.updateGatewayGrant(id, async (raw, tx) => {
+      if (await current?.(tx) === false) return raw
       const thread = this.box.open<Thread>(id, raw)
       if (!thread || !isOwner(thread.owner, sender) || Number(thread.access[target]?.ts) >= Number(ts)) return raw
       thread.access[target] = other
@@ -113,7 +114,7 @@ export class SlackSteering {
       : `<@${target}> can no longer steer this thread.`
   }
 
-  async route(request: SlackRequest, workspaceId: string, sender: SenderProfile, current?: () => Promise<boolean>): Promise<ConversationRoute | string | undefined> {
+  async route(request: SlackRequest, workspaceId: string, sender: SenderProfile, current?: Admission["current"]): Promise<ConversationRoute | string | undefined> {
     const thread = await this.thread(request, sender)
     const { installation, isMention, command, threadTs, ts, channel } = request
     if (!thread || !threadTs) return command ? "Start a session in this thread first." : undefined
