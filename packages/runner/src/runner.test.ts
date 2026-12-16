@@ -1,6 +1,7 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
-import { mkdir, mkdtemp, writeFile, readFile, rm, access } from "node:fs/promises"
+import { execFileSync } from "node:child_process"
+import { chmod, mkdir, mkdtemp, writeFile, readFile, rename, rm, access, symlink } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DEFAULT_HARNESSES } from "@moyai/shared"
@@ -91,6 +92,154 @@ describe("@moyai/runner", () => {
       await rm(srcDir, { recursive: true, force: true })
       await rm(dstDir, { recursive: true, force: true })
     }
+  })
+
+  it("checkpoints a tracked source file alongside unusable Git repositories", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-broken-git-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    const repo = join(src, "repo")
+    const fixture = join(src, "fixture")
+    const corrupt = join(src, "corrupt")
+    const restored = join(root, "restored")
+    await mkdir(repo, { recursive: true })
+    await mkdir(fixture)
+    execFileSync("git", ["init", "--quiet", repo])
+    await writeFile(join(repo, "github-credentials.ts"), "export const version = 2\n")
+    execFileSync("git", ["-C", repo, "add", "--", "github-credentials.ts"])
+    await writeFile(join(fixture, ".git"), "gitdir: ../missing-gitdir\n")
+    await writeFile(join(fixture, "stored-credentials"), "local-only\n")
+    execFileSync("git", ["init", "--quiet", corrupt])
+    await writeFile(join(corrupt, ".git", "index"), "invalid index")
+    await writeFile(join(corrupt, "stored-credentials"), "local-only\n")
+
+    await extractWorkspaceBundle(restored, await createWorkspaceBundle(src))
+
+    assert.equal(await readFile(join(restored, "repo", "github-credentials.ts"), "utf8"), "export const version = 2\n")
+    await assert.rejects(access(join(restored, "fixture", "stored-credentials")), { code: "ENOENT" })
+    await assert.rejects(access(join(restored, "corrupt", "stored-credentials")), { code: "ENOENT" })
+  })
+
+  it("keeps the Git markers found before an unreadable directory", { skip: process.getuid?.() === 0 }, async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-find-partial-"))
+    const src = join(root, "source")
+    const repo = join(src, "repo")
+    const unreadable = join(src, "unreadable")
+    const restored = join(root, "restored")
+    t.after(async () => {
+      await chmod(unreadable, 0o700)
+      await rm(root, { recursive: true, force: true })
+    })
+    await mkdir(repo, { recursive: true })
+    await mkdir(unreadable, { mode: 0o000 })
+    execFileSync("git", ["init", "--quiet", repo])
+    await writeFile(join(repo, "github-credentials.ts"), "tracked")
+    execFileSync("git", ["-C", repo, "add", "--", "github-credentials.ts"])
+
+    await extractWorkspaceBundle(restored, await createWorkspaceBundle(src))
+
+    assert.equal(await readFile(join(restored, "repo", "github-credentials.ts"), "utf8"), "tracked")
+  })
+
+  it("round-trips raw non-UTF-8 bytes in tracked repository and source paths", { skip: process.platform !== "linux" }, async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-byte-paths-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    const repo = join(src, "repo")
+    const restored = join(root, "restored")
+    const rawRepo = Buffer.from("repo\xfe", "latin1")
+    const rawFile = Buffer.from("/github-credentials\xff.ts", "latin1")
+    await mkdir(repo, { recursive: true })
+    execFileSync("git", ["init", "--quiet", repo])
+    await writeFile(Buffer.concat([Buffer.from(repo), rawFile]), "tracked")
+    execFileSync("git", ["-C", repo, "add", "--all"])
+    await rename(repo, Buffer.concat([Buffer.from(src + "/"), rawRepo]))
+
+    await extractWorkspaceBundle(restored, await createWorkspaceBundle(src))
+
+    assert.equal(await readFile(Buffer.concat([Buffer.from(restored + "/"), rawRepo, rawFile]), "utf8"), "tracked")
+  })
+
+  it("ignores the workspace home Git config when finding tracked files", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-git-config-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    const restored = join(root, "restored")
+    await mkdir(src)
+    execFileSync("git", ["init", "--quiet", src])
+    await writeFile(join(src, "github-credentials.ts"), "tracked")
+    execFileSync("git", ["-C", src, "add", "--", "github-credentials.ts"])
+    await writeFile(join(src, ".gitconfig"), "[invalid\n")
+    const home = process.env.HOME
+    process.env.HOME = src
+    try {
+      await extractWorkspaceBundle(restored, await createWorkspaceBundle(src))
+    } finally {
+      if (home === undefined) delete process.env.HOME
+      else process.env.HOME = home
+    }
+    assert.equal(await readFile(join(restored, "github-credentials.ts"), "utf8"), "tracked")
+  })
+
+  it("keeps staged empty files but excludes intent-to-add credential paths", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-intent-to-add-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    const restored = join(root, "restored")
+    await mkdir(src)
+    execFileSync("git", ["init", "--quiet", src])
+    await writeFile(join(src, "tracked-credentials.ts"), "")
+    execFileSync("git", ["-C", src, "add", "--", "tracked-credentials.ts"])
+    await writeFile(join(src, "tracked-credentials.ts"), "unstaged edit")
+    await writeFile(join(src, "stored-credentials"), "local-only")
+    execFileSync("git", ["-C", src, "add", "-N", "--", "stored-credentials"])
+
+    await extractWorkspaceBundle(restored, await createWorkspaceBundle(src))
+
+    assert.equal(await readFile(join(restored, "tracked-credentials.ts"), "utf8"), "unstaged edit")
+    await assert.rejects(access(join(restored, "stored-credentials")), { code: "ENOENT" })
+  })
+
+  it("fails the checkpoint if intent-to-add detection fails after reading the index", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-intent-to-add-error-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    const bin = join(root, "bin")
+    await mkdir(src)
+    await mkdir(bin)
+    execFileSync("git", ["init", "--quiet", src])
+    await writeFile(join(src, "github-credentials.ts"), "tracked")
+    execFileSync("git", ["-C", src, "add", "--", "github-credentials.ts"])
+    await writeFile(join(bin, "git"), [
+      "#!/bin/sh",
+      'if [ "$5" = diff ]; then echo "intent-to-add detection failed" >&2; exit 129; fi',
+      'PATH=${PATH#*:} exec git "$@"',
+    ].join("\n"), { mode: 0o755 })
+    const path = process.env.PATH
+    process.env.PATH = `${bin}:${path ?? ""}`
+    try {
+      await assert.rejects(createWorkspaceBundle(src), { code: 129, message: /intent-to-add detection failed/ })
+    } finally {
+      if (path === undefined) delete process.env.PATH
+      else process.env.PATH = path
+    }
+  })
+
+  it("finds tracked files behind a symlinked Git marker", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-git-marker-link-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    const restored = join(root, "restored")
+    await mkdir(src)
+    execFileSync("git", ["init", "--quiet", src])
+    await writeFile(join(src, "github-credentials.ts"), "tracked")
+    execFileSync("git", ["-C", src, "add", "--", "github-credentials.ts"])
+    await rename(join(src, ".git"), join(root, "git-data"))
+    await symlink("../git-data", join(src, ".git"))
+
+    await extractWorkspaceBundle(restored, await createWorkspaceBundle(src))
+
+    assert.equal(await readFile(join(restored, "github-credentials.ts"), "utf8"), "tracked")
   })
 
   it("rejects cloud metadata and link-local checkpoint URLs", async () => {
