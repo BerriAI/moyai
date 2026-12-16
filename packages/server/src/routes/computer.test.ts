@@ -5,6 +5,7 @@ import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { it } from "node:test"
+import { setTimeout as delay } from "node:timers/promises"
 import websocket from "@fastify/websocket"
 import Fastify from "fastify"
 import { WebSocket } from "ws"
@@ -120,4 +121,87 @@ it("authorizes the owner and origin on HTTP, media and live streams and fences s
   const stale = new WebSocket(url, { headers: owner })
   assert.equal((await once(stale, "close"))[0], 1008)
   assert.equal((await app.inject({ url: path, headers: owner })).statusCode, 503)
+})
+
+it("finishes server shutdown with an open computer WebSocket", async t => {
+  const runner = Fastify()
+  await runner.register(websocket)
+  runner.get("/computer/stream", { websocket: true }, socket => { socket.send("live") })
+  const endpoint = await runner.listen({ host: "localhost", port: 0 })
+  t.after(() => runner.close())
+
+  const origin = "https://moyai.example.test"
+  const secret = randomUUID()
+  const config = loadConfig({
+    MOYAI_TEMPORAL_ENABLED: "false", MOYAI_AUTH_MODE: "proxy",
+    MOYAI_AUTH_PROXY_SECRET: secret, MOYAI_PUBLIC_URL: origin, MOYAI_HTTP_DRAIN_SECONDS: "1",
+    MOYAI_CHECKPOINT_STORAGE: "local",
+  })
+  const server = await createServer({ config })
+  t.after(() => server.close())
+  const headers = { origin, "x-moyai-auth-secret": secret, "x-moyai-user-email": "owner@example.test" }
+  const created = await server.app.inject({ method: "POST", url: "/api/sessions", headers, payload: { title: "Test" } })
+  assert.equal(created.statusCode, 201)
+  const id = created.json().session.id
+  await server.store.updateSession(id, { sandboxId: "test", sandboxEndpoint: endpoint, writerEpoch: 1 })
+  const address = await server.app.listen({ port: 0, host: "localhost" })
+  const url = `${address.replace(/^http/, "ws")}/api/sessions/${id}/computer/stream?clientId=${randomUUID()}&mode=view&epoch=1`
+  const client = new WebSocket(url, { headers })
+  const deadline = new AbortController()
+  try {
+    const [frame] = await once(client, "message", { signal: AbortSignal.timeout(3000) })
+    assert.equal(frame.toString(), "live")
+    client.pause()
+    await Promise.race([
+      server.close(),
+      delay(3000, undefined, { signal: deadline.signal }).then(() => assert.fail("Shutdown waited for the computer WebSocket")),
+    ])
+  } finally {
+    deadline.abort()
+    client.terminate()
+  }
+})
+
+it("finishes server shutdown while a computer WebSocket upgrade is in flight", async t => {
+  const origin = "https://moyai.example.test"
+  const secret = randomUUID()
+  const config = loadConfig({
+    MOYAI_TEMPORAL_ENABLED: "false", MOYAI_AUTH_MODE: "proxy",
+    MOYAI_AUTH_PROXY_SECRET: secret, MOYAI_PUBLIC_URL: origin, MOYAI_HTTP_DRAIN_SECONDS: "1",
+    MOYAI_CHECKPOINT_STORAGE: "local",
+  })
+  const server = await createServer({ config })
+  t.after(() => server.close())
+  const headers = { origin, "x-moyai-auth-secret": secret, "x-moyai-user-email": "owner@example.test" }
+  let entered!: () => void
+  const upgradeEntered = new Promise<void>(resolve => { entered = resolve })
+  let resume!: () => void
+  const resumeUpgrade = new Promise<void>(resolve => { resume = resolve })
+  server.app.addHook("preHandler", async (request, reply) => {
+    if (!request.ws) return
+    entered()
+    await resumeUpgrade
+    return reply.code(403).send()
+  })
+  const created = await server.app.inject({ method: "POST", url: "/api/sessions", headers, payload: { title: "Test" } })
+  assert.equal(created.statusCode, 201)
+  const address = await server.app.listen({ port: 0, host: "localhost" })
+  const url = `${address.replace(/^http/, "ws")}/api/sessions/${created.json().session.id}/computer/stream?clientId=${randomUUID()}&mode=view&epoch=1`
+  const client = new WebSocket(url, { headers })
+  client.on("error", () => {})
+  const deadline = new AbortController()
+  try {
+    await Promise.race([
+      upgradeEntered,
+      delay(3000, undefined, { signal: deadline.signal }).then(() => assert.fail("Computer WebSocket did not reach the upgrade hook")),
+    ])
+    await Promise.race([
+      server.close(),
+      delay(3000, undefined, { signal: deadline.signal }).then(() => assert.fail("Shutdown waited for the in-flight computer WebSocket upgrade")),
+    ])
+  } finally {
+    deadline.abort()
+    resume()
+    client.terminate()
+  }
 })

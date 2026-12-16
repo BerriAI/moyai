@@ -1,6 +1,8 @@
 import { existsSync } from "node:fs"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { resolve, dirname, sep } from "node:path"
+import type { IncomingMessage } from "node:http"
+import type { Duplex } from "node:stream"
 import { fileURLToPath } from "node:url"
 import Fastify, { type FastifyInstance } from "fastify"
 import fastifyCookie from "@fastify/cookie"
@@ -143,6 +145,15 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   await app.register(fastifyRateLimit, { max: 600, timeWindow: "1 minute" })
   await app.register(fastifyCookie)
   await app.register(websocket, { options: { maxPayload: 1024 * 1024 } })
+  const upgradeSockets = new Set<Duplex>()
+  const trackUpgrade = (_request: IncomingMessage, socket: Duplex) => {
+    upgradeSockets.add(socket)
+    socket.once("close", () => upgradeSockets.delete(socket))
+  }
+  app.server.prependListener("upgrade", trackUpgrade)
+  app.addHook("preClose", async () => {
+    app.server.removeListener("upgrade", trackUpgrade)
+  })
   await app.register(fastifyCors, { origin: config.authMode === "proxy" || sessionLogin ? applicationOrigin(config) : true, credentials: true })
   registerProxyOriginProtection(app, config)
   registerProxyApiAuthentication(app, config, authenticate, sessionLogin)
@@ -238,7 +249,10 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     clearInterval(abandonedTimer)
     orchestrator.stopIdleReaper()
     scheduler.stopAll()
-    const timeout = setTimeout(() => app.server.closeAllConnections(), config.httpDrainSeconds * 1000)
+    const timeout = setTimeout(() => {
+      app.server.closeAllConnections()
+      for (const socket of upgradeSockets) socket.destroy()
+    }, config.httpDrainSeconds * 1000)
     timeout.unref()
     try {
       await app.close()
