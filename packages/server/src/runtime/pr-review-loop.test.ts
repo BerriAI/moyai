@@ -32,11 +32,16 @@ async function fixture(env: NodeJS.ProcessEnv = {}) {
   }))
   const comments: string[] = []
   const turns: { sessionId: string; prompt: string; operationKey: string; userId: string }[] = []
-  const state = { failTurns: 0, hardFailTurns: 0, failDetails: 0, failComment: null as string | null }
+  const state = {
+    failTurns: 0, hardFailTurns: 0, failDetails: 0, failComment: null as string | null,
+    detailsCalls: 0, detailsGate: null as Promise<void> | null,
+  }
   let details: PullRequestDetails = { state: "open", mergeable: true, mergeableState: "clean", headSha }
   const loop = new PullRequestReviewLoop(store, {
     appSlug: async () => "moyai-app",
     sessionPullRequestDetails: async () => {
+      state.detailsCalls++
+      if (state.detailsGate) await state.detailsGate
       if (state.failDetails > 0) { state.failDetails--; throw new Error("GitHub unavailable") }
       return details
     },
@@ -416,7 +421,7 @@ describe("pull request review loop", () => {
     } finally { await app.close() }
   })
 
-  it("aborts a queued wake when the pull request closes during the lookup", async () => {
+  it("aborts a queued wake on a closed lookup without overwriting the row", async () => {
     const { app, store, session, loop, turns, state, setDetails } = await fixture()
     try {
       await loop.trackPullRequest(session, input, prUrl)
@@ -424,14 +429,123 @@ describe("pull request review loop", () => {
       await deliver(app, "issue_comment", issueComment("cursor[bot]", "Bug: queued before close"), { id: "d-closed-wake" })
       setDetails({ state: "closed" })
       state.failTurns = 0
-      for (let i = 0; i < 400 && (await store.getSessionPullRequest(repository, prNumber))?.status !== "closed"; i++) {
+      await new Promise(resolve => setTimeout(resolve, 100))
+      assert.deepEqual<typeof turns>(turns, [])
+      // The lookup can be stale (a reopen may have raced it), so the watcher only stops;
+      // the `pull_request: closed` webhook owns the status flip and the pending cleanup.
+      const parked = await store.getSessionPullRequest(repository, prNumber)
+      assert.equal(parked?.status, "open")
+      assert.match(parked?.pendingPrompt ?? "", /queued before close/)
+      await deliver(app, "pull_request", prEvent("closed"))
+      const closed = await store.getSessionPullRequest(repository, prNumber)
+      assert.equal(closed?.status, "closed")
+      assert.equal(closed?.pendingPrompt, null)
+      assert.equal(closed?.pendingOperationKey, null)
+    } finally { await app.close() }
+  })
+
+  it("delivers a queued wake after a reopen despite a stale closed lookup", async () => {
+    const { app, store, session, loop, turns, state, setDetails } = await fixture()
+    try {
+      await loop.trackPullRequest(session, input, prUrl)
+      state.failTurns = Number.MAX_SAFE_INTEGER
+      await deliver(app, "issue_comment", issueComment("cursor[bot]", "Bug: survives the reopen"), { id: "d-reopen-wake" })
+      // The lookup reports closed just long enough for the watcher to give up.
+      setDetails({ state: "closed" })
+      state.failTurns = 0
+      await new Promise(resolve => setTimeout(resolve, 100))
+      assert.deepEqual<typeof turns>(turns, [])
+      assert.equal((await store.getSessionPullRequest(repository, prNumber))?.status, "open")
+      // The pull request reopens on the same head: the kept wake is re-armed and delivers.
+      setDetails({ state: "open" })
+      await deliver(app, "pull_request", prEvent("reopened"))
+      await until(() => turns.length === 1)
+      assert.match(turns[0].prompt, /survives the reopen/)
+      assert.equal((await store.getSessionPullRequest(repository, prNumber))?.pendingPrompt, null)
+    } finally { await app.close() }
+  })
+
+  it("runs a single wake watcher per pull request", async () => {
+    const { app, store, session, loop, turns, state } = await fixture()
+    try {
+      await store.upsertSessionPullRequest({
+        repository, prNumber, sessionId: session.id, branch: input.branch, headSha,
+        greptileCleanSha: null, bugbotCleanSha: null, greptileTriggeredSha: headSha, bugbotTriggeredSha: headSha,
+        pendingPrompt: "Queued once: fix the paging bug.",
+        pendingOperationKey: `pr-review:${prNumber}:${headSha}:d-single`, status: "open",
+      })
+      // Park the only allowed lookup on a gate: a duplicate watcher would start a second one.
+      let release!: () => void
+      state.detailsGate = new Promise<void>(resolve => { release = resolve })
+      await loop.resumePendingWakes()
+      await loop.resumePendingWakes()
+      await new Promise(resolve => setTimeout(resolve, 80))
+      assert.equal(state.detailsCalls, 1)
+      state.detailsGate = null
+      release()
+      await until(() => turns.length === 1)
+      assert.equal(turns[0].operationKey, `pr-review:${prNumber}:${headSha}:d-single`)
+    } finally { await app.close() }
+  })
+
+  it("keeps polling while mergeability is unknown and delivers once confirmed", async () => {
+    const { app, store, session, loop, turns, state, setDetails } = await fixture()
+    try {
+      await loop.trackPullRequest(session, input, prUrl)
+      state.failTurns = Number.MAX_SAFE_INTEGER
+      await deliver(app, "issue_comment", issueComment("cursor[bot]", "Bug: queued while unknown"), { id: "d-unknown-wake" })
+      setDetails({ mergeable: null, mergeableState: "unknown" })
+      state.failTurns = 0
+      await new Promise(resolve => setTimeout(resolve, 100))
+      // Unknown mergeability is not a confirmed all-clear: parked, not delivered or dropped.
+      assert.deepEqual<typeof turns>(turns, [])
+      assert.match((await store.getSessionPullRequest(repository, prNumber))?.pendingPrompt ?? "", /queued while unknown/)
+      setDetails({ mergeable: true, mergeableState: "clean" })
+      await until(() => turns.length === 1)
+      assert.match(turns[0].prompt, /queued while unknown/)
+    } finally { await app.close() }
+  })
+
+  it("drops a queued wake when the lookup reports a newer head commit", async () => {
+    const { app, store, session, loop, turns, state, setDetails } = await fixture()
+    try {
+      await loop.trackPullRequest(session, input, prUrl)
+      state.failTurns = Number.MAX_SAFE_INTEGER
+      await deliver(app, "issue_comment", issueComment("cursor[bot]", "Bug: superseded on GitHub"), { id: "d-superseded" })
+      // GitHub already has a newer commit even though its synchronize webhook is late.
+      setDetails({ headSha: nextSha })
+      state.failTurns = 0
+      for (let i = 0; i < 400 && (await store.getSessionPullRequest(repository, prNumber))?.pendingPrompt; i++) {
         await new Promise(resolve => setTimeout(resolve, 10))
       }
       assert.deepEqual<typeof turns>(turns, [])
       const row = await store.getSessionPullRequest(repository, prNumber)
-      assert.equal(row?.status, "closed")
       assert.equal(row?.pendingPrompt, null)
       assert.equal(row?.pendingOperationKey, null)
+      assert.equal(row?.status, "open")
+    } finally { await app.close() }
+  })
+
+  it("refills the transient lookup budget after every successful poll", async () => {
+    const { app, store, session, loop, turns, state, conflict, setDetails } = await fixture()
+    try {
+      await loop.trackPullRequest(session, input, prUrl)
+      state.failTurns = 50
+      await deliver(app, "issue_comment", issueComment("cursor[bot]", "Bug: outlives flaky polls"), { id: "d-flaky-polls" })
+      conflict()
+      state.failTurns = 0
+      // Three isolated lookup outages, each exhausting the in-call retries once, spread
+      // across successful conflict polls. Without the reset, budget [1, 1] allows only two.
+      for (let outage = 0; outage < 3; outage++) {
+        await new Promise(resolve => setTimeout(resolve, 50))
+        state.failDetails = 3
+        await until(() => state.failDetails === 0)
+      }
+      await new Promise(resolve => setTimeout(resolve, 50))
+      setDetails({ mergeable: true, mergeableState: "clean" })
+      await until(() => turns.length === 1)
+      assert.match(turns[0].prompt, /outlives flaky polls/)
+      assert.equal((await store.getSessionPullRequest(repository, prNumber))?.pendingPrompt, null)
     } finally { await app.close() }
   })
 

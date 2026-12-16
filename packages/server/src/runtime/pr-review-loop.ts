@@ -138,6 +138,9 @@ function excerpt(text: string): string {
  * Conflicted pull requests are left alone until their conflicts are cleared.
  */
 export class PullRequestReviewLoop {
+  /** Pull requests with a live wake watcher, keyed by lowercased `repository#prNumber`. */
+  private readonly watchers = new Set<string>()
+
   constructor(
     private readonly store: Store,
     private readonly github: PullRequestGateway,
@@ -251,6 +254,8 @@ export class PullRequestReviewLoop {
         const session = await this.store.getSession(updated.sessionId)
         if (session) await this.triggerReviews(session.userId, updated)
       }
+      // A reopen can keep a queued wake whose watcher exited on a closed lookup; re-arm it.
+      if (updated?.pendingPrompt) void this.deliverWhenIdle(updated.repository, updated.prNumber).catch(() => {})
       return { handled: true }
     }
     return { handled: false }
@@ -353,6 +358,17 @@ export class PullRequestReviewLoop {
   // by operation key, so polling until the turn finishes can only deliver it once. A wake
   // queued on a loop that went clean still delivers; only a closed pull request drops it.
   private async deliverWhenIdle(repository: string, prNumber: number): Promise<void> {
+    const watcher = `${repository.toLowerCase()}#${prNumber}`
+    if (this.watchers.has(watcher)) return
+    this.watchers.add(watcher)
+    try {
+      await this.watchPendingWake(repository, prNumber)
+    } finally {
+      this.watchers.delete(watcher)
+    }
+  }
+
+  private async watchPendingWake(repository: string, prNumber: number): Promise<void> {
     const delays = this.options.retryDelaysMs ?? RETRY_DELAYS_MS
     let failures = 0
     for (;;) {
@@ -365,15 +381,21 @@ export class PullRequestReviewLoop {
       try {
         const details = await this.withRetries(() =>
           this.github.sessionPullRequestDetails(session.userId, row.repository, row.prNumber))
-        if (details.state === "closed") {
-          await this.store.updateSessionPullRequest(repository, prNumber, {
-            status: "closed", pendingPrompt: null, pendingOperationKey: null,
-          })
+        // A lookup that came back refills the transient budget, so isolated flakes
+        // spread across a long conflict park never add up to an abandoned wake.
+        failures = 0
+        // A reopen can land while this lookup is in flight; the `pull_request: closed`
+        // webhook owns the closed status and pending cleanup, so only stop watching.
+        if (details.state === "closed") return
+        if (details.headSha && details.headSha !== row.headSha) {
+          // GitHub already has a newer commit; never deliver a wake for an older one.
+          await this.store.clearPendingPullRequestWake(repository, prNumber, row.pendingOperationKey)
           return
         }
-        // A base-branch change can clear a conflict without a push to this branch,
-        // so a conflicted pull request parks the queued wake and keeps checking.
-        if (details.mergeable === false || details.mergeableState === "dirty") {
+        // A base-branch change can clear a conflict without a push to this branch, so a
+        // conflicted pull request parks the queued wake and keeps checking. Unknown
+        // mergeability means GitHub is still computing it; wait for a confirmed answer.
+        if (details.mergeable !== true || details.mergeableState === "dirty" || details.mergeableState === "unknown") {
           await sleep(this.options.conflictPollMs ?? CONFLICT_POLL_MS, undefined, { ref: false })
           continue
         }
@@ -386,7 +408,11 @@ export class PullRequestReviewLoop {
           prompt: row.pendingPrompt, operationKey: row.pendingOperationKey,
         })
       } catch (error) {
-        if ((error as { statusCode?: number }).statusCode === 409) continue
+        if ((error as { statusCode?: number }).statusCode === 409) {
+          // The session is merely busy again, not failing; keep the budget full.
+          failures = 0
+          continue
+        }
         // Bounded backoff for transient failures; the row survives for a later resume.
         if (failures >= delays.length) return
         await sleep(delays[failures++], undefined, { ref: false })
