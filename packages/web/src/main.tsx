@@ -579,7 +579,7 @@ function App({ account, onAccountChange }: {
             queued={runs.some(r => r.sessionId === activeSessionId && (r.status === "queued" || r.status === "running") && !r.finishedAt)}
             activeRunId={activeOrQueuedRunId(runs, activeSessionId)}
             queuesFollowUps={queuesFollowUps}
-            followUpRuns={activeSessionId ? computeFollowUpRuns(runs, activeSessionId) : undefined}
+            followUpRuns={activeSessionId ? computeFollowUpRuns(runs, activeSessionId, timeline.runQueueStates) : undefined}
             compactionStartedAt={timeline.compactions.get(runs.find(run =>
               run.sessionId === activeSessionId && run.status === "running" && !run.finishedAt)?.id ?? "")?.startedAt}
             streamState={streamState}
