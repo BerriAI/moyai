@@ -140,7 +140,7 @@ export const DEFAULT_BLUEPRINTS: Blueprint[] = [
     description: "Warm Pod pool on any standard Kubernetes cluster with S3 workspace checkpoints",
     imageRef: "moyai-sandbox:v2",
     runtimeProfile: "portable",
-    cpuLimit: "500m",
+    cpuLimit: "1",
     memoryLimit: "4Gi",
     warmPoolMin: 1,
     warmPoolMax: 3,

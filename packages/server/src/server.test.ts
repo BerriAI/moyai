@@ -606,7 +606,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
     await assert.rejects(server.sandboxes.allocate("sess-default", blueprint), /test sandbox unavailable/)
     assert.equal(requests.length, 1)
     const payload = await requests[0].json() as { resourceLimits: unknown }
-    assert.deepEqual(payload.resourceLimits, { cpu: "500m", memory: "4Gi" })
+    assert.deepEqual(payload.resourceLimits, { cpu: "1", memory: "4Gi" })
   })
 
   it("defaults to Temporal and requires Postgres for session recovery", async () => {

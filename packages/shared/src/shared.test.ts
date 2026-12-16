@@ -28,6 +28,12 @@ describe("@moyai/shared schemas", () => {
     assert.equal(DEFAULT_BLUEPRINTS[1]?.runtimeProfile, "fast-sandbox")
   })
 
+  it("allocates the portable-default sandbox 1 CPU core and 4Gi memory", () => {
+    const portable = DEFAULT_BLUEPRINTS.find((b) => b.id === "portable-default")
+    assert.equal(portable?.cpuLimit, "1")
+    assert.equal(portable?.memoryLimit, "4Gi")
+  })
+
   it("validates session creation defaults", () => {
     const parsed = CreateSessionInputSchema.parse({ title: "Fix auth bug" })
     assert.equal(parsed.harnessId, undefined)

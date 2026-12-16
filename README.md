@@ -153,7 +153,7 @@ opensandbox:
 ```
 
 Specify CPU in cores or millicores (`500m`) and memory with a unit (`512Mi`, `16Gi`).
-Omitted fields inherit the blueprint defaults of `500m` and `4Gi` for `portable-default`,
+Omitted fields inherit the blueprint defaults of `1` and `4Gi` for `portable-default`,
 or `2` and `4Gi` for `fast-sandbox-kvm`. After the rollout, check `cpuLimit` and `memoryLimit`
 with `GET /api/blueprints`. Existing sandboxes pick up the new size on their next allocation.
 
