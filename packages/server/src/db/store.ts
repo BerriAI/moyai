@@ -882,12 +882,13 @@ export class PostgresStore implements Store {
           CASE WHEN kind = 'user_message' AND payload ? 'steered' THEN payload->'source' END AS speaker,
           CASE WHEN kind = 'user_message' THEN payload->'steered' END AS steered, jsonb_strip_nulls(jsonb_build_object(
           ${sql.join(fields.map(field => field === "text"
-            ? sql`'text', COALESCE((SELECT prompt FROM runs WHERE id = event.payload->>'contextRunId'
-              AND event.kind = 'user_message'), event.payload->>'text')`
+            ? sql`'text', coalesce(context.prompt, payload->>'text')`
             : sql`${field}::text, payload->>${field}::text`), sql`, `)}
         )) AS fields
         FROM session_events event
-        WHERE session_id = ${sessionId}
+        LEFT JOIN runs context
+          ON event.kind = 'user_message' AND context.id = event.payload->>'contextRunId'
+        WHERE event.session_id = ${sessionId}
           AND NOT (kind = 'user_message' AND payload ? 'contextRunId' AND payload ? 'source'
             AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.id = event.payload->>'contextRunId' AND (
               r.status = 'completed' OR EXISTS (SELECT 1 FROM session_events s WHERE s.run_id = r.id
@@ -1533,11 +1534,11 @@ export class MemoryStore implements Store {
       }
       let chars = 0
       for (const field of fields) {
-        if (payload[field] == null) continue
-        const contextRun = kind === "user_message" && field === "text" && typeof payload.contextRunId === "string"
-          ? this.runs.get(payload.contextRunId)
-          : undefined
-        const value = String(contextRun?.prompt ?? payload[field])
+        const raw = field === "text" && kind === "user_message" && typeof payload.contextRunId === "string"
+          ? this.runs.get(payload.contextRunId)?.prompt ?? payload.text
+          : payload[field]
+        if (raw == null) continue
+        const value = String(raw)
         const remaining = budget - chars
         if (remaining > 0) projected[field] = value.length > remaining ? value.slice(-remaining) : value
         chars += value.length
