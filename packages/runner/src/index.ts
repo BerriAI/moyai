@@ -35,7 +35,7 @@ import { registerSlackFiles, slackInputs } from "./slack-files.js"
 import { prepareWorkspace, workspacePreparationState } from "./workspace-preparation.js"
 import { AcpBridge } from "./acp-bridge.js"
 import { scopedGitHubTokens } from "./github-credentials.js"
-import { GitPushError, pushWorkspaceBranch, workspaceRepositories } from "./session-git.js"
+import { GitPatchError, GitPushError, pushWorkspaceBranch, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
 import {
   initRunnerTelemetry,
   redactRunnerError,
@@ -306,6 +306,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   })
 
   let pushing = false
+  let workspaceGeneration = 0
   const ownsGitWorkspace = (sessionId: string, writerEpoch: number) => {
     const state = activity.getActivity()
     return !resetting && !isRestorePending() && state.sessionId === sessionId && state.writerEpoch === writerEpoch
@@ -324,6 +325,33 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       return reply.status(503).send({ error: "Couldn't read the checkout's Git status; try again." })
     }
     return status
+  })
+
+  app.get("/git/patch", async (request, reply) => {
+    const query = request.query as { sessionId?: string; writerEpoch?: string; path?: unknown; file?: unknown }
+    const parsed = SessionGitBinding.safeParse({ ...query, writerEpoch: Number(query.writerEpoch) })
+    if (!parsed.success) return reply.status(400).send({ error: "Invalid workspace binding." })
+    if (typeof query.path !== "string" || typeof query.file !== "string") {
+      return reply.status(400).send({ error: "Invalid file selection." })
+    }
+    const { sessionId, writerEpoch } = parsed.data
+    const generation = workspaceGeneration
+    const assertCurrentWorkspace = () => {
+      if (generation !== workspaceGeneration || !ownsGitWorkspace(sessionId, writerEpoch)) {
+        throw new StaleWriterError("The workspace changed. Try again.")
+      }
+    }
+    assertCurrentWorkspace()
+    let patch: Buffer
+    try {
+      patch = await workspaceFilePatch(resolve(workspaceDir), query.path, query.file)
+    } catch (error) {
+      assertCurrentWorkspace()
+      if (error instanceof GitPatchError) return reply.status(error.statusCode).send({ error: error.message })
+      throw error
+    }
+    assertCurrentWorkspace()
+    return { patch: patch.toString("base64") }
   })
 
   app.post("/git/push", async (request, reply) => {
@@ -380,6 +408,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     if (!release && computer?.busy) throw new StaleWriterError("The desktop is in use")
     activity.reset()
     turnAdmissionScope = randomUUID()
+    workspaceGeneration++
     resetting = true
     try {
       if (preparedMcp) await dropPreparedMcp(preparedMcp)
@@ -409,6 +438,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     const parsed = RunnerRestoreRequestSchema.parse(request.body)
     if (resetting || !activity.getActivity().canRelease) throw new StaleWriterError("Workspace busy")
     activity.assertEpoch(parsed.sessionId, parsed.writerEpoch)
+    workspaceGeneration++
     resetting = true
     try {
       if (preparedMcp) await dropPreparedMcp(preparedMcp)
@@ -618,6 +648,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
                 }
                 const restore = async (extract?: () => Promise<void>) => {
                   controller.signal.throwIfAborted()
+                  workspaceGeneration++
                   if (!restorePending) {
                     restorePending = true
                     await writeFile(restoreMarker, "1", "utf8")
