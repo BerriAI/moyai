@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { describe, it } from "node:test"
 import { execFileSync } from "node:child_process"
-import { access, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
+import { access, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import { DEFAULT_HARNESSES, RunnerTurnRequestSchema, type RunnerStreamEvent } from "@moyai/shared"
@@ -383,6 +383,46 @@ describe("Sandbox Git identity", () => {
     } finally {
       lease.close()
     }
+  })
+
+  it("sets up the lease when the workspace holds an empty .git directory instead of a checkout", async t => {
+    const { home, env: base } = await identityFreeHome()
+    const workspace = await mkdtemp(join(tmpdir(), "moyai-git-nonrepo-"))
+    await mkdir(join(workspace, ".git"))
+    const lease = new GitHubCredentialLease(workspace)
+    let repo: string | undefined
+    t.after(async () => {
+      lease.close()
+      await Promise.all([home, workspace, ...(repo ? [repo] : [])].map(path => rm(path, { recursive: true, force: true })))
+    })
+    const env = lease.environment(base)
+    lease.begin({ GITHUB_TOKEN: token, MOYAI_GIT_COMMITTER: JSON.stringify(identity) })
+    repo = await initRepo(env)
+    assert.equal(commit(repo, env, "granted"), `${grantedIdent}|${grantedIdent}`,
+      "invalid workspace Git metadata does not block the turn's Git environment")
+    assert.deepEqual(await readdir(join(workspace, ".git")), [], "the invalid metadata is left untouched")
+  })
+
+  it("starts the next turn when an empty .git directory appears after environment setup", async t => {
+    const { home, env: base } = await identityFreeHome()
+    const workspace = await mkdtemp(join(tmpdir(), "moyai-git-nonrepo-late-"))
+    const lease = new GitHubCredentialLease(workspace)
+    let repo: string | undefined
+    t.after(async () => {
+      lease.close()
+      await Promise.all([home, workspace, ...(repo ? [repo] : [])].map(path => rm(path, { recursive: true, force: true })))
+    })
+    const env = lease.environment(base)
+    const turnEnv = { GITHUB_TOKEN: token, MOYAI_GIT_COMMITTER: JSON.stringify(identity) }
+    lease.begin(turnEnv)
+    repo = await initRepo(env)
+    assert.equal(commit(repo, env, "first turn"), `${grantedIdent}|${grantedIdent}`)
+    lease.end()
+    await mkdir(join(workspace, ".git"))
+    lease.begin(turnEnv)
+    assert.equal(commit(repo, env, "next turn"), `${grantedIdent}|${grantedIdent}`,
+      "a later-appearing empty .git does not block the next turn")
+    assert.deepEqual(await readdir(join(workspace, ".git")), [], "the invalid metadata is left untouched")
   })
 
   it("keeps explicit XDG Git configuration in the inherited chain", async () => {
