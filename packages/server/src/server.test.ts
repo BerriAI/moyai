@@ -1451,6 +1451,49 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.ok(deadlines.includes(budget), `runner request used ${deadlines.join(", ")} instead of ${budget}`)
   })
 
+  it("resumes only the checkpointed native session after an interrupted turn loses its sandbox", { skip: !process.env.MOYAI_TEST_DATABASE_URL }, async t => {
+    const store = new PostgresStore(process.env.MOYAI_TEST_DATABASE_URL!)
+    await store.init()
+    const connects: string[] = []
+    const provider: SandboxProvider = {
+      connect: async sandboxId => {
+        connects.push(sandboxId)
+        throw new SandboxApiException({ statusCode: 404 })
+      },
+      allocate: async () => assert.fail("unexpected allocation"),
+      checkActivity: async () => assert.fail("unexpected activity probe"),
+      release: async () => assert.fail("unexpected release"),
+      status: () => assert.fail("unexpected pool status"),
+      close: async () => {},
+    }
+    const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "true" })
+    const orchestrator = new SessionOrchestrator(config, store, provider, {} as never, new LiteLLMGateway(config))
+    const userId = "user-dev"
+    const { id: sessionId } = await orchestrator.createSession({ userId, harnessId: "codex" })
+    t.after(async () => {
+      try { await store.deleteSession(sessionId) } finally { await store.close() }
+    })
+    await store.updateSession(sessionId, {
+      sandboxId: "reclaimed", sandboxEndpoint: "http://reclaimed.invalid", writerEpoch: 1,
+      latestCheckpointKey: "previous.tar.gz", checkpointNativeSessionId: "in-checkpoint",
+      nativeSessionId: "not-in-checkpoint",
+    })
+    const { run } = await orchestrator.startTurn({ sessionId, userId, prompt: "Work before eviction" })
+    await store.markSubmitted(run.id, "original", false)
+
+    await orchestrator.failInterruptedTurn({ id: run.id, sessionId, runId: run.id, kind: "turn" }, false)
+    assert.deepEqual(connects, ["reclaimed"])
+    const failed = await store.getRun(run.id)
+    assert.equal(failed?.status, "failed")
+    assert.match(failed?.error ?? "", /turn activity was cancelled/i)
+    const reclaimed = await store.getSession(sessionId)
+    assert.equal(reclaimed?.sandboxId, null)
+    assert.equal(reclaimed?.sandboxEndpoint, null)
+    assert.equal(reclaimed?.latestCheckpointKey, "previous.tar.gz")
+    assert.equal(reclaimed?.checkpointNativeSessionId, "in-checkpoint")
+    assert.equal(reclaimed?.nativeSessionId, "in-checkpoint", "the native session started after the checkpoint is not in it")
+  })
+
   it("publishes a checkpointed workspace exactly once when the switch client disconnects", async t => {
     let reach!: () => void
     let release!: () => void

@@ -786,11 +786,7 @@ export class SessionOrchestrator {
       const current = await tx.getRun(run.id)
       if (!current || current.finishedAt) return
       if (reclaimed && currentSession.sandboxId === session.sandboxId && currentSession.writerEpoch === session.writerEpoch) {
-        await tx.updateSession(session.id, {
-          sandboxId: null,
-          sandboxEndpoint: null,
-          ...(!currentSession.latestCheckpointKey ? { nativeSessionId: null } : {}),
-        })
+        await tx.updateSession(session.id, lostWorkspace(currentSession))
         await this.record(tx, session.id, run.id, "sandbox_released", { sandboxId: session.sandboxId })
       }
       const reason = timedOut ? "The turn activity timed out" : "The turn activity was cancelled"
