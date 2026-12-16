@@ -106,6 +106,8 @@ helm upgrade --install moyai charts/moyai --namespace moyai --create-namespace -
 
 When `temporal.address` is set, Moyai starts its Temporal worker alongside the API against that service and pre-existing namespace. Leave `temporal.address` empty for single-process development installs without Temporal.
 
+Roll out the version that adds `temporal.commandSequenceEnabled` with the setting left at its default, `false`. After all workers on the task queue have upgraded to that version or later, set `temporal.commandSequenceEnabled: true` (or `MOYAI_TEMPORAL_COMMAND_SEQUENCE_ENABLED=true` outside Helm) to deduplicate retried signals across continue-as-new. After enabling it, do not roll back to workers that predate the setting: turning it back off does not remove deduplication decisions recorded in workflow history.
+
 The chart defaults to one server replica. Its PodDisruptionBudget blocks voluntary eviction of that replica, so a node drain must wait rather than take Moyai offline. The budget does not protect against a node failure or forced termination.
 
 The chart requires Kubernetes 1.30 or later for the `preStop.sleep` lifecycle hook. On Kubernetes 1.30 through 1.33, the `PodLifecycleSleepAction` feature gate must remain enabled (the default).
@@ -254,6 +256,8 @@ To share files, attach a screenshot and ask Moyai to review it or ask for a demo
 Invite Moyai to a channel and @mention it. Follow the private link to sign in and confirm your Slack profile, then mention Moyai again to start a session. You can also send `link` in a DM and paste the five-minute code into **Integrations → Link Slack**. Send `unlink` in a DM to disconnect.
 
 Only you can direct your session by default. Reply `@Moyai allow @teammate` or `@Moyai revoke @teammate` to change access in one thread. To let linked teammates in your channel steer by default, choose **Anyone in my organization** under **Who can steer my Slack threads**. They work in your session with your enabled tools. You keep control of approvals.
+
+A thread's session also takes slash commands in a mention. `@Moyai /model` shows the session's agent and model, `@Moyai /model <model-id>` uses another model from the next turn, and `@Moyai /agent <agent> [model-id]` switches the coding agent — the thread continues in a linked session. `@Moyai /help` lists the commands. Only the session owner can change the agent or model; other slash text still reaches the coding agent as a prompt.
 
 Moyai replies in the same thread or DM. To start a separate thread, tag a channel you and Moyai both belong to, for example `@Moyai post the summary in #releases`. Only the session owner can do this, and only in a workspace channel. If a teammate has steered the current turn, wait for it to finish first.
 

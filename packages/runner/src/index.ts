@@ -191,7 +191,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     }
     resetting = true
     try {
-      const prewarmed = await bridge.prewarm(workspaceDir, Boolean(computer), AbortSignal.timeout(3500))
+      // An idle sandbox has no turn grants yet. Keep the default spawn environment.
+      const prewarmed = await bridge.prewarm(workspaceDir, false, AbortSignal.timeout(3500))
       return { prewarmed }
     } finally {
       resetting = false

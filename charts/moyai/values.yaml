@@ -120,6 +120,7 @@ temporal:
   namespace: "default"
   # Defaults to <release namespace>-<moyai fullname>-sessions. Replicas share this queue.
   taskQueue: ""
+  commandSequenceEnabled: false
 
 # LiteLLM AI Gateway
 gateway:
