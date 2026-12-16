@@ -433,6 +433,7 @@ type AcpTurn = RunnerTurnRequest & {
   skillServer?: LocalServer & { instructions: string }
   additionalServers?: Record<string, LocalServer>
 }
+type RestoredTurn = Pick<RunnerTurnRequest, "runId" | "sessionId" | "writerEpoch" | "modelId">
 
 function harnessInvocation(command: string): { executable: string; args: string[] } | undefined {
   switch (command) {
@@ -707,6 +708,7 @@ export class AcpBridge {
     workspace: string
     env: NodeJS.ProcessEnv
     ready: Promise<void>
+    restore?: RestoredTurn
   }>()
   private readonly fingerprintKey = randomBytes(32)
   private readonly relay = new AcpRelay()
@@ -824,17 +826,38 @@ export class AcpBridge {
     return (await allReady).some(Boolean)
   }
 
-  private async prepare(harness: AcpTurn["harness"], model: string, cwd: string, workspaceRoot: string, computer: boolean, signal: AbortSignal,
-    relayBase: string, requireSession: boolean): Promise<boolean> {
+  async prepareRestoredResume(req: RunnerTurnRequest, workspaceDir: string, computer: boolean, signal: AbortSignal): Promise<void> {
+    if (!req.nativeSessionId || !REUSABLE_HARNESS_COMMANDS.has(req.harness.command)
+      || !stripTrailingSlashes(req.gatewayBaseUrl).endsWith("/api/internal/gateway/v1")
+      || this.closed || this.prepared.size || this.processes.size) return
+    const [cwd, available] = await Promise.all([repositoryCwd(resolve(workspaceDir)), isCommandAvailable(req.harness.command)])
+    if (!available || signal.aborted || this.closed) return
+    const relayBase = await this.relay.listen()
+    if (signal.aborted || this.closed || this.prepared.size || this.processes.size) return
+    await this.prepare(req.harness, req.modelId, cwd, resolve(workspaceDir), computer, signal, relayBase, false, req)
+  }
+
+  async discardRestoredResume(runId: string): Promise<void> {
+    await Promise.all([...this.prepared.values()]
+      .filter(prepared => prepared.restore?.runId === runId)
+      .map(({ entry }) => this.dispose(entry)))
+  }
+
+  private async prepare(harness: AcpTurn["harness"], model: string, cwd: string, workspaceRoot: string, computer: boolean,
+    signal: AbortSignal, relayBase: string, requireSession: boolean, restore?: RunnerTurnRequest,
+  ): Promise<boolean> {
     let env!: NodeJS.ProcessEnv
     const entry = this.spawnProcess(harness, cwd, (relay, git) => {
-      env = withoutGitHubCredentials(relaySpawnEnvironment(harness, computer, {}, model, relay!.gatewayUrl))
-      return git!.environment(env)
-    }, "", undefined, null, relayBase, workspaceRoot)
+      env = withoutGitHubCredentials(relaySpawnEnvironment(harness, computer, restore?.env ?? {}, model, relay!.gatewayUrl))
+      const spawnEnv = restore ? { ...env, MOYAI_SESSION_ID: restore.sessionId } : env
+      return git ? git.environment(spawnEnv) : spawnEnv
+    }, "", undefined, restore?.nativeSessionId ?? null, relayBase, !restore || hasGitHubCredentials(restore.env) ? workspaceRoot : undefined)
     entry.prewarmModel = model
     let finish!: () => void
     const ready = new Promise<void>(resolve => { finish = resolve })
-    const prepared = { entry, harness, workspace: resolve(cwd), env, ready }
+    const prepared = { entry, harness, workspace: resolve(cwd), env, ready, restore: restore && {
+      runId: restore.runId, sessionId: restore.sessionId, writerEpoch: restore.writerEpoch, modelId: restore.modelId,
+    } }
     this.prepared.set(harness.id, prepared)
     const expire = () => {
       if (this.prepared.get(harness.id) === prepared) return this.dispose(entry)
@@ -845,20 +868,28 @@ export class AcpBridge {
     try {
       setup.throwIfAborted()
       entry.initialized = await this.initialize(entry, harness.id)
-      if (harness.id === "claude-code") {
-        await entry.connection.agent.request("_providers/models", { candidateModels: [model] }).catch(() => {})
-      }
-      const prepareSession = async () => {
-        // An idle relay refuses discovery without a grant. Codex permits a 4xx and keeps
-        // the same app-server when the route and headers are unchanged at claim.
-        if (harness.command === "codex-acp" && entry.initialized?.agentCapabilities?.providers) {
-          await configureCodexProvider(entry.connection.agent, entry.relay!.gatewayUrl, "<RUNNER_RELAY>")
+      if (restore) {
+        const capabilities = entry.initialized.agentCapabilities
+        if (!capabilities?.sessionCapabilities?.resume && !capabilities?.loadSession) {
+          await expire()
+          return false
         }
-        return entry.connection.agent.request<NewSessionResponse>(methods.agent.session.new, {
-          cwd, mcpServers: [], ...productSystemPromptField(entry.initialized?.agentCapabilities),
-        })
+      } else {
+        if (harness.id === "claude-code") {
+          await entry.connection.agent.request("_providers/models", { candidateModels: [model] }).catch(() => {})
+        }
+        const prepareSession = async () => {
+          // An idle relay refuses discovery without a grant. Codex permits a 4xx and keeps
+          // the same app-server when the route and headers are unchanged at claim.
+          if (harness.command === "codex-acp" && entry.initialized?.agentCapabilities?.providers) {
+            await configureCodexProvider(entry.connection.agent, entry.relay!.gatewayUrl, "<RUNNER_RELAY>")
+          }
+          return entry.connection.agent.request<NewSessionResponse>(methods.agent.session.new, {
+            cwd, mcpServers: [], ...productSystemPromptField(entry.initialized?.agentCapabilities),
+          })
+        }
+        entry.preparedSession = await prepareSession().catch(() => undefined)
       }
-      entry.preparedSession = await prepareSession().catch(() => undefined)
       if (requireSession && !entry.preparedSession?.sessionId) {
         await expire()
         return false
@@ -923,9 +954,14 @@ export class AcpBridge {
       const prepared = this.prepared.get(req.harness.id)
       if (prepared) {
         const { entry } = prepared
+        const restore = prepared.restore
+        const resumeMatches = restore
+          ? entry.sessionId === req.nativeSessionId && restore.runId === req.runId && restore.sessionId === req.sessionId
+            && restore.writerEpoch === req.writerEpoch && restore.modelId === req.modelId
+          : !req.nativeSessionId
         const rejection = entry.disposal || entry.connection.signal.aborted || entry.child.exitCode !== null || entry.child.signalCode !== null
           ? "dead"
-          : !canClaimPrewarm ? "relay_ineligible" : req.nativeSessionId ? "resume_ineligible"
+          : !canClaimPrewarm ? "relay_ineligible" : !resumeMatches ? "resume_ineligible"
           : prepared.workspace !== resolve(cwd) ? "workspace_mismatch"
           : JSON.stringify(prepared.harness) !== JSON.stringify(req.harness) ? "harness_mismatch"
           : prewarmEnvironmentMismatch(prepared.env, withoutGitHubCredentials(relaySpawnEnvironment(
