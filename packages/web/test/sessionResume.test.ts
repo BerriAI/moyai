@@ -34,8 +34,8 @@ function harness(server: Record<string, SessionEvent[]>) {
   let nextFrame = 1
   let gate: Promise<void> | undefined
 
-  const open = (id: string, cache: SessionTranscriptCache) => openSessionTranscript<Detail>({
-    id, cache,
+  const open = (id: string, cache: SessionTranscriptCache, initial?: Detail) => openSessionTranscript<Detail>({
+    id, cache, initial,
     getSession: async (sessionId, metadataOnly) => {
       requests.push({ id: sessionId, metadataOnly })
       await gate
@@ -67,6 +67,22 @@ function harness(server: Record<string, SessionEvent[]>) {
     hold() { let release!: () => void; gate = new Promise(resolve => { release = resolve }); return () => { gate = undefined; release() } },
   }
 }
+
+test("opens from the creation response without a GET and subscribes after the first message", async () => {
+  const first = message("A", 1)
+  const h = harness({ A: [first, message("A", 2)] })
+  const opened = h.open("A", new SessionTranscriptCache(), {
+    session: { id: "A" }, events: [first], runs: [], approvals: [],
+  })
+  await settle()
+  assert.deepEqual(h.requests, [])
+  assert.equal(h.subscriptions[0].afterSeq, 1)
+  assert.deepEqual(texts(h.timelines[0]), ["A-1"])
+  h.replay(h.subscriptions[0], first)
+  h.flushFrames()
+  assert.deepEqual(texts(h.timelines.at(-1)!), ["A-1", "A-2"])
+  opened.close()
+})
 
 test("reopening A after B resumes from A's last sequence without reloading its transcript", async () => {
   const server = { A: [message("A", 1)], B: [message("B", 1)] }

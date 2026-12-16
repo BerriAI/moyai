@@ -422,7 +422,11 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const create = async (payload: Record<string, unknown>) => {
       const res = await server.app.inject({ method: "POST", url: "/api/sessions", payload })
       assert.equal(res.statusCode, 201)
-      const body = res.json() as { session: { id: string; title: string }; run: { prompt: string } | null }
+      const body = res.json() as {
+        session: { id: string; title: string }
+        run: { id: string; prompt: string } | null
+        event: { seq: number; runId: string; kind: string; payload: { text: string } } | null
+      }
       sessionIds.push(body.session.id)
       return body
     }
@@ -430,6 +434,10 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const split = await create({ prompt: splitPrompt })
     assert.equal(split.session.title, "a".repeat(63))
     assert.equal(split.run?.prompt, splitPrompt)
+    assert.equal(split.event?.kind, "user_message")
+    assert.equal(split.event?.runId, split.run?.id)
+    assert.equal(split.event?.payload.text, splitPrompt)
+    assert.deepEqual(split.event, (await server.store.listEvents(split.session.id, 0))[0])
 
     const fitPrompt = `${"a".repeat(62)}\u{1F600} tail`
     const fit = await create({ prompt: fitPrompt })

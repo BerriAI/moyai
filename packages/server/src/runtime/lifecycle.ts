@@ -389,7 +389,7 @@ export class SessionOrchestrator {
     return { run, event, actor, deduplicated: false }
   }
 
-  async startTurn(params: TurnInput): Promise<{ run: Run; deduplicated: boolean }> {
+  async startTurn(params: TurnInput): Promise<{ run: Run; deduplicated: boolean; event?: SessionEvent }> {
     const enqueue = async (store: Store, session: Session | null) => {
       if (!session) throw new Error(`Session ${params.sessionId} not found`)
       return this.enqueueTurn(store, session, params)
@@ -402,7 +402,7 @@ export class SessionOrchestrator {
       if (event) this.bus.emit(`session:${run.sessionId}`, event)
       void this.executeRun(run, actor)
     }
-    return { run, deduplicated: false }
+    return { run, deduplicated: false, event }
   }
 
   private async record(store: Store, sessionId: string, runId: string, kind: SessionEventKind, payload: Record<string, unknown>) {

@@ -1,6 +1,6 @@
 import React from "react"
 import { createRoot } from "react-dom/client"
-import { preferredHarness, type Approval, type HarnessEntry, type Run, type Session, type Mention, type SkillRef } from "@moyai/shared"
+import { preferredHarness, type Approval, type HarnessEntry, type Run, type Session, type SessionEvent, type Mention, type SkillRef } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
 import { initializeAppearance } from "./appearance"
@@ -57,6 +57,7 @@ function App({ account, onAccountChange, initialDraft }: {
     pendingSkill?: SkillRef
   }>({ id: null })
   const [activeSession, setActiveSession] = React.useState<Session | null>(null)
+  const newSession = React.useRef<{ session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] } | null>(null)
   const addSkill = (skill: SkillRef) => {
     const selected = activeSession?.id === activeSessionId ? activeSession : sessions.find(s => s.id === activeSessionId)
     setChat({ id: selected && !selected.botId ? selected.id : null, pendingSkill: skill })
@@ -206,9 +207,12 @@ function App({ account, onAccountChange, initialDraft }: {
       })
     }
 
+    const initial = newSession.current
+    newSession.current = null
     const transcript = openSessionTranscript({
       id: activeSessionId,
       cache: transcriptCache,
+      initial: initial?.session.id === activeSessionId ? initial : undefined,
       getSession: api.getSession,
       subscribe: subscribeSessionEvents,
       requestFrame: (callback) => requestAnimationFrame(callback),
@@ -283,6 +287,13 @@ function App({ account, onAccountChange, initialDraft }: {
         operationKey: `op-${crypto.randomUUID()}`,
       })
       if (res.run) setRuns([res.run])
+      if (res.event) {
+        const session = { ...res.session, status: "allocating" } satisfies Session
+        newSession.current = { session, events: [res.event], runs: res.run ? [res.run] : [], approvals: [] }
+        setActiveSession(session)
+        setTimeline(createSessionTimeline([res.event]).snapshot())
+        setApprovals([])
+      }
       setChat({ id: res.session.id })
       void refreshSessions().catch(() => setSessionError("Couldn’t update recent sessions."))
     } else {
