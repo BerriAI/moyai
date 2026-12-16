@@ -9,6 +9,7 @@ import { Accounts, SSO_SETTING_KEY } from "./accounts.js"
 import { SsoConfiguration } from "./sso.js"
 import { createServer } from "../index.js"
 import { GatewaySettings } from "../gateway/settings.js"
+import { resolveSessionDefaults } from "../session-defaults.js"
 
 const publicUrl = "https://moyai.example.test"
 const idpIssuer = "https://idp.example.test"
@@ -249,6 +250,60 @@ describe("accounts, roles and settings", () => {
 
     const renamed = await call("PATCH", "/api/settings/profile", cookieFrom(changed, "__Host-moyai_account"), { name: "Ada Lovelace" })
     assert.equal(renamed.json().user.name, "Ada Lovelace")
+  })
+
+  it("lets only admins save or clear session defaults and exposes effective defaults to members", async t => {
+    const { call, cookieFrom, store } = await moyai(t)
+    const path = "/api/admin/settings/session-defaults"
+    const input = { harnessId: "codex", modelId: "openai/gpt-5.4" }
+    assert.equal((await call("GET", path)).statusCode, 401)
+    assert.equal((await call("PUT", path, {}, input)).statusCode, 401)
+    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
+    await call("POST", "/api/admin/users", admin, { name: "Grace", email: "grace@example.test", role: "member", password: memberPassword })
+    const member = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "grace@example.test", password: memberPassword }), "__Host-moyai_account")
+    assert.equal((await call("GET", path, member)).statusCode, 403)
+    assert.equal((await call("PUT", path, member, input)).statusCode, 403)
+    const fallback = { harnessId: "claude-code", modelId: config.defaultModel }
+    const unset = await call("GET", path, admin)
+    assert.equal(unset.statusCode, 200)
+    assert.deepEqual(unset.json(), { harnessId: null, modelId: null, fallback })
+    const saved = await call("PUT", path, admin, input)
+    assert.equal(saved.statusCode, 200)
+    assert.deepEqual(saved.json(), { ...input, fallback })
+    assert.deepEqual((await store.getSetting("session_defaults"))?.value, input)
+    assert.equal((await call("PUT", path, admin, { harnessId: "not-a-harness" })).statusCode, 400)
+    const replica = await moyai(t, config, store)
+    assert.deepEqual((await replica.call("GET", path, admin)).json(), saved.json())
+    assert.deepEqual((await replica.call("GET", "/api/harnesses", member)).json().defaults, input)
+    assert.equal((await call("PUT", path, admin, { harnessId: "" })).statusCode, 200)
+    assert.deepEqual((await call("GET", "/api/harnesses", member)).json().defaults, input)
+    assert.equal((await call("PUT", path, admin, { modelId: null })).statusCode, 200)
+    assert.equal(await store.getSetting("session_defaults"), null)
+    assert.deepEqual((await call("GET", "/api/harnesses", member)).json().defaults, fallback)
+  })
+
+  it("infers the harness from the deployment or saved model unless an admin sets a harness", async t => {
+    for (const [defaultModel, harnessId] of [
+      ["openai/gpt-5.4", "codex"],
+      ["anthropic/claude-fable-5", "claude-code"],
+    ]) {
+      const options = { ...config, defaultModel }
+      const { call, cookieFrom, store } = await moyai(t, options)
+      const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
+      const path = "/api/admin/settings/session-defaults"
+      const assertEffective = async (expected: { modelId: string; harnessId: string }) => {
+        assert.deepEqual(await resolveSessionDefaults(store, options), expected)
+        const catalog = await call("GET", "/api/harnesses", admin)
+        assert.equal(catalog.statusCode, 200)
+        assert.deepEqual(catalog.json().defaults, expected)
+      }
+      await assertEffective({ modelId: defaultModel, harnessId })
+      const modelId = harnessId === "codex" ? "anthropic/claude-fable-5" : "openai/gpt-5.4"
+      assert.equal((await call("PUT", path, admin, { modelId })).statusCode, 200)
+      await assertEffective({ modelId, harnessId: harnessId === "codex" ? "claude-code" : "codex" })
+      assert.equal((await call("PUT", path, admin, { harnessId })).statusCode, 200)
+      await assertEffective({ modelId, harnessId })
+    }
   })
 
   it("configures a service account gateway without deployment values and never exposes the token", async (t) => {

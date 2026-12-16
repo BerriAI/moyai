@@ -47,3 +47,71 @@ it("isolates relay capabilities and streams SSE without buffering across turns",
   first.close()
   assert.equal((await post(first.gatewayUrl)).status, 404)
 })
+
+it("reconnects a stateful MCP stream when GET is the first request of a new turn", async t => {
+  const calls: Array<[string, string | undefined, string | undefined]> = []
+  const upstream = createServer(async (request, reply) => {
+    const body = []
+    for await (const chunk of request) body.push(chunk)
+    const method = request.method === "POST" ? JSON.parse(Buffer.concat(body).toString()).method : request.method!
+    const grant = request.headers.authorization
+    const sessionId = "upstream-" + grant
+    const supplied = request.headers["mcp-session-id"] as string | undefined
+    calls.push([method, grant, supplied])
+    if (method === "initialize") {
+      assert.equal(request.headers["content-type"], "application/json")
+      assert.match(request.headers.accept!, /application\/json/)
+      reply.writeHead(200, { "mcp-session-id": sessionId }).end("{}")
+    } else if (supplied !== sessionId) {
+      reply.writeHead(404).end()
+    } else if (method === "GET") {
+      assert.equal(request.headers.accept, "text/event-stream")
+      reply.writeHead(200, { "content-type": "text/event-stream" }).end("data: ready\n\n")
+    } else {
+      reply.writeHead(204).end()
+    }
+  })
+  await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+  t.after(() => { upstream.closeAllConnections(); upstream.close() })
+  const relay = new AcpRelay()
+  t.after(() => relay.close())
+  const session = relay.open(await relay.listen())
+  const upstreamMcp = (grant: string) => [{ type: "http" as const, name: "tools",
+    url: `http://127.0.0.1:${(upstream.address() as { port: number }).port}/mcp`,
+    headers: [{ name: "authorization", value: grant }],
+  }]
+  const first = "Bearer <FIRST_GRANT>"
+  const second = "Bearer <SECOND_GRANT>"
+  const [local] = session.localMcp(upstreamMcp(first))
+  assert.ok("url" in local)
+  const signal = AbortSignal.timeout(3000)
+  const post = (method: string, id?: string) => fetch(local.url, {
+    method: "POST", headers: { accept: "application/json, text/event-stream", "content-type": "application/json",
+      ...(id ? { "mcp-session-id": id } : {}) },
+    body: JSON.stringify({ jsonrpc: "2.0", method }), signal,
+  })
+  session.begin(undefined, upstreamMcp(first), {}, signal)
+  const initialized = await post("initialize")
+  const localId = initialized.headers.get("mcp-session-id")
+  assert.ok(localId)
+  await initialized.text()
+  assert.equal((await post("notifications/initialized", localId)).status, 204)
+  await session.end()
+  const get = () => fetch(local.url, { headers: { accept: "text/event-stream", "mcp-session-id": localId }, signal })
+  assert.equal((await get()).status, 403)
+  session.begin(undefined, upstreamMcp(second), {}, signal)
+  const stream = await get()
+  assert.equal(stream.status, 200)
+  assert.equal(stream.headers.get("content-type"), "text/event-stream")
+  assert.equal(await stream.text(), "data: ready\n\n")
+  await session.end()
+  assert.deepEqual(calls, [
+    ["initialize", first, undefined],
+    ["notifications/initialized", first, "upstream-" + first],
+    ["DELETE", first, "upstream-" + first],
+    ["initialize", second, undefined],
+    ["notifications/initialized", second, "upstream-" + second],
+    ["GET", second, "upstream-" + second],
+    ["DELETE", second, "upstream-" + second],
+  ])
+})

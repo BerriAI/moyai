@@ -4,7 +4,9 @@ import type { Session } from "@moyai/shared"
 import { z } from "zod"
 import type { Store } from "../db/store.js"
 import type { WorkspaceTools } from "../runtime/lifecycle.js"
+import { steeringPending } from "../runtime/steering.js"
 import { SecretBox, WorkspaceAccessRevoked, WorkspaceError } from "../workspace/messages.js"
+import { workspaceReply } from "../workspace/reply.js"
 import { checkMembership } from "./thread.js"
 import type { SlackWorkspace } from "./workspace.js"
 
@@ -28,6 +30,7 @@ interface Grant {
   binding: SlackBinding
   origin?: Target
   fromSlack: boolean
+  nativeReply?: boolean
   participant?: Record<string, string>
 }
 
@@ -84,7 +87,7 @@ export class SlackTools {
     return {
       binding, sessionId: session.id, runId: run.id, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
       origin: origin ? { channel: origin.channel, threadTs: origin.threadTs } : undefined,
-      fromSlack: sender.success, participant,
+      fromSlack: sender.success, participant, nativeReply: workspaceReply(source)?.streamMessages,
     }
   }
 
@@ -123,6 +126,7 @@ export class SlackToolAccess {
   get runId() { return this.grant.runId }
   get origin() { return this.grant.origin }
   get fromSlack() { return this.grant.fromSlack }
+  get nativeReply() { return this.grant.nativeReply === true }
   get requesterIds(): [string, ...string[]] { return [this.binding.senderId, ...this.participants] }
 
   async validate({ refreshAudience = false } = {}) {
@@ -217,8 +221,46 @@ export class SlackToolAccess {
     return bot
   }
 
-  // Channel reads can follow search results to another thread. A reply from
-  // Slack stays in its originating thread, and DMs always require an exact match.
+  // Only the latest authenticated input can select a destination. The run
+  // prompt may also contain other people's messages and attachment metadata.
+  private async requireDestination(channel: string) {
+    const { sessionId, runId } = this.grant
+    if (await steeringPending(this.store, this.box, sessionId, runId)) {
+      throw new WorkspaceError("A correction is pending. Confirm the destination before posting.", 403)
+    }
+    const latest = await this.store.latestUserMessage(sessionId, runId)
+    const author = sourceSchema.safeParse(latest?.source)
+    if (!latest?.text || !author.success || author.data.senderId !== this.binding.senderId
+      || author.data.linkId !== this.binding.linkId || author.data.channel !== this.origin?.channel
+      || this.participants.size) throw denied()
+    const mentions = latest.text.matchAll(/<#([CG][A-Z0-9]+)(?:\|[^<>|]*)?>/g)
+    if (![...mentions].some(match => match[1] === channel)) {
+      throw new WorkspaceError("Ask the owner to tag the channel for the new thread.", 403)
+    }
+  }
+
+  async postTarget(target: Partial<Target>) {
+    if (!this.nativeReply) return this.resolve(target)
+    const { channel, threadTs } = target
+    if (!channel || threadTs) throw new WorkspaceError("Use plain text to reply here.", 403)
+    const { bot } = await this.clients()
+    return { bot, channel, threadTs: undefined }
+  }
+
+  // Replaying a receipt does not send anything. Only fresh deliveries need
+  // the current destination, checked on both sides of Slack membership I/O.
+  async checkPost(bot: WebClient, channel: string) {
+    if (!this.nativeReply) return
+    await this.requireDestination(channel)
+    const source = await this.sourceRoom(bot, channel)
+    if (source && !localRoom(source, this.binding.workspaceId)) throw denied()
+    const room = await this.memberRoom(bot, channel)
+    if (!localRoom(room, this.binding.workspaceId)) throw denied()
+    await this.validate()
+    await this.requireDestination(channel)
+  }
+
+  // Files and explicit replies on older turns stay in the original Slack conversation.
   async resolve(target: Partial<Target> = {}, action: "send" | "read" = "send") {
     const channel = target.channel ?? this.origin?.channel
     if (!channel) throw new WorkspaceError("Choose a Slack channel with list_channels.")
@@ -231,9 +273,13 @@ export class SlackToolAccess {
 
   // Commit the attempt before crossing the network. If Slack accepts a post
   // but the worker loses the response, a replay must not post a second copy.
-  async once(requestId: string | number, payload: object, send: () => Promise<Receipt>): Promise<Receipt> {
-    await this.validate()
+  async once(
+    requestId: string | number, payload: object, send: () => Promise<Receipt>, checkTarget?: () => Promise<void>,
+  ): Promise<Receipt> {
     const key = `slack:turn:${this.runId}:delivery:${digestOf(requestId)}`
-    return deliverOnce(this.store, this.box, key, payload, send)
+    return deliverOnce(this.store, this.box, key, payload, send, async () => {
+      await this.validate()
+      await checkTarget?.()
+    })
   }
 }

@@ -100,6 +100,9 @@ sandboxImagePrepull:
 
 # External PostgreSQL / Aurora database (users bring their own DB)
 database:
+  # Main pool connections per server replica; one is reserved for LISTEN/NOTIFY.
+  # PostgreSQL checkpoint storage uses a separate pool of up to five connections.
+  poolMax: 10
   # Existing Kubernetes Secret with key DATABASE_URL (recommended for production / Aurora)
   existingSecret: ""
   secretKey: "DATABASE_URL"

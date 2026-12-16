@@ -147,7 +147,7 @@ opensandbox:
 ```
 
 Specify CPU in cores or millicores (`500m`) and memory with a unit (`512Mi`, `16Gi`).
-Omitted fields inherit the blueprint defaults of `500m` and `1Gi` for `portable-default`,
+Omitted fields inherit the blueprint defaults of `500m` and `4Gi` for `portable-default`,
 or `2` and `4Gi` for `fast-sandbox-kvm`. After the rollout, check `cpuLimit` and `memoryLimit`
 with `GET /api/blueprints`. Existing sandboxes pick up the new size on their next allocation.
 
@@ -245,6 +245,8 @@ Invite Moyai to a channel and @mention it. Follow the private link to sign in an
 
 Only you can direct your session by default. Reply `@Moyai allow @teammate` or `@Moyai revoke @teammate` to change access in one thread. To let linked teammates in your channel steer by default, choose **Anyone in my organization** under **Who can steer my Slack threads**. They work in your session with your enabled tools. You keep control of approvals.
 
+Moyai replies in the same thread or DM. To start a separate thread, tag a channel you and Moyai both belong to, for example `@Moyai post the summary in #releases`. Only the session owner can do this, and only in a workspace channel. If a teammate has steered the current turn, wait for it to finish first.
+
 Web chat stays private, even in a session you started in Slack. To share something, ask Moyai to post in a channel you and the bot both belong to. With LiteLLM sign-in, you can enable personal Gateway tools when you link Slack.
 
 Ask Moyai to find a phrase or filename in a channel or thread. From a workspace channel, it can also search public channels in that workspace that you and the bot both belong to. From a DM or web chat, you can also search private channels you share with the bot. Slack Connect requests stay in the original channel. Moyai does not index your workspace or search DMs.
@@ -267,7 +269,7 @@ On a new install, the first visitor sees **Set up Moyai** and creates the platfo
 
 **Settings → AI Gateway** connects LiteLLM. With **Service account token**, everyone uses the gateway permissions of the token, which Moyai stores encrypted in PostgreSQL. With **Token exchange**, Moyai forwards each SSO user's IdP-issued JWT directly to LiteLLM and renews it with the IdP's refresh token. Configure single sign-on before using this method. **Test connection** lists models with the selected credential; for token exchange, save the settings and sign in with SSO before testing. Changing the gateway URL or authentication method requires SSO users to sign in again. Existing `LITELLM_API_URL` and `LITELLM_API_KEY` values seed legacy connections; they do not override settings saved in the UI.
 
-**Settings → Single sign-on** connects an OIDC identity provider such as Okta. Create an OIDC app with the redirect URI shown on the page (`/auth/oidc/callback`), then enter the issuer URL, client ID, and client secret. Moyai checks the issuer's discovery document before saving and stores the client secret encrypted in PostgreSQL. From then on, anyone who opens Moyai goes straight to the identity provider. The password form stays at `/?local` for admins. Moyai uses Authorization Code with S256 PKCE and `nonce`, and verifies ID tokens against `jwks_uri`. The team claim (default `groups`) holds the LiteLLM team ID.
+**Settings → Single sign-on** connects an OIDC identity provider such as Okta. Create an OIDC app with the redirect URI shown on the page (`/auth/oidc/callback`), then enter the issuer URL, client ID, and client secret. Moyai checks the issuer's discovery document before saving and stores the client secret encrypted in PostgreSQL. From then on, anyone who opens Moyai goes straight to the identity provider. The password form stays at `/?local` for admins. Moyai uses Authorization Code with S256 PKCE and `nonce`, and verifies ID tokens against `jwks_uri`. Configure your identity provider to include the team claim (default `groups`) in the ID token with the LiteLLM team ID. If discovery advertises a scope with the same name as the claim, Moyai requests it automatically.
 
 **Settings → Users** lists everyone who can sign in. People who sign in with SSO for the first time join as members of the team in their claim. Admins can add password accounts, change roles, reset passwords, and disable or remove people. Moyai always keeps at least one active admin. Every user can see their team and its members under **Settings → Members**, and **Settings → Roles & permissions** lists what admins and members can do.
 

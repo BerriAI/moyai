@@ -53,16 +53,21 @@ export class LiteLLMGateway {
     }
   }
 
-  private async catalog(userId: string | undefined, path: string, revision?: string) {
+  private async catalog(userId: string | undefined, path: string, revision?: string, onUpstreamRequest?: () => void) {
     const signal = AbortSignal.timeout(4000)
     const headers = new Headers(injectTraceHeaders())
+    const beforeRequest = onUpstreamRequest && (() => {
+      signal.throwIfAborted()
+      onUpstreamRequest()
+    })
     if (this.login) {
       if (!userId) throw new SignInRequired()
-      return this.login.request(userId, path, { headers, signal }, revision)
+      return this.login.request(userId, path, { headers, signal }, revision, beforeRequest)
     }
     const base = stripTrailingSlashes(this.baseUrl.trim())
     const url = path === "/v1/models" ? `${base}/models` : base.replace(/\/v1$/, "") + path
     if (this.config.litellmApiKey) headers.set("authorization", `Bearer ${this.config.litellmApiKey}`)
+    beforeRequest?.()
     return fetch(url, { headers, signal })
   }
 
@@ -91,9 +96,13 @@ export class LiteLLMGateway {
     return withSpan(
       "moyai.gateway.list_models",
       { ...(userId ? { "moyai.user_id": userId } : {}) },
-      async () => {
+      async (span) => {
+        let upstream = false
+        let responseStatus: number | undefined
         try {
-          const res = await this.catalog(userId, "/v1/models", revision)
+          const res = await this.catalog(userId, "/v1/models", revision, () => { upstream = true })
+          upstream = true
+          responseStatus = res.status
           if (!res.ok) throw new Error("Unable to load models")
           const data = (await res.json()) as { data?: Array<{ id: string; owned_by?: string }> }
           const models: ModelEntry[] = (data.data ?? []).map((m) => ({
@@ -120,7 +129,23 @@ export class LiteLLMGateway {
           return models.length > 0 ? models : this.fallbackModels()
         } catch (error) {
           if (error instanceof SignInRequired || (error instanceof AccountError && error.statusCode === 403)) throw error
-          if (this.login) throw Object.assign(new Error("Could not load your LiteLLM models."), { statusCode: 502 })
+          if (this.login) {
+            const source = upstream ? "upstream" : "local"
+            const name = error instanceof DOMException ? error.name : error instanceof Error ? error.constructor.name : ""
+            const type = responseStatus !== undefined && responseStatus >= 400
+              ? "HTTPError"
+              : /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(name) ? name : "UnknownError"
+            const candidate = responseStatus ?? (error instanceof Error && "statusCode" in error ? error.statusCode : undefined)
+            const status = typeof candidate === "number" && Number.isInteger(candidate) && candidate >= 100 && candidate <= 599
+              ? candidate : undefined
+            span.setAttributes({
+              "error.type": type,
+              "moyai.gateway.error_source": source,
+              ...(status === undefined ? {} : { "moyai.gateway.error_status": status }),
+            })
+            console.warn("LiteLLM model discovery failed", { source, type, status })
+            throw Object.assign(new Error("Could not load your LiteLLM models."), { statusCode: 502 })
+          }
           return this.fallbackModels()
         }
       },

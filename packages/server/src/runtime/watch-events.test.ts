@@ -408,6 +408,23 @@ describe("SessionOrchestrator.watchEvents push catch-up", () => {
     assert.equal(store.isEventPushConnected(), false)
   })
 
+  it("does not queue a listener probe while the other Postgres connection is busy", { skip: !process.env.MOYAI_TEST_DATABASE_URL, timeout: 5000 }, async t => {
+    const pool = new pg.Pool({ connectionString: process.env.MOYAI_TEST_DATABASE_URL, max: 2 })
+    const store = new PostgresStore(pool)
+    const busy = await pool.connect()
+    t.after(async () => {
+      busy.release()
+      await store.close()
+    })
+    const probeReleased = new Promise<number>(resolve => {
+      pool.once("release", () => resolve(pool.waitingCount))
+    })
+    t.after(store.subscribeEvents("busy-connection", () => {}))
+
+    assert.equal(await probeReleased, 0)
+    assert.equal(store.isEventPushConnected(), false)
+  })
+
   it("pushes cross-instance Postgres events via LISTEN/NOTIFY", async (t) => {
     const dbUrl = process.env.MOYAI_TEST_DATABASE_URL
     if (!dbUrl) {

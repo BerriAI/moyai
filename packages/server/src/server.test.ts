@@ -8,6 +8,7 @@ import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promise
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
+import pg from "pg"
 import { createRunnerApp } from "@moyai/runner"
 import { Sandbox, SandboxApiException } from "@alibaba-group/opensandbox"
 import { loadConfig } from "./config.js"
@@ -161,6 +162,18 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const { session } = response.json()
     assert.equal(session.harnessId, "claude-code")
     assert.equal(session.modelId, "anthropic/claude-fable-5")
+    await server.store.putSetting("session_defaults", { harnessId: "codex", modelId: "openai/gpt-5.4" })
+    for (const [payload, harnessId, modelId] of [
+      [{}, "codex", "openai/gpt-5.4"],
+      [{ harnessId: "claude-code" }, "claude-code", "openai/gpt-5.4"],
+      [{ modelId: "openai/gpt-5.5" }, "codex", "openai/gpt-5.5"],
+      [{ harnessId: "claude-code", modelId: "anthropic/claude-sonnet-4-6" }, "claude-code", "anthropic/claude-sonnet-4-6"],
+    ] as const) {
+      const created = await server.app.inject({ method: "POST", url: "/api/sessions", payload })
+      assert.equal(created.statusCode, 201, created.body)
+      const { session: actual } = created.json()
+      assert.deepEqual([actual.harnessId, actual.modelId], [harnessId, modelId])
+    }
   })
 
   const database = process.env.MOYAI_TEST_DATABASE_URL
@@ -328,6 +341,33 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(server.app.server.listening, false)
     assert.equal(await started, "portable-default")
   })
+
+  it("sends the default portable memory and CPU with an OpenSandbox create request", async t => {
+    const requests: Request[] = []
+    t.mock.method(globalThis, "fetch", async (...args: Parameters<typeof fetch>) => {
+      const request = new Request(...args)
+      if (request.method !== "POST" || new URL(request.url).pathname !== "/v1/sandboxes") {
+        return new Response(null, { status: 404 })
+      }
+      requests.push(request)
+      return Response.json({ code: "INVALID_PARAMETER", message: "test sandbox unavailable" }, { status: 400 })
+    })
+    const config = loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
+      MOYAI_TEMPORAL_ENABLED: "false",
+      OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+      MOYAI_OPENSANDBOX_WARM_POOL_MIN: "0",
+      MOYAI_OPENSANDBOX_WARM_POOL_MAX: "0",
+    })
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const blueprint = server.orchestrator.getBlueprint()
+    await assert.rejects(server.sandboxes.allocate("sess-default", blueprint), /test sandbox unavailable/)
+    assert.equal(requests.length, 1)
+    const payload = await requests[0].json() as { resourceLimits: unknown }
+    assert.deepEqual(payload.resourceLimits, { cpu: "500m", memory: "4Gi" })
+  })
+
   it("defaults to Temporal and requires Postgres for session recovery", async () => {
     const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local" })
     assert.equal(config.temporalEnabled, true)
@@ -1120,7 +1160,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
 
   it("fails a reclaimed turn and restores its checkpoint on the next turn", async t => {
     const restoreUrl = "https://checkpoints.example/previous.tar.gz"
-    const submissions: Array<{ restoreUrl: string | null }> = []
+    const submissions: Array<{ restoreUrl: string | null; nativeSessionId: string | null }> = []
     const runner = createHttpServer(async (req, res) => {
       if (req.url === "/activity") {
         res.end(JSON.stringify({ canRelease: true }))
@@ -1134,6 +1174,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
       const chunks: Buffer[] = []
       for await (const chunk of req) chunks.push(Buffer.from(chunk))
       submissions.push(JSON.parse(Buffer.concat(chunks).toString("utf8")))
+      if (submissions.length === 1) res.write(JSON.stringify({ type: "native_session", nativeSessionId: "not-in-checkpoint" }) + "\n")
       res.end(JSON.stringify(submissions.length === 1
         ? { type: "interrupted", reason: "sandbox_shutdown" }
         : { type: "complete", text: "Restored" }) + "\n")
@@ -1176,6 +1217,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(error?.payload.message, failed.error)
     assert.equal((await turn("Continue after eviction")).status, "completed")
     assert.equal(submissions[1]?.restoreUrl, restoreUrl)
+    assert.equal(submissions[1]?.nativeSessionId, null)
   })
 
   it("does not replay a submitted turn on a replacement runner", { skip: !process.env.MOYAI_TEST_DATABASE_URL }, async t => {
@@ -1520,10 +1562,10 @@ describe("@moyai/server end-to-end lifecycle", () => {
     t.mock.method(store, "listSessions", async () => [previous])
     let markFinished!: () => void
     const finished = new Promise<void>(resolve => { markFinished = resolve })
-    const updateSession = store.updateSession.bind(store)
-    t.mock.method(store, "updateSession", async (...args: Parameters<typeof updateSession>) => {
-      const result = await updateSession(...args)
-      if (args[1].status === "failed") markFinished()
+    const withSession = store.withSession.bind(store)
+    t.mock.method(store, "withSession", async (...args: Parameters<typeof withSession>) => {
+      const result = await withSession(...args)
+      if ((await store.getSession(session.id))?.status === "failed") markFinished()
       return result
     })
 
@@ -1541,6 +1583,47 @@ describe("@moyai/server end-to-end lifecycle", () => {
       failReaperConnect()
       failTurnConnect()
       await Promise.all([reaping, finished])
+    }
+  })
+
+  it("commits a non-Temporal turn's terminal event together with its finished run and session", { skip: !databaseUrl, timeout: 5000 }, async t => {
+    const store = new PostgresStore(databaseUrl!)
+    const reader = new PostgresStore(databaseUrl!)
+    const pool = new pg.Pool({ connectionString: databaseUrl })
+    await store.init()
+    const provider: SandboxProvider = {
+      connect: async () => { throw new SandboxApiException({ statusCode: 404 }) },
+      allocate: async () => assert.fail("unexpected allocation"),
+      checkActivity: async () => assert.fail("unexpected activity probe"),
+      release: async () => assert.fail("unexpected release"),
+      status: () => assert.fail("unexpected pool status"),
+      close: async () => {},
+    }
+    const orchestrator = new SessionOrchestrator(loadConfig({ MOYAI_TEMPORAL_ENABLED: "false" }), store, provider, {} as never, {} as never)
+    const session = await orchestrator.createSession({ userId: "terminal-commit-test" })
+    t.after(async () => {
+      try { await store.deleteSession(session.id) } finally { await Promise.all([store.close(), reader.close(), pool.end()]) }
+    })
+    await store.updateSession(session.id, { sandboxId: "deleted-sandbox", sandboxEndpoint: "http://deleted.invalid" })
+    await new Promise<void>(resolve => t.after(reader.subscribeEvents(session.id, resolve)))
+
+    type Snapshot = { terminal: boolean; finished: boolean; status: string }
+    const snapshots: Promise<Snapshot>[] = []
+    let markTerminal!: () => void
+    const terminal = new Promise<void>(resolve => { markTerminal = resolve })
+    t.after(reader.subscribeEvents(session.id, () => {
+      const snapshot = pool.query<Snapshot>(`
+        SELECT EXISTS (SELECT 1 FROM session_events WHERE session_id = $1 AND kind = 'error') AS terminal,
+          EXISTS (SELECT 1 FROM runs WHERE session_id = $1 AND finished_at IS NOT NULL) AS finished,
+          (SELECT status FROM sessions WHERE id = $1) AS status`, [session.id]).then(result => result.rows[0])
+      snapshots.push(snapshot)
+      void snapshot.then(row => { if (row.terminal) markTerminal() })
+    }))
+
+    await orchestrator.startTurn({ sessionId: session.id, prompt: "hello", userId: session.userId })
+    await terminal
+    for (const snapshot of await Promise.all(snapshots)) {
+      if (snapshot.terminal) assert.deepEqual(snapshot, { terminal: true, finished: true, status: "failed" })
     }
   })
 

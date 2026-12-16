@@ -16,6 +16,7 @@ import { LocalWarmSlots, type WarmSlot, type WarmSlots } from "./warm-slots.js"
 import { allowedCheckpointOrigins } from "./storage.js"
 
 const CREATE_ID_LABEL = "moyai.create-id"
+const MAX_WARM_ATTACH_ATTEMPTS = 3
 
 function bindSigningKey(pem?: string) {
   if (!pem) return
@@ -238,7 +239,10 @@ export class OpenSandboxProvider implements SandboxProvider {
     const bounds = { min: this.config.openSandboxWarmPoolMin, max: this.config.openSandboxWarmPoolMax }
     const expired = await this.slots.retire(false, undefined, [...this.preparing.keys()])
     const surplus = await this.slots.trim(bounds, compatibility)
-    await Promise.all([...expired, ...surplus].map(entry => this.retire(entry)))
+    const retired = await Promise.allSettled([...expired, ...surplus].map(entry => this.retire(entry)))
+    if (retired.some(result => result.status === "rejected")) {
+      console.warn("OpenSandbox idle cleanup failed; retrying on the next refill.")
+    }
     // Keep an ambiguous create reserved until its server-side TTL has elapsed.
     const holdSeconds = blueprint.idleTimeoutSeconds + this.connectionConfig.requestTimeoutSeconds + 30
     const limit = this.config.openSandboxWarmPoolMaxConcurrentCreates
@@ -247,10 +251,7 @@ export class OpenSandboxProvider implements SandboxProvider {
     let launched = 0
     while (!this.closed && Date.now() >= this.retryAt && this.preparing.size < limit && launched < limit) {
       const reserved = await this.slots.reserve(target, holdSeconds * 1000, compatibility)
-      if (!reserved) {
-        if (this.preparing.size === 0) this.failures = 0
-        break
-      }
+      if (!reserved) break
       if (this.closed || Date.now() < this.retryAt) {
         await this.slots.free(reserved)
         break
@@ -325,6 +326,7 @@ export class OpenSandboxProvider implements SandboxProvider {
         ...(this.config.otelEndpoint
           ? {
               OTEL_EXPORTER_OTLP_ENDPOINT: this.config.otelEndpoint,
+              OTEL_METRICS_EXPORTER: "none",
               OTEL_SERVICE_NAME: "moyai-runner",
             }
           : {}),
@@ -448,15 +450,18 @@ export class OpenSandboxProvider implements SandboxProvider {
         let reason = !max ? "disabled" : !this.blueprint ? "not_started"
           : this.blueprint.id !== blueprint.id ? "blueprint_mismatch" : "empty"
         if (reason === "empty") {
-          let entry: WarmSlot | undefined
-          const demand = this.slots.recordAllocation(max - this.config.openSandboxWarmPoolMin)
-          const take = withSpan("moyai.sandbox.take_warm_slot", {},
-            async () => this.slots.take(max, await this.compatibility!))
-          const [claim] = await Promise.allSettled([take, demand])
-          if (claim.status === "fulfilled") entry = claim.value
-          else reason = "pool_unavailable"
-          this.requestRefill()
-          if (entry) {
+          const demand = this.slots.recordAllocation(max - this.config.openSandboxWarmPoolMin).catch(() => {})
+          for (let attempt = 0; attempt < Math.min(max, MAX_WARM_ATTACH_ATTEMPTS); attempt++) {
+            let entry: WarmSlot | undefined
+            try {
+              entry = await withSpan("moyai.sandbox.take_warm_slot", {},
+                async () => this.slots.take(max, await this.compatibility!))
+            } catch {
+              reason = "pool_unavailable"
+            }
+            if (attempt === 0) await demand
+            if (attempt === 0 || entry) this.requestRefill()
+            if (!entry) break
             try {
               const runner = await withSpan("moyai.sandbox.attach_warm", {}, async () => {
                 const runner = await this.connect(entry.sandboxId)

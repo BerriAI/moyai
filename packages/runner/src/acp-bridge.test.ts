@@ -172,7 +172,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
     }
     active = id
     const update = update => send({ method: "session/update", params: { sessionId: params.sessionId, update } })
-    const chunk = text => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } })
+    const chunk = (text, messageId) => update({ sessionUpdate: "agent_message_chunk", messageId, content: { type: "text", text } })
     if (text === "segmented" || text === "tool only") {
       if (text === "segmented") chunk("Running tests.")
       else chunk("  ")
@@ -182,6 +182,13 @@ createInterface({ input: process.stdin }).on("line", async line => {
       if (text === "segmented") {
         update({ sessionUpdate: "tool_call", toolCallId: "test", title: "Run tests", status: "completed" })
         chunk("amed the file.")
+      }
+    } else if (text === "codex messages" || text === "codex trailing tool") {
+      chunk("Checking.", "progress")
+      chunk("CLONE_", "answer")
+      chunk("PROBE_OK", "answer")
+      if (text === "codex trailing tool") {
+        update({ sessionUpdate: "tool_call", toolCallId: "cleanup", title: "Cleanup", status: "completed" })
       }
     } else if (text === "progress only") {
       chunk("Step 1.")
@@ -288,6 +295,23 @@ describe("ACP process reuse", () => {
     const req = { ...request(), prompt: "tool only", env: { ACP_TEST_LOG: join(root, "phases.log") } }
     await bridge.runTurn(req, root, new AbortController().signal, event => events.push(event))
     assert.deepEqual(events.at(-1), { type: "complete", text: "", usage: undefined })
+  })
+
+  it("completes Codex turns with only the final message, with or without a tool boundary", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    for (const [prompt, segments] of [
+      ["segmented", ["Running tests.", "Renamed the file."]],
+      ["codex messages", ["Checking.", "CLONE_PROBE_OK"]],
+      ["codex trailing tool", ["Checking.", "CLONE_PROBE_OK"]],
+      ["progress only", ["Step 1.", "Step 2."]],
+    ] as const) {
+      const events: RunnerStreamEvent[] = []
+      const req = { ...request(), harness: codex, prompt, env: { ACP_TEST_LOG: join(root, "codex-phases.log") } }
+      await bridge.runTurn(req, root, new AbortController().signal, event => events.push(event))
+      assert.equal(events.filter(e => e.type === "delta").map(e => e.text).join(""), segments.join(""))
+      assert.deepEqual(events.at(-1), { type: "complete", text: segments.at(-1), segments, usage: undefined })
+    }
   })
 
   it("joins multiple pre-tool notes without marking the last note as a final segment", async t => {
@@ -806,6 +830,23 @@ describe("ACP process reuse", () => {
     assert.notEqual((await messages()).at(-1)!.pid, pid)
   })
 
+  it("closes the previous writer's idle adapter when a higher epoch starts without a restore", async t => {
+    const app = createRunnerApp({ workspaceDir: await mkdtemp(join(root, "workspace-")) })
+    t.after(() => app.close())
+    const req = request()
+    const first = await app.inject({ method: "POST", url: "/turns", payload: req })
+    assert.equal(first.statusCode, 200)
+    assert.match(first.body, /"type":"complete"/)
+    const pid = (await messages()).at(-1)!.pid
+    const second = await app.inject({ method: "POST", url: "/turns", payload: {
+      ...req, runId: "new-writer", writerEpoch: req.writerEpoch + 1,
+    } })
+    assert.equal(second.statusCode, 200)
+    assert.match(second.body, /"type":"complete"/)
+    assert.notEqual((await messages()).at(-1)!.pid, pid)
+    await waitForExit(pid)
+  })
+
   it("closes the live adapter before checkpointing and again on runner shutdown", async t => {
     const workspaceDir = await mkdtemp(join(root, "workspace-"))
     const app = createRunnerApp({ workspaceDir })
@@ -922,6 +963,38 @@ describe("ACP process reuse", () => {
     const nativeEvent = events.at(-2)
     assert.ok(nativeEvent?.type === "native_session")
     assert.notEqual(nativeEvent.nativeSessionId, req.nativeSessionId)
+  })
+
+  it("replays prior history in a new native session after restoring a checkpoint, including on retry", async t => {
+    const bridge = new AcpBridge({ idleMs: 60_000 })
+    t.after(() => bridge.close())
+    const req = {
+      ...request(),
+      nativeSessionId: null,
+      restoreUrl: "https://checkpoints.example/previous.tar.gz",
+      history: [
+        { role: "user" as const, content: "earlier question" },
+        { role: "assistant" as const, content: "earlier answer" },
+      ],
+      prompt: "continue after reclaim",
+    }
+    const events: RunnerStreamEvent[] = []
+    await assert.rejects(bridge.runTurn({ ...req, prompt: "stop before recovery completes" }, root,
+      new AbortController().signal, event => events.push(event)), /ACP stopped with max_tokens/)
+    assert.ok(!events.some(event => event.type === "native_session"))
+
+    for (const restoreUrl of [null, req.restoreUrl]) {
+      events.length = 0
+      await bridge.runTurn({ ...req, restoreUrl }, root, new AbortController().signal, event => events.push(event))
+      const rpc = (await messages()).slice(-4)
+      assert.deepEqual(rpc.map(line => line.method), ["initialize", "session/new", "session/set_model", "session/prompt"])
+      const complete = events.at(-1)
+      assert.ok(complete?.type === "complete")
+      assert.match(complete.text, /Prior conversation history:[\s\S]*earlier question[\s\S]*earlier answer[\s\S]*Current request:[\s\S]*continue after reclaim/)
+      const nativeEvent = events.at(-2)
+      assert.ok(nativeEvent?.type === "native_session")
+      await turn(bridge, { ...req, runId: "after-recovery", nativeSessionId: nativeEvent.nativeSessionId, restoreUrl: null, prompt: "continue normally" })
+    }
   })
 
   it("surfaces actionable gateway error and logs bounded redacted stderr on opaque Internal error", async (t) => {
