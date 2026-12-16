@@ -363,7 +363,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(response.statusCode, 201, response.body)
     const { session } = response.json()
     assert.equal(session.harnessId, "claude-code")
-    assert.equal(session.modelId, "anthropic/claude-fable-5")
+    assert.equal(session.modelId, "anthropic/claude-fable-5-2")
     await server.store.putSetting("session_defaults", { harnessId: "codex", modelId: "openai/gpt-5.4" })
     for (const [payload, harnessId, modelId] of [
       [{}, "codex", "openai/gpt-5.4"],

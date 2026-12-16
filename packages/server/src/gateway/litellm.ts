@@ -206,6 +206,7 @@ export class LiteLLMGateway {
 
   private fallbackModels(): ModelEntry[] {
     const defaults: ModelEntry[] = [
+      { id: "anthropic/claude-fable-5-2", provider: "anthropic" },
       { id: "anthropic/claude-fable-5", provider: "anthropic" },
       { id: "claude-opus-4-6", provider: "anthropic" },
       { id: "gpt-6.2-sol", provider: "openai" },

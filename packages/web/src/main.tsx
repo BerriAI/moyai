@@ -27,7 +27,7 @@ import { refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage
 
 const Settings = React.lazy(() => import("./components/Settings"))
 const emptyTimeline = createSessionTimeline().snapshot()
-const initialDefaults = { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" }
+const initialDefaults = { harnessId: "claude-code", modelId: "anthropic/claude-fable-5-2" }
 
 function App({ account, onAccountChange }: {
   account?: GatewayAccount; onAccountChange: AccountUpdate

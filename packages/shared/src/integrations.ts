@@ -77,7 +77,7 @@ export const BotSchema = z.object({
   ownerId: z.string(),
   harnessId: z.string().default("claude-code"),
   blueprintId: z.string().default("portable-default"),
-  modelId: z.string().default("anthropic/claude-fable-5"),
+  modelId: z.string().default("anthropic/claude-fable-5-2"),
   systemPrompt: z.string().default(""),
   maxChildSessions: z.number().int().min(0).default(5),
   enabled: z.boolean().default(true),
