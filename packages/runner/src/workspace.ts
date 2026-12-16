@@ -149,6 +149,7 @@ export async function createWorkspaceBundle<T>(
   workspaceDir: string,
   extraPaths: string[],
   use: (bundle: WorkspaceBundle) => Promise<T>,
+  archiveDeadlineMs?: number,
 ): Promise<T> {
   await mkdir(workspaceDir, { recursive: true })
   const scratch = await mkdtemp(join(tmpdir(), "moyai-checkpoint-"))
@@ -172,14 +173,30 @@ export async function createWorkspaceBundle<T>(
       ...[".env.*", ...ambiguousNames].flatMap(pattern => ["--exclude", pattern]),
       ...new Set(targets),
     ]
+    let retry: { error: unknown; durationMs: number } | undefined
     for (let attempt = 1; ; attempt++) {
+      const startedAt = Date.now()
+      const remainingMs = archiveDeadlineMs === undefined ? undefined : archiveDeadlineMs - startedAt
+      if (remainingMs !== undefined && remainingMs <= (retry?.durationMs ?? 0)) {
+        if (retry) throw retry.error
+        throw new Error("Checkpoint archive deadline elapsed before tar could start")
+      }
+      const signal = remainingMs === undefined ? undefined : AbortSignal.timeout(Math.min(remainingMs, 2 ** 32 - 1))
       try {
-        await execFileAsync("tar", tarArgs, { env: { ...process.env, LC_ALL: "C" } })
+        await execFileAsync("tar", tarArgs, { env: { ...process.env, LC_ALL: "C" }, signal })
         break
       } catch (error) {
+        if (signal?.aborted) {
+          if (retry) throw retry.error
+          throw new Error("Checkpoint archive deadline exceeded while running tar", { cause: error })
+        }
         // A concurrent write during the snapshot is transient: retry the whole archive
         // rather than uploading the unfaithful one. Any other failure stays fatal.
         if (!changedWhileArchiving(error) || attempt >= BUNDLE_TAR_ATTEMPTS) throw error
+        const finishedAt = Date.now()
+        const durationMs = finishedAt - startedAt
+        if (archiveDeadlineMs !== undefined && archiveDeadlineMs - finishedAt <= BUNDLE_TAR_RETRY_DELAY_MS + durationMs) throw error
+        retry = { error, durationMs }
         await new Promise(resolve => setTimeout(resolve, BUNDLE_TAR_RETRY_DELAY_MS))
       }
     }

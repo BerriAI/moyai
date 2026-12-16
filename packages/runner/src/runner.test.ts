@@ -434,6 +434,25 @@ createInterface({ input: process.stdin }).on("line", line => {
     assert.equal(attempts, 3)
   })
 
+  it("keeps the tar error when another attempt is unlikely to fit the archive deadline", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-tar-no-retry-time-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    await mkdir(src)
+    let now = 1_000
+    t.mock.method(Date, "now", () => {
+      const current = now
+      now += 500
+      return current
+    })
+    const { attempts } = await withStubTar(t, changedWhileReadTar("every"), () =>
+      assert.rejects(
+        createWorkspaceBundle(src, [], async () => assert.fail("unexpected archive"), 2_000),
+        { code: 1, message: /file changed as we read it/ },
+      ))
+    assert.equal(attempts, 1)
+  })
+
   // The three stderr lines of the original production failure (Tempo trace
   // aa06f16768f2974c1aa005b0fcdac91d): benign socket-ignored warnings for Hermes's
   // gateway sockets, then the .hermes directory changing while tar dumps its contents.

@@ -1842,6 +1842,25 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(opts.bodyTimeout, 0)
   })
 
+  it("reserves time for upload before the runner checkpoint request expires", async t => {
+    const { server, createSource } = await harnessSwitchFixture(t)
+    const sourceId = await createSource("Start on Claude Code")
+    const realFetch = globalThis.fetch
+    let archiveWindow: number | undefined
+    t.mock.method(globalThis, "fetch", (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      if (String(input).endsWith("/checkpoint")) {
+        const { archiveDeadlineMs } = JSON.parse(String(init?.body)) as { archiveDeadlineMs: number }
+        archiveWindow = archiveDeadlineMs - Date.now()
+      }
+      return realFetch(input, init)
+    })
+
+    await server.orchestrator.checkpointAndRelease(sourceId)
+
+    assert.ok(archiveWindow !== undefined && archiveWindow > 0 && archiveWindow < checkpointRunnerBudgetMs({}),
+      "the archive deadline leaves part of the request window for upload")
+  })
+
   it("resumes only the checkpointed native session after an interrupted turn loses its sandbox", { skip: !process.env.MOYAI_TEST_DATABASE_URL }, async t => {
     const store = new PostgresStore(process.env.MOYAI_TEST_DATABASE_URL!)
     await store.init()

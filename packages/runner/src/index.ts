@@ -456,7 +456,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
               () => uploadBundle(parsed.uploadUrl, bundle, allowedOrigins),
             )
             return bundle.bytes
-          })
+          }, parsed.archiveDeadlineMs)
         },
       )
       return reply.send({ ok: true, bytes })

@@ -37,7 +37,7 @@ import { currentTracestate, extractTraceContext, getTracer, injectTraceHeaders, 
 import { bindSigningKey, leaseSeconds, SandboxNotReady, StaleSandboxError, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
 import type { CheckpointStorage } from "./storage.js"
 import {
-  CHECKPOINT_LEASE_RENEWAL_WINDOW_MS, checkpointAbandonedAfterMs, checkpointRunnerBudgetMs,
+  CHECKPOINT_ARCHIVE_BUDGET_MS, CHECKPOINT_LEASE_RENEWAL_WINDOW_MS, checkpointAbandonedAfterMs, checkpointRunnerBudgetMs,
 } from "./checkpoint-policy.js"
 import { GitHubAccess, GitHubAccessError } from "../github.js"
 import { SecretBox, WorkspaceAccessRevoked, workspaceDirection, workspaceInputs } from "../workspace/messages.js"
@@ -2214,6 +2214,7 @@ export class SessionOrchestrator {
             writerEpoch: session.writerEpoch,
             uploadUrl,
             nativeStatePaths: harness.nativeStatePaths,
+            archiveDeadlineMs: Date.now() + CHECKPOINT_ARCHIVE_BUDGET_MS,
           }),
         } satisfies RequestInit & { dispatcher: Agent }
         const res = await fetch(`${endpoint}/checkpoint`, options).catch(err => {
