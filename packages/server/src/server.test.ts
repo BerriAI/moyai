@@ -498,13 +498,14 @@ describe("@moyai/server end-to-end lifecycle", () => {
       assert.equal(linked.linkedFromSessionId, session.id)
       assert.equal(linked.latestCheckpointKey, paused?.latestCheckpointKey)
 
+      const promptsBeforeHandoff = capturedPrompts.length
       const stopped = await server.app.inject({
         method: "POST",
         url: `/api/sessions/${linked.id}/messages`,
         payload: { content: "Pause during handoff" },
       })
       assert.equal(stopped.statusCode, 202)
-      for (let i = 0; i < 40 && capturedPrompts.length < 2; i++) {
+      for (let i = 0; i < 40 && capturedPrompts.length === promptsBeforeHandoff; i++) {
         await new Promise((r) => setTimeout(r, 50))
       }
       assert.match(capturedPrompts.at(-1)!.user, /\[Moyai Harness Handoff\][\s\S]+Pause during handoff/)
@@ -553,9 +554,10 @@ describe("@moyai/server end-to-end lifecycle", () => {
         payload: { content: "Second turn without handoff" },
       })
       assert.equal(linkedTurn2.statusCode, 202)
+      const linkedRun2 = linkedTurn2.json().run.id
       for (let i = 0; i < 40; i++) {
         const cur = await server.store.getSession(linked.id)
-        if (cur?.status === "idle" && capturedPrompts.length >= 4) break
+        if (cur?.status === "idle" && (await server.store.getRun(linkedRun2))?.finishedAt) break
         await new Promise((r) => setTimeout(r, 50))
       }
       assert.equal(capturedPrompts.at(-1)!.user, "Second turn without handoff")
@@ -627,7 +629,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
       const history = await server.store.listEvents(resumed.id)
       assert.deepEqual(
         history.filter(e => e.kind === "assistant_message").map(e => e.payload.harnessId),
-        ["claude-code", "codex", "codex"],
+        ["claude-code", "claude-code", "codex", "codex"],
       )
       assert.ok(history.some(e => e.kind === "assistant_delta" && e.payload.text === "I started checking." && e.payload.harnessId === "codex"))
       assert.ok(history.some(e => e.kind === "status" && e.payload.message === "A visible run notice"))
