@@ -130,7 +130,8 @@ async function incidentFixture(t: TestContext, durable = false) {
     if (/^\/turns\/[^/]+\/interrupt$/.test(url.pathname)) return Response.json({ ok: true })
     throw new Error(`Unexpected request ${url}`)
   })
-  const sessions = new SessionOrchestrator(config, store, provider, createCheckpointStorage(config), new LiteLLMGateway(config))
+  const storage = createCheckpointStorage(config)
+  const sessions = new SessionOrchestrator(config, store, provider, storage, new LiteLLMGateway(config))
   const userId = "owner"
   const session = await sessions.createSession({ userId })
   t.after(async () => {
@@ -143,7 +144,7 @@ async function incidentFixture(t: TestContext, durable = false) {
     assert.ok(finished?.finishedAt, "turn did not finish")
     return finished
   }
-  return { store, sessions, session, states, podBySandbox, pods, healthy, turn, renew, kill, allocations: () => created }
+  return { store, storage, sessions, session, states, podBySandbox, pods, healthy, turn, renew, kill, allocations: () => created }
 }
 
 test("retries a transient non-durable activity probe without sending an unfenced prompt", async t => {
@@ -338,6 +339,41 @@ test("re-restores the checkpoint when a pre-submit failure strands a fresh bindi
   assert.equal(bound?.sandboxId, (await f.store.getRun(retry.id))?.sandboxId, "the follow-up reuses the restored workspace")
 })
 
+test("rolls back a fresh binding when generating the checkpoint download URL fails", async t => {
+  const f = await incidentFixture(t)
+  const firstPod = f.healthy("sandbox-1")
+  f.pods.set("http://pod-1.test", firstPod)
+  f.pods.set("http://pod-2.test", f.healthy("sandbox-2"))
+  const latestCheckpointKey = "checkpoints/download/epoch-1.tar.gz"
+  await f.store.updateSession(f.session.id, {
+    status: "paused",
+    latestCheckpointKey,
+    nativeSessionId: "native-after-checkpoint",
+    checkpointNativeSessionId: "native-at-checkpoint",
+  })
+  const signDownload = f.storage.getDownloadUrl
+  let downloadRequests = 0
+  const getDownloadUrl = t.mock.method(f.storage, "getDownloadUrl", async (key: string) => {
+    if (++downloadRequests === 1) throw new Error("Could not sign checkpoint download")
+    return signDownload(key)
+  })
+
+  const failed = await f.turn("Reopen")
+  assert.equal(failed.status, "failed")
+  assert.match(failed.error ?? "", /Could not sign checkpoint download/)
+  assert.deepEqual(firstPod.turns, [])
+  const session = await f.store.getSession(f.session.id)
+  assert.equal(session?.sandboxId, null)
+  assert.equal(session?.latestCheckpointKey, latestCheckpointKey)
+  assert.equal(session?.nativeSessionId, "native-at-checkpoint")
+  assert.ok(f.kill.mock.calls.some(call => call.arguments[0] === "sandbox-1"))
+
+  const retry = await f.turn("Retry")
+  assert.equal(retry.status, "completed", retry.error ?? undefined)
+  assert.equal(retry.sandboxId, "sandbox-2")
+  assert.deepEqual(getDownloadUrl.mock.calls.map(call => call.arguments[0]), [latestCheckpointKey, latestCheckpointKey])
+})
+
 for (const sameScope of [true, false]) test(
   sameScope ? "recovers an unsent prompt on the original legacy runner" : "does not resend an unsent prompt on a replacement legacy runner",
   { skip: !databaseUrl }, async t => {
@@ -444,3 +480,37 @@ test("rolls back a fresh binding owing a restore when durable admission retries 
   assert.equal(session?.nativeSessionId, "native-at-checkpoint")
   assert.ok(f.kill.mock.calls.some(call => call.arguments[0] === "sandbox-1"))
 })
+
+for (const needsRestore of [true, false]) test(
+  `rejects an unbound busy runner and ${needsRestore ? "rolls back an unrestored binding" : "keeps a binding without a checkpoint"}`,
+  { skip: !databaseUrl }, async t => {
+    const f = await incidentFixture(t, true)
+    const latestCheckpointKey = needsRestore ? "checkpoints/busy/epoch-1.tar.gz" : null
+    if (needsRestore) {
+      await f.store.updateSession(f.session.id, {
+        status: "paused",
+        latestCheckpointKey,
+        nativeSessionId: "native-after-checkpoint",
+        checkpointNativeSessionId: "native-at-checkpoint",
+      })
+    }
+    const pod = f.healthy("sandbox-1")
+    pod.activity.canRelease = false
+    pod.activity.backgroundProcesses = 1
+    f.pods.set("http://pod-1.test", pod)
+    const { run } = await f.sessions.startTurn({ sessionId: f.session.id, userId: f.session.userId, prompt: "Reopen" })
+    const command = { id: run.id, runId: run.id, sessionId: f.session.id, kind: "turn" as const }
+
+    await f.sessions.recoverTurn(command, new AbortController().signal)
+    const failed = await f.store.getRun(run.id)
+    assert.equal(failed?.status, "failed")
+    assert.match(failed?.error ?? "", /no prompt was submitted/i)
+    assert.deepEqual(pod.turns, [])
+    assert.equal(f.allocations(), 1)
+    const session = await f.store.getSession(f.session.id)
+    assert.equal(session?.sandboxId, needsRestore ? null : "sandbox-1")
+    assert.equal(session?.latestCheckpointKey, latestCheckpointKey)
+    assert.equal(session?.nativeSessionId, needsRestore ? "native-at-checkpoint" : null)
+    assert.equal(f.kill.mock.calls.some(call => call.arguments[0] === "sandbox-1"), needsRestore)
+  },
+)
