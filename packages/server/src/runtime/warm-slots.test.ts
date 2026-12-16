@@ -112,18 +112,22 @@ it("trims only ready idle slots above the shared target", { skip: !databaseUrl }
   await b.publish(second, 2500)
   const bounds = { min: 1, max: 1 }
   assert.deepEqual(await b.trim(bounds), [])
-  await a.publish(first, 2500)
   assert.deepEqual(await a.trim(bounds), [])
+  await a.publish(first, 2500)
   const claimant = await db.connect()
   try {
     await claimant.query("BEGIN")
     await claimant.query("SELECT slot FROM sandbox_warm_slots WHERE pool = $1 AND slot = $2 FOR UPDATE", [pool, second.slot])
     assert.deepEqual(await b.trim(bounds), [])
+    assert.deepEqual(await a.trim(bounds), [])
   } finally {
     await claimant.query("ROLLBACK")
     claimant.release()
   }
-  assert.deepEqual(await b.trim(bounds), [second])
+  assert.deepEqual(await a.trim(bounds), [second])
+  assert.deepEqual(await b.trim(bounds), [])
+  assert.deepEqual(await b.retire(true), [])
+  assert.deepEqual(await a.retire(false), [second])
   assert.deepEqual(await b.take(2), first)
 })
 
