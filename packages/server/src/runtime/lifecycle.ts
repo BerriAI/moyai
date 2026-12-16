@@ -751,6 +751,13 @@ export class SessionOrchestrator {
         let session = this.newSession({ ...resolved, teamId: account ? account.user.teamId : params.teamId })
         if (!conversation) {
           span.setAttribute("moyai.session_id", session.id)
+          if (session.isBotChat && session.botId) {
+            const botId = session.botId
+            return this.store.withTaskLock(botId, null, async tx => {
+              if (!(await tx.getBot(botId))?.enabled) throw taskError(409, "This bot is unavailable.")
+              return tx.createSession(session)
+            })
+          }
           return this.store.createSession(session)
         }
         // Commit the session and its encrypted conversation mapping under one lock.

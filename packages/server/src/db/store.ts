@@ -215,6 +215,7 @@ export interface Store {
   upsertBot(bot: Bot): Promise<Bot>
   listBots(): Promise<Bot[]>
   getBot(id: string): Promise<Bot | null>
+  botInUse(id: string): Promise<boolean>
   deleteBot(id: string): Promise<boolean>
 
   // Automations
@@ -1422,6 +1423,13 @@ export class PostgresStore implements Store {
     return r ? { ...r, createdAt: toIso(r.createdAt), updatedAt: toIso(r.updatedAt) } : null
   }
 
+  async botInUse(id: string): Promise<boolean> {
+    const result = await this.db.execute(sql`SELECT
+      EXISTS (SELECT 1 FROM sessions WHERE bot_id = ${id} AND (is_bot_chat OR task_key IS NOT NULL))
+      OR EXISTS (SELECT 1 FROM automations WHERE bot_id = ${id}) AS used`)
+    return result.rows[0].used === true
+  }
+
   async deleteBot(id: string): Promise<boolean> {
     const res = await this.db.delete(botsTable).where(eq(botsTable.id, id)).returning()
     return res.length > 0
@@ -2200,6 +2208,11 @@ export class MemoryStore implements Store {
   }
   async getBot(id: string): Promise<Bot | null> {
     return this.bots.get(id) ?? null
+  }
+  async botInUse(id: string): Promise<boolean> {
+    for (const s of this.sessions.values()) if (s.botId === id && (s.isBotChat || s.taskKey != null)) return true
+    for (const a of this.automations.values()) if (a.botId === id) return true
+    return false
   }
   async deleteBot(id: string): Promise<boolean> {
     return this.bots.delete(id)
