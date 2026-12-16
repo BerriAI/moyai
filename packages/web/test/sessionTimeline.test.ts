@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import type { SessionEvent } from "@moyai/shared"
 import { createSessionTimeline, MAX_TOOL_CARDS, sessionTimeline, toolLabel } from "../src/components/sessionTimeline"
+import { subscribeSessionEvents, type StreamState } from "../src/v2-api"
 
 function event(kind: SessionEvent["kind"], payload: SessionEvent["payload"], runId: string | null = "run"): SessionEvent {
   return { id: crypto.randomUUID(), kind, payload, runId, sessionId: "sample", seq: 1, createdAt: new Date().toISOString() }
@@ -195,4 +196,55 @@ test("use short tool names and keep arguments out of the title", () => {
   assert.equal(toolLabel("Run echo example"), "Run command")
   assert.equal(toolLabel("Computer · browser"), "Computer · browser")
   assert.equal(toolLabel('{"title":"internal details"}'), "Tool")
+})
+
+test("subscribeSessionEvents reports connecting, open, reconnecting, and closed states", () => {
+  const originalEventSource = globalThis.EventSource
+  class FakeEventSource {
+    static readonly CONNECTING = 0
+    static readonly OPEN = 1
+    static readonly CLOSED = 2
+    readyState = FakeEventSource.CONNECTING
+    onopen: (() => void) | null = null
+    onerror: (() => void) | null = null
+    onmessage: ((msg: { data: string }) => void) | null = null
+    closed = false
+    constructor(readonly url: string) {
+      FakeEventSource.last = this
+    }
+    close() {
+      this.closed = true
+      this.readyState = FakeEventSource.CLOSED
+    }
+    static last: FakeEventSource | null = null
+  }
+  ;(globalThis as unknown as { EventSource: typeof FakeEventSource }).EventSource = FakeEventSource
+  try {
+    const states: StreamState[] = []
+    const received: SessionEvent[] = []
+    const unsub = subscribeSessionEvents("sess-1", 5, evt => received.push(evt), s => states.push(s))
+    const es = FakeEventSource.last!
+    assert.equal(es.url, "/api/sessions/sess-1/events?afterSeq=5")
+
+    es.readyState = FakeEventSource.OPEN
+    es.onopen?.()
+    es.onmessage?.({ data: JSON.stringify({ ...event("assistant_delta", { text: "hi" }), seq: 6 }) })
+    es.readyState = FakeEventSource.CONNECTING
+    es.onerror?.()
+    es.readyState = FakeEventSource.OPEN
+    es.onopen?.()
+    es.readyState = FakeEventSource.CLOSED
+    es.onerror?.()
+
+    assert.deepEqual(states, ["connecting", "open", "reconnecting", "open", "closed"])
+    assert.equal(received.length, 1)
+    assert.equal(received[0].seq, 6)
+
+    unsub()
+    assert.equal(es.closed, true)
+    es.onopen?.()
+    assert.equal(states.length, 5)
+  } finally {
+    ;(globalThis as unknown as { EventSource: typeof originalEventSource }).EventSource = originalEventSource
+  }
 })

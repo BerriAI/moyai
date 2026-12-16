@@ -1,6 +1,6 @@
 import React from "react"
 import { createRoot } from "react-dom/client"
-import { preferredHarness, type Approval, type HarnessEntry, type Session, type Mention, type SkillRef } from "@moyai/shared"
+import { preferredHarness, type Approval, type HarnessEntry, type Run, type Session, type Mention, type SkillRef } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
 import { initializeAppearance } from "./appearance"
@@ -17,7 +17,7 @@ import {
   BotsPanel,
   IntegrationsPanel,
 } from "./components/Panels"
-import { api, subscribeSessionEvents, type ModelItem } from "./v2-api"
+import { api, subscribeSessionEvents, type ModelItem, type StreamState } from "./v2-api"
 
 const Settings = React.lazy(() => import("./components/Settings"))
 const emptyTimeline = createSessionTimeline().snapshot()
@@ -62,7 +62,10 @@ function App({ account, onAccountChange, initialDraft }: {
     setActiveTab("sessions")
   }
   const [timeline, setTimeline] = React.useState(emptyTimeline)
+  const [runs, setRuns] = React.useState<Run[]>([])
   const [approvals, setApprovals] = React.useState<Approval[]>([])
+  const [streamState, setStreamState] = React.useState<StreamState>("open")
+  const reconnectStreamRef = React.useRef<(() => void) | null>(null)
   // A session refresh started before a decision may still list it as pending.
   const decidedApprovals = React.useRef(new Set<string>())
   const dismissApproval = React.useCallback((id: string) => {
@@ -170,14 +173,18 @@ function App({ account, onAccountChange, initialDraft }: {
 
   React.useEffect(() => {
     decidedApprovals.current.clear()
+    reconnectStreamRef.current = null
     if (!activeSessionId) {
       setActiveSession(null)
       setTimeline(emptyTimeline)
+      setRuns([])
       setApprovals([])
+      setStreamState("open")
       return
     }
     setSignInDraft("")
     setSessionError("")
+    setStreamState("connecting")
     let unsub: (() => void) | null = null
     let cancelled = false
     let frame: number | undefined
@@ -191,53 +198,81 @@ function App({ account, onAccountChange, initialDraft }: {
       }
       const current = createSessionTimeline(detail.events)
       setTimeline(current.snapshot())
+      setRuns(detail.runs)
       setApprovals(detail.approvals.filter(a => !decidedApprovals.current.has(a.id)))
-      let lastToolRun: string | null = null
+      let lastActiveRun: string | null = null
       let refresh = 0
       let cursor = detail.events.at(-1)?.seq ?? 0
-      unsub = subscribeSessionEvents(activeSessionId, cursor, (evt) => {
-        if (cancelled || evt.seq <= cursor) return
-        cursor = evt.seq
-        if (current.append(evt) && frame === undefined) {
-          frame = requestAnimationFrame(() => {
-            frame = undefined
-            setTimeline(current.snapshot())
-          })
-        }
-        if (evt.kind === "approval_decision" && typeof evt.payload.approvalId === "string") {
-          dismissApproval(evt.payload.approvalId)
-        }
-        // A queued turn can still look idle when the user message arrives.
-        // Refresh once the worker actually starts using tools.
-        const firstTool = evt.kind === "tool_call" && evt.runId !== lastToolRun
-        if (firstTool) lastToolRun = evt.runId
-        if (
-          firstTool ||
-          evt.kind === "user_message" ||
-          evt.kind === "status" ||
-          evt.kind === "sandbox_resumed" ||
-          evt.kind === "assistant_message" ||
-          evt.kind === "task_started" ||
-          evt.kind === "task_result" ||
-          evt.kind === "sandbox_allocated" ||
-          evt.kind === "sandbox_checkpointed" ||
-          evt.kind === "sandbox_released" ||
-          evt.kind === "approval_request" ||
-          evt.kind === "error"
-        ) {
-          const revision = ++refresh
-          void api.getSession(activeSessionId, true).then((fresh) => {
-            if (cancelled || revision !== refresh) return
-            setActiveSession(fresh.session)
-            setApprovals(fresh.approvals.filter(a => !decidedApprovals.current.has(a.id)))
-          }).catch(() => {
-            if (!cancelled && revision === refresh) setSessionError("Couldn’t refresh this session.")
-          })
-          void refreshSessions().catch(() => {
-            if (!cancelled && revision === refresh) setSessionError("Couldn’t update recent sessions.")
-          })
-        }
-      })
+      let wasReconnecting = false
+      const syncSession = () => {
+        const revision = ++refresh
+        void api.getSession(activeSessionId, true).then((fresh) => {
+          if (cancelled || revision !== refresh) return
+          setActiveSession(fresh.session)
+          setRuns(fresh.runs)
+          setApprovals(fresh.approvals.filter(a => !decidedApprovals.current.has(a.id)))
+        }).catch(() => {
+          if (!cancelled && revision === refresh) setSessionError("Couldn’t refresh this session.")
+        })
+        void refreshSessions().catch(() => {
+          if (!cancelled && revision === refresh) setSessionError("Couldn’t update recent sessions.")
+        })
+      }
+      const openStream = (isManualReconnect: boolean) => {
+        unsub?.()
+        if (isManualReconnect) wasReconnecting = true
+        unsub = subscribeSessionEvents(
+          activeSessionId,
+          cursor,
+          (evt) => {
+            if (cancelled || evt.seq <= cursor) return
+            cursor = evt.seq
+            if (current.append(evt) && frame === undefined) {
+              frame = requestAnimationFrame(() => {
+                frame = undefined
+                setTimeline(current.snapshot())
+              })
+            }
+            if (evt.kind === "approval_decision" && typeof evt.payload.approvalId === "string") {
+              dismissApproval(evt.payload.approvalId)
+            }
+            // A queued turn can still look idle when the user message arrives.
+            // Refresh once the worker starts streaming deltas or using tools.
+            const firstActivity = (evt.kind === "tool_call" || evt.kind === "assistant_delta") && evt.runId !== lastActiveRun
+            if (firstActivity) lastActiveRun = evt.runId
+            if (
+              firstActivity ||
+              evt.kind === "user_message" ||
+              evt.kind === "status" ||
+              evt.kind === "sandbox_resumed" ||
+              evt.kind === "assistant_message" ||
+              evt.kind === "task_started" ||
+              evt.kind === "task_result" ||
+              evt.kind === "sandbox_allocated" ||
+              evt.kind === "sandbox_checkpointed" ||
+              evt.kind === "sandbox_released" ||
+              evt.kind === "approval_request" ||
+              evt.kind === "error"
+            ) {
+              syncSession()
+            }
+          },
+          (nextState) => {
+            if (cancelled) return
+            setStreamState(nextState)
+            if (nextState === "reconnecting" || nextState === "closed") {
+              wasReconnecting = true
+            } else if (nextState === "open" && wasReconnecting) {
+              wasReconnecting = false
+              syncSession()
+            }
+          },
+        )
+      }
+      reconnectStreamRef.current = () => {
+        if (!cancelled) openStream(true)
+      }
+      openStream(false)
     }).catch(error => {
       if (cancelled) return
       setSessionError(error.message)
@@ -247,6 +282,7 @@ function App({ account, onAccountChange, initialDraft }: {
 
     return () => {
       cancelled = true
+      reconnectStreamRef.current = null
       if (frame !== undefined) cancelAnimationFrame(frame)
       unsub?.()
     }
@@ -261,10 +297,12 @@ function App({ account, onAccountChange, initialDraft }: {
         modelId: selectedModel,
         operationKey: `op-${crypto.randomUUID()}`,
       })
+      if (res.run) setRuns([res.run])
       setChat({ id: res.session.id })
       void refreshSessions().catch(() => setSessionError("Couldn’t update recent sessions."))
     } else {
-      await api.sendMessage(activeSessionId, prompt, activeSession?.isBotChat ? undefined : selectedModel, mentions)
+      const res = await api.sendMessage(activeSessionId, prompt, activeSession?.isBotChat ? undefined : selectedModel, mentions)
+      setRuns(prev => (prev.some(r => r.id === res.run.id) ? prev : [...prev, res.run]))
     }
   }
 
@@ -314,6 +352,9 @@ function App({ account, onAccountChange, initialDraft }: {
             models={models}
             selectedHarness={selectedHarness}
             selectedModel={selectedModel}
+            queued={runs.some(r => r.status === "queued" && !r.finishedAt)}
+            streamState={streamState}
+            onReconnectStream={() => reconnectStreamRef.current?.()}
             onSelectSession={(id) => { setChat({ id }); void refreshSessions() }}
             onViewBots={() => setActiveTab("bots")}
             pendingSkill={pendingSkill}
@@ -326,7 +367,17 @@ function App({ account, onAccountChange, initialDraft }: {
             onChangeModel={setSelectedModel}
             onSubmitPrompt={handleSubmitPrompt}
             onInterrupt={async () => {
-              if (activeSessionId) await api.interruptSession(activeSessionId)
+              if (!activeSessionId) return
+              const res = await api.interruptSession(activeSessionId)
+              const fresh = await api.getSession(activeSessionId, true).catch(() => null)
+              if (fresh) {
+                setActiveSession(fresh.session)
+                setRuns(fresh.runs)
+                setApprovals(fresh.approvals.filter(a => !decidedApprovals.current.has(a.id)))
+              }
+              if (!res.ok) {
+                throw new Error("Could not stop the active run. It may have already finished or the runner is unreachable.")
+              }
             }}
             onCheckpoint={async () => {
               if (!activeSessionId) return
