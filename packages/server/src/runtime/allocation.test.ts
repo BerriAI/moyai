@@ -563,10 +563,12 @@ for (const failure of ["create timeout", "endpoint failure"] as const) {
   })
 }
 
-for (const failure of ["github", "github-rejection", "turn-rejection", "turn-disconnect", "pre-prompt-error", "cancel", "delete-rejection", "fresh-prompt-disconnect", "setup-oom"] as const) {
+for (const failure of ["github", "github-rejection", "turn-rejection", "turn-disconnect", "pre-prompt-error", "cancel", "delete-rejection", "fresh-prompt-disconnect", "setup-oom", "late-setup-oom"] as const) {
+const setupOom = failure === "setup-oom" || failure === "late-setup-oom"
 it(failure === "fresh-prompt-disconnect"
   ? "reattaches a fresh ACP fallback after prompt dispatch without deleting the turn"
   : failure === "setup-oom" ? "reports OOM when the submitted turn disconnects during prepared MCP setup"
+  : failure === "late-setup-oom" ? "reports late OOM after prepared MCP cleanup fails"
   : `tears down prepared MCP on ${failure} after attaching before GitHub resolves`, { skip: !databaseUrl }, async t => {
   const store = new PostgresStore(databaseUrl!)
   t.after(() => store.close())
@@ -574,15 +576,16 @@ it(failure === "fresh-prompt-disconnect"
   const config = loadConfig({ DATABASE_URL: databaseUrl, MOYAI_TEMPORAL_ENABLED: "true" })
   const endpoint = "http://runner.early-attach-test"
   let released = false
-  let diagnosedSandbox: string | undefined
+  const diagnosedSandboxes: string[] = []
+  let sandboxStatus = failure === "setup-oom" ? "OOMKilled" : "Running"
   const sandboxes: SandboxProvider = {
     allocate: async () => ({
       sandboxId: "early-attach-sandbox", endpoint, fromWarmPool: false, profile: "portable",
     }),
     release: async () => { released = true },
     diagnoseFailure: async sandboxId => {
-      diagnosedSandbox = sandboxId
-      return failure === "setup-oom" ? { kind: "oom", memoryLimit: "1Gi" } : undefined
+      diagnosedSandboxes.push(sandboxId)
+      return sandboxStatus === "OOMKilled" ? { kind: "oom", memoryLimit: "1Gi" } : undefined
     },
     checkActivity: async () => ({
       activeTurns: 0, backgroundProcesses: 0, canRelease: true,
@@ -638,13 +641,13 @@ it(failure === "fresh-prompt-disconnect"
           deleteStarted.resolve()
           await allowDelete.promise
           if (failure === "delete-rejection") return new Response(null, { status: 503 })
-          if (failure === "setup-oom") throw new TypeError("Disconnected")
+          if (setupOom) throw new TypeError("Disconnected")
           return Response.json({ disposed: true })
         }
       }
       if (u.pathname === "/turns") {
         turnSubmitted = true
-        if (failure === "turn-disconnect" || failure === "setup-oom") throw new TypeError("Disconnected")
+        if (failure === "turn-disconnect" || setupOom) throw new TypeError("Disconnected")
         if (failure === "pre-prompt-error") return new Response(JSON.stringify({ type: "error", message: "ACP setup failed" }) + "\n")
         if (failure === "fresh-prompt-disconnect") return new Response(JSON.stringify({ type: "prepared_mcp_prompt" }) + "\n")
         return new Response(null, { status: 403 })
@@ -671,15 +674,20 @@ it(failure === "fresh-prompt-disconnect"
   assert.ok(earlyAttachCalled, "POST /acp/prepared-mcp-attach must fire before GitHub unblocks")
   if (failure === "cancel") cancelled.abort(new Error("cancelled"))
   else githubGate.resolve()
-  if (failure === "setup-oom") {
+  if (setupOom) {
+    if (failure === "late-setup-oom") {
+      await bounded(deleteStarted.promise, "cleanup DELETE")
+      assert.deepEqual(diagnosedSandboxes, ["early-attach-sandbox"])
+      sandboxStatus = "OOMKilled"
+    }
     allowDelete.resolve()
     await executing
     const completed = await store.getRun(run.id)
     assert.equal(completed?.status, "failed")
     assert.match(completed?.error ?? "", /sandbox ran out of memory \(1Gi limit\)/i)
-    assert.equal(diagnosedSandbox, "early-attach-sandbox")
+    assert.equal(diagnosedSandboxes.at(-1), "early-attach-sandbox")
     assert.ok(turnSubmitted)
-    assert.equal(earlyAttachCancelCalled, false)
+    assert.equal(earlyAttachCancelCalled, failure === "late-setup-oom")
     assert.equal((await store.getSession(session.id))?.sandboxId, null)
     assert.ok(released)
     return

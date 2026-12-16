@@ -1978,17 +1978,19 @@ export class SessionOrchestrator {
         )
       } catch (error) {
         if (cancelPreparedMcp) {
-          if (submitted && !recovery?.signal.aborted && !(error instanceof LostOwnership)) {
+          const finishOom = async () => {
+            if (!submitted || recovery?.signal.aborted || error instanceof LostOwnership) return false
             const failure = await this.diagnoseRunnerLoss(boundSession, recovery?.signal)
-            if (failure) {
-              await finish("failed", failure, undefined, boundSession).catch(cause => {
-                if (!(cause instanceof LostOwnership)) throw cause
-              })
-              return
-            }
+            if (!failure) return false
+            await finish("failed", failure, undefined, boundSession).catch(cause => {
+              if (!(cause instanceof LostOwnership)) throw cause
+            })
+            return true
           }
+          if (await finishOom()) return
           const disposed = await cancelPreparedMcp()
           if (!disposed) {
+            if (await finishOom()) return
             await finish("failed", "Could not discard prepared MCP session.", undefined, boundSession, true)
             return
           }
