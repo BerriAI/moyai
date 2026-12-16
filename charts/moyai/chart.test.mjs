@@ -1,6 +1,10 @@
 import assert from "node:assert/strict"
 import { execFile, execFileSync } from "node:child_process"
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { createServer } from "node:http"
+import { createServer as createTlsServer } from "node:https"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { describe, it } from "node:test"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
@@ -429,5 +433,133 @@ describe("Moyai Helm chart checkpoint storage", () => {
     assert.throws(() => renderDeployment(["storage.backend=local", "autoscaling.enabled=true"]), /cannot be used with autoscaling.maxReplicas > 1/)
     assert.throws(() => renderDeployment(["storage.backend=s3"]), /requires storage\.s3Bucket/)
     assert.throws(() => renderDeployment(["storage.backend=disk"]), /(must be postgres, s3 or local|backend)/)
+  })
+})
+
+describe("remove-startup-taint helper behavior", () => {
+  // The helper is plain JavaScript embedded verbatim in the template (no Go
+  // templating inside the block scalar), so it can be extracted and executed
+  // against a mock TLS Kubernetes API without rendering the chart.
+  const template = readFileSync(join(chartDir, "templates", "sandbox-image-prepull.yaml"), "utf8")
+  const lines = template.split("\n")
+  const container = lines.findIndex((line) => line.includes("- name: remove-startup-taint"))
+  const start = lines.findIndex((line, i) => i > container && line.trim() === "- |")
+  const end = lines.findIndex((line, i) => i > start && line.trim() === "env:")
+  const extracted = lines.slice(start + 1, end).map((line) => line.slice(14)).join("\n")
+  assert.match(extracted, /^const fs = require\("fs"\)/, "expected the embedded helper script after the block scalar")
+
+  const credentials = mkdtempSync(join(tmpdir(), "sandbox-prepull-api-"))
+  execFileSync("openssl", [
+    "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+    "-keyout", join(credentials, "key.pem"), "-out", join(credentials, "ca.crt"),
+    "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+  ], { stdio: "ignore" })
+  writeFileSync(join(credentials, "token"), "test-token\n")
+  const script = extracted.replace("/var/run/sandbox-prepull-api", credentials)
+  const tls = { key: readFileSync(join(credentials, "key.pem")), cert: readFileSync(join(credentials, "ca.crt")) }
+
+  const TAINT = "example.com/sandbox-prepull"
+  const OTHER = { key: "example.com/sandboxes", value: "true", effect: "NoSchedule" }
+
+  // One mock API per test: `respond` sees each request plus its parsed body and
+  // returns [status, responseObject]; `requests` records the full exchange.
+  function serve(respond) {
+    const requests = []
+    const server = createTlsServer(tls, (request, response) => {
+      let body = ""
+      request.on("data", (chunk) => { body += chunk })
+      request.on("end", () => {
+        const record = { method: request.method, url: request.url, auth: request.headers.authorization, type: request.headers["content-type"], body }
+        requests.push(record)
+        const [status, payload] = respond(record, requests)
+        response.statusCode = status
+        response.end(JSON.stringify(payload))
+      })
+    })
+    return new Promise((resolve) => server.listen(0, "localhost", () => resolve({
+      port: server.address().port,
+      requests,
+      close: () => new Promise((done) => server.close(done)),
+    })))
+  }
+
+  function runHelper(port) {
+    return new Promise((resolve) => {
+      execFile(process.execPath, ["-e", script], {
+        encoding: "utf8",
+        timeout: 30_000,
+        env: {
+          ...process.env,
+          NODE_NAME: "test-node",
+          STARTUP_TAINT_KEY: TAINT,
+          KUBERNETES_SERVICE_HOST: "localhost",
+          KUBERNETES_SERVICE_PORT_HTTPS: String(port),
+        },
+      }, (error, stdout, stderr) => resolve({ code: error ? error.code : 0, stdout, stderr }))
+    })
+  }
+
+  const node = (taints, ready) => ({ spec: { taints }, status: { conditions: [{ type: "Ready", status: ready ? "True" : "False" }] } })
+
+  it("waits for Ready, then removes only its own taint", async () => {
+    let taints = [OTHER, { key: TAINT, value: "true", effect: "NoSchedule" }]
+    let polls = 0
+    const api = await serve((request) => {
+      if (request.method === "GET") return [200, node(taints, ++polls > 2)]
+      taints = taints.filter((taint) => taint.key !== TAINT)
+      return [200, node(taints, true)]
+    })
+    try {
+      const result = await runHelper(api.port)
+      assert.equal(result.code, 0, result.stderr)
+      const methods = api.requests.map((request) => request.method)
+      assert.equal(methods.indexOf("PATCH"), -1 + methods.length, "patched only after the Ready polls: " + methods)
+      assert.ok(polls > 2, "kept polling while the node was NotReady")
+      const patch = api.requests.at(-1)
+      assert.equal(patch.auth, "Bearer test-token")
+      assert.equal(patch.type, "application/json-patch+json")
+      assert.deepEqual(JSON.parse(patch.body), [
+        { op: "test", path: "/spec/taints/1/key", value: TAINT },
+        { op: "remove", path: "/spec/taints/1" },
+      ])
+      assert.deepEqual(taints, [OTHER], "unrelated taints survive")
+    } finally { await api.close() }
+  })
+
+  it("re-reads the taint list after a conflicting write and retries the patch", async () => {
+    let taints = [{ key: TAINT, value: "true", effect: "NoSchedule" }]
+    let patches = 0
+    const api = await serve((request) => {
+      if (request.method === "GET") return [200, node(taints, true)]
+      if (++patches === 1) return [409, { kind: "Status", reason: "Conflict" }]
+      taints = []
+      return [200, node(taints, true)]
+    })
+    try {
+      const result = await runHelper(api.port)
+      assert.equal(result.code, 0, result.stderr)
+      assert.deepEqual(api.requests.map((request) => request.method), ["GET", "PATCH", "GET", "PATCH"])
+      assert.deepEqual(taints, [])
+    } finally { await api.close() }
+  })
+
+  it("no-ops when the startup taint is already absent", async () => {
+    const api = await serve((request) => [200, node([OTHER], true)])
+    try {
+      const result = await runHelper(api.port)
+      assert.equal(result.code, 0, result.stderr)
+      assert.match(result.stdout, /absent/)
+      assert.ok(api.requests.every((request) => request.method === "GET"), "never patched")
+    } finally { await api.close() }
+  })
+
+  it("fails closed when the API rejects the patch", async () => {
+    const taints = [{ key: TAINT, value: "true", effect: "NoSchedule" }]
+    const api = await serve((request) => request.method === "GET" ? [200, node(taints, true)] : [403, { kind: "Status", reason: "Forbidden" }])
+    try {
+      const result = await runHelper(api.port)
+      assert.notEqual(result.code, 0, "a rejected patch must fail the init container so the node stays gated")
+      assert.equal(taints.length, 1, "taint untouched")
+    } finally { await api.close() }
   })
 })
