@@ -53,6 +53,8 @@ spec:
               {{- else }}
               value: "http://{{ include "moyai.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}"
               {{- end }}
+            - name: MOYAI_INTERNAL_URL
+              value: "http://{{ include "moyai.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}"
             - name: MOYAI_RUNTIME_PROFILE
               value: {{ .Values.runtimeProfile | quote }}
             {{- if eq .Values.auth.mode "litellm" }}

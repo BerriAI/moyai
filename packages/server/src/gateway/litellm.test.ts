@@ -5,7 +5,10 @@ import { loadConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { AutomationScheduler } from "../routes/automations.js"
 import { registerIntegrationRoutes } from "../routes/integrations.js"
+import { delegationAccess } from "../runtime/delegation-access.js"
+import { createCheckpointStorage } from "../runtime/storage.js"
 import { LiteLLMGateway } from "./litellm.js"
+import type { DelegatedGatewayLogin } from "./login.js"
 
 const config = loadConfig({ MOYAI_AUTH_MODE: "dev", LITELLM_API_BASE: "https://gateway.example/v1", LITELLM_API_KEY: "private-test-key" })
 
@@ -43,5 +46,43 @@ describe("gateway MCP registry", () => {
     } finally {
       await app.close()
     }
+  })
+})
+
+describe("internal sandbox callback URL", () => {
+  const login = {
+    publicUrl: "https://moyai.example.test",
+    account: async (userId: string) => ({
+      revision: "rev-1",
+      user: { id: userId, email: "u@example.test", name: "User", role: "member" as const, teamId: null },
+    }),
+    seal: (purpose: string) => `sealed-${purpose}`,
+  } as unknown as DelegatedGatewayLogin
+
+  it("uses MOYAI_INTERNAL_URL for sandbox relay, delegation, and checkpoint callbacks when set", async () => {
+    const internalConfig = loadConfig({
+      MOYAI_AUTH_MODE: "accounts",
+      MOYAI_PUBLIC_URL: "https://moyai.example.test",
+      MOYAI_INTERNAL_URL: "http://moyai-v2.moyai.svc.cluster.local:8787/",
+      MOYAI_SESSION_SECRET: "a".repeat(32),
+      OPENSANDBOX_DOMAIN: "opensandbox.devin.svc.cluster.local",
+    })
+    const access = await new LiteLLMGateway(internalConfig, login).runnerAccess("user-1", "run-1", "00-trace-span-01")
+    assert.equal(access.gatewayBaseUrl, "http://moyai-v2.moyai.svc.cluster.local:8787/api/internal/gateway/v1")
+    assert.equal(delegationAccess(internalConfig, "run-1").url, "http://moyai-v2.moyai.svc.cluster.local:8787/api/internal/delegation/run-1")
+    const uploadUrl = await createCheckpointStorage(internalConfig).getUploadUrl("sess-1/cp.tar.gz")
+    assert.ok(uploadUrl.startsWith("http://moyai-v2.moyai.svc.cluster.local:8787/api/internal/checkpoints/"))
+  })
+
+  it("falls back to MOYAI_PUBLIC_URL when MOYAI_INTERNAL_URL is unset", async () => {
+    const fallbackConfig = loadConfig({
+      MOYAI_AUTH_MODE: "accounts",
+      MOYAI_PUBLIC_URL: "https://moyai.example.test/",
+      MOYAI_SESSION_SECRET: "a".repeat(32),
+      OPENSANDBOX_DOMAIN: "opensandbox.devin.svc.cluster.local",
+    })
+    const access = await new LiteLLMGateway(fallbackConfig, login).runnerAccess("user-1", "run-1", "00-trace-span-01")
+    assert.equal(access.gatewayBaseUrl, "https://moyai.example.test/api/internal/gateway/v1")
+    assert.equal(delegationAccess(fallbackConfig, "run-1").url, "https://moyai.example.test/api/internal/delegation/run-1")
   })
 })
