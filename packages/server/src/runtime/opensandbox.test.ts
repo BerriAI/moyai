@@ -883,9 +883,9 @@ it("rejects missing blueprint reserves and unsupported backends at configuration
   assert.throws(() => loadConfig({ ...reserveEnvironment, OPENSANDBOX_DOMAIN: undefined }),
     /MOYAI_OPENSANDBOX_READY_RESERVES requires OPENSANDBOX_DOMAIN/)
   assert.throws(() => loadConfig({ ...reserveEnvironment, MOYAI_OPENSANDBOX_READY_RESERVES: '{"portable-default":2}' }),
-    /Blueprint "fast-sandbox-kvm" must have an entry/)
+    /fast-sandbox-kvm.*must have an entry/)
   assert.throws(() => loadConfig({ ...reserveEnvironment, MOYAI_OPENSANDBOX_READY_RESERVES: '{}' }),
-    /Blueprint "portable-default" must have an entry/)
+    /portable-default.*must have an entry/)
   assert.throws(() => loadConfig({ ...reserveEnvironment, MOYAI_OPENSANDBOX_READY_RESERVE: "17" }),
     /Cannot set both/)
 })

@@ -10,6 +10,7 @@ import { MemoryStore, PostgresStore } from "../db/store.js"
 import { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { createSandboxProvider } from "../runtime/opensandbox.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
+import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
 import { createServer } from "../index.js"
 import { LiteLLMGateway } from "./litellm.js"
 import { GatewayLogin, SignInRequired } from "./login.js"
@@ -886,6 +887,70 @@ describe("delegated LiteLLM sign-in", () => {
     const forged = await relay(delegated(login, store).seal("run-mcp", { userId: user.id, revision: "r", runId: run.id, traceparent: "trace", expires: now + 60_000 }))
     assert.equal(forged.statusCode, 401)
     assert.match(forged.json().error, /invalid/i)
+  })
+
+  const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
+  it("renews relay access when a durable activity reattaches without replacing the runner credential", { skip: !databaseUrl }, async t => {
+    const server = await createServer({ config: { ...config, databaseUrl } })
+    t.after(() => server.close())
+    const { store } = server
+    assert.ok(store instanceof PostgresStore)
+    const login = new GatewayLogin(config, store)
+    const gateway = new LiteLLMGateway(config, delegated(login, store))
+    let now = Date.now()
+    let imageRequests = 0
+    const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIW2P4//8/AwAI/AL+KDvutwAAAABJRU5ErkJggg=="
+    t.mock.method(Date, "now", () => now)
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      if (url === `${issuer}/token`) return Response.json(token)
+      if (url === `${issuer}/model/info`) return Response.json({ data: [] })
+      if (url === `${issuer}/v1/responses`) {
+        imageRequests++
+        return Response.json({ output: [{ type: "image_generation_call", result: png }] })
+      }
+      assert.equal(url, `${issuer}/v1/messages`)
+      return Response.json({})
+    })
+    const { url, flow } = await login.begin()
+    const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
+    const user = await login.identify(cookie)
+    const session = await server.orchestrator.createSession({ userId: user.id })
+    const run = await store.createRun({
+      id: `${session.id}-run`, sessionId: session.id, operationKey: "op-long", status: "running", prompt: "long task",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date(now).toISOString(), finishedAt: null,
+    })
+    await store.enqueue({ id: run.id, sessionId: session.id, runId: run.id, kind: "turn" }, user.id, session.teamId)
+    const claim = (worker: string) => store.withSession(session.id, tx =>
+      tx.claimTurn(run.id, worker, now + RUN_CREDENTIAL_TTL_MS))
+    assert.equal((await claim("first-worker"))?.submitted, false)
+    const access = await gateway.runnerAccess(user.id, run.id, "trace", true)
+    assert.ok(access.gatewayImageToken)
+    await store.markSubmitted(run.id, null, false)
+    const relay = () => server.app.inject({
+      method: "POST", url: "/api/internal/gateway/v1/messages", payload: {},
+      headers: { authorization: `Bearer ${access.gatewayApiKey}` },
+    })
+    const image = () => server.app.inject({
+      method: "POST", url: "/api/internal/gateway/v1/images/generations", payload: { prompt: "A paper boat" },
+      headers: { authorization: `Bearer ${access.gatewayImageToken}` },
+    })
+    now += RUN_CREDENTIAL_TTL_MS
+    assert.equal((await relay()).statusCode, 401)
+    assert.equal((await image()).statusCode, 401)
+    assert.equal((await claim("reattached-worker"))?.submitted, true)
+    assert.equal((await relay()).statusCode, 200)
+    now += RUN_CREDENTIAL_TTL_MS - 1
+    assert.equal((await relay()).statusCode, 200)
+    const generated = await image()
+    assert.equal(generated.statusCode, 200)
+    assert.equal(generated.rawPayload.toString("base64"), png)
+    await store.updateRun(run.id, { status: "completed", finishedAt: new Date(now).toISOString() })
+    assert.equal((await relay()).statusCode, 403)
+    now++
+    assert.equal((await relay()).statusCode, 401)
+    assert.equal((await image()).statusCode, 401)
+    assert.equal(imageRequests, 1)
   })
 
   it("rejects unauthenticated access, foreign origins, unbound hosted grants and expired run access", async (t) => {
