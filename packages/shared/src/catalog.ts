@@ -29,7 +29,7 @@ export const HarnessEntrySchema = z.object({
 })
 export type HarnessEntry = z.infer<typeof HarnessEntrySchema>
 
-export const PrepareCommands = z.array(z.string().trim().min(1).max(8192)).max(32)
+export const PrepareCommands = z.array(z.string().max(8192).refine(command => command.trim().length > 0)).max(32)
 
 export const BlueprintSchema = z.object({
   id: z.string(),

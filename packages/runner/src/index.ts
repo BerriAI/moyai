@@ -16,6 +16,8 @@ import {
   RUNNER_RESET_TTL_MS,
   RUNNER_TURN_INTERRUPTED_HEADER,
   RUNNER_TURN_SCOPE_HEADER,
+  WORKSPACE_PREPARATION_TTL_MS,
+  workspacePreparationPayload,
   SessionGitBinding,
   type RunnerStreamEvent,
 } from "@moyai/shared"
@@ -32,6 +34,7 @@ import { registerSlackFiles, slackInputs } from "./slack-files.js"
 import { AcpBridge } from "./acp-bridge.js"
 import { scopedGitHubTokens } from "./github-credentials.js"
 import { GitPushError, pushWorkspaceBranch, workspaceRepositories } from "./session-git.js"
+import { prepareWorkspace, workspacePreparationState } from "./workspace-preparation.js"
 import {
   initRunnerTelemetry,
   redactRunnerError,
@@ -59,6 +62,7 @@ export interface RunnerOptions {
   computer?: boolean
   bindPublicKey?: string
   allowedCheckpointOrigins?: string[]
+  preparationTimeoutMs?: number
 }
 
 const SECRET_ENV_KEY_RE = /(?:TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL|AUTH)/i
@@ -305,6 +309,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     resetting = true
     try {
       await bridge.clear()
+      await rm(join(workspaceDir, workspacePreparationState), { recursive: true, force: true })
       const bytes = await withRunnerSpan(
         "moyai.runner.restore",
         { "moyai.session_id": parsed.sessionId, "moyai.writer_epoch": parsed.writerEpoch },
@@ -413,6 +418,16 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       }
       turn.attach(reply.raw, 0)
       return reply.hijack()
+    }
+    const preparation = parsed.workspacePreparation
+    if (preparation) {
+      const now = Date.now()
+      if (!publicKey || !scoped || typeof scope !== "string" ||
+          preparation.expiresAt <= now || preparation.expiresAt > now + WORKSPACE_PREPARATION_TTL_MS ||
+          !verify(null, workspacePreparationPayload(parsed, scope, preparation.commands, preparation.expiresAt),
+            publicKey, Buffer.from(preparation.signature, "base64url"))) {
+        return reply.code(401).send({ error: "Invalid workspace preparation authorization" })
+      }
     }
     const admission = admissions.get(parsed.runId)
     if (admission === "interrupted") {
@@ -524,6 +539,9 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
               },
             )
           }
+          controller.signal.throwIfAborted()
+          const preparationNotice = await prepareWorkspace(parsed, wsRoot, controller.signal, emit, options.preparationTimeoutMs)
+          if (preparationNotice) parsed.prompt = `${preparationNotice}\n\nCurrent request:\n${parsed.prompt}`
           controller.signal.throwIfAborted()
           const additionalServers: Record<string, { url: string; token: string }> = {}
           const prepared = await skills.begin(parsed, controller.signal)
