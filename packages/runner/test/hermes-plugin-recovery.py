@@ -1,8 +1,13 @@
 import asyncio
 import os
+import sys
+import time
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 from gateway import run_platform_reconcile as recovery
+from hermes_cli import gateway_runtime_start as runtime
 
 
 async def check_acp():
@@ -46,3 +51,26 @@ async def main():
 
 
 asyncio.run(main())
+
+
+def check_gateway_process_group():
+    if sys.platform != "linux":
+        return
+    for acp in (True, False):
+        with (
+            TemporaryDirectory() as home,
+            patch.dict(os.environ),
+            patch.object(runtime.subprocess, "Popen") as spawn,
+            patch.object(runtime, "reap_in_background"),
+        ):
+            os.environ.pop("MOYAI_HERMES_ACP", None)
+            if acp:
+                os.environ["MOYAI_HERMES_ACP"] = "1"
+            runtime.spawn_unmanaged_gateway(Path(home), deadline=time.monotonic() + 5, idle_exit=True)
+            assert spawn.call_args.kwargs.get("start_new_session", False) is not acp, (
+                "ACP gateways must stay in the runner-owned process group; other gateways must detach"
+            )
+    print("ACP gateway stays in the runner-owned process group; direct gateway still detaches")
+
+
+check_gateway_process_group()
