@@ -2,6 +2,78 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import type { ComputerAction, ComputerState, Session } from "@moyai/shared"
 import { api } from "../v2-api"
 
+/**
+ * Core polling loop extracted for testability.
+ * `schedule(fn, ms)` is called instead of window.setTimeout so tests can
+ * drive the loop manually without real timers.
+ * Returns a dispose function that prevents further scheduling.
+ *
+ * sync return values:
+ *   true  — success: reset delay to 1500ms (watch) or stop (idle)
+ *   false — real failure: apply exponential backoff
+ *   null  — skip (action in progress, stale generation): reschedule at the
+ *           current delay without counting it as a failure or resetting it
+ */
+export function createComputerPoller(
+  sync: () => Promise<boolean | null>,
+  watch: boolean,
+  schedule: (fn: () => void, ms: number) => void,
+): () => void {
+  let disposed = false
+  let delay = 1500
+  const read = async () => {
+    const ok = await sync()
+    if (disposed) return
+    if (ok === null) {
+      // Skip: neither a failure nor a success. Reschedule at the current
+      // cadence so the next real result lands promptly.
+      schedule(read, delay)
+      return
+    }
+    if (!watch && ok) return  // idle success: stop polling
+    if (watch) {
+      // In watch mode update delay before scheduling so the reschedule
+      // immediately reflects the new rate.
+      delay = ok ? 1500 : Math.min(delay * 2, 30000)
+      schedule(read, delay)
+    } else {
+      // Idle failure: preserve original order — schedule at current delay,
+      // then back off so the next iteration waits longer.
+      schedule(read, delay)
+      delay = Math.min(delay * 2, 30000)
+    }
+  }
+  void read()
+  return () => { disposed = true }
+}
+
+/**
+ * Wraps the underlying sync callback so createComputerPoller can distinguish
+ * three outcomes instead of the two that sync() itself signals:
+ *
+ *   true  — real success (generation stable, no pending action)
+ *   false — real failure (network/server error, generation stable)
+ *   null  — skip: either an action is in-flight (pending.current) or the
+ *           session binding changed while the request was awaited (stale
+ *           generation).  Skip results leave the current backoff unchanged.
+ *
+ * sync() increments generation.current exactly once per non-early-exit call,
+ * so snap + 1 is the only value consistent with an uninterrupted read.
+ */
+export function createPollSync(
+  pending: { current: boolean },
+  generation: { current: number },
+  sync: () => Promise<boolean>,
+): () => Promise<boolean | null> {
+  return async () => {
+    if (pending.current) return null
+    const snap = generation.current
+    const ok = await sync()
+    if (generation.current !== snap + 1) return null
+    return ok
+  }
+}
+
 // Polling is read-only. A regular coding turn must never start a display.
 export function useComputer(session: Session | null) {
   const id = session?.sandboxId ? session.id : undefined
@@ -60,18 +132,14 @@ export function useComputer(session: Session | null) {
   const watch = active || open || !!state?.controlled || !!state?.recording || !!state?.request
   useEffect(() => {
     if (!id) return
-    let disposed = false
     let timer: number
-    let delay = 1500
-    const read = async () => {
-      const ok = await sync()
-      if (disposed || (!watch && ok)) return
-      timer = window.setTimeout(read, delay)
-      if (!watch) delay = Math.min(delay * 2, 30000)
-    }
-    void read()
+    const dispose = createComputerPoller(
+      createPollSync(pending, generation, sync),
+      watch,
+      (fn, ms) => { timer = window.setTimeout(fn, ms) },
+    )
     return () => {
-      disposed = true
+      dispose()
       window.clearTimeout(timer)
     }
   }, [sync, id, session?.writerEpoch, watch])
