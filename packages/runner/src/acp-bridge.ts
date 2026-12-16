@@ -10,18 +10,24 @@ import {
   client, methods, ndJsonStream, PROTOCOL_VERSION,
   type AgentCapabilities, type ClientConnection, type McpServer, type SessionConfigOption,
   type InitializeResponse, type NewSessionResponse, type PromptResponse, type RequestPermissionRequest, type RequestPermissionResponse,
-  type SessionNotification, type ToolCall, type ToolCallUpdate,
+  type SessionNotification, type SystemPrompt, type ToolCall, type ToolCallUpdate,
 } from "@agentclientprotocol/sdk/unstable"
 import {
   DEFAULT_HARNESSES, joinTextSegments, PLAN_LIMITS, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
   type PlanEntry, type RunnerStreamEvent, type RunnerTurnRequest, type ToolActivityDetails,
 } from "@moyai/shared"
 import { computerToolName } from "./computer/events.js"
+import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
 import { AcpRelay, type AcpRelaySession } from "./acp-relay.js"
 import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, withGitHubCredentials, withoutGitHubCredentials } from "./github-credentials.js"
 import { getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
 import type { InputImage } from "./attachments.js"
 import type { TurnSteering } from "./steering.js"
+
+const PRODUCT_SYSTEM_PROMPT: SystemPrompt = {
+  mode: "append",
+  content: [{ type: "text", text: MOYAI_PRODUCT_PROMPT }],
+}
 
 const REUSABLE_HARNESS_COMMANDS = new Set(["claude-agent-acp", "claude-code-acp", "codex-acp"])
 const ACP_HEALTH_TIMEOUT_MS = 750
@@ -1381,7 +1387,10 @@ export class AcpBridge {
                   }
                 }
                 const mcpServers = !caps.mcpCapabilities?.http ? [] : entry.relay?.localMcp(upstreamMcp) ?? upstreamMcp
-                const setup = { cwd, mcpServers }
+                const setup = {
+                  cwd, mcpServers,
+                  ...(caps.sessionCapabilities?.systemPrompt ? { systemPrompt: PRODUCT_SYSTEM_PROMPT } : {}),
+                }
                 let options: SessionConfigOption[] | null | undefined
                 let resumedSession = Boolean(sessionId)
                 const createNewSession = async () => {
@@ -1487,6 +1496,7 @@ export class AcpBridge {
                   signal.throwIfAborted()
                   promptSent = streamingPrompt = true
                   const prompt = [
+                    entry.capabilities?.sessionCapabilities?.systemPrompt ? null : MOYAI_PRODUCT_PROMPT,
                     req.skillServer && entry.capabilities?.mcpCapabilities?.http ? req.skillServer.instructions : null,
                     cwd !== workspaceRoot ? [
                       `Moyai workspace root: ${workspaceRoot} (separate from the repository working directory).`,
@@ -1632,8 +1642,8 @@ export class AcpBridge {
 
     const handoffContext = req.workspaceFiles?.[".moyai/handoff-context.md"]
     const systemPrompt = handoffContext
-      ? `You are running inside a Moyai sandbox using the ${req.harness.name} harness.\n\nPrior session handoff context:\n${handoffContext}`
-      : `You are running inside a Moyai sandbox using the ${req.harness.name} harness.`
+      ? `${MOYAI_PRODUCT_PROMPT}\n\nPrior session handoff context:\n${handoffContext}`
+      : MOYAI_PRODUCT_PROMPT
 
     const res = await fetch(url, {
       method: "POST",
