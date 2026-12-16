@@ -1,6 +1,7 @@
 import { createHmac, randomBytes, randomUUID } from "node:crypto"
 import { EventEmitter } from "node:events"
 import { SpanKind, SpanStatusCode } from "@opentelemetry/api"
+import { SandboxApiException } from "@alibaba-group/opensandbox"
 import {
   DEFAULT_BLUEPRINTS,
   DEFAULT_HARNESSES,
@@ -352,8 +353,9 @@ export class SessionOrchestrator {
     if (existing) return { run: existing, event: undefined, actor: undefined, deduplicated: true }
     // With Temporal disabled there is no workflow to serialize these runs.
     // Check under the same session row lock that commits the queued run.
-    if (!this.durable && store instanceof PostgresStore && await store.hasUnfinishedRun(session.id)) {
-      throw new SessionBusy()
+    if (!this.durable && store instanceof PostgresStore) {
+      await store.recoverAbandonedRuns(session.id)
+      if (await store.hasUnfinishedRun(session.id)) throw new SessionBusy()
     }
     if (session.botId && params.mentions?.length) throw taskError(400, "Mentions require a chat session.")
     let modelId = params.modelId ?? session.modelId
@@ -1285,6 +1287,25 @@ export class SessionOrchestrator {
     }
   }
 
+  private async forgetDeletedSandbox(session: Session): Promise<boolean> {
+    const clear = async (store: Store, current: Session) => {
+      if (!["idle", "failed"].includes(current.status) || current.writerEpoch !== session.writerEpoch ||
+          current.sandboxId !== session.sandboxId) return false
+      if (store instanceof PostgresStore
+        ? await store.hasUnfinishedRun(current.id)
+        : (await store.listRuns(current.id)).some(run => !run.finishedAt)) return false
+      await store.updateSession(current.id, {
+        sandboxId: null,
+        sandboxEndpoint: null,
+        status: current.latestCheckpointKey ? "paused" : "failed",
+      })
+      return true
+    }
+    if (this.store instanceof PostgresStore) return this.store.withSession(session.id, clear)
+    const current = await this.store.getSession(session.id)
+    return current ? clear(this.store, current) : false
+  }
+
   async reapIdleSessions(): Promise<number> {
     const sessions = await this.store.listSessions()
     const now = Date.now()
@@ -1298,7 +1319,16 @@ export class SessionOrchestrator {
       try {
         await this.checkpointAndRelease(s.id)
         released += 1
-      } catch {
+      } catch (error) {
+        if (error instanceof SandboxApiException && error.statusCode === 404 &&
+            error.error.code !== "KUBERNETES::POD_IP_NOT_AVAILABLE") {
+          if (await this.forgetDeletedSandbox(s).catch(() => false)) {
+            await this.emitEvent(s.id, null, "sandbox_released", { sandboxId: s.sandboxId }).catch(() => {
+              console.warn(`Could not publish sandbox release for session ${s.id}.`)
+            })
+          }
+          continue
+        }
         if (blueprint) await this.sandboxes.renew?.(s.sandboxId, leaseSeconds(blueprint)).catch(() => {})
       }
     }

@@ -6,9 +6,12 @@ import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promise
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createRunnerApp } from "@moyai/runner"
-import { Sandbox } from "@alibaba-group/opensandbox"
+import { Sandbox, SandboxApiException } from "@alibaba-group/opensandbox"
 import { loadConfig } from "./config.js"
+import { PostgresStore } from "./db/store.js"
 import { createServer } from "./index.js"
+import { SessionOrchestrator } from "./runtime/lifecycle.js"
+import type { SandboxProvider } from "./runtime/opensandbox.js"
 
 describe("@moyai/server end-to-end lifecycle", () => {
   it("starts prewarming the default blueprint before listening without waiting for the runner", { timeout: 2_000 }, async t => {
@@ -343,5 +346,215 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const explicit = await create({ title: explicitTitle, prompt: splitPrompt })
     assert.equal(explicit.session.title, explicitTitle)
     assert.equal(explicit.run?.prompt, splitPrompt)
+  })
+
+  it("does not retry checkpointing a deleted OpenSandbox on every idle reaper tick", async t => {
+    const sandboxId = "deleted-sandbox"
+    const endpointLookups: string[] = []
+    const opensandbox = createHttpServer((req, res) => {
+      if (req.method === "GET" && req.url?.includes(`/sandboxes/${sandboxId}/endpoints/`)) {
+        endpointLookups.push(req.url)
+      }
+      res.writeHead(404, { "content-type": "application/json" })
+      res.end(JSON.stringify({ code: "SANDBOX_NOT_FOUND", message: `Sandbox '${sandboxId}' not found` }))
+    })
+    await new Promise<void>(resolve => opensandbox.listen(0, "127.0.0.1", resolve))
+    t.after(() => new Promise<void>(resolve => opensandbox.close(() => resolve())))
+    const address = opensandbox.address()
+    assert.ok(address && typeof address !== "string")
+    const server = await createServer({ config: loadConfig({
+      MOYAI_AUTH_MODE: "dev",
+      MOYAI_TEMPORAL_ENABLED: "false",
+      OPENSANDBOX_DOMAIN: `127.0.0.1:${address.port}`,
+    }) })
+    t.after(() => server.close())
+
+    const session = await server.orchestrator.createSession({ userId: "tester", harnessId: "codex" })
+    const checkpointKey = "checkpoints/previous.tar.gz"
+    await server.store.updateSession(session.id, {
+      sandboxId,
+      sandboxEndpoint: "http://unused-runner.invalid",
+      lastActiveAt: new Date(0).toISOString(),
+      latestCheckpointKey: checkpointKey,
+    })
+
+    const listSessions = server.store.listSessions.bind(server.store)
+    const listing = t.mock.method(server.store, "listSessions", async () => {
+      const sessions = (await listSessions()).map(session => ({ ...session }))
+      await server.store.appendEvent(session.id, null, "sandbox_released", { sandboxId: "previous-sandbox" })
+      return sessions
+    }, { times: 1 })
+    await server.orchestrator.reapIdleSessions()
+    assert.equal(listing.mock.callCount(), 1)
+    assert.equal(endpointLookups.length, 1, "the first tick must observe the missing sandbox")
+    assert.equal((await server.store.getSession(session.id))?.sandboxId, null, "an unrelated event must not prevent cleanup")
+    await server.orchestrator.reapIdleSessions()
+    assert.equal(endpointLookups.length, 1, "the second tick must not reconnect to the missing sandbox")
+    const reaped = await server.store.getSession(session.id)
+    assert.equal(reaped?.sandboxId, null)
+    assert.equal(reaped?.latestCheckpointKey, checkpointKey)
+  })
+
+  const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
+  it("keeps the sandbox bound while a non-Temporal turn is connecting", { skip: !databaseUrl, timeout: 5000 }, async t => {
+    const store = new PostgresStore(databaseUrl!)
+    await store.init()
+    let markReaperConnecting!: () => void
+    let markTurnConnecting!: () => void
+    let failReaperConnect!: () => void
+    let failTurnConnect!: () => void
+    const reaperConnecting = new Promise<void>(resolve => { markReaperConnecting = resolve })
+    const turnConnecting = new Promise<void>(resolve => { markTurnConnecting = resolve })
+    const reaperConnect = new Promise<void>(resolve => { failReaperConnect = resolve })
+    const turnConnect = new Promise<void>(resolve => { failTurnConnect = resolve })
+    let connects = 0
+    const provider: SandboxProvider = {
+      connect: async () => {
+        if (++connects === 1) {
+          markReaperConnecting()
+          await reaperConnect
+        } else {
+          markTurnConnecting()
+          await turnConnect
+        }
+        throw new SandboxApiException({ statusCode: 404 })
+      },
+      allocate: async () => assert.fail("unexpected allocation"),
+      checkActivity: async () => assert.fail("unexpected activity probe"),
+      release: async () => assert.fail("unexpected release"),
+      status: () => assert.fail("unexpected pool status"),
+      close: async () => {},
+    }
+    const orchestrator = new SessionOrchestrator(loadConfig({ MOYAI_TEMPORAL_ENABLED: "false" }), store, provider, {} as never, {} as never)
+    const session = await orchestrator.createSession({ userId: "reaper-test" })
+    t.after(async () => {
+      try { await store.deleteSession(session.id) } finally { await store.close() }
+    })
+    const previous = await store.updateSession(session.id, {
+      sandboxId: "connecting-sandbox",
+      sandboxEndpoint: "http://connecting.invalid",
+      lastActiveAt: new Date(0).toISOString(),
+    })
+    assert.ok(previous)
+    t.mock.method(store, "listSessions", async () => [previous])
+    let markFinished!: () => void
+    const finished = new Promise<void>(resolve => { markFinished = resolve })
+    const updateSession = store.updateSession.bind(store)
+    t.mock.method(store, "updateSession", async (...args: Parameters<typeof updateSession>) => {
+      const result = await updateSession(...args)
+      if (args[1].status === "failed") markFinished()
+      return result
+    })
+
+    const reaping = orchestrator.reapIdleSessions()
+    await reaperConnecting
+    const { run } = await orchestrator.startTurn({ sessionId: session.id, prompt: "hello", userId: session.userId })
+    await turnConnecting
+    try {
+      assert.equal((await store.getSession(session.id))?.status, "idle")
+      assert.equal((await store.getRun(run.id))?.status, "running")
+      failReaperConnect()
+      await reaping
+      assert.equal((await store.getSession(session.id))?.sandboxId, previous.sandboxId)
+    } finally {
+      failReaperConnect()
+      failTurnConnect()
+      await Promise.all([reaping, finished])
+    }
+  })
+
+  it("keeps reaping other deleted sandboxes when publishing a release fails", async t => {
+    const provider: SandboxProvider = {
+      connect: async () => { throw new SandboxApiException({ statusCode: 404 }) },
+      allocate: async () => assert.fail("unexpected allocation"),
+      checkActivity: async () => assert.fail("unexpected activity probe"),
+      release: async () => assert.fail("unexpected release"),
+      status: () => assert.fail("unexpected pool status"),
+      close: async () => {},
+    }
+    const server = await createServer({ config: loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }), sandboxes: provider })
+    t.after(() => server.close())
+    for (const sandboxId of ["deleted-1", "deleted-2"]) {
+      const session = await server.orchestrator.createSession({ userId: "reaper-test" })
+      await server.store.updateSession(session.id, {
+        sandboxId, sandboxEndpoint: "http://deleted.invalid", lastActiveAt: new Date(0).toISOString(),
+      })
+    }
+    const sessions = await server.store.listSessions()
+    const appendEvent = server.store.appendEvent.bind(server.store)
+    t.mock.method(server.store, "appendEvent", async (...args: Parameters<typeof appendEvent>) => {
+      if (args[0] === sessions[0].id && args[2] === "sandbox_released") throw new Error("append failed")
+      return appendEvent(...args)
+    })
+    const warn = t.mock.method(console, "warn", () => {})
+    await server.orchestrator.reapIdleSessions()
+    for (const session of sessions) assert.equal((await server.store.getSession(session.id))?.sandboxId, null)
+    assert.equal((await server.store.listEvents(sessions[1].id)).at(-1)?.kind, "sandbox_released")
+    assert.match(String(warn.mock.calls[0]?.arguments[0]), /Could not publish sandbox release/)
+  })
+
+  it("preserves a replacement binding during deleted-sandbox cleanup without Temporal", { skip: !databaseUrl, timeout: 5000 }, async t => {
+    const store = new PostgresStore(databaseUrl!)
+    await store.init()
+    const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "false" })
+    const provider: SandboxProvider = {
+      connect: async () => { throw new SandboxApiException({ statusCode: 404 }) },
+      allocate: async () => assert.fail("unexpected allocation"),
+      checkActivity: async () => assert.fail("unexpected activity probe"),
+      release: async () => assert.fail("unexpected release"),
+      status: () => assert.fail("unexpected pool status"),
+      close: async () => {},
+    }
+    const orchestrator = new SessionOrchestrator(config, store, provider, {} as never, {} as never)
+    const session = await orchestrator.createSession({ userId: "reaper-test" })
+    t.after(async () => {
+      try { await store.deleteSession(session.id) } finally { await store.close() }
+    })
+    const previous = await store.updateSession(session.id, {
+      sandboxId: "deleted-sandbox",
+      sandboxEndpoint: "http://previous.invalid",
+      lastActiveAt: new Date(0).toISOString(),
+    })
+    assert.ok(previous)
+    t.mock.method(store, "listSessions", async () => [previous])
+
+    let updated!: () => void
+    let commit!: () => void
+    let cleanupStarted!: () => void
+    const bindingUpdated = new Promise<void>(resolve => { updated = resolve })
+    const allowCommit = new Promise<void>(resolve => { commit = resolve })
+    const cleanup = new Promise<void>(resolve => { cleanupStarted = resolve })
+    const replacement = store.withSession(session.id, async tx => {
+      await tx.updateSession(session.id, {
+        sandboxId: "replacement",
+        sandboxEndpoint: "http://replacement.invalid",
+        writerEpoch: previous.writerEpoch + 1,
+        status: "running",
+      })
+      updated()
+      await allowCommit
+    })
+    const withSession = store.withSession.bind(store)
+    const updateSession = store.updateSession.bind(store)
+    t.mock.method(store, "withSession", (...args: Parameters<typeof withSession>) => {
+      cleanupStarted()
+      return withSession(...args)
+    })
+    t.mock.method(store, "updateSession", (...args: Parameters<typeof updateSession>) => {
+      cleanupStarted()
+      return updateSession(...args)
+    })
+    await bindingUpdated
+    const reaping = orchestrator.reapIdleSessions()
+    try {
+      await Promise.race([cleanup, reaping.then(() => assert.fail("cleanup did not attempt to lock or update the row"))])
+    } finally {
+      commit()
+      await Promise.all([replacement, reaping])
+    }
+    const final = await store.getSession(session.id)
+    assert.equal(final?.sandboxId, "replacement")
+    assert.equal(final?.sandboxEndpoint, "http://replacement.invalid")
+    assert.equal(final?.status, "running")
   })
 })

@@ -301,7 +301,6 @@ export class PostgresStore implements Store {
   }
 
   async hasUnfinishedRun(sessionId: string) {
-    await this.recoverAbandonedRuns(sessionId)
     const result = await this.db.execute(sql`SELECT 1 FROM runs WHERE session_id = ${sessionId} AND finished_at IS NULL LIMIT 1`)
     return result.rows.length > 0
   }
