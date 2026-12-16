@@ -394,7 +394,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       await Promise.all(
         tmpEntries
           .filter((entry) => entry.startsWith("moyai-control-token-"))
-          .map((entry) => rm(join(tmpdir(), entry), { force: true })),
+          .map((entry) => rm(join(tmpdir(), entry), { recursive: true, force: true })),
       )
       await bridge.clear()
       await computer?.reset()
