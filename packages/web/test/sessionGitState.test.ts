@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { it } from "node:test"
 import type { SessionGitRepository } from "@moyai/shared"
 import { api } from "../src/v2-api"
-import { matchesPullRequest, pullRequestAction, updateGitStatus, upstreamSummary } from "../src/components/sessionGitState"
+import { currentPullRequest, draftPullRequestState, matchesPullRequest, pullRequestAction, pullRequestBase, updateGitStatus, upstreamSummary } from "../src/components/sessionGitState"
 
 it("retries an unavailable checkout once without publishing an empty status", async t => {
   const unavailable = () => Response.json({ error: "Workspace not ready" }, { status: 409 })
@@ -52,4 +52,41 @@ it("keeps the PR link and offers an update only when the same checkout has a dif
     assert.equal(matchesPullRequest({ ...repo, ...changed }, opened), false)
     assert.equal(pullRequestAction({ ...repo, ...changed }, opened), "Open PR")
   }
+})
+
+it("recovers the stacked PR and update action on mount without local PR state", async t => {
+  const openPullRequest = { url: "https://github.com/example/project/pull/1", baseBranch: "feature/parent", commit: "a".repeat(40) }
+  const repo: SessionGitRepository = {
+    path: "project", repository: "example/project", branch: "feature/docs", dirty: false, ahead: 1, upstream: "origin/feature/docs",
+    lastCommit: { id: "b".repeat(40), subject: "Improve docs", body: "" }, openPullRequest,
+  }
+  t.mock.method(globalThis, "fetch", async () => Response.json({ repositories: [repo], truncated: false }))
+  const [restored] = (await api.sessionGit("session")).repositories
+  assert.ok(restored)
+  const opened = currentPullRequest(restored)
+  assert.deepEqual(opened, { path: repo.path, repository: repo.repository, branch: repo.branch, ...openPullRequest })
+  assert.equal(pullRequestAction(restored, opened), "Update PR")
+  assert.equal(pullRequestBase(true, opened?.baseBranch, "feature/other"), openPullRequest.baseBranch)
+  assert.equal(pullRequestBase(false, undefined, " feature/other "), "feature/other")
+  assert.equal(pullRequestBase(false, undefined, " "), undefined)
+})
+
+it("keeps an open dialog attached to the live PR when refreshed status replaces local state", () => {
+  const draft: SessionGitRepository = {
+    path: "project", repository: "example/project", branch: "feature/docs", dirty: false, ahead: 1, upstream: "origin/feature/docs",
+    lastCommit: { id: "b".repeat(40), subject: "Improve docs", body: "" },
+  }
+  const opened = {
+    path: draft.path, repository: draft.repository, branch: draft.branch,
+    url: "https://github.com/example/project/pull/1", baseBranch: "feature/parent", commit: "a".repeat(40),
+  }
+  assert.deepEqual(draftPullRequestState([draft], draft, opened), { repo: draft, pullRequest: opened })
+  const openPullRequest = { url: opened.url, baseBranch: "feature/retargeted", commit: opened.commit }
+  const refreshed = { ...draft, openPullRequest }
+  assert.deepEqual(draftPullRequestState([refreshed], draft), {
+    repo: refreshed, pullRequest: { ...opened, ...openPullRequest },
+  })
+  assert.deepEqual(draftPullRequestState([{ ...refreshed, branch: "other" }], draft), {
+    repo: undefined, pullRequest: undefined,
+  })
 })
