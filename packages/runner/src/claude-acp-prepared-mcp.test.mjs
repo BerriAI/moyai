@@ -56,6 +56,33 @@ test("rejects invalid and unauthorized relay definitions before mutation", async
   assert.equal(f.teardown.mock.callCount(), 0)
 })
 
+test("exact attachment rejects a pre-existing extra route", async t => {
+  const f = fixture(t)
+  await assert.rejects(f.attach({ sessionId: "native", mcpServers: f.servers, exact: true }),
+    { message: "Could not attach the authorized MCP servers" })
+  assert.equal(f.set.mock.callCount(), 0)
+  assert.equal(f.sessions.native, undefined)
+})
+
+test("exact extension tears down if a retained route changes", async t => {
+  const f = fixture(t, { before: [], after: connected => connected })
+  const exact = mcpServers => f.attach({ sessionId: "native", mcpServers, exact: true })
+  assert.deepEqual(await exact(f.servers), { attached: true, servers: ["slack", "slack_files"] })
+  const moyai = relay("moyai")
+  const configs = { ...f.configs, moyai }
+  f.convert.mock.mockImplementation(async () => ({ configs, unserved: [] }))
+  f.set.mock.mockImplementation(async () => ({ added: ["moyai"], removed: [], errors: {} }))
+  f.session.query.mcpServerStatus.mock.mockImplementationOnce(async () =>
+    Object.entries(f.configs).map(([name, config]) => ({ name, config, status: "connected" })))
+  f.session.query.mcpServerStatus.mock.mockImplementation(async () =>
+    Object.entries(configs).map(([name, config]) => ({
+      name, config: name === "slack" ? { ...config, url: "wrong" } : config, status: "connected",
+    })))
+  await assert.rejects(exact([...f.servers, moyai]), { message: "Could not attach the authorized MCP servers" })
+  assert.equal(f.set.mock.callCount(), 2)
+  assert.equal(f.sessions.native, undefined)
+})
+
 test("refuses a non-prepared session or a collision without changing the query", async t => {
   const f = fixture(t, { before: [{ name: "slack", status: "connected" }] })
   f.session.turnQueue = [{}]
