@@ -39,23 +39,20 @@ export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, gi
     return github.repositoryCatalog(user.id)
   })
 
-  app.post("/api/github/manifest/start", async (request, reply) => {
+  app.put("/api/admin/integrations/github", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    const body = z.object({ organization: z.string().trim().max(100).optional() }).parse(request.body ?? {})
-    return service.manifest(user, requestOrigin(request, config), body.organization)
-  })
-
-  app.get("/api/github/manifest/callback", async (request, reply) => {
-    const user = getRequestUser(request, config)
-    if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    try {
-      const query = querySchema.parse(request.query)
-      if (!query.code) throw new GitHubAccessError("GitHub App creation was not completed.", 400)
-      return reply.redirect(await service.convertManifest(query.code, query.state, user, requestOrigin(request, config)))
-    } catch (error) {
-      return reply.redirect(errorLocation(error))
+    if (user.role !== "admin") return reply.status(403).send({ error: "Only a Moyai administrator can configure GitHub." })
+    const body = z.object({
+      clientId: z.string().trim().min(1).max(128),
+      clientSecret: z.string().trim().min(1).max(256),
+      privateKey: z.string().trim().min(1).max(16_384),
+    }).safeParse(request.body)
+    if (!body.success) {
+      return reply.status(400).send({ error: "Enter the GitHub App Client ID, client secret, and private key." })
     }
+    await github.configureApp(user, body.data)
+    return { ok: true }
   })
 
   app.get("/api/github/install/start", async (request, reply) => {

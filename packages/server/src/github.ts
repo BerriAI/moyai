@@ -68,6 +68,20 @@ export class GitHubAccess {
     return this.config.githubOrganization?.trim() || null
   }
 
+  async configureApp(user: AuthUser, credentials: { clientId: string; clientSecret: string; privateKey: string }): Promise<void> {
+    await this.connections.saveApp(user, async () => {
+      const { clientId, clientSecret, privateKey } = credentials
+      const response = await this.request("/app", this.appJwt({ id: clientId, pem: privateKey }, 400))
+      const app = z.object({ id: z.number().int().positive(), slug: z.string().regex(/^[a-zA-Z0-9-]+$/) })
+        .safeParse(await this.readJson(response))
+      if (response.status === 401 || response.status === 403) {
+        throw new GitHubAccessError("GitHub could not authenticate the app. Check the Client ID and private key.", 400)
+      }
+      if (!response.ok || !app.success) throw new GitHubAccessError("GitHub could not verify the app. Try again shortly.")
+      return { ...app.data, client_id: clientId, client_secret: clientSecret, pem: privateKey }
+    })
+  }
+
   async status(userId?: string, admin = false): Promise<GitHubStatus> {
     const settings = await this.connections.settings()
     const client = this.connections.client(settings)
@@ -257,7 +271,7 @@ export class GitHubAccess {
     return [...repositories.values()].sort((a, b) => a.fullName.localeCompare(b.fullName))
   }
 
-  private appJwt(app: AppKey): string {
+  private appJwt(app: Pick<AppKey, "id" | "pem">, invalidKeyStatus = 502): string {
     const now = Math.floor(this.now() / 1000)
     const header = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT" })).toString("base64url")
     const payload = Buffer.from(JSON.stringify({ iat: now - 60, exp: now + 540, iss: app.id })).toString("base64url")
@@ -267,7 +281,7 @@ export class GitHubAccess {
       if (key.asymmetricKeyType !== "rsa") throw new Error("Expected RSA key")
       return `${unsigned}.${sign("RSA-SHA256", Buffer.from(unsigned), key).toString("base64url")}`
     } catch {
-      throw new GitHubAccessError("GitHub App credentials are invalid. Ask your deployment administrator to check the App ID and private key.")
+      throw new GitHubAccessError("GitHub App credentials are invalid. Check the private key.", invalidKeyStatus)
     }
   }
 

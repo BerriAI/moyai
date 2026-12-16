@@ -102,8 +102,8 @@ export const api = {
   },
   githubStatus: () => req<GitHubStatus>("/api/github/status"),
   githubRepositories: () => req<{ repositories: GitHubRepository[]; organization: string | null }>("/api/github/repositories"),
-  startGitHubManifest: (organization: string) => req<{ action: string; manifest: string }>("/api/github/manifest/start", {
-    method: "POST", body: JSON.stringify({ organization }),
+  saveGitHubApp: (credentials: { clientId: string; clientSecret: string; privateKey: string }) => req<{ ok: true }>("/api/admin/integrations/github", {
+    method: "PUT", body: JSON.stringify(credentials),
   }),
   disconnectGitHub: () => req<{ ok: true }>("/api/github/disconnect", { method: "POST" }),
   health: () => req<{ status: string; version: string; runtimeProfile: string }>("/api/health"),

@@ -29,37 +29,40 @@ const repository = (id: number) => ({ id, name: `repo-${id}`, owner: { login: "E
 const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } })
 
 describe("self-service GitHub access", () => {
-  it("allows self-service setup when legacy App credentials have no configured organization", async () => {
+  it("allows admins to configure an existing app when partial legacy credentials have no configured organization", async () => {
     const origin = "https://moyai.example.com"
     const github = new GitHubAccess(loadConfig({
       MOYAI_AUTH_MODE: "accounts", MOYAI_PUBLIC_URL: origin,
       MOYAI_SESSION_SECRET: randomBytes(32).toString("base64url"),
       GITHUB_APP_ID: "42", GITHUB_APP_SLUG: "moyai-test", GITHUB_APP_PRIVATE_KEY: privateKey,
-    }))
-    const user = { id: "oidc-member", email: "member@example.com", name: "Member", role: "member" as const, teamId: null }
-    const status = await github.status(user.id)
+    }), async input => {
+      assert.equal(new URL(String(input)).pathname, "/app")
+      return json({ id: 42, slug: "moyai-test" })
+    })
+    const user = { id: "admin", email: "admin@example.com", name: "Admin", role: "admin" as const, teamId: null }
+    const status = await github.status(user.id, true)
     assert.equal(status.configured, false)
     assert.equal(status.canManage, true)
-    const manifest = await github.connections.manifest(user, origin)
-    assert.equal(new URL(manifest.action).pathname, "/settings/apps/new")
+    await github.configureApp(user, { clientId: "client-id", clientSecret: randomBytes(32).toString("base64url"), privateKey })
+    assert.equal((await github.status(user.id, true)).installUrl, "/api/github/install/start")
   })
 
-  it("allows an OIDC member to bootstrap GitHub and reserves later installations for the owner or an admin", async () => {
+  it("restricts configuring an existing app and its later installations to admins", async () => {
     const origin = "https://moyai.example.com"
     const oidcConfig = loadConfig({
       MOYAI_AUTH_MODE: "accounts", MOYAI_PUBLIC_URL: origin,
       MOYAI_SESSION_SECRET: randomBytes(32).toString("base64url"),
     })
     const store = new MemoryStore()
-    const identity = { id: "oidc-owner", email: "owner@example.com", name: "Owner", role: "member" as const, teamId: null }
-    const other = { ...identity, id: "oidc-other" }
-    const admin = { ...other, role: "admin" as const }
-    let conversions = 0
+    const member = { id: "member", email: "member@example.com", name: "Member", role: "member" as const, teamId: null }
+    const admin = { ...member, id: "admin", role: "admin" as const }
+    const credentials = { clientId: "client-id", clientSecret: randomBytes(32).toString("base64url"), privateKey }
+    let verifications = 0
     const stub: typeof fetch = async input => {
       switch (new URL(String(input)).pathname) {
-        case "/app-manifests/manifest-code/conversions":
-          conversions++
-          return json({ id: 42, slug: "moyai-test", client_id: "client-id", client_secret: randomBytes(32).toString("base64url"), pem: privateKey, webhook_secret: null })
+        case "/app":
+          verifications++
+          return json({ id: 42, slug: "moyai-test" })
         case "/login/oauth/access_token": return json({ access_token: randomBytes(32).toString("base64url") })
         case "/user/installations": return json({ installations: [installation] })
         case "/app/installations/17": return json(installation)
@@ -69,34 +72,34 @@ describe("self-service GitHub access", () => {
     const github = new GitHubAccess(oidcConfig, stub, () => now, store)
     const { connections } = github
     assert.equal((await github.status()).canManage, false)
-    assert.equal((await github.status(identity.id)).canManage, true)
+    assert.equal((await github.status(member.id)).canManage, false)
     const stateFrom = (url: string) => new URL(url).searchParams.get("state") ?? undefined
-    const ownerState = stateFrom((await connections.manifest(identity, origin)).action)
-    const otherState = stateFrom((await connections.manifest(other, origin)).action)
-    const install = await connections.convertManifest("manifest-code", ownerState, identity, origin)
-    await assert.rejects(connections.convertManifest("manifest-code", otherState, other, origin), /connection owner/)
-    assert.equal(conversions, 1)
-    connections.state(stateFrom(install), identity, origin, ["install"])
-    await assert.rejects(connections.installUrl(other, origin), /connection owner/)
-    await assert.rejects(connections.authorizeUrl(other, origin, installation.id), /connection owner/)
-    assert.match(await connections.installUrl(admin, origin), /installations\/new/)
-    const oauth = await connections.authorizeUrl(identity, origin, installation.id)
-    assert.equal(await github.completeOAuth("install-code", stateFrom(oauth), identity, origin), true)
+    await assert.rejects(github.configureApp(member, credentials), /administrator/)
+    assert.equal(verifications, 0)
+    await github.configureApp(admin, credentials)
+    assert.equal(verifications, 1)
+    const install = await connections.installUrl(admin, origin)
+    assert.match(install, /installations\/new/)
+    connections.state(stateFrom(install), admin, origin, ["install"])
+    await assert.rejects(connections.installUrl(member, origin), /administrator/)
+    await assert.rejects(connections.authorizeUrl(member, origin, installation.id), /administrator/)
+    const oauth = await connections.authorizeUrl(admin, origin, installation.id)
+    assert.equal(await github.completeOAuth("install-code", stateFrom(oauth), admin, origin), true)
     const replica = new GitHubAccess(oidcConfig, stub, () => now, store)
-    const ownerStatus = await replica.status(identity.id)
-    assert.equal(ownerStatus.canManage, true)
-    assert.deepEqual(ownerStatus.organizations, ["Example"])
-    assert.equal(ownerStatus.installUrl, "/api/github/install/start")
-    const memberStatus = await replica.status(other.id)
+    await replica.configureApp(admin, { ...credentials, clientSecret: randomBytes(32).toString("base64url") })
+    const adminStatus = await replica.status(admin.id, true)
+    assert.equal(adminStatus.canManage, true)
+    assert.deepEqual(adminStatus.organizations, ["Example"])
+    assert.equal(adminStatus.installUrl, "/api/github/install/start")
+    const memberStatus = await replica.status(member.id)
     assert.equal(memberStatus.canManage, false)
     assert.equal(memberStatus.installUrl, null)
   })
 
-  it("registers the app, verifies installation ownership, and persists private account links across instances", async t => {
+  it("configures an existing app, verifies installation ownership, and persists private account links across instances", async t => {
     const origin = "https://moyai.example.com"
     const proxySecret = randomBytes(32).toString("base64url")
     const clientSecret = randomBytes(32).toString("base64url")
-    const webhookSecret = randomBytes(32).toString("base64url")
     const userToken = randomBytes(32).toString("base64url")
     const refreshToken = randomBytes(32).toString("base64url")
     const refreshedToken = randomBytes(32).toString("base64url")
@@ -115,10 +118,13 @@ describe("self-service GitHub access", () => {
       apiCalls++
       const url = new URL(String(input))
       const auth = new Headers(init?.headers).get("authorization")
-      if (url.pathname === "/app-manifests/manifest-code/conversions") {
-        assert.equal(init?.method, "POST")
-        assert.equal(auth, null)
-        return json({ id: 42, slug: "moyai-test", client_id: "client-id", client_secret: clientSecret, pem: privateKey, webhook_secret: webhookSecret })
+      if (url.pathname === "/app") {
+        assert.equal(init?.method, "GET")
+        assert.ok(auth)
+        const [header, payload, signature] = auth.slice("Bearer ".length).split(".")
+        assert.equal(JSON.parse(Buffer.from(payload!, "base64url").toString()).iss, "client-id")
+        assert.ok(verify("RSA-SHA256", Buffer.from(`${header}.${payload}`), keys.publicKey, Buffer.from(signature!, "base64url")))
+        return json({ id: 42, slug: "moyai-test" })
       }
       if (url.pathname === "/login/oauth/access_token") {
         assert.equal(init?.method, "POST")
@@ -170,35 +176,27 @@ describe("self-service GitHub access", () => {
     const admin = headers("admin@example.com")
     const member = headers("member@example.com")
     assert.equal((await app.inject({ method: "POST", url: "/api/auth/setup", headers: admin })).statusCode, 200)
-    assert.equal((await app.inject({ method: "POST", url: "/api/github/manifest/start", headers: member, payload: {} })).statusCode, 403)
-    const manifestResponse = await app.inject({
-      method: "POST", url: "/api/github/manifest/start", headers: { ...admin, "x-forwarded-host": "untrusted.example.com" },
-      payload: { organization: "Example" },
-    })
-    assert.equal(manifestResponse.statusCode, 200)
-    const manifest = manifestResponse.json()
-    const githubAction = new URL(manifest.action)
-    assert.equal(githubAction.origin, "https://github.com")
-    assert.equal(githubAction.pathname, "/organizations/Example/settings/apps/new")
-    const data = JSON.parse(manifest.manifest)
-    assert.equal(data.url, origin)
-    assert.equal(Object.hasOwn(data, "hook_attributes"), false)
-    assert.deepEqual(data.callback_urls, [`${origin}/api/github/oauth/callback`])
-    assert.equal(data.setup_url, `${origin}/api/github/install/callback`)
-    assert.equal(data.redirect_url, `${origin}/api/github/manifest/callback`)
-    assert.deepEqual(data.default_permissions, { metadata: "read", contents: "write", pull_requests: "write" })
-    const convert = `/api/github/manifest/callback?code=manifest-code&state=${githubAction.searchParams.get("state")}`
-    assert.match((await app.inject({ url: convert, headers: member })).headers.location!, /^\/\?github_error=/)
+    const configure = (headers: Record<string, string>, payload: Record<string, string>) =>
+      app.inject({ method: "PUT", url: "/api/admin/integrations/github", headers, payload })
+    const credentials = { clientId: "client-id", clientSecret, privateKey }
+    assert.equal((await configure(member, credentials)).statusCode, 403)
+    assert.equal((await configure(admin, {})).statusCode, 400)
+    assert.equal((await configure(admin, { ...credentials, privateKey: "invalid" })).statusCode, 400)
     assert.equal(apiCalls, 0)
-    const install = new URL((await app.inject({ url: convert, headers: admin })).headers.location!)
+    const response = await configure(admin, credentials)
+    assert.equal(response.statusCode, 200)
+    assert.deepEqual(response.json(), { ok: true })
+    const install = new URL((await app.inject({ url: "/api/github/install/start", headers: { ...admin, "x-forwarded-host": "untrusted.example.com" } })).headers.location!)
+    assert.equal(install.origin, "https://github.com")
     assert.equal(install.pathname, "/apps/moyai-test/installations/new")
     const encrypted = await store.getGatewayGrant("workspace:github:app")
     assert.ok(encrypted)
-    for (const secret of [clientSecret, webhookSecret, privateKey]) assert.ok(!encrypted!.includes(secret))
-    assert.match((await app.inject({ url: convert, headers: admin })).headers.location!, /^\/\?github_error=/)
+    for (const secret of [clientSecret, privateKey]) assert.ok(!encrypted!.includes(secret))
     const setup = `/api/github/install/callback?installation_id=17&setup_action=install&state=${install.searchParams.get("state")}`
+    assert.match((await app.inject({ url: setup, headers: member })).headers.location!, /^\/\?github_error=/)
     const authorize = new URL((await app.inject({ url: setup, headers: admin })).headers.location!)
     assert.equal(authorize.pathname, "/login/oauth/authorize")
+    assert.equal(authorize.searchParams.get("redirect_uri"), `${origin}/api/github/oauth/callback`)
     const verifyInstall = `/api/github/oauth/callback?code=install-code&state=${authorize.searchParams.get("state")}`
     assert.match((await app.inject({ url: verifyInstall, headers: admin })).headers.location!, /^\/\?github_error=/)
     accessibleInstall = true

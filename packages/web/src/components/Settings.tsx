@@ -1,25 +1,28 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { Check, Hash, KeyRound, Minus, MoreHorizontal, Plus, ShieldCheck, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
+import { Check, Github, Hash, KeyRound, Minus, MoreHorizontal, Plus, ShieldCheck, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
 import type { MoyaiUser, SsoSettingsView, TeamView, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import type { AccountUpdate, GatewayAccount } from "./GatewaySignIn"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import { CopyValue } from "./IntegrationsPanel"
+import { GitHubAccess } from "./GitHubAccess"
 import "./settings.css"
 
 const WorkspaceIntegrations = React.lazy(() => import("./WorkspaceIntegrations"))
 
-export type SettingsSection = "profile" | "team" | "roles" | "members" | "sso" | "slack"
+export type SettingsSection = "profile" | "team" | "roles" | "members" | "sso" | "slack" | "github"
 
 const ROLE_LABEL: Record<UserRole, string> = { admin: "Admin", member: "Member" }
 
-export default function Settings({ account, onAccountChange, section, onSelectSection }: {
+export default function Settings({ account, onAccountChange, section, onSelectSection, githubReturn, onGitHubReturnHandled }: {
   account?: GatewayAccount
   onAccountChange: AccountUpdate
   section: SettingsSection
   onSelectSection: (section: SettingsSection) => void
+  githubReturn: { result: string | null; error: string | null }
+  onGitHubReturnHandled: () => void
 }) {
   const admin = account?.role === "admin"
   const directory = account?.mode !== "dev"
@@ -28,9 +31,10 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     ...(directory ? [["members", "Users", UsersRound] as [SettingsSection, string, LucideIcon]] : []),
     ...(account?.mode === "accounts" ? [["sso", "Single sign-on", KeyRound] as [SettingsSection, string, LucideIcon]] : []),
     ["slack", "Slack", Hash],
+    ["github", "GitHub", Github],
   ]
   const groups: Array<{ label: string; items: Array<[SettingsSection, string, LucideIcon]> }> = [
-    { label: "Account", items: [["profile", "Profile", UserRound]] },
+    { label: "Account", items: admin ? [["profile", "Profile", UserRound]] : [["profile", "Profile", UserRound], ["github", "GitHub", Github]] },
     ...(directory ? [{ label: "Team", items: [["team", "Members", Users], ["roles", "Roles & permissions", ShieldCheck]] as Array<[SettingsSection, string, LucideIcon]> }] : []),
     ...(admin ? [{ label: "Organization", items: organization }] : []),
   ]
@@ -54,6 +58,10 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
         {active === "members" && admin && <UsersSettings currentUserId={account?.subject ?? account?.id} passwordAccounts={passwordAccounts} />}
         {active === "sso" && admin && <SsoSettings />}
         {active === "slack" && admin && <React.Suspense fallback={<p role="status">Loading Slack settings…</p>}><WorkspaceIntegrations /></React.Suspense>}
+        {active === "github" && <section className="settings-section">
+          <PanelHeader title="GitHub" description={admin ? "Connect your existing GitHub App and manage repository access." : "Link your GitHub account and view the repositories your agents can access."} />
+          <GitHubAccess admin={admin} result={githubReturn.result} returnError={githubReturn.error} onReturnHandled={onGitHubReturnHandled} />
+        </section>}
       </div>
     </div>
   </div>
