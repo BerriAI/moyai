@@ -47,6 +47,8 @@ export const ImageRequestSchema = z.object({
   prompt: z.string().trim().min(1),
   image_model: z.string().trim().min(1).optional(),
   quality: z.enum(["low", "medium", "high"]).optional(),
+  // Only the runner reads workspace paths. The relay never fetches a URL.
+  referenceBase64: z.string().min(1).max(GATEWAY_REQUEST_BYTES).optional(),
 }).strict()
 
 export const GeneratedImageName = z.string().regex(/^image-[a-f0-9-]{36}\.(png|jpeg|webp)$/)
