@@ -363,6 +363,10 @@ export class PostgresStore implements Store {
   }
 
   private async notifyUserSessions(db: typeof this.db, userId: string): Promise<void> {
+    if (db === this.db) {
+      await db.execute(sql`SELECT pg_notify(${USER_SESSIONS_CHANNEL}, ${userId})`).catch(() => {})
+      return
+    }
     await db.execute(sql`SELECT pg_notify(${USER_SESSIONS_CHANNEL}, ${userId})`)
   }
 
