@@ -24,6 +24,8 @@ import { buildSessionUrl, parseSessionId } from "./sessionRoute"
 import { draftSessionOptions, modelForHarness, selectDraftDefaults, selectDraftHarness, sortModels } from "./modelSelection"
 import { runStartupFetches } from "./startup"
 import { refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
+import { ErrorBoundary } from "./components/ErrorBoundary"
+import { installChunkReloadHandlers, isChunkLoadError, reloadOnceOnChunkError, type ChunkReloadDeps } from "./chunkReload"
 
 const Settings = React.lazy(() => import("./components/Settings"))
 const emptyTimeline = createSessionTimeline().snapshot()
@@ -599,4 +601,19 @@ function Root({ initialSlackToken }: { initialSlackToken: string | null }) {
     : <App account={account} onAccountChange={update} />}</GatewaySignIn>
 }
 
-createRoot(document.getElementById("root")!).render(<Root initialSlackToken={readSlackProfileLink()} />)
+const chunkReloadDeps: ChunkReloadDeps = {
+  storage: {
+    getItem: key => window.sessionStorage.getItem(key),
+    setItem: (key, value) => window.sessionStorage.setItem(key, value),
+  },
+  reload: () => window.location.reload(),
+  now: Date.now,
+  href: () => window.location.href,
+}
+installChunkReloadHandlers(window, chunkReloadDeps)
+
+createRoot(document.getElementById("root")!).render(
+  <ErrorBoundary onError={(error) => { if (isChunkLoadError(error)) reloadOnceOnChunkError(chunkReloadDeps) }}>
+    <Root initialSlackToken={readSlackProfileLink()} />
+  </ErrorBoundary>,
+)

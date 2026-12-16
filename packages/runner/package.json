@@ -16,6 +16,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "pretypecheck": "tsc -b ../shared",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc --noEmit --allowJs --checkJs --strict --skipLibCheck --target ES2023 --module NodeNext src/claude-acp-prepared-mcp.mjs",
     "test": "node --import tsx --test src/*.test.ts src/*.test.mjs",
     "start": "node dist/index.js"
