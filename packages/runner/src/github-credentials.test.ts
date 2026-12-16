@@ -7,6 +7,7 @@ import { delimiter, join } from "node:path"
 import { DEFAULT_HARNESSES, RunnerTurnRequestSchema, type RunnerStreamEvent } from "@moyai/shared"
 import { AcpBridge } from "./acp-bridge.js"
 import { GitHubCredentialLease, withGitHubCredentialFile, withGitHubCredentials, withoutGitHubCredentials } from "./github-credentials.js"
+import { workspaceRepositories } from "./session-git.js"
 import { createWorkspaceBundle, extractWorkspaceBundle } from "./workspace.js"
 
 const token = "github-installation-test-token-not-a-secret"
@@ -353,6 +354,29 @@ describe("Sandbox Git identity", () => {
       } finally {
         replacement.close()
       }
+    }
+  })
+
+  it("keeps saved global Git settings out of workspace-root checkout status and staging", async t => {
+    const { home, env: base } = await identityFreeHome()
+    const workspace = await initRepo(base)
+    t.after(async () => {
+      await Promise.all([home, workspace].map(path => rm(path, { recursive: true, force: true })))
+    })
+    await writeFile(join(home, ".gitconfig"), imageConfig)
+    execFileSync("git", ["remote", "add", "origin", "https://github.com/example/repo.git"], { cwd: workspace, env: base })
+    const lease = new GitHubCredentialLease(workspace)
+    try {
+      const env = lease.environment(base)
+      commit(workspace, env, "initial")
+      execFileSync("git", ["config", "--global", "core.editor", "session-editor"], { cwd: workspace, env })
+      const status = await workspaceRepositories(workspace, ".")
+      assert.equal(status.repositories.length, 1)
+      assert.equal(status.repositories[0].dirty, false)
+      execFileSync("git", ["add", "-A"], { cwd: workspace, env })
+      assert.equal(execFileSync("git", ["diff", "--cached", "--name-only"], { cwd: workspace, env, encoding: "utf8" }), "")
+    } finally {
+      lease.close()
     }
   })
 

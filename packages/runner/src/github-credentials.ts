@@ -1,11 +1,29 @@
+import { execFileSync } from "node:child_process"
 import { mkdtemp, rm, writeFile } from "node:fs/promises"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { appendFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 
 const scopedTokensKey = "MOYAI_GITHUB_REPO_TOKENS"
 const scopedFileKey = "MOYAI_GITHUB_CREDENTIAL_FILE"
 const identityKey = "MOYAI_GIT_COMMITTER"
+const workspaceGitConfig = ".moyai-gitconfig"
+
+function excludeWorkspaceGitConfig(workspaceRoot: string): void {
+  if (!lstatSync(join(workspaceRoot, ".git"), { throwIfNoEntry: false })) return
+  const exclude = execFileSync("git", ["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"], {
+    cwd: workspaceRoot,
+    env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
+    encoding: "utf8",
+    timeout: 2_000,
+    stdio: ["ignore", "pipe", "ignore"],
+  }).replace(/\n$/, "")
+  const pattern = `/${workspaceGitConfig}`
+  mkdirSync(dirname(exclude), { recursive: true })
+  const current = readFileSync(exclude, { encoding: "utf8", flag: "a+" })
+  if (current.split(/\r?\n/).includes(pattern)) return
+  appendFileSync(exclude, `${current && !current.endsWith("\n") ? "\n" : ""}${pattern}\n`)
+}
 
 export type GitIdentity = { name: string; email: string }
 export type GitHubTurnFiles = { credentials?: string; gitConfig?: string; gitDefaults?: SessionGitDefaults }
@@ -78,6 +96,7 @@ class SessionGitDefaults {
   constructor(private readonly workspaceRoot: string) {}
 
   environment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+    excludeWorkspaceGitConfig(this.workspaceRoot)
     const noSystem = env.GIT_CONFIG_NOSYSTEM
     const system = noSystem && !/^(?:false|no|off|0)$/i.test(noSystem) ? undefined : env.GIT_CONFIG_SYSTEM || "/etc/gitconfig"
     this.inheritedConfig = (system && !/[\p{Cc}]/u.test(system) ? `[include]\n\tpath = ${configValue(system)}\n` : "") +
@@ -85,11 +104,12 @@ class SessionGitDefaults {
     this.end()
     delete env.GIT_CONFIG_NOSYSTEM
     env.GIT_CONFIG_SYSTEM = this.defaultsConfig
-    env.GIT_CONFIG_GLOBAL = join(this.workspaceRoot, ".moyai-gitconfig")
+    env.GIT_CONFIG_GLOBAL = join(this.workspaceRoot, workspaceGitConfig)
     return env
   }
 
   begin(turnEnv: Record<string, string>): void {
+    excludeWorkspaceGitConfig(this.workspaceRoot)
     // Apply the turn's granted identity; each turn replaces the previous one.
     writeFileSync(this.defaultsConfig, this.inheritedConfig + gitIdentityConfig(gitIdentity(turnEnv), {}), { mode: 0o600 })
   }
