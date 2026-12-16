@@ -1163,8 +1163,6 @@ it("isolates a legacy pool's holds per generation so a rollout prewarms without 
       "warming the next generation never retires the serving generation's sandboxes")
   })
 
-const rolloutDatabaseUrl = process.env.MOYAI_TEST_DATABASE_URL
-
 it("warms the next immutable generation's full minimum while the previous one serves every slot",
   { skip: !rolloutDatabaseUrl }, async t => {
     const db = new pg.Pool({ connectionString: rolloutDatabaseUrl, max: 4 })
