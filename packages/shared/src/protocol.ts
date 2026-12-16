@@ -154,6 +154,7 @@ export const RunnerActivitySchema = z.object({
   needsRestore: z.boolean().optional(),
   canStartTurn: z.boolean().optional(),
   turnAdmissionScope: z.string().uuid().optional(),
+  supportsWorkspacePreparation: z.boolean().optional(),
 })
 export type RunnerActivity = z.infer<typeof RunnerActivitySchema>
 

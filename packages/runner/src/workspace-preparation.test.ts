@@ -31,6 +31,8 @@ it("runs signed preparation before the agent and versions the result in the boun
   })
   assert.equal((await app.inject({ method: "POST", url: "/acp/prewarm" })).json().prewarmed, true)
   const activity = (await app.inject("/activity")).json()
+  assert.equal(activity.supportsWorkspacePreparation, true)
+  assert.equal((await app.inject("/health")).json().activity.supportsWorkspacePreparation, true)
   assert.equal(activity.sessionId, null)
   assert.equal(mock.mock.callCount(), 0)
   await assert.rejects(stat(join(root, workspacePreparationState)), { code: "ENOENT" })
