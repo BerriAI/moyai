@@ -1,0 +1,23 @@
+--- a/dist/v1/acp-agent.js
++++ b/dist/v1/acp-agent.js
+@@ -1,3 +1,4 @@
+ import { agent as acpAgent, methods, RequestError, } from "@agentclientprotocol/sdk/unstable";
++import { attachPreparedMcp } from "./moyai-prepared-mcp.mjs";
+ import { getSessionMessages, listSessions, query, } from "@anthropic-ai/claude-agent-sdk";
+ import { GOAL_ACTIONS, GOAL_CONTROL_METHOD, GOAL_EXTENSION_VERSION, goalUpdateFromPrompt, parseGoalRequest, toGoalSnapshot, } from "./goal-extension.js";
+@@ -9508,7 +9509,14 @@
+         onAgent(agent);
+     })
+         .onNotification(methods.agent.mcp.message, mcp.handleNotification)
+-        .onRequest(methods.agent.initialize, (ctx) => agent.initialize(ctx.params))
++        .onRequest(methods.agent.initialize, async (ctx) => {
++            const result = await agent.initialize(ctx.params);
++            return { ...result, _meta: { ...result._meta, moyaiPreparedMcp: true } };
++        })
++        .onRequest("_moyai/attach_prepared_mcp", { parse: params => params }, (ctx) =>
++            attachPreparedMcp(agent, ctx.params, {
++                sdkMcpServers, computeSessionFingerprint, internalError: RequestError.internalError,
++            }))
+         .onRequest(methods.agent.session.new, (ctx) => agent.newSession(ctx.params))
+         .onRequest(methods.agent.session.load, ofRootSession("load", (ctx) => agent.loadSession(ctx.params)))
+         .onRequest(SESSION_READ_METHOD, { parse: (params) => params }, (ctx) => agent.readSession(ctx.params, ctx.signal))

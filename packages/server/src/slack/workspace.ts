@@ -219,7 +219,9 @@ export function formatSlackReply(text: string, link?: string) {
   } catch {
     // An unparseable link must not prevent delivery of the reply.
   }
-  return link ? `${formatted} ${link}` : formatted
+  if (!link) return formatted
+  const body = formatted.trimEnd()
+  return body ? `${body}${body.includes("\n") ? "\n" : " "}${link}` : link
 }
 
 export async function deliverSlackReply(botToken: string, target: SlackTarget, text: string, link?: string): Promise<string | void> {
