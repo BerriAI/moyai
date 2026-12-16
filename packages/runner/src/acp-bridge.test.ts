@@ -185,6 +185,14 @@ createInterface({ input: process.stdin }).on("line", async line => {
       reply({ stopReason: "end_turn" })
       return
     }
+    if (text.startsWith("thought-overlap:")) {
+      const secret = text.slice("thought-overlap:".length)
+      thought("Checking " + secret.slice(0, -2))
+      await new Promise(resolve => setTimeout(resolve, 600))
+      thought(secret.slice(-2) + " before answering")
+      reply({ stopReason: "end_turn" })
+      return
+    }
     if (text.startsWith("thought-exit:")) {
       thought("Buffered thought")
       if (text.endsWith("error")) send({ id, error: { code: -32603, message: "fixture failed" } })
@@ -727,6 +735,21 @@ describe("ACP process reuse", () => {
       if (exit === "complete") assert.equal(events.at(-2)?.type, "thought_delta")
     })
   }
+
+  it("keeps streaming thoughts after overlapping secrets split across updates", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const shortSecret = randomUUID()
+    const longSecret = shortSecret + "XYZ"
+    const events: RunnerStreamEvent[] = []
+    await withRedactedSecrets([shortSecret, longSecret], () => bridge.runTurn(
+      { ...request(), prompt: "thought-overlap:" + longSecret }, root, new AbortController().signal, event => events.push(event),
+    ))
+    assert.deepEqual(events.filter(e => e.type === "thought_delta"), [
+      { type: "thought_delta", text: "Checking " },
+      { type: "thought_delta", text: "[REDACTED] before answering" },
+    ])
+  })
 
   it("emits an uncompleted secret prefix on the terminal flush while still redacting full secrets", async t => {
     const bridge = new AcpBridge()
