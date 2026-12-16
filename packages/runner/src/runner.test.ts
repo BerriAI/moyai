@@ -1,6 +1,7 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
+import { createServer } from "node:http"
 import { mkdir, mkdtemp, writeFile, readFile, rm, access } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
@@ -222,6 +223,43 @@ createInterface({ input: process.stdin }).on("line", line => {
     for (const file of [".env.example", ".env.local", ".env.production"]) {
       await assert.rejects(() => access(join(restored, repository, file)), { code: "ENOENT" })
     }
+  })
+
+  it("distinguishes sandbox shutdown from an explicit turn interrupt", async t => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-shutdown-"))
+    let started!: () => void
+    let reachedGateway = new Promise<void>(resolve => { started = resolve })
+    const gateway = createServer(() => started())
+    await new Promise<void>(resolve => gateway.listen(0, "127.0.0.1", resolve))
+    t.after(async () => {
+      gateway.closeAllConnections()
+      await new Promise<void>(resolve => gateway.close(() => resolve()))
+      await rm(workspaceDir, { recursive: true, force: true })
+    })
+    const address = gateway.address()
+    assert.ok(address && typeof address !== "string")
+    const payload = {
+      sessionId: "session", runId: "run", writerEpoch: 1, prompt: "test", modelId: "model",
+      harness: { ...DEFAULT_HARNESSES[0], command: "moyai-test-nonexistent-adapter" },
+      gatewayBaseUrl: `http://127.0.0.1:${address.port}/v1`, gatewayApiKey: "",
+      attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session", "x-moyai-run-id": "run", "x-moyai-harness-id": "claude-code" },
+    }
+    const app = createRunnerApp({ workspaceDir })
+    t.after(() => app.close())
+    const interrupted = app.inject({ method: "POST", url: "/turns", payload })
+    await reachedGateway
+    assert.deepEqual((await app.inject({ method: "POST", url: "/turns/run/interrupt" })).json(), { ok: true })
+    const terminal = (body: string) => JSON.parse(body.trim().split("\n").at(-1)!)
+    assert.equal(terminal((await interrupted).body).type, "interrupted")
+    assert.equal(terminal((await interrupted).body).reason, undefined)
+
+    reachedGateway = new Promise<void>(resolve => { started = resolve })
+    const closing = app.inject({ method: "POST", url: "/turns", payload: { ...payload, runId: "closing" } })
+    await reachedGateway
+    await app.close()
+    const shutdown = terminal((await closing).body)
+    assert.equal(shutdown.type, "interrupted")
+    assert.equal(shutdown.reason, "sandbox_shutdown")
   })
 
   it("serves health and activity endpoints", async () => {

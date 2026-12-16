@@ -85,6 +85,12 @@ export class RunnerDisconnected extends Error {
 }
 
 const unavailable = "Runner result unavailable. Review the workspace and any external actions before retrying."
+const sandboxReclaimed = "The sandbox was reclaimed. The next turn will restore the last checkpoint if one exists."
+
+function isDeletedSandbox(error: unknown): boolean {
+  return error instanceof SandboxApiException && error.statusCode === 404 &&
+    error.error.code !== "KUBERNETES::POD_IP_NOT_AVAILABLE"
+}
 
 export class SessionBusy extends Error {
   readonly statusCode = 409
@@ -643,9 +649,11 @@ export class SessionOrchestrator {
       heartbeat?.unref()
       let submitted = recovery?.submitted ?? false
       let boundSession: Session | undefined
+      let sessionBeforeBinding: Session | undefined
       let response: Response | undefined
       const finish = async (
         status: "completed" | "interrupted" | "failed", text: string, completion?: { usage?: Record<string, number>; segments?: string[] },
+        reclaimed?: Session,
       ): Promise<boolean> => {
         const finished = await this.writeRun(run, recovery, async store => {
           const current = await store.getRun(run.id)
@@ -654,6 +662,17 @@ export class SessionOrchestrator {
               span.setStatus({ code: SpanStatusCode.ERROR, message: current.error ?? text })
             }
             return false
+          }
+          if (reclaimed) {
+            const session = await store.getSession(sessionId)
+            if (session?.sandboxId === reclaimed.sandboxId && session?.writerEpoch === reclaimed.writerEpoch) {
+              await store.updateSession(sessionId, {
+                sandboxId: null,
+                sandboxEndpoint: null,
+                ...(!session.latestCheckpointKey ? { nativeSessionId: null } : {}),
+              })
+              await this.record(store, sessionId, run.id, "sandbox_released", { sandboxId: reclaimed.sandboxId })
+            }
           }
           await this.finishRun(store, current, status, text, completion)
           return true
@@ -667,6 +686,7 @@ export class SessionOrchestrator {
       try {
         const current = await this.store.getSession(sessionId)
         if (!current) return
+        sessionBeforeBinding = current
         const blueprint = this.getBlueprint(current.blueprintId)
         if (this.gateway.login && current.userId !== actor.userId) throw new Error("Session owner mismatch")
         const { session, target, restoreUrl } = await this.bindWorkspace(
@@ -755,6 +775,16 @@ export class SessionOrchestrator {
                 await this.durable!.withSession(sessionId, tx => this.assertTurnOwnership(tx, run.id, recovery))
                 response = await postTurn(body)
               }
+              if (response.status === 409 || response.status === 404) {
+                const activity = await this.sandboxes.checkActivity(endpoint, headers).catch(() => null)
+                signal?.throwIfAborted()
+                if (activity?.sessionId === null && activity.writerEpoch === 0 &&
+                    (!admissionScope || activity.turnAdmissionScope !== admissionScope)) {
+                  turnSpan.setStatus({ code: SpanStatusCode.ERROR, message: sandboxReclaimed })
+                  await finish("failed", sandboxReclaimed, undefined, session)
+                  return
+                }
+              }
               // The runner has discarded the cursor or reservation. Never replay it elsewhere.
               if (response.status === 409 || response.status === 415) {
                 turnSpan.setStatus({ code: SpanStatusCode.ERROR, message: unavailable })
@@ -787,7 +817,11 @@ export class SessionOrchestrator {
                 return
               }
               if (event.type === "interrupted") {
-                await finish("interrupted", "Run interrupted by user")
+                if (event.reason === "sandbox_shutdown") {
+                  await finish("failed", sandboxReclaimed, undefined, session)
+                } else {
+                  await finish("interrupted", "Run interrupted by user")
+                }
                 return
               }
               if (event.type === "error") {
@@ -836,6 +870,11 @@ export class SessionOrchestrator {
         if (error instanceof LostOwnership) return
         if (error instanceof RunnerBusy) throw error
         if (recovery?.signal.aborted) throw error
+        const candidate = boundSession ?? sessionBeforeBinding
+        if (candidate?.sandboxId && isDeletedSandbox(error)) {
+          await finish("failed", sandboxReclaimed, undefined, candidate)
+          return
+        }
         if (recovery && submitted) throw new RunnerDisconnected(recovery.workerId)
         if (await finish("failed", redactTokens(error instanceof Error ? error.message : String(error), ...secrets)) && submitted && boundSession) {
           await this.interruptRunner(boundSession, run.id)
@@ -1332,8 +1371,7 @@ export class SessionOrchestrator {
         await this.checkpointAndRelease(s.id)
         released += 1
       } catch (error) {
-        if (error instanceof SandboxApiException && error.statusCode === 404 &&
-            error.error.code !== "KUBERNETES::POD_IP_NOT_AVAILABLE") {
+        if (isDeletedSandbox(error)) {
           if (await this.forgetDeletedSandbox(s).catch(() => false)) {
             await this.emitEvent(s.id, null, "sandbox_released", { sandboxId: s.sandboxId })
           }
