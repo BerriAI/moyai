@@ -143,6 +143,8 @@ export class PullRequestReviewLoop {
 
   /** Watcher keys asked to restart while their watcher was still running. */
   private readonly pendingWatcherRechecks = new Set<string>()
+  private readonly triggerWatchers = new Set<string>()
+  private readonly pendingTriggerRechecks = new Set<string>()
 
   constructor(
     private readonly store: Store,
@@ -208,7 +210,15 @@ export class PullRequestReviewLoop {
     const pending: PullRequestReviewer[] = (["greptile", "bugbot"] as const)
       .filter(reviewer => (reviewer === "greptile" ? row.greptileTriggeredSha : row.bugbotTriggeredSha) !== row.headSha)
     if (!pending.length) return
-    if (await this.conflicted(userId, row)) return
+    const details = await this.withRetries(() =>
+      this.github.sessionPullRequestDetails(userId, row.repository, row.prNumber))
+    if (details.state === "closed") return
+    if (details.mergeable === false || details.mergeableState === "dirty") {
+      // A base-branch update can clear a conflict without a new push; keep watching so
+      // skipped reviewer requests fire automatically once mergeability clears.
+      void this.watchPendingTriggers(row.repository, row.prNumber).catch(() => {})
+      return
+    }
     for (const reviewer of pending) {
       // Claim each reviewer before posting so a concurrent or retried delivery never
       // double-posts, and release the claim when the post fails so a retry posts it.
@@ -244,16 +254,24 @@ export class PullRequestReviewLoop {
     }
     if (action === "synchronize" || action === "reopened") {
       const headSha = pull_request.head.sha
-      const updated = await this.store.updateSessionPullRequest(row.repository, row.prNumber, {
+      // Preserve same-head clean verdicts, trigger claims, and queued wakes atomically in SQL
+      // so overlapping reopened/synchronize webhooks never erase concurrent updates.
+      const updated = await this.store.upsertSessionPullRequest({
+        repository: row.repository,
+        prNumber: row.prNumber,
+        sessionId: row.sessionId,
+        branch: row.branch,
         headSha,
+        greptileCleanSha: null,
+        bugbotCleanSha: null,
+        greptileTriggeredSha: row.greptileTriggeredSha,
+        bugbotTriggeredSha: row.bugbotTriggeredSha,
+        pendingPrompt: null,
+        pendingOperationKey: null,
         status: "open",
-        greptileCleanSha: row.greptileCleanSha === headSha ? row.greptileCleanSha : null,
-        bugbotCleanSha: row.bugbotCleanSha === headSha ? row.bugbotCleanSha : null,
-        pendingPrompt: row.headSha === headSha ? row.pendingPrompt : null,
-        pendingOperationKey: row.headSha === headSha ? row.pendingOperationKey : null,
       })
       // The owning agent's own pushes arrive here, so each new commit re-requests both reviewers.
-      if (action === "synchronize" && updated) {
+      if ((action === "synchronize" || action === "reopened") && updated) {
         const session = await this.store.getSession(updated.sessionId)
         if (session) await this.triggerReviews(session.userId, updated)
       }
@@ -350,10 +368,54 @@ export class PullRequestReviewLoop {
     return true
   }
 
-  /** Re-arm queued wakes after a restart; each delivers once its session is idle. */
+  /** Re-arm queued wakes and conflict-skipped review triggers after a restart. */
   async resumePendingWakes(): Promise<void> {
     for (const row of await this.store.listPendingPullRequestWakes()) {
       void this.deliverWhenIdle(row.repository, row.prNumber).catch(() => {})
+    }
+    for (const row of await this.store.listPendingPullRequestTriggers()) {
+      void this.watchPendingTriggers(row.repository, row.prNumber).catch(() => {})
+    }
+  }
+
+  private async watchPendingTriggers(repository: string, prNumber: number): Promise<void> {
+    const watcher = `${repository.toLowerCase()}#${prNumber}`
+    if (this.triggerWatchers.has(watcher)) {
+      this.pendingTriggerRechecks.add(watcher)
+      return
+    }
+    this.triggerWatchers.add(watcher)
+    try {
+      const delays = this.options.retryDelaysMs ?? RETRY_DELAYS_MS
+      let failures = 0
+      for (;;) {
+        await sleep(this.options.conflictPollMs ?? CONFLICT_POLL_MS, undefined, { ref: false })
+        const row = await this.store.getSessionPullRequest(repository, prNumber)
+        if (!row || row.status !== "open") return
+        if (row.greptileTriggeredSha === row.headSha && row.bugbotTriggeredSha === row.headSha) return
+        const session = await this.store.getSession(row.sessionId)
+        if (!session) return
+        try {
+          const details = await this.withRetries(() =>
+            this.github.sessionPullRequestDetails(session.userId, row.repository, row.prNumber))
+          failures = 0
+          if (details.state === "closed" || (details.headSha && details.headSha !== row.headSha)) return
+          if (details.mergeable !== true || details.mergeableState === "dirty" || details.mergeableState === "unknown") continue
+          await this.triggerReviews(session.userId, row)
+          return
+        } catch {
+          if (failures >= delays.length) return
+          await sleep(delays[failures++], undefined, { ref: false })
+        }
+      }
+    } finally {
+      this.triggerWatchers.delete(watcher)
+      if (this.pendingTriggerRechecks.delete(watcher)) {
+        const row = await this.store.getSessionPullRequest(repository, prNumber)
+        if (row?.status === "open" && (row.greptileTriggeredSha !== row.headSha || row.bugbotTriggeredSha !== row.headSha)) {
+          void this.watchPendingTriggers(repository, prNumber).catch(() => {})
+        }
+      }
     }
   }
 

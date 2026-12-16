@@ -211,6 +211,8 @@ export interface Store {
   releasePullRequestTrigger(repository: string, prNumber: number, headSha: string, reviewer: PullRequestReviewer): Promise<void>
   /** Rows with a queued wake still to deliver (any status but closed), e.g. to resume after a restart. */
   listPendingPullRequestWakes(): Promise<SessionPullRequest[]>
+  /** Open rows whose current head still has at least one reviewer trigger not yet posted. */
+  listPendingPullRequestTriggers(): Promise<SessionPullRequest[]>
   /** Clear a delivered wake only while it is still the queued one, so a newer wake is never erased. */
   clearPendingPullRequestWake(repository: string, prNumber: number, operationKey: string): Promise<void>
 
@@ -1374,6 +1376,15 @@ export class PostgresStore implements Store {
     return rows.map(mapSessionPullRequest)
   }
 
+  async listPendingPullRequestTriggers(): Promise<SessionPullRequest[]> {
+    const rows = await this.db.select().from(sessionPullRequestsTable)
+      .where(and(
+        eq(sessionPullRequestsTable.status, "open"),
+        sql`(${sessionPullRequestsTable.greptileTriggeredSha} IS DISTINCT FROM ${sessionPullRequestsTable.headSha} OR ${sessionPullRequestsTable.bugbotTriggeredSha} IS DISTINCT FROM ${sessionPullRequestsTable.headSha})`,
+      ))
+    return rows.map(mapSessionPullRequest)
+  }
+
   async clearPendingPullRequestWake(repository: string, prNumber: number, operationKey: string): Promise<void> {
     await this.db.update(sessionPullRequestsTable)
       .set({ pendingPrompt: null, pendingOperationKey: null, updatedAt: new Date() })
@@ -1953,6 +1964,11 @@ export class MemoryStore implements Store {
   async listPendingPullRequestWakes(): Promise<SessionPullRequest[]> {
     return [...this.pullRequests.values()]
       .filter(pr => pr.pendingPrompt !== null && pr.status !== "closed")
+      .map(pr => ({ ...pr }))
+  }
+  async listPendingPullRequestTriggers(): Promise<SessionPullRequest[]> {
+    return [...this.pullRequests.values()]
+      .filter(pr => pr.status === "open" && (pr.greptileTriggeredSha !== pr.headSha || pr.bugbotTriggeredSha !== pr.headSha))
       .map(pr => ({ ...pr }))
   }
   async clearPendingPullRequestWake(repository: string, prNumber: number, operationKey: string): Promise<void> {
