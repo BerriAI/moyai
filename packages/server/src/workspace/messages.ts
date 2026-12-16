@@ -768,6 +768,10 @@ export class WorkspaceMessages {
         await delay(1000, undefined, { signal }).catch(() => {})
         if (signal.aborted || await context.isCurrentInstallation?.() === false
           || !await this.canDeliver(installation, owner.senderId, owner.linkId, userId, revision)) return
+        const current = await this.store.getSession(session.id)
+        if (!current || current.userId !== userId || current.teamId !== teamId) return
+        if (this.login && (await this.login.account(userId, revision)).user.teamId !== current.teamId) return
+        session = current
       }
       await releaseAdmission()
       await release()
