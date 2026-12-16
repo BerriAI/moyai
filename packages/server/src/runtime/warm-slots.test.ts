@@ -152,6 +152,7 @@ it("reclaims incompatible capacity across replicas without retiring locked claim
     assert.equal(await old.record(entry), true)
     assert.equal(await old.publish(entry, 30_000), true)
   }
+  await db.query("UPDATE sandbox_warm_generations SET last_seen_at = '-infinity' WHERE pool = $1 AND compatibility = 'old'", [pool])
   const claimant = await db.connect()
   try {
     await claimant.query("BEGIN")
@@ -180,6 +181,57 @@ it("reclaims incompatible capacity across replicas without retiring locked claim
   await db.query("UPDATE sandbox_warm_generations SET last_seen_at = '-infinity' WHERE pool = $1 AND compatibility = 'new'", [pool])
   assert.deepEqual(await old.trim(bounds, "old"), [])
   assert.ok(await old.reserve(2, 60_000, "old"))
+})
+
+it("does not let an unregistered compatibility key preempt a live generation", { skip: !databaseUrl }, async t => {
+  const db = new pg.Pool({ connectionString: databaseUrl, max: 4 })
+  const store = new PostgresStore(db)
+  const pool = randomUUID()
+  t.after(async () => {
+    await db.query("DELETE FROM sandbox_warm_slots WHERE pool = $1", [pool])
+    await db.query("DELETE FROM sandbox_warm_generations WHERE pool = $1", [pool])
+    await db.query("DELETE FROM sandbox_warm_cleanup WHERE pool = $1", [pool])
+    await store.close()
+  })
+  await store.init()
+  const live = store.warmSlots(pool)
+  const late = store.warmSlots(pool)
+  const bounds = { min: 1, max: 1 }
+  assert.deepEqual(await live.trim(bounds, "live"), [])
+  const entry = { ...(await live.reserve(1, 60_000, "live"))!, sandboxId: "live-idle" }
+  assert.equal(await live.record(entry), true)
+  assert.equal(await live.publish(entry, 30_000), true)
+
+  assert.deepEqual(await late.trim(bounds, "late"), [])
+  assert.equal(await late.reserve(1, 60_000, "late"), undefined)
+  assert.deepEqual(await live.take(1, "live"), entry)
+  assert.ok(await live.reserve(1, 60_000, "live"))
+})
+
+it("keeps incompatible creates without a sandbox ID reserved until expiry", { skip: !databaseUrl }, async t => {
+  const db = new pg.Pool({ connectionString: databaseUrl, max: 4 })
+  const store = new PostgresStore(db)
+  const pool = randomUUID()
+  t.after(async () => {
+    await db.query("DELETE FROM sandbox_warm_slots WHERE pool = $1", [pool])
+    await db.query("DELETE FROM sandbox_warm_generations WHERE pool = $1", [pool])
+    await db.query("DELETE FROM sandbox_warm_cleanup WHERE pool = $1", [pool])
+    await store.close()
+  })
+  await store.init()
+  const old = store.warmSlots(pool)
+  const replacement = store.warmSlots(pool)
+  const bounds = { min: 1, max: 1 }
+  await old.trim(bounds, "old")
+  const pending = await old.reserve(1, 60_000, "old")
+  assert.ok(pending)
+  await db.query("UPDATE sandbox_warm_generations SET last_seen_at = '-infinity' WHERE pool = $1 AND compatibility = 'old'", [pool])
+
+  assert.deepEqual(await replacement.trim(bounds, "new"), [])
+  assert.equal(await replacement.reserve(1, 60_000, "new"), undefined)
+  await db.query("UPDATE sandbox_warm_slots SET expires_at = '-infinity' WHERE pool = $1 AND owner = $2", [pool, pending.owner])
+  assert.deepEqual(await replacement.trim(bounds, "new"), [])
+  assert.equal((await replacement.reserve(1, 60_000, "new"))?.slot, pending.slot)
 })
 
 it("shares bounded recent allocation demand so idle replicas preserve burst capacity", { skip: !databaseUrl }, async t => {

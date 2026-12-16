@@ -1,6 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, randomUUID } from "node:crypto"
 import { setTimeout as delay } from "node:timers/promises"
-import type { SessionEvent } from "@moyai/shared"
+import type { InputFiles, SessionEvent } from "@moyai/shared"
 import type { AuthUser } from "../auth/auth.js"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
@@ -113,6 +113,13 @@ export function workspaceDirection(source: Record<string, string>, text: string)
   return `${label} from authorized teammate ${senderId}. The session owner is ${ownerId}.\n${text}`
 }
 
+// Keep channel file identities out of the public event payload. The web
+// projection reads fresh, authorized references from the conversation.
+export function workspaceInputs(source: unknown, box: SecretBox) {
+  if (!source || typeof source !== "object" || !("inputs" in source) || typeof source.inputs !== "string") return
+  return box.open<InputFiles>("workspace:inputs", source.inputs) ?? undefined
+}
+
 // Normalized workspace message context passed to Moyai.
 export interface WorkspaceContext {
   sender: { id: string }
@@ -120,6 +127,7 @@ export interface WorkspaceContext {
     id: string
     text: string
     reference?: string
+    inputs?: InputFiles
     files?: AuthoredMessage["files"]
     metadata: Readonly<Record<string, unknown>>
   }
@@ -603,7 +611,8 @@ export class WorkspaceMessages {
               || await this.profileId(installation, owner.senderId) !== owner.linkId
               || !await this.canDeliver(installation, owner.senderId, userId, revision)
               || await context.isCurrentInstallation?.() === false || signal.aborted) return
-            const source = context.source && { ...context.source, ...route.source, linkId: owner.linkId }
+            const source = context.source && { ...context.source, ...route.source, linkId: owner.linkId,
+              ...(message.inputs && { inputs: this.box.seal("workspace:inputs", message.inputs) }) }
             const text = source && route.source ? workspaceDirection(source, prompt) : prompt
             const authored = source && { text: prompt, source, ...(message.files && { files: message.files }) }
             const turn = {

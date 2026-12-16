@@ -3,6 +3,7 @@ import { z } from "zod"
 import { getRequestUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import { SignInRequired } from "../gateway/login.js"
+import { serveAttachment } from "../slack/files.js"
 import type { SlackWorkspace } from "../slack/workspace.js"
 import { invalidProfileLink, WorkspaceError } from "../workspace/messages.js"
 
@@ -156,6 +157,11 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
       if (!parsed.success) throw new WorkspaceError("Check your Slack preferences.")
       await slack.messages.setPreferences(settings.installation, getRequestUser(request, config)!, parsed.data)
       return { ok: true }
+    })
+    routes.get("/api/integrations/slack/threads/:id/files/:messageId/:fileId", (request, reply) => {
+      const { id, messageId, fileId } = request.params as Record<string, string>
+      return serveAttachment(reply, { messageId, fileId }, () =>
+        slack.attachmentSource(getRequestUser(request, config)!, id, messageId, fileId))
     })
     routes.get("/api/integrations/slack/threads/:id", async (request, reply) => {
       reply.header("cache-control", "no-store")

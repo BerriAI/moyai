@@ -1,15 +1,19 @@
 import { describe, it, type TestContext } from "node:test"
 import assert from "node:assert/strict"
+import { spawnSync } from "node:child_process"
 import { randomBytes, randomUUID } from "node:crypto"
 import { request } from "node:http"
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { Readable } from "node:stream"
+import { fileURLToPath } from "node:url"
 import pg from "pg"
 import { loadConfig } from "../config.js"
 import { createServer } from "../index.js"
 import { CheckpointArchiveGone, PostgresStore } from "../db/store.js"
 import { checkpointBackend, createCheckpointStorage } from "./storage.js"
+import { checkpointMigrationErrorMessage, migrateLocalCheckpoints } from "./checkpoint-migrate-local.js"
 import { PostgresCheckpointStore, validCheckpointKey, CHECKPOINT_TRANSFER_TIMEOUT_MS } from "./checkpoint-postgres.js"
 import { CHECKPOINT_URL_TTL_MS } from "./checkpoint-auth.js"
 import {
@@ -74,6 +78,28 @@ describe("checkpoint backend selection", () => {
   })
 })
 
+describe("checkpoint migration CLI", () => {
+  it("prints both the checkpoint migration error and its underlying reason", () => {
+    const message = "Checkpoint migration failed for checkpoints/session/epoch-1.tar.gz"
+    const reason = "Destination archive differs from the source"
+    assert.equal(checkpointMigrationErrorMessage(new Error(message, { cause: new Error(reason) })), `${message}: ${reason}`)
+    assert.equal(checkpointMigrationErrorMessage(new Error(message)), message)
+  })
+
+  it("runs through a symlinked entry point", async t => {
+    const directory = await mkdtemp(join(tmpdir(), "moyai-checkpoint-cli-"))
+    t.after(() => rm(directory, { recursive: true, force: true }))
+    const entry = join(directory, "checkpoint-migrate-local.ts")
+    await symlink(fileURLToPath(new URL("./checkpoint-migrate-local.ts", import.meta.url)), entry)
+    const result = spawnSync(process.execPath, ["--import", "tsx", entry], {
+      encoding: "utf8", env: { ...process.env, DATABASE_URL: "" },
+    })
+    assert.ifError(result.error)
+    assert.equal(result.status, 1)
+    assert.match(result.stderr, /Usage: DATABASE_URL=/)
+  })
+})
+
 describe("PostgreSQL checkpoint relay", { skip: !databaseUrl }, () => {
   const connect = async (t: TestContext) => {
     const setup = new PostgresStore(databaseUrl!)
@@ -96,6 +122,43 @@ describe("PostgreSQL checkpoint relay", { skip: !databaseUrl }, () => {
     const idle = () => pool.totalCount === pool.idleCount
     return { pool, track, rows, idle, sessionIds }
   }
+
+  it("copies each referenced local archive once under the same key and verifies the stored bytes", async t => {
+    const { pool, track, rows } = await connect(t)
+    const root = await mkdtemp(join(tmpdir(), "moyai-checkpoint-stage-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const key = track()
+    const absent = track()
+    const source = join(root, key)
+    const expected = randomBytes(130)
+    await mkdir(dirname(source), { recursive: true })
+    await writeFile(source, expected)
+    const store = new PostgresCheckpointStore(pool, { chunkBytes: 64 })
+    const db = await pool.connect()
+    try {
+      await db.query("CREATE TEMP TABLE sessions (latest_checkpoint_key text)")
+      await db.query("INSERT INTO sessions VALUES ($1), ($1), (NULL)", [key])
+      const bounded = new PostgresCheckpointStore(pool, { maxBytes: expected.length - 1 })
+      await assert.rejects(migrateLocalCheckpoints(db, bounded, root), (error: Error) =>
+        error.cause instanceof Error && /exceeds the PostgreSQL relay limit/.test(error.cause.message))
+      assert.deepEqual(await rows(key), { archives: 0, chunks: 0 })
+      assert.deepEqual(await migrateLocalCheckpoints(db, store, root), { copied: 1, alreadyVerified: 0 })
+      assert.deepEqual(await read((await store.open(key))!.stream), expected)
+      assert.deepEqual(await migrateLocalCheckpoints(db, store, root), { copied: 0, alreadyVerified: 1 })
+
+      await writeFile(source, randomBytes(expected.length))
+      await assert.rejects(migrateLocalCheckpoints(db, store, root), (error: Error) =>
+        error.cause instanceof Error && /Destination archive differs/.test(error.cause.message))
+      assert.deepEqual(await read((await store.open(key))!.stream), expected)
+
+      await db.query("UPDATE sessions SET latest_checkpoint_key = $1", [absent])
+      await assert.rejects(migrateLocalCheckpoints(db, store, root), (error: Error) =>
+        (error.cause as NodeJS.ErrnoException)?.code === "ENOENT")
+      assert.deepEqual(await rows(absent), { archives: 0, chunks: 0 })
+    } finally {
+      db.release(true)
+    }
+  })
 
   it("serves a signed PUT on one server and the exact bytes from a GET on another", async t => {
     const secret = randomBytes(32).toString("hex")

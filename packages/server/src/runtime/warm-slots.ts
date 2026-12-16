@@ -120,20 +120,20 @@ export class PostgresWarmSlots implements WarmSlots {
     try {
       await tx.query("BEGIN")
       await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 747150))", [this.pool])
-      await tx.query(`
-        INSERT INTO sandbox_warm_generations (pool, compatibility, last_seen_at)
-        VALUES ($1, $2, clock_timestamp())
-        ON CONFLICT (pool, compatibility) DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at`,
-      [this.pool, compatibility])
-      // First-seen ordering keeps old replicas from taking over during a roll.
-      // A rollback can take over after the newer generation stops heartbeating.
       const { rows: [active] } = await tx.query<{ compatibility: string }>(`
         SELECT compatibility FROM sandbox_warm_generations
         WHERE pool = $1 AND last_seen_at > statement_timestamp() - interval '2 minutes'
         ORDER BY generation DESC LIMIT 1`, [this.pool])
-      const retired = active.compatibility === compatibility
-        ? await this.trimActive(tx, { min, max }, compatibility)
-        : []
+      let retired: WarmSlot[] = []
+      // A compatibility hash identifies a spec but doesn't order deployments.
+      if (!active || active.compatibility === compatibility) {
+        await tx.query(`
+          INSERT INTO sandbox_warm_generations (pool, compatibility, last_seen_at)
+          VALUES ($1, $2, clock_timestamp())
+          ON CONFLICT (pool, compatibility) DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at`,
+        [this.pool, compatibility])
+        retired = await this.trimActive(tx, { min, max }, compatibility)
+      }
       await tx.query("COMMIT")
       return retired
     } catch (error) {
@@ -149,6 +149,7 @@ export class PostgresWarmSlots implements WarmSlots {
       WITH stale AS (
         SELECT slot, owner FROM sandbox_warm_slots
         WHERE pool = $1 AND compatibility <> $2
+          AND (sandbox_id IS NOT NULL OR expires_at <= statement_timestamp())
         FOR UPDATE SKIP LOCKED
       ), removed AS (
         DELETE FROM sandbox_warm_slots AS slots USING stale
