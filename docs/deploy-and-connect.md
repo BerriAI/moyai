@@ -151,7 +151,7 @@ Keep one Moyai replica on this release. Each replica runs a Temporal worker and 
 
 **Pending verification on the deployed development stack:** multiple Moyai server replicas, Moyai horizontal pod autoscaling (HPA), and checkpoint recovery across replicas using shared storage. The bucket configuration above does not establish multi-replica readiness.
 
-**Temporal and PostgreSQL.** Use the external PostgreSQL databases above. Set `server.config.persistence.numHistoryShards` at first install (the example uses the chart default of 512); it cannot be changed in place. For Temporal availability, set `server.frontend.replicaCount`, `server.history.replicaCount`, and `server.matching.replicaCount` to 2 and spread their pods across nodes. That is an availability starting point, not a throughput estimate. Moyai does not expose Temporal SDK worker concurrency in this release. When setting PostgreSQL `max_connections`, budget 10 connections per Moyai process (its fixed pool maximum), plus Temporal's persistence pools for every service replica, and room for migrations, monitoring, and administration.
+**Temporal and PostgreSQL.** Use the external PostgreSQL databases above. Set `server.config.persistence.numHistoryShards` at first install (the example uses the chart default of 512); it cannot be changed in place. For Temporal availability, set `server.frontend.replicaCount`, `server.history.replicaCount`, and `server.matching.replicaCount` to 2 and spread their pods across nodes. That is an availability starting point, not a throughput estimate. Moyai does not expose Temporal SDK worker concurrency in this release. Its PostgreSQL pool is fixed at 10 connections per process, with no Helm or environment setting. Budget those 10 connections in PostgreSQL `max_connections`, plus Temporal's persistence pools for every service replica, and room for migrations, monitoring, and administration. Raising `max_connections` does not raise the Moyai pool limit.
 
 Use a PostgreSQL service with automatic failover and point-in-time recovery. Back up the Moyai database and both Temporal databases, and test recovery together with the checkpoint bucket. Temporal replicas do not replace backups or protect against a database outage.
 
@@ -161,9 +161,22 @@ Use the built-in warm pool for quick binds, and pre-pull the exact runner image 
 
 **Benchmark reference.** On a development build, 50/50 new-session attempts completed across serial runs and two 5-session bursts. Both bursts used cached images but cold sandboxes: p95 bind was about 7 seconds and p95 completion was 13–15 seconds on tool-free prompts. Warm binds typically took about 0.1 seconds. Observed pulls of the 1.38 GB runner image took 46–131 seconds before bind finished. In a separate one-session cold run on a development build, 3/3 turns completed. Server peak usage was 76m CPU and 266 MiB, the sandbox peaked at 275m CPU and 308 MiB, and the server pod held 2–4 PostgreSQL connections. Those samples are not sizing ceilings for real repositories or larger cohorts.
 
+**Six-session cold ramp (development stack).** With one server replica, the warm pool disabled, and checkpoints in PostgreSQL, 6/6 sessions and 18/18 turns passed with no errors, HTTP 429s, HTTP 5xx responses, or stuck turns. These results include rate-limit and Temporal reconciliation fixes and do not validate the pinned release.
+
+| Client-observed latency | p50 | p95 |
+| --- | ---: | ---: |
+| All turns: first SSE event | 27 ms | 217 ms |
+| All turns: first assistant delta | 20.8 s | 79.1 s |
+| All turns: terminal event | 33.6 s | 110.6 s |
+| New sessions: create acknowledgment | 100 ms | 159 ms |
+| New sessions: sandbox ready | 56.9 s | 70.9 s |
+| New sessions: first turn complete | 84.9 s | 110.6 s |
+
+The server peaked at 141m CPU and 290 MiB, below the published chart's default requests of 250m and 512 MiB. Sandbox peaks were 421m CPU and 380 MiB against requests of 500m and 1 GiB. Moyai held 2–10 established PostgreSQL connections, reaching the pool ceiling of 10. Cold readiness rose from about 8 seconds at one session to 57–71 seconds at six. Three first activities retried during a replica drain; the contribution of node scale-up and retries is unconfirmed. Treat cold-start sizing as provisional and test with the warm pool and pre-pulled images.
+
 **Before onboarding.** Ramp real sessions and viewers together through the production ingress. A live run at 20 sessions with viewers hit the fixed **600 requests/minute per IP** limit and returned HTTP 429; this release has no Helm or environment knob for it. Each SSE subscriber also polls PostgreSQL every 500 ms. Watch 429s, turn queue time, sandbox startup and pending Pods, server CPU and memory, and PostgreSQL reads and connections. Do not onboard hundreds until the target load through your ingress passes with headroom.
 
-**Pending verification:** live load-ramp results at 6, 10, and 16 concurrent sessions.
+**Pending verification:** live load-ramp results at 10 and 16 concurrent sessions.
 
 ## 2. Connect Okta
 
