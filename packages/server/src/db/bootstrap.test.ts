@@ -51,10 +51,13 @@ async function waitForBootstrapLock(pool: pg.Pool, client: pg.PoolClient, relati
   assert.fail(`Schema bootstrap did not wait for the test transaction's lock on ${relation}`)
 }
 
-async function beginLockingTransaction(client: pg.PoolClient) {
-  await client.query("BEGIN")
-  // Make the test query see a deadlock before bootstrap can hide it with a retry.
-  await client.query("SET LOCAL deadlock_timeout = '50ms'")
+async function assertNoBootstrapDeadlocks(pool: pg.Pool) {
+  // Flush the bootstrap connection's stats so a successful retry cannot hide a deadlock.
+  await pool.query("SELECT pg_stat_force_next_flush()")
+  const { rows: [{ deadlocks }] } = await pool.query<{ deadlocks: number }>(`
+    SELECT deadlocks::int FROM pg_stat_database WHERE datname = current_database()
+  `)
+  assert.equal(deadlocks, 0, "PostgreSQL detected a deadlock (40P01) during schema bootstrap")
 }
 
 it("bootstraps without deadlocking a task admission that holds the bot lock", { skip: !databaseUrl }, async t => {
@@ -62,10 +65,11 @@ it("bootstraps without deadlocking a task admission that holds the bot lock", { 
   await pool.query("INSERT INTO bots (id, name, owner_id) VALUES ('bot-deadlock', 'b', 'owner')")
 
   const client = await pool.connect()
-  const rival = new PostgresStore(connectionString)
+  const rivalPool = new pg.Pool({ connectionString, max: 1 })
+  const rival = new PostgresStore(rivalPool)
   try {
     // withTaskLock admission: lock the bot, then read sessions by task key.
-    await beginLockingTransaction(client)
+    await client.query("BEGIN")
     await client.query("SELECT id FROM bots WHERE id = 'bot-deadlock' FOR UPDATE")
     const bootstrapping = rival.init()
     await waitForBootstrapLock(pool, client, "bots")
@@ -73,6 +77,7 @@ it("bootstraps without deadlocking a task admission that holds the bot lock", { 
     assert.equal(found.rows.length, 0)
     await client.query("COMMIT")
     await bootstrapping
+    await assertNoBootstrapDeadlocks(rivalPool)
   } finally {
     client.release(true)
     await rival.close()
@@ -85,11 +90,12 @@ it("bootstraps without deadlocking a checkpoint sweep that holds archive row loc
     VALUES ('sweep-deadlock', 'gen', 1, 0, clock_timestamp() - interval '2 days')`)
 
   const client = await pool.connect()
-  const rival = new PostgresStore(connectionString)
+  const rivalPool = new pg.Pool({ connectionString, max: 1 })
+  const rival = new PostgresStore(rivalPool)
   try {
     // PostgresCheckpointStore.sweepBatches: row-lock candidates, then delete them
     // while re-checking references against sessions.
-    await beginLockingTransaction(client)
+    await client.query("BEGIN")
     await client.query(`SELECT key FROM checkpoint_archives c
       WHERE c.created_at < clock_timestamp() - interval '1 day'
         AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.latest_checkpoint_key = c.key)
@@ -103,6 +109,7 @@ it("bootstraps without deadlocking a checkpoint sweep that holds archive row loc
     assert.equal(deleted.rows.length, 1)
     await client.query("COMMIT")
     await bootstrapping
+    await assertNoBootstrapDeadlocks(rivalPool)
   } finally {
     client.release(true)
     await rival.close()
