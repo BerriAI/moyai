@@ -143,7 +143,23 @@ describe("built web delivery", () => {
       const response = await server.app.inject({ url: path, headers: { "accept-encoding": "br, gzip" } })
       assert.equal(response.statusCode, 404)
       assert.equal(response.headers["content-encoding"], undefined)
+      assert.equal(response.headers["cache-control"], "no-store")
     }
+  })
+
+  it("marks missing asset chunks no-store so CDNs never cache rollout 404s", async t => {
+    const { server } = await fixture(t)
+    const missing = await server.app.inject({
+      url: "/assets/missing-chunk.js", headers: { "accept-encoding": "br, gzip" },
+    })
+    assert.equal(missing.statusCode, 404)
+    assert.equal(missing.headers["cache-control"], "no-store")
+    const missingCss = await server.app.inject({ url: "/assets/missing-chunk.css" })
+    assert.equal(missingCss.statusCode, 404)
+    assert.equal(missingCss.headers["cache-control"], "no-store")
+    const html = await server.app.inject({ url: "/index.html" })
+    assert.equal(html.statusCode, 200)
+    assert.equal(html.headers["cache-control"], "no-cache")
   })
 
   it("does not apply static caching or compression to API responses and live event streams", async t => {
