@@ -12,6 +12,7 @@ import {
   RunnerTurnRequestSchema,
   RUNNER_SCOPED_TURN_CONTENT_TYPE,
   RUNNER_TURN_SCOPE_HEADER,
+  RUNNER_TURN_STREAM_ATTACHED,
   type RunnerStreamEvent,
 } from "@moyai/shared"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
@@ -307,6 +308,9 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       const state = activity.getActivity()
       if (state.sessionId !== parsed.sessionId || state.writerEpoch !== parsed.writerEpoch) {
         throw new StaleWriterError("Workspace ownership changed")
+      }
+      if (turn.hasActiveListener) {
+        return reply.status(409).send({ error: "Turn already has an active stream", code: RUNNER_TURN_STREAM_ATTACHED })
       }
       turn.attach(reply.raw, 0)
       return reply.hijack()

@@ -3,7 +3,7 @@ import { fork } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { once } from "node:events"
 import { mkdtemp, rm } from "node:fs/promises"
-import { createServer as createHttpServer } from "node:http"
+import { createServer as createHttpServer, type ServerResponse } from "node:http"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
@@ -19,7 +19,7 @@ const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 const temporalAddress = process.env.MOYAI_TEST_TEMPORAL_ADDRESS
 const enabled = Boolean(databaseUrl && temporalAddress)
 
-async function fixture(t: TestContext, holdFirstExecution = false) {
+async function fixture(t: TestContext, holdFirstExecution = false, raceAdmission = false) {
   const database = `moyai_handoff_${randomUUID().replaceAll("-", "")}`
   const isolatedUrl = new URL(databaseUrl!)
   if (isolatedUrl.protocol === "socket:") isolatedUrl.searchParams.set("db", database)
@@ -61,6 +61,7 @@ async function fixture(t: TestContext, holdFirstExecution = false) {
   const queue = `test-${randomUUID()}`
 
   const executions: string[] = []
+  let heldExecution: ServerResponse | undefined
   const gateway = createHttpServer(async (req, res) => {
     if (req.url !== "/v1/chat/completions") {
       res.writeHead(404).end()
@@ -70,6 +71,7 @@ async function fixture(t: TestContext, holdFirstExecution = false) {
     executions.push(String(req.headers["x-moyai-run-id"]))
     res.writeHead(200, { "content-type": "text/event-stream" })
     if (holdFirstExecution && executions.length === 1) {
+      heldExecution = res
       res.write('data: {"choices":[{"delta":{"content":"interrupted output"}}]}\n\n')
       return
     }
@@ -81,11 +83,28 @@ async function fixture(t: TestContext, holdFirstExecution = false) {
   const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-temporal-test-"))
   const runner = createRunnerApp({ workspaceDir, computer: false })
   const admissions: string[] = []
+  const replayStatuses: number[] = []
+  let racedAdmission: Promise<string> | undefined
+  runner.addHook("onResponse", async (req, reply) => {
+    if (req.routeOptions.url === "/turns/:runId/events") replayStatuses.push(reply.raw.statusCode)
+  })
   runner.addHook("preHandler", async req => {
     if (req.method === "POST" && req.routeOptions.url === "/turns") {
       const turn = req.body as RunnerTurnRequest
       turn.harness.command = "fixture-gateway-direct"
       admissions.push(turn.runId)
+      if (raceAdmission && admissions.length === 1) {
+        const headers = new Headers()
+        for (const [name, value] of Object.entries(req.headers)) {
+          if (typeof value === "string" && name !== "content-length") headers.set(name, value)
+        }
+        const first = await fetch(runnerUrl + "/turns", {
+          method: "POST", headers, body: JSON.stringify(turn), signal: AbortSignal.timeout(10_000),
+        })
+        assert.equal(first.status, 200)
+        racedAdmission = first.text()
+        void racedAdmission.catch(() => {})
+      }
     }
   })
   const runnerUrl = await runner.listen({ host: "127.0.0.1", port: 0 })
@@ -128,7 +147,16 @@ async function fixture(t: TestContext, holdFirstExecution = false) {
     return { session, run }
   }
 
-  return { store, pool, client, admissions, executions, replica, createTurn }
+  return {
+    store, pool, client, admissions, executions, replayStatuses, replica, createTurn,
+    async completeRacedAdmission() {
+      assert.ok(racedAdmission)
+      const output = await racedAdmission
+      assert.doesNotMatch(output, /"type":"complete"/)
+      assert.ok(heldExecution)
+      heldExecution.end('data: {"choices":[{"delta":{"content":"fixture result"}}]}\n\ndata: [DONE]\n\n')
+    },
+  }
 }
 
 async function until<T>(fn: () => Promise<T | undefined>, timeout = 30_000): Promise<T> {
@@ -162,6 +190,26 @@ it("another worker completes a turn after its submitter dies before runner admis
   for (const kind of ["user_message", "assistant_delta", "assistant_message"]) {
     assert.equal(output.filter(event => event.kind === kind).length, 1, kind)
   }
+})
+
+it("recovery reattaches when the original admission arrives between its GET and POST", { skip: !enabled, timeout: 60_000 }, async t => {
+  const { store, admissions, executions, replayStatuses, replica, createTurn, completeRacedAdmission } = await fixture(t, true, true)
+  const a = await replica(true)
+  const { session, run } = await createTurn(a.url)
+  assert.deepEqual(await a.exited, [null, "SIGKILL"])
+  await replica()
+  await until(async () => (await store.listEvents(session.id)).find(event => event.runId === run.id && event.kind === "assistant_delta"))
+  await completeRacedAdmission()
+  const recovered = await until(async () => {
+    const current = await store.getRun(run.id)
+    return current?.finishedAt ? current : undefined
+  })
+  assert.equal(recovered.status, "completed", recovered.error ?? undefined)
+  assert.deepEqual(admissions, [run.id, run.id])
+  assert.deepEqual(replayStatuses, [404, 200])
+  assert.deepEqual(executions, [run.id])
+  const events = (await store.listEvents(session.id)).filter(event => event.runId === run.id)
+  assert.equal(events.filter(event => event.kind === "assistant_message").length, 1)
 })
 
 it("two replicas share turn and interrupt signals in order and stream the committed events", { skip: !enabled, timeout: 45_000 }, async t => {

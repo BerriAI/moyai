@@ -15,6 +15,10 @@ export class TurnStream {
 
   constructor(readonly runId: string, readonly sessionId: string, readonly epoch: number) {}
 
+  get hasActiveListener(): boolean {
+    return this.response !== undefined && !this.response.destroyed && !this.response.writableEnded
+  }
+
   attach(response: ServerResponse, after: number) {
     if (!Number.isSafeInteger(after) || after < this.dropped || after > this.dropped + this.lines.length) {
       throw new StaleWriterError("Runner replay cursor unavailable. Review the workspace before continuing.")

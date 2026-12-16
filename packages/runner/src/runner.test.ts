@@ -2,10 +2,11 @@ import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
 import { chmod, mkdir, mkdtemp, writeFile, readFile, rename, rm, access, symlink } from "node:fs/promises"
+import { createServer, type ServerResponse } from "node:http"
 import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import {
-  DEFAULT_HARNESSES, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER,
+  DEFAULT_HARNESSES, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER, RUNNER_TURN_STREAM_ATTACHED,
   RunnerTurnRequestSchema, type RunnerStreamEvent,
 } from "@moyai/shared"
 import { AcpBridge, gatewayMcpServers, turnMcpServers } from "./acp-bridge.js"
@@ -343,6 +344,56 @@ createInterface({ input: process.stdin }).on("line", line => {
     assert.equal((await app.inject(replay + "0")).statusCode, 404)
     assert.equal((await retry()).statusCode, 409)
     assert.equal((await app.inject({ url: replay + "0", headers })).statusCode, 409)
+  })
+
+  it("does not let a delayed scoped POST displace a reattached turn stream", async t => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-delayed-admission-"))
+    const app = createRunnerApp({ workspaceDir })
+    let holdUpstream!: (response: ServerResponse) => void
+    const upstream = new Promise<ServerResponse>(resolve => { holdUpstream = resolve })
+    let executions = 0
+    const gateway = createServer((_req, res) => {
+      executions++
+      res.writeHead(200, { "content-type": "text/event-stream" })
+      holdUpstream(res)
+    })
+    await new Promise<void>(resolve => gateway.listen(0, "127.0.0.1", resolve))
+    const base = await app.listen({ host: "127.0.0.1", port: 0 })
+    const abort = new AbortController()
+    const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(5_000)])
+    t.after(async () => {
+      abort.abort()
+      gateway.closeAllConnections()
+      await Promise.all([app.close(), new Promise<void>(resolve => gateway.close(() => resolve()))])
+      await rm(workspaceDir, { recursive: true, force: true })
+    })
+    const address = gateway.address()
+    assert.ok(address && typeof address === "object")
+    const { turnAdmissionScope } = await (await fetch(base + "/activity", { signal })).json() as { turnAdmissionScope: string }
+    const headers = { [RUNNER_TURN_SCOPE_HEADER]: turnAdmissionScope }
+    const post = () => fetch(base + "/turns", {
+      method: "POST", signal,
+      headers: { ...headers, "content-type": RUNNER_SCOPED_TURN_CONTENT_TYPE },
+      body: JSON.stringify({
+        sessionId: "session", runId: "run", writerEpoch: 1, prompt: "test", modelId: "model",
+        harness: { ...DEFAULT_HARNESSES[0], command: "fixture-gateway-direct" },
+        gatewayBaseUrl: `http://127.0.0.1:${address.port}`, gatewayApiKey: "",
+        attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session", "x-moyai-run-id": "run", "x-moyai-harness-id": "claude-code" },
+      }),
+    })
+    const original = await post()
+    assert.equal(original.status, 200)
+    const replacement = await fetch(base + "/turns/run/events?sessionId=session&epoch=1&after=0", { headers, signal })
+    assert.equal(replacement.status, 200)
+    await original.text()
+    const delayed = await post()
+    assert.equal(delayed.status, 409)
+    assert.deepEqual(await delayed.json(), { error: "Turn already has an active stream", code: RUNNER_TURN_STREAM_ATTACHED })
+    const output = await upstream
+    output.end('data: {"choices":[{"delta":{"content":"completed output"}}]}\n\ndata: [DONE]\n\n')
+    const events: RunnerStreamEvent[] = (await replacement.text()).trim().split("\n").map(line => JSON.parse(line))
+    assert.deepEqual(events.at(-1), { type: "complete", text: "completed output" })
+    assert.equal(executions, 1)
   })
 
   it("restores tracked env examples from nested repositories without restoring local env files", async t => {

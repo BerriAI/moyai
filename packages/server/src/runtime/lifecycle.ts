@@ -15,6 +15,7 @@ import {
   Mentions,
   RUNNER_SCOPED_TURN_CONTENT_TYPE,
   RUNNER_TURN_SCOPE_HEADER,
+  RUNNER_TURN_STREAM_ATTACHED,
   type Mention,
 } from "@moyai/shared"
 import { selectedSkills } from "../gateway/skills.js"
@@ -751,7 +752,7 @@ export class SessionOrchestrator {
             })
             if (recovery?.submitted) {
               const query = new URLSearchParams({ sessionId, epoch: String(run.writerEpoch), after: String(recovery.cursor) })
-              response = await fetch(`${endpoint}/turns/${run.id}/events?${query}`, {
+              const attachTurn = () => fetch(`${endpoint}/turns/${run.id}/events?${query}`, {
                 headers: injectTraceHeaders({
                   ...headers,
                   ...(admissionScope && { [RUNNER_TURN_SCOPE_HEADER]: admissionScope }),
@@ -759,6 +760,7 @@ export class SessionOrchestrator {
                 redirect: "error",
                 signal,
               })
+              response = await attachTurn()
               // Only the same runner reservation can distinguish a lost admission from a lost journal.
               if (response.status === 404 && recovery.cursor === 0 && admissionScope) {
                 await response.body?.cancel()
@@ -768,6 +770,13 @@ export class SessionOrchestrator {
                 const body = await this.runnerRequest(session, run, blueprint, actor, traceparent, download, secrets)
                 await this.durable!.withSession(sessionId, tx => this.assertTurnOwnership(tx, run.id, recovery))
                 response = await postTurn(body)
+                if (response.status === 409) {
+                  const conflict: unknown = await response.json().catch(() => null)
+                  if (conflict && typeof conflict === "object" && "code" in conflict && conflict.code === RUNNER_TURN_STREAM_ATTACHED) {
+                    await this.durable!.withSession(sessionId, tx => this.assertTurnOwnership(tx, run.id, recovery))
+                    response = await attachTurn()
+                  }
+                }
               }
               // The runner has discarded the cursor or reservation. Never replay it elsewhere.
               if (response.status === 409 || response.status === 415) {
