@@ -267,6 +267,25 @@ interface EventWatchState {
   unsubscribePush?: () => void
 }
 
+interface SessionListWatcher {
+  closed: boolean
+  lastSentJson: string | null
+  receive: (sessions: Session[]) => void
+  onError: (error: unknown) => void
+}
+
+interface SessionListWatchState {
+  userId: string
+  viewers: Set<SessionListWatcher>
+  dirty: boolean
+  reading: boolean
+  closed: boolean
+  pollTimer: NodeJS.Timeout | null
+  needsFallbackPoll: boolean
+  wake: () => void
+  unsubscribePush?: () => void
+}
+
 export class SessionOrchestrator {
   private readonly durable?: PostgresStore
   private readonly box: SecretBox
@@ -275,6 +294,7 @@ export class SessionOrchestrator {
     DEFAULT_HARNESSES.map((h) => [h.id, h]),
   )
   private readonly blueprints = new Map<string, Blueprint>()
+  private readonly sessionWatches = new Map<string, SessionListWatchState>()
   private reaperTimer: NodeJS.Timeout | null = null
   private readonly eventWatches = new Map<string, EventWatchState>()
 
@@ -323,6 +343,146 @@ export class SessionOrchestrator {
     const b = this.blueprints.get(id)
     if (!b) throw new Error(`Unknown blueprint '${id}'`)
     return b
+  }
+
+  // Stream a user's session list across replicas. Multiple browser tabs for the
+  // same user share one watcher and one DB read per notification burst.
+  watchSessions(
+    userId: string,
+    receive: (sessions: Session[]) => void,
+    onError: (error: unknown) => void,
+  ): () => void {
+    const state = this.getSessionWatch(userId)
+    const watcher: SessionListWatcher = { closed: false, lastSentJson: null, receive, onError }
+    state.viewers.add(watcher)
+    state.wake()
+    return () => {
+      if (watcher.closed) return
+      watcher.closed = true
+      state.viewers.delete(watcher)
+      if (!state.viewers.size) this.closeSessionWatch(state)
+    }
+  }
+
+  private getSessionWatch(userId: string): SessionListWatchState {
+    const existing = this.sessionWatches.get(userId)
+    if (existing) return existing
+    let state!: SessionListWatchState
+    const wake = () => { this.wakeSessionWatch(state) }
+    state = {
+      userId,
+      viewers: new Set(),
+      dirty: false,
+      reading: false,
+      closed: false,
+      pollTimer: null,
+      needsFallbackPoll: false,
+      wake,
+    }
+    state.unsubscribePush = this.store.subscribeSessions?.(userId, wake, () => {
+      if (!state.pollTimer) return
+      clearTimeout(state.pollTimer)
+      state.pollTimer = null
+      this.scheduleSessionWatchPoll(state)
+    })
+    state.needsFallbackPoll = Boolean(this.durable || this.store instanceof PostgresStore)
+    this.sessionWatches.set(userId, state)
+    return state
+  }
+
+  private closeSessionWatch(state: SessionListWatchState): void {
+    if (state.closed) return
+    state.closed = true
+    if (state.pollTimer) {
+      clearTimeout(state.pollTimer)
+      state.pollTimer = null
+    }
+    state.unsubscribePush?.()
+    this.sessionWatches.delete(state.userId)
+  }
+
+  private failSessionWatch(state: SessionListWatchState, error: unknown): void {
+    const watchers = [...state.viewers]
+    state.viewers.clear()
+    this.closeSessionWatch(state)
+    for (const watcher of watchers) {
+      watcher.closed = true
+      try {
+        watcher.onError(error)
+      } catch {}
+    }
+  }
+
+  private failSessionWatcher(state: SessionListWatchState, watcher: SessionListWatcher, error: unknown): void {
+    if (watcher.closed) return
+    watcher.closed = true
+    state.viewers.delete(watcher)
+    try {
+      watcher.onError(error)
+    } catch {}
+    if (!state.viewers.size) this.closeSessionWatch(state)
+  }
+
+  private scheduleSessionWatchPoll(state: SessionListWatchState): void {
+    if (state.closed || state.pollTimer || !state.needsFallbackPoll || !state.viewers.size) return
+    const delay = this.store.isEventPushConnected?.() ? 15_000 : 1_000
+    state.pollTimer = setTimeout(() => {
+      state.pollTimer = null
+      state.wake()
+    }, delay)
+    state.pollTimer.unref()
+  }
+
+  private wakeSessionWatch(state: SessionListWatchState): void {
+    if (state.closed) return
+    state.dirty = true
+    if (state.pollTimer) {
+      clearTimeout(state.pollTimer)
+      state.pollTimer = null
+    }
+    if (state.reading) return
+    state.reading = true
+    void this.drainSessionWatch(state)
+  }
+
+  private async drainSessionWatch(state: SessionListWatchState): Promise<void> {
+    try {
+      while (state.dirty && !state.closed && state.viewers.size) {
+        state.dirty = false
+        const sessions = (await this.store.listSessions(state.userId)).map(s => ({ ...s, sandboxEndpoint: null }))
+        if (state.closed || !state.viewers.size) return
+        const json = JSON.stringify(sessions)
+        for (const watcher of [...state.viewers]) {
+          if (watcher.closed || watcher.lastSentJson === json) continue
+          this.deliverSessionsToWatcher(state, watcher, sessions, json)
+        }
+      }
+    } catch (error) {
+      this.failSessionWatch(state, error)
+    } finally {
+      state.reading = false
+      if (state.closed) return
+      if (!state.viewers.size) {
+        this.closeSessionWatch(state)
+        return
+      }
+      this.scheduleSessionWatchPoll(state)
+      if (state.dirty) this.wakeSessionWatch(state)
+    }
+  }
+
+  private deliverSessionsToWatcher(
+    state: SessionListWatchState,
+    watcher: SessionListWatcher,
+    sessions: Session[],
+    json: string,
+  ): void {
+    try {
+      watcher.receive(sessions)
+      watcher.lastSentJson = json
+    } catch (error) {
+      this.failSessionWatcher(state, watcher, error)
+    }
   }
 
   // SSE and chat integrations follow the same committed cursor. A Temporal
