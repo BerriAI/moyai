@@ -192,6 +192,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       ...state,
       ...(sandboxId && { sandboxId }),
       turnAdmissionScope,
+      ...(publicKey && { supportsWorkspacePreparation: true }),
       ...(isRestorePending() ? { needsRestore: true } : {}),
       // A viewer keeps this sandbox alive without blocking the next chat turn.
       ...(computer?.busy && state.canRelease ? { canRelease: false, canStartTurn: true, reason: "The desktop is in use" } : {}),
