@@ -66,6 +66,14 @@ it("runs signed preparation before the agent and versions the result in the boun
   ])
   assert.equal(await readFile(join(root, "setup-home"), "utf8"), process.env.HOME ?? "")
   assert.deepEqual(events((await submit(commands)).body), [{ type: "complete", text: "a" }])
+  const failed = events((await submit([`test ! -e ${workspacePreparationState}`, ": > prepared", "exit 7"])).body)
+  assert.ok(failed.some(event => event.type === "status" && /Workspace preparation failed \(exit code 7\)/.test(event.message)))
+  await assert.rejects(stat(join(root, workspacePreparationState)), { code: "ENOENT" })
+  assert.deepEqual(events((await submit(commands)).body), [
+    { type: "status", message: "Running workspace preparation." },
+    { type: "status", message: "Workspace preparation completed.\nfirst log" },
+    { type: "complete", text: "a" },
+  ])
   const changed = ["printf b >> prepared", 'printf "%s" "$HOME" > setup-home',
     'printf "%s\n" "$HTTPS_PROXY" "$NODE_EXTRA_CA_CERTS" "$QA_BLUEPRINT_ENV" "${TEST_API_KEY-unset}" > setup-env']
   const harnessHome = join(root, "harness-home")
