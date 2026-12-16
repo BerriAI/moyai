@@ -5,7 +5,7 @@ import type { FastifyInstance } from "fastify"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js"
 import { GeneratedImageName, ImageRequestSchema, type RunnerStreamEvent, type RunnerTurnRequest } from "@moyai/shared"
-import { configuredRelay } from "./relay.js"
+import { configuredRelay, configuredServer } from "./relay.js"
 
 type Emit = (event: RunnerStreamEvent) => void
 
@@ -72,7 +72,7 @@ export function registerImages(app: FastifyInstance, workspace: string, serverUr
     begin(req: RunnerTurnRequest, abort: AbortSignal, emit: Emit) {
       const address = app.server.address()
       const credential = req.gatewayImageToken
-      if (!credential || !relay || relay !== req.gatewayBaseUrl || !address || typeof address === "string") return
+      if (!credential || !relay || relay !== configuredServer(req.gatewayBaseUrl) || !address || typeof address === "string") return
       const done = new AbortController()
       const signal = AbortSignal.any([abort, done.signal])
       const token = randomBytes(32).toString("hex")
