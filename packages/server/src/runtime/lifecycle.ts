@@ -1304,27 +1304,31 @@ export class SessionOrchestrator {
     })
   }
 
+  private prepareGitHubContext(session: Session, actor: TurnActor) {
+    const context = withSpan("moyai.github.workspace_context",
+      { "moyai.session_id": session.id, "moyai.user_id": actor.userId },
+      () => this.github.workspaceContext(session.userId))
+    void context.catch(() => {})
+    return context
+  }
+
   private prepareCommands(blueprint: Blueprint): string[] {
     return this.config.blueprintPrepareCommands?.[blueprint.id] ?? blueprint.prepareCommands
   }
 
   private async runnerRequest(
     session: Session, run: Run, blueprint: Blueprint, actor: TurnActor,
-    traceparent: string, restoreUrl: string | null, secrets: string[], admissionScope?: string | null,
+    traceparent: string, restoreUrl: string | null, secrets: string[],
+    githubContext: ReturnType<SessionOrchestrator["prepareGitHubContext"]>, admissionScope?: string | null,
     prepareAdmission?: () => Promise<{ admissionScope?: string | null; restoreUrl: string | null }>,
   ) {
     const { sessionId } = run
     const { userId, teamId, interactive } = actor
-    // Both promises are attached to a single Promise.all immediately so neither can
-    // float unhandled if the other rejects first. GitHub context overlaps with the
-    // DB reads in turnContext, shaving ~500–900 ms on warm turns.
     const [{ history, mentions, before, source }, repositories] = await Promise.all([
       withSpan("moyai.sandbox.turn_context",
         { "moyai.session_id": sessionId, "moyai.run_id": run.id },
         () => this.turnContext(run)),
-      withPreSubmitSpan("build_request.github_context", () => withSpan("moyai.github.workspace_context",
-        { "moyai.session_id": sessionId, "moyai.user_id": userId },
-        () => this.github.workspaceContext(session.userId))),
+      withPreSubmitSpan("build_request.github_context", () => githubContext),
     ])
     const steeringKey = source && !session.botId ? this.steeringKey(session, run.id) : undefined
     if (steeringKey) secrets.push(steeringKey)
@@ -1370,7 +1374,7 @@ export class SessionOrchestrator {
       const payload = workspacePreparationPayload({ sessionId, runId: run.id, writerEpoch: session.writerEpoch }, admissionScope, commands, expiresAt)
       workspacePreparation = { commands, expiresAt, signature: sign(null, payload, this.preparationKey).toString("base64url") }
     }
-    secrets.push(repositories.env.GH_TOKEN ?? "", ...(repositories.scopedSecrets ?? []), access.gatewayApiKey)
+    secrets.push(access.gatewayApiKey)
     if (access.gatewayMcpToken) secrets.push(access.gatewayMcpToken)
     if (access.gatewayImageToken) secrets.push(access.gatewayImageToken)
     if (access.skills) secrets.push(access.skills.token)
@@ -1384,6 +1388,8 @@ export class SessionOrchestrator {
     if (hindsight) secrets.push(hindsight.token)
     const testServices = this.testServiceEnv(blueprint.id, bot, session.userId)
     if (testServices?.MOYAI_TEST_DATABASE_URL) secrets.push(testServices.MOYAI_TEST_DATABASE_URL)
+    const { env: githubEnv, scopedSecrets } = repositories.credentialsForRunner ? await repositories.credentialsForRunner() : repositories
+    secrets.push(githubEnv.GH_TOKEN ?? "", ...(scopedSecrets ?? []))
     const body = JSON.stringify({
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
       workspacePreparation,
@@ -1401,7 +1407,7 @@ export class SessionOrchestrator {
       gatewayMcpToken: access.gatewayMcpToken, skills: access.skills, attribution, restoreUrl,
       workspaceFiles: { ...handoff.workspaceFiles, ...repositories.workspaceFiles },
       env: {
-        ...blueprint.env, ...repositories.env,
+        ...blueprint.env, ...githubEnv,
         ...(!this.gateway.login && this.config.anthropicApiKey ? { ANTHROPIC_API_KEY: this.config.anthropicApiKey } : {}),
         ...testServices,
       },
@@ -1542,6 +1548,8 @@ export class SessionOrchestrator {
         if (!current) return
         const blueprint = this.getBlueprint(current.blueprintId)
         if (this.gateway.login && current.userId !== actor.userId) throw new Error("Session owner mismatch")
+        recovery?.signal.throwIfAborted()
+        const githubContext = !submitted ? this.prepareGitHubContext(current, actor) : undefined
         const openSandbox = Boolean(this.config.openSandboxDomain)
         const checkAdmission = !submitted && Boolean(recovery || openSandbox)
         let workspace: Awaited<ReturnType<SessionOrchestrator["bindWorkspace"]>>
@@ -1613,7 +1621,7 @@ export class SessionOrchestrator {
           if (activity) admissionScope = activity.turnAdmissionScope
           const effectiveRestoreUrl = await restoreForActivity(activity)
           const request = await withPreSubmitSpan("build_request",
-            () => this.runnerRequest(session, run, blueprint, actor, traceparent, effectiveRestoreUrl, secrets, admissionScope,
+            () => this.runnerRequest(session, run, blueprint, actor, traceparent, effectiveRestoreUrl, secrets, githubContext!, admissionScope,
               activity ? undefined : async () => {
                 const preparationActivity = await withPreSubmitSpan("activity_probe", () => this.sandboxes.checkActivity(endpoint, headers))
                 return { admissionScope: preparationActivity.turnAdmissionScope, restoreUrl: await restoreForActivity(preparationActivity) }
@@ -1663,11 +1671,12 @@ export class SessionOrchestrator {
               // Only the same runner reservation can distinguish a lost admission from a lost journal.
               if (response.status === 404 && recovery.cursor === 0 && admissionScope) {
                 await response.body?.cancel()
+                await this.durable!.withSession(sessionId, tx => this.assertTurnOwnership(tx, run.id, recovery))
                 const download = recovery.restore && session.latestCheckpointKey
                   ? await this.storage.getDownloadUrl(session.latestCheckpointKey)
                   : null
                 const { body } = await withPreSubmitSpan("build_request",
-                  () => this.runnerRequest(session, run, blueprint, actor, traceparent, download, secrets, admissionScope))
+                  () => this.runnerRequest(session, run, blueprint, actor, traceparent, download, secrets, this.prepareGitHubContext(session, actor), admissionScope))
                 await this.durable!.withSession(sessionId, tx => this.assertTurnOwnership(tx, run.id, recovery))
                 response = await postTurn(body)
               }
