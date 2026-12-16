@@ -157,7 +157,8 @@ export class WorkspaceMessages {
   }
 
   private async accountActive(account: LinkedAccount) {
-    return !this.isActive || this.isActive(account.directoryId ?? account.userId)
+    if (this.isActive && !(await this.isActive(account.directoryId ?? account.userId))) return false
+    return !this.login || !account.revision || this.login.hasActiveGrant(account.userId, account.revision)
   }
 
   async issueProfileLink(installation: string, sender: string, expiresAt: number) {

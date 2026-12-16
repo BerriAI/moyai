@@ -500,13 +500,17 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
   const workspace = new SlackWorkspace(
     store, devConfig, {
       createSession: sessions.createSession.bind(sessions), startTurn, watchEvents: sessions.watchEvents.bind(sessions),
-    }, undefined,
+    }, {
+      account: async userId => ({ user: { id: userId, email: "dev@example.test", name: "Dev", role: "member", teamId: "team-default" }, revision }),
+      hasActiveGrant: async (_userId, expected) => expected === revision,
+    },
     async () => ({ workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Moyai" }),
     async () => ({ botToken: "oauth-bot-token" }),
     undefined, undefined, undefined, undefined,
     async () => active,
   )
   let active = true
+  let revision = "password:0:team-default"
   const calls = t.mock.method(WebClient.prototype, "apiCall", async (_method: string, _body?: Record<string, unknown>) => ({ ok: true }))
   const app = Fastify()
   const unauthenticated = Fastify()
@@ -576,6 +580,10 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
     await offer("U2", "1700.300", "1700.300")
     assert.equal(starts.length, 1)
     active = true
+
+    revision = "password:1:team-default"
+    await offer("U2", "1700.400", "1700.400")
+    assert.equal(starts.length, 1)
 
     const next = await offer("U3")
     await offer("U4", "1700.200", "1700.200")
