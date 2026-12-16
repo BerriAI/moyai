@@ -52,7 +52,8 @@ export class Display {
         // Codex requires its helper binaries to live outside its temporary directory.
         env.TMPDIR = join(display.dir, "tmp")
         await mkdir(env.TMPDIR)
-        display.terminal = await display.launch("xterm", [
+        display.terminal = await display.launch("python3", [
+          "-I", "/usr/local/lib/moyai-terminal.py",
           "-geometry", "120x36", "-fa", "Liberation Mono", "-fs", "12",
           "-bg", "black", "-fg", "white", "-xrm", "XTerm*VT100.translations: #override Ctrl <Key>v: insert-selection(CLIPBOARD)",
           "-e", "/usr/local/bin/" + subscription.command,
@@ -137,6 +138,12 @@ export class Display {
   }
 
   async close() {
+    // Let the supervisor reap the CLI and its browser before removing HOME.
+    if (this.terminal && this.terminal.exitCode === null && !this.terminal.signalCode) {
+      const stopped = once(this.terminal, "close")
+      this.terminal.kill("SIGTERM")
+      await stopped
+    }
     await this.ocu?.close().catch(() => {})
     await this.browser?.close().catch(() => {})
     await Promise.all([...this.children].map(async child => {

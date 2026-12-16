@@ -28,6 +28,31 @@ async function eventually(read, condition) {
   assert.fail("Desktop state did not converge")
 }
 
+it("reaps a detached sign-in browser before deleting the terminal home", async t => {
+  // Replace only the interactive CLI so the offline test reaches Chromium.
+  const launch = Display.prototype.launch
+  t.mock.method(Display.prototype, "launch", function (name, args, cwd) {
+    if (args.at(-1) === "/usr/local/bin/claude") {
+      args = [...args.slice(0, -1), "sh", "-c",
+        'setsid "$BROWSER" --no-first-run --disable-dev-shm-usage about:blank & echo $! > "$HOME/browser.pid"; wait']
+    }
+    return launch.call(this, name, args, cwd)
+  })
+  const display = await Display.start({ command: "claude", workspace: "/workspace" })
+  let pid
+  try {
+    await eventually(() => display.run("xdotool", "search", "--onlyvisible", "--class", "chromium")
+      .catch(() => ""), Boolean)
+    pid = Number(await readFile(join(display.dir, "browser.pid"), "utf8"))
+    assert.ok(pid > 1)
+    process.kill(pid, 0)
+  } finally {
+    await display.close()
+  }
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" })
+  await assert.rejects(readdir(display.dir), { code: "ENOENT" })
+})
+
 it("publishes footage if the recorder exits before reporting readiness", async t => {
   const display = await Display.start()
   t.after(() => display.close())

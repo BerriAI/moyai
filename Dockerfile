@@ -51,6 +51,7 @@ RUN mkdir -p /etc/chromium/policies/managed && printf '%s\n' \
 
 WORKDIR /app
 RUN mkdir -p /workspace && chown 1000:1000 /workspace
+COPY packages/runner/src/computer/terminal.py /usr/local/lib/moyai-terminal.py
 ENV NODE_ENV=production MOYAI_STATIC_DIR=/app/packages/web/dist MOYAI_COMPUTER_ENABLED=true
 COPY --from=prod-deps /app/package.json /app/package-lock.json ./
 COPY --from=prod-deps /app/packages/shared/package.json ./packages/shared/
