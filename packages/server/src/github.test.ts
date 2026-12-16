@@ -393,7 +393,11 @@ describe("self-service GitHub access", () => {
         releaseTail()
         const result = await context
         assert.equal(JSON.parse(result.workspaceFiles[".moyai/repositories.json"]!).repositories.length, denied ? 0 : 201)
-        assert.deepEqual(result.env, { GH_TOKEN: denied ? "" : refreshedToken, GITHUB_TOKEN: denied ? "" : refreshedToken })
+        assert.deepEqual(result.env, {
+          GH_TOKEN: denied ? "" : refreshedToken,
+          GITHUB_TOKEN: denied ? "" : refreshedToken,
+          ...(denied ? {} : { MOYAI_GIT_COMMITTER: JSON.stringify({ name: "octocat", email: "583231+octocat@users.noreply.github.com" }) }),
+        })
         if (denied) {
           assert.equal(result.promptPrefix, "")
           assert.equal(result.scopedSecrets, undefined)

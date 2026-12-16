@@ -78,7 +78,9 @@ for (const rejectCatalog of [false, true]) {
       status: () => ({ provider: "opensandbox", profile: "portable", warmAvailable: 0, boundActive: 0, totalCapacity: 1 }),
       close: async () => {},
     }
-    const sessions = new SessionOrchestrator(config, store, sandboxes, {} as never, new LiteLLMGateway(config), github)
+    const gateway = new LiteLLMGateway(config)
+    t.mock.method(gateway, "directModelMetadata", async () => undefined)
+    const sessions = new SessionOrchestrator(config, store, sandboxes, {} as never, gateway, github)
     const session = await sessions.createSession({ userId })
     t.after(async () => {
       const cleanup = new PostgresStore(databaseUrl!)
