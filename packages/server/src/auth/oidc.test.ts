@@ -1,11 +1,14 @@
 import assert from "node:assert/strict"
 import { createHash, generateKeyPairSync, sign, type KeyObject } from "node:crypto"
 import { describe, it } from "node:test"
+import { context, SpanStatusCode, trace } from "@opentelemetry/api"
+import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { loadConfig, type AppConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { createServer } from "../index.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { SignInRequired } from "../gateway/login.js"
+import { mcpTimingContext } from "../gateway/mcp-timing.js"
 import { SecretBox, WorkspaceMessages } from "../workspace/messages.js"
 import { AccountLogin } from "./account-login.js"
 import { OidcLogin, type OidcOptions } from "./oidc.js"
@@ -424,6 +427,64 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     // Advance again -> changed team claim in refreshed ID token invalidates the grant.
     now += 550_000
     await assert.rejects(gateway.listModels(user.id), SignInRequired)
+  })
+
+  it("times OIDC grant renewal and reload when AccountLogin forwards an MCP request", async (t) => {
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => {
+      context.disable()
+      trace.disable()
+      await provider.shutdown()
+    })
+    const store = new MemoryStore()
+    const oidc = new OidcLogin(oidcWithGatewayConfig, store)
+    const login = new AccountLogin(accountsConfig, store, {
+      startPath: oidc.startPath, callbackPath: oidc.callbackPath, current: async () => oidc,
+    })
+    const key = makeKeyPair("ES256", "mcp-oidc")
+    let now = Date.now()
+    let nonce = ""
+    let renewals = 0
+    t.mock.method(Date, "now", () => now)
+    t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+      if (url === `${idpIssuer}/.well-known/openid-configuration`) return Response.json(discoveryDoc())
+      if (url === `${idpIssuer}/oauth2/jwks`) return Response.json({ keys: [key.jwk] })
+      if (url === `${idpIssuer}/oauth2/token`) {
+        const renewal = (init?.body as URLSearchParams).get("grant_type") === "refresh_token"
+        if (renewal) renewals++
+        return Response.json({
+          id_token: signJwt(key, baseClaims(nonce, Math.floor(now / 1000))),
+          refresh_token: "test-refresh", expires_in: 600,
+        })
+      }
+      assert.equal(url, `${gatewayUrl}/mcp`)
+      return new Response(null, { status: 204 })
+    })
+    const flow = await oidc.begin()
+    const params = new URL(flow.url).searchParams
+    nonce = params.get("nonce")!
+    const cookie = await oidc.finish(flow.flow, params.get("state"), "auth-code")
+    const user = await oidc.identify(cookie)
+    now += 550_000
+    const parent = provider.getTracer("oidc.test").startSpan("moyai.gateway.mcp_request")
+    const scoped = mcpTimingContext(trace.setSpan(context.active(), parent))
+    try {
+      const response = await context.with(scoped, () => login.request(user.id, "/mcp", { method: "POST" }))
+      assert.equal(response.status, 204)
+    } finally {
+      parent.end()
+    }
+    assert.equal(renewals, 1)
+    const grantSpans = exporter.getFinishedSpans().filter(span => span.name === "moyai.gateway.mcp_grant")
+    assert.equal(grantSpans.length, 2)
+    for (const span of grantSpans) {
+      assert.equal(span.parentSpanId, parent.spanContext().spanId)
+      assert.equal(span.status.code, SpanStatusCode.OK)
+      assert.deepEqual(span.attributes, {})
+      assert.deepEqual(span.events, [])
+    }
   })
 
   it("wires OIDC start, callback, session isolation, relay, and logout revocation in createServer()", async (t) => {

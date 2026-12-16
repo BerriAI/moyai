@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { once } from "node:events"
 import { Readable } from "node:stream"
 import { after, before, describe, it, type TestContext } from "node:test"
-import { trace } from "@opentelemetry/api"
+import { SpanStatusCode, trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
@@ -478,5 +478,26 @@ describe("gateway-relay SSE stream timing", () => {
       assert.ok(span)
       assert.deepEqual(span.attributes, { "moyai.gateway.outcome": "empty" })
     }
+  })
+
+  it("distinguishes enforcing the MCP error body limit from upstream cancellation", async (t) => {
+    let cancelled = false
+    const response = await requestMcp(t, () => new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(4097).fill(120))
+      },
+      cancel() {
+        cancelled = true
+      },
+    }), { status: 502 }))
+    assert.equal(response.statusCode, 502)
+    assert.deepEqual(response.json(), { error: "LiteLLM could not complete this MCP request." })
+    assert.equal(cancelled, true)
+    const spans = exporter.getFinishedSpans()
+    const firstByte = spans.find(span => span.name === "moyai.gateway.mcp_upstream_first_byte")
+    assert.equal(firstByte?.attributes["moyai.gateway.outcome"], "first_byte")
+    const complete = spans.find(span => span.name === "moyai.gateway.mcp_upstream_complete")
+    assert.equal(complete?.attributes["moyai.gateway.outcome"], "truncated")
+    assert.equal(complete?.status.code, SpanStatusCode.OK)
   })
 })

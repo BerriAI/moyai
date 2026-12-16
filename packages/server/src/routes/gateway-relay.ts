@@ -23,7 +23,7 @@ const skillsPath = "/v1/skills"
 const MAX_UPSTREAM_ERROR_BYTES = 4096
 const MAX_ERROR_MESSAGE_CHARS = 300
 
-async function readBoundedText(body: ReadableStream<Uint8Array> | null, limit: number): Promise<string> {
+async function readBoundedText(body: ReadableStream<Uint8Array> | null, limit: number, onLimit?: () => void): Promise<string> {
   if (!body) return ""
   const reader = body.getReader()
   const chunks: Uint8Array[] = []
@@ -39,6 +39,7 @@ async function readBoundedText(body: ReadableStream<Uint8Array> | null, limit: n
   } catch {
     // Ignore read errors on upstream error bodies.
   } finally {
+    if (total >= limit) onLimit?.()
     await reader.cancel().catch(() => {})
   }
   return Buffer.concat(chunks).toString("utf8")
@@ -309,7 +310,8 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
           if (!responseBody) upstream?.end("empty")
           relaySpan.setAttribute("http.response.status_code", response.status)
           if (!response.ok || (!mcp && !responseBody)) {
-            const rawError = response.ok ? "" : await readBoundedText(responseBody, MAX_UPSTREAM_ERROR_BYTES)
+            const rawError = response.ok ? "" : await readBoundedText(responseBody, MAX_UPSTREAM_ERROR_BYTES,
+              () => upstream?.end("truncated"))
             if (response.ok) await responseBody?.cancel()
             const kind = mcp ? "MCP" : "model"
             const status = response.ok ? 502 : response.status
