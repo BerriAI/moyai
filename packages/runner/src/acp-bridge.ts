@@ -10,18 +10,28 @@ import {
   client, methods, ndJsonStream, PROTOCOL_VERSION,
   type AgentCapabilities, type ClientConnection, type McpServer, type SessionConfigOption,
   type InitializeResponse, type NewSessionResponse, type PromptResponse, type RequestPermissionRequest, type RequestPermissionResponse,
-  type SessionNotification, type ToolCall, type ToolCallUpdate,
+  type SessionNotification, type SystemPrompt, type ToolCall, type ToolCallUpdate,
 } from "@agentclientprotocol/sdk/unstable"
 import {
   DEFAULT_HARNESSES, joinTextSegments, PLAN_LIMITS, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
   type PlanEntry, type RunnerStreamEvent, type RunnerTurnRequest, type ToolActivityDetails,
 } from "@moyai/shared"
 import { computerToolName } from "./computer/events.js"
+import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
 import { AcpRelay, type AcpRelaySession } from "./acp-relay.js"
 import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, withGitHubCredentials, withoutGitHubCredentials } from "./github-credentials.js"
 import { getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
 import type { InputImage } from "./attachments.js"
 import type { TurnSteering } from "./steering.js"
+
+const PRODUCT_SYSTEM_PROMPT: SystemPrompt = {
+  mode: "append",
+  content: [{ type: "text", text: MOYAI_PRODUCT_PROMPT }],
+}
+
+function productSystemPromptField(capabilities: AgentCapabilities | undefined): { systemPrompt?: SystemPrompt } {
+  return capabilities?.sessionCapabilities?.systemPrompt ? { systemPrompt: PRODUCT_SYSTEM_PROMPT } : {}
+}
 
 const REUSABLE_HARNESS_COMMANDS = new Set(["claude-agent-acp", "claude-code-acp", "codex-acp"])
 const ACP_HEALTH_TIMEOUT_MS = 750
@@ -512,7 +522,7 @@ function prewarmEnvironmentMismatch(prepared: NodeJS.ProcessEnv, expected: NodeJ
 }
 
 const PREWARM_MODELS = new Map([
-  ["claude-code", "anthropic/claude-sonnet-4-6"],
+  ["claude-code", "anthropic/claude-fable-5"],
   ["codex", "gpt-5.4"],
   ["hermes", "gpt-5.4"],
 ])
@@ -778,7 +788,9 @@ export class AcpBridge {
         if (harness.command === "codex-acp" && entry.initialized?.agentCapabilities?.providers) {
           await configureCodexProvider(entry.connection.agent, entry.relay!.gatewayUrl, "<RUNNER_RELAY>")
         }
-        return entry.connection.agent.request<NewSessionResponse>(methods.agent.session.new, { cwd, mcpServers: [] })
+        return entry.connection.agent.request<NewSessionResponse>(methods.agent.session.new, {
+          cwd, mcpServers: [], ...productSystemPromptField(entry.initialized?.agentCapabilities),
+        })
       }
       entry.preparedSession = await prepareSession().catch(() => undefined)
       setup.throwIfAborted()
@@ -1413,7 +1425,10 @@ export class AcpBridge {
                   }
                 }
                 const mcpServers = !caps.mcpCapabilities?.http ? [] : entry.relay?.localMcp(upstreamMcp) ?? upstreamMcp
-                const setup = { cwd, mcpServers }
+                const setup = {
+                  cwd, mcpServers,
+                  ...productSystemPromptField(caps),
+                }
                 let options: SessionConfigOption[] | null | undefined
                 let resumedSession = Boolean(sessionId)
                 const createNewSession = async () => {
@@ -1528,6 +1543,7 @@ export class AcpBridge {
                   signal.throwIfAborted()
                   promptSent = streamingPrompt = true
                   const prompt = [
+                    entry.capabilities?.sessionCapabilities?.systemPrompt ? null : MOYAI_PRODUCT_PROMPT,
                     req.workspaceInstructions,
                     req.skillServer && entry.capabilities?.mcpCapabilities?.http ? req.skillServer.instructions : null,
                     cwd !== workspaceRoot ? [
@@ -1677,7 +1693,7 @@ export class AcpBridge {
 
     const handoffContext = req.workspaceFiles?.[".moyai/handoff-context.md"]
     const systemPrompt = [
-      `You are running inside a Moyai sandbox using the ${req.harness.name} harness.`,
+      MOYAI_PRODUCT_PROMPT,
       req.workspaceInstructions,
       handoffContext ? `Prior session handoff context:\n${handoffContext}` : null,
     ].filter(Boolean).join("\n\n")
