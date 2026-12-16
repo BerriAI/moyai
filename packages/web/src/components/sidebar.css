@@ -22,17 +22,18 @@
   flex: none; min-width: 0; width: clamp(218px, 18vw, 272px);
   padding: 14px 11px; gap: 5px; background: var(--ui-subtle);
 }
-.sidebar-pane header { display: flex; align-items: center; justify-content: space-between; padding: 0 0 0 10px; min-height: var(--ui-control-height); margin-bottom: 10px; }
+.sidebar-pane header { display: flex; align-items: center; justify-content: space-between; padding: 0 0 0 10px; min-height: var(--ui-control-height); margin-bottom: 10px; gap: 8px; }
 .sidebar-pane h2 { font-size: 15px; font-weight: 570; }
-.sidebar-link, .sidebar-session-link, .sidebar-session { display: flex; align-items: center; min-width: 0; border-radius: var(--ui-radius); }
-.sidebar-link, .sidebar-session-link {
+.sidebar-link, .sidebar-session-link, .sidebar-session, .sidebar-pane-action { display: flex; align-items: center; min-width: 0; border-radius: var(--ui-radius); }
+.sidebar-link, .sidebar-session-link, .sidebar-pane-action {
   width: 100%; gap: 10px; min-height: var(--ui-control-height); padding: 0 10px;
   text-align: left; font-weight: 450; flex-shrink: 0;
 }
-.sidebar-link:hover, .sidebar-session:hover { background: var(--ui-hover); }
-.sidebar-link[aria-current], .sidebar-session:has([aria-current]) { background: var(--ui-selection); font-weight: 510; }
-.sidebar-link[aria-current] svg { color: var(--ui-accent); }
+.sidebar-link:hover, .sidebar-session:hover, .sidebar-pane-action:hover { background: var(--ui-hover); }
+.sidebar-link[aria-current], .sidebar-session:has([aria-current]), .sidebar-pane-action[aria-current] { background: var(--ui-selection); font-weight: 510; }
+.sidebar-link[aria-current] svg, .sidebar-pane-action[aria-current] svg { color: var(--ui-accent); }
 .sidebar :is(button, input):focus-visible { outline-offset: -2px; }
+.recent-sessions header { padding-left: 0; }
 .sidebar-search { cursor: text; color: var(--ui-muted); }
 .sidebar-search input { width: 100%; min-width: 0; height: var(--ui-control-height); padding: 0; background: none; outline: 0; }
 .sidebar-search input::placeholder { color: inherit; }
