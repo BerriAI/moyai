@@ -116,11 +116,34 @@ createInterface({ input: process.stdin }).on("line", async line => {
       const toolCallId = "denied-pr"
       const decisionReason = "Deception or Mistreatment of Humans " + process.env.ACP_TEST_SECRET + " " + "é".repeat(8192)
       const update = value => send({ method: "session/update", params: { sessionId: params.sessionId, update: { toolCallId, ...value } } })
-      update({ sessionUpdate: "tool_call", title: toolName, kind: "other", status: "pending", rawInput: { path: "repositories/BerriAI/moyai" } })
+      update({ sessionUpdate: "tool_call", name: toolName, title: toolName, kind: "other", status: "pending", rawInput: { path: "repositories/BerriAI/moyai" }, _meta: { claudeCode: { toolName } } })
       update({
         sessionUpdate: "tool_call_update", status: "failed",
         content: [{ type: "content", content: { type: "text", text: "Permission denied: " + decisionReason } }],
-        _meta: { claudeCode: { toolName, toolResponse: { decisionReasonType: "classifier", decisionReason } } },
+        _meta: { claudeCode: { toolResponse: { decisionReasonType: "classifier", decisionReason, message: "The auto-mode classifier blocked this tool call." } } },
+      })
+      update({
+        sessionUpdate: "tool_call_update", status: "failed",
+        content: [{ type: "content", content: { type: "text", text: "The auto-mode classifier blocked this tool call." } }],
+        _meta: { claudeCode: { nonExecutionKind: "automode-blocked" } },
+      })
+    }
+    if (text === "permission-refusal") {
+      const update = value => send({ method: "session/update", params: { sessionId: params.sessionId, update: value } })
+      update({ sessionUpdate: "tool_call", toolCallId: "refused-pr", name: "mcp__moyai__open_pull_request", title: "mcp__moyai__open_pull_request", kind: "other", status: "pending", rawInput: { path: "repositories/BerriAI/moyai" } })
+      update({
+        sessionUpdate: "tool_call_update", toolCallId: "refused-pr", status: "failed",
+        content: [{ type: "content", content: { type: "text", text: "The auto-mode classifier blocked this tool call." } }],
+        _meta: { claudeCode: { nonExecutionKind: "automode-blocked" } },
+      })
+      update({ sessionUpdate: "tool_call", toolCallId: "failed-command", name: "Bash", title: "Bash", kind: "execute", status: "pending" })
+      update({ sessionUpdate: "tool_call_update", toolCallId: "failed-command",
+        _meta: { terminal_output_delta: { terminal_id: "failed-command", data: "Earlier command output" } },
+      })
+      update({
+        sessionUpdate: "tool_call_update", toolCallId: "failed-command", status: "failed",
+        content: [{ type: "content", content: { type: "text", text: "Permission denied: opening file" } }],
+        _meta: { claudeCode: { toolResponse: { exitCode: 1 } } },
       })
     }
     if (text === "gateway-error") {
@@ -971,6 +994,21 @@ describe("ACP process reuse", () => {
     assert.ok(output.endsWith("[… truncated]"))
     assert.ok(Buffer.byteLength(output) <= TOOL_ACTIVITY_LIMITS.output)
     assert.ok(!JSON.stringify(events).includes(secret))
+    assert.deepEqual(events.flatMap(e => e.type === "tool_result" && e.callId === "denied-pr" && e.details?.output ? [e.details.output] : []), [output])
+  })
+
+  it("surfaces a Claude Code non-execution refusal without replacing ordinary command output", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const events: RunnerStreamEvent[] = []
+    await bridge.runTurn({ ...request(), prompt: "permission-refusal" }, root, new AbortController().signal, event => events.push(event))
+    const refusal = events.find(e => e.type === "tool_result" && e.callId === "refused-pr")
+    const command = events.find(e => e.type === "tool_result" && e.callId === "failed-command")
+    assert.ok(refusal?.type === "tool_result" && refusal.isError)
+    assert.equal(refusal.details?.output, "The auto-mode classifier blocked this tool call.")
+    assert.ok(command?.type === "tool_result" && command.isError)
+    assert.equal(command.details?.output, "Earlier command output")
+    assert.ok(!events.some(e => e.type === "approval_request"))
   })
 
   it("streams redacted agent_thought_chunk and plan updates", async t => {

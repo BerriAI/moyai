@@ -215,14 +215,22 @@ function terminalText(update: ToolCall | ToolCallUpdate, key: "terminal_output" 
 }
 
 function claudePermissionDenial(update: ToolCall | ToolCallUpdate) {
-  if (update.status !== "failed" || !field(update._meta?.claudeCode, "toolResponse") || !Array.isArray(update.content)) return
-  for (const block of update.content.slice(0, MAX_TOOL_CONTENT_BLOCKS)) {
+  if (update.status !== "failed") return
+  const meta = update._meta?.claudeCode
+  const response = field(meta, "toolResponse")
+  const kind = textField(meta, "nonExecutionKind")
+  if (!textField(response, "decisionReasonType") && !textField(response, "decisionReason")
+      && kind !== "permission-rule" && kind !== "user-rejected" && !kind?.startsWith("automode-")) return
+  const blocks = Array.isArray(update.content) ? update.content : []
+  for (const block of blocks.slice(0, MAX_TOOL_CONTENT_BLOCKS)) {
     if (block?.type !== "content" || block.content?.type !== "text") continue
     const text = block.content.text
-    if (typeof text === "string" && text.startsWith("Permission denied: ")) {
+    if (typeof text === "string" && text.trim()) {
       return activityText(text, TOOL_ACTIVITY_LIMITS.output)
     }
   }
+  const reason = textField(response, "decisionReason") ?? textField(response, "message") ?? textField(meta, "userFeedback")
+  if (reason) return activityText(reason, TOOL_ACTIVITY_LIMITS.output)
 }
 
 const provisionalEdits = new WeakSet<ToolActivityDetails>()
@@ -1332,7 +1340,8 @@ export class AcpBridge {
                 tool.span.setStatus({ code: isError ? SpanStatusCode.ERROR : SpanStatusCode.OK })
                 tool.span.end()
               }
-              const denial = req.harness.id === "claude-code" ? claudePermissionDenial(update) : undefined
+              const denial = req.harness.id === "claude-code" && tool && !tool.computer && !tool.details?.output
+                ? claudePermissionDenial(update) : undefined
               const details = denial ? { ...tool?.details, output: denial } : tool?.details
               emit({ type: "tool_result", callId, output: "", details, isError })
             }),
