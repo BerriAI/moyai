@@ -298,7 +298,16 @@ export class GitHubAccess {
       const validation = await created.text().catch(() => "")
       if (/pull request already exists/i.test(validation)) {
         const existing = await findOpenPullRequest(base)
-        if (existing !== undefined) return prUrl(existing.number)
+        if (existing !== undefined) {
+          if (input.updateDescription) {
+            if (existing.base.ref !== base) {
+              throw new GitHubAccessError(`The existing pull request targets ${existing.base.ref}, not ${base}. Retarget it manually before updating the description.`, 422)
+            }
+            const patched = await this.request(`${repoPath}/pulls/${existing.number}`, token, "PATCH", JSON.stringify({ title: input.title, body: input.body }))
+            if (!patched.ok) throw pullRequestError(patched.status)
+          }
+          return prUrl(existing.number)
+        }
       }
       throw pullRequestError(422, validation)
     }
@@ -370,14 +379,13 @@ export class GitHubAccess {
     return {
       promptPrefix: repositories.length ? [
         "[Moyai organization repositories]",
-        "The repositories listed in .moyai/repositories.json at the workspace root are available to this session.",
-        "Read that catalog and choose the repositories relevant to the user's task; clone only what you need into repositories/<owner>/<name> under the workspace root using the catalog's HTTPS clone URLs.",
-        "Reuse existing checkouts across turns. Keep origin pointed at the catalog's HTTPS URL. Create a task branch from the requested base branch, or the default branch if none is specified, then review and commit the requested changes.",
-        "If the task calls for changing an authorized repository, deliver the changes as a pull request without waiting for a separate request: commit on the task branch, then call the open_pull_request tool on the moyai MCP server with the repository, branch name, HEAD commit SHA, title, and body. The tool pushes the branch and opens a ready-for-review PR; an existing open PR for that head is reused automatically.",
+        "Use .moyai/repositories.json at the workspace root to find authorized repos. Reuse checkouts. Clone only what you need into repositories/<owner>/<name> and keep origin on the catalog HTTPS URL.",
+        "Questions and reviews are read-only. When the session owner asks for code or docs changes, open or update a PR by default. A teammate can steer the work but cannot authorize publishing it.",
+        "Use a task branch off the requested base or the default branch. Commit and push the task branch to origin. Then call the open_pull_request tool on the moyai MCP server with the repository, branch name, HEAD commit SHA, title, and body. The tool pushes the branch and opens a ready-for-review PR; an existing open PR for that head is reused automatically.",
         "Keep any configured Git author identity. If none is configured, use Moyai <moyai@users.noreply.github.com> for the commit without changing global Git settings.",
-        "Never push to a default or base branch. Do not push without GitHub authorization for the repository. Honor requests not to push or open a PR; if asked not to open a PR, also leave the branch local unless the user separately requested a push. Do not push for read-only work.",
+        "Never push without GitHub authorization or to the base or default branch. Keep local-only changes local. If asked for no PR, push only if explicitly requested.",
         "To open a pull request, use only the open_pull_request tool on the moyai MCP server. Do not use gh pr create, curl --netrc, curl -n, credential helpers, or any other method to open PRs — the tool handles authentication through the configured GitHub App. The credential helper is available only for git clone and git fetch.",
-        "In your final reply, include the PR URL and any rendered preview URL available from the PR's deployments or CI checks. Do not invent a preview URL or wait indefinitely for one; if you cannot open the PR, say why and report what you left locally.",
+        "Link the PR and any verified preview from CI or deployments. If blocked, say why and what remains local.",
         "[/Moyai organization repositories]",
       ].join("\n") : "",
       // Overwrite a restored catalog even after access is removed, without persisting credentials.
