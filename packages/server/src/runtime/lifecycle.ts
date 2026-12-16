@@ -777,6 +777,21 @@ export class SessionOrchestrator {
     })
   }
 
+  async failClosedWorkflowTurn(command: SessionCommand, status: string) {
+    if (!this.durable) return
+    const running = await this.durable.withSession(command.sessionId, async (tx, session) => {
+      if (!await tx.hasCommand(command)) return
+      const run = await tx.getRun(command.runId)
+      if (!run || run.finishedAt || run.sessionId !== session.id) return
+      const preserveSessionStatus = await tx.hasOtherUnfinishedRun(session.id, run.id)
+      await this.finishRun(tx, run, "failed", `The session workflow ended (${status}) before the turn finished.`, {
+        preserveSessionStatus,
+      })
+      if (run.status !== "queued") return session
+    })
+    if (running) await this.interruptRunner(running, command.runId)
+  }
+
   private async interruptRunner(session: Session, runId: string): Promise<void> {
     if (!session.sandboxId || !session.sandboxEndpoint) return
     try {

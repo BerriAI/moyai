@@ -202,6 +202,8 @@ export type SessionCommand = {
   kind: "turn" | "approval" | "interrupt"
 }
 
+export type DeliveredTurn = SessionCommand & { workflowRunId: string | null }
+
 const SESSION_EVENTS_CHANNEL = "moyai_session_events"
 const SESSION_COMMANDS_CHANNEL = "moyai_session_commands"
 const LISTENER_MIN_BACKOFF_MS = 500
@@ -338,7 +340,7 @@ export class PostgresStore implements Store {
     `)
   }
 
-  async dispatchCommand(command: SessionCommand, send: (command: SessionCommand) => Promise<void>) {
+  async dispatchCommand(command: SessionCommand, send: (command: SessionCommand) => Promise<string | void>) {
     return this.db.transaction(async tx => {
       const result = await tx.execute(sql`SELECT c.id FROM session_commands c
         WHERE c.id = ${command.id} AND NOT c.delivered AND NOT EXISTS (
@@ -346,10 +348,31 @@ export class PostgresStore implements Store {
           WHERE earlier.session_id = c.session_id AND NOT earlier.delivered AND earlier.seq < c.seq
         ) FOR UPDATE OF c SKIP LOCKED`)
       if (!result.rows.length) return false
-      await send(command)
-      await tx.execute(sql`UPDATE session_commands SET delivered = true WHERE id = ${command.id}`)
+      const workflowRunId = await send(command)
+      await tx.execute(sql`UPDATE session_commands SET delivered = true, workflow_run_id = ${workflowRunId ?? null} WHERE id = ${command.id}`)
       return true
     })
+  }
+
+  async leaseDeliveredTurns(limit: number): Promise<DeliveredTurn[]> {
+    const { rows } = await this.db.execute(sql`
+      WITH candidates AS (
+        SELECT id FROM session_commands
+        WHERE delivered AND kind = 'turn' AND (reconcile_after IS NULL OR reconcile_after <= now())
+        ORDER BY reconcile_after NULLS FIRST, seq LIMIT ${limit}
+        FOR UPDATE SKIP LOCKED
+      )
+      UPDATE session_commands c SET reconcile_after = now() + interval '30 seconds'
+      FROM candidates WHERE c.id = candidates.id
+      RETURNING c.id, c.session_id AS "sessionId", c.run_id AS "runId", c.kind, c.workflow_run_id AS "workflowRunId"
+    `)
+    return rows as DeliveredTurn[]
+  }
+
+  async hasOtherUnfinishedRun(sessionId: string, runId: string) {
+    const { rows } = await this.db.execute(sql`SELECT 1 FROM runs
+      WHERE session_id = ${sessionId} AND id <> ${runId} AND finished_at IS NULL LIMIT 1`)
+    return rows.length > 0
   }
 
   async hasUnfinishedRun(sessionId: string) {

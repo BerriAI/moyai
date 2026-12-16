@@ -159,6 +159,31 @@ async function until<T>(fn: () => Promise<T | undefined>, timeout = 30_000): Pro
   return assert.fail("Timed out waiting for Temporal turn")
 }
 
+it("fails a running turn when its Temporal workflow is terminated without a terminal event", { skip: !enabled, timeout: 65_000 }, async t => {
+  const { store, client, replica, createTurn } = await fixture(t, true)
+  const a = await replica()
+  const b = await replica()
+  const { session, run } = await createTurn(a.url)
+  await until(async () => (await store.listEvents(session.id)).find(event => event.runId === run.id && event.kind === "assistant_delta"))
+  const workflow = client.workflow.getHandle(session.id)
+  await workflow.terminate("Test termination before end of turn")
+  assert.equal((await workflow.describe()).status.name, "TERMINATED")
+
+  const path = `${b.url}/api/sessions/${session.id}`
+  const updated = await until(async () => {
+    const response = await fetch(path, { signal: AbortSignal.timeout(5_000) })
+    assert.equal(response.status, 200)
+    const snapshot = await response.json() as { runs: Run[] }
+    const updated = snapshot.runs.find(value => value.id === run.id)
+    assert.ok(updated)
+    if (updated.finishedAt) return updated
+  }, 40_000)
+  assert.equal(updated.status, "failed")
+  const events = (await store.listEvents(session.id)).filter(event => event.runId === run.id)
+  assert.equal(events.filter(event => event.kind === "error" && event.payload.status === "failed").length, 1)
+  assert.match(updated.error ?? "", /TERMINATED/)
+})
+
 it("another worker completes a turn after its submitter dies before runner admission", { skip: !enabled, timeout: 60_000 }, async t => {
   const { store, pool, admissions, executions, replica, createTurn } = await fixture(t)
   const a = await replica(true)
