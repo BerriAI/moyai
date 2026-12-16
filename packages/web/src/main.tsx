@@ -78,7 +78,8 @@ function App({ account, onAccountChange, initialDraft }: {
   const newSession = React.useRef<{ session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] } | null>(null)
   const addSkill = (skill: SkillRef) => {
     const selected = activeSession?.id === activeSessionId ? activeSession : sessions.find(s => s.id === activeSessionId)
-    navigateSession(selected && !selected.botId ? selected.id : null, { pendingSkill: skill })
+    const targetId = selected ? (selected.botId ? null : selected.id) : activeSessionId
+    navigateSession(targetId, { pendingSkill: skill })
     setActiveTab("sessions")
   }
   const [timeline, setTimeline] = React.useState(emptyTimeline)
@@ -98,12 +99,15 @@ function App({ account, onAccountChange, initialDraft }: {
 
   const [selectedHarness, setSelectedHarnessState] = React.useState("claude-code")
   const [selectedModel, setSelectedModel] = React.useState(account ? "" : "anthropic/claude-fable-5")
+  const preferredModelApplied = React.useRef(false)
   const accountId = account?.id
   const transcriptCache = React.useMemo(() => new SessionTranscriptCache(), [accountId])
   const [sessionError, setSessionError] = React.useState("")
+  const [sessionLoadError, setSessionLoadError] = React.useState("")
   const [modelError, setModelError] = React.useState("")
   const modelFor = (harness: string) => modelForHarness(models, harness)
   const setSelectedHarness = (harness: string) => {
+    preferredModelApplied.current = true
     setSelectedHarnessState(harness)
     const model = modelFor(harness)
     if (model) setSelectedModel(model)
@@ -179,8 +183,11 @@ function App({ account, onAccountChange, initialDraft }: {
         }
         const preferred = sorted[0]
         if (preferred && !activeSessionIdRef.current) {
+          preferredModelApplied.current = true
           setSelectedModel(preferred.id)
           setSelectedHarnessState(preferredHarness(preferred.id))
+        } else {
+          preferredModelApplied.current = false
         }
       }).catch((error) => {
         if (cancelled) return
@@ -194,7 +201,9 @@ function App({ account, onAccountChange, initialDraft }: {
   }, [refreshSessions, accountId, gatewayRevision])
 
   React.useEffect(() => {
-    if (activeSessionId || selectedModel || !models.length) return
+    if (activeSessionId || !models.length) return
+    if (preferredModelApplied.current && selectedModel) return
+    preferredModelApplied.current = true
     setSelectedModel(models[0].id)
     setSelectedHarnessState(preferredHarness(models[0].id))
   }, [activeSessionId, selectedModel, models])
@@ -203,6 +212,7 @@ function App({ account, onAccountChange, initialDraft }: {
     sessionRefreshRef.current += 1
     decidedApprovals.current.clear()
     reconnectStreamRef.current = null
+    setSessionLoadError("")
     if (!activeSessionId) {
       setActiveSession(null)
       setTimeline(emptyTimeline)
@@ -242,8 +252,10 @@ function App({ account, onAccountChange, initialDraft }: {
       requestFrame: (callback) => requestAnimationFrame(callback),
       cancelFrame: (handle) => cancelAnimationFrame(handle),
       onLoaded: (detail) => {
+        setSessionLoadError("")
         setActiveSession(detail.session)
         if (!detail.session.isBotChat) {
+          preferredModelApplied.current = true
           setSelectedHarnessState(detail.session.harnessId)
           setSelectedModel(detail.session.modelId)
         }
@@ -287,9 +299,11 @@ function App({ account, onAccountChange, initialDraft }: {
       },
       onReconnect: () => { wasReconnecting = true },
       onError: (error) => {
-        setSessionError(error.message)
         if (error instanceof ApiError && (error.status === 403 || error.status === 404 || error.status === 410)) {
+          setSessionError(error.message)
           navigateSession(null, { replace: true })
+        } else {
+          setSessionLoadError(error.message)
         }
         void refreshSessions()
       },
@@ -348,7 +362,7 @@ function App({ account, onAccountChange, initialDraft }: {
         onDeleteSession={async (id) => {
           try {
             await api.deleteSession(id)
-            if (activeSessionId === id) navigateSession(null, { replace: true })
+            if (activeSessionIdRef.current === id) navigateSession(null, { replace: true })
             await refreshSessions()
           } catch (error) {
             setSessionError(error instanceof Error ? error.message : "Could not delete this session.")
@@ -364,8 +378,8 @@ function App({ account, onAccountChange, initialDraft }: {
         {sessionError && <div className="action-toast" role="alert">{sessionError}<button onClick={() => setSessionError("")}>Dismiss</button></div>}
         {/* Opening settings or connecting a tool must not discard the draft or its undo history. */}
         {activeTab === "sessions" && activeSessionId && activeSession?.id !== activeSessionId && (
-          sessionError
-            ? <div className="loading-session" role="alert">{sessionError} <button onClick={() => location.reload()}>Retry</button></div>
+          sessionLoadError
+            ? <div className="loading-session" role="alert">{sessionLoadError} <button onClick={() => location.reload()}>Retry</button></div>
             : <div className="loading-session" role="status">Opening session…</div>
         )}
         {(activeSession?.id ?? null) === activeSessionId &&
@@ -393,7 +407,7 @@ function App({ account, onAccountChange, initialDraft }: {
             allowToolChoice={account?.gatewaySignIn}
             onManageRepositories={openGitHubSettings}
             onChangeHarness={setSelectedHarness}
-            onChangeModel={setSelectedModel}
+            onChangeModel={(model) => { preferredModelApplied.current = true; setSelectedModel(model) }}
             onSubmitPrompt={handleSubmitPrompt}
             onInterrupt={async () => {
               const sessionId = activeSessionId
