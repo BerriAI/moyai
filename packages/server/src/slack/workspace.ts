@@ -4,12 +4,13 @@ import { slackBotScopes, slackInstallScopes, type Session, type SlackProfileLink
 import { slackifyMarkdown } from "slackify-markdown"
 import { SlackNotices } from "./notices.js"
 import { SlackInbox, type Admission, type SlackRequest } from "./inbox.js"
+import { parseSlackCommand, SlackSessionCommands, type SlackWorkspaceSessions } from "./commands.js"
 import { SlackSteering } from "./steering.js"
 import { checkMembership, replyPage, slackFiles, SlackThreadEvents, slackThreadContext, type SlackThread } from "./thread.js"
 import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
-import { assertWorkspaceEncryptionSecret, invalidProfileLink, SecretBox, WorkspaceError, WorkspaceMessages, type WorkspaceContext, type WorkspaceProgress, type WorkspaceSessions, type SenderLogin } from "../workspace/messages.js"
+import { assertWorkspaceEncryptionSecret, invalidProfileLink, SecretBox, WorkspaceError, WorkspaceMessages, type WorkspaceContext, type WorkspaceProgress, type SenderLogin } from "../workspace/messages.js"
 
 const settingsKey = "slack:workspace"
 const oauthStateKey = "slack:oauth-state"
@@ -329,7 +330,7 @@ export class SlackWorkspace {
   constructor(
     private readonly store: Store,
     config: Pick<AppConfig, "sessionSecret" | "publicUrl" | "defaultModel" | "slackApp">,
-    sessions: WorkspaceSessions,
+    sessions: SlackWorkspaceSessions,
     login?: SenderLogin,
     private readonly verify = testSlackToken,
     private readonly exchangeCode = exchangeOAuthCode,
@@ -348,7 +349,9 @@ export class SlackWorkspace {
     this.messages = new WorkspaceMessages({ id: "slack", name: "Slack" }, store, config, sessions, login, isActive)
     this.threads = new SlackThreadEvents(store, this.box, this.messages)
     this.notices = new SlackNotices(store, this.box, this, this.notifyRequester.bind(this))
-    this.steering = new SlackSteering(store, this.box, this.messages, this.threads, installation => this.botClient(installation))
+    const commands = new SlackSessionCommands(store, this.messages, this.threads, sessions, id => this.sessionLink(id))
+    this.steering = new SlackSteering(store, this.box, this.messages, this.threads,
+      installation => this.botClient(installation), (request, sender) => commands.run(request, sender))
     this.inbox = new SlackInbox(store, this.box, this.abort.signal, async (request, admission) => {
       const settings = await this.current()
       if (settings?.botToken && settings.installation === request.installation) {
@@ -746,7 +749,7 @@ export class SlackWorkspace {
   sessionLink(sessionId: string) {
     const url = URL.parse(this.publicUrl)
     if (!url || (url.protocol !== "https:" && url.protocol !== "http:")) return
-    return `<${url.origin}/sessions/${encodeURIComponent(sessionId)}|[↗]>`
+    return `<${url.origin}/sessions/${encodeURIComponent(sessionId)}|[↗︎]>`
   }
 
   async prepareReply(installation: string, sessionId: string) {
@@ -793,13 +796,9 @@ export class SlackWorkspace {
     const eventThreadTs = typeof event.thread_ts === "string" ? event.thread_ts : undefined
     const threadTs = eventThreadTs ?? (!direct ? ts : undefined)
     const text = stripBotMention(rawText, settings.botUserId) || (files.length ? "Shared a file" : "")
-    const command = !direct && isMention
-      ? /^<@([A-Z0-9]+)>\s+(allow|revoke)\s+<@([A-Z0-9]+)>$/i.exec(rawText.trim())
-      : null
     const request: SlackRequest = {
       installation: settings.installation, channel, ts, threadTs, userId, isMention, direct, isChannelReply,
-      command: command && command[1] === settings.botUserId
-        ? { action: command[2].toLowerCase() === "allow" ? "allow" : "revoke", target: command[3] } : undefined,
+      command: !direct && isMention ? parseSlackCommand(rawText, settings.botUserId) : undefined,
       message: {
         id: `${channel}:${ts}`,
         text,

@@ -326,6 +326,47 @@ describe("ACP process reuse", () => {
     assert.fail(`ACP process ${pid} did not exit`)
   }
 
+  it("includes workspace instructions alongside the existing prompt on fresh and resumed ACP turns", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    for (const harness of [claude, codex]) {
+      const req = {
+        ...request(), harness, workspaceInstructions: "Discover and follow repository conventions.",
+        prompt: "Repository context.\n\nBot prompt.\n\nConnector instructions.\n\nUser request.",
+        env: { ACP_TEST_LOG: join(root, "workspace-instructions.log") },
+      }
+      const nativeSessionId = await turn(bridge, req, root, `${req.workspaceInstructions}\n\n${req.prompt}`)
+      assert.ok(nativeSessionId)
+      const resumed = { ...req, nativeSessionId, runId: "follow-up", prompt: "Follow-up request." }
+      await turn(bridge, resumed, root, `${resumed.workspaceInstructions}\n\n${resumed.prompt}`)
+    }
+  })
+
+  it("sends workspace instructions in the system message when falling back to the gateway", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const workspaceInstructions = "Discover and follow repository conventions."
+    const req = {
+      ...request(), workspaceInstructions,
+      harness: { ...claude, command: "moyai-test-missing-adapter" },
+      workspaceFiles: { ".moyai/handoff-context.md": "Previous work." },
+    }
+    const gateway = t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+      assert.deepEqual(JSON.parse(init.body as string).messages, [
+        {
+          role: "system",
+          content: `You are running inside a Moyai sandbox using the ${req.harness.name} harness.\n\n${workspaceInstructions}\n\nPrior session handoff context:\nPrevious work.`,
+        },
+        { role: "user", content: req.prompt },
+      ])
+      return new Response('data: {"choices":[{"delta":{"content":"Result"}}]}\n\ndata: [DONE]\n\n')
+    })
+    const events: RunnerStreamEvent[] = []
+    await bridge.runTurn(req, root, new AbortController().signal, event => events.push(event))
+    assert.equal(gateway.mock.callCount(), 1)
+    assert.equal(events.find(event => event.type === "complete")?.text, "Result")
+  })
+
   it("rejects adapter arguments outside the runner allowlist", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
@@ -445,7 +486,10 @@ describe("ACP process reuse", () => {
 
   it("starts cold when a turn without a computer grant needs a different spawn-time MCP timeout", async t => {
     const bridge = new AcpBridge({ maxProcesses: 2 })
-    t.after(() => bridge.close())
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => { await bridge.close(); await provider.shutdown(); trace.disable() })
     const oldLog = process.env.ACP_TEST_LOG
     const oldTimeout = process.env.MCP_TOOL_TIMEOUT
     process.env.ACP_TEST_LOG = log
@@ -465,7 +509,55 @@ describe("ACP process reuse", () => {
     assert.deepEqual(active.map(line => line.method), ["initialize", "session/new", "session/set_model", "session/prompt"])
     assert.notEqual(active[0].pid, prepared.pid)
     assert.ok(active.every(line => line.mcpToolTimeout === undefined))
+    const acp = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.acp")
+    assert.equal(acp?.attributes["moyai.acp.prewarm.rejection"], "mcp_timeout_mismatch")
     await waitForExit(prepared.pid)
+  })
+
+  it("adopts the prepared Claude PID on a computer-capable runner without computer or image grants", async t => {
+    const env = { ACP_TEST_LOG: log, MOCK_CONFIG_OPTIONS: "1", MOYAI_ACP_PREWARM: "true" }
+    const previous = { ACP_TEST_LOG: process.env.ACP_TEST_LOG, MOCK_CONFIG_OPTIONS: process.env.MOCK_CONFIG_OPTIONS,
+      MCP_TOOL_TIMEOUT: process.env.MCP_TOOL_TIMEOUT, MOYAI_ACP_PREWARM: process.env.MOYAI_ACP_PREWARM }
+    Object.assign(process.env, env)
+    delete process.env.MCP_TOOL_TIMEOUT
+    t.after(() => {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    })
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    const app = createRunnerApp({ workspaceDir: await mkdtemp(join(root, "workspace-")), computer: true })
+    t.after(async () => { await app.close(); await provider.shutdown(); trace.disable() })
+    const req = { ...request(), env: { ACP_TEST_LOG: log, MOCK_CONFIG_OPTIONS: "1" }, modelId: "claude-requested",
+      gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
+    const prewarm = await app.inject({ method: "POST", url: "/acp/prewarm" })
+    assert.equal(prewarm.statusCode, 200, prewarm.body)
+    assert.equal(prewarm.json().prewarmed, true)
+    const idle = await messages()
+    const prepared = idle.findLast(line => line.command === claude.command)!
+    assert.equal(prepared.method, "_providers/models")
+    exporter.reset()
+
+    const response = await app.inject({ method: "POST", url: "/turns", payload: req })
+    assert.equal(response.statusCode, 200, response.body)
+    assert.match(response.body, /"type":"complete"/)
+    const active = (await messages()).slice(idle.length)
+    const spans = exporter.getFinishedSpans()
+    const acp = spans.find(span => span.name === "moyai.runner.acp")!
+    const outcome = acp.attributes["moyai.acp.cache.outcome"]
+    const initializes = spans.filter(span => span.name === "moyai.runner.acp.initialize").length
+    t.diagnostic(JSON.stringify({ traceId: acp.spanContext().traceId, preparedPid: prepared.pid,
+      turnPid: active.at(-1)?.pid, outcome, initializes, spans: spans.map(span => span.name) }))
+    assert.equal(outcome, "prewarmed")
+    assert.equal(initializes, 0)
+    assert.deepEqual(active.map(line => line.method),
+      ["moyai/health", "session/new", "session/set_config_option", "session/prompt"])
+    assert.ok(active.every(line => line.pid === prepared.pid && line.mcpToolTimeout === undefined))
+    assert.equal(prepared.mcpToolTimeout, undefined)
+    assert.equal(active[2].model, req.modelId)
   })
 
   it("configures a different first-turn model on the same prepared Claude adapter before prompting", async t => {
