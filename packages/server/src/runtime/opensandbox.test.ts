@@ -903,6 +903,8 @@ describe("OpenSandbox durable overflow queue", () => {
       return fakeWarmSandbox(`warm-${id}`)
     })
     t.mock.method(Sandbox, "connect", async ({ sandboxId }: { sandboxId: string }) => fakeWarmSandbox(sandboxId))
+    t.mock.method(SandboxManager.prototype, "getSandboxInfo",
+      async (id: string) => ({ id, status: { state: "Running" } }) as unknown as SandboxInfo)
     t.mock.method(SandboxManager.prototype, "renewSandbox", async () => {})
     t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
     t.mock.method(globalThis, "fetch", async (url: string) => url.endsWith("/activity")
@@ -1032,6 +1034,8 @@ it("overlaps both ready generations until the new reserve meets capacity, queuei
       id: sandboxId, close: async () => {},
       getEndpoint: async () => ({ endpoint: `http://${sandboxId}.test` }),
     }) as unknown as Sandbox)
+    t.mock.method(SandboxManager.prototype, "getSandboxInfo",
+      async (id: string) => ({ id, status: { state: "Running" } }) as unknown as SandboxInfo)
     t.mock.method(SandboxManager.prototype, "renewSandbox", async () => {})
     const kill = t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
     t.mock.method(globalThis, "fetch", async (url: string) => url.endsWith("/activity")
@@ -1121,6 +1125,8 @@ it("isolates a legacy pool's holds per generation so a rollout prewarms without 
       id: sandboxId, close: async () => {},
       getEndpoint: async () => ({ endpoint: `http://${sandboxId}.test` }),
     }) as unknown as Sandbox)
+    t.mock.method(SandboxManager.prototype, "getSandboxInfo",
+      async (id: string) => ({ id, status: { state: "Running" } }) as unknown as SandboxInfo)
     t.mock.method(SandboxManager.prototype, "renewSandbox", async () => {})
     const kill = t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
     t.mock.method(globalThis, "fetch", async (url: string) => url.endsWith("/activity")
