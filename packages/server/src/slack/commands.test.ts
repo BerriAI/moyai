@@ -36,6 +36,8 @@ test("profile mentions parse into session commands", () => {
   assert.deepEqual(parseSlackCommand("<@U1> /profiles", bot), { action: "profile", op: "list" })
   assert.deepEqual(parseSlackCommand("<@U1> /profile Fast", bot), { action: "profile", op: "apply", name: "fast" })
   assert.deepEqual(parseSlackCommand("<@U1> /profile save fast", bot), { action: "profile", op: "save", name: "fast" })
+  assert.deepEqual(parseSlackCommand("<@U1> /profile save constructor", bot), { action: "profile", op: "save", name: "constructor" })
+  assert.deepEqual(parseSlackCommand("<@U1> /profile constructor", bot), { action: "profile", op: "apply", name: "constructor" })
   assert.deepEqual(parseSlackCommand("<@U1> /profile `SAVE` `fast`", bot), { action: "profile", op: "save", name: "fast" })
   assert.deepEqual(parseSlackCommand("<@U1> /profile rm fast", bot), { action: "profile", op: "delete", name: "fast" })
   assert.deepEqual(parseSlackCommand("<@U1> /profile save", bot), { action: "help" })

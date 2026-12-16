@@ -25,7 +25,9 @@ export const slackCommandHelp = [
 ].join("\n")
 
 const commandKeywords = new Set<string>(SLACK_COMMAND_KEYWORDS)
-const profileOps: Record<string, "save" | "delete"> = { save: "save", delete: "delete", remove: "delete", rm: "delete" }
+const profileOps = new Map<string, "save" | "delete">([
+  ["save", "save"], ["delete", "delete"], ["remove", "delete"], ["rm", "delete"],
+])
 const modelIdMax = 512
 
 /**
@@ -55,9 +57,9 @@ export function parseSlackCommand(rawText: string, botUserId: string): SlackComm
     }
     if (action === "profile" || action === "profiles") {
       if (!args.length) return { action: "profile", op: "list" }
-      const op = args.length === 2 ? profileOps[args[0].toLowerCase()] : undefined
+      const op = args.length === 2 ? profileOps.get(args[0].toLowerCase()) : undefined
       // A bare op word ("profile save") is missing its name and asks for usage.
-      const name = (args.length === 1 && !profileOps[args[0].toLowerCase()] ? args[0] : op ? args[1] : "").toLowerCase()
+      const name = (args.length === 1 && !profileOps.has(args[0].toLowerCase()) ? args[0] : op ? args[1] : "").toLowerCase()
       if (profileNamePattern.test(name)) return { action: "profile", op: op ?? "apply", name }
     }
   }

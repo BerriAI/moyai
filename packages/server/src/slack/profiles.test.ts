@@ -33,6 +33,7 @@ test("the profile list renders one-tap buttons with the active profile highlight
   assert.match(reply.text, /Now running 🌀 codex · `m1`/)
   assert.match(reply.text, /• 🧠 claude-code · `m2` \(`deep`\)/)
   const blocks = reply.blocks as Array<Record<string, unknown>>
+  assert.ok(blocks.some(block => block.type === "section" && JSON.stringify(block.fields ?? []).includes("claude-code · `m2`")))
   const actions = blocks.find(block => block.type === "actions")!
   assert.equal(actions.block_id, "moyai_profile:1700.100")
   const buttons = actions.elements as Array<{ action_id: string; value: string; text: { text: string }; style?: string }>

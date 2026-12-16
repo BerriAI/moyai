@@ -101,6 +101,10 @@ export function profileListReply(
   const blocks: unknown[] = [{ type: "section", text: { type: "mrkdwn", text: summary } }]
   if (names.length) {
     blocks.push({
+      type: "section",
+      fields: names.map(name => ({ type: "mrkdwn", text: profileLine(name, profiles[name], harnessName) })),
+    })
+    blocks.push({
       type: "actions",
       block_id: `${profileActionBlock}:${threadTs}`,
       elements: names.map((name, index) => ({
