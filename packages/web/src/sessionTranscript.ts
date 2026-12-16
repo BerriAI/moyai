@@ -1,0 +1,151 @@
+import type { SessionEvent } from "@moyai/shared"
+import { createSessionTimeline, type SessionTimeline } from "./components/sessionTimeline"
+import type { StreamState } from "./v2-api"
+
+const MAX_CACHED_TRANSCRIPTS = 2
+const MAX_CACHED_TRANSCRIPT_CHARS = 1_000_000
+
+export class SessionTranscriptCache {
+  private readonly entries = new Map<string, SessionEvent[]>()
+
+  take(id: string): SessionEvent[] | undefined {
+    const events = this.entries.get(id)
+    this.entries.delete(id)
+    return events
+  }
+
+  remember(id: string, events: SessionEvent[]) {
+    let size = 0
+    for (const event of events) {
+      size += JSON.stringify(event).length
+      if (size > MAX_CACHED_TRANSCRIPT_CHARS) return
+    }
+
+    this.entries.set(id, events)
+    if (this.entries.size > MAX_CACHED_TRANSCRIPTS) {
+      const oldest = this.entries.keys().next()
+      if (!oldest.done) this.entries.delete(oldest.value)
+    }
+  }
+}
+
+export function transcriptCursor(events: readonly SessionEvent[]): number {
+  return events.at(-1)?.seq ?? 0
+}
+
+export function appendSessionEvent(events: SessionEvent[], event: SessionEvent): boolean {
+  if (event.seq <= transcriptCursor(events)) return false
+  events.push(event)
+  return true
+}
+
+export interface OpenSessionTranscript<D extends { events: SessionEvent[] }> {
+  id: string
+  cache: SessionTranscriptCache
+  /** A cached transcript is only ever revalidated with `metadataOnly = true`. */
+  getSession: (id: string, metadataOnly: boolean) => Promise<D>
+  subscribe: (
+    id: string,
+    afterSeq: number,
+    onEvent: (evt: SessionEvent) => void,
+    onStateChange?: (state: StreamState) => void,
+  ) => () => void
+  requestFrame: (callback: () => void) => number
+  cancelFrame: (handle: number) => void
+  /** Session metadata, runs and approvals. Runs before the first timeline and stream. */
+  onLoaded: (detail: D) => void
+  onTimeline: (timeline: SessionTimeline) => void
+  /** An event the transcript accepted; stale or duplicate sequences never reach this. */
+  onEvent: (evt: SessionEvent) => void
+  onStreamState?: (state: StreamState) => void
+  /** A caller-requested reconnect, called just before the stream reopens. */
+  onReconnect?: () => void
+  onError: (error: Error) => void
+}
+
+/**
+ * Loads a session transcript (from the cache plus a metadata-only request when
+ * possible), then streams only events after the last one received. Closing
+ * puts the transcript back in the cache for the next visit.
+ */
+export function openSessionTranscript<D extends { events: SessionEvent[] }>(options: OpenSessionTranscript<D>) {
+  const { id, cache } = options
+  let closed = false
+  let unsubscribe: (() => void) | null = null
+  let frame: number | undefined
+  let transcript = cache.take(id)
+  let reopen: (() => void) | null = null
+
+  const remembered = transcript
+  const load: Promise<D> = remembered
+    ? options.getSession(id, true).then(state => ({ ...state, events: remembered }))
+    : options.getSession(id, false)
+  void load.then(detail => {
+    if (closed) return
+    options.onLoaded(detail)
+    transcript = detail.events
+    const timeline = createSessionTimeline(transcript)
+    options.onTimeline(timeline.snapshot())
+    const open = () => {
+      unsubscribe?.()
+      unsubscribe = options.subscribe(
+        id,
+        transcriptCursor(detail.events),
+        evt => {
+          if (closed || !appendSessionEvent(detail.events, evt)) return
+          if (timeline.append(evt) && frame === undefined) {
+            frame = options.requestFrame(() => {
+              frame = undefined
+              options.onTimeline(timeline.snapshot())
+            })
+          }
+          options.onEvent(evt)
+        },
+        state => {
+          if (!closed) options.onStreamState?.(state)
+        },
+      )
+    }
+    reopen = () => {
+      options.onReconnect?.()
+      open()
+    }
+    open()
+  }).catch(error => {
+    if (!closed) options.onError(error)
+  })
+
+  return {
+    reconnect() {
+      if (!closed) reopen?.()
+    },
+    close() {
+      closed = true
+      reopen = null
+      if (frame !== undefined) options.cancelFrame(frame)
+      unsubscribe?.()
+      if (transcript) cache.remember(id, transcript)
+    },
+  }
+}
+
+export function coalesceSessionRefresh(refresh: () => Promise<void>, isClosed: () => boolean) {
+  let inFlight = false
+  let pending = false
+  return async () => {
+    if (isClosed()) return
+    if (inFlight) {
+      pending = true
+      return
+    }
+    inFlight = true
+    try {
+      do {
+        pending = false
+        await refresh()
+      } while (pending && !isClosed())
+    } finally {
+      inFlight = false
+    }
+  }
+}
