@@ -2387,6 +2387,7 @@ test("a failed signed click remains pending and is recovered without Slack redel
   await assert.rejects(workspace.handleInteraction(click), /temporary storage failure/)
   assert.equal((await store.getSession(source.id))?.modelId, source.modelId)
   await workspace.recover()
+  await new Promise(resolve => setImmediate(resolve))
   assert.equal((await store.getSession(source.id))?.modelId, "test/recovered-model")
 })
 

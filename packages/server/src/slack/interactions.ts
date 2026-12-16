@@ -81,7 +81,7 @@ export class SlackInteractions {
 
   async recover() {
     for (const { key } of await this.store.listGatewayGrants(prefix)) {
-      await this.process(key).catch(() => console.warn("Slack interaction handling failed"))
+      void this.process(key).catch(() => console.warn("Slack interaction handling failed"))
     }
   }
 }
