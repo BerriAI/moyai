@@ -221,7 +221,7 @@ it("distinguishes a workspace finishing a turn from an available workspace with 
   assert.deepEqual(empty.json(), { repositories: [], truncated: false })
 })
 
-it("passes the workspace catalog default branch through the session Git status", async t => {
+it("uses GitHub rather than the workspace catalog for the session Git default branch", async t => {
   const repo = {
     path: "repositories/example/project", repository: "example/project", branch: "develop", defaultBranch: "develop",
     dirty: false, ahead: 0, upstream: "origin/develop",
@@ -236,6 +236,9 @@ it("passes the workspace catalog default branch through the session Git status",
   const address = runner.address()
   assert.ok(address && typeof address !== "string")
   const endpoint = `http://127.0.0.1:${address.port}`
+  const branchLookup = t.mock.method(GitHubAccess.prototype, "sessionPullRequestStatus", async () => ({
+    defaultBranch: "main", openPullRequest: undefined,
+  }))
   const server = await createServer({
     config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SANDBOX_ENDPOINTS: endpoint }),
   })
@@ -244,7 +247,13 @@ it("passes the workspace catalog default branch through the session Git status",
   await server.store.updateSession(session.id, { sandboxId: "workspace", sandboxEndpoint: endpoint, status: "idle" })
   const response = await server.app.inject({ url: `/api/sessions/${session.id}/git` })
   assert.equal(response.statusCode, 200, response.body)
-  assert.deepEqual(response.json(), { repositories: [repo], truncated: false })
+  assert.deepEqual(response.json(), { repositories: [{ ...repo, defaultBranch: "main" }], truncated: false })
+  assert.deepEqual(branchLookup.mock.calls[0]?.arguments, ["user-dev", repo.repository, repo.branch])
+  branchLookup.mock.mockImplementation(async () => { throw new Error("GitHub unavailable") })
+  const unavailable = await server.app.inject({ url: `/api/sessions/${session.id}/git` })
+  assert.equal(unavailable.statusCode, 200, unavailable.body)
+  const { defaultBranch, ...checkout } = repo
+  assert.deepEqual(unavailable.json(), { repositories: [checkout], truncated: false })
 })
 
 it("downloads a session file patch as an attachment for its owner and keeps the runner's size error explicit", async t => {

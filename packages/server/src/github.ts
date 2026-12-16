@@ -311,8 +311,28 @@ export class GitHubAccess {
     return this.readJson(response)
   }
 
-  async sessionPullRequest(userId: string, repository: string, branch: string) {
+  async sessionPullRequestStatus(userId: string, repository: string, branch: string) {
     const { repoPath, token, prUrl, owner } = await this.sessionPullRequestAccess(userId, repository, false)
+    const [defaultBranch, openPullRequest] = await Promise.all([
+      this.sessionDefaultBranch(repoPath, token, repository).catch(() => undefined),
+      this.findSessionPullRequest(repoPath, token, owner, branch, prUrl).catch(() => undefined),
+    ])
+    return { defaultBranch, openPullRequest }
+  }
+
+  private async sessionDefaultBranch(repoPath: string, token: string, repository: string) {
+    const response = await this.request(repoPath, token)
+    if (!response.ok) throw pullRequestError(response.status)
+    const schema = UserRepoSchema.pick({ owner: true, name: true }).extend({ default_branch: z.string().min(1).max(255) })
+    const parsed = schema.safeParse(await this.readJson(response))
+    if (parsed.success && `${parsed.data.owner.login}/${parsed.data.name}`.toLowerCase() === repository.toLowerCase()) {
+      return parsed.data.default_branch
+    }
+  }
+
+  private async findSessionPullRequest(
+    repoPath: string, token: string, owner: string, branch: string, prUrl: (number: number) => { url: string },
+  ) {
     const parsed = z.object({
       number: z.number().int().positive(),
       base: z.object({ ref: z.string() }),
