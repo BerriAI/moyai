@@ -1349,8 +1349,7 @@ export class SessionOrchestrator {
   private async bindWorkspace(session: Session, blueprint: Blueprint, run: Run, traceId: string, recovery?: Recovery) {
     const { sessionId } = run
     let target: RunnerEndpoint
-    let restoreUrl: string | null = null
-    let restore = recovery?.restore ?? false
+    let restore = !recovery?.submitted && (recovery?.restore ?? false)
     let freshlyBound = false
     let leaseRenewed = false
     if (recovery?.submitted) {
@@ -1412,11 +1411,8 @@ export class SessionOrchestrator {
           await store.updateRun(run.id, { sandboxId, writerEpoch })
         }))
       }
-      if (session.latestCheckpointKey && restore) {
-        restoreUrl = await this.storage.getDownloadUrl(session.latestCheckpointKey)
-      }
     }
-    return { session, target, restoreUrl, freshlyBound, leaseRenewed }
+    return { session, target, restore, freshlyBound, leaseRenewed }
   }
 
   private assertRunnerIdentity(session: Session, activity: RunnerActivity, freshlyBound: boolean, recoveryScope?: string | null) {
@@ -1687,7 +1683,14 @@ export class SessionOrchestrator {
       heartbeat?.unref()
       let submitted = recovery?.submitted ?? false
       let boundSession: Session | undefined
+      let boundFreshly = false
       let sessionBeforeBinding: Session | undefined
+      // Roll back a binding that still owes a restore so the next turn allocates and restores.
+      const unrestoredBinding = () => {
+        if (submitted || !(boundFreshly || recovery?.restore)) return
+        const binding = boundSession ?? sessionBeforeBinding
+        if (binding?.sandboxId && binding.latestCheckpointKey) return binding
+      }
       let response: Response | undefined
       let cancelPreparedMcp: (() => Promise<boolean>) | undefined
       const cancelOnAbort = () => { void cancelPreparedMcp?.() }
@@ -1738,14 +1741,20 @@ export class SessionOrchestrator {
         const openSandbox = Boolean(this.config.openSandboxDomain)
         const checkAdmission = !submitted && Boolean(recovery || openSandbox)
         let workspace: Awaited<ReturnType<SessionOrchestrator["bindWorkspace"]>>
+        let restoreUrl: string | null
         let activity: RunnerActivity | undefined
         for (let replacement = false; ; replacement = true) {
           sessionBeforeBinding = current
           boundSession = undefined
+          boundFreshly = false
           try {
             workspace = await this.bindWorkspace(current, blueprint, run, span.spanContext().traceId, recovery)
             boundSession = workspace.session
-            const { session, target, restoreUrl, freshlyBound } = workspace
+            boundFreshly = workspace.freshlyBound
+            const { session, target, restore, freshlyBound } = workspace
+            restoreUrl = restore && session.latestCheckpointKey
+              ? await this.storage.getDownloadUrl(session.latestCheckpointKey)
+              : null
             if (openSandbox || checkAdmission || (!submitted && !restoreUrl && session.latestCheckpointKey)) {
               const probe = () => this.sandboxes.checkActivity(target.endpoint, target.headers)
               activity = await withPreSubmitSpan("activity_probe", () =>
@@ -1760,7 +1769,7 @@ export class SessionOrchestrator {
               if (checkAdmission && (!(activity.canStartTurn ?? activity.canRelease) ||
                   (openSandbox && !activity.turnAdmissionScope))) {
                 if (recovery && !(activity.canStartTurn ?? activity.canRelease) && activity.sessionId !== session.id) {
-                  await finish("failed", admissionUnavailable)
+                  await finish("failed", admissionUnavailable, undefined, unrestoredBinding())
                   return
                 }
                 throw new RunnerBusy(activity.reason ?? "Runner is still busy")
@@ -1774,7 +1783,7 @@ export class SessionOrchestrator {
             current = await this.clearStaleBinding(candidate, run, recovery)
           }
         }
-        const { session, target, restoreUrl, leaseRenewed } = workspace
+        const { session, target, leaseRenewed } = workspace
         const sandboxId = session.sandboxId!
         span.setAttribute("moyai.sandbox.id", sandboxId)
         if (this.sandboxes.renew) {
@@ -2055,7 +2064,7 @@ export class SessionOrchestrator {
             if (failures === undefined) return
             if (failures < maxAdmissionAttempts) throw error
           }
-          await finish("failed", admissionUnavailable)
+          await finish("failed", admissionUnavailable, undefined, unrestoredBinding())
           return
         }
         if (error instanceof WarmCapacityWait) throw error
@@ -2067,7 +2076,7 @@ export class SessionOrchestrator {
         }
         if (recovery?.signal.aborted) throw error
         if (!submitted && error instanceof SandboxNotReady) {
-          await finish("failed", admissionUnavailable)
+          await finish("failed", admissionUnavailable, undefined, unrestoredBinding())
           return
         }
         const candidate = boundSession ?? sessionBeforeBinding
@@ -2094,7 +2103,8 @@ export class SessionOrchestrator {
           }
           if (recovery) throw new RunnerDisconnected(recovery.workerId)
         }
-        if (await finish("failed", redactTokens(error instanceof Error ? error.message : String(error), ...secrets)) && submitted && boundSession) {
+        if (await finish("failed", redactTokens(error instanceof Error ? error.message : String(error), ...secrets),
+          undefined, unrestoredBinding()) && submitted && boundSession) {
           await this.interruptRunner(boundSession, run.id)
         }
       } finally {
