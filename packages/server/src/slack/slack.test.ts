@@ -1438,6 +1438,23 @@ test("Slack follow-ups wait for session creation when the first mention looks li
   assert.equal(starts[0].sessionId, starts[1].sessionId)
 })
 
+test("Slack opening switch mentions start a session normally", async t => {
+  const { send, link, starts, signIn, workspace } = await setup()
+  const app = Fastify()
+  registerSlackRoutes(app, config, workspace)
+  t.after(async () => {
+    await Promise.all([workspace.close(), app.close()])
+  })
+  await signIn("first")
+  const code = (await send(slackEvent("link")))!.split("`")[1]
+  await link(code, false)
+  for (const [index, text] of ["switch to codex", "switch to haiku"].entries()) {
+    await signedEvent(app, slackEvent(text, "channel", "U2", { ts: `1700.10${index}` }))
+  }
+  assert.deepEqual(starts.map(turn => turn.message?.text), ["switch to codex", "switch to haiku"])
+  assert.notEqual(starts[0].sessionId, starts[1].sessionId)
+})
+
 test("Slack replicas admit registered replies in timestamp order and discard expired waiters", async () => {
   let sawBusy!: () => void
   const busy = new Promise<void>(resolve => { sawBusy = resolve })
@@ -1967,6 +1984,9 @@ test("an owner can switch model and harness from plain Slack replies", async t =
   assert.equal((await store.getSession(source.id))!.modelId, "anthropic/claude-haiku-4-5")
   assert.match((await change("1700.203", "change my model to gpt"))!, /Several models match/)
   assert.equal((await store.getSession(source.id))!.modelId, "anthropic/claude-haiku-4-5")
+  assert.match((await change("1700.2035", "switch the model to gpt-5 with reasoning"))!,
+    /Switching to `openai\/gpt-5`/)
+  assert.equal((await store.getSession(source.id))!.modelId, "openai/gpt-5")
   assert.match((await change("1700.204", "Please switch the harness to Codex with model gpt-5."))!,
     /Switched to Codex with model `openai\/gpt-5`.*continues there/)
   const linked = (await store.listSessions()).find(session => session.linkedFromSessionId === source.id)!
@@ -1988,7 +2008,11 @@ test("Slack Haiku shorthand selects the newest concrete model on the current pro
     "bedrock/claude-haiku-latest", "bedrock/anthropic.claude-haiku-5-5",
     ...["", "eu.", "us.", "au.", "apac.", "jp.", "ca.", "in.", "global.", "us-gov."]
       .map(region => `bedrock/${region}anthropic.claude-haiku-4-5-20251001-v1:0`),
-    "bedrock/anthropic.claude-3-5-haiku-20241022-v1:0", "bedrock/anthropic.claude-3-haiku-20240307-v1:0",
+    ...["", "eu.", "us.", "apac.", "global."]
+      .map(region => `bedrock/${region}anthropic.claude-3-5-haiku-20241022-v1:0`),
+    ...["", "eu.", "us.", "au.", "apac.", "jp."]
+      .map(region => `bedrock/${region}anthropic.claude-3-haiku-20240307-v1:0`),
+    "anthropic/claude-3-5-haiku-latest", "vertex_ai/claude-haiku-4-5@20251001",
   ]
   const { delivered, reply, starts, store, turns, workspace } = await sharedThread(t, async () =>
     ids.map(id => ({ id, provider: "litellm" })))

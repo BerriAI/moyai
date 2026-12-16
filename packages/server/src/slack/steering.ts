@@ -122,7 +122,7 @@ export class SlackSteering {
     const chatCommand = !command && this.sessionCommands.isChatCommand(request.message.text)
     const steers = command?.action === "allow" || command?.action === "revoke"
     const thread = await this.thread(request, sender)
-    if (!thread || !threadTs) return command || chatCommand ? "Start a session in this thread first." : undefined
+    if (!thread || !threadTs) return command ? "Start a session in this thread first." : undefined
     if (isOwner(thread.owner, sender)) {
       if (steers) return this.change(request, workspaceId, sender, current)
       return { owner: sender, configure: this.sessionCommands.prepare(request, sender, current) }

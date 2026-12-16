@@ -55,11 +55,13 @@ export function parseSlackCommand(rawText: string, botUserId: string): SlackComm
 function chatSwitch(text: string) {
   const match = /^(?:please\s+)?(?:switch|change)(?:\s+(?:(?:my|the|this)\s+)?(model|agent|harness))?\s+to\s+([^\n]+?)[.!]?$/i.exec(text)
   if (!match) return
-  const [, kind, selection] = match
-  const [target, model, extra] = selection.split(/\s+with\s+(?:model\s+)?/i)
+  const [, noun, selection] = match
+  const kind = noun?.toLowerCase()
   const unquote = (value: string) => value.trim().replace(/^`([^`]+)`$/, "$1")
+  if (kind === "model") return { kind, target: unquote(selection.split(/\s+with\s+/i, 1)[0]) }
+  const [target, model, extra] = selection.split(/\s+with\s+(?:model\s+)?/i)
   if (extra !== undefined || (model !== undefined && !unquote(model))) return
-  return { kind: kind?.toLowerCase(), target: unquote(target), model: model && unquote(model) }
+  return { kind, target: unquote(target), model: model && unquote(model) }
 }
 
 type ChatSwitch = NonNullable<ReturnType<typeof chatSwitch>>
@@ -67,13 +69,12 @@ type ChatSwitch = NonNullable<ReturnType<typeof chatSwitch>>
 const claudeTier = /^(?:haiku|sonnet|opus|fable)$/
 const modelPath = (id: string) => id.toLowerCase().split("/")
 
-function claudeRelease(id: string, tier: string) {
-  const name = modelPath(id).at(-1)!
-  if (name === `claude-${tier}-latest` || name.endsWith(`.claude-${tier}-latest`)) return [0, 0, 0]
-  const release = name.match(/(?:^|\.)claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-(\d{8}))?(?:-v\d+:\d+)?$/)
-  if (release?.[1] === tier) return release.slice(2, 5).map(value => Number(value ?? 0))
-  const legacy = name.match(/(?:^|\.)claude-(\d+)(?:-(\d{1,2}))?-([a-z]+)(?:-(\d{8}))?(?:-v\d+:\d+)?$/)
-  if (legacy?.[3] === tier) return [legacy[1], legacy[2], legacy[4]].map(value => Number(value ?? 0))
+function modelRelease(name: string) {
+  const alias = name.endsWith("-latest")
+  const numbers = name.split(/[-.@:]/).filter(token => /^\d+$/.test(token))
+  const version = numbers.filter(token => token.length !== 8).map(Number)
+  const date = Number(numbers.find(token => /^\d{8}$/.test(token)) ?? 0)
+  return { alias, version, date }
 }
 
 function matchingModels(ids: string[], target: string, currentModel: string) {
@@ -89,22 +90,23 @@ function matchingModels(ids: string[], target: string, currentModel: string) {
   if (!/^[a-z0-9]+$/.test(name)) return []
   const matches = ids.filter(id => modelPath(id).at(-1)!.split(/[^a-z0-9]+/).includes(name))
   if (!claudeTier.test(name) || matches.length < 2) return matches
-  const releases = matches.flatMap(id => {
-    const version = claudeRelease(id, name)
-    return version ? [{ id, version }] : []
-  })
-  if (releases.length !== matches.length) return matches
-  releases.sort((a, b) => {
-    const concrete = Number(b.version[0] > 0) - Number(a.version[0] > 0)
+  const releases = matches.map(id => ({ id, basename: modelPath(id).at(-1)! }))
+  if (!releases.every(({ basename }) => /(?:^|\.)claude-/.test(basename))) return matches
+  const ranked = releases.map(({ id, basename }) => ({ id, ...modelRelease(basename) }))
+  ranked.sort((a, b) => {
+    const concrete = Number(a.alias) - Number(b.alias)
     const preferred = Number(sameProvider(b.id)) - Number(sameProvider(a.id))
     if (concrete || preferred) return concrete || preferred
-    for (let index = 0; index < 3; index++) {
-      const diff = b.version[index] - a.version[index]
-      if (diff) return diff
+    if (!a.alias) {
+      for (let index = 0; index < Math.max(a.version.length, b.version.length); index++) {
+        const diff = (b.version[index] ?? 0) - (a.version[index] ?? 0)
+        if (diff) return diff
+      }
+      if (a.date !== b.date) return b.date - a.date
     }
     return tieBreak(a.id, b.id)
   })
-  return [releases[0].id]
+  return [ranked[0].id]
 }
 
 // Executes a session command for the thread owner. Ownership was already
@@ -159,12 +161,12 @@ export class SlackSessionCommands {
       installation, sender.senderId, sender.account.userId, `${channel}:${threadTs}`,
     )
     if (!session || session.teamId !== sender.account.teamId) {
-      return command || (chat && this.isChatCommand(request.message.text)) ? "Start a session in this thread first." : undefined
+      return command ? "Start a session in this thread first." : undefined
     }
     if (chat) {
       const explicit = this.isChatCommand(request.message.text)
       const harness = chat.kind !== "model" && this.findHarness(chat.target)
-      if (!harness && (chat.kind === "agent" || chat.kind === "harness" || (chat.kind && chat.model !== undefined))) {
+      if (!harness && (chat.kind === "agent" || chat.kind === "harness")) {
         return `I don’t know the agent \`${chat.target}\`. Available agents: ${this.available()}.`
       }
       if (!harness && chat.model !== undefined) return
