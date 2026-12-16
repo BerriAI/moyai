@@ -168,6 +168,12 @@ export function gatewayMcpServers(
 type LocalServer = { url: string; token: string }
 type AcpTurn = RunnerTurnRequest & { computer?: LocalServer; skillServer?: LocalServer & { instructions: string } }
 
+function claudeRelayEnvironment(harness: AcpTurn["harness"], env: NodeJS.ProcessEnv) {
+  return harness.id === "claude-code" && env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS === undefined
+    ? { CLAUDE_CODE_MCP_STARTUP_WAIT_MS: "0" }
+    : {}
+}
+
 export function turnMcpServers(
   req: Pick<AcpTurn, "gatewayMcpToken" | "gatewayBaseUrl" | "delegation" | "hindsight" | "computer" | "skillServer">,
   capabilities?: AgentCapabilities,
@@ -431,6 +437,7 @@ export class AcpBridge {
         OPENAI_API_KEY: "<RUNNER_RELAY>", CODEX_API_KEY: "<RUNNER_RELAY>", ANTHROPIC_API_KEY: "<RUNNER_RELAY>",
         OPENAI_MODEL: model, ANTHROPIC_MODEL: model, MOYAI_MODEL_ID: model,
         ...(computer && harness.id === "claude-code" && !env.MCP_TOOL_TIMEOUT ? { MCP_TOOL_TIMEOUT: "900000" } : {}),
+        ...claudeRelayEnvironment(harness, env),
       })
     }, "", undefined, null, relayBase, true)
     const prepared = { entry, harness, workspace: resolve(workspaceDir), model, computer, env }
@@ -697,6 +704,7 @@ export class AcpBridge {
             ANTHROPIC_BASE_URL: useGatewayRelay ? modelBaseUrl.slice(0, -3) : anthropicBaseUrl,
             ANTHROPIC_API_KEY: useGatewayRelay ? modelApiKey : anthropicApiKey,
             ANTHROPIC_MODEL: req.modelId,
+            ...(useGatewayRelay ? claudeRelayEnvironment(req.harness, { ...process.env, ...req.env }) : {}),
             // A user sign-in can outlive Claude Code's default one-minute tool timeout.
             ...(req.computer && req.harness.id === "claude-code" && !req.env.MCP_TOOL_TIMEOUT && !process.env.MCP_TOOL_TIMEOUT
               ? { MCP_TOOL_TIMEOUT: "900000" } : {}),
