@@ -117,6 +117,10 @@ export interface Store {
     payload: Record<string, unknown>,
   ): Promise<SessionEvent>
   listEvents(sessionId: string, afterSeq?: number): Promise<SessionEvent[]>
+  /** Optional cross-process push notification when a session appends an event. */
+  subscribeEvents?(sessionId: string, onNotify: () => void, onDisconnect?: () => void): () => void
+  /** Whether the cross-process event push channel is currently connected. */
+  isEventPushConnected?(): boolean
 
   // Approvals
   createApproval(approval: Approval): Promise<Approval>
@@ -173,9 +177,22 @@ export type SessionCommand = {
   kind: "turn" | "approval" | "interrupt"
 }
 
+const SESSION_EVENTS_CHANNEL = "moyai_session_events"
+const LISTENER_MIN_BACKOFF_MS = 500
+const LISTENER_MAX_BACKOFF_MS = 10_000
+const LISTENER_PROBE_TIMEOUT_MS = 2_000
+
 export class PostgresStore implements Store {
   private pool: pg.Pool
   private db: NodePgDatabase<Record<string, unknown>>
+  private readonly eventListeners = new Map<string, Set<() => void>>()
+  private readonly eventDisconnectListeners = new Set<() => void>()
+  private listenerClient: pg.PoolClient | null = null
+  private listenerReady = false
+  private listenerStarting: Promise<void> | null = null
+  private listenerReconnectTimer: NodeJS.Timeout | null = null
+  private listenerBackoffMs = LISTENER_MIN_BACKOFF_MS
+  private closed = false
 
   constructor(connection: string | pg.Pool, db?: NodePgDatabase<Record<string, unknown>>) {
     this.pool = typeof connection === "string" ? new pg.Pool({ connectionString: connection, max: 10 }) : connection
@@ -320,6 +337,7 @@ export class PostgresStore implements Store {
           SET status = 'failed', updated_at = now()
           WHERE id = ${id} AND status IN ('queued', 'starting', 'running', 'waiting_approval')
         `)
+        await tx.execute(sql`SELECT pg_notify(${SESSION_EVENTS_CHANNEL}, ${id})`)
       }
     })
   }
@@ -378,7 +396,147 @@ export class PostgresStore implements Store {
   }
 
   async close(): Promise<void> {
+    this.closed = true
+    if (this.listenerReconnectTimer) {
+      clearTimeout(this.listenerReconnectTimer)
+      this.listenerReconnectTimer = null
+    }
+    this.listenerReady = false
+    const client = this.listenerClient
+    this.listenerClient = null
+    if (client) {
+      client.removeAllListeners("notification")
+      client.removeAllListeners("error")
+      client.removeAllListeners("end")
+      client.release(true)
+    }
+    if (this.listenerStarting) {
+      await this.listenerStarting.catch(() => {})
+    }
+    this.eventListeners.clear()
+    this.eventDisconnectListeners.clear()
     await this.pool.end()
+  }
+
+  isEventPushConnected(): boolean {
+    return this.listenerReady
+  }
+
+  subscribeEvents(sessionId: string, onNotify: () => void, onDisconnect?: () => void): () => void {
+    let listeners = this.eventListeners.get(sessionId)
+    if (!listeners) {
+      listeners = new Set()
+      this.eventListeners.set(sessionId, listeners)
+    }
+    listeners.add(onNotify)
+    if (onDisconnect) this.eventDisconnectListeners.add(onDisconnect)
+    this.ensureEventListener()
+    return () => {
+      if (onDisconnect) this.eventDisconnectListeners.delete(onDisconnect)
+      const current = this.eventListeners.get(sessionId)
+      if (!current) return
+      current.delete(onNotify)
+      if (current.size === 0) this.eventListeners.delete(sessionId)
+    }
+  }
+
+  private notifyAllListeners(): void {
+    for (const listeners of this.eventListeners.values()) {
+      for (const fn of [...listeners]) fn()
+    }
+  }
+
+  private ensureEventListener(): void {
+    if (this.pool.options.max === 1 || this.closed || this.listenerClient || this.listenerStarting || this.listenerReconnectTimer) return
+    this.listenerStarting = (async () => {
+      let client: pg.PoolClient | null = null
+      try {
+        client = await this.pool.connect()
+        if (this.closed) {
+          client.release(true)
+          return
+        }
+        const activeClient = client
+        const handleDisconnect = () => {
+          if (this.listenerClient !== activeClient) return
+          this.listenerClient = null
+          this.listenerReady = false
+          activeClient.removeAllListeners("notification")
+          activeClient.removeAllListeners("error")
+          activeClient.removeAllListeners("end")
+          activeClient.release(true)
+          this.scheduleListenerReconnect()
+          for (const onDisconnect of [...this.eventDisconnectListeners]) onDisconnect()
+        }
+        activeClient.on("notification", (msg) => {
+          if (msg.channel !== SESSION_EVENTS_CHANNEL || !msg.payload) return
+          const listeners = this.eventListeners.get(msg.payload)
+          if (!listeners) return
+          for (const fn of [...listeners]) fn()
+        })
+        activeClient.on("error", handleDisconnect)
+        activeClient.on("end", handleDisconnect)
+        await activeClient.query(`LISTEN ${SESSION_EVENTS_CHANNEL}`)
+        // Verify persistent notification delivery across a pooled connection.
+        // Behind a transaction-mode pooler, LISTEN can succeed without retaining
+        // a session subscription; fail the probe so watchEvents keeps 500ms polling.
+        const probe = `__probe__:${randomUUID()}`
+        const probeArrived = await new Promise<boolean>((resolve) => {
+          const finish = (ok: boolean) => {
+            clearTimeout(timer)
+            activeClient.off("notification", onProbe)
+            resolve(ok)
+          }
+          const timer = setTimeout(() => finish(false), LISTENER_PROBE_TIMEOUT_MS)
+          const onProbe = (msg: pg.Notification) => {
+            if (msg.channel === SESSION_EVENTS_CHANNEL && msg.payload === probe) finish(true)
+          }
+          activeClient.on("notification", onProbe)
+          void this.pool.query(`
+            SELECT pg_notify($1, $2)
+            WHERE $1 NOT IN (SELECT pg_listening_channels())
+          `, [SESSION_EVENTS_CHANNEL, probe]).then(result => {
+            if (result.rowCount === 0) finish(false)
+          }).catch(() => finish(false))
+        })
+        if (this.closed || !probeArrived) {
+          activeClient.removeAllListeners("notification")
+          activeClient.removeAllListeners("error")
+          activeClient.removeAllListeners("end")
+          activeClient.release(true)
+          this.listenerReady = false
+          if (!this.closed) this.scheduleListenerReconnect()
+          return
+        }
+        this.listenerClient = activeClient
+        this.listenerReady = true
+        this.listenerBackoffMs = LISTENER_MIN_BACKOFF_MS
+        // Catch up any events committed while the listener was connecting or reconnecting.
+        this.notifyAllListeners()
+      } catch {
+        if (client && this.listenerClient !== client) {
+          client.removeAllListeners("notification")
+          client.removeAllListeners("error")
+          client.removeAllListeners("end")
+          client.release(true)
+        }
+        this.listenerReady = false
+        this.scheduleListenerReconnect()
+      } finally {
+        this.listenerStarting = null
+      }
+    })()
+  }
+
+  private scheduleListenerReconnect(): void {
+    if (this.closed || this.listenerReconnectTimer || this.eventListeners.size === 0) return
+    const delay = this.listenerBackoffMs
+    this.listenerBackoffMs = Math.min(LISTENER_MAX_BACKOFF_MS, this.listenerBackoffMs * 2)
+    this.listenerReconnectTimer = setTimeout(() => {
+      this.listenerReconnectTimer = null
+      if (!this.closed && this.eventListeners.size > 0) this.ensureEventListener()
+    }, delay)
+    this.listenerReconnectTimer.unref()
   }
 
   async getGatewayGrant(userId: string): Promise<string | null> {
@@ -526,15 +684,19 @@ export class PostgresStore implements Store {
   ): Promise<SessionEvent> {
     const id = `evt-${randomUUID()}`
     // A replica must never see sequence N+1 before N has committed.
+    // pg_notify executes in the same transaction and delivers only after commit.
     const result = await this.db.execute(sql`
       WITH next AS (
         UPDATE sessions SET latest_event_seq = latest_event_seq + 1,
           last_active_at = now(), updated_at = now() WHERE id = ${sessionId}
         RETURNING latest_event_seq
+      ),
+      inserted AS (
+        INSERT INTO session_events (id, session_id, run_id, seq, kind, payload)
+        SELECT ${id}, ${sessionId}, ${runId}, latest_event_seq, ${kind}, ${JSON.stringify(payload)}::jsonb FROM next
+        RETURNING seq, created_at
       )
-      INSERT INTO session_events (id, session_id, run_id, seq, kind, payload)
-      SELECT ${id}, ${sessionId}, ${runId}, latest_event_seq, ${kind}, ${JSON.stringify(payload)}::jsonb FROM next
-      RETURNING seq, created_at`)
+      SELECT seq, created_at, pg_notify(${SESSION_EVENTS_CHANNEL}, ${sessionId}) FROM inserted`)
     const row = result.rows[0]
     if (!row) throw new Error(`Session ${sessionId} not found`)
     return { id, sessionId, runId, seq: Number(row.seq), kind, payload, createdAt: toIso(row.created_at as Date) }
