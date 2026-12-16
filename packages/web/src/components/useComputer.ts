@@ -47,6 +47,33 @@ export function createComputerPoller(
   return () => { disposed = true }
 }
 
+/**
+ * Wraps the underlying sync callback so createComputerPoller can distinguish
+ * three outcomes instead of the two that sync() itself signals:
+ *
+ *   true  — real success (generation stable, no pending action)
+ *   false — real failure (network/server error, generation stable)
+ *   null  — skip: either an action is in-flight (pending.current) or the
+ *           session binding changed while the request was awaited (stale
+ *           generation).  Skip results leave the current backoff unchanged.
+ *
+ * sync() increments generation.current exactly once per non-early-exit call,
+ * so snap + 1 is the only value consistent with an uninterrupted read.
+ */
+export function createPollSync(
+  pending: { current: boolean },
+  generation: { current: number },
+  sync: () => Promise<boolean>,
+): () => Promise<boolean | null> {
+  return async () => {
+    if (pending.current) return null
+    const snap = generation.current
+    const ok = await sync()
+    if (generation.current !== snap + 1) return null
+    return ok
+  }
+}
+
 // Polling is read-only. A regular coding turn must never start a display.
 export function useComputer(session: Session | null) {
   const id = session?.sandboxId ? session.id : undefined
@@ -106,21 +133,11 @@ export function useComputer(session: Session | null) {
   useEffect(() => {
     if (!id) return
     let timer: number
-    // Wrap sync so the poller distinguishes real failures from two skip cases:
-    //   pending.current — an action is in-flight; the read result would race it
-    //   stale generation — session/binding changed while the request was in
-    //                      flight; the result belongs to the previous context
-    // Both should leave the current backoff delay unchanged.
-    const pollSync = async (): Promise<boolean | null> => {
-      if (pending.current) return null
-      const snap = generation.current
-      const ok = await sync()
-      // sync() increments generation exactly once per non-early-exit call, so
-      // any value other than snap+1 means something changed while we awaited.
-      if (generation.current !== snap + 1) return null
-      return ok
-    }
-    const dispose = createComputerPoller(pollSync, watch, (fn, ms) => { timer = window.setTimeout(fn, ms) })
+    const dispose = createComputerPoller(
+      createPollSync(pending, generation, sync),
+      watch,
+      (fn, ms) => { timer = window.setTimeout(fn, ms) },
+    )
     return () => {
       dispose()
       window.clearTimeout(timer)

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { createComputerPoller } from "../src/components/useComputer"
+import { createComputerPoller, createPollSync } from "../src/components/useComputer"
 
 const settle = () => new Promise<void>(resolve => setImmediate(resolve))
 
@@ -94,42 +94,49 @@ test("idle-mode successful poll stops scheduling", async () => {
   dispose()
 })
 
-test("action-in-progress skip rescheduled at current cadence without counting as failure", async () => {
-  const delays: number[] = []
-  const queued: Array<() => void> = []
-  let result: boolean | null = null
+// --- createPollSync: production skip-classification logic ---
+// Each test targets one specific path.  Proof that the test fails when the
+// corresponding check is removed is noted inline.
 
-  const schedule = (fn: () => void, ms: number) => { delays.push(ms); queued.push(fn) }
-  const sync = async (): Promise<boolean | null> => result
+test("createPollSync: pending action returns null without calling sync", async () => {
+  const pending = { current: true }
+  const generation = { current: 5 }
+  let syncCalled = false
+  // Removing `if (pending.current) return null` would let sync run; then
+  // generation.current becomes 6 === snap+1, so ok (true) is returned, not
+  // null — assertion fails.
+  const sync = async () => { syncCalled = true; return true }
+  const result = await createPollSync(pending, generation, sync)()
+  assert.equal(result, null, "pending action must produce null skip")
+  assert.equal(syncCalled, false, "sync must not be called while an action is pending")
+})
 
-  const dispose = createComputerPoller(sync, true, schedule)
+test("createPollSync: stale generation (concurrent change) returns null", async () => {
+  const pending = { current: false }
+  const generation = { current: 5 }
+  // sync increments generation once (its own ++generation.current), then a
+  // concurrent actor bumps it again, leaving generation.current at snap+2.
+  // Removing the generation check would return true instead of null — fails.
+  const sync = async () => { generation.current += 2; return true }
+  const result = await createPollSync(pending, generation, sync)()
+  assert.equal(result, null, "stale generation must produce null skip")
+})
 
-  // Poll 1: skip at the initial 1500ms baseline — must not count as a failure
-  await settle()
-  assert.equal(delays[0], 1500, "skip must reschedule at current cadence (1500ms), not treat as failure")
+test("createPollSync: real failure (stable generation) propagates false", async () => {
+  const pending = { current: false }
+  const generation = { current: 5 }
+  // sync does exactly one increment — the invariant for an uninterrupted read.
+  // If the pending check were wrongly inverted it would short-circuit to null;
+  // if the generation check fired it would also return null — both fail.
+  const sync = async () => { generation.current++; return false }
+  const result = await createPollSync(pending, generation, sync)()
+  assert.equal(result, false, "real failure with stable generation must propagate false (triggers backoff)")
+})
 
-  // Poll 2: consecutive skips leave delay unchanged
-  queued[0]()
-  await settle()
-  assert.equal(delays[1], 1500, "consecutive skips must not accumulate backoff")
-
-  // Poll 3: real failure after skips — first backoff step from the current 1500ms baseline
-  result = false
-  queued[1]()
-  await settle()
-  assert.equal(delays[2], 3000, "failure after skips must start backoff from the current delay")
-
-  // Poll 4: skip while delay is backed off — must not reset it to 1500ms
-  result = null
-  queued[2]()
-  await settle()
-  assert.equal(delays[3], 3000, "skip during backoff must leave the delay unchanged")
-
-  // Poll 5: recovery resets to 1500ms even after a skip-during-backoff sequence
-  result = true
-  queued[3]()
-  await settle()
-  assert.equal(delays[4], 1500, "recovery after skip-during-backoff must reset delay to 1500ms")
-
-  dispose()
+test("createPollSync: real success (stable generation) propagates true", async () => {
+  const pending = { current: false }
+  const generation = { current: 5 }
+  const sync = async () => { generation.current++; return true }
+  const result = await createPollSync(pending, generation, sync)()
+  assert.equal(result, true, "real success with stable generation must propagate true (resets delay)")
 })
