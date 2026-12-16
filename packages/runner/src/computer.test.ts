@@ -40,7 +40,10 @@ it("allows MCP discovery only inside the current turn and never starts a desktop
   const client = new Client({ name: "test-client", version: "1" })
   await client.connect(new StreamableHTTPClientTransport(new URL(local.url), { requestInit: { headers } }))
   assert.match(client.getInstructions() ?? "", /start_recording.*stop_recording.*Computer panel/)
-  assert.deepEqual((await client.listTools()).tools.map(t => t.name), ["browser", "desktop", "capture", "request_handoff"])
+  const tools = (await client.listTools()).tools
+  assert.deepEqual(tools.map(t => t.name), ["browser", "desktop", "capture", "request_handoff"])
+  assert.match(tools.find(t => t.name === "browser")?.description ?? "", /Work directly in the browser/)
+  assert.match(tools.find(t => t.name === "request_handoff")?.description ?? "", /only the user can perform/)
   await client.close()
   assert.equal((await app.inject({ method: "GET", url: "/computer", headers })).statusCode, 403)
   const owner = { "x-moyai-computer": req.computerKey! }

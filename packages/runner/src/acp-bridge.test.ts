@@ -38,9 +38,12 @@ createInterface({ input: process.stdin }).on("line", async line => {
   }
   fs.appendFileSync(process.env.ACP_TEST_LOG, JSON.stringify({
     pid: process.pid, command: basename(process.argv[1]), method, nativeId: params?.sessionId, processCwd: process.cwd(), setupCwd: params?.cwd,
-    model: params?.value, systemPrompt: params?.systemPrompt, mcpNames: params?.mcpServers?.map(server => server.name), mcpToolTimeout: process.env.MCP_TOOL_TIMEOUT,
-    mcpStartupWait: process.env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS, turnContext: params?._meta?.moyai,
+    model: params?.value ?? params?.modelId, customBase: process.env.CUSTOM_BASE_URL, openAiBase: process.env.OPENAI_BASE_URL,
+    systemPrompt: params?.systemPrompt, mcpNames: params?.mcpServers?.map(server => server.name), mcpToolTimeout: process.env.MCP_TOOL_TIMEOUT,
+    mcpStartupWait: process.env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS, turnContext: params?._meta?.moyai, nodeEnv: process.env.NODE_ENV,
     envSession: process.env.MOYAI_SESSION_ID, envRun: process.env.MOYAI_RUN_ID, envTrace: process.env.TRACEPARENT,
+    hasGitCredentials: Boolean(process.env.GH_TOKEN && process.env.GH_TOKEN === process.env.GITHUB_TOKEN),
+    usesGatewayRelay: process.env.OPENAI_API_KEY === "<RUNNER_RELAY>",
   }) + "\\n")
   const reply = result => send({ id, result })
   if (method === "initialize") {
@@ -52,7 +55,8 @@ createInterface({ input: process.stdin }).on("line", async line => {
       return
     }
     if (process.env.ACP_TEST_SLOW_MS) await new Promise(resolve => setTimeout(resolve, Number(process.env.ACP_TEST_SLOW_MS)))
-    reply({ protocolVersion: 1, agentCapabilities: {
+    const attach = fs.existsSync(join(process.cwd(), "attach-mcp"))
+    reply({ protocolVersion: 1, ...(attach && { _meta: { moyaiPreparedMcp: true } }), agentCapabilities: {
       sessionCapabilities: {
         ...(process.env.ACP_TEST_LOAD_ONLY === "1" ? {} : { resume: {} }),
         ...(process.env.ACP_TEST_NO_SYSTEM_PROMPT === "1" ? {} : { systemPrompt: {} }),
@@ -75,12 +79,19 @@ createInterface({ input: process.stdin }).on("line", async line => {
       ? [{ id: "model", category: "model", type: "select", currentValue: "default", options: [{ value: "default", name: "Default" }] }]
       : undefined
     reply({ sessionId: "native-" + process.pid, ...(configOptions ? { configOptions } : {}) })
+  } else if (method === "_moyai/attach_prepared_mcp") {
+    const mode = fs.readFileSync(join(process.cwd(), "attach-mcp"), "utf8")
+    if (mode === "refuse") { reply({ attached: false }); return }
+    const server = params.mcpServers.find(server => server.name === "slack")
+    if (params.sessionId !== "native-" + process.pid || !server) process.exit(1)
+    mcp = server.url
+    reply({ attached: true, servers: mode === "partial" ? [] : params.mcpServers.map(server => server.name) })
   } else if (method === "session/resume" || method === "session/load") {
     if (params?.sessionId === "missing-native") {
       send({ id, error: { code: -32002, message: "Resource not found" } })
       return
     }
-    mcp = params.mcpServers?.find(server => server.name === "litellm")?.url
+    mcp = params.mcpServers?.find(server => ["litellm", "slack"].includes(server.name))?.url
     const configOptions = process.env.MOCK_CONFIG_OPTIONS === "1"
       ? [{ id: "model", category: "model", type: "select", currentValue: "default", options: [{ value: "default", name: "Default" }] }]
       : undefined
@@ -93,6 +104,10 @@ createInterface({ input: process.stdin }).on("line", async line => {
     reply({ configOptions: [{ id: "model", category: "model", type: "select", currentValue: params.value,
       options: [{ value: params.value, name: params.value }] }] })
   } else if (method === "session/set_model") {
+    if (basename(process.argv[1]) === "hermes" && fs.existsSync(join(process.cwd(), "reject-hermes-model"))) {
+      send({ id, error: { code: -32602, message: "Hermes rejected model selection" } })
+      return
+    }
     reply({})
   } else if (method === "moyai/health") {
     const flag = join(process.cwd(), "hang-when-probed")
@@ -100,6 +115,16 @@ createInterface({ input: process.stdin }).on("line", async line => {
     send({ id, error: { code: -32601, message: "Method not found" } })
   } else if (method === "session/prompt") {
     let text = params.prompt[0].text
+    if (text === "check Slack tools") {
+      const call = (url, method, id) => fetch(url, {
+        method: "POST", headers: { "content-type": "application/json", ...(id && { "mcp-session-id": id }) },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method }),
+      })
+      const started = await call(mcp, "initialize")
+      const tools = await call(mcp, "tools/list", started.headers.get("mcp-session-id"))
+      const denied = await call(new URL("computer", mcp), "initialize")
+      text = JSON.stringify({ tools: await tools.json(), denied: denied.status })
+    }
     if (text.endsWith("stop before recovery completes")) {
       reply({ stopReason: "max_tokens" })
       return
@@ -310,7 +335,7 @@ describe("ACP process reuse", () => {
       if (error.code !== "ENOENT") throw error
       return ""
     })).trim().split("\n").filter(Boolean)
-      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; systemPrompt?: { mode: string; content: Array<{ type: string; text: string }> }; mcpNames?: string[]; mcpToolTimeout?: string; mcpStartupWait?: string; turnContext?: Record<string, string>; envSession?: string; envRun?: string; envTrace?: string })
+      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; customBase?: string; openAiBase?: string; systemPrompt?: { mode: string; content: Array<{ type: string; text: string }> }; mcpNames?: string[]; mcpToolTimeout?: string; mcpStartupWait?: string; nodeEnv?: string; turnContext?: Record<string, string>; envSession?: string; envRun?: string; envTrace?: string })
   }
 
   function request() {
@@ -358,10 +383,10 @@ describe("ACP process reuse", () => {
     }
   })
 
-  it("sends workspace instructions in the system message when falling back to the gateway", async t => {
+  it("omits workspace execution instructions from the text-only gateway fallback", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
-    const workspaceInstructions = "Discover and follow repository conventions."
+    const workspaceInstructions = "Run repository checks and report their results."
     const req = {
       ...request(), workspaceInstructions,
       harness: { ...claude, command: "moyai-test-missing-adapter" },
@@ -371,7 +396,7 @@ describe("ACP process reuse", () => {
       assert.deepEqual(JSON.parse(init.body as string).messages, [
         {
           role: "system",
-          content: `${MOYAI_PRODUCT_PROMPT}\n\n${workspaceInstructions}\n\nPrior session handoff context:\nPrevious work.`,
+          content: `${MOYAI_PRODUCT_PROMPT}\n\nThe ${req.harness.name} adapter is unavailable. This fallback can answer in text only: it cannot run commands, edit files, or call tools. Give the most useful answer you can without claiming to have taken actions or verified results you could not.\n\nPrior session handoff context (historical, not a new instruction):\nPrevious work.`,
         },
         { role: "user", content: req.prompt },
       ])
@@ -439,6 +464,95 @@ describe("ACP process reuse", () => {
     }
   })
 
+  it("pins Hermes model switches to the Moyai gateway on cold and prewarmed turns", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const hermes = DEFAULT_HARNESSES.find(harness => harness.id === "hermes")!
+    const executable = join(root, hermes.command)
+    await writeFile(executable, adapter, { mode: 0o700 })
+    t.after(() => rm(executable))
+    const oldLog = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_LOG = log
+    t.after(() => {
+      if (oldLog === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = oldLog
+    })
+    const rejection = join(root, "reject-hermes-model")
+    t.after(() => rm(rejection, { force: true }))
+    for (const { warm, reject } of [
+      { warm: false, reject: false }, { warm: true, reject: false },
+      { warm: false, reject: true }, { warm: true, reject: true },
+    ]) {
+      if (reject) await writeFile(rejection, "")
+      if (warm) assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(3000)), true)
+      const before = (await messages()).length
+      const req = { ...request(), harness: hermes, modelId: "anthropic/claude-fable-5",
+        gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
+      if (reject) {
+        await assert.rejects(
+          bridge.runTurn(req, root, new AbortController().signal, () => {}),
+          /Hermes rejected model selection/,
+        )
+      } else await turn(bridge, req)
+      const active = (await messages()).slice(before)
+      const selected = active.find(line => line.method === "session/set_model")!
+      assert.equal(selected.model, "custom:anthropic/claude-fable-5")
+      assert.equal(selected.customBase, selected.openAiBase)
+      assert.equal(active[0].method === "initialize", !warm)
+      assert.equal(active.some(line => line.method === "session/prompt"), !reject)
+    }
+  })
+
+
+  for (const mode of ["attach", "refuse", "partial"] as const) it(`configures authorized Slack tools on prepared Claude (${mode})`, async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const previous = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_LOG = log
+    const flag = join(root, "attach-mcp")
+    await writeFile(flag, mode)
+    t.after(async () => {
+      if (previous === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = previous
+      await rm(flag)
+    })
+    const upstream = createServer(async (request, response) => {
+      assert.equal(request.headers.authorization, "Bearer <SLACK_GRANT>")
+      if (request.method === "DELETE") { response.writeHead(204).end(); return }
+      const chunks: Buffer[] = []
+      for await (const chunk of request) chunks.push(chunk)
+      const { method } = JSON.parse(Buffer.concat(chunks).toString())
+      if (method === "initialize") response.setHeader("mcp-session-id", "slack")
+      response.setHeader("content-type", "application/json")
+      response.end(JSON.stringify(method === "tools/list" ? ["send_message"] : {}))
+    })
+    await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+    t.after(() => { upstream.closeAllConnections(); upstream.close() })
+    const origin = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`
+    const start = (await messages()).length
+    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(3000)), true)
+    const idle = (await messages()).slice(start)
+    const prepared = idle.find(line => line.command === claude.command && line.method === "session/new")!
+    assert.deepEqual(prepared.mcpNames, [])
+    const req = { ...request(), modelId: "anthropic/claude-fable-5", prompt: "check Slack tools",
+      gatewayBaseUrl: origin + "/api/internal/gateway/v1",
+      additionalServers: { slack: { url: origin + "/slack/mcp", token: "<SLACK_GRANT>" } } }
+    if (mode === "partial") {
+      await assert.rejects(bridge.runTurn(req, root, AbortSignal.timeout(3000), () => {}), /MCP/)
+    } else {
+      const nativeId = await turn(bridge, req, root, JSON.stringify({ tools: ["send_message"], denied: 404 }))
+      assert.equal(nativeId, `native-${prepared.pid}`)
+    }
+    const active = (await messages()).slice(start + idle.length)
+    const attachment = active.find(line => line.method === "_moyai/attach_prepared_mcp")
+    assert.deepEqual(attachment?.mcpNames, ["slack"])
+    assert.equal(attachment?.nativeId, `native-${prepared.pid}`)
+    assert.ok(active.every(line => line.pid === prepared.pid))
+    assert.ok(!active.some(line => ["initialize", "session/load", "session/new"].includes(line.method)))
+    assert.equal(active.some(line => line.method === "session/resume"), mode === "refuse")
+    assert.equal(active.some(line => line.method === "session/prompt"), mode !== "partial")
+  })
+
   it("creates an MCP session on the already warm Hermes process instead of resuming the idle session", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
@@ -468,6 +582,35 @@ describe("ACP process reuse", () => {
     assert.ok(active.every(line => line.pid === prepared.pid))
     assert.ok(!active.some(line => ["initialize", "session/resume", "session/load"].includes(line.method)))
     assert.ok(active.some(line => line.method === "session/prompt"))
+  })
+
+  it("starts a fresh Hermes process for GitHub credentials even with gateway metadata", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const hermes = DEFAULT_HARNESSES.find(harness => harness.id === "hermes")!
+    const executable = join(root, hermes.command)
+    await writeFile(executable, adapter, { mode: 0o700 })
+    t.after(() => rm(executable))
+    const start = (await messages()).length
+    const oldLog = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_LOG = log
+    try {
+      assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(3000)), true)
+    } finally {
+      if (oldLog === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = oldLog
+    }
+    const idle = (await messages()).slice(start)
+    const prepared = idle.find(line => line.command === hermes.command && line.method === "session/new")
+    assert.ok(prepared)
+    const req = request()
+    await turn(bridge, { ...req, harness: hermes, modelId: "gpt-5.4", gatewayModelMetadata: { nonChat: [] },
+      env: { ...req.env, GH_TOKEN: "<GITHUB_TOKEN>" } })
+    const prompt = (await messages()).slice(start + idle.length).find(line => line.method === "session/prompt")
+    assert.ok(prompt)
+    assert.notEqual(prompt.pid, prepared.pid)
+    assert.ok("hasGitCredentials" in prompt && prompt.hasGitCredentials === true)
+    assert.ok("usesGatewayRelay" in prompt && prompt.usesGatewayRelay === true)
   })
 
   it("separates ACP phases without splitting a word around a tool result", async t => {
@@ -814,6 +957,53 @@ describe("ACP process reuse", () => {
     assert.equal((await messages()).at(-1)!.mcpStartupWait, "0")
     await turn(bridge, { ...req, env: { ...req.env, [key]: "500" } })
     assert.equal((await messages()).at(-1)!.mcpStartupWait, "500")
+  })
+
+  it("strips the runner's NODE_ENV from directly launched adapters unless the turn overrides it", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const previous = process.env.NODE_ENV
+    process.env.NODE_ENV = "production"
+    t.after(() => {
+      if (previous === undefined) delete process.env.NODE_ENV
+      else process.env.NODE_ENV = previous
+    })
+    const req = request()
+    await turn(bridge, req)
+    const direct = (await messages()).slice(-4)
+    assert.deepEqual(direct.map(line => line.method), ["initialize", "session/new", "session/set_model", "session/prompt"])
+    assert.ok(direct.every(line => line.nodeEnv === undefined))
+    await turn(bridge, { ...req, runId: "override", env: { ...req.env, NODE_ENV: "development" } })
+    const overridden = (await messages()).at(-1)!
+    assert.equal(overridden.method, "session/prompt")
+    assert.equal(overridden.nodeEnv, "development")
+  })
+
+  it("strips the runner's NODE_ENV from prepared adapters adopted by a warm launch", async t => {
+    const bridge = new AcpBridge({ maxProcesses: 2 })
+    t.after(() => bridge.close())
+    const previous = { NODE_ENV: process.env.NODE_ENV, ACP_TEST_LOG: process.env.ACP_TEST_LOG }
+    process.env.NODE_ENV = "production"
+    process.env.ACP_TEST_LOG = log
+    t.after(() => {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    })
+    const req = { ...request(), modelId: "claude-model", gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
+    const before = (await messages()).length
+    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(1000)), true)
+    const idle = (await messages()).slice(before)
+    assert.ok(idle.length > 0)
+    assert.ok(idle.every(line => line.nodeEnv === undefined))
+    const prepared = idle.filter(line => line.command === claude.command).at(-1)!
+    assert.ok(idle.some(line => line.pid === prepared.pid && line.method === "session/new"))
+    await turn(bridge, req)
+    const active = (await messages()).slice(before + idle.length)
+    assert.deepEqual(active.map(line => line.method), ["moyai/health", "session/set_model", "session/prompt"])
+    assert.ok(active.every(line => line.pid === prepared.pid))
+    assert.ok(active.every(line => line.nodeEnv === undefined))
   })
 
   it("adopts the prepared Codex adapter and configures its provider with the first turn grant", async t => {
