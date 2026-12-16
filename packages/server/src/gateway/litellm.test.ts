@@ -85,6 +85,7 @@ describe("gateway model metadata", () => {
     const count = t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
       const path = new URL(String(input)).pathname
       if (path === "/v1/models") return Response.json({ data: ["chat", "search", "unknown", "mixed"].map(id => ({ id })) })
+      if (path === "/v1/model/info") return Response.json({ data: [] })
       assert.equal(path, "/model/info")
       return Response.json({ data: [
         { model_name: "chat", model_info: { mode: "chat", supports_reasoning: true, max_output_tokens: 8192 } },
@@ -101,7 +102,7 @@ describe("gateway model metadata", () => {
     assert.deepEqual(policy, { reasoningEffort: "medium", maxOutputTokens: 4096 })
     assert.equal(await gateway.modelPolicy("mixed"), undefined)
     assert.deepEqual(await gateway.directModelMetadata("chat"), { nonChat: ["search"], policy })
-    assert.equal(count.mock.calls.filter(call => String(call.arguments[0]).endsWith("/model/info")).length, 1)
+    assert.equal(count.mock.calls.filter(call => new URL(String(call.arguments[0])).pathname === "/model/info").length, 1)
   })
 
   it("scopes metadata by caller and sign-in revision and preserves the list if metadata is unavailable", async () => {
@@ -110,6 +111,7 @@ describe("gateway model metadata", () => {
       account: async () => ({ revision: "current" }),
       request: async (userId: string, path: string, _init: RequestInit, revision?: string) => {
         if (path === "/v1/models") return Response.json({ data: [{ id: "shared" }] })
+        if (path === "/v1/model/info") return Response.json({ data: [] })
         metadataCalls.push(`${userId}:${revision}`)
         if (revision === "old") return new Response("Not found", { status: 404 })
         return Response.json({ data: [{ model_name: "shared", model_info: {
@@ -124,6 +126,55 @@ describe("gateway model metadata", () => {
     assert.deepEqual((await gateway.listModels("user-a", "old")).map(model => model.id), ["shared"])
     assert.equal(await gateway.modelPolicy("shared", "user-a", "old"), undefined)
     assert.deepEqual(metadataCalls, ["user-a:current", "user-b:current", "user-a:old"])
+  })
+})
+
+describe("auto router discovery", () => {
+  it("marks model groups backed by auto_router deployments via /v1/model/info", async (t) => {
+    const paths: string[] = []
+    t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+      const url = String(input)
+      paths.push(url)
+      if (url === "https://gateway.example/v1/models") {
+        return Response.json({ data: [{ id: "smart-router", owned_by: "openai" }, { id: "gpt-6.2-sol", owned_by: "openai" }] })
+      }
+      if (url === "https://gateway.example/v1/model/info") {
+        return Response.json({ data: [
+          { model_name: "smart-router", litellm_params: { model: "auto_router/complexity_router" } },
+          { model_name: "gpt-6.2-sol", litellm_params: { model: "openai/gpt-6.2-sol" } },
+        ] })
+      }
+      throw new Error(`unexpected request ${url}`)
+    })
+    const models = await new LiteLLMGateway(config).listModels()
+    assert.deepEqual(models, [
+      { id: "smart-router", provider: "openai", ownedBy: "openai", isAutoRouter: true },
+      { id: "gpt-6.2-sol", provider: "openai", ownedBy: "openai" },
+    ])
+    assert.deepEqual(paths.sort(), ["https://gateway.example/model/info", "https://gateway.example/v1/model/info", "https://gateway.example/v1/models"])
+  })
+
+  it("falls back to conventional auto-router names when model info is unavailable", async (t) => {
+    t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+      const url = String(input)
+      if (url === "https://gateway.example/v1/models") {
+        return Response.json({ data: [{ id: "auto_router/dev", owned_by: "openai" }, { id: "smart-router", owned_by: "openai" }] })
+      }
+      return new Response("Forbidden", { status: 403 })
+    })
+    const models = await new LiteLLMGateway(config).listModels()
+    assert.deepEqual(models.map(m => [m.id, m.isAutoRouter ?? false]), [["auto_router/dev", true], ["smart-router", false]])
+  })
+
+  it("never fails the model listing because auto-router metadata failed", async (t) => {
+    t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+      const url = String(input)
+      if (url === "https://gateway.example/v1/models") {
+        return Response.json({ data: [{ id: "gpt-6.2-sol", owned_by: "openai" }] })
+      }
+      throw new Error("model info exploded")
+    })
+    assert.deepEqual(await new LiteLLMGateway(config).listModels(), [{ id: "gpt-6.2-sol", provider: "openai", ownedBy: "openai" }])
   })
 })
 
