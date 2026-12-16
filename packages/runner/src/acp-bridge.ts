@@ -435,8 +435,9 @@ function spawnEnvironment(
     OPENAI_BASE_URL: gateway, ANTHROPIC_BASE_URL: anthropicBase,
     OPENAI_API_KEY: gatewayKey, CODEX_API_KEY: gatewayKey, ANTHROPIC_API_KEY: anthropicKey,
     OPENAI_MODEL: model, ANTHROPIC_MODEL: model, MOYAI_MODEL_ID: model,
-    // A user sign-in can outlive Claude Code's default one-minute tool timeout.
-    ...(computer && harness.id === "claude-code" && !overrides.MCP_TOOL_TIMEOUT && !process.env.MCP_TOOL_TIMEOUT
+    // A user sign-in can outlive Claude Code's default one-minute tool timeout. Apply 900 s
+    // uniformly for all claude-code turns so prewarm and claim envs always match.
+    ...(harness.id === "claude-code" && !overrides.MCP_TOOL_TIMEOUT && !process.env.MCP_TOOL_TIMEOUT
       ? { MCP_TOOL_TIMEOUT: "900000" } : {}),
   }
 }
@@ -513,21 +514,12 @@ type CacheOutcome = "miss" | "hit" | "prewarmed" | "config_changed" | "credentia
 type PrewarmRejection = "absent" | "not_ready" | "dead" | "relay_ineligible" | "resume_ineligible"
   | "workspace_mismatch" | "harness_mismatch" | "mcp_timeout_mismatch" | "spawn_env_mismatch"
 
-// The default MCP_TOOL_TIMEOUT injected for computer/image turns. Prewarm always runs without
-// computer=true (idle sandbox has no grants yet), so a prepared adapter never carries this
-// value. Allowing adoption when the turn would only add this default avoids a cold start for
-// the common computer-use case; an explicit non-default value still triggers mcp_timeout_mismatch.
-const CLAUDE_COMPUTER_DEFAULT_TOOL_TIMEOUT = "900000"
-
 function prewarmEnvironmentMismatch(prepared: NodeJS.ProcessEnv, expected: NodeJS.ProcessEnv): PrewarmRejection | undefined {
   if (isDeepStrictEqual(prepared, expected)) return
   const { MCP_TOOL_TIMEOUT: preparedTimeout, ...preparedEnv } = prepared
   const { MCP_TOOL_TIMEOUT: expectedTimeout, ...expectedEnv } = expected
   if (!isDeepStrictEqual(preparedEnv, expectedEnv)) return "spawn_env_mismatch"
   if (preparedTimeout === expectedTimeout) return
-  // Prepared adapters have no MCP_TOOL_TIMEOUT (idle sandbox has no grants). Allow adoption
-  // when the turn only wants the automatic computer-use default; the relay enforces the limit.
-  if (preparedTimeout === undefined && expectedTimeout === CLAUDE_COMPUTER_DEFAULT_TOOL_TIMEOUT) return
   return "mcp_timeout_mismatch"
 }
 
@@ -759,7 +751,7 @@ export class AcpBridge {
     return init
   }
 
-  async prewarm(workspaceDir: string, computer: boolean, signal: AbortSignal): Promise<boolean> {
+  async prewarm(workspaceDir: string, computer: boolean, signal: AbortSignal, backgroundIds?: ReadonlySet<string>): Promise<boolean> {
     if (this.closed || this.processes.size || this.prepared.size) return false
     const candidates = DEFAULT_HARNESSES.filter(harness => PREWARM_MODELS.has(harness.id))
     const available = await Promise.all(candidates.map(harness => isCommandAvailable(harness.command)))
@@ -767,10 +759,16 @@ export class AcpBridge {
     const relayBase = await this.relay.listen()
     signal.throwIfAborted()
     if (this.closed || this.processes.size || this.prepared.size) return false
-    const results = await Promise.allSettled(candidates
-      .filter((_, index) => available[index])
-      .slice(0, this.maxProcesses)
-      .map(harness => this.prepare(harness, PREWARM_MODELS.get(harness.id)!, cwd, computer, signal, relayBase)))
+    const harnesses = candidates.filter((_, index) => available[index]).slice(0, this.maxProcesses)
+    // Start all adapters concurrently; await only foreground ones when backgroundIds is set.
+    // backgroundIds adapters prepare in the background and their timer starts at their own completion.
+    const all = harnesses.map(h => ({ id: h.id, done: this.prepare(h, PREWARM_MODELS.get(h.id)!, cwd, computer, signal, relayBase) }))
+    if (backgroundIds?.size) {
+      void Promise.allSettled(all.filter(({ id }) => backgroundIds.has(id)).map(({ done }) => done))
+      const results = await Promise.allSettled(all.filter(({ id }) => !backgroundIds.has(id)).map(({ done }) => done))
+      return results.some(r => r.status === "fulfilled" && r.value)
+    }
+    const results = await Promise.allSettled(all.map(({ done }) => done))
     return results.some(result => result.status === "fulfilled" && result.value)
   }
 
