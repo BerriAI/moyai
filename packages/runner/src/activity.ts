@@ -42,10 +42,10 @@ export class ActivityTracker {
     this.activeRuns.delete(runId)
   }
 
-  interruptRun(runId: string): boolean {
+  interruptRun(runId: string, reason?: unknown): boolean {
     const controller = this.activeRuns.get(runId)
     if (!controller) return false
-    controller.abort()
+    controller.abort(reason)
     return true
   }
 

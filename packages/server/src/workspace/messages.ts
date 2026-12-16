@@ -65,14 +65,16 @@ export type WorkspaceProgress = "queued" | "starting" | "running" | "tool"
 export interface WorkspaceContext {
   sender: { id: string }
   message: { id: string; text: string; metadata: Readonly<Record<string, unknown>> }
+  source?: Record<string, string>
   conversation: { id: string }
+  onSession?(sessionId: string): Promise<void>
   signal: AbortSignal
   followUpOnly?: boolean
   progress?(phase: WorkspaceProgress): void
   isCurrentInstallation?(): Promise<boolean>
   offerProfileLink?(): Promise<void>
   loadThreadContext?(): Promise<string | undefined>
-  reply(text: string): Promise<unknown>
+  reply(text: string, mirrored?: boolean): Promise<unknown>
 }
 
 export type WorkspaceSessions = Pick<SessionOrchestrator, "createSession" | "startTurn" | "watchEvents">
@@ -150,6 +152,46 @@ export class WorkspaceMessages {
       }
       return this.box.seal(key, { account, allowTools: Boolean(this.login && allowTools) })
     })
+  }
+
+  async isLinked(installation: string, userId: string): Promise<boolean> {
+    const prefix = `${this.channel.id}:sender:${installation}:`
+    for (const { key, encrypted } of await this.store.listGatewayGrants(prefix)) {
+      const account = this.box.open<SenderLink>(key, encrypted)?.account
+      if (account?.userId !== userId || (this.login && !account.revision)) continue
+      if (await this.accountActive(account)) return true
+    }
+    return false
+  }
+
+  /** Existing conversation grants are authoritative, including sessions predating source metadata. */
+  async conversations(installation: string, owner: Pick<AuthUser, "id" | "teamId">) {
+    const result: Array<{ sessionId: string; senderId: string; conversationId: string }> = []
+    const senders = `${this.channel.id}:sender:${installation}:`
+    for (const { key, encrypted } of await this.store.listGatewayGrants(senders)) {
+      const account = this.box.open<SenderLink>(key, encrypted)?.account
+      if (account?.userId !== owner.id || account.teamId !== owner.teamId || (this.login && !account.revision)) continue
+      if (!await this.accountActive(account)) continue
+      const senderId = key.slice(senders.length)
+      const prefix = `${this.channel.id}:conversation:${installation}:${senderId}:${owner.id}:`
+      for (const grant of await this.store.listGatewayGrants(prefix)) {
+        const binding = this.box.open<{ id: string }>(grant.key, grant.encrypted)
+        if (binding) result.push({ sessionId: binding.id, senderId, conversationId: grant.key.slice(prefix.length) })
+      }
+    }
+    return result
+  }
+
+  async ownsConversation(
+    installation: string, senderId: string, conversationId: string,
+    session: { id: string; userId: string; teamId: string | null },
+  ) {
+    const sender = `${this.channel.id}:sender:${installation}:${senderId}`
+    const binding = `${this.channel.id}:conversation:${installation}:${senderId}:${session.userId}:${conversationId}`
+    const [link, raw] = await Promise.all([this.store.getGatewayGrant(sender), this.store.getGatewayGrant(binding)])
+    const account = this.box.open<SenderLink>(sender, link)?.account
+    if (account?.userId !== session.userId || account.teamId !== session.teamId || (this.login && !account.revision)) return false
+    return this.box.open<{ id: string }>(binding, raw)?.id === session.id && this.accountActive(account)
   }
 
   private async resolveAccount(user: Pick<AuthUser, "id" | "teamId" | "subject">): Promise<LinkedAccount> {
@@ -350,7 +392,7 @@ export class WorkspaceMessages {
 
   async resumePending(
     installation: string,
-    deliver: (target: PendingReply, text: string) => Promise<void>,
+    deliver: (target: PendingReply, text: string, mirrored?: boolean) => Promise<void>,
     signal: AbortSignal,
   ) {
     const key = this.pendingKey(installation)
@@ -371,7 +413,7 @@ export class WorkspaceMessages {
           if (answer && await this.canDeliver(installation, entry.senderId, entry.userId, entry.revision)) {
             if (!await this.claimPending(installation, entry.runId)) return
             try {
-              await deliver(entry, answer)
+              await deliver(entry, answer.text, answer.mirrored)
             } catch (error) {
               await this.releasePending(installation, entry.runId).catch(() => {})
               throw error
@@ -469,6 +511,7 @@ export class WorkspaceMessages {
         },
       })
       let threadContext: string | undefined
+      await context.onSession?.(session.id)
       if (!existing && session.latestEventSeq === 0 && context.loadThreadContext) {
         threadContext = await context.loadThreadContext().catch(() => undefined)
         if (signal.aborted || await context.isCurrentInstallation?.() === false
@@ -476,7 +519,9 @@ export class WorkspaceMessages {
         const current = await this.store.getSession(session.id)
         if (!current || current.userId !== userId || current.teamId !== session.teamId) return
         session = current
-        if (session.latestEventSeq > 0) threadContext = undefined
+        if (session.latestEventSeq && (await this.store.listEvents(session.id)).some(e => e.kind === "user_message")) {
+          threadContext = undefined
+        }
       }
       const deadline = Date.now() + turnWaitMs
       let started: Awaited<ReturnType<WorkspaceSessions["startTurn"]>>
@@ -491,6 +536,7 @@ export class WorkspaceMessages {
             if (session.status === "checkpointing" || session.status === "waiting_approval") throw new SessionBusy()
             started = await this.sessions.startTurn({
               userId, sessionId: session.id, teamId: session.teamId,
+              message: context.source && { text: prompt, source: context.source },
               prompt: threadContext ? `${prompt}\n\n${threadContext}` : prompt, operationKey: message.id,
               interactive: Boolean(this.login && direct && link.allowTools === true), loginRevision: revision,
             })
@@ -525,7 +571,7 @@ export class WorkspaceMessages {
         channel, threadTs, senderId: sender.id, userId, revision, createdAt: Date.now(),
       }).then(() => true, () => false)
       this.watching.add(run.id)
-      let answer: string | undefined
+      let answer: { text: string; mirrored: boolean } | undefined
       try {
         answer = await this.waitForReply(installation, context, session.id, run.id, session.latestEventSeq)
       } finally {
@@ -541,7 +587,7 @@ export class WorkspaceMessages {
             return
           }
           try {
-            await context.reply(answer)
+            await context.reply(answer.text, answer.mirrored)
           } catch {
             await this.releasePending(installation, run.id).catch(() => {})
             return
@@ -549,7 +595,8 @@ export class WorkspaceMessages {
           await this.clearPending(installation, run.id).catch(() => {})
           return
         }
-        return answer
+        await context.reply(answer.text, answer.mirrored)
+        return
       }
       if (pendingSaved) await this.clearPending(installation, run.id).catch(() => {})
     } catch (error) {
@@ -571,10 +618,10 @@ export class WorkspaceMessages {
     cursor: number,
   ) {
     const signal = AbortSignal.any([context.signal, AbortSignal.timeout(turnWaitMs)])
-    let finish: (text: string | undefined) => void
+    let finish: (text: string | undefined, mirrored?: boolean) => void
     let fail: (error: Error) => void
-    const result = new Promise<string | undefined>((resolve, reject) => {
-      finish = resolve
+    const result = new Promise<{ text: string; mirrored: boolean } | undefined>((resolve, reject) => {
+      finish = (text, mirrored = false) => resolve(text ? { text, mirrored } : undefined)
       fail = reject
     })
     const abort = () => finish(context.signal.aborted ? undefined : "This task is taking longer than expected. Check its progress in Moyai.")
@@ -583,7 +630,7 @@ export class WorkspaceMessages {
       if (event.kind === "tool_call") context.progress?.("tool")
       if (event.kind === "sandbox_allocated" || event.kind === "sandbox_resumed" ||
         event.kind === "tool_result" || event.kind === "assistant_delta") context.progress?.("running")
-      if (event.kind === "assistant_message") finish(String(event.payload.text || "Task completed."))
+      if (event.kind === "assistant_message") finish(String(event.payload.text || "Task completed."), Boolean(event.payload.text))
       if (event.kind === "error") finish("The task failed. Open the session in Moyai for details.")
       if (event.kind === "status" && event.payload.status === "interrupted") finish("The task was interrupted in Moyai.")
       if (event.kind === "approval_request") {

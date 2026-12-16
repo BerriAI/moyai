@@ -1,6 +1,8 @@
 import { z } from "zod"
 
 export const slackBotScopes = ["app_mentions:read", "chat:write", "im:history", "channels:history", "groups:history", "users:read"]
+// Existing installations can still handle mentions without these membership scopes.
+export const slackInstallScopes = [...slackBotScopes, "channels:read", "groups:read"]
 export const slackBotEvents = ["app_mention", "message.im", "message.channels", "message.groups"]
 const strings = z.array(z.string()).default([])
 
@@ -43,7 +45,7 @@ export function reviewSlackManifest(input: unknown, urls: SlackManifestUrls = {}
   const checks = [
     { label: "Bot user", ok: Boolean(features.bot_user) },
     { label: "Direct messages", ok: home.messages_tab_enabled === true && home.messages_tab_read_only_enabled === false },
-    ...slackBotScopes.map(scope => ({ label: scope, ok: scopes.includes(scope) })),
+    ...slackInstallScopes.map(scope => ({ label: scope, ok: scopes.includes(scope) })),
     ...slackBotEvents.map(event => ({ label: event, ok: events.bot_events.includes(event) })),
     { label: "Events API URL", ok: urls.eventsUrl ? events.request_url === urls.eventsUrl : Boolean(events.request_url) },
     { label: "OAuth redirect URL", ok: urls.redirectUrl ? redirectUrls.includes(urls.redirectUrl) : redirectUrls.length > 0 },
@@ -56,7 +58,7 @@ export function reviewSlackManifest(input: unknown, urls: SlackManifestUrls = {}
   settings.socket_mode_enabled = false
   if (urls.eventsUrl) events.request_url = urls.eventsUrl
   if (urls.redirectUrl && !redirectUrls.includes(urls.redirectUrl)) redirectUrls.push(urls.redirectUrl)
-  scopes.push(...slackBotScopes.filter(scope => !scopes.includes(scope)))
+  scopes.push(...slackInstallScopes.filter(scope => !scopes.includes(scope)))
   events.bot_events.push(...slackBotEvents.filter(event => !events.bot_events.includes(event)))
   return { checks, replacesEventsUrl, updated }
 }
@@ -80,6 +82,25 @@ export interface SlackProfileLinkPreview {
   displayName?: string
   handle?: string
   avatarUrl?: string
+}
+
+export interface SlackThreadMessage {
+  ts: string
+  author: string
+  senderId: string
+  text: string
+  edited?: boolean
+  bot?: boolean
+}
+
+export interface SlackThreadPage {
+  channel: string
+  senderId: string
+  botUserId: string
+  messages: SlackThreadMessage[]
+  nextCursor?: string
+  /** Turn IDs keyed by Slack timestamp for sessions created before message attribution. */
+  turns?: Record<string, string>
 }
 
 export function slackCredentialFormState(status: Pick<SlackStatus, "clientId" | "clientSecretSet" | "signingSecretSet" | "deploymentCredentials">) {

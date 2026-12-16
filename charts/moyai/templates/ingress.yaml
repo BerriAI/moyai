@@ -1,0 +1,50 @@
+{{- if .Values.ingress.enabled }}
+{{- $alb := .Values.ingress.alb }}
+{{- if le (int .Values.rollout.preStopSeconds) (int $alb.deregistrationDelaySeconds) }}
+{{- fail "rollout.preStopSeconds must exceed ingress.alb.deregistrationDelaySeconds" }}
+{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "moyai.fullname" . }}
+  labels:
+    {{- include "moyai.labels" . | nindent 4 }}
+  annotations:
+    {{- $attributesKey := "alb.ingress.kubernetes.io/target-group-attributes" }}
+    {{- $targetGroupAttributes := dict }}
+    {{- range splitList "," (get .Values.ingress.annotations $attributesKey) }}
+      {{- if trim . }}
+        {{- $pair := splitn "=" 2 . }}
+        {{- if or (ne (len $pair) 2) (not (trim $pair._0)) }}
+          {{- fail (printf "%s must contain comma-separated key=value pairs" $attributesKey) }}
+        {{- end }}
+        {{- $_ := set $targetGroupAttributes (trim $pair._0) (trim $pair._1) }}
+      {{- end }}
+    {{- end }}
+    {{- $_ := set $targetGroupAttributes "deregistration_delay.timeout_seconds" (toString (int $alb.deregistrationDelaySeconds)) }}
+    {{- $attributes := list }}
+    {{- range $key, $value := $targetGroupAttributes }}
+      {{- $attributes = append $attributes (printf "%s=%s" $key $value) }}
+    {{- end }}
+    {{- $annotations := dict
+      "alb.ingress.kubernetes.io/target-type" "ip"
+      "alb.ingress.kubernetes.io/healthcheck-path" "/api/health"
+      "alb.ingress.kubernetes.io/healthcheck-interval-seconds" (toString $alb.healthcheckIntervalSeconds)
+      "alb.ingress.kubernetes.io/healthy-threshold-count" (toString $alb.healthyThresholdCount)
+      "alb.ingress.kubernetes.io/unhealthy-threshold-count" (toString $alb.unhealthyThresholdCount)
+      $attributesKey (join "," $attributes) }}
+    {{- merge $annotations .Values.ingress.annotations | toYaml | nindent 4 }}
+spec:
+  ingressClassName: {{ .Values.ingress.className }}
+  rules:
+    - host: {{ required "ingress.host is required when ingress is enabled" .Values.ingress.host | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "moyai.fullname" . }}
+                port:
+                  name: http
+{{- end }}

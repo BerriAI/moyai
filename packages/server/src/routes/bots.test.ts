@@ -1,6 +1,6 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
-import type { RunnerTurnRequest } from "@moyai/shared"
+import { botAvatarPresets, type RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { delegationAccess } from "../runtime/delegation-access.js"
 import { createServer } from "../index.js"
@@ -8,21 +8,21 @@ import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
 
 function fixture() {
   return createServer({
-    config: loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
+    config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
     sandboxes: new WarmEndpointPoolProvider([]),
   })
 }
 
 describe("bot customization and delegation", () => {
-  it("defaults existing clients and persists custom avatars through updates", async t => {
+  it("defaults new bots to the Moyai rock and accepts legacy icons", async t => {
     const { app, store, close } = await fixture()
     t.after(close)
     const created = await app.inject({ method: "POST", url: "/api/bots", payload: { name: "  Reviewer  ", description: "Review code", systemPrompt: "Find concrete bugs." } })
     assert.equal(created.statusCode, 201)
     const original = created.json().bot
     assert.equal(original.name, "Reviewer")
-    assert.equal(original.avatarIcon, "bot")
-    assert.equal(original.avatarColor, "violet")
+    assert.equal(original.avatarIcon, "moyai")
+    assert.equal(original.avatarColor, "original")
 
     const patched = await app.inject({ method: "PATCH", url: `/api/bots/${original.id}`, payload: { name: "Code reviewer", avatarIcon: "shield", avatarColor: "teal", harnessId: "codex", maxChildSessions: 3 } })
     assert.equal(patched.statusCode, 200)
@@ -38,6 +38,24 @@ describe("bot customization and delegation", () => {
     assert.equal(updated.maxChildSessions, 3)
     assert.deepEqual(await store.getBot(original.id), updated)
     assert.deepEqual((await app.inject({ method: "GET", url: "/api/bots" })).json().bots, [updated])
+  })
+
+  it("persists illustrated presets without changing other bot settings", async t => {
+    const { app, close } = await fixture()
+    t.after(close)
+    const created = await app.inject({ method: "POST", url: "/api/bots",
+      payload: { name: "Scout", avatarIcon: "owl", avatarColor: "original", maxChildSessions: 0 } })
+    assert.equal(created.statusCode, 201)
+    const original = created.json().bot
+    assert.equal(original.avatarIcon, "owl")
+    for (const avatarIcon of botAvatarPresets) {
+      const saved = await app.inject({ method: "PATCH", url: `/api/bots/${original.id}`, payload: { avatarIcon } })
+      assert.equal(saved.statusCode, 200)
+      const [bot] = (await app.inject({ method: "GET", url: "/api/bots" })).json().bots
+      assert.equal(bot.avatarIcon, avatarIcon)
+      assert.equal(bot.avatarColor, "original")
+      assert.equal(bot.maxChildSessions, 0)
+    }
   })
 
   it("rejects invalid settings and immutable field updates without changing the bot", async t => {
@@ -71,7 +89,7 @@ describe("bot customization and delegation", () => {
 
   it("keeps a shared bot's chats and its delegation capability private to their owners", async t => {
     const secret = "test-proxy-secret-32-characters-long"
-    const config = loadConfig({ MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: secret, MOYAI_TEMPORAL_ENABLED: "false" })
+    const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: secret, MOYAI_TEMPORAL_ENABLED: "false" })
     const { app, store, close } = await createServer({ config, sandboxes: new WarmEndpointPoolProvider([]) })
     t.after(close)
     const headers = (name: string) => ({ "x-moyai-auth-secret": secret, "x-moyai-user-email": `${name}@example.org` })
@@ -101,6 +119,7 @@ describe("bot customization and delegation", () => {
   it("scopes Hindsight to the configured user and bot and keeps task reports out of prompts", async t => {
     const endpoint = { url: "https://memory.example.org/mcp/reviewer/", token: "test-memory-token" }
     const config = loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
       MOYAI_TEMPORAL_ENABLED: "false",
       MOYAI_HINDSIGHT_MCP: JSON.stringify({ alex: { reviewer: endpoint } }),
     })

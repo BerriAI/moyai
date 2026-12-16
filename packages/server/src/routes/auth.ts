@@ -6,6 +6,7 @@ import { SESSION_SECONDS, type SessionLogin } from "../gateway/login.js"
 import { clearSessionCookie, getRequestUser, setSessionCookie } from "../auth/auth.js"
 import { AccountError, MIN_PASSWORD_LENGTH, publicUser, type Accounts } from "../auth/accounts.js"
 import type { SsoConfiguration } from "../auth/sso.js"
+import { supportsPasswordSkills, type GatewaySettings } from "../gateway/settings.js"
 
 export const Password = z.string().min(MIN_PASSWORD_LENGTH, `Use at least ${MIN_PASSWORD_LENGTH} characters.`).max(256)
 export const Email = z.string().trim().toLowerCase().email().max(254)
@@ -19,9 +20,10 @@ export interface AuthRouteOptions {
   accounts?: Accounts
   sso?: SsoConfiguration
   skillsEnabled?: boolean
+  gatewaySettings?: GatewaySettings
 }
 
-export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { login, accounts, sso, skillsEnabled = false }: AuthRouteOptions = {}): void {
+export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { login, accounts, sso, skillsEnabled = false, gatewaySettings }: AuthRouteOptions = {}): void {
   app.get("/api/health", async () => ({
     status: "ok",
     version: "2.0.0",
@@ -39,7 +41,15 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const account = await accounts?.me(user)
-    return { user, signIn: account?.signIn ?? null, skillsEnabled, skillsHubUrl: login?.skillsHubUrl }
+    const gateway = await gatewaySettings?.current()
+    return {
+      user,
+      signIn: account?.signIn ?? null,
+      skillsEnabled: gatewaySettings
+        ? Boolean(gateway && (account?.signIn === "sso" || supportsPasswordSkills(gateway)))
+        : skillsEnabled,
+      skillsHubUrl: gatewaySettings ? (gateway ? gateway.url + "/ui/skills" : undefined) : login?.skillsHubUrl,
+    }
   })
 
   app.post("/api/auth/login", async (request, reply) => {

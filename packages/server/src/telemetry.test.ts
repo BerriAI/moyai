@@ -78,6 +78,7 @@ describe("@moyai/server end-to-end OTel traces", () => {
 
     // Real control-plane server pointed at the real runner + fake gateway
     const config = loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
       PORT: "0",
       MOYAI_AUTH_MODE: "dev",
       MOYAI_TEMPORAL_ENABLED: "false",
@@ -245,6 +246,43 @@ describe("@moyai/server end-to-end OTel traces", () => {
     }
   })
 
+  it("records the transport cause when a runner stream disconnects", async () => {
+    const runner = createServer((req, res) => {
+      if (req.url === "/turns") {
+        res.writeHead(200, { "content-type": "application/x-ndjson" })
+        res.write("\n")
+        res.setTimeout(50, () => res.destroy())
+      } else {
+        res.writeHead(200).end()
+      }
+    })
+    await new Promise<void>(resolve => runner.listen(0, "127.0.0.1", resolve))
+    const address = runner.address()
+    assert.ok(address && typeof address === "object")
+    const { app, store } = await createMoyaiServer({ config: loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
+      MOYAI_AUTH_MODE: "dev",
+      MOYAI_TEMPORAL_ENABLED: "false",
+      MOYAI_SANDBOX_ENDPOINTS: `http://127.0.0.1:${address.port}`,
+    }) })
+    try {
+      const response = await app.inject({
+        method: "POST", url: "/api/sessions", payload: { title: "Runner disconnect", prompt: "test" },
+      })
+      assert.equal(response.statusCode, 201)
+      const { run } = response.json()
+      const spans = await waitForSpans(["moyai.session.run"])
+      const span = spans.find(span => span.name === "moyai.session.run")
+      assert.equal(span?.attributes["moyai.runner.disconnect.cause_code"], "UND_ERR_SOCKET")
+      assert.ok(!span?.events.some(event => event.name === "first_token"))
+      assert.equal((await store.getRun(run.id))?.status, "failed")
+    } finally {
+      await app.close()
+      runner.closeAllConnections()
+      await new Promise<void>(resolve => runner.close(() => resolve()))
+    }
+  })
+
   it("links automation trigger, session creation, and run into a single trace", async () => {
     const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-auto-otel-"))
     const fakeGateway = createServer((_req, res) => {
@@ -261,6 +299,7 @@ describe("@moyai/server end-to-end OTel traces", () => {
     const runnerUrl = await runner.listen({ host: "127.0.0.1", port: 0 })
 
     const config = loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
       PORT: "0",
       MOYAI_AUTH_MODE: "dev",
       MOYAI_TEMPORAL_ENABLED: "false",

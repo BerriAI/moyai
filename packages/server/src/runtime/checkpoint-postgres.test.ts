@@ -1,0 +1,300 @@
+import { describe, it, type TestContext } from "node:test"
+import assert from "node:assert/strict"
+import { randomBytes, randomUUID } from "node:crypto"
+import { request } from "node:http"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { Readable } from "node:stream"
+import pg from "pg"
+import { loadConfig } from "../config.js"
+import { createServer } from "../index.js"
+import { CheckpointArchiveGone, PostgresStore } from "../db/store.js"
+import { checkpointBackend, createCheckpointStorage } from "./storage.js"
+import { CHECKPOINT_MAX_BYTES, PostgresCheckpointStore, validCheckpointKey } from "./checkpoint-postgres.js"
+
+const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
+const baseUrl = "https://moyai.example.test"
+const relativeUrl = (url: string) => { const parsed = new URL(url, baseUrl); return parsed.pathname + parsed.search }
+const newKey = () => `checkpoints/${randomUUID()}/epoch-1-${Date.now()}.tar.gz`
+const read = async (stream: Readable) => { const parts: Buffer[] = []; for await (const part of stream) parts.push(part as Buffer); return Buffer.concat(parts) }
+
+describe("checkpoint backend selection", () => {
+  it("keeps S3 when configured, defaults to PostgreSQL and makes local an explicit choice", () => {
+    assert.equal(checkpointBackend(loadConfig({ MOYAI_S3_BUCKET: "bucket" })), "s3")
+    assert.equal(checkpointBackend(loadConfig({})), "postgres")
+    assert.equal(checkpointBackend(loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local" })), "local")
+    assert.equal(checkpointBackend(loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_S3_BUCKET: "bucket" })), "local")
+    assert.throws(() => checkpointBackend(loadConfig({ MOYAI_CHECKPOINT_STORAGE: "s3" })), /requires MOYAI_S3_BUCKET/)
+    assert.throws(() => loadConfig({ MOYAI_CHECKPOINT_STORAGE: "disk" }), /checkpointStorage/)
+  })
+
+  it("fails startup for PostgreSQL storage without a database or signed transfers instead of falling back", async () => {
+    const secret = randomBytes(32).toString("hex")
+    const proxy = { MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: secret, MOYAI_PUBLIC_URL: baseUrl, MOYAI_TEMPORAL_ENABLED: "false" }
+    assert.throws(() => createCheckpointStorage(loadConfig(proxy)), /requires DATABASE_URL/)
+    await assert.rejects(createServer({ config: loadConfig(proxy) }), /requires DATABASE_URL/)
+    const dev = loadConfig({ DATABASE_URL: "postgres://unused.invalid/db", MOYAI_TEMPORAL_ENABLED: "false" })
+    assert.throws(() => createCheckpointStorage(dev), /signed transfers/)
+    await assert.rejects(createServer({ config: dev }), /signed transfers/)
+    const storage = createCheckpointStorage(loadConfig({ ...proxy, DATABASE_URL: "postgres://unused.invalid/db" }))
+    assert.match(await storage.getUploadUrl("checkpoints/a/b.tar.gz"), /^https:\/\/moyai\.example\.test\/api\/internal\/checkpoints\/.+\?expires=\d+&signature=[a-f0-9]{64}$/)
+  })
+
+  it("accepts only relative checkpoint keys made of safe segments", () => {
+    assert.equal(validCheckpointKey("checkpoints/9b2c/epoch-2-1765.tar.gz"), true)
+    for (const key of ["", "/abs", "../x", "a/../b", "a//b", "a/./b", "a/b/", "a b", "a\\b", "x".repeat(256)]) assert.equal(validCheckpointKey(key), false, key)
+  })
+})
+
+describe("PostgreSQL checkpoint relay", { skip: !databaseUrl }, () => {
+  const connect = async (t: TestContext) => {
+    const setup = new PostgresStore(databaseUrl!)
+    await setup.init()
+    await setup.close()
+    const pool = new pg.Pool({ connectionString: databaseUrl, max: 6 })
+    const keys: string[] = []
+    const sessionIds: string[] = []
+    t.after(async () => {
+      await pool.query("DELETE FROM checkpoint_chunks WHERE key = ANY($1)", [keys])
+      await pool.query("DELETE FROM checkpoint_archives WHERE key = ANY($1)", [keys])
+      await pool.query("DELETE FROM sessions WHERE latest_checkpoint_key = ANY($1) OR id = ANY($2)", [keys, sessionIds])
+      await pool.end()
+    })
+    const track = () => { const key = newKey(); keys.push(key); return key }
+    const rows = async (key: string) => ({
+      archives: (await pool.query("SELECT 1 FROM checkpoint_archives WHERE key = $1", [key])).rowCount,
+      chunks: (await pool.query("SELECT 1 FROM checkpoint_chunks WHERE key = $1", [key])).rowCount,
+    })
+    const idle = () => pool.totalCount === pool.idleCount
+    return { pool, track, rows, idle, sessionIds }
+  }
+
+  it("serves a signed PUT on one server and the exact bytes from a GET on another", async t => {
+    const secret = randomBytes(32).toString("hex")
+    const config = loadConfig({
+      DATABASE_URL: databaseUrl, MOYAI_TEMPORAL_ENABLED: "false", MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: secret,
+      MOYAI_PUBLIC_URL: baseUrl, MOYAI_SANDBOX_ENDPOINTS: "http://unused-runner.invalid", MOYAI_STATIC_DIR: join(tmpdir(), "moyai-no-static"),
+    })
+    const { track, rows } = await connect(t)
+    const a = await createServer({ config })
+    const b = await createServer({ config })
+    t.after(async () => { await a.close(); await b.close() })
+    await a.app.listen({ host: "127.0.0.1", port: 0 })
+    await b.app.listen({ host: "127.0.0.1", port: 0 })
+    const origin = (server: typeof a) => `http://127.0.0.1:${(server.app.server.address() as { port: number }).port}`
+    const storage = createCheckpointStorage(config)
+    const key = track()
+    const bytes = randomBytes(3 * 1024 * 1024 + 12_345)
+    const put = (url: string, body: Buffer) => fetch(origin(a) + relativeUrl(url), { method: "PUT", headers: { "content-type": "application/gzip" }, body })
+
+    const upload = await storage.getUploadUrl(key)
+    const download = await storage.getDownloadUrl(key)
+    assert.equal((await fetch(origin(b) + relativeUrl(download))).status, 404)
+    const tiny = Buffer.from("unsigned")
+    assert.equal((await put(`/api/internal/checkpoints/${encodeURIComponent(key)}`, tiny)).status, 401)
+    assert.equal((await put(download, tiny)).status, 401)
+    assert.equal((await rows(key)).archives, 0)
+    const stored = await put(upload, bytes)
+    assert.equal(stored.status, 200)
+    assert.equal((await stored.json() as { bytes: number }).bytes, bytes.length)
+    assert.equal((await rows(key)).chunks, 4)
+
+    const fetched = await fetch(origin(b) + relativeUrl(download))
+    assert.equal(fetched.status, 200)
+    assert.equal(fetched.headers.get("content-length"), String(bytes.length))
+    assert.deepEqual(Buffer.from(await fetched.arrayBuffer()), bytes)
+    assert.equal((await fetch(origin(b) + relativeUrl(upload))).status, 401)
+
+    // Replacement on the other server is atomic and leaves one generation.
+    const replacement = randomBytes(1_500_000)
+    assert.equal((await fetch(origin(b) + relativeUrl(upload), { method: "PUT", body: replacement })).status, 200)
+    assert.deepEqual(Buffer.from(await (await fetch(origin(a) + relativeUrl(download))).arrayBuffer()), replacement)
+    assert.equal((await rows(key)).chunks, 2)
+
+    // Oversize uploads are refused up front and publish nothing.
+    const huge = track()
+    const tooLarge = await fetch(origin(a) + relativeUrl(await storage.getUploadUrl(huge)), { method: "PUT", body: Buffer.alloc(CHECKPOINT_MAX_BYTES + 1) }).catch(() => ({ status: 413 }))
+    assert.equal(tooLarge.status, 413)
+    assert.equal((await rows(huge)).archives, 0)
+
+    // A client that disconnects mid-upload publishes nothing.
+    const partial = track()
+    const target = new URL(origin(a) + relativeUrl(await storage.getUploadUrl(partial)))
+    await new Promise<void>(resolve => {
+      const req = request({ method: "PUT", hostname: target.hostname, port: target.port, path: target.pathname + target.search, headers: { "content-length": String(5 * 1024 * 1024), "content-type": "application/gzip" } })
+      req.on("error", () => resolve())
+      req.on("close", () => resolve())
+      req.write(randomBytes(2 * 1024 * 1024), () => setTimeout(() => req.destroy(), 100))
+    })
+    await new Promise(resolve => setTimeout(resolve, 300))
+    assert.deepEqual(await rows(partial), { archives: 0, chunks: 0 })
+    assert.equal((await fetch(origin(b) + relativeUrl(await storage.getDownloadUrl(partial)))).status, 404)
+  })
+
+  it("rolls back failed, oversize and mismatched uploads and keeps the previous archive on failed replacement", async t => {
+    const { pool, track, rows, idle } = await connect(t)
+    const small = new PostgresCheckpointStore(pool, { chunkBytes: 4, maxBytes: 10 })
+    const key = track()
+    assert.equal(await small.put(key, Readable.from([Buffer.from("abcdefgh")])), 8)
+    const failing = Readable.from((async function* () { yield Buffer.from("123456"); throw new Error("sender failed") })())
+    await assert.rejects(small.put(key, failing), /sender failed/)
+    const kept = await small.open(key)
+    assert.equal(kept?.bytes, 8)
+    assert.equal((await read(kept!.stream)).toString(), "abcdefgh")
+    assert.equal((await rows(key)).chunks, 2)
+
+    const cases: Array<[string[], number | undefined, number]> = [
+      [["1234", "5678", "9012"], undefined, 413],
+      [["12345"], 99, 413],
+      [["1234"], 3, 400],
+      [["1234"], 9, 400],
+    ]
+    for (const [body, declared, status] of cases) {
+      const other = track()
+      await assert.rejects(small.put(other, Readable.from(body.map(part => Buffer.from(part))), declared), (err: { statusCode?: number }) => err.statusCode === status)
+      assert.deepEqual(await rows(other), { archives: 0, chunks: 0 })
+    }
+    assert.equal(idle(), true)
+  })
+
+  it("streams a consistent snapshot, returns nothing for a missing key and frees connections on disconnect", async t => {
+    const { pool, track, idle } = await connect(t)
+    const store = new PostgresCheckpointStore(pool, { chunkBytes: 1024 })
+    const key = track()
+    const original = randomBytes(10_000)
+    await store.put(key, Readable.from([original]))
+    assert.equal(await store.open(track()), undefined)
+    assert.equal(idle(), true)
+
+    const snapshot = await store.open(key)
+    assert.ok(snapshot)
+    const iterator = snapshot.stream[Symbol.asyncIterator]()
+    const seen = [(await iterator.next()).value as Buffer]
+    await store.put(key, Readable.from([randomBytes(5_000)]))
+    for (let next = await iterator.next(); !next.done; next = await iterator.next()) seen.push(next.value as Buffer)
+    assert.deepEqual(Buffer.concat(seen), original)
+
+    const abandoned = await store.open(key)
+    abandoned!.stream.resume()
+    abandoned!.stream.destroy()
+    await new Promise(resolve => abandoned!.stream.once("close", resolve))
+    assert.equal(idle(), true)
+  })
+
+  it("bounds concurrent transfers and the lifetime of a stalled upload", async t => {
+    const { pool, track, rows, idle } = await connect(t)
+    const store = new PostgresCheckpointStore(pool, { maxTransfers: 1, timeoutMs: 200 })
+    const key = track()
+    await store.put(key, Readable.from([Buffer.from("data")]))
+    const held = await store.open(key)
+    await assert.rejects(store.open(key), (err: { statusCode?: number }) => err.statusCode === 503)
+    await assert.rejects(store.put(track(), Readable.from([Buffer.from("x")])), (err: { statusCode?: number }) => err.statusCode === 503)
+    held!.stream.destroy()
+    await new Promise(resolve => held!.stream.once("close", resolve))
+    const stalled = track()
+    const never = new Readable({ read() {} })
+    never.push(Buffer.from("partial"))
+    await assert.rejects(store.put(stalled, never), (err: { statusCode?: number }) => err.statusCode === 408)
+    assert.deepEqual(await rows(stalled), { archives: 0, chunks: 0 })
+    assert.equal(idle(), true)
+    assert.equal((await store.put(track(), Readable.from([Buffer.from("again")]))), 5)
+  })
+
+  it("collects only old archives that no session references", async t => {
+    const { pool, track, rows } = await connect(t)
+    const store = new PostgresCheckpointStore(pool)
+    const referenced = track()
+    const sharedBySecond = track()
+    const orphan = track()
+    const young = track()
+    for (const key of [referenced, sharedBySecond, orphan, young]) await store.put(key, Readable.from([Buffer.from(key)]))
+    // Two sessions (a harness switch links them) share one key; the producer is gone.
+    for (const [id, key] of [[randomUUID(), referenced], [randomUUID(), sharedBySecond]] as const) {
+      await pool.query(`INSERT INTO sessions (id, title, user_id, harness_id, blueprint_id, model_id, latest_checkpoint_key)
+        VALUES ($1, 'checkpoint retention', 'user-retention', 'claude-code', 'portable-default', 'model', $2)`, [id, key])
+    }
+    await pool.query("UPDATE checkpoint_archives SET created_at = now() - interval '3 days' WHERE key = ANY($1)", [[referenced, sharedBySecond, orphan]])
+    await store.sweep()
+    assert.equal((await rows(referenced)).archives, 1)
+    assert.equal((await rows(sharedBySecond)).chunks, 1)
+    assert.deepEqual(await rows(orphan), { archives: 0, chunks: 0 })
+    assert.equal((await rows(young)).archives, 1)
+    // Once a session moves on, the superseded archive is removed after the grace period.
+    await pool.query("UPDATE sessions SET latest_checkpoint_key = NULL WHERE latest_checkpoint_key = $1", [referenced])
+    await store.sweep()
+    assert.deepEqual(await rows(referenced), { archives: 0, chunks: 0 })
+    assert.equal((await rows(sharedBySecond)).archives, 1)
+  })
+
+  it("serializes session pointer publication with cleanup in both orders", async t => {
+    const { pool, track, rows, sessionIds } = await connect(t)
+    const checkpoints = new PostgresCheckpointStore(pool)
+    const sessions = new PostgresStore(pool)
+    const users = "user-gc-race"
+    const session = async () => {
+      const id = randomUUID()
+      await pool.query(`INSERT INTO sessions (id, title, user_id, harness_id, blueprint_id, model_id)
+        VALUES ($1, 'gc race', $2, 'claude-code', 'portable-default', 'model')`, [id, users])
+      sessionIds.push(id)
+      return id
+    }
+    const pointer = async (id: string) => (await pool.query("SELECT latest_checkpoint_key AS key FROM sessions WHERE id = $1", [id])).rows[0].key
+    const archive = async () => {
+      const key = track()
+      await checkpoints.put(key, Readable.from([Buffer.from(key)]))
+      await pool.query("UPDATE checkpoint_archives SET created_at = now() - interval '3 days' WHERE key = $1", [key])
+      return key
+    }
+
+    // Publisher first: its row lock is held, so cleanup skips the archive, and the pointer then protects it.
+    const first = await archive()
+    const holder = await session()
+    await sessions.withSession(holder, async (tx) => {
+      await tx.updateSession(holder, { latestCheckpointKey: first }, true)
+      await checkpoints.sweep()
+      assert.equal((await rows(first)).archives, 1)
+    })
+    await checkpoints.sweep()
+    assert.equal(await pointer(holder), first)
+    assert.deepEqual(await rows(first), { archives: 1, chunks: 1 })
+
+    // Cleanup first, committed: a harness switch that captured the old key is refused and publishes nothing.
+    const stale = await archive()
+    assert.equal(await checkpoints.sweep() > 0, true)
+    assert.deepEqual(await rows(stale), { archives: 0, chunks: 0 })
+    const late = await session()
+    await assert.rejects(sessions.updateSession(late, { latestCheckpointKey: stale }, true), CheckpointArchiveGone)
+    assert.equal(await pointer(late), null)
+
+    // Cleanup holds the row lock when the publisher arrives: the publisher waits, then is refused.
+    const contested = await archive()
+    const waiting = await session()
+    const gc = await pool.connect()
+    try {
+      await gc.query("BEGIN")
+      const [{ pid }] = (await gc.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows
+      await gc.query("SELECT 1 FROM checkpoint_archives WHERE key = $1 FOR UPDATE", [contested])
+      const attempt = sessions.updateSession(waiting, { latestCheckpointKey: contested }, true).then(() => undefined, (err: unknown) => err)
+      const deadline = Date.now() + 5_000
+      for (;;) {
+        const blocked = await pool.query(`SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) AND query LIKE '%checkpoint_archives%FOR SHARE%'`, [pid])
+        if (blocked.rowCount) break
+        assert.ok(Date.now() < deadline, "pointer update never waited for cleanup's archive lock")
+        await new Promise(resolve => setImmediate(resolve))
+      }
+      await gc.query("DELETE FROM checkpoint_chunks WHERE key = $1", [contested])
+      await gc.query("DELETE FROM checkpoint_archives WHERE key = $1", [contested])
+      await gc.query("COMMIT")
+      assert.ok((await attempt) instanceof CheckpointArchiveGone)
+    } finally {
+      await gc.query("ROLLBACK")
+      gc.release()
+    }
+    assert.equal(await pointer(waiting), null)
+
+    // Keys the relay never stored (S3, local, earlier references) still publish.
+    const external = await session()
+    await sessions.updateSession(external, { latestCheckpointKey: `checkpoints/${randomUUID()}/legacy.tar.gz` })
+    assert.ok(await pointer(external))
+  })
+})

@@ -1,6 +1,6 @@
 import { z } from "zod"
 import { DEFAULT_BLUEPRINTS, McpEndpointSchema, RuntimeProfileSchema } from "@moyai/shared"
-import { signInEndpoint } from "./gateway/url.js"
+import { gatewayRoot, signInEndpoint } from "./gateway/url.js"
 
 const CpuLimit = z.union([z.number(), z.string()])
   .transform(String)
@@ -35,6 +35,7 @@ export const DEFAULT_SESSION_SECRET = "moyai-dev-session-secret"
 
 const ConfigSchema = z.object({
   port: z.coerce.number().int().default(8787),
+  httpDrainSeconds: z.coerce.number().int().min(1).max(2147483).default(45),
   host: z.string().default("0.0.0.0"),
   publicUrl: z.string().default("http://localhost:8787"),
   internalUrl: z.string().default("http://localhost:8787"),
@@ -49,6 +50,10 @@ const ConfigSchema = z.object({
   openSandboxDomain: z.string().optional(),
   openSandboxApiKey: z.string().optional(),
   openSandboxProtocol: z.enum(["http", "https"]).default("http"),
+  openSandboxReadyTimeoutSeconds: z.coerce.number().int().positive().default(180),
+  openSandboxWarmPoolMin: z.coerce.number().int().min(0).max(10).default(2),
+  openSandboxWarmPoolMax: z.coerce.number().int().min(0).max(10).default(10),
+  openSandboxWarmPoolMaxConcurrentCreates: z.coerce.number().int().min(1).max(10).default(3),
   sandboxImage: z.string().optional(),
   blueprintResources: BlueprintResourcesSchema.optional(),
   hindsightMcp: z.record(z.record(HindsightEndpoint)).optional(),
@@ -60,6 +65,8 @@ const ConfigSchema = z.object({
   // AI Gateway (LiteLLM default)
   litellmApiBase: z.string().default("http://litellm-gateway.litellm.svc.cluster.local:4000/v1"),
   litellmApiUrl: z.string().optional(),
+  /** LITELLM_API_BASE when set explicitly for an accounts deployment without LITELLM_API_URL. */
+  litellmSeedBase: z.string().optional(),
   gatewayLoginRegistration: z.string().optional(),
   litellmApiKey: z.string().default(""),
   anthropicApiKey: z.string().optional(),
@@ -86,6 +93,8 @@ const ConfigSchema = z.object({
   s3Bucket: z.string().optional(),
   s3Region: z.string().default("us-west-1"),
   s3Endpoint: z.string().optional(),
+  // postgres (default without S3), s3 (default with MOYAI_S3_BUCKET) or local (development only).
+  checkpointStorage: z.enum(["postgres", "s3", "local"]).optional(),
   localCheckpointDir: z.string().default("/tmp/moyai-checkpoints"),
 
   // Proxy mode verifies a shared secret from the deployment's identity-aware access proxy.
@@ -109,6 +118,9 @@ const ConfigSchema = z.object({
 
   // Static UI directory
   staticDir: z.string().optional(),
+}).refine(config => config.openSandboxWarmPoolMin <= config.openSandboxWarmPoolMax, {
+  path: ["openSandboxWarmPoolMax"],
+  message: "OpenSandbox warm pool maximum must be at least its minimum",
 })
 
 export type AppConfig = z.infer<typeof ConfigSchema>
@@ -130,8 +142,11 @@ function ssoSeed(env: NodeJS.ProcessEnv): SsoSeed | undefined {
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
+  const legacyWarmPoolSize = env.MOYAI_OPENSANDBOX_WARM_POOL_SIZE?.trim()
+  const warmPoolMin = env.MOYAI_OPENSANDBOX_WARM_POOL_MIN?.trim()
   let litellmApiBase = env.LITELLM_API_BASE
   let litellmApiUrl: string | undefined
+  let litellmSeedBase: string | undefined
   if (env.MOYAI_AUTH_MODE === "litellm") {
     const url = env.LITELLM_API_URL?.trim()
     if (!url) throw new Error("MOYAI_AUTH_MODE=litellm requires LITELLM_API_URL, e.g. https://gateway.example.com.")
@@ -143,9 +158,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   } else if (env.MOYAI_AUTH_MODE === "accounts") {
     const url = env.LITELLM_API_URL?.trim()
     if (url) {
-      const gateway = signInEndpoint(url, "LITELLM_API_URL")
+      const gateway = gatewayRoot(url, "LITELLM_API_URL", { allowHttp: true })
       litellmApiUrl = gateway
-      litellmApiBase = gateway.endsWith("/v1") ? gateway : `${gateway}/v1`
+      litellmApiBase = `${gateway}/v1`
+    } else {
+      litellmSeedBase = env.LITELLM_API_BASE?.trim() || undefined
     }
   } else if (env.MOYAI_GATEWAY_LOGIN?.trim().toLowerCase() === "true") {
     // A stale v1 deployment must not fall through to unauthenticated dev mode.
@@ -153,6 +170,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   }
   return ConfigSchema.parse({
     port: env.PORT,
+    httpDrainSeconds: env.MOYAI_HTTP_DRAIN_SECONDS,
     host: env.HOST,
     publicUrl: env.MOYAI_PUBLIC_URL,
     internalUrl: env.MOYAI_INTERNAL_URL?.trim() || env.MOYAI_PUBLIC_URL || undefined,
@@ -165,6 +183,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     openSandboxDomain: env.OPENSANDBOX_DOMAIN,
     openSandboxApiKey: env.OPENSANDBOX_API_KEY,
     openSandboxProtocol: env.OPENSANDBOX_PROTOCOL,
+    openSandboxReadyTimeoutSeconds: env.MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS || undefined,
+    openSandboxWarmPoolMin: warmPoolMin || legacyWarmPoolSize || undefined,
+    openSandboxWarmPoolMax: env.MOYAI_OPENSANDBOX_WARM_POOL_MAX?.trim()
+      || (!warmPoolMin && legacyWarmPoolSize === "0" ? "0" : undefined),
+    openSandboxWarmPoolMaxConcurrentCreates: env.MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES?.trim() || undefined,
     sandboxImage: env.MOYAI_SANDBOX_IMAGE,
     blueprintResources: parseJsonSetting(env.MOYAI_BLUEPRINT_RESOURCES, "MOYAI_BLUEPRINT_RESOURCES"),
     hindsightMcp: parseJsonSetting(env.MOYAI_HINDSIGHT_MCP, "MOYAI_HINDSIGHT_MCP"),
@@ -173,6 +196,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     sandboxIdleTimeoutSeconds: env.MOYAI_SANDBOX_IDLE_TIMEOUT_SECONDS,
     litellmApiBase,
     litellmApiUrl,
+    litellmSeedBase,
     gatewayLoginRegistration: env.MOYAI_GATEWAY_LOGIN_REGISTRATION || undefined,
     litellmApiKey: env.LITELLM_API_KEY,
     anthropicApiKey: env.ANTHROPIC_API_KEY,
@@ -191,6 +215,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     s3Bucket: env.MOYAI_S3_BUCKET,
     s3Region: env.AWS_REGION ?? env.MOYAI_S3_REGION,
     s3Endpoint: env.MOYAI_S3_ENDPOINT,
+    checkpointStorage: env.MOYAI_CHECKPOINT_STORAGE?.trim() || undefined,
     localCheckpointDir: env.MOYAI_LOCAL_CHECKPOINT_DIR,
     authMode: env.MOYAI_AUTH_MODE,
     authProxySecret: env.MOYAI_AUTH_PROXY_SECRET,

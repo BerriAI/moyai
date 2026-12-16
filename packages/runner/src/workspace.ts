@@ -1,8 +1,8 @@
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises"
+import { lstat, mkdir, mkdtemp, open, readFile, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join, relative } from "node:path"
 import { randomUUID } from "node:crypto"
 import { injectRunnerTraceHeaders } from "./telemetry.js"
 
@@ -14,28 +14,125 @@ const execFileAsync = promisify(execFile)
  */
 export const SECRET_EXCLUDE_PATTERNS = [
   ".env",
-  ".env.*",
   "*.pem",
   "*.key",
   "*.p12",
-  "*credentials*",
-  "*secret*",
+  "credentials",
+  "credentials.json",
+  "secrets.json",
   ".git/credentials",
   ".netrc",
   ".npmrc",
   "node_modules",
 ]
 
+const ambiguousNames = ["*credentials*", "*secret*"]
+const gitPaths = [":(glob)**/.env.example", ...ambiguousNames.flatMap(name => [`:(glob)**/${name}`, `:(glob)**/${name}/**`])]
+const pathOutput = { maxBuffer: 16 * 1024 * 1024, encoding: "buffer" } as const
+
+function* nullPaths(output: Buffer) {
+  for (let start = 0, end; (end = output.indexOf(0, start)) !== -1; start = end + 1) {
+    if (start !== end) yield output.toString("latin1", start, end)
+  }
+}
+
+function exitedNonzero(error: unknown): boolean {
+  const code = (error as { code?: number | string }).code
+  return typeof code === "number" && code !== 0
+}
+
+async function findGitMarkers(workspaceDir: string): Promise<Buffer> {
+  try {
+    const { stdout } = await execFileAsync("find", [
+      ".", "-ignore_readdir_race",
+      "-name", "node_modules", "-prune", "-o",
+      "-path", "*/.codex/.tmp", "-prune", "-o",
+      "-name", ".git", "-prune", "(", "-type", "d", "-o", "-type", "f", "-o", "-type", "l", ")", "-print0",
+    ], { ...pathOutput, cwd: workspaceDir })
+    return stdout
+  } catch (error) {
+    const { stdout } = error as { stdout?: Buffer }
+    if (exitedNonzero(error) && Buffer.isBuffer(stdout)) return stdout
+    throw error
+  }
+}
+
+async function indexedPaths(dir: Buffer): Promise<string[]> {
+  const cwd = dir.toString("utf8")
+  // execFile only accepts a UTF-8 cwd; use an open directory descriptor for raw names.
+  const handle = dir.equals(Buffer.from(cwd)) ? undefined : await open(dir)
+  const options = {
+    ...pathOutput,
+    cwd: handle ? `/proc/${process.pid}/fd/${handle.fd}` : cwd,
+    env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
+  }
+  const config = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
+  try {
+    let files: Buffer
+    try {
+      ({ stdout: files } = await execFileAsync("git", [...config, "ls-files", "-z", "--cached", "--", ...gitPaths], options))
+    } catch (error) {
+      if (exitedNonzero(error)) return []
+      throw error
+    }
+    if (!files.length) return []
+    const { stdout: unstagedAdds } = await execFileAsync("git", [
+      ...config, "diff", "--name-only", "--diff-filter=A", "-z", "--ita-invisible-in-index",
+      "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--", ...gitPaths,
+    ], options)
+    const intentToAdd = new Set(nullPaths(unstagedAdds))
+    return [...nullPaths(files)].filter(file => !intentToAdd.has(file))
+  } finally {
+    await handle?.close()
+  }
+}
+
+async function trackedWorkspacePaths(workspaceDir: string): Promise<Buffer> {
+  const root = (await realpath(workspaceDir, { encoding: "buffer" })).toString("latin1")
+  const tracked = new Set<string>()
+  for (const marker of nullPaths(await findGitMarkers(workspaceDir))) {
+    const cwd = join(root, dirname(marker))
+    let files: string[]
+    try {
+      files = await indexedPaths(Buffer.from(cwd, "latin1"))
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === "EACCES" && (error as NodeJS.ErrnoException).syscall === "open") continue
+      throw error
+    }
+    for (const file of files) {
+      const parts = file.split("/")
+      if (parts.some((part, i) => part.startsWith(".env.") && (part !== ".env.example" || i !== parts.length - 1))) continue
+      if (parts.some(part => !part || part === "." || part === ".." || part === ".git")) continue
+      const path = join(cwd, file)
+      const bytes = Buffer.from(path, "latin1")
+      try {
+        if ((await lstat(bytes)).isFile() && bytes.equals(await realpath(bytes, { encoding: "buffer" }))) {
+          tracked.add(`./${relative(root, path)}`)
+        }
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code
+        if (code !== "ENOENT" && code !== "ENOTDIR" && code !== "EACCES") throw error
+      }
+    }
+  }
+  return Buffer.from([...tracked].map(path => `${path}\0`).join(""), "latin1")
+}
+
 export async function createWorkspaceBundle(
   workspaceDir: string,
   extraPaths: string[] = [],
 ): Promise<Buffer> {
   await mkdir(workspaceDir, { recursive: true })
-  const outPath = join(tmpdir(), `moyai-checkpoint-${randomUUID()}.tar.gz`)
+  const scratch = await mkdtemp(join(tmpdir(), "moyai-checkpoint-"))
+  const outPath = join(scratch, "workspace.tar.gz")
   // Codex refreshes its plugin cache in the background, even between turns.
   const excludeArgs = [...SECRET_EXCLUDE_PATTERNS, ".codex/.tmp"].flatMap((p) => ["--exclude", p])
   const targets = [".", ...extraPaths.filter((p) => p && !p.startsWith("/") && !p.includes(".."))]
   try {
+    const tracked = await trackedWorkspacePaths(workspaceDir)
+    const manifest = join(scratch, "tracked")
+    await writeFile(manifest, tracked)
     await execFileAsync("tar", [
       "-czf",
       outPath,
@@ -43,11 +140,14 @@ export async function createWorkspaceBundle(
       "--ignore-failed-read",
       "-C",
       workspaceDir,
+      // GNU tar applies exclusions to subsequent inputs; hard exclusions apply to both.
+      "--no-recursion", "--null", "-T", manifest, "--recursion",
+      ...[".env.*", ...ambiguousNames].flatMap(pattern => ["--exclude", pattern]),
       ...new Set(targets),
     ])
     return await readFile(outPath)
   } finally {
-    await rm(outPath, { force: true })
+    await rm(scratch, { recursive: true, force: true })
   }
 }
 

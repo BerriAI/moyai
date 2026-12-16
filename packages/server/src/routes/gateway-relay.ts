@@ -2,19 +2,83 @@ import { Readable } from "node:stream"
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace } from "@opentelemetry/api"
 import { z } from "zod"
-import { SkillName, SkillRefSchema } from "@moyai/shared"
+import { ImageRequestSchema, SkillName, SkillRefSchema } from "@moyai/shared"
+import { generateImage } from "../gateway/images.js"
 import type { Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import type { DelegatedGatewayLogin, LoginRef } from "../gateway/login.js"
 import { extractTraceContext, getTracer, injectTraceHeaders } from "../telemetry.js"
 
 interface RunAccess extends LoginRef {
+  teamId?: string | null
   runId: string
   traceparent: string
   expires: number
 }
 
+const imagesPath = "/v1/images/generations"
 const skillsPath = "/v1/skills"
+const MAX_UPSTREAM_ERROR_BYTES = 4096
+const MAX_ERROR_MESSAGE_CHARS = 300
+
+async function readBoundedText(body: ReadableStream<Uint8Array> | null, limit: number): Promise<string> {
+  if (!body) return ""
+  const reader = body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    while (total < limit) {
+      const { value, done } = await reader.read()
+      if (done || !value) break
+      const remaining = limit - total
+      chunks.push(value.byteLength > remaining ? value.subarray(0, remaining) : value)
+      total += value.byteLength
+    }
+  } catch {
+    // Ignore read errors on upstream error bodies.
+  } finally {
+    await reader.cancel().catch(() => {})
+  }
+  return Buffer.concat(chunks).toString("utf8")
+}
+
+function sanitizeGatewayError(raw: string): { type?: string; message?: string } {
+  let type: string | undefined
+  let message: string | undefined
+  const trimmed = raw.trim()
+  if (!trimmed) return {}
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>
+    const err = parsed.error
+    if (err && typeof err === "object" && !Array.isArray(err)) {
+      const rec = err as Record<string, unknown>
+      if (typeof rec.type === "string" && /^[a-z0-9_.-]{1,64}$/i.test(rec.type)) type = rec.type
+      if (typeof rec.message === "string") message = rec.message
+    } else if (typeof err === "string") {
+      message = err
+    } else if (typeof parsed.message === "string") {
+      message = parsed.message
+    } else if (typeof parsed.detail === "string") {
+      message = parsed.detail
+    }
+  } catch {
+    message = trimmed
+  }
+  if (!message) return { type }
+  const firstLine = message
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find(Boolean) ?? ""
+  const cleaned = firstLine
+    .replace(/(Bearer\s+\S+|Basic\s+\S+|sk-[A-Za-z0-9_-]{8,}|(?:"?(?:api[_-]?key|token|secret|password)"?)\s*[=:]\s*(?:"[^"]*"|'[^']*'|\S+))/gi, "[REDACTED]")
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .trim()
+  if (!cleaned) return { type }
+  return {
+    type,
+    message: cleaned.length > MAX_ERROR_MESSAGE_CHARS ? `${cleaned.slice(0, MAX_ERROR_MESSAGE_CHARS - 1)}…` : cleaned,
+  }
+}
 const skillRequest = z.discriminatedUnion("action", [
   z.object({ action: z.literal("search"), query: z.string(), offset: z.number().int().nonnegative() }),
   z.object({ action: z.literal("load"), skill: z.union([SkillName, SkillRefSchema]) }),
@@ -22,6 +86,7 @@ const skillRequest = z.discriminatedUnion("action", [
 
 function relayPurpose(path: string) {
   if (path === skillsPath) return "run-skills"
+  if (path === imagesPath) return "run-images"
   return path === "/mcp" ? "run-mcp" : "run"
 }
 
@@ -47,7 +112,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
   app.get("/api/internal/gateway/mcp", async (_request, reply) =>
     reply.code(405).header("allow", "POST, DELETE").send())
 
-  for (const path of ["/v1/models", "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens", "/mcp", skillsPath]) {
+  for (const path of ["/v1/models", "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens", "/mcp", skillsPath, imagesPath]) {
     const catalog = path === "/v1/models"
     const mcp = path === "/mcp"
     app.route({
@@ -153,6 +218,32 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
             traceparent: propagated.traceparent ?? access.traceparent,
             tracestate: propagated.tracestate,
           }))
+          if (path === imagesPath) {
+            reply.header("cache-control", "private, no-store")
+            if (session.botId || access.teamId !== session.teamId) {
+              endSpan()
+              return reply.code(403).send({ error: "This run cannot generate images." })
+            }
+            const input = ImageRequestSchema.parse(request.body)
+            const abort = new AbortController()
+            reply.raw.once("close", () => abort.abort())
+            const image = await context.with(relayCtx, () =>
+              generateImage(login, access, run.modelId, input, headers, abort.signal))
+            // Generation can take minutes. Check revocation and sandbox ownership
+            // again before a late result can enter the session or workspace.
+            const live = await store.getRun(run.id)
+            const owner = await store.getSession(session.id)
+            if (abort.signal.aborted || access.expires <= Date.now() || live?.status !== "running" ||
+                owner?.writerEpoch !== run.writerEpoch || owner.sandboxId !== run.sandboxId ||
+                owner.userId !== access.userId || owner.teamId !== access.teamId ||
+                !(await login.hasActiveGrant(access.userId, access.revision))) {
+              endSpan()
+              return reply.code(403).send({ error: "This run is no longer active." })
+            }
+            await store.saveImage(session.id, image.name, image.bytes)
+            endSpan()
+            return reply.type(image.type).header("x-moyai-image", image.name).send(image.bytes)
+          }
           const allowedHeaders = mcp
             ? ["accept", "mcp-protocol-version", "mcp-method", "mcp-name"]
             : ["anthropic-version", "anthropic-beta", "openai-beta", "accept"]
@@ -194,12 +285,30 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
           )
           relaySpan.setAttribute("http.response.status_code", response.status)
           if (!response.ok || (!mcp && !response.body)) {
-            await response.body?.cancel()
+            const rawError = response.ok ? "" : await readBoundedText(response.body, MAX_UPSTREAM_ERROR_BYTES)
+            if (response.ok) await response.body?.cancel()
             const kind = mcp ? "MCP" : "model"
             const status = response.ok ? 502 : response.status
-            relaySpan.setStatus({ code: SpanStatusCode.ERROR, message: `HTTP ${status}` })
+            const parsed = sanitizeGatewayError(rawError)
+            const fallback = `LiteLLM could not complete this ${kind} request.`
+            const safeMessage = parsed.message || fallback
+            console.error(
+              `[moyai-gateway] ${kind} request failed (HTTP ${status}) run=${run.id} model=${run.modelId} path=${path}: ${safeMessage}`,
+            )
+            relaySpan.setStatus({ code: SpanStatusCode.ERROR, message: `HTTP ${status}: ${safeMessage}` })
             endSpan()
-            return reply.code(status).send({ error: `LiteLLM could not complete this ${kind} request.` })
+            if (mcp) {
+              return reply.code(status).send({ error: fallback })
+            }
+            if (path.startsWith("/v1/messages")) {
+              return reply.code(status).send({
+                type: "error",
+                error: { type: parsed.type ?? "api_error", message: safeMessage },
+              })
+            }
+            return reply.code(status).send({
+              error: { message: safeMessage, type: parsed.type ?? "api_error" },
+            })
           }
           reply.header("cache-control", "no-store")
           if (mcp) {

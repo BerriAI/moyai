@@ -1,10 +1,9 @@
 import React from "react"
-import { ExternalLink, Hash, RefreshCw } from "lucide-react"
+import { ExternalLink, Slack, RefreshCw } from "lucide-react"
 import { reviewSlackManifest, slackCredentialFormState, type SlackStatus } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
-import { ErrorNotice, Field, ManagementDialog, PanelHeader, errorMessage } from "./ManagementUI"
-import { CopyValue } from "./IntegrationsPanel"
+import { CopyValue, ErrorNotice, Field, ManagementDialog, PanelHeader, errorMessage } from "./ManagementUI"
 
 export default function WorkspaceIntegrations() {
   const [status, setStatus] = React.useState<SlackStatus>()
@@ -46,44 +45,35 @@ export default function WorkspaceIntegrations() {
     }
   }
 
-  const subtitle = status?.bot
-    ? `${status.workspace} · @${status.bot} — mention the bot to start a session, then reply in the thread.`
-    : status?.state === "pending"
-      ? "Authorize Moyai in Slack to finish connecting your workspace."
-      : "Start a Moyai session with an @mention and keep working in the same Slack thread."
+  const subtitle = status?.bot ? `${status.workspace} · @${status.bot}`
+    : status?.state === "pending" ? "Authorize Moyai in Slack to finish setup."
+    : "Mention Moyai to start a session in a Slack thread."
 
-  return <div className="management-panel integrations-panel">
-    <div className="panel-content">
-      <PanelHeader title="Slack" description="Connect a workspace bot so people can start Moyai sessions from chat.">
-        <Button variant="outline" disabled={loading} onClick={() => void refresh()}><RefreshCw size={14} /> Refresh</Button>
-      </PanelHeader>
-      {(error || status?.error) && <ErrorNotice>{error || status?.error}</ErrorNotice>}
-      {status && <section className="integration-card" aria-label="Slack">
-        <div className="integration-section-header w-full">
-          <div className="flex items-center gap-3">
-            <span className="integration-icon integration-icon-slack"><Hash size={19} /></span>
-            <div><h2>Slack</h2><p>{subtitle}</p></div>
-          </div>
-          <div className="flex items-center gap-3 flex-wrap">
-            {status.state === "running" && <span className="management-status active">Connected</span>}
-            {status.clientId && <Button variant="outline" onClick={() => setDialog("connect")}>Manage</Button>}
-            {status.revision && <Button variant="outline" onClick={() => setDialog("disconnect")}>Disconnect</Button>}
-            {status.state !== "running" && (
-              <Button disabled={loading || installing} onClick={() => {
-                if (status.state === "pending") void installToSlack()
-                else setDialog("connect")
-              }}>
-                {installing ? "Redirecting…" : "Connect Slack"}
-              </Button>
-            )}
-          </div>
-        </div>
-      </section>}
-      {status && dialog && <SlackDialog status={status} disconnect={dialog === "disconnect"} onClose={() => setDialog(null)}
-        onSaved={next => { setStatus(next); setError(""); setDialog(null) }}
-        onInstall={installToSlack} installing={installing} />}
-    </div>
-  </div>
+  return <section className="settings-section">
+    <PanelHeader title="Slack">
+      <Button variant="ghost" size="icon" title="Refresh" aria-label="Refresh Slack status"
+        disabled={loading} onClick={() => void refresh()}><RefreshCw className={loading ? "spinning" : undefined} /></Button>
+    </PanelHeader>
+    {(error || status?.error) && <ErrorNotice>{error || status?.error}</ErrorNotice>}
+    {status && <div className="management-row integration-access">
+      <Slack size={21} />
+      <div className="management-row-copy">
+        <h2>{subtitle}</h2>
+        {status.state === "running" && <p>Connected</p>}
+      </div>
+      <div className="management-actions">
+        {status.clientId && <Button variant="outline" onClick={() => setDialog("connect")}>Manage</Button>}
+        {status.revision && <Button variant="ghost" onClick={() => setDialog("disconnect")}>Disconnect</Button>}
+        {status.state !== "running" && <Button disabled={loading || installing} onClick={() => {
+          if (status.state === "pending") void installToSlack()
+          else setDialog("connect")
+        }}>{installing ? "Redirecting…" : status.state === "pending" ? "Authorize in Slack" : "Connect Slack"}</Button>}
+      </div>
+    </div>}
+    {status && dialog && <SlackDialog status={status} disconnect={dialog === "disconnect"} onClose={() => setDialog(null)}
+      onSaved={next => { setStatus(next); setError(""); setDialog(null) }}
+      onInstall={installToSlack} installing={installing} />}
+  </section>
 }
 
 function SlackDialog({ status, disconnect, onSaved, onClose, onInstall, installing }: {
@@ -129,22 +119,18 @@ function SlackDialog({ status, disconnect, onSaved, onClose, onInstall, installi
       <Button variant="outline" disabled={busy || installing} onClick={onClose}>Cancel</Button>
       {!disconnect && status.state === "running" &&
         <Button variant="outline" disabled={busy || installing} onClick={() => void onInstall()}>Reinstall in Slack</Button>}
-      <Button type="submit" form="slack-settings" disabled={busy || installing}>
+      <Button variant={disconnect ? "destructive" : "default"} type="submit" form="slack-settings" disabled={busy || installing}>
         {busy ? "Working…" : disconnect ? "Disconnect" : editing ? "Save credentials" : "Save and connect"}
       </Button>
     </>}>
     <div className="management-form">
       <form id="slack-settings" className="management-form" onSubmit={save}>
         {!disconnect && <>
-          {!editing && <div className="integration-setup-notice"><div>
-            <strong>Create an app for this Moyai deployment</strong>
-            <p>Slack opens with your bot’s settings already filled in. Choose your workspace and create the app, then come back here.</p>
-            <a className="integration-doc-link" href={createUrl} target="_blank" rel="noopener noreferrer">Create Slack app <ExternalLink size={13} /></a>
-          </div></div>}
-          {status.deploymentCredentials && <div className="integration-setup-notice"><div>
-            <strong>This deployment provides these Slack app credentials.</strong>
-            <p>To override a secret for this app, enter its replacement below. Saved credentials take precedence over deployment defaults.</p>
-          </div></div>}
+          {!editing && <a className="integration-doc-link" href={createUrl} target="_blank" rel="noopener noreferrer">
+            Create a preconfigured Slack app <ExternalLink size={13} />
+          </a>}
+          {status.deploymentCredentials &&
+            <p>Saved secrets override the deployment defaults for this app.</p>}
           <Field label="Client ID">
             <input type="text" name="clientId" autoComplete="off" required maxLength={256} {...fields.clientId} />
           </Field>
@@ -156,9 +142,9 @@ function SlackDialog({ status, disconnect, onSaved, onClose, onInstall, installi
           </Field>
         </>}
       </form>
-      {!disconnect && <details className="integration-help">
-        <summary>Using an existing app or verifying the event URL?</summary>
-        <p>Keep your existing app settings and add the permissions and events shown below. If Slack asks to verify the request URL, retry under Event Subscriptions after saving your credentials here.</p>
+      {!disconnect && <details className="management-details">
+        <summary>Existing app and URL verification</summary>
+        <p>Add these permissions and events. After saving, retry URL verification in Slack Event Subscriptions.</p>
         <CopyValue value={JSON.stringify(template, null, 2)} multiline label="Moyai app settings" />
       </details>}
       {error && <ErrorNotice>{error}</ErrorNotice>}

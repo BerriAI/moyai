@@ -3,6 +3,7 @@ import type { AttributionHeaders, GatewayMcpServer, SkillRef } from "@moyai/shar
 import { SignInRequired, type DelegatedGatewayLogin } from "./login.js"
 import { SkillsHub } from "./skills.js"
 import { stripTrailingSlashes } from "./url.js"
+import type { GatewaySettings } from "./settings.js"
 import type { AppConfig } from "../config.js"
 import { injectTraceHeaders, withSpan } from "../telemetry.js"
 
@@ -15,7 +16,7 @@ export interface ModelEntry {
 export class LiteLLMGateway {
   readonly skills: SkillsHub
 
-  constructor(private readonly config: AppConfig, readonly login?: DelegatedGatewayLogin) {
+  constructor(private readonly config: AppConfig, readonly login?: DelegatedGatewayLogin, private readonly settings?: GatewaySettings) {
     if (config.authMode === "litellm" && !login) throw new SignInRequired()
     this.skills = new SkillsHub(login)
   }
@@ -24,7 +25,16 @@ export class LiteLLMGateway {
     return this.config.litellmApiBase
   }
 
+  async endpoints() {
+    if (!this.settings) return { gatewayBaseUrl: this.baseUrl, dashboardUrl: this.login?.mcpDashboardUrl }
+    const connection = await this.settings.current()
+    return connection ? { gatewayBaseUrl: connection.url + "/v1", dashboardUrl: connection.url + "/ui/mcp-servers" } : {}
+  }
+
   async runnerAccess(userId: string, runId: string, traceparent: string, allowMcp = false, loginRevision?: string, skills?: SkillRef[]) {
+    if (this.settings && !(await this.settings.current())) {
+      throw Object.assign(new Error("An administrator has not configured the AI gateway."), { statusCode: 503 })
+    }
     const login = this.login
     if (!login && skills) throw new SignInRequired()
     if (!login) return { gatewayBaseUrl: this.baseUrl, gatewayApiKey: this.config.litellmApiKey }
@@ -34,8 +44,10 @@ export class LiteLLMGateway {
     return {
       gatewayBaseUrl: `${relayBase}/api/internal/gateway/v1`,
       gatewayApiKey: login.seal("run", access),
+      // Password accounts have no delegated subject. Never spend a deployment key on images.
+      gatewayImageToken: allowMcp && user.subject ? login.seal("run-images", { ...access, teamId: user.teamId }) : undefined,
       gatewayMcpToken: allowMcp ? login.seal("run-mcp", access) : undefined,
-      skills: skills && { selected: skills, token: login.seal("run-skills", access) },
+      skills: allowMcp ? { selected: skills ?? [], token: login.seal("run-skills", access) } : undefined,
       teamId: user.teamId,
     }
   }
@@ -74,6 +86,7 @@ export class LiteLLMGateway {
   }
 
   async listModels(userId?: string, revision?: string): Promise<ModelEntry[]> {
+    if (this.settings && !(await this.settings.current())) return []
     return withSpan(
       "moyai.gateway.list_models",
       { ...(userId ? { "moyai.user_id": userId } : {}) },
@@ -119,6 +132,7 @@ export class LiteLLMGateway {
    * gateway-managed MCP tools without per-provider integration boilerplate.
    */
   async listMcpServers(userId?: string): Promise<GatewayMcpServer[]> {
+    if (this.settings && !(await this.settings.current())) return []
     return withSpan(
       "moyai.gateway.list_mcp_servers",
       { ...(userId ? { "moyai.user_id": userId } : {}) },
