@@ -148,10 +148,10 @@ export function Sidebar({
       </div>
     </Tooltip.Provider>
     {showList && <SidebarPane title="Sessions" className="recent-sessions" onCollapse={mobileOpen ? undefined : onToggle}
-      header={<button className="sidebar-pane-action" onClick={() => open(null)}
+      header={<div className="recent-sessions-toolbar"><button className="sidebar-link" onClick={() => open(null)}
         aria-current={activeTab === "sessions" && !activeSessionId ? "page" : undefined}>
         <SquarePen size={16} />New session
-      </button>}>
+      </button></div>}>
       <label className="sidebar-link sidebar-search">
         <Search size={17} />
         <input type="search" aria-label="Search sessions" placeholder="Search" value={search}
