@@ -191,6 +191,9 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     if (!ownsGitWorkspace(sessionId, writerEpoch)) throw new StaleWriterError("The workspace changed. Try again.")
     const status = await workspaceRepositories(resolve(workspaceDir), query.path)
     if (!ownsGitWorkspace(sessionId, writerEpoch)) throw new StaleWriterError("The workspace changed. Try again.")
+    if (query.path !== undefined && status.truncated) {
+      return reply.status(503).send({ error: "Couldn't read the checkout's Git status; try again." })
+    }
     return status
   })
 

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { it } from "node:test"
 import { SESSION_GIT_TIMEOUTS } from "@moyai/shared"
+import { createRunnerApp } from "./index.js"
 import { parseGitStatus, pushWorkspaceBranch, withIsolatedGitObjects, workspaceRepositories } from "./session-git.js"
 
 it("reads porcelain branch and worktree status, including detached HEAD", () => {
@@ -82,4 +83,29 @@ it("reads an actual checkout and rejects a stale push before contacting GitHub",
 it("allows both checkout inspection and isolated Git setup before the runner push deadline", () => {
   const { scanMs, commandMs, pushMs, pushRequestMs } = SESSION_GIT_TIMEOUTS
   assert.ok(pushRequestMs > scanMs + 2 * commandMs + pushMs)
+})
+
+it("returns a retryable error without Git diagnostics when a selected checkout cannot be inspected", async t => {
+  const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-git-status-"))
+  const app = createRunnerApp({ workspaceDir })
+  t.after(async () => {
+    await app.close()
+    await rm(workspaceDir, { recursive: true, force: true })
+  })
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: workspaceDir, stdio: "pipe" })
+  git("init", "-b", "main")
+  git("remote", "add", "origin", "https://github.com/example/project.git")
+  await writeFile(join(workspaceDir, ".git", "index"), "invalid git index")
+
+  const query = "/git?sessionId=session&writerEpoch=1"
+  const checkpoint = await app.inject({ method: "POST", url: "/checkpoint", payload: {
+    sessionId: "session", writerEpoch: 1, uploadUrl: "http://127.0.0.1:1/checkpoint",
+  } })
+  assert.notEqual(checkpoint.statusCode, 200)
+  const scan = await app.inject(query)
+  assert.equal(scan.statusCode, 200)
+  assert.deepEqual(scan.json(), { repositories: [], truncated: true })
+  const checkout = await app.inject(query + "&path=.")
+  assert.equal(checkout.statusCode, 503)
+  assert.deepEqual(checkout.json(), { error: "Couldn't read the checkout's Git status; try again." })
 })

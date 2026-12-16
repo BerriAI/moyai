@@ -108,8 +108,12 @@ export async function workspaceRepositories(root: string, path?: string): Promis
   const signal = AbortSignal.timeout(SESSION_GIT_TIMEOUTS.scanMs)
   if (path !== undefined) {
     const cwd = await checkoutPath(root, path)
-    const repo = cwd ? await inspectRepo(root, cwd, signal) : null
-    return { repositories: repo ? [repo] : [], truncated: signal.aborted }
+    try {
+      const repo = cwd ? await inspectRepo(root, cwd, signal) : null
+      return { repositories: repo ? [repo] : [], truncated: signal.aborted }
+    } catch {
+      return { repositories: [], truncated: true }
+    }
   }
   const children = await directories(root)
   let truncated = children.truncated
