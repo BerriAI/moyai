@@ -596,7 +596,8 @@ for (const origin of ["channel", "dm"] as const) {
     const turn = await start()
     assert.equal(turn.slackToken, undefined)
     assert.equal(turn.streamMessages, true)
-    assert.match(turn.prompt, /Skip progress updates/)
+    assert.match(turn.prompt, /Skip routine progress updates/)
+    assert.match(turn.prompt, /Keep working on anything that does not depend on the answer/)
     assert.match(turn.prompt, origin === "dm" ? /direct message/ : /shared thread/)
     await complete()
     await workspace.recover()
@@ -817,7 +818,7 @@ test("explicit sends replay once and never suppress a later assistant message", 
   const turn = await start()
   assert.ok(turn.slackToken)
   assert.equal(turn.replyServer, undefined)
-  assert.match(turn.prompt, /Skip progress updates/)
+  assert.match(turn.prompt, /Skip routine progress updates/)
   controls.stream = [{ type: "complete", text: "Results " + turn.slackToken }]
   assert.equal((await rpc(1, "read_thread", {}, "wrong")).statusCode, 403)
   assert.match((await call(1, "read_thread", {})).content[0].text, /Thread context/)
@@ -1011,10 +1012,18 @@ for (const when of ["before send", "during lookup", "while claiming delivery"]) 
 }
 
 test("web turns require explicit, shared channels even with a Slack-like session title and operation key", async t => {
-  const { start, call, controls, sends, complete } = await fixture(t)
+  const { start, call, controls, sends, complete, app } = await fixture(t)
   const turn = await start(false)
   assert.equal(turn.replyServer, undefined)
   assert.match(turn.prompt, /private Moyai chat/)
+  assert.match(turn.prompt, /Post only if the task calls for sending to an authorized Slack destination/)
+  const listed = await app.inject({
+    method: "POST", url: "/api/internal/slack",
+    headers: { authorization: "Bearer " + turn.slackToken, accept: "application/json, text/event-stream" },
+    payload: { id: 1, jsonrpc: "2.0", method: "tools/list", params: {} },
+  })
+  assert.equal(listed.statusCode, 200)
+  assert.match(listed.body, /when the task calls for Slack delivery/)
   assert.deepEqual(JSON.parse((await call(1, "list_channels", {})).content[0].text).channels, [{ id: "C1", name: "dev" }])
   for (const channel of [undefined, "D1", "G1", "C2", "C3"]) {
     assert.ok((await call(2, "send_message", { channel, text: "wrong" })).isError)

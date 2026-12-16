@@ -368,7 +368,7 @@ export class GitHubAccess {
         "Keep any configured Git author identity. If none is configured, use Moyai <moyai@users.noreply.github.com> for the commit without changing global Git settings.",
         "Never push to a default or base branch. Do not push without GitHub authorization for the repository. Honor requests not to push or open a PR; if asked not to open a PR, also leave the branch local unless the user separately requested a push. Do not push for read-only work.",
         "Use Moyai's Git credential helper. If gh has no suitable token, use git credential fill with the catalog HTTPS clone URL and pass the returned password as GH_TOKEN only to the gh command for that repository. Do not log in interactively, print credentials, or put them in command arguments, remote URLs, or files.",
-        "In your final reply, include the PR URL and any rendered preview URL available from the PR's deployments or CI checks. Do not invent a preview URL or wait indefinitely for one; if you cannot open the PR, say why and report what you left locally.",
+        "In your final reply, include the PR URL and any rendered preview URL available from the PR's deployments or CI checks. Do not invent a preview URL or wait indefinitely for one. If delivery is blocked, report the cause, the verified work, and any action only the user can take.",
         "[/Moyai organization repositories]",
       ].join("\n") : "",
       // Overwrite a restored catalog even after access is removed, without persisting credentials.

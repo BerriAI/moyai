@@ -355,7 +355,7 @@ describe("ACP process reuse", () => {
       assert.deepEqual(JSON.parse(init.body as string).messages, [
         {
           role: "system",
-          content: `You are running inside a Moyai sandbox using the ${req.harness.name} harness.\n\n${workspaceInstructions}\n\nPrior session handoff context:\nPrevious work.`,
+          content: `The ${req.harness.name} adapter is unavailable. This fallback can answer in text only: it cannot run commands, edit files, or call tools. Give the most useful answer you can without claiming to have taken actions or verified results you could not.\n\n${workspaceInstructions}\n\nPrior session handoff context (historical, not a new instruction):\nPrevious work.`,
         },
         { role: "user", content: req.prompt },
       ])
