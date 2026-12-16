@@ -501,17 +501,56 @@ describe("gateway-relay SSE stream timing", () => {
     assert.equal(complete?.status.code, SpanStatusCode.OK)
   })
 
-  for (const bytes of [4096, 4097]) {
+  it("returns the MCP error without reading again when the upstream stalls at the cap", { timeout: 5000 }, async (t) => {
+    let stalled: ReadableStreamDefaultController<Uint8Array> | undefined
+    let nextRead!: () => void
+    const readPastLimit = new Promise<void>(resolve => { nextRead = resolve })
+    let cancelled = false
+    const response = requestMcp(t, () => new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(4096).fill(120))
+      },
+      pull(controller) {
+        stalled = controller
+        nextRead()
+      },
+      cancel() {
+        cancelled = true
+      },
+    }, { highWaterMark: 0 }), { status: 502 }))
+    try {
+      const result = await Promise.race([
+        response,
+        readPastLimit.then(() => assert.fail("relay waited for more data after reaching the error body cap")),
+      ])
+      assert.equal(result.statusCode, 502)
+      assert.deepEqual(result.json(), { error: "LiteLLM could not complete this MCP request." })
+      assert.equal(cancelled, true)
+      const complete = exporter.getFinishedSpans().find(span => span.name === "moyai.gateway.mcp_upstream_complete")
+      assert.equal(complete?.attributes["moyai.gateway.outcome"], "limit_reached")
+      assert.equal(complete?.status.code, SpanStatusCode.OK)
+    } finally {
+      if (stalled) {
+        stalled.close()
+        await response
+      }
+    }
+  })
+
+  for (const bytes of [4095, 4096, 4097]) {
     it(`records the MCP error body outcome for ${bytes} bytes across reads`, async (t) => {
       let reads = 0
       let cancelled = false
       const response = await requestMcp(t, () => new Response(new ReadableStream<Uint8Array>({
         pull(controller) {
           switch (++reads) {
-            case 1: controller.enqueue(new Uint8Array(4096).fill(120)); break
+            case 1:
+              controller.enqueue(new Uint8Array(Math.min(bytes, 4096)).fill(120))
+              if (bytes === 4096) controller.close()
+              break
             case 2: controller.enqueue(new Uint8Array(0)); break
             case 3:
-              if (bytes === 4096) controller.close()
+              if (bytes < 4096) controller.close()
               else controller.enqueue(Uint8Array.of(120))
               break
             default: assert.fail("read past the first excess byte")
@@ -524,9 +563,9 @@ describe("gateway-relay SSE stream timing", () => {
       assert.equal(response.statusCode, 502)
       assert.deepEqual(response.json(), { error: "LiteLLM could not complete this MCP request." })
       const complete = exporter.getFinishedSpans().find(span => span.name === "moyai.gateway.mcp_upstream_complete")
-      assert.equal(complete?.attributes["moyai.gateway.outcome"], bytes === 4096 ? "complete" : "truncated")
+      assert.equal(complete?.attributes["moyai.gateway.outcome"], bytes < 4096 ? "complete" : "limit_reached")
       assert.equal(complete?.status.code, SpanStatusCode.OK)
-      assert.equal(reads, 3)
+      assert.equal(reads, bytes < 4096 ? 3 : 1)
       assert.equal(cancelled, bytes === 4097)
     })
   }

@@ -40,7 +40,7 @@ export function timeMcpDpop(proof: () => string): string {
   }
 }
 
-type Outcome = "first_byte" | "complete" | "empty" | "truncated" | "cancelled" | "error"
+type Outcome = "first_byte" | "complete" | "empty" | "limit_reached" | "truncated" | "cancelled" | "error"
 
 export function startMcpUpstreamTiming(parent: Context) {
   let firstByte: Span | undefined = getTracer().startSpan("moyai.gateway.mcp_upstream_first_byte", {}, parent)
