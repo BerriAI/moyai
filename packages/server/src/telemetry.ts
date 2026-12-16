@@ -1,0 +1,243 @@
+import type { IncomingHttpHeaders } from "node:http"
+import type { FastifyInstance, FastifyRequest } from "fastify"
+import {
+  context,
+  defaultTextMapGetter,
+  defaultTextMapSetter,
+  isSpanContextValid,
+  metrics,
+  ROOT_CONTEXT,
+  SpanKind,
+  SpanStatusCode,
+  trace,
+  type Attributes,
+  type Context,
+  type Span,
+  type Tracer,
+} from "@opentelemetry/api"
+import { W3CTraceContextPropagator } from "@opentelemetry/core"
+import { NodeSDK } from "@opentelemetry/sdk-node"
+import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-http"
+import { OTLPMetricExporter } from "@opentelemetry/exporter-metrics-otlp-http"
+import { PeriodicExportingMetricReader } from "@opentelemetry/sdk-metrics"
+import { Resource } from "@opentelemetry/resources"
+import { ATTR_SERVICE_NAME, ATTR_SERVICE_VERSION } from "@opentelemetry/semantic-conventions"
+import type { AppConfig } from "./config.js"
+
+const w3cPropagator = new W3CTraceContextPropagator()
+
+let sdk: NodeSDK | null = null
+
+export function initTelemetry(config: AppConfig): void {
+  if (sdk || !config.otelEndpoint) return
+  let base = config.otelEndpoint.trim()
+  while (base.endsWith("/")) base = base.slice(0, -1)
+  sdk = new NodeSDK({
+    resource: new Resource({
+      [ATTR_SERVICE_NAME]: config.otelServiceName,
+      [ATTR_SERVICE_VERSION]: "2.0.0",
+    }),
+    textMapPropagator: w3cPropagator,
+    traceExporter: new OTLPTraceExporter({ url: `${base}/v1/traces` }),
+    metricReader: new PeriodicExportingMetricReader({
+      exporter: new OTLPMetricExporter({ url: `${base}/v1/metrics` }),
+      exportIntervalMillis: 15_000,
+    }),
+  })
+  sdk.start()
+}
+
+export async function shutdownTelemetry(): Promise<void> {
+  if (!sdk) return
+  await sdk.shutdown()
+  sdk = null
+}
+
+export function getTracer(): Tracer {
+  return trace.getTracer("moyai-server", "2.0.0")
+}
+
+export function extractTraceContext(
+  headers?: IncomingHttpHeaders | Record<string, string | string[] | undefined>,
+  fallbackTraceparent?: string,
+  fallbackTracestate?: string,
+): Context {
+  const carrier: Record<string, string> = {}
+  if (headers) {
+    for (const [key, value] of Object.entries(headers)) {
+      const lower = key.toLowerCase()
+      if (lower !== "traceparent" && lower !== "tracestate") continue
+      const str = Array.isArray(value) ? value[0] : value
+      if (typeof str === "string" && str.trim()) {
+        carrier[lower] = str.trim()
+      }
+    }
+  }
+  if (!carrier.traceparent && fallbackTraceparent) {
+    carrier.traceparent = fallbackTraceparent
+    if (!carrier.tracestate && fallbackTracestate) {
+      carrier.tracestate = fallbackTracestate
+    }
+  }
+  const extracted = w3cPropagator.extract(ROOT_CONTEXT, carrier, defaultTextMapGetter)
+  const sc = trace.getSpanContext(extracted)
+  return sc && isSpanContextValid(sc) ? extracted : ROOT_CONTEXT
+}
+
+export function injectTraceHeaders(
+  target: Record<string, string> = {},
+  ctx: Context = context.active(),
+): Record<string, string> {
+  const out = { ...target }
+  const sc = trace.getSpanContext(ctx)
+  if (sc && isSpanContextValid(sc)) {
+    w3cPropagator.inject(ctx, out, defaultTextMapSetter)
+  }
+  return out
+}
+
+export function currentTraceparent(ctx: Context = context.active()): string | undefined {
+  return injectTraceHeaders({}, ctx).traceparent
+}
+
+export function currentTracestate(ctx: Context = context.active()): string | undefined {
+  return injectTraceHeaders({}, ctx).tracestate
+}
+
+const meter = metrics.getMeter("moyai-server", "2.0.0")
+
+export const moyaiMetrics = {
+  warmPoolHits: meter.createCounter("moyai.sandbox.warm_pool_hits", {
+    description: "Number of sandbox allocations served from warm pool",
+  }),
+  warmPoolMisses: meter.createCounter("moyai.sandbox.warm_pool_misses", {
+    description: "Number of sandbox allocations that missed warm pool",
+  }),
+  timeToFirstOutputMs: meter.createHistogram("moyai.run.time_to_first_output_ms", {
+    description: "Latency from run start to first streamed token",
+    unit: "ms",
+  }),
+  checkpointLatencyMs: meter.createHistogram("moyai.sandbox.checkpoint_latency_ms", {
+    description: "Duration of workspace + harness state checkpointing",
+    unit: "ms",
+  }),
+  runFailures: meter.createCounter("moyai.run.failures", {
+    description: "Total failed runs",
+  }),
+}
+
+export interface WithSpanOptions {
+  kind?: SpanKind
+  parentContext?: Context
+}
+
+export async function withSpan<T>(
+  name: string,
+  attributes: Attributes,
+  fn: (span: Span, traceparent: string) => Promise<T>,
+  options: WithSpanOptions = {},
+): Promise<T> {
+  const parent = options.parentContext ?? context.active()
+  return getTracer().startActiveSpan(
+    name,
+    { kind: options.kind ?? SpanKind.INTERNAL, attributes },
+    parent,
+    async (span) => {
+      const traceparent = currentTraceparent(context.active()) ?? ""
+      let statusExplicitlySet = false
+      const originalSetStatus = span.setStatus.bind(span)
+      span.setStatus = (status) => {
+        statusExplicitlySet = true
+        return originalSetStatus(status)
+      }
+      try {
+        const result = await fn(span, traceparent)
+        if (!statusExplicitlySet) {
+          originalSetStatus({ code: SpanStatusCode.OK })
+        }
+        return result
+      } catch (err) {
+        span.recordException(err instanceof Error ? err : new Error(String(err)))
+        originalSetStatus({
+          code: SpanStatusCode.ERROR,
+          message: err instanceof Error ? err.message : String(err),
+        })
+        throw err
+      } finally {
+        span.end()
+      }
+    },
+  )
+}
+
+export interface HttpTelemetryOptions {
+  ignoredPaths?: string[]
+  resolveFallbackTraceparent?: (request: FastifyRequest) => string | undefined
+}
+
+export function registerHttpTelemetry(
+  app: FastifyInstance,
+  options: HttpTelemetryOptions = {},
+): void {
+  const ignored = new Set(options.ignoredPaths ?? ["/api/health", "/health", "/activity"])
+  const spans = new WeakMap<FastifyRequest, Span>()
+
+  app.addHook("onRequest", (request, reply, done) => {
+    const path = request.url.split("?")[0]
+    if (ignored.has(path)) {
+      done()
+      return
+    }
+    const fallbackTraceparent = options.resolveFallbackTraceparent?.(request)
+    const parentCtx = extractTraceContext(request.headers, fallbackTraceparent)
+    const route = request.routeOptions?.url || path
+    const span = getTracer().startSpan(
+      `${request.method} ${route}`,
+      {
+        kind: SpanKind.SERVER,
+        attributes: {
+          "http.request.method": request.method,
+          "http.route": route,
+          "url.path": path,
+        },
+      },
+      parentCtx,
+    )
+    spans.set(request, span)
+    reply.raw.once("close", () => {
+      const pending = spans.get(request)
+      if (pending) {
+        spans.delete(request)
+        if (reply.raw.statusCode) {
+          pending.setAttribute("http.response.status_code", reply.raw.statusCode)
+        }
+        pending.end()
+      }
+    })
+    context.with(trace.setSpan(parentCtx, span), () => done())
+  })
+
+  app.addHook("onError", (request, _reply, error, done) => {
+    const span = spans.get(request)
+    if (span) {
+      span.recordException(error)
+      span.setStatus({ code: SpanStatusCode.ERROR, message: error.message })
+    }
+    done()
+  })
+
+  app.addHook("onResponse", (request, reply, done) => {
+    const span = spans.get(request)
+    if (span) {
+      spans.delete(request)
+      span.setAttribute("http.response.status_code", reply.statusCode)
+      if (reply.statusCode >= 500) {
+        span.setStatus({ code: SpanStatusCode.ERROR, message: `HTTP ${reply.statusCode}` })
+      } else {
+        span.setStatus({ code: SpanStatusCode.OK })
+      }
+      span.end()
+    }
+    done()
+  })
+}

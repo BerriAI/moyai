@@ -1,0 +1,247 @@
+import { existsSync } from "node:fs"
+import { mkdir, readFile, writeFile } from "node:fs/promises"
+import { resolve, dirname, sep } from "node:path"
+import { fileURLToPath } from "node:url"
+import Fastify, { type FastifyInstance } from "fastify"
+import fastifyCookie from "@fastify/cookie"
+import fastifyCors from "@fastify/cors"
+import fastifyRateLimit from "@fastify/rate-limit"
+import websocket from "@fastify/websocket"
+import fastifyStatic from "@fastify/static"
+import { ZodError } from "zod"
+import { loadConfig, type AppConfig } from "./config.js"
+import { initTelemetry, registerHttpTelemetry, shutdownTelemetry } from "./telemetry.js"
+import { MemoryStore, PostgresStore, type Store } from "./db/store.js"
+import { createCheckpointStorage, type CheckpointStorage } from "./runtime/storage.js"
+import { checkpointSecret, verifyCheckpointSignature } from "./runtime/checkpoint-auth.js"
+import { createSandboxProvider, type SandboxProvider } from "./runtime/opensandbox.js"
+import { SessionOrchestrator } from "./runtime/lifecycle.js"
+import { GatewayLogin, type DelegatedGatewayLogin, type SessionLogin } from "./gateway/login.js"
+import { Accounts } from "./auth/accounts.js"
+import { AccountLogin } from "./auth/account-login.js"
+import { SsoConfiguration } from "./auth/sso.js"
+import { extractGatewayRelayTraceparent, registerGatewayRelay } from "./routes/gateway-relay.js"
+import { LiteLLMGateway } from "./gateway/litellm.js"
+import { registerAuthRoutes } from "./routes/auth.js"
+import { registerSettingsRoutes } from "./routes/settings.js"
+import { registerComputerRoutes } from "./routes/computer.js"
+import { registerSessionRoutes } from "./routes/sessions.js"
+import { registerCatalogRoutes } from "./routes/catalog.js"
+import { registerDelegation } from "./routes/delegation.js"
+import { registerBotRoutes } from "./routes/bots.js"
+import { AutomationScheduler, registerAutomationRoutes } from "./routes/automations.js"
+import { registerIntegrationRoutes } from "./routes/integrations.js"
+import { registerSlackRoutes } from "./routes/slack.js"
+import { SlackWorkspace } from "./slack/workspace.js"
+import { GitHubAccess } from "./github.js"
+import { registerGitHubRoutes } from "./routes/github.js"
+import {
+  applicationOrigin, createAuthenticator, registerProxyApiAuthentication, registerProxyOriginProtection, usesDirectory, validateDeploymentAuth,
+} from "./auth/auth.js"
+
+export interface ServerDeps {
+  config?: AppConfig
+  store?: Store
+  sandboxes?: SandboxProvider
+  storage?: CheckpointStorage
+  github?: GitHubAccess
+}
+
+export interface MoyaiServer {
+  app: FastifyInstance
+  config: AppConfig
+  store: Store
+  sandboxes: SandboxProvider
+  orchestrator: SessionOrchestrator
+  scheduler: AutomationScheduler
+  close(): Promise<void>
+}
+
+export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> {
+  const config = deps.config ?? loadConfig()
+  validateDeploymentAuth(config)
+  initTelemetry(config)
+
+  if (config.authMode === "accounts" && !deps.store && !config.databaseUrl) {
+    throw new Error("MOYAI_AUTH_MODE=accounts requires DATABASE_URL so accounts and settings survive restarts.")
+  }
+  const store =
+    deps.store ?? (config.databaseUrl ? new PostgresStore(config.databaseUrl) : new MemoryStore())
+  const sso = config.authMode === "accounts" ? new SsoConfiguration(config, store) : undefined
+  const accounts = usesDirectory(config) ? new Accounts(config, store, sso) : undefined
+  let sessionLogin: SessionLogin | undefined
+  let gatewayLogin: DelegatedGatewayLogin | undefined
+  let slackLogin: AccountLogin | undefined
+  if (config.authMode === "litellm") {
+    const login = new GatewayLogin(config, store)
+    sessionLogin = gatewayLogin = slackLogin = new AccountLogin(config, store, {
+      startPath: login.startPath, callbackPath: login.callbackPath, current: async () => login,
+    })
+  } else if (sso) {
+    const settings = sso
+    const login = new AccountLogin(config, store, {
+      startPath: "/api/auth/oidc/start", callbackPath: "/auth/oidc/callback", current: () => settings.login(),
+    })
+    sessionLogin = slackLogin = login
+    if (config.litellmApiUrl) gatewayLogin = login
+  }
+  const authenticate = createAuthenticator(config, accounts, sessionLogin)
+  await store.init()
+  const seeded = sso && config.ssoSeed ? await sso.seed(config.ssoSeed) : undefined
+  if (seeded === "unreachable") {
+    console.warn("Single sign-on from MOYAI_SSO_ISSUER was not saved: the issuer's OpenID Connect discovery could not be read.")
+  } else if (seeded === "needs-password-admin") {
+    console.warn("Single sign-on from MOYAI_SSO_ISSUER was not saved: add an admin who signs in with a password before switching identity providers.")
+  }
+
+  const storage = deps.storage ?? createCheckpointStorage(config)
+  const countBound = async () => store instanceof PostgresStore
+    ? store.countBoundSandboxes()
+    : (await store.listSessions()).filter(session => session.sandboxId).length
+  const sandboxes = deps.sandboxes ?? createSandboxProvider(config, countBound)
+  const gateway = new LiteLLMGateway(config, gatewayLogin)
+  const github = deps.github ?? new GitHubAccess(config, fetch, Date.now, store)
+  const orchestrator = new SessionOrchestrator(config, store, sandboxes, storage, gateway, github)
+  const scheduler = new AutomationScheduler(store, orchestrator, config.temporalEnabled)
+  let abandonedTimer: ReturnType<typeof setInterval> | undefined
+  if (!config.temporalEnabled && store instanceof PostgresStore) {
+    await store.recoverAbandonedRuns()
+    abandonedTimer = setInterval(() => void store.recoverAbandonedRuns().catch(() => {}), 60_000)
+    abandonedTimer.unref()
+  }
+  const stopWorker = config.temporalEnabled && store instanceof PostgresStore
+    ? await (await import("./runtime/temporal.js")).startSessionWorker(config, store, orchestrator, scheduler)
+    : undefined
+
+  const app = Fastify({ logger: false })
+  registerHttpTelemetry(app, {
+    resolveFallbackTraceparent: gatewayLogin
+      ? (request) => extractGatewayRelayTraceparent(request, gatewayLogin)
+      : undefined,
+  })
+  await app.register(fastifyRateLimit, { max: 600, timeWindow: "1 minute" })
+  await app.register(fastifyCookie)
+  await app.register(websocket, { options: { maxPayload: 1024 * 1024 } })
+  await app.register(fastifyCors, { origin: config.authMode === "proxy" || sessionLogin ? applicationOrigin(config) : true, credentials: true })
+  registerProxyOriginProtection(app, config)
+  registerProxyApiAuthentication(app, config, authenticate, sessionLogin)
+
+  app.setErrorHandler((err, _req, reply) => {
+    if (err instanceof ZodError) {
+      return reply.status(400).send({ error: "Validation error", issues: err.issues })
+    }
+    const status = (err as { statusCode?: number }).statusCode ?? 500
+    const message = err instanceof Error ? err.message : String(err)
+    return reply.status(status).send({ error: message })
+  })
+
+  registerAuthRoutes(app, config, { login: sessionLogin, accounts, sso, skillsEnabled: Boolean(gatewayLogin) })
+  if (accounts) registerSettingsRoutes(app, config, accounts, sso)
+  if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
+  registerSessionRoutes(app, config, store, orchestrator, gateway.skills)
+  registerComputerRoutes(app, config, store, orchestrator, authenticate)
+  registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config)
+  registerBotRoutes(app, config, store, orchestrator)
+  registerDelegation(app, config, store, orchestrator)
+  registerAutomationRoutes(app, config, store, scheduler)
+  registerIntegrationRoutes(app, config, store, scheduler, gateway)
+  const slack = config.databaseUrl
+    ? new SlackWorkspace(
+      store, config, orchestrator, slackLogin,
+      undefined, undefined, undefined, undefined, undefined, undefined,
+      accounts && (id => accounts.isActive(id)),
+    )
+    : undefined
+  registerSlackRoutes(app, config, slack)
+  if (slack) {
+    app.addHook("onReady", async () => slack.start())
+    app.addHook("onClose", async () => slack.close())
+  }
+  registerGitHubRoutes(app, config, github)
+
+  // Internal checkpoint blob relay for remote sandbox Pods when S3 is not configured
+  const secret = checkpointSecret(config)
+  const checkpointRoot = resolve(config.localCheckpointDir)
+  const safeCheckpointPath = (rawKey: string): string => {
+    // Fastify has already decoded the route parameter once.
+    const full = resolve(checkpointRoot, rawKey)
+    if (!full.startsWith(checkpointRoot + sep)) {
+      throw Object.assign(new Error("Invalid checkpoint key"), { statusCode: 400 })
+    }
+    return full
+  }
+  app.addContentTypeParser(
+    ["application/gzip", "application/octet-stream"],
+    { parseAs: "buffer" },
+    (_req, body, done) => done(null, body),
+  )
+  app.put<{ Params: { key: string } }>("/api/internal/checkpoints/:key", { bodyLimit: 64 * 1024 * 1024 }, async (req, reply) => {
+    if (secret && !verifyCheckpointSignature(req.params.key, req.method, req.query, secret)) {
+      return reply.status(401).send({ error: "A valid, unexpired checkpoint transfer signature is required." })
+    }
+    const full = safeCheckpointPath(req.params.key)
+    await mkdir(dirname(full), { recursive: true })
+    const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.from(String(req.body ?? ""))
+    await writeFile(full, buf)
+    return reply.status(200).send({ ok: true, bytes: buf.length })
+  })
+  app.get<{ Params: { key: string } }>("/api/internal/checkpoints/:key", async (req, reply) => {
+    if (secret && !verifyCheckpointSignature(req.params.key, req.method, req.query, secret)) {
+      return reply.status(401).send({ error: "A valid, unexpired checkpoint transfer signature is required." })
+    }
+    const full = safeCheckpointPath(req.params.key)
+    if (!existsSync(full)) return reply.status(404).send({ error: "Checkpoint not found" })
+    const buf = await readFile(full)
+    return reply.type("application/gzip").send(buf)
+  })
+
+  // Serve built React UI if present
+  const __dirname = dirname(fileURLToPath(import.meta.url))
+  const staticDir = config.staticDir ?? resolve(__dirname, "../../web/dist")
+  if (existsSync(staticDir)) {
+    await app.register(fastifyStatic, { root: staticDir, prefix: "/" })
+    app.setNotFoundHandler((req, reply) => {
+      if (req.url.startsWith("/api/") || req.url.startsWith("/hooks/")) {
+        return reply.status(404).send({ error: "Not found" })
+      }
+      return reply.sendFile("index.html")
+    })
+  }
+
+  return {
+    app,
+    config,
+    store,
+    sandboxes,
+    orchestrator,
+    scheduler,
+    async close() {
+      clearInterval(abandonedTimer)
+      orchestrator.stopIdleReaper()
+      scheduler.stopAll()
+      await app.close()
+      await stopWorker?.()
+      await sandboxes.close()
+      await store.close()
+      await shutdownTelemetry()
+    },
+  }
+}
+
+const isMain = import.meta.url === `file://${process.argv[1]}`
+if (isMain) {
+  createServer().then(async (server) => {
+    server.orchestrator.startIdleReaper()
+    await server.scheduler.syncAll()
+    await server.app.listen({ port: server.config.port, host: server.config.host })
+    console.log(
+      `[moyai-server] v2 listening on http://${server.config.host}:${server.config.port} (profile=${server.config.runtimeProfile})`,
+    )
+    const stop = async () => {
+      await server.close()
+      process.exit(0)
+    }
+    process.on("SIGINT", stop)
+    process.on("SIGTERM", stop)
+  })
+}

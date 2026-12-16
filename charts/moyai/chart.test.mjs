@@ -1,0 +1,128 @@
+import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
+import { describe, it } from "node:test"
+import { fileURLToPath } from "node:url"
+
+const chartDir = fileURLToPath(new URL(".", import.meta.url))
+const gatewayUrl = "https://gateway.example.test"
+
+function renderTemplate(template, sets = []) {
+  return execFileSync(
+    "helm",
+    ["template", "moyai", chartDir, ...(template ? ["--show-only", `templates/${template}.yaml`] : []), ...sets.flatMap((s) => ["--set", s])],
+    { encoding: "utf8" },
+  )
+}
+
+function renderDeployment(sets) {
+  return renderTemplate("deployment", sets)
+}
+
+describe("Moyai Helm chart node drain protection", () => {
+  const serverSelector = /matchLabels:\n\s+app\.kubernetes\.io\/name: moyai\n\s+app\.kubernetes\.io\/instance: moyai\n\s+app\.kubernetes\.io\/component: server/
+
+  it("blocks voluntary eviction of a single server without restricting its placement", () => {
+    const budget = renderTemplate("poddisruptionbudget")
+    assert.match(budget, /kind: PodDisruptionBudget[\s\S]+minAvailable: 1\n/)
+    assert.match(budget, serverSelector)
+    assert.doesNotMatch(renderDeployment([]), /topologySpreadConstraints:/)
+  })
+
+  it("allows one evacuation with multiple replicas and spreads replicas across eligible nodes", () => {
+    const sets = ["replicaCount=3"]
+    const budget = renderTemplate("poddisruptionbudget", sets)
+    assert.match(budget, /minAvailable: 2\n/)
+    assert.match(budget, serverSelector)
+    const deployment = renderDeployment(sets)
+    assert.match(deployment, /replicas: 3\n/)
+    assert.match(deployment, /minDomains: 2\n\s+topologyKey: kubernetes\.io\/hostname\n\s+whenUnsatisfiable: DoNotSchedule\n\s+nodeTaintsPolicy: Honor/)
+    assert.match(deployment, /topologyKey: topology\.kubernetes\.io\/zone\n\s+whenUnsatisfiable: ScheduleAnyway/)
+    assert.equal([...deployment.matchAll(new RegExp(serverSelector, "g"))].length, 3)
+  })
+
+  it("does not create a budget for a paused release", () => {
+    assert.doesNotMatch(renderTemplate(undefined, ["replicaCount=0"]), /kind: PodDisruptionBudget/)
+  })
+})
+
+describe("Moyai Helm chart image wiring", () => {
+  it("selects the server command and passes the same image to OpenSandbox by default", () => {
+    const defaults = renderDeployment([])
+    const image = defaults.match(/image: "(ghcr\.io\/berriai\/moyai:[^"]+)"/)?.[1]
+    assert.ok(image)
+    assert.match(defaults, /command: \["node", "\/app\/packages\/server\/dist\/index\.js"\]/)
+    assert.equal(defaults.match(/name: MOYAI_SANDBOX_IMAGE\n\s+value: "([^"]+)"/)?.[1], image)
+
+    const custom = renderDeployment(["image.repository=registry.example.test/moyai", "image.tag=canary"])
+    assert.match(custom, /image: "registry\.example\.test\/moyai:canary"/)
+    assert.match(custom, /name: MOYAI_SANDBOX_IMAGE\n\s+value: "registry\.example\.test\/moyai:canary"/)
+  })
+
+  it("preserves explicit sandbox image overrides", () => {
+    const custom = renderDeployment(["opensandbox.sandboxImage=registry.example.test/custom-sandbox:canary"])
+    assert.match(custom, /image: "ghcr\.io\/berriai\/moyai:/)
+    assert.match(custom, /name: MOYAI_SANDBOX_IMAGE\n\s+value: "registry\.example\.test\/custom-sandbox:canary"/)
+  })
+
+  it("uses a numeric image tag for both roles", () => {
+    const numericTag = renderDeployment(["image.tag=42"])
+    assert.match(numericTag, /image: "ghcr\.io\/berriai\/moyai:42"/)
+    assert.match(numericTag, /name: MOYAI_SANDBOX_IMAGE\n\s+value: "ghcr\.io\/berriai\/moyai:42"/)
+  })
+})
+
+describe("Moyai Helm chart gateway env wiring", () => {
+  it("forwards SSO users to LITELLM_API_URL in accounts mode and keeps the key for password accounts", () => {
+    const accountsWithGatewayAndSecret = renderDeployment([
+      "auth.mode=accounts",
+      `gateway.apiBase=${gatewayUrl}`,
+      "gateway.existingSecret=litellm-gateway-secret",
+    ])
+    assert.match(accountsWithGatewayAndSecret, /name: LITELLM_API_URL\n\s+value: "https:\/\/gateway\.example\.test"/)
+    assert.doesNotMatch(accountsWithGatewayAndSecret, /name: LITELLM_API_BASE\b/)
+    assert.match(accountsWithGatewayAndSecret, /name: LITELLM_API_KEY\b/)
+    assert.doesNotMatch(accountsWithGatewayAndSecret, /OIDC/)
+
+    const accountsStandalone = renderDeployment(["auth.mode=accounts"])
+    assert.doesNotMatch(accountsStandalone, /name: LITELLM_API_URL\b/)
+    assert.doesNotMatch(accountsStandalone, /name: LITELLM_API_KEY\b/)
+
+    const proxyWithGatewayAndSecret = renderDeployment([
+      "auth.mode=proxy",
+      `gateway.apiBase=${gatewayUrl}`,
+      "gateway.existingSecret=litellm-gateway-secret",
+    ])
+    assert.match(proxyWithGatewayAndSecret, /name: LITELLM_API_BASE\n\s+value: "https:\/\/gateway\.example\.test"/)
+    assert.match(proxyWithGatewayAndSecret, /name: LITELLM_API_KEY\b/)
+    assert.doesNotMatch(proxyWithGatewayAndSecret, /name: LITELLM_API_URL\b/)
+
+    const litellmWithSecret = renderDeployment([
+      "auth.mode=litellm",
+      `gateway.apiBase=${gatewayUrl}`,
+      "gateway.existingSecret=litellm-gateway-secret",
+    ])
+    assert.match(litellmWithSecret, /name: LITELLM_API_KEY\b/)
+  })
+})
+
+describe("Moyai Helm chart single sign-on", () => {
+  it("passes single sign-on settings to accounts mode only", () => {
+    const sso = [
+      "auth.sso.issuer=https://example.okta.com",
+      "auth.sso.clientId=moyai-web",
+      "auth.sso.clientSecretExistingSecret=okta-client",
+      "auth.sso.clientSecretKey=MOYAI_OIDC_CLIENT_SECRET",
+      "auth.sso.teamClaim=teams",
+    ]
+    const accounts = renderDeployment(["auth.mode=accounts", ...sso])
+    assert.match(accounts, /name: MOYAI_SSO_ISSUER\n\s+value: "https:\/\/example\.okta\.com"/)
+    assert.match(accounts, /name: MOYAI_SSO_CLIENT_ID\n\s+value: "moyai-web"/)
+    assert.match(accounts, /name: MOYAI_SSO_CLIENT_SECRET\n\s+valueFrom:\n\s+secretKeyRef:\n\s+name: "okta-client"\n\s+key: "MOYAI_OIDC_CLIENT_SECRET"/)
+    assert.match(accounts, /name: MOYAI_SSO_TEAM_CLAIM\n\s+value: "teams"/)
+    assert.doesNotMatch(accounts, /MOYAI_SSO_SCOPES|MOYAI_SSO_AUDIENCE/)
+
+    assert.doesNotMatch(renderDeployment(["auth.mode=accounts"]), /MOYAI_SSO_/)
+    assert.doesNotMatch(renderDeployment(["auth.mode=litellm", `gateway.apiBase=${gatewayUrl}`, ...sso]), /MOYAI_SSO_/)
+    assert.throws(() => renderDeployment(["auth.mode=accounts", "auth.sso.issuer=https://example.okta.com"]), /requires auth\.sso\.clientId/)
+  })
+})

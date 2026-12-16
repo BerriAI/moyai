@@ -1,0 +1,145 @@
+import { describe, it } from "node:test"
+import assert from "node:assert/strict"
+import Fastify from "fastify"
+import { AutomationSchema, BotSchema, type Automation } from "@moyai/shared"
+import { loadConfig } from "../config.js"
+import { MemoryStore } from "../db/store.js"
+import type { SessionOrchestrator } from "../runtime/lifecycle.js"
+import { scheduleExpressions } from "../runtime/schedules.js"
+import { AutomationScheduler, registerAutomationRoutes } from "./automations.js"
+
+const timestamp = "2026-01-01T00:00:00.000Z"
+function automation(patch: Partial<Automation> = {}) {
+  return AutomationSchema.parse({ id: "auto-test", name: "Daily check", ownerId: "user-dev", triggerType: "cron", cronExpression: "0 9 * * 1-5", prompt: "Review CI", createdAt: timestamp, updatedAt: timestamp, ...patch })
+}
+function setup(onStart?: () => Promise<void>) {
+  const store = new MemoryStore()
+  const calls: Parameters<SessionOrchestrator["startTask"]>[0][] = []
+  const orchestrator = {
+    async startTask(input: Parameters<SessionOrchestrator["startTask"]>[0]) {
+      calls.push(input)
+      await onStart?.()
+      await store.noteAutomationRun(input.automation!.id)
+      return { session: { id: "session-test" } }
+    },
+  } as unknown as SessionOrchestrator
+  const scheduler = new AutomationScheduler(store, orchestrator)
+  const app = Fastify()
+  registerAutomationRoutes(app, loadConfig({ MOYAI_AUTH_MODE: "dev" }), store, scheduler)
+  return { app, store, scheduler, calls, close: async () => { scheduler.stopAll(); await app.close() } }
+}
+
+describe("automation management", () => {
+  it("keeps Croner second and day-of-week semantics for Temporal", () => {
+    assert.deepEqual(scheduleExpressions("10 * * * * *"), ["10 * * * * * *"])
+    assert.deepEqual(scheduleExpressions("5/20 * * * * *"), ["5,25,45 * * * * * *"])
+    assert.deepEqual(scheduleExpressions("0 9 * * 7"), ["0 0 9 * * 0 *"])
+    assert.deepEqual(scheduleExpressions("0 9 * * FRI#2"), ["0 0 9 * * 5 *"])
+    assert.deepEqual(scheduleExpressions("0 9 1 * 1"), ["0 0 9 * * 1 *", "0 0 9 1 * * *"])
+  })
+
+  it("rejects stale schedule deliveries after edits, pauses or deletion", async t => {
+    const context = setup()
+    t.after(context.close)
+    const auto = automation({ cronExpression: "* * * * *" })
+    await context.store.upsertAutomation(auto)
+    const fire = () => context.scheduler.fire(auto.id, timestamp, "tick", new Date(timestamp))
+    await fire()
+    await context.store.upsertAutomation({ ...auto, updatedAt: new Date().toISOString() })
+    await fire()
+    await context.store.upsertAutomation({ ...auto, enabled: false })
+    await fire()
+    await context.store.deleteAutomation(auto.id)
+    await fire()
+    assert.equal(context.calls.length, 1)
+    assert.equal(context.calls[0].operationKey, "tick")
+  })
+
+  it("rejects an invalid schedule before storing it", async () => {
+    const context = setup()
+    try {
+      const response = await context.app.inject({ method: "POST", url: "/api/automations", payload: { name: "Broken", prompt: "Review CI", cronExpression: "not a schedule" } })
+      assert.equal(response.statusCode, 400)
+      assert.match(response.json().error, /cron expression/)
+      assert.equal((await context.store.listAutomations()).length, 0)
+      const blank = await context.app.inject({ method: "POST", url: "/api/automations", payload: { name: " ", prompt: "Review CI", cronExpression: "0 9 * * *" } })
+      assert.equal(blank.statusCode, 400)
+    } finally { await context.close() }
+  })
+
+  it("edits and pauses a schedule without losing its creation or run history", async () => {
+    const context = setup()
+    const auto = automation({ lastRunAt: timestamp })
+    await context.store.upsertAutomation(auto)
+    context.scheduler.schedule(auto)
+    try {
+      assert.ok(context.scheduler.nextRun(auto.id))
+      const paused = await context.app.inject({ method: "PATCH", url: `/api/automations/${auto.id}`, payload: { enabled: false, name: "CI review", ownerId: "different-user", createdAt: "2099-01-01" } })
+      assert.equal(paused.statusCode, 200)
+      assert.equal(paused.json().automation.enabled, false)
+      assert.equal(paused.json().automation.name, "CI review")
+      assert.equal(paused.json().automation.createdAt, timestamp)
+      assert.equal(paused.json().automation.lastRunAt, timestamp)
+      assert.equal(paused.json().automation.ownerId, "user-dev")
+      assert.equal(context.scheduler.nextRun(auto.id), null)
+      const resumed = await context.app.inject({ method: "PATCH", url: `/api/automations/${auto.id}`, payload: { enabled: true, cronExpression: "30 10 * * 1" } })
+      assert.equal(resumed.statusCode, 200)
+      assert.ok(context.scheduler.nextRun(auto.id))
+      const listing = (await context.app.inject({ method: "GET", url: "/api/automations" })).json()
+      assert.equal(listing.schedulerTimezone, Intl.DateTimeFormat().resolvedOptions().timeZone)
+      assert.ok(listing.nextRuns[auto.id])
+      const invalid = await context.app.inject({ method: "PATCH", url: `/api/automations/${auto.id}`, payload: { cronExpression: "invalid" } })
+      assert.equal(invalid.statusCode, 400)
+      assert.equal((await context.store.getAutomation(auto.id))?.cronExpression, "30 10 * * 1")
+    } finally { await context.close() }
+  })
+
+  it("removes the scheduled job when switching to an event trigger", async () => {
+    const context = setup()
+    const auto = automation()
+    await context.store.upsertAutomation(auto)
+    context.scheduler.schedule(auto)
+    try {
+      const response = await context.app.inject({ method: "PATCH", url: `/api/automations/${auto.id}`, payload: { triggerType: "webhook", webhookProvider: "slack", cronExpression: null } })
+      assert.equal(response.statusCode, 200)
+      assert.equal(context.scheduler.nextRun(auto.id), null)
+      assert.equal(response.json().automation.webhookProvider, "slack")
+    } finally { await context.close() }
+  })
+
+  it("uses the selected bot's instructions, model, and environment", async () => {
+    const context = setup()
+    const auto = automation({ botId: "bot-test" })
+    await context.store.upsertAutomation(auto)
+    await context.store.upsertBot(BotSchema.parse({ id: "bot-test", name: "CI Doctor", ownerId: "user-dev", harnessId: "codex", modelId: "selected-model", blueprintId: "custom-environment", systemPrompt: "Investigate before changing code.", createdAt: timestamp, updatedAt: timestamp }))
+    try {
+      assert.equal(await context.scheduler.trigger(auto, "build failed"), "session-test")
+      assert.equal(context.calls[0].bot?.harnessId, "codex")
+      assert.equal(context.calls[0].bot?.modelId, "selected-model")
+      assert.equal(context.calls[0].bot?.blueprintId, "custom-environment")
+      assert.equal(context.calls[0].bot?.systemPrompt, "Investigate before changing code.")
+      assert.equal(context.calls[0].prompt, "Review CI\n\nEvent:\nbuild failed")
+    } finally { await context.close() }
+  })
+
+  it("does not undo a pause or recreate an automation when a run finishes starting", async () => {
+    let context: ReturnType<typeof setup>
+    let remove = false
+    context = setup(async () => {
+      if (remove) await context.store.deleteAutomation("auto-test")
+      else await context.store.upsertAutomation(automation({ enabled: false, name: "Edited during run" }))
+    })
+    const auto = automation()
+    await context.store.upsertAutomation(auto)
+    try {
+      await context.scheduler.trigger(auto)
+      const paused = await context.store.getAutomation(auto.id)
+      assert.equal(paused?.enabled, false)
+      assert.equal(paused?.name, "Edited during run")
+      assert.ok(paused?.lastRunAt)
+      remove = true
+      await context.scheduler.trigger(auto)
+      assert.equal(await context.store.getAutomation(auto.id), null)
+    } finally { await context.close() }
+  })
+})

@@ -1,0 +1,264 @@
+{{- $temporal := .Values.temporal | default dict -}}
+{{- $address := $temporal.address | default "" | trim -}}
+{{- $namespace := $temporal.namespace | default "default" -}}
+{{- $image := printf "%s:%s" .Values.image.repository (.Values.image.tag | toString) -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "moyai.fullname" . }}
+  labels:
+    {{- include "moyai.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "moyai.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: server
+  template:
+    metadata:
+      labels:
+        {{- $labels := include "moyai.labels" . | fromYaml }}
+        {{- $_ := set $labels "app.kubernetes.io/component" "server" }}
+        {{- merge $labels .Values.podLabels | toYaml | nindent 8 }}
+    spec:
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if gt (int .Values.replicaCount) 1 }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          minDomains: 2
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          nodeTaintsPolicy: Honor
+          labelSelector:
+            matchLabels:
+              {{- include "moyai.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: server
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "moyai.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: server
+      {{- end }}
+      serviceAccountName: {{ default (include "moyai.fullname" .) .Values.serviceAccount.name }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: moyai
+          image: {{ $image | quote }}
+          command: ["node", "/app/packages/server/dist/index.js"]
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: http
+              containerPort: 8787
+          env:
+            - name: PORT
+              value: "8787"
+            - name: MOYAI_PUBLIC_URL
+              {{- if .Values.publicUrl }}
+              value: {{ .Values.publicUrl | quote }}
+              {{- else }}
+              value: "http://{{ include "moyai.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}"
+              {{- end }}
+            - name: MOYAI_INTERNAL_URL
+              value: "http://{{ include "moyai.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}"
+            - name: MOYAI_RUNTIME_PROFILE
+              value: {{ .Values.runtimeProfile | quote }}
+            {{- if eq .Values.auth.mode "litellm" }}
+            - name: LITELLM_API_URL
+              value: {{ required "auth.mode=litellm requires gateway.apiBase" (.Values.gateway.apiBase | default "" | trim) | quote }}
+            {{- else if and (eq .Values.auth.mode "accounts") .Values.gateway.apiBase }}
+            - name: LITELLM_API_URL
+              value: {{ .Values.gateway.apiBase | quote }}
+            {{- else if .Values.gateway.apiBase }}
+            - name: LITELLM_API_BASE
+              value: {{ .Values.gateway.apiBase | quote }}
+            {{- end }}
+            {{- if $address }}
+            - name: MOYAI_TEMPORAL_ENABLED
+              value: "true"
+            - name: MOYAI_TEMPORAL_ADDRESS
+              value: {{ $address | quote }}
+            - name: MOYAI_TEMPORAL_NAMESPACE
+              value: {{ $namespace | quote }}
+            - name: MOYAI_TEMPORAL_TASK_QUEUE
+              value: {{ $temporal.taskQueue | default (printf "%s-%s-sessions" .Release.Namespace (include "moyai.fullname" .)) | quote }}
+            {{- else }}
+            - name: MOYAI_TEMPORAL_ENABLED
+              value: "false"
+            {{- end }}
+            - name: MOYAI_DEFAULT_MODEL
+              value: {{ .Values.gateway.defaultModel | quote }}
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: {{ .Values.otel.endpoint | quote }}
+            - name: OTEL_SERVICE_NAME
+              value: {{ .Values.otel.serviceName | quote }}
+            {{- if .Values.opensandbox.domain }}
+            - name: OPENSANDBOX_DOMAIN
+              value: {{ .Values.opensandbox.domain | quote }}
+            - name: OPENSANDBOX_PROTOCOL
+              value: {{ .Values.opensandbox.protocol | quote }}
+            {{- end }}
+            - name: MOYAI_SANDBOX_IMAGE
+              value: {{ .Values.opensandbox.sandboxImage | default $image | quote }}
+            {{- with .Values.opensandbox.blueprintResources }}
+            - name: MOYAI_BLUEPRINT_RESOURCES
+              value: {{ . | mustToJson | quote }}
+            {{- end }}
+            {{- if .Values.opensandbox.staticEndpoints }}
+            - name: MOYAI_SANDBOX_ENDPOINTS
+              value: {{ .Values.opensandbox.staticEndpoints | quote }}
+            {{- end }}
+            {{- if .Values.opensandbox.apiKeyExistingSecret }}
+            - name: OPENSANDBOX_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.opensandbox.apiKeyExistingSecret }}
+                  key: OPENSANDBOX_API_KEY
+            {{- end }}
+            {{- if .Values.database.existingSecret }}
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.database.existingSecret | quote }}
+                  key: {{ .Values.database.secretKey }}
+            {{- else if .Values.database.url }}
+            - name: DATABASE_URL
+              value: {{ .Values.database.url | quote }}
+            {{- end }}
+            {{- if .Values.gateway.existingSecret }}
+            - name: LITELLM_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.gateway.existingSecret }}
+                  key: LITELLM_API_KEY
+            {{- end }}
+            {{- if .Values.hindsight.existingSecret }}
+            - name: MOYAI_HINDSIGHT_MCP
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.hindsight.existingSecret | quote }}
+                  key: MOYAI_HINDSIGHT_MCP
+            {{- end }}
+            {{- if .Values.github.organization }}
+            - name: GITHUB_ORGANIZATION
+              value: {{ .Values.github.organization | quote }}
+            {{- end }}
+            {{- if .Values.github.appId }}
+            - name: GITHUB_APP_ID
+              value: {{ .Values.github.appId | quote }}
+            {{- end }}
+            {{- if .Values.github.appSlug }}
+            - name: GITHUB_APP_SLUG
+              value: {{ .Values.github.appSlug | quote }}
+            {{- end }}
+            {{- if .Values.github.existingSecret }}
+            - name: GITHUB_APP_PRIVATE_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.github.existingSecret | quote }}
+                  key: {{ .Values.github.privateKeySecretKey | quote }}
+            {{- end }}
+            {{- if .Values.github.userAppExistingSecret }}
+            - name: GITHUB_USER_APP_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.github.userAppExistingSecret | quote }}
+                  key: GITHUB_USER_APP_CLIENT_ID
+            - name: GITHUB_USER_APP_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.github.userAppExistingSecret | quote }}
+                  key: GITHUB_USER_APP_CLIENT_SECRET
+            {{- end }}
+            {{- if .Values.hooks.slackSigningSecretExistingSecret }}
+            - name: SLACK_SIGNING_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.hooks.slackSigningSecretExistingSecret | quote }}
+                  key: SLACK_SIGNING_SECRET
+            {{- end }}
+            {{- if .Values.hooks.webhookSecretExistingSecret }}
+            - name: MOYAI_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.hooks.webhookSecretExistingSecret | quote }}
+                  key: MOYAI_WEBHOOK_SECRET
+            {{- end }}
+            {{- if .Values.storage.s3Bucket }}
+            - name: MOYAI_S3_BUCKET
+              value: {{ .Values.storage.s3Bucket | quote }}
+            - name: MOYAI_S3_REGION
+              value: {{ .Values.storage.s3Region | quote }}
+            {{- end }}
+            {{- if .Values.storage.s3Endpoint }}
+            - name: MOYAI_S3_ENDPOINT
+              value: {{ .Values.storage.s3Endpoint | quote }}
+            {{- end }}
+            - name: MOYAI_AUTH_MODE
+              value: {{ .Values.auth.mode | quote }}
+            {{- if .Values.auth.proxy.existingSecret }}
+            - name: MOYAI_AUTH_PROXY_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.proxy.existingSecret | quote }}
+                  key: {{ .Values.auth.proxy.secretKey | quote }}
+            {{- end }}
+            {{- if and (eq .Values.auth.mode "accounts") .Values.auth.sso.issuer }}
+            - name: MOYAI_SSO_ISSUER
+              value: {{ .Values.auth.sso.issuer | quote }}
+            - name: MOYAI_SSO_CLIENT_ID
+              value: {{ required "auth.sso.issuer requires auth.sso.clientId" .Values.auth.sso.clientId | quote }}
+            {{- if .Values.auth.sso.clientSecretExistingSecret }}
+            - name: MOYAI_SSO_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.sso.clientSecretExistingSecret | quote }}
+                  key: {{ .Values.auth.sso.clientSecretKey | quote }}
+            {{- end }}
+            {{- with .Values.auth.sso.scopes }}
+            - name: MOYAI_SSO_SCOPES
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.auth.sso.teamClaim }}
+            - name: MOYAI_SSO_TEAM_CLAIM
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.auth.sso.audience }}
+            - name: MOYAI_SSO_AUDIENCE
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if .Values.auth.sessionSecretExistingSecret }}
+            - name: MOYAI_SESSION_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.sessionSecretExistingSecret }}
+                  key: MOYAI_SESSION_SECRET
+            {{- end }}
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}

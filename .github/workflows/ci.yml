@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npm run build
+      - name: Typecheck web and run tests
+        run: |
+          npm run typecheck -w @moyai/web &
+          p1=$!
+          npm test &
+          p2=$!
+          wait $p1 && wait $p2
+      - uses: azure/setup-helm@v4
+      - run: helm lint charts/moyai
+      - name: Check Helm chart external Temporal and placement values
+        run: |
+          helm template demo charts/moyai \
+            | yq -o=json | jq -se '
+              all(.[]; .kind != "Job" and .metadata.labels["app.kubernetes.io/name"] == "moyai")
+              and any(.[] | .spec.template.spec.containers[]?.env[]?; .name == "MOYAI_TEMPORAL_ENABLED" and .value == "false")
+            '
+          helm template demo charts/moyai \
+            --set temporal.address=remote:7233,temporal.namespace=team,nodeSelector.pool=agents,podLabels.team=platform \
+            | yq -o=json | jq -se '
+              [ .[] | select(.kind == "Deployment") | .spec.template ] as $pods
+              | all(.[]; .kind != "Job" and .metadata.labels["app.kubernetes.io/name"] == "moyai")
+              and ($pods | length == 1)
+              and all($pods[]; .spec.nodeSelector.pool == "agents" and .metadata.labels.team == "platform")
+              and any($pods[] | .spec.containers[]?.env[]?; .name == "MOYAI_TEMPORAL_ENABLED" and .value == "true")
+              and any($pods[] | .spec.containers[]?.env[]?; .name == "MOYAI_TEMPORAL_ADDRESS" and .value == "remote:7233")
+              and any($pods[] | .spec.containers[]?.env[]?; .name == "MOYAI_TEMPORAL_NAMESPACE" and .value == "team")
+              and any($pods[] | .spec.containers[]?.env[]?; .name == "MOYAI_TEMPORAL_TASK_QUEUE" and .value == "default-demo-moyai-sessions")
+            '
+      - run: node --test charts/moyai/chart.test.mjs

@@ -1,0 +1,1280 @@
+import { createHmac, randomBytes, randomUUID } from "node:crypto"
+import { EventEmitter } from "node:events"
+import { SpanKind, SpanStatusCode } from "@opentelemetry/api"
+import {
+  DEFAULT_BLUEPRINTS,
+  DEFAULT_HARNESSES,
+  type Blueprint,
+  type HarnessEntry,
+  type RunnerStreamEvent,
+  type Run,
+  type Session,
+  type SessionEvent,
+  type SessionEventKind,
+  Mentions,
+  type Mention,
+} from "@moyai/shared"
+import { selectedSkills } from "../gateway/skills.js"
+import type { AppConfig } from "../config.js"
+import { PostgresStore, type SessionCommand, type Store } from "../db/store.js"
+import { SignInRequired } from "../gateway/login.js"
+import type { LiteLLMGateway } from "../gateway/litellm.js"
+import { currentTracestate, extractTraceContext, injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
+import { leaseSeconds, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
+import type { CheckpointStorage } from "./storage.js"
+import { GitHubAccess } from "../github.js"
+import { SecretBox } from "../workspace/messages.js"
+import { admitTask, chatSettings, reportTask, taskError, taskKey, type TaskRequest } from "./tasks.js"
+import { delegationAccess } from "./delegation-access.js"
+
+interface NewSession {
+  userId: string
+  teamId?: string | null
+  title?: string
+  harnessId?: string
+  blueprintId?: string
+  modelId?: string
+  folderId?: string | null
+  parentSessionId?: string | null
+  linkedFromSessionId?: string | null
+  botId?: string | null
+  isBotChat?: boolean
+  conversation?: { key: string; loginRevision?: string }
+}
+
+interface TurnInput {
+  mentions?: Mention[]
+  interactive?: boolean
+  loginRevision?: string
+  sessionId: string
+  prompt: string
+  modelId?: string
+  operationKey?: string
+  userId: string
+  teamId?: string | null
+}
+
+interface TurnActor {
+  userId: string
+  teamId: string | null
+  interactive: boolean
+  loginRevision?: string | null
+}
+
+interface Recovery {
+  workerId: string
+  signal: AbortSignal
+  submitted: boolean
+  cursor: number
+  restore: boolean
+  traceparent?: string | null
+  tracestate?: string | null
+}
+
+class LostOwnership extends Error {}
+class RunnerBusy extends Error {}
+export class RunnerDisconnected extends Error {
+  constructor(readonly workerId: string) {
+    super("Runner stream disconnected")
+  }
+}
+
+const unavailable = "Runner result unavailable. Review the workspace and any external actions before retrying."
+
+export class SessionBusy extends Error {
+  readonly statusCode = 409
+  constructor() { super("This session is busy. Check its progress or pending approvals in Moyai.") }
+}
+
+export class SessionOrchestrator {
+  private readonly durable?: PostgresStore
+  private readonly box: SecretBox
+  private readonly bus = new EventEmitter()
+  private readonly harnesses = new Map<string, HarnessEntry>(
+    DEFAULT_HARNESSES.map((h) => [h.id, h]),
+  )
+  private readonly blueprints = new Map<string, Blueprint>()
+  private reaperTimer: NodeJS.Timeout | null = null
+
+  constructor(
+    private readonly config: AppConfig,
+    private readonly store: Store,
+    private readonly sandboxes: SandboxProvider,
+    private readonly storage: CheckpointStorage,
+    private readonly gateway: LiteLLMGateway,
+    private readonly github: GitHubAccess = new GitHubAccess(config, fetch, Date.now, store),
+  ) {
+    this.box = new SecretBox(config.sessionSecret)
+    if (config.temporalEnabled) {
+      if (!(store instanceof PostgresStore)) {
+        throw new Error("Temporal session execution requires DATABASE_URL. For single-process development, set MOYAI_TEMPORAL_ENABLED=false.")
+      }
+      this.durable = store
+    }
+    for (const blueprint of DEFAULT_BLUEPRINTS) {
+      const resources = config.blueprintResources?.[blueprint.id]
+      this.blueprints.set(blueprint.id, {
+        ...blueprint,
+        cpuLimit: resources?.cpu ?? blueprint.cpuLimit,
+        memoryLimit: resources?.memory ?? blueprint.memoryLimit,
+      })
+    }
+    this.bus.setMaxListeners(500)
+  }
+
+  listHarnesses(): HarnessEntry[] {
+    return [...this.harnesses.values()]
+  }
+
+  getHarness(id: string): HarnessEntry {
+    const h = this.harnesses.get(id)
+    if (!h) throw new Error(`Unknown harness '${id}'`)
+    return h
+  }
+
+  listBlueprints(): Blueprint[] {
+    return [...this.blueprints.values()]
+  }
+
+  getBlueprint(id: string): Blueprint {
+    const b = this.blueprints.get(id)
+    if (!b) throw new Error(`Unknown blueprint '${id}'`)
+    return b
+  }
+
+  // SSE and chat integrations follow the same committed cursor. A Temporal
+  // worker can write a whole batch of events on a different replica.
+  watchEvents(
+    sessionId: string,
+    afterSeq: number,
+    receive: (event: SessionEvent) => void,
+    onError: (error: unknown) => void,
+  ): () => void {
+    const channel = `session:${sessionId}`
+    let reading = false
+    let dirty = false
+    let closed = false
+    const catchUp = async () => {
+      dirty = true
+      if (reading || closed) return
+      reading = true
+      try {
+        while (dirty && !closed) {
+          dirty = false
+          for (const event of await this.store.listEvents(sessionId, afterSeq)) {
+            if (closed) return
+            receive(event)
+            afterSeq = event.seq
+          }
+        }
+      } catch (error) {
+        if (!closed) onError(error)
+      } finally {
+        reading = false
+      }
+    }
+    const poll = this.durable || this.store instanceof PostgresStore ? setInterval(catchUp, 500) : undefined
+    this.bus.on(channel, catchUp)
+    void catchUp()
+    return () => {
+      closed = true
+      clearInterval(poll)
+      this.bus.off(channel, catchUp)
+    }
+  }
+
+  private async emitEvent(
+    sessionId: string,
+    runId: string | null,
+    kind: SessionEventKind,
+    payload: Record<string, unknown>,
+  ): Promise<SessionEvent> {
+    const evt = await this.store.appendEvent(sessionId, runId, kind, payload)
+    this.bus.emit(`session:${sessionId}`, evt)
+    return evt
+  }
+
+  async createSession(params: NewSession): Promise<Session> {
+    const { conversation } = params
+    const harness = this.getHarness(params.harnessId ?? "claude-code")
+    const blueprint = this.getBlueprint(params.blueprintId ?? "portable-default")
+    return withSpan(
+      "moyai.session.create",
+      {
+        "moyai.user_id": params.userId,
+        "moyai.harness_id": harness.id,
+        "moyai.blueprint_id": blueprint.id,
+        "moyai.model_id": params.modelId ?? this.config.defaultModel,
+        ...(params.botId ? { "moyai.bot_id": params.botId } : {}),
+      },
+      async (span) => {
+        const account = await this.gateway.login?.account(params.userId, conversation?.loginRevision)
+        let session = this.newSession({ ...params, teamId: account ? account.user.teamId : params.teamId })
+        if (!conversation) {
+          span.setAttribute("moyai.session_id", session.id)
+          return this.store.createSession(session)
+        }
+        // Commit the session and its encrypted conversation mapping under one lock.
+        const { key } = conversation
+        await this.store.updateGatewayGrant(key, async (raw, tx) => {
+          const saved = this.box.open<{ id: string }>(key, raw)
+          const existing = saved && await tx.getSession(saved.id)
+          if (existing && existing.userId === session.userId && existing.teamId === session.teamId) {
+            session = existing
+            return raw
+          }
+          const reference = this.box.seal(key, { id: session.id })
+          await tx.createSession(session)
+          return reference
+        })
+        span.setAttribute("moyai.session_id", session.id)
+        return session
+      },
+    )
+  }
+
+  private newSession(params: NewSession): Session {
+    const harness = this.getHarness(params.harnessId ?? "claude-code")
+    const blueprint = this.getBlueprint(params.blueprintId ?? "portable-default")
+    const now = new Date().toISOString()
+    return {
+      id: `sess-${randomUUID()}`,
+      title: params.title?.trim() || "New session",
+      userId: params.userId,
+      teamId: params.teamId ?? null,
+      isBotChat: params.isBotChat ?? false,
+      folderId: params.folderId ?? null,
+      parentSessionId: params.parentSessionId ?? null,
+      linkedFromSessionId: params.linkedFromSessionId ?? null,
+      botId: params.botId ?? null,
+      harnessId: harness.id,
+      blueprintId: blueprint.id,
+      modelId: params.modelId ?? this.config.defaultModel,
+      runtimeProfile: blueprint.runtimeProfile,
+      status: "idle",
+      nativeSessionId: null,
+      sandboxId: null,
+      sandboxEndpoint: null,
+      writerEpoch: 0,
+      latestCheckpointKey: null,
+      latestEventSeq: 0,
+      lastActiveAt: now,
+      createdAt: now,
+      updatedAt: now,
+    }
+  }
+
+  // A task and its parent notification are committed with the turn command.
+  // No sandbox, model or Temporal RPC runs inside the admission transaction.
+  async startTask(input: TaskRequest) {
+    const { bot, automation, userId } = input
+    const account = await this.gateway.login?.account(userId)
+    const teamId = account ? account.user.teamId : input.teamId ?? null
+    const key = taskKey(input)
+    let notification: SessionEvent | undefined
+    const task = await this.store.withTaskLock(bot?.id ?? null, automation?.id ?? null, async store => {
+      const previous = await store.findTask(key)
+      if (previous) {
+        const run = await store.findRunByOperationKey(previous.id, key)
+        if (!run || run.prompt !== input.prompt) throw taskError(409, "Task key already used for a different request.")
+        return { session: previous, run, deduplicated: true }
+      }
+      if (!await admitTask(store, input)) return null
+      let parentSessionId = input.parentSessionId
+      if (!parentSessionId && bot) {
+        const chat = await store.createSession(this.newSession({ ...chatSettings(bot), userId, teamId }))
+        parentSessionId = chat.id
+      }
+      const summary = input.prompt.length > 48 ? `${input.prompt.slice(0, 48)}…` : input.prompt
+      const sessionDraft = {
+        ...this.newSession({
+          userId, teamId, parentSessionId, botId: bot?.id,
+          title: automation ? `[Auto] ${automation.name}` : `${bot?.name}: ${summary}`,
+          harnessId: bot?.harnessId ?? automation?.harnessId,
+          blueprintId: bot?.blueprintId ?? automation?.blueprintId, modelId: bot?.modelId,
+        }),
+        taskKey: key, automationId: automation?.id ?? null,
+      }
+      const session = await withSpan(
+        "moyai.session.create",
+        {
+          "moyai.session_id": sessionDraft.id,
+          "moyai.user_id": userId,
+          "moyai.harness_id": sessionDraft.harnessId,
+          "moyai.blueprint_id": sessionDraft.blueprintId,
+          "moyai.model_id": sessionDraft.modelId,
+          ...(bot?.id ? { "moyai.bot_id": bot.id } : {}),
+        },
+        () => store.createSession(sessionDraft),
+      )
+      const { run, event } = await this.enqueueTurn(store, session, {
+        sessionId: session.id, prompt: input.prompt, operationKey: key, userId, teamId,
+      })
+      if (parentSessionId) {
+        notification = await store.appendEvent(parentSessionId, null, "task_started", { taskId: session.id, title: session.title })
+      }
+      if (automation) await store.noteAutomationRun(automation.id)
+      return { session, run, event, deduplicated: false }
+    })
+    if (task && !task.deduplicated && !this.durable) {
+      if ("event" in task && task.event) this.bus.emit(`session:${task.run.sessionId}`, task.event)
+      if (notification) this.bus.emit(`session:${notification.sessionId}`, notification)
+      void this.executeRun(task.run, { userId, teamId, interactive: false })
+    }
+    return task ? { session: task.session, run: task.run, deduplicated: task.deduplicated } : null
+  }
+
+  private async enqueueTurn(store: Store, session: Session, params: TurnInput) {
+    const operationKey = params.operationKey ?? `op-${randomUUID()}`
+    const existing = await store.findRunByOperationKey(session.id, operationKey)
+    if (existing) return { run: existing, event: undefined, actor: undefined, deduplicated: true }
+    // With Temporal disabled there is no workflow to serialize these runs.
+    // Check under the same session row lock that commits the queued run.
+    if (!this.durable && store instanceof PostgresStore && await store.hasUnfinishedRun(session.id)) {
+      throw new SessionBusy()
+    }
+    if (session.botId && params.mentions?.length) throw taskError(400, "Mentions require a chat session.")
+    let modelId = params.modelId ?? session.modelId
+    if (session.isBotChat && session.botId) {
+      const bot = await store.getBot(session.botId)
+      if (!bot?.enabled) throw taskError(409, "This bot is unavailable.")
+      // A resumed native conversation stays with the harness that created it.
+      modelId = bot.harnessId === session.harnessId ? bot.modelId : session.modelId
+    }
+    if (modelId !== session.modelId) await store.updateSession(session.id, { modelId })
+    const run = await store.createRun({
+      id: `run-${randomUUID()}`, sessionId: session.id, operationKey, status: "queued",
+      prompt: params.prompt, harnessId: session.harnessId, modelId,
+      sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    const event = await store.appendEvent(session.id, run.id, "user_message", {
+      text: params.prompt, userId: params.userId, ...(params.mentions && { mentions: params.mentions }),
+    })
+    const actor: TurnActor = {
+      userId: params.userId, teamId: params.teamId ?? session.teamId,
+      interactive: params.interactive === true, loginRevision: params.loginRevision,
+    }
+    if (this.durable && store instanceof PostgresStore) {
+      const traceHeaders = injectTraceHeaders()
+      await store.enqueue(
+        { id: run.id, kind: "turn", sessionId: session.id, runId: run.id },
+        actor.userId,
+        actor.teamId,
+        actor.interactive,
+        traceHeaders.traceparent ?? null,
+        traceHeaders.tracestate ?? null,
+        actor.loginRevision ?? undefined,
+      )
+    }
+    return { run, event, actor, deduplicated: false }
+  }
+
+  async startTurn(params: TurnInput): Promise<{ run: Run; deduplicated: boolean }> {
+    const enqueue = async (store: Store, session: Session | null) => {
+      if (!session) throw new Error(`Session ${params.sessionId} not found`)
+      return this.enqueueTurn(store, session, params)
+    }
+    const { run, event, actor, deduplicated } = this.store instanceof PostgresStore
+      ? await this.store.withSession(params.sessionId, enqueue)
+      : await enqueue(this.store, await this.store.getSession(params.sessionId))
+    if (deduplicated) return { run, deduplicated: true }
+    if (!this.durable && actor) {
+      if (event) this.bus.emit(`session:${run.sessionId}`, event)
+      void this.executeRun(run, actor)
+    }
+    return { run, deduplicated: false }
+  }
+
+  private async record(store: Store, sessionId: string, runId: string, kind: SessionEventKind, payload: Record<string, unknown>) {
+    if (this.durable) return store.appendEvent(sessionId, runId, kind, payload)
+    return this.emitEvent(sessionId, runId, kind, payload)
+  }
+
+  async recoverTurn(command: SessionCommand, signal: AbortSignal) {
+    if (!await this.durable?.hasCommand(command)) return
+    const workerId = randomUUID()
+    const claim = await this.durable!.withSession(command.sessionId, async (tx, session) => {
+      const run = await tx.getRun(command.runId)
+      if (!run || run.finishedAt || run.sessionId !== session.id) return
+      // A worker may disappear during the upload. The runner request has a
+      // 90-second deadline, after which an abandoned checkpoint can be superseded.
+      if (session.status === "checkpointing" && Date.now() - Date.parse(session.updatedAt) < 120_000) {
+        throw new Error("Checkpoint in progress")
+      }
+      const state = await tx.claimTurn(run.id, workerId)
+      if (!state) return
+      if (!state.submitted) {
+        await tx.updateRun(run.id, { status: "running" })
+        await tx.updateSession(session.id, { status: session.sandboxId ? "running" : "allocating" })
+      }
+      return { run, ...state }
+    })
+    if (claim) await this.executeRun(claim.run, claim, { ...claim, workerId, signal })
+  }
+
+  async failDisconnectedTurn(command: SessionCommand, workerId: string) {
+    if (!this.durable || !await this.durable.hasCommand(command)) return
+    const session = await this.durable.withSession(command.sessionId, async (tx, current) => {
+      if (!await tx.ownsTurn(command.runId, workerId)) return
+      const run = await tx.getRun(command.runId)
+      if (!run || run.finishedAt || run.sessionId !== command.sessionId) return
+      return current
+    })
+    if (!session) return
+    await this.interruptRunner(session, command.runId)
+    await this.durable.withSession(command.sessionId, async tx => {
+      if (!await tx.ownsTurn(command.runId, workerId)) return
+      const run = await tx.getRun(command.runId)
+      if (!run || run.finishedAt || run.sessionId !== command.sessionId) return
+      await this.finishRun(tx, run, "failed", unavailable)
+    })
+  }
+
+  private async interruptRunner(session: Session, runId: string): Promise<void> {
+    if (!session.sandboxId || !session.sandboxEndpoint) return
+    try {
+      const { endpoint, headers } = await this.runner(session)
+      await fetch(`${endpoint}/turns/${runId}/interrupt`, {
+        method: "POST",
+        headers: injectTraceHeaders(headers),
+        redirect: "error",
+        signal: AbortSignal.timeout(5_000),
+      })
+    } catch {
+      // Best-effort cleanup when abandoning a turn; runner may be unreachable.
+    }
+  }
+
+  // Derive access from the current sandbox binding without storing the key.
+  private readonly developmentKey = randomBytes(32)
+
+  private computerKey(session: Session) {
+    const secret = this.config.authMode === "dev" && !this.durable ? this.developmentKey :
+      this.config.authMode === "proxy" ? this.config.authProxySecret : this.config.sessionSecret
+    if (!secret || secret.length < 32) return undefined
+    return createHmac("sha256", secret).update(JSON.stringify([
+      "computer", session.id, session.sandboxId, session.writerEpoch,
+    ])).digest("base64url")
+  }
+
+  async computerTarget(session: Session) {
+    const key = this.computerKey(session)
+    if (!key || !session.sandboxId || !session.sandboxEndpoint || session.status === "checkpointing") return
+    const { endpoint, headers } = await this.runner(session)
+    return { endpoint, headers: { ...headers, "x-moyai-computer": key } }
+  }
+
+  private async runner(session: Session): Promise<RunnerEndpoint> {
+    if (!session.sandboxId || !session.sandboxEndpoint) throw new Error("Session sandbox is not active")
+    return this.sandboxes.connect?.(session.sandboxId) ?? { endpoint: session.sandboxEndpoint }
+  }
+
+  private async writeRun<T>(run: Run, recovery: Recovery | undefined, apply: (store: Store) => Promise<T>): Promise<T> {
+    if (!recovery) return apply(this.store)
+    return this.durable!.withSession(run.sessionId, async tx => {
+      recovery.signal.throwIfAborted()
+      if (!await tx.ownsTurn(run.id, recovery.workerId)) throw new LostOwnership()
+      return apply(tx)
+    })
+  }
+
+  private async bindWorkspace(session: Session, blueprint: Blueprint, run: Run, traceId: string, recovery?: Recovery) {
+    const { sessionId } = run
+    let target: RunnerEndpoint
+    let restoreUrl: string | null = null
+    let restore = recovery?.restore ?? false
+    if (recovery?.submitted) {
+      if (run.sandboxId !== session.sandboxId || run.writerEpoch !== session.writerEpoch) {
+        throw new Error("Workspace ownership changed")
+      }
+      target = await this.runner(session)
+    } else {
+      await this.writeRun(run, recovery, store => store.updateRun(run.id, { traceId, status: "running" }))
+      if (!session.sandboxId || !session.sandboxEndpoint) {
+        await this.writeRun(run, recovery, store => store.updateSession(sessionId, { status: "allocating" }))
+        const allocated = await this.sandboxes.allocate(sessionId, blueprint)
+        target = allocated
+        try {
+          session = await this.writeRun(run, recovery, async store => {
+            const writerEpoch = await store.incrementWriterEpoch(sessionId)
+            const bound = await store.updateSession(sessionId, {
+              sandboxId: allocated.sandboxId, sandboxEndpoint: allocated.endpoint, writerEpoch, status: "running",
+            })
+            await store.updateRun(run.id, { sandboxId: allocated.sandboxId, writerEpoch })
+            restore = Boolean(bound?.latestCheckpointKey)
+            if (restore && recovery && store instanceof PostgresStore) await store.needRestore(run.id)
+            await this.record(store, sessionId, run.id, bound?.latestCheckpointKey ? "sandbox_resumed" : "sandbox_allocated", {
+              sandboxId: allocated.sandboxId, fromWarmPool: allocated.fromWarmPool, profile: allocated.profile, writerEpoch,
+            })
+            return bound!
+          })
+        } catch (error) {
+          const current = await this.store.getSession(sessionId)
+          if (current?.sandboxId !== allocated.sandboxId) {
+            await this.sandboxes.release(allocated.sandboxId, allocated.endpoint, sessionId)
+          }
+          throw error
+        }
+      } else {
+        target = await this.runner(session)
+        const { sandboxId, writerEpoch } = session
+        await this.writeRun(run, recovery, async store => {
+          await store.updateSession(sessionId, { status: "running" })
+          await store.updateRun(run.id, { sandboxId, writerEpoch })
+        })
+      }
+      if (session.latestCheckpointKey && restore) {
+        restoreUrl = await this.storage.getDownloadUrl(session.latestCheckpointKey)
+      }
+    }
+    return { session, target, restoreUrl }
+  }
+
+  private async runnerRequest(
+    session: Session, run: Run, blueprint: Blueprint, actor: TurnActor,
+    traceparent: string, restoreUrl: string | null, secrets: string[],
+  ) {
+    const { sessionId } = run
+    const { userId, teamId, interactive } = actor
+    const { history, mentions } = await this.turnContext(run)
+    const allowTools = interactive && !session.botId
+    const access = await this.gateway.runnerAccess(
+      userId, run.id, traceparent, allowTools, actor.loginRevision ?? undefined,
+      allowTools && mentions ? selectedSkills(mentions) : undefined,
+    )
+    const harness = this.getHarness(run.harnessId)
+    const attribution = this.gateway.buildAttributionHeaders({
+      userId, teamId: this.gateway.login ? access.teamId : teamId,
+      sessionId, runId: run.id, harnessId: harness.id, traceparent, tracestate: currentTracestate(),
+    })
+    const handoff = await this.buildHarnessHandoff(session, run)
+    const connectors = new Set(mentions?.flatMap(item => item.kind === "connector" ? [item.name] : []))
+    const connectorHint = access.gatewayMcpToken && connectors.size
+      ? "The user selected these LiteLLM connectors for this request: " + JSON.stringify([...connectors])
+        + ". Use their MCP tools for the requested data. If unavailable, say so."
+      : undefined
+    const repositories = await this.github.workspaceContext(session.userId)
+    secrets.push(repositories.env.GH_TOKEN ?? "", ...(repositories.scopedSecrets ?? []), access.gatewayApiKey)
+    if (access.gatewayMcpToken) secrets.push(access.gatewayMcpToken)
+    if (access.skills) secrets.push(access.skills.token)
+    const botId = session.isBotChat || session.taskKey ? session.botId : null
+    const bot = botId ? await this.store.getBot(botId) : null
+    if (botId && !bot?.enabled) throw new Error("Bot is unavailable")
+    const delegation = session.isBotChat && bot?.maxChildSessions ? delegationAccess(this.config, run.id) : undefined
+    if (delegation) secrets.push(delegation.token)
+    const hindsight = botId ? this.config.hindsightMcp?.[session.userId]?.[botId] : undefined
+    if (hindsight) secrets.push(hindsight.token)
+    return JSON.stringify({
+      sessionId, runId: run.id, writerEpoch: session.writerEpoch,
+      delegation, hindsight,
+      computerKey: interactive && !session.botId && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
+      prompt: [repositories.promptPrefix, bot?.systemPrompt, connectorHint, handoff.prompt].filter(Boolean).join("\n\n"),
+      history, harness, modelId: run.modelId, nativeSessionId: session.nativeSessionId,
+      gatewayBaseUrl: access.gatewayBaseUrl, gatewayApiKey: access.gatewayApiKey,
+      gatewayMcpToken: access.gatewayMcpToken, skills: access.skills, attribution, restoreUrl,
+      workspaceFiles: { ...handoff.workspaceFiles, ...repositories.workspaceFiles },
+      env: {
+        ...blueprint.env, ...repositories.env,
+        ...(!this.gateway.login && this.config.anthropicApiKey ? { ANTHROPIC_API_KEY: this.config.anthropicApiKey } : {}),
+      },
+    })
+  }
+
+  private async finishRun(
+    store: Store, run: Run, status: "completed" | "interrupted" | "failed", text: string,
+    preserveSessionStatus = false,
+  ) {
+    const { sessionId } = run
+    const failed = status === "failed"
+    if (failed) moyaiMetrics.runFailures.add(1, { harness: run.harnessId })
+    if (status === "completed") await this.record(store, sessionId, run.id, "assistant_message", { text })
+    else await this.record(store, sessionId, run.id, failed ? "error" : "status", { message: text, status })
+    await store.updateRun(run.id, { status, error: failed ? text : null, finishedAt: new Date().toISOString() })
+    if (!preserveSessionStatus) await store.updateSession(sessionId, { status: failed ? "failed" : "idle" })
+    const report = await reportTask(store, run, status, text)
+    if (report && !this.durable) this.bus.emit(`session:${report.sessionId}`, report)
+    if (this.durable && store instanceof PostgresStore) await store.finishTurn(run.id)
+  }
+
+  private async executeRun(run: Run, actor: TurnActor, recovery?: Recovery): Promise<void> {
+    const { sessionId } = run
+    const parentContext = recovery?.traceparent
+      ? extractTraceContext(undefined, recovery.traceparent, recovery.tracestate ?? undefined)
+      : undefined
+    await withSpan("moyai.session.run", {
+      "moyai.session_id": sessionId, "moyai.run_id": run.id,
+      "moyai.harness_id": run.harnessId, "moyai.model_id": run.modelId,
+      "moyai.user_id": actor.userId,
+      ...(actor.teamId ? { "moyai.team_id": actor.teamId } : {}),
+    }, async (span, traceparent) => {
+      const startedAt = Date.now()
+      let firstTokenRecorded = false
+      const secrets: string[] = []
+      let renewal: NodeJS.Timeout | undefined
+      const heartbeat = !this.durable && this.store instanceof PostgresStore
+        ? setInterval(() => void (this.store as PostgresStore).touchSession(sessionId).catch(() => {}), 30_000)
+        : undefined
+      heartbeat?.unref()
+      let submitted = recovery?.submitted ?? false
+      let boundSession: Session | undefined
+      let response: Response | undefined
+      const finish = async (status: "completed" | "interrupted" | "failed", text: string): Promise<boolean> => {
+        const finished = await this.writeRun(run, recovery, async store => {
+          const current = await store.getRun(run.id)
+          if (!current || current.finishedAt) {
+            if (current?.status === "failed") {
+              span.setStatus({ code: SpanStatusCode.ERROR, message: current.error ?? text })
+            }
+            return false
+          }
+          await this.finishRun(store, current, status, text)
+          return true
+        })
+        if (finished && status === "failed") {
+          span.setStatus({ code: SpanStatusCode.ERROR, message: text })
+        }
+        return finished
+      }
+
+      try {
+        const current = await this.store.getSession(sessionId)
+        if (!current) return
+        const blueprint = this.getBlueprint(current.blueprintId)
+        if (this.gateway.login && current.userId !== actor.userId) throw new Error("Session owner mismatch")
+        const { session, target, restoreUrl } = await this.bindWorkspace(
+          current, blueprint, run, span.spanContext().traceId, recovery,
+        )
+        boundSession = session
+        const sandboxId = session.sandboxId!
+        span.setAttribute("moyai.sandbox.id", sandboxId)
+        if (this.sandboxes.renew) {
+          const renew = () => this.sandboxes.renew!(sandboxId, leaseSeconds(blueprint))
+          await renew().catch(() => console.warn(`Could not renew sandbox ${sandboxId}. Retrying on next interval.`))
+          renewal = setInterval(() => {
+            void renew().catch(() => console.warn(`Could not renew sandbox ${sandboxId}. Retrying on next interval.`))
+          }, 60_000)
+          renewal.unref()
+        }
+        const { endpoint, headers } = target
+        const signal = recovery?.signal
+        let turnBody: string | undefined
+        if (!recovery?.submitted) {
+          let effectiveRestoreUrl = restoreUrl
+          if (recovery) {
+            const activity = await this.sandboxes.checkActivity(endpoint, headers).catch(err => {
+              throw new RunnerBusy(err instanceof Error ? err.message : String(err))
+            })
+            if (!(activity.canStartTurn ?? activity.canRelease)) throw new RunnerBusy(activity.reason ?? "Runner is still busy")
+            if (activity.needsRestore && !effectiveRestoreUrl && session.latestCheckpointKey) {
+              effectiveRestoreUrl = await this.storage.getDownloadUrl(session.latestCheckpointKey)
+            }
+          } else if (!effectiveRestoreUrl && session.latestCheckpointKey) {
+            const activity = await this.sandboxes.checkActivity(endpoint, headers)
+            if (activity.needsRestore) {
+              effectiveRestoreUrl = await this.storage.getDownloadUrl(session.latestCheckpointKey)
+            }
+          }
+          turnBody = await this.runnerRequest(session, run, blueprint, actor, traceparent, effectiveRestoreUrl, secrets)
+          if (recovery) {
+            await this.writeRun(run, recovery, async store => {
+              if (store instanceof PostgresStore) await store.markSubmitted(run.id)
+            })
+          }
+          submitted = true
+        }
+        await withSpan(
+          "moyai.sandbox.turn",
+          {
+            "moyai.session_id": sessionId,
+            "moyai.run_id": run.id,
+            "moyai.sandbox.id": sandboxId,
+            "http.request.method": recovery?.submitted ? "GET" : "POST",
+          },
+          async (turnSpan) => {
+            if (recovery?.submitted) {
+              // Once POST may have reached the harness, only attach. A missing journal
+              // is ambiguous even if the sandbox itself appears healthy.
+              const query = new URLSearchParams({ sessionId, epoch: String(run.writerEpoch), after: String(recovery.cursor) })
+              response = await fetch(`${endpoint}/turns/${run.id}/events?${query}`, {
+                headers: injectTraceHeaders(headers),
+                redirect: "error",
+                signal,
+              })
+              turnSpan.setAttribute("http.response.status_code", response.status)
+              // The runner has discarded the requested cursor. Retrying cannot recover it.
+              if (response.status === 409) {
+                turnSpan.setStatus({ code: SpanStatusCode.ERROR, message: unavailable })
+                if (await finish("failed", unavailable)) await this.interruptRunner(session, run.id)
+                return
+              }
+            } else {
+              response = await fetch(`${endpoint}/turns`, {
+                method: "POST",
+                headers: injectTraceHeaders({ ...headers, "content-type": "application/json" }),
+                redirect: "error",
+                signal,
+                body: turnBody,
+              })
+              turnSpan.setAttribute("http.response.status_code", response.status)
+            }
+            if (!response.ok || !response.body) {
+              throw new Error(
+                `Runner error (${response.status}): ${redactTokens(await response.text().catch(() => ""), ...secrets)}`,
+              )
+            }
+            let finalText = ""
+            for await (const event of runnerEvents(response.body, secrets)) {
+              if (event.type === "complete") {
+                await finish("completed", event.text || finalText)
+                return
+              }
+              if (event.type === "interrupted") {
+                await finish("interrupted", "Run interrupted by user")
+                return
+              }
+              if (event.type === "error") {
+                turnSpan.setStatus({ code: SpanStatusCode.ERROR, message: event.message })
+                await finish("failed", event.message)
+                return
+              }
+              if (event.type === "delta") {
+                finalText += event.text
+                if (!firstTokenRecorded) {
+                  firstTokenRecorded = true
+                  span.addEvent("first_token")
+                  turnSpan.addEvent("first_token")
+                  moyaiMetrics.timeToFirstOutputMs.record(Date.now() - startedAt, {
+                    harness: run.harnessId, profile: session.runtimeProfile,
+                  })
+                }
+              }
+              await this.writeRun(run, recovery, async store => {
+                const { type, ...payload } = event
+                if (type === "native_session") {
+                  await store.updateSession(sessionId, { nativeSessionId: event.nativeSessionId })
+                } else if (type !== "message") {
+                  if (event.type === "approval_request") {
+                    await store.createApproval({
+                      id: event.approvalId, sessionId, runId: run.id, toolName: event.toolName,
+                      summary: event.summary, input: event.input, status: "pending", decidedBy: null,
+                      decidedAt: null, createdAt: new Date().toISOString(),
+                    })
+                  }
+                  await this.record(store, sessionId, run.id, type === "delta" ? "assistant_delta" : type, payload)
+                }
+                if (recovery && store instanceof PostgresStore) await store.advanceCursor(run.id)
+              })
+            }
+            throw new Error("Runner stream ended without a terminal result")
+          },
+          { kind: SpanKind.CLIENT },
+        )
+      } catch (error) {
+        if (error instanceof LostOwnership) return
+        if (error instanceof RunnerBusy) throw error
+        if (recovery?.signal.aborted) throw error
+        if (recovery && submitted) throw new RunnerDisconnected(recovery.workerId)
+        if (await finish("failed", redactTokens(error instanceof Error ? error.message : String(error), ...secrets)) && submitted && boundSession) {
+          await this.interruptRunner(boundSession, run.id)
+        }
+      } finally {
+        clearInterval(heartbeat)
+        clearInterval(renewal)
+        await response?.body?.cancel().catch(() => {})
+      }
+    }, { parentContext })
+  }
+
+  private async turnContext(run: Run) {
+    let mentions: Mention[] | undefined
+    const history: Array<{ role: "user" | "assistant"; content: string }> = []
+    const events = await this.store.listEvents(run.sessionId)
+    const prior = new Set<string | null>([null])
+    for (const event of events) {
+      if (event.runId === run.id) {
+        // Read only the current message, including after a durable worker restart.
+        if (event.kind === "user_message" && event.payload.mentions) mentions = Mentions.parse(event.payload.mentions)
+        break
+      }
+      if (event.kind === "user_message") prior.add(event.runId)
+    }
+    for (const event of events) {
+      if (!prior.has(event.runId) || typeof event.payload.text !== "string") continue
+      if (event.kind === "user_message") history.push({ role: "user", content: event.payload.text })
+      if (event.kind === "assistant_message") history.push({ role: "assistant", content: event.payload.text })
+    }
+    return { history, mentions }
+  }
+
+  async deleteSession(sessionId: string) {
+    const session = await this.store.getSession(sessionId)
+    if (!session) return false
+    if (["allocating", "running", "waiting_approval", "checkpointing"].includes(session.status)) {
+      throw Object.assign(new Error("Stop the active task before deleting this session."), { statusCode: 409 })
+    }
+    if (session.sandboxId) await this.sandboxes.release(session.sandboxId, session.sandboxEndpoint ?? undefined, sessionId)
+    return this.store.deleteSession(sessionId)
+  }
+
+  async interruptSession(sessionId: string): Promise<boolean> {
+    const session = await this.store.getSession(sessionId)
+    if (!session) return false
+    const runs = await this.store.listRuns(sessionId)
+    const active = runs.find((r) => r.status === "running" || r.status === "waiting_approval")
+      ?? runs.find((r) => r.status === "queued")
+    if (!active) return false
+    if (this.durable) {
+      return this.durable.withSession(sessionId, async tx => {
+        const run = await tx.getRun(active.id)
+        if (!run || run.finishedAt) return false
+        if (run.status === "queued") {
+          await this.finishRun(tx, run, "interrupted", "Run interrupted by user", true)
+          return true
+        }
+        const traceHeaders = injectTraceHeaders()
+        await tx.enqueue(
+          { id: `interrupt-${run.id}`, kind: "interrupt", sessionId, runId: run.id },
+          session.userId,
+          session.teamId,
+          false,
+          traceHeaders.traceparent ?? null,
+          traceHeaders.tracestate ?? null,
+        )
+        return true
+      })
+    }
+    if (!session.sandboxEndpoint) return false
+    const { endpoint, headers } = await this.runner(session)
+    const res = await fetch(`${endpoint}/turns/${active.id}/interrupt`, {
+      method: "POST",
+      headers: injectTraceHeaders(headers),
+      redirect: "error",
+    })
+    // The runner sends a terminal event on the active stream. Let finish()
+    // commit the interruption and report it to the parent exactly once.
+    return res.ok && (await res.json() as { ok: boolean }).ok
+  }
+
+  async decideApproval(approvalId: string, approved: boolean, userId: string, reason?: string) {
+    return withSpan(
+      "moyai.approval.decide",
+      { "moyai.approval_id": approvalId, "moyai.approval.approved": approved, "moyai.user_id": userId },
+      async (span) => {
+        const approval = await this.store.getApproval(approvalId)
+        if (!approval) throw new Error(`Approval ${approvalId} not found`)
+        span.setAttribute("moyai.session_id", approval.sessionId)
+        span.setAttribute("moyai.run_id", approval.runId)
+        if (approval.status !== "pending") throw new Error("Approval already decided")
+        const session = await this.store.getSession(approval.sessionId)
+        if (!session?.sandboxEndpoint) throw new Error("Session sandbox is not active")
+
+        if (this.durable) {
+          return this.durable.withSession(session.id, async tx => {
+            const updated = await tx.changeApproval(approval, session, {
+              status: approved ? "approved" : "denied", decidedBy: userId, decidedAt: new Date().toISOString(),
+            })
+            if (!updated) throw new Error("Approval is no longer active")
+            const traceHeaders = injectTraceHeaders()
+            await tx.enqueue(
+              { id: approvalId, sessionId: session.id, runId: approval.runId, kind: "approval" },
+              userId,
+              session.teamId,
+              false,
+              traceHeaders.traceparent ?? null,
+              traceHeaders.tracestate ?? null,
+            )
+            await tx.appendEvent(session.id, approval.runId, "approval_decision", { approvalId, approved, decidedBy: userId, reason })
+            return updated
+          })
+        }
+        const { endpoint, headers } = await this.runner(session)
+        const approveUrl = `${endpoint}/approvals/${encodeURIComponent(approvalId)}/decide`
+        // ACP can call the relay as soon as it receives either decision, before
+        // the runner's HTTP response reaches us. Commit the transition first.
+        const updated = await this.store.changeApproval(approval, session, {
+          status: approved ? "approved" : "denied",
+          decidedBy: userId,
+          decidedAt: new Date().toISOString(),
+        })
+        if (!updated) throw new Error("Approval is no longer active")
+        try {
+          const res = await fetch(approveUrl, {
+            method: "POST",
+            headers: injectTraceHeaders({ ...headers, "content-type": "application/json" }),
+            redirect: "error",
+            body: JSON.stringify({ approvalId, approved, reason }),
+          })
+          if (!res.ok) throw new Error(`Runner rejected approval decision (${res.status})`)
+        } catch (error) {
+          await this.store.changeApproval(updated, session, { status: "pending", decidedBy: null, decidedAt: null })
+          throw error
+        }
+        await this.emitEvent(session.id, approval.runId, "approval_decision", {
+          approvalId,
+          approved,
+          decidedBy: userId,
+          reason,
+        })
+        return updated
+      },
+    )
+  }
+
+  async deliverControl(command: SessionCommand) {
+    const cmdTrace = await this.durable?.getCommandTrace(command)
+    if (!cmdTrace) return
+    const run = await this.store.getRun(command.runId)
+    if (!run || run.finishedAt || run.sessionId !== command.sessionId) return
+    const session = await this.store.getSession(run.sessionId)
+    if (!session) return
+    if (!run.sandboxId || session.sandboxId !== run.sandboxId || session.writerEpoch !== run.writerEpoch) {
+      throw new Error("Waiting for runner binding")
+    }
+    const parentContext = cmdTrace.traceparent
+      ? extractTraceContext(undefined, cmdTrace.traceparent, cmdTrace.tracestate ?? undefined)
+      : undefined
+    await withSpan(
+      `moyai.sandbox.${command.kind}`,
+      {
+        "moyai.session_id": session.id,
+        "moyai.run_id": run.id,
+        "moyai.sandbox.id": run.sandboxId,
+      },
+      async () => {
+        const { endpoint, headers } = await this.runner(session)
+        const options = {
+          method: "POST",
+          headers: injectTraceHeaders(headers),
+          redirect: "error",
+          signal: AbortSignal.timeout(10_000),
+        } as const
+        if (command.kind === "interrupt") {
+          const res = await fetch(`${endpoint}/turns/${run.id}/interrupt`, options)
+          if (!res.ok || !(await res.json() as { ok: boolean }).ok) throw new Error("Turn not active")
+        } else if (command.kind === "approval") {
+          const approval = await this.store.getApproval(command.id)
+          if (!approval || approval.runId !== run.id || approval.status === "pending") return
+          const res = await fetch(`${endpoint}/approvals/${encodeURIComponent(approval.id)}/decide`, {
+            ...options,
+            headers: injectTraceHeaders({ ...headers, "content-type": "application/json" }),
+            body: JSON.stringify({ approvalId: approval.id, approved: approval.status === "approved" }),
+          })
+          if (!res.ok) throw new Error("Approval delivery failed")
+        }
+      },
+      { kind: SpanKind.CLIENT, parentContext },
+    )
+  }
+
+  /**
+   * Checkpoints workspace + native harness state to durable storage and releases the sandbox.
+   * Checks the active-work probe first and retains the sandbox if checkpointing fails.
+   */
+  async checkpointAndRelease(sessionId: string): Promise<{ checkpointKey: string }> {
+    return withSpan("moyai.sandbox.checkpoint", { "moyai.session_id": sessionId }, async () => {
+      const session = await this.store.getSession(sessionId)
+      if (!session || !session.sandboxId || !session.sandboxEndpoint) {
+        throw new Error(`Session ${sessionId} has no active sandbox to checkpoint`)
+      }
+
+      const { endpoint, headers } = await this.runner(session)
+      const activity = await this.sandboxes.checkActivity(endpoint, headers)
+      if (!activity.canRelease) {
+        throw Object.assign(new Error(activity.reason ?? "Cannot release sandbox while work is active"), { statusCode: 409 })
+      }
+      if (activity.needsRestore) {
+        if (this.durable) {
+          await this.durable.withSession(sessionId, async (tx, current) => {
+            if (!["idle", "failed"].includes(current.status) || current.writerEpoch !== session.writerEpoch ||
+                current.sandboxId !== session.sandboxId || current.latestEventSeq !== session.latestEventSeq) {
+              throw new Error("Session changed during checkpoint probe")
+            }
+            await tx.updateSession(sessionId, { sandboxId: null, sandboxEndpoint: null, status: "paused" })
+          })
+        } else {
+          await this.store.updateSession(sessionId, { sandboxId: null, sandboxEndpoint: null, status: "paused" })
+        }
+        await this.sandboxes.release(session.sandboxId, session.sandboxEndpoint, sessionId)
+        await this.emitEvent(sessionId, null, "sandbox_released", { sandboxId: session.sandboxId })
+        return { checkpointKey: session.latestCheckpointKey ?? "" }
+      }
+
+      const harness = this.getHarness(session.harnessId)
+      const checkpointKey = `checkpoints/${session.id}/epoch-${session.writerEpoch}-${Date.now()}.tar.gz`
+      const uploadUrl = await this.storage.getUploadUrl(checkpointKey)
+      const started = Date.now()
+
+      if (this.durable) {
+        await this.durable.withSession(sessionId, async (tx, current) => {
+          if (!["idle", "failed"].includes(current.status) || current.writerEpoch !== session.writerEpoch ||
+              current.sandboxId !== session.sandboxId || current.latestEventSeq !== session.latestEventSeq) {
+            throw new Error("Session changed during checkpoint probe")
+          }
+          await tx.updateSession(sessionId, { status: "checkpointing" })
+        })
+      } else {
+        await this.store.updateSession(sessionId, { status: "checkpointing" })
+      }
+      try {
+        const res = await fetch(`${endpoint}/checkpoint`, {
+          method: "POST", signal: AbortSignal.timeout(90_000),
+          headers: injectTraceHeaders({ ...headers, "content-type": "application/json" }), redirect: "error",
+          body: JSON.stringify({
+            sessionId: session.id,
+            writerEpoch: session.writerEpoch,
+            uploadUrl,
+            nativeStatePaths: harness.nativeStatePaths,
+          }),
+        })
+        if (!res.ok) {
+          throw new Error(
+            `Checkpoint failed (${res.status}): ${redactTokens(await res.text().catch(() => ""), uploadUrl)}`,
+          )
+        }
+      } catch (err) {
+        // Persistence-failure retention: keep sandbox bound so work is never lost!
+        await this.finishCheckpoint(session, { status: "idle" })
+        throw err
+      }
+
+      moyaiMetrics.checkpointLatencyMs.record(Date.now() - started, {
+        harness: harness.id,
+        profile: session.runtimeProfile,
+      })
+
+      const sandboxId = session.sandboxId
+      await this.finishCheckpoint(session, {
+        latestCheckpointKey: checkpointKey,
+        sandboxId: null,
+        sandboxEndpoint: null,
+        status: "paused",
+      })
+      await this.sandboxes.release(sandboxId, session.sandboxEndpoint, sessionId)
+
+      await this.emitEvent(sessionId, null, "sandbox_checkpointed", { checkpointKey })
+      await this.emitEvent(sessionId, null, "sandbox_released", { sandboxId })
+      return { checkpointKey }
+    })
+  }
+
+  private async finishCheckpoint(session: Session, patch: Partial<Session>) {
+    if (!this.durable) return this.store.updateSession(session.id, patch)
+    return this.durable.withSession(session.id, async (tx, current) => {
+      if (current.status !== "checkpointing" || current.writerEpoch !== session.writerEpoch ||
+          current.sandboxId !== session.sandboxId) throw new LostOwnership()
+      return tx.updateSession(session.id, patch)
+    })
+  }
+
+  /**
+   * Switching harnesses creates a linked session rather than assuming mid-session
+   * compatibility across different native harness runtimes.
+   */
+  async switchHarness(params: {
+    sessionId: string
+    harnessId: string
+    modelId?: string
+    blueprintId?: string
+    userId: string
+  }): Promise<Session> {
+    const source = await this.store.getSession(params.sessionId)
+    if (!source) throw new Error(`Session ${params.sessionId} not found`)
+
+    // Checkpoint source workspace if active so linked session inherits files
+    let checkpointKey = source.latestCheckpointKey
+    if (source.sandboxId && source.sandboxEndpoint && source.status === "idle") {
+      try {
+        const result = await this.checkpointAndRelease(source.id)
+        checkpointKey = result.checkpointKey
+      } catch {
+        // continue with previous checkpoint if active
+      }
+    }
+
+    const linked = await this.createSession({
+      userId: params.userId,
+      teamId: source.teamId,
+      title: `${source.title} (${params.harnessId})`,
+      harnessId: params.harnessId,
+      blueprintId: params.blueprintId ?? source.blueprintId,
+      modelId: params.modelId ?? source.modelId,
+      folderId: source.folderId,
+      linkedFromSessionId: source.id,
+    })
+
+    if (checkpointKey) {
+      await this.store.updateSession(linked.id, { latestCheckpointKey: checkpointKey })
+    }
+
+    const sourceHarnessName = this.harnesses.get(source.harnessId)?.name ?? source.harnessId
+    const targetHarnessName = this.harnesses.get(params.harnessId)?.name ?? params.harnessId
+    const priorEvents = await this.store.listEvents(source.id)
+    for (const ev of priorEvents) {
+      if (
+        ev.kind === "user_message" ||
+        ev.kind === "assistant_message" ||
+        ev.kind === "tool_call" ||
+        ev.kind === "tool_result" ||
+        ev.kind === "error"
+      ) {
+        const payload =
+          ev.kind === "assistant_message"
+            ? {
+                ...ev.payload,
+                harnessId: ev.payload.harnessId ?? source.harnessId,
+                harnessName: ev.payload.harnessName ?? sourceHarnessName,
+              }
+            : ev.payload
+        await this.emitEvent(linked.id, null, ev.kind, payload)
+      }
+    }
+    await this.emitEvent(linked.id, null, "status", {
+      message: `Switched agent from ${sourceHarnessName} to ${targetHarnessName}`,
+    })
+
+    await this.emitEvent(source.id, null, "harness_switched", {
+      linkedSessionId: linked.id,
+      targetHarnessId: params.harnessId,
+    })
+    return (await this.store.getSession(linked.id))!
+  }
+
+  /**
+   * On turn 1 of a session forked via switchHarness, writes the prior session's
+   * transcript into `.moyai/handoff-context.md` in the workspace (alongside the
+   * prior harness's native state directory already restored from the checkpoint)
+   * and wraps the prompt so the new harness reads that context before answering.
+   */
+  private async buildHarnessHandoff(
+    session: Session,
+    run: Run,
+  ): Promise<{ prompt: string; workspaceFiles: Record<string, string> }> {
+    if (!session.linkedFromSessionId) {
+      return { prompt: run.prompt, workspaceFiles: {} }
+    }
+    const runs = await this.store.listRuns(session.id)
+    if (runs.some(other => other.id !== run.id && other.status !== "queued")) {
+      return { prompt: run.prompt, workspaceFiles: {} }
+    }
+
+    const source = await this.store.getSession(session.linkedFromSessionId)
+    if (!source) {
+      return { prompt: run.prompt, workspaceFiles: {} }
+    }
+
+    const sourceHarness = this.harnesses.get(source.harnessId)
+    const sourceHarnessName = sourceHarness?.name ?? source.harnessId
+    const statePaths = sourceHarness?.nativeStatePaths ?? []
+    const sourceEvents = await this.store.listEvents(source.id)
+
+    const transcriptLines: string[] = [
+      `# Prior Session Handoff`,
+      ``,
+      `- **Source Session:** ${source.title} (\`${source.id}\`)`,
+      `- **Previous Harness:** ${sourceHarnessName} (\`${source.harnessId}\`)`,
+      ...(statePaths.length > 0
+        ? [`- **Previous Harness State Paths in Workspace:** ${statePaths.map((p) => `\`${p}\``).join(", ")}`]
+        : []),
+      ``,
+      `## Conversation Transcript`,
+      ``,
+    ]
+
+    let hasMessages = false
+    for (const evt of sourceEvents) {
+      if (evt.kind === "user_message") {
+        hasMessages = true
+        transcriptLines.push(`### User`, ``, String(evt.payload.text ?? ""), ``)
+      } else if (evt.kind === "assistant_message") {
+        hasMessages = true
+        transcriptLines.push(`### Assistant (${sourceHarnessName})`, ``, String(evt.payload.text ?? ""), ``)
+      } else if (evt.kind === "tool_call") {
+        hasMessages = true
+        transcriptLines.push(
+          `> Tool call \`${String(evt.payload.name ?? "tool")}\`: \`${JSON.stringify(evt.payload.input ?? {})}\``,
+          ``,
+        )
+      }
+    }
+
+    if (!hasMessages) {
+      transcriptLines.push(`(No prior conversation messages recorded.)`, ``)
+    }
+
+    const handoffPath = ".moyai/handoff-context.md"
+    const stateNote =
+      statePaths.length > 0
+        ? ` and the previous harness's state directory (${statePaths.map((p) => `\`${p}\``).join(", ")}) is preserved in the workspace`
+        : ""
+
+    const injectedPrompt = [
+      `[Moyai Harness Handoff]`,
+      `This session was switched from a previous ${sourceHarnessName} session ("${source.title}", id: ${source.id}).`,
+      `The prior conversation transcript has been written to \`${handoffPath}\` in your workspace${stateNote}.`,
+      `Read \`${handoffPath}\` (and inspect the previous harness state directory if needed) to carry over context before answering the user's request below.`,
+      ``,
+      `User request:`,
+      run.prompt,
+    ].join("\n")
+
+    return {
+      prompt: injectedPrompt,
+      workspaceFiles: {
+        [handoffPath]: transcriptLines.join("\n"),
+      },
+    }
+  }
+
+  startIdleReaper(intervalMs = 30_000): void {
+    if (this.reaperTimer) return
+    this.reaperTimer = setInterval(() => {
+      void this.reapIdleSessions()
+    }, intervalMs)
+    this.reaperTimer.unref()
+  }
+
+  stopIdleReaper(): void {
+    if (this.reaperTimer) {
+      clearInterval(this.reaperTimer)
+      this.reaperTimer = null
+    }
+  }
+
+  async reapIdleSessions(): Promise<number> {
+    const sessions = await this.store.listSessions()
+    const now = Date.now()
+    let released = 0
+    for (const s of sessions) {
+      if (!["idle", "failed"].includes(s.status) || !s.sandboxId || !s.sandboxEndpoint) continue
+      const blueprint = this.blueprints.get(s.blueprintId)
+      const timeoutMs =
+        (blueprint?.idleTimeoutSeconds ?? this.config.sandboxIdleTimeoutSeconds) * 1000
+      if (now - new Date(s.lastActiveAt).getTime() < timeoutMs) continue
+      try {
+        await this.checkpointAndRelease(s.id)
+        released += 1
+      } catch {
+        if (blueprint) await this.sandboxes.renew?.(s.sandboxId, leaseSeconds(blueprint)).catch(() => {})
+      }
+    }
+    return released
+  }
+}
+
+function redactTokens(value: string, ...tokens: string[]): string {
+  for (const token of tokens) if (token) value = value.replaceAll(token, "[REDACTED]")
+  return value
+}
+
+async function* runnerEvents(body: ReadableStream<Uint8Array>, secrets: string[]) {
+  const decoder = new TextDecoder()
+  let buffer = ""
+  for await (const bytes of body) {
+    const lines = (buffer + decoder.decode(bytes, { stream: true })).split("\n")
+    buffer = lines.pop() ?? ""
+    for (const line of lines) {
+      if (line.trim()) yield JSON.parse(redactTokens(line, ...secrets)) as RunnerStreamEvent
+    }
+  }
+}

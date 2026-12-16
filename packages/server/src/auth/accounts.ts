@@ -1,0 +1,311 @@
+import { createHmac, hkdfSync, randomBytes, randomUUID, scrypt, timingSafeEqual } from "node:crypto"
+import { promisify } from "node:util"
+import type { MoyaiUser, TeamView, UserRole } from "@moyai/shared"
+import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
+import type { DirectoryUser, Store, UserPatch } from "../db/store.js"
+import { SESSION_SECONDS } from "../gateway/login.js"
+import { isUserScopedAuth, type AuthUser } from "./auth.js"
+
+const scryptAsync = promisify(scrypt) as (password: string, salt: Buffer, keylen: number, options: object) => Promise<Buffer>
+const SCRYPT = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 }
+const KEY_LENGTH = 64
+export const MIN_PASSWORD_LENGTH = 12
+export const SSO_SETTING_KEY = "sso"
+
+interface SsoAvailability {
+  signInAvailable(store: Store): Promise<boolean>
+}
+
+function isActiveAdmin(user: DirectoryUser): boolean {
+  return user.role === "admin" && !user.disabled
+}
+
+export class AccountError extends Error {
+  constructor(message: string, readonly statusCode: number) { super(message) }
+}
+
+export async function hashPassword(password: string): Promise<string> {
+  const salt = randomBytes(16)
+  const hash = await scryptAsync(password, salt, KEY_LENGTH, SCRYPT)
+  return ["scrypt", SCRYPT.N, SCRYPT.r, SCRYPT.p, salt.toString("base64url"), hash.toString("base64url")].join("$")
+}
+
+export async function verifyPassword(password: string, encoded: string): Promise<boolean> {
+  const [scheme, n, r, p, salt, hash] = encoded.split("$")
+  if (scheme !== "scrypt" || !salt || !hash) return false
+  const expected = Buffer.from(hash, "base64url")
+  const actual = await scryptAsync(password, Buffer.from(salt, "base64url"), expected.length,
+    { N: Number(n), r: Number(r), p: Number(p), maxmem: SCRYPT.maxmem })
+  return timingSafeEqual(actual, expected)
+}
+
+export function publicUser(user: DirectoryUser): MoyaiUser {
+  return {
+    id: user.id,
+    email: user.email,
+    name: user.name,
+    role: user.role,
+    teamId: user.teamId,
+    signIn: user.passwordHash ? "password" : "sso",
+    disabled: user.disabled,
+    createdAt: user.createdAt,
+    lastSignInAt: user.lastSignInAt,
+  }
+}
+
+interface AccountSession { userId: string; epoch: number; expires: number }
+
+export interface NewUser { email: string; name: string; role: UserRole; teamId: string | null; password: string }
+export interface UserChange { name?: string; role?: UserRole; teamId?: string | null; disabled?: boolean; password?: string }
+
+/** The user directory: roles, teams and password accounts. Identity providers only add members. */
+export function directoryId(identity: AuthUser): string {
+  return identity.subject ?? identity.id
+}
+
+export class Accounts {
+  readonly cookie: string
+  private readonly key: Buffer
+  private readonly secure: boolean
+  private readonly decoy: Promise<string>
+
+  constructor(private readonly config: AppConfig, private readonly store: Store, private readonly sso?: SsoAvailability) {
+    const secret = config.sessionSecret.trim()
+    if (isUserScopedAuth(config) && (secret === DEFAULT_SESSION_SECRET || secret.length < 32)) {
+      throw new Error("Moyai sign-in requires a random MOYAI_SESSION_SECRET with at least 32 characters.")
+    }
+    this.secure = config.publicUrl.startsWith("https:")
+    this.cookie = this.secure ? "__Host-moyai_account" : "moyai_account"
+    this.key = Buffer.from(hkdfSync("sha256", config.sessionSecret, "moyai-accounts-v1", "account-session", 32))
+    this.decoy = hashPassword(randomUUID())
+  }
+
+  get cookieOptions() {
+    return { path: "/", httpOnly: true, sameSite: "lax" as const, secure: this.secure, maxAge: SESSION_SECONDS }
+  }
+
+  /** With single sign-on ready and no admin yet, the first person to sign in becomes admin instead. */
+  async setupRequired(): Promise<boolean> {
+    if (await this.store.hasActiveAdmin()) return false
+    return !(this.config.authMode === "accounts" && await this.sso?.signInAvailable(this.store))
+  }
+
+  async setup(input: { name: string; email: string; password: string }): Promise<DirectoryUser> {
+    if (!(await this.setupRequired())) throw new AccountError("Moyai is already set up. Sign in instead.", 409)
+    const admin = await this.store.createFirstAdmin(await this.newUser({ ...input, role: "admin", teamId: null }))
+    if (!admin) throw new AccountError("Moyai is already set up. Sign in instead.", 409)
+    return admin
+  }
+
+  async claimAdmin(identity: AuthUser): Promise<DirectoryUser> {
+    const admin = await this.store.createFirstAdmin({ ...this.member(identity), role: "admin" })
+    if (!admin) throw new AccountError("Moyai is already set up.", 409)
+    return admin
+  }
+
+  async signIn(email: string, password: string): Promise<DirectoryUser> {
+    const user = await this.store.findSignInAccount(email.trim())
+    const valid = await verifyPassword(password, user?.passwordHash ?? await this.decoy)
+    if (!user || !valid) throw new AccountError("Incorrect email or password.", 401)
+    if (user.disabled) throw new AccountError("Your Moyai account is disabled. Ask an admin to restore access.", 403)
+    return (await this.store.updateUser(user.id, { lastSignInAt: new Date().toISOString() })) ?? user
+  }
+
+  issue(userId: string, epoch: number): string {
+    const session: AccountSession = { userId, epoch, expires: Date.now() + SESSION_SECONDS * 1000 }
+    const payload = Buffer.from(JSON.stringify(session)).toString("base64url")
+    return `${payload}.${this.sign(payload)}`
+  }
+
+  async identify(token?: string): Promise<AuthUser | null> {
+    const session = this.open(token)
+    if (!session) return null
+    const user = await this.store.getUser(session.userId)
+    if (!user?.passwordHash || user.disabled || user.sessionEpoch !== session.epoch) return null
+    return { id: user.id, email: user.email, name: user.name, role: user.role, teamId: user.teamId }
+  }
+
+  /** Applies the directory role to an identity from SSO, LiteLLM or a proxy, adding new people as members. */
+  async resolve(identity: AuthUser): Promise<AuthUser> {
+    const user = (await this.store.getUser(directoryId(identity))) ?? await this.store.ensureUser(this.member(identity))
+    if (user.disabled) throw new AccountError("Your Moyai account is disabled. Ask an admin to restore access.", 403)
+    return { ...identity, role: user.role }
+  }
+
+  async recordSignIn(identity: AuthUser): Promise<void> {
+    const user = (await this.store.getUser(directoryId(identity))) ?? await this.provision(identity)
+    if (user.disabled) {
+      await this.store.updateGatewayGrant(identity.id, async () => null)
+      throw new AccountError("Your Moyai account is disabled. Ask an admin to restore access.", 403)
+    }
+    await this.store.updateUser(user.id, {
+      email: identity.email, name: identity.name, teamId: identity.teamId, lastSignInAt: new Date().toISOString(),
+      addGrantId: identity.id,
+    })
+  }
+
+  async listUsers(): Promise<MoyaiUser[]> {
+    return (await this.store.listUsers()).map(publicUser)
+  }
+
+  async team(teamId: string | null): Promise<TeamView> {
+    if (!teamId) return { id: null, members: [] }
+    const users = await this.store.listUsers()
+    return { id: teamId, members: users.filter(user => user.teamId === teamId).map(publicUser) }
+  }
+
+  async createUser(input: NewUser): Promise<MoyaiUser> {
+    return publicUser(await this.store.createUser(await this.newUser(input)))
+  }
+
+  async updateUser(id: string, change: UserChange): Promise<MoyaiUser> {
+    const updated = await this.store.withDirectoryLock(store => this.applyChange(store, id, change))
+    if (change.disabled) await this.revokeGrants(updated)
+    return publicUser(updated)
+  }
+
+  private async applyChange(store: Store, id: string, change: UserChange): Promise<DirectoryUser> {
+    const current = await store.getUser(id)
+    if (!current) throw new AccountError("User not found.", 404)
+    if (isActiveAdmin(current) && (change.role === "member" || change.disabled === true)) await this.keepReachableAdmin(store, id)
+    if (!current.passwordHash && (change.password !== undefined || change.teamId !== undefined)) {
+      throw new AccountError("Your identity provider manages this person's team and sign-in.", 400)
+    }
+    const patch: UserPatch = {
+      ...(change.name !== undefined ? { name: change.name } : {}),
+      ...(change.role !== undefined ? { role: change.role } : {}),
+      ...(change.teamId !== undefined ? { teamId: change.teamId } : {}),
+      ...(change.disabled !== undefined ? { disabled: change.disabled } : {}),
+      ...(change.password !== undefined ? { passwordHash: await hashPassword(change.password) } : {}),
+      revokeSessions: change.disabled === true || change.password !== undefined,
+    }
+    const updated = await store.updateUser(id, patch)
+    if (!updated) throw new AccountError("User not found.", 404)
+    return updated
+  }
+
+  async deleteUser(id: string): Promise<void> {
+    const removed = await this.store.withDirectoryLock(async store => {
+      const current = await store.getUser(id)
+      if (!current) throw new AccountError("User not found.", 404)
+      if (isActiveAdmin(current)) await this.keepReachableAdmin(store, id)
+      if (!(await store.deleteUser(id))) throw new AccountError("User not found.", 404)
+      return current
+    })
+    await this.revokeGrants(removed)
+  }
+
+  /** Whether a directory person may still use Moyai, for work that arrives without a browser session. Accepts a directory ID or a team-scoped sign-in ID. */
+  async isActive(id: string): Promise<boolean> {
+    const user = (await this.store.getUser(id)) ?? (await this.store.findUserByGrant(id))
+    return Boolean(user && !user.disabled)
+  }
+
+  /** SSO admins cannot sign in while single sign-on is off, so they do not count toward the last admin. */
+  private async keepReachableAdmin(store: Store, leaving: string) {
+    if (this.config.authMode !== "accounts") return
+    const ssoOn = Boolean(await this.sso?.signInAvailable(store))
+    const users = await store.listUsers()
+    if (!users.some(user => user.id !== leaving && isActiveAdmin(user) && (user.passwordHash || ssoOn))) {
+      throw new AccountError("Keep at least one admin who can sign in to Moyai.", 409)
+    }
+  }
+
+  private async revokeGrants(user: DirectoryUser) {
+    for (const grantId of new Set([user.id, ...user.grantIds])) {
+      await this.store.updateGatewayGrant(grantId, async () => null)
+    }
+  }
+
+  async updateProfile(id: string, name: string): Promise<MoyaiUser> {
+    const current = await this.store.getUser(id)
+    if (!current?.passwordHash) throw new AccountError("Your identity provider manages your profile.", 400)
+    const updated = await this.store.updateUser(id, { name })
+    if (!updated) throw new AccountError("User not found.", 404)
+    return publicUser(updated)
+  }
+
+  /** Returns a new session token; other sessions of this account are signed out. */
+  async changePassword(id: string, currentPassword: string, password: string): Promise<string> {
+    const current = await this.store.getUser(id)
+    if (!current?.passwordHash) throw new AccountError("Your identity provider manages your password.", 400)
+    if (!(await verifyPassword(currentPassword, current.passwordHash))) {
+      throw new AccountError("Your current password is incorrect.", 400)
+    }
+    const updated = await this.store.updateUser(id, { passwordHash: await hashPassword(password), revokeSessions: true })
+    if (!updated) throw new AccountError("User not found.", 404)
+    return this.issue(updated.id, updated.sessionEpoch)
+  }
+
+  async me(identity: AuthUser): Promise<MoyaiUser | null> {
+    const user = await this.store.getUser(directoryId(identity))
+    return user ? publicUser(user) : null
+  }
+
+  private async newUser(input: NewUser): Promise<DirectoryUser> {
+    return {
+      id: `user-${randomUUID()}`,
+      email: input.email.trim().toLowerCase(),
+      name: input.name.trim(),
+      role: input.role,
+      teamId: input.teamId,
+      passwordHash: await hashPassword(input.password),
+      disabled: false,
+      sessionEpoch: 0,
+      grantIds: [],
+      createdAt: new Date().toISOString(),
+      lastSignInAt: null,
+    }
+  }
+
+  /**
+   * Adds someone signing in with SSO for the first time. They join as admin when their verified email belongs to an
+   * admin's password account or when no admin exists yet, and as a member otherwise.
+   */
+  private async provision(identity: AuthUser): Promise<DirectoryUser> {
+    const member = this.member(identity)
+    if (this.config.authMode !== "accounts") return this.store.ensureUser(member)
+    if (identity.emailVerified && await this.adminEmail(identity.email)) return this.store.ensureUser({ ...member, role: "admin" })
+    return (await this.store.createFirstAdmin({ ...member, role: "admin" })) ?? this.store.ensureUser(member)
+  }
+
+  private async adminEmail(email: string): Promise<boolean> {
+    const normalized = email.trim().toLowerCase()
+    return (await this.store.listUsers()).some(user =>
+      user.passwordHash && isActiveAdmin(user) && user.email.toLowerCase() === normalized)
+  }
+
+  private member(identity: AuthUser): DirectoryUser {
+    return {
+      id: directoryId(identity),
+      email: identity.email,
+      name: identity.name,
+      role: "member",
+      teamId: identity.teamId,
+      passwordHash: null,
+      disabled: false,
+      sessionEpoch: 0,
+      grantIds: [],
+      createdAt: new Date().toISOString(),
+      lastSignInAt: null,
+    }
+  }
+
+  private sign(payload: string): string {
+    return createHmac("sha256", this.key).update(payload).digest("base64url")
+  }
+
+  private open(token?: string): AccountSession | null {
+    const [payload, signature] = token?.split(".") ?? []
+    if (!payload || !signature) return null
+    const expected = Buffer.from(this.sign(payload))
+    const actual = Buffer.from(signature)
+    if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return null
+    try {
+      const session = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as AccountSession
+      return session.expires > Date.now() ? session : null
+    } catch {
+      return null
+    }
+  }
+}

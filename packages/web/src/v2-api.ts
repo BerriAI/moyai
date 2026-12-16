@@ -1,0 +1,215 @@
+import type {
+  Approval,
+  Automation,
+  Blueprint,
+  Bot,
+  Connection,
+  ComputerAction,
+  ComputerState,
+  GatewayMcpServer,
+  GitHubRepository,
+  GitHubStatus,
+  HarnessEntry,
+  Run,
+  Session,
+  SessionEvent,
+  SlackStatus,
+  AuthOptions,
+  MoyaiUser,
+  SsoSettingsView,
+  TeamView,
+  UserRole,
+  Mention,
+  SkillDetail,
+  SkillPage,
+} from "@moyai/shared"
+
+export type { GitHubRepository, GitHubStatus } from "@moyai/shared"
+
+export interface ModelItem {
+  id: string
+  provider: string
+}
+
+export interface PoolStatus {
+  provider: string
+  profile: string
+  warmAvailable: number
+  boundActive: number
+  totalCapacity: number
+}
+
+export interface TriggerStatus {
+  verificationRequired: boolean
+  triggers: Array<{
+    provider: "slack" | "webhook"
+    configured: boolean
+    verification: "slack-signature" | "bearer-token"
+    endpoint: string
+    accepting: boolean
+  }>
+}
+
+let signingOut = false
+
+async function req<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, {
+    ...init,
+    headers: {
+      ...(init?.body !== undefined ? { "content-type": "application/json" } : {}),
+      ...(init?.headers ?? {}),
+    },
+  })
+  if (res.status === 401 && !signingOut) window.dispatchEvent(new Event("moyai-session-ended"))
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}))
+    throw new Error((body as { error?: string }).error ?? `Request failed (${res.status})`)
+  }
+  return res.json() as Promise<T>
+}
+
+export const api = {
+  authConfig: () => req<AuthOptions>("/api/auth/config"),
+  setup: (body: { name: string; email: string; password: string }) =>
+    req<{ user: MoyaiUser }>("/api/auth/setup", { method: "POST", body: JSON.stringify(body) }),
+  claimAdmin: () => req<{ user: MoyaiUser }>("/api/auth/setup", { method: "POST" }),
+  passwordSignIn: (email: string, password: string) =>
+    req<{ user: MoyaiUser }>("/api/auth/password", { method: "POST", body: JSON.stringify({ email, password }) }),
+  team: () => req<TeamView>("/api/settings/team"),
+  updateProfile: (name: string) => req<{ user: MoyaiUser }>("/api/settings/profile", { method: "PATCH", body: JSON.stringify({ name }) }),
+  changePassword: (currentPassword: string, password: string) =>
+    req<{ ok: true }>("/api/settings/password", { method: "POST", body: JSON.stringify({ currentPassword, password }) }),
+  listUsers: () => req<{ users: MoyaiUser[] }>("/api/admin/users"),
+  createUser: (body: { name: string; email: string; role: UserRole; teamId: string | null; password: string }) =>
+    req<{ user: MoyaiUser }>("/api/admin/users", { method: "POST", body: JSON.stringify(body) }),
+  updateUser: (id: string, change: { name?: string; role?: UserRole; teamId?: string | null; disabled?: boolean; password?: string }) =>
+    req<{ user: MoyaiUser }>(`/api/admin/users/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(change) }),
+  deleteUser: (id: string) => req<{ ok: true }>(`/api/admin/users/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  ssoSettings: () => req<SsoSettingsView>("/api/admin/sso"),
+  saveSso: (body: { issuer: string; clientId: string; clientSecret?: string; removeClientSecret?: boolean; scopes?: string; teamClaim?: string; audience?: string }) =>
+    req<SsoSettingsView>("/api/admin/sso", { method: "PUT", body: JSON.stringify(body) }),
+  clearSso: () => req<SsoSettingsView>("/api/admin/sso", { method: "DELETE" }),
+  startGatewayLogin: () => req<{ url: string }>("/api/auth/litellm/start", { method: "POST" }),
+  startOidcLogin: () => req<{ url: string }>("/api/auth/oidc/start", { method: "POST" }),
+  logout: async () => {
+    signingOut = true
+    try {
+      await req("/api/auth/logout", { method: "POST" })
+    } catch (error) {
+      signingOut = false
+      throw error
+    }
+  },
+  githubStatus: () => req<GitHubStatus>("/api/github/status"),
+  githubRepositories: () => req<{ repositories: GitHubRepository[]; organization: string | null }>("/api/github/repositories"),
+  saveGitHubApp: (credentials: { clientId: string; clientSecret: string; privateKey: string }) => req<{ ok: true }>("/api/admin/integrations/github", {
+    method: "PUT", body: JSON.stringify(credentials),
+  }),
+  disconnectGitHub: () => req<{ ok: true }>("/api/github/disconnect", { method: "POST" }),
+  health: () => req<{ status: string; version: string; runtimeProfile: string }>("/api/health"),
+  harnesses: () => req<{ harnesses: HarnessEntry[] }>("/api/harnesses"),
+  blueprints: () => req<{ blueprints: Blueprint[] }>("/api/blueprints"),
+  models: () => req<{ models: ModelItem[] }>("/api/models"),
+  runtimeStatus: () => req<{ pool: PoolStatus }>("/api/runtime/status"),
+
+  listSkills: (query: string, offset: number, signal: AbortSignal) =>
+    req<SkillPage>(`/api/skills?${new URLSearchParams({ query, offset: String(offset) })}`, { signal }),
+  skill: (name: string, signal: AbortSignal) =>
+    req<SkillDetail>(`/api/skills/${encodeURIComponent(name)}`, { signal }),
+
+  listSessions: () => req<{ sessions: Session[] }>("/api/sessions"),
+  getSession: (id: string) =>
+    req<{ session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] }>(
+      `/api/sessions/${id}`,
+    ),
+  createSession: (body: {
+    title?: string
+    prompt?: string
+    mentions?: Mention[]
+    harnessId: string
+    blueprintId?: string
+    modelId: string
+    operationKey?: string
+  }) => req<{ session: Session; run: Run | null }>("/api/sessions", { method: "POST", body: JSON.stringify(body) }),
+  computer: (id: string, command?: ComputerAction) =>
+    req<ComputerState>(`/api/sessions/${id}/computer`, command && { method: "POST", body: JSON.stringify(command) }),
+  deleteSession: (id: string) => req<{ ok: boolean }>(`/api/sessions/${id}`, { method: "DELETE" }),
+  sendMessage: (sessionId: string, content: string, modelId?: string, mentions?: Mention[]) =>
+    req<{ run: Run; deduplicated: boolean }>(`/api/sessions/${sessionId}/messages`, {
+      method: "POST",
+      body: JSON.stringify({ content, modelId, mentions, operationKey: `op-${crypto.randomUUID()}` }),
+    }),
+  interruptSession: (sessionId: string) =>
+    req<{ ok: boolean }>(`/api/sessions/${sessionId}/interrupt`, { method: "POST" }),
+  checkpointSession: (sessionId: string) =>
+    req<{ ok: boolean; checkpointKey: string }>(`/api/sessions/${sessionId}/checkpoint`, {
+      method: "POST",
+    }),
+  switchHarness: (sessionId: string, harnessId: string, modelId?: string) =>
+    req<{ session: Session }>(`/api/sessions/${sessionId}/switch-harness`, {
+      method: "POST",
+      body: JSON.stringify({ harnessId, modelId }),
+    }),
+  decideApproval: (approvalId: string, approved: boolean) =>
+    req<{ approval: Approval }>(`/api/approvals/${approvalId}/decide`, {
+      method: "POST",
+      body: JSON.stringify({ approved }),
+    }),
+
+  listBots: () => req<{ bots: Bot[] }>("/api/bots"),
+  createBot: (body: Partial<Bot> & { name: string }) =>
+    req<{ bot: Bot }>("/api/bots", { method: "POST", body: JSON.stringify(body) }),
+  updateBot: (id: string, body: Partial<Bot>) =>
+    req<{ bot: Bot }>(`/api/bots/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
+  openBotChat: (botId: string) => req<{ session: Session }>(`/api/bots/${botId}/chat`, { method: "POST" }),
+  delegateBot: (botId: string, prompt: string, operationKey: string, parentSessionId?: string) =>
+    req<{ session: Session; run: Run }>(`/api/bots/${botId}/delegate`, {
+      method: "POST",
+      body: JSON.stringify({ prompt, operationKey, parentSessionId }),
+    }),
+
+  listAutomations: () => req<{ automations: Automation[]; schedulerTimezone?: string; nextRuns?: Record<string, string | null> }>("/api/automations"),
+  createAutomation: (body: Partial<Automation> & { name: string; prompt: string }) =>
+    req<{ automation: Automation }>("/api/automations", { method: "POST", body: JSON.stringify(body) }),
+  updateAutomation: (id: string, body: Partial<Automation>) =>
+    req<{ automation: Automation }>(`/api/automations/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
+  runAutomation: (id: string) =>
+    req<{ ok: boolean; sessionId: string | null }>(`/api/automations/${id}/run`, { method: "POST" }),
+
+  slackStatus: () => req<SlackStatus>("/api/admin/integrations/slack"),
+  saveSlackApp: (revision: string | null, credentials: { clientId: string; clientSecret: string; signingSecret: string }) =>
+    req<SlackStatus>("/api/admin/integrations/slack", { method: "PUT", body: JSON.stringify({ revision, ...credentials }) }),
+  startSlackOAuth: () =>
+    req<{ url: string }>("/api/admin/integrations/slack/oauth/start", { method: "POST" }),
+  disconnectSlack: (revision: string) =>
+    req<SlackStatus>("/api/admin/integrations/slack", { method: "DELETE", body: JSON.stringify({ revision }) }),
+  slackBot: () => req<{ available: boolean; bot: string | null; workspace: string | null }>("/api/integrations/slack"),
+  linkSlack: (code: string, allowTools: boolean) =>
+    req("/api/integrations/slack/link", { method: "POST", body: JSON.stringify({ code, allowTools }) }),
+  previewSlackProfileLink: (token: string) =>
+    req<{ slackUserId: string; workspace: string }>("/api/integrations/slack/profile-link/preview", { method: "POST", body: JSON.stringify({ token }) }),
+  confirmSlackProfileLink: (token: string) =>
+    req("/api/integrations/slack/profile-link", { method: "POST", body: JSON.stringify({ token }) }),
+  listGatewayMcps: (signal?: AbortSignal) => req<{ mcps: GatewayMcpServer[]; gatewayBaseUrl: string }>("/api/integrations/mcps", { signal }),
+  triggerStatus: () => req<TriggerStatus>("/api/integrations/triggers/status"),
+  listConnections: () => req<{ connections: Connection[] }>("/api/connections"),
+  createConnection: (body: { provider: Connection["provider"]; displayName: string; scope?: Connection["scope"] }) =>
+    req<{ connection: Connection }>("/api/connections", { method: "POST", body: JSON.stringify(body) }),
+  deleteConnection: (id: string) => req<{ ok: boolean }>(`/api/connections/${id}`, { method: "DELETE" }),
+}
+
+export function subscribeSessionEvents(
+  sessionId: string,
+  afterSeq: number,
+  onEvent: (evt: SessionEvent) => void,
+): () => void {
+  const es = new EventSource(`/api/sessions/${sessionId}/events?afterSeq=${afterSeq}`)
+  es.onmessage = (msg) => {
+    try {
+      onEvent(JSON.parse(msg.data) as SessionEvent)
+    } catch {
+      // ignore
+    }
+  }
+  return () => es.close()
+}

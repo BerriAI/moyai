@@ -1,0 +1,171 @@
+import { describe, it } from "node:test"
+import assert from "node:assert/strict"
+import type { RunnerTurnRequest } from "@moyai/shared"
+import { loadConfig } from "../config.js"
+import { delegationAccess } from "../runtime/delegation-access.js"
+import { createServer } from "../index.js"
+import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
+
+function fixture() {
+  return createServer({
+    config: loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
+    sandboxes: new WarmEndpointPoolProvider([]),
+  })
+}
+
+describe("bot customization and delegation", () => {
+  it("defaults existing clients and persists custom avatars through updates", async t => {
+    const { app, store, close } = await fixture()
+    t.after(close)
+    const created = await app.inject({ method: "POST", url: "/api/bots", payload: { name: "  Reviewer  ", description: "Review code", systemPrompt: "Find concrete bugs." } })
+    assert.equal(created.statusCode, 201)
+    const original = created.json().bot
+    assert.equal(original.name, "Reviewer")
+    assert.equal(original.avatarIcon, "bot")
+    assert.equal(original.avatarColor, "violet")
+
+    const patched = await app.inject({ method: "PATCH", url: `/api/bots/${original.id}`, payload: { name: "Code reviewer", avatarIcon: "shield", avatarColor: "teal", harnessId: "codex", maxChildSessions: 3 } })
+    assert.equal(patched.statusCode, 200)
+    const updated = patched.json().bot
+    assert.equal(updated.ownerId, original.ownerId)
+    assert.equal(updated.id, original.id)
+    assert.equal(updated.createdAt, original.createdAt)
+    assert.equal(updated.description, original.description)
+    assert.equal(updated.systemPrompt, original.systemPrompt)
+    assert.equal(updated.avatarIcon, "shield")
+    assert.equal(updated.avatarColor, "teal")
+    assert.equal(updated.harnessId, "codex")
+    assert.equal(updated.maxChildSessions, 3)
+    assert.deepEqual(await store.getBot(original.id), updated)
+    assert.deepEqual((await app.inject({ method: "GET", url: "/api/bots" })).json().bots, [updated])
+  })
+
+  it("rejects invalid settings and immutable field updates without changing the bot", async t => {
+    const { app, store, close } = await fixture()
+    t.after(close)
+    for (const payload of [{ name: " " }, { name: "Reviewer", avatarIcon: "unknown" }, { name: "Reviewer", avatarColor: "unknown" }, { name: "Reviewer", maxChildSessions: -1 }]) {
+      const response = await app.inject({ method: "POST", url: "/api/bots", payload })
+      assert.equal(response.statusCode, 400)
+      assert.ok(response.json().error)
+    }
+    assert.equal((await store.listBots()).length, 0)
+    const original = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Reviewer" } })).json().bot
+    for (const payload of [{ id: "different" }, { ownerId: "another-owner" }, { createdAt: "changed" }, { name: " " }, { avatarColor: "unknown" }]) {
+      const response = await app.inject({ method: "PATCH", url: `/api/bots/${original.id}`, payload })
+      assert.equal(response.statusCode, 400)
+      assert.deepEqual(await store.getBot(original.id), original)
+    }
+    assert.equal((await app.inject({ method: "PATCH", url: "/api/bots/missing", payload: { name: "Reviewer" } })).statusCode, 404)
+  })
+
+  it("generates a new identity for repeated template input instead of overwriting an existing bot", async t => {
+    const { app, store, close } = await fixture()
+    t.after(close)
+    const first = (await app.inject({ method: "POST", url: "/api/bots", payload: { id: "template-reviewer", name: "Reviewer", systemPrompt: "Original instructions." } })).json().bot
+    const second = (await app.inject({ method: "POST", url: "/api/bots", payload: { id: first.id, name: "Different reviewer", systemPrompt: "New instructions." } })).json().bot
+    assert.notEqual(first.id, "template-reviewer")
+    assert.notEqual(second.id, first.id)
+    assert.deepEqual(await store.getBot(first.id), first)
+    assert.equal((await store.listBots()).length, 2)
+  })
+
+  it("keeps a shared bot's chats and its delegation capability private to their owners", async t => {
+    const secret = "test-proxy-secret-32-characters-long"
+    const config = loadConfig({ MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: secret, MOYAI_TEMPORAL_ENABLED: "false" })
+    const { app, store, close } = await createServer({ config, sandboxes: new WarmEndpointPoolProvider([]) })
+    t.after(close)
+    const headers = (name: string) => ({ "x-moyai-auth-secret": secret, "x-moyai-user-email": `${name}@example.org` })
+    const created = await app.inject({ method: "POST", url: "/api/bots", headers: headers("alex"), payload: { name: "Reviewer" } })
+    const path = `/api/bots/${created.json().bot.id}`
+    const open = async (name: string) => (await app.inject({ method: "POST", url: `${path}/chat`, headers: headers(name) })).json().session
+    const [alex, sam] = await Promise.all([open("alex"), open("sam")])
+    assert.notEqual(alex.id, sam.id)
+    assert.equal((await open("alex")).id, alex.id)
+    const read = await app.inject({ method: "GET", url: `/api/sessions/${alex.id}`, headers: headers("sam") })
+    assert.equal(read.statusCode, 404)
+    const delegate = await app.inject({
+      method: "POST", url: `${path}/delegate`, headers: headers("sam"), payload: { parentSessionId: alex.id, prompt: "Review" },
+    })
+    assert.equal(delegate.statusCode, 404)
+    assert.equal((await store.listSessions()).length, 2)
+
+    const result = await app.inject({ method: "POST", url: `/api/sessions/${alex.id}/messages`, headers: headers("alex"), payload: { content: "Review" } })
+    const runId = result.json().run.id
+    await new Promise(resolve => setImmediate(resolve))
+    assert.ok((await store.getRun(runId))?.finishedAt)
+    const tool = (token: string) => app.inject({ method: "POST", url: `/api/internal/delegation/${runId}`, headers: { authorization: `Bearer ${token}` } })
+    assert.equal((await tool(delegationAccess(config, "another-run").token)).statusCode, 401)
+    assert.equal((await tool(delegationAccess(config, runId).token)).statusCode, 403)
+  })
+
+  it("scopes Hindsight to the configured user and bot and keeps task reports out of prompts", async t => {
+    const endpoint = { url: "https://memory.example.org/mcp/reviewer/", token: "test-memory-token" }
+    const config = loadConfig({
+      MOYAI_TEMPORAL_ENABLED: "false",
+      MOYAI_HINDSIGHT_MCP: JSON.stringify({ alex: { reviewer: endpoint } }),
+    })
+    const { app, store, orchestrator, close } = await createServer({ config })
+    t.after(close)
+    const created = await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Reviewer" } })
+    const bot = created.json().bot
+    await store.upsertBot({ ...bot, id: "reviewer" })
+    const turns: RunnerTurnRequest[] = []
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      assert.equal(url, "https://runner.example.test/turns")
+      const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
+      turns.push(turn)
+      return new Response(JSON.stringify({ type: "complete", text: turn.hindsight?.token ?? "done" }) + "\n")
+    })
+    for (const options of [
+      { userId: "alex", botId: "reviewer", isBotChat: true },
+      { userId: "sam", botId: "reviewer", isBotChat: true },
+      { userId: "alex", botId: bot.id, isBotChat: true },
+      { userId: "alex", botId: "reviewer", isBotChat: false },
+    ]) {
+      const session = await orchestrator.createSession(options)
+      await store.updateSession(session.id, { sandboxId: "sandbox", sandboxEndpoint: "https://runner.example.test" })
+      await store.appendEvent(session.id, null, "task_result", { text: "prior report" })
+      await orchestrator.startTurn({ userId: session.userId, sessionId: session.id, prompt: "Review" })
+      await new Promise(resolve => setImmediate(resolve))
+      const events = await store.listEvents(session.id)
+      assert.equal(events.at(-1)?.payload.text, turns.at(-1)?.hindsight ? "[REDACTED]" : "done")
+    }
+    assert.deepEqual(turns.map(turn => turn.hindsight), [endpoint, undefined, undefined, undefined])
+    for (const turn of turns) assert.doesNotMatch(JSON.stringify([turn.prompt, turn.history]), /prior report/)
+  })
+
+  it("requires a meaningful task and refuses disabled bots before creating a session", async t => {
+    const { app, store, close } = await fixture()
+    t.after(close)
+    const bot = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Reviewer", systemPrompt: "Find concrete bugs.", harnessId: "codex" } })).json().bot
+    for (const payload of [{}, { prompt: "" }, { prompt: "  " }, { prompt: 12 }]) {
+      assert.equal((await app.inject({ method: "POST", url: `/api/bots/${bot.id}/delegate`, payload })).statusCode, 400)
+    }
+    assert.equal((await store.listSessions()).length, 0)
+    const chat = async () => (await app.inject({ method: "POST", url: `/api/bots/${bot.id}/chat` })).json().session
+    const parent = await chat()
+    assert.equal(parent.id, (await chat()).id)
+    const delegate = (parentSessionId: string) => app.inject({ method: "POST", url: `/api/bots/${bot.id}/delegate`,
+      payload: { prompt: "  Review PR 941  ", parentSessionId, operationKey: "review-once" } })
+    assert.equal((await delegate("missing")).statusCode, 404)
+    const [first, second] = await Promise.all([delegate(parent.id), delegate(parent.id)])
+    assert.deepEqual([first.statusCode, second.statusCode].sort(), [200, 201])
+    const { session, run } = first.json()
+    assert.equal(second.json().run.id, run.id)
+    assert.equal(session.botId, bot.id)
+    assert.equal(session.harnessId, "codex")
+    assert.equal(session.parentSessionId, parent.id)
+    assert.equal(run.prompt, "Review PR 941")
+    // The intentionally empty pool fails the child. Failures must return to chat too.
+    await new Promise(resolve => setImmediate(resolve))
+    const events = await store.listEvents(parent.id)
+    assert.deepEqual(events.map(e => e.kind), ["task_started", "task_result"])
+    assert.equal(events[1].payload.status, "failed")
+    assert.equal(events[1].payload.taskId, session.id)
+    await app.inject({ method: "PATCH", url: `/api/bots/${bot.id}`, payload: { enabled: false } })
+    const disabled = await delegate(parent.id)
+    assert.equal(disabled.statusCode, 400)
+    assert.match(disabled.json().error, /disabled/)
+    assert.equal((await store.listSessions()).length, 2)
+  })
+})

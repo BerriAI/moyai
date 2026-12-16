@@ -1,0 +1,394 @@
+import { createHash } from "node:crypto"
+import { existsSync } from "node:fs"
+import { mkdir, readdir, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { dirname, join, resolve, sep } from "node:path"
+import Fastify, { type FastifyInstance } from "fastify"
+import fastifyRateLimit from "@fastify/rate-limit"
+import {
+  RunnerApprovalDecisionSchema,
+  RunnerCheckpointRequestSchema,
+  RunnerRestoreRequestSchema,
+  RunnerTurnRequestSchema,
+  type RunnerStreamEvent,
+} from "@moyai/shared"
+import { ActivityTracker, StaleWriterError } from "./activity.js"
+import { TurnStream } from "./turn-stream.js"
+import { computerEvents } from "./computer/events.js"
+import { registerSkills } from "./skills.js"
+import { registerComputer } from "./computer/routes.js"
+import { AcpBridge } from "./acp-bridge.js"
+import { scopedGitHubTokens } from "./github-credentials.js"
+import {
+  initRunnerTelemetry,
+  redactRunnerError,
+  redactRunnerText,
+  registerRunnerHttpTelemetry,
+  shutdownRunnerTelemetry,
+  withRedactedSecrets,
+  withRunnerSpan,
+} from "./telemetry.js"
+import {
+  createWorkspaceBundle,
+  downloadBundle,
+  extractWorkspaceBundle,
+  uploadBundle,
+} from "./workspace.js"
+
+export { initRunnerTelemetry, shutdownRunnerTelemetry } from "./telemetry.js"
+
+function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(signal.reason)
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason)
+    signal.addEventListener("abort", onAbort, { once: true })
+    promise.then(
+      (value) => { signal.removeEventListener("abort", onAbort); resolve(value) },
+      (error) => { signal.removeEventListener("abort", onAbort); reject(error) },
+    )
+  })
+}
+
+export interface RunnerOptions {
+  workspaceDir?: string
+  port?: number
+  host?: string
+  computer?: boolean
+}
+
+const SECRET_ENV_KEY_RE = /(?:TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL|AUTH)/i
+
+function collectTurnSecrets(req: {
+  gatewayApiKey?: string
+  gatewayMcpToken?: string
+  skills?: { token: string }
+  computerKey?: string
+  delegation?: { token?: string }
+  hindsight?: { token?: string }
+  env?: Record<string, string>
+}): string[] {
+  const secrets: string[] = []
+  if (req.gatewayApiKey) secrets.push(req.gatewayApiKey)
+  if (req.gatewayMcpToken) secrets.push(req.gatewayMcpToken)
+  if (req.skills) secrets.push(req.skills.token)
+  if (req.computerKey) secrets.push(req.computerKey)
+  if (req.delegation?.token) secrets.push(req.delegation.token)
+  if (req.hindsight?.token) secrets.push(req.hindsight.token)
+  if (req.env) {
+    secrets.push(...scopedGitHubTokens(req.env.MOYAI_GITHUB_REPO_TOKENS))
+    for (const [key, value] of Object.entries(req.env)) {
+      if (SECRET_ENV_KEY_RE.test(key) && value) {
+        secrets.push(value)
+      }
+    }
+  }
+  return secrets
+}
+
+export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
+  const workspaceDir = options.workspaceDir ?? process.env.MOYAI_WORKSPACE_DIR ?? "/workspace"
+  const app = Fastify({ logger: false })
+  registerRunnerHttpTelemetry(app, {
+    resolveBodyTraceContext: (request) => {
+      const body = request.body as { attribution?: { traceparent?: string; tracestate?: string } } | null | undefined
+      const attribution = body?.attribution
+      if (!attribution?.traceparent) return undefined
+      return { traceparent: attribution.traceparent, tracestate: attribution.tracestate }
+    },
+  })
+  void app.register(fastifyRateLimit, { max: 300, timeWindow: "1 minute" })
+  const activity = new ActivityTracker()
+  const bridge = new AcpBridge()
+  const skills = registerSkills(app)
+  const computer = (options.computer ?? process.env.MOYAI_COMPUTER_ENABLED === "true") ? registerComputer(app) : undefined
+  let turn: TurnStream | undefined
+  let restorePending = false
+  const started = new Set<string>()
+  const decisions = new Map<string, boolean>()
+
+  app.setErrorHandler((err, _req, reply) => {
+    if (err instanceof StaleWriterError) {
+      return reply.status(409).send({ error: err.message, code: "STALE_WRITER" })
+    }
+    if ((err as { statusCode?: number }).statusCode === 409) {
+      return reply.status(409).send({ error: "The desktop is in use or has changed." })
+    }
+    const message = err instanceof Error ? err.message : String(err)
+    return reply.status(500).send({ error: message })
+  })
+
+  const restoreMarker = join(
+    tmpdir(),
+    `moyai-restore-pending-${createHash("sha256").update(resolve(workspaceDir)).digest("hex").slice(0, 16)}`,
+  )
+  const isRestorePending = () => restorePending || existsSync(restoreMarker)
+
+  const activityState = () => {
+    const state = activity.getActivity()
+    return {
+      ...state,
+      ...(isRestorePending() ? { needsRestore: true } : {}),
+      // A viewer keeps this sandbox alive without blocking the next chat turn.
+      ...(computer?.busy && state.canRelease ? { canRelease: false, canStartTurn: true, reason: "The desktop is in use" } : {}),
+    }
+  }
+
+  app.get("/health", async () => ({
+    status: "ok",
+    role: "moyai-runner",
+    workspaceDir,
+    activity: activityState(),
+  }))
+
+  app.get("/activity", async () => activityState())
+
+  let resetting = false
+  app.post("/reset", async (request, reply) => {
+    const { bind, release } = (request.body ?? {}) as { bind?: string; release?: string }
+    const owner = activity.getActivity().sessionId
+    if (resetting || (bind && owner && owner !== bind) || (release && owner !== release)) {
+      throw new StaleWriterError("Workspace already reserved or ownership changed")
+    }
+    if (!release && computer?.busy) throw new StaleWriterError("The desktop is in use")
+    activity.reset()
+    resetting = true
+    try {
+      await computer?.reset()
+      turn = undefined
+      restorePending = false
+      await rm(restoreMarker, { force: true })
+      started.clear()
+      decisions.clear()
+      await mkdir(workspaceDir, { recursive: true })
+      const entries = await readdir(workspaceDir)
+      await Promise.all(
+        entries.map((entry) => rm(join(workspaceDir, entry), { recursive: true, force: true })),
+      )
+      if (bind) activity.bind(bind, 0)
+      return reply.send({ ok: true })
+    } finally {
+      resetting = false
+    }
+  })
+
+  app.post("/restore", async (request, reply) => {
+    const parsed = RunnerRestoreRequestSchema.parse(request.body)
+    activity.assertEpoch(parsed.sessionId, parsed.writerEpoch)
+    const bundle = await withRunnerSpan(
+      "moyai.runner.restore",
+      { "moyai.session_id": parsed.sessionId, "moyai.writer_epoch": parsed.writerEpoch },
+      async (span) => {
+        const data = await withRunnerSpan(
+          "moyai.runner.bundle_download",
+          { "moyai.session_id": parsed.sessionId },
+          () => downloadBundle(parsed.downloadUrl),
+        )
+        span.setAttribute("moyai.checkpoint.bytes", data.length)
+        await withRunnerSpan(
+          "moyai.runner.bundle_extract",
+          { "moyai.session_id": parsed.sessionId, "moyai.checkpoint.bytes": data.length },
+          () => extractWorkspaceBundle(workspaceDir, data),
+        )
+        return data
+      },
+    )
+    return reply.send({ ok: true, bytes: bundle.length })
+  })
+
+  app.post("/checkpoint", async (request, reply) => {
+    const parsed = RunnerCheckpointRequestSchema.parse(request.body)
+    if (computer?.busy) throw new StaleWriterError("The desktop is in use")
+    if (isRestorePending()) {
+      throw new StaleWriterError("Workspace restore did not complete")
+    }
+    activity.assertEpoch(parsed.sessionId, parsed.writerEpoch)
+    const bundle = await withRunnerSpan(
+      "moyai.runner.checkpoint",
+      { "moyai.session_id": parsed.sessionId, "moyai.writer_epoch": parsed.writerEpoch },
+      async (span) => {
+        const data = await withRunnerSpan(
+          "moyai.runner.bundle_create",
+          { "moyai.session_id": parsed.sessionId },
+          () => createWorkspaceBundle(workspaceDir, parsed.nativeStatePaths),
+        )
+        span.setAttribute("moyai.checkpoint.bytes", data.length)
+        await withRunnerSpan(
+          "moyai.runner.bundle_upload",
+          { "moyai.session_id": parsed.sessionId, "moyai.checkpoint.bytes": data.length },
+          () => uploadBundle(parsed.uploadUrl, data),
+        )
+        return data
+      },
+    )
+    return reply.send({ ok: true, bytes: bundle.length })
+  })
+
+  app.post("/turns/:runId/interrupt", async (request, reply) => {
+    const { runId } = request.params as { runId: string }
+    const interrupted = activity.interruptRun(runId)
+    return reply.send({ ok: interrupted })
+  })
+
+  app.post("/approvals/:approvalId/decide", async (request, reply) => {
+    const { approvalId } = request.params as { approvalId: string }
+    const body = RunnerApprovalDecisionSchema.parse({
+      ...(request.body as Record<string, unknown>),
+      approvalId,
+    })
+    if (decisions.has(approvalId)) {
+      const same = decisions.get(approvalId) === body.approved
+      return reply.status(same ? 200 : 409).send({ ok: same })
+    }
+    const resolved = bridge.resolveApproval(body.approvalId, body.approved, body.reason)
+    if (resolved) decisions.set(approvalId, body.approved)
+    return reply.status(resolved ? 200 : 404).send({ ok: resolved })
+  })
+
+  app.get("/turns/:runId/events", async (request, reply) => {
+    const { runId } = request.params as { runId: string }
+    const { sessionId, epoch, after } = request.query as Record<string, string>
+    if (!turn || turn.runId !== runId || turn.sessionId !== sessionId || turn.epoch !== Number(epoch)) {
+      return reply.status(404).send({ error: "Turn unavailable" })
+    }
+    turn.attach(reply.raw, Number(after))
+    reply.hijack()
+  })
+
+  app.post("/turns", async (request, reply) => {
+    const parsed = RunnerTurnRequestSchema.parse(request.body)
+    if (resetting || started.has(parsed.runId) || !activity.getActivity().canRelease) {
+      throw new StaleWriterError("Turn already started or workspace busy")
+    }
+    if (isRestorePending() && !parsed.restoreUrl) {
+      throw new StaleWriterError("Workspace restore did not complete")
+    }
+    activity.assertEpoch(parsed.sessionId, parsed.writerEpoch)
+    const wsRoot = resolve(workspaceDir)
+    const files = Object.entries(parsed.workspaceFiles)
+    for (const [relPath] of files) {
+      if (!resolve(wsRoot, relPath).startsWith(wsRoot + sep)) {
+        return reply.status(400).send({ error: `Invalid workspace file path: ${relPath}` })
+      }
+    }
+
+    // Claim the workspace before the first await, including checkpoint restore.
+    const controller = activity.startRun(parsed.runId)
+    started.add(parsed.runId)
+    decisions.clear()
+    const stream = new TurnStream(parsed.runId, parsed.sessionId, parsed.writerEpoch)
+    turn = stream
+    reply.hijack()
+    stream.attach(reply.raw, 0)
+    const secrets = collectTurnSecrets(parsed)
+    let terminal: RunnerStreamEvent | undefined
+    const emit = (event: RunnerStreamEvent) => {
+      if (event.type === "complete" || event.type === "error") terminal = event
+      else stream.emit(event, secrets)
+    }
+
+    await withRedactedSecrets(secrets, () =>
+      withRunnerSpan(
+        "moyai.runner.turn",
+        {
+          "moyai.session_id": parsed.sessionId,
+          "moyai.run_id": parsed.runId,
+          "moyai.harness_id": parsed.harness.id,
+          "moyai.model_id": parsed.modelId,
+          "moyai.writer_epoch": parsed.writerEpoch,
+        },
+        async () => {
+          if (parsed.restoreUrl) {
+            await withRunnerSpan(
+              "moyai.runner.restore",
+              { "moyai.session_id": parsed.sessionId, "moyai.run_id": parsed.runId },
+              async (span) => {
+                await mkdir(workspaceDir, { recursive: true })
+                const existing = await readdir(workspaceDir)
+                if (existing.length === 0) {
+                  restorePending = true
+                  await writeFile(restoreMarker, "1", "utf8")
+                }
+                const bundle = await abortable(downloadBundle(parsed.restoreUrl!), controller.signal)
+                controller.signal.throwIfAborted()
+                span.setAttribute("moyai.checkpoint.bytes", bundle.length)
+                if (!restorePending) {
+                  restorePending = true
+                  await writeFile(restoreMarker, "1", "utf8")
+                }
+                const entries = await readdir(workspaceDir)
+                await Promise.all(
+                  entries.map((entry) => rm(join(workspaceDir, entry), { recursive: true, force: true })),
+                )
+                await extractWorkspaceBundle(workspaceDir, bundle)
+                await rm(restoreMarker, { force: true })
+                restorePending = false
+              },
+            )
+          }
+          controller.signal.throwIfAborted()
+          if (files.length > 0) {
+            await withRunnerSpan(
+              "moyai.runner.workspace_files",
+              { "moyai.session_id": parsed.sessionId, "moyai.workspace.file_count": files.length },
+              async () => {
+                for (const [relPath, content] of files) {
+                  const fullPath = resolve(wsRoot, relPath)
+                  await mkdir(dirname(fullPath), { recursive: true })
+                  await writeFile(fullPath, content, "utf8")
+                }
+              },
+            )
+          }
+          controller.signal.throwIfAborted()
+          const prepared = await skills.begin(parsed, controller.signal)
+          controller.signal.throwIfAborted()
+          const local = computer?.begin(parsed, controller.signal)
+          const tokens = [local, prepared?.skillServer].flatMap(server => server ? [server.token] : [])
+          secrets.push(...tokens)
+          const turn = { ...parsed, ...prepared, skills: undefined, computer: local }
+          await withRedactedSecrets(tokens, () =>
+            bridge.runTurn(turn, workspaceDir, controller.signal, local ? computerEvents(emit) : emit)
+              .catch(error => { throw redactRunnerError(error) }),
+          )
+        },
+      ),
+    )
+      .catch((err) => {
+        terminal = {
+          type: "error",
+          message: redactRunnerText(err instanceof Error ? err.message : String(err), secrets),
+        }
+      })
+      .finally(async () => {
+        await skills.end().catch(() => {
+          stream.emit({ type: "status", message: "Could not remove temporary skill files." }, secrets)
+        })
+        await computer?.end().catch(() => {
+          stream.emit({ type: "status", message: "Could not finish the screen recording." }, secrets)
+        })
+        activity.finishRun(parsed.runId)
+        if (controller.signal.aborted) terminal = { type: "interrupted" }
+        stream.emit(terminal ?? { type: "error", message: "Adapter exited without a result" }, secrets)
+        stream.finish()
+      })
+  })
+
+  return app
+}
+
+// Start server when run directly
+const isMain = import.meta.url === `file://${process.argv[1]}`
+if (isMain) {
+  initRunnerTelemetry()
+  const port = Number(process.env.PORT ?? 8788)
+  const host = process.env.HOST ?? "0.0.0.0"
+  const app = createRunnerApp()
+  for (const sig of ["SIGTERM", "SIGINT"] as const) {
+    process.once(sig, () => {
+      void app.close().finally(() => shutdownRunnerTelemetry()).finally(() => process.exit(0))
+    })
+  }
+  app.listen({ port, host }).then(() => {
+    console.log(`[moyai-runner] listening on http://${host}:${port}`)
+  })
+}

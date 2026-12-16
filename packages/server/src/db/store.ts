@@ -1,0 +1,1256 @@
+import { randomUUID } from "node:crypto"
+import pg from "pg"
+import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
+import { and, asc, desc, eq, gt, isNotNull, sql } from "drizzle-orm"
+import type {
+  Approval,
+  Automation,
+  Bot,
+  Connection,
+  UserRole,
+  Run,
+  Session,
+  SessionEvent,
+  SessionEventKind,
+} from "@moyai/shared"
+import {
+  approvalsTable,
+  automationsTable,
+  BOOTSTRAP_SQL,
+  botsTable,
+  connectionsTable,
+  runsTable,
+  sessionEventsTable,
+  sessionsTable,
+  usersTable,
+  appSettingsTable,
+  webhookDeliveriesTable,
+} from "./schema.js"
+
+// Refresh tokens rotate. Serialize refresh, replacement and logout for the same account.
+type GrantUpdate = (encrypted: string | null, sessions: Pick<Store, "getSession" | "createSession">) => Promise<string | null>
+
+export interface DirectoryUser {
+  id: string
+  email: string
+  name: string
+  role: UserRole
+  teamId: string | null
+  passwordHash: string | null
+  disabled: boolean
+  sessionEpoch: number
+  /** Gateway grants this person holds, one per team they signed in with. */
+  grantIds: string[]
+  createdAt: string
+  lastSignInAt: string | null
+}
+
+export type UserPatch = Partial<Pick<DirectoryUser, "email" | "name" | "role" | "teamId" | "passwordHash" | "disabled" | "lastSignInAt">>
+  & { revokeSessions?: boolean; addGrantId?: string }
+
+export interface StoredSetting {
+  value: Record<string, unknown>
+  updatedAt: string
+}
+
+export class DirectoryConflict extends Error {
+  statusCode = 409
+}
+
+const LAST_ADMIN = "Keep at least one active admin."
+const isActiveAdmin = (user: Pick<DirectoryUser, "role" | "disabled"> | null) => user?.role === "admin" && !user.disabled
+const DUPLICATE_EMAIL = "A password account with this email already exists."
+
+type ApprovalDecision = Pick<Approval, "status" | "decidedBy" | "decidedAt">
+
+// Compare the decision and sandbox binding again under the lock. A delayed
+// response must never reopen a finished run or affect a replacement sandbox.
+function canChangeApproval(
+  expected: Approval,
+  target: Session,
+  approval: Approval,
+  run: Run,
+  session: Session,
+) {
+  if (approval.status !== expected.status || approval.decidedAt !== expected.decidedAt) return false
+  if (run.finishedAt || run.status !== session.status || run.sessionId !== session.id) return false
+  if (run.sandboxId !== session.sandboxId || run.writerEpoch !== session.writerEpoch) return false
+  if (session.writerEpoch !== target.writerEpoch || session.sandboxId !== target.sandboxId) return false
+  if (session.sandboxEndpoint !== target.sandboxEndpoint) return false
+  // A failed delivery can be rolled back while other permissions are pending.
+  return run.status === "waiting_approval" || (expected.status !== "pending" && run.status === "running")
+}
+
+export interface Store {
+  getGatewayGrant(userId: string): Promise<string | null>
+  updateGatewayGrant(userId: string, update: GrantUpdate): Promise<void>
+  init(): Promise<void>
+  close(): Promise<void>
+
+  // Sessions
+  createSession(session: Session): Promise<Session>
+  getSession(id: string, lock?: "update"): Promise<Session | null>
+  listSessions(userId?: string): Promise<Session[]>
+  updateSession(id: string, patch: Partial<Session>): Promise<Session | null>
+  deleteSession(id: string): Promise<boolean>
+  incrementWriterEpoch(id: string): Promise<number>
+
+  // Serialize admission across replicas until the session, first turn and command commit.
+  withTaskLock<T>(botId: string | null, automationId: string | null, fn: (store: Store) => Promise<T>): Promise<T>
+  findTask(key: string): Promise<Session | null>
+  countTasks(scope: { botId: string } | { automationId: string }): Promise<number>
+  noteAutomationRun(id: string): Promise<void>
+
+  // Runs (with operationKey deduplication)
+  createRun(run: Run): Promise<Run>
+  getRun(id: string): Promise<Run | null>
+  findRunByOperationKey(sessionId: string, operationKey: string): Promise<Run | null>
+  listRuns(sessionId: string): Promise<Run[]>
+  updateRun(id: string, patch: Partial<Run>): Promise<Run | null>
+
+  // Persisted monotonic session events (for disconnect/reconnect cursors)
+  appendEvent(
+    sessionId: string,
+    runId: string | null,
+    kind: SessionEventKind,
+    payload: Record<string, unknown>,
+  ): Promise<SessionEvent>
+  listEvents(sessionId: string, afterSeq?: number): Promise<SessionEvent[]>
+
+  // Approvals
+  createApproval(approval: Approval): Promise<Approval>
+  getApproval(id: string): Promise<Approval | null>
+  listApprovals(sessionId?: string): Promise<Approval[]>
+  changeApproval(expected: Approval, session: Session, decision: ApprovalDecision): Promise<Approval | null>
+
+  // Bots
+  upsertBot(bot: Bot): Promise<Bot>
+  listBots(): Promise<Bot[]>
+  getBot(id: string): Promise<Bot | null>
+  deleteBot(id: string): Promise<boolean>
+
+  // Automations
+  upsertAutomation(auto: Automation, expectedRevision?: string): Promise<Automation | null>
+  listAutomations(): Promise<Automation[]>
+  getAutomation(id: string): Promise<Automation | null>
+  deleteAutomation(id: string): Promise<boolean>
+
+  // Connections & webhook deduplication
+  upsertConnection(conn: Connection): Promise<Connection>
+  listConnections(ownerId?: string): Promise<Connection[]>
+  deleteConnection(id: string): Promise<boolean>
+  recordWebhookDelivery(deliveryId: string, provider: string): Promise<boolean>
+
+  // User directory. Changes that would leave no active admin throw DirectoryConflict.
+  // createFirstAdmin promotes an existing row with the same id, and returns null once an admin exists.
+  getUser(id: string): Promise<DirectoryUser | null>
+  findUserByGrant(grantId: string): Promise<DirectoryUser | null>
+  findSignInAccount(email: string): Promise<DirectoryUser | null>
+  listUsers(): Promise<DirectoryUser[]>
+  ensureUser(user: DirectoryUser): Promise<DirectoryUser>
+  createUser(user: DirectoryUser): Promise<DirectoryUser>
+  createFirstAdmin(user: DirectoryUser): Promise<DirectoryUser | null>
+  updateUser(id: string, patch: UserPatch): Promise<DirectoryUser | null>
+  deleteUser(id: string): Promise<boolean>
+  hasActiveAdmin(): Promise<boolean>
+
+  getSetting(key: string): Promise<StoredSetting | null>
+  putSetting(key: string, value: Record<string, unknown> | null): Promise<void>
+  /** Runs `fn` while admin changes to the directory wait, so its checks stay true until it returns. */
+  withDirectoryLock<T>(fn: (store: Store) => Promise<T>): Promise<T>
+}
+
+function toIso(d: Date | string | null | undefined): string {
+  if (!d) return new Date().toISOString()
+  return d instanceof Date ? d.toISOString() : d
+}
+
+export type SessionCommand = {
+  id: string
+  sessionId: string
+  runId: string
+  kind: "turn" | "approval" | "interrupt"
+}
+
+export class PostgresStore implements Store {
+  private pool: pg.Pool
+  private db: NodePgDatabase<Record<string, unknown>>
+
+  constructor(connection: string | pg.Pool, db?: NodePgDatabase<Record<string, unknown>>) {
+    this.pool = typeof connection === "string" ? new pg.Pool({ connectionString: connection, max: 10 }) : connection
+    this.db = db ?? drizzle(this.pool)
+  }
+
+  // Use the same lock order as changeApproval. Network operations stay outside
+  // this transaction so an idle agent never occupies a database connection.
+  async withSession<T>(id: string, fn: (tx: PostgresStore, session: Session) => Promise<T>): Promise<T> {
+    return this.db.transaction(async tx => {
+      const [row] = await tx.select().from(sessionsTable).where(eq(sessionsTable.id, id)).for("update")
+      if (!row) throw new Error(`Session ${id} not found`)
+      return fn(new PostgresStore(this.pool, tx), mapSession(row))
+    })
+  }
+
+  async withTaskLock<T>(botId: string | null, automationId: string | null, fn: (store: Store) => Promise<T>): Promise<T> {
+    return this.db.transaction(async tx => {
+      if (automationId) await tx.execute(sql`SELECT id FROM automations WHERE id = ${automationId} FOR UPDATE`)
+      if (botId) await tx.execute(sql`SELECT id FROM bots WHERE id = ${botId} FOR UPDATE`)
+      return fn(new PostgresStore(this.pool, tx))
+    })
+  }
+
+  async findTask(key: string): Promise<Session | null> {
+    const [row] = await this.db.select().from(sessionsTable).where(eq(sessionsTable.taskKey, key))
+    return row ? mapSession(row) : null
+  }
+
+  async countTasks(scope: { botId: string } | { automationId: string }) {
+    const filter = "botId" in scope ? sql`s.bot_id = ${scope.botId}` : sql`s.automation_id = ${scope.automationId}`
+    const result = await this.db.execute(sql`SELECT count(*) FROM sessions s
+      JOIN runs r ON r.session_id = s.id AND r.operation_key = s.task_key
+      WHERE s.task_key IS NOT NULL AND r.finished_at IS NULL AND ${filter}`)
+    return Number(result.rows[0].count)
+  }
+
+  async noteAutomationRun(id: string) {
+    await this.db.update(automationsTable).set({ lastRunAt: new Date() }).where(eq(automationsTable.id, id))
+  }
+
+  async enqueue(
+    command: SessionCommand,
+    userId: string,
+    teamId: string | null,
+    interactive = false,
+    traceparent: string | null = null,
+    tracestate: string | null = null,
+    loginRevision?: string,
+  ) {
+    await this.db.execute(sql`INSERT INTO session_commands (id, session_id, run_id, kind, user_id, team_id, interactive, traceparent, tracestate, login_revision)
+      VALUES (${command.id}, ${command.sessionId}, ${command.runId}, ${command.kind}, ${userId}, ${teamId}, ${interactive}, ${traceparent}, ${tracestate}, ${loginRevision ?? null})
+      ON CONFLICT (id) DO NOTHING`)
+  }
+
+  async pendingCommands(): Promise<SessionCommand[]> {
+    // Never let a second relay deliver a later command before the first is acknowledged.
+    const result = await this.db.execute(sql`SELECT id, "sessionId", "runId", kind FROM (
+      SELECT DISTINCT ON (session_id) id, session_id AS "sessionId", run_id AS "runId", kind, seq
+      FROM session_commands WHERE NOT delivered ORDER BY session_id, seq
+    ) pending ORDER BY seq LIMIT 50`)
+    return result.rows as SessionCommand[]
+  }
+
+  async hasCommand(command: SessionCommand) {
+    const result = await this.db.execute(sql`SELECT 1 FROM session_commands
+      WHERE id = ${command.id} AND run_id = ${command.runId} AND session_id = ${command.sessionId} AND kind = ${command.kind}`)
+    return result.rows.length === 1
+  }
+
+  async getCommandTrace(command: SessionCommand): Promise<{ traceparent: string | null; tracestate: string | null } | null> {
+    const result = await this.db.execute(sql`SELECT traceparent, tracestate FROM session_commands
+      WHERE id = ${command.id} AND run_id = ${command.runId} AND session_id = ${command.sessionId} AND kind = ${command.kind}`)
+    const row = result.rows[0] as { traceparent: string | null; tracestate: string | null } | undefined
+    return row ? { traceparent: row.traceparent ?? null, tracestate: row.tracestate ?? null } : null
+  }
+
+  async countBoundSandboxes() {
+    const result = await this.db.execute(sql`SELECT count(*) FROM sessions WHERE sandbox_id IS NOT NULL`)
+    return Number(result.rows[0].count)
+  }
+
+  async markDelivered(id: string) {
+    await this.db.execute(sql`UPDATE session_commands SET delivered = true WHERE id = ${id}`)
+  }
+
+  async hasUnfinishedRun(sessionId: string) {
+    await this.recoverAbandonedRuns(sessionId)
+    const result = await this.db.execute(sql`SELECT 1 FROM runs WHERE session_id = ${sessionId} AND finished_at IS NULL LIMIT 1`)
+    return result.rows.length > 0
+  }
+
+  async touchSession(sessionId: string) {
+    await this.db.execute(sql`UPDATE sessions SET updated_at = now() WHERE id = ${sessionId}`)
+  }
+
+  async recoverAbandonedRuns(sessionId?: string) {
+    await this.db.transaction(async tx => {
+      const abandoned = sessionId
+        ? await tx.execute(sql`
+            UPDATE runs r
+            SET status = 'failed',
+                error = COALESCE(r.error, 'Interrupted by server restart'),
+                finished_at = now()
+            FROM sessions s
+            WHERE r.session_id = s.id
+              AND r.session_id = ${sessionId}
+              AND r.finished_at IS NULL
+              AND s.updated_at < now() - interval '2 minutes'
+            RETURNING r.id, r.session_id
+          `)
+        : await tx.execute(sql`
+            UPDATE runs r
+            SET status = 'failed',
+                error = COALESCE(r.error, 'Interrupted by server restart'),
+                finished_at = now()
+            FROM sessions s
+            WHERE r.session_id = s.id
+              AND r.finished_at IS NULL
+              AND s.updated_at < now() - interval '2 minutes'
+            RETURNING r.id, r.session_id
+          `)
+      const payload = JSON.stringify({ message: "Interrupted by server restart", status: "failed" })
+      for (const row of abandoned.rows) {
+        const runId = String(row.id)
+        const sessId = String(row.session_id)
+        const evtId = `evt-${randomUUID()}`
+        await tx.execute(sql`
+          WITH next AS (
+            UPDATE sessions SET latest_event_seq = latest_event_seq + 1,
+              last_active_at = now(), updated_at = now() WHERE id = ${sessId}
+            RETURNING latest_event_seq
+          )
+          INSERT INTO session_events (id, session_id, run_id, seq, kind, payload)
+          SELECT ${evtId}, ${sessId}, ${runId}, latest_event_seq, 'error', ${payload}::jsonb FROM next
+        `)
+      }
+      const sessionIds = [...new Set(abandoned.rows.map(row => String(row.session_id)))]
+      for (const id of sessionIds) {
+        await tx.execute(sql`
+          UPDATE sessions
+          SET status = 'failed', updated_at = now()
+          WHERE id = ${id} AND status IN ('queued', 'starting', 'running', 'waiting_approval')
+        `)
+      }
+    })
+  }
+
+  async claimTurn(runId: string, workerId: string) {
+    const result = await this.db.execute(sql`UPDATE session_commands SET worker_id = ${workerId}
+      WHERE id = ${runId} AND kind = 'turn'
+      RETURNING user_id AS "userId", team_id AS "teamId", interactive, login_revision AS "loginRevision",
+        submitted, restore, runner_cursor AS cursor, traceparent, tracestate`)
+    return result.rows[0] as {
+      userId: string
+      teamId: string | null
+      interactive: boolean
+      loginRevision: string | null
+      submitted: boolean
+      restore: boolean
+      cursor: number
+      traceparent: string | null
+      tracestate: string | null
+    } | undefined
+  }
+
+  async ownsTurn(runId: string, workerId: string) {
+    const result = await this.db.execute(sql`SELECT 1 FROM session_commands WHERE id = ${runId} AND worker_id = ${workerId}`)
+    return result.rows.length === 1
+  }
+
+  async needRestore(runId: string) {
+    await this.db.execute(sql`UPDATE session_commands SET restore = true WHERE id = ${runId}`)
+  }
+
+  async markSubmitted(runId: string) {
+    await this.db.execute(sql`UPDATE session_commands SET submitted = true WHERE id = ${runId}`)
+  }
+
+  async advanceCursor(runId: string) {
+    await this.db.execute(sql`UPDATE session_commands SET runner_cursor = runner_cursor + 1 WHERE id = ${runId}`)
+  }
+
+  async finishTurn(runId: string) {
+    await this.db.execute(sql`DELETE FROM session_commands WHERE run_id = ${runId}`)
+  }
+
+  async init(): Promise<void> {
+    let lastErr: unknown
+    for (let attempt = 1; attempt <= 15; attempt++) {
+      try {
+        await this.pool.query(BOOTSTRAP_SQL)
+        return
+      } catch (err) {
+        lastErr = err
+        await new Promise((r) => setTimeout(r, Math.min(2000, attempt * 500)))
+      }
+    }
+    throw lastErr
+  }
+
+  async close(): Promise<void> {
+    await this.pool.end()
+  }
+
+  async getGatewayGrant(userId: string): Promise<string | null> {
+    const result = await this.pool.query("SELECT encrypted FROM gateway_grants WHERE user_id = $1", [userId])
+    return result.rows[0]?.encrypted ?? null
+  }
+
+  async updateGatewayGrant(userId: string, update: GrantUpdate): Promise<void> {
+    await this.db.transaction(async (tx) => {
+      // Lock even when a first login hasn't created the row yet.
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${userId}, 0))`)
+      const result = await tx.execute(sql`SELECT encrypted FROM gateway_grants WHERE user_id = ${userId}`)
+      const previous = (result.rows[0]?.encrypted as string | undefined) ?? null
+      const next = await update(previous, new PostgresStore(this.pool, tx))
+      if (next === previous) return
+      if (next === null) {
+        await tx.execute(sql`DELETE FROM gateway_grants WHERE user_id = ${userId}`)
+      } else {
+        await tx.execute(sql`INSERT INTO gateway_grants (user_id, encrypted) VALUES (${userId}, ${next})
+          ON CONFLICT (user_id) DO UPDATE SET encrypted = EXCLUDED.encrypted`)
+      }
+    })
+  }
+
+  async createSession(s: Session): Promise<Session> {
+    const insert = this.db.insert(sessionsTable).values({
+      ...s,
+      lastActiveAt: new Date(s.lastActiveAt),
+      createdAt: new Date(s.createdAt),
+      updatedAt: new Date(s.updatedAt),
+    })
+    if (s.isBotChat && s.botId) {
+      const [chat] = await insert.onConflictDoUpdate({
+        target: [sessionsTable.userId, sessionsTable.botId],
+        targetWhere: sql`is_bot_chat`,
+        set: { title: s.title },
+      }).returning()
+      return mapSession(chat)
+    }
+    await insert
+    return s
+  }
+
+  async getSession(id: string, lock?: "update"): Promise<Session | null> {
+    const query = this.db.select().from(sessionsTable).where(eq(sessionsTable.id, id))
+    const [row] = await (lock ? query.for(lock) : query)
+    return row ? mapSession(row) : null
+  }
+
+  async listSessions(userId?: string): Promise<Session[]> {
+    const rows = userId
+      ? await this.db
+          .select()
+          .from(sessionsTable)
+          .where(eq(sessionsTable.userId, userId))
+          .orderBy(desc(sessionsTable.updatedAt))
+      : await this.db.select().from(sessionsTable).orderBy(desc(sessionsTable.updatedAt))
+    return rows.map(mapSession)
+  }
+
+  async updateSession(id: string, patch: Partial<Session>): Promise<Session | null> {
+    const values: Record<string, unknown> = { ...patch, updatedAt: new Date() }
+    if (patch.lastActiveAt) values.lastActiveAt = new Date(patch.lastActiveAt)
+    if (patch.createdAt) delete values.createdAt
+    const [row] = await this.db
+      .update(sessionsTable)
+      .set(values)
+      .where(eq(sessionsTable.id, id))
+      .returning()
+    return row ? mapSession(row) : null
+  }
+
+  async deleteSession(id: string): Promise<boolean> {
+    const res = await this.db.delete(sessionsTable).where(eq(sessionsTable.id, id)).returning()
+    return res.length > 0
+  }
+
+  async incrementWriterEpoch(id: string): Promise<number> {
+    const [row] = await this.db
+      .update(sessionsTable)
+      .set({
+        writerEpoch: sql`${sessionsTable.writerEpoch} + 1`,
+        updatedAt: new Date(),
+      })
+      .where(eq(sessionsTable.id, id))
+      .returning({ writerEpoch: sessionsTable.writerEpoch })
+    if (!row) throw new Error(`Session ${id} not found`)
+    return row.writerEpoch
+  }
+
+  async createRun(r: Run): Promise<Run> {
+    await this.db.insert(runsTable).values({
+      ...r,
+      startedAt: new Date(r.startedAt),
+      finishedAt: r.finishedAt ? new Date(r.finishedAt) : null,
+    })
+    return r
+  }
+
+  async getRun(id: string): Promise<Run | null> {
+    const [row] = await this.db.select().from(runsTable).where(eq(runsTable.id, id))
+    return row ? mapRun(row) : null
+  }
+
+  async findRunByOperationKey(sessionId: string, operationKey: string): Promise<Run | null> {
+    const [row] = await this.db
+      .select()
+      .from(runsTable)
+      .where(and(eq(runsTable.sessionId, sessionId), eq(runsTable.operationKey, operationKey)))
+    return row ? mapRun(row) : null
+  }
+
+  async listRuns(sessionId: string): Promise<Run[]> {
+    const rows = await this.db
+      .select()
+      .from(runsTable)
+      .where(eq(runsTable.sessionId, sessionId))
+      .orderBy(desc(runsTable.startedAt))
+    return rows.map(mapRun)
+  }
+
+  async updateRun(id: string, patch: Partial<Run>): Promise<Run | null> {
+    const values: Record<string, unknown> = { ...patch }
+    if (patch.finishedAt) values.finishedAt = new Date(patch.finishedAt)
+    if (patch.startedAt) delete values.startedAt
+    const [row] = await this.db
+      .update(runsTable)
+      .set(values)
+      .where(eq(runsTable.id, id))
+      .returning()
+    return row ? mapRun(row) : null
+  }
+
+  async appendEvent(
+    sessionId: string,
+    runId: string | null,
+    kind: SessionEventKind,
+    payload: Record<string, unknown>,
+  ): Promise<SessionEvent> {
+    const id = `evt-${randomUUID()}`
+    // A replica must never see sequence N+1 before N has committed.
+    const result = await this.db.execute(sql`
+      WITH next AS (
+        UPDATE sessions SET latest_event_seq = latest_event_seq + 1,
+          last_active_at = now(), updated_at = now() WHERE id = ${sessionId}
+        RETURNING latest_event_seq
+      )
+      INSERT INTO session_events (id, session_id, run_id, seq, kind, payload)
+      SELECT ${id}, ${sessionId}, ${runId}, latest_event_seq, ${kind}, ${JSON.stringify(payload)}::jsonb FROM next
+      RETURNING seq, created_at`)
+    const row = result.rows[0]
+    if (!row) throw new Error(`Session ${sessionId} not found`)
+    return { id, sessionId, runId, seq: Number(row.seq), kind, payload, createdAt: toIso(row.created_at as Date) }
+  }
+
+  async listEvents(sessionId: string, afterSeq = 0): Promise<SessionEvent[]> {
+    const rows = await this.db
+      .select()
+      .from(sessionEventsTable)
+      .where(and(eq(sessionEventsTable.sessionId, sessionId), gt(sessionEventsTable.seq, afterSeq)))
+      .orderBy(asc(sessionEventsTable.seq))
+    return rows.map((r) => ({
+      id: r.id,
+      sessionId: r.sessionId,
+      runId: r.runId,
+      seq: r.seq,
+      kind: r.kind as SessionEventKind,
+      payload: r.payload,
+      createdAt: toIso(r.createdAt),
+    }))
+  }
+
+  async createApproval(a: Approval): Promise<Approval> {
+    await this.db.transaction(async (tx) => {
+      await tx.update(sessionsTable)
+        .set({ status: "waiting_approval", updatedAt: new Date() })
+        .where(eq(sessionsTable.id, a.sessionId))
+      await tx.update(runsTable).set({ status: "waiting_approval" }).where(eq(runsTable.id, a.runId))
+      await tx.insert(approvalsTable).values({
+        ...a,
+        decidedAt: a.decidedAt ? new Date(a.decidedAt) : null,
+        createdAt: new Date(a.createdAt),
+      })
+    })
+    return a
+  }
+
+  async getApproval(id: string): Promise<Approval | null> {
+    const [row] = await this.db.select().from(approvalsTable).where(eq(approvalsTable.id, id))
+    return row ? mapApproval(row) : null
+  }
+
+  async listApprovals(sessionId?: string): Promise<Approval[]> {
+    const rows = sessionId
+      ? await this.db
+          .select()
+          .from(approvalsTable)
+          .where(eq(approvalsTable.sessionId, sessionId))
+          .orderBy(desc(approvalsTable.createdAt))
+      : await this.db.select().from(approvalsTable).orderBy(desc(approvalsTable.createdAt))
+    return rows.map(mapApproval)
+  }
+
+  async changeApproval(expected: Approval, session: Session, decision: ApprovalDecision): Promise<Approval | null> {
+    return this.db.transaction(async (tx) => {
+      const [row] = await tx.select().from(sessionsTable)
+        .innerJoin(runsTable, eq(runsTable.sessionId, sessionsTable.id))
+        .innerJoin(approvalsTable, eq(approvalsTable.runId, runsTable.id))
+        .where(and(eq(sessionsTable.id, session.id), eq(approvalsTable.id, expected.id)))
+        .for("update")
+      if (!row) return null
+      const approval = mapApproval(row.approvals)
+      if (!canChangeApproval(expected, session, approval, mapRun(row.runs), mapSession(row.sessions))) return null
+      const [updated] = await tx.update(approvalsTable)
+        .set({ ...decision, decidedAt: decision.decidedAt ? new Date(decision.decidedAt) : null })
+        .where(eq(approvalsTable.id, expected.id))
+        .returning()
+      const [pending] = await tx.select({ id: approvalsTable.id }).from(approvalsTable)
+        .where(and(eq(approvalsTable.runId, expected.runId), eq(approvalsTable.status, "pending")))
+        .limit(1)
+      const status = pending ? "waiting_approval" : "running"
+      await tx.update(sessionsTable).set({ status, updatedAt: new Date() }).where(eq(sessionsTable.id, session.id))
+      await tx.update(runsTable).set({ status }).where(eq(runsTable.id, expected.runId))
+      return mapApproval(updated)
+    })
+  }
+
+  async upsertBot(b: Bot): Promise<Bot> {
+    await this.db
+      .insert(botsTable)
+      .values({ ...b, createdAt: new Date(b.createdAt), updatedAt: new Date(b.updatedAt) })
+      .onConflictDoUpdate({
+        target: botsTable.id,
+        set: {
+          name: b.name,
+          description: b.description,
+          avatarIcon: b.avatarIcon,
+          avatarColor: b.avatarColor,
+          harnessId: b.harnessId,
+          blueprintId: b.blueprintId,
+          modelId: b.modelId,
+          systemPrompt: b.systemPrompt,
+          maxChildSessions: b.maxChildSessions,
+          enabled: b.enabled,
+          updatedAt: new Date(),
+        },
+      })
+    return b
+  }
+
+  async listBots(): Promise<Bot[]> {
+    const rows = await this.db.select().from(botsTable).orderBy(desc(botsTable.updatedAt))
+    return rows.map((r) => ({ ...r, createdAt: toIso(r.createdAt), updatedAt: toIso(r.updatedAt) }))
+  }
+
+  async getBot(id: string): Promise<Bot | null> {
+    const [r] = await this.db.select().from(botsTable).where(eq(botsTable.id, id))
+    return r ? { ...r, createdAt: toIso(r.createdAt), updatedAt: toIso(r.updatedAt) } : null
+  }
+
+  async deleteBot(id: string): Promise<boolean> {
+    const res = await this.db.delete(botsTable).where(eq(botsTable.id, id)).returning()
+    return res.length > 0
+  }
+
+  async upsertAutomation(a: Automation, expectedRevision?: string): Promise<Automation | null> {
+    return this.db.transaction(async tx => {
+      const { id, ownerId, createdAt, lastRunAt, ...settings } = a
+      const values = { ...settings, updatedAt: new Date(a.updatedAt) }
+      // A stale edit must not undo a concurrent pause or recreate a deleted schedule.
+      const [saved] = expectedRevision
+        ? await tx.update(automationsTable).set(values).where(and(
+          eq(automationsTable.id, id),
+          sql`date_trunc('milliseconds', updated_at) = ${expectedRevision}::timestamptz`,
+        )).returning()
+        : await tx.insert(automationsTable).values({
+          ...values, id, ownerId, createdAt: new Date(createdAt), lastRunAt: lastRunAt ? new Date(lastRunAt) : null,
+        }).onConflictDoUpdate({ target: automationsTable.id, set: values }).returning()
+      if (!saved) return null
+      await tx.execute(sql`INSERT INTO schedule_changes (automation_id) VALUES (${id})
+        ON CONFLICT (automation_id) DO UPDATE SET changed_at = now()`)
+      return mapAutomation(saved)
+    })
+  }
+
+  async listAutomations(): Promise<Automation[]> {
+    const rows = await this.db.select().from(automationsTable).orderBy(desc(automationsTable.updatedAt))
+    return rows.map(mapAutomation)
+  }
+
+  async getAutomation(id: string): Promise<Automation | null> {
+    const [r] = await this.db.select().from(automationsTable).where(eq(automationsTable.id, id))
+    return r ? mapAutomation(r) : null
+  }
+
+  async deleteAutomation(id: string): Promise<boolean> {
+    return this.db.transaction(async tx => {
+      const deleted = await tx.delete(automationsTable).where(eq(automationsTable.id, id)).returning()
+      if (!deleted.length) return false
+      await tx.execute(sql`INSERT INTO schedule_changes (automation_id) VALUES (${id})
+        ON CONFLICT (automation_id) DO UPDATE SET changed_at = now()`)
+      return true
+    })
+  }
+
+  async requestScheduleSync() {
+    await this.db.execute(sql`INSERT INTO schedule_changes (automation_id)
+      SELECT id FROM automations WHERE trigger_type = 'cron' ON CONFLICT DO NOTHING`)
+  }
+
+  async pendingSchedules() {
+    const rows = await this.db.execute(sql`SELECT automation_id FROM schedule_changes WHERE changed_at <= now() ORDER BY changed_at LIMIT 25`)
+    return rows.rows.map(row => String(row.automation_id))
+  }
+
+  async applySchedule(id: string, apply: (auto: Automation | null) => Promise<void>) {
+    // Competing workers skip this change. A crash rolls back the acknowledgement,
+    // so the next worker retries the same deterministic Temporal schedule ID.
+    await this.db.transaction(async tx => {
+      const change = await tx.execute(sql`SELECT 1 FROM schedule_changes WHERE automation_id = ${id} FOR UPDATE SKIP LOCKED`)
+      if (!change.rows.length) return
+      const [row] = await tx.select().from(automationsTable).where(eq(automationsTable.id, id))
+      try {
+        await apply(row ? mapAutomation(row) : null)
+      } catch (error) {
+        // Give other schedules a chance to sync even when a batch keeps failing.
+        await tx.execute(sql`UPDATE schedule_changes SET changed_at = now() + interval '10 seconds' WHERE automation_id = ${id}`)
+        console.warn(`Moyai will retry syncing schedule ${id}: ${error instanceof Error ? error.message : String(error)}`)
+        return
+      }
+      await tx.execute(sql`DELETE FROM schedule_changes WHERE automation_id = ${id}`)
+    })
+  }
+
+  async upsertConnection(c: Connection): Promise<Connection> {
+    await this.db
+      .insert(connectionsTable)
+      .values({ ...c, createdAt: new Date(c.createdAt), updatedAt: new Date(c.updatedAt) })
+      .onConflictDoUpdate({
+        target: connectionsTable.id,
+        set: {
+          displayName: c.displayName,
+          status: c.status,
+          metadata: c.metadata,
+          updatedAt: new Date(),
+        },
+      })
+    return c
+  }
+
+  async listConnections(ownerId?: string): Promise<Connection[]> {
+    const rows = ownerId
+      ? await this.db.select().from(connectionsTable).where(eq(connectionsTable.ownerId, ownerId))
+      : await this.db.select().from(connectionsTable)
+    return rows.map((r) => ({
+      ...r,
+      provider: r.provider as Connection["provider"],
+      scope: r.scope as Connection["scope"],
+      status: r.status as Connection["status"],
+      createdAt: toIso(r.createdAt),
+      updatedAt: toIso(r.updatedAt),
+    }))
+  }
+
+  async deleteConnection(id: string): Promise<boolean> {
+    const res = await this.db.delete(connectionsTable).where(eq(connectionsTable.id, id)).returning()
+    return res.length > 0
+  }
+
+  async recordWebhookDelivery(deliveryId: string, provider: string): Promise<boolean> {
+    const res = await this.db
+      .insert(webhookDeliveriesTable)
+      .values({ deliveryId, provider })
+      .onConflictDoNothing()
+      .returning()
+    return res.length > 0
+  }
+
+  async getUser(id: string): Promise<DirectoryUser | null> {
+    const [row] = await this.db.select().from(usersTable).where(eq(usersTable.id, id))
+    return row ? mapUser(row) : null
+  }
+
+  async findUserByGrant(grantId: string): Promise<DirectoryUser | null> {
+    const [row] = await this.db.select().from(usersTable).where(sql`${grantId} = ANY(${usersTable.grantIds})`).limit(1)
+    return row ? mapUser(row) : null
+  }
+
+  async findSignInAccount(email: string): Promise<DirectoryUser | null> {
+    const [row] = await this.db.select().from(usersTable)
+      .where(and(sql`lower(${usersTable.email}) = ${email.toLowerCase()}`, isNotNull(usersTable.passwordHash)))
+    return row ? mapUser(row) : null
+  }
+
+  async listUsers(): Promise<DirectoryUser[]> {
+    const rows = await this.db.select().from(usersTable).orderBy(asc(usersTable.createdAt), asc(usersTable.id))
+    return rows.map(mapUser)
+  }
+
+  async ensureUser(user: DirectoryUser): Promise<DirectoryUser> {
+    await this.db.insert(usersTable).values(userRow(user)).onConflictDoNothing({ target: usersTable.id })
+    const stored = await this.getUser(user.id)
+    if (!stored) throw new Error("Could not save the user.")
+    return stored
+  }
+
+  async createUser(user: DirectoryUser): Promise<DirectoryUser> {
+    try {
+      await this.db.insert(usersTable).values(userRow(user))
+    } catch (error) {
+      if ((error as { code?: string }).code === "23505") throw new DirectoryConflict(DUPLICATE_EMAIL)
+      throw error
+    }
+    return user
+  }
+
+  // Admin changes serialize on one lock so concurrent edits cannot remove every admin.
+  private withAdminLock<T>(fn: (tx: PostgresStore) => Promise<T>): Promise<T> {
+    return this.db.transaction(async tx => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('moyai-directory-admins', 0))`)
+      return fn(new PostgresStore(this.pool, tx))
+    })
+  }
+
+  withDirectoryLock<T>(fn: (store: Store) => Promise<T>): Promise<T> {
+    return this.withAdminLock(fn)
+  }
+
+  async hasActiveAdmin(): Promise<boolean> {
+    const result = await this.db.execute(sql`SELECT 1 FROM users WHERE role = 'admin' AND NOT disabled LIMIT 1`)
+    return result.rows.length > 0
+  }
+
+  async createFirstAdmin(user: DirectoryUser): Promise<DirectoryUser | null> {
+    return this.withAdminLock(async tx => {
+      if (await tx.hasActiveAdmin()) return null
+      const [row] = await tx.db.insert(usersTable).values(userRow(user)).onConflictDoUpdate({
+        target: usersTable.id,
+        set: { role: "admin", disabled: false },
+      }).returning().catch((error: { code?: string }) => {
+        if (error.code === "23505") throw new DirectoryConflict(DUPLICATE_EMAIL)
+        throw error
+      })
+      return mapUser(row)
+    })
+  }
+
+  async updateUser(id: string, patch: UserPatch): Promise<DirectoryUser | null> {
+    const { revokeSessions, addGrantId, lastSignInAt, ...fields } = patch
+    return this.withAdminLock(async tx => {
+      const removesAdmin = (patch.role !== undefined && patch.role !== "admin") || patch.disabled === true
+      const wasActiveAdmin = removesAdmin && isActiveAdmin(await tx.getUser(id))
+      const [row] = await tx.db.update(usersTable).set({
+        ...fields,
+        ...(lastSignInAt !== undefined ? { lastSignInAt: lastSignInAt ? new Date(lastSignInAt) : null } : {}),
+        ...(revokeSessions ? { sessionEpoch: sql`${usersTable.sessionEpoch} + 1` } : {}),
+        ...(addGrantId ? { grantIds: sql`array_append(array_remove(${usersTable.grantIds}, ${addGrantId}), ${addGrantId})` } : {}),
+      }).where(eq(usersTable.id, id)).returning().catch((error: { code?: string }) => {
+        if (error.code === "23505") throw new DirectoryConflict(DUPLICATE_EMAIL)
+        throw error
+      })
+      if (!row) return null
+      if (wasActiveAdmin && !(await tx.hasActiveAdmin())) throw new DirectoryConflict(LAST_ADMIN)
+      return mapUser(row)
+    })
+  }
+
+  async deleteUser(id: string): Promise<boolean> {
+    return this.withAdminLock(async tx => {
+      const removed = await tx.db.delete(usersTable).where(eq(usersTable.id, id)).returning()
+      if (isActiveAdmin(removed[0] ?? null) && !(await tx.hasActiveAdmin())) {
+        throw new DirectoryConflict(LAST_ADMIN)
+      }
+      return removed.length > 0
+    })
+  }
+
+  async getSetting(key: string): Promise<StoredSetting | null> {
+    const [row] = await this.db.select().from(appSettingsTable).where(eq(appSettingsTable.key, key))
+    return row ? { value: row.value, updatedAt: toIso(row.updatedAt) } : null
+  }
+
+  async putSetting(key: string, value: Record<string, unknown> | null): Promise<void> {
+    if (!value) {
+      await this.db.delete(appSettingsTable).where(eq(appSettingsTable.key, key))
+      return
+    }
+    await this.db.insert(appSettingsTable).values({ key, value })
+      .onConflictDoUpdate({ target: appSettingsTable.key, set: { value, updatedAt: new Date() } })
+  }
+}
+
+export class MemoryStore implements Store {
+  private grants = new Map<string, string>()
+  private grantUpdates = new Map<string, Promise<void>>()
+
+  async getGatewayGrant(userId: string): Promise<string | null> {
+    return this.grants.get(userId) ?? null
+  }
+
+  async updateGatewayGrant(userId: string, update: GrantUpdate): Promise<void> {
+    const previous = this.grantUpdates.get(userId) ?? Promise.resolve()
+    const pending = previous.catch(() => {}).then(async () => {
+      const next = await update(this.grants.get(userId) ?? null, this)
+      if (next === null) this.grants.delete(userId)
+      else this.grants.set(userId, next)
+    })
+    this.grantUpdates.set(userId, pending)
+    try {
+      await pending
+    } finally {
+      if (this.grantUpdates.get(userId) === pending) this.grantUpdates.delete(userId)
+    }
+  }
+
+  private admissions: Promise<void> = Promise.resolve()
+
+  withTaskLock<T>(_botId: string | null, _automationId: string | null, fn: (store: Store) => Promise<T>): Promise<T> {
+    const result = this.admissions.then(() => fn(this))
+    this.admissions = result.then(() => {}, () => {})
+    return result
+  }
+
+  async findTask(key: string) {
+    return [...this.sessions.values()].find(s => s.taskKey === key) ?? null
+  }
+
+  async countTasks(scope: { botId: string } | { automationId: string }) {
+    return [...this.runs.values()].filter(run => {
+      const session = this.sessions.get(run.sessionId)
+      if (!session || run.finishedAt || run.operationKey !== session.taskKey) return false
+      return "botId" in scope ? session.botId === scope.botId : session.automationId === scope.automationId
+    }).length
+  }
+
+  async noteAutomationRun(id: string) {
+    const auto = this.automations.get(id)
+    if (auto) auto.lastRunAt = new Date().toISOString()
+  }
+
+  private sessions = new Map<string, Session>()
+  private runs = new Map<string, Run>()
+  private events = new Map<string, SessionEvent[]>()
+  private approvals = new Map<string, Approval>()
+  private bots = new Map<string, Bot>()
+  private automations = new Map<string, Automation>()
+  private connections = new Map<string, Connection>()
+  private webhooks = new Set<string>()
+
+  async init(): Promise<void> {}
+  async close(): Promise<void> {}
+
+  async createSession(s: Session): Promise<Session> {
+    if (s.isBotChat) {
+      const chat = [...this.sessions.values()].find(row => row.isBotChat && row.userId === s.userId && row.botId === s.botId)
+      if (chat) {
+        chat.title = s.title
+        return { ...chat }
+      }
+    }
+    this.sessions.set(s.id, { ...s })
+    this.events.set(s.id, [])
+    return { ...s }
+  }
+  async getSession(id: string): Promise<Session | null> {
+    const s = this.sessions.get(id)
+    return s ? { ...s } : null
+  }
+  async listSessions(userId?: string): Promise<Session[]> {
+    return [...this.sessions.values()]
+      .filter((s) => !userId || s.userId === userId)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+  }
+  async updateSession(id: string, patch: Partial<Session>): Promise<Session | null> {
+    const existing = this.sessions.get(id)
+    if (!existing) return null
+    const next: Session = { ...existing, ...patch, updatedAt: new Date().toISOString() }
+    this.sessions.set(id, next)
+    return { ...next }
+  }
+  async deleteSession(id: string): Promise<boolean> {
+    this.events.delete(id)
+    return this.sessions.delete(id)
+  }
+  async incrementWriterEpoch(id: string): Promise<number> {
+    const existing = this.sessions.get(id)
+    if (!existing) throw new Error(`Session ${id} not found`)
+    existing.writerEpoch += 1
+    existing.updatedAt = new Date().toISOString()
+    return existing.writerEpoch
+  }
+
+  async createRun(r: Run): Promise<Run> {
+    this.runs.set(r.id, { ...r })
+    return { ...r }
+  }
+  async getRun(id: string): Promise<Run | null> {
+    const r = this.runs.get(id)
+    return r ? { ...r } : null
+  }
+  async findRunByOperationKey(sessionId: string, operationKey: string): Promise<Run | null> {
+    for (const r of this.runs.values()) {
+      if (r.sessionId === sessionId && r.operationKey === operationKey) return { ...r }
+    }
+    return null
+  }
+  async listRuns(sessionId: string): Promise<Run[]> {
+    return [...this.runs.values()]
+      .filter((r) => r.sessionId === sessionId)
+      .sort((a, b) => b.startedAt.localeCompare(a.startedAt))
+  }
+  async updateRun(id: string, patch: Partial<Run>): Promise<Run | null> {
+    const existing = this.runs.get(id)
+    if (!existing) return null
+    const next: Run = { ...existing, ...patch }
+    this.runs.set(id, next)
+    return { ...next }
+  }
+
+  async appendEvent(
+    sessionId: string,
+    runId: string | null,
+    kind: SessionEventKind,
+    payload: Record<string, unknown>,
+  ): Promise<SessionEvent> {
+    const session = this.sessions.get(sessionId)
+    if (!session) throw new Error(`Session ${sessionId} not found`)
+    session.latestEventSeq += 1
+    session.lastActiveAt = new Date().toISOString()
+    session.updatedAt = session.lastActiveAt
+    const evt: SessionEvent = {
+      id: `evt-${randomUUID()}`,
+      sessionId,
+      runId,
+      seq: session.latestEventSeq,
+      kind,
+      payload,
+      createdAt: session.lastActiveAt,
+    }
+    const list = this.events.get(sessionId) ?? []
+    list.push(evt)
+    this.events.set(sessionId, list)
+    return evt
+  }
+  async listEvents(sessionId: string, afterSeq = 0): Promise<SessionEvent[]> {
+    return (this.events.get(sessionId) ?? []).filter((e) => e.seq > afterSeq)
+  }
+
+  async createApproval(a: Approval): Promise<Approval> {
+    const session = this.sessions.get(a.sessionId)
+    const run = this.runs.get(a.runId)
+    if (session) {
+      session.status = "waiting_approval"
+      session.updatedAt = new Date().toISOString()
+    }
+    if (run) run.status = "waiting_approval"
+    this.approvals.set(a.id, { ...a })
+    return { ...a }
+  }
+  async getApproval(id: string): Promise<Approval | null> {
+    return this.approvals.get(id) ?? null
+  }
+  async listApprovals(sessionId?: string): Promise<Approval[]> {
+    return [...this.approvals.values()].filter((a) => !sessionId || a.sessionId === sessionId)
+  }
+  async changeApproval(expected: Approval, target: Session, decision: ApprovalDecision): Promise<Approval | null> {
+    const approval = this.approvals.get(expected.id)
+    const run = this.runs.get(expected.runId)
+    const session = this.sessions.get(target.id)
+    if (!approval || !run || !session || !canChangeApproval(expected, target, approval, run, session)) return null
+    const next = { ...approval, ...decision }
+    this.approvals.set(expected.id, next)
+    const pending = [...this.approvals.values()].some((a) => a.runId === run.id && a.status === "pending")
+    run.status = pending ? "waiting_approval" : "running"
+    session.status = run.status
+    session.updatedAt = new Date().toISOString()
+    return next
+  }
+
+  async upsertBot(b: Bot): Promise<Bot> {
+    this.bots.set(b.id, { ...b })
+    return { ...b }
+  }
+  async listBots(): Promise<Bot[]> {
+    return [...this.bots.values()]
+  }
+  async getBot(id: string): Promise<Bot | null> {
+    return this.bots.get(id) ?? null
+  }
+  async deleteBot(id: string): Promise<boolean> {
+    return this.bots.delete(id)
+  }
+
+  async upsertAutomation(a: Automation, expectedRevision?: string): Promise<Automation | null> {
+    const current = this.automations.get(a.id)
+    if (expectedRevision && current?.updatedAt !== expectedRevision) return null
+    const saved = { ...a, lastRunAt: current?.lastRunAt ?? a.lastRunAt }
+    this.automations.set(a.id, saved)
+    return { ...saved }
+  }
+  async listAutomations(): Promise<Automation[]> {
+    return [...this.automations.values()]
+  }
+  async getAutomation(id: string): Promise<Automation | null> {
+    return this.automations.get(id) ?? null
+  }
+  async deleteAutomation(id: string): Promise<boolean> {
+    return this.automations.delete(id)
+  }
+
+  async upsertConnection(c: Connection): Promise<Connection> {
+    this.connections.set(c.id, { ...c })
+    return { ...c }
+  }
+  async listConnections(ownerId?: string): Promise<Connection[]> {
+    return [...this.connections.values()].filter((c) => !ownerId || c.ownerId === ownerId)
+  }
+  async deleteConnection(id: string): Promise<boolean> {
+    return this.connections.delete(id)
+  }
+  async recordWebhookDelivery(deliveryId: string): Promise<boolean> {
+    if (this.webhooks.has(deliveryId)) return false
+    this.webhooks.add(deliveryId)
+    return true
+  }
+
+  private users = new Map<string, DirectoryUser>()
+  private settings = new Map<string, StoredSetting>()
+
+  async getUser(id: string): Promise<DirectoryUser | null> {
+    const user = this.users.get(id)
+    return user ? { ...user } : null
+  }
+
+  async findUserByGrant(grantId: string): Promise<DirectoryUser | null> {
+    const user = [...this.users.values()].find(u => u.grantIds.includes(grantId))
+    return user ? { ...user } : null
+  }
+
+  async findSignInAccount(email: string): Promise<DirectoryUser | null> {
+    const user = [...this.users.values()].find(u => u.passwordHash && u.email.toLowerCase() === email.toLowerCase())
+    return user ? { ...user } : null
+  }
+
+  async listUsers(): Promise<DirectoryUser[]> {
+    return [...this.users.values()]
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
+      .map(user => ({ ...user }))
+  }
+
+  async ensureUser(user: DirectoryUser): Promise<DirectoryUser> {
+    if (!this.users.has(user.id)) this.users.set(user.id, { ...user })
+    return { ...this.users.get(user.id)! }
+  }
+
+  private assertUniqueEmail(user: DirectoryUser) {
+    if (user.passwordHash && [...this.users.values()].some(u =>
+      u.id !== user.id && u.passwordHash && u.email.toLowerCase() === user.email.toLowerCase())) {
+      throw new DirectoryConflict(DUPLICATE_EMAIL)
+    }
+  }
+
+  async createUser(user: DirectoryUser): Promise<DirectoryUser> {
+    this.assertUniqueEmail(user)
+    this.users.set(user.id, { ...user })
+    return { ...user }
+  }
+
+  async hasActiveAdmin(): Promise<boolean> {
+    return [...this.users.values()].some(u => u.role === "admin" && !u.disabled)
+  }
+
+  async createFirstAdmin(user: DirectoryUser): Promise<DirectoryUser | null> {
+    if (await this.hasActiveAdmin()) return null
+    const existing = this.users.get(user.id)
+    if (existing) return this.updateUser(user.id, { role: "admin", disabled: false })
+    return this.createUser(user)
+  }
+
+  async updateUser(id: string, patch: UserPatch): Promise<DirectoryUser | null> {
+    const current = this.users.get(id)
+    if (!current) return null
+    const { revokeSessions, addGrantId, ...fields } = patch
+    const next = {
+      ...current,
+      ...fields,
+      sessionEpoch: current.sessionEpoch + (revokeSessions ? 1 : 0),
+      grantIds: addGrantId ? [...current.grantIds.filter(id => id !== addGrantId), addGrantId] : current.grantIds,
+    }
+    this.assertUniqueEmail(next)
+    this.users.set(id, next)
+    if (isActiveAdmin(current) && !(await this.hasActiveAdmin())) {
+      this.users.set(id, current)
+      throw new DirectoryConflict(LAST_ADMIN)
+    }
+    return { ...next }
+  }
+
+  async deleteUser(id: string): Promise<boolean> {
+    const current = this.users.get(id)
+    if (!current) return false
+    const othersActive = [...this.users.values()].some(u => u.id !== id && isActiveAdmin(u))
+    if (isActiveAdmin(current) && !othersActive) throw new DirectoryConflict(LAST_ADMIN)
+    return this.users.delete(id)
+  }
+
+  async getSetting(key: string): Promise<StoredSetting | null> {
+    const setting = this.settings.get(key)
+    return setting ? { value: structuredClone(setting.value), updatedAt: setting.updatedAt } : null
+  }
+
+  async withDirectoryLock<T>(fn: (store: Store) => Promise<T>): Promise<T> {
+    return fn(this)
+  }
+
+  async putSetting(key: string, value: Record<string, unknown> | null): Promise<void> {
+    if (value) this.settings.set(key, { value: structuredClone(value), updatedAt: new Date().toISOString() })
+    else this.settings.delete(key)
+  }
+}
+
+function mapSession(r: typeof sessionsTable.$inferSelect): Session {
+  return {
+    ...r,
+    runtimeProfile: r.runtimeProfile as Session["runtimeProfile"],
+    status: r.status as Session["status"],
+    lastActiveAt: toIso(r.lastActiveAt),
+    createdAt: toIso(r.createdAt),
+    updatedAt: toIso(r.updatedAt),
+  }
+}
+
+function mapRun(r: typeof runsTable.$inferSelect): Run {
+  return {
+    ...r,
+    status: r.status as Run["status"],
+    startedAt: toIso(r.startedAt),
+    finishedAt: r.finishedAt ? toIso(r.finishedAt) : null,
+  }
+}
+
+function mapApproval(r: typeof approvalsTable.$inferSelect): Approval {
+  return {
+    ...r,
+    status: r.status as Approval["status"],
+    decidedAt: r.decidedAt ? toIso(r.decidedAt) : null,
+    createdAt: toIso(r.createdAt),
+  }
+}
+
+function mapAutomation(r: typeof automationsTable.$inferSelect): Automation {
+  return {
+    ...r,
+    triggerType: r.triggerType as Automation["triggerType"],
+    webhookProvider: r.webhookProvider as Automation["webhookProvider"],
+    lastRunAt: r.lastRunAt ? toIso(r.lastRunAt) : null,
+    createdAt: toIso(r.createdAt),
+    updatedAt: toIso(r.updatedAt),
+  }
+}
+
+function mapUser(r: typeof usersTable.$inferSelect): DirectoryUser {
+  return {
+    ...r,
+    createdAt: toIso(r.createdAt),
+    lastSignInAt: r.lastSignInAt ? toIso(r.lastSignInAt) : null,
+  }
+}
+
+function userRow(user: DirectoryUser): typeof usersTable.$inferInsert {
+  return {
+    ...user,
+    createdAt: new Date(user.createdAt),
+    lastSignInAt: user.lastSignInAt ? new Date(user.lastSignInAt) : null,
+  }
+}

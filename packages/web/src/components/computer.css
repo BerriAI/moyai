@@ -1,0 +1,54 @@
+@media (min-width: 1001px) {
+  .workspace:not(.computer-expanded):has(.computer-panel) { grid-template-columns: minmax(345px, 38%) minmax(0, 1fr); }
+}
+
+.computer-panel {
+  min-width: 0;
+  overflow: auto;
+  color: var(--ui-foreground);
+  background: var(--background);
+  border-left: 1px solid var(--ui-border);
+  font-size: 12px;
+}
+
+.computer-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--ui-border);
+}
+
+.computer-toolbar > span { margin-right: auto; font-weight: 500; }
+.computer-panel .desktop-stage { background: var(--ui-subtle); }
+.computer-panel .desktop-stage + .computer-toolbar { border-top: 1px solid var(--ui-border); border-bottom: 0; }
+.computer-panel .desktop-stream canvas { outline: none; }
+.computer-request { padding: 14px 16px; border-bottom: 1px solid var(--ui-border); line-height: 1.55; }
+.computer-request strong { font-size: 14px; font-weight: 550; }
+.computer-request p { margin-top: 4px; overflow-wrap: anywhere; }
+.computer-request > div { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.computer-error { color: var(--ui-danger); margin: 10px 16px; }
+.capture-dot { color: var(--ui-danger); fill: currentColor; }
+.computer-captures { padding: 12px; border-top: 1px solid var(--ui-border); }
+.computer-captures > div { display: flex; gap: 6px; overflow-x: auto; padding: 8px 0 2px; }
+.computer-captures dialog {
+  margin: auto;
+  color: inherit;
+  background: var(--background);
+  border: 1px solid var(--ui-border);
+  border-radius: 12px;
+  max-width: 94vw;
+}
+.computer-captures dialog::backdrop { background: rgb(0 0 0 / 55%); }
+.computer-captures :is(img, video) { max-height: 78dvh; max-width: 92vw; }
+@media (max-width: 1000px) {
+  .computer-panel { border: 0; }
+  .workspace:has(.computer-panel) .chat, .computer-panel .computer-expand { display: none; }
+  .computer-panel button { min-height: 40px; min-width: 40px; }
+}
+
+.computer-keyboard-toggle { display: none; }
+@media (pointer: coarse) {
+  .computer-keyboard-toggle { display: inline-flex; position: absolute; right: 10px; bottom: 10px; }
+}

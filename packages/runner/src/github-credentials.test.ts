@@ -1,0 +1,207 @@
+import assert from "node:assert/strict"
+import { describe, it } from "node:test"
+import { execFileSync } from "node:child_process"
+import { access, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { delimiter, join } from "node:path"
+import { DEFAULT_HARNESSES, RunnerTurnRequestSchema, type RunnerStreamEvent } from "@moyai/shared"
+import { AcpBridge } from "./acp-bridge.js"
+import { withGitHubCredentialFile, withGitHubCredentials } from "./github-credentials.js"
+import { createWorkspaceBundle, extractWorkspaceBundle } from "./workspace.js"
+
+const token = "github-installation-test-token-not-a-secret"
+const isolatedEnv: NodeJS.ProcessEnv = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" }
+delete isolatedEnv.GIT_CONFIG_COUNT
+
+describe("GitHub credentials for a harness turn", () => {
+  it("provides credentials only for HTTPS github.com and preserves unrelated Git configuration", () => {
+    const baseEnv = { ...isolatedEnv, GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.autocrlf", GIT_CONFIG_VALUE_0: "false" }
+    const env = withGitHubCredentials(baseEnv, { GITHUB_TOKEN: token })
+    const result = execFileSync("git", ["credential", "fill"], { env, input: "protocol=https\nhost=github.com\n\n", encoding: "utf8" })
+    assert.match(result, /username=x-access-token/)
+    assert.ok(result.includes(`password=${token}`))
+    assert.equal(execFileSync("git", ["config", "--get", "core.autocrlf"], { env, encoding: "utf8" }).trim(), "false")
+    for (const context of ["protocol=https\nhost=example.com\n\n", "protocol=http\nhost=github.com\n\n", "protocol=https\nhost=github.com.example.com\n\n"]) {
+      assert.throws(() => execFileSync("git", ["credential", "fill"], { env, input: context, stdio: ["pipe", "pipe", "pipe"] }))
+    }
+    assert.equal(baseEnv.GIT_CONFIG_COUNT, "1")
+    assert.ok(!Object.keys(env).filter((key) => key.startsWith("GIT_CONFIG_VALUE_")).some((key) => env[key]?.includes(token)))
+  })
+
+  it("clears inherited tokens when the next turn has no installation credential", () => {
+    const inherited = { ...isolatedEnv, GH_TOKEN: "stale", GITHUB_TOKEN: "stale" }
+    const env = withGitHubCredentials(inherited, { GH_TOKEN: "", GITHUB_TOKEN: "" })
+    assert.equal(env.GH_TOKEN, undefined)
+    assert.equal(env.GITHUB_TOKEN, undefined)
+    assert.equal(inherited.GITHUB_TOKEN, "stale")
+    assert.equal(withGitHubCredentials(inherited, { GH_TOKEN: token }).GITHUB_TOKEN, token)
+  })
+
+  it("matches scoped credentials by GitHub repository and refuses unapproved repositories", async () => {
+    const otherToken = `${token}-other`
+    const turnEnv = {
+      MOYAI_GITHUB_REPO_TOKENS: JSON.stringify({ "approved/first": token, "other-approved/second": otherToken }),
+    }
+    await withGitHubCredentialFile(turnEnv, file => {
+      const env = withGitHubCredentials(isolatedEnv, turnEnv, file)
+      const fill = (path: string) => execFileSync("git", ["credential", "fill"], {
+        env, input: `protocol=https\nhost=github.com\npath=${path}\n\n`, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"],
+      })
+      assert.equal(env.GH_TOKEN, undefined)
+      assert.match(fill("Approved/First.git"), new RegExp(`password=${token}\\n`))
+      assert.match(fill("other-approved/second"), new RegExp(`password=${otherToken}\\n`))
+      assert.throws(() => fill("unapproved/first.git"))
+      assert.throws(() => fill("approved/unshared.git"))
+      return Promise.resolve()
+    })
+  })
+
+  it("keeps large grants out of the child environment and removes the private credential file", async () => {
+    const turnEnv = { MOYAI_GITHUB_REPO_TOKENS: JSON.stringify(Object.fromEntries(
+      Array.from({ length: 4000 }, (_, i) => [`approved/repository-${i}`, `${token}-${Math.floor(i / 500)}`]),
+    )) }
+    assert.ok(Buffer.byteLength(turnEnv.MOYAI_GITHUB_REPO_TOKENS) > 128 * 1024)
+    let credentialFile: string | undefined
+    await withGitHubCredentialFile(turnEnv, async file => {
+      assert.ok(file)
+      credentialFile = file
+      assert.equal((await stat(file)).mode & 0o777, 0o600)
+      const env = withGitHubCredentials({ ...isolatedEnv, ...turnEnv }, turnEnv, file)
+      assert.equal(env.MOYAI_GITHUB_REPO_TOKENS, undefined)
+      const result = execFileSync("git", ["credential", "fill"], {
+        env, input: "protocol=https\nhost=github.com\npath=approved/repository-3999.git\n\n", encoding: "utf8",
+      })
+      assert.ok(result.includes(`password=${token}-7\n`))
+    })
+    await assert.rejects(access(credentialFile!), { code: "ENOENT" })
+  })
+
+  it("refreshes ephemeral Git authentication in the actual ACP harness on native session resume", async () => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-github-acp-"))
+    const originalPath = process.env.PATH
+    try {
+      await writeFile(join(root, "moyai-custom-acp"), `#!${process.execPath}
+const { createInterface } = require("node:readline")
+const { execFileSync } = require("node:child_process")
+const send = (payload) => process.stdout.write(JSON.stringify(payload) + "\\n")
+let authenticated = false
+let selectedModel = null
+let promptRequestId = null
+const finish = (id) => {
+  send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "native-test", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Git authentication is available." } } } })
+  send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } })
+}
+createInterface({ input: process.stdin }).on("line", (line) => {
+  const request = JSON.parse(line)
+  if (request.id === "permission-probe" && request.result) {
+    if (process.env.MOYAI_RUN_ID === "persistent-only" && request.result.outcome.outcome === "cancelled") finish(promptRequestId)
+    else if (request.result.outcome.optionId !== "once-option") send({ jsonrpc: "2.0", id: promptRequestId, error: { message: "Permission was broader than one-time approval" } })
+    else finish(promptRequestId)
+  }
+  else if (request.method === "initialize") send({ jsonrpc: "2.0", id: request.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true }, authMethods: [{ id: "openai-api-key", name: "API key" }] } })
+  else if (request.method === "authenticate") {
+    authenticated = request.params.methodId === "openai-api-key" && process.env.OPENAI_API_KEY === "test-gateway-key" && process.env.CODEX_API_KEY === process.env.OPENAI_API_KEY
+    send({ jsonrpc: "2.0", id: request.id, result: {} })
+  }
+  else if (request.method === "session/new") send({ jsonrpc: "2.0", id: request.id, result: { sessionId: "native-test" } })
+  else if (request.method === "session/load") {
+    if (process.env.MOYAI_RUN_ID === "exit-on-load") return process.exit(1)
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "native-test", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Prior replay must not stream." } } } })
+    send({ jsonrpc: "2.0", id: request.id, result: {} })
+  }
+  else if (request.method === "session/set_model") {
+    if (process.env.MOYAI_RUN_ID === "exit-on-model") return process.exit(1)
+    selectedModel = request.params.modelId
+    send({ jsonrpc: "2.0", id: request.id, result: {} })
+  }
+  else if (request.method === "session/prompt") {
+    try {
+      if (!authenticated || selectedModel !== process.env.MOYAI_MODEL_ID || selectedModel !== process.env.OPENAI_MODEL || selectedModel !== process.env.ANTHROPIC_MODEL) throw new Error("Missing ACP authentication or model selection")
+      const credentials = execFileSync("git", ["credential", "fill"], { input: "protocol=https\\nhost=github.com\\n\\n", encoding: "utf8" })
+      if (!process.env.GITHUB_TOKEN || process.env.GH_TOKEN !== process.env.GITHUB_TOKEN || !credentials.includes("password=" + process.env.GITHUB_TOKEN)) throw new Error("Missing GitHub credential")
+      if (process.env.MOYAI_RUN_ID === "run-github-resume" && !process.env.GITHUB_TOKEN.endsWith("-refreshed")) throw new Error("Stale GitHub credential")
+      if (["persistent-only", "permission-once"].includes(process.env.MOYAI_RUN_ID)) {
+        promptRequestId = request.id
+        const options = [{ optionId: "always-option", name: "Always", kind: "allow_always" }]
+        if (process.env.MOYAI_RUN_ID === "permission-once") options.push({ optionId: "once-option", name: "Once", kind: "allow_once" })
+        send({ jsonrpc: "2.0", id: "permission-probe", method: "session/request_permission", params: { sessionId: "native-test", toolCall: { toolCallId: "clone-1", title: "Clone repository" }, options } })
+      } else finish(request.id)
+    } catch { send({ jsonrpc: "2.0", id: request.id, error: { message: "Harness Git authentication failed" } }) }
+  }
+})
+`, { mode: 0o700 })
+      process.env.PATH = `${root}${delimiter}${originalPath || ""}`
+      const request = RunnerTurnRequestSchema.parse({
+        sessionId: "session-github", runId: "run-github", writerEpoch: 1, prompt: "Use an approved repository.",
+        harness: DEFAULT_HARNESSES.find((item) => item.id === "custom"), modelId: "test-model",
+        gatewayBaseUrl: "https://gateway.example/v1", gatewayApiKey: "test-gateway-key",
+        attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session-github", "x-moyai-run-id": "run-github", "x-moyai-harness-id": "custom" },
+        env: { GITHUB_TOKEN: token, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
+      })
+      const events: RunnerStreamEvent[] = []
+      await new AcpBridge().runTurn(request, root, new AbortController().signal, (event) => events.push(event))
+      assert.ok(events.some((event) => event.type === "complete" && event.text === "Git authentication is available."))
+      assert.ok(!JSON.stringify(events).includes(token))
+      const resumedEvents: RunnerStreamEvent[] = []
+      await new AcpBridge().runTurn({ ...request, runId: "run-github-resume", modelId: "resumed-model", nativeSessionId: "native-test", env: { ...request.env, GITHUB_TOKEN: `${token}-refreshed` } }, root, new AbortController().signal, (event) => resumedEvents.push(event))
+      assert.ok(resumedEvents.some((event) => event.type === "complete" && event.text === "Git authentication is available."))
+      assert.ok(!resumedEvents.some((event) => event.type === "native_session"), "resuming loads the existing native session")
+      assert.ok(!JSON.stringify(resumedEvents).includes(token))
+      assert.ok(!JSON.stringify(resumedEvents).includes("Prior replay"))
+
+      const permissionBridge = new AcpBridge()
+      let approvals = 0
+      await permissionBridge.runTurn({ ...request, runId: "permission-once" }, root, new AbortController().signal, (event) => {
+        if (event.type === "approval_request") {
+          approvals++
+          queueMicrotask(() => permissionBridge.resolveApproval(event.approvalId, true))
+        }
+      })
+      assert.equal(approvals, 1)
+      await permissionBridge.runTurn({ ...request, runId: "persistent-only" }, root, new AbortController().signal, event => {
+        if (event.type === "approval_request") {
+          approvals++
+          permissionBridge.resolveApproval(event.approvalId, true)
+        }
+      })
+      assert.equal(approvals, 1, "a persistent-only grant cannot be presented as one-time consent")
+
+      for (const runId of ["exit-on-load", "exit-on-model"]) {
+        let timer: NodeJS.Timeout | undefined
+        try {
+          await assert.rejects(Promise.race([
+            new AcpBridge().runTurn({ ...request, runId, nativeSessionId: "native-test" }, root, new AbortController().signal, () => {}),
+            new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Adapter exit handling timed out")), 2000) }),
+          ]), /is not running/)
+        } finally { clearTimeout(timer) }
+      }
+    } finally {
+      if (originalPath === undefined) delete process.env.PATH
+      else process.env.PATH = originalPath
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it("keeps credentials out of repository config, credential stores, and checkpoints", async () => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-github-auth-"))
+    const restored = await mkdtemp(join(tmpdir(), "moyai-github-restored-"))
+    try {
+      const credentialPath = join(root, "stored-credentials")
+      const env = withGitHubCredentials({ ...isolatedEnv, GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "credential.helper", GIT_CONFIG_VALUE_0: `store --file=${credentialPath}` }, { GITHUB_TOKEN: token })
+      execFileSync("git", ["init", "--quiet", root], { env })
+      execFileSync("git", ["-C", root, "remote", "add", "origin", "https://github.com/example/repository.git"], { env })
+      execFileSync("git", ["credential", "approve"], { env, input: `protocol=https\nhost=github.com\nusername=x-access-token\npassword=${token}\n\n` })
+      await assert.rejects(access(credentialPath))
+      const gitConfig = await readFile(join(root, ".git", "config"), "utf8")
+      assert.ok(!gitConfig.includes(token))
+      assert.match(gitConfig, /url = https:\/\/github.com\/example\/repository.git/)
+      const checkpoint = await createWorkspaceBundle(root)
+      await extractWorkspaceBundle(restored, checkpoint)
+      assert.equal(await readFile(join(restored, ".git", "config"), "utf8"), gitConfig)
+      await assert.rejects(access(join(restored, "stored-credentials")))
+    } finally {
+      await rm(root, { recursive: true, force: true })
+      await rm(restored, { recursive: true, force: true })
+    }
+  })
+})

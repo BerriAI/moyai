@@ -1,0 +1,617 @@
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
+import { WebClient } from "@slack/web-api"
+import { slackBotScopes, type SlackStatus } from "@moyai/shared"
+import { slackifyMarkdown } from "slackify-markdown"
+import type { AuthUser } from "../auth/auth.js"
+import type { AppConfig } from "../config.js"
+import type { Store } from "../db/store.js"
+import { assertWorkspaceEncryptionSecret, invalidProfileLink, SecretBox, WorkspaceError, WorkspaceMessages, type PendingReply, type WorkspaceContext, type WorkspaceProgress, type WorkspaceSessions, type SenderLogin } from "../workspace/messages.js"
+
+const settingsKey = "slack:workspace"
+const oauthStateKey = "slack:oauth-state"
+const oauthStateTtlMs = 10 * 60_000
+const refreshBufferMs = 5 * 60_000
+const profileLinkTtlMs = 5 * 60_000
+const statusRefreshMs = 60_000
+const statusLeaseMs = 2 * statusRefreshMs
+const progressText: Record<WorkspaceProgress, string> = {
+  queued: "is getting ready…",
+  starting: "is opening the workspace…",
+  running: "is working…",
+  tool: "is using tools…",
+}
+const statusPriority = [progressText.tool, progressText.running, progressText.starting, progressText.queued]
+
+export interface SlackAppCredentials {
+  clientId: string
+  clientSecret: string
+  signingSecret: string
+}
+
+export interface SlackOAuthToken {
+  botToken: string
+  refreshToken?: string
+  expiresIn?: number
+}
+
+export interface SlackBotIdentity {
+  workspaceId: string
+  workspace: string
+  botUserId: string
+  bot: string
+}
+
+export interface SlackSettings extends SlackAppCredentials {
+  installation: string
+  revision: string
+  botToken?: string
+  refreshToken?: string
+  tokenExpiresAt?: number
+  workspaceId?: string
+  botUserId?: string
+  workspace?: string
+  bot?: string
+}
+
+interface OAuthStatePayload {
+  nonce: string
+  userId: string
+  revision: string
+  expiresAt: number
+}
+
+interface SlackProfileLink {
+  installation: string
+  workspaceId: string
+  slackUserId: string
+  nonce: string
+  expiresAt: number
+}
+
+export interface SlackOAuthExchangeParams {
+  clientId: string
+  clientSecret: string
+  code: string
+  redirectUri: string
+}
+
+export interface SlackOAuthRefreshParams {
+  clientId: string
+  clientSecret: string
+  refreshToken: string
+}
+
+function trimTrailingSlashes(value: string): string {
+  let end = value.length
+  while (end > 0 && value.charCodeAt(end - 1) === 47) end--
+  return value.slice(0, end)
+}
+
+function equalSecret(actual: string, expected: string): boolean {
+  const actualBytes = Buffer.from(actual)
+  const expectedBytes = Buffer.from(expected)
+  return actualBytes.length === expectedBytes.length && timingSafeEqual(actualBytes, expectedBytes)
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+}
+
+const slackClientOptions = { timeout: 10_000, retryConfig: { retries: 0 }, rejectRateLimitedCalls: true }
+
+async function exchangeOAuthCode({ clientId, clientSecret, code, redirectUri }: SlackOAuthExchangeParams): Promise<SlackOAuthToken> {
+  const response = await new WebClient(undefined, slackClientOptions).oauth.v2.access({
+    client_id: clientId,
+    client_secret: clientSecret,
+    code,
+    redirect_uri: redirectUri,
+  }).catch(() => null)
+  if (!response?.ok || typeof response.access_token !== "string" || !response.access_token) {
+    throw new WorkspaceError("Could not complete Slack OAuth. Check the Client ID, Client Secret, and redirect URL.")
+  }
+  return {
+    botToken: response.access_token,
+    ...(typeof response.refresh_token === "string" && response.refresh_token ? { refreshToken: response.refresh_token } : {}),
+    ...(typeof response.expires_in === "number" && response.expires_in > 0 ? { expiresIn: response.expires_in } : {}),
+  }
+}
+
+async function refreshOAuthToken({ clientId, clientSecret, refreshToken }: SlackOAuthRefreshParams): Promise<SlackOAuthToken> {
+  const response = await new WebClient(undefined, slackClientOptions).oauth.v2.access({
+    client_id: clientId,
+    client_secret: clientSecret,
+    grant_type: "refresh_token",
+    refresh_token: refreshToken,
+  }).catch(() => null)
+  if (!response?.ok || typeof response.access_token !== "string" || !response.access_token) {
+    throw new WorkspaceError("Could not refresh the Slack bot token. Reinstall the Slack app.", 502)
+  }
+  return {
+    botToken: response.access_token,
+    ...(typeof response.refresh_token === "string" && response.refresh_token ? { refreshToken: response.refresh_token } : {}),
+    ...(typeof response.expires_in === "number" && response.expires_in > 0 ? { expiresIn: response.expires_in } : {}),
+  }
+}
+
+async function testSlackToken(botToken: string): Promise<SlackBotIdentity> {
+  const client = new WebClient(botToken, slackClientOptions)
+  const bot = await client.auth.test().catch(() => null)
+  if (!bot?.bot_id || !bot.team_id || !bot.user_id) {
+    throw new WorkspaceError("Could not verify the Slack bot token returned by OAuth.")
+  }
+  const missing = slackBotScopes.filter(scope => !bot.response_metadata?.scopes?.includes(scope))
+  if (missing.length) throw new WorkspaceError(`Add ${missing.join(", ")} and reinstall the Slack app.`)
+  return {
+    workspaceId: bot.team_id,
+    workspace: bot.team || bot.team_id,
+    botUserId: bot.user_id,
+    bot: bot.user || bot.user_id,
+  }
+}
+
+function formatSlackReply(text: string) {
+  try {
+    return slackifyMarkdown(text).trimEnd() || text
+  } catch {
+    // An unparseable link must not prevent delivery of the reply.
+    return text
+  }
+}
+
+export async function deliverSlackReply(botToken: string, target: PendingReply, text: string) {
+  await new WebClient(botToken, { timeout: 10_000, retryConfig: { retries: 0 } }).chat.postMessage({
+    channel: target.channel,
+    ...(target.threadTs ? { thread_ts: target.threadTs } : {}),
+    text: formatSlackReply(text),
+  })
+}
+
+async function deliverEphemeralReply(botToken: string, target: PendingReply, text: string) {
+  await new WebClient(botToken, slackClientOptions).chat.postEphemeral({
+    channel: target.channel,
+    user: target.senderId,
+    ...(target.threadTs ? { thread_ts: target.threadTs } : {}),
+    text: formatSlackReply(text),
+  })
+}
+
+function stripBotMention(text: string, botUserId: string): string {
+  return text.replaceAll(`<@${botUserId}>`, "").trim()
+}
+
+async function setSlackThreadStatus(botToken: string, channel: string, threadTs: string, status: string) {
+  const client = new WebClient(botToken, { ...slackClientOptions, timeout: 3_000 })
+  await client.assistant.threads.setStatus({ channel_id: channel, thread_ts: threadTs, status })
+}
+
+type ThreadStatuses = Record<string, { status: string; expiresAt: number }>
+
+function activeStatuses(statuses: ThreadStatuses | null) {
+  const now = Date.now()
+  return Object.fromEntries(Object.entries(statuses ?? {}).filter(([, entry]) => entry.expiresAt > now))
+}
+
+function threadProgress(write: (status: string) => Promise<void>) {
+  let status: string | undefined
+  let closed = false
+  let pending: Promise<void> | undefined
+  let refresh: NodeJS.Timeout | undefined
+  const publish = () => {
+    if (status === undefined || pending) return
+    const send = async (value: string) => {
+      for (;;) {
+        await write(value).catch(() => {})
+        if (status === undefined || status === value) return
+        value = status
+      }
+    }
+    pending = send(status).finally(() => { pending = undefined })
+  }
+  return {
+    update(phase: WorkspaceProgress) {
+      const next = progressText[phase]
+      if (status === next || closed) return
+      status = next
+      refresh ??= setInterval(publish, statusRefreshMs).unref()
+      publish()
+    },
+    finish() {
+      closed = true
+      clearInterval(refresh)
+      if (status === undefined) return
+      status = ""
+      publish()
+      return pending
+    },
+  }
+}
+
+export class SlackWorkspace {
+  readonly messages: WorkspaceMessages
+  readonly eventsUrl: string
+  readonly redirectUrl: string
+  private readonly box: SecretBox
+  private readonly sessionSecret: string
+  private readonly publicUrl: string
+  private readonly providedApp?: SlackAppCredentials
+  private readonly abort = new AbortController()
+  private timer?: NodeJS.Timeout
+  private refreshing?: Promise<string>
+
+  constructor(
+    private readonly store: Store,
+    config: Pick<AppConfig, "sessionSecret" | "publicUrl" | "defaultModel" | "slackApp">,
+    sessions: WorkspaceSessions,
+    login?: SenderLogin,
+    private readonly verify = testSlackToken,
+    private readonly exchangeCode = exchangeOAuthCode,
+    private readonly refreshToken = refreshOAuthToken,
+    private readonly deliver = deliverSlackReply,
+    private readonly deliverEphemeral = deliverEphemeralReply,
+    private readonly setStatus = setSlackThreadStatus,
+    isActive?: (directoryId: string) => Promise<boolean>,
+  ) {
+    this.sessionSecret = config.sessionSecret
+    this.providedApp = config.slackApp
+    this.box = new SecretBox(config.sessionSecret)
+    this.publicUrl = trimTrailingSlashes(config.publicUrl)
+    this.eventsUrl = `${this.publicUrl}/hooks/slack/events`
+    this.redirectUrl = `${this.publicUrl}/api/admin/integrations/slack/oauth/callback`
+    this.messages = new WorkspaceMessages({ id: "slack", name: "Slack" }, store, config, sessions, login, isActive)
+  }
+
+  private decode(raw: string | null) {
+    const settings = this.box.open<SlackSettings>(settingsKey, raw)
+    if (raw && !settings) throw new WorkspaceError("Could not decrypt Slack settings. Check MOYAI_SESSION_SECRET.", 503)
+    return settings
+  }
+
+  async current() {
+    return this.decode(await this.store.getGatewayGrant(settingsKey))
+  }
+
+  async status(): Promise<SlackStatus> {
+    const settings = await this.current()
+    const credentials = settings ?? this.providedApp
+    const base = {
+      eventsUrl: this.eventsUrl, redirectUrl: this.redirectUrl,
+      clientId: credentials?.clientId,
+      clientSecretSet: Boolean(credentials?.clientSecret),
+      signingSecretSet: Boolean(credentials?.signingSecret),
+      deploymentCredentials: Boolean(this.providedApp && credentials
+        && credentials.clientId === this.providedApp.clientId
+        && credentials.clientSecret === this.providedApp.clientSecret
+        && credentials.signingSecret === this.providedApp.signingSecret),
+    }
+    if (!settings) return this.providedApp
+      ? { revision: null, ...base, state: "pending" }
+      : { revision: null, ...base, state: "disconnected" }
+    if (!settings.botToken) {
+      return { revision: settings.revision, ...base, state: "pending" }
+    }
+    return {
+      revision: settings.revision,
+      workspace: settings.workspace,
+      bot: settings.bot,
+      ...base,
+      state: "running",
+    }
+  }
+
+  async saveApp(revision: string | null, app: Pick<SlackAppCredentials, "clientId"> & Partial<Omit<SlackAppCredentials, "clientId">> | null): Promise<SlackStatus> {
+    if (app) assertWorkspaceEncryptionSecret(this.sessionSecret)
+    await this.store.updateGatewayGrant(settingsKey, async raw => {
+      const previous = this.decode(raw)
+      if ((previous?.revision ?? null) !== revision) {
+        throw new WorkspaceError("Slack settings changed. Refresh and try again.", 409)
+      }
+      if (!app) return null
+      if (previous && previous.clientId !== app.clientId) {
+        throw new WorkspaceError("Disconnect the current Slack app before connecting a different one.", 409)
+      }
+      const effective = previous ?? this.providedApp
+      const existing = effective?.clientId === app.clientId ? effective : undefined
+      const clientSecret = app.clientSecret || existing?.clientSecret
+      const signingSecret = app.signingSecret || existing?.signingSecret
+      if (!clientSecret || !signingSecret) {
+        throw new WorkspaceError("Enter the Client Secret and Signing Secret from your Slack app.")
+      }
+      const next: SlackSettings = {
+        ...previous,
+        clientId: app.clientId,
+        clientSecret,
+        signingSecret,
+        installation: previous?.installation ?? randomUUID(),
+        revision: randomUUID(),
+      }
+      return this.box.seal(settingsKey, next)
+    })
+    return this.status()
+  }
+
+  async startOAuth(userId: string): Promise<{ url: string; stateCookie: string }> {
+    let settings = await this.current()
+    if (!settings && this.providedApp) {
+      const credentials = this.providedApp
+      assertWorkspaceEncryptionSecret(this.sessionSecret)
+      await this.store.updateGatewayGrant(settingsKey, async raw => raw ?? this.box.seal(settingsKey, {
+        ...credentials, installation: randomUUID(), revision: randomUUID(),
+      }))
+      settings = await this.current()
+    }
+    if (!settings) throw new WorkspaceError("Save your Slack app credentials before installing to Slack.", 400)
+    const nonce = randomBytes(24).toString("hex")
+    const statePayload: OAuthStatePayload = {
+      nonce,
+      userId,
+      revision: settings.revision,
+      expiresAt: Date.now() + oauthStateTtlMs,
+    }
+    const url = new URL("https://slack.com/oauth/v2/authorize")
+    url.searchParams.set("client_id", settings.clientId)
+    url.searchParams.set("scope", slackBotScopes.join(","))
+    url.searchParams.set("redirect_uri", this.redirectUrl)
+    url.searchParams.set("state", nonce)
+    return { url: url.toString(), stateCookie: this.box.seal(oauthStateKey, statePayload) }
+  }
+
+  async completeOAuth(userId: string, code: string, state: string, stateCookie: string | undefined): Promise<SlackStatus> {
+    const parsedState = this.box.open<OAuthStatePayload>(oauthStateKey, stateCookie ?? null)
+    if (!parsedState || parsedState.expiresAt <= Date.now() || parsedState.userId !== userId || !equalSecret(parsedState.nonce, state)) {
+      throw new WorkspaceError("Slack OAuth state is invalid or expired. Start the install flow again.", 400)
+    }
+    const current = await this.current()
+    if (!current || current.revision !== parsedState.revision) {
+      throw new WorkspaceError("Slack settings changed during OAuth. Start the install flow again.", 409)
+    }
+    const token = await this.exchangeCode({
+      clientId: current.clientId,
+      clientSecret: current.clientSecret,
+      code,
+      redirectUri: this.redirectUrl,
+    })
+    const identity = await this.verify(token.botToken)
+    const tokenExpiresAt = token.expiresIn ? Date.now() + token.expiresIn * 1000 : undefined
+    await this.store.updateGatewayGrant(settingsKey, async raw => {
+      const previous = this.decode(raw)
+      if (!previous || previous.revision !== parsedState.revision) {
+        throw new WorkspaceError("Slack settings changed during OAuth. Start the install flow again.", 409)
+      }
+      if (previous.workspaceId && (previous.workspaceId !== identity.workspaceId || previous.botUserId !== identity.botUserId)) {
+        throw new WorkspaceError("Disconnect the current Slack bot before connecting a different one.", 409)
+      }
+      const next: SlackSettings = {
+        ...previous,
+        ...identity,
+        botToken: token.botToken,
+        refreshToken: token.refreshToken,
+        tokenExpiresAt,
+        revision: randomUUID(),
+      }
+      return this.box.seal(settingsKey, next)
+    })
+    void this.resumePending().catch(() => {})
+    return this.status()
+  }
+
+  async verifySignature(headers: Record<string, string | string[] | undefined>, rawBody: Buffer | undefined) {
+    if (!rawBody) return null
+    const timestamp = headers["x-slack-request-timestamp"]
+    const signature = headers["x-slack-signature"]
+    if (typeof timestamp !== "string" || !/^\d+$/.test(timestamp) || typeof signature !== "string" || !/^v0=[a-f0-9]{64}$/.test(signature)) {
+      return null
+    }
+    const seconds = Number(timestamp)
+    if (!Number.isSafeInteger(seconds) || Math.abs(Date.now() / 1000 - seconds) > 300) return null
+    const settings = await this.current()
+    const signingSecret = settings?.signingSecret ?? this.providedApp?.signingSecret
+    if (!signingSecret) return null
+    const expected = `v0=${createHmac("sha256", signingSecret).update(`v0:${timestamp}:`).update(rawBody).digest("hex")}`
+    return equalSecret(signature, expected) ? { settings } : null
+  }
+
+  private async activeBotToken(expectedInstallation: string): Promise<string | null> {
+    const settings = await this.current()
+    if (!settings?.botToken || settings.installation !== expectedInstallation) return null
+    if (!settings.refreshToken || !settings.tokenExpiresAt || Date.now() < settings.tokenExpiresAt - refreshBufferMs) {
+      return settings.botToken
+    }
+    if (!this.refreshing) {
+      this.refreshing = this.rotateBotToken(expectedInstallation).finally(() => {
+        this.refreshing = undefined
+      })
+    }
+    return this.refreshing
+  }
+
+  private async rotateBotToken(expectedInstallation: string): Promise<string> {
+    let resolved: string | undefined
+    await this.store.updateGatewayGrant(settingsKey, async raw => {
+      const latest = this.decode(raw)
+      if (!latest?.botToken || latest.installation !== expectedInstallation) {
+        throw new WorkspaceError("Slack installation changed.", 409)
+      }
+      if (!latest.refreshToken || !latest.tokenExpiresAt || Date.now() < latest.tokenExpiresAt - refreshBufferMs) {
+        resolved = latest.botToken
+        return raw
+      }
+      const rotated = await this.refreshToken({
+        clientId: latest.clientId,
+        clientSecret: latest.clientSecret,
+        refreshToken: latest.refreshToken,
+      })
+      resolved = rotated.botToken
+      const next: SlackSettings = {
+        ...latest,
+        botToken: rotated.botToken,
+        refreshToken: rotated.refreshToken ?? latest.refreshToken,
+        tokenExpiresAt: rotated.expiresIn ? Date.now() + rotated.expiresIn * 1000 : undefined,
+      }
+      return this.box.seal(settingsKey, next)
+    })
+    return resolved!
+  }
+
+  private async postMessage(expectedInstallation: string, target: PendingReply, text: string) {
+    const botToken = await this.activeBotToken(expectedInstallation)
+    if (!botToken) return
+    await this.deliver(botToken, target, text)
+  }
+
+  private async updateThreadStatus(
+    installation: string, channel: string, threadTs: string, handlerId: string, status: string,
+  ) {
+    const key = `slack:thread-status:${installation}:${channel}:${threadTs}`
+    await this.store.updateGatewayGrant(key, async raw => {
+      const entries = activeStatuses(this.box.open<ThreadStatuses>(key, raw))
+      if (status) entries[handlerId] = { status, expiresAt: Date.now() + statusLeaseMs }
+      else delete entries[handlerId]
+      return Object.keys(entries).length ? this.box.seal(key, entries) : null
+    })
+    const token = await this.activeBotToken(installation)
+    if (!token) return
+    const readStatus = async () => {
+      const entries = activeStatuses(this.box.open<ThreadStatuses>(key, await this.store.getGatewayGrant(key)))
+      const statuses = Object.values(entries).map(entry => entry.status)
+      return statusPriority.find(status => statuses.includes(status)) ?? ""
+    }
+    let next = await readStatus()
+    for (;;) {
+      await this.setStatus(token, channel, threadTs, next)
+      const current = await readStatus()
+      if (current === next) return
+      next = current
+    }
+  }
+
+  private profileLinkSignature(payload: string) {
+    return createHmac("sha256", this.sessionSecret).update(`slack-profile-link:${payload}`).digest("base64url")
+  }
+
+  private async offerProfileLink(installation: string, workspaceId: string, target: PendingReply) {
+    const botToken = await this.activeBotToken(installation)
+    if (!botToken) throw new WorkspaceError("Slack is not connected.")
+    const pending = await this.messages.issueProfileLink(installation, target.senderId, Date.now() + profileLinkTtlMs)
+    if (!pending) return
+    const data: SlackProfileLink = { ...pending, installation, workspaceId, slackUserId: target.senderId }
+    const payload = Buffer.from(JSON.stringify(data)).toString("base64url")
+    const url = new URL(`${this.publicUrl}/`)
+    url.hash = `slack_profile_link=${payload}.${this.profileLinkSignature(payload)}`
+    await this.deliverEphemeral(botToken, target,
+      `[Link your Slack profile to Moyai](<${url}>). Sign in if prompted, confirm the link, then mention me again. This link expires shortly.`)
+  }
+
+  async confirmProfileLink(token: string, user?: Pick<AuthUser, "id" | "teamId">) {
+    const [payload, signature, extra] = token.split(".")
+    if (!payload || !signature || extra !== undefined || !equalSecret(signature, this.profileLinkSignature(payload))) throw invalidProfileLink()
+    const data = JSON.parse(Buffer.from(payload, "base64url").toString()) as SlackProfileLink
+    const settings = await this.current()
+    if (!settings?.botToken || data.installation !== settings.installation
+      || data.workspaceId !== settings.workspaceId || data.expiresAt <= Date.now()) throw invalidProfileLink()
+    await this.messages.confirmProfileLink(data.installation, data.slackUserId, data.nonce, user)
+    return { slackUserId: data.slackUserId, workspace: settings.workspace || data.workspaceId }
+  }
+
+  async handleEvent(payload: unknown, verified?: SlackSettings): Promise<void> {
+    if (!isRecord(payload) || payload.type !== "event_callback" || !isRecord(payload.event)) return
+    const settings = await this.current()
+    if (!settings?.botToken || !settings.workspaceId || !settings.botUserId) return
+    if (verified && (verified.installation !== settings.installation || verified.signingSecret !== settings.signingSecret)) return
+    if (payload.team_id !== settings.workspaceId) return
+    const event = payload.event
+    const eventType = event.type
+    const channelType = typeof event.channel_type === "string" ? event.channel_type : undefined
+    const isMention = eventType === "app_mention"
+    const isDirectMessage = eventType === "message" && channelType === "im"
+    const isChannelReply = eventType === "message" && (channelType === "channel" || channelType === "group")
+      && typeof event.thread_ts === "string" && event.thread_ts !== event.ts
+    if (!isMention && !isDirectMessage && !isChannelReply) return
+    const isUserReplySubtype = isChannelReply
+      && (event.subtype === "thread_broadcast" || event.subtype === "file_share")
+    if ((event.subtype && !isUserReplySubtype) || event.bot_id) return
+    const userId = typeof event.user === "string" ? event.user : ""
+    const channel = typeof event.channel === "string" ? event.channel : ""
+    const ts = typeof event.ts === "string" ? event.ts : ""
+    const rawText = typeof event.text === "string" ? event.text : ""
+    if (!userId || userId === settings.botUserId || !channel || !ts) return
+    if (isChannelReply && rawText.includes(`<@${settings.botUserId}>`)) return
+    const direct = channelType === "im"
+    const eventThreadTs = typeof event.thread_ts === "string" ? event.thread_ts : undefined
+    const threadTs = eventThreadTs ?? (!direct ? ts : undefined)
+    const conversationId = threadTs ? `${channel}:${threadTs}` : channel
+    const text = stripBotMention(rawText, settings.botUserId)
+    const handlerId = randomUUID()
+    const activity = threadTs && (isMention || isChannelReply)
+      ? threadProgress(status => this.updateThreadStatus(settings.installation, channel, threadTs, handlerId, status))
+      : undefined
+    const target: PendingReply = {
+      runId: "",
+      sessionId: "",
+      cursor: 0,
+      channel,
+      threadTs,
+      senderId: userId,
+      userId: "",
+      createdAt: Date.now(),
+    }
+    const reply = (text: string) => this.postMessage(settings.installation, target, text)
+    const context: WorkspaceContext = {
+      message: {
+        id: `${channel}:${ts}`,
+        text,
+        metadata: {
+          team_id: settings.workspaceId,
+          channel_type: channelType ?? (direct ? "im" : "channel"),
+          channel,
+          ts,
+          ...(eventThreadTs !== undefined ? { thread_ts: eventThreadTs } : {}),
+        },
+      },
+      sender: { id: userId },
+      conversation: { id: conversationId },
+      signal: this.abort.signal,
+      followUpOnly: isChannelReply,
+      progress: activity?.update,
+      isCurrentInstallation: async () => {
+        const current = await this.current()
+        return Boolean(current?.botToken && current.installation === settings.installation)
+      },
+      offerProfileLink: isMention && !direct
+        ? () => this.offerProfileLink(settings.installation, settings.workspaceId!, {
+          ...target, threadTs: eventThreadTs !== ts ? eventThreadTs : undefined,
+        })
+        : undefined,
+      reply,
+    }
+    try {
+      const response = await this.messages.handle(settings.installation, context, direct)
+      if (response) {
+        await reply(response)
+      }
+    } finally {
+      await activity?.finish()
+    }
+  }
+
+  private async resumePending() {
+    const settings = await this.current()
+    if (!settings?.botToken || this.abort.signal.aborted) return
+    await this.messages.resumePending(
+      settings.installation,
+      (target, text) => this.postMessage(settings.installation, target, text),
+      this.abort.signal,
+    )
+  }
+
+  start() {
+    const refresh = () => void this.resumePending().catch(() => {})
+    refresh()
+    this.timer = setInterval(refresh, 15_000)
+    this.timer.unref()
+  }
+
+  async close() {
+    clearInterval(this.timer)
+    this.abort.abort()
+  }
+}

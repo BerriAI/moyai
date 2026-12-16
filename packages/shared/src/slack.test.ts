@@ -1,0 +1,79 @@
+import assert from "node:assert/strict"
+import { test } from "node:test"
+import { reviewSlackManifest, slackCredentialFormState } from "./slack.js"
+
+const urls = {
+  eventsUrl: "https://moyai.example.test/hooks/slack/events",
+  redirectUrl: "https://moyai.example.test/api/admin/integrations/slack/oauth/callback",
+}
+
+test("the Slack credential form requires both secrets for a new app", () => {
+  assert.deepEqual(slackCredentialFormState({ clientSecretSet: false, signingSecretSet: false, deploymentCredentials: false }), {
+    editing: false,
+    clientId: { defaultValue: "", readOnly: false },
+    clientSecret: { required: true, placeholder: undefined },
+    signingSecret: { required: true, placeholder: undefined },
+  })
+})
+
+test("the Slack credential form prefills a read-only deployment client ID without populating secrets", () => {
+  const saved = { required: false, placeholder: "Saved, leave blank to keep" }
+  assert.deepEqual(slackCredentialFormState({
+    clientId: "deployment-app", clientSecretSet: true, signingSecretSet: true, deploymentCredentials: true,
+  }), {
+    editing: true,
+    clientId: { defaultValue: "deployment-app", readOnly: true },
+    clientSecret: saved,
+    signingSecret: saved,
+  })
+})
+
+test("the Slack credential form leaves each already-saved secret optional independently", () => {
+  const fields = slackCredentialFormState({
+    clientId: "saved-app", clientSecretSet: true, signingSecretSet: false, deploymentCredentials: false,
+  })
+  assert.deepEqual(fields, {
+    editing: true,
+    clientId: { defaultValue: "saved-app", readOnly: false },
+    clientSecret: { required: false, placeholder: "Saved, leave blank to keep" },
+    signingSecret: { required: true, placeholder: undefined },
+  })
+})
+
+test("manifest review keeps app-specific features, scopes, events and configures OAuth + Events API", () => {
+  const existing = {
+    display_information: { name: "Team helper", description: "My app" },
+    features: { bot_user: { display_name: "Helper", always_online: false }, shortcuts: [{ name: "Run" }] },
+    settings: { socket_mode_enabled: true, event_subscriptions: { request_url: "https://example.test/events", bot_events: ["file_shared", "app_mention"] } },
+    oauth_config: { scopes: { bot: ["files:read", "chat:write"], user: ["search:read"] } },
+  }
+  const { replacesEventsUrl, updated } = reviewSlackManifest(existing, urls)
+  assert.equal(replacesEventsUrl, true)
+  assert.deepEqual(updated.features.bot_user, existing.features.bot_user)
+  assert.deepEqual(updated.features.shortcuts, existing.features.shortcuts)
+  assert.deepEqual(updated.oauth_config.scopes.user, ["search:read"])
+  assert.deepEqual(updated.oauth_config.scopes.bot, ["files:read", "chat:write", "app_mentions:read", "im:history", "channels:history", "groups:history"])
+  assert.deepEqual(updated.oauth_config.redirect_urls, [urls.redirectUrl])
+  assert.deepEqual(updated.settings.event_subscriptions, {
+    request_url: urls.eventsUrl,
+    bot_events: ["file_shared", "app_mention", "message.im", "message.channels", "message.groups"],
+  })
+  assert.equal(updated.settings.socket_mode_enabled, false)
+  assert.equal(updated.features.app_home.messages_tab_read_only_enabled, false)
+  assert.deepEqual(existing.oauth_config.scopes.bot, ["files:read", "chat:write"])
+  const recheck = reviewSlackManifest(updated, urls)
+  assert.equal(recheck.replacesEventsUrl, false)
+  assert.ok(recheck.checks.every(check => check.ok))
+  assert.deepEqual(recheck.updated, updated)
+})
+
+test("new apps get the same OAuth + Events API requirements and malformed sections are rejected", () => {
+  const app = { display_information: { name: "Moyai" } }
+  const { updated } = reviewSlackManifest(app, urls)
+  assert.equal(updated.settings.socket_mode_enabled, false)
+  assert.equal(updated.settings.event_subscriptions.request_url, urls.eventsUrl)
+  assert.deepEqual(updated.oauth_config.redirect_urls, [urls.redirectUrl])
+  assert.ok(reviewSlackManifest(updated, urls).checks.every(check => check.ok))
+  assert.throws(() => reviewSlackManifest({}), /display_information/)
+  assert.throws(() => reviewSlackManifest({ ...app, oauth_config: { scopes: { bot: "chat:write" } } }), /oauth_config.scopes.bot/)
+})
