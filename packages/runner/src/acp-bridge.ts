@@ -440,8 +440,9 @@ function spawnEnvironment(
     OPENAI_API_KEY: gatewayKey, CODEX_API_KEY: gatewayKey, ANTHROPIC_API_KEY: anthropicKey,
     OPENAI_MODEL: model, ANTHROPIC_MODEL: model, MOYAI_MODEL_ID: model,
     ...(harness.command === "hermes" && moyaiGateway ? { CUSTOM_BASE_URL: gateway } : {}),
-    // A user sign-in can outlive Claude Code's default one-minute tool timeout.
-    ...(computer && harness.id === "claude-code" && !overrides.MCP_TOOL_TIMEOUT && !process.env.MCP_TOOL_TIMEOUT
+    // A user sign-in can outlive Claude Code's default one-minute tool timeout. Apply 900 s
+    // uniformly for all claude-code turns so prewarm and claim envs always match.
+    ...(harness.id === "claude-code" && !overrides.MCP_TOOL_TIMEOUT && !process.env.MCP_TOOL_TIMEOUT
       ? { MCP_TOOL_TIMEOUT: "900000" } : {}),
   }
 }
@@ -527,21 +528,12 @@ type CacheOutcome = "miss" | "hit" | "prewarmed" | "config_changed" | "credentia
 type PrewarmRejection = "absent" | "not_ready" | "dead" | "relay_ineligible" | "resume_ineligible"
   | "workspace_mismatch" | "harness_mismatch" | "mcp_timeout_mismatch" | "spawn_env_mismatch"
 
-// The default MCP_TOOL_TIMEOUT injected for computer/image turns. Prewarm always runs without
-// computer=true (idle sandbox has no grants yet), so a prepared adapter never carries this
-// value. Allowing adoption when the turn would only add this default avoids a cold start for
-// the common computer-use case; an explicit non-default value still triggers mcp_timeout_mismatch.
-const CLAUDE_COMPUTER_DEFAULT_TOOL_TIMEOUT = "900000"
-
 function prewarmEnvironmentMismatch(prepared: NodeJS.ProcessEnv, expected: NodeJS.ProcessEnv): PrewarmRejection | undefined {
   if (isDeepStrictEqual(prepared, expected)) return
   const { MCP_TOOL_TIMEOUT: preparedTimeout, ...preparedEnv } = prepared
   const { MCP_TOOL_TIMEOUT: expectedTimeout, ...expectedEnv } = expected
   if (!isDeepStrictEqual(preparedEnv, expectedEnv)) return "spawn_env_mismatch"
   if (preparedTimeout === expectedTimeout) return
-  // Prepared adapters have no MCP_TOOL_TIMEOUT (idle sandbox has no grants). Allow adoption
-  // when the turn only wants the automatic computer-use default; the relay enforces the limit.
-  if (preparedTimeout === undefined && expectedTimeout === CLAUDE_COMPUTER_DEFAULT_TOOL_TIMEOUT) return
   return "mcp_timeout_mismatch"
 }
 
@@ -791,23 +783,23 @@ export class AcpBridge {
     const preparation = new AbortController()
     const onAbort = () => preparation.abort(signal.reason)
     signal.addEventListener("abort", onAbort, { once: true })
-    try {
-      const preparations = candidates
-        .filter((_, index) => available[index])
-        .slice(0, this.maxProcesses)
-        .map(harness => ({
-          id: harness.id,
-          ready: this.prepare(harness, PREWARM_MODELS.get(harness.id)!, cwd, resolve(workspaceDir), computer, preparation.signal, relayBase, waitFor !== undefined)
-            .catch(() => false),
-        }))
-      if (waitFor) {
-        const preferred = await Promise.all(preparations.filter(({ id }) => waitFor.includes(id)).map(({ ready }) => ready))
-        if (preferred.some(Boolean)) return true
-      }
-      return (await Promise.all(preparations.map(({ ready }) => ready))).some(Boolean)
-    } finally {
-      signal.removeEventListener("abort", onAbort)
+    const preparations = candidates
+      .filter((_, index) => available[index])
+      .slice(0, this.maxProcesses)
+      .map(harness => ({
+        id: harness.id,
+        ready: this.prepare(harness, PREWARM_MODELS.get(harness.id)!, cwd, resolve(workspaceDir), computer, preparation.signal, relayBase, waitFor !== undefined)
+          .catch(() => false),
+      }))
+    // Remove the listener only after all background work settles so that background adapters
+    // (e.g. Hermes on the #1152 early-return path) still receive the route deadline abort.
+    const allReady = Promise.all(preparations.map(({ ready }) => ready))
+      .finally(() => signal.removeEventListener("abort", onAbort))
+    if (waitFor) {
+      const preferred = await Promise.all(preparations.filter(({ id }) => waitFor.includes(id)).map(({ ready }) => ready))
+      if (preferred.some(Boolean)) return true
     }
+    return (await allReady).some(Boolean)
   }
 
   private async prepare(harness: AcpTurn["harness"], model: string, cwd: string, workspaceRoot: string, computer: boolean, signal: AbortSignal,

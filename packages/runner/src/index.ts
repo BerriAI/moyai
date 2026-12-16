@@ -217,6 +217,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     resetting = true
     try {
       // An idle sandbox has no turn grants yet. Keep the default spawn environment.
+      // Prefer reusable harnesses so prewarm() returns as soon as one is ready while
+      // Hermes continues preparing in the background (matches #1152 early-return path).
       const prewarmed = await bridge.prewarm(workspaceDir, false, AbortSignal.timeout(18_000), ["claude-code", "codex"])
       return { prewarmed }
     } finally {

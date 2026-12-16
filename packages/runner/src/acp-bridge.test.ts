@@ -767,7 +767,12 @@ describe("ACP process reuse", () => {
     assert.ok(active.every(line => line.pid === prepared.pid))
   })
 
-  it("starts cold when a turn without a computer grant needs a different spawn-time MCP timeout", async t => {
+  it("adopts prepared adapter for a no-grant turn under the uniform 900 s Claude default", async t => {
+    // Before fix: prewarm(computer=true) → prepared env has MCP_TOOL_TIMEOUT="900000".
+    // A no-grant turn spawned with computer=false → no MCP_TOOL_TIMEOUT in expected env.
+    // prewarmEnvironmentMismatch returned "mcp_timeout_mismatch" → cold start.
+    // After fix: uniform Claude default injects MCP_TOOL_TIMEOUT="900000" for all claude-code
+    // turns regardless of computer grant, so prewarm and claim envs match → prewarmed.
     const bridge = new AcpBridge({ maxProcesses: 2 })
     const exporter = new InMemorySpanExporter()
     const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
@@ -789,12 +794,12 @@ describe("ACP process reuse", () => {
     assert.equal(prepared.mcpToolTimeout, "900000")
     await turn(bridge, req)
     const active = (await messages()).slice(idle.length)
-    assert.deepEqual(active.map(line => line.method), ["initialize", "session/new", "session/set_model", "session/prompt"])
-    assert.notEqual(active[0].pid, prepared.pid)
-    assert.ok(active.every(line => line.mcpToolTimeout === undefined))
-    const acp = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.acp")
-    assert.equal(acp?.attributes["moyai.acp.prewarm.rejection"], "mcp_timeout_mismatch")
-    await waitForExit(prepared.pid)
+    const acp = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.acp")!
+    assert.equal(acp.attributes["moyai.acp.cache.outcome"], "prewarmed",
+      "no-grant turn must adopt the prepared adapter under the uniform 900 s Claude default")
+    assert.equal(acp.attributes["moyai.acp.prewarm.rejection"], undefined)
+    assert.ok(active.every(line => line.pid === prepared.pid && line.mcpToolTimeout === "900000"),
+      "adopted turn must carry the uniform 900 s spawn default on the running stub")
   })
 
   it("adopts a prepared adapter when a computer turn wants the automatic 900 s MCP timeout", async t => {
@@ -815,20 +820,23 @@ describe("ACP process reuse", () => {
       else process.env.ACP_TEST_LOG = oldLog
       if (oldTimeout !== undefined) process.env.MCP_TOOL_TIMEOUT = oldTimeout
     })
-    // Prewarm without computer grant — prepared adapter has no MCP_TOOL_TIMEOUT.
+    // Prewarm without computer grant — prepared adapter now carries MCP_TOOL_TIMEOUT="900000"
+    // from the uniform Claude spawn default applied to all claude-code turns.
     assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(1000)), true)
     const idle = await messages()
     const prepared = idle.filter(line => line.command === claude.command).at(-1)!
-    assert.equal(prepared.mcpToolTimeout, undefined)
-    // Turn with computer — expected env gets MCP_TOOL_TIMEOUT="900000" automatically.
+    assert.equal(prepared.mcpToolTimeout, "900000")
+    // Turn with computer (additionalServers.images) — expected env also gets "900000" via the
+    // uniform default; envs now match by exact equality without a special comparator case.
     const req = { ...request(), modelId: "claude-model", gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
     const events: RunnerStreamEvent[] = []
-    // additionalServers.images sets Boolean(req.computer || req.additionalServers?.images)=true,
-    // which causes relaySpawnEnvironment to inject MCP_TOOL_TIMEOUT="900000".
     await bridge.runTurn(
       { ...req, additionalServers: { images: { url: "http://images.test", token: "img-token" } } },
       root, new AbortController().signal, event => events.push(event))
     assert.deepEqual(events.at(-1), { type: "complete", text: req.prompt, usage: undefined })
+    const active = (await messages()).slice(idle.length)
+    assert.ok(active.every(line => line.mcpToolTimeout === "900000"),
+      "adopted turn must carry the uniform 900 s spawn default on the running stub")
     const acp = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.acp")!
     assert.equal(acp.attributes["moyai.acp.cache.outcome"], "prewarmed",
       "prepared adapter must be adoptable by computer turns that only add the default 900 s timeout")
@@ -855,8 +863,9 @@ describe("ACP process reuse", () => {
     assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(1000)), true)
     const idle = await messages()
     const prepared = idle.filter(line => line.command === claude.command).at(-1)!
-    assert.equal(prepared.mcpToolTimeout, undefined)
-    // Turn with explicit non-default timeout via env override — must not be adopted.
+    // Uniform default: prepared adapter carries MCP_TOOL_TIMEOUT="900000".
+    assert.equal(prepared.mcpToolTimeout, "900000")
+    // Turn with explicit non-default timeout via env override (900000≠180000) — must not be adopted.
     const req = { ...request(), modelId: "claude-model", gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1",
       env: { ACP_TEST_LOG: log, MCP_TOOL_TIMEOUT: "180000" } }
     const events: RunnerStreamEvent[] = []
@@ -1022,8 +1031,9 @@ describe("ACP process reuse", () => {
     assert.equal(initializes, 0)
     assert.deepEqual(active.map(line => line.method),
       ["moyai/health", "session/set_config_option", "session/prompt"])
-    assert.ok(active.every(line => line.pid === prepared.pid && line.mcpToolTimeout === undefined))
-    assert.equal(prepared.mcpToolTimeout, undefined)
+    assert.ok(active.every(line => line.pid === prepared.pid && line.mcpToolTimeout === "900000"),
+      "adopted turn must carry the uniform 900 s Claude spawn default on the running stub")
+    assert.equal(prepared.mcpToolTimeout, "900000")
     assert.equal(active[1].model, req.modelId)
   })
 
@@ -1620,16 +1630,16 @@ describe("ACP process reuse", () => {
     //
     // maxProcesses:1 restricts preparation to a single adapter (claude-code-acp / the stub)
     // so the real hermes binary — which is in PATH but would stall — is excluded.
-    // ACP_TEST_SLOW_MS=200 makes initialize take ~200 ms, so total setup ≈ 230 ms. After
-    // prewarm() returns we wait 450 ms (total ~650 ms from invocation). If the timer had
-    // started at invocation, the adapter would expire at 500 ms and the claim at ~650 ms
+    // ACP_TEST_SLOW_MS=300 makes initialize take ~300 ms, so total setup ≈ 330 ms. After
+    // prewarm() returns we wait 300 ms (total ~630 ms from invocation). If the timer had
+    // started at invocation, the adapter would expire at 500 ms and the claim at ~630 ms
     // would miss. With the timer starting at prepare() completion, the window runs for
-    // 500 ms from ~230 ms, expiring at ~730 ms — well past the claim time.
+    // 500 ms from ~330 ms, expiring at ~830 ms — 200 ms past the claim time.
     const bridge = new AcpBridge({ idleMs: 50, preparedIdleMs: 500, maxProcesses: 1 })
     const prevLog = process.env.ACP_TEST_LOG
     const prevSlow = process.env.ACP_TEST_SLOW_MS
     process.env.ACP_TEST_LOG = log
-    process.env.ACP_TEST_SLOW_MS = "200"
+    process.env.ACP_TEST_SLOW_MS = "300"
     t.after(async () => {
       if (prevLog === undefined) delete process.env.ACP_TEST_LOG
       else process.env.ACP_TEST_LOG = prevLog
@@ -1641,12 +1651,107 @@ describe("ACP process reuse", () => {
     })
     const req = { ...request(), modelId: "claude-model", gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
     await bridge.prewarm(root, false, AbortSignal.timeout(10_000))
-    await delay(450)
+    await delay(300)
     await turn(bridge, req)
     const acp = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.acp")!
     assert.equal(acp.attributes["moyai.acp.cache.outcome"], "prewarmed",
       "retention window must begin at prepare() completion, not at prewarm() invocation")
     assert.equal(acp.attributes["moyai.acp.prewarm.rejection"], undefined)
+  })
+
+  it("Hermes retention timer anchors to Hermes prepare() completion not to prewarm() return time", async t => {
+    // Uses #1152's real early-return path: prewarm(waitFor=["claude-code","codex"]) returns as soon
+    // as either preferred adapter succeeds; Hermes continues in background with a 1200 ms initialize
+    // delay (ACP_TEST_SLOW_HERMES). preparedIdleMs=400 ms is shorter than the delay, so a timer
+    // anchored to prewarm() return would already have fired before Hermes even finishes.
+    //
+    // RED (early timer): timer anchored at T_return fires at T_return+400 ms. We wait 450 ms,
+    //   then Hermes completes. By then the timer would be gone → "absent".
+    // GREEN (completion timer): anchored at T_completion (~1200 ms after start), fires at ~1600 ms.
+    //   Claim at ~1250 ms is well inside that window.
+    const PREWARM_IDLE_MS = 400
+    const bridge = new AcpBridge({ idleMs: 50, preparedIdleMs: PREWARM_IDLE_MS })
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    const hermes = DEFAULT_HARNESSES.find(h => h.id === "hermes")!
+    const hermesExe = join(root, hermes.command)
+    for (const [key, value] of Object.entries({ ACP_TEST_LOG: log, ACP_TEST_SLOW_HERMES: "1" })) {
+      const previous = process.env[key]
+      process.env[key] = value
+      t.after(() => {
+        if (previous === undefined) delete process.env[key]
+        else process.env[key] = previous
+      })
+    }
+    await writeFile(hermesExe, adapter, { mode: 0o700 })
+    t.after(async () => {
+      await rm(hermesExe, { force: true })
+      await bridge.close()
+      await provider.shutdown()
+      trace.disable()
+    })
+    const logOffset = (await messages()).length
+    // prewarm() returns once claude-code (or codex) succeeds; Hermes is still in its 1200 ms delay.
+    const prewarmed = await bridge.prewarm(root, false, AbortSignal.timeout(10_000), ["claude-code", "codex"])
+    const prewarmReturn = Date.now()
+    assert.equal(prewarmed, true, "prewarm must succeed even when Hermes is still preparing")
+    const afterPrewarm = (await messages()).slice(logOffset)
+    assert.ok(!afterPrewarm.some(m => m.command === "hermes" && m.method === "session/new"),
+      "prewarm() returned before Hermes completed initialize/session/new")
+    // Wait past the response-anchored TTL — a timer anchored at prewarm() return would fire here.
+    await delay(PREWARM_IDLE_MS + 50)
+    t.diagnostic(`${Date.now() - prewarmReturn}ms elapsed since prewarm() returned (preparedIdleMs=${PREWARM_IDLE_MS}ms): response-anchored timer would have evicted Hermes by now`)
+    // Poll until Hermes session/new appears — prepare() completed, completion-anchored timer started.
+    for (let i = 0; i < 100; i++) {
+      const msgs = (await messages()).slice(logOffset)
+      if (msgs.some(m => m.command === "hermes" && m.method === "session/new")) break
+      await delay(20)
+    }
+    assert.ok((await messages()).slice(logOffset).some(m => m.command === "hermes" && m.method === "session/new"),
+      "Hermes must complete session/new after the 1200 ms slow delay")
+    // Claim immediately — completion-anchored timer still has ~400 ms remaining.
+    const req = { ...request(), harness: hermes, modelId: "gpt-5.4",
+      gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
+    const events: RunnerStreamEvent[] = []
+    await bridge.runTurn(req, root, new AbortController().signal, e => events.push(e))
+    assert.deepEqual(events.at(-1), { type: "complete", text: req.prompt, usage: undefined })
+    const acp = exporter.getFinishedSpans().find(s => s.name === "moyai.runner.acp" && s.attributes["moyai.harness_id"] === "hermes")!
+    assert.equal(acp.attributes["moyai.acp.cache.outcome"], "prewarmed",
+      "Hermes claim must succeed past response-anchored TTL because retention timer starts at prepare() completion")
+    assert.equal(acp.attributes["moyai.acp.prewarm.rejection"], undefined)
+  })
+
+  it("evicts the prepared adapter after preparedIdleMs and cold-starts the next claim", async t => {
+    // Bidirectional proof of the retention timer: confirms an unclaimed adapter IS evicted after
+    // preparedIdleMs and that the subsequent claim is a cold start. Without the retention timer
+    // the prepared entry would remain in the pool indefinitely and be claimed as "prewarmed".
+    const bridge = new AcpBridge({ idleMs: 50, preparedIdleMs: 100, maxProcesses: 1 })
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    const prevLog = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_LOG = log
+    t.after(async () => {
+      if (prevLog === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = prevLog
+      await bridge.close()
+      await provider.shutdown()
+      trace.disable()
+    })
+    await bridge.prewarm(root, false, AbortSignal.timeout(5_000))
+    await delay(250) // 250 ms > 100 ms preparedIdleMs; idle timer must have fired by now
+    const req = { ...request(), modelId: "claude-model", gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
+    await turn(bridge, req)
+    const acp = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.acp")!
+    // Without the retention timer the entry stays in the pool and is claimed as "prewarmed".
+    assert.equal(acp.attributes["moyai.acp.cache.outcome"], "miss",
+      "evicted adapter must result in a cold start; test fails if retention timer is removed")
+    // Rejection is "absent" if the entry fully cleaned up before acquire() ran, "dead" if
+    // disposal was still in progress. Both indicate the timer fired.
+    assert.ok(acp.attributes["moyai.acp.prewarm.rejection"] === "absent" ||
+              acp.attributes["moyai.acp.prewarm.rejection"] === "dead",
+      `expected absent or dead, got ${acp.attributes["moyai.acp.prewarm.rejection"]}`)
   })
 
   it("reuses the process while gateway, stateful MCP and GitHub grants rotate", async t => {
