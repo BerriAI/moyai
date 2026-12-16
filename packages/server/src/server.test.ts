@@ -484,7 +484,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
       const failedSwitch = await switchBack()
       assert.equal(failedSwitch.statusCode, 500, failedSwitch.body)
       assert.match(failedSwitch.json().error, /Checkpoint failed \(503\)/)
-      assert.equal((await server.store.listSessions()).length, 2)
+      assert.ok(!(await server.store.listSessions()).some(row => row.linkedFromSessionId === linked.id))
       const retained = await server.store.getSession(linked.id)
       assert.equal(retained?.status, "idle")
       assert.equal(retained?.sandboxId, warm.sandboxId)
@@ -511,7 +511,10 @@ describe("@moyai/server end-to-end lifecycle", () => {
       const retry = await switchBack(replica?.app)
       assert.equal(retry.statusCode, 201, retry.body)
       assert.equal(retry.json().session.id, resumed.id)
-      assert.equal((await server.store.listSessions()).length, 3)
+      assert.deepEqual(
+        (await server.store.listSessions()).filter(row => row.linkedFromSessionId === linked.id).map(row => row.id),
+        [resumed.id],
+      )
       assert.ok(resumed.latestCheckpointKey)
       assert.notEqual(resumed.latestCheckpointKey, warm.latestCheckpointKey)
       const history = await server.store.listEvents(resumed.id)
