@@ -85,7 +85,7 @@ function Editor({ value, onChange, onSend, pendingSkill, onInserted, label, plac
   const { page } = useSkillCatalog(open && slash ? match.query : undefined)
   const connectors = useConnectors(open && !slash)
   const query = match?.query.toLowerCase() ?? ""
-  const items = slash ? page?.skills.filter(s => s.portable)
+  const items = slash ? page?.skills.filter(s => s.portable && s.name.includes(query))
     : connectors.servers?.filter(s => s.name.toLowerCase().includes(query))
   const error = slash ? page?.error : connectors.error
   const title = slash ? "Skills" : "Connectors"
@@ -150,7 +150,7 @@ function Editor({ value, onChange, onSend, pendingSkill, onInserted, label, plac
     }
     if (event.key !== "Enter") return false
     event.preventDefault()
-    if (!open || items || error) onSend()
+    if (!open || error || (items && !page?.loading)) onSend()
     return true
   }, COMMAND_PRIORITY_HIGH))
 

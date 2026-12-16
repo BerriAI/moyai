@@ -44,6 +44,7 @@ interface Grant {
 export interface LoginRef { userId: string; revision: string }
 
 export interface SessionLogin {
+  readonly skillsHubUrl?: string
   readonly publicUrl: string
   readonly sessionCookie: string
   readonly startPath: string
@@ -133,6 +134,9 @@ export class GatewayLogin implements DelegatedGatewayLogin {
       return null
     }
   }
+
+  // Use the browser-facing issuer, which can differ from the API address.
+  get skillsHubUrl() { return this.issuer + "/ui/skills" }
 
   private async registration(): Promise<Registration> {
     if (this.configured) return this.configured

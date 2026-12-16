@@ -9,7 +9,7 @@ import { GatewaySignIn, type GatewayAccount } from "./components/GatewaySignIn"
 import { readSlackProfileLink, SlackProfileLink } from "./components/SlackProfileLink"
 import { Sidebar, type NavTab } from "./components/Sidebar"
 import { SidebarToggle } from "./brand"
-import { SkillsDialog } from "./components/Skills"
+import { SkillsPanel } from "./components/Skills"
 import { SessionView } from "./components/SessionView"
 import {
   AutomationsPanel,
@@ -36,13 +36,11 @@ function App({ account }: { account?: GatewayAccount }) {
   const [sessions, setSessions] = React.useState<Session[]>([])
   const [activeSessionId, setActiveSessionId] = React.useState<string | null>(null)
   const [activeSession, setActiveSession] = React.useState<Session | null>(null)
-  const [skillsOpen, setSkillsOpen] = React.useState(false)
   const [pendingSkill, setPendingSkill] = React.useState<SkillRef>()
   const addSkill = (skill: SkillRef) => {
     setPendingSkill(skill)
-    if (activeTab !== "sessions" || activeSession?.botId) setActiveSessionId(null)
+    if (activeSession?.botId) setActiveSessionId(null)
     setActiveTab("sessions")
-    setSkillsOpen(false)
   }
   const [events, setEvents] = React.useState<SessionEvent[]>([])
   const [approvals, setApprovals] = React.useState<Approval[]>([])
@@ -77,7 +75,6 @@ function App({ account }: { account?: GatewayAccount }) {
 
   const selectTab = (tab: NavTab) => {
     setMobileOpen(false)
-    if (tab === "skills") return setSkillsOpen(true)
     setActiveTab(tab)
   }
 
@@ -235,7 +232,9 @@ function App({ account }: { account?: GatewayAccount }) {
         </div>
         {modelError && <div className="action-toast" role="alert">{modelError}<button onClick={() => location.reload()}>Retry</button></div>}
         {sessionError && <div className="action-toast" role="alert">{sessionError}<button onClick={() => setSessionError("")}>Dismiss</button></div>}
-        {activeTab === "sessions" && (activeSession?.id ?? null) === activeSessionId && (
+        {/* Keep the draft and undo history when browsing the skill library. */}
+        {(activeTab === "sessions" || activeTab === "skills") && (activeSession?.id ?? null) === activeSessionId &&
+        <React.Activity mode={activeTab === "sessions" ? "visible" : "hidden"}>
           <SessionView
             key={activeSessionId}
             session={activeSession}
@@ -250,7 +249,7 @@ function App({ account }: { account?: GatewayAccount }) {
             onViewBots={() => setActiveTab("bots")}
             pendingSkill={pendingSkill}
             onSkillInserted={() => setPendingSkill(undefined)}
-            onViewSkills={account?.skillsEnabled && !activeSession?.botId ? () => setSkillsOpen(true) : undefined}
+            onViewSkills={account?.skillsEnabled && !activeSession?.botId ? () => selectTab("skills") : undefined}
             onManageRepositories={() => setActiveTab("integrations")}
             onChangeHarness={setSelectedHarness}
             onChangeModel={setSelectedModel}
@@ -284,7 +283,8 @@ function App({ account }: { account?: GatewayAccount }) {
               }
             }}
           />
-        )}
+        </React.Activity>}
+        {activeTab === "skills" && account?.skillsEnabled && <SkillsPanel onUse={addSkill} hubUrl={account.skillsHubUrl} />}
         {activeTab === "bots" && (
           <BotsPanel
             onOpenSession={(id) => {
@@ -312,7 +312,6 @@ function App({ account }: { account?: GatewayAccount }) {
             <WorkspaceIntegrations />
           </React.Suspense>
         )}
-        {skillsOpen && <SkillsDialog onClose={() => setSkillsOpen(false)} onUse={addSkill} />}
       </main>
     </div>
   )

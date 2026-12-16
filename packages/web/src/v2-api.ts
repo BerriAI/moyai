@@ -64,7 +64,7 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  authConfig: () => req<{ mode: string; skillsEnabled?: boolean; oidcEnabled?: boolean; oidcIssuer?: string | null }>("/api/auth/config"),
+  authConfig: () => req<{ mode: string; oidcEnabled?: boolean; oidcIssuer?: string | null }>("/api/auth/config"),
   startGatewayLogin: () => req<{ url: string }>("/api/auth/litellm/start", { method: "POST" }),
   startOidcLogin: () => req<{ url: string }>("/api/auth/oidc/start", { method: "POST" }),
   logout: async () => {

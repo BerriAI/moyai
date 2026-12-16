@@ -1,5 +1,5 @@
 import { buffer } from "node:stream/consumers"
-import { crc32 } from "node:zlib"
+import crc32 from "crc-32"
 import { fromBufferPromise } from "yauzl"
 
 // Mirror LiteLLM's agent_skills_archive.py. The hub repacks uploads, so the
@@ -47,7 +47,7 @@ export async function readSkillArchive(data: Buffer, save?: SaveFile) {
       files.add(name)
       if (!save && name !== "SKILL.md") continue
       const content = await buffer(await zip.openReadStreamPromise(entry))
-      if (crc32(content) !== entry.crc32) throw new Error("Corrupt skill file.")
+      if ((crc32.buf(content) >>> 0) !== entry.crc32) throw new Error("Corrupt skill file.")
       if (name === "SKILL.md") instructions = new TextDecoder("utf-8", { fatal: true }).decode(content)
       await save?.(name, content, Boolean(mode & 0o111))
     }

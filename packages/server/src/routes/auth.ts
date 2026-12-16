@@ -12,7 +12,6 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, logi
 
   app.get("/api/auth/config", async () => ({
     mode: config.authMode,
-    skillsEnabled,
     oidcEnabled: Boolean(config.oidcIssuer && config.oidcClientId),
     oidcIssuer: config.oidcIssuer ?? null,
   }))
@@ -20,7 +19,7 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, logi
   app.get("/api/me", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    return { user }
+    return { user, skillsEnabled, skillsHubUrl: login?.skillsHubUrl }
   })
 
   app.post("/api/auth/login", async (request, reply) => {

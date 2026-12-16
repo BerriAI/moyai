@@ -17,13 +17,12 @@ export function useSkillCatalog(query?: string) {
   const [retry, refresh] = React.useReducer(n => n + 1, 0)
 
   React.useEffect(() => {
-    setPage(undefined)
-    if (query === undefined) return
+    if (query === undefined) { setPage(undefined); return }
     const controller = new AbortController()
     const { signal } = controller
     const skills = new Map<string, Skill>()
     const load = async (offset: number) => {
-      setPage({ query, skills: [...skills.values()], loading: true })
+      if (offset) setPage({ query, skills: [...skills.values()], loading: true })
       try {
         const result = await api.listSkills(query.trim(), offset, signal)
         if (signal.aborted) return
@@ -39,5 +38,9 @@ export function useSkillCatalog(query?: string) {
     return () => { clearTimeout(timer); controller.abort() }
   }, [query, retry])
 
-  return { page: page?.query === query ? page : undefined, refresh }
+  // Keep matching rows available to the keyboard while the next search is pending.
+  const current = page && query !== undefined && page.query !== query
+    ? { query, skills: page.skills.filter(s => s.name.includes(query.toLowerCase())), loading: true }
+    : page
+  return { page: query === undefined ? undefined : current, refresh: () => { setPage(undefined); refresh() } }
 }
