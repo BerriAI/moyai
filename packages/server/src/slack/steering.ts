@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto"
 import { WebAPIPlatformError, type WebClient } from "@slack/web-api"
 import type { Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
+import { SignInRequired } from "../gateway/login.js"
 import { WorkspaceError, type ConversationRoute, type SecretBox, type SenderProfile, type WorkspaceMessages } from "../workspace/messages.js"
 import type { SlackSessionCommands } from "./commands.js"
 import type { Admission, SlackRequest } from "./inbox.js"
@@ -85,15 +86,33 @@ export class SlackSteering {
     }
   }
 
+  // A different person's failed renewal must not prompt the requester to sign in.
+  private async otherProfile(installation: string, senderId: string) {
+    try {
+      return await this.messages.profile(installation, senderId)
+    } catch (error) {
+      if (!(error instanceof SignInRequired)) throw error
+    }
+  }
+
   private async change(request: SlackRequest, workspaceId: string, sender: SenderProfile, current?: Admission["current"]) {
     const { installation, channel, threadTs, ts, command } = request
     if (!threadTs || !command || (command.action !== "allow" && command.action !== "revoke")) return
     const { target, action } = command
     if (target === sender.senderId) return "You already own this session."
     if (sender.allowOrganization) return "Anyone in your organization can steer. Switch to Only me in Slack settings to limit access."
-    const other = action === "allow" ? await this.messages.profile(installation, target) : undefined
-    if (action === "allow" && (!other || !await this.members(installation, workspaceId, channel, sender.senderId, target))) {
-      return "Choose a teammate in this channel who has linked Slack to Moyai."
+    let other: SenderProfile | undefined
+    if (action === "allow") {
+      if (!await this.members(installation, workspaceId, channel, sender.senderId, target)) {
+        return "I couldn’t verify channel membership. Choose a full member of this workspace who’s in this channel."
+      }
+      other = await this.otherProfile(installation, target)
+      if (!other) {
+        if (await this.messages.hasProfileBinding(installation, target)) {
+          return "Your teammate is linked. Ask them to sign in to Moyai with the same account, then try `allow` again."
+        }
+        return "Ask your teammate to mention me in this channel and follow the private link to connect or reconnect. Then try `allow` again."
+      }
     }
     // Slack I/O can overlap a withdrawal, unlink, or a change in policy.
     const latest = await this.messages.profile(installation, sender.senderId)
@@ -139,8 +158,14 @@ export class SlackSteering {
       return steers ? "Only the session owner can change who can steer."
         : "Only the session owner can change the agent or model."
     }
-    const owner = await this.messages.profile(installation, thread.owner.senderId)
-    if (!owner || !isOwner(thread.owner, owner)) return isMention ? "The owner needs to reconnect this session." : undefined
+    const owner = await this.otherProfile(installation, thread.owner.senderId)
+    if (!owner || !isOwner(thread.owner, owner)) {
+      if (!isMention) return
+      if (!owner && await this.messages.hasProfileBinding(installation, thread.owner.senderId)) {
+        return "The session owner needs to sign in to Moyai again."
+      }
+      return "The owner needs to reconnect this session."
+    }
     const permissionId = permission(thread, owner, sender, ts)
     if (!permissionId) {
       if (isMention) return `You can’t steer <@${owner.senderId}>’s session. Ask them to reply with \`@Moyai allow @yourname\` in this thread.`

@@ -38,6 +38,12 @@ export class Computer {
     return !!(this.pending || this.viewers.size || this.handoff || this.capture?.recording)
   }
 
+  // A human has taken or is taking control of the desktop. Passive viewers and
+  // recordings don't conflict with git workspace operations.
+  get hasHumanControl() {
+    return !!(this.owner || this.handoff)
+  }
+
   async state(): Promise<ComputerState> {
     const media = await this.capture?.files.list() ?? []
     return {

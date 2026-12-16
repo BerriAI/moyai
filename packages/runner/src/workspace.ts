@@ -1,9 +1,10 @@
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
 import { createReadStream, createWriteStream } from "node:fs"
-import { copyFile, lstat, mkdir, mkdtemp, open, realpath, rm, stat, writeFile } from "node:fs/promises"
+import { copyFile, lstat, mkdir, mkdtemp, open, readdir, realpath, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join, relative } from "node:path"
+import { setTimeout as delay } from "node:timers/promises"
 import { pipeline } from "node:stream/promises"
 import { fileURLToPath } from "node:url"
 import { Agent } from "undici"
@@ -149,6 +150,7 @@ export async function createWorkspaceBundle<T>(
   workspaceDir: string,
   extraPaths: string[],
   use: (bundle: WorkspaceBundle) => Promise<T>,
+  archiveDeadline?: number,
 ): Promise<T> {
   await mkdir(workspaceDir, { recursive: true })
   const scratch = await mkdtemp(join(tmpdir(), "moyai-checkpoint-"))
@@ -173,6 +175,7 @@ export async function createWorkspaceBundle<T>(
       ...new Set(targets),
     ]
     for (let attempt = 1; ; attempt++) {
+      const startedAt = performance.now()
       try {
         await execFileAsync("tar", tarArgs, { env: { ...process.env, LC_ALL: "C" } })
         break
@@ -180,12 +183,45 @@ export async function createWorkspaceBundle<T>(
         // A concurrent write during the snapshot is transient: retry the whole archive
         // rather than uploading the unfaithful one. Any other failure stays fatal.
         if (!changedWhileArchiving(error) || attempt >= BUNDLE_TAR_ATTEMPTS) throw error
+        const finishedAt = performance.now()
+        const durationMs = finishedAt - startedAt
+        if (archiveDeadline !== undefined && archiveDeadline - finishedAt < BUNDLE_TAR_RETRY_DELAY_MS + durationMs) throw error
         await new Promise(resolve => setTimeout(resolve, BUNDLE_TAR_RETRY_DELAY_MS))
+        if (archiveDeadline !== undefined && archiveDeadline - performance.now() < durationMs) throw error
       }
     }
     return await use({ path: outPath, bytes: (await stat(outPath)).size })
   } finally {
     await rm(scratch, { recursive: true, force: true })
+  }
+}
+
+// The transient codes Node's own fs.rm maxRetries handling retries.
+const TRANSIENT_RM_CODES = new Set(["EBUSY", "EMFILE", "ENFILE", "ENOTEMPTY", "EPERM"])
+const CLEAR_WORKSPACE_ATTEMPTS = 3
+const CLEAR_WORKSPACE_RETRY_DELAY_MS = 100
+
+/**
+ * Empties the workspace ahead of a checkpoint extraction or a fresh-workspace fallback.
+ *
+ * Recursive fs.rm performs zero retries by default, and its final rmdir fails with
+ * ENOTEMPTY when an entry appears after rm has enumerated and removed the directory's
+ * children. Each retry re-enumerates the surviving entries, so a late write is picked
+ * up on the next pass. Exhaustion or a permanent error still rejects, so a restore
+ * never extracts into a partially cleared workspace.
+ */
+export async function clearWorkspace(workspaceDir: string, rmEntry: typeof rm = rm): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    const entries = await readdir(workspaceDir)
+    const failures = (await Promise.allSettled(
+      entries.map((entry) => rmEntry(join(workspaceDir, entry), { recursive: true, force: true })),
+    )).flatMap((result) => (result.status === "rejected" ? [result.reason as unknown] : []))
+    if (failures.length === 0) return
+    const permanent = failures.find(
+      (failure) => !TRANSIENT_RM_CODES.has((failure as NodeJS.ErrnoException)?.code ?? ""),
+    )
+    if (permanent !== undefined || attempt >= CLEAR_WORKSPACE_ATTEMPTS) throw permanent ?? failures[0]
+    await delay(CLEAR_WORKSPACE_RETRY_DELAY_MS)
   }
 }
 

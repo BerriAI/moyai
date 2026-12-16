@@ -245,12 +245,12 @@ export class SlackSessionCommands {
       if (command.modelId) return this.setModel(session.id, session.modelId, command.modelId)
       return `${current} Pick a different agent to switch: ${this.available()}.`
     }
-    return this.switchTo(request, sender.senderId, session, target, command.modelId)
+    return this.switchTo(request, sender.senderId, session, target, command.modelId, sender.account.revision)
   }
 
   private async switchTo(
     request: Pick<SlackRequest, "installation" | "channel" | "threadTs">,
-    senderId: string, session: Session, target: HarnessEntry, modelId: string | undefined,
+    senderId: string, session: Session, target: HarnessEntry, modelId: string | undefined, loginRevision?: string,
   ): Promise<string> {
     const { installation, channel, threadTs } = request
     if (!this.sessions.switchHarness || !threadTs) return "Switching agents isn’t available here."
@@ -258,6 +258,7 @@ export class SlackSessionCommands {
     try {
       linked = await this.sessions.switchHarness({
         sessionId: session.id, harnessId: target.id, modelId, userId: session.userId,
+        loginRevision,
       })
     } catch (error) {
       if (error instanceof SessionBusy) return `${error.message} Try again after the current turn finishes.`
@@ -291,7 +292,7 @@ export class SlackSessionCommands {
   /** Applies an agent button or model dropdown pick for the thread owner. */
   async applyPick(
     request: Pick<SlackRequest, "installation" | "channel" | "threadTs">,
-    senderId: string, session: Session, pick: { harnessId: string } | { modelId: string },
+    senderId: string, session: Session, pick: { harnessId: string } | { modelId: string }, loginRevision?: string,
   ): Promise<string> {
     if ("modelId" in pick) return this.setModel(session.id, session.modelId, pick.modelId)
     const target = this.findHarness(pick.harnessId)
@@ -299,18 +300,18 @@ export class SlackSessionCommands {
     if (target.id === session.harnessId) {
       return `Already running ${target.name} with model \`${session.modelId}\`. Tap a different agent or pick a model.`
     }
-    return this.switchTo(request, senderId, session, target, undefined)
+    return this.switchTo(request, senderId, session, target, undefined, loginRevision)
   }
 
   /** Applies a saved profile for the thread owner; shared by the command and the picker's Save button. */
   async applyProfile(
     request: Pick<SlackRequest, "installation" | "channel" | "threadTs">,
-    senderId: string, session: Session, profile: SessionProfile,
+    senderId: string, session: Session, profile: SessionProfile, loginRevision?: string,
   ): Promise<string> {
     const target = this.findHarness(profile.harnessId)
     if (!target) return `This profile uses the agent \`${profile.harnessId}\`, which isn’t available anymore.`
     if (target.id === session.harnessId) return this.setModel(session.id, session.modelId, profile.modelId)
-    return this.switchTo(request, senderId, session, target, profile.modelId)
+    return this.switchTo(request, senderId, session, target, profile.modelId, loginRevision)
   }
 
   private async profile(
@@ -336,7 +337,7 @@ export class SlackSessionCommands {
     if (command.op === "apply") {
       const profile = profiles[command.name]
       if (!profile) return `No profile named \`${command.name}\`. Send \`/profile\` to see yours.`
-      return this.applyProfile(request, sender.senderId, session, profile)
+      return this.applyProfile(request, sender.senderId, session, profile, sender.account.revision)
     }
     return profileListReply(threadTs, { harnessId: session.harnessId, modelId: session.modelId }, profiles, name, this.logo)
   }

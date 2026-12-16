@@ -840,14 +840,14 @@ export class SlackWorkspace {
       if (!click.name) return respond("Pick a profile from the dropdown first, then tap Save.")
       const profile = (await this.profiles.all(settings.installation, sender.account.userId))[click.name]
       if (!profile) return respond(`No profile named \`${click.name}\` anymore. Send \`/profile\` for a fresh list.`)
-      return respond(await this.commands.applyProfile(request, click.userId, session, profile))
+      return respond(await this.commands.applyProfile(request, click.userId, session, profile, sender.account.revision))
     }
     if (click.kind === "agent") {
       if (!click.harnessId) return respond("Pick an agent from the dropdown first, then tap Save.")
-      return respond(await this.commands.applyPick(request, click.userId, session, { harnessId: click.harnessId }))
+      return respond(await this.commands.applyPick(request, click.userId, session, { harnessId: click.harnessId }, sender.account.revision))
     }
     if (!click.modelId) return respond("Pick a model from the dropdown first, then tap Save.")
-    return respond(await this.commands.applyPick(request, click.userId, session, { modelId: click.modelId }))
+    return respond(await this.commands.applyPick(request, click.userId, session, { modelId: click.modelId }, sender.account.revision))
   }
 
   async handleEvent(payload: unknown, verified?: SlackSettings): Promise<void> {

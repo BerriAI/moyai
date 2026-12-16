@@ -99,6 +99,7 @@ export const RunnerTurnRequestSchema = z.object({
   nativeSessionId: z.string().nullable().default(null),
   gatewayBaseUrl: z.string(),
   gatewayApiKey: z.string(),
+  gitHubRefresh: z.object({ capability: z.string().min(1), expiresAt: z.number().finite(), repositories: z.array(z.string()) }).optional(),
   gatewayModelMetadata: z.object({ nonChat: z.array(z.string()), policy: ModelPolicySchema.optional() }).optional(),
   gatewayMcpToken: z.string().optional(),
   gatewayImageToken: z.string().min(1).optional(),
@@ -109,6 +110,7 @@ export const RunnerTurnRequestSchema = z.object({
   // A workspace request names its reply transport. This never grants access.
   replyServer: z.string().min(1).optional(),
   delegation: McpEndpointSchema.optional(),
+  sessionLookup: McpEndpointSchema.optional(),
   hindsight: McpEndpointSchema.optional(),
   attribution: AttributionHeadersSchema,
   restoreUrl: z.string().nullable().default(null),
@@ -151,6 +153,7 @@ export const RunnerCheckpointRequestSchema = z.object({
   writerEpoch: z.number().int().min(1),
   uploadUrl: z.string(),
   nativeStatePaths: z.array(z.string()).default([]),
+  archiveBudgetMs: z.number().int().nonnegative().optional(),
 })
 export type RunnerCheckpointRequest = z.infer<typeof RunnerCheckpointRequestSchema>
 

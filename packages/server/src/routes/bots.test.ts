@@ -1,10 +1,13 @@
 import { describe, it } from "node:test"
+import { randomUUID } from "node:crypto"
+import { MemoryStore, PostgresStore } from "../db/store.js"
 import assert from "node:assert/strict"
 import { botAvatarPresets, type RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { delegationAccess } from "../runtime/delegation-access.js"
 import { createServer } from "../index.js"
 import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
+import { taskFollowupPrefix } from "../runtime/tasks.js"
 
 function fixture() {
   return createServer({
@@ -14,6 +17,36 @@ function fixture() {
 }
 
 describe("bot customization and delegation", () => {
+  for (const mode of ["memory", "postgres"]) it(`protects bot dependencies during deletion in ${mode}`, {
+    skip: mode === "postgres" && !process.env.MOYAI_TEST_DATABASE_URL,
+  }, async t => {
+    const store = mode === "postgres" ? new PostgresStore(process.env.MOYAI_TEST_DATABASE_URL!) : new MemoryStore()
+    const { app, close } = await createServer({
+      store, config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
+      sandboxes: new WarmEndpointPoolProvider([]),
+    })
+    t.after(close)
+    const bot = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Reviewer" } })).json().bot
+    const path = `/api/bots/${bot.id}`
+    const remove = () => app.inject({ method: "DELETE", url: path })
+    const chat = (await app.inject({ method: "POST", url: path + "/chat" })).json().session
+    assert.equal((await remove()).statusCode, 409)
+    assert.ok(await store.getBot(bot.id))
+    await store.deleteSession(chat.id)
+    const task = await store.createSession({ ...chat, id: randomUUID(), isBotChat: false, taskKey: randomUUID() })
+    assert.equal((await remove()).statusCode, 409)
+    await store.deleteSession(task.id)
+
+    const payload = { name: "Weekly", prompt: "Review", cronExpression: "0 9 * * 1", botId: bot.id, enabled: false }
+    const result = await app.inject({ method: "POST", url: "/api/automations", payload })
+    assert.equal(result.statusCode, 201)
+    assert.equal((await remove()).statusCode, 409)
+    await store.deleteAutomation(result.json().automation.id)
+    assert.equal((await remove()).statusCode, 200)
+    assert.equal((await remove()).statusCode, 404)
+    assert.equal((await app.inject({ method: "POST", url: "/api/automations", payload })).statusCode, 400)
+  })
+
   it("defaults new bots to the Moyai rock and accepts legacy icons", async t => {
     const { app, store, close } = await fixture()
     t.after(close)
@@ -97,6 +130,8 @@ describe("bot customization and delegation", () => {
     const path = `/api/bots/${created.json().bot.id}`
     const open = async (name: string) => (await app.inject({ method: "POST", url: `${path}/chat`, headers: headers(name) })).json().session
     const [alex, sam] = await Promise.all([open("alex"), open("sam")])
+    assert.equal((await app.inject({ method: "DELETE", url: path, headers: headers("sam") })).statusCode, 404)
+    assert.equal((await app.inject({ method: "DELETE", url: path, headers: headers("alex") })).statusCode, 409)
     assert.notEqual(alex.id, sam.id)
     assert.equal((await open("alex")).id, alex.id)
     const read = await app.inject({ method: "GET", url: `/api/sessions/${alex.id}`, headers: headers("sam") })
@@ -166,6 +201,39 @@ describe("bot customization and delegation", () => {
     assert.deepEqual(turns.map(turn => turn.hindsight), [endpoint, undefined, undefined, undefined])
     assert.equal(listedDelegation, true)
     for (const turn of turns) assert.doesNotMatch(JSON.stringify([turn.prompt, turn.history]), /prior report/)
+  })
+
+  it("exposes PR publishing but not delegation to a task-result follow-up", async t => {
+    const { app, store, orchestrator, close } = await fixture()
+    t.after(close)
+    const bot = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Reviewer" } })).json().bot
+    const session = await orchestrator.createSession({ userId: bot.ownerId, botId: bot.id, isBotChat: true })
+    await store.updateSession(session.id, { sandboxId: "sandbox", sandboxEndpoint: "https://runner.example.test" })
+    let listed: { statusCode: number; body: string } | undefined
+    let payloadSent: RunnerTurnRequest | undefined
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      assert.equal(url, "https://runner.example.test/turns")
+      const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
+      if (turn.delegation) {
+        listed = await app.inject({
+          method: "POST", url: new URL(turn.delegation.url).pathname,
+          headers: { authorization: "Bearer " + turn.delegation.token, accept: "application/json, text/event-stream" },
+          payload: { id: 1, jsonrpc: "2.0", method: "tools/list", params: {} },
+        })
+      }
+      payloadSent = turn
+      return new Response(JSON.stringify({ type: "complete", text: "done" }) + "\n")
+    })
+    const { run } = await orchestrator.startTurn({
+      userId: session.userId, sessionId: session.id, prompt: "Publish the work", operationKey: taskFollowupPrefix + "child",
+    })
+    for (let attempt = 0; attempt < 100 && !(await store.getRun(run.id))?.finishedAt; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 2))
+    }
+    assert.ok(payloadSent?.delegation, "the follow-up runner needs a PR tool capability")
+    assert.equal(listed?.statusCode, 200)
+    assert.match(listed.body, /"name":"open_pull_request"/)
+    assert.doesNotMatch(listed.body, /"name":"delegate_task"/)
   })
 
   it("requires a meaningful task and refuses disabled bots before creating a session", async t => {
