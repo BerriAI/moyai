@@ -66,12 +66,13 @@ export interface RunnerOptions {
 }
 
 const SECRET_ENV_KEY_RE = /(?:TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL|AUTH)/i
-const WORKSPACE_PREPARATION_CLOCK_SKEW_MS = 5_000
 
 function isEnvironmentSecret(key: string, value: string | undefined): value is string {
   return SECRET_ENV_KEY_RE.test(key) && typeof value === "string"
     && value.length >= 4 && !/^(true|false)$/i.test(value)
 }
+
+const WORKSPACE_PREPARATION_CLOCK_SKEW_MS = 5_000
 
 function collectTurnSecrets(req: {
   gatewayApiKey?: string
