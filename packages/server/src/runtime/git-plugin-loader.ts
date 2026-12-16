@@ -39,9 +39,17 @@ function normalizeRepoUrl(raw: string): string {
   })
 }
 
+function trimSlashes(value: string): string {
+  let start = 0
+  let end = value.length
+  while (start < end && value.charCodeAt(start) === 47) start++
+  while (end > start && value.charCodeAt(end - 1) === 47) end--
+  return value.slice(start, end)
+}
+
 function normalizeSubpath(raw?: string | null): string | null {
   if (!raw?.trim()) return null
-  const cleaned = normalize(raw.trim()).replace(/^\/+|\/+$/g, "")
+  const cleaned = trimSlashes(normalize(raw.trim()))
   if (!cleaned || cleaned === ".") return null
   if (cleaned === ".." || cleaned.startsWith(`..${sep}`) || cleaned.includes(`${sep}..${sep}`)) {
     throw Object.assign(new Error("Plugin subpath must stay inside the repository."), { statusCode: 400 })

@@ -467,6 +467,10 @@ function spawnEnvironment(
   const env = { ...inherited, ...overrides }
   return {
     ...env,
+    // OpenSandbox still constrains egress; the adapter keeps its approval,
+    // reviewer and filesystem policies when applying this workspace-write default.
+    ...(harness.command === "codex-acp" && !overrides.CODEX_CONFIG && !process.env.CODEX_CONFIG
+      ? { CODEX_CONFIG: JSON.stringify({ sandbox_workspace_write: { network_access: true } }) } : {}),
     OPENAI_BASE_URL: gateway, ANTHROPIC_BASE_URL: anthropicBase,
     OPENAI_API_KEY: gatewayKey, CODEX_API_KEY: gatewayKey, ANTHROPIC_API_KEY: anthropicKey,
     OPENAI_MODEL: model, ANTHROPIC_MODEL: model, MOYAI_MODEL_ID: model,
@@ -511,7 +515,7 @@ function configureCodexProvider(
 }
 
 export function turnMcpServers(
-  req: Pick<AcpTurn, "gatewayMcpToken" | "gatewayBaseUrl" | "delegation" | "hindsight" | "computer" | "skillServer" | "additionalServers">,
+  req: Pick<AcpTurn, "gatewayMcpToken" | "gatewayBaseUrl" | "delegation" | "sessionLookup" | "hindsight" | "computer" | "skillServer" | "additionalServers">,
   capabilities?: AgentCapabilities,
   traceHeaders: Record<string, string> = injectRunnerTraceHeaders(),
 ): McpServer[] {
@@ -538,6 +542,16 @@ export function turnMcpServers(
     mcpServers.push({
       name: "moyai", type: "http", url: parsed.href,
       headers: [{ name: "Authorization", value: `Bearer ${req.delegation.token}` }, ...extraTraceHeaders],
+    })
+  }
+  if (req.sessionLookup) {
+    const parsed = assertHttpUrl(req.sessionLookup.url, { allowlist: false })
+    if (!/^\/api\/internal\/session-lookup\/[^/]+$/.test(parsed.pathname) || parsed.search || parsed.hash) {
+      throw new Error("Invalid session lookup MCP path")
+    }
+    mcpServers.push({
+      name: "sessions", type: "http", url: parsed.href,
+      headers: [{ name: "Authorization", value: `Bearer ${req.sessionLookup.token}` }, ...extraTraceHeaders],
     })
   }
   if (req.hindsight) {

@@ -77,19 +77,21 @@ export function registerBotRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
-    const existing = await store.getBot(id)
-    if (!existing || existing.ownerId !== user.id) return reply.status(404).send({ error: "Bot not found" })
     const parsed = BotUpdateSchema.safeParse(request.body ?? {})
     if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues[0]?.message ?? "Invalid bot settings." })
-    const bot = BotSchema.parse({ ...existing, ...parsed.data, updatedAt: new Date().toISOString() })
     if (parsed.data.blueprintId !== undefined) {
       try {
-        orchestrator.getBlueprint(bot.blueprintId)
+        orchestrator.getBlueprint(parsed.data.blueprintId)
       } catch {
-        return reply.status(400).send({ error: `Unknown sandbox '${bot.blueprintId}'.` })
+        return reply.status(400).send({ error: `Unknown sandbox '${parsed.data.blueprintId}'.` })
       }
     }
-    await store.upsertBot(bot)
+    const bot = await store.withTaskLock(id, null, async tx => {
+      const existing = await tx.getBot(id)
+      if (!existing || existing.ownerId !== user.id) return null
+      return tx.upsertBot(BotSchema.parse({ ...existing, ...parsed.data, updatedAt: new Date().toISOString() }))
+    })
+    if (!bot) return reply.status(404).send({ error: "Bot not found" })
     return { bot }
   })
 
@@ -122,10 +124,17 @@ export function registerBotRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
-    if ((await store.getBot(id))?.ownerId !== user.id) {
-      return reply.status(404).send({ error: "Bot not found" })
+    // Use the same bot lock as chat, task and schedule creation. Check all
+    // owners' dependencies without exposing another user's work.
+    const result = await store.withTaskLock(id, null, async tx => {
+      if ((await tx.getBot(id))?.ownerId !== user.id) return "missing"
+      if (await tx.botInUse(id)) return "in-use"
+      return await tx.deleteBot(id) ? "deleted" : "missing"
+    })
+    if (result === "missing") return reply.status(404).send({ error: "Bot not found" })
+    if (result === "in-use") {
+      return reply.status(409).send({ error: "This bot is still used by a chat, task, or automation. Remove those links before deleting it." })
     }
-    const ok = await store.deleteBot(id)
-    return reply.status(ok ? 200 : 404).send({ ok })
+    return { ok: true }
   })
 }

@@ -621,6 +621,7 @@ function App({ account, onAccountChange }: {
         {activeTab === "skills" && account?.skillsEnabled && <SkillsPanel onUse={addSkill} hubUrl={account.skillsHubUrl} />}
         {activeTab === "bots" && (
           <BotsPanel
+            accountId={accountId}
             onOpenSession={(id) => {
               setActiveTab("sessions")
               navigateSession(id)
