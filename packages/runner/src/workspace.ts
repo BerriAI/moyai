@@ -131,12 +131,26 @@ async function trackedWorkspacePaths(workspaceDir: string): Promise<Buffer> {
   return Buffer.from([...tracked].map(path => `${path}\0`).join(""), "latin1")
 }
 
+// GNU tar exits with status 1 when a file is modified while being archived; the archive
+// then holds an unfaithful copy of that file, and --ignore-failed-read does not cover
+// this outcome. The warning text is matched under LC_ALL=C (set on the invocation) so a
+// localized tar message cannot hide the transient case.
+const TAR_FILE_CHANGED_MESSAGE = ": file changed as we read it"
+const BUNDLE_TAR_ATTEMPTS = 3
+const BUNDLE_TAR_RETRY_DELAY_MS = 150
+
+function changedWhileArchiving(error: unknown): boolean {
+  const { code, stderr } = error as { code?: unknown; stderr?: unknown }
+  return code === 1 && typeof stderr === "string" && stderr.includes(TAR_FILE_CHANGED_MESSAGE)
+}
+
 type WorkspaceBundle = { path: string; bytes: number }
 
 export async function createWorkspaceBundle<T>(
   workspaceDir: string,
   extraPaths: string[],
   use: (bundle: WorkspaceBundle) => Promise<T>,
+  archiveDeadline?: number,
 ): Promise<T> {
   await mkdir(workspaceDir, { recursive: true })
   const scratch = await mkdtemp(join(tmpdir(), "moyai-checkpoint-"))
@@ -148,7 +162,7 @@ export async function createWorkspaceBundle<T>(
     const tracked = await trackedWorkspacePaths(workspaceDir)
     const manifest = join(scratch, "tracked")
     await writeFile(manifest, tracked)
-    await execFileAsync("tar", [
+    const tarArgs = [
       "-czf",
       outPath,
       ...excludeArgs,
@@ -159,7 +173,23 @@ export async function createWorkspaceBundle<T>(
       "--no-recursion", "--null", "-T", manifest, "--recursion",
       ...[".env.*", ...ambiguousNames].flatMap(pattern => ["--exclude", pattern]),
       ...new Set(targets),
-    ])
+    ]
+    for (let attempt = 1; ; attempt++) {
+      const startedAt = performance.now()
+      try {
+        await execFileAsync("tar", tarArgs, { env: { ...process.env, LC_ALL: "C" } })
+        break
+      } catch (error) {
+        // A concurrent write during the snapshot is transient: retry the whole archive
+        // rather than uploading the unfaithful one. Any other failure stays fatal.
+        if (!changedWhileArchiving(error) || attempt >= BUNDLE_TAR_ATTEMPTS) throw error
+        const finishedAt = performance.now()
+        const durationMs = finishedAt - startedAt
+        if (archiveDeadline !== undefined && archiveDeadline - finishedAt < BUNDLE_TAR_RETRY_DELAY_MS + durationMs) throw error
+        await new Promise(resolve => setTimeout(resolve, BUNDLE_TAR_RETRY_DELAY_MS))
+        if (archiveDeadline !== undefined && archiveDeadline - performance.now() < durationMs) throw error
+      }
+    }
     return await use({ path: outPath, bytes: (await stat(outPath)).size })
   } finally {
     await rm(scratch, { recursive: true, force: true })

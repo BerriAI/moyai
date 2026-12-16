@@ -28,7 +28,7 @@ it("upserts session pull requests, preserving same-head claims and clearing them
   const inserted = await store.upsertSessionPullRequest(base)
   assert.equal(inserted.repository, repository.toLowerCase())
   assert.equal(inserted.headSha, headSha)
-  assert.equal(await store.claimPullRequestTrigger(repository, base.prNumber, headSha, "greptile"), true)
+  assert.equal(await store.compareAndSetPullRequestTrigger(repository, base.prNumber, headSha, "greptile", null, headSha), true)
   assert.ok(await store.markPullRequestReviewerClean(repository, base.prNumber, headSha, "greptile"))
   // A stale re-upsert for the same head keeps the claim and verdict that landed since the read.
   const preserved = await store.upsertSessionPullRequest(base)

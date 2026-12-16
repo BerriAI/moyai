@@ -345,6 +345,7 @@ describe("self-service GitHub access", () => {
     assert.deepEqual(botTurn.scopedSecrets, [botToken])
     assert.ok(!JSON.stringify(botTurn.workspaceFiles).includes(botToken))
     assert.ok(!botTurn.promptPrefix.includes(botToken))
+    assert.match(botTurn.promptPrefix, /Co-Authored-By: moyai-test\[bot\] <424242\+moyai-test\[bot\]@users\.noreply\.github\.com>/)
     const nextBotTurn = await restarted.github.workspaceContext(memberId)
     assert.equal(appTokens.at(-1), botToken)
     assert.deepEqual(nextBotTurn.scopedSecrets, [appTokens.at(-1)])
@@ -500,6 +501,30 @@ function githubFixture(options: { missing?: boolean; suspended?: boolean; wrongO
 }
 
 describe("organization GitHub App access", () => {
+  it("posts the exact review command and finds only matching comments from the configured actor", async () => {
+    const bodies: string[] = []
+    const github = new GitHubAccess(config, async (input, init) => {
+      const url = new URL(String(input))
+      if (url.pathname.endsWith("/installation")) return json(installation)
+      if (url.pathname.endsWith("/access_tokens")) {
+        return json({ token: "fixture-installation", expires_at: new Date(now + 3_600_000).toISOString() })
+      }
+      assert.equal(url.pathname, "/repos/Example/repo-1/issues/19/comments")
+      if (init?.method === "POST") {
+        bodies.push(JSON.parse(String(init.body)).body)
+        return json({}, 201)
+      }
+      return json([
+        { id: 7, body: "@greptileai", user: { login: "moyai-test[bot]" } },
+        { id: 8, body: "bugbot run", user: { login: "moyai-test[bot]" } },
+        { id: 9, body: "@greptileai", user: { login: "other-user" } },
+      ])
+    }, () => now)
+    await github.commentOnSessionPullRequest("member", "Example/repo-1", 19, "@greptileai")
+    assert.deepEqual(bodies, ["@greptileai"])
+    assert.equal(await github.latestSessionPullRequestTrigger("member", "Example/repo-1", 19, "@greptileai"), 7)
+  })
+
   it("prefers a linked legacy OAuth client over the legacy installation", async () => {
     const origin = "https://moyai.example.com"
     const user = { id: "member", email: "member@example.com", name: "Member", role: "member" as const, teamId: null }
@@ -555,6 +580,8 @@ describe("organization GitHub App access", () => {
     assert.ok(!JSON.stringify(first.workspaceFiles).includes(first.env.GH_TOKEN!))
     assert.ok(!first.promptPrefix.includes(first.env.GH_TOKEN!))
     assert.match(first.promptPrefix, /find authorized repos/)
+    assert.match(first.promptPrefix, /Co-Authored-By: moyai-test\[bot\] <424242\+moyai-test\[bot\]@users\.noreply\.github\.com>/)
+    assert.match(first.promptPrefix, /Generated with \[Moyai\]\(https:\/\/github\.com\/BerriAI\/moyai\)/)
     assert.equal(calls.filter(call => call.url.includes("/installation/repositories?")).length, 2)
     assert.equal(calls.find(call => call.url.endsWith("/access_tokens"))?.body, "{}", "token scope comes from the organization grant, never a browser repo selector")
     const second = await github.workspaceContext()
@@ -722,9 +749,12 @@ describe("organization GitHub App access", () => {
     const fallback = await githubFixture({ missingIdentity: true }).github.workspaceContext()
     assert.equal(fallback.env.MOYAI_GIT_COMMITTER, undefined)
     assert.match(fallback.promptPrefix, /Keep any configured Git author identity\. If none is configured, use Moyai <moyai@users\.noreply\.github\.com>/)
+    const coAuthorInstruction = ' End commit messages with "Co-Authored-By: moyai-test[bot] <424242+moyai-test[bot]@users.noreply.github.com>".'
+    assert.ok(granted.promptPrefix.includes(coAuthorInstruction))
+    assert.doesNotMatch(fallback.promptPrefix, /Co-Authored-By:/)
     const fallbackLines = fallback.promptPrefix.split("\n")
     const identityLine = fallbackLines.findIndex(line => line.startsWith("Keep any configured Git author identity."))
-    const grantedLines = granted.promptPrefix.split("\n")
+    const grantedLines = granted.promptPrefix.replace(coAuthorInstruction, "").split("\n")
     assert.deepEqual(grantedLines.filter((_, index) => index !== identityLine),
       fallbackLines.filter((_, index) => index !== identityLine))
   })

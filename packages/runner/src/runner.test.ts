@@ -366,6 +366,244 @@ createInterface({ input: process.stdin }).on("line", line => {
     }
   })
 
+  // GNU tar exits with status 1 and warns "file changed as we read it" when a file is
+  // modified while being archived; the archive is then not a faithful snapshot. The stub
+  // writes garbage to the requested archive on failing create attempts so any code path
+  // that consumes a failed attempt's output breaks extraction, and it localizes the
+  // warning unless the invocation pinned LC_ALL=C.
+  const changedWhileReadTar = (failedAttempts: number | "every", exitCode = 1) => [
+    "#!/bin/sh",
+    'bin=$(dirname "$0")',
+    'if [ "$1" = -czf ]; then',
+    '  count=$(($(cat "$bin/attempts" 2>/dev/null || echo 0) + 1))',
+    '  echo "$count" > "$bin/attempts"',
+    failedAttempts === "every" ? '  if true; then' : `  if [ "$count" -le ${failedAttempts} ]; then`,
+    '    echo "unfaithful snapshot, not a gzip archive" > "$2"',
+    '    if [ "${LC_ALL:-}" = C ]; then',
+    '      echo "tar: ./qa-archive-probe/volatile: file changed as we read it" >&2',
+    "    else",
+    '      echo "tar: ./qa-archive-probe/volatile: Datei hat sich beim Lesen geändert." >&2',
+    "    fi",
+    `    exit ${exitCode}`,
+    "  fi",
+    "fi",
+    'PATH=${PATH#*:} exec tar "$@"',
+  ].join("\n")
+
+  async function withStubTar<T>(
+    t: { after: (fn: () => void | Promise<void>) => void },
+    script: string,
+    run: () => Promise<T>,
+  ): Promise<{ result: T; attempts: number }> {
+    const bin = await mkdtemp(join(tmpdir(), "moyai-tar-stub-"))
+    await writeFile(join(bin, "tar"), script, { mode: 0o700 })
+    const path = process.env.PATH
+    process.env.PATH = [bin, path].filter(Boolean).join(delimiter)
+    t.after(async () => {
+      if (path === undefined) delete process.env.PATH
+      else process.env.PATH = path
+      await rm(bin, { recursive: true, force: true })
+    })
+    const result = await run()
+    return { result, attempts: Number((await readFile(join(bin, "attempts"), "utf8")).trim()) }
+  }
+
+  it("retries the checkpoint archive when tar reports a file changed as we read it", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-tar-changed-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    const restored = join(root, "restored")
+    await mkdir(join(src, "qa-archive-probe"), { recursive: true })
+    await writeFile(join(src, "qa-archive-probe", "volatile"), "settled contents")
+    const { attempts } = await withStubTar(t, changedWhileReadTar(2), () => bundleAndExtract(src, restored))
+    assert.equal(attempts, 3)
+    assert.equal(await readFile(join(restored, "qa-archive-probe", "volatile"), "utf8"), "settled contents")
+  })
+
+  it("fails the checkpoint after bounded retries when a file keeps changing while archived", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-tar-keeps-changing-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    await mkdir(src)
+    await writeFile(join(src, "volatile"), "contents")
+    const { attempts } = await withStubTar(t, changedWhileReadTar("every"), () =>
+      assert.rejects(
+        createWorkspaceBundle(src, [], async () => assert.fail("unexpected archive")),
+        { code: 1, message: /file changed as we read it/ },
+      ))
+    assert.equal(attempts, 3)
+  })
+
+  it("keeps the tar error when another attempt is unlikely to fit the archive deadline", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-tar-no-retry-time-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    await mkdir(src)
+    let now = 1_000
+    t.mock.method(performance, "now", () => {
+      const current = now
+      now += 500
+      return current
+    })
+    const { attempts } = await withStubTar(t, changedWhileReadTar("every"), () =>
+      assert.rejects(
+        createWorkspaceBundle(src, [], async () => assert.fail("unexpected archive"), 2_000),
+        { code: 1, message: /file changed as we read it/ },
+      ))
+    assert.equal(attempts, 1)
+  })
+
+  it("still archives on the first attempt when the retry budget is exhausted", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-tar-expired-retry-budget-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    const restored = join(root, "restored")
+    await mkdir(src)
+    await writeFile(join(src, "example"), "checkpoint contents")
+    t.mock.method(performance, "now", () => 2_000)
+    const { attempts } = await withStubTar(t, changedWhileReadTar(0), () =>
+      createWorkspaceBundle(src, [], bundle => extractWorkspaceBundle(restored, bundle), 1_000))
+    assert.equal(attempts, 1)
+    assert.equal(await readFile(join(restored, "example"), "utf8"), "checkpoint contents")
+  })
+
+  it("retries successfully when the archive deadline allows another attempt", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-tar-retry-with-budget-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    const restored = join(root, "restored")
+    await mkdir(src)
+    await writeFile(join(src, "example"), "checkpoint contents")
+    t.mock.method(performance, "now", () => 1_000)
+    const { attempts } = await withStubTar(t, changedWhileReadTar(1), () =>
+      createWorkspaceBundle(src, [], bundle => extractWorkspaceBundle(restored, bundle), 2_000))
+    assert.equal(attempts, 2)
+    assert.equal(await readFile(join(restored, "example"), "utf8"), "checkpoint contents")
+  })
+
+  it("skips a retry when backoff runs past the archive deadline", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-tar-overdue-backoff-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    await mkdir(src)
+    let now = 1_000
+    t.mock.method(performance, "now", () => now)
+    const realSetTimeout = setTimeout
+    const backoff = t.mock.method(globalThis, "setTimeout", (callback: () => void, delay: number) =>
+      realSetTimeout(() => {
+        now += 1_001
+        callback()
+      }, delay))
+    const { attempts } = await withStubTar(t, changedWhileReadTar(1), () =>
+      assert.rejects(
+        createWorkspaceBundle(src, [], async () => assert.fail("unexpected archive"), 2_000),
+        { code: 1, message: /file changed as we read it/ },
+      ))
+    assert.equal(backoff.mock.callCount(), 1)
+    assert.equal(attempts, 1)
+  })
+
+  // The three stderr lines of the original production failure (Tempo trace
+  // aa06f16768f2974c1aa005b0fcdac91d): benign socket-ignored warnings for Hermes's
+  // gateway sockets, then the .hermes directory changing while tar dumps its contents.
+  // Reproduced verbatim against real GNU tar 1.34 (sockets alone exit 0; the directory
+  // change raises exit status to 1).
+  const hermesTraceStderr = [
+    "tar: ./.hermes/gateway.sock: socket ignored",
+    "tar: ./.hermes/state/gateway.loop-tick.243.sock: socket ignored",
+    "tar: ./.hermes: file changed as we read it",
+  ]
+
+  it("retries when benign socket warnings accompany a directory changed-while-read warning", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-tar-hermes-dir-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    const restored = join(root, "restored")
+    await mkdir(join(src, ".hermes", "state"), { recursive: true })
+    await writeFile(join(src, ".hermes", "state", "session.json"), "{}")
+    const mixedTar = [
+      "#!/bin/sh",
+      'bin=$(dirname "$0")',
+      'if [ "$1" = -czf ]; then',
+      '  count=$(($(cat "$bin/attempts" 2>/dev/null || echo 0) + 1))',
+      '  echo "$count" > "$bin/attempts"',
+      '  if [ "$count" -le 2 ]; then',
+      '    echo "unfaithful snapshot, not a gzip archive" > "$2"',
+      ...hermesTraceStderr.map(line => `    echo "${line}" >&2`),
+      "    exit 1",
+      "  fi",
+      "fi",
+      'PATH=${PATH#*:} exec tar "$@"',
+    ].join("\n")
+    const { attempts } = await withStubTar(t, mixedTar, () => bundleAndExtract(src, restored))
+    assert.equal(attempts, 3)
+    assert.equal(await readFile(join(restored, ".hermes", "state", "session.json"), "utf8"), "{}")
+  })
+
+  it("does not retry exit status 1 without the changed-while-read diagnostic", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-tar-status-only-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    await mkdir(src)
+    await writeFile(join(src, "volatile"), "contents")
+    const unrelatedTar = [
+      "#!/bin/sh",
+      'bin=$(dirname "$0")',
+      'if [ "$1" = -czf ]; then',
+      '  count=$(($(cat "$bin/attempts" 2>/dev/null || echo 0) + 1))',
+      '  echo "$count" > "$bin/attempts"',
+      ...hermesTraceStderr.slice(0, 2).map(line => `  echo "${line}" >&2`),
+      "  exit 1",
+      "fi",
+      'PATH=${PATH#*:} exec tar "$@"',
+    ].join("\n")
+    const { attempts } = await withStubTar(t, unrelatedTar, () =>
+      assert.rejects(
+        createWorkspaceBundle(src, [], async () => assert.fail("unexpected archive")),
+        { code: 1, message: /socket ignored/ },
+      ))
+    assert.equal(attempts, 1)
+  })
+
+  it("does not retry exit status 2 with the changed-while-read diagnostic", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-tar-diagnostic-only-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    await mkdir(src)
+    await writeFile(join(src, "volatile"), "contents")
+    const { attempts } = await withStubTar(t, changedWhileReadTar("every", 2), () =>
+      assert.rejects(
+        createWorkspaceBundle(src, [], async () => assert.fail("unexpected archive")),
+        { code: 2, message: /file changed as we read it/ },
+      ))
+    assert.equal(attempts, 1)
+  })
+
+  it("does not retry checkpoint archive failures other than changed-while-read", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-tar-fatal-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    await mkdir(src)
+    await writeFile(join(src, "volatile"), "contents")
+    const fatalTar = [
+      "#!/bin/sh",
+      'bin=$(dirname "$0")',
+      'if [ "$1" = -czf ]; then',
+      '  count=$(($(cat "$bin/attempts" 2>/dev/null || echo 0) + 1))',
+      '  echo "$count" > "$bin/attempts"',
+      '  echo "tar: ./volatile: Cannot open: Permission denied" >&2',
+      "  exit 2",
+      "fi",
+      'PATH=${PATH#*:} exec tar "$@"',
+    ].join("\n")
+    const { attempts } = await withStubTar(t, fatalTar, () =>
+      assert.rejects(
+        createWorkspaceBundle(src, [], async () => assert.fail("unexpected archive")),
+        { code: 2, message: /Cannot open/ },
+      ))
+    assert.equal(attempts, 1)
+  })
+
   it("finds tracked files behind a symlinked Git marker", async t => {
     const root = await mkdtemp(join(tmpdir(), "moyai-git-marker-link-"))
     t.after(() => rm(root, { recursive: true, force: true }))

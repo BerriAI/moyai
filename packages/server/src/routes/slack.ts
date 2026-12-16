@@ -70,6 +70,36 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
       }
       return { ok: true }
     })
+    // Signed interactivity webhook (block_actions). Slack posts a form whose
+    // `payload` field is JSON and expects an acknowledgement within 3s.
+    events.addContentTypeParser<Buffer>("application/x-www-form-urlencoded", { parseAs: "buffer" }, (request, body, done) => {
+      rawBodies.set(request, body)
+      try {
+        done(null, Object.fromEntries(new URLSearchParams(body.toString("utf8"))))
+      } catch (error) {
+        done(error as Error)
+      }
+    })
+    events.post("/hooks/slack/interactive", { bodyLimit: 131_072 }, async (request, reply) => {
+      if (!slack) return reply.code(401).send({ error: "Slack integration is not configured." })
+      const verified = await slack.verifySignature(request.headers, rawBodies.get(request))
+      if (!verified) return reply.code(401).send({ error: "Invalid Slack signature." })
+      const body = request.body
+      if (verified.settings?.botToken && isRecord(body) && typeof body.payload === "string") {
+        let payload: unknown
+        try {
+          payload = JSON.parse(body.payload)
+        } catch {
+          return { ok: true }
+        }
+        // Acknowledge within Slack's deadline; the click applies in the background.
+        void slack.handleInteraction(payload, verified.settings).catch(() => {
+          // Errors can include private message text or Slack credentials.
+          console.warn("Slack interaction handling failed")
+        })
+      }
+      return { ok: true }
+    })
   })
 
   app.register(async routes => {

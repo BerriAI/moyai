@@ -4,6 +4,7 @@ import { SpanKind, SpanStatusCode } from "@opentelemetry/api"
 import { SandboxApiException } from "@alibaba-group/opensandbox"
 import { Agent } from "undici"
 import {
+  CHECKPOINT_UPLOAD_MARGIN_MS,
   DEFAULT_BLUEPRINTS,
   DEFAULT_HARNESSES,
   joinTextSegments,
@@ -2384,6 +2385,7 @@ export class SessionOrchestrator {
             writerEpoch: session.writerEpoch,
             uploadUrl,
             nativeStatePaths: harness.nativeStatePaths,
+            archiveBudgetMs: budgetMs - (this.storage.checkpointTransferTimeoutMs ?? 0) - CHECKPOINT_UPLOAD_MARGIN_MS,
           }),
         } satisfies RequestInit & { dispatcher: Agent }
         const res = await fetch(`${endpoint}/checkpoint`, options).catch(err => {

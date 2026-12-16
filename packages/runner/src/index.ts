@@ -29,6 +29,7 @@ import { computerEvents } from "./computer/events.js"
 import { slackServer } from "./slack.js"
 import { registerSkills } from "./skills.js"
 import { registerImages } from "./images.js"
+import { registerBackgroundWait } from "./background-wait.js"
 import { registerComputer } from "./computer/routes.js"
 import { prepareInputs, type ReadCapture } from "./attachments.js"
 import { registerSlackFiles, slackInputs } from "./slack-files.js"
@@ -151,6 +152,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const bridge = new AcpBridge()
   const skills = registerSkills(app)
   const images = registerImages(app, workspaceDir)
+  const waits = registerBackgroundWait(app, workspaceDir)
   const computer = options._computer !== undefined
     ? options._computer
     : (options.computer ?? process.env.MOYAI_COMPUTER_ENABLED === "true") ? registerComputer(app) : undefined
@@ -319,6 +321,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   })
 
   let pushing = false
+  let workspaceGeneration = 0
   const ownsGitWorkspace = (sessionId: string, writerEpoch: number) => {
     const state = activity.getActivity()
     return !resetting && !isRestorePending() && state.sessionId === sessionId && state.writerEpoch === writerEpoch
@@ -347,15 +350,22 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       return reply.status(400).send({ error: "Invalid file selection." })
     }
     const { sessionId, writerEpoch } = parsed.data
-    if (!ownsGitWorkspace(sessionId, writerEpoch)) throw new StaleWriterError("The workspace changed. Try again.")
+    const generation = workspaceGeneration
+    const assertCurrentWorkspace = () => {
+      if (generation !== workspaceGeneration || !ownsGitWorkspace(sessionId, writerEpoch)) {
+        throw new StaleWriterError("The workspace changed. Try again.")
+      }
+    }
+    assertCurrentWorkspace()
     let patch: Buffer
     try {
       patch = await workspaceFilePatch(resolve(workspaceDir), query.path, query.file)
     } catch (error) {
+      assertCurrentWorkspace()
       if (error instanceof GitPatchError) return reply.status(error.statusCode).send({ error: error.message })
       throw error
     }
-    if (!ownsGitWorkspace(sessionId, writerEpoch)) throw new StaleWriterError("The workspace changed. Try again.")
+    assertCurrentWorkspace()
     return { patch: patch.toString("base64") }
   })
 
@@ -428,6 +438,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     if (!release && computer?.busy) throw new StaleWriterError("The desktop is in use")
     activity.reset()
     turnAdmissionScope = randomUUID()
+    workspaceGeneration++
     resetting = true
     try {
       if (preparedMcp) await dropPreparedMcp(preparedMcp)
@@ -457,6 +468,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     const parsed = RunnerRestoreRequestSchema.parse(request.body)
     if (resetting || !activity.getActivity().canRelease) throw new StaleWriterError("Workspace busy")
     activity.assertEpoch(parsed.sessionId, parsed.writerEpoch)
+    workspaceGeneration++
     resetting = true
     try {
       if (preparedMcp) await dropPreparedMcp(preparedMcp)
@@ -484,8 +496,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   })
 
   app.post("/checkpoint", async (request, reply) => {
+    const receivedAt = performance.now()
     if (pushing) throw new StaleWriterError("The workspace is busy.")
     const parsed = RunnerCheckpointRequestSchema.parse(request.body)
+    const archiveDeadline = parsed.archiveBudgetMs === undefined ? undefined : receivedAt + parsed.archiveBudgetMs
     if (resetting || !activity.getActivity().canRelease) throw new StaleWriterError("Workspace busy")
     if (computer?.busy) throw new StaleWriterError("The desktop is in use")
     if (isRestorePending()) {
@@ -508,7 +522,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
               () => uploadBundle(parsed.uploadUrl, bundle, allowedOrigins),
             )
             return bundle.bytes
-          })
+          }, archiveDeadline)
         },
       )
       return reply.send({ ok: true, bytes })
@@ -665,6 +679,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
                 }
                 const restore = async (extract?: () => Promise<void>) => {
                   controller.signal.throwIfAborted()
+                  workspaceGeneration++
                   if (!restorePending) {
                     restorePending = true
                     await writeFile(restoreMarker, "1", "utf8")
@@ -734,6 +749,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           const imageServer = images.begin(parsed, controller.signal, emit)
           if (imageServer) additionalServers.images = imageServer
           delete parsed.gatewayImageToken
+          const waitServer = waits.begin(controller.signal)
+          if (waitServer) additionalServers.wait = waitServer
           const local = computer?.begin(parsed, controller.signal)
           const tokens = [local, prepared?.skillServer, ...Object.values(additionalServers)].flatMap(server => server ? [server.token] : [])
           secrets.push(...tokens)
@@ -755,6 +772,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
         }
       })
       .finally(() => images.end())
+      .finally(() => waits.end())
       .finally(async () => {
         if (resumePreparation) {
           resumePreparation.abort()

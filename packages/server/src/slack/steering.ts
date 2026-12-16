@@ -118,11 +118,19 @@ export class SlackSteering {
 
   async route(request: SlackRequest, workspaceId: string, sender: SenderProfile, current?: Admission["current"]): Promise<ConversationRoute | string | undefined> {
     const { installation, isMention, command, threadTs, ts, channel } = request
-    if (command?.action === "help") return await this.sessionCommands.prepare(request, sender)?.configure() ?? undefined
+    if (command?.action === "help") {
+      const usage = await this.sessionCommands.prepare(request, sender)?.configure()
+      return typeof usage === "string" ? usage : undefined
+    }
     const chatCommand = !command && this.sessionCommands.isChatCommand(request.message.text)
     const steers = command?.action === "allow" || command?.action === "revoke"
     const thread = await this.thread(request, sender)
-    if (!thread || !threadTs) return command ? "Start a session in this thread first." : undefined
+    if (!thread || !threadTs) {
+      if (command) return "Start a session in this thread first."
+      // A mention without text never opens a thread; answer instead of staying silent.
+      if (isMention && !request.message.text.trim()) return "Send a text prompt to start a task."
+      return
+    }
     if (isOwner(thread.owner, sender)) {
       if (steers) return this.change(request, workspaceId, sender, current)
       return { owner: sender, ...this.sessionCommands.prepare(request, sender, current) }

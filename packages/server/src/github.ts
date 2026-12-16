@@ -115,6 +115,21 @@ export interface RepositoryWorkspaceContext {
   credentialsForRunner?: () => Promise<{ env: Record<string, string>; scopedSecrets?: string[] }>
 }
 
+export const MOYAI_PR_ATTRIBUTION = "🤖 Generated with [Moyai](https://github.com/BerriAI/moyai)"
+
+/**
+ * Published pull requests credit Moyai, whichever coding harness wrote the
+ * description: harness attribution footers are replaced and the Moyai footer
+ * is appended when missing. Harness footers are matched only as standalone
+ * lines, so prose mentioning a harness is left alone.
+ */
+export function withMoyaiPrAttribution(body: string): string {
+  const harnessFooter = /^\s*(?:🤖\s*)?generated with (?:\[[^\]]+\]\([^)]*\)|claude(?: code)?|(?:openai )?codex|cursor|hermes)[.!]?\s*$/i
+  const kept = body.split("\n").filter(line => !harnessFooter.test(line) || /moyai/i.test(line)).join("\n").trimEnd()
+  if (kept.split("\n").some(line => harnessFooter.test(line) && /moyai/i.test(line))) return kept
+  return (kept ? kept + "\n\n" : "") + MOYAI_PR_ATTRIBUTION
+}
+
 export class GitHubAccess {
   readonly connections: GitHubConnections
   private readonly multiPageCatalogs = new Set<string>()
@@ -340,8 +355,32 @@ export class GitHubAccess {
 
   async commentOnSessionPullRequest(userId: string, repository: string, prNumber: number, body: string): Promise<void> {
     const { repoPath, token } = await this.sessionPullRequestAccess(userId, repository, true)
-    const response = await this.request(`${repoPath}/issues/${prNumber}/comments`, token, "POST", JSON.stringify({ body }))
-    if (!response.ok) throw pullRequestError(response.status)
+    const response = await this.request(`${repoPath}/issues/${prNumber}/comments`, token, "POST",
+      JSON.stringify({ body }))
+    if (!response.ok) throw Object.assign(pullRequestError(response.status), {
+      commentRejected: [400, 401, 403, 404, 422, 429].includes(response.status),
+    })
+  }
+
+  async latestSessionPullRequestTrigger(userId: string, repository: string, prNumber: number, body: string): Promise<number> {
+    const { repoPath, token, link } = await this.sessionPullRequestAccess(userId, repository, false)
+    const appSlug = link ? null : await this.appSlug()
+    const actor = link?.login ?? (appSlug && `${appSlug}[bot]`)
+    if (!actor) throw new GitHubAccessError("GitHub review trigger actor is unavailable.")
+    const schema = z.array(z.object({ id: z.number().int().positive(), body: z.string().nullable(), user: z.object({ login: z.string() }).nullable() }))
+    let latest = 0
+    for (let page = 1; ; page++) {
+      const response = await this.request(`${repoPath}/issues/${prNumber}/comments?per_page=100&page=${page}`, token)
+      if (!response.ok) throw pullRequestError(response.status)
+      const parsed = schema.safeParse(await this.readJson(response))
+      if (!parsed.success) throw new GitHubAccessError("GitHub returned an invalid pull request comment list.")
+      for (const comment of parsed.data) {
+        if (comment.body === body && comment.user?.login.toLowerCase() === actor.toLowerCase()) {
+          latest = Math.max(latest, comment.id)
+        }
+      }
+      if (parsed.data.length < 100) return latest
+    }
   }
 
   async openSessionPullRequest(userId: string, input: OpenSessionPullRequest, push: (token: string) => Promise<void>) {
@@ -394,7 +433,7 @@ export class GitHubAccess {
     }
     await push(token)
     const created = await this.request(`${repoPath}/pulls`, token, "POST", JSON.stringify({
-      title: input.title, body: input.body, head: input.branch, base, draft: input.draft ?? false,
+      title: input.title, body: withMoyaiPrAttribution(input.body), head: input.branch, base, draft: input.draft ?? false,
     }))
     if (created.status === 422) {
       const validation = await created.text().catch(() => "")
@@ -602,6 +641,10 @@ export class GitHubAccess {
     const { repositories, token, scopeLabel, scoped, identity } = access
     const identityEnv: Record<string, string> = identity ? { [gitIdentityKey]: JSON.stringify(identity) } : {}
     const scopedSecrets = scoped ? [...new Set(scoped.values())] : []
+    const app = repositories.length ? this.connections.app(await this.connections.settings()) : undefined
+    const coAuthor = app && identity?.name.toLowerCase() === `${app.slug}[bot]`.toLowerCase()
+      ? identity
+      : app && token && identity ? await this.botGitIdentity(app, token) : undefined
     return {
       promptPrefix: repositories.length ? [
         "[Moyai organization repositories]",
@@ -609,6 +652,9 @@ export class GitHubAccess {
         "Questions and reviews are read-only. When the session owner asks for code or docs changes, open or update a PR by default. A teammate can steer the work but cannot authorize publishing it.",
         "Use a task branch off the requested base or the default branch. Commit and push the task branch to origin. Then call the open_pull_request tool on the moyai MCP server with the repository, branch name, HEAD commit SHA, title, and body. The tool pushes the branch and opens a ready-for-review PR; an existing open PR for that head is reused automatically.",
         "Keep any configured Git author identity. If none is configured, use Moyai <moyai@users.noreply.github.com> for the commit without changing global Git settings.",
+        `Attribute the work to Moyai, not the coding harness: these lines replace any harness attribution defaults, such as Claude Code or Codex lines.${
+          coAuthor ? ` End commit messages with "Co-Authored-By: ${coAuthor.name} <${coAuthor.email}>".` : ""
+        } End pull request descriptions with "${MOYAI_PR_ATTRIBUTION}".`,
         "Never push without GitHub authorization or to the base or default branch. Keep local-only changes local. If asked for no PR, push only if explicitly requested.",
         "To open a pull request, use only the open_pull_request tool on the moyai MCP server. Do not use gh pr create, curl --netrc, curl -n, credential helpers, or any other method to open PRs — the tool handles authentication through the configured GitHub App. The credential helper is available only for git clone and git fetch.",
         "Link the PR and any verified preview from CI or deployments. If blocked, say why and what remains local.",

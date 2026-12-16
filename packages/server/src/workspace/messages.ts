@@ -97,10 +97,16 @@ export interface SenderProfile {
   policyId: string
 }
 
+/** A workspace reply with optional native layout (e.g. Slack Block Kit); text is the fallback. */
+export interface WorkspaceReply {
+  text: string
+  blocks?: unknown[]
+}
+
 export interface ConversationRoute {
   owner: SenderProfile
   source?: Record<string, string>
-  configure?(session?: Session): Promise<string | null | undefined>
+  configure?(session?: Session): Promise<string | WorkspaceReply | null | undefined>
   openingSettings?(defaultModel: string): Promise<Partial<Pick<Session, "harnessId" | "modelId">> | string | undefined>
   allowed?(): Promise<boolean>
   beforeSubmit?(runId: string): Promise<() => Promise<void>>
@@ -534,7 +540,7 @@ export class WorkspaceMessages {
     return true
   }
 
-  async handle(installation: string, context: WorkspaceContext, direct: boolean): Promise<string | undefined> {
+  async handle(installation: string, context: WorkspaceContext, direct: boolean): Promise<string | WorkspaceReply | undefined> {
     const { message, sender, signal } = context
     if (signal.aborted || !sender.id) return
     const dedupe = () => this.store.recordWebhookDelivery(`${installation}:${message.id}`, this.channel.id)
@@ -768,6 +774,10 @@ export class WorkspaceMessages {
         await delay(1000, undefined, { signal }).catch(() => {})
         if (signal.aborted || await context.isCurrentInstallation?.() === false
           || !await this.canDeliver(installation, owner.senderId, owner.linkId, userId, revision)) return
+        const current = await this.store.getSession(session.id)
+        if (!current || current.userId !== userId || current.teamId !== teamId) return
+        if (this.login && (await this.login.account(userId, revision)).user.teamId !== current.teamId) return
+        session = current
       }
       await releaseAdmission()
       await release()

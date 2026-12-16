@@ -86,6 +86,7 @@ export interface SessionPullRequest {
 export type PullRequestReviewer = "greptile" | "bugbot"
 
 export type SessionPullRequestPatch = Partial<Omit<SessionPullRequest, "repository" | "prNumber" | "updatedAt">>
+type PullRequestSnapshot = Pick<SessionPullRequest, "headSha" | "status">
 
 export class CheckpointArchiveGone extends Error {
   statusCode = 409
@@ -211,13 +212,11 @@ export interface Store {
   // Pull requests opened by sessions, keyed by (lowercased repository, prNumber)
   upsertSessionPullRequest(pr: Omit<SessionPullRequest, "updatedAt">): Promise<SessionPullRequest>
   getSessionPullRequest(repository: string, prNumber: number): Promise<SessionPullRequest | null>
-  updateSessionPullRequest(repository: string, prNumber: number, patch: SessionPullRequestPatch): Promise<SessionPullRequest | null>
+  updateSessionPullRequest(repository: string, prNumber: number, patch: SessionPullRequestPatch, expected?: PullRequestSnapshot): Promise<SessionPullRequest | null>
   /** Atomically credit a reviewer's clean verdict for headSha; marks the loop clean when both match. */
   markPullRequestReviewerClean(repository: string, prNumber: number, headSha: string, reviewer: PullRequestReviewer): Promise<SessionPullRequest | null>
-  /** Atomically claim one reviewer's trigger for headSha; false when already claimed or the head moved. */
-  claimPullRequestTrigger(repository: string, prNumber: number, headSha: string, reviewer: PullRequestReviewer): Promise<boolean>
-  /** Release a reviewer's trigger claim whose comment failed to post, so a retry posts it again. */
-  releasePullRequestTrigger(repository: string, prNumber: number, headSha: string, reviewer: PullRequestReviewer): Promise<void>
+  compareAndSetPullRequestTrigger(repository: string, prNumber: number, headSha: string, reviewer: PullRequestReviewer,
+    expected: string | null, next: string | null): Promise<boolean>
   /** Rows with a queued wake still to deliver (any status but closed), e.g. to resume after a restart. */
   listPendingPullRequestWakes(): Promise<SessionPullRequest[]>
   /** Open rows whose current head still has at least one reviewer trigger not yet posted. */
@@ -1507,7 +1506,7 @@ export class PostgresStore implements Store {
     // commit is unchanged, keep the stored values rather than the caller's stale pre-read.
     const sameHead = sql`${sessionPullRequestsTable.headSha} = excluded.head_sha`
     const keep = (column: ReturnType<typeof sql.raw>) =>
-      sql`CASE WHEN ${sameHead} THEN COALESCE(session_pull_requests.${column}, excluded.${column}) ELSE excluded.${column} END`
+      sql`CASE WHEN ${sameHead} THEN session_pull_requests.${column} ELSE excluded.${column} END`
     const [row] = await this.db
       .insert(sessionPullRequestsTable)
       .values({ ...pr, repository: pr.repository.toLowerCase() })
@@ -1523,7 +1522,7 @@ export class PostgresStore implements Store {
           bugbotTriggeredSha: keep(sql.raw("bugbot_triggered_sha")),
           pendingPrompt: keep(sql.raw("pending_prompt")),
           pendingOperationKey: keep(sql.raw("pending_operation_key")),
-          status: sql`CASE WHEN ${sameHead} AND ${sessionPullRequestsTable.status} = 'clean' THEN 'clean' ELSE excluded.status END`,
+          status: sql`CASE WHEN ${sameHead} THEN ${sessionPullRequestsTable.status} ELSE excluded.status END`,
           updatedAt: new Date(),
         },
       })
@@ -1537,10 +1536,12 @@ export class PostgresStore implements Store {
     return row ? mapSessionPullRequest(row) : null
   }
 
-  async updateSessionPullRequest(repository: string, prNumber: number, patch: SessionPullRequestPatch): Promise<SessionPullRequest | null> {
+  async updateSessionPullRequest(repository: string, prNumber: number, patch: SessionPullRequestPatch, expected?: PullRequestSnapshot): Promise<SessionPullRequest | null> {
     const [row] = await this.db.update(sessionPullRequestsTable)
       .set({ ...patch, updatedAt: new Date() })
-      .where(and(eq(sessionPullRequestsTable.repository, repository.toLowerCase()), eq(sessionPullRequestsTable.prNumber, prNumber)))
+      .where(and(eq(sessionPullRequestsTable.repository, repository.toLowerCase()), eq(sessionPullRequestsTable.prNumber, prNumber),
+        expected && eq(sessionPullRequestsTable.headSha, expected.headSha),
+        expected && eq(sessionPullRequestsTable.status, expected.status)))
       .returning()
     return row ? mapSessionPullRequest(row) : null
   }
@@ -1548,11 +1549,13 @@ export class PostgresStore implements Store {
   async markPullRequestReviewerClean(repository: string, prNumber: number, headSha: string, reviewer: PullRequestReviewer): Promise<SessionPullRequest | null> {
     // One statement, so concurrent Greptile and Bugbot verdicts both see the other's column.
     const other = reviewer === "greptile" ? sql.raw("bugbot_clean_sha") : sql.raw("greptile_clean_sha")
+    const verdict = reviewer === "greptile" ? sql.raw("greptile_clean_sha") : sql.raw("bugbot_clean_sha")
     const result = await this.db.execute(sql`UPDATE session_pull_requests
-      SET ${sql.raw(reviewer === "greptile" ? "greptile_clean_sha" : "bugbot_clean_sha")} = ${headSha},
+      SET ${verdict} = ${headSha},
           status = CASE WHEN status = 'open' AND ${other} = ${headSha} THEN 'clean' ELSE status END,
           updated_at = now()
       WHERE repository = ${repository.toLowerCase()} AND pr_number = ${prNumber} AND head_sha = ${headSha}
+        AND ${verdict} IS DISTINCT FROM ${headSha}
       RETURNING repository, pr_number AS "prNumber", session_id AS "sessionId", branch, head_sha AS "headSha",
         greptile_clean_sha AS "greptileCleanSha", bugbot_clean_sha AS "bugbotCleanSha",
         greptile_triggered_sha AS "greptileTriggeredSha", bugbot_triggered_sha AS "bugbotTriggeredSha",
@@ -1566,22 +1569,16 @@ export class PostgresStore implements Store {
     return sql.raw(reviewer === "greptile" ? "greptile_triggered_sha" : "bugbot_triggered_sha")
   }
 
-  async claimPullRequestTrigger(repository: string, prNumber: number, headSha: string, reviewer: PullRequestReviewer): Promise<boolean> {
+  async compareAndSetPullRequestTrigger(repository: string, prNumber: number, headSha: string, reviewer: PullRequestReviewer,
+    expected: string | null, next: string | null): Promise<boolean> {
     const column = PostgresStore.triggeredColumn(reviewer)
     const result = await this.db.execute(sql`UPDATE session_pull_requests
-      SET ${column} = ${headSha}, updated_at = now()
+      SET ${column} = ${next}, updated_at = now()
       WHERE repository = ${repository.toLowerCase()} AND pr_number = ${prNumber}
-        AND head_sha = ${headSha} AND ${column} IS DISTINCT FROM ${headSha}
+        AND head_sha = ${headSha} AND ${column} IS NOT DISTINCT FROM ${expected}
+        AND (status = 'open' OR ${next === null || next === headSha})
       RETURNING pr_number`)
     return result.rows.length > 0
-  }
-
-  async releasePullRequestTrigger(repository: string, prNumber: number, headSha: string, reviewer: PullRequestReviewer): Promise<void> {
-    const column = PostgresStore.triggeredColumn(reviewer)
-    await this.db.execute(sql`UPDATE session_pull_requests
-      SET ${column} = NULL, updated_at = now()
-      WHERE repository = ${repository.toLowerCase()} AND pr_number = ${prNumber}
-        AND head_sha = ${headSha} AND ${column} = ${headSha}`)
   }
 
   async listPendingPullRequestWakes(): Promise<SessionPullRequest[]> {
@@ -2183,13 +2180,13 @@ export class MemoryStore implements Store {
     const saved: SessionPullRequest = {
       ...pr,
       repository,
-      greptileCleanSha: current?.greptileCleanSha ?? pr.greptileCleanSha,
-      bugbotCleanSha: current?.bugbotCleanSha ?? pr.bugbotCleanSha,
-      greptileTriggeredSha: current?.greptileTriggeredSha ?? pr.greptileTriggeredSha,
-      bugbotTriggeredSha: current?.bugbotTriggeredSha ?? pr.bugbotTriggeredSha,
-      pendingPrompt: current?.pendingPrompt ?? pr.pendingPrompt,
-      pendingOperationKey: current?.pendingOperationKey ?? pr.pendingOperationKey,
-      status: current?.status === "clean" ? "clean" : pr.status,
+      greptileCleanSha: current ? current.greptileCleanSha : pr.greptileCleanSha,
+      bugbotCleanSha: current ? current.bugbotCleanSha : pr.bugbotCleanSha,
+      greptileTriggeredSha: current ? current.greptileTriggeredSha : pr.greptileTriggeredSha,
+      bugbotTriggeredSha: current ? current.bugbotTriggeredSha : pr.bugbotTriggeredSha,
+      pendingPrompt: current ? current.pendingPrompt : pr.pendingPrompt,
+      pendingOperationKey: current ? current.pendingOperationKey : pr.pendingOperationKey,
+      status: current?.status ?? pr.status,
       updatedAt: new Date().toISOString(),
     }
     this.pullRequests.set(`${repository}#${pr.prNumber}`, saved)
@@ -2199,10 +2196,10 @@ export class MemoryStore implements Store {
     const pr = this.pullRequests.get(`${repository.toLowerCase()}#${prNumber}`)
     return pr ? { ...pr } : null
   }
-  async updateSessionPullRequest(repository: string, prNumber: number, patch: SessionPullRequestPatch): Promise<SessionPullRequest | null> {
+  async updateSessionPullRequest(repository: string, prNumber: number, patch: SessionPullRequestPatch, expected?: PullRequestSnapshot): Promise<SessionPullRequest | null> {
     const key = `${repository.toLowerCase()}#${prNumber}`
     const existing = this.pullRequests.get(key)
-    if (!existing) return null
+    if (!existing || (expected && (existing.headSha !== expected.headSha || existing.status !== expected.status))) return null
     const next: SessionPullRequest = { ...existing, ...patch, updatedAt: new Date().toISOString() }
     this.pullRequests.set(key, next)
     return { ...next }
@@ -2210,30 +2207,26 @@ export class MemoryStore implements Store {
   async markPullRequestReviewerClean(repository: string, prNumber: number, headSha: string, reviewer: PullRequestReviewer): Promise<SessionPullRequest | null> {
     const key = `${repository.toLowerCase()}#${prNumber}`
     const existing = this.pullRequests.get(key)
-    if (!existing || existing.headSha !== headSha) return null
+    const field = reviewer === "greptile" ? "greptileCleanSha" : "bugbotCleanSha"
+    if (!existing || existing.headSha !== headSha || existing[field] === headSha) return null
     const next: SessionPullRequest = {
       ...existing,
-      [reviewer === "greptile" ? "greptileCleanSha" : "bugbotCleanSha"]: headSha,
+      [field]: headSha,
       updatedAt: new Date().toISOString(),
     }
     if (next.status === "open" && next.greptileCleanSha === headSha && next.bugbotCleanSha === headSha) next.status = "clean"
     this.pullRequests.set(key, next)
     return { ...next }
   }
-  async claimPullRequestTrigger(repository: string, prNumber: number, headSha: string, reviewer: PullRequestReviewer): Promise<boolean> {
+  async compareAndSetPullRequestTrigger(repository: string, prNumber: number, headSha: string, reviewer: PullRequestReviewer,
+    expected: string | null, next: string | null): Promise<boolean> {
     const key = `${repository.toLowerCase()}#${prNumber}`
     const field = reviewer === "greptile" ? "greptileTriggeredSha" : "bugbotTriggeredSha"
     const existing = this.pullRequests.get(key)
-    if (!existing || existing.headSha !== headSha || existing[field] === headSha) return false
-    this.pullRequests.set(key, { ...existing, [field]: headSha, updatedAt: new Date().toISOString() })
+    if (!existing || existing.headSha !== headSha || existing[field] !== expected ||
+        (existing.status !== "open" && next !== null && next !== headSha)) return false
+    this.pullRequests.set(key, { ...existing, [field]: next, updatedAt: new Date().toISOString() })
     return true
-  }
-  async releasePullRequestTrigger(repository: string, prNumber: number, headSha: string, reviewer: PullRequestReviewer): Promise<void> {
-    const key = `${repository.toLowerCase()}#${prNumber}`
-    const field = reviewer === "greptile" ? "greptileTriggeredSha" : "bugbotTriggeredSha"
-    const existing = this.pullRequests.get(key)
-    if (!existing || existing.headSha !== headSha || existing[field] !== headSha) return
-    this.pullRequests.set(key, { ...existing, [field]: null, updatedAt: new Date().toISOString() })
   }
   async listPendingPullRequestWakes(): Promise<SessionPullRequest[]> {
     return [...this.pullRequests.values()]
