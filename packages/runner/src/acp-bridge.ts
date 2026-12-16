@@ -1406,8 +1406,8 @@ export class AcpBridge {
                 }
                 const preparedSession = !sessionId && !req.history.length ? entry.preparedSession : undefined
                 const canRestore = caps.sessionCapabilities?.resume || caps.loadSession
-                // Codex cannot add MCP servers to a thread until it has a persisted turn.
-                const reconfigurePrepared = preparedSession && mcpServers.length > 0 && !isCodex && canRestore
+                const reconfigurePrepared = preparedSession && mcpServers.length > 0 && canRestore &&
+                  req.harness.command === "claude-code-acp"
                 if (sessionId || reconfigurePrepared) {
                   sessionId ??= preparedSession!.sessionId
                   try {

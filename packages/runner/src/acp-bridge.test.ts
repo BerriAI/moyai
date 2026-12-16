@@ -37,7 +37,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
   }
   fs.appendFileSync(process.env.ACP_TEST_LOG, JSON.stringify({
     pid: process.pid, command: basename(process.argv[1]), method, nativeId: params?.sessionId, processCwd: process.cwd(), setupCwd: params?.cwd,
-    model: params?.value, mcpToolTimeout: process.env.MCP_TOOL_TIMEOUT,
+    model: params?.value, mcpNames: params?.mcpServers?.map(server => server.name), mcpToolTimeout: process.env.MCP_TOOL_TIMEOUT,
     mcpStartupWait: process.env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS, turnContext: params?._meta?.moyai,
     envSession: process.env.MOYAI_SESSION_ID, envRun: process.env.MOYAI_RUN_ID, envTrace: process.env.TRACEPARENT,
   }) + "\\n")
@@ -303,7 +303,7 @@ describe("ACP process reuse", () => {
       if (error.code !== "ENOENT") throw error
       return ""
     })).trim().split("\n").filter(Boolean)
-      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; mcpToolTimeout?: string; mcpStartupWait?: string; turnContext?: Record<string, string>; envSession?: string; envRun?: string; envTrace?: string })
+      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; mcpNames?: string[]; mcpToolTimeout?: string; mcpStartupWait?: string; turnContext?: Record<string, string>; envSession?: string; envRun?: string; envTrace?: string })
   }
 
   function request() {
@@ -389,6 +389,37 @@ describe("ACP process reuse", () => {
         assert.deepEqual(prompt.turnContext, { sessionId: req.sessionId, runId: req.runId, traceparent })
       }
     }
+  })
+
+  it("creates an MCP session on the already warm Hermes process instead of resuming the idle session", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const hermes = DEFAULT_HARNESSES.find(harness => harness.id === "hermes")!
+    const executable = join(root, hermes.command)
+    await writeFile(executable, adapter, { mode: 0o700 })
+    t.after(() => rm(executable))
+    const oldLog = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_LOG = log
+    const start = (await messages()).length
+    try {
+      assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(3000)), true)
+    } finally {
+      if (oldLog === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = oldLog
+    }
+    const idle = (await messages()).slice(start)
+    const prepared = idle.find(line => line.command === hermes.command && line.method === "session/new")
+    assert.ok(prepared)
+    assert.deepEqual(prepared.mcpNames, [])
+    await turn(bridge, { ...request(), harness: hermes, modelId: "gpt-5.4",
+      gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1", gatewayMcpToken: "<MCP_TOKEN>" })
+    const active = (await messages()).slice(start + idle.length)
+    const setup = active.find(line => line.method === "session/new")
+    assert.ok(setup, "Hermes needs a new session to receive MCP servers")
+    assert.deepEqual(setup.mcpNames, ["litellm"])
+    assert.ok(active.every(line => line.pid === prepared.pid))
+    assert.ok(!active.some(line => ["initialize", "session/resume", "session/load"].includes(line.method)))
+    assert.ok(active.some(line => line.method === "session/prompt"))
   })
 
   it("separates ACP phases without splitting a word around a tool result", async t => {
