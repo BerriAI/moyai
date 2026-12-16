@@ -321,6 +321,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   })
 
   let pushing = false
+  let workspaceGeneration = 0
   const ownsGitWorkspace = (sessionId: string, writerEpoch: number) => {
     const state = activity.getActivity()
     return !resetting && !isRestorePending() && state.sessionId === sessionId && state.writerEpoch === writerEpoch
@@ -349,15 +350,22 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       return reply.status(400).send({ error: "Invalid file selection." })
     }
     const { sessionId, writerEpoch } = parsed.data
-    if (!ownsGitWorkspace(sessionId, writerEpoch)) throw new StaleWriterError("The workspace changed. Try again.")
+    const generation = workspaceGeneration
+    const assertCurrentWorkspace = () => {
+      if (generation !== workspaceGeneration || !ownsGitWorkspace(sessionId, writerEpoch)) {
+        throw new StaleWriterError("The workspace changed. Try again.")
+      }
+    }
+    assertCurrentWorkspace()
     let patch: Buffer
     try {
       patch = await workspaceFilePatch(resolve(workspaceDir), query.path, query.file)
     } catch (error) {
+      assertCurrentWorkspace()
       if (error instanceof GitPatchError) return reply.status(error.statusCode).send({ error: error.message })
       throw error
     }
-    if (!ownsGitWorkspace(sessionId, writerEpoch)) throw new StaleWriterError("The workspace changed. Try again.")
+    assertCurrentWorkspace()
     return { patch: patch.toString("base64") }
   })
 
@@ -430,6 +438,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     if (!release && computer?.busy) throw new StaleWriterError("The desktop is in use")
     activity.reset()
     turnAdmissionScope = randomUUID()
+    workspaceGeneration++
     resetting = true
     try {
       if (preparedMcp) await dropPreparedMcp(preparedMcp)
@@ -459,6 +468,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     const parsed = RunnerRestoreRequestSchema.parse(request.body)
     if (resetting || !activity.getActivity().canRelease) throw new StaleWriterError("Workspace busy")
     activity.assertEpoch(parsed.sessionId, parsed.writerEpoch)
+    workspaceGeneration++
     resetting = true
     try {
       if (preparedMcp) await dropPreparedMcp(preparedMcp)
@@ -667,6 +677,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
                 }
                 const restore = async (extract?: () => Promise<void>) => {
                   controller.signal.throwIfAborted()
+                  workspaceGeneration++
                   if (!restorePending) {
                     restorePending = true
                     await writeFile(restoreMarker, "1", "utf8")
