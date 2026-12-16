@@ -761,6 +761,18 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
     assert.equal(starts.length, 2)
     assert.equal(starts[1].loginRevision, revision)
 
+    const preferences = await app.inject({ method: "PATCH", url: "/api/integrations/slack/preferences",
+      payload: { allowOrganization: false } })
+    assert.equal(preferences.statusCode, 200)
+    const { installation } = (await workspace.current())!
+    const code = await workspace.messages.handle(installation, {
+      message: { id: "relink", text: "link", metadata: {} }, sender: { id: "U2" },
+      conversation: { id: "D1" }, signal: new AbortController().signal,
+    }, true)
+    const relink = await app.inject({ method: "POST", url: "/api/integrations/slack/link",
+      payload: { code: code!.split("`")[1], allowTools: false } })
+    assert.deepEqual(relink.json(), { ok: true, allowOrganization: false })
+
     const next = await offer("U3")
     await offer("U4", "1700.200", "1700.200")
     const now = Date.now()
@@ -1097,8 +1109,13 @@ test("a Slack history error does not prevent a session from starting mid-thread"
   }
 })
 
-test("plain channel replies continue only the sender's existing Slack session", async () => {
+test("plain channel replies continue only the sender's existing Slack session", async t => {
   const { send, link, starts, delivered, signIn, workspace } = await setup()
+  // U3 is linked but not a channel member, so default organization steering does not admit them.
+  t.mock.method(WebClient.prototype, "apiCall", async (method: string, args: { user?: string }) => {
+    if (method === "users.info") return { ok: true, user: { id: args.user, team_id: "T1" } }
+    return { ok: true, members: ["U1", "U2"] }
+  })
   try {
     await signIn("first")
     for (const sender of ["U2", "U3"]) {
@@ -2223,7 +2240,8 @@ test("feedback and allow still work when both people have signed out of the brow
 })
 
 test("a stale link blocks feedback and steering until the teammate reconnects", async t => {
-  const { starts, store, send, reply, controls, teammate, turns, login } = await sharedThread(t)
+  const { starts, store, send, reply, controls, teammate, turns, login, workspace, installation } = await sharedThread(t)
+  await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
   // A sign-in on the old server replaced the linked revision without retaining it.
   await store.updateGatewayGrant(teammate.id, async () => login.seal(`grant:${teammate.id}`, {
     user: teammate, revision: "replacement", expires: Date.now() + 60_000, renewAt: Date.now() + 60_000,
@@ -2264,7 +2282,8 @@ test("a stale link blocks feedback and steering until the teammate reconnects", 
 })
 
 test("a teammate’s failed sign-in renewal does not prompt the owner to link", async t => {
-  const { login, teammate, send, reply } = await sharedThread(t)
+  const { login, teammate, send, reply, workspace, installation } = await sharedThread(t)
+  await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
   const account = login.account.bind(login)
   t.mock.method(login, "account", async (...args: Parameters<typeof account>) => {
     if (args[0] === teammate.id) throw new SignInRequired()
@@ -2298,6 +2317,7 @@ test("only the owner can grant steering, and a grant never transfers the session
   const { starts, send, reply, store, workspace, installation, turns } = await sharedThread(t)
   const initial = starts[0]
   assert.equal(initial.interactive, false)
+  await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
   assert.equal(await send(reply("1700.101", "hello", "U3", "message")), undefined)
   assert.match((await send(reply("1700.102", "take over")))!, /can’t steer <@U2>/)
   assert.match((await send(reply("1700.103", "allow <@U3>")))!, /Only the session owner/)
@@ -2326,6 +2346,69 @@ test("only the owner can grant steering, and a grant never transfers the session
   await send(reply("1700.109", "ignored", "U3", "message"))
   assert.equal(directions.length, 2)
   assert.equal(await workspace.steering.authorized(installation, "T1", (await store.getSession(initial.sessionId))!, next.message!.source), false)
+  assert.equal(starts.length, 2)
+})
+
+test("a teammate turn accepted before the default changed keeps its thread grant", async t => {
+  const { workspace, installation, send, reply, starts, store } = await sharedThread(t)
+  const key = `slack:sender:${installation}:U2`
+  const box = new SecretBox(config.sessionSecret)
+  const original = await store.getGatewayGrant(key)
+  // Simulate the previous owner-only default without changing the policy ID.
+  await store.updateGatewayGrant(key, async raw =>
+    box.seal(key, { ...box.open<object>(key, raw), allowOrganization: false }))
+  assert.match((await send(reply("1700.102", "allow <@U3>", "U2")))!, /can now steer/)
+  await send(reply("1700.103", "continue"))
+  const source = starts[1].message!.source
+  const session = (await store.getSession(starts[0].sessionId))!
+  const authorized = () => workspace.steering.authorized(installation, "T1", session, source)
+  assert.equal(await authorized(), true)
+  await store.updateGatewayGrant(key, async () => original)
+  assert.equal(await authorized(), true)
+  await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
+  assert.equal(await authorized(), false)
+})
+
+for (const method of ["DM code", "profile link"]) test(`Only me survives reconnecting the same owner by ${method}`, async t => {
+  const { workspace, installation, send, reply, starts, signIn, store, teammate } = await sharedThread(t)
+  const { messages } = workspace
+  await messages.setPreferences(installation, user, { allowOrganization: false })
+  const original = await messages.profile(installation, "U2")
+  assert.ok(original)
+  // An old sign-in was lost. A new revision for the same account can reclaim the link.
+  await store.updateGatewayGrant(user.id, async () => null)
+  await signIn("replacement")
+  if (method === "DM code") {
+    const code = (await send(slackEvent("link")))!.split("`")[1]
+    await messages.link(installation, code, user, false)
+  } else {
+    const pending = await messages.issueProfileLink(installation, "U2", Date.now() + 60_000)
+    assert.ok(pending)
+    await messages.confirmProfileLink(installation, "U2", pending.nonce, user)
+  }
+  const restored = await messages.profile(installation, "U2")
+  assert.ok(restored)
+  assert.notEqual(restored.linkId, original.linkId)
+  assert.equal(restored.allowTools, false)
+  assert.equal(restored.allowOrganization, false)
+  assert.match((await send(reply("1701.101", "continue")))!, /can’t steer/)
+  assert.equal(starts.length, 1)
+
+  // A different account must get the new-link default.
+  const code = (await send(slackEvent("link")))!.split("`")[1]
+  await messages.link(installation, code, teammate, false)
+  assert.equal((await messages.profile(installation, "U2"))?.allowOrganization, true)
+})
+
+test("a linked teammate steers a shared thread by default until the owner opts out", async t => {
+  const { starts, send, reply, workspace, installation } = await sharedThread(t)
+  await send(reply("1700.101", "add a test", "U3", "message"))
+  assert.equal(starts.length, 2)
+  assert.equal(starts[1].sessionId, starts[0].sessionId)
+  assert.match(starts[1].prompt, /authorized teammate U3.*owner is U2/)
+  await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
+  assert.match((await send(reply("1700.102", "take over")))!, /can’t steer <@U2>/)
+  await send(reply("1700.103", "ignored", "U3", "message"))
   assert.equal(starts.length, 2)
 })
 
@@ -2657,7 +2740,8 @@ test("organization steering tracks workspace membership, account state and polic
 })
 
 for (const stage of ["Slack lookup", "grant lock"]) test(`a signed deletion withdraws a pending allow during ${stage}`, async t => {
-  const { workspace, makeWorkspace, controls, reply, send, store, starts } = await sharedThread(t)
+  const { workspace, makeWorkspace, controls, reply, send, store, starts, installation } = await sharedThread(t)
+  await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
   const replica = makeWorkspace()
   const app = Fastify()
   t.after(async () => { await replica.close(); await app.close() })
