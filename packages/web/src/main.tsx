@@ -145,6 +145,18 @@ function App({ account, onAccountChange, initialDraft }: {
 
   const sessionRefreshRef = React.useRef(0)
   const appliedSessionRevision = React.useRef(0)
+  const initializedSessionSelection = React.useRef<string | null>(null)
+  const applySessionState = React.useCallback((detail: { session: Session; runs: Run[]; approvals: Approval[] }) => {
+    setActiveSession(detail.session)
+    if (initializedSessionSelection.current !== detail.session.id) {
+      initializedSessionSelection.current = detail.session.id
+      if (!detail.session.isBotChat) {
+        setSessionChoice({ harnessId: detail.session.harnessId, modelId: detail.session.modelId })
+      }
+    }
+    setRuns(detail.runs)
+    setApprovals(detail.approvals.filter(a => !decidedApprovals.current.has(a.id)))
+  }, [])
 
   React.useEffect(() => {
     if (!activeSessionIdRef.current) return
@@ -219,6 +231,7 @@ function App({ account, onAccountChange, initialDraft }: {
     reconnectStreamRef.current = null
     setSessionLoadError("")
     if (!activeSessionId) {
+      initializedSessionSelection.current = null
       setActiveSession(null)
       setTimeline(emptyTimeline)
       setRuns([])
@@ -253,9 +266,7 @@ function App({ account, onAccountChange, initialDraft }: {
       await Promise.all([api.getSession(activeSessionId, true).then((fresh) => {
         if (cancelled) return
         applySessionRevision(revision, appliedSessionRevision, () => {
-          setActiveSession(fresh.session)
-          setRuns(fresh.runs)
-          setApprovals(fresh.approvals.filter(a => !decidedApprovals.current.has(a.id)))
+          applySessionState(fresh)
           if (
             expectFinishedRunId &&
             revision > expectFinishedRevision &&
@@ -282,18 +293,14 @@ function App({ account, onAccountChange, initialDraft }: {
       id: activeSessionId,
       cache: transcriptCache,
       initial: initial?.session.id === activeSessionId ? initial : undefined,
+      revision: { issued: sessionRefreshRef, applied: appliedSessionRevision },
       getSession: api.getSession,
       subscribe: subscribeSessionEvents,
       requestFrame: (callback) => requestAnimationFrame(callback),
       cancelFrame: (handle) => cancelAnimationFrame(handle),
       onLoaded: (detail) => {
         setSessionLoadError("")
-        setActiveSession(detail.session)
-        if (!detail.session.isBotChat) {
-          setSessionChoice({ harnessId: detail.session.harnessId, modelId: detail.session.modelId })
-        }
-        setRuns(detail.runs)
-        setApprovals(detail.approvals.filter(a => !decidedApprovals.current.has(a.id)))
+        applySessionState(detail)
       },
       onMissingRuns: () => { void syncSession() },
       onTimeline: setTimeline,
@@ -361,7 +368,7 @@ function App({ account, onAccountChange, initialDraft }: {
       reconnectStreamRef.current = null
       transcript.close()
     }
-  }, [activeSessionId, sessionLoadAttempt, dismissApproval, navigateSession, refreshSessions, transcriptCache])
+  }, [activeSessionId, sessionLoadAttempt, applySessionState, dismissApproval, navigateSession, refreshSessions, transcriptCache])
 
   const handleSubmitPrompt = async (prompt: string, mentions?: Mention[]) => {
     if (!activeSessionId) {
@@ -400,11 +407,7 @@ function App({ account, onAccountChange, initialDraft }: {
             if (revision === sessionRefreshRef.current) setSessionError("Couldn’t refresh this session.")
             return
           }
-          applySessionRevision(revision, appliedSessionRevision, () => {
-            setActiveSession(fresh.session)
-            setRuns(fresh.runs)
-            setApprovals(fresh.approvals.filter(a => !decidedApprovals.current.has(a.id)))
-          })
+          applySessionRevision(revision, appliedSessionRevision, () => applySessionState(fresh))
         },
       )
     }
@@ -482,11 +485,7 @@ function App({ account, onAccountChange, initialDraft }: {
                 const revision = ++sessionRefreshRef.current
                 const fresh = await api.getSession(sessionId, true).catch(() => null)
                 if (fresh && activeSessionIdRef.current === sessionId) {
-                  applySessionRevision(revision, appliedSessionRevision, () => {
-                    setActiveSession(fresh.session)
-                    setRuns(fresh.runs)
-                    setApprovals(fresh.approvals.filter(a => !decidedApprovals.current.has(a.id)))
-                  })
+                  applySessionRevision(revision, appliedSessionRevision, () => applySessionState(fresh))
                 }
               }
               if (!res.ok) {
