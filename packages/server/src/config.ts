@@ -50,7 +50,9 @@ const ConfigSchema = z.object({
   openSandboxApiKey: z.string().optional(),
   openSandboxProtocol: z.enum(["http", "https"]).default("http"),
   openSandboxReadyTimeoutSeconds: z.coerce.number().int().positive().default(180),
-  openSandboxWarmPoolSize: z.coerce.number().int().min(0).max(10).default(2),
+  openSandboxWarmPoolMin: z.coerce.number().int().min(0).max(10).default(2),
+  openSandboxWarmPoolMax: z.coerce.number().int().min(0).max(10).default(10),
+  openSandboxWarmPoolMaxConcurrentCreates: z.coerce.number().int().min(1).max(10).default(3),
   sandboxImage: z.string().optional(),
   blueprintResources: BlueprintResourcesSchema.optional(),
   hindsightMcp: z.record(z.record(HindsightEndpoint)).optional(),
@@ -111,6 +113,9 @@ const ConfigSchema = z.object({
 
   // Static UI directory
   staticDir: z.string().optional(),
+}).refine(config => config.openSandboxWarmPoolMin <= config.openSandboxWarmPoolMax, {
+  path: ["openSandboxWarmPoolMax"],
+  message: "OpenSandbox warm pool maximum must be at least its minimum",
 })
 
 export type AppConfig = z.infer<typeof ConfigSchema>
@@ -132,6 +137,8 @@ function ssoSeed(env: NodeJS.ProcessEnv): SsoSeed | undefined {
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
+  const legacyWarmPoolSize = env.MOYAI_OPENSANDBOX_WARM_POOL_SIZE?.trim()
+  const warmPoolMin = env.MOYAI_OPENSANDBOX_WARM_POOL_MIN?.trim()
   let litellmApiBase = env.LITELLM_API_BASE
   let litellmApiUrl: string | undefined
   if (env.MOYAI_AUTH_MODE === "litellm") {
@@ -168,7 +175,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     openSandboxApiKey: env.OPENSANDBOX_API_KEY,
     openSandboxProtocol: env.OPENSANDBOX_PROTOCOL,
     openSandboxReadyTimeoutSeconds: env.MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS || undefined,
-    openSandboxWarmPoolSize: env.MOYAI_OPENSANDBOX_WARM_POOL_SIZE || undefined,
+    openSandboxWarmPoolMin: warmPoolMin || legacyWarmPoolSize || undefined,
+    openSandboxWarmPoolMax: env.MOYAI_OPENSANDBOX_WARM_POOL_MAX?.trim()
+      || (!warmPoolMin && legacyWarmPoolSize === "0" ? "0" : undefined),
+    openSandboxWarmPoolMaxConcurrentCreates: env.MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES?.trim() || undefined,
     sandboxImage: env.MOYAI_SANDBOX_IMAGE,
     blueprintResources: parseJsonSetting(env.MOYAI_BLUEPRINT_RESOURCES, "MOYAI_BLUEPRINT_RESOURCES"),
     hindsightMcp: parseJsonSetting(env.MOYAI_HINDSIGHT_MCP, "MOYAI_HINDSIGHT_MCP"),

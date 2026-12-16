@@ -52,13 +52,25 @@ describe("OpenSandbox ready timeout configuration", () => {
 
 describe("OpenSandbox warm capacity", () => {
   it("defaults to two, permits disabling, and rejects unbounded capacity", () => {
-    assert.equal(loadConfig({}).openSandboxWarmPoolSize, 2)
-    assert.equal(loadConfig({ MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "0" }).openSandboxWarmPoolSize, 0)
+    assert.equal(loadConfig({}).openSandboxWarmPoolMin, 2)
+    assert.equal(loadConfig({}).openSandboxWarmPoolMax, 10)
+    assert.equal(loadConfig({ MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "0" }).openSandboxWarmPoolMin, 0)
+    assert.equal(loadConfig({ MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "0" }).openSandboxWarmPoolMax, 0)
     assert.throws(() => loadConfig({ MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "11" }))
+    assert.equal(loadConfig({ MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "3" }).openSandboxWarmPoolMin, 3)
+    assert.equal(loadConfig({
+      MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "3", MOYAI_OPENSANDBOX_WARM_POOL_MIN: "0",
+    }).openSandboxWarmPoolMin, 0)
+    assert.throws(() => loadConfig({ MOYAI_OPENSANDBOX_WARM_POOL_MIN: "4", MOYAI_OPENSANDBOX_WARM_POOL_MAX: "3" }))
+    assert.throws(() => loadConfig({ MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES: "0" }))
   })
 
   it("refills after taking an idle sandbox and releases only idle sandboxes on close", async t => {
-    const config = loadConfig({ OPENSANDBOX_DOMAIN: "opensandbox.example.internal", MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "1" })
+    const config = loadConfig({
+      OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+      MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "1",
+      MOYAI_OPENSANDBOX_WARM_POOL_MAX: "1",
+    })
     const slots = new LocalWarmSlots()
     const provider = new OpenSandboxProvider(config, undefined, slots)
     t.after(() => provider.close())
@@ -92,6 +104,58 @@ describe("OpenSandbox warm capacity", () => {
     assert.equal(other.sandboxId, "sandbox-3")
     await provider.close()
     assert.deepEqual(kill.mock.calls.map(call => call.arguments[0]), ["sandbox-2"])
+  })
+
+  it("fills for concurrent misses without waiting for the first preparation, then returns to minimum", async t => {
+    t.mock.timers.enable({ apis: ["Date", "setInterval"] })
+    const config = loadConfig({
+      OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+      MOYAI_OPENSANDBOX_WARM_POOL_MIN: "1",
+      MOYAI_OPENSANDBOX_WARM_POOL_MAX: "3",
+      MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES: "2",
+    })
+    const slots = new LocalWarmSlots()
+    const provider = new OpenSandboxProvider(config, undefined, slots)
+    const finish: (() => void)[] = []
+    t.after(async () => {
+      finish.splice(0).forEach(resolve => resolve())
+      await provider.close()
+    })
+    const blueprint = DEFAULT_BLUEPRINTS[0]
+    const sandbox = (id: string) => ({
+      id, close: async () => {},
+      getEndpoint: async () => ({ endpoint: "http://runner.test" }),
+    }) as unknown as Sandbox
+    let warmCreates = 0
+    let coldCreates = 0
+    t.mock.method(Sandbox, "create", async (options: Parameters<typeof Sandbox.create>[0]) => {
+      if (!options.signal) return sandbox(`cold-${++coldCreates}`)
+      const id = `warm-${++warmCreates}`
+      await new Promise<void>(resolve => finish.push(resolve))
+      return sandbox(id)
+    })
+    const kill = t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
+    t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 200 }))
+    const flush = () => new Promise(resolve => setImmediate(resolve))
+
+    provider.warmup(blueprint)
+    await flush()
+    assert.equal(warmCreates, 1)
+    await Promise.all(Array.from({ length: 5 }, (_, i) => provider.allocate(`session-${i}`, blueprint)))
+    await flush()
+    assert.equal(warmCreates, 2)
+    finish.shift()!()
+    await flush()
+    assert.equal(warmCreates, 3)
+    finish.splice(0).forEach(resolve => resolve())
+    await flush()
+    assert.equal((await provider.status()).warmAvailable, 3)
+    t.mock.timers.tick(61_000)
+    await flush()
+    assert.equal((await provider.status()).warmAvailable, 1)
+    assert.equal(warmCreates, 3)
+    assert.deepEqual(kill.mock.calls.map(call => call.arguments[0]).sort(), ["warm-2", "warm-3"])
+    await provider.close()
   })
 
   it("backs off failed refills and recovers without an allocation request", async t => {

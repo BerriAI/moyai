@@ -42,3 +42,24 @@ it("enforces shared warm capacity and claims each sandbox at most once", { skip:
   await b.free(next)
   assert.ok(await a.reserve(1, 5000))
 })
+
+it("shares the hard maximum across replicas with different refill targets", { skip: !databaseUrl }, async t => {
+  const db = new pg.Pool({ connectionString: databaseUrl, max: 4 })
+  const store = new PostgresStore(db)
+  const pool = randomUUID()
+  t.after(async () => {
+    await db.query("DELETE FROM sandbox_warm_slots WHERE pool = $1", [pool])
+    await store.close()
+  })
+  await store.init()
+  const a = store.warmSlots(pool)
+  const b = store.warmSlots(pool)
+  assert.ok(await a.reserve(1, 5000))
+  for (let i = 0; i < 3; i++) {
+    await Promise.all([a.reserve(3, 5000), b.reserve(3, 5000)])
+  }
+  assert.equal(await a.reserve(1, 5000), undefined)
+  assert.equal(await b.reserve(3, 5000), undefined)
+  const result = await db.query("SELECT slot FROM sandbox_warm_slots WHERE pool = $1 ORDER BY slot", [pool])
+  assert.deepEqual(result.rows, [{ slot: 1 }, { slot: 2 }, { slot: 3 }])
+})

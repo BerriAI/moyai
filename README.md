@@ -155,7 +155,9 @@ MOYAI_TEST_DATABASE_URL=postgresql://localhost:5432/moyai_test \
   MOYAI_TEST_TEMPORAL_ADDRESS=127.0.0.1:7233 npm test -w @moyai/server
 ```
 
-OpenSandbox renews active leases every minute, including during permission waits. The idle reaper uses the blueprint timeout after activity stops. The server prewarms the default blueprint; other blueprints start on demand. Set `opensandbox.warmPoolSize` in Helm or `MOYAI_OPENSANDBOX_WARM_POOL_SIZE` in the environment (default 2, range 0–10). Replicas using the same PostgreSQL database and `MOYAI_INTERNAL_URL` share that capacity. Without PostgreSQL, the pool is local to the server process.
+OpenSandbox renews active leases every minute, including during permission waits. The idle reaper uses the blueprint timeout after activity stops. The server prewarms the default blueprint; other blueprints start on demand. Set `opensandbox.warmPoolMin` and `opensandbox.warmPoolMax` in Helm (`MOYAI_OPENSANDBOX_WARM_POOL_MIN` and `MOYAI_OPENSANDBOX_WARM_POOL_MAX` in the environment). They default to 2 and 10, must be between 0 and 10, and can both be set to 0 to disable prewarming. The legacy `warmPoolSize` / `MOYAI_OPENSANDBOX_WARM_POOL_SIZE` still sets the minimum if no explicit minimum is set; legacy 0 alone still disables the pool.
+
+Each server raises its refill target by one per default-blueprint allocation in the last minute, up to the maximum. Surplus idle slots expire after at most one minute. The `opensandbox.warmPoolMaxConcurrentCreates` / `MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES` setting caps background creates per replica (default 3, range 1–10). Replicas using the same PostgreSQL database and `MOYAI_INTERNAL_URL` share the pool's capacity, including in-progress reservations. Without PostgreSQL, the pool is local to the server process.
 
 Moyai's approval button selects an offered one-time permission. The runner cancels requests that offer only persistent access.
 

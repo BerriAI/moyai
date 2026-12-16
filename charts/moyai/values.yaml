@@ -35,8 +35,13 @@ opensandbox:
   sandboxImage: ""
   # Seconds to wait for a new OpenSandbox workspace to become ready.
   readyTimeoutSeconds: 180
-  # Shared idle capacity for the default blueprint (0 disables prewarming).
-  warmPoolSize: 2
+  # Shared idle capacity for the default blueprint (defaults to 2–10).
+  # Set both to 0 to disable prewarming. The legacy warmPoolSize can set the minimum.
+  warmPoolMin: null
+  warmPoolMax: null
+  warmPoolSize: null
+  # Concurrent prewarm creates per server replica; the pool maximum is shared.
+  warmPoolMaxConcurrentCreates: 3
   # Override CPU and/or memory for new OpenSandbox workspaces by blueprint ID.
   # Omitted fields inherit the built-in defaults. Static runner Pods are sized separately.
   blueprintResources: {}
