@@ -3,6 +3,37 @@ import { createServer, type ServerResponse } from "node:http"
 import { it } from "node:test"
 import { AcpRelay } from "./acp-relay.js"
 
+it("gives relayed background tool calls time to receive the wait result", async t => {
+  const upstream = createServer((_request, reply) => { reply.end("{}") })
+  await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+  t.after(() => { upstream.closeAllConnections(); upstream.close() })
+  const port = (upstream.address() as { port: number }).port
+  const relay = new AcpRelay()
+  t.after(() => relay.close())
+  const session = relay.open(await relay.listen())
+  const tools = ["wait", "other"].map(name => ({
+    type: "http" as const, name, url: `http://127.0.0.1:${port}/${name}`, headers: [],
+  }))
+  session.begin(undefined, tools, {}, AbortSignal.timeout(3000))
+  const originalFetch = globalThis.fetch
+  const timeouts: Array<number | undefined> = []
+  t.mock.method(globalThis, "fetch", (input: string | URL | Request, init?: RequestInit & { dispatcher?: object }) => {
+    if (String(input).startsWith(`http://127.0.0.1:${port}/`)) {
+      const options = init?.dispatcher as Record<symbol, { headersTimeout?: number }> | undefined
+      const key = options && Object.getOwnPropertySymbols(options).find(symbol => symbol.description === "options")
+      timeouts.push(key && options?.[key]?.headersTimeout)
+    }
+    return originalFetch(input, init)
+  })
+  const [wait, other] = session.localMcp(tools)
+  assert.ok("url" in wait && "url" in other)
+  for (const [url, method] of [[wait.url, "tools/call"], [wait.url, "tools/list"], [other.url, "tools/call"]]) {
+    const result = await originalFetch(url, { method: "POST", body: JSON.stringify({ method }) })
+    assert.equal(await result.text(), "{}")
+  }
+  assert.deepEqual(timeouts, [660_000, undefined, undefined])
+})
+
 it("isolates relay capabilities and streams SSE without buffering across turns", async t => {
   let response!: ServerResponse
   let closed!: Promise<void>
