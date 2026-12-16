@@ -6,11 +6,17 @@ import type { FastifyInstance, FastifyReply } from "fastify"
 import { z } from "zod"
 import { SlackDownload, SlackUpload } from "@moyai/shared"
 import type { AttachmentStore } from "../db/attachments.js"
-import { definitelyRejected, digestOf } from "./delivery.js"
+import { definitelyRejected, digestOf, UnpublishedDeliveryError } from "./delivery.js"
 import { WorkspaceError } from "../workspace/messages.js"
 import type { SlackToolAccess, SlackTools } from "./access.js"
 
 const denied = () => new WorkspaceError("File unavailable in this conversation.", 403)
+
+class SlackUploadError extends UnpublishedDeliveryError {
+  constructor(readonly reason: "transfer_timeout" | "transfer_failed" | "permission_check_failed") {
+    super("Slack file was not shared.", reason === "transfer_timeout" ? 504 : 502)
+  }
+}
 
 const fileOrigin = "https://files.slack.com"
 const downloadOrigins = new Set([
@@ -47,6 +53,7 @@ async function fetchDownload(url: URL, token: string, signal: AbortSignal) {
 function fail(reply: FastifyReply, error: unknown) {
   if (error instanceof WebAPIRateLimitedError) return reply.code(429).send()
   if (error instanceof WebAPIPlatformError && error.data.error === "missing_scope") return reply.code(424).send()
+  if (error instanceof SlackUploadError) reply.header("x-moyai-slack-upload-error", error.reason)
   return reply.code(error instanceof WorkspaceError ? error.statusCode : 502).send()
 }
 
@@ -188,13 +195,24 @@ async function upload(
       body: stream.iterator(),
     } as const
     span?.setAttribute("moyai.slack.upload_stage", "transfer")
-    const response = await fetch(url, init)
-    await response.body?.cancel()
-    if (!response.ok) throw new Error("Upload failed.")
+    let response: Response
+    try {
+      response = await fetch(url, init)
+      await response.body?.cancel()
+    } catch (error) {
+      const cause = error instanceof TypeError ? error.cause : undefined
+      const timedOut = cause instanceof Error && "code" in cause && cause.code === "UND_ERR_CONNECT_TIMEOUT"
+      throw new SlackUploadError(timedOut ? "transfer_timeout" : "transfer_failed")
+    }
+    if (!response.ok) throw new SlackUploadError("transfer_failed")
 
     // The staging upload is private until completeUploadExternal. Recheck
     // membership, the current run, and the installation before publishing.
-    const current = await access.resolve({ channel, threadTs })
+    span?.setAttribute("moyai.slack.upload_stage", "permission_recheck")
+    const current = await access.resolve({ channel, threadTs }).catch(error => {
+      if (definitelyRejected(error)) throw error
+      throw new SlackUploadError("permission_check_failed")
+    })
     signal.throwIfAborted()
     // Completion waits for Slack to process the file. Use the upload's
     // cancellation signal instead of the short metadata request timeout.
