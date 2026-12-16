@@ -18,6 +18,7 @@ import {
   IntegrationsPanel,
 } from "./components/Panels"
 import { api, subscribeSessionEvents, type ModelItem, type StreamState } from "./v2-api"
+import { appendSessionEvent, SessionTranscriptCache, transcriptCursor } from "./sessionTranscript"
 
 const Settings = React.lazy(() => import("./components/Settings"))
 const emptyTimeline = createSessionTimeline().snapshot()
@@ -79,6 +80,7 @@ function App({ account, onAccountChange, initialDraft }: {
   const [selectedHarness, setSelectedHarnessState] = React.useState("claude-code")
   const [selectedModel, setSelectedModel] = React.useState(account ? "" : "claude-opus-4-6")
   const accountId = account?.id
+  const transcriptCache = React.useMemo(() => new SessionTranscriptCache(), [accountId])
   const [sessionError, setSessionError] = React.useState("")
   const [modelError, setModelError] = React.useState("")
   const modelFor = (harness: string) => {
@@ -189,20 +191,25 @@ function App({ account, onAccountChange, initialDraft }: {
     let cancelled = false
     let frame: number | undefined
 
-    void api.getSession(activeSessionId).then((detail) => {
+    let transcript = transcriptCache.take(activeSessionId)
+    const remembered = transcript
+    const load = remembered
+      ? api.getSession(activeSessionId, true).then(state => ({ ...state, events: remembered }))
+      : api.getSession(activeSessionId)
+    void load.then((detail) => {
       if (cancelled) return
       setActiveSession(detail.session)
       if (!detail.session.isBotChat) {
         setSelectedHarnessState(detail.session.harnessId)
         setSelectedModel(detail.session.modelId)
       }
-      const current = createSessionTimeline(detail.events)
+      transcript = detail.events
+      const current = createSessionTimeline(transcript)
       setTimeline(current.snapshot())
       setRuns(detail.runs)
       setApprovals(detail.approvals.filter(a => !decidedApprovals.current.has(a.id)))
       let lastActiveRun: string | null = null
       let refresh = 0
-      let cursor = detail.events.at(-1)?.seq ?? 0
       let wasReconnecting = false
       const syncSession = () => {
         const revision = ++refresh
@@ -223,10 +230,9 @@ function App({ account, onAccountChange, initialDraft }: {
         if (isManualReconnect) wasReconnecting = true
         unsub = subscribeSessionEvents(
           activeSessionId,
-          cursor,
+          transcriptCursor(detail.events),
           (evt) => {
-            if (cancelled || evt.seq <= cursor) return
-            cursor = evt.seq
+            if (cancelled || !appendSessionEvent(detail.events, evt)) return
             if (current.append(evt) && frame === undefined) {
               frame = requestAnimationFrame(() => {
                 frame = undefined
@@ -285,8 +291,9 @@ function App({ account, onAccountChange, initialDraft }: {
       reconnectStreamRef.current = null
       if (frame !== undefined) cancelAnimationFrame(frame)
       unsub?.()
+      if (transcript) transcriptCache.remember(activeSessionId, transcript)
     }
-  }, [activeSessionId, dismissApproval, refreshSessions])
+  }, [activeSessionId, dismissApproval, refreshSessions, transcriptCache])
 
   const handleSubmitPrompt = async (prompt: string, mentions?: Mention[]) => {
     if (account && !selectedModel) throw new Error(modelError || "Waiting for your LiteLLM models.")
@@ -388,7 +395,7 @@ function App({ account, onAccountChange, initialDraft }: {
                 return
               }
               const fresh = await api.getSession(activeSessionId, true)
-              setActiveSession(fresh.session)
+              setActiveSession(current => current?.id === fresh.session.id ? fresh.session : current)
               await refreshSessions()
             }}
             onSwitchHarness={async (harnessId) => {
