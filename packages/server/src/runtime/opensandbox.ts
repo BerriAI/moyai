@@ -462,6 +462,10 @@ export class OpenSandboxProvider implements SandboxProvider {
               const runner = await withSpan("moyai.sandbox.attach_warm", {}, async () => {
                 const runner = await this.connect(entry.sandboxId)
                 if (!(await this.probeRunner(runner))) throw new Error("Warm sandbox runner is no longer healthy")
+                const actv = await this.checkActivity(runner.endpoint, runner.headers)
+                if (!actv.canRelease && !actv.canStartTurn) {
+                  throw new Error(`Warm sandbox is not admission-ready: ${actv.reason ?? "active work detected"}`)
+                }
                 await this.renew(entry.sandboxId, leaseSeconds(blueprint))
                 return runner
               })
