@@ -63,6 +63,11 @@ export function directoryId(identity: AuthUser): string {
   return identity.subject ?? identity.id
 }
 
+export async function isActiveDirectoryUser(store: Store, id: string): Promise<boolean> {
+  const user = (await store.getUser(id)) ?? (await store.findUserByGrant(id))
+  return Boolean(user && !user.disabled)
+}
+
 export class Accounts {
   readonly cookie: string
   private readonly key: Buffer
@@ -197,8 +202,7 @@ export class Accounts {
 
   /** Whether a directory person may still use Moyai, for work that arrives without a browser session. Accepts a directory ID or a team-scoped sign-in ID. */
   async isActive(id: string): Promise<boolean> {
-    const user = (await this.store.getUser(id)) ?? (await this.store.findUserByGrant(id))
-    return Boolean(user && !user.disabled)
+    return isActiveDirectoryUser(this.store, id)
   }
 
   /** SSO admins cannot sign in while single sign-on is off, so they do not count toward the last admin. */

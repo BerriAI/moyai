@@ -7,7 +7,7 @@ import { ErrorNotice, errorMessage } from "./ManagementUI"
 import { Transcript } from "./Transcript"
 import { SearchSelect } from "./SearchSelect"
 import { SessionStatus } from "./SessionStatus"
-import type { SessionTimeline } from "./sessionTimeline"
+import { lastUserPrompt, type SessionTimeline } from "./sessionTimeline"
 import { SessionGit } from "./SessionGit"
 import { SlackAccess } from "./SlackAccount"
 import type { PromptEditor } from "./PromptInput"
@@ -15,7 +15,7 @@ import { useComputer } from "./useComputer"
 import "./session.css"
 import "../home.css"
 import type { ModelItem, StreamState } from "../v2-api"
-import { acceptsSubmission, composerBlocked, composerControls, queueRefusalHint, submissionRefusal, submissionRefusalVisible, type QueueRefusal } from "./composerState"
+import { acceptsSubmission, composerBlocked, composerControls, queueRefusalHint, reconcileQueueRefusal, submissionRefusal, submissionRefusalVisible, type QueueRefusal } from "./composerState"
 import { draftAwaitingModels } from "../modelSelection"
 import { HomeBots, useDelegateTask } from "./BotsPanel"
 import type { MessageDraft } from "./Mention"
@@ -103,6 +103,10 @@ export function SessionView({
   const [refusal, setRefusal] = React.useState<QueueRefusal | null>(null)
   const editor = React.useRef<PromptEditor>(null)
   const promptRef = React.useRef<HTMLTextAreaElement>(null)
+  // The transcript echoes sent messages with a delay, so remember the newest one locally too.
+  const sent = React.useRef<{ sessionId?: string; text: string }>(null)
+  const lastSent = (sent.current && sent.current.sessionId === session?.id ? sent.current.text : undefined)
+    ?? lastUserPrompt(timeline)
   const activeStatus = session?.status === "running" || session?.status === "allocating" || session?.status === "waiting_approval"
   const isQueued = Boolean(session && queued && !activeStatus && session.status !== "checkpointing")
   const running = activeStatus || isQueued
@@ -143,9 +147,7 @@ export function SessionView({
       const reason = submissionRefusal(prompt, flags, background)
       if (reason) {
         setSubmissionError("")
-        // Without a run identity nothing is stored: the live queueRefusalHint
-        // already explains the hold, so no banner can outlive this turn.
-        setRefusal(activeRunId ? { message: reason, runId: activeRunId } : null)
+        setRefusal({ message: reason, runId: activeRunId })
       }
       return
     }
@@ -159,6 +161,7 @@ export function SessionView({
         const leading = prompt.length - prompt.trimStart().length
         await onSubmitPrompt(trimmed, draft.mentions.map(item => ({ ...item, start: item.start - leading })))
       }
+      sent.current = { sessionId: session?.id, text: trimmed }
       setDraft(current => current.text === prompt ? { text: "", mentions: [] } : current)
     } catch (error) {
       setSubmissionError(error instanceof Error ? error.message : "Could not send your message. Please try again.")
@@ -173,21 +176,28 @@ export function SessionView({
   const input = mentionsEnabled ? (
     <React.Suspense fallback={<textarea aria-label={label} placeholder={placeholder} disabled />}>
       <PromptInput ref={editor} value={prompt} placement={session ? "top" : "bottom"} onChange={setDraft} onSend={() => void submit()}
-        pendingSkill={pendingSkill} onInserted={onSkillInserted} label={label} placeholder={placeholder} />
+        pendingSkill={pendingSkill} onInserted={onSkillInserted} label={label} placeholder={placeholder} lastSent={lastSent} />
     </React.Suspense>
   ) : (
     <textarea ref={promptRef} aria-label={label} value={prompt} placeholder={placeholder} rows={session ? 1 : 4}
       onChange={e => setDraft({ text: e.target.value, mentions: [] })}
       onKeyDown={e => {
-        if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+        if (e.nativeEvent.isComposing) return
+        if (e.key === "Enter" && !e.shiftKey) {
           e.preventDefault()
           void submit()
+        } else if (e.key === "ArrowUp" && !prompt && lastSent && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+          // An empty composer recalls the last sent message, like a terminal.
+          e.preventDefault()
+          setDraft({ text: lastSent, mentions: [] })
         }
       }} />
   )
 
-  const shownRefusal = refusal && submissionRefusalVisible(refusal, activeRunId, flags) ? refusal.message : ""
-  const hint = submissionError || shownRefusal ? null : queueRefusalHint(prompt, activeRunId, flags)
+  const currentRefusal = reconcileQueueRefusal(refusal, activeRunId, flags)
+  if (currentRefusal !== refusal) setRefusal(currentRefusal)
+  const shownRefusal = currentRefusal && submissionRefusalVisible(currentRefusal, activeRunId, flags) ? currentRefusal.message : ""
+  const hint = submissionError || shownRefusal ? null : queueRefusalHint(prompt, flags)
   const composer = <>
     {(submissionError || shownRefusal) && <ErrorNotice>{submissionError || shownRefusal}</ErrorNotice>}
     {hint && <p className="composer-hint" role="status">{hint}</p>}
@@ -277,7 +287,7 @@ export function SessionView({
           </details>}
           {!session.isBotChat && <SessionGit key={`git-${session.id}`} session={session}
             completedTurn={timeline.completedTurn}
-            busy={running || busy || Boolean(desktopBusy)} />}
+            busy={busy || Boolean(desktopBusy)} />}
           <ComputerButton computer={computer} />
           {session.sandboxId && session.status === "idle" &&
             <Button variant="ghost" size="sm" disabled={desktopBusy || busy}

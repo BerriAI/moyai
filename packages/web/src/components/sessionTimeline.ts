@@ -435,6 +435,15 @@ export function selectCompactionStartedAt(timeline: SessionTimeline, sessionId: 
   return undefined
 }
 
+// Text of the newest message the user sent from this UI, for composer recall.
+export function lastUserPrompt({ items, lastUserMessageId }: SessionTimeline): string | undefined {
+  if (!lastUserMessageId) return
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i]
+    if (item.kind === "message" && item.event.id === lastUserMessageId) return item.text
+  }
+}
+
 export function sessionTimeline(events: SessionEvent[]) {
   return createSessionTimeline(events).snapshot().items
 }

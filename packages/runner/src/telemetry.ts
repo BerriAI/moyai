@@ -22,7 +22,7 @@ import { Resource } from "@opentelemetry/resources"
 import { ATTR_SERVICE_NAME, ATTR_SERVICE_VERSION } from "@opentelemetry/semantic-conventions"
 
 const w3cPropagator = new W3CTraceContextPropagator()
-const secretStore = new AsyncLocalStorage<readonly string[]>()
+const secretStore = new AsyncLocalStorage<{ initial: readonly string[]; issued: Set<string> }>()
 
 function normalizeSecrets(secrets: Iterable<string | undefined>): string[] {
   const unique = new Set<string>()
@@ -38,9 +38,18 @@ export function withRedactedSecrets<T>(
   secrets: Iterable<string | undefined>,
   fn: () => T,
 ): T {
-  const inherited = secretStore.getStore() ?? []
-  const merged = normalizeSecrets([...inherited, ...secrets])
-  return secretStore.run(merged, fn)
+  const inherited = secretStore.getStore()
+  const initial = normalizeSecrets([...(inherited?.initial ?? []), ...secrets])
+  return secretStore.run({ initial, issued: inherited?.issued ?? new Set() }, fn)
+}
+
+export function addRedactedSecret(secret: string): void {
+  if (secret.length >= 4) secretStore.getStore()?.issued.add(secret)
+}
+
+function currentSecrets(): readonly string[] {
+  const active = secretStore.getStore()
+  return active?.issued.size ? normalizeSecrets([...active.initial, ...active.issued]) : active?.initial ?? []
 }
 
 function partialSecretStart(value: string, secrets: readonly string[]): number {
@@ -73,7 +82,7 @@ export function redactRunnerText(
   extraSecrets?: Iterable<string | undefined>,
   truncated = false,
 ): string {
-  const active = secretStore.getStore() ?? []
+  const active = currentSecrets()
   const secrets = extraSecrets ? normalizeSecrets([...active, ...extraSecrets]) : active
   if (secrets.length === 0 || !value) return value
   const end = truncated ? partialSecretStart(value, secrets) : value.length
@@ -85,7 +94,7 @@ export function redactRunnerText(
 }
 
 export function redactRunnerTextPrefix(value: string): string {
-  const end = partialSecretStart(value, secretStore.getStore() ?? [])
+  const end = partialSecretStart(value, currentSecrets())
   return redactRunnerText(value.slice(0, end))
 }
 

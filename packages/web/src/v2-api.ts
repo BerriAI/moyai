@@ -258,7 +258,7 @@ export const api = {
     return req<SlackThreadPage>(`/api/integrations/slack/threads/${encodeURIComponent(id)}?${query}`, { signal })
   },
   linkSlack: (code: string, allowTools: boolean) =>
-    req("/api/integrations/slack/link", {
+    req<{ ok: true; allowOrganization: boolean }>("/api/integrations/slack/link", {
       method: "POST", body: JSON.stringify({ code, allowTools, allowChannelTools: allowTools }),
     }).then(slackChanged),
   previewSlackProfileLink: (token: string) =>

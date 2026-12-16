@@ -18,6 +18,7 @@ import {
   type Session,
   type OpenSessionPullRequest,
   SESSION_GIT_PATCH_LIMITS,
+  canUseSessionGit,
   SESSION_GIT_TIMEOUTS,
   SessionGitFilePatch,
   SessionGitStatus,
@@ -49,7 +50,6 @@ import { PullRequestReviewLoop } from "./pr-review-loop.js"
 import { admitTask, chatSettings, reportTask, taskError, taskKey, type TaskRequest } from "./tasks.js"
 import { delegationAccess, sessionLookupAccess } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
-import { taskFollowupPrefix } from "./tasks.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 import { RUN_CREDENTIAL_TTL_MS } from "./turn-limits.js"
 
@@ -843,7 +843,7 @@ export class SessionOrchestrator {
   // No sandbox, model or Temporal RPC runs inside the admission transaction.
   async startTask(input: TaskRequest) {
     const { bot, automation, userId } = input
-    const account = await this.gateway.login?.account(userId)
+    const account = await this.gateway.login?.account(userId, undefined, "task")
     const teamId = account ? account.user.teamId : input.teamId ?? null
     const key = taskKey(input)
     let notification: SessionEvent | undefined
@@ -1241,7 +1241,7 @@ export class SessionOrchestrator {
   }
 
   async gitStatus(session: Session, path?: string): Promise<SessionGitStatus> {
-    if (!session.sandboxId || !session.sandboxEndpoint || !["idle", "failed"].includes(session.status)) {
+    if (!session.sandboxId || !session.sandboxEndpoint || !canUseSessionGit(session.status)) {
       throw new GitHubAccessError("The session workspace is not ready. Try again shortly.", 409)
     }
     const query = new URLSearchParams({ sessionId: session.id, writerEpoch: String(session.writerEpoch) })
@@ -1251,10 +1251,10 @@ export class SessionOrchestrator {
     if (!parsed.success) throw new GitHubAccessError("The session workspace returned invalid Git status.")
     if (path !== undefined) return parsed.data
     const repositories = await Promise.all(parsed.data.repositories.map(async repo => {
-      const openPullRequest = repo.branch && repo.lastCommit
-        ? await this.github.sessionPullRequest(session.userId, repo.repository, repo.branch).catch(() => undefined)
+      const status = repo.branch && repo.lastCommit
+        ? await this.github.sessionPullRequestStatus(session.userId, repo.repository, repo.branch).catch(() => undefined)
         : undefined
-      return { ...repo, openPullRequest }
+      return { ...repo, defaultBranch: status?.defaultBranch, openPullRequest: status?.openPullRequest }
     }))
     return { ...parsed.data, repositories }
   }
@@ -1282,7 +1282,7 @@ export class SessionOrchestrator {
     const opened = await this.github.openSessionPullRequest(session.userId, input, async token => {
       const current = await this.store.getSession(session.id)
       if (!current || current.sandboxId !== session.sandboxId || current.writerEpoch !== session.writerEpoch ||
-          !["idle", "failed"].includes(current.status)) {
+          !canUseSessionGit(current.status)) {
         throw new SessionBusy()
       }
       await this.gitRequest(session, "/git/push", {
@@ -1311,7 +1311,7 @@ export class SessionOrchestrator {
     if (!run.sandboxId || run.sandboxId !== session.sandboxId || run.writerEpoch !== session.writerEpoch) {
       throw new GitHubAccessError("Session workspace has changed. Commit on the current branch and try again.", 409)
     }
-    return this.github.openSessionPullRequest(session.userId, { ...input, updateExisting: true }, async token => {
+    const opened = await this.github.openSessionPullRequest(session.userId, { ...input, updateExisting: true }, async token => {
       const current = await this.store.getSession(session.id)
       if (!current || current.sandboxId !== session.sandboxId || current.writerEpoch !== session.writerEpoch) {
         throw new GitHubAccessError("Session workspace changed before push. Try again.", 409)
@@ -1325,6 +1325,8 @@ export class SessionOrchestrator {
         }),
       })
     })
+    await this.pullRequestReviews.trackPullRequest(session, input, opened.url).catch(() => {})
+    return opened
   }
 
   private async assertTurnOwnership(
@@ -1555,8 +1557,7 @@ export class SessionOrchestrator {
     // The endpoint still gates delegate_task behind the bot-chat check.
     const delegation = delegationAccess(this.config, run.id)
     secrets.push(delegation.token)
-    const delegationPayload = !run.operationKey.startsWith(taskFollowupPrefix)
-      && ((session.isBotChat && bot?.maxChildSessions) || repositories.promptPrefix) ? delegation : undefined
+    const delegationPayload = (session.isBotChat && bot?.maxChildSessions) || repositories.promptPrefix ? delegation : undefined
     // Interactive turns can look up the owner's other sessions: the same scope the owner already sees.
     const sessionLookup = allowTools ? sessionLookupAccess(this.config, run.id) : undefined
     if (sessionLookup) secrets.push(sessionLookup.token)
@@ -1564,8 +1565,13 @@ export class SessionOrchestrator {
     if (hindsight) secrets.push(hindsight.token)
     const testServices = this.testServiceEnv(blueprint.id, bot, session.userId)
     if (testServices?.MOYAI_TEST_DATABASE_URL) secrets.push(testServices.MOYAI_TEST_DATABASE_URL)
-    const { env: githubEnv, scopedSecrets } = repositories.credentialsForRunner ? await repositories.credentialsForRunner() : repositories
+    const credentials = repositories.credentialsForRunner ? await repositories.credentialsForRunner() : repositories
+    const { env: githubEnv, scopedSecrets } = credentials
+    const gitHubRefresh = "refreshGrant" in credentials && credentials.refreshGrant && session.sandboxId
+      ? this.github.turnRefresh({ sessionId, runId: run.id, userId: session.userId, writerEpoch: session.writerEpoch, sandboxId: session.sandboxId }, credentials.refreshGrant)
+      : undefined
     secrets.push(githubEnv.GH_TOKEN ?? "", ...(scopedSecrets ?? []))
+    if (gitHubRefresh) secrets.push(gitHubRefresh.capability)
     const body = JSON.stringify({
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
       workspacePreparation,
@@ -1578,6 +1584,7 @@ export class SessionOrchestrator {
       slackToken: workspace?.slackToken, steeringKey, inputFiles: workspaceInputs(source, this.box),
       streamMessages: reply?.streamMessages, replyServer: reply?.replyServer,
       gatewayBaseUrl: access.gatewayBaseUrl, gatewayApiKey: access.gatewayApiKey,
+      gitHubRefresh,
       gatewayModelMetadata,
       gatewayImageToken: access.gatewayImageToken,
       gatewayMcpToken: access.gatewayMcpToken, skills: access.skills, attribution, restoreUrl,
@@ -2016,17 +2023,19 @@ export class SessionOrchestrator {
         )
       } catch (error) {
         if (cancelPreparedMcp) {
-          if (submitted && !recovery?.signal.aborted && !(error instanceof LostOwnership)) {
+          const finishOom = async () => {
+            if (!submitted || recovery?.signal.aborted || error instanceof LostOwnership) return false
             const failure = await this.diagnoseRunnerLoss(boundSession, recovery?.signal)
-            if (failure) {
-              await finish("failed", failure, undefined, boundSession).catch(cause => {
-                if (!(cause instanceof LostOwnership)) throw cause
-              })
-              return
-            }
+            if (!failure) return false
+            await finish("failed", failure, undefined, boundSession).catch(cause => {
+              if (!(cause instanceof LostOwnership)) throw cause
+            })
+            return true
           }
+          if (await finishOom()) return
           const disposed = await cancelPreparedMcp()
           if (!disposed) {
+            if (await finishOom()) return
             await finish("failed", "Could not discard prepared MCP session.", undefined, boundSession, true)
             return
           }
@@ -2155,18 +2164,14 @@ export class SessionOrchestrator {
   async interruptSession(sessionId: string): Promise<boolean> {
     const session = await this.store.getSession(sessionId)
     if (!session) return false
-    const runs = await this.store.listRuns(sessionId)
-    const active = runs.find((r) => r.status === "running" || r.status === "waiting_approval")
-      ?? runs.find((r) => r.status === "queued")
-    if (!active) return false
     if (this.durable) {
       return this.durable.withSession(sessionId, async (tx, current) => {
-        const run = await tx.getRun(active.id)
-        if (!run || run.finishedAt) return false
+        const run = (await tx.openTurn(sessionId))?.run
+        if (!run) return false
         if (run.status === "queued") {
           // A turn parked while waiting for warm capacity left the session
           // allocating with no runner bound; release that status with the run.
-          const parkedAllocating = current.status === "allocating" && !run.sandboxId
+          const parkedAllocating = current.status === "allocating" && !current.sandboxId
           await this.finishRun(tx, run, "interrupted", "Run interrupted by user", { preserveSessionStatus: !parkedAllocating })
           return true
         }
@@ -2175,6 +2180,10 @@ export class SessionOrchestrator {
       })
     }
     if (!session.sandboxEndpoint) return false
+    const runs = await this.store.listRuns(sessionId)
+    const active = runs.find((r) => r.status === "running" || r.status === "waiting_approval")
+      ?? runs.find((r) => r.status === "queued")
+    if (!active) return false
     const { endpoint, headers } = await this.runner(session)
     const res = await fetch(`${endpoint}/turns/${active.id}/interrupt`, {
       method: "POST",
@@ -2513,6 +2522,7 @@ export class SessionOrchestrator {
     modelId?: string
     blueprintId?: string
     userId: string
+    loginRevision?: string
   }): Promise<Session> {
     const source = await this.store.getSession(params.sessionId)
     if (!source) throw new Error(`Session ${params.sessionId} not found`)
@@ -2520,7 +2530,7 @@ export class SessionOrchestrator {
     if (["allocating", "running", "waiting_approval", "checkpointing"].includes(source.status)) {
       throw new SessionBusy()
     }
-    const account = await this.gateway.login?.account(params.userId)
+    const account = await this.gateway.login?.account(params.userId, params.loginRevision)
     const linked = this.newSession({
       userId: params.userId,
       teamId: account ? account.user.teamId : source.teamId,

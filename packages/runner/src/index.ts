@@ -102,9 +102,11 @@ function collectTurnSecrets(req: {
   sessionLookup?: { token?: string }
   hindsight?: { token?: string }
   env?: Record<string, string>
+  gitHubRefresh?: { capability: string }
 }): string[] {
   const secrets: string[] = []
   if (req.gatewayApiKey) secrets.push(req.gatewayApiKey)
+  if (req.gitHubRefresh) secrets.push(req.gitHubRefresh.capability)
   if (req.gatewayMcpToken) secrets.push(req.gatewayMcpToken)
   if (req.gatewayImageToken) secrets.push(req.gatewayImageToken)
   if (req.skills) secrets.push(req.skills.token)
@@ -323,6 +325,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   })
 
   let pushing = false
+  let workspaceGeneration = 0
   const ownsGitWorkspace = (sessionId: string, writerEpoch: number) => {
     const state = activity.getActivity()
     return !resetting && !isRestorePending() && state.sessionId === sessionId && state.writerEpoch === writerEpoch
@@ -351,15 +354,22 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       return reply.status(400).send({ error: "Invalid file selection." })
     }
     const { sessionId, writerEpoch } = parsed.data
-    if (!ownsGitWorkspace(sessionId, writerEpoch)) throw new StaleWriterError("The workspace changed. Try again.")
+    const generation = workspaceGeneration
+    const assertCurrentWorkspace = () => {
+      if (generation !== workspaceGeneration || !ownsGitWorkspace(sessionId, writerEpoch)) {
+        throw new StaleWriterError("The workspace changed. Try again.")
+      }
+    }
+    assertCurrentWorkspace()
     let patch: Buffer
     try {
       patch = await workspaceFilePatch(resolve(workspaceDir), query.path, query.file)
     } catch (error) {
+      assertCurrentWorkspace()
       if (error instanceof GitPatchError) return reply.status(error.statusCode).send({ error: error.message })
       throw error
     }
-    if (!ownsGitWorkspace(sessionId, writerEpoch)) throw new StaleWriterError("The workspace changed. Try again.")
+    assertCurrentWorkspace()
     return { patch: patch.toString("base64") }
   })
 
@@ -368,22 +378,12 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     if (!parsed.success) return reply.status(400).send({ error: "Invalid branch push request." })
     if (pushing) throw new StaleWriterError("A branch push is already in progress.")
     const { sessionId, writerEpoch, runId } = parsed.data
-    if (runId !== undefined) {
-      // Same-active-run path: the agent's MCP tool calls this during its own turn.
-      // canRelease is false because the calling turn is running — that is expected.
-      if (!activity.isRunActive(runId) || !ownsGitWorkspace(sessionId, writerEpoch)) {
-        throw new StaleWriterError("This run is no longer active or the workspace has changed.")
-      }
-      // Passive viewers and recordings don't conflict with git; block only when a
-      // human has taken control or a handoff is pending (workspace may be modified).
-      if (computer?.hasHumanControl) {
-        throw new StaleWriterError("A person is using the desktop. Wait for them to finish and try again.")
-      }
-    } else {
-      // Browser/idle path: requires the workspace to be fully idle.
-      if (!ownsGitWorkspace(sessionId, writerEpoch) || !activity.getActivity().canRelease || computer?.busy) {
-        throw new StaleWriterError("Wait for the session to finish working before opening a pull request.")
-      }
+    if (!ownsGitWorkspace(sessionId, writerEpoch)) throw new StaleWriterError("The workspace changed. Try again.")
+    if (runId !== undefined && !activity.isRunActive(runId)) {
+      throw new StaleWriterError("This run is no longer active.")
+    }
+    if (runId === undefined ? computer?.busy : computer?.hasHumanControl) {
+      throw new StaleWriterError("A person is using the desktop. Wait for them to finish and try again.")
     }
     pushing = true
     const operation = "git-push"
@@ -432,6 +432,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     if (!release && computer?.busy) throw new StaleWriterError("The desktop is in use")
     activity.reset()
     turnAdmissionScope = randomUUID()
+    workspaceGeneration++
     resetting = true
     try {
       if (preparedMcp) await dropPreparedMcp(preparedMcp)
@@ -461,6 +462,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     const parsed = RunnerRestoreRequestSchema.parse(request.body)
     if (resetting || !activity.getActivity().canRelease) throw new StaleWriterError("Workspace busy")
     activity.assertEpoch(parsed.sessionId, parsed.writerEpoch)
+    workspaceGeneration++
     resetting = true
     try {
       if (preparedMcp) await dropPreparedMcp(preparedMcp)
@@ -671,6 +673,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
                 }
                 const restore = async (extract?: () => Promise<void>) => {
                   controller.signal.throwIfAborted()
+                  workspaceGeneration++
                   if (!restorePending) {
                     restorePending = true
                     await writeFile(restoreMarker, "1", "utf8")

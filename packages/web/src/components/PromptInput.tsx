@@ -69,6 +69,7 @@ interface PromptInputProps {
   onInserted: () => void
   label: string
   placeholder: string
+  lastSent?: string
 }
 
 export default function PromptInput(props: PromptInputProps) {
@@ -81,7 +82,7 @@ export default function PromptInput(props: PromptInputProps) {
   </LexicalComposer>
 }
 
-function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInserted, label, placeholder }: PromptInputProps) {
+function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInserted, label, placeholder, lastSent }: PromptInputProps) {
   const [editor] = useLexicalComposerContext()
   const [shortcut, setShortcut] = React.useState<"/" | "@">()
   React.useImperativeHandle(ref, () => ({
@@ -179,6 +180,13 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
         choose(index)
         return true
       }
+    }
+    // An empty composer recalls the last sent message, like a terminal.
+    if (event.key === "ArrowUp" && !open && lastSent && !event.ctrlKey && !event.metaKey && !event.altKey
+      && !$getRoot().getTextContent()) {
+      event.preventDefault()
+      $getRoot().selectEnd().insertRawText(lastSent)
+      return true
     }
     if (event.key !== "Enter") return false
     event.preventDefault()

@@ -79,6 +79,9 @@ function toolProgress({ name, details }: SessionEvent["payload"]) {
 }
 
 function statusProgress(payload: SessionEvent["payload"]) {
+  // Fixed activity text only. Never forward the private sign-in notice.
+  if (payload.code === "auth_required") return "is waiting for you to open Moyai…"
+  if (payload.code === "auth_resumed") return "is continuing the task…"
   if (payload.code || payload.status === "interrupted" || typeof payload.message !== "string") return
   const text = payload.message.trim()
   // Status text is already redacted by the runner. Do not forward diagnostics,
@@ -97,10 +100,16 @@ export interface SenderProfile {
   policyId: string
 }
 
+/** A workspace reply with optional native layout (e.g. Slack Block Kit); text is the fallback. */
+export interface WorkspaceReply {
+  text: string
+  blocks?: unknown[]
+}
+
 export interface ConversationRoute {
   owner: SenderProfile
   source?: Record<string, string>
-  configure?(session?: Session): Promise<string | null | undefined>
+  configure?(session?: Session): Promise<string | WorkspaceReply | null | undefined>
   openingSettings?(defaultModel: string): Promise<Partial<Pick<Session, "harnessId" | "modelId">> | string | undefined>
   allowed?(): Promise<boolean>
   beforeSubmit?(runId: string): Promise<() => Promise<void>>
@@ -165,9 +174,17 @@ interface SenderLink {
   account?: LinkedAccount
   allowTools?: boolean
   allowChannelTools?: boolean
+  /** Unset counts as allowed: organization steering is on unless the owner turns it off. */
   allowOrganization?: boolean
   policyId?: string
   profileLink?: { nonce: string; expiresAt: number }
+}
+
+// Carry over the steering choice only for the same Slack sender and Moyai
+// account. New link IDs still invalidate per-thread grants and queued input.
+function steeringPreference(previous: SenderLink, account: LinkedAccount) {
+  return previous.account?.userId === account.userId && previous.account.teamId === account.teamId
+    ? previous.allowOrganization : undefined
 }
 
 interface FollowUpQueue {
@@ -210,16 +227,19 @@ export class WorkspaceMessages {
     const [sender] = code.split(".")
     const key = `${this.channel.id}:sender:${installation}:${sender}`
     const account = await this.resolveAccount(user)
+    let allowOrganization: boolean | undefined
     await this.store.updateGatewayGrant(key, async raw => {
       const pending = this.box.open<SenderLink>(key, raw)
       if (pending?.code !== code || !pending.expires || pending.expires <= Date.now()) {
         throw new WorkspaceError("Invalid or expired code. Send link to the bot in a new DM.")
       }
+      allowOrganization = steeringPreference(pending, account)
       return this.box.seal(key, {
         account, linkId: randomUUID(), allowTools: Boolean(this.login && allowTools),
-        allowChannelTools: Boolean(this.login && allowChannelTools),
+        allowChannelTools: Boolean(this.login && allowChannelTools), allowOrganization,
       })
     })
+    return { allowOrganization: allowOrganization !== false }
   }
 
   private sender(key: string, raw: string | null) {
@@ -250,7 +270,7 @@ export class WorkspaceMessages {
     }
     return {
       senderId, linkId: link.linkId, account: { ...account, revision }, allowTools: !!link.allowTools, allowChannelTools: !!link.allowChannelTools,
-      allowOrganization: !!link.allowOrganization, policyId: link.policyId ?? link.linkId,
+      allowOrganization: link.allowOrganization !== false, policyId: link.policyId ?? link.linkId,
     }
   }
 
@@ -269,7 +289,7 @@ export class WorkspaceMessages {
       match = {
         senderId: key.slice(prefix.length), linkId: link.linkId, loginRevision: account.revision,
         allowChannelTools: link.allowChannelTools === true,
-        allowOrganization: link.allowOrganization === true,
+        allowOrganization: link.allowOrganization !== false,
       }
     }
     if (match && this.login) {
@@ -292,7 +312,7 @@ export class WorkspaceMessages {
         link.linkId = randomUUID()
         link.allowChannelTools = changes.allowChannelTools
       }
-      if (changes.allowOrganization !== undefined && changes.allowOrganization !== !!link.allowOrganization) {
+      if (changes.allowOrganization !== undefined && changes.allowOrganization !== (link.allowOrganization !== false)) {
         link.policyId = randomUUID()
         link.allowOrganization = changes.allowOrganization
       }
@@ -305,7 +325,7 @@ export class WorkspaceMessages {
     for (const { key, encrypted } of await this.store.listGatewayGrants(prefix)) {
       const account = this.box.open<SenderLink>(key, encrypted)?.account
       if (account?.userId !== userId || (this.login && !account.revision)) continue
-      if (await this.accountActive(account)) return true
+      if (await this.accountActive(account, "binding")) return true
     }
     return false
   }
@@ -374,9 +394,15 @@ export class WorkspaceMessages {
     return { userId: user.id, teamId: user.teamId, revision: account?.senderRevision ?? account?.revision, directoryId: user.subject ?? user.id }
   }
 
-  private async accountActive(account: LinkedAccount) {
+  private async accountActive(account: LinkedAccount, scope: "sender" | "binding" = "sender") {
     if (this.isActive && !(await this.isActive(account.directoryId ?? account.userId))) return false
-    return !this.login || !account.revision || this.login.hasActiveGrant(account.userId, account.revision, "sender")
+    return !this.login || !account.revision || this.login.hasActiveGrant(account.userId, account.revision, scope)
+  }
+
+  async hasProfileBinding(installation: string, senderId: string) {
+    const key = `${this.channel.id}:sender:${installation}:${senderId}`
+    const account = this.sender(key, await this.store.getGatewayGrant(key))?.account
+    return Boolean(account && (!this.login || account.revision) && await this.accountActive(account, "binding"))
   }
 
   async issueProfileLink(installation: string, sender: string, expiresAt: number) {
@@ -385,7 +411,7 @@ export class WorkspaceMessages {
     let pending: NonNullable<SenderLink["profileLink"]> | undefined
     await this.store.updateGatewayGrant(key, async raw => {
       const current = this.sender(key, raw)
-      if (current?.account && (!this.login || current.account.revision) && await this.accountActive(current.account)) return raw
+      if (current?.account && (!this.login || current.account.revision) && await this.accountActive(current.account, "binding")) return raw
       if (current?.profileLink && current.profileLink.expiresAt > Date.now()) {
         pending = current.profileLink
         return raw
@@ -403,10 +429,12 @@ export class WorkspaceMessages {
   ) {
     const key = `${this.channel.id}:sender:${installation}:${sender}`
     const check = (raw: string | null) => {
-      const pending = this.box.open<SenderLink>(key, raw)?.profileLink
-      if (!pending || pending.nonce !== nonce || pending.expiresAt <= Date.now()) {
+      const previous = this.box.open<SenderLink>(key, raw)
+      const pending = previous?.profileLink
+      if (!previous || !pending || pending.nonce !== nonce || pending.expiresAt <= Date.now()) {
         throw invalidProfileLink()
       }
+      return previous
     }
     if (!user) {
       check(await this.store.getGatewayGrant(key))
@@ -414,9 +442,12 @@ export class WorkspaceMessages {
     }
     const account = await this.resolveAccount(user)
     await this.store.updateGatewayGrant(key, async raw => {
-      check(raw)
+      const previous = check(raw)
       const enabled = Boolean(this.login && allowTools)
-      return this.box.seal(key, { account, linkId: randomUUID(), allowTools: enabled, allowChannelTools: enabled })
+      return this.box.seal(key, {
+        account, linkId: randomUUID(), allowTools: enabled, allowChannelTools: enabled,
+        allowOrganization: steeringPreference(previous, account),
+      })
     })
   }
 
@@ -534,7 +565,7 @@ export class WorkspaceMessages {
     return true
   }
 
-  async handle(installation: string, context: WorkspaceContext, direct: boolean): Promise<string | undefined> {
+  async handle(installation: string, context: WorkspaceContext, direct: boolean): Promise<string | WorkspaceReply | undefined> {
     const { message, sender, signal } = context
     if (signal.aborted || !sender.id) return
     const dedupe = () => this.store.recordWebhookDelivery(`${installation}:${message.id}`, this.channel.id)
@@ -561,6 +592,7 @@ export class WorkspaceMessages {
       return `Open ${this.publicUrl} → Integrations → Link ${this.channel.name}. Paste this private code within five minutes: \`${code}\``
     }
     const instruction = "Send me `link` in a direct message to connect your Moyai account."
+    const signIn = `Your ${this.channel.name} profile is still linked. Sign in to Moyai at ${this.publicUrl} with the same account, then try again.`
     // Follow-ups share a single admission queue, including directions from teammates.
     const threadStartKey = `${this.channel.id}:starting:${installation}:${context.conversation.id}`
     const queueKey = `${this.channel.id}:follow-ups:${installation}:${context.conversation.id}`
@@ -609,13 +641,13 @@ export class WorkspaceMessages {
           await this.updateThreadStarts(threadStartKey, starting, "renew").catch(() => {})
         }, threadStartLeaseMs / 3).unref()
       }
-      // A replaced link must never inherit queued input. An unchanged link
-      // with an expired sign-in still needs the private reconnect prompt.
+      // A replaced link must never inherit queued input.
       const link = this.sender(key, await this.store.getGatewayGrant(key))
       if (context.linkId !== undefined && context.linkId !== (link?.linkId ?? null)) return
       const author = await this.activeProfile(sender.id, link)
       if (!author) {
         if (context.followUpOnly || !await dedupe()) return
+        if (link?.account && await this.hasProfileBinding(installation, sender.id)) return signIn
         if (context.offerProfileLink && await context.offerProfileLink().then(() => true, () => false)) return
         return instruction
       }
@@ -784,7 +816,10 @@ export class WorkspaceMessages {
       if (notice && !signal.aborted) await context.notifyTurn?.(run.id, notice).catch(() => {})
     } catch (error) {
       if (error instanceof WatchError) return
-      if (error instanceof SignInRequired) return context.followUpOnly ? undefined : instruction
+      if (error instanceof SignInRequired) {
+        if (context.followUpOnly) return
+        return await this.hasProfileBinding(installation, sender.id) ? signIn : instruction
+      }
       if (error instanceof SessionBusy) return error.message
       // An inbox owns this event until admission succeeds. Let it retry
       // transient failures rather than acknowledging an unsaved turn.

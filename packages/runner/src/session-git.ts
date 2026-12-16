@@ -210,7 +210,7 @@ export class GitPatchError extends Error {
   constructor(message: string, readonly statusCode: number) { super(message) }
 }
 
-const PATCH_DIFF_FLAGS = ["--no-ext-diff", "--no-textconv", "--no-color", "--no-renames"]
+const PATCH_DIFF_FLAGS = ["--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--binary"]
 
 async function fileDiff(cwd: string, file: string, signal: AbortSignal): Promise<Buffer> {
   const read = async (args: string[], env: NodeJS.ProcessEnv = gitEnv, patchOnExit1 = false): Promise<Buffer> => {
@@ -238,10 +238,12 @@ async function fileDiff(cwd: string, file: string, signal: AbortSignal): Promise
   const index = await read(["rev-parse", "--path-format=absolute", "--git-path", "index"])
   return withIsolatedGitObjects(cwd, async (bare, isolatedEnv) => {
     const env = { ...isolatedEnv, GIT_DIR: bare, GIT_WORK_TREE: cwd, GIT_INDEX_FILE: index.toString().trimEnd() }
-    const tracked = await read(["diff", ...PATCH_DIFF_FLAGS, base, "--", `:(literal)${file}`], env)
+    const tracked = await read(["diff", ...PATCH_DIFF_FLAGS, base, "--", `:(literal)${file}`, `:(exclude,literal)${file}/`], env)
     if (tracked.length) return tracked
-    // Read the original ignore rules without invoking the diff machinery.
-    const untracked = await read(["ls-files", "--others", "--exclude-standard", "-z", "--", `:(literal)${file}`])
+    // Keep the original exclude rules, but do not let core.worktree redirect the lookup.
+    const untracked = await read(["ls-files", "--others", "--exclude-standard", "-z", "--", `:(literal)${file}`], {
+      ...gitEnv, GIT_WORK_TREE: cwd,
+    })
     if (untracked.equals(Buffer.from(`${file}\0`))) {
       const created = await read(["diff", ...PATCH_DIFF_FLAGS, "--no-index", "--", "/dev/null", file], env, true)
       if (created.length) return created

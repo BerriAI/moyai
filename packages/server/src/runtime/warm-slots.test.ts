@@ -433,6 +433,29 @@ it("reproduces the rollout miss: an unexpired previous-generation slot blocks a 
   assert.equal((await old.take(size, "old-image"))?.sandboxId, "old-1")
 })
 
+it("drains and acknowledges cleanup queued by a release that used generation partitions", { skip: !databaseUrl }, async t => {
+  const db = new pg.Pool({ connectionString: databaseUrl })
+  const store = new PostgresStore(db)
+  const pool = randomUUID()
+  const partition = `${pool}/warm/gen-previous`
+  t.after(async () => {
+    await db.query("DELETE FROM sandbox_warm_cleanup WHERE pool = $1", [partition])
+    await db.query("DELETE FROM sandbox_warm_generations WHERE pool = $1", [`${pool}/warm/gen-next`])
+    await store.close()
+  })
+  await store.init()
+  const entry = { owner: randomUUID(), slot: 1, sandboxId: "legacy-retirement" }
+  await db.query(`
+    INSERT INTO sandbox_warm_cleanup (pool, owner, slot, sandbox_id, expires_at)
+    VALUES ($1, $2, $3, $4, clock_timestamp() + interval '1 minute')`,
+  [partition, entry.owner, entry.slot, entry.sandboxId])
+  const slots = store.warmSlots(pool).forGeneration("gen-next")
+  assert.deepEqual(await slots.trim({ min: 1, max: 1 }, "gen-next"), [entry])
+  assert.deepEqual(await slots.trim({ min: 1, max: 1 }, "gen-next"), [])
+  await slots.free(entry)
+  assert.equal((await db.query("SELECT 1 FROM sandbox_warm_cleanup WHERE pool = $1", [partition])).rowCount, 0)
+})
+
 it("prewarms the next generation's minimum while the previous fills every slot, then reclaims quiescent generations", { skip: !databaseUrl }, async t => {
   const db = new pg.Pool({ connectionString: databaseUrl, max: 4 })
   const store = new PostgresStore(db)
