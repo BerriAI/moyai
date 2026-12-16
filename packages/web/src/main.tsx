@@ -19,7 +19,7 @@ import {
   IntegrationsPanel,
 } from "./components/Panels"
 import { ApiError, api, subscribeSessionEvents, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
-import { applySessionRevision, applySubmittedRun, coalesceSessionRefresh, openCreatedSession, openSessionTranscript, SessionTranscriptCache } from "./sessionTranscript"
+import { applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, openCreatedSession, openSessionTranscript, SessionTranscriptCache } from "./sessionTranscript"
 import { buildSessionUrl, parseSessionId } from "./sessionRoute"
 import { draftSessionOptions, modelForHarness, selectDraftDefaults, selectDraftHarness, sortModels } from "./modelSelection"
 
@@ -148,12 +148,7 @@ function App({ account, onAccountChange, initialDraft }: {
   const initializedSessionSelection = React.useRef<string | null>(null)
   const applySessionState = React.useCallback((detail: { session: Session; runs: Run[]; approvals: Approval[] }) => {
     setActiveSession(detail.session)
-    if (initializedSessionSelection.current !== detail.session.id) {
-      initializedSessionSelection.current = detail.session.id
-      if (!detail.session.isBotChat) {
-        setSessionChoice({ harnessId: detail.session.harnessId, modelId: detail.session.modelId })
-      }
-    }
+    initializeSessionChoice(initializedSessionSelection, detail.session, setSessionChoice)
     setRuns(detail.runs)
     setApprovals(detail.approvals.filter(a => !decidedApprovals.current.has(a.id)))
   }, [])

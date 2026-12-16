@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { Run, SessionEvent } from "@moyai/shared"
-import { applySessionRevision, applySubmittedRun, coalesceSessionRefresh, openCreatedSession, openSessionTranscript, SessionTranscriptCache } from "../src/sessionTranscript"
+import { applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, openCreatedSession, openSessionTranscript, SessionTranscriptCache } from "../src/sessionTranscript"
 import type { SessionTimeline } from "../src/components/sessionTimeline"
 
 interface Detail { session: { id: string }; events: SessionEvent[]; runs: Run[]; approvals: never[] }
@@ -102,6 +102,40 @@ test("an older successful refresh can apply when a newer request fails", async (
   await earlier
   assert.equal(state, "earlier successful snapshot")
   assert.equal(applied.current, 1)
+})
+
+test("the session choice initializes once per session and survives same-session refreshes", () => {
+  const initialized: { current: string | null } = { current: null }
+  const choices: { harnessId: string; modelId: string }[] = []
+  const snapshot = (id: string, modelId: string, isBotChat = false) =>
+    ({ id, isBotChat, harnessId: "claude-code", modelId })
+  const apply = (session: ReturnType<typeof snapshot>) => initializeSessionChoice(initialized, session, c => choices.push(c))
+
+  // The first valid snapshot initializes the choice, even when an earlier load attempt failed.
+  apply(snapshot("A", "model-a"))
+  assert.deepEqual(choices, [{ harnessId: "claude-code", modelId: "model-a" }])
+
+  // Metadata refreshes after a send, interrupt or retried load of the same
+  // session keep whatever the user selected in the meantime.
+  apply(snapshot("A", "model-a"))
+  apply(snapshot("A", "model-a"))
+  assert.equal(choices.length, 1)
+
+  // A different session still initializes from its own snapshot.
+  apply(snapshot("B", "model-b"))
+  assert.deepEqual(choices.at(-1), { harnessId: "claude-code", modelId: "model-b" })
+  assert.equal(choices.length, 2)
+
+  // Leaving to the composer resets the marker, so reopening re-reads the snapshot.
+  initialized.current = null
+  apply(snapshot("A", "model-a"))
+  assert.equal(choices.length, 3)
+
+  // A bot chat is marked initialized without touching the choice.
+  initialized.current = null
+  apply(snapshot("C", "model-c", true))
+  assert.equal(choices.length, 3)
+  assert.equal(initialized.current, "C")
 })
 
 test("a pre-commit refresh cannot hide an active run or bring back a finished one", async () => {
