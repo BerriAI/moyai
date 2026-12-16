@@ -190,7 +190,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     }
     resetting = true
     try {
-      const prewarmed = await bridge.prewarm(workspaceDir, Boolean(computer), AbortSignal.timeout(3500))
+      const prewarmed = await bridge.prewarm(workspaceDir, Boolean(computer), AbortSignal.timeout(18_000))
       return { prewarmed }
     } finally {
       resetting = false

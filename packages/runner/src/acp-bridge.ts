@@ -491,6 +491,8 @@ type CacheOutcome = "miss" | "hit" | "prewarmed" | "config_changed" | "credentia
 const PREWARM_MODELS = new Map([
   ["claude-code", "anthropic/claude-sonnet-4-6"],
   ["codex", "gpt-5.4"],
+  ["hermes", "gpt-5.4"],
+  ["custom", "gpt-5.4"],
 ])
 
 type LiveProcess = {
@@ -509,6 +511,7 @@ type LiveProcess = {
   initialized?: InitializeResponse
   supportsSteering?: boolean
   prewarmModel?: string
+  preparedSession?: NewSessionResponse
   capabilities?: AgentCapabilities
   handlers?: TurnHandlers
   relay?: AcpRelaySession
@@ -641,7 +644,7 @@ export class AcpBridge {
   private closed = false
 
   constructor(options: { maxProcesses?: number; idleMs?: number; setupTimeoutMs?: number; promptTimeoutMs?: number; toolUpdateIntervalMs?: number } = {}) {
-    this.maxProcesses = positiveInteger(options.maxProcesses ?? process.env.MOYAI_ACP_MAX_PROCESSES, 2)
+    this.maxProcesses = positiveInteger(options.maxProcesses ?? process.env.MOYAI_ACP_MAX_PROCESSES, PREWARM_MODELS.size)
     this.idleMs = positiveInteger(options.idleMs ?? process.env.MOYAI_ACP_IDLE_MS, 5 * 60_000)
     this.setupTimeoutMs = positiveInteger(options.setupTimeoutMs ?? process.env.MOYAI_ACP_SETUP_TIMEOUT_MS, 20_000)
     this.promptTimeoutMs = positiveInteger(options.promptTimeoutMs ?? process.env.MOYAI_ACP_PROMPT_TIMEOUT_MS, 30 * 60_000)
@@ -699,7 +702,7 @@ export class AcpBridge {
   }
 
   async prewarm(workspaceDir: string, computer: boolean, signal: AbortSignal): Promise<boolean> {
-    if (this.closed || this.processes.size || this.prepared.size || this.maxProcesses < PREWARM_MODELS.size) return false
+    if (this.closed || this.processes.size || this.prepared.size) return false
     const candidates = DEFAULT_HARNESSES.filter(harness => PREWARM_MODELS.has(harness.id))
     const available = await Promise.all(candidates.map(harness => isCommandAvailable(harness.command)))
     const cwd = await repositoryCwd(workspaceDir)
@@ -708,6 +711,7 @@ export class AcpBridge {
     if (this.closed || this.processes.size || this.prepared.size) return false
     const results = await Promise.allSettled(candidates
       .filter((_, index) => available[index])
+      .slice(0, this.maxProcesses)
       .map(harness => this.prepare(harness, PREWARM_MODELS.get(harness.id)!, cwd, computer, signal, relayBase)))
     return results.some(result => result.status === "fulfilled" && result.value)
   }
@@ -733,6 +737,11 @@ export class AcpBridge {
       // Codex discovers the gateway catalog in providers/set, which needs the turn's grant.
       if (harness.id === "claude-code") {
         await entry.connection.agent.request("_providers/models", { candidateModels: [model] }).catch(() => {})
+      }
+      if (harness.id !== "codex" || !entry.initialized.agentCapabilities?.providers) {
+        entry.preparedSession = await entry.connection.agent.request<NewSessionResponse>(
+          methods.agent.session.new, { cwd, mcpServers: [] },
+        ).catch(() => undefined)
       }
       setup.throwIfAborted()
       entry.connection.signal.throwIfAborted()
@@ -788,10 +797,8 @@ export class AcpBridge {
         reportCache("hit")
         return current
       }
-      const unused = [...this.prepared].filter(([id]) => id !== req.harness.id)
-      if (unused.length) {
-        await Promise.all(unused.map(([, { entry }]) => this.dispose(entry)))
-        continue
+      for (const [id, { entry }] of this.prepared) {
+        if (id !== req.harness.id) void this.dispose(entry)
       }
       const prepared = this.prepared.get(req.harness.id)
       if (prepared) {
@@ -960,7 +967,8 @@ export class AcpBridge {
         }
         if (turnScoped) reportCache("turn_scoped")
         const gatewayBase = stripTrailingSlashes(req.gatewayBaseUrl)
-        const useGatewayRelay = !turnScoped && gatewayBase.endsWith("/api/internal/gateway/v1")
+        const useGatewayRelay = gatewayBase.endsWith("/api/internal/gateway/v1") &&
+          (!turnScoped || (!hasGitHubCredentials(req.env) && this.prepared.has(req.harness.id)))
         if (useGatewayRelay) assertHttpUrl(gatewayBase)
         const traceHeaders = (): Record<string, string> => {
           const headers = injectRunnerTraceHeaders()
@@ -971,7 +979,7 @@ export class AcpBridge {
         const acpTraceHeaders = traceHeaders()
         const upstreamMcp = turnMcpServers(req, { mcpCapabilities: { http: true } }, turnScoped ? acpTraceHeaders : {})
           .filter((server): server is Extract<McpServer, { type: "http" }> => "type" in server && server.type === "http")
-        const relayBase = !turnScoped && (useGatewayRelay || upstreamMcp.length) ? await this.relay.listen() : undefined
+        const relayBase = useGatewayRelay || (!turnScoped && upstreamMcp.length) ? await this.relay.listen() : undefined
         const leaseGit = !turnScoped && hasGitHubCredentials(req.env)
 
         let isOpenAiDirect = false
@@ -1374,6 +1382,9 @@ export class AcpBridge {
                     await createNewSession()
                     recoveringNativeSession = !promptHasContext
                   }
+                } else if (entry.preparedSession && !mcpServers.length && !req.history.length) {
+                  sessionId = entry.preparedSession.sessionId
+                  options = entry.preparedSession.configOptions
                 } else {
                   await createNewSession()
                   recoveringNativeSession = !promptHasContext && req.history.length > 0
@@ -1413,6 +1424,7 @@ export class AcpBridge {
                 entry.supportsSteering = Boolean(steering && typeof steering === "object" && "supported" in steering && steering.supported === true)
                 entry.initialized = undefined
                 entry.prewarmModel = undefined
+                entry.preparedSession = undefined
                 entry.sessionId = sessionId
               }
               if (req.replyServer && (!entry.capabilities?.mcpCapabilities?.http || !upstreamMcp.some(server => server.name === req.replyServer))) {
