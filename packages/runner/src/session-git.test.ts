@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { execFile, execFileSync } from "node:child_process"
-import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises"
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { it } from "node:test"
@@ -244,6 +244,7 @@ it("downloads a session file patch byte-exact past the 8 KiB transcript preview,
     assert.equal((await app.inject(url({ file }))).statusCode, 400, `file ${JSON.stringify(file)}`)
   }
   assert.equal((await app.inject(url({ path: ".." }))).statusCode, 409)
+  assert.equal((await app.inject(url({ file: "src" }))).statusCode, 404)
 
   const empty = await app.inject(url({ file: "src/stable.txt" }))
   assert.equal(empty.statusCode, 404, empty.body)
@@ -265,6 +266,27 @@ it("downloads a session file patch byte-exact past the 8 KiB transcript preview,
   const oversize = await app.inject(url())
   assert.equal(oversize.statusCode, 413, oversize.body)
   assert.match((oversize.json() as { error: string }).error, /1 MiB/)
+})
+
+it("downloads applicable patches for tracked and untracked binary files", async t => {
+  const root = await mkdtemp(join(tmpdir(), "moyai-git-binary-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: root, stdio: "pipe" })
+  git("init", "-b", "main")
+  git("remote", "add", "origin", "https://github.com/example/project.git")
+  await writeFile(join(root, "tracked.bin"), Buffer.from([0, 1, 2]))
+  git("add", "tracked.bin")
+  git("-c", "user.name=Moyai Test", "-c", "user.email=test@example.com", "commit", "-m", "Add binary file")
+  const contents = new Map([
+    ["tracked.bin", Buffer.from([0, 3, 4])],
+    ["untracked.bin", Buffer.from([0, 5, 6])],
+  ])
+  for (const [file, bytes] of contents) await writeFile(join(root, file), bytes)
+  const patches = await Promise.all([...contents.keys()].map(file => workspaceFilePatch(root, ".", file)))
+  git("restore", "tracked.bin")
+  await rm(join(root, "untracked.bin"))
+  execFileSync("git", ["apply", "-"], { cwd: root, input: Buffer.concat(patches), stdio: "pipe" })
+  for (const [file, bytes] of contents) assert.deepEqual(await readFile(join(root, file)), bytes)
 })
 
 it("downloads a staged file patch from a checkout that has no commits yet", async t => {
