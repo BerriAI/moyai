@@ -119,7 +119,23 @@ export const RunnerStreamEventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("approval_request"), approvalId: z.string(), toolName: z.string(), summary: z.string(), input: z.record(z.unknown()) }),
   z.object({ type: z.literal("status"), message: z.string() }),
   z.object({ type: z.literal("interrupted") }),
-  z.object({ type: z.literal("complete"), text: z.string(), usage: z.record(z.number()).optional() }),
+  z.object({ type: z.literal("complete"), text: z.string(), segments: z.array(z.string()).optional(), usage: z.record(z.number()).optional() }),
   z.object({ type: z.literal("error"), message: z.string() }),
 ])
 export type RunnerStreamEvent = z.infer<typeof RunnerStreamEventSchema>
+
+export function joinTextSegments(segments: readonly string[]): string {
+  if (segments.length <= 1) return segments[0] ?? ""
+  const nonempty = segments.filter(segment => segment.trim())
+  return nonempty.map((segment, i) => {
+    let start = 0
+    let end = segment.length
+    if (i > 0) {
+      while (start < end && (segment[start] === "\n" || segment[start] === "\r")) start++
+    }
+    if (i < nonempty.length - 1) {
+      while (end > start && (segment[end - 1] === "\n" || segment[end - 1] === "\r")) end--
+    }
+    return segment.slice(start, end)
+  }).join("\n\n")
+}

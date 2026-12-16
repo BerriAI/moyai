@@ -1,4 +1,4 @@
-import { GeneratedImageName, TOOL_ACTIVITY_LIMITS, ToolActivityDetailsSchema, type SessionEvent, type ToolActivityDetails } from "@moyai/shared"
+import { GeneratedImageName, joinTextSegments, TOOL_ACTIVITY_LIMITS, ToolActivityDetailsSchema, type SessionEvent, type ToolActivityDetails } from "@moyai/shared"
 
 export interface ToolStep {
   id: string
@@ -184,12 +184,18 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       const delta = turn.streaming
       if (kind === "assistant_message") {
         if (delta) items.delete(messageKey(delta.event.id))
-        // Some adapters concatenate progress with the answer. Only separate
-        // them when we can reconstruct the final message character for character.
-        if (entry && entry.notes.length) {
+        const segments = Array.isArray(payload.segments)
+          ? payload.segments.filter((segment): segment is string => typeof segment === "string" && Boolean(segment.trim()))
+          : []
+        if (entry && segments.length > 1) {
+          notes = segments.slice(0, -1)
+          text = segments[segments.length - 1]
+        } else if (entry && entry.notes.length) {
+          // Some adapters concatenate progress with the answer. Only separate
+          // them when we can reconstruct the final message character for character.
           const progress = entry.notes.join("")
           if (delta?.text.trim() && progress + delta.text === text) text = delta.text
-          else if (text.startsWith(progress)) notes = []
+          else if (text.startsWith(progress) || text.startsWith(joinTextSegments(entry.notes))) notes = []
         }
       }
       if (entry) setActivity(turn, { ...entry, notes, reasoningTokens: count, finished: true })

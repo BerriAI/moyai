@@ -12,7 +12,7 @@ import {
   type NewSessionResponse, type PromptResponse, type RequestPermissionRequest, type RequestPermissionResponse,
   type SessionNotification, type ToolCall, type ToolCallUpdate,
 } from "@agentclientprotocol/sdk/unstable"
-import { TOOL_ACTIVITY_LIMITS, type RunnerStreamEvent, type RunnerTurnRequest, type ToolActivityDetails } from "@moyai/shared"
+import { joinTextSegments, TOOL_ACTIVITY_LIMITS, type RunnerStreamEvent, type RunnerTurnRequest, type ToolActivityDetails } from "@moyai/shared"
 import { computerToolName } from "./computer/events.js"
 import { AcpRelay, type AcpRelaySession } from "./acp-relay.js"
 import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, withGitHubCredentials, withoutGitHubCredentials } from "./github-credentials.js"
@@ -593,7 +593,9 @@ export class AcpBridge {
           const agent = entry.connection.agent
           let promptSent = false
           let reusable = false
-          let accumulatedText = ""
+          const segments: string[] = []
+          const seenToolCalls = new Set<string>()
+          let currentSegment = ""
           let streamingPrompt = false
           let firstTokenRecorded = false
           let sessionId = entry.sessionId
@@ -616,7 +618,7 @@ export class AcpBridge {
                   firstTokenRecorded = true
                   promptSpan?.addEvent("first_token")
                 }
-                accumulatedText += update.content.text
+                currentSegment += update.content.text
                 emit({ type: "delta", text: update.content.text })
                 return
               }
@@ -629,6 +631,11 @@ export class AcpBridge {
               )
               let tool = activeTools.get(callId)
               if (update.sessionUpdate === "tool_call" && !tool) {
+                if (!seenToolCalls.has(callId)) {
+                  seenToolCalls.add(callId)
+                  if (currentSegment.trim()) segments.push(currentSegment)
+                  currentSegment = ""
+                }
                 if (activeTools.size === MAX_ACTIVE_TOOLS) {
                   const oldest = activeTools.keys().next().value!
                   activeTools.get(oldest)?.span.end()
@@ -865,7 +872,9 @@ export class AcpBridge {
               const thoughtTokens = result.usage?.thoughtTokens
               const usage = typeof thoughtTokens === "number" && Number.isSafeInteger(thoughtTokens) && thoughtTokens > 0
                 ? { thoughtTokens } : undefined
-              emit({ type: "complete", text: accumulatedText, usage })
+              const hasFinalSegment = Boolean(currentSegment.trim())
+              if (hasFinalSegment) segments.push(currentSegment)
+              emit({ type: "complete", text: joinTextSegments(segments), ...(hasFinalSegment && segments.length > 1 ? { segments } : {}), usage })
               return true
             } catch (error) {
               signal.throwIfAborted()

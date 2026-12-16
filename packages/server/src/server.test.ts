@@ -14,7 +14,7 @@ import { createServer } from "./index.js"
 import { SessionOrchestrator } from "./runtime/lifecycle.js"
 import type { SandboxProvider } from "./runtime/opensandbox.js"
 
-async function harnessSwitchFixture(t: TestContext) {
+async function harnessSwitchFixture(t: TestContext, gatewayApiKey?: string) {
   const directory = await mkdtemp(join(tmpdir(), "moyai-switch-"))
   const runners = ["source", "target"].map(name => {
     const workspace = join(directory, name)
@@ -22,6 +22,7 @@ async function harnessSwitchFixture(t: TestContext) {
   })
   const prompts: string[] = []
   const failures = new Map<string, string>()
+  const runnerStreams = new Map<string, Record<string, unknown>[]>()
   const gateway = createHttpServer(async (req, res) => {
     try {
       const chunks: Buffer[] = []
@@ -47,7 +48,15 @@ async function harnessSwitchFixture(t: TestContext) {
     await new Promise<void>(resolve => gateway.close(() => resolve()))
     await rm(directory, { recursive: true, force: true })
   })
-  for (const runner of runners) runner.endpoint = await runner.app.listen({ port: 0, host: "127.0.0.1" })
+  for (const runner of runners) {
+    runner.app.addHook("preHandler", async (request, reply) => {
+      if (request.method !== "POST" || request.url !== "/turns") return
+      const { prompt } = request.body as { prompt: string }
+      const stream = runnerStreams.get(prompt)
+      if (stream) return reply.type("application/x-ndjson").send(stream.map(event => JSON.stringify(event) + "\n").join(""))
+    })
+    runner.endpoint = await runner.app.listen({ port: 0, host: "127.0.0.1" })
+  }
   await new Promise<void>(resolve => gateway.listen(0, "127.0.0.1", resolve))
   const address = gateway.address()
   assert.ok(address && typeof address !== "string")
@@ -56,6 +65,7 @@ async function harnessSwitchFixture(t: TestContext) {
     MOYAI_TEMPORAL_ENABLED: "false",
     MOYAI_SANDBOX_ENDPOINTS: runners.map(runner => runner.endpoint).join(","),
     LITELLM_API_BASE: `http://127.0.0.1:${address.port}/v1`,
+    LITELLM_API_KEY: gatewayApiKey,
     MOYAI_LOCAL_CHECKPOINT_DIR: join(directory, "checkpoints"),
   }) })
   t.after(() => server.close())
@@ -99,7 +109,7 @@ async function harnessSwitchFixture(t: TestContext) {
     return response.json().session.id as string
   }
 
-  return { server, prompts, failures, workspaceFor, createSource, send, switchToCodex }
+  return { server, prompts, failures, runnerStreams, workspaceFor, createSource, send, switchToCodex }
 }
 
 describe("@moyai/server end-to-end lifecycle", () => {
@@ -498,6 +508,82 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const handoff = await readFile(join(await workspaceFor(linkedId), ".moyai", "handoff-context.md"), "utf8")
     assert.match(handoff, /Decision made before the switch/)
     assert.doesNotMatch(handoff, /Unrelated decision after the switch/)
+  })
+
+  it("stores ACP phase boundaries and carries them through the harness switch", async t => {
+    const { server, runnerStreams, workspaceFor, createSource, send, switchToCodex } = await harnessSwitchFixture(t)
+    const sourceId = await createSource("Inspect the repo")
+    const segments = ["Running tests.", "Renamed the file."]
+    const text = segments.join("\n\n")
+    const calls = [
+      { type: "delta", text: segments[0] },
+      { type: "tool_call", callId: "tests", name: "Run tests", input: {} },
+      { type: "delta", text: "Ren" },
+      { type: "tool_result", callId: "tests", output: "", isError: false },
+      { type: "tool_call", callId: "tests", name: "Run tests", input: {} },
+      { type: "delta", text: "amed the file." },
+    ]
+    runnerStreams.set("Rename with phase metadata", [...calls, { type: "complete", text, segments }])
+    runnerStreams.set("Rename without phase metadata", [...calls, { type: "complete", text: segments.join("") }])
+    runnerStreams.set("Rename with independent answer", [...calls, { type: "complete", text: "An independent answer." }])
+
+    const runIds = new Set<string>()
+    for (const prompt of runnerStreams.keys()) runIds.add((await send(sourceId, prompt)).id)
+    const original = (await server.store.listEvents(sourceId))
+      .filter(e => e.kind === "assistant_message" && e.runId && runIds.has(e.runId))
+    assert.deepEqual(original.map(e => [e.payload.text, e.payload.segments]), [
+      [text, segments], [text, segments], ["An independent answer.", undefined],
+    ])
+
+    const linkedId = await switchToCodex(sourceId)
+    const copied = (await server.store.listEvents(linkedId)).filter(e => e.kind === "assistant_message").slice(-3)
+    assert.deepEqual(copied.map(e => [e.runId, e.payload.text, e.payload.segments]), [
+      [null, text, segments], [null, text, segments], [null, "An independent answer.", undefined],
+    ])
+    await send(linkedId, "Continue from the switch")
+    const handoff = await readFile(join(await workspaceFor(linkedId), ".moyai", "handoff-context.md"), "utf8")
+    assert.equal(handoff.split(text).length - 1, 2)
+    assert.doesNotMatch(handoff, /tests\.Renamed/)
+  })
+
+  it("reconstructs a legacy completion after redacting a secret split across deltas", async t => {
+    const parts = [crypto.randomUUID(), crypto.randomUUID()]
+    const { server, runnerStreams, createSource, send } = await harnessSwitchFixture(t, parts.join(""))
+    const sourceId = await createSource("Inspect the repo")
+    const progress = "Checking."
+    const prompt = "Check redaction"
+    runnerStreams.set(prompt, [
+      { type: "delta", text: progress },
+      { type: "tool_call", callId: "one", name: "Check", input: {} },
+      { type: "delta", text: "Found " + parts[0] },
+      { type: "delta", text: parts[1] + "." },
+      { type: "complete", text: progress + "Found " + parts.join("") + "." },
+    ])
+
+    const run = await send(sourceId, prompt)
+    const answer = (await server.store.listEvents(sourceId)).find(e => e.kind === "assistant_message" && e.runId === run.id)
+    assert.equal(answer?.payload.text, "Checking.\n\nFound [REDACTED].")
+    assert.deepEqual(answer?.payload.segments, [progress, "Found [REDACTED]."])
+  })
+
+  it("stores legacy progress-only completions without final segment metadata", async t => {
+    const { server, runnerStreams, createSource, send } = await harnessSwitchFixture(t)
+    const sourceId = await createSource("Inspect the repo")
+    const calls = [
+      { type: "delta", text: "Step 1." },
+      { type: "tool_call", callId: "one", name: "First step", input: {} },
+      { type: "delta", text: "Step 2." },
+      { type: "tool_call", callId: "two", name: "Second step", input: {} },
+    ]
+    runnerStreams.set("Progress only", [...calls, { type: "complete", text: "Step 1.Step 2." }])
+    runnerStreams.set("Blank tail", [...calls, { type: "delta", text: "  " }, { type: "complete", text: "" }])
+
+    for (const prompt of runnerStreams.keys()) {
+      const run = await send(sourceId, prompt)
+      const answer = (await server.store.listEvents(sourceId)).find(e => e.kind === "assistant_message" && e.runId === run.id)
+      assert.equal(answer?.payload.text, "Step 1.\n\nStep 2.")
+      assert.equal(answer?.payload.segments, undefined)
+    }
   })
 
   it("does not retry checkpointing a deleted OpenSandbox on every idle reaper tick", async t => {
