@@ -1023,8 +1023,13 @@ test("a Slack history error does not prevent a session from starting mid-thread"
   }
 })
 
-test("plain channel replies continue only the sender's existing Slack session", async () => {
+test("plain channel replies continue only the sender's existing Slack session", async t => {
   const { send, link, starts, delivered, signIn, workspace } = await setup()
+  // U3 is linked but not a channel member, so default organization steering does not admit them.
+  t.mock.method(WebClient.prototype, "apiCall", async (method: string, args: { user?: string }) => {
+    if (method === "users.info") return { ok: true, user: { id: args.user, team_id: "T1" } }
+    return { ok: true, members: ["U1", "U2"] }
+  })
   try {
     await signIn("first")
     for (const sender of ["U2", "U3"]) {
@@ -2156,6 +2161,7 @@ test("only the owner can grant steering, and a grant never transfers the session
   const { starts, send, reply, store, workspace, installation, turns } = await sharedThread(t)
   const initial = starts[0]
   assert.equal(initial.interactive, false)
+  await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
   assert.equal(await send(reply("1700.101", "hello", "U3", "message")), undefined)
   assert.match((await send(reply("1700.102", "take over")))!, /can’t steer <@U2>/)
   assert.match((await send(reply("1700.103", "allow <@U3>")))!, /Only the session owner/)
@@ -2184,6 +2190,18 @@ test("only the owner can grant steering, and a grant never transfers the session
   await send(reply("1700.109", "ignored", "U3", "message"))
   assert.equal(directions.length, 2)
   assert.equal(await workspace.steering.authorized(installation, "T1", (await store.getSession(initial.sessionId))!, next.message!.source), false)
+  assert.equal(starts.length, 2)
+})
+
+test("a linked teammate steers a shared thread by default until the owner opts out", async t => {
+  const { starts, send, reply, workspace, installation } = await sharedThread(t)
+  await send(reply("1700.101", "add a test", "U3", "message"))
+  assert.equal(starts.length, 2)
+  assert.equal(starts[1].sessionId, starts[0].sessionId)
+  assert.match(starts[1].prompt, /authorized teammate U3.*owner is U2/)
+  await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
+  assert.match((await send(reply("1700.102", "take over")))!, /can’t steer <@U2>/)
+  await send(reply("1700.103", "ignored", "U3", "message"))
   assert.equal(starts.length, 2)
 })
 
@@ -2515,7 +2533,8 @@ test("organization steering tracks workspace membership, account state and polic
 })
 
 for (const stage of ["Slack lookup", "grant lock"]) test(`a signed deletion withdraws a pending allow during ${stage}`, async t => {
-  const { workspace, makeWorkspace, controls, reply, send, store, starts } = await sharedThread(t)
+  const { workspace, makeWorkspace, controls, reply, send, store, starts, installation } = await sharedThread(t)
+  await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
   const replica = makeWorkspace()
   const app = Fastify()
   t.after(async () => { await replica.close(); await app.close() })

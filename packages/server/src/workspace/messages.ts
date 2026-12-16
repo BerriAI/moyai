@@ -165,6 +165,7 @@ interface SenderLink {
   account?: LinkedAccount
   allowTools?: boolean
   allowChannelTools?: boolean
+  /** Unset counts as allowed: organization steering is on unless the owner turns it off. */
   allowOrganization?: boolean
   policyId?: string
   profileLink?: { nonce: string; expiresAt: number }
@@ -250,7 +251,7 @@ export class WorkspaceMessages {
     }
     return {
       senderId, linkId: link.linkId, account: { ...account, revision }, allowTools: !!link.allowTools, allowChannelTools: !!link.allowChannelTools,
-      allowOrganization: !!link.allowOrganization, policyId: link.policyId ?? link.linkId,
+      allowOrganization: link.allowOrganization !== false, policyId: link.policyId ?? link.linkId,
     }
   }
 
@@ -269,7 +270,7 @@ export class WorkspaceMessages {
       match = {
         senderId: key.slice(prefix.length), linkId: link.linkId, loginRevision: account.revision,
         allowChannelTools: link.allowChannelTools === true,
-        allowOrganization: link.allowOrganization === true,
+        allowOrganization: link.allowOrganization !== false,
       }
     }
     if (match && this.login) {
@@ -292,7 +293,7 @@ export class WorkspaceMessages {
         link.linkId = randomUUID()
         link.allowChannelTools = changes.allowChannelTools
       }
-      if (changes.allowOrganization !== undefined && changes.allowOrganization !== !!link.allowOrganization) {
+      if (changes.allowOrganization !== undefined && changes.allowOrganization !== (link.allowOrganization !== false)) {
         link.policyId = randomUUID()
         link.allowOrganization = changes.allowOrganization
       }
