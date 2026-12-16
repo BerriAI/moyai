@@ -98,7 +98,10 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const countBound = async () => store instanceof PostgresStore
     ? store.countBoundSandboxes()
     : (await store.listSessions()).filter(session => session.sandboxId).length
-  const sandboxes = deps.sandboxes ?? createSandboxProvider(config, countBound)
+  const warmSlots = config.openSandboxDomain && store instanceof PostgresStore
+    ? store.warmSlots(config.internalUrl)
+    : undefined
+  const sandboxes = deps.sandboxes ?? createSandboxProvider(config, countBound, warmSlots)
   const gateway = new LiteLLMGateway(config, gatewayLogin)
   const github = deps.github ?? new GitHubAccess(config, fetch, Date.now, store)
   const orchestrator = new SessionOrchestrator(config, store, sandboxes, storage, gateway, github)
@@ -114,6 +117,9 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     : undefined
 
   const app = Fastify({ logger: false })
+  app.addHook("onListen", async () => {
+    sandboxes.warmup?.(orchestrator.getBlueprint())
+  })
   registerHttpTelemetry(app, {
     resolveFallbackTraceparent: gatewayLogin
       ? (request) => extractGatewayRelayTraceparent(request, gatewayLogin)
