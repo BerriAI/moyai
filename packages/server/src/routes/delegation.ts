@@ -2,8 +2,10 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
+import { GitHubRepoName, OpenSessionPullRequest } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
+import { GitHubAccessError } from "../github.js"
 import { validDelegation } from "../runtime/delegation-access.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 
@@ -14,26 +16,58 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
     const run = await store.getRun(runId)
     if (!run || run.finishedAt || !["running", "waiting_approval"].includes(run.status)) return reply.code(403).send()
     const parent = await store.getSession(run.sessionId)
-    if (!parent?.isBotChat || !parent.botId) return reply.code(403).send()
-    const bot = await store.getBot(parent.botId)
-    if (!bot?.enabled || !bot.maxChildSessions) return reply.code(403).send()
+    if (!parent) return reply.code(403).send()
 
     const server = new McpServer({ name: "moyai", version: "1.0.0" })
-    server.registerTool("delegate_task", {
-      description: "Start an independent background task for this bot when requested. Give self-contained instructions. The result will appear in this chat automatically.",
-      inputSchema: { prompt: z.string().trim().min(1).max(32000) },
-    }, async ({ prompt }, extra) => {
+
+    // Available to all active coding sessions with GitHub access configured.
+    server.registerTool("open_pull_request", {
+      description: "Open a ready-for-review pull request for a committed branch in this session's workspace. Use this instead of gh pr create or curl. The server pushes the branch and opens the PR via the configured GitHub App — no credentials are returned to this session.",
+      inputSchema: {
+        path: z.string().min(1).describe("Workspace-relative path to the repository checkout, e.g. repositories/owner/name"),
+        repository: GitHubRepoName.describe("GitHub repository in owner/name format"),
+        branch: z.string().min(1).describe("Feature branch name (must not be the default branch)"),
+        commit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/).describe("HEAD commit SHA to push and open the PR from"),
+        title: z.string().trim().min(1).max(256).describe("Pull request title"),
+        body: z.string().max(65_536).describe("Pull request description in Markdown"),
+        baseBranch: z.string().trim().min(1).optional().describe("Base branch to merge into (defaults to the repository default branch)"),
+        draft: z.boolean().optional().describe("Open as a draft pull request"),
+      },
+    }, async (input) => {
       try {
-        const task = await sessions.startTask({
-          userId: parent.userId, teamId: parent.teamId, bot, parentSessionId: parent.id, parentRunId: runId,
-          operationKey: String(extra.requestId), prompt,
-        })
-        if (task) return { content: [{ type: "text", text: `Started background task ${task.session.id}` }] }
-        return { isError: true, content: [{ type: "text", text: "This bot has reached its background task limit." }] }
-      } catch {
-        return { isError: true, content: [{ type: "text", text: "Unable to start task. Check the bot chat before retrying." }] }
+        const parsed = OpenSessionPullRequest.parse(input)
+        const result = await sessions.openPullRequestFromRun(run, parsed)
+        return { content: [{ type: "text", text: result.url }] }
+      } catch (error) {
+        const message = error instanceof GitHubAccessError ? error.message
+          : error instanceof Error ? error.message
+          : "Could not open the pull request. Try again."
+        return { isError: true, content: [{ type: "text", text: message }] }
       }
     })
+
+    // Available only to bot chats with sub-task delegation configured.
+    if (parent.isBotChat && parent.botId) {
+      const bot = await store.getBot(parent.botId)
+      if (bot?.enabled && bot.maxChildSessions) {
+        server.registerTool("delegate_task", {
+          description: "Start an independent background task for this bot when requested. Give self-contained instructions. The result will appear in this chat automatically.",
+          inputSchema: { prompt: z.string().trim().min(1).max(32000) },
+        }, async ({ prompt }, extra) => {
+          try {
+            const task = await sessions.startTask({
+              userId: parent.userId, teamId: parent.teamId, bot, parentSessionId: parent.id, parentRunId: runId,
+              operationKey: String(extra.requestId), prompt,
+            })
+            if (task) return { content: [{ type: "text", text: `Started background task ${task.session.id}` }] }
+            return { isError: true, content: [{ type: "text", text: "This bot has reached its background task limit." }] }
+          } catch {
+            return { isError: true, content: [{ type: "text", text: "Unable to start task. Check the bot chat before retrying." }] }
+          }
+        })
+      }
+    }
+
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })
     await server.connect(transport)
     reply.hijack()

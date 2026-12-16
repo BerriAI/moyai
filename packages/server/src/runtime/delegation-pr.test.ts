@@ -1,0 +1,207 @@
+import assert from "node:assert/strict"
+import { createServer } from "node:http"
+import { once } from "node:events"
+import { generateKeyPairSync, randomBytes } from "node:crypto"
+import { it, after } from "node:test"
+import type { AddressInfo } from "node:net"
+import { loadConfig } from "../config.js"
+import { MemoryStore } from "../db/store.js"
+import { GitHubAccess } from "../github.js"
+import { SessionOrchestrator } from "./lifecycle.js"
+import { LiteLLMGateway } from "../gateway/litellm.js"
+import type { Run, Session } from "@moyai/shared"
+
+const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 })
+const pem = privateKey.export({ type: "pkcs8", format: "pem" }).toString()
+
+const baseConfigValues = {
+  MOYAI_AUTH_MODE: "accounts",
+  MOYAI_PUBLIC_URL: "https://moyai.example.com",
+  MOYAI_SESSION_SECRET: randomBytes(32).toString("base64url"),
+  MOYAI_TEMPORAL_ENABLED: "false",
+  MOYAI_CHECKPOINT_STORAGE: "local",
+  GITHUB_ORGANIZATION: "Example",
+  GITHUB_APP_ID: "42",
+  GITHUB_APP_SLUG: "moyai-test",
+  GITHUB_APP_PRIVATE_KEY: pem,
+  GITHUB_USER_APP_CLIENT_ID: "client-id",
+  GITHUB_USER_APP_CLIENT_SECRET: randomBytes(32).toString("base64url"),
+}
+
+const prInput = {
+  path: "repositories/Example/project",
+  repository: "Example/project",
+  branch: "feature/agent-fix",
+  commit: "a".repeat(40),
+  title: "Fix by agent",
+  body: "Agent-opened pull request.",
+}
+
+const installation = {
+  id: 17, app_id: 42,
+  account: { login: "Example", type: "Organization" },
+  repository_selection: "selected",
+  permissions: { contents: "write", pull_requests: "write" },
+}
+
+async function makeRunnerServer(options: { pushStatus?: number } = {}) {
+  const pushBodies: unknown[] = []
+  const server = createServer((req, res) => {
+    if (req.url === "/git/push" && req.method === "POST") {
+      let body = ""
+      req.on("data", chunk => { body += chunk })
+      req.on("end", () => {
+        pushBodies.push(JSON.parse(body))
+        res.writeHead(options.pushStatus ?? 200, { "content-type": "application/json" })
+        res.end(JSON.stringify({ ok: true }))
+      })
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  server.listen(0)
+  await once(server, "listening")
+  const port = (server.address() as AddressInfo).port
+  return { server, endpoint: `http://localhost:${port}`, pushBodies }
+}
+
+async function setup(options: {
+  epochMismatch?: boolean
+  foreignRepo?: boolean
+  runFinished?: boolean
+  sandboxMissing?: boolean
+} = {}) {
+  const sandboxId = "sandbox-abc"
+  const writerEpoch = 3
+  const scoped = randomBytes(32).toString("base64url")
+  const githubCalls: string[] = []
+
+  const { server: runnerServer, endpoint: runnerEndpoint, pushBodies } = await makeRunnerServer()
+
+  const store = new MemoryStore()
+
+  const session: Session = {
+    id: "sess-pr-test",
+    title: "Agent PR session",
+    userId: "user-1",
+    teamId: null,
+    isBotChat: false,
+    botId: null,
+    folderId: null,
+    parentSessionId: null,
+    linkedFromSessionId: null,
+    harnessId: "claude-code",
+    blueprintId: "portable-default",
+    modelId: "claude-3-5-sonnet",
+    runtimeProfile: "portable",
+    status: "running",
+    nativeSessionId: null,
+    sandboxId: options.sandboxMissing ? null : sandboxId,
+    sandboxEndpoint: options.sandboxMissing ? null : runnerEndpoint,
+    writerEpoch,
+    latestCheckpointKey: null,
+    checkpointNativeSessionId: null,
+    latestEventSeq: 0,
+    lastActiveAt: new Date().toISOString(),
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  }
+  await store.createSession(session)
+
+  const run: Run = {
+    id: "run-pr-test",
+    sessionId: session.id,
+    operationKey: "op-pr-test",
+    status: "running",
+    prompt: "Open a PR",
+    harnessId: "claude-code",
+    modelId: "claude-3-5-sonnet",
+    sandboxId: options.epochMismatch ? "sandbox-old" : sandboxId,
+    writerEpoch: options.epochMismatch ? 1 : writerEpoch,
+    traceId: null,
+    error: null,
+    startedAt: new Date().toISOString(),
+    finishedAt: options.runFinished ? new Date().toISOString() : null,
+  }
+  await store.createRun(run)
+
+  const targetOrg = options.foreignRepo ? "ForeignOrg" : "Example"
+
+  const github = new GitHubAccess(
+    loadConfig({ ...baseConfigValues, GITHUB_ORGANIZATION: targetOrg }),
+    async (resource) => {
+      const path = new URL(String(resource)).pathname
+      switch (path) {
+        case "/repos/Example/project/installation":
+          githubCalls.push("installation")
+          return Response.json(installation)
+        case "/app/installations/17/access_tokens":
+          githubCalls.push("grant")
+          return Response.json(
+            { token: scoped, expires_at: new Date(Date.now() + 3_600_000).toISOString() },
+            { status: 201 },
+          )
+        case "/repos/Example/project":
+          githubCalls.push("repository")
+          return Response.json({
+            id: 7, owner: { login: "Example" }, name: "project",
+            description: null, default_branch: "main", private: true, archived: false,
+            permissions: { push: true },
+          })
+        case "/repos/Example/project/pulls":
+          if (new URL(String(resource)).searchParams.get("state") === "open") {
+            githubCalls.push("pr-list")
+            return Response.json([])  // no existing open PR
+          }
+          githubCalls.push("pr-create")
+          return Response.json({ number: 42 }, { status: 201 })
+        default:
+          throw new Error(`Unexpected GitHub API path: ${path}`)
+      }
+    },
+    undefined,
+    store,
+  )
+
+  const config = loadConfig(baseConfigValues)
+  const sessions = new SessionOrchestrator(config, store, {} as never, {} as never, new LiteLLMGateway(config), github)
+
+  return { sessions, run, session, githubCalls, pushBodies, runnerServer }
+}
+
+it("opens a ready-for-review PR from an active run via the agent tool path", async () => {
+  const { sessions, run, pushBodies, runnerServer } = await setup()
+  after(() => runnerServer.close())
+
+  const result = await sessions.openPullRequestFromRun(run, { ...prInput, updateExisting: false })
+
+  assert.equal(result.url, "https://github.com/Example/project/pull/42")
+  assert.equal(pushBodies.length, 1)
+  const push = pushBodies[0] as Record<string, unknown>
+  assert.equal(push.repository, "Example/project")
+  assert.equal(push.branch, prInput.branch)
+  assert.equal(push.commit, prInput.commit)
+  assert.equal(push.sessionId, "sess-pr-test")
+  assert.equal(push.writerEpoch, 3)
+})
+
+it("rejects with a clear error when the run's sandbox epoch is stale", async () => {
+  const { sessions, run, runnerServer } = await setup({ epochMismatch: true })
+  after(() => runnerServer.close())
+
+  await assert.rejects(
+    sessions.openPullRequestFromRun(run, prInput),
+    { message: /Session workspace has changed/ },
+  )
+})
+
+it("rejects a foreign repository outside the configured GitHub organization", async () => {
+  const { sessions, run, runnerServer } = await setup({ foreignRepo: true })
+  after(() => runnerServer.close())
+
+  await assert.rejects(
+    sessions.openPullRequestFromRun(run, prInput),
+    { message: /outside the configured GitHub organization/ },
+  )
+})

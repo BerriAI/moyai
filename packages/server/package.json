@@ -48,6 +48,7 @@
   "devDependencies": {
     "@moyai/runner": "*",
     "@types/pg": "^8.11.11",
-    "@types/ws": "8.18.2"
+    "@types/ws": "8.18.2",
+    "tsx": "^4.23.16"
   }
 }
