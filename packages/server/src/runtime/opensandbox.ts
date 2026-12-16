@@ -36,6 +36,7 @@ export interface PoolStatus {
 }
 
 export interface SandboxProvider {
+  warmup?(blueprint: Blueprint): Promise<void>
   allocate(sessionId: string, blueprint: Blueprint): Promise<AllocatedSandbox>
   release(sandboxId: string, endpoint?: string, sessionId?: string): Promise<void>
   connect?(sandboxId: string): Promise<RunnerEndpoint>
@@ -134,6 +135,10 @@ export class OpenSandboxProvider implements SandboxProvider {
       this.pools.delete(blueprint.id)
       throw error
     }
+  }
+
+  async warmup(blueprint: Blueprint): Promise<void> {
+    if (blueprint.warmPoolMin > 0) await this.getOrStartPool(blueprint)
   }
 
   async allocate(sessionId: string, blueprint: Blueprint): Promise<AllocatedSandbox> {

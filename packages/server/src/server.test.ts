@@ -4,6 +4,7 @@ import { createServer as createHttpServer } from "node:http"
 import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { SandboxPool } from "@alibaba-group/opensandbox"
 import { createRunnerApp } from "@moyai/runner"
 import { loadConfig } from "./config.js"
 import { createServer } from "./index.js"
@@ -34,6 +35,37 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(portable.memoryLimit, "32Gi")
     assert.equal(kvm.cpuLimit, "2")
     assert.equal(kvm.memoryLimit, "16Gi")
+  })
+
+  it("starts the default OpenSandbox pool on listen without waiting for warmup", { timeout: 5000 }, async t => {
+    let finishWarmup!: () => void
+    const warming = new Promise<void>(resolve => { finishWarmup = resolve })
+    const create = t.mock.method(SandboxPool, "create", (options: Parameters<typeof SandboxPool.create>[0]) => {
+      assert.equal(options.poolName, "moyai-portable-default")
+      assert.equal(options.creationSpec?.resource?.memory, "2Gi")
+      return {
+        start: () => warming,
+        shutdown: async () => {},
+      } as SandboxPool
+    })
+    const config = loadConfig({
+      MOYAI_TEMPORAL_ENABLED: "false",
+      OPENSANDBOX_DOMAIN: "opensandbox.example.test",
+      MOYAI_BLUEPRINT_RESOURCES: JSON.stringify({ "portable-default": { memory: "2Gi" } }),
+    })
+    const server = await createServer({ config })
+    t.after(async () => {
+      finishWarmup()
+      await server.close()
+    })
+    await server.app.listen({ host: "127.0.0.1", port: 0 })
+    assert.equal(create.mock.callCount(), 1)
+    const health = await server.app.inject({ method: "GET", url: "/api/health" })
+    assert.equal(health.statusCode, 200)
+    const warmup = server.sandboxes.warmup!(server.orchestrator.getBlueprint())
+    assert.equal(create.mock.callCount(), 1)
+    finishWarmup()
+    await warmup
   })
 
   it("runs a turn on a warm sandbox, deduplicates by operationKey, checkpoints/releases, resumes, and switches harness", async () => {

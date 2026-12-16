@@ -114,6 +114,11 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     : undefined
 
   const app = Fastify({ logger: false })
+  app.addHook("onListen", async () => {
+    void sandboxes.warmup?.(orchestrator.getBlueprint()).catch(() => {
+      console.warn("Could not start the default sandbox warm pool. Retrying on the next allocation.")
+    })
+  })
   registerHttpTelemetry(app, {
     resolveFallbackTraceparent: gatewayLogin
       ? (request) => extractGatewayRelayTraceparent(request, gatewayLogin)
