@@ -1559,6 +1559,7 @@ export class SessionOrchestrator {
       heartbeat?.unref()
       let submitted = recovery?.submitted ?? false
       let boundSession: Session | undefined
+      let boundFreshly = false
       let sessionBeforeBinding: Session | undefined
       let response: Response | undefined
       let cancelPreparedMcp: (() => Promise<boolean>) | undefined
@@ -1614,9 +1615,11 @@ export class SessionOrchestrator {
         for (let replacement = false; ; replacement = true) {
           sessionBeforeBinding = current
           boundSession = undefined
+          boundFreshly = false
           try {
             workspace = await this.bindWorkspace(current, blueprint, run, span.spanContext().traceId, recovery)
             boundSession = workspace.session
+            boundFreshly = workspace.freshlyBound
             const { session, target, restoreUrl, freshlyBound } = workspace
             if (openSandbox || checkAdmission || (!submitted && !restoreUrl && session.latestCheckpointKey)) {
               const probe = () => this.sandboxes.checkActivity(target.endpoint, target.headers)
@@ -1915,6 +1918,13 @@ export class SessionOrchestrator {
           }
         }
         if (error instanceof LostOwnership) return
+        // A pre-submit failure can strand a binding whose checkpoint restore never reached
+        // the runner. The obligation lives only on this run — the fresh bind, or the restore
+        // flag its recovery persisted — so a later turn would reuse the sandbox without
+        // restoring. Roll the unused binding back; the next turn allocates and restores.
+        const unrestoredBinding = !submitted && (boundFreshly || recovery?.restore) && boundSession?.latestCheckpointKey
+          ? boundSession
+          : undefined
         if (error instanceof RunnerBusy) {
           if (recovery) {
             const failures = await this.durable!.withSession(sessionId, async tx => {
@@ -1925,7 +1935,7 @@ export class SessionOrchestrator {
             if (failures === undefined) return
             if (failures < maxAdmissionAttempts) throw error
           }
-          await finish("failed", admissionUnavailable)
+          await finish("failed", admissionUnavailable, undefined, unrestoredBinding)
           return
         }
         if (error instanceof SandboxAllocationFailed) {
@@ -1936,7 +1946,7 @@ export class SessionOrchestrator {
         }
         if (recovery?.signal.aborted) throw error
         if (!submitted && error instanceof SandboxNotReady) {
-          await finish("failed", admissionUnavailable)
+          await finish("failed", admissionUnavailable, undefined, unrestoredBinding)
           return
         }
         const candidate = boundSession ?? sessionBeforeBinding
@@ -1963,7 +1973,8 @@ export class SessionOrchestrator {
           }
           if (recovery) throw new RunnerDisconnected(recovery.workerId)
         }
-        if (await finish("failed", redactTokens(error instanceof Error ? error.message : String(error), ...secrets)) && submitted && boundSession) {
+        if (await finish("failed", redactTokens(error instanceof Error ? error.message : String(error), ...secrets),
+          undefined, unrestoredBinding) && submitted && boundSession) {
           await this.interruptRunner(boundSession, run.id)
         }
       } finally {

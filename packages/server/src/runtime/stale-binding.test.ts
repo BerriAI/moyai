@@ -284,6 +284,60 @@ test("fails without submitting if the replacement runner is also invalid", async
   assert.deepEqual(f.kill.mock.calls.map(call => call.arguments), [["sandbox-1"], ["sandbox-2"]])
 })
 
+test("re-restores the checkpoint when a pre-submit failure strands a fresh binding", async t => {
+  const f = await incidentFixture(t)
+  f.pods.set("http://pod-1.test", f.healthy("sandbox-1"))
+  f.pods.set("http://pod-2.test", f.healthy("sandbox-2"))
+  await f.store.updateSession(f.session.id, {
+    status: "paused",
+    latestCheckpointKey: "checkpoints/stranded/epoch-1.tar.gz",
+    nativeSessionId: "native-after-checkpoint",
+    checkpointNativeSessionId: "native-at-checkpoint",
+  })
+  // GitHub workspace context fails once: after allocation persists the fresh binding,
+  // while the request is still being built, before any POST /turns reaches the runner.
+  const { github } = f.sessions as unknown as { github: { workspaceContext(userId: string): Promise<unknown> } }
+  let githubCalls = 0
+  t.mock.method(github, "workspaceContext", async () => {
+    if (++githubCalls === 1) throw new Error("GitHub repository catalog timed out")
+    return { promptPrefix: "", env: {}, workspaceFiles: {} }
+  })
+  const submissions: Array<{ restoreUrl: string | null; nativeSessionId: string | null }> = []
+  const fetchImpl = globalThis.fetch
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+    if (String(input).endsWith("/turns") && init?.method === "POST") {
+      const body = JSON.parse(String(init.body)) as { restoreUrl?: string; nativeSessionId?: string }
+      submissions.push({ restoreUrl: body.restoreUrl ?? null, nativeSessionId: body.nativeSessionId ?? null })
+    }
+    return fetchImpl(input, init)
+  })
+
+  const reopen = await f.turn("First reopen")
+  assert.equal(reopen.status, "failed")
+  assert.match(reopen.error ?? "", /catalog timed out/)
+  assert.equal(submissions.length, 0, "no prompt may reach the runner when the request cannot be built")
+  // The binding never received the checkpoint, so it must be rolled back rather than
+  // leave the next turn to adopt an empty workspace without restoring.
+  const stranded = await f.store.getSession(f.session.id)
+  assert.equal(stranded?.sandboxId, null, "the unused binding must not survive the pre-submit failure")
+  assert.equal(stranded?.latestCheckpointKey, "checkpoints/stranded/epoch-1.tar.gz")
+  assert.equal(stranded?.nativeSessionId, "native-at-checkpoint")
+
+  const retry = await f.turn("Same prompt retry")
+  assert.equal(retry.status, "completed", retry.error ?? undefined)
+  assert.equal(submissions.length, 1)
+  assert.match(submissions[0].restoreUrl ?? "", /checkpoints%2Fstranded%2Fepoch-1\.tar\.gz/,
+    "the retried turn must carry the checkpoint restore")
+  assert.equal(submissions[0].nativeSessionId, "native-at-checkpoint")
+
+  const followup = await f.turn("After success")
+  assert.equal(followup.status, "completed", followup.error ?? undefined)
+  assert.equal(submissions.length, 2)
+  assert.equal(submissions[1].restoreUrl, null, "a live workspace must not re-apply the checkpoint")
+  const bound = await f.store.getSession(f.session.id)
+  assert.equal(bound?.sandboxId, (await f.store.getRun(retry.id))?.sandboxId, "the follow-up reuses the restored workspace")
+})
+
 for (const sameScope of [true, false]) test(
   sameScope ? "recovers an unsent prompt on the original legacy runner" : "does not resend an unsent prompt on a replacement legacy runner",
   { skip: !databaseUrl }, async t => {
@@ -353,4 +407,40 @@ test("ends durable admission retries after four busy probes, not counting checkp
   assert.match(failed?.error ?? "", /no prompt was submitted/i)
   assert.equal(f.allocations(), 1)
   assert.deepEqual(pod.turns, [])
+})
+
+test("rolls back a fresh binding owing a restore when durable admission retries end", { skip: !databaseUrl }, async t => {
+  const f = await incidentFixture(t, true)
+  await f.store.updateSession(f.session.id, {
+    status: "paused",
+    latestCheckpointKey: "checkpoints/durable/epoch-1.tar.gz",
+    nativeSessionId: "native-after-checkpoint",
+    checkpointNativeSessionId: "native-at-checkpoint",
+  })
+  const pod = f.healthy("sandbox-1")
+  pod.activity.canRelease = false
+  pod.activity.reason = "Active work in progress (1 turns, 0 background processes)"
+  f.pods.set("http://pod-1.test", pod)
+  const { run } = await f.sessions.startTurn({ sessionId: f.session.id, userId: f.session.userId, prompt: "Reopen" })
+  const command = { id: run.id, runId: run.id, sessionId: f.session.id, kind: "turn" as const }
+  const signal = new AbortController().signal
+  // The first attempt allocates and persists the restore obligation on the run; the
+  // runner stays busy, so attempts keep failing until the admission budget runs out.
+  pod.activity.sessionId = f.session.id
+  pod.activity.writerEpoch = 1
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await assert.rejects(f.sessions.recoverTurn(command, signal))
+    assert.equal((await f.store.getRun(run.id))?.status, "running")
+  }
+  await f.sessions.recoverTurn(command, signal)
+  const failed = await f.store.getRun(run.id)
+  assert.equal(failed?.status, "failed")
+  assert.match(failed?.error ?? "", /no prompt was submitted/i)
+  assert.deepEqual(pod.turns, [])
+  // The binding never received the checkpoint: it must not be left for the next turn.
+  const session = await f.store.getSession(f.session.id)
+  assert.equal(session?.sandboxId, null)
+  assert.equal(session?.latestCheckpointKey, "checkpoints/durable/epoch-1.tar.gz")
+  assert.equal(session?.nativeSessionId, "native-at-checkpoint")
+  assert.ok(f.kill.mock.calls.some(call => call.arguments[0] === "sandbox-1"))
 })
