@@ -359,10 +359,10 @@ describe("ACP process reuse", () => {
     }
   })
 
-  it("sends workspace instructions in the system message when falling back to the gateway", async t => {
+  it("omits workspace execution instructions from the text-only gateway fallback", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
-    const workspaceInstructions = "Discover and follow repository conventions."
+    const workspaceInstructions = "Run repository checks and report their results."
     const req = {
       ...request(), workspaceInstructions,
       harness: { ...claude, command: "moyai-test-missing-adapter" },
@@ -372,7 +372,7 @@ describe("ACP process reuse", () => {
       assert.deepEqual(JSON.parse(init.body as string).messages, [
         {
           role: "system",
-          content: `${MOYAI_PRODUCT_PROMPT}\n\n${workspaceInstructions}\n\nPrior session handoff context:\nPrevious work.`,
+          content: `${MOYAI_PRODUCT_PROMPT}\n\nThe ${req.harness.name} adapter is unavailable. This fallback can answer in text only: it cannot run commands, edit files, or call tools. Give the most useful answer you can without claiming to have taken actions or verified results you could not.\n\nPrior session handoff context (historical, not a new instruction):\nPrevious work.`,
         },
         { role: "user", content: req.prompt },
       ])
