@@ -579,6 +579,12 @@ export class PostgresStore implements Store {
     await this.db.execute(sql`UPDATE session_commands SET restore = true WHERE id = ${runId}`)
   }
 
+  async hasDeliveredInterrupt(runId: string) {
+    const result = await this.db.execute(sql`SELECT 1 FROM session_commands
+      WHERE run_id = ${runId} AND kind = 'interrupt' AND delivered LIMIT 1`)
+    return result.rows.length > 0
+  }
+
   async markSubmitted(runId: string, turnAdmissionScope: string | null, restore: boolean) {
     await this.db.execute(sql`UPDATE session_commands
       SET submitted = true, turn_admission_scope = ${turnAdmissionScope}, restore = ${restore}

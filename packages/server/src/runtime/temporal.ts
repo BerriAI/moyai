@@ -19,6 +19,10 @@ export async function startSessionWorker(config: AppConfig, store: PostgresStore
   const worker = await Worker.create({
     connection, namespace, taskQueue,
     workflowsPath: fileURLToPath(new URL(`./session-workflow.${import.meta.url.endsWith(".ts") ? "ts" : "js"}`, import.meta.url)),
+    // The SDK throttles outgoing heartbeats to 0.8 x the activity's heartbeat timeout
+    // (12s for executeTurn), so one delayed RPC on a loaded host reads as a lost worker
+    // and silently restarts the turn. Send the 3-second heartbeats as recorded.
+    maxHeartbeatThrottleInterval: "3 seconds",
     activities: {
       async triggerAutomation(id: string, revision: string, occurrence: string, scheduledAt: string) {
         try {
