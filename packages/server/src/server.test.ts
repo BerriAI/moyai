@@ -864,7 +864,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const signal = new AbortController()
     const request = fetch(`${address}/api/sessions/${sourceId}/switch-harness`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", connection: "close" },
       body: JSON.stringify({ harnessId: "codex" }),
       signal: signal.signal,
     })
@@ -877,8 +877,21 @@ describe("@moyai/server end-to-end lifecycle", () => {
       release()
     }
 
-    for (let i = 0; i < 150 && (await server.store.listSessions()).length === 1; i++) await delay(20)
+    let publishedId: string | undefined
+    for (let i = 0; i < 250; i++) {
+      const source = await server.store.getSession(sourceId)
+      if (source?.status === "paused" && !source.sandboxId) {
+        const released = (await server.store.listEvents(sourceId)).some(event => event.kind === "sandbox_released")
+        if (released) {
+          publishedId = (await server.store.listSessions()).find(session => session.linkedFromSessionId === sourceId)?.id
+          break
+        }
+      }
+      await delay(20)
+    }
+    assert.ok(publishedId, "the disconnected request must publish the linked session before retry")
     const linkedId = await switchToCodex(sourceId)
+    assert.equal(linkedId, publishedId)
     assert.equal((await server.store.listSessions()).length, 2)
     assert.ok((await server.store.getSession(linkedId))?.latestCheckpointKey)
     await send(linkedId, "Continue on Codex")
