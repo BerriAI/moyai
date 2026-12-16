@@ -43,6 +43,8 @@ interface NewSession {
 }
 
 interface TurnInput {
+  /** The authored message can differ from the execution prompt on a workspace turn. */
+  message?: { text: string; source: Record<string, string> }
   mentions?: Mention[]
   interactive?: boolean
   loginRevision?: string
@@ -349,7 +351,7 @@ export class SessionOrchestrator {
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
     })
     const event = await store.appendEvent(session.id, run.id, "user_message", {
-      text: params.prompt, userId: params.userId, ...(params.mentions && { mentions: params.mentions }),
+      ...(params.message ?? { text: params.prompt }), userId: params.userId, ...(params.mentions && { mentions: params.mentions }),
     })
     const actor: TurnActor = {
       userId: params.userId, teamId: params.teamId ?? session.teamId,

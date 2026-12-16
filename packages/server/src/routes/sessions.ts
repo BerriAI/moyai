@@ -91,7 +91,11 @@ export function registerSessionRoutes(
       store.listRuns(id),
       store.listApprovals(id),
     ])
-    return { session: { ...session, sandboxEndpoint: null }, events, runs, approvals }
+    // Keep execution-only context out of session responses, including the run list.
+    const authored = new Map(events.filter(e => e.kind === "user_message" && e.payload.source)
+      .map(e => [e.runId, String(e.payload.text)]))
+    return { session: { ...session, sandboxEndpoint: null }, events, approvals,
+      runs: runs.map(run => authored.has(run.id) ? { ...run, prompt: authored.get(run.id) } : run) }
   })
 
   app.delete("/api/sessions/:id", async (request, reply) => {

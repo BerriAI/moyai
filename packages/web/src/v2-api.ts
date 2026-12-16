@@ -14,6 +14,7 @@ import type {
   Session,
   SessionEvent,
   SlackProfileLinkPreview,
+  SlackThreadPage,
   SlackStatus,
   AuthOptions,
   MoyaiUser,
@@ -185,6 +186,9 @@ export const api = {
   disconnectSlack: (revision: string) =>
     req<SlackStatus>("/api/admin/integrations/slack", { method: "DELETE", body: JSON.stringify({ revision }) }),
   slackBot: () => req<{ available: boolean; bot: string | null; workspace: string | null; linked: boolean }>("/api/integrations/slack"),
+  slackSessions: (signal: AbortSignal) => req<{ sessions: string[] }>("/api/integrations/slack/threads", { signal }),
+  slackThread: (id: string, signal: AbortSignal, cursor?: string) =>
+    req<SlackThreadPage>(`/api/integrations/slack/threads/${encodeURIComponent(id)}${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`, { signal }),
   linkSlack: (code: string, allowTools: boolean) =>
     req("/api/integrations/slack/link", { method: "POST", body: JSON.stringify({ code, allowTools }) }),
   previewSlackProfileLink: (token: string) =>

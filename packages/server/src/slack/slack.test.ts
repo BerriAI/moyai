@@ -896,7 +896,8 @@ test("a Slack history error does not prevent a session from starting mid-thread"
     await link((await send(slackEvent("link")))!.split("`")[1], false)
     assert.equal(await send(slackEvent("start without context", "group", "U2", { threadTs: "1700.100", ts: "1700.101" })), "answer")
     assert.equal(calls.mock.callCount(), 1)
-    assert.equal(starts[0].prompt, "start without context")
+    assert.equal(starts[0].message?.text, "start without context")
+    assert.match(starts[0].prompt, /"status":"partial"/)
   } finally {
     await workspace.close()
   }
@@ -1547,4 +1548,125 @@ test("switching teams creates a fresh session for an existing Slack conversation
   assert.equal(same.id, first.id)
   assert.notEqual(switched.id, first.id)
   assert.equal(switched.teamId, "team-b")
+})
+
+test("signed thread edits, deletions and bot posts survive retries and replica changes without copying text", async t => {
+  const { send, signIn, link, workspace, makeWorkspace, starts, store } = await setup()
+  const replica = makeWorkspace()
+  const app = Fastify({ logger: false })
+  t.after(async () => { await app.close(); await replica.close(); await workspace.close() })
+  registerSlackRoutes(app, { ...config, authMode: "dev" }, replica)
+  await signIn("first")
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  const root = "1700.100"
+  await send(slackEvent("run checks", "channel", "U2", { ts: root }))
+  const id = starts[0].sessionId
+  const session = (await store.getSession(id))!
+  const origin = await replica.threadFor(session)
+  assert.equal(origin?.threadTs, root)
+  assert.ok(await replica.isActiveThread(origin!.installation, "C1", root))
+  assert.deepEqual(starts[0].message, { text: "run checks", source: { kind: "slack", ts: root, channel: "C1", senderId: "U2" } })
+  const post = async (event: Record<string, unknown>, eventId: string, team = "T1") => {
+    const body = JSON.stringify({ type: "event_callback", event_id: eventId, team_id: team,
+      event: { type: "message", channel: "C1", channel_type: "channel", ...event } })
+    const result = await app.inject({ method: "POST", url: "/hooks/slack/events",
+      headers: signSlackBody(appCreds.signingSecret, body), payload: body })
+    assert.equal(result.statusCode, 200)
+  }
+  const message = { ts: "1700.101", thread_ts: root, text: "private context", user: "U3" }
+  await post({ ...message, thread_ts: "1700.099" }, "other")
+  await post(message, "different-workspace", "T2")
+  await Promise.all([post(message, "one"), post(message, "one")])
+  await post({ subtype: "message_changed", message: { ...message, text: "corrected" } }, "two")
+  await post({ subtype: "message_deleted", previous_message: message }, "three")
+  await post({ ...message, bot_id: "B1", ts: "1700.102" }, "four")
+  const changes = (await store.listEvents(id)).filter(event => event.kind === "conversation_changed")
+  assert.deepEqual(changes.map(e => e.payload), [
+    { ts: message.ts }, { ts: message.ts }, { ts: message.ts, deleted: true }, { ts: "1700.102" },
+  ])
+  assert.equal(starts.length, 1)
+  await store.deleteSession(id)
+  assert.equal(await replica.isActiveThread(origin!.installation, "C1", root), false)
+  await post(message, "after-delete")
+})
+
+test("only a current owner, linked sender and channel member can page through a Slack thread", async t => {
+  const { send, signIn, link, workspace, starts, store } = await setup()
+  t.after(() => workspace.close())
+  await signIn("first")
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  const root = "1700.100"
+  await send(slackEvent("run checks", "channel", "U2", { ts: root }))
+  await send(slackEvent("dm", "im", "U2", { ts: "1700.200" }))
+  const id = starts[0].sessionId
+  const dm = starts[1].sessionId
+  const installation = (await workspace.current())!.installation
+  // A pre-upgrade session only has an encrypted conversation grant.
+  await store.updateGatewayGrant(`slack:thread:${installation}:C1:${root}`, async () => null)
+  const fake = await store.createSession({ ...(await store.getSession(id))!, id: "lookalike", title: "Slack · run checks" })
+  assert.deepEqual((await workspace.sessionIds(user)).sort(), [id, dm].sort())
+  assert.equal(await workspace.threadFor(fake), null)
+  let member = true
+  let unlink = false
+  const calls = t.mock.method(WebClient.prototype, "apiCall", async (method: string, body: Record<string, unknown>) => {
+    if (method === "conversations.members") {
+      return body.cursor
+        ? { ok: true, members: member ? ["U2"] : [] }
+        : { ok: true, members: ["U4"], response_metadata: { next_cursor: "members" } }
+    }
+    if (method === "users.info") {
+      assert.equal(body.user, "U3")
+      return { ok: true, user: { profile: { real_name: "Sam" } } }
+    }
+    assert.equal(method, "conversations.replies")
+    assert.equal(body.channel, "C1")
+    assert.equal(body.ts, root)
+    if (unlink) await send(slackEvent("unlink"))
+    if (body.cursor) return { ok: true, messages: [{ ts: "1700.103", bot_id: "B1", username: "CI", text: "Fixed" }] }
+    return { ok: true, messages: [
+      { ts: root, user: "U2", text: "run checks" },
+      { ts: "1700.101", user: "U3", text: "new report", edited: { ts: "1700.105" } },
+      { ts: "1700.102", user: "U3", text: "more info" },
+      { ts: "1700.104", user: "U3", text: "!aside off the record" },
+    ], response_metadata: { next_cursor: "replies" } }
+  })
+  assert.deepEqual((await workspace.sessionThread(user, dm)).messages, [])
+  await assert.rejects(workspace.sessionThread({ ...user, id: "other" }, id), /not found/)
+  await assert.rejects(workspace.sessionThread({ ...user, teamId: "other" }, id), /not found/)
+  assert.equal(calls.mock.callCount(), 0)
+  const first = await workspace.sessionThread(user, id)
+  assert.equal(first.nextCursor, "replies")
+  assert.deepEqual(first.messages.map(m => m.author), ["U2", "Sam", "Sam"])
+  assert.equal(first.messages[1].edited, true)
+  assert.equal(calls.mock.callCount(), 4)
+  assert.ok(await workspace.isActiveThread(installation, "C1", root))
+  const next = await workspace.sessionThread(user, id, first.nextCursor)
+  assert.equal(next.messages[0].author, "CI")
+  member = false
+  await assert.rejects(workspace.sessionThread(user, id), /channel access/)
+  member = true
+  unlink = true
+  await assert.rejects(workspace.sessionThread(user, id), /not found/)
+  assert.deepEqual(await workspace.sessionIds(user), [])
+})
+
+test("a late mention retains recent context across long history without exposing the execution suffix", async t => {
+  const { send, signIn, link, workspace, starts } = await setup()
+  t.after(() => workspace.close())
+  await signIn("first")
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  t.mock.method(WebClient.prototype, "apiCall", async (_method: string, args: { cursor?: string }) => {
+    const page = Number(args.cursor ?? 0)
+    return { ok: true,
+      messages: Array.from({ length: 10 }, (_, index) => ({
+        ts: String(1000 + page * 10 + index), text: `page ${page} result ${index} ${"x".repeat(400)}`, user: "U3",
+      })),
+      response_metadata: { next_cursor: page < 6 ? String(page + 1) : "" },
+    }
+  })
+  await send(slackEvent("explain", "group", "U2", { threadTs: "1000", ts: "1070" }))
+  assert.equal(starts[0].message?.text, "explain")
+  assert.match(starts[0].prompt, /page 6 result 9/)
+  assert.match(starts[0].prompt, /"before":"10\d+"/)
+  assert.doesNotMatch(starts[0].prompt, /page 0 result 0/)
 })

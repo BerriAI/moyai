@@ -55,6 +55,7 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
         return { challenge: body.challenge }
       }
       if (verified.settings?.botToken && isRecord(body) && body.type === "event_callback") {
+        await slack.observeEvent(body, verified.settings)
         void slack.handleEvent(body, verified.settings).catch(() => {})
       }
       return { ok: true }
@@ -75,6 +76,9 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
         return reply.code(403).send({ error: "Only admins can manage the Slack workspace." })
       }
     })
+    routes.get("/api/integrations/slack/threads", async request => ({
+      sessions: slack ? await slack.sessionIds(getRequestUser(request, config)!) : [],
+    }))
     if (!slack) {
       routes.get("/api/integrations/slack", async () => ({ available: false, bot: null, workspace: null, linked: false }))
       routes.get("/api/admin/integrations/slack", async () => {
@@ -132,6 +136,13 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
       if (!settings?.botToken) return { available: true, bot: null, workspace: null, linked: false }
       const linked = await slack.messages.isLinked(settings.installation, getRequestUser(request, config)!.id)
       return { available: true, bot: settings.bot ?? null, workspace: settings.workspace ?? null, linked }
+    })
+    routes.get("/api/integrations/slack/threads/:id", async (request, reply) => {
+      reply.header("cache-control", "no-store")
+      const { id } = request.params as { id: string }
+      const query = z.object({ cursor: z.string().max(2048).optional() }).safeParse(request.query)
+      if (!query.success) throw new WorkspaceError("Invalid Slack cursor.")
+      return slack.sessionThread(getRequestUser(request, config)!, id, query.data.cursor)
     })
     routes.post("/api/integrations/slack/link", { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } }, async request => {
       const settings = await slack.current()

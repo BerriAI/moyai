@@ -65,7 +65,9 @@ export type WorkspaceProgress = "queued" | "starting" | "running" | "tool"
 export interface WorkspaceContext {
   sender: { id: string }
   message: { id: string; text: string; metadata: Readonly<Record<string, unknown>> }
+  source?: Record<string, string>
   conversation: { id: string }
+  onSession?(sessionId: string): Promise<void>
   signal: AbortSignal
   followUpOnly?: boolean
   progress?(phase: WorkspaceProgress): void
@@ -160,6 +162,24 @@ export class WorkspaceMessages {
       if (await this.accountActive(account)) return true
     }
     return false
+  }
+
+  /** Existing conversation grants are authoritative, including sessions predating source metadata. */
+  async conversations(installation: string, owner: Pick<AuthUser, "id" | "teamId">) {
+    const result: Array<{ sessionId: string; senderId: string; conversationId: string }> = []
+    const senders = `${this.channel.id}:sender:${installation}:`
+    for (const { key, encrypted } of await this.store.listGatewayGrants(senders)) {
+      const account = this.box.open<SenderLink>(key, encrypted)?.account
+      if (account?.userId !== owner.id || account.teamId !== owner.teamId || (this.login && !account.revision)) continue
+      if (!await this.accountActive(account)) continue
+      const senderId = key.slice(senders.length)
+      const prefix = `${this.channel.id}:conversation:${installation}:${senderId}:${owner.id}:`
+      for (const grant of await this.store.listGatewayGrants(prefix)) {
+        const binding = this.box.open<{ id: string }>(grant.key, grant.encrypted)
+        if (binding) result.push({ sessionId: binding.id, senderId, conversationId: grant.key.slice(prefix.length) })
+      }
+    }
+    return result
   }
 
   private async resolveAccount(user: Pick<AuthUser, "id" | "teamId" | "subject">): Promise<LinkedAccount> {
@@ -479,6 +499,7 @@ export class WorkspaceMessages {
         },
       })
       let threadContext: string | undefined
+      await context.onSession?.(session.id)
       if (!existing && session.latestEventSeq === 0 && context.loadThreadContext) {
         threadContext = await context.loadThreadContext().catch(() => undefined)
         if (signal.aborted || await context.isCurrentInstallation?.() === false
@@ -486,7 +507,9 @@ export class WorkspaceMessages {
         const current = await this.store.getSession(session.id)
         if (!current || current.userId !== userId || current.teamId !== session.teamId) return
         session = current
-        if (session.latestEventSeq > 0) threadContext = undefined
+        if (session.latestEventSeq && (await this.store.listEvents(session.id)).some(e => e.kind === "user_message")) {
+          threadContext = undefined
+        }
       }
       const deadline = Date.now() + turnWaitMs
       let started: Awaited<ReturnType<WorkspaceSessions["startTurn"]>>
@@ -501,6 +524,7 @@ export class WorkspaceMessages {
             if (session.status === "checkpointing" || session.status === "waiting_approval") throw new SessionBusy()
             started = await this.sessions.startTurn({
               userId, sessionId: session.id, teamId: session.teamId,
+              message: context.source && { text: prompt, source: context.source },
               prompt: threadContext ? `${prompt}\n\n${threadContext}` : prompt, operationKey: message.id,
               interactive: Boolean(this.login && direct && link.allowTools === true), loginRevision: revision,
             })
