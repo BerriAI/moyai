@@ -239,6 +239,7 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
   t.after(async () => { await store.deleteSession(session.id); await store.close() })
   let atSubmit: string[] = []
   let reattachRun: string | undefined
+  let warmFollowUp: string | undefined
   const submit = t.mock.method(globalThis, "fetch", async (url: string, options?: RequestInit) => {
     if (reattachRun) {
       assert.match(url, new RegExp(`^http://runner[.]test/turns/${reattachRun}/events[?]`))
@@ -248,7 +249,18 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
       assert.equal(options?.method, "POST")
     }
     atSubmit = exporter.getFinishedSpans().map(span => span.name)
-    return new Response(JSON.stringify({ type: "complete", text: "Warm turn worked" }) + "\n")
+    if (warmFollowUp) {
+      const events = (await store.listEvents(session.id)).filter(event => event.runId === warmFollowUp)
+      assert.deepEqual(events.map(event => [event.kind, event.payload.status]), [
+        ["user_message", undefined], ["status", "running"],
+      ], "a warm follow-up must publish its start before runner output")
+    }
+    const compaction = warmFollowUp ? [
+      { type: "tool_call", callId: "compact", name: "Compact conversation", input: {} },
+      { type: "tool_result", callId: "compact", output: "", isError: false },
+    ] : []
+    return new Response([...compaction, { type: "complete", text: "Warm turn worked" }]
+      .map(event => JSON.stringify(event) + "\n").join(""))
   })
   const { run } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Test" })
   const execute = (runId: string) => sessions.recoverTurn({ id: runId, runId, sessionId: session.id, kind: "turn" }, new AbortController().signal)
@@ -276,13 +288,24 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
     const parent = name.startsWith("moyai.session.build_request.") ? requestSpan! : runSpan
     assert.equal(span.parentSpanId, parent.spanContext().spanId, name)
   }
+  const { run: followUp } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Follow up" })
+  warmFollowUp = followUp.id
+  await execute(followUp.id)
+  assert.equal((await store.getRun(followUp.id))?.status, "completed")
+  const tools = (await store.listEvents(session.id)).filter(event =>
+    event.runId === followUp.id && (event.kind === "tool_call" || event.kind === "tool_result"))
+  assert.deepEqual(tools.map(({ kind, payload }) => [kind, payload.callId, payload.name, payload.isError]), [
+    ["tool_call", "compact", "Compact conversation", undefined],
+    ["tool_result", "compact", undefined, false],
+  ])
+  warmFollowUp = undefined
   const { run: reattach } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Resume" })
   await store.markSubmitted(reattach.id, "test-scope", false)
   reattachRun = reattach.id
   await execute(reattach.id)
   assert.equal((await store.getRun(reattach.id))?.status, "completed")
-  assert.equal(submit.mock.callCount(), 2)
-  assert.equal(workspaceContext.mock.callCount(), 1, "reattach must not build GitHub context")
+  assert.equal(submit.mock.callCount(), 3)
+  assert.equal(workspaceContext.mock.callCount(), 2, "reattach must not build GitHub context")
 })
 
 // Regression: a warm sandbox with an orphaned active run must be rejected at attach

@@ -990,6 +990,7 @@ export class SessionOrchestrator {
       if (!state.submitted) {
         await tx.updateRun(run.id, { status: "running" })
         await tx.updateSession(session.id, { status: session.sandboxId ? "running" : "allocating" })
+        if (run.status === "queued") await this.record(tx, session.id, run.id, "status", { status: "running" })
       }
       return { run, ...state }
     })
@@ -1315,7 +1316,10 @@ export class SessionOrchestrator {
           if (error instanceof WarmPoolExhausted && recovery) {
             // Park the accepted turn as queued again so interruption works
             // immediately, then let the durable retry pick it back up.
-            await this.writeRun(run, recovery, store => store.updateRun(run.id, { status: "queued" }))
+            await this.writeRun(run, recovery, async store => {
+              await store.updateRun(run.id, { status: "queued" })
+              await this.record(store, sessionId, run.id, "status", { status: "queued" })
+            })
             throw new WarmCapacityWait(error.reason)
           }
           throw new SandboxAllocationFailed(error)

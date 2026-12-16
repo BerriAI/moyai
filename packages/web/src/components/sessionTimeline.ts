@@ -169,6 +169,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
   let lastUserMessageId: string | undefined
   let completedTurn: string | undefined
   let tail: string | undefined
+  const compactions = new Map<string, { callId: string; startedAt: string }>()
 
   function insert(key: string, entry: Entry) {
     const prior = tail && items.get(tail)
@@ -249,6 +250,9 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       return false
     }
     const turnId = runId ?? (typeof payload.sourceRunId === "string" ? payload.sourceRunId : null)
+    const terminal = kind === "assistant_message" || kind === "error" ||
+      (kind === "status" && ["idle", "error", "interrupted"].includes(String(payload.status)))
+    const clearedCompaction = turnId !== null && terminal && compactions.delete(turnId)
     // Older copied transcripts only have prompt boundaries.
     let turn = turns.get(turnId)
     if (!turn || (turnId === null && kind === "user_message")) {
@@ -265,6 +269,15 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     if (kind === "tool_call" || kind === "tool_result") {
       if (typeof payload.callId !== "string" || !payload.callId) return false
       const key = payload.callId
+      if (runId !== null && kind === "tool_call" && payload.name === "Compact conversation") {
+        if (compactions.get(runId)?.callId === key) return false
+        compactions.set(runId, { callId: key, startedAt: event.createdAt })
+        return true
+      }
+      if (runId !== null && kind === "tool_result" && key === compactions.get(runId)?.callId) {
+        compactions.delete(runId)
+        return true
+      }
       const step = turn.tools.get(key)?.step
       if (kind === "tool_result") {
         const details = toolDetails(payload.details)
@@ -378,7 +391,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       }
     } else if (kind === "status") {
       // Runner notices such as an unavailable adapter don't end the turn.
-      if (!text.trim()) return false
+      if (!text.trim()) return clearedCompaction
     }
     if (kind === "user_message" && !payload.source && !payload.slack) lastUserMessageId = event.id
     insert(messageKey(event.id), { kind: "message", event, text })
@@ -394,7 +407,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       const { kind } = item.event
       return !(kind === "assistant_delta" || kind === "assistant_segment" || kind === "assistant_message") || /\S/.test(item.text)
     })
-    return { items: visible, files: [...paths], filesTruncated, lastUserMessageId, completedTurn }
+    return { items: visible, files: [...paths], filesTruncated, lastUserMessageId, completedTurn, compactions: new Map(compactions) }
   }
   return { append, snapshot }
 }
