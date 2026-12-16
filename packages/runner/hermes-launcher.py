@@ -25,6 +25,7 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["acp"]:
         from hermes_constants import get_hermes_home
 
+        os.environ["MOYAI_HERMES_ACP"] = "1"
         try:
             seed_model_catalog(get_hermes_home(), "/opt/hermes-src/apps/docs/public/api/model-catalog.json")
         except OSError as error:

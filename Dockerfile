@@ -12,6 +12,8 @@ RUN curl -fsSL --retry 3 https://codeload.github.com/NousResearch/hermes-agent/t
     uv sync --directory /opt/hermes-src --python 3.14 --locked --no-dev --extra acp && \
     mv /opt/hermes/bin/hermes /opt/hermes/bin/hermes-cli && \
     rm /tmp/hermes.tar.gz
+COPY packages/runner/hermes-acp-plugin-recovery.patch /tmp/hermes-acp-plugin-recovery.patch
+RUN git -C /opt/hermes-src apply /tmp/hermes-acp-plugin-recovery.patch && rm /tmp/hermes-acp-plugin-recovery.patch
 COPY --chmod=0755 packages/runner/hermes-launcher.py /opt/hermes/bin/hermes
 
 FROM node AS prod-deps
