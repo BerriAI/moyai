@@ -229,7 +229,7 @@ createInterface({ input: process.stdin }).on("line", line => {
     await writeFile(join(repo, ".env.test"), "excluded")
     execFileSync("git", ["-C", repo, "add", "-f", "--", "github-credentials.ts", ".env.test"])
 
-    await extractWorkspaceBundle(restored, await createWorkspaceBundle(src))
+    await bundleAndExtract(src, restored)
 
     assert.equal(await readFile(join(restored, ".env.local", "repo", "github-credentials.ts"), "utf8"), "tracked")
     await assert.rejects(access(join(restored, ".env.local", "repo", ".env.test")), { code: "ENOENT" })
