@@ -18,13 +18,14 @@ const refreshBufferMs = 5 * 60_000
 const profileLinkTtlMs = 5 * 60_000
 const statusRefreshMs = 60_000
 const statusLeaseMs = 2 * statusRefreshMs
+const statusUpdateMs = 1500
 const progressText: Record<WorkspaceProgress, string> = {
   queued: "is getting ready…",
   starting: "is opening the workspace…",
   running: "is working…",
   tool: "is using tools…",
 }
-const statusPriority = [progressText.tool, progressText.running, progressText.starting, progressText.queued]
+const statusPriority: Record<WorkspaceProgress, number> = { queued: 0, starting: 1, running: 2, tool: 3 }
 
 export interface SlackAppCredentials {
   clientId: string
@@ -248,44 +249,63 @@ async function setSlackThreadStatus(botToken: string, channel: string, threadTs:
   await client.assistant.threads.setStatus({ channel_id: channel, thread_ts: threadTs, status })
 }
 
-type ThreadStatuses = Record<string, { status: string; expiresAt: number }>
+type ThreadStatus = { status: string; priority: number; updatedAt: number }
+type ThreadStatuses = Record<string, ThreadStatus & { expiresAt: number }>
 
 function activeStatuses(statuses: ThreadStatuses | null) {
   const now = Date.now()
   return Object.fromEntries(Object.entries(statuses ?? {}).filter(([, entry]) => entry.expiresAt > now))
 }
 
-function threadProgress(write: (status: string) => Promise<void>) {
-  let status: string | undefined
+function threadProgress(write: (status: ThreadStatus | undefined) => Promise<void>) {
+  let next: ThreadStatus | undefined
+  let active = false
   let closed = false
+  let lastSent = -Infinity
   let pending: Promise<void> | undefined
+  let clearing: Promise<void> | undefined
+  let trailing: NodeJS.Timeout | undefined
   let refresh: NodeJS.Timeout | undefined
   const publish = () => {
-    if (status === undefined || pending) return
-    const send = async (value: string) => {
-      for (;;) {
-        await write(value).catch(() => {})
-        if (status === undefined || status === value) return
-        value = status
-      }
+    if (!active || closed || !next || pending || trailing) return
+    const delay = statusUpdateMs - (Date.now() - lastSent)
+    if (delay > 0) {
+      trailing = setTimeout(() => {
+        trailing = undefined
+        publish()
+      }, delay).unref()
+      return
     }
-    pending = send(status).finally(() => { pending = undefined })
+    const sending = next
+    lastSent = Date.now()
+    pending = write(sending).catch(() => {}).finally(() => {
+      pending = undefined
+      if (next !== sending) publish()
+    })
   }
   return {
-    update(phase: WorkspaceProgress) {
-      const next = progressText[phase]
-      if (status === next || closed) return
-      status = next
-      refresh ??= setInterval(publish, statusRefreshMs).unref()
+    start() {
+      if (closed || active) return
+      active = true
+      refresh = setInterval(publish, statusRefreshMs).unref()
+      publish()
+    },
+    update(phase: WorkspaceProgress, detail?: string) {
+      const status = detail ?? progressText[phase]
+      const priority = statusPriority[phase]
+      if (closed || (next?.status === status && next.priority === priority)) return
+      next = { status, priority, updatedAt: Date.now() }
       publish()
     },
     finish() {
+      if (closed) return clearing
       closed = true
+      clearTimeout(trailing)
       clearInterval(refresh)
-      if (status === undefined) return
-      status = ""
-      publish()
-      return pending
+      if (lastSent === -Infinity) return
+      // Serialize the clear behind any in-flight write, but skip the cooldown.
+      clearing = (pending ? pending.then(() => write(undefined)) : write(undefined)).catch(() => {})
+      return clearing
     },
   }
 }
@@ -627,12 +647,12 @@ export class SlackWorkspace {
   }
 
   private async updateThreadStatus(
-    installation: string, channel: string, threadTs: string, handlerId: string, status: string,
+    installation: string, channel: string, threadTs: string, handlerId: string, status: ThreadStatus | undefined,
   ) {
     const key = `slack:thread-status:${installation}:${channel}:${threadTs}`
     await this.store.updateGatewayGrant(key, async raw => {
       const entries = activeStatuses(this.box.open<ThreadStatuses>(key, raw))
-      if (status) entries[handlerId] = { status, expiresAt: Date.now() + statusLeaseMs }
+      if (status) entries[handlerId] = { ...status, expiresAt: Date.now() + statusLeaseMs }
       else delete entries[handlerId]
       return Object.keys(entries).length ? this.box.seal(key, entries) : null
     })
@@ -640,8 +660,10 @@ export class SlackWorkspace {
     if (!token) return
     const readStatus = async () => {
       const entries = activeStatuses(this.box.open<ThreadStatuses>(key, await this.store.getGatewayGrant(key)))
-      const statuses = Object.values(entries).map(entry => entry.status)
-      return statusPriority.find(status => statuses.includes(status)) ?? ""
+      const priority = (entry: ThreadStatus) => entry.priority
+        ?? statusPriority[(Object.keys(progressText) as WorkspaceProgress[]).find(phase => progressText[phase] === entry.status) ?? "queued"]
+      return Object.values(entries).sort((a, b) => priority(b) - priority(a)
+        || (b.updatedAt ?? 0) - (a.updatedAt ?? 0))[0]?.status ?? ""
     }
     let next = await readStatus()
     for (;;) {
@@ -775,7 +797,7 @@ export class SlackWorkspace {
     const { channel, ts, threadTs, userId, direct, isMention, isChannelReply, message } = request
     const conversationId = threadTs ? `${channel}:${threadTs}` : channel
     const handlerId = randomUUID()
-    const activity = threadTs && !request.command && isMention
+    const activity = threadTs && !request.command
       ? threadProgress(status => this.updateThreadStatus(settings.installation, channel, threadTs, handlerId, status))
       : undefined
     const target: SlackTarget = { channel, threadTs, senderId: userId }
@@ -792,7 +814,14 @@ export class SlackWorkspace {
       onQueued: (tx, runId, cursor, ownerId, linkId) => this.notices.watch(tx, runId, {
         installation: settings.installation, target: { ...target, senderId: ownerId }, linkId, cursor, nativeReply: true,
       }),
-      notifyTurn: (runId, notice) => this.notices.notify(runId, notice),
+      notifyTurn: async (runId, notice) => {
+        if (notice === "started") {
+          activity?.start()
+        } else {
+          if (typeof notice === "string" && notice !== "message") await activity?.finish()
+          await this.notices.notify(runId, notice)
+        }
+      },
       onSession: async (id, ownerId) => {
         if (threadTs && !direct) await this.threads.watch(settings.installation, channel, threadTs, id, ownerId)
       },
