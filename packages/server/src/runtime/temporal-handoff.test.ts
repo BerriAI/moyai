@@ -107,7 +107,7 @@ async function fixture(t: TestContext, holdFirstExecution = false, loseFirstResu
       }
     }
   })
-  const runnerUrl = await runner.listen({ host: "127.0.0.1", port: 0 })
+  let runnerAddress: Promise<string> | undefined
   t.after(async () => {
     closeStalledStream?.()
     await runner.close()
@@ -115,6 +115,7 @@ async function fixture(t: TestContext, holdFirstExecution = false, loseFirstResu
   })
 
   async function replica(crashBeforeAdmission = false) {
+    const runnerUrl = await (runnerAddress ??= runner.listen({ host: "127.0.0.1", port: 0 }))
     const child = fork(fileURLToPath(new URL("./temporal-replica.fixture.ts", import.meta.url)), {
       execArgv: ["--import", "tsx"],
       env: {
@@ -133,7 +134,7 @@ async function fixture(t: TestContext, holdFirstExecution = false, loseFirstResu
       once(child, "message", { signal: AbortSignal.timeout(15_000) }).then(([message]) => (message as { url: string }).url),
       exited.then(result => assert.fail(`Replica exited at startup: ${result}`)),
     ])
-    return { url, exited, stop: () => child.kill("SIGKILL") }
+    return { url, runnerUrl, exited, stop: () => child.kill("SIGKILL") }
   }
 
   async function createTurn(url: string) {
@@ -149,7 +150,7 @@ async function fixture(t: TestContext, holdFirstExecution = false, loseFirstResu
     return { session, run }
   }
 
-  return { store, pool, client, admissions, executions, reattachments, replica, createTurn, runnerUrl }
+  return { store, pool, client, admissions, executions, reattachments, replica, createTurn, runner }
 }
 
 async function until<T>(fn: () => Promise<T | undefined>, timeout = 30_000): Promise<T> {
@@ -160,6 +161,12 @@ async function until<T>(fn: () => Promise<T | undefined>, timeout = 30_000): Pro
     await delay(50)
   } while (Date.now() < end)
   return assert.fail("Timed out waiting for Temporal turn")
+}
+
+function gate() {
+  let resolve!: () => void
+  const promise = new Promise<void>(done => { resolve = done })
+  return { promise, resolve }
 }
 
 it("another worker completes a turn after its submitter dies before runner admission", { skip: !enabled, timeout: 60_000 }, async t => {
@@ -245,16 +252,16 @@ it("persists a retryable error if reattachment after a worker crash never return
 })
 
 it("Stop finalizes a durable turn when the runner says it already ended", { skip: !enabled, timeout: 45_000 }, async t => {
-  const { store, executions, replica, createTurn, runnerUrl } = await fixture(t, true, true)
+  const { store, executions, replica, createTurn } = await fixture(t, true, true)
   const a = await replica()
   const { session, run } = await createTurn(a.url)
   await until(async () => executions.includes(run.id) ? true : undefined)
   a.stop()
   await a.exited
-  const interrupt = () => fetch(runnerUrl + `/turns/${run.id}/interrupt`, { method: "POST" }).then(res => res.json())
+  const interrupt = () => fetch(a.runnerUrl + `/turns/${run.id}/interrupt`, { method: "POST" }).then(res => res.json())
   assert.deepEqual(await interrupt(), { ok: true })
   await until(async () => {
-    const state = await fetch(runnerUrl + "/activity").then(res => res.json()) as { activeTurns: number }
+  const state = await fetch(a.runnerUrl + "/activity").then(res => res.json()) as { activeTurns: number }
     return state.activeTurns === 0 ? true : undefined
   })
   assert.deepEqual(await interrupt(), { ok: false })
@@ -294,6 +301,138 @@ it("Stop releases a stalled stream when the runner has no active turn", { skip: 
   }, 8_000)
   assert.equal(completed.status, "completed", completed.error ?? undefined)
   assert.equal((await store.getRun(run.id))?.status, "interrupted")
+})
+
+it("Stop preserves a completed result still in flight from the runner", { skip: !enabled, timeout: 30_000 }, async t => {
+  const { store, runner, replica, createTurn } = await fixture(t)
+  const terminal = gate()
+  const flush = gate()
+  t.after(() => flush.resolve())
+  runner.addHook("preHandler", async (req, reply) => {
+    if (req.method !== "POST" || req.routeOptions.url !== "/turns") return
+    const raw = reply.raw
+    const write = raw.write.bind(raw)
+    const end = raw.end.bind(raw)
+    t.mock.method(raw, "write", (line: string) => {
+      if (!line.includes('"type":"complete"') && !line.includes('"type":"native_session"')) return write(line)
+      if (line.includes('"type":"complete"')) terminal.resolve()
+      void flush.promise.then(() => write(line))
+      return true
+    })
+    t.mock.method(raw, "end", () => {
+      void flush.promise.then(() => end())
+      return raw
+    })
+  })
+  const worker = await replica()
+  const { run, session } = await createTurn(worker.url)
+  await terminal.promise
+  const state = await fetch(worker.runnerUrl + "/activity").then(res => res.json()) as { activeTurns: number }
+  assert.equal(state.activeTurns, 0)
+  const stopped = await fetch(worker.url + `/api/sessions/${session.id}/interrupt`, { method: "POST" })
+  assert.deepEqual(await stopped.json(), { ok: true })
+  const finished = await until(async () => {
+    const current = await store.getRun(run.id)
+    return current?.finishedAt ? current : undefined
+  }, 8_000)
+  assert.equal(
+    (await store.getSession(session.id))?.nativeSessionId, `native-${session.id}`,
+    "Stop committed the completion without the native session id the activity had not persisted yet",
+  )
+  flush.resolve()
+  assert.equal(finished.status, "completed")
+  const results = (await store.listEvents(session.id)).filter(event => event.runId === run.id && event.kind === "assistant_message")
+  assert.deepEqual(results.map(event => event.payload.text), ["fixture result"])
+})
+
+it("a timed-out activity retries a rejected runner fence before finalizing", { skip: !enabled, timeout: 60_000 }, async t => {
+  const { store, client, executions, runner, replica, createTurn } = await fixture(t, true)
+  let attempts = 0
+  const allowFence = gate()
+  t.after(() => allowFence.resolve())
+  runner.addHook("preHandler", async (req, reply) => {
+    if (req.routeOptions.url !== "/turns/:runId/interrupt") return
+    if (++attempts === 1) return reply.code(503).send({ error: "Runner fence unavailable" })
+    await allowFence.promise
+  })
+  const a = await replica()
+  const { session, run } = await createTurn(a.url)
+  await until(async () => executions.includes(run.id) ? true : undefined)
+  const handle = client.workflow.getHandle(session.id)
+  const pending = (await handle.describe()).raw.pendingActivities?.find(activity => activity.activityType?.name === "executeTurn")
+  assert.ok(pending?.activityId)
+  await client.workflowService.updateActivityOptions({
+    namespace: "default",
+    execution: { workflowId: session.id },
+    id: pending.activityId,
+    activityOptions: { retryPolicy: { maximumAttempts: 1 } },
+    updateMask: { paths: ["retry_policy.maximum_attempts"] },
+  })
+  a.stop()
+  await a.exited
+  await replica()
+  await until(async () => {
+    const current = await store.getRun(run.id)
+    if (attempts >= 2 || current?.finishedAt) return true
+  })
+  assert.equal((await store.getRun(run.id))?.status, "running")
+  allowFence.resolve()
+  const finished = await until(async () => {
+    const current = await store.getRun(run.id)
+    return current?.finishedAt ? current : undefined
+  })
+  assert.equal(finished.status, "failed")
+  assert.match(finished.error ?? "", /timed out/)
+})
+
+it("a delivered Stop retries against a replacement binding", { skip: !enabled, timeout: 30_000 }, async t => {
+  const { store, runner, admissions, replica, createTurn } = await fixture(t, false, false, true)
+  let attempts = 0
+  runner.addHook("preHandler", async req => {
+    if (req.routeOptions.url !== "/turns/:runId/interrupt" || ++attempts !== 1) return
+    await store.withSession(session.id, async (tx, current) => {
+      const writerEpoch = current.writerEpoch + 1
+      await tx.updateSession(session.id, { writerEpoch })
+      await tx.updateRun(run.id, { writerEpoch })
+    })
+  })
+  const worker = await replica()
+  const { session, run } = await createTurn(worker.url)
+  await until(async () => admissions.includes(run.id) ? true : undefined)
+  const stopped = await fetch(worker.url + `/api/sessions/${session.id}/interrupt`, { method: "POST" })
+  assert.deepEqual(await stopped.json(), { ok: true })
+  await until(async () => attempts >= 2 ? true : undefined, 8_000)
+  await until(async () => (await store.getRun(run.id))?.status === "interrupted" ? true : undefined, 8_000)
+})
+
+it("a Stop fenced before admission is not mistaken for a runner disconnection", { skip: !enabled, timeout: 30_000 }, async t => {
+  const { store, runner, admissions, reattachments, executions, replica, createTurn } = await fixture(t)
+  const admit = gate()
+  const acknowledge = gate()
+  t.after(() => { admit.resolve(); acknowledge.resolve() })
+  runner.addHook("preHandler", async req => {
+    if (req.method === "POST" && req.routeOptions.url === "/turns") await admit.promise
+  })
+  runner.addHook("onSend", async (req, _reply, payload) => {
+    if (req.routeOptions.url === "/turns/:runId/interrupt") {
+      admit.resolve()
+      await acknowledge.promise
+    }
+    return payload
+  })
+  const worker = await replica()
+  const { session, run } = await createTurn(worker.url)
+  await until(async () => admissions.includes(run.id) ? true : undefined)
+  const stopped = await fetch(worker.url + `/api/sessions/${session.id}/interrupt`, { method: "POST" })
+  assert.deepEqual(await stopped.json(), { ok: true })
+  const finished = await until(async () => {
+    const current = await store.getRun(run.id)
+    return current?.finishedAt ? current : undefined
+  }, 8_000)
+  acknowledge.resolve()
+  assert.equal(finished.status, "interrupted")
+  assert.deepEqual(reattachments, [])
+  assert.deepEqual(executions, [])
 })
 
 it("two replicas share turn and interrupt signals in order and stream the committed events", { skip: !enabled, timeout: 45_000 }, async t => {

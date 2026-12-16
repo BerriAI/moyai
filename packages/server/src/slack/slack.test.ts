@@ -78,6 +78,7 @@ async function setup(
   oauthToken: SlackOAuthToken = { botToken: "bot-oauth-token" },
   beforeStartTurn?: (prompt: string) => Promise<void>,
   setStatus = async (_token: string, _channel: string, _threadTs: string, _status: string) => {},
+  workspaceConfig = config,
 ) {
   const store = new MemoryStore()
   const login = new GatewayLogin(config, store)
@@ -132,7 +133,7 @@ async function setup(
   let refreshes = 0
   const makeWorkspace = () => new SlackWorkspace(
     store,
-    config,
+    workspaceConfig,
     turns,
     login,
     async botToken => {
@@ -268,6 +269,28 @@ test("concurrent first messages create one session and use distinct operation ke
   assert.equal(await send(slackEvent("after deletion")), undefined)
   assert.notEqual(starts[2].sessionId, starts[0].sessionId)
   assert.equal(create.mock.callCount(), 2)
+})
+
+test("new Slack threads infer the harness from the effective model unless an admin sets a harness", async () => {
+  const defaultModel = "openai/gpt-5.4"
+  const { send, link, starts, signIn, store } = await setup(undefined, undefined, undefined, { ...config, defaultModel })
+  await signIn("first")
+  const code = (await send(slackEvent("link")))!.split("`")[1]
+  await link(code, false)
+  const fable = "anthropic/claude-fable-5"
+  const cases = [
+    { setting: null, harnessId: "codex", modelId: defaultModel },
+    { setting: { modelId: fable }, harnessId: "claude-code", modelId: fable },
+    { setting: { harnessId: "claude-code" }, harnessId: "claude-code", modelId: defaultModel },
+  ]
+  for (const { setting, harnessId, modelId } of cases) {
+    await store.putSetting("session_defaults", setting)
+    const before = starts.length
+    await send(slackEvent("start a thread", "channel"))
+    assert.equal(starts.length, before + 1)
+    const session = await store.getSession(starts.at(-1)!.sessionId)
+    assert.deepEqual([session?.harnessId, session?.modelId], [harnessId, modelId])
+  }
 })
 
 test("a pending or abandoned relink keeps the current account and tool choice until redemption", async () => {

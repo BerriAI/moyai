@@ -5,13 +5,46 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, it, before, after, beforeEach } from "node:test"
 import Fastify from "fastify"
-import { context, SpanStatusCode, trace } from "@opentelemetry/api"
+import { context, metrics, SpanStatusCode, trace } from "@opentelemetry/api"
+import { MeterProvider, MetricReader } from "@opentelemetry/sdk-metrics"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { createRunnerApp } from "@moyai/runner"
 import { runnerBindKeys } from "./runtime/runner-bind.fixture.js"
 import { createServer as createMoyaiServer } from "./index.js"
 import { loadConfig } from "./config.js"
-import { registerHttpTelemetry, withSpan } from "./telemetry.js"
+import { observePostgresPool, registerHttpTelemetry, withSpan } from "./telemetry.js"
+
+it("observes current PostgreSQL pool utilization and acquire waiters by pool", async t => {
+  const reader = new class extends MetricReader {
+    protected async onForceFlush() {}
+    protected async onShutdown() {}
+  }()
+  const provider = new MeterProvider({ readers: [reader] })
+  assert.equal(metrics.setGlobalMeterProvider(provider), true)
+  t.after(async () => {
+    metrics.disable()
+    await provider.shutdown()
+  })
+  const main = { totalCount: 10, idleCount: 0, waitingCount: 3 }
+  const stopMain = observePostgresPool(main, "main")
+  observePostgresPool({ totalCount: 5, idleCount: 2, waitingCount: 0 }, "checkpoint")
+  const collect = async (name: string) => {
+    const { resourceMetrics } = await reader.collect()
+    return resourceMetrics.scopeMetrics.flatMap(scope => scope.metrics)
+      .find(metric => metric.descriptor.name === "moyai.postgres.pool." + name)?.dataPoints
+      .map(point => ({ ...point.attributes, value: point.value }))
+  }
+  assert.deepEqual(await collect("waiting"), [{ pool: "main", value: 3 }, { pool: "checkpoint", value: 0 }])
+  assert.deepEqual(await collect("connections"), [
+    { pool: "main", state: "in_use", value: 10 }, { pool: "main", state: "idle", value: 0 },
+    { pool: "checkpoint", state: "in_use", value: 3 }, { pool: "checkpoint", state: "idle", value: 2 },
+  ])
+  main.waitingCount = 1
+  assert.deepEqual(await collect("waiting"), [{ pool: "main", value: 1 }, { pool: "checkpoint", value: 0 }])
+  stopMain()
+  Object.defineProperty(main, "waitingCount", { get: () => { throw new Error("closed pool read") } })
+  assert.deepEqual((await reader.collect()).errors, [])
+})
 
 describe("@moyai/server end-to-end OTel traces", () => {
   const exporter = new InMemorySpanExporter()

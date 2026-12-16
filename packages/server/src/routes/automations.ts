@@ -8,6 +8,7 @@ import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { SignInRequired } from "../gateway/login.js"
 import { getRequestUser } from "../auth/auth.js"
 import { withSpan } from "../telemetry.js"
+import { resolveSessionDefaults } from "../session-defaults.js"
 
 const EditableAutomationSchema = AutomationSchema.pick({
   name: true, botId: true, triggerType: true, cronExpression: true, webhookProvider: true,
@@ -152,7 +153,7 @@ export function registerAutomationRoutes(
       cronExpression: body.cronExpression ?? null,
       webhookProvider: body.webhookProvider ?? null,
       prompt: body.prompt,
-      harnessId: body.harnessId ?? "claude-code",
+      harnessId: body.harnessId ?? (await resolveSessionDefaults(store, config)).harnessId,
       blueprintId: body.blueprintId ?? "portable-default",
       maxConcurrency: body.maxConcurrency ?? 1,
       enabled: body.enabled ?? true,

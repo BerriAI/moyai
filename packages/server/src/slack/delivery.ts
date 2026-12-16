@@ -14,6 +14,7 @@ export const digestOf = (value: unknown) => createHash("sha256").update(JSON.str
 // same rule for distinguishing a rejection from an uncertain delivery.
 export async function deliverOnce(
   store: Store, box: SecretBox, key: string, payload: object, send: () => Promise<Receipt>,
+  beforeSend?: () => Promise<void>,
 ): Promise<Receipt> {
   const digest = digestOf(payload)
   let previous: Receipt | undefined
@@ -26,6 +27,14 @@ export async function deliverOnce(
     return raw
   })
   if (previous) return previous
+  // The claim can wait on another worker. Recheck authority after that wait.
+  // No request reached Slack if this check failed, so a retry is safe.
+  try {
+    await beforeSend?.()
+  } catch (error) {
+    await store.updateGatewayGrant(key, async () => null)
+    throw error
+  }
   const receipt = await send().catch(async error => {
     // A rejected request is safe to retry. Timeouts and server failures are ambiguous.
     if ((error instanceof WorkspaceError && error.statusCode === 403) ||

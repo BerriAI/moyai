@@ -325,6 +325,7 @@ export class OpenSandboxProvider implements SandboxProvider {
         ...(this.config.otelEndpoint
           ? {
               OTEL_EXPORTER_OTLP_ENDPOINT: this.config.otelEndpoint,
+              OTEL_METRICS_EXPORTER: "none",
               OTEL_SERVICE_NAME: "moyai-runner",
             }
           : {}),

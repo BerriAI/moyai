@@ -14,6 +14,7 @@ import {
   RunnerTurnRequestSchema,
   RUNNER_SCOPED_TURN_CONTENT_TYPE,
   RUNNER_RESET_TTL_MS,
+  RUNNER_TURN_INTERRUPTED_HEADER,
   RUNNER_TURN_SCOPE_HEADER,
   SessionGitBinding,
   type RunnerStreamEvent,
@@ -145,7 +146,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   registerSteering(app, () => steering)
   let turnAdmissionScope = randomUUID()
   let restorePending = false
-  const started = new Set<string>()
+  const admissions = new Map<string, "started" | "interrupted">()
   const decisions = new Map<string, boolean>()
   const sandboxShutdown = new Error("Sandbox runner is shutting down")
 
@@ -290,7 +291,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       steering = undefined
       restorePending = false
       await rm(restoreMarker, { force: true })
-      started.clear()
+      admissions.clear()
       decisions.clear()
       await mkdir(workspaceDir, { recursive: true })
       const entries = await readdir(workspaceDir)
@@ -375,8 +376,12 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
   app.post("/turns/:runId/interrupt", async (request, reply) => {
     const { runId } = request.params as { runId: string }
-    started.add(runId)
+    if (!admissions.has(runId)) admissions.set(runId, "interrupted")
     const interrupted = activity.interruptRun(runId)
+    if (!interrupted && turn?.runId === runId) {
+      const result = turn.completedResult()
+      if (result !== undefined) return reply.send({ ok: false, result, nativeSessionId: turn.nativeSessionId() })
+    }
     return reply.send({ ok: interrupted })
   })
 
@@ -424,7 +429,11 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       turn.attach(reply.raw, 0)
       return reply.hijack()
     }
-    if (started.has(parsed.runId) || !activity.getActivity().canRelease) {
+    const admission = admissions.get(parsed.runId)
+    if (admission === "interrupted") {
+      return reply.header(RUNNER_TURN_INTERRUPTED_HEADER, "true").status(409).send({ error: "Turn interrupted before admission" })
+    }
+    if (admission || !activity.getActivity().canRelease) {
       throw new StaleWriterError("Turn already started or workspace busy")
     }
     if (isRestorePending() && !parsed.restoreUrl) {
@@ -441,7 +450,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
     // Claim the workspace before the first await, including checkpoint restore.
     const controller = activity.startRun(parsed.runId)
-    started.add(parsed.runId)
+    admissions.set(parsed.runId, "started")
     decisions.clear()
     const stream = new TurnStream(parsed.runId, parsed.sessionId, parsed.writerEpoch)
     const input = new TurnSteering({
@@ -552,12 +561,15 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
         await computer?.end().catch(() => {
           stream.emit({ type: "status", message: "Could not finish the screen recording." }, secrets)
         })
-        activity.finishRun(parsed.runId)
         if (controller.signal.aborted) {
           terminal = { type: "interrupted", ...(controller.signal.reason === sandboxShutdown ? { reason: "sandbox_shutdown" } : {}) }
         }
-        stream.emit(terminal ?? { type: "error", message: "Adapter exited without a result" }, secrets)
-        stream.finish()
+        try {
+          stream.emit(terminal ?? { type: "error", message: "Adapter exited without a result" }, secrets)
+          stream.finish()
+        } finally {
+          activity.finishRun(parsed.runId)
+        }
       })
   })
 

@@ -215,6 +215,24 @@ createInterface({ input: process.stdin }).on("line", line => {
     }
   })
 
+  it("keeps tracked files in a repository beneath a dotenv-named workspace directory", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-env-ancestor-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    const repo = join(src, ".env.local", "repo")
+    const restored = join(root, "restored")
+    await mkdir(repo, { recursive: true })
+    execFileSync("git", ["init", "--quiet", repo])
+    await writeFile(join(repo, "github-credentials.ts"), "tracked")
+    await writeFile(join(repo, ".env.test"), "excluded")
+    execFileSync("git", ["-C", repo, "add", "-f", "--", "github-credentials.ts", ".env.test"])
+
+    await extractWorkspaceBundle(restored, await createWorkspaceBundle(src))
+
+    assert.equal(await readFile(join(restored, ".env.local", "repo", "github-credentials.ts"), "utf8"), "tracked")
+    await assert.rejects(access(join(restored, ".env.local", "repo", ".env.test")), { code: "ENOENT" })
+  })
+
   it("keeps the Git markers found before an unreadable directory", { skip: process.getuid?.() === 0 }, async t => {
     const root = await mkdtemp(join(tmpdir(), "moyai-find-partial-"))
     const src = join(root, "source")

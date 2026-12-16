@@ -1,3 +1,5 @@
+import type { SessionDefaults } from "./v2-api"
+
 const NON_CHAT_MODEL = /(?:^|\/)(?:tts-|whisper|text-embedding|dall-e|gpt-image|gpt-audio|gpt-realtime|gpt-live|gpt-transcribe|omni-moderation|ft:|sora-|container$)/i
 const SPECIALIZED_MODEL = /(?:^|[-/.])(healthcare|law)(?:$|[-/.])/i
 
@@ -48,4 +50,39 @@ export function modelForHarness<T extends { id: string }>(models: readonly T[], 
   if (harness === "claude-code") return models.find(m => /claude|fable|opus|sonnet/i.test(m.id))?.id
   if (harness === "codex") return models.find(m => /sol|astra|gpt-|codex/i.test(m.id))?.id
   return undefined
+}
+
+export function selectDraftDefaults(
+  models: readonly { id: string }[], defaults: SessionDefaults, choice?: Partial<SessionDefaults>,
+): SessionDefaults {
+  const harnessId = choice?.harnessId ?? defaults.harnessId
+  const modelId = choice?.modelId ?? (harnessId === defaults.harnessId ? defaults.modelId : undefined)
+  const fallback = harnessId === "claude-code" || harnessId === "codex"
+    ? modelForHarness(models, harnessId)
+    : models[0]?.id
+  return {
+    harnessId,
+    modelId: choice?.modelId ?? (modelId && models.some(model => model.id === modelId) ? modelId : fallback ?? ""),
+  }
+}
+
+export function draftSessionOptions(
+  models: readonly { id: string }[], selectedModel: string, draftChoice: Partial<SessionDefaults> | undefined,
+  defaults: SessionDefaults | undefined, signedIn: boolean, modelError: string,
+) {
+  const modelId = draftChoice?.modelId ?? (defaults ? selectedModel : undefined)
+  if ((modelId || (signedIn && defaults)) && !models.some(model => model.id === modelId)) {
+    throw new Error(modelError || (models.length ? "Select an available model." : "Waiting for your LiteLLM models."))
+  }
+  return {
+    harnessId: draftChoice?.harnessId ?? defaults?.harnessId,
+    modelId: modelId || undefined,
+  }
+}
+
+export function selectDraftHarness(
+  models: readonly { id: string }[], harnessId: string, previous?: Partial<SessionDefaults>,
+): Partial<SessionDefaults> {
+  const modelId = modelForHarness(models, harnessId) ?? previous?.modelId
+  return modelId ? { harnessId, modelId } : { harnessId }
 }

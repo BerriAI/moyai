@@ -107,10 +107,9 @@ async function trackedWorkspacePaths(workspaceDir: string): Promise<Buffer> {
     for (const file of files) {
       const parts = file.split("/")
       if (parts.some(part => !part || part === "." || part === ".." || part === ".git")) continue
+      if (parts.some((part, i) => part.startsWith(".env.") && (part !== ".env.example" || i !== parts.length - 1))) continue
       const path = join(cwd, file)
       const target = relative(root, path)
-      const targetParts = target.split("/")
-      if (targetParts.some((part, i) => part.startsWith(".env.") && (part !== ".env.example" || i !== targetParts.length - 1))) continue
       if (hardExcludeMatchers.some(pattern => pattern.test(target))) continue
       const bytes = Buffer.from(path, "latin1")
       try {

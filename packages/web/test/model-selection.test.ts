@@ -1,6 +1,85 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { modelForHarness, sortModels } from "../src/modelSelection.js"
+import { draftSessionOptions, modelForHarness, selectDraftDefaults, selectDraftHarness, sortModels } from "../src/modelSelection.js"
+
+test("submits a selected model without a harness when the harness request is unavailable", () => {
+  const modelId = "openai/gpt-5.5"
+  const models = [{ id: modelId }]
+  assert.deepEqual(draftSessionOptions(models, modelId, { modelId }, undefined, true, "Harness request failed"), {
+    harnessId: undefined, modelId,
+  })
+  const defaults = { harnessId: "codex", modelId }
+  assert.deepEqual(draftSessionOptions(models, modelId, undefined, defaults, true, ""), defaults)
+  assert.deepEqual(draftSessionOptions(models, modelId, { harnessId: "hermes" }, defaults, true, ""), {
+    harnessId: "hermes", modelId,
+  })
+})
+
+test("can omit both selections without fetched defaults but rejects unavailable catalog selections", () => {
+  const modelId = "openai/gpt-5.5"
+  const defaults = { harnessId: "codex", modelId }
+  assert.deepEqual(draftSessionOptions([], "", undefined, undefined, true, ""), { harnessId: undefined, modelId: undefined })
+  assert.throws(() => draftSessionOptions([], "", undefined, defaults, true, "Catalog failed"), /Catalog failed/)
+  assert.throws(() => draftSessionOptions([], modelId, { modelId }, undefined, true, ""), /Waiting for your LiteLLM models/)
+})
+
+test("does not submit the implicit catalog model before server defaults load", () => {
+  const selectedModel = "anthropic/claude-fable-5"
+  assert.deepEqual(draftSessionOptions([{ id: selectedModel }], selectedModel, undefined, undefined, true, ""), {
+    harnessId: undefined, modelId: undefined,
+  })
+})
+
+test("keeps the picked model on a harness switch without a compatible model", () => {
+  const modelId = "openai/gpt-5.5"
+  const claude = "anthropic/claude-fable-5"
+  const models = [{ id: claude }, { id: modelId }]
+  for (const harnessId of ["hermes", "custom"]) {
+    assert.deepEqual(selectDraftHarness(models, harnessId, { modelId }), { harnessId, modelId })
+    assert.deepEqual(selectDraftHarness(models, harnessId), { harnessId })
+  }
+  assert.deepEqual(selectDraftHarness(models, "claude-code", { modelId }), { harnessId: "claude-code", modelId: claude })
+  assert.deepEqual(selectDraftHarness([], "claude-code", { modelId }), { harnessId: "claude-code", modelId })
+})
+
+test("prefers the configured pair when the model is available", () => {
+  const defaults = { harnessId: "codex", modelId: "openai/gpt-5.4" }
+  assert.deepEqual(selectDraftDefaults([{ id: "anthropic/claude-fable-5" }, { id: "openai/gpt-5.4" }], defaults), defaults)
+})
+
+test("falls back to an available model for the configured harness", () => {
+  const defaults = { harnessId: "codex", modelId: "openai/gpt-5.4" }
+  assert.deepEqual(selectDraftDefaults([{ id: "anthropic/claude-fable-5" }, { id: "openai/gpt-5.5" }], defaults), {
+    harnessId: "codex", modelId: "openai/gpt-5.5",
+  })
+})
+
+test("does not invent a model when the catalog is empty or has no match", () => {
+  const defaults = { harnessId: "codex", modelId: "openai/gpt-5.4" }
+  for (const models of [[], [{ id: "anthropic/claude-fable-5" }]]) {
+    assert.deepEqual(selectDraftDefaults(models, defaults), { harnessId: "codex", modelId: "" })
+  }
+})
+
+test("falls back to the first available model for Hermes and custom harnesses", () => {
+  const models = [{ id: "openai/gpt-5.4" }, { id: "anthropic/claude-fable-5" }]
+  for (const harnessId of ["hermes", "custom"]) {
+    const defaults = { harnessId, modelId: "unavailable" }
+    assert.deepEqual(selectDraftDefaults(models, defaults), { harnessId, modelId: models[0].id })
+    assert.deepEqual(selectDraftDefaults([], defaults), { harnessId, modelId: "" })
+  }
+})
+
+test("keeps a model picked before defaults load without pinning the placeholder harness", () => {
+  const modelId = "openai/gpt-5.5"
+  const models = [{ id: modelId }, { id: "anthropic/claude-fable-5" }]
+  assert.deepEqual(selectDraftDefaults(models, { harnessId: "codex", modelId: "openai/gpt-5.4" }, { modelId }), {
+    harnessId: "codex", modelId,
+  })
+  assert.deepEqual(selectDraftDefaults(models, { harnessId: "codex", modelId }, { harnessId: "claude-code" }), {
+    harnessId: "claude-code", modelId: "anthropic/claude-fable-5",
+  })
+})
 
 test("ranks direct first-party Claude models ahead of Bedrock regional variants", () => {
   const models = [
