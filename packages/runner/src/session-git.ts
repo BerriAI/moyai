@@ -196,8 +196,11 @@ async function fileDiff(cwd: string, file: string, signal: AbortSignal): Promise
       throw error
     }
   }
+  // An unborn HEAD (no commits yet) still has stageable changes; diff those against the empty tree.
+  const base = await read(["rev-parse", "--quiet", "--verify", "HEAD"]).then(() => "HEAD", () => undefined)
+    ?? (await read(["hash-object", "-t", "tree", "/dev/null"])).toString("latin1").trim()
   // Repo-local Git config stays untrusted: no external diff drivers, textconv or rename detection.
-  const tracked = await read(["diff", ...PATCH_DIFF_FLAGS, "HEAD", "--", `:(literal)${file}`])
+  const tracked = await read(["diff", ...PATCH_DIFF_FLAGS, base, "--", `:(literal)${file}`])
   if (tracked.length) return tracked
   // `git diff HEAD` skips untracked files; render exactly that entry against /dev/null.
   const untracked = await read(["ls-files", "--others", "--exclude-standard", "-z", "--", `:(literal)${file}`])

@@ -232,3 +232,30 @@ it("downloads a session file patch byte-exact past the 8 KiB transcript preview,
   assert.equal(oversize.statusCode, 413, oversize.body)
   assert.match((oversize.json() as { error: string }).error, /1 MiB/)
 })
+
+it("downloads a staged file patch from a checkout that has no commits yet", async t => {
+  const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-git-unborn-"))
+  const app = createRunnerApp({ workspaceDir })
+  t.after(async () => {
+    await app.close()
+    await rm(workspaceDir, { recursive: true, force: true })
+  })
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" }
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: workspaceDir, stdio: "pipe", env })
+  git("init", "-b", "main")
+  git("remote", "add", "origin", "https://github.com/example/project.git")
+  await writeFile(join(workspaceDir, "staged.txt"), "first file\n")
+  git("add", "staged.txt")
+  const emptyTree = git("hash-object", "-t", "tree", "/dev/null").toString().trim()
+  const expected = git("diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", emptyTree, "--", "staged.txt")
+  assert.ok(expected.byteLength)
+  const bind = await app.inject({ method: "POST", url: "/checkpoint", payload: {
+    sessionId: "session", writerEpoch: 1, uploadUrl: "http://127.0.0.1:1/checkpoint",
+  } })
+  assert.notEqual(bind.statusCode, 200)
+  const response = await app.inject("/git/patch?" + new URLSearchParams({
+    sessionId: "session", writerEpoch: "1", path: ".", file: "staged.txt",
+  }))
+  assert.equal(response.statusCode, 200, response.body)
+  assert.deepEqual(Buffer.from((response.json() as { patch: string }).patch, "base64"), expected)
+})
