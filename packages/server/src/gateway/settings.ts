@@ -136,7 +136,7 @@ export class GatewaySettings {
     }
   }
 
-  request(connection: Connection, path: string, init: RequestInit): Promise<Response> {
+  request(connection: Connection, path: string, init: RequestInit, onUpstreamRequest?: () => void): Promise<Response> {
     if (!connection.token) throw new AccountError("No service account token is configured for the AI gateway.", 503)
     const headers = new Headers(init.headers)
     headers.set("authorization", `Bearer ${connection.token}`)
@@ -146,6 +146,7 @@ export class GatewaySettings {
     } catch {
       throw new AccountError("The AI gateway URL is not valid.", 503)
     }
+    onUpstreamRequest?.()
     return fetch(target, { ...init, headers, redirect: "error" })
   }
 

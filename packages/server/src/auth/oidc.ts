@@ -654,7 +654,7 @@ export class OidcLogin implements DelegatedGatewayLogin {
     return { user, revision }
   }
 
-  async request(userId: string, path: string, init: RequestInit = {}, revision?: string) {
+  async request(userId: string, path: string, init: RequestInit = {}, revision?: string, onUpstreamRequest?: () => void) {
     if (!this.gatewayRoot) {
       throw new Error("LiteLLM gateway forwarding is not configured")
     }
@@ -662,6 +662,7 @@ export class OidcLogin implements DelegatedGatewayLogin {
     if (!grant.tokens) throw new SignInRequired("Sign in with your organization identity provider again.")
     const headers = new Headers(init.headers)
     headers.set("authorization", `Bearer ${grant.tokens.bearerToken}`)
+    onUpstreamRequest?.()
     return fetch(this.gatewayRoot + path, { ...init, headers, redirect: "error" })
   }
 
