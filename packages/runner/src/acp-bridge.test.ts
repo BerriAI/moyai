@@ -7,6 +7,7 @@ import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import { after, before, describe, it, test } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
+import { strToU8, zipSync } from "fflate"
 import type { ToolCallUpdate } from "@agentclientprotocol/sdk/unstable"
 import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
@@ -16,6 +17,7 @@ import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
 import { GitHubCredentialLease } from "./github-credentials.js"
 import { createRunnerApp } from "./index.js"
 import { withRedactedSecrets } from "./telemetry.js"
+import { createWorkspaceBundle } from "./workspace.js"
 
 const adapter = `#!${process.execPath}
 const fs = require("node:fs")
@@ -1690,6 +1692,58 @@ describe("ACP process reuse", () => {
       await assert.rejects(readFile(join(workspaceDir, "background")), { code: "ENOENT" })
     }
   })
+  it("initializes after checkpoint extraction while skills load, then resumes on that adapter", async t => {
+    const source = await mkdtemp(join(root, "checkpoint-"))
+    const workspaceDir = await mkdtemp(join(root, "restore-"))
+    await mkdir(join(source, "repositories", "example", "project"), { recursive: true })
+    execFileSync("git", ["init", "--quiet", join(source, "repositories", "example", "project")])
+    await writeFile(join(source, "checkpoint.txt"), "restored")
+    const snapshot = join(root, "resume-checkpoint.tar.gz")
+    await createWorkspaceBundle(source, [], async bundle => writeFile(snapshot, await readFile(bundle.path)))
+    const offset = (await messages()).length
+    let initializedDuringSkills: number | undefined
+    const skill = Buffer.from(zipSync({ "SKILL.md": strToU8("Use the restored workspace.") }))
+    const relay = createServer(async (_request, reply) => {
+      for (let i = 0; i < 50; i++) {
+        const initialized = (await messages()).slice(offset).find(line => line.method === "initialize")
+        if (initialized) {
+          initializedDuringSkills = initialized.pid
+          break
+        }
+        await delay(20)
+      }
+      reply.writeHead(200, { "content-type": "application/zip" }).end(skill)
+    })
+    await new Promise<void>(resolve => relay.listen(0, "127.0.0.1", resolve))
+    t.after(() => { relay.closeAllConnections(); relay.close() })
+    const server = `http://127.0.0.1:${(relay.address() as { port: number }).port}`
+    const oldServer = process.env.MOYAI_INTERNAL_URL
+    const oldPrewarm = process.env.MOYAI_ACP_PREWARM
+    process.env.MOYAI_INTERNAL_URL = server
+    process.env.MOYAI_ACP_PREWARM = "true"
+    t.after(() => {
+      if (oldServer === undefined) delete process.env.MOYAI_INTERNAL_URL
+      else process.env.MOYAI_INTERNAL_URL = oldServer
+      if (oldPrewarm === undefined) delete process.env.MOYAI_ACP_PREWARM
+      else process.env.MOYAI_ACP_PREWARM = oldPrewarm
+    })
+    const app = createRunnerApp({ workspaceDir })
+    t.after(() => app.close())
+    const nativeSessionId = "restored-native"
+    const response = await app.inject({ method: "POST", url: "/turns", payload: {
+      ...request(), nativeSessionId, restoreUrl: `file://${snapshot}`,
+      gatewayBaseUrl: server + "/api/internal/gateway/v1",
+      skills: { token: "<SKILL_TOKEN>", selected: [{ name: "handoff", id: "one", version: "1", updatedAt: null }] },
+    } })
+    assert.match(response.body, /"type":"complete"/)
+    assert.equal(await readFile(join(workspaceDir, "checkpoint.txt"), "utf8"), "restored")
+    assert.ok(initializedDuringSkills, "initialize must overlap skills loading")
+    const setup = (await messages()).slice(offset).filter(line => line.method === "session/resume" || line.method === "session/new")
+    assert.deepEqual(setup.map(line => [line.pid, line.method, line.nativeId, line.processCwd]), [
+      [initializedDuringSkills, "session/resume", nativeSessionId, join(workspaceDir, "repositories", "example", "project")],
+    ])
+  })
+
   it("skips redundant set_model probe on fresh claude-code sessions and streams incremental tool_call_update progress", async (t) => {
     const bridge = new AcpBridge({ toolUpdateIntervalMs: 0 })
     t.after(() => bridge.close())
