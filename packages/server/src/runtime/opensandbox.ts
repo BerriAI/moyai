@@ -387,10 +387,10 @@ export class OpenSandboxProvider implements SandboxProvider {
 
   private async creationSpec(blueprint: Blueprint) {
     const origins = await (this.checkpointOrigins ??= allowedCheckpointOrigins(this.config))
-    const useFastSandbox = blueprint.runtimeProfile === "fast-sandbox"
-    const image = (useFastSandbox && this.config.fastSandboxImage)
-      ? this.config.fastSandboxImage
-      : this.config.sandboxImage || blueprint.imageRef
+    const useFastSandbox = blueprint.runtimeProfile === "fast-sandbox" || blueprint.dockerEnabled
+    const image = useFastSandbox
+      ? (this.config.fastSandboxImage || blueprint.imageRef)
+      : (this.config.sandboxImage || blueprint.imageRef)
     const entrypoint = blueprint.dockerEnabled
       ? ["/usr/local/bin/moyai-runner-entrypoint.sh", "node", "/app/packages/runner/dist/index.js"]
       : ["node", "/app/packages/runner/dist/index.js"]

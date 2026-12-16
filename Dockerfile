@@ -113,6 +113,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       docker.io docker-compose sudo iptables iproute2 uidmap && \
+    usermod -aG docker node && \
     echo "node ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/moyai-runner && \
     chmod 0440 /etc/sudoers.d/moyai-runner
 COPY --chmod=0755 packages/runner/bin/moyai-runner-entrypoint.sh /usr/local/bin/moyai-runner-entrypoint.sh

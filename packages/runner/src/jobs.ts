@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process"
-import { existsSync, lstatSync, openSync, closeSync, appendFileSync, readFileSync, readdirSync } from "node:fs"
+import { existsSync, lstatSync, openSync, closeSync, appendFileSync, readFileSync, readdirSync, realpathSync } from "node:fs"
 import { mkdir, writeFile } from "node:fs/promises"
 import { join, resolve, sep } from "node:path"
 import type { ManagedJob } from "@moyai/shared"
@@ -125,11 +125,17 @@ export class JobManager {
   }
 
   private safeCwd(requested?: string): string {
-    const root = resolve(this.workspaceDir)
-    if (!requested) return root
+    const root = realpathSync(resolve(this.workspaceDir))
+    if (!requested || requested === "." || requested === root) return root
     const candidate = resolve(root, requested)
-    if (candidate !== root && !candidate.startsWith(root + sep)) return root
-    return existsSync(candidate) && lstatSync(candidate).isDirectory() ? candidate : root
+    if (!candidate.startsWith(root + sep)) return root
+    try {
+      const resolved = realpathSync(candidate)
+      if (resolved !== root && !resolved.startsWith(root + sep)) return root
+      return lstatSync(resolved).isDirectory() ? resolved : root
+    } catch {
+      return root
+    }
   }
 
   private view(job: RuntimeJob): ManagedJob {

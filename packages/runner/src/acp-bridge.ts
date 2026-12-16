@@ -1110,7 +1110,7 @@ export class AcpBridge {
     const key = JSON.stringify([workspaceRoot, req.sessionId, req.writerEpoch,
       req.attribution["x-moyai-user-id"], req.attribution["x-moyai-team-id"]])
     const cached = this.processes.get(key)
-    if (cached?.command === req.harness.command || await isCommandAvailable(req.harness.command)) {
+    if (cached?.command === req.harness.command || await isCommandAvailable(req.harness.command, req.harness.args, req.harness.scope, req.env?.PATH)) {
       const cwd = await repositoryCwd(workspaceRoot)
       if (REUSABLE_HARNESS_COMMANDS.has(req.harness.command)) {
         await this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, addSecret)
@@ -1988,10 +1988,18 @@ export class AcpBridge {
   }
 }
 
-async function isCommandAvailable(cmd: string): Promise<boolean> {
-  const invocation = harnessInvocation(cmd)
+async function isCommandAvailable(cmd: string, args: string[] = [], scope?: string, extraPath?: string): Promise<boolean> {
+  const invocation = harnessInvocation(cmd, args, scope)
   if (!invocation) return false
-  const pathDirs = (process.env.PATH ?? "").split(delimiter).filter(Boolean)
+  if (invocation.executable.includes("/")) {
+    try {
+      await access(invocation.executable, constants.X_OK)
+      return true
+    } catch {
+      return false
+    }
+  }
+  const pathDirs = [...(extraPath ?? "").split(delimiter), ...(process.env.PATH ?? "").split(delimiter)].filter(Boolean)
   for (const dir of pathDirs) {
     try {
       await access(join(dir, invocation.executable), constants.X_OK)

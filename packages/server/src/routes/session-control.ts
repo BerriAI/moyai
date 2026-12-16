@@ -20,7 +20,7 @@ export interface SessionControlGrant {
 export function issueSessionControlToken(
   secret: string,
   session: Pick<Session, "id" | "userId" | "teamId">,
-  ttlMs = 3_600_000,
+  ttlMs = 24 * 3_600_000,
 ): string {
   const box = new SecretBox(secret)
   return box.seal(PURPOSE, {
@@ -318,7 +318,7 @@ export function registerSessionControlRoutes(
     if (!target) return reply.status(404).send({ error: "No such child session beneath this one." })
     const sub = await listDescendants(target.id, ctx.caller.userId)
     for (const item of [...sub.reverse(), target]) {
-      if (item.sandboxId) await sandboxes.release(item.sandboxId).catch(() => {})
+      if (item.sandboxId) await sandboxes.release(item.sandboxId, item.sandboxEndpoint ?? undefined, item.id).catch(() => {})
       await store.deleteSession(item.id)
     }
     return { ok: true, deleted: sub.length + 1 }

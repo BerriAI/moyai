@@ -96,10 +96,9 @@ export function registerProxyApiAuthentication(
     if (["GET", "HEAD"].includes(request.method) && ["/api/health", "/api/auth/config"].includes(path)) return
     // These relay handlers authenticate a signature bound to the key, method, and expiry.
     if (path.startsWith("/api/internal/checkpoints/")) return
-    // Slack relays check the current run grant, including during input staging.
-    if (request.method === "POST" && [
-      "/api/internal/slack", "/api/internal/slack/download", "/api/internal/slack/upload", "/api/internal/slack/attachments",
-    ].includes(path)) return
+    // Slack relays and sandbox session-control endpoints authenticate signed per-turn/session tokens.
+    if (path === "/api/internal/slack" || path.startsWith("/api/internal/slack/")) return
+    if (path.startsWith("/api/internal/session-control/")) return
     // The delegation MCP server authenticates a single active bot turn.
     if (path === "/api/internal/delegation/:runId") return
     // Model and MCP relays authenticate a run capability separately from browser sessions.

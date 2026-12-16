@@ -51,9 +51,20 @@ const flag = (name, takesValue = true) => {
   return takesValue ? val : true
 }
 
+const readControlToken = () => {
+  const tokenFile = process.env.MOYAI_CONTROL_TOKEN_FILE
+  if (tokenFile) {
+    try {
+      const fresh = fs.readFileSync(tokenFile, "utf8").trim()
+      if (fresh) return fresh
+    } catch {}
+  }
+  return process.env.MOYAI_CONTROL_TOKEN
+}
+
 const serverCall = async (method, route, body) => {
   const base = process.env.MOYAI_CONTROL_URL
-  const token = process.env.MOYAI_CONTROL_TOKEN
+  const token = readControlToken()
   if (!base || !token) fail("session control API is not configured in this sandbox")
   const res = await fetch(\`\${base}\${route}\`, {
     method,
@@ -72,7 +83,7 @@ const serverCall = async (method, route, body) => {
 
 const slackBase = () => {
   const base = process.env.MOYAI_CONTROL_URL
-  const token = process.env.MOYAI_CONTROL_TOKEN
+  const token = readControlToken()
   if (!base || !token) fail("session control API is not configured in this sandbox")
   return { url: base.replace(/\\/session-control\\/?$/, "/slack"), token }
 }

@@ -1432,7 +1432,7 @@ export class SessionOrchestrator {
     const sessionControlToken = issueSessionControlToken(this.config.sessionSecret, session)
     secrets.push(sessionControlToken)
     const sessionControl = {
-      url: controlBase,
+      url: `${controlBase}/api/internal/session-control`,
       token: sessionControlToken,
       turnSource: (session.createdBy === "agent" ? "delegated" : "developer") as "developer" | "delegated",
     }
@@ -2192,7 +2192,7 @@ export class SessionOrchestrator {
         return { checkpointKey: session.latestCheckpointKey ?? "" }
       }
 
-      const harness = this.getHarness(session.harnessId)
+      const harness = (await resolveHarnessProfile(this.store, session.userId, session.harnessId)) ?? this.getHarness(session.harnessId)
       const checkpointKey = `checkpoints/${session.id}/epoch-${session.writerEpoch}-${Date.now()}.tar.gz`
       const uploadUrl = await this.storage.getUploadUrl(checkpointKey)
       const started = Date.now()
@@ -2352,20 +2352,22 @@ export class SessionOrchestrator {
     if (["allocating", "running", "waiting_approval", "checkpointing"].includes(source.status)) {
       throw new SessionBusy()
     }
+    const targetHarness = (await resolveHarnessProfile(this.store, params.userId, params.harnessId)) ?? this.getHarness(params.harnessId)
+    const sourceHarness = (await resolveHarnessProfile(this.store, source.userId, source.harnessId)) ?? this.harnesses.get(source.harnessId)
     const account = await this.gateway.login?.account(params.userId)
     const linked = this.newSession({
       userId: params.userId,
       teamId: account ? account.user.teamId : source.teamId,
-      title: formatSwitchedSessionTitle(source.title, params.harnessId, [...this.harnesses.keys(), source.harnessId]),
+      title: formatSwitchedSessionTitle(source.title, params.harnessId, [...this.harnesses.keys(), source.harnessId, targetHarness.id]),
       harnessId: params.harnessId,
       blueprintId: params.blueprintId ?? source.blueprintId,
       modelId: params.modelId ?? source.modelId,
       folderId: source.folderId,
       linkedFromSessionId: source.id,
-    })
+    }, targetHarness)
 
-    const sourceHarnessName = this.harnesses.get(source.harnessId)?.name ?? source.harnessId
-    const targetHarnessName = this.harnesses.get(params.harnessId)?.name ?? params.harnessId
+    const sourceHarnessName = sourceHarness?.name ?? source.harnessId
+    const targetHarnessName = targetHarness.name ?? params.harnessId
     const publish = async (store: Store, current: Session, checkpointKey: string | null) => {
       await store.createSession(linked)
       if (checkpointKey) {

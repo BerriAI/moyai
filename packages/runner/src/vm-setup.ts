@@ -2,11 +2,12 @@ import { createHash } from "node:crypto"
 import { spawn } from "node:child_process"
 import { existsSync, lstatSync } from "node:fs"
 import { chmod, mkdir, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
 import { dirname, join, resolve, sep } from "node:path"
 import type { HarnessFlavor, RunnerStreamEvent, RunnerTurnRequest } from "@moyai/shared"
 import { MOYAI_CLI_SCRIPT } from "./moyai-cli.js"
 
-const SETUP_RUNNER = `trap 'code=$?; echo "line $LINENO failed with code $code: $BASH_COMMAND" >&2' ERR; source "$1"`
+const SETUP_TRAP = `trap 'code=$?; echo "line $((LINENO-1)) failed with code $code: $BASH_COMMAND" >&2' ERR`
 
 const BASE_INSTRUCTIONS = `# Moyai Sandbox Session
 
@@ -63,7 +64,7 @@ async function ensureSymlink(target: string, linkPath: string): Promise<void> {
 }
 
 async function runFailFastScript(
-  scriptPath: string,
+  scriptContent: string,
   cwd: string,
   env: Record<string, string>,
   signal: AbortSignal,
@@ -73,11 +74,13 @@ async function runFailFastScript(
       reject(signal.reason)
       return
     }
-    const child = spawn("bash", ["-Eeo", "pipefail", "-c", SETUP_RUNNER, "setup", scriptPath], {
+    const child = spawn("bash", ["-Eeo", "pipefail", "-s"], {
       cwd,
       env,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["pipe", "pipe", "pipe"],
     })
+    child.stdin.on("error", () => {})
+    child.stdin.end(`${SETUP_TRAP}\n${scriptContent}\n`, "utf8")
     let output = ""
     const append = (chunk: Buffer) => {
       output = (output + chunk.toString("utf8")).slice(-16_000)
@@ -254,6 +257,12 @@ export async function prepareVmWorkspace(
       : {}),
   }
 
+  if (req.sessionControl?.url && req.sessionControl?.token) {
+    const tokenFile = join(tmpdir(), `moyai-control-token-${sha256(req.sessionId).slice(0, 16)}`)
+    await writeFile(tokenFile, req.sessionControl.token, { encoding: "utf8", mode: 0o600 })
+    vmEnv.MOYAI_CONTROL_TOKEN_FILE = tokenFile
+  }
+
   const redactSecrets = (text: string): string => {
     const secrets = [
       req.gatewayApiKey,
@@ -281,7 +290,7 @@ export async function prepareVmWorkspace(
       const scriptPath = join(harnessDir, "install.sh")
       await writeFile(scriptPath, installScript, "utf8")
       emit({ type: "status", message: `Running install script for harness '${req.harness.name}'` })
-      const res = await runFailFastScript(scriptPath, workspaceDir, vmEnv, signal)
+      const res = await runFailFastScript(installScript, workspaceDir, vmEnv, signal)
       const safeOut = redactSecrets(res.output)
       await writeFile(join(harnessDir, "install.log"), safeOut, "utf8")
       if (res.code !== 0) {
@@ -308,7 +317,7 @@ export async function prepareVmWorkspace(
       await writeFile(scriptPath, content, "utf8")
       emit({ type: "status", message: `Running ${scope} setup script` })
       const res = await runFailFastScript(
-        scriptPath,
+        content,
         workspaceDir,
         { ...vmEnv, MOYAI_SETUP_SCOPE: scope, FACTORY_SETUP_SCOPE: scope },
         signal,

@@ -3,7 +3,7 @@ import { mkdir, rename, rm, stat } from "node:fs/promises"
 import { pipeline } from "node:stream/promises"
 import { resolve, dirname, sep } from "node:path"
 import type { IncomingMessage } from "node:http"
-import type { Duplex } from "node:stream"
+import { Transform, type Duplex } from "node:stream"
 import { fileURLToPath } from "node:url"
 import Fastify, { type FastifyInstance } from "fastify"
 import fastifyCookie from "@fastify/cookie"
@@ -251,6 +251,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
       ["application/gzip", "application/octet-stream"],
       (_req, payload, done) => done(null, payload),
     )
+    const maxLocalCheckpointBytes = config.checkpointMaxBytes ?? 1024 ** 3
     app.put<{ Params: { key: string } }>("/api/internal/checkpoints/:key", async (req, reply) => {
       if (secret && !verifyCheckpointSignature(req.params.key, req.method, req.query, secret)) {
         return reply.status(401).send({ error: "A valid, unexpired checkpoint transfer signature is required." })
@@ -261,6 +262,9 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
       try {
         const source = req.body as NodeJS.ReadableStream | Buffer
         if (Buffer.isBuffer(source)) {
+          if (source.length > maxLocalCheckpointBytes) {
+            return reply.status(413).send({ error: "Checkpoint exceeds maximum allowed size." })
+          }
           const out = createWriteStream(tmp)
           await new Promise<void>((res, rej) => {
             out.on("error", rej)
@@ -268,13 +272,27 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
             out.end(source)
           })
         } else {
-          await pipeline(source, createWriteStream(tmp))
+          let seen = 0
+          const limiter = new Transform({
+            transform(chunk, _encoding, callback) {
+              seen += chunk.length
+              if (seen > maxLocalCheckpointBytes) {
+                callback(Object.assign(new Error("Checkpoint exceeds maximum allowed size."), { statusCode: 413 }))
+                return
+              }
+              callback(null, chunk)
+            },
+          })
+          await pipeline(source, limiter, createWriteStream(tmp))
         }
         const info = await stat(tmp)
         await rename(tmp, full)
         return reply.status(200).send({ ok: true, bytes: info.size })
       } catch (error) {
         await rm(tmp, { force: true }).catch(() => {})
+        if ((error as { statusCode?: number }).statusCode === 413) {
+          return reply.status(413).send({ error: "Checkpoint exceeds maximum allowed size." })
+        }
         req.log.error({ err: error }, "Could not store checkpoint")
         return reply.status(500).send({ error: "Could not store checkpoint" })
       }
