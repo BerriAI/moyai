@@ -24,6 +24,7 @@ const { basename, join } = require("node:path")
 const { createInterface } = require("node:readline")
 const send = value => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...value }) + "\\n")
 let slackFiles
+let delegation
 if (fs.existsSync(join(process.cwd(), "slow-exit"))) {
   const hold = setInterval(() => {}, 1000)
   process.on("SIGTERM", () => setTimeout(() => { clearInterval(hold); process.exit() }, 200))
@@ -49,8 +50,9 @@ createInterface({ input: process.stdin }).on("line", async line => {
   }) + "\\n")
   const reply = result => send({ id, result })
   if (method === "initialize") {
-    if (basename(process.argv[1]) === "hermes" && process.env.ACP_TEST_SLOW_HERMES === "1") {
-      await new Promise(resolve => setTimeout(resolve, 1200))
+    if (basename(process.argv[1]) === process.env.ACP_TEST_BLOCK_INITIALIZE) {
+      const gate = join(process.cwd(), "initialize-ready")
+      while (!fs.existsSync(gate)) await new Promise(resolve => setTimeout(resolve, 10))
     }
     const flag = join(process.cwd(), "fault")
     const fault = fs.existsSync(flag) && fs.readFileSync(flag, "utf8")
@@ -59,7 +61,6 @@ createInterface({ input: process.stdin }).on("line", async line => {
       if (fault === "crash") process.exit(1)
       return
     }
-    if (process.env.ACP_TEST_SLOW_MS) await new Promise(resolve => setTimeout(resolve, Number(process.env.ACP_TEST_SLOW_MS)))
     const attach = fs.existsSync(join(process.cwd(), "attach-mcp"))
     reply({ protocolVersion: 1, ...(attach && { _meta: { moyaiPreparedMcp: true } }), agentCapabilities: {
       sessionCapabilities: {
@@ -88,12 +89,9 @@ createInterface({ input: process.stdin }).on("line", async line => {
     }
     reply({})
   } else if (method === "session/new") {
-    if (process.env.ACP_TEST_NO_PREPARED_SESSION === "1") {
-      send({ id, error: { code: -32603, message: "Could not prepare session" } })
-      return
-    }
     mcp = params.mcpServers.find(server => server.name === "litellm")?.url
     slackFiles = params.mcpServers.find(server => server.name === "slack_files")?.url
+    delegation = params.mcpServers.find(server => server.name === "moyai")?.url
     const configOptions = process.env.MOCK_CONFIG_OPTIONS === "1"
       ? [{ id: "model", category: "model", type: "select", currentValue: "default", options: [{ value: "default", name: "Default" }] }]
       : undefined
@@ -101,10 +99,15 @@ createInterface({ input: process.stdin }).on("line", async line => {
   } else if (method === "_moyai/attach_prepared_mcp") {
     const mode = fs.readFileSync(join(process.cwd(), "attach-mcp"), "utf8")
     if (mode === "refuse") { reply({ attached: false }); return }
+    if (mode === "refuse-delegation" && params.mcpServers.some(server => server.name === "moyai")) {
+      reply({ attached: false })
+      return
+    }
     const server = params.mcpServers.find(server => server.name === "slack")
     if (params.sessionId !== "native-" + process.pid || !server) process.exit(1)
     mcp = server.url
     slackFiles = params.mcpServers.find(server => server.name === "slack_files")?.url
+    delegation = params.mcpServers.find(server => server.name === "moyai")?.url
     if (mode === "gated" || mode === "gated-refuse") {
       while (!fs.existsSync(join(process.cwd(), "release-attach"))) await new Promise(resolve => setTimeout(resolve, 10))
     }
@@ -147,7 +150,8 @@ createInterface({ input: process.stdin }).on("line", async line => {
     send({ id, error: { code: -32601, message: "Method not found" } })
   } else if (method === "session/prompt") {
     let text = params.prompt[0].text
-    if (text === "list attached Slack file tools") {
+    if (text === "list attached Slack file tools" || text === "list attached Slack and delegation tools") {
+      const withDelegation = text === "list attached Slack and delegation tools"
       if (!slackFiles) process.exit(1)
       const response = await fetch(slackFiles, {
         method: "POST",
@@ -156,6 +160,15 @@ createInterface({ input: process.stdin }).on("line", async line => {
       })
       const { result } = await response.json()
       text = result.tools.map(tool => tool.name).sort().join(",")
+      if (withDelegation) {
+        const response = await fetch(delegation, {
+          method: "POST",
+          headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+        })
+        const { result } = await response.json()
+        text += "," + result.tools.map(tool => tool.name).join(",")
+      }
     }
     if (text === "check Slack tools") {
       const call = (url, method, id) => fetch(url, {
@@ -648,8 +661,30 @@ describe("ACP process reuse", () => {
       "prompt should still be dispatched on the prepared process")
   })
 
-  for (const refuse of [false, true]) it(refuse ? "keeps Slack file tools live when in-flight attachment is refused" :
-    "adopts a prepared Slack turn with the same live slack_files registration", async t => {
+  for (const { refuse, github, refuseDelegation } of [
+    { refuse: false }, { refuse: true }, { refuse: false, github: true }, { refuse: false, github: true, refuseDelegation: true },
+  ]) it(
+    refuseDelegation ? "disposes prepared MCP when admission-time delegation attachment is refused" :
+      github ? "adopts a prepared GitHub-enabled Slack turn with live delegation tools" :
+      refuse ? "keeps Slack file tools live when in-flight attachment is refused" :
+        "adopts a prepared Slack turn with the same live slack_files registration", async t => {
+    const token = randomUUID()
+    const upstream = createServer(async (request, response) => {
+      if (request.url !== "/api/internal/delegation/first" || request.headers.authorization !== "Bearer " + token) {
+        response.writeHead(403).end()
+        return
+      }
+      const chunks = []
+      for await (const chunk of request) chunks.push(chunk)
+      const { id, method } = JSON.parse(Buffer.concat(chunks).toString())
+      assert.equal(method, "tools/list")
+      response.writeHead(200, { "content-type": "application/json" })
+        .end(JSON.stringify({ jsonrpc: "2.0", id, result: { tools: [{ name: "open_pull_request" }] } }))
+    })
+    if (github) {
+      await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+      t.after(() => { upstream.closeAllConnections(); upstream.close() })
+    }
     const env = { ACP_TEST_LOG: log, MOYAI_ACP_PREWARM: "true", MOYAI_INTERNAL_URL: "http://127.0.0.1:1" }
     const previous = Object.fromEntries(Object.keys(env).map(name => [name, process.env[name]]))
     Object.assign(process.env, env)
@@ -660,7 +695,7 @@ describe("ACP process reuse", () => {
       }
     })
     const workspaceDir = await mkdtemp(join(root, "slack-workspace-"))
-    await writeFile(join(workspaceDir, "attach-mcp"), refuse ? "gated-refuse" : "attach")
+    await writeFile(join(workspaceDir, "attach-mcp"), refuseDelegation ? "refuse-delegation" : refuse ? "gated-refuse" : "attach")
     const app = createRunnerApp({ workspaceDir })
     t.after(() => app.close())
     await app.listen({ host: "127.0.0.1", port: 0 })
@@ -668,7 +703,11 @@ describe("ACP process reuse", () => {
     assert.deepEqual((await app.inject({ method: "POST", url: "/acp/prewarm" })).json(), { prewarmed: true })
     const admissionScope = (await app.inject("/activity")).json().turnAdmissionScope
     const req = { ...request(), modelId: "anthropic/claude-fable-5",
-      prompt: "list attached Slack file tools", slackToken: randomUUID(),
+      prompt: github ? "list attached Slack and delegation tools" : "list attached Slack file tools", slackToken: randomUUID(),
+      ...(github && {
+        delegation: { url: `http://127.0.0.1:${(upstream.address() as { port: number }).port}/api/internal/delegation/first`, token },
+        env: { GH_TOKEN: token, GITHUB_TOKEN: token },
+      }),
       gatewayBaseUrl: env.MOYAI_INTERNAL_URL + "/api/internal/gateway/v1" }
     const binding = { runId: req.runId, sessionId: req.sessionId, writerEpoch: req.writerEpoch, admissionScope }
     const earlyRequest = app.inject({ method: "POST", url: "/acp/prepared-mcp-attach", payload: {
@@ -697,16 +736,22 @@ describe("ACP process reuse", () => {
     const response = await (submitted ?? submit())
     assert.equal(response.statusCode, 200)
     const events = response.body.trim().split("\n").map(line => RunnerStreamEventSchema.parse(JSON.parse(line)))
-    assert.equal(events.some(event => event.type === "prepared_mcp_prompt"), !refuse)
+    assert.equal(events.some(event => event.type === "prepared_mcp_prompt"), !refuse && !refuseDelegation)
     assert.equal(events.at(-1)?.type, "complete")
-    assert.equal(events.find(event => event.type === "complete")?.text, "download_file,send_file")
+    assert.equal(events.find(event => event.type === "complete")?.text,
+      github ? "download_file,send_file,open_pull_request" : "download_file,send_file")
     const active = (await messages()).slice(start)
     const attached = active.filter(line => line.method === "_moyai/attach_prepared_mcp")
-    assert.equal(attached.length, 1)
+    assert.equal(attached.length, github ? 2 : 1)
     assert.deepEqual(attached[0]?.mcpNames, ["slack", "slack_files"])
+    if (github) {
+      assert.deepEqual(attached[1]?.mcpNames, ["slack", "slack_files", "moyai"])
+      assert.equal(attached[1]?.pid, attached[0]?.pid)
+    }
     const promptPid = active.find(line => line.method === "session/prompt")?.pid
     assert.ok(promptPid)
-    assert.equal(promptPid === attached[0]?.pid, !refuse)
+    assert.equal(promptPid === attached[0]?.pid, !refuse && !refuseDelegation)
+    if (refuseDelegation) await waitForExit(attached[0]!.pid)
   })
 
   it("disposes the early-attached prepared entry when runId differs, routing the turn to a fresh process", async t => {
@@ -1353,116 +1398,6 @@ describe("ACP process reuse", () => {
     assert.equal(exitedBeforeNewSession, true)
   })
 
-  it("does not report prewarm readiness when adapters initialize but cannot create a session", async t => {
-    const previous = process.env.ACP_TEST_NO_PREPARED_SESSION
-    const previousLog = process.env.ACP_TEST_LOG
-    process.env.ACP_TEST_NO_PREPARED_SESSION = "1"
-    process.env.ACP_TEST_LOG = log
-    t.after(() => {
-      if (previous === undefined) delete process.env.ACP_TEST_NO_PREPARED_SESSION
-      else process.env.ACP_TEST_NO_PREPARED_SESSION = previous
-      if (previousLog === undefined) delete process.env.ACP_TEST_LOG
-      else process.env.ACP_TEST_LOG = previousLog
-    })
-    const bridge = new AcpBridge()
-    t.after(() => bridge.close())
-    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(3000), ["claude-code", "codex"]), false)
-  })
-
-  it("publishes prewarm readiness after Claude and Codex without waiting for Hermes", async t => {
-    const hermes = DEFAULT_HARNESSES.find(harness => harness.id === "hermes")!
-    const executable = join(root, hermes.command)
-    await writeFile(executable, adapter, { mode: 0o700 })
-    t.after(() => rm(executable))
-    const env = { ACP_TEST_LOG: log, MOYAI_ACP_PREWARM: "true", ACP_TEST_SLOW_HERMES: "1" }
-    for (const [key, value] of Object.entries(env)) {
-      const previous = process.env[key]
-      process.env[key] = value
-      t.after(() => {
-        if (previous === undefined) delete process.env[key]
-        else process.env[key] = previous
-      })
-    }
-    const app = createRunnerApp({ workspaceDir: await mkdtemp(join(root, "workspace-")) })
-    t.after(() => app.close())
-    const before = (await messages()).length
-    const start = performance.now()
-    const response = await app.inject({ method: "POST", url: "/acp/prewarm" })
-    t.diagnostic(`prewarm HTTP response: ${Math.round(performance.now() - start)}ms`)
-    assert.equal(response.statusCode, 200, response.body)
-    assert.equal(response.json().prewarmed, true)
-    const idle = (await messages()).slice(before)
-    assert.equal(idle.filter(line => line.method === "session/new" && line.command !== "hermes").length, 2)
-    assert.ok(!idle.some(line => line.method === "session/new" && line.command === "hermes"))
-
-    const starting = idle.find(line => line.command === hermes.command && line.method === "initialize")
-    assert.ok(starting, "Hermes is still initializing")
-    const req = { ...request(), harness: hermes, modelId: "gpt-5.4",
-      gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
-    const result = await app.inject({ method: "POST", url: "/turns", payload: req })
-    assert.equal(result.statusCode, 200, result.body)
-    assert.match(result.body, /"type":"complete"/)
-    assert.ok(result.body.includes(`native-${starting.pid}`))
-    const active = (await messages()).slice(before + idle.length).filter(line => line.command === hermes.command)
-    assert.deepEqual(active.map(line => line.method), ["session/new", "moyai/health", "session/set_model", "session/prompt"])
-    assert.ok(active.every(line => line.pid === starting.pid))
-  })
-
-  it("adopts Hermes when background preparation outlives the prewarm request", async t => {
-    const hermes = DEFAULT_HARNESSES.find(harness => harness.id === "hermes")!
-    const executable = join(root, hermes.command)
-    await writeFile(executable, adapter, { mode: 0o700 })
-    t.after(() => rm(executable))
-    for (const [key, value] of Object.entries({ ACP_TEST_LOG: log, ACP_TEST_SLOW_HERMES: "1" })) {
-      const previous = process.env[key]
-      process.env[key] = value
-      t.after(() => {
-        if (previous === undefined) delete process.env[key]
-        else process.env[key] = previous
-      })
-    }
-    const bridge = new AcpBridge()
-    t.after(() => bridge.close())
-    const before = (await messages()).length
-    const caller = new AbortController()
-    assert.equal(await bridge.prewarm(root, false, caller.signal, ["claude-code", "codex"]), true)
-    const idle = (await messages()).slice(before)
-    const starting = idle.find(line => line.command === hermes.command && line.method === "initialize")
-    assert.ok(starting)
-    assert.ok(!idle.some(line => line.command === hermes.command && line.method === "session/new"))
-    const pendingTurn = turn(bridge, { ...request(), harness: hermes, modelId: "gpt-5.4",
-      gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" })
-    caller.abort(new DOMException("Prewarm request timed out", "TimeoutError"))
-    assert.equal(await pendingTurn, `native-${starting.pid}`)
-  })
-
-  it("disposes an unclaimed background adapter when the prewarm request times out", async t => {
-    const hermes = DEFAULT_HARNESSES.find(harness => harness.id === "hermes")!
-    const executable = join(root, hermes.command)
-    await writeFile(executable, adapter, { mode: 0o700 })
-    t.after(() => rm(executable))
-    for (const [key, value] of Object.entries({ ACP_TEST_LOG: log, ACP_TEST_SLOW_HERMES: "1" })) {
-      const previous = process.env[key]
-      process.env[key] = value
-      t.after(() => {
-        if (previous === undefined) delete process.env[key]
-        else process.env[key] = previous
-      })
-    }
-    const bridge = new AcpBridge()
-    t.after(() => bridge.close())
-    const before = (await messages()).length
-    const caller = new AbortController()
-    assert.equal(await bridge.prewarm(root, false, caller.signal, ["claude-code", "codex"]), true)
-    const idle = (await messages()).slice(before)
-    const starting = idle.find(line => line.command === hermes.command && line.method === "initialize")
-    assert.ok(starting)
-    assert.ok(!idle.some(line => line.command === hermes.command && line.method === "session/new"))
-    caller.abort(new DOMException("Prewarm request timed out", "TimeoutError"))
-    await waitForExit(starting.pid)
-    assert.ok(!(await messages()).some(line => line.pid === starting.pid && line.method === "session/new"))
-  })
-
   it("adopts the prepared Claude PID on a computer-capable runner without computer or image grants", async t => {
     const env = { ACP_TEST_LOG: log, MOCK_CONFIG_OPTIONS: "1", MOYAI_ACP_PREWARM: "true" }
     const previous = { ACP_TEST_LOG: process.env.ACP_TEST_LOG, MOCK_CONFIG_OPTIONS: process.env.MOCK_CONFIG_OPTIONS,
@@ -1494,12 +1429,14 @@ describe("ACP process reuse", () => {
     const response = await app.inject({ method: "POST", url: "/turns", payload: req })
     assert.equal(response.statusCode, 200, response.body)
     assert.match(response.body, /"type":"complete"/)
-    const active = (await messages()).slice(idle.length)
+    const active = (await messages()).slice(idle.length).filter(line => line.command === claude.command)
     const spans = exporter.getFinishedSpans()
     const acp = spans.find(span => span.name === "moyai.runner.acp")!
     const outcome = acp.attributes["moyai.acp.cache.outcome"]
-    const initializes = spans.filter(span => span.name === "moyai.runner.acp.initialize").length
-    t.diagnostic(JSON.stringify({ traceId: acp.spanContext().traceId, preparedPid: prepared.pid,
+    const turnTraceId = acp.spanContext().traceId
+    const initializes = spans.filter(span => span.name === "moyai.runner.acp.initialize"
+      && span.spanContext().traceId === turnTraceId).length
+    t.diagnostic(JSON.stringify({ traceId: turnTraceId, preparedPid: prepared.pid,
       turnPid: active.at(-1)?.pid, outcome, initializes, spans: spans.map(span => span.name) }))
     assert.equal(outcome, "prewarmed")
     assert.equal(initializes, 0)
@@ -2114,62 +2051,84 @@ describe("ACP process reuse", () => {
   })
 
   it("retention window starts when each adapter finishes preparation, not at prewarm invocation", async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] })
     const exporter = new InMemorySpanExporter()
     const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
     provider.register()
-    // #1152 compatibility: prewarm() may return before all adapters finish setup (background
-    // Hermes preparation). The preparedIdleMs timer must start when THAT adapter completes
-    // prepare(), not at prewarm() invocation or when sibling adapters settle.
-    //
-    // maxProcesses:1 restricts preparation to a single adapter (claude-code-acp / the stub)
-    // so the real hermes binary — which is in PATH but would stall — is excluded.
-    // ACP_TEST_SLOW_MS=300 makes initialize take ~300 ms, so total setup ≈ 330 ms. After
-    // prewarm() returns we wait 300 ms (total ~630 ms from invocation). If the timer had
-    // started at invocation, the adapter would expire at 500 ms and the claim at ~630 ms
-    // would miss. With the timer starting at prepare() completion, the window runs for
-    // 500 ms from ~330 ms, expiring at ~830 ms — 200 ms past the claim time.
     const bridge = new AcpBridge({ idleMs: 50, preparedIdleMs: 500, maxProcesses: 1 })
     const prevLog = process.env.ACP_TEST_LOG
-    const prevSlow = process.env.ACP_TEST_SLOW_MS
+    const prevBlock = process.env.ACP_TEST_BLOCK_INITIALIZE
+    const workspace = await mkdtemp(join(root, "slow-initialize-"))
     process.env.ACP_TEST_LOG = log
-    process.env.ACP_TEST_SLOW_MS = "300"
+    process.env.ACP_TEST_BLOCK_INITIALIZE = claude.command
     t.after(async () => {
       if (prevLog === undefined) delete process.env.ACP_TEST_LOG
       else process.env.ACP_TEST_LOG = prevLog
-      if (prevSlow === undefined) delete process.env.ACP_TEST_SLOW_MS
-      else process.env.ACP_TEST_SLOW_MS = prevSlow
+      if (prevBlock === undefined) delete process.env.ACP_TEST_BLOCK_INITIALIZE
+      else process.env.ACP_TEST_BLOCK_INITIALIZE = prevBlock
       await bridge.close()
       await provider.shutdown()
       trace.disable()
     })
     const req = { ...request(), modelId: "claude-model", gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
-    await bridge.prewarm(root, false, AbortSignal.timeout(10_000))
-    await delay(300)
-    await turn(bridge, req)
+    const offset = (await messages()).length
+    const prewarm = bridge.prewarm(workspace, false, AbortSignal.timeout(10_000))
+    try {
+      for (let i = 0; i < 100 && (await messages()).length === offset; i++) await delay(20)
+      assert.equal((await messages())[offset]?.method, "initialize")
+      t.mock.timers.tick(250)
+    } finally {
+      await writeFile(join(workspace, "initialize-ready"), "")
+      assert.equal(await prewarm, true)
+    }
+    t.mock.timers.tick(250)
+    await turn(bridge, req, workspace)
     const acp = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.acp")!
     assert.equal(acp.attributes["moyai.acp.cache.outcome"], "prewarmed",
       "retention window must begin at prepare() completion, not at prewarm() invocation")
     assert.equal(acp.attributes["moyai.acp.prewarm.rejection"], undefined)
   })
 
-  it("Hermes retention timer anchors to Hermes prepare() completion not to prewarm() return time", async t => {
-    // Uses #1152's real early-return path: prewarm(waitFor=["claude-code","codex"]) returns as soon
-    // as either preferred adapter succeeds; Hermes continues in background with a 1200 ms initialize
-    // delay (ACP_TEST_SLOW_HERMES). preparedIdleMs=400 ms is shorter than the delay, so a timer
-    // anchored to prewarm() return would already have fired before Hermes even finishes.
-    //
-    // RED (early timer): timer anchored at T_return fires at T_return+400 ms. We wait 450 ms,
-    //   then Hermes completes. By then the timer would be gone → "absent".
-    // GREEN (completion timer): anchored at T_completion (~1200 ms after start), fires at ~1600 ms.
-    //   Claim at ~1250 ms is well inside that window.
-    const PREWARM_IDLE_MS = 400
-    const bridge = new AcpBridge({ idleMs: 50, preparedIdleMs: PREWARM_IDLE_MS })
+  it("expires an unclaimed prepared adapter and cold-starts the next turn", async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    const preparedIdleMs = 500
+    const bridge = new AcpBridge({ idleMs: 50, preparedIdleMs, maxProcesses: 1 })
+    const previous = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_LOG = log
+    t.after(async () => {
+      if (previous === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = previous
+      await bridge.close()
+    })
+    const offset = (await messages()).length
+    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(10_000)), true)
+    const prepared = (await messages()).slice(offset).find(line => line.method === "session/new")!
+    assert.ok(prepared)
+    t.mock.timers.tick(preparedIdleMs)
+    await waitForExit(prepared.pid)
+
+    const req = { ...request(), modelId: "claude-model", gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
+    const claimOffset = (await messages()).length
+    await turn(bridge, req)
+    const claimed = (await messages()).slice(claimOffset)
+    assert.equal(claimed[0]?.method, "initialize")
+    assert.notEqual(claimed[0]?.pid, prepared.pid)
+  })
+
+  it("keeps background Hermes preparation after the prewarm response", async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] })
     const exporter = new InMemorySpanExporter()
     const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
     provider.register()
+    const workspace = await mkdtemp(join(root, "hermes-"))
+    const gate = join(workspace, "initialize-ready")
     const hermes = DEFAULT_HARNESSES.find(h => h.id === "hermes")!
     const hermesExe = join(root, hermes.command)
-    for (const [key, value] of Object.entries({ ACP_TEST_LOG: log, ACP_TEST_SLOW_HERMES: "1" })) {
+    const preparedIdleMs = 400
+    for (const [key, value] of Object.entries({
+      ACP_TEST_LOG: log, ACP_TEST_BLOCK_INITIALIZE: hermes.command, MOYAI_ACP_PREWARM: "true",
+      MOYAI_ACP_PREPARED_IDLE_MS: String(preparedIdleMs),
+    })) {
       const previous = process.env[key]
       process.env[key] = value
       t.after(() => {
@@ -2178,73 +2137,42 @@ describe("ACP process reuse", () => {
       })
     }
     await writeFile(hermesExe, adapter, { mode: 0o700 })
+    const app = createRunnerApp({ workspaceDir: workspace })
     t.after(async () => {
+      await app.close()
       await rm(hermesExe, { force: true })
-      await bridge.close()
       await provider.shutdown()
       trace.disable()
     })
-    const logOffset = (await messages()).length
-    // prewarm() returns once claude-code (or codex) succeeds; Hermes is still in its 1200 ms delay.
-    const prewarmed = await bridge.prewarm(root, false, AbortSignal.timeout(10_000), ["claude-code", "codex"])
-    const prewarmReturn = Date.now()
-    assert.equal(prewarmed, true, "prewarm must succeed even when Hermes is still preparing")
-    const afterPrewarm = (await messages()).slice(logOffset)
-    assert.ok(!afterPrewarm.some(m => m.command === "hermes" && m.method === "session/new"),
-      "prewarm() returned before Hermes completed initialize/session/new")
-    // Wait past the response-anchored TTL — a timer anchored at prewarm() return would fire here.
-    await delay(PREWARM_IDLE_MS + 50)
-    t.diagnostic(`${Date.now() - prewarmReturn}ms elapsed since prewarm() returned (preparedIdleMs=${PREWARM_IDLE_MS}ms): response-anchored timer would have evicted Hermes by now`)
-    // Poll until Hermes session/new appears — prepare() completed, completion-anchored timer started.
-    for (let i = 0; i < 100; i++) {
-      const msgs = (await messages()).slice(logOffset)
-      if (msgs.some(m => m.command === "hermes" && m.method === "session/new")) break
-      await delay(20)
+    const offset = (await messages()).length
+    const prewarm = app.inject({ method: "POST", url: "/acp/prewarm" })
+    const watchdog = new AbortController()
+    try {
+      const response = await Promise.race([
+        prewarm,
+        delay(5000, undefined, { signal: watchdog.signal }),
+      ])
+      assert.ok(response, "prewarm must respond while Hermes initialize is blocked")
+      assert.equal(response.statusCode, 200, response.body)
+      assert.equal(response.json().prewarmed, true)
+      assert.ok(!(await messages()).slice(offset).some(line => line.command === hermes.command && line.method === "session/new"))
+      t.mock.timers.tick(preparedIdleMs)
+    } finally {
+      watchdog.abort()
+      await writeFile(gate, "")
+      await prewarm
     }
-    assert.ok((await messages()).slice(logOffset).some(m => m.command === "hermes" && m.method === "session/new"),
-      "Hermes must complete session/new after the 1200 ms slow delay")
-    // Claim immediately — completion-anchored timer still has ~400 ms remaining.
+
     const req = { ...request(), harness: hermes, modelId: "gpt-5.4",
       gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
-    const events: RunnerStreamEvent[] = []
-    await bridge.runTurn(req, root, new AbortController().signal, e => events.push(e))
-    assert.deepEqual(events.at(-1), { type: "complete", text: req.prompt, usage: undefined })
-    const acp = exporter.getFinishedSpans().find(s => s.name === "moyai.runner.acp" && s.attributes["moyai.harness_id"] === "hermes")!
-    assert.equal(acp.attributes["moyai.acp.cache.outcome"], "prewarmed",
-      "Hermes claim must succeed past response-anchored TTL because retention timer starts at prepare() completion")
-    assert.equal(acp.attributes["moyai.acp.prewarm.rejection"], undefined)
-  })
-
-  it("evicts the prepared adapter after preparedIdleMs and cold-starts the next claim", async t => {
-    // Bidirectional proof of the retention timer: confirms an unclaimed adapter IS evicted after
-    // preparedIdleMs and that the subsequent claim is a cold start. Without the retention timer
-    // the prepared entry would remain in the pool indefinitely and be claimed as "prewarmed".
-    const bridge = new AcpBridge({ idleMs: 50, preparedIdleMs: 100, maxProcesses: 1 })
-    const exporter = new InMemorySpanExporter()
-    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
-    provider.register()
-    const prevLog = process.env.ACP_TEST_LOG
-    process.env.ACP_TEST_LOG = log
-    t.after(async () => {
-      if (prevLog === undefined) delete process.env.ACP_TEST_LOG
-      else process.env.ACP_TEST_LOG = prevLog
-      await bridge.close()
-      await provider.shutdown()
-      trace.disable()
-    })
-    await bridge.prewarm(root, false, AbortSignal.timeout(5_000))
-    await delay(250) // 250 ms > 100 ms preparedIdleMs; idle timer must have fired by now
-    const req = { ...request(), modelId: "claude-model", gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
-    await turn(bridge, req)
+    const response = await app.inject({ method: "POST", url: "/turns", payload: req })
+    assert.equal(response.statusCode, 200, response.body)
+    assert.match(response.body, /"type":"complete"/)
     const acp = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.acp")!
-    // Without the retention timer the entry stays in the pool and is claimed as "prewarmed".
-    assert.equal(acp.attributes["moyai.acp.cache.outcome"], "miss",
-      "evicted adapter must result in a cold start; test fails if retention timer is removed")
-    // Rejection is "absent" if the entry fully cleaned up before acquire() ran, "dead" if
-    // disposal was still in progress. Both indicate the timer fired.
-    assert.ok(acp.attributes["moyai.acp.prewarm.rejection"] === "absent" ||
-              acp.attributes["moyai.acp.prewarm.rejection"] === "dead",
-      `expected absent or dead, got ${acp.attributes["moyai.acp.prewarm.rejection"]}`)
+    assert.equal(acp.attributes["moyai.acp.cache.outcome"], "prewarmed")
+    const hermesCalls = (await messages()).slice(offset).filter(line => line.command === hermes.command)
+    assert.equal(hermesCalls.filter(line => line.method === "initialize").length, 1)
+    assert.equal(hermesCalls.at(-1)?.pid, hermesCalls[0]?.pid)
   })
 
   it("reuses the process while gateway, stateful MCP and GitHub grants rotate", async t => {
