@@ -603,9 +603,9 @@ describe("@moyai/server end-to-end lifecycle", () => {
       const warmSwitch = await pendingSwitch
       assert.equal(warmSwitch.statusCode, 201, warmSwitch.body)
       const resumed = warmSwitch.json().session
-      const retry = await switchBack(replica?.app)
-      assert.equal(retry.statusCode, 201, retry.body)
-      assert.equal(retry.json().session.id, resumed.id)
+      const retrySwitch = await switchBack(replica?.app)
+      assert.equal(retrySwitch.statusCode, 201, retrySwitch.body)
+      assert.equal(retrySwitch.json().session.id, resumed.id)
       assert.deepEqual(
         (await server.store.listSessions()).filter(row => row.linkedFromSessionId === linked.id).map(row => row.id),
         [resumed.id],
