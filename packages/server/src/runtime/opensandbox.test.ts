@@ -1,5 +1,7 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
+import { once } from "node:events"
+import { createServer } from "node:http"
 import { setTimeout as delay } from "node:timers/promises"
 import { Sandbox, SandboxManager } from "@alibaba-group/opensandbox"
 import { DEFAULT_BLUEPRINTS } from "@moyai/shared"
@@ -52,6 +54,101 @@ describe("OpenSandbox ready timeout configuration", () => {
     assert.equal(capturedCreateOptions?.env?.MOYAI_PUBLIC_URL, config.publicUrl)
 
   })
+})
+
+describe("OpenSandbox rollout recovery", () => {
+  for (const failure of ["refused", "reset", "unavailable", "unavailable-without-match", "invalid"] as const) {
+    it(`handles ${failure} on create without posting twice`, { timeout: 8000 }, async t => {
+      let sandbox: Record<string, unknown> | undefined
+      let creates = 0
+      let lists = 0
+      let endpointFailures = 0
+      let host: string
+      const server = createServer(async (req, res) => {
+        const url = new URL(req.url!, `http://${host}`)
+        function json(status: number, body: unknown) {
+          res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body))
+        }
+        if (req.method === "POST" && url.pathname === "/v1/sandboxes") {
+          creates++
+          if (failure === "invalid") return json(400, { code: "INVALID_PARAMETER", message: "invalid sandbox" })
+          const chunks = []
+          for await (const chunk of req) chunks.push(chunk)
+          const body = JSON.parse(Buffer.concat(chunks).toString())
+          sandbox = {
+            id: "sandbox-created", metadata: body.metadata, entrypoint: body.entrypoint,
+            createdAt: new Date().toISOString(), expiresAt: null, status: { state: "Running" },
+          }
+          if (failure === "reset") return req.socket.destroy()
+          if (failure === "unavailable" || failure === "unavailable-without-match") {
+            return json(503, { code: "UNAVAILABLE" })
+          }
+          return json(202, sandbox)
+        }
+        if (req.method === "GET" && url.pathname === "/v1/sandboxes") {
+          lists++
+          assert.equal(new URLSearchParams(url.searchParams.get("metadata")!).get("moyai.create-id"),
+            (sandbox?.metadata as Record<string, string>)["moyai.create-id"])
+          return json(200, { items: failure === "unavailable-without-match" ? [] : [sandbox] })
+        }
+        if (url.pathname.startsWith("/v1/sandboxes/sandbox-created/endpoints/")) {
+          if (!endpointFailures++) return json(502, { code: "BAD_GATEWAY" })
+          return json(200, { endpoint: host })
+        }
+        if (url.pathname === "/health") return res.writeHead(200).end()
+        res.writeHead(404).end()
+      })
+      t.after(() => { server.closeAllConnections(); server.close() })
+      server.listen(0, "127.0.0.1")
+      await once(server, "listening")
+      const address = server.address()
+      assert.ok(address && typeof address === "object")
+      host = `127.0.0.1:${address.port}`
+      let refused = 0
+      if (failure === "refused") {
+        server.close()
+        await once(server, "close")
+        const fetch = globalThis.fetch
+        t.mock.method(globalThis, "fetch", async (...args: Parameters<typeof fetch>) => {
+          try {
+            return await fetch(...args)
+          } catch (error) {
+            assert.equal((error as Error).cause && ((error as Error).cause as NodeJS.ErrnoException).code,
+              "ECONNREFUSED")
+            refused++
+            server.listen(address.port, "127.0.0.1")
+            await once(server, "listening")
+            throw error
+          }
+        })
+      }
+      const provider = new OpenSandboxProvider(loadConfig({
+        OPENSANDBOX_DOMAIN: host,
+        OPENSANDBOX_PROTOCOL: "http",
+        MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "0",
+        MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: failure === "unavailable-without-match" ? "1" : "5",
+      }))
+      t.after(() => provider.close())
+      const started = performance.now()
+      const allocation = provider.allocate("session", DEFAULT_BLUEPRINTS[0])
+      if (failure === "invalid") {
+        await assert.rejects(allocation, /invalid sandbox/)
+      } else if (failure === "unavailable-without-match") {
+        await assert.rejects(allocation, { name: "TimeoutError" })
+        const elapsed = performance.now() - started
+        assert.ok(elapsed < 2500, `1s deadline took ${elapsed}ms`)
+        assert.ok(lists > 1, "expected repeated reconciliation lookups before the deadline")
+      } else {
+        assert.equal((await allocation).sandboxId, "sandbox-created")
+        assert.ok(endpointFailures > 1)
+      }
+      assert.equal(creates, 1)
+      if (failure !== "unavailable-without-match") {
+        assert.equal(lists, Number(failure === "reset" || failure === "unavailable"))
+      }
+      assert.equal(refused, Number(failure === "refused"))
+    })
+  }
 })
 
 describe("OpenSandbox warm capacity", () => {
@@ -138,7 +235,7 @@ describe("OpenSandbox warm capacity", () => {
     let warmCreates = 0
     let coldCreates = 0
     t.mock.method(Sandbox, "create", async (options: Parameters<typeof Sandbox.create>[0]) => {
-      if (!options.signal) return sandbox(`cold-${++coldCreates}`)
+      if (options.timeoutSeconds !== blueprint.idleTimeoutSeconds) return sandbox(`cold-${++coldCreates}`)
       const id = `warm-${++warmCreates}`
       await new Promise<void>(resolve => finish.push(resolve))
       return sandbox(id)
@@ -230,15 +327,15 @@ describe("OpenSandbox warm capacity", () => {
       await provider.close()
     })
     let warmCreates = 0
+    const blueprint = DEFAULT_BLUEPRINTS[0]
     t.mock.method(Sandbox, "create", async (options: Parameters<typeof Sandbox.create>[0]) => {
-      const id = options.signal ? `warm-${++warmCreates}` : "cold"
+      const id = options.timeoutSeconds === blueprint.idleTimeoutSeconds ? `warm-${++warmCreates}` : "cold"
       if (id === "warm-1") await waitForReady
       return { id, close: async () => {}, getEndpoint: async () => ({ endpoint: "http://runner.test" }) } as unknown as Sandbox
     })
     const kill = t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
     t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 200 }))
     const flush = () => new Promise(resolve => setImmediate(resolve))
-    const blueprint = DEFAULT_BLUEPRINTS[0]
     provider.warmup(blueprint)
     await flush()
     await provider.allocate("session", blueprint)
