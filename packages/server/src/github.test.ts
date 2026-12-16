@@ -517,7 +517,7 @@ describe("organization GitHub App access", () => {
   it("instructs the agent to use the granted commit identity and only falls back when no identity was granted", async () => {
     const granted = await githubFixture().github.workspaceContext()
     assert.match(granted.promptPrefix, /granted Git author and committer identity, moyai-test\[bot\] <424242\+moyai-test\[bot\]@users\.noreply\.github\.com>/)
-    assert.match(granted.promptPrefix, /settings override it, use per-command overrides/)
+    assert.match(granted.promptPrefix, /takes precedence over saved Git identity settings for this turn/)
     assert.doesNotMatch(granted.promptPrefix, /Keep any configured Git author identity|Moyai <moyai@/)
 
     const fallback = await githubFixture({ missingIdentity: true }).github.workspaceContext()
