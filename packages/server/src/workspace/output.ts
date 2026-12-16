@@ -7,13 +7,16 @@ export function workspaceOutput(events: SessionEvent[], streaming: boolean) {
   const terminal = events.find(event => event.kind === "assistant_message")
   if (streaming || messages.length) {
     const last = terminal && events.findLast(event => event.seq < terminal.seq &&
-      (event.kind === "tool_call" || event.kind === "approval_request" || (event.kind === "assistant_segment" &&
-        typeof event.payload.text === "string" && event.payload.text.trim())))
-    const output = messages.map(event => ({ seq: event.seq, index: undefined, text: event.payload.text, final: event === last }))
-    if (last?.kind === "tool_call" && typeof terminal?.payload.text === "string" && terminal.payload.text.trim()) {
-      output.push({ seq: terminal.seq, index: undefined, text: terminal.payload.text, final: true })
-    }
-    return output
+      (event.kind === "tool_call" || event.kind === "approval_request" ||
+        event.kind === "assistant_delta" || event.kind === "assistant_segment"))
+    // Some adapters run cleanup after the answer. Accept the last segment
+    // only if completion singles it out and no new (even blank) reply began.
+    // Never post the joined transcript or synthesize another message.
+    const segments = terminal?.payload.segments
+    const closing = last?.kind === "tool_call" && Array.isArray(segments) && segments.length > 1 &&
+      terminal?.payload.text === segments.at(-1) && messages.at(-1)?.payload.text === terminal?.payload.text
+      ? messages.at(-1) : last
+    return messages.map(event => ({ seq: event.seq, index: undefined, text: event.payload.text, final: event === closing }))
   }
   if (!terminal) return []
   const { text, segments } = terminal.payload
