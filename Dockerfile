@@ -15,6 +15,8 @@ RUN curl -fsSL --retry 3 https://codeload.github.com/NousResearch/hermes-agent/t
 COPY packages/runner/hermes-acp-plugin-recovery.patch /tmp/hermes-acp-plugin-recovery.patch
 RUN git -C /opt/hermes-src apply /tmp/hermes-acp-plugin-recovery.patch && rm /tmp/hermes-acp-plugin-recovery.patch
 COPY --chmod=0755 packages/runner/hermes-launcher.py /opt/hermes/bin/hermes
+RUN --network=none --mount=type=bind,source=packages/runner/test/hermes-plugin-recovery.py,target=/tmp/hermes-plugin-recovery.py \
+    /opt/hermes/bin/python /tmp/hermes-plugin-recovery.py
 
 FROM node AS prod-deps
 WORKDIR /app
