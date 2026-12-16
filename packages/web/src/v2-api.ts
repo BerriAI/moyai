@@ -192,11 +192,13 @@ export const api = {
     }),
   interruptSession: (sessionId: string) =>
     req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/interrupt`, { method: "POST" }),
-  sendNow: (sessionId: string, activeRunId: string, queuedRunId: string) =>
-    req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/send-now`, {
+  sendNow: async (sessionId: string, activeRunId: string, queuedRunId: string) => {
+    const { ok } = await req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/send-now`, {
       method: "POST",
       body: JSON.stringify({ activeRunId, queuedRunId }),
-    }),
+    })
+    if (!ok) throw new Error("Couldn’t send the queued message now.")
+  },
   checkpointSession: (sessionId: string) =>
     req<{ ok: boolean; checkpointKey: string }>(`/api/sessions/${encodeURIComponent(sessionId)}/checkpoint`, {
       method: "POST",

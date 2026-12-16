@@ -13,7 +13,7 @@ import { MoyaiBrand, SidebarToggle } from "./brand"
 import { SkillsPanel } from "./components/Skills"
 import { SessionView } from "./components/SessionView"
 import { activeOrQueuedRunId } from "./components/composerState"
-import { createSessionTimeline } from "./components/sessionTimeline"
+import { createSessionTimeline, selectCompactionStartedAt } from "./components/sessionTimeline"
 import {
   AutomationsPanel,
   BotsPanel,
@@ -21,7 +21,7 @@ import {
 } from "./components/Panels"
 import { ApiError, api, subscribeSessionEvents, subscribeSessions, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
 import {
-  applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, isTerminalRunEvent,
+  applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, interruptibleRunId, isTerminalRunEvent,
   openCreatedSession, openSessionTranscript, recordInterruptedRun, SessionTranscriptCache, sessionStatusSettled,
   settleFinishedRun, settleSessionSnapshot, settleSessionStatus, type FinishedRunSettlement,
 } from "./sessionTranscript"
@@ -580,9 +580,8 @@ function App({ account, onAccountChange }: {
             activeRunId={activeOrQueuedRunId(runs, activeSessionId)}
             queuesFollowUps={queuesFollowUps}
             followUpRuns={activeSessionId ? computeFollowUpRuns(runs, activeSessionId, timeline.runQueueStates) : undefined}
-            runningRunId={activeSessionId ? runs.find(r => r.sessionId === activeSessionId && r.status === "running" && !r.finishedAt)?.id : undefined}
-            compactionStartedAt={timeline.compactions.get(runs.find(run =>
-              run.sessionId === activeSessionId && run.status === "running" && !run.finishedAt)?.id ?? "")?.startedAt}
+            runningRunId={interruptibleRunId(runs, activeSessionId)}
+            compactionStartedAt={activeSessionId ? selectCompactionStartedAt(timeline, activeSessionId) : undefined}
             streamState={streamState}
             onReconnectStream={() => { transcriptRef.current?.reconnect(); retryThread() }}
             onSelectSession={(id) => { navigateSession(id); void refreshSessions().catch(() => {}) }}

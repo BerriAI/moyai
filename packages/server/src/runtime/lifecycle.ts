@@ -1471,7 +1471,7 @@ export class SessionOrchestrator {
     const { history, mentions, before, source } = await withSpan("moyai.sandbox.turn_context",
       { "moyai.session_id": sessionId, "moyai.run_id": run.id },
       () => this.turnContext(run))
-    const steeringKey = source && !session.botId ? this.steeringKey(session, run.id) : undefined
+    const steeringKey = (source || interactive) && !session.botId ? this.steeringKey(session, run.id) : undefined
     if (steeringKey) secrets.push(steeringKey)
     const allowTools = interactive && !session.botId
     // Workspace tools, gateway access, and handoff are mutually independent after
