@@ -137,7 +137,7 @@ request = urllib.request.Request(
 )
 with urllib.request.urlopen(request) as response:
     verdict = json.load(response)["choices"][0]["message"]["content"].strip().upper()
-print(1 if verdict == "PASS" else 0)
+print(1 if re.match(r"^PASS\\b", verdict) else 0)
 `
   return {
     "manifest.json": JSON.stringify({
