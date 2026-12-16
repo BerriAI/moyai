@@ -166,6 +166,21 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   app.get("/activity", async () => activityState())
 
   let resetting = false
+  app.post("/acp/prewarm", async (_request, reply) => {
+    if (process.env.MOYAI_ACP_PREWARM !== "true") return reply.code(404).send()
+    const state = activity.getActivity()
+    if (resetting || state.sessionId || !state.canRelease || isRestorePending()) {
+      throw new StaleWriterError("Workspace already reserved or busy")
+    }
+    resetting = true
+    try {
+      const prewarmed = await bridge.prewarm(workspaceDir, Boolean(computer), AbortSignal.timeout(3500))
+      return { prewarmed }
+    } finally {
+      resetting = false
+    }
+  })
+
   app.post("/reset", async (request, reply) => {
     const { bind, release } = (request.body ?? {}) as { bind?: string; release?: string }
     const owner = activity.getActivity().sessionId
