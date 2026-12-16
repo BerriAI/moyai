@@ -27,7 +27,7 @@ async function readReference(workspace: string, path: string, budget: number) {
 function imageMcp(endpoint: string, credential: string, workspace: string, signal: AbortSignal, emit: Emit) {
   const server = new McpServer({ name: "images", version: "1.0.0" })
   server.registerTool("generate_image", {
-    description: "Generate one image using LiteLLM. Saves a workspace file and shows a private preview in Moyai. Use the path for further work or an explicit attachment. Do not retry automatically.",
+    description: "Generate one image using LiteLLM. Saves a workspace file and shows a private preview in Moyai. Use the path for further work or an explicit attachment. Before retrying, check for an existing result and resolve the cause of the failure.",
     inputSchema: {
       ...ImageRequestSchema.omit({ referenceBase64: true }).shape,
       reference_image: z.string().min(1).optional().describe("Workspace path to a PNG, JPEG or WebP to edit or use as a visual reference."),
@@ -53,7 +53,7 @@ function imageMcp(endpoint: string, credential: string, workspace: string, signa
         if (reference_image && response.status === 400) return failure("Use a PNG, JPEG or WebP reference image.")
         if (response.status === 401 || response.status === 403) return failure("This account or model cannot generate images. Check your LiteLLM access.")
         if (response.status === 429) return failure("LiteLLM’s image limit was reached.")
-        return failure("LiteLLM couldn’t generate the image. Don’t retry without asking.")
+        return failure("LiteLLM couldn’t generate the image. Check Moyai for a result and retry only if you can resolve the failure without creating a duplicate.")
       }
       active.throwIfAborted()
       emit({ type: "generated_image", name: name.data })
