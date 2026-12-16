@@ -10,6 +10,17 @@ import type { SkillsHub } from "../gateway/skills.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { getRequestUser } from "../auth/auth.js"
 
+const AUTO_TITLE_MAX_UNITS = 64
+
+function autoTitle(prompt: string): string {
+  const title = prompt.slice(0, AUTO_TITLE_MAX_UNITS)
+  if (prompt.length <= AUTO_TITLE_MAX_UNITS) return title
+  const last = title.charCodeAt(title.length - 1)
+  const next = prompt.charCodeAt(AUTO_TITLE_MAX_UNITS)
+  const splits = last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff
+  return splits ? title.slice(0, -1) : title
+}
+
 export function registerSessionRoutes(
   app: FastifyInstance,
   config: AppConfig,
@@ -54,7 +65,7 @@ export function registerSessionRoutes(
     const session = await orchestrator.createSession({
       userId: user.id,
       teamId: user.teamId,
-      title: input.title ?? input.prompt?.slice(0, 64),
+      title: input.title ?? (input.prompt === undefined ? undefined : autoTitle(input.prompt)),
       harnessId: input.harnessId,
       blueprintId: input.blueprintId,
       modelId: input.modelId,
