@@ -191,7 +191,7 @@ it("does not overwrite the session status when reconciling a run older than a co
   await until(async () => (await store.listEvents(session.id)).find(event => event.runId === run.id && event.kind === "assistant_delta"))
   await store.withSession(session.id, async tx => {
     await tx.createRun({
-      ...run, id: `run-${randomUUID()}`, status: "completed",
+      ...run, id: `run-${randomUUID()}`, operationKey: `op-${randomUUID()}`, status: "completed",
       startedAt: new Date(Date.parse(run.startedAt) + 1).toISOString(),
       finishedAt: new Date().toISOString(),
     })
