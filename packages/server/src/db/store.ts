@@ -141,6 +141,8 @@ export interface Store {
   listEvents(sessionId: string, afterSeq?: number, limit?: number, throughSeq?: number): Promise<SessionEvent[]>
   /** Optional cross-process push notification when a session appends an event. */
   subscribeEvents?(sessionId: string, onNotify: () => void, onDisconnect?: () => void): () => void
+  /** Optional cross-process push notification when a user's session list changes. */
+  subscribeSessions?(userId: string, onNotify: () => void, onDisconnect?: () => void): () => void
   /** Whether the cross-process event push channel is currently connected. */
   isEventPushConnected?(): boolean
   copyTranscript(source: Session, targetId: string, kinds: readonly SessionEventKind[], harnessName: string): Promise<void>
@@ -210,6 +212,7 @@ export type DeliveredTurn = SessionCommand & { workflowRunId: string | null }
 
 const SESSION_EVENTS_CHANNEL = "moyai_session_events"
 const SESSION_COMMANDS_CHANNEL = "moyai_session_commands"
+const USER_SESSIONS_CHANNEL = "moyai_user_sessions"
 const LISTENER_MIN_BACKOFF_MS = 500
 const LISTENER_MAX_BACKOFF_MS = 10_000
 const LISTENER_PROBE_TIMEOUT_MS = 2_000
@@ -233,7 +236,9 @@ export class PostgresStore implements Store {
   readonly attachments: PostgresAttachments
   private pool: pg.Pool
   private db: NodePgDatabase<Record<string, unknown>>
+  private readonly transactional: boolean
   private readonly eventListeners = new Map<string, Set<() => void>>()
+  private readonly sessionListListeners = new Map<string, Set<() => void>>()
   private readonly eventDisconnectListeners = new Set<() => void>()
   private readonly commandListeners = new Set<() => void>()
   private listenerClient: pg.PoolClient | null = null
@@ -246,6 +251,7 @@ export class PostgresStore implements Store {
   constructor(connection: string | pg.Pool, db?: NodePgDatabase<Record<string, unknown>>) {
     this.pool = typeof connection === "string" ? new pg.Pool({ connectionString: connection, max: 10 }) : connection
     this.db = db ?? drizzle(this.pool)
+    this.transactional = db !== undefined
     this.attachments = new PostgresAttachments(this.pool)
   }
 
@@ -478,8 +484,18 @@ export class PostgresStore implements Store {
     return result.rows.length > 0
   }
 
+  private async notifyUserSessions(db: typeof this.db, userId: string): Promise<void> {
+    if (!this.transactional && db === this.db) {
+      await db.execute(sql`SELECT pg_notify(${USER_SESSIONS_CHANNEL}, ${userId})`).catch(() => {})
+      return
+    }
+    await db.execute(sql`SELECT pg_notify(${USER_SESSIONS_CHANNEL}, ${userId})`)
+  }
+
   async touchSession(sessionId: string) {
-    await this.db.execute(sql`UPDATE sessions SET updated_at = now() WHERE id = ${sessionId}`)
+    const result = await this.db.execute(sql`UPDATE sessions SET updated_at = now() WHERE id = ${sessionId} RETURNING user_id`)
+    const userId = result.rows[0]?.user_id
+    if (typeof userId === "string") await this.notifyUserSessions(this.db, userId)
   }
 
   async recoverAbandonedRuns(sessionId?: string) {
@@ -524,13 +540,20 @@ export class PostgresStore implements Store {
         `)
       }
       const sessionIds = [...new Set(abandoned.rows.map(row => String(row.session_id)))]
+      const notifiedUsers = new Set<string>()
       for (const id of sessionIds) {
-        await tx.execute(sql`
+        const updated = await tx.execute(sql`
           UPDATE sessions
           SET status = 'failed', updated_at = now()
           WHERE id = ${id} AND status IN ('queued', 'starting', 'running', 'waiting_approval')
+          RETURNING user_id
         `)
+        const userId = updated.rows[0]?.user_id
+        if (typeof userId === "string") notifiedUsers.add(userId)
         await tx.execute(sql`SELECT pg_notify(${SESSION_EVENTS_CHANNEL}, ${id})`)
+      }
+      for (const userId of notifiedUsers) {
+        await this.notifyUserSessions(tx, userId)
       }
     })
   }
@@ -610,6 +633,7 @@ export class PostgresStore implements Store {
       await this.listenerStarting.catch(() => {})
     }
     this.eventListeners.clear()
+    this.sessionListListeners.clear()
     this.eventDisconnectListeners.clear()
     this.commandListeners.clear()
     await this.pool.end()
@@ -643,9 +667,30 @@ export class PostgresStore implements Store {
     }
   }
 
+  subscribeSessions(userId: string, onNotify: () => void, onDisconnect?: () => void): () => void {
+    let listeners = this.sessionListListeners.get(userId)
+    if (!listeners) {
+      listeners = new Set()
+      this.sessionListListeners.set(userId, listeners)
+    }
+    listeners.add(onNotify)
+    if (onDisconnect) this.eventDisconnectListeners.add(onDisconnect)
+    this.ensureEventListener()
+    return () => {
+      if (onDisconnect) this.eventDisconnectListeners.delete(onDisconnect)
+      const current = this.sessionListListeners.get(userId)
+      if (!current) return
+      current.delete(onNotify)
+      if (current.size === 0) this.sessionListListeners.delete(userId)
+    }
+  }
+
   private notifyAllListeners(): void {
     for (const fn of this.commandListeners) fn()
     for (const listeners of this.eventListeners.values()) {
+      for (const fn of [...listeners]) fn()
+    }
+    for (const listeners of this.sessionListListeners.values()) {
       for (const fn of [...listeners]) fn()
     }
   }
@@ -677,6 +722,12 @@ export class PostgresStore implements Store {
             for (const fn of this.commandListeners) fn()
             return
           }
+          if (msg.channel === USER_SESSIONS_CHANNEL && msg.payload) {
+            const listeners = this.sessionListListeners.get(msg.payload)
+            if (!listeners) return
+            for (const fn of [...listeners]) fn()
+            return
+          }
           if (msg.channel !== SESSION_EVENTS_CHANNEL || !msg.payload) return
           const listeners = this.eventListeners.get(msg.payload)
           if (!listeners) return
@@ -684,7 +735,7 @@ export class PostgresStore implements Store {
         })
         activeClient.on("error", handleDisconnect)
         activeClient.on("end", handleDisconnect)
-        await activeClient.query(`LISTEN ${SESSION_EVENTS_CHANNEL}; LISTEN ${SESSION_COMMANDS_CHANNEL}`)
+        await activeClient.query(`LISTEN ${SESSION_EVENTS_CHANNEL}; LISTEN ${SESSION_COMMANDS_CHANNEL}; LISTEN ${USER_SESSIONS_CHANNEL}`)
         // Verify persistent notification delivery across a pooled connection.
         // Behind a transaction-mode pooler, LISTEN can succeed without retaining
         // a session subscription; fail the probe so watchEvents keeps 500ms polling.
@@ -741,13 +792,17 @@ export class PostgresStore implements Store {
     })()
   }
 
+  private hasListeners(): boolean {
+    return this.eventListeners.size > 0 || this.sessionListListeners.size > 0 || this.commandListeners.size > 0
+  }
+
   private scheduleListenerReconnect(): void {
-    if (this.closed || this.listenerReconnectTimer || (!this.eventListeners.size && !this.commandListeners.size)) return
+    if (this.closed || this.listenerReconnectTimer || !this.hasListeners()) return
     const delay = this.listenerBackoffMs
     this.listenerBackoffMs = Math.min(LISTENER_MAX_BACKOFF_MS, this.listenerBackoffMs * 2)
     this.listenerReconnectTimer = setTimeout(() => {
       this.listenerReconnectTimer = null
-      if (!this.closed && (this.eventListeners.size || this.commandListeners.size)) this.ensureEventListener()
+      if (!this.closed && this.hasListeners()) this.ensureEventListener()
     }, delay)
     this.listenerReconnectTimer.unref()
   }
@@ -794,9 +849,11 @@ export class PostgresStore implements Store {
         targetWhere: sql`is_bot_chat`,
         set: { title: s.title },
       }).returning()
+      await this.notifyUserSessions(this.db, chat.userId)
       return mapSession(chat)
     }
     await insert
+    await this.notifyUserSessions(this.db, s.userId)
     return s
   }
 
@@ -823,6 +880,7 @@ export class PostgresStore implements Store {
     if (patch.createdAt) delete values.createdAt
     const update = async (db: typeof this.db) => {
       const [row] = await db.update(sessionsTable).set(values).where(eq(sessionsTable.id, id)).returning()
+      if (row) await this.notifyUserSessions(db, row.userId)
       return row ? mapSession(row) : null
     }
     const key = patch.latestCheckpointKey
@@ -837,7 +895,8 @@ export class PostgresStore implements Store {
   }
 
   async deleteSession(id: string): Promise<boolean> {
-    const res = await this.db.delete(sessionsTable).where(eq(sessionsTable.id, id)).returning()
+    const res = await this.db.delete(sessionsTable).where(eq(sessionsTable.id, id)).returning({ userId: sessionsTable.userId })
+    if (res[0]) await this.notifyUserSessions(this.db, res[0].userId)
     return res.length > 0
   }
 
@@ -1098,15 +1157,17 @@ export class PostgresStore implements Store {
 
   async createApproval(a: Approval): Promise<Approval> {
     await this.db.transaction(async (tx) => {
-      await tx.update(sessionsTable)
+      const [updatedSession] = await tx.update(sessionsTable)
         .set({ status: "waiting_approval", updatedAt: new Date() })
         .where(eq(sessionsTable.id, a.sessionId))
+        .returning({ userId: sessionsTable.userId })
       await tx.update(runsTable).set({ status: "waiting_approval" }).where(eq(runsTable.id, a.runId))
       await tx.insert(approvalsTable).values({
         ...a,
         decidedAt: a.decidedAt ? new Date(a.decidedAt) : null,
         createdAt: new Date(a.createdAt),
       })
+      if (updatedSession) await this.notifyUserSessions(tx, updatedSession.userId)
     })
     return a
   }
@@ -1156,6 +1217,7 @@ export class PostgresStore implements Store {
       const status = pending ? "waiting_approval" : "running"
       await tx.update(sessionsTable).set({ status, updatedAt: new Date() }).where(eq(sessionsTable.id, session.id))
       await tx.update(runsTable).set({ status }).where(eq(runsTable.id, expected.runId))
+      await this.notifyUserSessions(tx, row.sessions.userId)
       return mapApproval(updated)
     })
   }
@@ -1495,9 +1557,33 @@ export class MemoryStore implements Store {
   private automations = new Map<string, Automation>()
   private connections = new Map<string, Connection>()
   private webhooks = new Set<string>()
+  private sessionListListeners = new Map<string, Set<() => void>>()
+
+  subscribeSessions(userId: string, onNotify: () => void): () => void {
+    let listeners = this.sessionListListeners.get(userId)
+    if (!listeners) {
+      listeners = new Set()
+      this.sessionListListeners.set(userId, listeners)
+    }
+    listeners.add(onNotify)
+    return () => {
+      const current = this.sessionListListeners.get(userId)
+      if (!current) return
+      current.delete(onNotify)
+      if (current.size === 0) this.sessionListListeners.delete(userId)
+    }
+  }
+
+  private notifyUserSessions(userId: string): void {
+    const listeners = this.sessionListListeners.get(userId)
+    if (!listeners) return
+    for (const fn of [...listeners]) fn()
+  }
 
   async init(): Promise<void> {}
-  async close(): Promise<void> {}
+  async close(): Promise<void> {
+    this.sessionListListeners.clear()
+  }
 
   async withSession<T>(id: string, fn: (store: MemoryStore, session: Session) => Promise<T>): Promise<T> {
     const previous = this.sessionUpdates.get(id) ?? Promise.resolve()
@@ -1519,11 +1605,13 @@ export class MemoryStore implements Store {
       const chat = [...this.sessions.values()].find(row => row.isBotChat && row.userId === s.userId && row.botId === s.botId)
       if (chat) {
         chat.title = s.title
+        this.notifyUserSessions(chat.userId)
         return { ...chat }
       }
     }
     this.sessions.set(s.id, { ...s })
     this.events.set(s.id, [])
+    this.notifyUserSessions(s.userId)
     return { ...s }
   }
   async getSession(id: string): Promise<Session | null> {
@@ -1540,13 +1628,17 @@ export class MemoryStore implements Store {
     if (!existing) return null
     const next: Session = { ...existing, ...patch, updatedAt: new Date().toISOString() }
     this.sessions.set(id, next)
+    this.notifyUserSessions(next.userId)
     return { ...next }
   }
   async deleteSession(id: string): Promise<boolean> {
+    const existing = this.sessions.get(id)
     this.events.delete(id)
     this.images.delete(id)
     this.attachments.delete(id)
-    return this.sessions.delete(id)
+    const deleted = this.sessions.delete(id)
+    if (deleted && existing) this.notifyUserSessions(existing.userId)
+    return deleted
   }
   async saveImage(sessionId: string, name: string, bytes: Buffer) {
     if (!this.sessions.has(sessionId)) throw new Error("Session not found")
@@ -1746,6 +1838,7 @@ export class MemoryStore implements Store {
     }
     if (run) run.status = "waiting_approval"
     this.approvals.set(a.id, { ...a })
+    if (session) this.notifyUserSessions(session.userId)
     return { ...a }
   }
   async getApproval(id: string): Promise<Approval | null> {
@@ -1780,6 +1873,7 @@ export class MemoryStore implements Store {
     run.status = pending ? "waiting_approval" : "running"
     session.status = run.status
     session.updatedAt = new Date().toISOString()
+    this.notifyUserSessions(session.userId)
     return next
   }
 
