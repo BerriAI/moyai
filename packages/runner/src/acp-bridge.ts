@@ -997,6 +997,7 @@ export class AcpBridge {
           let reusable = false
           const segments: string[] = []
           const seenToolCalls = new Set<string>()
+          const isCodex = req.harness.command === "codex-acp"
           let currentSegment = ""
           let messageId: string | undefined
           const finishSegment = () => {
@@ -1455,7 +1456,8 @@ export class AcpBridge {
               flushThought(true, true)
               const hasFinalSegment = Boolean(currentSegment.trim())
               finishSegment()
-              emit({ type: "complete", text: joinTextSegments(segments), ...(hasFinalSegment && segments.length > 1 ? { segments } : {}), usage })
+              const text = isCodex ? segments.at(-1) ?? "" : joinTextSegments(segments)
+              emit({ type: "complete", text, ...((hasFinalSegment || isCodex) && segments.length > 1 ? { segments } : {}), usage })
               return true
             } catch (error) {
               signal.throwIfAborted()

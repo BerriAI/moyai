@@ -172,7 +172,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
     }
     active = id
     const update = update => send({ method: "session/update", params: { sessionId: params.sessionId, update } })
-    const chunk = text => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } })
+    const chunk = (text, messageId) => update({ sessionUpdate: "agent_message_chunk", messageId, content: { type: "text", text } })
     if (text === "segmented" || text === "tool only") {
       if (text === "segmented") chunk("Running tests.")
       else chunk("  ")
@@ -182,6 +182,13 @@ createInterface({ input: process.stdin }).on("line", async line => {
       if (text === "segmented") {
         update({ sessionUpdate: "tool_call", toolCallId: "test", title: "Run tests", status: "completed" })
         chunk("amed the file.")
+      }
+    } else if (text === "codex messages" || text === "codex trailing tool") {
+      chunk("Checking.", "progress")
+      chunk("CLONE_", "answer")
+      chunk("PROBE_OK", "answer")
+      if (text === "codex trailing tool") {
+        update({ sessionUpdate: "tool_call", toolCallId: "cleanup", title: "Cleanup", status: "completed" })
       }
     } else if (text === "progress only") {
       chunk("Step 1.")
@@ -288,6 +295,23 @@ describe("ACP process reuse", () => {
     const req = { ...request(), prompt: "tool only", env: { ACP_TEST_LOG: join(root, "phases.log") } }
     await bridge.runTurn(req, root, new AbortController().signal, event => events.push(event))
     assert.deepEqual(events.at(-1), { type: "complete", text: "", usage: undefined })
+  })
+
+  it("completes Codex turns with only the final message, with or without a tool boundary", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    for (const [prompt, segments] of [
+      ["segmented", ["Running tests.", "Renamed the file."]],
+      ["codex messages", ["Checking.", "CLONE_PROBE_OK"]],
+      ["codex trailing tool", ["Checking.", "CLONE_PROBE_OK"]],
+      ["progress only", ["Step 1.", "Step 2."]],
+    ] as const) {
+      const events: RunnerStreamEvent[] = []
+      const req = { ...request(), harness: codex, prompt, env: { ACP_TEST_LOG: join(root, "codex-phases.log") } }
+      await bridge.runTurn(req, root, new AbortController().signal, event => events.push(event))
+      assert.equal(events.filter(e => e.type === "delta").map(e => e.text).join(""), segments.join(""))
+      assert.deepEqual(events.at(-1), { type: "complete", text: segments.at(-1), segments, usage: undefined })
+    }
   })
 
   it("joins multiple pre-tool notes without marking the last note as a final segment", async t => {
