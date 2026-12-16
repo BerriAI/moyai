@@ -2,6 +2,7 @@ import { createHmac, randomBytes, randomUUID } from "node:crypto"
 import { EventEmitter } from "node:events"
 import { SpanKind, SpanStatusCode } from "@opentelemetry/api"
 import { SandboxApiException } from "@alibaba-group/opensandbox"
+import { Agent } from "undici"
 import {
   DEFAULT_BLUEPRINTS,
   DEFAULT_HARNESSES,
@@ -31,7 +32,9 @@ import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { currentTracestate, extractTraceContext, injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
 import { leaseSeconds, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
 import type { CheckpointStorage } from "./storage.js"
-import { checkpointAbandonedAfterMs, checkpointRunnerBudgetMs } from "./checkpoint-policy.js"
+import {
+  CHECKPOINT_LEASE_RENEWAL_WINDOW_MS, checkpointAbandonedAfterMs, checkpointRunnerBudgetMs,
+} from "./checkpoint-policy.js"
 import { GitHubAccess, GitHubAccessError } from "../github.js"
 import { SecretBox, WorkspaceAccessRevoked, workspaceDirection, workspaceInputs } from "../workspace/messages.js"
 import { workspaceReply } from "../workspace/reply.js"
@@ -107,6 +110,9 @@ export class RunnerDisconnected extends Error {
     super("Runner stream disconnected")
   }
 }
+
+// The runner responds only after bundling and upload. The AbortSignal bounds the whole request.
+export const checkpointDispatcher = new Agent({ headersTimeout: 0, bodyTimeout: 0 })
 
 const unavailable = "Runner result unavailable. Review the workspace and any external actions before retrying."
 const sandboxReclaimed = "The sandbox was reclaimed. The next turn will restore the last checkpoint if one exists."
@@ -733,9 +739,8 @@ export class SessionOrchestrator {
     const claim = await this.durable!.withSession(command.sessionId, async (tx, session) => {
       const run = await tx.getRun(command.runId)
       if (!run || run.finishedAt || run.sessionId !== session.id) return
-      // A worker may disappear during the upload. The runner request has a storage-derived
-      // deadline, after which an abandoned checkpoint can be superseded.
-      if (session.status === "checkpointing" && Date.now() - Date.parse(session.updatedAt) < checkpointAbandonedAfterMs(this.storage)) {
+      // The abandonment clock covers both lease renewal and the storage-derived runner deadline.
+      if (session.status === "checkpointing" && Date.now() - Date.parse(session.updatedAt) < checkpointAbandonedAfterMs(this.storage, !!this.sandboxes.renew)) {
         throw new Error("Checkpoint in progress")
       }
       const state = await tx.claimTurn(run.id, workerId)
@@ -1658,8 +1663,31 @@ export class SessionOrchestrator {
         return current.status
       })
       try {
-        const res = await fetch(`${endpoint}/checkpoint`, {
-          method: "POST", signal: AbortSignal.timeout(checkpointRunnerBudgetMs(this.storage)),
+        const budgetMs = checkpointRunnerBudgetMs(this.storage)
+        if (this.sandboxes.renew) {
+          // Cover the whole request plus the recovery margin so normal lease expiry cannot reap the
+          // sandbox mid-checkpoint. Never shorten the regular lease.
+          const seconds = Math.max(
+            leaseSeconds(this.getBlueprint(session.blueprintId)),
+            Math.ceil(checkpointAbandonedAfterMs(this.storage, true) / 1000),
+          )
+          // Bounded by the renewal window, which recoverTurn adds to the abandonment clock. A wedged
+          // provider call aborts the checkpoint before any runner request is sent.
+          const renewal = new AbortController()
+          const timeout = new Error("Timed out renewing the sandbox lease before checkpoint")
+          const timer = setTimeout(() => renewal.abort(timeout), CHECKPOINT_LEASE_RENEWAL_WINDOW_MS)
+          try {
+            await Promise.race([
+              this.sandboxes.renew(session.sandboxId, seconds, renewal.signal),
+              new Promise<never>((_, reject) => renewal.signal.addEventListener("abort", () =>
+                reject(renewal.signal.reason), { once: true })),
+            ])
+          } finally {
+            clearTimeout(timer)
+          }
+        }
+        const options = {
+          method: "POST", signal: AbortSignal.timeout(budgetMs), dispatcher: checkpointDispatcher,
           headers: injectTraceHeaders({ ...headers, "content-type": "application/json" }), redirect: "error",
           body: JSON.stringify({
             sessionId: session.id,
@@ -1667,7 +1695,8 @@ export class SessionOrchestrator {
             uploadUrl,
             nativeStatePaths: harness.nativeStatePaths,
           }),
-        }).catch(err => {
+        } satisfies RequestInit & { dispatcher: Agent }
+        const res = await fetch(`${endpoint}/checkpoint`, options).catch(err => {
           if (fork) throw new Error("Could not switch agents: the runner did not complete the workspace checkpoint.", { cause: err })
           throw err
         })

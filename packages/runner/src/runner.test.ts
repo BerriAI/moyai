@@ -8,12 +8,13 @@ import { tmpdir } from "node:os"
 import { delimiter, dirname, join } from "node:path"
 import { pathToFileURL } from "node:url"
 import {
+  CHECKPOINT_TRANSFER_TIMEOUT_MS, CHECKPOINT_UPLOAD_TIMEOUT_MS,
   DEFAULT_HARNESSES, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER,
   RunnerTurnRequestSchema, type RunnerStreamEvent,
 } from "@moyai/shared"
 import { AcpBridge, gatewayMcpServers, turnMcpServers } from "./acp-bridge.js"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
-import { CheckpointObjectMissing, checkpointOrigins, createWorkspaceBundle, downloadBundle, extractWorkspaceBundle, uploadBundle } from "./workspace.js"
+import { CheckpointObjectMissing, checkpointOrigins, checkpointUploadDispatcher, createWorkspaceBundle, downloadBundle, extractWorkspaceBundle, uploadBundle } from "./workspace.js"
 import { createRunnerApp } from "./index.js"
 
 const bundleAndExtract = (source: string, target: string, extraPaths: string[] = []) =>
@@ -407,6 +408,31 @@ createInterface({ input: process.stdin }).on("line", line => {
     await createWorkspaceBundle(source, [], bundle => uploadBundle(url, bundle, allowed))
     await downloadBundle(url, allowed, bundle => extractWorkspaceBundle(target, bundle))
     assert.equal(await readFile(join(target, "edit.txt"), "utf8"), "Preserve this edit")
+  })
+
+  it("uploads with a deadline just past the relay's and no undici header/body timeout", async t => {
+    const dir = await mkdtemp(join(tmpdir(), "moyai-upload-"))
+    t.after(() => rm(dir, { recursive: true, force: true }))
+    const path = join(dir, "bundle.tgz")
+    await writeFile(path, "archive")
+    const deadlines: number[] = []
+    const timeout = AbortSignal.timeout.bind(AbortSignal)
+    t.mock.method(AbortSignal, "timeout", (ms: number) => { deadlines.push(ms); return timeout(ms) })
+    let seen: (RequestInit & { dispatcher?: unknown }) | undefined
+    t.mock.method(globalThis, "fetch", async (_url: unknown, init?: RequestInit) => { seen = init; return new Response(null, { status: 200 }) })
+    const origin = "http://127.0.0.1:9"
+    await uploadBundle(`${origin}/checkpoint`, { path, bytes: 7 }, checkpointOrigins([origin]))
+    assert.ok(CHECKPOINT_UPLOAD_TIMEOUT_MS > CHECKPOINT_TRANSFER_TIMEOUT_MS)
+    assert.ok(CHECKPOINT_UPLOAD_TIMEOUT_MS - CHECKPOINT_TRANSFER_TIMEOUT_MS <= 60_000, "only slightly longer")
+    assert.deepEqual(deadlines, [CHECKPOINT_UPLOAD_TIMEOUT_MS])
+    assert.equal(seen?.redirect, "error")
+    assert.ok(seen?.signal instanceof AbortSignal)
+    assert.equal(seen?.dispatcher, checkpointUploadDispatcher)
+    const opts = checkpointUploadDispatcher as unknown as Record<symbol, { headersTimeout?: number, bodyTimeout?: number }>
+    const sym = Object.getOwnPropertySymbols(checkpointUploadDispatcher).find(s => s.description === "options")
+    assert.ok(sym, "undici agent options are inspectable")
+    assert.equal(opts[sym].headersTimeout, 0)
+    assert.equal(opts[sym].bodyTimeout, 0)
   })
 
   it("rejects cloud metadata and link-local checkpoint URLs", async () => {

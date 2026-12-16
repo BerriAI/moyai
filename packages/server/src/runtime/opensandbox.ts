@@ -176,7 +176,7 @@ export interface SandboxProvider {
   allocate(sessionId: string, blueprint: Blueprint): Promise<AllocatedSandbox>
   release(sandboxId: string, endpoint?: string, sessionId?: string): Promise<void>
   connect?(sandboxId: string): Promise<RunnerEndpoint>
-  renew?(sandboxId: string, seconds: number): Promise<void>
+  renew?(sandboxId: string, seconds: number, signal?: AbortSignal): Promise<void>
   checkActivity(endpoint: string, headers?: Record<string, string>): Promise<RunnerActivity>
   status(): PoolStatus | Promise<PoolStatus>
   close(): Promise<void>
@@ -217,7 +217,7 @@ export class OpenSandboxProvider implements SandboxProvider {
       protocol: config.openSandboxProtocol,
       requestTimeoutSeconds: Math.max(90, config.openSandboxReadyTimeoutSeconds),
     })
-    this.manager = SandboxManager.create({ connectionConfig: this.connectionConfig })
+    this.manager = SandboxManager.create({ connectionConfig: this.connectionConfig, adapterFactory: this.adapterFactory })
   }
 
   warmup(blueprint: Blueprint): void {
@@ -531,7 +531,12 @@ export class OpenSandboxProvider implements SandboxProvider {
   }
 
   async renew(sandboxId: string, seconds: number, signal?: AbortSignal) {
-    await abortable(this.manager.renewSandbox(sandboxId, seconds), signal)
+    if (signal) {
+      signal.throwIfAborted()
+      await abortable(this.adapterFactory.budget.run(signal, () => this.manager.renewSandbox(sandboxId, seconds)), signal)
+      return
+    }
+    await this.manager.renewSandbox(sandboxId, seconds)
   }
 
   async release(sandboxId: string) {

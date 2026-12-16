@@ -6,6 +6,8 @@ import { tmpdir } from "node:os"
 import { dirname, join, relative } from "node:path"
 import { pipeline } from "node:stream/promises"
 import { fileURLToPath } from "node:url"
+import { Agent } from "undici"
+import { CHECKPOINT_UPLOAD_TIMEOUT_MS } from "@moyai/shared"
 import { injectRunnerTraceHeaders } from "./telemetry.js"
 
 const execFileAsync = promisify(execFile)
@@ -210,6 +212,12 @@ function trustedCheckpointUrl(parsed: URL, allowed: ReadonlySet<string>): URL {
   throw new Error("Checkpoint origin is not allowed")
 }
 
+/**
+ * A streamed PUT to the relay gets no response until the relay finishes storing it, which can exceed undici's
+ * default 300s headers/body timeouts. The upload's AbortSignal is the only deadline.
+ */
+export const checkpointUploadDispatcher = new Agent({ headersTimeout: 0, bodyTimeout: 0 })
+
 export async function uploadBundle(url: string, bundle: WorkspaceBundle, allowed: ReadonlySet<string>): Promise<void> {
   const parsed = new URL(url)
   assertBundleUrl(parsed)
@@ -223,6 +231,8 @@ export async function uploadBundle(url: string, bundle: WorkspaceBundle, allowed
   const body = createReadStream(bundle.path)
   const options = {
     method: "PUT", redirect: "error" as const, duplex: "half" as const,
+    signal: AbortSignal.timeout(CHECKPOINT_UPLOAD_TIMEOUT_MS),
+    dispatcher: checkpointUploadDispatcher,
     headers: injectRunnerTraceHeaders({ "content-type": "application/gzip", "content-length": String(bundle.bytes) }),
     body,
   }
