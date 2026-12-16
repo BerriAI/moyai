@@ -4,10 +4,12 @@ import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
 import { applyModelPolicy, GATEWAY_REQUEST_BYTES, type ModelPolicy } from "@moyai/shared"
 import type { McpServer } from "@agentclientprotocol/sdk/unstable"
+import { Agent } from "undici"
+import { BACKGROUND_WAIT_TRANSPORT_TIMEOUT_MS } from "./background-wait.js"
 
 type HttpMcp = Extract<McpServer, { type: "http" }>
 type Endpoint = { url: string; headers: Record<string, string> }
-type Gateway = Endpoint & { modelMetadata?: { selected: string; nonChat: string[]; policy?: ModelPolicy } }
+type Gateway = Endpoint & { codexCatalog?: boolean; modelMetadata?: { selected: string; nonChat: string[]; policy?: ModelPolicy } }
 type Route = {
   initialize?: string
   initialized?: string
@@ -22,6 +24,7 @@ type ActiveTurn = {
   signal: AbortSignal
   traceHeaders: Record<string, string>
   onActivity?: () => void
+  discoveryOnly?: boolean
   lastGatewayError?: GatewayError
 }
 
@@ -37,6 +40,7 @@ async function* tapStream(
 
 const MAX_RELAY_ERROR_BYTES = 16 * 1024
 const MAX_RELAY_ERROR_CHARS = 300
+const waitDispatcher = new Agent({ headersTimeout: BACKGROUND_WAIT_TRANSPORT_TIMEOUT_MS })
 
 function extractErrorMessage(raw: string): string {
   const trimmed = raw.trim()
@@ -105,17 +109,27 @@ export class AcpRelaySession {
     traceHeaders: Record<string, string>,
     signal: AbortSignal,
     onActivity?: () => void,
+    discoveryOnly?: boolean,
   ): void {
     const abort = new AbortController()
     this.active = {
       gateway, mcp: new Map(servers.map(server => [server.name, {
         url: server.url, headers: Object.fromEntries(server.headers.map(({ name, value }) => [name, value])),
-      }])), sessions: new Map(), traceHeaders, onActivity, abort, signal: AbortSignal.any([abort.signal, signal]),
+      }])), sessions: new Map(), traceHeaders, onActivity, discoveryOnly, abort, signal: AbortSignal.any([abort.signal, signal]),
     }
   }
 
   setTraceHeaders(headers: Record<string, string>): void {
     if (this.active) this.active.traceHeaders = headers
+  }
+
+  extendDiscovery(servers: HttpMcp[]): boolean {
+    const turn = this.active
+    if (!turn?.discoveryOnly || turn.signal.aborted || servers.some(server => turn.mcp.has(server.name))) return false
+    for (const server of servers) {
+      turn.mcp.set(server.name, { url: server.url, headers: Object.fromEntries(server.headers.map(({ name, value }) => [name, value])) })
+    }
+    return true
   }
 
   lastGatewayError(): GatewayError | undefined {
@@ -214,6 +228,11 @@ export class AcpRelaySession {
           return
         }
       }
+      if (turn.discoveryOnly && method === "POST" &&
+          !["initialize", "notifications/initialized", "tools/list", "ping"].includes(rpc ?? "")) {
+        reply.writeHead(403).end()
+        return
+      }
       if (supplied) {
         let session = turn.sessions.get(name)
         if (!session && (method === "POST" || method === "GET") && route.initialize) {
@@ -242,6 +261,7 @@ export class AcpRelaySession {
     signal.throwIfAborted()
     const response = await fetch(model ? endpoint.url + "/" + model : endpoint.url, {
       method, headers, signal, redirect: "error",
+      ...(name === "wait" && rpc === "tools/call" ? { dispatcher: waitDispatcher } : {}),
       ...(method === "POST" ? { body: data ?? Readable.toWeb(request), duplex: "half" } : {}),
     } as RequestInit)
     if (route && response.ok) {
@@ -261,14 +281,22 @@ export class AcpRelaySession {
         this.routes.delete(name)
       }
     }
-    if (model === "models" && metadata?.nonChat.length && response.ok) {
+    const codexCatalog = turn.gateway?.codexCatalog
+    if (model === "models" && (codexCatalog || metadata?.nonChat.length) && response.ok) {
       const catalog = await response.text()
       let filtered = catalog
       try {
         const parsed = JSON.parse(catalog)
         if (Array.isArray(parsed?.data)) {
-          const excluded = new Set(metadata.nonChat)
-          filtered = JSON.stringify({ ...parsed, data: parsed.data.filter((entry: { id?: string } | null) => !excluded.has(entry?.id ?? "")) })
+          const excluded = new Set(metadata?.nonChat)
+          const data = parsed.data.filter((entry: { id?: string } | null) => !excluded.has(entry?.id ?? ""))
+          // The Codex ACP model-list format preserves gateway IDs outside the native catalog.
+          filtered = JSON.stringify(codexCatalog ? {
+            ...parsed,
+            data: data.filter((entry: { id?: string } | null) => typeof entry?.id === "string")
+              .map((entry: { id: string }, rank: number) => ({ ...entry, x_air: { v: 1, key: entry.id, rank } })),
+            x_air: { v: 1, onlyCompatible: false, keepOrder: true },
+          } : { ...parsed, data })
         }
       } catch {
         // A nonstandard catalog is passed through unchanged.
