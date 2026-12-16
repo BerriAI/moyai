@@ -293,7 +293,7 @@ function App({ account, onAccountChange }: {
           if (expectFinishedRunId && revision > expectFinishedRevision) scheduleTerminalRetry()
         })
       },
-      (accept) => refreshSessions(accept).catch(() => {}),
+      () => refreshSessions().catch(() => {}),
     ), () => cancelled)
 
     const initial = newSession.current

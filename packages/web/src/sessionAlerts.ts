@@ -37,12 +37,12 @@ export async function refreshSessionDetailAndList(
   sessionRefreshRef: { current: number },
   cancelled: () => boolean,
   refreshDetail: (revision: number, accept: () => boolean) => Promise<void>,
-  refreshList: (accept: () => boolean) => Promise<void>,
+  refreshList: () => Promise<void>,
 ) {
   const revision = ++sessionRefreshRef.current
   const acceptDetail = () => !cancelled() && revision === sessionRefreshRef.current
   await Promise.all([
     refreshDetail(revision, acceptDetail),
-    refreshList(() => !cancelled()),
+    refreshList(),
   ])
 }
