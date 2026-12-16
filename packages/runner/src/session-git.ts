@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process"
-import { lstat, mkdtemp, opendir, rm } from "node:fs/promises"
+import { copyFile, lstat, mkdtemp, opendir, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join, relative } from "node:path"
 import { promisify } from "node:util"
@@ -118,22 +118,33 @@ export class GitPushError extends Error {
   constructor(message: string, readonly statusCode: number) { super(message) }
 }
 
+export async function withIsolatedGitObjects(cwd: string, push: (bare: string, env: NodeJS.ProcessEnv) => Promise<void>) {
+  const [objects, format, shallow] = await Promise.all([
+    git(cwd, ["rev-parse", "--path-format=absolute", "--git-path", "objects"]),
+    git(cwd, ["rev-parse", "--show-object-format"]),
+    git(cwd, ["rev-parse", "--path-format=absolute", "--git-path", "shallow"]),
+  ])
+  const bare = await mkdtemp(join(tmpdir(), "moyai-push-"))
+  try {
+    await git(bare, ["init", "--bare", `--object-format=${format.trim()}`])
+    await copyFile(shallow.trimEnd(), join(bare, "shallow")).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error
+    })
+    await push(bare, { ...gitEnv, HOME: bare, GIT_ALTERNATE_OBJECT_DIRECTORIES: objects.trimEnd() })
+  } finally {
+    await rm(bare, { recursive: true, force: true })
+  }
+}
+
 export async function pushWorkspaceBranch(root: string, input: z.infer<typeof RunnerGitPush>) {
   const repo = (await workspaceRepositories(root)).find(item => item.path === input.path)
   if (!repo || repo.repository.toLowerCase() !== input.repository.toLowerCase() ||
       repo.branch !== input.branch || repo.lastCommit?.id !== input.commit) {
     throw new GitPushError("The checkout changed. Refresh the Git status and try again.", 409)
   }
-  const cwd = join(root, repo.path)
-  const objects = (await git(cwd, ["rev-parse", "--path-format=absolute", "--git-path", "objects"])).trimEnd()
-  const format = (await git(cwd, ["rev-parse", "--show-object-format"])).trim()
-  const bare = await mkdtemp(join(tmpdir(), "moyai-push-"))
-  try {
-    // Keep credentials away from workspace Git config, remotes, helpers and hooks.
-    await git(bare, ["init", "--bare", `--object-format=${format}`])
-    const env = withGitHubCredentials({
-      ...gitEnv, HOME: bare, GIT_ALTERNATE_OBJECT_DIRECTORIES: objects, GIT_ALLOW_PROTOCOL: "https",
-    }, { GITHUB_TOKEN: input.token })
+  // Keep credentials away from workspace Git config, remotes, helpers and hooks.
+  await withIsolatedGitObjects(join(root, repo.path), async (bare, isolatedEnv) => {
+    const env = withGitHubCredentials({ ...isolatedEnv, GIT_ALLOW_PROTOCOL: "https" }, { GITHUB_TOKEN: input.token })
     await git(bare, [
       "-c", "http.followRedirects=false", "-c", "core.hooksPath=/dev/null", "push", "--porcelain", "--",
       `https://github.com/${input.repository}.git`, `${input.commit}:refs/heads/${input.branch}`,
@@ -153,7 +164,5 @@ export async function pushWorkspaceBranch(root: string, input: z.infer<typeof Ru
       }
       throw new GitPushError("Could not push the branch to GitHub. Try again shortly.", 502)
     })
-  } finally {
-    await rm(bare, { recursive: true, force: true })
-  }
+  })
 }

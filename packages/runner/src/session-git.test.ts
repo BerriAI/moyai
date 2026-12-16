@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { it } from "node:test"
-import { parseGitStatus, pushWorkspaceBranch, workspaceRepositories } from "./session-git.js"
+import { parseGitStatus, pushWorkspaceBranch, withIsolatedGitObjects, workspaceRepositories } from "./session-git.js"
 
 it("reads porcelain branch and worktree status, including detached HEAD", () => {
   assert.deepEqual(parseGitStatus([
@@ -13,6 +13,29 @@ it("reads porcelain branch and worktree status, including detached HEAD", () => 
   ].join("\0")), { branch: "feature/docs", upstream: "origin/feature/docs", ahead: 2, dirty: true })
   assert.deepEqual(parseGitStatus("# branch.head (detached)\0"),
     { branch: null, upstream: null, ahead: null, dirty: false })
+})
+
+it("pushes a new commit from a shallow checkout through the isolated object store", async t => {
+  const root = await mkdtemp(join(tmpdir(), "moyai-shallow-git-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" }).toString().trim()
+  const commit = (cwd: string, subject: string) =>
+    git(cwd, "-c", "user.name=Moyai Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", subject)
+  git(root, "init", "-b", "main", "origin")
+  const origin = join(root, "origin")
+  commit(origin, "First commit")
+  commit(origin, "Shallow boundary")
+  git(root, "clone", "--depth", "1", `file://${origin}`, "checkout")
+  const checkout = join(root, "checkout")
+  assert.equal(git(checkout, "rev-parse", "--is-shallow-repository"), "true")
+  git(checkout, "switch", "-c", "feature/shallow")
+  commit(checkout, "Update from a shallow clone")
+  const head = git(checkout, "rev-parse", "HEAD")
+  await withIsolatedGitObjects(checkout, async (cwd, env) => {
+    execFileSync("git", ["push", origin, `${head}:refs/heads/feature/shallow`], { cwd, env, stdio: "pipe" })
+  })
+  assert.equal(git(origin, "rev-parse", "refs/heads/feature/shallow"), head)
+  assert.equal(git(origin, "rev-list", "--count", "refs/heads/feature/shallow"), "3")
 })
 
 it("reads an actual checkout and rejects a stale push before contacting GitHub", async t => {

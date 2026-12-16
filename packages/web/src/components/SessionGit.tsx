@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { ErrorNotice, errorMessage, Field, ManagementDialog } from "./ManagementUI"
 import { SearchSelect } from "./SearchSelect"
+import { matchesPullRequest, pullRequestAction, type OpenedPullRequest } from "./sessionGitState"
 
 export function SessionGit({ session, busy }: { session: Session; busy: boolean }) {
   const { id, sandboxId, status, writerEpoch } = session
@@ -12,14 +13,16 @@ export function SessionGit({ session, busy }: { session: Session; busy: boolean 
   const [repositories, setRepositories] = React.useState<SessionGitRepository[]>([])
   const [path, setPath] = React.useState("")
   const [draft, setDraft] = React.useState<SessionGitRepository | null>(null)
-  const [opened, setOpened] = React.useState<{ path: string; branch: string | null; url: string }>()
+  const [opened, setOpened] = React.useState<OpenedPullRequest>()
   const [refresh, setRefresh] = React.useState(0)
 
   React.useEffect(() => {
     if (!ready) return
     const controller = new AbortController()
     void api.sessionGit(id, controller.signal).then(result => {
-      if (!controller.signal.aborted) setRepositories(result.repositories)
+      if (controller.signal.aborted) return
+      setRepositories(result.repositories)
+      setOpened(current => current && result.repositories.some(repo => matchesPullRequest(repo, current)) ? current : undefined)
     }).catch(() => {
       if (!controller.signal.aborted) setRepositories([])
     })
@@ -27,7 +30,8 @@ export function SessionGit({ session, busy }: { session: Session; busy: boolean 
   }, [id, sandboxId, writerEpoch, ready, refresh])
 
   const repo = repositories.find(item => item.path === path) ?? repositories[0]
-  const matchingPR = opened && opened.path === repo?.path && opened.branch === repo?.branch
+  const matchingPR = opened && repo && matchesPullRequest(repo, opened) ? opened : undefined
+  const action = repo && pullRequestAction(repo, matchingPR)
   const canOpen = ready && !busy && Boolean(repo?.branch && repo.lastCommit)
   const ahead = repo?.ahead == null ? "" : ` · ↑${repo.ahead}`
   const branch = repo?.branch ?? "Detached HEAD"
@@ -47,26 +51,30 @@ export function SessionGit({ session, busy }: { session: Session; busy: boolean 
           <span aria-hidden>·</span><span className="max-w-32 truncate">{branch}</span>
           <span aria-hidden>·</span><span>{worktree}</span>
         </Button>
-        {matchingPR ? <Button asChild variant="ghost" size="sm">
-          <a href={opened.url} target="_blank" rel="noreferrer"><ExternalLink size={15} />View PR</a>
-        </Button> : <Button variant="ghost" size="sm" disabled={!canOpen}
+        {matchingPR && <Button asChild variant="ghost" size="sm">
+          <a href={matchingPR.url} target="_blank" rel="noreferrer"><ExternalLink size={15} />View PR</a>
+        </Button>}
+        {action && <Button variant="ghost" size="sm" disabled={!canOpen}
           title={!canOpen && ready && !busy ? "Check out a branch with at least one commit" : undefined}
           onClick={() => setDraft(repo)}>
-          <GitPullRequest size={15} />Open PR
+          <GitPullRequest size={15} />{action}
         </Button>}
       </>
     )}
     {draft && <DraftPullRequest id={id} repo={draft} disabled={!ready || busy}
+      updating={pullRequestAction(draft, opened) === "Update PR"}
       onClose={() => setDraft(null)}
       onOpened={url => {
-        setOpened({ path: draft.path, branch: draft.branch, url })
+        if (draft.lastCommit) {
+          setOpened({ path: draft.path, repository: draft.repository, branch: draft.branch, commit: draft.lastCommit.id, url })
+        }
         setDraft(null)
       }} />}
   </>
 }
 
-function DraftPullRequest({ id, repo, disabled, onClose, onOpened }: {
-  id: string; repo: SessionGitRepository; disabled: boolean; onClose: () => void; onOpened: (url: string) => void;
+function DraftPullRequest({ id, repo, disabled, updating, onClose, onOpened }: {
+  id: string; repo: SessionGitRepository; disabled: boolean; updating: boolean; onClose: () => void; onOpened: (url: string) => void;
 }) {
   const [title, setTitle] = React.useState(repo.lastCommit?.subject || repo.branch || "")
   const [body, setBody] = React.useState(repo.lastCommit?.body || (repo.lastCommit ? `- ${repo.lastCommit.subject}` : ""))
@@ -91,13 +99,18 @@ function DraftPullRequest({ id, repo, disabled, onClose, onOpened }: {
     }
   }
   return <ManagementDialog open onOpenChange={open => { if (!open && !saving) onClose() }}
-    title="Open draft pull request" description={`Push ${repo.branch} to ${repo.repository} and open a draft against its default branch.`}
+    title={updating ? "Update pull request" : "Open draft pull request"}
+    description={updating ? `Push ${repo.branch} to ${repo.repository} to update the pull request, or open a draft if it was closed.`
+      : `Push ${repo.branch} to ${repo.repository} and open a draft against its default branch.`}
     footer={<>
       <Button type="button" variant="ghost" disabled={saving} onClick={onClose}>Cancel</Button>
-      <Button type="submit" form={formId} disabled={disabled || saving || !title.trim()}>{saving ? "Opening…" : "Open draft PR"}</Button>
+      <Button type="submit" form={formId} disabled={disabled || saving || !title.trim()}>
+        {updating ? (saving ? "Updating…" : "Update PR") : (saving ? "Opening…" : "Open draft PR")}
+      </Button>
     </>}>
     <form id={formId} className="grid gap-4" onSubmit={submit}>
       {repo.dirty && <p className="management-muted">Uncommitted changes will not be included.</p>}
+      {updating && <p className="management-muted">Title and description are used only if a new draft is opened.</p>}
       {error && <ErrorNotice>{error}</ErrorNotice>}
       <Field label="Title"><input required maxLength={256} value={title} disabled={saving} onChange={event => setTitle(event.target.value)} /></Field>
       <Field label="Description"><textarea rows={5} maxLength={65_536} value={body} disabled={saving} onChange={event => setBody(event.target.value)} /></Field>
