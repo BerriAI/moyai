@@ -154,7 +154,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   let pendingWorker: Promise<void> | undefined
   if (config.temporalEnabled && store instanceof PostgresStore) {
     const { startSessionWorker } = await import("./runtime/temporal.js")
-    const start = () => startSessionWorker(config, store, orchestrator, scheduler)
+    const start = () => startSessionWorker(config, store, orchestrator, scheduler, sandboxes)
     if (usesReserves) {
       pendingWorker = (async () => {
         while (!workerStartup.signal.aborted && !await isReady()) {

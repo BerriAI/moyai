@@ -71,8 +71,9 @@ export class PostgresWarmSlots implements WarmSlots {
       FROM generate_series(1, $4::integer) n
       WHERE COALESCE((
         SELECT compatibility FROM sandbox_warm_generations
-        WHERE pool = $1 AND last_seen_at > statement_timestamp() - interval '2 minutes'
-        ORDER BY generation DESC LIMIT 1
+        WHERE pool = $1 AND activated_at IS NOT NULL
+          AND last_seen_at > statement_timestamp() - interval '2 minutes'
+        ORDER BY activated_at DESC LIMIT 1
       ), $6) = $6 AND NOT EXISTS (
         SELECT 1 FROM sandbox_warm_slots WHERE pool = $1 AND slot = n AND expires_at > clock_timestamp()
       ) ORDER BY n LIMIT 1
@@ -151,17 +152,20 @@ export class PostgresWarmSlots implements WarmSlots {
         [this.slotPool, compatibility])
         retired = await this.trimGeneration(tx, { min, max }, compatibility)
       } else {
+        await tx.query(`
+          INSERT INTO sandbox_warm_generations (pool, compatibility, last_seen_at)
+          VALUES ($1, $2, clock_timestamp())
+          ON CONFLICT (pool, compatibility) DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at`,
+        [this.pool, compatibility])
         const { rows: [active] } = await tx.query<{ compatibility: string }>(`
           SELECT compatibility FROM sandbox_warm_generations
-          WHERE pool = $1 AND last_seen_at > statement_timestamp() - interval '2 minutes'
-          ORDER BY generation DESC LIMIT 1`, [this.pool])
-        // A compatibility hash identifies a spec but doesn't order deployments.
+          WHERE pool = $1 AND activated_at IS NOT NULL
+            AND last_seen_at > statement_timestamp() - interval '2 minutes'
+          ORDER BY activated_at DESC LIMIT 1`, [this.pool])
         if (!active || active.compatibility === compatibility) {
           await tx.query(`
-            INSERT INTO sandbox_warm_generations (pool, compatibility, last_seen_at)
-            VALUES ($1, $2, clock_timestamp())
-            ON CONFLICT (pool, compatibility) DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at`,
-          [this.pool, compatibility])
+            UPDATE sandbox_warm_generations SET activated_at = clock_timestamp()
+            WHERE pool = $1 AND compatibility = $2`, [this.pool, compatibility])
           retired = await this.trimActive(tx, { min, max }, compatibility)
         }
       }

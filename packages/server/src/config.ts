@@ -107,6 +107,9 @@ const ConfigSchema = z.object({
   openSandboxWarmPoolMax: z.coerce.number().int().min(0).max(10).default(10),
   openSandboxWarmPoolMaxConcurrentCreates: z.coerce.number().int().min(1).max(10).default(3),
   openSandboxReadyReserve: z.coerce.number().int().min(17).max(100).optional(),
+  // queue keeps a durable caller's overflowing turn parked as queued until a
+  // compatible ready warm sandbox appears; create falls back to one per turn.
+  openSandboxWarmPoolOverflow: z.enum(["queue", "create"]).default("queue"),
   openSandboxReadyReserves: z.record(
     z.string().refine(id => DEFAULT_BLUEPRINTS.some(b => b.id === id), { message: "Unknown blueprint ID" }),
     z.number().int().positive(),
@@ -271,6 +274,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       || (!warmPoolMin && legacyWarmPoolSize === "0" ? "0" : undefined),
     openSandboxWarmPoolMaxConcurrentCreates: env.MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES?.trim() || undefined,
     openSandboxReadyReserve: env.MOYAI_OPENSANDBOX_READY_RESERVE?.trim() || undefined,
+    openSandboxWarmPoolOverflow: env.MOYAI_OPENSANDBOX_WARM_POOL_OVERFLOW?.trim() || undefined,
     openSandboxReadyReserves: parseJsonSetting(env.MOYAI_OPENSANDBOX_READY_RESERVES, "MOYAI_OPENSANDBOX_READY_RESERVES"),
     sandboxImage: env.MOYAI_SANDBOX_IMAGE,
     blueprintResources: parseJsonSetting(env.MOYAI_BLUEPRINT_RESOURCES, "MOYAI_BLUEPRINT_RESOURCES"),

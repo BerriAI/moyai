@@ -194,6 +194,7 @@ CREATE TABLE IF NOT EXISTS sandbox_warm_generations (
   last_seen_at TIMESTAMPTZ NOT NULL,
   PRIMARY KEY (pool, compatibility)
 );
+ALTER TABLE sandbox_warm_generations ADD COLUMN IF NOT EXISTS activated_at TIMESTAMPTZ;
 CREATE TABLE IF NOT EXISTS sandbox_warm_cleanup (
   pool TEXT NOT NULL,
   owner TEXT NOT NULL,
