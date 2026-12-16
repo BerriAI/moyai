@@ -34,12 +34,15 @@ function App({ account }: { account?: GatewayAccount }) {
     return "sessions"
   })
   const [sessions, setSessions] = React.useState<Session[]>([])
-  const [activeSessionId, setActiveSessionId] = React.useState<string | null>(null)
+  // Navigating away also discards any skill waiting for this chat's editor.
+  const [{ id: activeSessionId, pendingSkill }, setChat] = React.useState<{
+    id: string | null
+    pendingSkill?: SkillRef
+  }>({ id: null })
   const [activeSession, setActiveSession] = React.useState<Session | null>(null)
-  const [pendingSkill, setPendingSkill] = React.useState<SkillRef>()
   const addSkill = (skill: SkillRef) => {
-    setPendingSkill(skill)
-    if (activeSession?.botId) setActiveSessionId(null)
+    const selected = activeSession?.id === activeSessionId ? activeSession : sessions.find(s => s.id === activeSessionId)
+    setChat({ id: selected && !selected.botId ? selected.id : null, pendingSkill: skill })
     setActiveTab("sessions")
   }
   const [events, setEvents] = React.useState<SessionEvent[]>([])
@@ -79,7 +82,7 @@ function App({ account }: { account?: GatewayAccount }) {
   }
 
   const selectSession = (id: string | null) => {
-    setActiveSessionId(id)
+    setChat({ id })
     setMobileOpen(false)
   }
 
@@ -177,7 +180,7 @@ function App({ account }: { account?: GatewayAccount }) {
     }).catch(error => {
       if (cancelled) return
       setSessionError(error.message)
-      setActiveSessionId(null)
+      setChat({ id: null })
       void refreshSessions()
     })
 
@@ -197,7 +200,7 @@ function App({ account }: { account?: GatewayAccount }) {
         operationKey: `op-${crypto.randomUUID()}`,
       })
       await refreshSessions()
-      setActiveSessionId(res.session.id)
+      setChat({ id: res.session.id })
     } else {
       await api.sendMessage(activeSessionId, prompt, activeSession?.isBotChat ? undefined : selectedModel, mentions)
     }
@@ -219,7 +222,7 @@ function App({ account }: { account?: GatewayAccount }) {
         onDeleteSession={async (id) => {
           try {
             await api.deleteSession(id)
-            if (activeSessionId === id) setActiveSessionId(null)
+            if (activeSessionId === id) setChat({ id: null })
             await refreshSessions()
           } catch (error) {
             setSessionError(error instanceof Error ? error.message : "Could not delete this session.")
@@ -245,10 +248,10 @@ function App({ account }: { account?: GatewayAccount }) {
             models={models}
             selectedHarness={selectedHarness}
             selectedModel={selectedModel}
-            onSelectSession={(id) => { setActiveSessionId(id); void refreshSessions() }}
+            onSelectSession={(id) => { setChat({ id }); void refreshSessions() }}
             onViewBots={() => setActiveTab("bots")}
             pendingSkill={pendingSkill}
-            onSkillInserted={() => setPendingSkill(undefined)}
+            onSkillInserted={() => setChat({ id: activeSessionId })}
             onViewSkills={account?.skillsEnabled && !activeSession?.botId ? () => selectTab("skills") : undefined}
             onManageRepositories={() => setActiveTab("integrations")}
             onChangeHarness={setSelectedHarness}
@@ -273,7 +276,7 @@ function App({ account }: { account?: GatewayAccount }) {
               if (!activeSessionId) return
               const res = await api.switchHarness(activeSessionId, harnessId, modelFor(harnessId))
               await refreshSessions()
-              setActiveSessionId(res.session.id)
+              setChat({ id: res.session.id })
             }}
             onDecideApproval={async (approvalId, approved) => {
               await api.decideApproval(approvalId, approved)
@@ -289,7 +292,7 @@ function App({ account }: { account?: GatewayAccount }) {
           <BotsPanel
             onOpenSession={(id) => {
               setActiveTab("sessions")
-              setActiveSessionId(id)
+              setChat({ id })
               void refreshSessions()
             }}
           />
@@ -301,7 +304,7 @@ function App({ account }: { account?: GatewayAccount }) {
             onNavigateIntegrations={() => setActiveTab("integrations")}
             onOpenSession={(id) => {
               setActiveTab("sessions")
-              setActiveSessionId(id)
+              setChat({ id })
               void refreshSessions()
             }}
           />
