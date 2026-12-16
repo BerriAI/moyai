@@ -53,8 +53,9 @@ function identityProvider(t: TestContext) {
   return idp
 }
 
-async function moyai(t: TestContext) {
-  const server = await createServer({ config, store: new MemoryStore() })
+async function moyai(t: TestContext, options = config) {
+  const store = new MemoryStore()
+  const server = await createServer({ config: options, store })
   t.after(() => server.close())
   const { app } = server
   const call = async (method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", url: string, cookies: Record<string, string> = {}, payload?: object) =>
@@ -64,10 +65,26 @@ async function moyai(t: TestContext) {
     assert.ok(cookie, `expected ${name} cookie`)
     return { [name]: cookie.value }
   }
-  return { app, call, cookieFrom }
+  return { app, call, cookieFrom, store }
 }
 
 describe("accounts, roles and settings", () => {
+  it("keeps password sign-in working when saved SSO settings cannot be read or the gateway has no key", async (t) => {
+    const { call, cookieFrom, store } = await moyai(t, loadConfig({
+      MOYAI_AUTH_MODE: "accounts", MOYAI_PUBLIC_URL: publicUrl, MOYAI_SESSION_SECRET: sessionSecret,
+      LITELLM_API_URL: gatewayUrl, MOYAI_TEMPORAL_ENABLED: "false",
+    }))
+    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
+    await store.putSetting("sso", { issuer: idpIssuer, clientId: "moyai-web", clientSecret: "unreadable", scopes: "openid", teamClaim: "groups", audience: null })
+    const options = await call("GET", "/api/auth/config")
+    assert.equal(options.statusCode, 200)
+    assert.equal(options.json().ssoSignIn, false)
+    assert.equal((await call("POST", "/api/auth/password", {}, { email: "ada@example.test", password: adminPassword })).statusCode, 200)
+    assert.equal((await call("GET", "/api/admin/sso", admin)).json().configured, true)
+    assert.equal((await call("GET", "/api/models", admin)).statusCode, 502)
+    assert.equal((await call("GET", "/api/me", admin)).statusCode, 200)
+  })
+
   it("creates the platform admin once on first run and signs them in with a password", async (t) => {
     const { call, cookieFrom } = await moyai(t)
     assert.deepEqual((await call("GET", "/api/auth/config")).json(),

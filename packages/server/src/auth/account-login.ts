@@ -84,7 +84,7 @@ export class AccountLogin implements DelegatedGatewayLogin {
       return login.request(userId, path, init, revision)
     }
     if (!this.gatewayRoot || !this.config.litellmApiKey) {
-      throw new SignInRequired("Sign in with single sign-on to use your team's LiteLLM models.")
+      throw Object.assign(new Error("This deployment has no LiteLLM key for password accounts. Sign in with single sign-on to use your team's models."), { statusCode: 503 })
     }
     const headers = new Headers(init.headers)
     headers.set("authorization", `Bearer ${this.config.litellmApiKey}`)

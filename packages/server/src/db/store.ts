@@ -155,6 +155,8 @@ export interface Store {
 
   getSetting(key: string): Promise<StoredSetting | null>
   putSetting(key: string, value: Record<string, unknown> | null): Promise<void>
+  /** Runs `fn` while admin changes to the directory wait, so its checks stay true until it returns. */
+  withDirectoryLock<T>(fn: (store: Store) => Promise<T>): Promise<T>
 }
 
 function toIso(d: Date | string | null | undefined): string {
@@ -794,6 +796,10 @@ export class PostgresStore implements Store {
     })
   }
 
+  withDirectoryLock<T>(fn: (store: Store) => Promise<T>): Promise<T> {
+    return this.withAdminLock(fn)
+  }
+
   async hasActiveAdmin(): Promise<boolean> {
     const result = await this.db.execute(sql`SELECT 1 FROM users WHERE role = 'admin' AND NOT disabled LIMIT 1`)
     return result.rows.length > 0
@@ -1170,6 +1176,10 @@ export class MemoryStore implements Store {
   async getSetting(key: string): Promise<StoredSetting | null> {
     const setting = this.settings.get(key)
     return setting ? { value: structuredClone(setting.value), updatedAt: setting.updatedAt } : null
+  }
+
+  async withDirectoryLock<T>(fn: (store: Store) => Promise<T>): Promise<T> {
+    return fn(this)
   }
 
   async putSetting(key: string, value: Record<string, unknown> | null): Promise<void> {

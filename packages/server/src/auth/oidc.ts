@@ -569,7 +569,7 @@ export class OidcLogin implements DelegatedGatewayLogin {
   private async grant(userId: string, revision?: string): Promise<OidcGrant> {
     const purpose = `oidc-grant:${userId}`
     const current = this.open<OidcGrant>(purpose, await this.store.getGatewayGrant(userId))
-    if (!current || current.expires <= Date.now() || (revision && current.revision !== revision)) {
+    if (!current?.user.subject || current.expires <= Date.now() || (revision && current.revision !== revision)) {
       throw new SignInRequired("Sign in with your organization identity provider again.")
     }
     if (!current.tokens || current.tokens.renewAt > Date.now()) return current

@@ -166,6 +166,22 @@ describe("delegated LiteLLM sign-in", () => {
     assert.deepEqual([me.role, me.teamId], ["admin", "finance"])
   })
 
+  it("asks people to sign in again when a saved grant predates per-person directory keys", async (t) => {
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const login = new GatewayLogin(config, server.store)
+    t.mock.method(globalThis, "fetch", async () => Response.json(token))
+    const { url, flow } = await login.begin()
+    const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
+    const { id } = await login.identify(cookie)
+    await server.store.updateGatewayGrant(id, async (sealed) => {
+      const grant = login.open<{ user: { subject?: string } }>(`grant:${id}`, sealed)!
+      delete grant.user.subject
+      return login.seal(`grant:${id}`, grant)
+    })
+    await assert.rejects(login.identify(cookie), SignInRequired)
+  })
+
   it("keeps team sessions separate and ends runner access at logout", async (t) => {
     const server = await createServer({ config })
     t.after(() => server.close())

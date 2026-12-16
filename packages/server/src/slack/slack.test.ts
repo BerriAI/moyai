@@ -22,7 +22,7 @@ const config = loadConfig({
   MOYAI_SESSION_SECRET: "test-only-session-secret-32-characters", MOYAI_PUBLIC_URL: "https://moyai.example.test",
 })
 const appCreds = { clientId: "client-id-1", clientSecret: "client-secret-value", signingSecret: "signing-secret-value" }
-const user = { id: "litellm-member", teamId: "team" }
+const user = { id: "litellm-member", subject: "litellm-person", teamId: "team" }
 
 function slackEvent(
   text: string,

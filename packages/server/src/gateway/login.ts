@@ -232,7 +232,7 @@ export class GatewayLogin implements DelegatedGatewayLogin {
   private async grant(userId: string, revision?: string): Promise<Grant> {
     const purpose = `grant:${userId}`
     const current = this.open<Grant>(purpose, await this.store.getGatewayGrant(userId))
-    if (!current || current.expires <= Date.now() || (revision && current.revision !== revision)) throw new SignInRequired()
+    if (!current?.user.subject || current.expires <= Date.now() || (revision && current.revision !== revision)) throw new SignInRequired()
     if (current.renewAt > Date.now()) return current
     let refreshed: Grant | null = null
     await this.store.updateGatewayGrant(userId, async (encrypted) => {

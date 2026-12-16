@@ -21,6 +21,11 @@ const StoredSso = z.object({
 })
 type StoredSso = z.infer<typeof StoredSso>
 
+function parseStored(value: unknown): StoredSso | null {
+  const parsed = StoredSso.safeParse(value)
+  return parsed.success ? parsed.data : null
+}
+
 export const SsoInput = z.object({
   issuer: z.string().trim().min(1).max(2048),
   clientId: z.string().trim().min(1).max(512),
@@ -54,15 +59,14 @@ export class SsoConfiguration {
       this.cached.until = Date.now() + CACHE_MS
       return this.cached.login
     }
-    const settings = stored ? StoredSso.parse(stored.value) : null
-    const login = settings ? this.build({ ...settings, clientSecret: this.decrypt(settings.clientSecret) }) : null
+    const login = stored ? this.restore(stored.value) : null
     this.cached = { login, revision, until: Date.now() + CACHE_MS }
     return login
   }
 
   async view(): Promise<SsoSettingsView> {
     const stored = await this.store.getSetting(SETTING_KEY)
-    const settings = stored ? StoredSso.parse(stored.value) : null
+    const settings = stored ? parseStored(stored.value) : null
     return {
       configured: Boolean(settings),
       issuer: settings?.issuer ?? "",
@@ -78,7 +82,7 @@ export class SsoConfiguration {
 
   async save(input: SsoInput): Promise<SsoSettingsView> {
     const stored = await this.store.getSetting(SETTING_KEY)
-    const previous = stored ? StoredSso.parse(stored.value) : null
+    const previous = stored ? parseStored(stored.value) : null
     let issuer: string
     try {
       issuer = signInEndpoint(input.issuer, "Issuer URL")
@@ -110,13 +114,25 @@ export class SsoConfiguration {
 
   /** Admins who only sign in with SSO would be locked out, so a password admin must remain. */
   async clear(): Promise<SsoSettingsView> {
-    const users = await this.store.listUsers()
-    if (!users.some(user => user.role === "admin" && !user.disabled && user.passwordHash)) {
-      throw new AccountError("Add an admin who signs in with a password before turning off single sign-on.", 409)
-    }
-    await this.store.putSetting(SETTING_KEY, null)
+    await this.store.withDirectoryLock(async store => {
+      const users = await store.listUsers()
+      if (!users.some(user => user.role === "admin" && !user.disabled && user.passwordHash)) {
+        throw new AccountError("Add an admin who signs in with a password before turning off single sign-on.", 409)
+      }
+      await store.putSetting(SETTING_KEY, null)
+    })
     this.cached = undefined
     return this.view()
+  }
+
+  /** Unreadable settings (for example after the session secret changes) turn SSO off until an admin saves them again. */
+  private restore(value: unknown): OidcLogin | null {
+    const settings = parseStored(value)
+    try {
+      return settings ? this.build({ ...settings, clientSecret: this.decrypt(settings.clientSecret) }) : null
+    } catch {
+      return null
+    }
   }
 
   private build(settings: Omit<StoredSso, "clientSecret"> & { clientSecret: string | null }): OidcLogin {

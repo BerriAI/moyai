@@ -51,7 +51,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
         {active === "profile" && <ProfileSettings account={account} onAccountChange={onAccountChange} />}
         {active === "team" && <TeamSettings />}
         {active === "roles" && <RolesSettings />}
-        {active === "members" && admin && <UsersSettings currentUserId={account?.id} passwordAccounts={passwordAccounts} />}
+        {active === "members" && admin && <UsersSettings currentUserId={account?.subject ?? account?.id} passwordAccounts={passwordAccounts} />}
         {active === "sso" && admin && <SsoSettings />}
         {active === "slack" && admin && <React.Suspense fallback={<p role="status">Loading Slack settings…</p>}><WorkspaceIntegrations /></React.Suspense>}
       </div>

@@ -13,6 +13,7 @@ export interface GatewayAccount {
   role: UserRole
   signIn: "password" | "sso" | null
   mode: AuthOptions["mode"]
+  subject?: string
   gatewaySignIn?: boolean
   canSignOut?: boolean
 }
