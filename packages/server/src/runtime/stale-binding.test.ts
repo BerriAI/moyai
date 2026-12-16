@@ -97,7 +97,7 @@ async function incidentFixture(t: TestContext, durable = false) {
     id, status: { state: states.get(id) ?? "Running" },
   }) as unknown as SandboxInfo)
   const renew = t.mock.method(SandboxManager.prototype, "renewSandbox", async () => {})
-  t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
+  const kill = t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
   // Each pod IP serves whatever runner currently sits behind it.
   const pods = new Map<string, PodRunner>()
   const healthy = (sandboxId: string, sessionId: string | null = null, writerEpoch = 0): PodRunner => ({
@@ -143,8 +143,44 @@ async function incidentFixture(t: TestContext, durable = false) {
     assert.ok(finished?.finishedAt, "turn did not finish")
     return finished
   }
-  return { store, sessions, session, states, podBySandbox, pods, healthy, turn, renew, allocations: () => created }
+  return { store, sessions, session, states, podBySandbox, pods, healthy, turn, renew, kill, allocations: () => created }
 }
+
+test("retries a transient non-durable activity probe without sending an unfenced prompt", async t => {
+  const f = await incidentFixture(t)
+  const pod = f.healthy("sandbox-1")
+  f.pods.set("http://pod-1.test", pod)
+  const fetch = globalThis.fetch
+  let probes = 0
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+    if (String(input).endsWith("/activity") && ++probes === 1) return new Response(null, { status: 503 })
+    if (String(input).endsWith("/turns")) {
+      assert.equal(new Headers(init?.headers).get(RUNNER_TURN_SCOPE_HEADER), pod.activity.turnAdmissionScope)
+    }
+    return fetch(input, init)
+  })
+
+  const run = await f.turn("Retry the probe")
+  assert.equal(run.status, "completed", run.error ?? undefined)
+  assert.equal(probes, 2)
+  assert.deepEqual(pod.turns, ["Retry the probe"])
+})
+
+test("replaces a Paused sandbox before admitting a new turn", async t => {
+  const f = await incidentFixture(t)
+  const paused = f.healthy("sandbox-1")
+  const replacement = f.healthy("sandbox-2")
+  f.pods.set("http://pod-1.test", paused)
+  f.pods.set("http://pod-2.test", replacement)
+  assert.equal((await f.turn("First turn")).status, "completed")
+  f.states.set("sandbox-1", "Paused")
+
+  const run = await f.turn("After pause")
+  assert.equal(run.status, "completed", run.error ?? undefined)
+  assert.deepEqual(paused.turns, ["First turn"])
+  assert.deepEqual(replacement.turns, ["After pause"])
+  assert.equal((await f.store.getSession(f.session.id))?.sandboxId, "sandbox-2")
+})
 
 test("admits a legacy runner on first bind but rejects an unbound legacy runner on reconnect", async t => {
   const f = await incidentFixture(t)
@@ -233,6 +269,9 @@ for (const [description, sandboxId, sessionId] of [
 
 test("fails without submitting if the replacement runner is also invalid", async t => {
   const f = await incidentFixture(t)
+  const pendingKills: Array<() => void> = []
+  f.kill.mock.mockImplementation(() => new Promise<void>(resolve => pendingKills.push(resolve)))
+  t.after(() => { for (const resolve of pendingKills) resolve() })
   const wrongRunner = f.healthy("wrong-sandbox")
   f.pods.set("http://pod-1.test", wrongRunner)
   f.pods.set("http://pod-2.test", wrongRunner)
@@ -242,6 +281,7 @@ test("fails without submitting if the replacement runner is also invalid", async
   assert.equal(f.allocations(), 2)
   assert.deepEqual(wrongRunner.turns, [])
   assert.equal((await f.store.getSession(f.session.id))?.sandboxId, null)
+  assert.deepEqual(f.kill.mock.calls.map(call => call.arguments), [["sandbox-1"], ["sandbox-2"]])
 })
 
 for (const sameScope of [true, false]) test(
