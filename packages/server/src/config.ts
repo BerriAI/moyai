@@ -16,28 +16,35 @@ const BlueprintResourcesSchema = z.record(
   z.object({ cpu: CpuLimit.optional(), memory: MemoryLimit.optional() }).strict(),
 )
 
-// QA test services forwarded to sandbox turns on explicitly opted-in blueprints.
-// They are kept out of the blueprint catalog and the sandbox creation spec.
+// QA test services forwarded to sandbox turns of explicitly configured QA bots
+// on explicitly opted-in blueprints. They are kept out of the blueprint catalog
+// and the sandbox creation spec.
 const SandboxTestServicesSchema = z.object({
   blueprints: z.array(
     z.string().refine(id => DEFAULT_BLUEPRINTS.some(b => b.id === id), "Unknown blueprint ID"),
   ).min(1),
+  bots: z.array(z.string().trim().min(1)).min(1),
   databaseUrl: z.string().trim().min(1).optional(),
   temporalAddress: z.string().trim().min(1).optional(),
 })
+
+function parseIdList(raw: string | undefined) {
+  return raw?.split(",").map(id => id.trim()).filter(Boolean) ?? []
+}
 
 function sandboxTestServices(env: NodeJS.ProcessEnv) {
   const databaseUrl = env.MOYAI_SANDBOX_TEST_DATABASE_URL?.trim() || undefined
   const temporalAddress = env.MOYAI_SANDBOX_TEST_TEMPORAL_ADDRESS?.trim() || undefined
   if (!databaseUrl && !temporalAddress) return undefined
-  const blueprints = env.MOYAI_SANDBOX_TEST_SERVICES_BLUEPRINTS?.split(",").map(id => id.trim()).filter(Boolean) ?? []
-  if (!blueprints.length) {
-    throw new Error("Sandbox test services require MOYAI_SANDBOX_TEST_SERVICES_BLUEPRINTS to opt in blueprint IDs.")
+  const blueprints = parseIdList(env.MOYAI_SANDBOX_TEST_SERVICES_BLUEPRINTS)
+  const bots = parseIdList(env.MOYAI_SANDBOX_TEST_SERVICES_BOTS)
+  if (!blueprints.length || !bots.length) {
+    throw new Error("Sandbox test services require MOYAI_SANDBOX_TEST_SERVICES_BLUEPRINTS and MOYAI_SANDBOX_TEST_SERVICES_BOTS to opt in blueprint and QA bot IDs.")
   }
   if (databaseUrl && databaseUrl === env.DATABASE_URL?.trim()) {
     throw new Error("MOYAI_SANDBOX_TEST_DATABASE_URL must point at a dedicated test database, never the control-plane DATABASE_URL.")
   }
-  return { blueprints, databaseUrl, temporalAddress }
+  return { blueprints, bots, databaseUrl, temporalAddress }
 }
 
 const HindsightEndpoint = McpEndpointSchema.extend({

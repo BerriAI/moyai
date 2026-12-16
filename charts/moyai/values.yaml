@@ -141,9 +141,12 @@ testServices:
   existingSecret: ""
   databaseUrlSecretKey: "MOYAI_TEST_DATABASE_URL"
   temporalAddressSecretKey: "MOYAI_TEST_TEMPORAL_ADDRESS"
-  # Blueprint IDs whose turns receive the test services, e.g. [fast-sandbox-kvm].
+  # Blueprint IDs whose turns may receive the test services, e.g. [fast-sandbox-kvm].
   # Required with existingSecret; other blueprints never see the values.
   blueprints: []
+  # Server-created QA bot IDs whose turns receive the test services, e.g. [bot-1a2b3c].
+  # Required with existingSecret; ordinary chat sessions and other bots never see the values.
+  bots: []
 
 # Optional legacy GitHub overrides. Leave blank to connect GitHub in Moyai.
 github:

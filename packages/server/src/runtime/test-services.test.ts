@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { test, type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
-import type { RunnerTurnRequest } from "@moyai/shared"
+import { BotSchema, type RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
@@ -35,33 +35,59 @@ async function fixture(t: TestContext, env: NodeJS.ProcessEnv) {
     return new Response(JSON.stringify({ type: "complete", text: "done" }) + "\n")
   })
   const sessions = new SessionOrchestrator(config, store, sandboxes, createCheckpointStorage(config), new LiteLLMGateway(config))
-  async function turnEnv(blueprintId: string) {
-    const session = await sessions.createSession({ userId: "owner", harnessId: "codex", blueprintId })
-    const { run } = await sessions.startTurn({ sessionId: session.id, userId: "owner", prompt: "run tests" })
+  async function addBot(id: string) {
+    const now = new Date().toISOString()
+    await store.upsertBot(BotSchema.parse({ id, name: id, ownerId: "owner", createdAt: now, updatedAt: now }))
+  }
+  // A bot turn follows the server-resolved bot path: the session is a persisted
+  // bot chat and the orchestrator loads the enabled bot from the store itself.
+  // Bot chats are deduplicated per user and bot, so scenarios that need a fresh
+  // session for the same bot must use a distinct user.
+  async function turnEnv(blueprintId: string, botId?: string, userId = "owner") {
+    const session = await sessions.createSession({
+      userId, harnessId: "codex", blueprintId,
+      ...(botId ? { botId, isBotChat: true, title: botId } : {}),
+    })
+    const { run } = await sessions.startTurn({ sessionId: session.id, userId, prompt: "run tests" })
     for (let i = 0; i < 400 && !(await store.getRun(run.id))?.finishedAt; i++) await delay(5)
     assert.equal((await store.getRun(run.id))?.status, "completed")
     return turns.at(-1)!.env
   }
-  return { sessions, turnEnv }
+  return { sessions, turnEnv, addBot }
 }
 
-test("forwards test services only to turns on opted-in blueprints", async t => {
-  const { sessions, turnEnv } = await fixture(t, {
+test("forwards test services only to configured QA bot turns on opted-in blueprints", async t => {
+  const { sessions, turnEnv, addBot } = await fixture(t, {
     DATABASE_URL: controlPlaneDatabaseUrl,
     MOYAI_SANDBOX_TEST_DATABASE_URL: testDatabaseUrl,
     MOYAI_SANDBOX_TEST_TEMPORAL_ADDRESS: testTemporalAddress,
     MOYAI_SANDBOX_TEST_SERVICES_BLUEPRINTS: "fast-sandbox-kvm",
+    MOYAI_SANDBOX_TEST_SERVICES_BOTS: "bot-qa",
   })
-  const optedIn = await turnEnv("fast-sandbox-kvm")
+  await addBot("bot-qa")
+  await addBot("bot-other")
+
+  const optedIn = await turnEnv("fast-sandbox-kvm", "bot-qa")
   assert.equal(optedIn.MOYAI_TEST_DATABASE_URL, testDatabaseUrl)
   assert.equal(optedIn.MOYAI_TEST_TEMPORAL_ADDRESS, testTemporalAddress)
   // The control-plane database URL never reaches a workload.
   assert.equal(optedIn.DATABASE_URL, undefined)
   assert.ok(!JSON.stringify(optedIn).includes(controlPlaneDatabaseUrl))
 
-  const notOptedIn = await turnEnv("portable-default")
-  assert.equal(notOptedIn.MOYAI_TEST_DATABASE_URL, undefined)
-  assert.equal(notOptedIn.MOYAI_TEST_TEMPORAL_ADDRESS, undefined)
+  // Ordinary chat sessions never receive the values, even on an opted-in blueprint.
+  const ordinaryChat = await turnEnv("fast-sandbox-kvm")
+  assert.equal(ordinaryChat.MOYAI_TEST_DATABASE_URL, undefined)
+  assert.equal(ordinaryChat.MOYAI_TEST_TEMPORAL_ADDRESS, undefined)
+
+  // An enabled bot outside the configured QA list receives nothing either.
+  const unlistedBot = await turnEnv("fast-sandbox-kvm", "bot-other")
+  assert.equal(unlistedBot.MOYAI_TEST_DATABASE_URL, undefined)
+  assert.equal(unlistedBot.MOYAI_TEST_TEMPORAL_ADDRESS, undefined)
+
+  // The QA bot on a blueprint that did not opt in receives nothing.
+  const otherBlueprint = await turnEnv("portable-default", "bot-qa", "owner-2")
+  assert.equal(otherBlueprint.MOYAI_TEST_DATABASE_URL, undefined)
+  assert.equal(otherBlueprint.MOYAI_TEST_TEMPORAL_ADDRESS, undefined)
 
   // The blueprint catalog served by /api/blueprints never carries the secret-backed values.
   const catalog = JSON.stringify(sessions.listBlueprints())
@@ -70,8 +96,9 @@ test("forwards test services only to turns on opted-in blueprints", async t => {
 })
 
 test("keeps turns free of test services when none are configured", async t => {
-  const { turnEnv } = await fixture(t, {})
-  const env = await turnEnv("fast-sandbox-kvm")
+  const { turnEnv, addBot } = await fixture(t, {})
+  await addBot("bot-qa")
+  const env = await turnEnv("fast-sandbox-kvm", "bot-qa")
   assert.equal(env.MOYAI_TEST_DATABASE_URL, undefined)
   assert.equal(env.MOYAI_TEST_TEMPORAL_ADDRESS, undefined)
 })

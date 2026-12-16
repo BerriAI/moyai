@@ -8,6 +8,7 @@ import {
   joinTextSegments,
   RunnerStreamEventSchema,
   type Blueprint,
+  type Bot,
   type HarnessEntry,
   type RunnerStreamEvent,
   type Run,
@@ -1051,7 +1052,7 @@ export class SessionOrchestrator {
     if (delegation) secrets.push(delegation.token)
     const hindsight = botId ? this.config.hindsightMcp?.[session.userId]?.[botId] : undefined
     if (hindsight) secrets.push(hindsight.token)
-    const testServices = this.testServiceEnv(blueprint.id)
+    const testServices = this.testServiceEnv(blueprint.id, bot)
     if (testServices?.MOYAI_TEST_DATABASE_URL) secrets.push(testServices.MOYAI_TEST_DATABASE_URL)
     return JSON.stringify({
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
@@ -1073,11 +1074,14 @@ export class SessionOrchestrator {
     })
   }
 
-  // Secret-backed QA test services reach only the turn requests of opted-in
-  // blueprints, never the blueprint catalog or the sandbox creation spec.
-  private testServiceEnv(blueprintId: string): Record<string, string> | undefined {
+  // Secret-backed QA test services reach only turn requests of enabled,
+  // explicitly configured QA bots on opted-in blueprints. The bot comes from
+  // the persisted session's server-resolved bot path, never from request
+  // input, and the values stay out of the blueprint catalog, ordinary chat
+  // sessions and the sandbox creation spec.
+  private testServiceEnv(blueprintId: string, bot: Bot | null): Record<string, string> | undefined {
     const services = this.config.sandboxTestServices
-    if (!services?.blueprints.includes(blueprintId)) return undefined
+    if (!services || !bot?.enabled || !services.bots.includes(bot.id) || !services.blueprints.includes(blueprintId)) return undefined
     return {
       ...(services.databaseUrl ? { MOYAI_TEST_DATABASE_URL: services.databaseUrl } : {}),
       ...(services.temporalAddress ? { MOYAI_TEST_TEMPORAL_ADDRESS: services.temporalAddress } : {}),

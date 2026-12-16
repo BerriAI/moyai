@@ -21,7 +21,8 @@
         "existingSecret": { "type": "string" },
         "databaseUrlSecretKey": { "type": "string" },
         "temporalAddressSecretKey": { "type": "string" },
-        "blueprints": { "type": "array", "items": { "type": "string" } }
+        "blueprints": { "type": "array", "items": { "type": "string" } },
+        "bots": { "type": "array", "items": { "type": "string" } }
       }
     },
     "temporal": {

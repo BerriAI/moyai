@@ -232,11 +232,13 @@ spec:
                   key: MOYAI_HINDSIGHT_MCP
             {{- end }}
             {{- if .Values.testServices.existingSecret }}
-            {{- if not .Values.testServices.blueprints }}
-            {{- fail "testServices.existingSecret requires testServices.blueprints to opt in sandbox blueprint IDs" }}
+            {{- if or (not .Values.testServices.blueprints) (not .Values.testServices.bots) }}
+            {{- fail "testServices.existingSecret requires testServices.blueprints and testServices.bots to opt in sandbox blueprint and QA bot IDs" }}
             {{- end }}
             - name: MOYAI_SANDBOX_TEST_SERVICES_BLUEPRINTS
               value: {{ join "," .Values.testServices.blueprints | quote }}
+            - name: MOYAI_SANDBOX_TEST_SERVICES_BOTS
+              value: {{ join "," .Values.testServices.bots | quote }}
             - name: MOYAI_SANDBOX_TEST_DATABASE_URL
               valueFrom:
                 secretKeyRef:
