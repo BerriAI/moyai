@@ -1978,6 +1978,42 @@ test("an owner can switch model and harness from plain Slack replies", async t =
   assert.equal(starts.at(-1)?.message?.text, "switch to the bugfix branch")
 })
 
+test("Slack Haiku shorthand selects the newest concrete model on the current provider", async t => {
+  const ids = [
+    "anthropic/claude-haiku-4-5", "anthropic/claude-haiku-4-5-20251001",
+    "anthropic/claude-haiku-5-5", "anthropic/claude-haiku-latest",
+    "bedrock/claude-haiku-latest", "bedrock/anthropic.claude-haiku-5-5",
+    ...["", "eu.", "us.", "au.", "apac.", "jp.", "ca.", "in.", "global.", "us-gov."]
+      .map(region => `bedrock/${region}anthropic.claude-haiku-4-5-20251001-v1:0`),
+    "bedrock/anthropic.claude-3-5-haiku-20241022-v1:0", "bedrock/anthropic.claude-3-haiku-20240307-v1:0",
+  ]
+  const { delivered, reply, starts, store, turns, workspace } = await sharedThread(t, async () =>
+    ids.map(id => ({ id, provider: "litellm" })))
+  const app = Fastify()
+  registerSlackRoutes(app, config, workspace)
+  t.after(() => app.close())
+  const sourceId = starts[0].sessionId
+  await signedEvent(app, reply("1700.201", "switch to haiku", "U3", "message"))
+  assert.equal(delivered.at(-1)?.text, "Only the session owner can change the agent or model.")
+  await signedEvent(app, reply("1700.202", "switch to sonnet", "U2"))
+  assert.equal(delivered.at(-1)?.text, "I couldn’t find model `sonnet` in your catalog.")
+  await signedEvent(app, reply("1700.203", "switch to haiku", "U2"))
+  assert.match(delivered.at(-1)!.text, /Switching to `anthropic\/claude-haiku-5-5`/)
+  assert.equal((await store.getSession(sourceId))?.modelId, "anthropic/claude-haiku-5-5")
+  assert.equal(starts.length, 1)
+  const startTurn = turns.startTurn
+  t.mock.method(turns, "startTurn", async (params: Parameters<typeof startTurn>[0]) => {
+    assert.equal((await store.getSession(params.sessionId))?.modelId, "anthropic/claude-haiku-5-5")
+    return startTurn(params)
+  })
+  await signedEvent(app, reply("1700.204", "what model are you?", "U2"))
+  assert.equal(starts[1]?.sessionId, sourceId)
+
+  ids.unshift("haiku")
+  await signedEvent(app, reply("1700.205", "switch to haiku", "U2"))
+  assert.equal((await store.getSession(sourceId))?.modelId, "haiku")
+})
+
 test("a pending model lookup does not let a later harness command overtake it", { timeout: 5000 }, async t => {
   let startLookup!: () => void
   let finishLookup!: () => void
