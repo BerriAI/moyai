@@ -577,4 +577,100 @@ describe("organization GitHub App access", () => {
     assert.ok(!persisted.includes("Answer like a teammate"))
     assert.equal((await store.listRuns(session.id))[0]?.prompt, "Review checkout behavior")
   })
+
+  it("keeps repository discovery off the runner submission path without weakening per-turn authorization", async t => {
+    const listings: Array<{ pending: boolean; resolve: (repositories: ReturnType<typeof repository>[]) => void }> = []
+    let suspended = false
+    let tokens = 0
+    const github = new GitHubAccess(config, async input => {
+      const url = String(input)
+      if (url.endsWith("/orgs/Example/installation")) {
+        return json({ ...installation, suspended_at: suspended ? new Date(now).toISOString() : null })
+      }
+      if (url.endsWith("/app/installations/17/access_tokens")) {
+        tokens++
+        return json({ token: `fixture-installation-token-${tokens}`, expires_at: new Date(now + 3_600_000).toISOString() })
+      }
+      if (url.includes("/installation/repositories?")) {
+        return new Promise<Response>(resolveResponse => {
+          const listing = {
+            pending: true,
+            resolve: (repositories: ReturnType<typeof repository>[]) => {
+              listing.pending = false
+              resolveResponse(json({ repositories }))
+            },
+          }
+          listings.push(listing)
+        })
+      }
+      throw new Error(`Unexpected GitHub path ${url}`)
+    }, () => now)
+    const store = new MemoryStore()
+    const requests: RunnerTurnRequest[] = []
+    t.mock.method(globalThis, "fetch", async (input: unknown, init?: RequestInit) => {
+      assert.equal(String(input), "http://fixture-runner/turns")
+      requests.push(JSON.parse(init!.body as string) as RunnerTurnRequest)
+      return new Response(JSON.stringify({ type: "complete", text: "Reviewed the relevant repository." }) + "\n")
+    })
+    const orchestrator = new SessionOrchestrator(config, store, {
+      async allocate() { return { sandboxId: "sandbox-test", endpoint: "http://fixture-runner", fromWarmPool: true, profile: "portable" } },
+      async release() {}, async close() {},
+      async checkActivity() { return { activeTurns: 0, backgroundProcesses: 0, canRelease: true, writerEpoch: 1, sessionId: null } },
+      status() { return { provider: "warm-endpoints", profile: "portable", warmAvailable: 1, boundActive: 0, totalCapacity: 1 } },
+    }, { async getUploadUrl() { return "file:///unused" }, async getDownloadUrl() { return "file:///unused" } }, new LiteLLMGateway(config), github)
+    const session = await orchestrator.createSession({ userId: "user-test", title: "Review checkout behavior" })
+    const finished = async (runId: string) => {
+      for (let retry = 0; retry < 500; retry++) {
+        const status = (await store.listRuns(session.id)).find(item => item.id === runId)?.status
+        if (status && ["completed", "failed"].includes(status)) return status
+        await new Promise(resolve => setTimeout(resolve, 1))
+      }
+      throw new Error("Run did not finish")
+    }
+    const startTurn = (index: number) => orchestrator.startTurn({
+      sessionId: session.id, userId: "user-test", prompt: "Review checkout behavior", operationKey: `turn-${index}`,
+    })
+    const settle = () => new Promise(resolve => setImmediate(resolve))
+
+    // A cold catalog must still block submission so the first turn never starts without its repositories.
+    const first = await startTurn(1)
+    for (let tick = 0; tick < 50; tick++) await settle()
+    assert.equal(requests.length, 0, "a turn with no known catalog must wait for repository discovery")
+    assert.equal(listings.length, 1)
+    listings[0]!.resolve([repository(1), repository(2)])
+    assert.equal(await finished(first.run.id), "completed")
+    assert.equal(requests.length, 1)
+    assert.equal(requests[0]!.env.GH_TOKEN, "fixture-installation-token-1")
+    assert.equal(JSON.parse(requests[0]!.workspaceFiles[".moyai/repositories.json"]!).repositories.length, 2)
+
+    // A warm turn submits and completes with fresh credentials while discovery is still unresolved.
+    const second = await startTurn(2)
+    assert.equal(await finished(second.run.id), "completed")
+    assert.equal(requests.length, 2, "runner submission must not wait for repository discovery")
+    assert.equal(listings.length, 2, "a warm turn still refreshes the catalog off the submission path")
+    assert.equal(listings[1]!.pending, true, "the refreshed listing must resolve after the turn was submitted")
+    assert.equal(requests[1]!.env.GH_TOKEN, "fixture-installation-token-2")
+    const warmCatalog = JSON.parse(requests[1]!.workspaceFiles[".moyai/repositories.json"]!)
+    assert.equal(warmCatalog.repositories.length, 2)
+    assert.ok(!JSON.stringify(requests[1]!.workspaceFiles).includes("fixture-installation-token"))
+    assert.ok(!requests[1]!.prompt.includes("fixture-installation-token"))
+
+    // The discovery that resolved off the submission path supplies the next turn's catalog.
+    listings[1]!.resolve([repository(1), repository(2), repository(3)])
+    for (let tick = 0; tick < 50; tick++) await settle()
+    const third = await startTurn(3)
+    assert.equal(await finished(third.run.id), "completed")
+    assert.equal(requests[2]!.env.GH_TOKEN, "fixture-installation-token-3")
+    assert.equal(JSON.parse(requests[2]!.workspaceFiles[".moyai/repositories.json"]!).repositories.length, 3)
+    listings.at(-1)?.resolve([repository(1), repository(2), repository(3)])
+
+    // Revoked access clears credentials and the catalog immediately; no cached listing may outlive authorization.
+    suspended = true
+    const revoked = await startTurn(4)
+    assert.equal(await finished(revoked.run.id), "completed")
+    assert.equal(requests[3]!.env.GH_TOKEN, "")
+    assert.deepEqual(JSON.parse(requests[3]!.workspaceFiles[".moyai/repositories.json"]!).repositories, [])
+    assert.equal(tokens, 3, "a suspended installation must not mint credentials")
+    for (const listing of listings) listing.resolve([])
+  })
 })

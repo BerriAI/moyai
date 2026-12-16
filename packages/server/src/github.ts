@@ -40,6 +40,14 @@ const RepositoryPageSchema = z.object({
 })
 const scopedCredentialsKey = "MOYAI_GITHUB_REPO_TOKENS"
 
+/** An idle scope re-enumerates on its next turn instead of trusting an old listing. */
+const repositoryListingMaxAgeMs = 15 * 60_000
+const maxRepositoryListings = 256
+interface RepositoryListing {
+  repositories: GitHubRepository[]
+  listedAt: number
+}
+
 const UserInstallationsSchema = z.object({
   installations: z.array(z.object({
     id: z.number().int().positive(),
@@ -57,6 +65,11 @@ export interface RepositoryWorkspaceContext {
 
 export class GitHubAccess {
   readonly connections: GitHubConnections
+  // Repository metadata only, never credentials. An entry is keyed by its full
+  // authorization scope and is only served after that scope's per-turn
+  // installation, membership, and permission checks passed again.
+  private readonly repositoryListings = new Map<string, RepositoryListing>()
+  private readonly pendingListingRefreshes = new Set<string>()
 
   constructor(
     private readonly config: AppConfig,
@@ -299,19 +312,65 @@ export class GitHubAccess {
     return prUrl(result.data.number)
   }
 
+  /**
+   * Serve the scope's last complete listing so a turn never waits on repository
+   * enumeration, and re-enumerate off that path. Credential issuance and
+   * revocation checks always run before this and are never cached. A scope with
+   * no usable listing enumerates on the caller's path, so a cold catalog still
+   * blocks until it is authorized and complete.
+   */
+  private lastKnownRepositories(
+    key: string, allowLastKnown: boolean, list: () => Promise<GitHubRepository[]>,
+  ): Promise<GitHubRepository[]> {
+    const known = allowLastKnown ? this.repositoryListings.get(key) : undefined
+    if (!known || this.now() - known.listedAt > repositoryListingMaxAgeMs) {
+      return list().then(repositories => {
+        this.rememberListing(key, repositories)
+        return repositories
+      })
+    }
+    if (!this.pendingListingRefreshes.has(key)) {
+      this.pendingListingRefreshes.add(key)
+      void list()
+        .then(repositories => this.rememberListing(key, repositories))
+        // The next turn re-enumerates on its own path rather than reusing older metadata.
+        .catch(() => this.repositoryListings.delete(key))
+        .finally(() => this.pendingListingRefreshes.delete(key))
+    }
+    return Promise.resolve(known.repositories)
+  }
+
+  private rememberListing(key: string, repositories: GitHubRepository[]): void {
+    this.repositoryListings.delete(key)
+    // Never serve an empty listing from memory: a scope that looks empty must
+    // re-enumerate so newly granted repositories appear on their first turn.
+    if (repositories.length === 0) return
+    if (this.repositoryListings.size >= maxRepositoryListings) {
+      const oldest = this.repositoryListings.keys().next().value
+      if (oldest !== undefined) this.repositoryListings.delete(oldest)
+    }
+    this.repositoryListings.set(key, { repositories, listedAt: this.now() })
+  }
+
   private async repositoryAccess(userId?: string, requireContents = false) {
     const settings = await this.connections.settings()
     const link = await this.connections.token(userId, this.connections.client(settings))
     const app = this.connections.app(settings)
     if (link) {
       if (!settings || !app || this.connections.legacyClient) {
-        return { token: link.token, scopeLabel: link.login, repositories: await this.repositoriesForUserToken(link.token) }
+        const repositories = await this.lastKnownRepositories(
+          JSON.stringify(["user-repos", userId, link.login]), requireContents,
+          () => this.repositoriesForUserToken(link.token))
+        return { token: link.token, scopeLabel: link.login, repositories }
       }
       const accessible = new Set((await this.userInstallations(link.token)).map(item => item.id))
       const repositories = await Promise.all(settings.installations.filter(item => accessible.has(item.id)).map(async item => {
         const installation = await this.refreshInstallation(app, item)
         if (!installation || installation.suspended_at || !hasContentsAccess(installation)) return []
-        return this.repositoriesForToken(link.token, `/user/installations/${installation.id}/repositories`, installation.account.login)
+        return this.lastKnownRepositories(
+          JSON.stringify(["link", userId, link.login, app.id, installation.id, installation.account.login.toLowerCase()]),
+          requireContents,
+          () => this.repositoriesForToken(link.token, `/user/installations/${installation.id}/repositories`, installation.account.login))
       }))
       const accessibleRepositories = repositories.flat()
       return { token: accessibleRepositories.length ? link.token : "", scopeLabel: link.login, repositories: accessibleRepositories }
@@ -323,7 +382,10 @@ export class GitHubAccess {
           throw new GitHubAccessError("The GitHub App needs repository Contents permission. Ask your organization administrator to approve code access.")
         }
         const token = await this.createInstallationToken(app, installation.id)
-        return { token, scopeLabel: this.organization, repositories: await this.repositoriesForToken(token, "/installation/repositories", this.organization!) }
+        const repositories = await this.lastKnownRepositories(
+          JSON.stringify(["installation", app.id, installation.id, this.organization!.toLowerCase()]), requireContents,
+          () => this.repositoriesForToken(token, "/installation/repositories", this.organization!))
+        return { token, scopeLabel: this.organization, repositories }
       }
       return { token: "", scopeLabel: this.organization, repositories: [] }
     }
@@ -337,7 +399,9 @@ export class GitHubAccess {
       const token = await this.createInstallationToken(app, installation.id, {
         permissions: { contents, ...(pullRequests !== "none" ? { pull_requests: pullRequests } : {}) },
       })
-      const repositories = await this.repositoriesForToken(token, "/installation/repositories", installation.account.login)
+      const repositories = await this.lastKnownRepositories(
+        JSON.stringify(["installation", app.id, installation.id, installation.account.login.toLowerCase()]), requireContents,
+        () => this.repositoriesForToken(token, "/installation/repositories", installation.account.login))
       return { organization: installation.account.login, token, repositories }
     }))
     const active = grants.filter(grant => grant !== null)
