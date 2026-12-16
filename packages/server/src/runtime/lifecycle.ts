@@ -1121,6 +1121,7 @@ export class SessionOrchestrator {
       })
       : await store.appendEvent(sessionId, run.id, failed ? "error" : "status", { message: text, status, ...(submitted && { submitted }) })
     await store.updateRun(run.id, { status, error: failed ? text : null, finishedAt: new Date().toISOString() })
+    await store.expirePendingApprovals(run.id)
     if (!preserveSessionStatus) await store.updateSession(sessionId, { status: failed ? "failed" : "idle" })
     const report = await reportTask(store, run, status, text)
     // Publish only once the run and session are saved, so a refresh the event triggers sees the run finished.
@@ -1514,10 +1515,12 @@ export class SessionOrchestrator {
       { "moyai.approval_id": approvalId, "moyai.approval.approved": approved, "moyai.user_id": userId },
       async (span) => {
         const approval = await this.store.getApproval(approvalId)
-        if (!approval) throw new Error(`Approval ${approvalId} not found`)
+        if (!approval) throw Object.assign(new Error(`Approval ${approvalId} not found`), { statusCode: 404 })
         span.setAttribute("moyai.session_id", approval.sessionId)
         span.setAttribute("moyai.run_id", approval.runId)
-        if (approval.status !== "pending") throw new Error("Approval already decided")
+        if (approval.status !== "pending") throw Object.assign(new Error("Approval already decided"), { statusCode: 409 })
+        const run = await this.store.getRun(approval.runId)
+        if (run?.finishedAt) throw Object.assign(new Error("Approval is no longer active"), { statusCode: 409 })
         const session = await this.store.getSession(approval.sessionId)
         if (!session?.sandboxEndpoint) throw new Error("Session sandbox is not active")
 
@@ -1526,7 +1529,7 @@ export class SessionOrchestrator {
             const updated = await tx.changeApproval(approval, session, {
               status: approved ? "approved" : "denied", decidedBy: userId, decidedAt: new Date().toISOString(),
             })
-            if (!updated) throw new Error("Approval is no longer active")
+            if (!updated) throw Object.assign(new Error("Approval is no longer active"), { statusCode: 409 })
             const traceHeaders = injectTraceHeaders()
             await tx.enqueue(
               { id: approvalId, sessionId: session.id, runId: approval.runId, kind: "approval" },
@@ -1549,7 +1552,7 @@ export class SessionOrchestrator {
           decidedBy: userId,
           decidedAt: new Date().toISOString(),
         })
-        if (!updated) throw new Error("Approval is no longer active")
+        if (!updated) throw Object.assign(new Error("Approval is no longer active"), { statusCode: 409 })
         try {
           const res = await fetch(approveUrl, {
             method: "POST",

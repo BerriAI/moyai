@@ -154,6 +154,7 @@ export interface Store {
   getApproval(id: string): Promise<Approval | null>
   listApprovals(sessionId?: string): Promise<Approval[]>
   changeApproval(expected: Approval, session: Session, decision: ApprovalDecision): Promise<Approval | null>
+  expirePendingApprovals(runId: string): Promise<void>
 
   // Bots
   upsertBot(bot: Bot): Promise<Bot>
@@ -1116,14 +1117,23 @@ export class PostgresStore implements Store {
   }
 
   async listApprovals(sessionId?: string): Promise<Approval[]> {
-    const rows = sessionId
-      ? await this.db
-          .select()
-          .from(approvalsTable)
-          .where(eq(approvalsTable.sessionId, sessionId))
-          .orderBy(desc(approvalsTable.createdAt))
-      : await this.db.select().from(approvalsTable).orderBy(desc(approvalsTable.createdAt))
-    return rows.map(mapApproval)
+    const base = this.db.select().from(approvalsTable)
+      .leftJoin(runsTable, eq(approvalsTable.runId, runsTable.id))
+      .orderBy(desc(approvalsTable.createdAt))
+    const rows = sessionId ? await base.where(eq(approvalsTable.sessionId, sessionId)) : await base
+    return rows.map(row => {
+      const approval = mapApproval(row.approvals)
+      if (approval.status === "pending" && row.runs?.finishedAt != null) {
+        return { ...approval, status: "expired" as const }
+      }
+      return approval
+    })
+  }
+
+  async expirePendingApprovals(runId: string): Promise<void> {
+    await this.db.update(approvalsTable)
+      .set({ status: "expired" })
+      .where(and(eq(approvalsTable.runId, runId), eq(approvalsTable.status, "pending")))
   }
 
   async changeApproval(expected: Approval, session: Session, decision: ApprovalDecision): Promise<Approval | null> {
@@ -1742,7 +1752,22 @@ export class MemoryStore implements Store {
     return this.approvals.get(id) ?? null
   }
   async listApprovals(sessionId?: string): Promise<Approval[]> {
-    return [...this.approvals.values()].filter((a) => !sessionId || a.sessionId === sessionId)
+    return [...this.approvals.values()]
+      .filter(a => !sessionId || a.sessionId === sessionId)
+      .map(a => {
+        if (a.status === "pending") {
+          const run = this.runs.get(a.runId)
+          if (run?.finishedAt) return { ...a, status: "expired" as const }
+        }
+        return a
+      })
+  }
+  async expirePendingApprovals(runId: string): Promise<void> {
+    for (const a of this.approvals.values()) {
+      if (a.runId === runId && a.status === "pending") {
+        this.approvals.set(a.id, { ...a, status: "expired" })
+      }
+    }
   }
   async changeApproval(expected: Approval, target: Session, decision: ApprovalDecision): Promise<Approval | null> {
     const approval = this.approvals.get(expected.id)
