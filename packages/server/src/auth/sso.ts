@@ -1,13 +1,30 @@
-import { createCipheriv, createDecipheriv, hkdfSync, randomBytes, randomUUID } from "node:crypto"
+import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, randomUUID, scryptSync } from "node:crypto"
 import { z } from "zod"
 import type { SsoSettingsView } from "@moyai/shared"
-import type { AppConfig } from "../config.js"
+import type { AppConfig, SsoSeed } from "../config.js"
 import type { Store } from "../db/store.js"
 import { signInEndpoint } from "../gateway/url.js"
 import { DEFAULT_SCOPES, DEFAULT_TEAM_CLAIM, OidcLogin } from "./oidc.js"
 import { AccountError, SSO_SETTING_KEY } from "./accounts.js"
 
 const SETTING_KEY = SSO_SETTING_KEY
+const SEED_KEY = "sso_seed"
+
+/** Identifies a set of deployment values without depending on the session secret or revealing the client secret. */
+function seedFingerprint({ clientSecret, ...values }: SsoSeed, salt = randomBytes(16).toString("base64url")) {
+  return {
+    values: createHash("sha256").update(JSON.stringify(values)).digest("base64url"),
+    salt,
+    secret: scryptSync(clientSecret ?? "", salt, 32).toString("base64url"),
+  }
+}
+
+function sameSeed(stored: unknown, input: SsoSeed): boolean {
+  const parsed = z.object({ values: z.string(), salt: z.string(), secret: z.string() }).safeParse(stored)
+  if (!parsed.success) return false
+  const current = seedFingerprint(input, parsed.data.salt)
+  return current.values === parsed.data.values && current.secret === parsed.data.secret
+}
 const CACHE_MS = 10_000
 
 const StoredSso = z.object({
@@ -22,9 +39,12 @@ const StoredSso = z.object({
 type StoredSso = z.infer<typeof StoredSso>
 
 /** Admins who only sign in through the current identity provider would be locked out. */
+async function hasPasswordAdmin(store: Store) {
+  return (await store.listUsers()).some(user => user.role === "admin" && !user.disabled && user.passwordHash)
+}
+
 async function requirePasswordAdmin(store: Store, message: string) {
-  const users = await store.listUsers()
-  if (!users.some(user => user.role === "admin" && !user.disabled && user.passwordHash)) throw new AccountError(message, 409)
+  if (!(await hasPasswordAdmin(store))) throw new AccountError(message, 409)
 }
 
 function parseStored(value: unknown): StoredSso | null {
@@ -122,6 +142,51 @@ export class SsoConfiguration {
     })
     this.cached = undefined
     return this.view()
+  }
+
+  /**
+   * Applies the deployment's SSO settings once per distinct set of values, so edits made in Settings (including
+   * turning SSO off) stand until the deployment's values change. Settings whose issuer fails discovery are not
+   * saved, which leaves first-run setup open and lets a corrected value apply on the next start. Like Settings,
+   * switching to another issuer needs an admin who signs in with a password. Saved settings that can no longer be
+   * read, for example after the session secret changes, are replaced.
+   */
+  async seed(input: SsoSeed): Promise<"applied" | "unchanged" | "unreachable" | "needs-password-admin"> {
+    const seeded = async (store: Store) => {
+      if (!sameSeed((await store.getSetting(SEED_KEY))?.value, input)) return false
+      const saved = await store.getSetting(SETTING_KEY)
+      return !saved || Boolean(this.restore(saved.value))
+    }
+    if (await seeded(this.store)) return "unchanged"
+    const settings = {
+      issuer: input.issuer,
+      clientId: input.clientId,
+      clientSecret: input.clientSecret ?? null,
+      scopes: input.scopes || DEFAULT_SCOPES,
+      teamClaim: input.teamClaim || DEFAULT_TEAM_CLAIM,
+      audience: input.audience || null,
+      connectionId: randomUUID(),
+    }
+    try {
+      await this.build(settings).check()
+    } catch {
+      return "unreachable"
+    }
+    const result = await this.store.withDirectoryLock(async store => {
+      if (await seeded(store)) return "unchanged" as const
+      const previous = parseStored((await store.getSetting(SETTING_KEY))?.value)
+      if (previous && previous.issuer !== settings.issuer && !(await hasPasswordAdmin(store))) return "needs-password-admin" as const
+      const sameClient = previous?.issuer === settings.issuer && previous.clientId === settings.clientId
+      await store.putSetting(SETTING_KEY, {
+        ...settings,
+        clientSecret: this.encrypt(settings.clientSecret),
+        connectionId: sameClient && previous.connectionId ? previous.connectionId : settings.connectionId,
+      } satisfies StoredSso)
+      await store.putSetting(SEED_KEY, seedFingerprint(input))
+      return "applied" as const
+    })
+    this.cached = undefined
+    return result
   }
 
   /** Admins who only sign in with SSO would be locked out, so a password admin must remain. */

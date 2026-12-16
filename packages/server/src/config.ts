@@ -93,6 +93,15 @@ const ConfigSchema = z.object({
   authMode: z.enum(["accounts", "litellm", "proxy", "local", "dev"]).default("dev"),
   authProxySecret: z.string().min(32).optional(),
   sessionSecret: z.string().default(DEFAULT_SESSION_SECRET),
+  // Accounts mode: single sign-on saved on startup when none is saved yet.
+  ssoSeed: z.object({
+    issuer: z.string(),
+    clientId: z.string(),
+    clientSecret: z.string().optional(),
+    scopes: z.string().optional(),
+    teamClaim: z.string().optional(),
+    audience: z.string().optional(),
+  }).optional(),
 
   // OpenTelemetry
   otelEndpoint: z.string().optional(),
@@ -103,6 +112,22 @@ const ConfigSchema = z.object({
 })
 
 export type AppConfig = z.infer<typeof ConfigSchema>
+export type SsoSeed = NonNullable<AppConfig["ssoSeed"]>
+
+function ssoSeed(env: NodeJS.ProcessEnv): SsoSeed | undefined {
+  const issuer = env.MOYAI_SSO_ISSUER?.trim()
+  if (!issuer) return undefined
+  const clientId = env.MOYAI_SSO_CLIENT_ID?.trim()
+  if (!clientId) throw new Error("MOYAI_SSO_ISSUER requires MOYAI_SSO_CLIENT_ID.")
+  return {
+    issuer: signInEndpoint(issuer, "MOYAI_SSO_ISSUER"),
+    clientId,
+    clientSecret: env.MOYAI_SSO_CLIENT_SECRET?.trim() || undefined,
+    scopes: env.MOYAI_SSO_SCOPES?.trim() || undefined,
+    teamClaim: env.MOYAI_SSO_TEAM_CLAIM?.trim() || undefined,
+    audience: env.MOYAI_SSO_AUDIENCE?.trim() || undefined,
+  }
+}
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   let litellmApiBase = env.LITELLM_API_BASE
@@ -170,6 +195,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     authMode: env.MOYAI_AUTH_MODE,
     authProxySecret: env.MOYAI_AUTH_PROXY_SECRET,
     sessionSecret: env.MOYAI_SESSION_SECRET,
+    ssoSeed: env.MOYAI_AUTH_MODE === "accounts" ? ssoSeed(env) : undefined,
     otelEndpoint: env.OTEL_EXPORTER_OTLP_ENDPOINT,
     otelServiceName: env.OTEL_SERVICE_NAME,
     staticDir: env.MOYAI_STATIC_DIR,

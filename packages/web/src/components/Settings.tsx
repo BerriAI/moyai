@@ -194,7 +194,7 @@ const PERMISSIONS: Array<[string, boolean]> = [
 
 function RolesSettings() {
   return <section className="settings-section">
-    <PanelHeader title="Roles & permissions" description="Each person has one role. People who sign in with SSO for the first time join as members, and admins can change anyone’s role." />
+    <PanelHeader title="Roles & permissions" description="Each person has one role. People who sign in with SSO for the first time join as members, or as admin when Moyai has none yet. Admins can change anyone’s role." />
     <div className="settings-card">
       <table className="settings-table settings-permissions">
         <thead><tr><th>Permission</th><th>Admin</th><th>Member</th></tr></thead>
@@ -229,7 +229,7 @@ function UsersSettings({ currentUserId, passwordAccounts }: { currentUserId?: st
   }
 
   return <section className="settings-section">
-    <PanelHeader title="Users" description="Everyone who can sign in to Moyai. People who sign in with SSO are added automatically as members of their LiteLLM team.">
+    <PanelHeader title="Users" description="Everyone who can sign in to Moyai. People who sign in with SSO are added automatically to their LiteLLM team.">
       {passwordAccounts && <Button onClick={() => setDialog({ kind: "add" })}><Plus size={14} /> Add user</Button>}
     </PanelHeader>
     {(error || actionError) && <ErrorNotice>{error || actionError}</ErrorNotice>}
@@ -358,7 +358,7 @@ function SsoSettings() {
         removeClientSecret: form.get("removeClientSecret") === "on",
         teamClaim: text("teamClaim"), scopes: text("scopes"), audience: text("audience"),
       }))
-      setSaved("Single sign-on is ready. People can now choose Sign in with SSO.")
+      setSaved("Single sign-on is ready. People who open Moyai now go straight to your identity provider.")
     } catch (err) { setSaveError(errorMessage(err)) } finally { setBusy(false) }
   }
 
