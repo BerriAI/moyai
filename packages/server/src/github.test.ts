@@ -1272,7 +1272,7 @@ describe("organization GitHub App access", () => {
 
   it("tells authorized turns how to refresh a pull request after its scope changes", async () => {
     const { promptPrefix } = await githubFixture().github.workspaceContext()
-    assert.match(promptPrefix, /materially change that PR's scope, refresh its title and body with gh api --method PATCH repos\/<owner>\/<repo>\/pulls\/<number>.*preserving any PR template sections/)
-    assert.match(promptPrefix, /Do not use gh pr edit for this.*deprecated GitHub Projects \(classic\) GraphQL lookup/)
+    assert.match(promptPrefix, /open_pull_request with updateDescription: true.*preserving any PR template sections/)
+    assert.doesNotMatch(promptPrefix, /gh api --method PATCH/)
   })
 })
