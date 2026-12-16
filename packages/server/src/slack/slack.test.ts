@@ -2211,8 +2211,8 @@ for (const stage of ["Slack lookup", "grant lock"]) test(`a signed deletion with
   assert.equal(starts.length, 1)
 })
 
-for (const stage of ["createSession", "startTurn"] as const) {
-  test(`the Slack inbox retries a failed ${stage} once on another replica`, async t => {
+for (const [stage, prompt] of [["createSession", "start"], ["startTurn", "start"], ["startTurn", "switch to haiku"]] as const) {
+  test(`the Slack inbox retries a failed ${stage} for "${prompt}" once on another replica`, async t => {
     const { workspace, store, turns, starts, signIn, link, send, delivered, makeWorkspace } = await setup()
     const replica = makeWorkspace()
     const app = Fastify()
@@ -2223,7 +2223,7 @@ for (const stage of ["createSession", "startTurn"] as const) {
     delivered.length = 0
     const warning = t.mock.method(console, "warn", () => {})
     const failure = t.mock.method(turns, stage, async () => { throw new Error("temporary database failure") })
-    const body = JSON.stringify(slackEvent("start", "channel", "U2", { ts: "1700.101" }))
+    const body = JSON.stringify(slackEvent(prompt, "channel", "U2", { ts: "1700.101" }))
     const post = () => app.inject({ method: "POST", url: "/hooks/slack/events",
       headers: signSlackBody(appCreds.signingSecret, body), payload: body })
     assert.equal((await post()).statusCode, 200)
@@ -2243,7 +2243,7 @@ for (const stage of ["createSession", "startTurn"] as const) {
     await new Promise(resolve => setImmediate(resolve))
     assert.equal((await post()).statusCode, 200)
     await new Promise(resolve => setImmediate(resolve))
-    assert.deepEqual(starts.map(turn => turn.prompt), ["start"])
+    assert.deepEqual(starts.map(turn => turn.prompt), [prompt])
     assert.equal((await store.listGatewayGrants("slack:incoming:")).length, 0)
   })
 }

@@ -345,9 +345,10 @@ export class WorkspaceMessages {
     const key = `${this.channel.id}:conversation:${installation}:${senderId}:${userId}:${conversationId}`
     let rebound = false
     await this.store.updateGatewayGrant(key, async raw => {
-      if (this.box.open<{ id: string }>(key, raw)?.id !== fromSessionId) return raw
+      const binding = this.box.open<{ id: string; openingMessageId?: string }>(key, raw)
+      if (binding?.id !== fromSessionId) return raw
       rebound = true
-      return this.box.seal(key, { id: toSessionId })
+      return this.box.seal(key, { ...binding, id: toSessionId })
     })
     return rebound
   }
@@ -597,9 +598,9 @@ export class WorkspaceMessages {
       const { userId, teamId, revision } = owner.account
       const conversationKey = `${this.channel.id}:conversation:${installation}:${owner.senderId}:${userId}:${context.conversation.id}`
       const readBinding = async () =>
-        this.box.open<{ id: string }>(conversationKey, await this.store.getGatewayGrant(conversationKey))
+        this.box.open<{ id: string; openingMessageId?: string }>(conversationKey, await this.store.getGatewayGrant(conversationKey))
       let binding = await readBinding()
-      if (route.configure) {
+      if (route.configure && binding?.openingMessageId !== message.id) {
         if (binding) {
           await registerFollowUp()
           await release()
@@ -651,6 +652,7 @@ export class WorkspaceMessages {
           conversation: {
             key: conversationKey,
             loginRevision: revision,
+            openingMessageId: message.id,
           },
         })
       }
