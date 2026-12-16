@@ -82,7 +82,8 @@ for (const mode of ["memory", "postgres", "postgres non-durable"] as const) {
       })
     }
 
-    const regressions = durable ? ["durable-cancel"] : pool ? ["restart", "restart-queued", "restart-claimed", "switch"] : ["switch"]
+    const regressions = durable ? ["durable-cancel"] : pool
+      ? ["restart", "restart-child", "restart-child-on-turn", "restart-queued", "restart-claimed", "switch"] : ["switch"]
     for (const scenario of ["continue", "cancel", "delete", ...regressions]) {
       const userId = randomUUID()
       const now = new Date().toISOString()
@@ -140,6 +141,37 @@ for (const mode of ["memory", "postgres", "postgres non-durable"] as const) {
           return await Promise.race([retried, delay(5).then(() => undefined)])
         })
         assert.equal(replay.id, linked.id)
+        assert.equal((await store.listRuns(parent.id)).length, 2)
+        assert.equal(await store.pendingTaskFollowup(parent.id), undefined)
+        continue
+      }
+      if (scenario === "restart-child" || scenario === "restart-child-on-turn") {
+        parentTurn.finish({ type: "complete", text: "Initial response." })
+        await finished(origin.id)
+        await pool!.query("UPDATE sessions SET updated_at = now() - interval '3 minutes' WHERE id = $1", [first.session.id])
+        let laterChildRun
+        if (scenario === "restart-child-on-turn") {
+          laterChildRun = (await sessions.startTurn({ userId, sessionId: first.session.id, prompt: "Check another detail." })).run
+        } else {
+          await Promise.all([sessions.recoverAbandonedRuns(), sessions.recoverAbandonedRuns()])
+        }
+        assert.equal((await finished(first.run.id)).status, "failed")
+        childTurn.finish({ type: "complete", text: "Late runner response." })
+        const [followup] = (await store.listRuns(parent.id)).filter(run => run.id !== origin.id)
+        assert.ok(followup)
+        const continuation = await submit(followup)
+        assert.match(continuation.request.prompt, /"status":"failed","text":"Interrupted by server restart"/)
+        continuation.finish({ type: "complete", text: "I checked the tests myself." })
+        assert.equal((await finished(followup.id)).status, "completed")
+        if (laterChildRun) {
+          const laterChildTurn = await submit(laterChildRun)
+          laterChildTurn.finish({ type: "complete", text: "Checked." })
+          await finished(laterChildRun.id)
+        }
+        await sessions.recoverAbandonedRuns()
+        const results = (await store.listEvents(parent.id)).filter(event => event.kind === "task_result")
+        assert.deepEqual(results.map(event => [event.payload.taskId, event.payload.status]), [[first.session.id, "failed"]])
+        assert.equal(submissions.get(followup.id), 1)
         assert.equal((await store.listRuns(parent.id)).length, 2)
         assert.equal(await store.pendingTaskFollowup(parent.id), undefined)
         continue

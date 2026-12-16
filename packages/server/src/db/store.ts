@@ -512,64 +512,39 @@ export class PostgresStore implements Store {
     })
   }
 
-  async recoverAbandonedRuns(sessionId?: string, onRecovered?: (store: Store, session: Session) => Promise<void>) {
-    await this.db.transaction(async tx => {
-      const abandoned = sessionId
-        ? await tx.execute(sql`
-            UPDATE runs r
-            SET status = 'failed',
-                error = COALESCE(r.error, 'Interrupted by server restart'),
-                finished_at = now()
-            FROM sessions s
-            WHERE r.session_id = s.id
-              AND r.session_id = ${sessionId}
-              AND r.finished_at IS NULL
-              AND (${unstartedTaskFollowup}) IS NOT TRUE
-              AND s.updated_at < now() - interval '2 minutes'
-            RETURNING r.id, r.session_id
-          `)
-        : await tx.execute(sql`
-            UPDATE runs r
-            SET status = 'failed',
-                error = COALESCE(r.error, 'Interrupted by server restart'),
-                finished_at = now()
-            FROM sessions s
-            WHERE r.session_id = s.id
-              AND r.finished_at IS NULL
-              AND (${unstartedTaskFollowup}) IS NOT TRUE
-              AND s.updated_at < now() - interval '2 minutes'
-            RETURNING r.id, r.session_id
-          `)
-      const payload = JSON.stringify({ message: "Interrupted by server restart", status: "failed" })
-      for (const row of abandoned.rows) {
-        const runId = String(row.id)
-        const sessId = String(row.session_id)
-        const evtId = `evt-${randomUUID()}`
-        await tx.execute(sql`
-          WITH next AS (
-            UPDATE sessions SET latest_event_seq = latest_event_seq + 1,
-              last_active_at = now(), updated_at = now() WHERE id = ${sessId}
-            RETURNING latest_event_seq
-          )
-          INSERT INTO session_events (id, session_id, run_id, seq, kind, payload)
-          SELECT ${evtId}, ${sessId}, ${runId}, latest_event_seq, 'error', ${payload}::jsonb FROM next
+  async recoverAbandonedRuns(sessionId?: string, onRecovered?: (store: PostgresStore, session: Session, runIds: string[]) => Promise<void>) {
+    const sessionIds = sessionId ? [sessionId] : (await this.db.execute<{ id: string }>(sql`
+      SELECT DISTINCT s.id FROM sessions s JOIN runs r ON r.session_id = s.id
+      WHERE s.updated_at < now() - interval '2 minutes'
+        AND r.finished_at IS NULL AND (${unstartedTaskFollowup}) IS NOT TRUE
+    `)).rows.map(row => row.id)
+    for (const id of sessionIds) {
+      await this.db.transaction(async tx => {
+        const locked = await tx.execute(sql`
+          SELECT id FROM sessions WHERE id = ${id} AND updated_at < now() - interval '2 minutes' FOR UPDATE
         `)
-      }
-      const recoveryStore = onRecovered ? new PostgresStore(this.pool, tx) : undefined
-      const sessionIds = [...new Set(abandoned.rows.map(row => String(row.session_id)))]
-      for (const id of sessionIds) {
+        if (!locked.rows.length) return
+        const { rows } = await tx.execute<{ id: string }>(sql`
+          UPDATE runs r
+          SET status = 'failed', error = COALESCE(r.error, 'Interrupted by server restart'), finished_at = now()
+          WHERE r.session_id = ${id} AND r.finished_at IS NULL AND (${unstartedTaskFollowup}) IS NOT TRUE
+          RETURNING r.id
+        `)
+        if (!rows.length) return
+        const recoveryStore = new PostgresStore(this.pool, tx)
+        for (const { id: runId } of rows) {
+          await recoveryStore.appendEvent(id, runId, "error", { message: "Interrupted by server restart", status: "failed" })
+        }
         await tx.execute(sql`
-          UPDATE sessions
-          SET status = 'failed', updated_at = now()
+          UPDATE sessions SET status = 'failed', updated_at = now()
           WHERE id = ${id} AND status IN ('queued', 'starting', 'running', 'waiting_approval')
         `)
-        await tx.execute(sql`SELECT pg_notify(${SESSION_EVENTS_CHANNEL}, ${id})`)
-        if (onRecovered && recoveryStore) {
+        if (onRecovered) {
           const session = await recoveryStore.getSession(id)
-          if (session) await onRecovered(recoveryStore, session)
+          if (session) await onRecovered(recoveryStore, session, rows.map(row => row.id))
         }
-      }
-    })
+      })
+    }
   }
 
   async claimTurn(runId: string, workerId: string) {

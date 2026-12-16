@@ -692,7 +692,7 @@ export class SessionOrchestrator {
     return task ? { session: task.session, run: task.run, deduplicated: task.deduplicated } : null
   }
 
-  private async enqueueTurn(store: Store, session: Session, params: TurnInput) {
+  private async enqueueTurn(store: Store, session: Session, params: TurnInput, recoveredFollowups?: QueuedFollowup[]) {
     const operationKey = params.operationKey ?? `op-${randomUUID()}`
     const existing = await store.findRunByOperationKey(session.id, operationKey)
     if (existing) return { run: existing, event: undefined, actor: undefined, deduplicated: true }
@@ -700,7 +700,12 @@ export class SessionOrchestrator {
     // With Temporal disabled there is no workflow to serialize these runs.
     // Check under the same session row lock that commits the queued run.
     if (!this.durable) {
-      if (store instanceof PostgresStore) await store.recoverAbandonedRuns(session.id)
+      if (recoveredFollowups && store instanceof PostgresStore) {
+        await store.recoverAbandonedRuns(session.id, async (tx, current, runIds) => {
+          const followup = await this.reportRecoveredTask(tx, current, runIds)
+          if (followup) recoveredFollowups.push(followup)
+        })
+      }
       if (await store.hasUnfinishedRun(session.id)) throw new SessionBusy()
     }
     if (session.botId && params.mentions?.length) throw taskError(400, "Mentions require a chat session.")
@@ -751,8 +756,10 @@ export class SessionOrchestrator {
       const { revision } = await this.gateway.login.account(params.userId)
       params = { ...params, loginRevision: revision }
     }
+    const recoveredFollowups: QueuedFollowup[] = []
     const { run, event, actor, deduplicated } = await this.store.withSession(params.sessionId,
-      (store, session) => this.enqueueTurn(store, session, params))
+      (store, session) => this.enqueueTurn(store, session, params, recoveredFollowups))
+    for (const followup of recoveredFollowups) this.dispatchTaskFollowup(followup)
     if (deduplicated) return { run, deduplicated: true }
     if (!this.durable && actor) {
       if (event) this.bus.emit(`session:${run.sessionId}`, event)
@@ -835,12 +842,22 @@ export class SessionOrchestrator {
   async recoverAbandonedRuns() {
     if (this.durable || !(this.store instanceof PostgresStore)) return
     const followups: QueuedFollowup[] = []
-    await this.store.recoverAbandonedRuns(undefined, async (tx, session) => {
+    await this.store.recoverAbandonedRuns(undefined, async (tx, session, runIds) => {
+      const parentFollowup = await this.reportRecoveredTask(tx, session, runIds)
+      if (parentFollowup) followups.push(parentFollowup)
       const followup = await this.enqueueTaskFollowup(tx, session)
       if (followup) followups.push(followup)
     })
     for (const followup of followups) this.dispatchTaskFollowup(followup)
     for (const followup of await this.store.abandonedQueuedTaskFollowups()) this.dispatchTaskFollowup(followup)
+  }
+
+  private async reportRecoveredTask(store: PostgresStore, task: Session, runIds: string[]) {
+    if (!task.parentSessionId || !task.taskKey) return
+    const run = await store.findRunByOperationKey(task.id, task.taskKey)
+    if (!run || !runIds.includes(run.id)) return
+    const { followup } = await this.reportFinishedTask(store, task, run, "failed", run.error ?? "Interrupted by server restart")
+    return followup
   }
 
   async failClosedWorkflowTurn(command: DeliveredTurn, status: string) {
@@ -1156,10 +1173,23 @@ export class SessionOrchestrator {
     await store.updateRun(run.id, { status, error: failed ? text : null, finishedAt: new Date().toISOString() })
     await store.expirePendingApprovals(run.id)
     if (!preserveSessionStatus) await store.updateSession(sessionId, { status: failed ? "failed" : "idle" })
+    const task = await store.getSession(sessionId)
+    const { report, followup } = task ? await this.reportFinishedTask(store, task, run, status, text) : {}
+    const queued = followup ?? (task ? await this.enqueueTaskFollowup(store, task) : undefined)
+    // Publish only once the run and session are saved, so a refresh the event triggers sees the run finished.
+    // Inside a transaction, its commit notifies viewers instead.
+    if (!this.durable && store === this.store) {
+      this.bus.emit(`session:${sessionId}`, terminal)
+      if (report) this.bus.emit(`session:${report.sessionId}`, report)
+    }
+    if (this.durable && store instanceof PostgresStore) await store.finishTurn(run.id)
+    return queued
+  }
+
+  private async reportFinishedTask(store: Store, task: Session, run: Run, status: Run["status"], text: string) {
     let report: SessionEvent | undefined
     let followup: QueuedFollowup | undefined
-    const task = await store.getSession(sessionId)
-    if (task?.parentSessionId && task.parentSessionId !== sessionId && task.taskKey === run.operationKey) {
+    if (task.parentSessionId && task.parentSessionId !== task.id && task.taskKey === run.operationKey) {
       const notify = async (tx: Store, parent: Session | null) => {
         if (!parent || parent.userId !== task.userId) return
         report = await reportTask(tx, task, parent, run, status, text)
@@ -1173,15 +1203,7 @@ export class SessionOrchestrator {
         })
       }
     }
-    if (task && !followup) followup = await this.enqueueTaskFollowup(store, task)
-    // Publish only once the run and session are saved, so a refresh the event triggers sees the run finished.
-    // Inside a transaction, its commit notifies viewers instead.
-    if (!this.durable && store === this.store) {
-      this.bus.emit(`session:${sessionId}`, terminal)
-      if (report) this.bus.emit(`session:${report.sessionId}`, report)
-    }
-    if (this.durable && store instanceof PostgresStore) await store.finishTurn(run.id)
-    return followup
+    return { report, followup }
   }
 
   private async executeRun(run: Run, actor: TurnActor, recovery?: Recovery, followupStore?: PostgresStore): Promise<void> {
