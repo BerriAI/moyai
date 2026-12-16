@@ -1026,7 +1026,7 @@ export class AcpBridge {
         if (turnScoped) reportCache("turn_scoped")
         const gatewayBase = stripTrailingSlashes(req.gatewayBaseUrl)
         const hasGitCredentials = hasGitHubCredentials(req.env)
-        const prewarmEligible = !turnScoped || (req.harness.command === "hermes" && !hasGitCredentials)
+        const prewarmEligible = !turnScoped || req.harness.command === "hermes"
         const useGatewayRelay = Boolean(req.gatewayModelMetadata) || (gatewayBase.endsWith("/api/internal/gateway/v1") &&
           (!turnScoped || (prewarmEligible && this.prepared.has(req.harness.id))))
         if (useGatewayRelay) assertHttpUrl(gatewayBase)

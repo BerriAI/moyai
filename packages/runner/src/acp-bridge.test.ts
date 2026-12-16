@@ -471,7 +471,7 @@ describe("ACP process reuse", () => {
     assert.ok(active.some(line => line.method === "session/prompt"))
   })
 
-  it("starts a fresh Hermes process for GitHub credentials even with gateway metadata", async t => {
+  it("claims a prepared Hermes process and leases GitHub credentials for the turn", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
     const hermes = DEFAULT_HARNESSES.find(harness => harness.id === "hermes")!
@@ -495,7 +495,7 @@ describe("ACP process reuse", () => {
       env: { ...req.env, GH_TOKEN: "<GITHUB_TOKEN>" } })
     const prompt = (await messages()).slice(start + idle.length).find(line => line.method === "session/prompt")
     assert.ok(prompt)
-    assert.notEqual(prompt.pid, prepared.pid)
+    assert.equal(prompt.pid, prepared.pid)
     assert.ok("hasGitCredentials" in prompt && prompt.hasGitCredentials === true)
     assert.ok("usesGatewayRelay" in prompt && prompt.usesGatewayRelay === true)
   })
