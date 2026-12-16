@@ -1184,7 +1184,7 @@ export class SessionOrchestrator {
     return followup
   }
 
-  private async executeRun(run: Run, actor: TurnActor, recovery?: Recovery): Promise<void> {
+  private async executeRun(run: Run, actor: TurnActor, recovery?: Recovery, followupStore?: PostgresStore): Promise<void> {
     const { sessionId } = run
     const parentContext = recovery?.traceparent
       ? extractTraceContext(undefined, recovery.traceparent, recovery.tracestate ?? undefined)
@@ -1195,6 +1195,7 @@ export class SessionOrchestrator {
       "moyai.user_id": actor.userId,
       ...(actor.teamId ? { "moyai.team_id": actor.teamId } : {}),
     }, async (span, traceparent) => {
+      if (followupStore && !await followupStore.claimQueuedTaskFollowup(run, span.spanContext().traceId)) return
       const startedAt = Date.now()
       let firstTokenRecorded = false
       const secrets: string[] = []
@@ -1853,9 +1854,8 @@ export class SessionOrchestrator {
     const { run, actor, event } = queued
     if (event) this.bus.emit(`session:${run.sessionId}`, event)
     if (this.store instanceof PostgresStore) {
-      void this.store.claimQueuedTaskFollowup(run).then(claimed => {
-        if (claimed) return this.executeRun(run, actor)
-      }).catch(() => console.warn(`Could not dispatch delegated continuation ${run.id}.`))
+      void this.executeRun(run, actor, undefined, this.store)
+        .catch(() => console.warn(`Could not dispatch delegated continuation ${run.id}.`))
     } else {
       void this.executeRun(run, actor)
     }

@@ -30,6 +30,10 @@ import {
   webhookDeliveriesTable,
 } from "./schema.js"
 
+// A pre-execution claim from an older server has no execution trace yet.
+const unstartedTaskFollowup = sql`starts_with(r.operation_key, ${taskFollowupPrefix}) AND
+  (r.status = 'queued' OR (r.status = 'running' AND r.trace_id IS NULL))`
+
 // Refresh tokens rotate. Serialize refresh, replacement and logout for the same account.
 type GrantUpdate = (encrypted: string | null, sessions: Pick<Store, "getSession" | "createSession" | "appendEvent" | "recordWebhookDelivery" | "updateGatewayGrant">) => Promise<string | null>
 
@@ -487,18 +491,20 @@ export class PostgresStore implements Store {
   async abandonedQueuedTaskFollowups() {
     const rows = await this.db.select({ run: runsTable, userId: sessionsTable.userId, teamId: sessionsTable.teamId })
       .from(runsTable).innerJoin(sessionsTable, eq(runsTable.sessionId, sessionsTable.id))
-      .where(sql`runs.finished_at IS NULL AND runs.status = 'queued'
-        AND starts_with(runs.operation_key, ${taskFollowupPrefix})
+      .where(sql`runs.finished_at IS NULL AND starts_with(runs.operation_key, ${taskFollowupPrefix})
+        AND (runs.status = 'queued' OR (runs.status = 'running' AND runs.trace_id IS NULL))
         AND sessions.updated_at < now() - interval '2 minutes'`)
     return rows.map(({ run, userId, teamId }) => ({ run: mapRun(run), actor: { userId, teamId, interactive: false } }))
   }
 
-  async claimQueuedTaskFollowup(run: Run) {
+  async claimQueuedTaskFollowup(run: Run, traceId: string) {
     return this.withSession(run.sessionId, async tx => {
       const claimed = await tx.db.execute(sql`
-        UPDATE runs SET status = 'running'
-        WHERE id = ${run.id} AND session_id = ${run.sessionId} AND status = 'queued' AND finished_at IS NULL
-        RETURNING id
+        UPDATE runs r SET status = 'running', trace_id = ${traceId}
+        FROM sessions s
+        WHERE r.id = ${run.id} AND r.session_id = s.id AND s.id = ${run.sessionId} AND r.finished_at IS NULL
+          AND (${unstartedTaskFollowup}) AND (r.status = 'queued' OR s.updated_at < now() - interval '2 minutes')
+        RETURNING r.id
       `)
       if (!claimed.rows.length) return false
       await tx.touchSession(run.sessionId)
@@ -518,7 +524,7 @@ export class PostgresStore implements Store {
             WHERE r.session_id = s.id
               AND r.session_id = ${sessionId}
               AND r.finished_at IS NULL
-              AND NOT (r.status = 'queued' AND starts_with(r.operation_key, ${taskFollowupPrefix}))
+              AND (${unstartedTaskFollowup}) IS NOT TRUE
               AND s.updated_at < now() - interval '2 minutes'
             RETURNING r.id, r.session_id
           `)
@@ -530,7 +536,7 @@ export class PostgresStore implements Store {
             FROM sessions s
             WHERE r.session_id = s.id
               AND r.finished_at IS NULL
-              AND NOT (r.status = 'queued' AND starts_with(r.operation_key, ${taskFollowupPrefix}))
+              AND (${unstartedTaskFollowup}) IS NOT TRUE
               AND s.updated_at < now() - interval '2 minutes'
             RETURNING r.id, r.session_id
           `)

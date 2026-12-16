@@ -82,7 +82,7 @@ for (const mode of ["memory", "postgres", "postgres non-durable"] as const) {
       })
     }
 
-    const regressions = durable ? ["durable-cancel"] : pool ? ["restart", "restart-queued", "switch"] : ["switch"]
+    const regressions = durable ? ["durable-cancel"] : pool ? ["restart", "restart-queued", "restart-claimed", "switch"] : ["switch"]
     for (const scenario of ["continue", "cancel", "delete", ...regressions]) {
       const userId = randomUUID()
       const now = new Date().toISOString()
@@ -174,7 +174,7 @@ for (const mode of ["memory", "postgres", "postgres non-durable"] as const) {
         assert.equal(await store.pendingTaskFollowup(parent.id), undefined)
         continue
       }
-      if (scenario === "restart-queued") {
+      if (scenario === "restart-queued" || scenario === "restart-claimed") {
         assert.ok(store instanceof PostgresStore)
         const dispatch = t.mock.method(store, "claimQueuedTaskFollowup", async () => false)
         parentTurn.finish({ type: "complete", text: "Initial response." })
@@ -184,6 +184,10 @@ for (const mode of ["memory", "postgres", "postgres non-durable"] as const) {
         const [queued] = (await store.listRuns(parent.id)).filter(run => run.id !== origin.id)
         assert.equal(queued?.status, "queued")
         assert.equal(submissions.has(queued.id), false)
+        if (scenario === "restart-claimed") {
+          await pool!.query("UPDATE runs SET status = 'running' WHERE id = $1", [queued.id])
+          assert.equal((await store.getRun(queued.id))?.traceId, null)
+        }
         await pool!.query("UPDATE sessions SET updated_at = now() - interval '3 minutes' WHERE id = $1", [parent.id])
         await Promise.all([sessions.recoverAbandonedRuns(), sessions.recoverAbandonedRuns()])
         const continuation = await submit(queued)
