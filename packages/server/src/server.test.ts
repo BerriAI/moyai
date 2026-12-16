@@ -1,7 +1,8 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
 import { createServer as createHttpServer } from "node:http"
-import { mkdtemp, readFile, rm } from "node:fs/promises"
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createRunnerApp } from "@moyai/runner"
@@ -187,6 +188,19 @@ describe("@moyai/server end-to-end lifecycle", () => {
       assert.equal(retry.json().run.prompt, "Follow up")
       assert.ok(!retry.body.includes(context))
 
+      const repoDir = join(wsDir, "repo")
+      await mkdir(repoDir)
+      execFileSync("git", ["init", "--quiet", repoDir])
+      const sourceFile = "github-credentials.ts"
+      await writeFile(join(repoDir, sourceFile), "export const version = 1\n")
+      execFileSync("git", ["-C", repoDir, "add", "--", sourceFile])
+      await writeFile(join(repoDir, sourceFile), "export const version = 2\n")
+      await writeFile(join(repoDir, ".env"), "FIXTURE=local-only\n")
+      execFileSync("git", ["-C", repoDir, "add", "-N", "-f", "--", ".env"])
+      await writeFile(join(repoDir, "credentials.json"), "{}\n")
+      execFileSync("git", ["-C", repoDir, "add", "-N", "--", "credentials.json"])
+      await writeFile(join(repoDir, "stored-credentials"), "local-only\n")
+
       // 5. Checkpoint & release sandbox
       const cpRes = await server.app.inject({
         method: "POST",
@@ -223,6 +237,10 @@ describe("@moyai/server end-to-end lifecycle", () => {
         await new Promise((r) => setTimeout(r, 50))
       }
       const handoffFile = await readFile(join(wsDir, ".moyai/handoff-context.md"), "utf8")
+      assert.equal(await readFile(join(repoDir, sourceFile), "utf8"), "export const version = 2\n")
+      await assert.rejects(access(join(repoDir, ".env")), { code: "ENOENT" })
+      await assert.rejects(access(join(repoDir, "credentials.json")), { code: "ENOENT" })
+      await assert.rejects(access(join(repoDir, "stored-credentials")), { code: "ENOENT" })
       assert.match(handoffFile, /Say hello/)
       assert.ok(handoffFile.includes(context))
       assert.match(handoffFile, /Hello from Moyai v2!/)
