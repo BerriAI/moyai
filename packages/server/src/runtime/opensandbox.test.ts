@@ -6,13 +6,15 @@ import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
-import { Sandbox, SandboxManager } from "@alibaba-group/opensandbox"
+import { Sandbox, SandboxApiException, SandboxManager } from "@alibaba-group/opensandbox"
 import { DEFAULT_BLUEPRINTS } from "@moyai/shared"
 import { createRunnerApp } from "@moyai/runner"
 import { loadConfig } from "../config.js"
 import { createSandboxProvider, OpenSandboxProvider } from "./opensandbox.js"
 import { runnerBindKeys } from "./runner-bind.fixture.js"
 import { LocalWarmSlots } from "./warm-slots.js"
+
+const idleActivity = { activeTurns: 0, backgroundProcesses: 0, canRelease: true, writerEpoch: 0, sessionId: null }
 
 describe("OpenSandbox ready timeout configuration", () => {
   it("defaults openSandboxReadyTimeoutSeconds to 180 and validates overrides", () => {
@@ -232,6 +234,65 @@ describe("OpenSandbox rollout recovery", () => {
 })
 
 describe("OpenSandbox warm capacity", () => {
+  it("waits for a 17-runner ready reserve, and waits for refill rather than cold-creating on overflow", async t => {
+    const provider = new OpenSandboxProvider(loadConfig({
+      OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+      MOYAI_OPENSANDBOX_READY_RESERVE: "17",
+    }))
+    const blueprint = DEFAULT_BLUEPRINTS[0]
+    let yieldCreate!: () => void
+    const allowRefill = new Promise<void>(resolve => { yieldCreate = resolve })
+    t.after(async () => { yieldCreate(); await provider.close() })
+    const sandbox = (id: string) => ({
+      id, close: async () => {}, getEndpoint: async () => ({ endpoint: "http://runner.test" }),
+    }) as unknown as Sandbox
+    let created = 0
+    t.mock.method(Sandbox, "create", async () => {
+      const id = ++created
+      if (id > 17) await allowRefill
+      return sandbox(`warm-${id}`)
+    })
+    t.mock.method(Sandbox, "connect", async ({ sandboxId }: { sandboxId: string }) => sandbox(sandboxId))
+    t.mock.method(SandboxManager.prototype, "renewSandbox", async () => {})
+    t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
+    t.mock.method(globalThis, "fetch", async (url: string) => url.endsWith("/activity")
+      ? Response.json({ canStartTurn: true })
+      : new Response(null, { status: 200 }))
+    provider.warmup(blueprint)
+    assert.equal(await provider.ready(), false)
+    const stop = Date.now() + 1000
+    while (!await provider.ready() && Date.now() < stop) await delay(5)
+    assert.equal(await provider.ready(), true)
+    const results = await Promise.all(Array.from({ length: 17 }, (_, i) => provider.allocate(`session-${i}`, blueprint)))
+    assert.equal(new Set(results.map(result => result.sandboxId)).size, 17)
+    assert.ok(results.every(result => result.fromWarmPool))
+    assert.equal(await provider.ready(), true)
+    const cancellation = new AbortController()
+    const cancelled = provider.allocate("cancelled", blueprint, cancellation.signal)
+    cancellation.abort(new Error("cancelled overflow"))
+    await assert.rejects(cancelled, { name: "AbortError", cause: cancellation.signal.reason })
+    const overflow = provider.allocate("overflow", blueprint)
+    assert.equal(await Promise.race([overflow.then(() => "claimed"), delay(25, "queued")]), "queued")
+    yieldCreate()
+    assert.equal((await overflow).fromWarmPool, true)
+  })
+
+  it("reports quota rejection while keeping the new generation unready", async t => {
+    const provider = new OpenSandboxProvider(loadConfig({
+      OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+      MOYAI_OPENSANDBOX_READY_RESERVE: "17",
+    }))
+    t.after(() => provider.close())
+    t.mock.method(Sandbox, "create", async () => {
+      throw new SandboxApiException({ statusCode: 403, message: "exceeded quota: devin" })
+    })
+    provider.warmup(DEFAULT_BLUEPRINTS[0])
+    const stop = Date.now() + 1000
+    while (!(await provider.status()).warmRefillError && Date.now() < stop) await delay(5)
+    assert.equal((await provider.status()).warmRefillError, "quota_rejected")
+    assert.equal(await provider.ready(), false)
+  })
+
   it("defaults to two, permits disabling, and rejects unbounded capacity", () => {
     assert.equal(loadConfig({}).openSandboxWarmPoolMin, 2)
     assert.equal(loadConfig({}).openSandboxWarmPoolMax, 10)
@@ -267,7 +328,8 @@ describe("OpenSandbox warm capacity", () => {
     const renew = t.mock.method(SandboxManager.prototype, "renewSandbox", async () => {})
     const kill = t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
     const fetch = t.mock.method(globalThis, "fetch", async (url: string) =>
-      new Response(null, { status: url.endsWith("/acp/prewarm") ? 503 : 200 }))
+      url.endsWith("/activity") ? Response.json(idleActivity)
+        : new Response(null, { status: url.endsWith("/acp/prewarm") ? 503 : 200 }))
 
     async function ready() {
       const end = Date.now() + 500
@@ -281,6 +343,7 @@ describe("OpenSandbox warm capacity", () => {
       ["http://runner.test/health", "http://runner.test/acp/prewarm"])
     const first = await provider.allocate("session-first", blueprint)
     assert.equal(first.fromWarmPool, true)
+    assert.equal(first.leaseRenewed, true)
     assert.equal(first.sandboxId, "sandbox-1")
     assert.equal(renew.mock.callCount(), 1)
     await ready()
@@ -532,9 +595,10 @@ describe("OpenSandbox warm capacity", () => {
         return sandbox(sandboxId)
       })
       let allocating = false
-      t.mock.method(globalThis, "fetch", async (url: string) => new Response(null, {
-        status: failure === "probe" && allocating && url === "http://warm-1.test/health" ? 503 : 200,
-      }))
+      t.mock.method(globalThis, "fetch", async (url: string) =>
+        url.endsWith("/activity") ? Response.json(idleActivity) : new Response(null, {
+          status: failure === "probe" && allocating && url === "http://warm-1.test/health" ? 503 : 200,
+        }))
       t.mock.method(SandboxManager.prototype, "renewSandbox", async (id: string) => {
         if (failure === "renew" && id === "warm-1") throw new Error("renew failed")
       })
@@ -555,7 +619,7 @@ describe("OpenSandbox warm capacity", () => {
     })
   }
 
-  for (const hang of ["connect", "health", "renew"] as const) {
+  for (const hang of ["connect", "health", "activity", "renew"] as const) {
     it(`falls back to a cold create when a warm ${hang} stalls past the shared attach deadline`, async t => {
       const provider = new OpenSandboxProvider(loadConfig({
         OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
@@ -581,8 +645,9 @@ describe("OpenSandbox warm capacity", () => {
           hang === "connect" ? stall(signal) : Promise.resolve(sandbox(sandboxId)))
       let allocating = false
       t.mock.method(globalThis, "fetch", (url: string, init?: RequestInit) =>
-        hang === "health" && allocating && url === "http://warm-1.test/health"
-          ? stall(init?.signal) : Promise.resolve(new Response(null, { status: 200 })))
+        allocating && url === `http://warm-1.test/${hang}`
+          ? stall(init?.signal) : Promise.resolve(
+            url.endsWith("/activity") ? Response.json(idleActivity) : new Response(null, { status: 200 })))
       t.mock.method(SandboxManager.prototype, "renewSandbox",
         () => hang === "renew" ? new Promise(() => {}) : Promise.resolve())
       const kill = t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
@@ -635,7 +700,8 @@ describe("OpenSandbox warm capacity", () => {
     t.mock.method(Sandbox, "connect", async ({ sandboxId }: { sandboxId: string }) => sandbox(sandboxId))
     t.mock.method(SandboxManager.prototype, "renewSandbox", async () => {})
     t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
-    t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 200 }))
+    t.mock.method(globalThis, "fetch", async (url: string) =>
+      url.endsWith("/activity") ? Response.json(idleActivity) : new Response(null, { status: 200 }))
     const flush = () => new Promise(resolve => setImmediate(resolve))
 
     provider.warmup(DEFAULT_BLUEPRINTS[0])

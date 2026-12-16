@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { fork } from "node:child_process"
+import { fork, spawn } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { once } from "node:events"
 import { mkdtemp, rm } from "node:fs/promises"
@@ -12,17 +12,20 @@ import { it, type TestContext } from "node:test"
 import { createRunnerApp } from "@moyai/runner"
 import { runnerBindKeys } from "./runner-bind.fixture.js"
 import type { Run, RunnerTurnRequest, Session, SessionEvent } from "@moyai/shared"
-import { Client, Connection, defaultPayloadConverter } from "@temporalio/client"
+import { Client, Connection, defaultPayloadConverter, WorkflowNotFoundError } from "@temporalio/client"
+import { NativeConnection, Worker } from "@temporalio/worker"
 import pg from "pg"
 import { loadConfig } from "../config.js"
-import { PostgresStore, type SessionCommand } from "../db/store.js"
+import { PostgresStore, type DeliveredTurn, type SessionCommand } from "../db/store.js"
 import { SessionOrchestrator } from "./lifecycle.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 const temporalAddress = process.env.MOYAI_TEST_TEMPORAL_ADDRESS
 const enabled = Boolean(databaseUrl && temporalAddress)
 
-async function fixture(t: TestContext, holdFirstExecution = false, loseFirstResult = false, stallFirstStream = false) {
+async function fixture(t: TestContext, holdFirstExecution = false, loseFirstResult = false, stallFirstStream = false,
+  allocationGate?: Promise<void>, address = temporalAddress,
+) {
   const database = `moyai_handoff_${randomUUID().replaceAll("-", "")}`
   const isolatedUrl = new URL(databaseUrl!)
   if (isolatedUrl.protocol === "socket:") isolatedUrl.searchParams.set("db", database)
@@ -59,7 +62,7 @@ async function fixture(t: TestContext, holdFirstExecution = false, loseFirstResu
       }
     }
   })
-  connection = await Connection.connect({ address: temporalAddress })
+  connection = await Connection.connect({ address })
   client = new Client({ connection })
   const queue = `test-${randomUUID()}`
 
@@ -88,6 +91,7 @@ async function fixture(t: TestContext, holdFirstExecution = false, loseFirstResu
   const reattachments: string[] = []
   let closeStalledStream: (() => void) | undefined
   runner.addHook("preHandler", async (req, reply) => {
+    if (req.method === "POST" && req.routeOptions.url === "/reset") await allocationGate
     if (req.method === "POST" && req.routeOptions.url === "/turns") {
       const turn = req.body as RunnerTurnRequest
       turn.harness.command = "fixture-gateway-direct"
@@ -116,7 +120,7 @@ async function fixture(t: TestContext, holdFirstExecution = false, loseFirstResu
     await rm(workspaceDir, { recursive: true, force: true })
   })
 
-  async function replica(crashBeforeAdmission = false) {
+  async function replica(crashBeforeAdmission = false, commandSequenceEnabled = false) {
     const runnerUrl = await (runnerAddress ??= runner.listen({ host: "127.0.0.1", port: 0 }))
     const child = fork(fileURLToPath(new URL("./temporal-replica.fixture.ts", import.meta.url)), {
       execArgv: ["--import", "tsx"],
@@ -124,6 +128,8 @@ async function fixture(t: TestContext, holdFirstExecution = false, loseFirstResu
         ...process.env,
         MOYAI_TEST_DATABASE_URL: connectionString,
         MOYAI_TEST_TASK_QUEUE: queue,
+        MOYAI_TEST_TEMPORAL_ADDRESS: address,
+        MOYAI_TEMPORAL_COMMAND_SEQUENCE_ENABLED: commandSequenceEnabled ? "true" : undefined,
         MOYAI_TEST_RUNNER_URL: runnerUrl,
         MOYAI_RUNNER_BIND_PRIVATE_KEY: privateKey,
         MOYAI_TEST_GATEWAY_URL: `http://127.0.0.1:${gatewayPort}/v1`,
@@ -136,7 +142,7 @@ async function fixture(t: TestContext, holdFirstExecution = false, loseFirstResu
       once(child, "message", { signal: AbortSignal.timeout(15_000) }).then(([message]) => (message as { url: string }).url),
       exited.then(result => assert.fail(`Replica exited at startup: ${result}`)),
     ])
-    return { url, runnerUrl, exited, stop: () => child.kill("SIGKILL") }
+    return { url, runnerUrl, exited, stop: () => { child.kill("SIGKILL"); return exited } }
   }
 
   async function createTurn(url: string) {
@@ -213,8 +219,9 @@ async function strandedTurnFixture(t: TestContext, checkpoint?: { endpoint: stri
     prompt: "Newer turn",
     startedAt: new Date().toISOString(),
   }
-  const olderCommand: SessionCommand = { id: olderRun.id, sessionId: session.id, runId: olderRun.id, kind: "turn" }
-  const newerCommand: SessionCommand = { id: newerRun.id, sessionId: session.id, runId: newerRun.id, kind: "turn" }
+  const workflowRunId = randomUUID()
+  const olderCommand: DeliveredTurn = { id: olderRun.id, sessionId: session.id, runId: olderRun.id, kind: "turn", workflowRunId }
+  const newerCommand: DeliveredTurn = { id: newerRun.id, sessionId: session.id, runId: newerRun.id, kind: "turn", workflowRunId }
   await store.withSession(session.id, async tx => {
     await tx.createRun(olderRun)
     await tx.createRun(newerRun)
@@ -223,6 +230,10 @@ async function strandedTurnFixture(t: TestContext, checkpoint?: { endpoint: stri
     await tx.updateRun(olderRun.id, { status: "running" })
     await tx.updateSession(session.id, { status: "running" })
   })
+  for (const command of [olderCommand, newerCommand]) {
+    assert.equal(await store.dispatchCommand(command, async () => workflowRunId), true)
+    await store.markSubmitted(command.runId, null, false)
+  }
 
   return { store, sessions, session, olderRun, newerRun, olderCommand, newerCommand }
 }
@@ -594,6 +605,339 @@ it("a Stop fenced before admission is not mistaken for a runner disconnection", 
   assert.deepEqual(executions, [])
 })
 
+async function disposableTemporal(t: TestContext, ...options: string[]) {
+  const reserver = createHttpServer().listen(0, "127.0.0.1")
+  await once(reserver, "listening")
+  const { port } = reserver.address() as { port: number }
+  await new Promise<void>((resolve, reject) => reserver.close(error => error ? reject(error) : resolve()))
+  const address = `127.0.0.1:${port}`
+  async function startTemporal() {
+    const binary = process.env.RUNNER_TEMP ? join(process.env.RUNNER_TEMP, "temporal") : "temporal"
+    const child = spawn(binary, ["server", "start-dev", "--headless", "--port", String(port), ...options], { stdio: "ignore" })
+    const exited = once(child, "exit")
+    const stop = () => { child.kill("SIGKILL"); return exited }
+    t.after(stop)
+    await Promise.race([
+      until(async () => {
+        const connection = await Connection.connect({ address, connectTimeout: 200 }).catch(() => undefined)
+        if (connection) {
+          await connection.close()
+          return true
+        }
+      }, 8_000),
+      exited.then(result => assert.fail(`Temporal exited at startup: ${result}`)),
+    ])
+    return stop
+  }
+  return { address, startTemporal }
+}
+
+it("recovers the same allocating turn after its Temporal workflow is lost", { skip: !enabled, timeout: 60_000 }, async t => {
+  const { address, startTemporal } = await disposableTemporal(t)
+  const stopTemporal = await startTemporal()
+  let freeCapacity!: () => void
+  const capacity = new Promise<void>(resolve => { freeCapacity = resolve })
+  t.after(() => freeCapacity())
+  const { store, pool, client, admissions, executions, replica, createTurn } = await fixture(t, false, false, false, capacity, address)
+  const a = await replica()
+  const { session, run } = await createTurn(a.url)
+  await until(async () => {
+    const { rows: [state] } = await pool.query(
+      `SELECT c.delivered, c.submitted, s.status FROM session_commands c
+       JOIN sessions s ON s.id = c.session_id WHERE c.id = $1`, [run.id],
+    )
+    return state?.delivered && !state.submitted && state.status === "allocating" ? state : undefined
+  }, 4_000)
+  const handle = client.workflow.getHandle(session.id)
+  const original = await handle.describe()
+  await a.stop()
+  await stopTemporal()
+  await startTemporal()
+  await assert.rejects(handle.describe(), WorkflowNotFoundError)
+  await Promise.all([replica(), replica()])
+  freeCapacity()
+  const recovered = await until(async () => {
+    const current = await store.getRun(run.id)
+    return current?.finishedAt ? current : undefined
+  }, 20_000)
+  assert.equal(recovered.status, "completed", recovered.error ?? undefined)
+  assert.deepEqual(admissions, [run.id])
+  assert.deepEqual(executions, [run.id])
+  assert.notEqual((await handle.describe()).runId, original.runId)
+  const history = await handle.fetchHistory()
+  assert.equal(history.events?.filter(event => event.workflowExecutionSignaledEventAttributes?.signalName === "sessionCommand").length, 1)
+})
+
+it("replays a closed workflow's unsubmitted turn without failing it", { skip: !enabled, timeout: 60_000 }, async t => {
+  let freeCapacity!: () => void
+  const capacity = new Promise<void>(resolve => { freeCapacity = resolve })
+  t.after(() => freeCapacity())
+  const { store, pool, client, admissions, executions, replica, createTurn } = await fixture(t, false, false, false, capacity)
+  const a = await replica()
+  const { session, run } = await createTurn(a.url)
+  await until(async () => {
+    const { rows: [state] } = await pool.query(
+      `SELECT c.delivered, c.submitted, s.status FROM session_commands c
+       JOIN sessions s ON s.id = c.session_id WHERE c.id = $1`, [run.id],
+    )
+    return state?.delivered && !state.submitted && state.status === "allocating" ? state : undefined
+  }, 4_000)
+  const handle = client.workflow.getHandle(session.id)
+  const original = await handle.describe()
+  assert.equal(original.status.name, "RUNNING")
+  await a.stop()
+  await client.workflow.getHandle(session.id, original.runId).terminate()
+  assert.equal((await handle.describe()).status.name, "TERMINATED")
+  await replica()
+  freeCapacity()
+  const recovered = await until(async () => {
+    const current = await store.getRun(run.id)
+    return current?.finishedAt ? current : undefined
+  }, 20_000)
+  assert.equal(recovered.status, "completed", recovered.error ?? undefined)
+  assert.deepEqual(admissions, [run.id])
+  assert.deepEqual(executions, [run.id])
+  const replacement = await handle.describe()
+  assert.equal((await store.listEvents(session.id)).some(event =>
+    event.runId === run.id && event.kind === "error" && event.payload.status === "failed"), false)
+  assert.notEqual(replacement.runId, original.runId)
+  assert.equal(replacement.status.name, "RUNNING")
+})
+
+it("replays a closed workflow's unsubmitted turn before a newer turn", { skip: !enabled, timeout: 60_000 }, async t => {
+  const capacity = gate()
+  t.after(() => capacity.resolve())
+  const { store, pool, client, admissions, executions, replica, createTurn } = await fixture(t, false, false, false, capacity.promise)
+  const a = await replica()
+  const { session, run: first } = await createTurn(a.url)
+  await until(async () => {
+    const { rows: [state] } = await pool.query(
+      `SELECT c.delivered, c.submitted, s.status FROM session_commands c
+       JOIN sessions s ON s.id = c.session_id WHERE c.id = $1`, [first.id],
+    )
+    return state?.delivered && !state.submitted && state.status === "allocating" ? state : undefined
+  }, 4_000)
+  const handle = client.workflow.getHandle(session.id)
+  const original = await handle.describe()
+  await a.stop()
+  await client.workflow.getHandle(session.id, original.runId).terminate()
+  assert.equal((await handle.describe()).status.name, "TERMINATED")
+  await pool.query("UPDATE session_commands SET delivered_at = now() WHERE id = $1", [first.id])
+  const b = await replica(false, true)
+  const response = await fetch(`${b.url}/api/sessions/${session.id}/messages`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ content: "Second turn" }),
+    signal: AbortSignal.timeout(10_000),
+  })
+  assert.equal(response.status, 202)
+  const { run: second } = await response.json() as { run: Run }
+  const firstSignal = await until(async () => {
+    const replacement = await handle.describe()
+    if (replacement.runId === original.runId) return undefined
+    const history = await client.workflow.getHandle(session.id, replacement.runId).fetchHistory()
+    const signal = history.events?.find(event =>
+      event.workflowExecutionSignaledEventAttributes?.signalName === "sessionCommand")
+    const payloads = signal?.workflowExecutionSignaledEventAttributes?.input?.payloads
+    if (!payloads?.[0]) return
+    assert.equal(payloads.length, 2)
+    return defaultPayloadConverter.fromPayload<SessionCommand>(payloads[0])
+  }, 20_000)
+  assert.equal(firstSignal.runId, first.id, "the replacement workflow must receive the original turn first")
+  const replacement = await handle.describe()
+  const secondDelivery = await until(async () => {
+    const { rows: [state] } = await pool.query(
+      `SELECT second.workflow_run_id, first.submitted AS first_submitted
+       FROM session_commands second JOIN session_commands first ON first.id = $1
+       WHERE second.id = $2 AND second.delivered`, [first.id, second.id],
+    )
+    return state
+  }, 10_000)
+  assert.equal(secondDelivery.workflow_run_id, replacement.runId)
+  assert.equal(secondDelivery.first_submitted, false)
+  capacity.resolve()
+  for (const run of [first, second]) {
+    const finished = await until(async () => {
+      const current = await store.getRun(run.id)
+      return current?.finishedAt ? current : undefined
+    }, 20_000)
+    assert.equal(finished.status, "completed", finished.error ?? undefined)
+  }
+  assert.deepEqual(admissions, [first.id, second.id])
+  assert.deepEqual(executions, [first.id, second.id])
+})
+
+it("replays a delivered Stop with the unsubmitted turn from a closed workflow", { skip: !enabled, timeout: 60_000 }, async t => {
+  const capacity = gate()
+  t.after(() => capacity.resolve())
+  const { store, pool, client, replica, createTurn } = await fixture(t, true, false, false, capacity.promise)
+  const a = await replica()
+  const { session, run } = await createTurn(a.url)
+  await until(async () => {
+    const { rows: [state] } = await pool.query(
+      `SELECT c.delivered, c.submitted, s.status FROM session_commands c
+       JOIN sessions s ON s.id = c.session_id WHERE c.id = $1`, [run.id],
+    )
+    return state?.delivered && !state.submitted && state.status === "allocating" ? state : undefined
+  }, 4_000)
+  const stopped = await fetch(`${a.url}/api/sessions/${session.id}/interrupt`, {
+    method: "POST",
+    signal: AbortSignal.timeout(10_000),
+  })
+  assert.equal(stopped.status, 200)
+  assert.deepEqual(await stopped.json(), { ok: true })
+  const handle = client.workflow.getHandle(session.id)
+  const original = await handle.describe()
+  const stopId = `interrupt-${run.id}`
+  const delivery = await until(async () => {
+    const { rows: [state] } = await pool.query(
+      "SELECT workflow_run_id FROM session_commands WHERE id = $1 AND delivered", [stopId],
+    )
+    return state
+  }, 4_000)
+  assert.equal(delivery.workflow_run_id, original.runId)
+  await a.stop()
+  await client.workflow.getHandle(session.id, original.runId).terminate()
+  await pool.query("UPDATE session_commands SET delivered_at = now() - interval '10 seconds' WHERE id = $1", [run.id])
+  await replica()
+  capacity.resolve()
+  const finished = await until(async () => {
+    const current = await store.getRun(run.id)
+    return current?.finishedAt ? current : undefined
+  }, 15_000)
+  assert.equal(finished.status, "interrupted")
+  const replacement = await handle.describe()
+  assert.notEqual(replacement.runId, original.runId)
+  const history = await client.workflow.getHandle(session.id, replacement.runId).fetchHistory()
+  const commands = (history.events ?? []).flatMap(event => {
+    const signal = event.workflowExecutionSignaledEventAttributes
+    const payload = signal?.input?.payloads?.[0]
+    return signal?.signalName === "sessionCommand" && payload
+      ? [defaultPayloadConverter.fromPayload<SessionCommand>(payload).id] : []
+  })
+  assert.deepEqual(commands, [run.id, stopId])
+})
+
+async function replaySignalRetryAfterContinueAsNew(t: TestContext, deduplicate: boolean, sequenceOnRetry = false) {
+  const { address, startTemporal } = await disposableTemporal(t, "--dynamic-config-value", "limit.historyCount.suggestContinueAsNew=20")
+  await startTemporal()
+  const connection = await Connection.connect({ address })
+  const native = await NativeConnection.connect({ address })
+  const finishedFirst = gate()
+  const finishedSecond = gate()
+  const executed: string[] = []
+  const taskQueue = `test-${randomUUID()}`
+  const workflowId = `sess-${randomUUID()}`
+  const command = (id: string): SessionCommand => ({ id, sessionId: workflowId, runId: id, kind: "turn" })
+  const workflowsPath = fileURLToPath(new URL("./session-workflow.ts", import.meta.url))
+  const worker = await Worker.create({
+    connection: native,
+    taskQueue,
+    workflowsPath,
+    patchActivationCallback: deduplicate ? undefined : () => false,
+    activities: {
+      async executeTurn(turn: SessionCommand) {
+        executed.push(turn.id)
+        if (turn.id === "first") await finishedFirst.promise
+        if (turn.id === "second") await finishedSecond.promise
+      },
+    },
+  })
+  const client = new Client({ connection })
+  const handle = client.workflow.getHandle(workflowId)
+  let sequenceEnabled = !sequenceOnRetry
+  const signal = (turn: SessionCommand, seq: string) => ({
+    namespace: "default",
+    requestId: turn.id,
+    signalName: "sessionCommand",
+    input: { payloads: sequenceEnabled
+      ? [defaultPayloadConverter.toPayload(turn), defaultPayloadConverter.toPayload(seq)]
+      : [defaultPayloadConverter.toPayload(turn)] },
+  })
+  try {
+    await worker.runUntil(async () => {
+      try {
+        const { input: signalInput, ...first } = signal(command("first"), "1")
+        const { runId: original } = await client.workflowService.signalWithStartWorkflowExecution({
+          ...first, signalInput, workflowId, taskQueue: { name: taskQueue }, workflowType: { name: "sessionWorkflow" },
+        })
+        await until(async () => executed.includes("first") ? true : undefined, 5_000)
+        const sendSecond = async () => {
+          await client.workflowService.signalWorkflowExecution({
+            ...signal(command("second"), "2"), workflowExecution: { workflowId, runId: original },
+          })
+          if (sequenceOnRetry) throw new Error("Lost acknowledgement after Temporal accepted the signal")
+        }
+        if (sequenceOnRetry) await assert.rejects(sendSecond, /Lost acknowledgement/)
+        else await sendSecond()
+        for (let i = 0; i < 20; i++) {
+          await client.workflowService.signalWorkflowExecution({
+            ...signal({ ...command(`filler-${i}`), sessionId: "other-session" }, "3"),
+            workflowExecution: { workflowId, runId: original },
+          })
+        }
+        finishedFirst.resolve()
+        const successor = await until(async () => {
+          const { runId } = await handle.describe()
+          return runId === original ? undefined : runId
+        }, 10_000)
+        sequenceEnabled = true
+        await client.workflowService.signalWorkflowExecution({
+          ...signal(command("second"), "2"), workflowExecution: { workflowId, runId: successor },
+        })
+        await client.workflowService.signalWorkflowExecution({
+          ...signal(command("third"), "3"), workflowExecution: { workflowId, runId: successor },
+        })
+        finishedSecond.resolve()
+        await until(async () => executed.includes("third") ? true : undefined, 10_000)
+        assert.deepEqual(executed, deduplicate ? ["first", "second", "third"] : ["first", "second", "second", "third"])
+        const successorHandle = client.workflow.getHandle(workflowId, successor)
+        const history = await until(async () => {
+          const history = await successorHandle.fetchHistory()
+          if (history.events?.some(event => event.timerStartedEventAttributes || event.workflowExecutionContinuedAsNewEventAttributes)) {
+            return history
+          }
+        }, 10_000)
+        await Worker.runReplayHistory({ workflowsPath }, history, workflowId)
+      } finally {
+        finishedFirst.resolve()
+        finishedSecond.resolve()
+      }
+    })
+  } finally {
+    await handle.terminate().catch(() => {})
+    await connection.close()
+    await native.close()
+  }
+}
+
+it("does not execute a queued command twice when its signal is retried after continue-as-new", { skip: !enabled, timeout: 45_000 },
+  t => replaySignalRetryAfterContinueAsNew(t, true))
+
+it("replays a history that scheduled a duplicate before the deduplication patch", { skip: !enabled, timeout: 45_000 },
+  t => replaySignalRetryAfterContinueAsNew(t, false))
+
+it("deduplicates a sequenced retry of a legacy signal across continue-as-new", { skip: !enabled, timeout: 45_000 },
+  t => replaySignalRetryAfterContinueAsNew(t, true, true))
+
+it("replays a history that accepted a sequenced retry of a legacy signal before the patch", { skip: !enabled, timeout: 45_000 },
+  t => replaySignalRetryAfterContinueAsNew(t, false, true))
+
+it("a running worker reconnects and executes turns after Temporal restarts", { skip: !enabled, timeout: 60_000 }, async t => {
+  const { address, startTemporal } = await disposableTemporal(t)
+  const stopTemporal = await startTemporal()
+  const { store, client, replica, createTurn } = await fixture(t, false, false, false, undefined, address)
+  const a = await replica()
+  await stopTemporal()
+  const during = await createTurn(a.url)
+  await startTemporal()
+  const recovered = await until(async () => {
+    const current = await store.getRun(during.run.id)
+    return current?.finishedAt ? current : undefined
+  })
+  assert.equal(recovered.status, "completed", recovered.error ?? undefined)
+  assert.equal((await client.workflow.getHandle(during.session.id).describe()).status.name, "RUNNING")
+})
 it("two replicas share turn and interrupt signals in order and stream the committed events", { skip: !enabled, timeout: 45_000 }, async t => {
   const { client, admissions, executions, replica, createTurn } = await fixture(t, true)
   const a = await replica()
@@ -648,9 +992,9 @@ it("two replicas share turn and interrupt signals in order and stream the commit
     const commands = (history.events ?? []).flatMap(event => {
       const attributes = event.workflowExecutionSignaledEventAttributes
       const payload = attributes?.input?.payloads?.[0]
-      return attributes?.signalName === "sessionCommand" && payload
-        ? [defaultPayloadConverter.fromPayload<SessionCommand>(payload)]
-        : []
+      if (attributes?.signalName !== "sessionCommand" || !payload) return []
+      assert.equal(attributes.input?.payloads?.length, 1)
+      return [defaultPayloadConverter.fromPayload<SessionCommand>(payload)]
     })
     assert.deepEqual(commands, [
       { id: run.id, sessionId: session.id, runId: run.id, kind: "turn" },

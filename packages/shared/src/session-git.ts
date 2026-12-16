@@ -25,6 +25,7 @@ const selection = z.object({
 export const OpenSessionPullRequest = selection.extend({
   baseBranch: z.string().trim().min(1).optional(),
   updateExisting: z.boolean().optional(),
+  draft: z.boolean().optional(),
   title: z.string().trim().min(1).max(256),
   body: z.string().max(65_536),
 })

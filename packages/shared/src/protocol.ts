@@ -64,6 +64,7 @@ export const RunnerTurnRequestSchema = z.object({
   runId: z.string(),
   writerEpoch: z.number().int().min(1),
   prompt: z.string().min(1),
+  workspaceInstructions: z.string().min(1).optional(),
   inputFiles: InputFiles.optional(),
   history: z.array(ConversationMessageSchema).default([]),
   // "handoff": the prompt already embeds the prior conversation, so a new native session
@@ -182,7 +183,7 @@ export const RunnerStreamEventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("tool_call"), callId: z.string(), name: z.string(), input: z.record(z.unknown()), details: ToolActivityDetailsSchema.optional() }),
   z.object({ type: z.literal("tool_result"), callId: z.string(), output: z.string(), isError: z.boolean().default(false), details: ToolActivityDetailsSchema.optional() }),
   z.object({ type: z.literal("approval_request"), approvalId: z.string(), toolName: z.string(), summary: z.string(), input: z.record(z.unknown()) }),
-  z.object({ type: z.literal("status"), message: z.string(), code: z.literal("reply_unavailable").optional() }),
+  z.object({ type: z.literal("status"), message: z.string(), code: z.enum(["reply_unavailable", "checkpoint_missing"]).optional() }),
   z.object({ type: z.literal("interrupted"), reason: z.literal("sandbox_shutdown").optional() }),
   z.object({ type: z.literal("complete"), text: z.string(), segments: z.array(z.string()).optional(), usage: z.record(z.number()).optional() }),
   z.object({ type: z.literal("error"), message: z.string() }),

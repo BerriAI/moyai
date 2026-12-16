@@ -1,10 +1,11 @@
 import type { PostgresStore, SessionCommand } from "../db/store.js"
 
 const concurrency = 4
+const recoveryBatch = 16
 
 export function startOutbox(
   store: Pick<PostgresStore, "pendingCommands" | "dispatchCommand" | "subscribeCommands" | "isEventPushConnected">,
-  send: (command: SessionCommand) => Promise<string | void>,
+  send: (command: SessionCommand, allowWorkflowStart: boolean, seq: string) => Promise<string | void>,
 ) {
   let pending: Promise<void> | undefined
   let dirty = false
@@ -61,6 +62,39 @@ export function startOutbox(
   return async () => {
     closed = true
     unsubscribe()
+    clearInterval(timer)
+    await pending
+  }
+}
+
+export function startTurnReconciliation(
+  store: Pick<PostgresStore, "turnRecoveryCandidates" | "requeueLostTurns">,
+  workflowNeedsRestart: (id: string) => Promise<boolean>,
+) {
+  let afterSeq = "0"
+  let pending: Promise<void> | undefined
+  let closed = false
+  async function reconcile() {
+    const candidates = await store.turnRecoveryCandidates(afterSeq, recoveryBatch)
+    afterSeq = candidates.length === recoveryBatch ? candidates.at(-1)!.seq : "0"
+    let failed = false
+    for (let i = 0; !closed && i < candidates.length; i += concurrency) {
+      const results = await Promise.allSettled(candidates.slice(i, i + concurrency)
+        .map(candidate => store.requeueLostTurns(candidate, workflowNeedsRestart)))
+      failed ||= results.some(result => result.status === "rejected")
+    }
+    if (failed) throw new Error("Could not reconcile a session workflow")
+  }
+  function poll() {
+    if (!pending) pending = reconcile().catch(() => {
+      console.warn("Moyai will retry reconciliation of pending session turns")
+    }).finally(() => { pending = undefined })
+  }
+  const timer = setInterval(poll, 5000)
+  timer.unref()
+  poll()
+  return async () => {
+    closed = true
     clearInterval(timer)
     await pending
   }

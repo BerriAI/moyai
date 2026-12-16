@@ -2,6 +2,12 @@ import { randomUUID } from "node:crypto"
 import type { Store } from "../db/store.js"
 import type { SecretBox, WorkspaceContext } from "../workspace/messages.js"
 
+export type SlackCommand =
+  | { action: "allow" | "revoke"; target: string }
+  | { action: "model"; modelId?: string }
+  | { action: "agent"; harnessId?: string; modelId?: string }
+  | { action: "help" }
+
 export interface SlackRequest {
   installation: string
   channel: string
@@ -11,7 +17,7 @@ export interface SlackRequest {
   direct: boolean
   isMention: boolean
   isChannelReply: boolean
-  command?: { action: "allow" | "revoke"; target: string }
+  command?: SlackCommand
   message: WorkspaceContext["message"]
 }
 
