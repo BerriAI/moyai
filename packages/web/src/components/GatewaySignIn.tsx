@@ -78,8 +78,12 @@ export function GatewaySignIn({ children }: {
     }
     if (signedIn && !response?.ok) throw new Error()
     if (response?.ok) {
-      const { user, signIn, skillsEnabled, skillsHubUrl } = await response.json()
-      setAccount({ ...user, signIn, skillsEnabled, skillsHubUrl, mode: config.mode, gatewaySignIn: config.mode === "litellm", canSignOut: config.mode === "accounts" || config.mode === "litellm" })
+      const { user, signIn, gatewaySignIn, skillsEnabled, skillsHubUrl } = await response.json()
+      setAccount({
+        ...user, signIn, skillsEnabled, skillsHubUrl, mode: config.mode,
+        gatewaySignIn: gatewaySignIn ?? config.mode === "litellm",
+        canSignOut: config.mode === "accounts" || config.mode === "litellm",
+      })
     }
     if (config.setupRequired && claimsSetup(config.mode)) {
       setStatus("setup")
