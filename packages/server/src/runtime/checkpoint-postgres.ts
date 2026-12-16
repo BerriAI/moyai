@@ -4,8 +4,7 @@ import pg from "pg"
 import type { FastifyInstance } from "fastify"
 import { verifyCheckpointSignature } from "./checkpoint-auth.js"
 
-/** The relay's hard cap, shared with the local relay. Larger workspaces need S3. */
-export const CHECKPOINT_MAX_BYTES = 64 * 1024 * 1024
+const DEFAULT_CHECKPOINT_MAX_BYTES = 1024 ** 3
 export const CHECKPOINT_CHUNK_BYTES = 1024 * 1024
 /** Transfers use their own small pool so slow clients cannot take connections from queries and turns. */
 export const CHECKPOINT_MAX_TRANSFERS = 4
@@ -55,14 +54,14 @@ export class PostgresCheckpointStore {
   private readonly timeoutMs: number
   private readonly graceMs: number
   private readonly chunkBytes: number
-  private readonly maxBytes: number
+  readonly maxBytes: number
 
   constructor(private readonly pool: pg.Pool, options: PostgresCheckpointOptions = {}) {
     this.maxTransfers = options.maxTransfers ?? CHECKPOINT_MAX_TRANSFERS
     this.timeoutMs = options.timeoutMs ?? CHECKPOINT_TRANSFER_TIMEOUT_MS
     this.graceMs = options.graceMs ?? CHECKPOINT_GRACE_MS
     this.chunkBytes = options.chunkBytes ?? CHECKPOINT_CHUNK_BYTES
-    this.maxBytes = options.maxBytes ?? CHECKPOINT_MAX_BYTES
+    this.maxBytes = options.maxBytes ?? DEFAULT_CHECKPOINT_MAX_BYTES
   }
 
   /** Reserves one of the bounded transfer slots; the returned function frees it. */
@@ -86,8 +85,9 @@ export class PostgresCheckpointStore {
    * Any failure (oversize, length mismatch, disconnect, timeout) rolls everything back.
    */
   async put(key: string, body: Readable, declaredBytes?: number): Promise<number> {
+    const tooLarge = () => new CheckpointError(`Checkpoint exceeds the relay limit of ${this.maxBytes} bytes.`, 413)
     if (declaredBytes !== undefined && declaredBytes > this.maxBytes) {
-      throw new CheckpointError("Checkpoint exceeds the 64 MiB relay limit.", 413)
+      throw tooLarge()
     }
     // Destroy without an error argument: an 'error' event with no listener would crash the process.
     let reason: Error | undefined
@@ -132,7 +132,7 @@ export class PostgresCheckpointStore {
       for await (const piece of body) {
         const buffer = Buffer.isBuffer(piece) ? piece : Buffer.from(piece)
         total += buffer.length
-        if (total > this.maxBytes) throw new CheckpointError("Checkpoint exceeds the 64 MiB relay limit.", 413)
+        if (total > this.maxBytes) throw tooLarge()
         parts.push(buffer)
         pending += buffer.length
         await writeChunks(false)
@@ -301,9 +301,10 @@ export class PostgresCheckpointStore {
 export function registerPostgresCheckpointRelay(app: FastifyInstance, checkpoints: PostgresCheckpointStore, secret: string): void {
   void app.register(async scope => {
     // The request stream is handed to the handler as-is; nothing buffers the body.
+    scope.removeAllContentTypeParsers()
     scope.addContentTypeParser("*", (_req, payload, done) => done(null, payload))
     const unauthorized = { error: "A valid, unexpired checkpoint transfer signature is required." }
-    scope.put<{ Params: { key: string } }>("/api/internal/checkpoints/:key", { bodyLimit: CHECKPOINT_MAX_BYTES }, async (req, reply) => {
+    scope.put<{ Params: { key: string } }>("/api/internal/checkpoints/:key", { bodyLimit: checkpoints.maxBytes }, async (req, reply) => {
       reply.header("connection", "close")
       if (!verifyCheckpointSignature(req.params.key, req.method, req.query, secret)) return reply.status(401).send(unauthorized)
       if (!validCheckpointKey(req.params.key)) return reply.status(400).send({ error: "Invalid checkpoint key" })

@@ -21,6 +21,9 @@ import {
   formatSwitchedSessionTitle,
 } from "./runtime/lifecycle.js"
 import { createSandboxProvider, type SandboxProvider } from "./runtime/opensandbox.js"
+import { CHECKPOINT_TRANSFER_TIMEOUT_MS } from "./runtime/checkpoint-postgres.js"
+import { checkpointRunnerBudgetMs } from "./runtime/checkpoint-policy.js"
+import type { CheckpointStorage } from "./runtime/storage.js"
 import { runnerBindKeys } from "./runtime/runner-bind.fixture.js"
 
 it("distinguishes a workspace finishing a turn from an available workspace with no repositories", async t => {
@@ -341,6 +344,33 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(server.app.server.listening, false)
     assert.equal(await started, "portable-default")
   })
+
+  it("sends the default portable memory and CPU with an OpenSandbox create request", async t => {
+    const requests: Request[] = []
+    t.mock.method(globalThis, "fetch", async (...args: Parameters<typeof fetch>) => {
+      const request = new Request(...args)
+      if (request.method !== "POST" || new URL(request.url).pathname !== "/v1/sandboxes") {
+        return new Response(null, { status: 404 })
+      }
+      requests.push(request)
+      return Response.json({ code: "INVALID_PARAMETER", message: "test sandbox unavailable" }, { status: 400 })
+    })
+    const config = loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
+      MOYAI_TEMPORAL_ENABLED: "false",
+      OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+      MOYAI_OPENSANDBOX_WARM_POOL_MIN: "0",
+      MOYAI_OPENSANDBOX_WARM_POOL_MAX: "0",
+    })
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const blueprint = server.orchestrator.getBlueprint()
+    await assert.rejects(server.sandboxes.allocate("sess-default", blueprint), /test sandbox unavailable/)
+    assert.equal(requests.length, 1)
+    const payload = await requests[0].json() as { resourceLimits: unknown }
+    assert.deepEqual(payload.resourceLimits, { cpu: "500m", memory: "4Gi" })
+  })
+
   it("defaults to Temporal and requires Postgres for session recovery", async () => {
     const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local" })
     assert.equal(config.temporalEnabled, true)
@@ -1252,6 +1282,44 @@ describe("@moyai/server end-to-end lifecycle", () => {
     await orchestrator.recoverTurn({ id: next.id, sessionId, runId: next.id, kind: "turn" }, signal)
     assert.equal((await store.getRun(next.id))?.status, "completed")
     assert.equal((await store.getSession(sessionId))?.writerEpoch, 2)
+  })
+
+  it("reports a failed checkpoint without publishing a linked session or losing the source workspace", async t => {
+    const { server, createSource, send, workspaceFor } = await harnessSwitchFixture(t, async () => {
+      throw new Error("Checkpoint upload failed (413): Request body is too large")
+    })
+    const sourceId = await createSource("Start on Claude Code")
+    const before = await server.store.getSession(sourceId)
+    await writeFile(join(await workspaceFor(sourceId), "uncommitted.txt"), "Keep this edit")
+
+    const response = await server.app.inject({
+      method: "POST", url: `/api/sessions/${sourceId}/switch-harness`, payload: { harnessId: "codex" },
+    })
+    assert.equal(response.statusCode, 500, response.body)
+    assert.match(response.json().error, /Could not switch agents:.*checkpoint.*413/i)
+    assert.equal((await server.store.listSessions()).length, 1)
+    assert.equal((await server.store.getSession(sourceId))?.status, "idle")
+    assert.equal((await server.store.getSession(sourceId))?.sandboxId, before?.sandboxId)
+    assert.ok(!(await server.store.listEvents(sourceId)).some(event => event.kind === "harness_switched"))
+    await send(sourceId, "Continue on Claude Code")
+    assert.equal(await readFile(join(await workspaceFor(sourceId), "uncommitted.txt"), "utf8"), "Keep this edit")
+  })
+
+  it("waits for a relay-bounded checkpoint transfer longer than the default runner budget", async t => {
+    const { server, createSource } = await harnessSwitchFixture(t)
+    const sourceId = await createSource("Start on Claude Code")
+    const orchestrator = server.orchestrator as unknown as { storage: CheckpointStorage }
+    const relay: CheckpointStorage = { ...orchestrator.storage, checkpointTransferTimeoutMs: CHECKPOINT_TRANSFER_TIMEOUT_MS }
+    orchestrator.storage = relay
+    const deadlines: number[] = []
+    const timeout = AbortSignal.timeout.bind(AbortSignal)
+    t.mock.method(AbortSignal, "timeout", (ms: number) => { deadlines.push(ms); return timeout(ms) })
+
+    await server.orchestrator.checkpointAndRelease(sourceId)
+
+    const budget = checkpointRunnerBudgetMs(relay)
+    assert.ok(budget > CHECKPOINT_TRANSFER_TIMEOUT_MS, "the caller outlasts the relay's own transfer deadline")
+    assert.ok(deadlines.includes(budget), `runner request used ${deadlines.join(", ")} instead of ${budget}`)
   })
 
   it("publishes a checkpointed workspace exactly once when the switch client disconnects", async t => {

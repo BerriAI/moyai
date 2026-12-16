@@ -6,7 +6,7 @@ import "./style.css"
 import { initializeAppearance } from "./appearance"
 import { GatewaySignIn, type AccountUpdate, type GatewayAccount } from "./components/GatewaySignIn"
 import { readSlackProfileLink, SlackProfileLink } from "./components/SlackProfileLink"
-import { SlackOrigins } from "./components/SlackThread"
+import { SlackSessions, useSlackSessions, useSlackThread } from "./components/SlackThread"
 import { Sidebar, type NavTab } from "./components/Sidebar"
 import type { SettingsSection } from "./components/Settings"
 import { MoyaiBrand, SidebarToggle } from "./brand"
@@ -29,10 +29,9 @@ const Settings = React.lazy(() => import("./components/Settings"))
 const emptyTimeline = createSessionTimeline().snapshot()
 const initialDefaults = { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" }
 
-function App({ account, onAccountChange, initialDraft }: {
-  account?: GatewayAccount; onAccountChange: AccountUpdate; initialDraft: string
+function App({ account, onAccountChange }: {
+  account?: GatewayAccount; onAccountChange: AccountUpdate
 }) {
-  const [signInDraft, setSignInDraft] = React.useState(initialDraft)
   const [githubReturn, setGitHubReturn] = React.useState(() => {
     const params = new URLSearchParams(window.location.search)
     return { result: params.get("github"), error: params.get("github_error") }
@@ -101,7 +100,11 @@ function App({ account, onAccountChange, initialDraft }: {
   const [runs, setRuns] = React.useState<Run[]>([])
   const [approvals, setApprovals] = React.useState<Approval[]>([])
   const [streamState, setStreamState] = React.useState<StreamState>("open")
-  const reconnectStreamRef = React.useRef<(() => void) | null>(null)
+  const transcriptRef = React.useRef<ReturnType<typeof openSessionTranscript> | null>(null)
+  const slackSessions = useSlackSessions(sessions, activeSessionId)
+  const { project, changed, failed: threadFailed, retry: retryThread } = useSlackThread(
+    activeSessionId, Boolean(activeSessionId && slackSessions.has(activeSessionId)),
+  )
   // A session refresh started before a decision may still list it as pending.
   const decidedApprovals = React.useRef(new Set<string>())
   const dismissApproval = React.useCallback((id: string) => {
@@ -234,7 +237,7 @@ function App({ account, onAccountChange, initialDraft }: {
   React.useEffect(() => {
     appliedSessionRevision.current = ++sessionRefreshRef.current
     decidedApprovals.current.clear()
-    reconnectStreamRef.current = null
+    transcriptRef.current = null
     setSessionLoadError("")
     if (!activeSessionId) {
       initializedSessionSelection.current = null
@@ -245,7 +248,6 @@ function App({ account, onAccountChange, initialDraft }: {
       setStreamState("open")
       return
     }
-    setSignInDraft("")
     setSessionError("")
     setStreamState("connecting")
     let cancelled = false
@@ -315,6 +317,7 @@ function App({ account, onAccountChange, initialDraft }: {
       onMissingRuns: () => { void syncSession() },
       onTimeline: setTimeline,
       onEvent: (evt) => {
+        changed(evt)
         if (evt.kind === "approval_decision" && typeof evt.payload.approvalId === "string") {
           dismissApproval(evt.payload.approvalId)
         }
@@ -370,15 +373,19 @@ function App({ account, onAccountChange, initialDraft }: {
         void refreshSessions()
       },
     })
-    reconnectStreamRef.current = transcript.reconnect
+    transcriptRef.current = transcript
 
     return () => {
       cancelled = true
       clearTimeout(terminalRetryTimer)
-      reconnectStreamRef.current = null
+      transcriptRef.current = null
       transcript.close()
     }
-  }, [activeSessionId, sessionLoadAttempt, applySessionState, dismissApproval, navigateSession, refreshSessions, transcriptCache])
+  }, [activeSessionId, sessionLoadAttempt, applySessionState, dismissApproval, navigateSession, refreshSessions, transcriptCache, changed])
+
+  React.useEffect(() => {
+    transcriptRef.current?.present(project)
+  }, [activeSessionId, sessionLoadAttempt, transcriptCache, project])
 
   const handleSubmitPrompt = async (prompt: string, mentions?: Mention[]) => {
     if (!activeSessionId) {
@@ -426,7 +433,7 @@ function App({ account, onAccountChange, initialDraft }: {
   const sessionAlert = sessionAlertMessage(sessionError, recentSessionsError)
 
   return (
-    <SlackOrigins sessions={sessions}><div className="app">
+    <SlackSessions.Provider value={slackSessions}><div className="app">
       <Sidebar
         account={account}
         collapsed={activeTab === "settings" ? settingsCollapsed : sessionsCollapsed}
@@ -454,9 +461,12 @@ function App({ account, onAccountChange, initialDraft }: {
           <SidebarToggle collapsed={!mobileOpen} onToggle={() => setMobileOpen(open => !open)} />
           <MoyaiBrand onClick={() => { selectTab("sessions"); selectSession(null) }} />
         </div>
-        {(modelError || sessionAlert) && (
+        {(modelError || sessionAlert || (activeTab === "sessions" && threadFailed)) && (
           <div className="app-alerts">
             {modelError && <div className="action-toast" role="alert">{modelError}<button onClick={() => location.reload()}>Retry</button></div>}
+            {activeTab === "sessions" && threadFailed && <div className="action-toast" role="alert">
+              Couldn’t load the Slack thread. <button onClick={retryThread}>Retry</button>
+            </div>}
             {sessionAlert && <div className="action-toast" role="alert">{sessionAlert}<button onClick={() => sessionError ? setSessionError("") : setRecentSessionsError("")}>Dismiss</button></div>}
           </div>
         )}
@@ -471,7 +481,6 @@ function App({ account, onAccountChange, initialDraft }: {
         <React.Activity mode={activeTab === "sessions" ? "visible" : "hidden"}>
           <SessionView
             key={activeSessionId}
-            initialDraft={activeSessionId ? "" : signInDraft}
             session={activeSession}
             sessions={sessions}
             timeline={timeline}
@@ -482,7 +491,7 @@ function App({ account, onAccountChange, initialDraft }: {
             selectedModel={selectedModel}
             queued={runs.some(r => r.sessionId === activeSessionId && (r.status === "queued" || r.status === "running") && !r.finishedAt)}
             streamState={streamState}
-            onReconnectStream={() => reconnectStreamRef.current?.()}
+            onReconnectStream={() => { transcriptRef.current?.reconnect(); retryThread() }}
             onSelectSession={(id) => { navigateSession(id); void refreshSessions() }}
             onViewBots={() => setActiveTab("bots")}
             pendingSkill={pendingSkill}
@@ -579,17 +588,17 @@ function App({ account, onAccountChange, initialDraft }: {
           </React.Suspense>
         )}
       </main>
-    </div></SlackOrigins>
+    </div></SlackSessions.Provider>
   )
 }
 
 function Root({ initialSlackToken }: { initialSlackToken: string | null }) {
   React.useLayoutEffect(initializeAppearance, [])
   const [slackToken, setSlackToken] = React.useState(initialSlackToken)
-  return <GatewaySignIn>{(account, update, draft) => slackToken
+  return <GatewaySignIn>{(account, update) => slackToken
     ? <SlackProfileLink token={slackToken} account={account?.email || account?.name}
         allowToolChoice={account?.gatewaySignIn} onDone={() => setSlackToken(null)} />
-    : <App account={account} onAccountChange={update} initialDraft={draft} />}</GatewaySignIn>
+    : <App account={account} onAccountChange={update} />}</GatewaySignIn>
 }
 
 createRoot(document.getElementById("root")!).render(<Root initialSlackToken={readSlackProfileLink()} />)
