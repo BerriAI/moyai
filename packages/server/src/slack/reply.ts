@@ -1,4 +1,4 @@
-import type { Run, Session } from "@moyai/shared"
+import type { Run, Session, SessionEvent } from "@moyai/shared"
 import { WebAPIPlatformError } from "@slack/web-api"
 import type { Store } from "../db/store.js"
 import { WorkspaceError, type SecretBox } from "../workspace/messages.js"
@@ -15,6 +15,7 @@ export interface Destination {
   /** Absent on older turns whose output must stay private. */
   nativeReply?: boolean
   issue?: "missing_scope" | "unavailable"
+  working?: boolean
   through?: number
   legacyOffset?: number
 }
@@ -54,6 +55,25 @@ async function canPost(
   return current?.linkId === linkId && workspace.messages.ownsConversation(installation, target.senderId, conversation, latest)
 }
 
+// A correction can arrive halfway through a message. Wait for the first
+// reply that actually started after it, including on replay.
+function repliesToDirections(events: SessionEvent[]) {
+  const replies = new Set<number>()
+  let direction = 0
+  let started: number | undefined
+  for (const event of events) {
+    if (event.kind === "user_message" && event.payload.steered) direction = event.seq
+    if (event.kind === "assistant_delta") started ??= event.seq
+    if (event.kind !== "assistant_segment") continue
+    if (direction && (started ?? event.seq) > direction) {
+      replies.add(event.seq)
+      direction = 0
+    }
+    started = undefined
+  }
+  return replies
+}
+
 export async function replyInPlace(
   store: Store, box: SecretBox, workspace: SlackWorkspace, session: Session, run: Run, watch: Destination,
   renew: () => Promise<void>,
@@ -64,15 +84,26 @@ export async function replyInPlace(
   if (!watch.nativeReply || source?.kind !== "slack" || source.linkId !== linkId ||
     source.channel !== target.channel || (source.ownerId ?? source.senderId) !== target.senderId) return
   const events = (await store.listEvents(session.id, watch.through ?? watch.cursor)).filter(e => e.runId === run.id)
+  // Send the opening live. Only completion distinguishes the answer (which can
+  // be a question) from another progress update. Approvals travel separately.
   const messages = workspaceOutput(events, watch.through !== undefined)
-  for (const { seq, index, text } of messages) {
+    .filter(message => typeof message.text === "string" && message.text.trim())
+  const replies = repliesToDirections(events)
+  const needsOpening = !watch.working && watch.through === undefined
+  // Slack's typing indicator can't carry a link. On a direct request that
+  // starts silently with a tool, make the working message the opening.
+  const tool = needsOpening && !messages.length && source.intent !== "reply"
+    && !events.some(event => event.kind === "assistant_message") && events.find(event => event.kind === "tool_call")
+  if (tool) messages.push({ seq: tool.seq, index: undefined, text: "Working…", final: false })
+  for (const message of messages) {
+    if (!message.final && !replies.has(message.seq) && !(needsOpening && message === messages[0])) continue
+    const { seq, index, text } = message
     if (index !== undefined && index < (watch.legacyOffset ?? 0)) continue
-    if (typeof text !== "string" || !text.trim()) continue
     try {
       if (!await canPost(store, workspace, session, run, watch, source)) return
       // Fetch credentials before claiming a delivery. A failed refresh
       // cannot have sent anything, so the next worker can safely retry.
-      const post = await workspace.prepareReply(installation)
+      const post = await workspace.prepareReply(installation, session.id)
       await renew()
       const key = `slack:turn:${run.id}:native:${seq}:${index ?? 0}`
       const sent = await deliverOnce(store, box, key, { target, text }, async () => {
@@ -93,7 +124,8 @@ export async function replyInPlace(
         throw error
       }
     }
-    if (index === undefined) watch.through = seq
+    if (tool) watch.working = true
+    else if (index === undefined) watch.through = seq
     else watch.legacyOffset = index + 1
   }
 }

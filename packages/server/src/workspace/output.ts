@@ -4,11 +4,16 @@ import type { SessionEvent } from "@moyai/shared"
 // Older runners only expose their message boundaries on completion.
 export function workspaceOutput(events: SessionEvent[], streaming: boolean) {
   const messages = events.filter(event => event.kind === "assistant_segment")
-  if (streaming || messages.length) return messages.map(({ seq, payload }) => ({ seq, index: undefined, text: payload.text }))
   const terminal = events.find(event => event.kind === "assistant_message")
+  if (streaming || messages.length) {
+    // A turn can finish on a tool with no closing text.
+    const last = terminal && events.findLast(event =>
+      event.kind === "assistant_segment" || event.kind === "tool_call" || event.kind === "approval_request")
+    return messages.map(event => ({ seq: event.seq, index: undefined, text: event.payload.text, final: event === last }))
+  }
   if (!terminal) return []
   const { text, segments } = terminal.payload
-  if (Array.isArray(segments)) return segments.map((text, index) => ({ seq: terminal.seq, index, text }))
+  if (Array.isArray(segments)) return segments.map((text, index) => ({ seq: terminal.seq, index, text, final: index === segments.length - 1 }))
   // Before segments, tools separated streams of text. Only split when
   // the redacted completion confirms the exact contents of the stream.
   const parts: string[] = []
@@ -24,5 +29,6 @@ export function workspaceOutput(events: SessionEvent[], streaming: boolean) {
   }
   if (current) parts.push(current)
   const output = parts.join("") === text || parts.join("\n\n") === text ? parts : [text]
-  return output.map((text, index) => ({ seq: terminal.seq, index, text }))
+  const hasAnswer = output !== parts || Boolean(current.trim())
+  return output.map((text, index) => ({ seq: terminal.seq, index, text, final: hasAnswer && index === output.length - 1 }))
 }

@@ -656,6 +656,7 @@ export class WorkspaceMessages {
     })
     const abort = () => finish(context.signal.aborted ? undefined : "timeout")
     let replyUnavailable = false
+    let startedOutput = false
     let pending = Promise.resolve()
     const notify = (notice: TurnNotice) => {
       pending = pending.then(async () => {
@@ -668,7 +669,10 @@ export class WorkspaceMessages {
       if (event.kind === "sandbox_allocated" || event.kind === "sandbox_resumed" ||
         event.kind === "tool_result" || event.kind === "assistant_delta") context.progress?.("running")
       if (event.kind === "status" && event.payload.code === "reply_unavailable") replyUnavailable = true
-      if (event.kind === "assistant_segment") notify("message")
+      if (event.kind === "assistant_segment" || (!startedOutput && event.kind === "tool_call")) {
+        startedOutput = true
+        notify("message")
+      }
       if (event.kind === "assistant_message") finish(replyUnavailable ? "reply_unavailable" : "completed")
       if (event.kind === "error") finish("failed")
       if (event.kind === "status" && event.payload.status === "interrupted") finish("interrupted")
