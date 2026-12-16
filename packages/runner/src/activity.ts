@@ -43,7 +43,8 @@ export class ActivityTracker {
   }
 
   isRunActive(runId: string): boolean {
-    return this.activeRuns.has(runId)
+    const controller = this.activeRuns.get(runId)
+    return controller !== undefined && !controller.signal.aborted
   }
 
   interruptRun(runId: string, reason?: unknown): boolean {

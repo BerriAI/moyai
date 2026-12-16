@@ -223,6 +223,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   app.post("/git/push", async (request, reply) => {
     const parsed = RunnerGitPush.safeParse(request.body)
     if (!parsed.success) return reply.status(400).send({ error: "Invalid branch push request." })
+    if (pushing) throw new StaleWriterError("A branch push is already in progress.")
     const { sessionId, writerEpoch, runId } = parsed.data
     if (runId !== undefined) {
       // Same-active-run path: the agent's MCP tool calls this during its own turn.

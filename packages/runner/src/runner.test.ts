@@ -771,13 +771,72 @@ createInterface({ input: process.stdin }).on("line", line => {
     assert.equal(withRun.statusCode, 409)
     assert.match(withRun.json().error, /checkout changed/i)  // past the busy guard, failed at git
 
-    // Interrupt and wait for the turn to finish.
+    // Interrupt the turn — controller is aborted but finishRun hasn't run yet.
     await app.inject({ method: "POST", url: `/turns/${runId}/interrupt` })
+
+    // Must reject: controller is aborted (interrupted), even though the activeRuns
+    // entry has not yet been removed by async cleanup.
+    const afterInterrupt = await app.inject({ method: "POST", url: "/git/push", payload: { ...push, runId } })
+    assert.equal(afterInterrupt.statusCode, 409)
+    assert.match(afterInterrupt.json().error, /no longer active|workspace has changed/i)
+
+    // Wait for async cleanup to complete.
     await turnPromise
 
-    // Stale runId: run is finished, same-active-run path is now denied.
-    const stale = await app.inject({ method: "POST", url: "/git/push", payload: { ...push, runId } })
-    assert.equal(stale.statusCode, 409)
-    assert.match(stale.json().error, /no longer active|workspace has changed/i)
+    // Entry is now gone — same-active-run path is still denied.
+    const afterFinish = await app.inject({ method: "POST", url: "/git/push", payload: { ...push, runId } })
+    assert.equal(afterFinish.statusCode, 409)
+    assert.match(afterFinish.json().error, /no longer active|workspace has changed/i)
+  })
+
+  it("rejects concurrent /git/push calls regardless of admission mode", async t => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-push-concurrent-"))
+    let runStarted!: () => void
+    const turnReachedGateway = new Promise<void>(r => { runStarted = r })
+    const gateway = createServer(req => { runStarted(); req.resume() })
+    await new Promise<void>(r => gateway.listen(0, "127.0.0.1", r))
+    t.after(async () => {
+      gateway.closeAllConnections()
+      await new Promise<void>(r => gateway.close(() => r()))
+      await rm(workspaceDir, { recursive: true, force: true })
+    })
+    const { port } = gateway.address() as { port: number }
+    const app = createRunnerApp({ workspaceDir })
+    t.after(() => app.close())
+
+    const sessionId = "sess-conc"
+    const runId = "run-conc"
+    const writerEpoch = 1
+    const push = {
+      sessionId, writerEpoch,
+      path: ".", repository: "example/project", branch: "feature/agent",
+      commit: "a".repeat(40), token: "tok",
+    }
+
+    // Start a turn so both same-active-run pushes can pass the isRunActive check.
+    const turnPromise = app.inject({
+      method: "POST", url: "/turns",
+      payload: {
+        sessionId, runId, writerEpoch, prompt: "test", modelId: "model",
+        harness: { ...DEFAULT_HARNESSES[0], command: "moyai-test-nonexistent-adapter" },
+        gatewayBaseUrl: `http://127.0.0.1:${port}/v1`, gatewayApiKey: "",
+        attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": sessionId, "x-moyai-run-id": runId, "x-moyai-harness-id": "claude-code" },
+      },
+    })
+    await turnReachedGateway
+
+    // Two concurrent same-active-run pushes: one must be rejected with "already in progress".
+    const [first, second] = await Promise.all([
+      app.inject({ method: "POST", url: "/git/push", payload: { ...push, runId } }),
+      app.inject({ method: "POST", url: "/git/push", payload: { ...push, runId } }),
+    ])
+    const errors = [first.json().error as string, second.json().error as string]
+    assert.ok(
+      errors.some(e => /in progress/i.test(e)),
+      `Expected one "in progress" rejection; got: ${JSON.stringify(errors)}`,
+    )
+
+    await app.inject({ method: "POST", url: `/turns/${runId}/interrupt` })
+    await turnPromise
   })
 })
