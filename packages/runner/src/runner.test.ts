@@ -13,13 +13,37 @@ import {
 } from "@moyai/shared"
 import { AcpBridge, gatewayMcpServers, turnMcpServers } from "./acp-bridge.js"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
-import { checkpointOrigins, createWorkspaceBundle, downloadBundle, extractWorkspaceBundle, uploadBundle } from "./workspace.js"
+import { CheckpointObjectMissing, checkpointOrigins, createWorkspaceBundle, downloadBundle, extractWorkspaceBundle, uploadBundle } from "./workspace.js"
 import { createRunnerApp } from "./index.js"
 
 const bundleAndExtract = (source: string, target: string, extraPaths: string[] = []) =>
   createWorkspaceBundle(source, extraPaths, bundle => extractWorkspaceBundle(target, bundle))
 
 describe("@moyai/runner", () => {
+  it("distinguishes a missing checkpoint object from other HTTP download failures", async t => {
+    const responses: Record<string, [number, string]> = {
+      "/relay": [404, '{"error":"Checkpoint not found"}'],
+      "/s3": [404, "<Error><Code>NoSuchKey</Code></Error>"],
+      "/unrouted": [404, '{"error":"Not found"}'],
+      "/busy": [503, '{"error":"Checkpoint not found"}'],
+      "/denied": [401, '{"error":"Unauthorized"}'],
+    }
+    const server = createServer((req, res) => {
+      const [status, body] = responses[req.url!]!
+      res.writeHead(status).end(body)
+    })
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+    t.after(() => new Promise<void>(resolve => server.close(() => resolve())))
+    const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+    const allowed = checkpointOrigins([url])
+    const download = (path: string) => downloadBundle(url + path, allowed, async () => {})
+    await assert.rejects(download("/relay"), CheckpointObjectMissing)
+    await assert.rejects(download("/s3"), CheckpointObjectMissing)
+    for (const path of ["/unrouted", "/busy", "/denied"]) {
+      await assert.rejects(download(path), new RegExp(`Checkpoint download failed \\(${responses[path][0]}\\)`))
+    }
+  })
+
   it("does not publish a native session ID before initial model configuration succeeds", async t => {
     const workspace = await mkdtemp(join(tmpdir(), "moyai-acp-setup-"))
     const originalPath = process.env.PATH
