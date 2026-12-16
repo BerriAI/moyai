@@ -246,8 +246,8 @@ export class GitHubAccess {
     return {
       promptPrefix: repositories.length ? [
         "[Moyai organization repositories]",
-        "The repositories listed in .moyai/repositories.json are available to this session.",
-        "Read that catalog and choose the repositories relevant to the user's task; clone only what you need into repositories/<owner>/<name> using the catalog's HTTPS clone URLs.",
+        "The repositories listed in .moyai/repositories.json at the workspace root are available to this session.",
+        "Read that catalog and choose the repositories relevant to the user's task; clone only what you need into repositories/<owner>/<name> under the workspace root using the catalog's HTTPS clone URLs.",
         `${scopedSecrets.length > 1 ? "Git authentication is already available for each listed repository." : "Git and GitHub CLI authentication are already available."} Do not print credentials or place them in commands, remote URLs, or workspace files.`,
         "[/Moyai organization repositories]",
       ].join("\n") : "",
