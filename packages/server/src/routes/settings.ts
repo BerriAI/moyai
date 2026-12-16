@@ -7,6 +7,8 @@ import { SsoInput, type SsoConfiguration } from "../auth/sso.js"
 import { GatewayInput, type GatewaySettings } from "../gateway/settings.js"
 import type { AccountLogin } from "../auth/account-login.js"
 import { DisplayName, Email, Password } from "./auth.js"
+import type { Store } from "../db/store.js"
+import { deploymentSessionDefaults, readSessionDefaults, SESSION_DEFAULTS_KEY, SessionDefaultsInput } from "../session-defaults.js"
 
 const Role = z.enum(["admin", "member"])
 const TeamId = z.string().trim().max(255).transform(value => value || null).nullable()
@@ -22,7 +24,7 @@ const Profile = z.object({ name: DisplayName })
 const PasswordChange = z.object({ currentPassword: z.string().max(256), password: Password })
 
 export function registerSettingsRoutes(
-  app: FastifyInstance, config: AppConfig, accounts: Accounts, sso?: SsoConfiguration,
+  app: FastifyInstance, config: AppConfig, accounts: Accounts, store: Store, sso?: SsoConfiguration,
   gateway?: GatewaySettings, gatewayLogin?: Pick<AccountLogin, "exchange">,
 ): void {
   app.register(async routes => {
@@ -32,6 +34,20 @@ export function registerSettingsRoutes(
       if (request.routeOptions.url?.startsWith("/api/admin/") && user.role !== "admin") {
         return reply.code(403).send({ error: "Only admins can manage users and sign-in settings." })
       }
+    })
+
+    const defaultsPath = "/api/admin/settings/session-defaults"
+    const defaultsView = async () => ({ ...await readSessionDefaults(store), fallback: deploymentSessionDefaults(config) })
+    routes.get(defaultsPath, defaultsView)
+    routes.put(defaultsPath, async request => {
+      const input = SessionDefaultsInput.parse(request.body)
+      return store.withDirectoryLock(async tx => {
+        const previous = await readSessionDefaults(tx)
+        const harnessId = input.harnessId === undefined ? previous.harnessId : input.harnessId || null
+        const modelId = input.modelId === undefined ? previous.modelId : input.modelId || null
+        await tx.putSetting(SESSION_DEFAULTS_KEY, harnessId || modelId ? { harnessId, modelId } : null)
+        return { harnessId, modelId, fallback: deploymentSessionDefaults(config) }
+      })
     })
 
     routes.get("/api/settings/team", async request => accounts.team(getRequestUser(request, config)!.teamId))

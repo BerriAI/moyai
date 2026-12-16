@@ -1,23 +1,21 @@
-.center, .sign-in { display: flex; min-height: 100dvh; padding: clamp(20px, 4vw, 54px); }
-.center { align-items: center; justify-content: center; }
+.center, .sign-in { display: flex; min-height: 100dvh; }
+.center { align-items: center; justify-content: center; padding: clamp(20px, 4vw, 54px); }
 .login { width: min(100%, 448px); }
 .login, .login-form { display: grid; gap: 20px; }
 .login .moyai-brand { margin-bottom: 12px; }
 .login-heading p { margin-top: 8px; }
 .login [data-slot=button] { min-height: 44px; }
-.sign-in { flex-direction: column; gap: 60px; }
-.sign-in-draft { width: min(100%, 970px); margin: auto; padding-bottom: min(14vh, 144px); }
-.sign-in-draft h1 { font-size: clamp(32px, 4.1vw, 54px); margin-bottom: 36px; }
-.sign-in-draft .management-error { margin-bottom: 14px; }
-.sign-in .composer { --inset: 24px; --input-size: 19px; --input-min: clamp(136px, 17vh, 188px); border-radius: 22px; }
-.sign-in-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap-reverse; margin-top: 10px; }
-.sign-in-actions button:first-child:not(:only-child) { color: var(--ui-muted); }
-.sign-in-actions button:last-child { min-height: 48px; border-radius: 12px; margin-left: auto; gap: 16px; padding-inline: 20px; }
-@media (max-width: 600px) {
-  .sign-in .composer { --inset: 12px; --input-size: 17px; --input-min: 150px; border-radius: 18px; }
-  .sign-in-draft h1 { font-size: clamp(25px, 7vw, 36px); margin-bottom: 24px; }
-  .sign-in-actions button { width: 100%; }
-}
+.sign-in { flex-direction: column; gap: 32px; padding: 32px var(--ui-gutter); }
+.sign-in-content { display: grid; grid-template-columns: minmax(0, 1fr); gap: 24px; width: min(100%, 320px); margin: auto; }
+.sign-in-content header { text-align: center; }
+.sign-in-content .moyai-brand { font-size: 34px; gap: 12px; }
+.sign-in-content .moyai-brand img { width: 38px; height: 38px; }
+.sign-in-content header p { font-size: 15px; margin-top: 12px; }
+.sign-in-content .management-error { justify-self: center; }
+.sign-in-actions { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.sign-in-actions button { min-height: 44px; }
+.sign-in footer { display: flex; align-items: center; justify-content: center; gap: 8px; color: var(--ui-muted); font-size: 13px; }
+.sign-in footer img { height: 15px; width: auto; }
 
 .slack-confirm { overflow-wrap: anywhere; }
 .slack-identity, .slack-confirm-actions, .slack-name { display: flex; align-items: center; }

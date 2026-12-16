@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto"
 import pg from "pg"
+import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./attachments.js"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
-import { and, asc, desc, eq, gt, isNotNull, isNull, lte, sql } from "drizzle-orm"
+import { and, asc, desc, eq, getTableColumns, gt, isNotNull, isNull, lte, sql } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
 import type {
   Approval,
@@ -29,7 +30,7 @@ import {
 } from "./schema.js"
 
 // Refresh tokens rotate. Serialize refresh, replacement and logout for the same account.
-type GrantUpdate = (encrypted: string | null, sessions: Pick<Store, "getSession" | "createSession" | "appendEvent" | "recordWebhookDelivery">) => Promise<string | null>
+type GrantUpdate = (encrypted: string | null, sessions: Pick<Store, "getSession" | "createSession" | "appendEvent" | "recordWebhookDelivery" | "updateGatewayGrant">) => Promise<string | null>
 
 const transcriptFields = ["harnessName", "title", "status", "taskId", "name", "callId", "sourceRunId", "text", "message"]
 type TranscriptEntry = Pick<SessionEvent, "kind" | "payload">
@@ -94,11 +95,12 @@ function canChangeApproval(
 }
 
 export interface Store {
+  readonly attachments: AttachmentStore
   withSession<T>(id: string, fn: (store: Store, session: Session) => Promise<T>): Promise<T>
   hasUnfinishedRun(sessionId: string): Promise<boolean>
   getGatewayGrant(userId: string): Promise<string | null>
   updateGatewayGrant(userId: string, update: GrantUpdate): Promise<void>
-  listGatewayGrants(prefix: string): Promise<{ key: string; encrypted: string }[]>
+  listGatewayGrants(prefix: string, suffix?: string): Promise<{ key: string; encrypted: string }[]>
   init(): Promise<void>
   close(): Promise<void>
 
@@ -124,7 +126,8 @@ export interface Store {
   createRun(run: Run): Promise<Run>
   getRun(id: string): Promise<Run | null>
   findRunByOperationKey(sessionId: string, operationKey: string): Promise<Run | null>
-  listRuns(sessionId: string, options?: { unfinishedOnly?: boolean }): Promise<Run[]>
+  openTurn(sessionId: string): Promise<{ run: Run; source: unknown } | undefined>
+  listRuns(sessionId: string, options?: { unfinishedOnly?: boolean; authored?: boolean }): Promise<Run[]>
   hasCompletedRun(sessionId: string): Promise<boolean>
   updateRun(id: string, patch: Partial<Run>): Promise<Run | null>
 
@@ -142,7 +145,8 @@ export interface Store {
   isEventPushConnected?(): boolean
   copyTranscript(source: Session, targetId: string, kinds: readonly SessionEventKind[], harnessName: string): Promise<void>
   latestSwitch(sessionId: string): Promise<SessionEvent["payload"] | undefined>
-  turnStart(sessionId: string, runId: string): Promise<{ seq: number; mentions: unknown } | undefined>
+  turnStart(sessionId: string, runId: string): Promise<{ seq: number; mentions: unknown; source?: unknown } | undefined>
+  latestUserMessage(sessionId: string, runId: string): Promise<{ text: string; source?: unknown } | undefined>
   recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff"): Promise<TranscriptContext>
 
   // Approvals
@@ -150,6 +154,7 @@ export interface Store {
   getApproval(id: string): Promise<Approval | null>
   listApprovals(sessionId?: string): Promise<Approval[]>
   changeApproval(expected: Approval, session: Session, decision: ApprovalDecision): Promise<Approval | null>
+  expirePendingApprovals(runId: string): Promise<void>
 
   // Bots
   upsertBot(bot: Bot): Promise<Bot>
@@ -168,6 +173,7 @@ export interface Store {
   listConnections(ownerId?: string): Promise<Connection[]>
   deleteConnection(id: string): Promise<boolean>
   recordWebhookDelivery(deliveryId: string, provider: string): Promise<boolean>
+  hasWebhookDelivery(deliveryId: string): Promise<boolean>
 
   // User directory. Changes that would leave no active admin throw DirectoryConflict.
   // createFirstAdmin promotes an existing row with the same id, and returns null once an admin exists.
@@ -200,13 +206,31 @@ export type SessionCommand = {
   kind: "turn" | "approval" | "interrupt"
 }
 
+export type DeliveredTurn = SessionCommand & { workflowRunId: string | null }
+
 const SESSION_EVENTS_CHANNEL = "moyai_session_events"
 const SESSION_COMMANDS_CHANNEL = "moyai_session_commands"
 const LISTENER_MIN_BACKOFF_MS = 500
 const LISTENER_MAX_BACKOFF_MS = 10_000
 const LISTENER_PROBE_TIMEOUT_MS = 2_000
 
+type TurnRecoveryCandidate = { id: string; sessionId: string; seq: string }
+
+const recoverableTurn = sql`
+  c.kind = 'turn' AND c.delivered AND NOT c.submitted AND r.finished_at IS NULL
+  AND COALESCE(c.delivered_at, r.started_at) <= now() - interval '10 seconds'
+  AND NOT EXISTS (
+    SELECT 1 FROM session_commands earlier JOIN runs prior ON prior.id = earlier.run_id
+    WHERE earlier.session_id = c.session_id AND earlier.kind = 'turn' AND earlier.seq < c.seq
+      AND prior.finished_at IS NULL
+  )`
+
+function commandDispatchLock(sessionId: string) {
+  return sql`SELECT pg_try_advisory_xact_lock(hashtextextended(${`moyai:session-command:${sessionId}`}, 0)) AS locked`
+}
+
 export class PostgresStore implements Store {
+  readonly attachments: PostgresAttachments
   private pool: pg.Pool
   private db: NodePgDatabase<Record<string, unknown>>
   private readonly eventListeners = new Map<string, Set<() => void>>()
@@ -222,6 +246,7 @@ export class PostgresStore implements Store {
   constructor(connection: string | pg.Pool, db?: NodePgDatabase<Record<string, unknown>>) {
     this.pool = typeof connection === "string" ? new pg.Pool({ connectionString: connection, max: 10 }) : connection
     this.db = db ?? drizzle(this.pool)
+    this.attachments = new PostgresAttachments(this.pool)
   }
 
   warmSlots(pool: string) {
@@ -292,6 +317,14 @@ export class PostgresStore implements Store {
     return result.rows.length === 1
   }
 
+  async hasSubmittedWorkflowTurn(command: DeliveredTurn) {
+    const result = await this.db.execute(sql`SELECT 1 FROM session_commands
+      WHERE id = ${command.id} AND run_id = ${command.runId} AND session_id = ${command.sessionId}
+        AND kind = 'turn' AND delivered AND submitted
+        AND workflow_run_id IS NOT DISTINCT FROM ${command.workflowRunId}`)
+    return result.rows.length === 1
+  }
+
   async getCommandTrace(command: SessionCommand): Promise<{ traceparent: string | null; tracestate: string | null } | null> {
     const result = await this.db.execute(sql`SELECT traceparent, tracestate FROM session_commands
       WHERE id = ${command.id} AND run_id = ${command.runId} AND session_id = ${command.sessionId} AND kind = ${command.kind}`)
@@ -304,17 +337,139 @@ export class PostgresStore implements Store {
     return Number(result.rows[0].count)
   }
 
-  async dispatchCommand(command: SessionCommand, send: (command: SessionCommand) => Promise<void>) {
+  async spendRequestBudget(subject: string, bucket: string, max: number, now?: Date): Promise<number | null> {
+    const at = now?.toISOString() ?? null
+    const { rows } = await this.db.execute(sql`
+      WITH tick AS (
+        SELECT date_trunc('minute', COALESCE(${at}::timestamptz, statement_timestamp())) AS window_start
+      ), spent AS (
+        INSERT INTO request_budgets (subject, bucket, window_start, used)
+        SELECT ${subject}, ${bucket}, window_start, 1 FROM tick
+        ON CONFLICT (subject, bucket) DO UPDATE SET
+          used = CASE WHEN request_budgets.window_start < excluded.window_start THEN 1 ELSE request_budgets.used + 1 END,
+          window_start = excluded.window_start
+        WHERE request_budgets.window_start < excluded.window_start
+          OR (request_budgets.window_start = excluded.window_start AND request_budgets.used < ${max})
+        RETURNING 1
+      )
+      SELECT CASE WHEN EXISTS (SELECT 1 FROM spent) THEN NULL
+        ELSE greatest(1, ceil(extract(epoch FROM window_start + interval '1 minute' - COALESCE(${at}::timestamptz, clock_timestamp()))))::int
+        END AS retry_after FROM tick
+    `)
+    return rows[0].retry_after as number | null
+  }
+
+  async pruneRequestBudgets(): Promise<void> {
+    await this.db.execute(sql`
+      DELETE FROM request_budgets WHERE (subject, bucket) IN (
+        SELECT subject, bucket FROM request_budgets
+        WHERE window_start < now() - interval '10 minutes'
+        ORDER BY window_start LIMIT 1000 FOR UPDATE SKIP LOCKED
+      )
+    `)
+  }
+
+  async dispatchCommand(command: SessionCommand, send: (command: SessionCommand, allowWorkflowStart: boolean, seq: string) => Promise<string | void>) {
     return this.db.transaction(async tx => {
-      const result = await tx.execute(sql`SELECT c.id FROM session_commands c
+      if (!(await tx.execute(commandDispatchLock(command.sessionId))).rows[0]?.locked) return false
+      const result = await tx.execute<{ allowWorkflowStart: boolean; seq: string }>(sql`SELECT c.seq::text AS seq, NOT EXISTS (
+          SELECT 1 FROM session_commands earlier JOIN runs prior ON prior.id = earlier.run_id
+          WHERE earlier.session_id = c.session_id AND earlier.seq < c.seq
+            AND earlier.kind = 'turn' AND earlier.delivered AND NOT earlier.submitted AND prior.finished_at IS NULL
+        ) AS "allowWorkflowStart" FROM session_commands c
         WHERE c.id = ${command.id} AND NOT c.delivered AND NOT EXISTS (
           SELECT 1 FROM session_commands earlier
           WHERE earlier.session_id = c.session_id AND NOT earlier.delivered AND earlier.seq < c.seq
         ) FOR UPDATE OF c SKIP LOCKED`)
-      if (!result.rows.length) return false
-      await send(command)
-      await tx.execute(sql`UPDATE session_commands SET delivered = true WHERE id = ${command.id}`)
+      const [pending] = result.rows
+      if (!pending) return false
+      const workflowRunId = await send(command, pending.allowWorkflowStart, pending.seq)
+      await tx.execute(sql`UPDATE session_commands SET delivered = true, workflow_run_id = ${workflowRunId ?? null},
+        delivered_at = clock_timestamp(), reconcile_after = NULL WHERE id = ${command.id}`)
       return true
+    })
+  }
+
+  async leaseDeliveredTurns(limit: number): Promise<DeliveredTurn[]> {
+    const { rows } = await this.db.execute(sql`
+      WITH candidates AS (
+        SELECT id FROM session_commands
+        WHERE delivered AND submitted AND kind = 'turn' AND (reconcile_after IS NULL OR reconcile_after <= now())
+        ORDER BY reconcile_after NULLS FIRST, seq LIMIT ${limit}
+        FOR UPDATE SKIP LOCKED
+      )
+      UPDATE session_commands c SET reconcile_after = now() + interval '30 seconds'
+      FROM candidates WHERE c.id = candidates.id
+      RETURNING c.id, c.session_id AS "sessionId", c.run_id AS "runId", c.kind, c.workflow_run_id AS "workflowRunId"
+    `)
+    return rows as DeliveredTurn[]
+  }
+
+  async advanceDeliveredTurnWorkflow(command: DeliveredTurn, successorRunId: string): Promise<boolean> {
+    const { rows } = await this.db.execute(sql`
+      UPDATE session_commands SET workflow_run_id = ${successorRunId}
+      WHERE id = ${command.id} AND delivered AND submitted AND kind = 'turn'
+        AND workflow_run_id IS NOT DISTINCT FROM ${command.workflowRunId}
+      RETURNING id
+    `)
+    return rows.length > 0
+  }
+
+  async reconcileSessionStatusFromNewestRun(sessionId: string) {
+    await this.db.execute(sql`
+      WITH latest AS (
+        SELECT r.status FROM runs r
+        WHERE r.session_id = ${sessionId}
+        ORDER BY r.started_at DESC, (
+          SELECT min(e.seq) FROM session_events e
+          WHERE e.session_id = r.session_id AND e.run_id = r.id AND e.kind = 'user_message'
+        ) DESC NULLS LAST, r.id DESC
+        LIMIT 1
+      )
+      UPDATE sessions
+      SET status = CASE WHEN latest.status = 'failed' THEN 'failed' ELSE 'idle' END,
+      updated_at = now()
+      FROM latest
+      WHERE sessions.id = ${sessionId}
+        AND sessions.status IN ('allocating', 'running', 'waiting_approval')
+        AND NOT EXISTS (
+          SELECT 1 FROM runs WHERE session_id = ${sessionId} AND finished_at IS NULL
+        )
+    `)
+  }
+
+  async turnRecoveryCandidates(afterSeq: string, limit: number): Promise<TurnRecoveryCandidate[]> {
+    const result = await this.db.execute(sql`
+      SELECT c.id, c.session_id AS "sessionId", c.seq::text AS seq
+      FROM session_commands c JOIN runs r ON r.id = c.run_id
+      WHERE c.seq > ${afterSeq}::bigint AND ${recoverableTurn}
+      ORDER BY c.seq LIMIT ${limit}`)
+    return result.rows as TurnRecoveryCandidate[]
+  }
+
+  async requeueLostTurns(candidate: TurnRecoveryCandidate, workflowNeedsRestart: (id: string) => Promise<boolean>) {
+    await this.db.transaction(async tx => {
+      if (!(await tx.execute(commandDispatchLock(candidate.sessionId))).rows[0]?.locked) return
+      if (!await workflowNeedsRestart(candidate.sessionId)) return
+      const session = await tx.execute(sql`SELECT id FROM sessions WHERE id = ${candidate.sessionId} FOR UPDATE SKIP LOCKED`)
+      if (!session.rows.length) return
+      const eligible = await tx.execute(sql`
+        SELECT c.id FROM session_commands c JOIN runs r ON r.id = c.run_id
+        WHERE c.id = ${candidate.id} AND c.session_id = ${candidate.sessionId} AND ${recoverableTurn}`)
+      if (!eligible.rows.length) return
+      await tx.execute(sql`
+        WITH replayed_turns AS (
+          SELECT c.id, c.run_id FROM session_commands c JOIN runs r ON r.id = c.run_id
+          WHERE c.session_id = ${candidate.sessionId} AND c.kind = 'turn' AND c.delivered AND NOT c.submitted
+            AND r.finished_at IS NULL
+        ), requeued AS (
+          UPDATE session_commands c SET delivered = false, delivered_at = NULL, worker_id = NULL,
+            workflow_run_id = NULL, reconcile_after = NULL
+          FROM replayed_turns t WHERE c.run_id = t.run_id AND c.delivered
+            AND (c.id = t.id OR c.kind IN ('approval', 'interrupt'))
+          RETURNING c.id
+        )
+        SELECT pg_notify(${SESSION_COMMANDS_CHANNEL}, '') WHERE EXISTS (SELECT 1 FROM requeued)`)
     })
   }
 
@@ -535,6 +690,11 @@ export class PostgresStore implements Store {
         // a session subscription; fail the probe so watchEvents keeps 500ms polling.
         const probe = `__probe__:${randomUUID()}`
         const probeArrived = await new Promise<boolean>((resolve) => {
+          // The probe is opportunistic: do not queue behind application queries.
+          if (!this.pool.idleCount && this.pool.totalCount >= (this.pool.options.max ?? 10)) {
+            resolve(false)
+            return
+          }
           const finish = (ok: boolean) => {
             clearTimeout(timer)
             activeClient.off("notification", onProbe)
@@ -597,8 +757,9 @@ export class PostgresStore implements Store {
     return result.rows[0]?.encrypted ?? null
   }
 
-  async listGatewayGrants(prefix: string): Promise<{ key: string; encrypted: string }[]> {
-    const pattern = `${prefix.replace(/[\\%_]/g, "\\$&")}%`
+  async listGatewayGrants(prefix: string, suffix = ""): Promise<{ key: string; encrypted: string }[]> {
+    const escape = (part: string) => part.replace(/[\\%_]/g, "\\$&")
+    const pattern = `${escape(prefix)}%${escape(suffix)}`
     const result = await this.pool.query("SELECT user_id, encrypted FROM gateway_grants WHERE user_id LIKE $1", [pattern])
     return result.rows.map(row => ({ key: row.user_id as string, encrypted: row.encrypted as string }))
   }
@@ -726,9 +887,27 @@ export class PostgresStore implements Store {
     return row ? mapRun(row) : null
   }
 
-  async listRuns(sessionId: string, { unfinishedOnly = false } = {}): Promise<Run[]> {
+  // The first authored input fixes the audience of a running turn. Avoid
+  // replaying the entire session (including tool output) on each live input.
+  async openTurn(sessionId: string) {
+    const [row] = await this.db.select({ run: runsTable, source: sql<unknown>`${sessionEventsTable.payload}->'source'` })
+      .from(runsTable).innerJoin(sessionEventsTable, and(
+        eq(sessionEventsTable.sessionId, runsTable.sessionId), eq(sessionEventsTable.runId, runsTable.id),
+        eq(sessionEventsTable.kind, "user_message"),
+      ))
+      .where(and(eq(runsTable.sessionId, sessionId), isNull(runsTable.finishedAt)))
+      .orderBy(asc(sessionEventsTable.seq)).limit(1)
+    if (row) return { run: mapRun(row.run), source: row.source }
+  }
+
+  async listRuns(sessionId: string, { unfinishedOnly = false, authored = false } = {}): Promise<Run[]> {
+    const prompt = authored ? sql<string>`COALESCE((
+      SELECT payload->>'text' FROM session_events WHERE session_id = runs.session_id
+        AND run_id = runs.id AND kind = 'user_message' AND payload ? 'source' AND NOT (payload ? 'steered')
+      ORDER BY seq LIMIT 1
+    ), runs.prompt)` : runsTable.prompt
     const rows = await this.db
-      .select()
+      .select({ ...getTableColumns(runsTable), prompt })
       .from(runsTable)
       .where(and(eq(runsTable.sessionId, sessionId), unfinishedOnly ? isNull(runsTable.finishedAt) : undefined))
       .orderBy(desc(runsTable.startedAt))
@@ -821,6 +1000,16 @@ export class PostgresStore implements Store {
       WHERE session_id = ${source.id} AND seq <= ${source.latestEventSeq}
         AND kind IN (${sql.join(kinds.map(kind => sql`${kind}`), sql`, `)})
     `)
+    // Images are deleted with their session. Keep the new transcript self-contained.
+    if (copied.rowCount && kinds.includes("generated_image")) {
+      await this.db.execute(sql`
+        INSERT INTO session_images (session_id, name, bytes)
+        SELECT ${targetId}, name, bytes FROM session_images
+        WHERE session_id = ${source.id} AND name IN (
+          SELECT payload->>'name' FROM session_events WHERE session_id = ${targetId} AND kind = 'generated_image'
+        )
+      `)
+    }
     if (copied.rowCount) await this.updateSession(targetId, { latestEventSeq: copied.rowCount })
   }
 
@@ -833,8 +1022,17 @@ export class PostgresStore implements Store {
   }
 
   async turnStart(sessionId: string, runId: string) {
-    const result = await this.db.execute<{ seq: number; mentions: unknown }>(sql`
-      SELECT seq, payload->'mentions' AS mentions FROM session_events
+    const result = await this.db.execute<{ seq: number; mentions: unknown; source?: unknown }>(sql`
+      SELECT seq, payload->'mentions' AS mentions, payload->'source' AS source FROM session_events
+      WHERE session_id = ${sessionId} AND run_id = ${runId} AND kind = 'user_message'
+      ORDER BY seq ASC LIMIT 1
+    `)
+    return result.rows[0]
+  }
+
+  async latestUserMessage(sessionId: string, runId: string) {
+    const result = await this.db.execute<{ text: string; source?: unknown }>(sql`
+      SELECT payload->>'text' AS text, payload->'source' AS source FROM session_events
       WHERE session_id = ${sessionId} AND run_id = ${runId} AND kind = 'user_message'
       ORDER BY seq DESC LIMIT 1
     `)
@@ -842,17 +1040,28 @@ export class PostgresStore implements Store {
   }
 
   async recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff") {
+    // Only model history and handoff follow the server-authored context reference.
+    // Include the expanded prompt in the budget, without exposing it in copied events.
     const fields = mode === "history" ? ["text"] : transcriptFields
     const result = await this.db.execute<TranscriptEntry & { truncated: boolean }>(sql`
       WITH projected AS (
-        SELECT kind, seq, payload->'isError' AS is_error, jsonb_strip_nulls(jsonb_build_object(
+        SELECT kind, seq, payload->'isError' AS is_error,
+          CASE WHEN kind = 'user_message' AND (payload ? 'steered' OR payload->'source' ? 'ownerId')
+            THEN payload->'source' END AS speaker,
+          CASE WHEN kind = 'user_message' THEN payload->'steered' END AS steered, jsonb_strip_nulls(jsonb_build_object(
           ${sql.join(fields.map(field => field === "text"
-            ? sql`'text', COALESCE((SELECT prompt FROM runs WHERE id = event.payload->>'contextRunId'
-              AND event.kind = 'user_message'), event.payload->>'text')`
+            ? sql`'text', coalesce(context.prompt, payload->>'text')`
             : sql`${field}::text, payload->>${field}::text`), sql`, `)}
         )) AS fields
         FROM session_events event
-        WHERE session_id = ${sessionId}
+        LEFT JOIN runs context
+          ON event.kind = 'user_message' AND context.id = event.payload->>'contextRunId'
+        WHERE event.session_id = ${sessionId}
+          AND NOT (kind = 'user_message' AND payload ? 'contextRunId' AND payload ? 'source'
+            AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.id = event.payload->>'contextRunId' AND (
+              r.status = 'completed' OR EXISTS (SELECT 1 FROM session_events s WHERE s.run_id = r.id
+              AND s.session_id = r.session_id AND (s.kind IN ('tool_call', 'assistant_delta', 'approval_request')
+              OR (s.kind IN ('error', 'status') AND s.payload @> '{"submitted":true}'))))))
           AND kind IN (${sql.join(kinds.map(kind => sql`${kind}`), sql`, `)})
           ${mode === "handoff" ? sql`AND seq < ${before} AND run_id IS NULL
             AND NOT (kind = 'assistant_delta' AND payload @> '{"handoffCompleted":true}')` : sql`
@@ -869,7 +1078,8 @@ export class PostgresStore implements Store {
         SELECT *, sum(chars) OVER (ORDER BY seq DESC) AS used, sum(chars) OVER () AS total
         FROM measured
       )
-      SELECT kind, (CASE WHEN used <= ${budget} THEN fields ELSE COALESCE((
+      SELECT kind, (CASE WHEN used <= ${budget} THEN fields
+        WHEN speaker IS NOT NULL THEN '{}'::jsonb ELSE COALESCE((
         SELECT jsonb_object_agg(key, right(value, least(length(value), available)::int))
         FROM (
           SELECT *, ${budget} - (used - chars) - coalesce(sum(length(value)) OVER (
@@ -877,12 +1087,13 @@ export class PostgresStore implements Store {
           ), 0) AS available
           FROM jsonb_each_text(fields)
         ) boundary WHERE available > 0
-      ), '{}'::jsonb) END) || jsonb_strip_nulls(jsonb_build_object('isError', is_error)) AS payload,
+      ), '{}'::jsonb) END) || jsonb_strip_nulls(jsonb_build_object('isError', is_error, 'speaker', speaker, 'steered', steered)) AS payload,
       total > ${budget} AS truncated
       FROM recent WHERE used - chars < ${budget}
       ORDER BY seq
     `)
-    return { events: result.rows, truncated: result.rows[0]?.truncated ?? false }
+    const events = result.rows.filter(({ payload }) => !payload.speaker || payload.text !== undefined)
+    return { events, truncated: result.rows[0]?.truncated ?? false }
   }
 
   async createApproval(a: Approval): Promise<Approval> {
@@ -906,14 +1117,23 @@ export class PostgresStore implements Store {
   }
 
   async listApprovals(sessionId?: string): Promise<Approval[]> {
-    const rows = sessionId
-      ? await this.db
-          .select()
-          .from(approvalsTable)
-          .where(eq(approvalsTable.sessionId, sessionId))
-          .orderBy(desc(approvalsTable.createdAt))
-      : await this.db.select().from(approvalsTable).orderBy(desc(approvalsTable.createdAt))
-    return rows.map(mapApproval)
+    const base = this.db.select().from(approvalsTable)
+      .leftJoin(runsTable, eq(approvalsTable.runId, runsTable.id))
+      .orderBy(desc(approvalsTable.createdAt))
+    const rows = sessionId ? await base.where(eq(approvalsTable.sessionId, sessionId)) : await base
+    return rows.map(row => {
+      const approval = mapApproval(row.approvals)
+      if (approval.status === "pending" && row.runs?.finishedAt != null) {
+        return { ...approval, status: "expired" as const }
+      }
+      return approval
+    })
+  }
+
+  async expirePendingApprovals(runId: string): Promise<void> {
+    await this.db.update(approvalsTable)
+      .set({ status: "expired" })
+      .where(and(eq(approvalsTable.runId, runId), eq(approvalsTable.status, "pending")))
   }
 
   async changeApproval(expected: Approval, session: Session, decision: ApprovalDecision): Promise<Approval | null> {
@@ -1091,6 +1311,12 @@ export class PostgresStore implements Store {
     return res.length > 0
   }
 
+  async hasWebhookDelivery(deliveryId: string) {
+    const [row] = await this.db.select().from(webhookDeliveriesTable)
+      .where(eq(webhookDeliveriesTable.deliveryId, deliveryId))
+    return !!row
+  }
+
   async getUser(id: string): Promise<DirectoryUser | null> {
     const [row] = await this.db.select().from(usersTable).where(eq(usersTable.id, id))
     return row ? mapUser(row) : null
@@ -1206,6 +1432,7 @@ export class PostgresStore implements Store {
 }
 
 export class MemoryStore implements Store {
+  readonly attachments = new MemoryAttachments()
   private grants = new Map<string, string>()
   private grantUpdates = new Map<string, Promise<void>>()
 
@@ -1213,8 +1440,9 @@ export class MemoryStore implements Store {
     return this.grants.get(userId) ?? null
   }
 
-  async listGatewayGrants(prefix: string): Promise<{ key: string; encrypted: string }[]> {
-    return [...this.grants].filter(([key]) => key.startsWith(prefix)).map(([key, encrypted]) => ({ key, encrypted }))
+  async listGatewayGrants(prefix: string, suffix = ""): Promise<{ key: string; encrypted: string }[]> {
+    return [...this.grants].filter(([key]) => key.startsWith(prefix) && key.endsWith(suffix))
+      .map(([key, encrypted]) => ({ key, encrypted }))
   }
 
   async updateGatewayGrant(userId: string, update: GrantUpdate): Promise<void> {
@@ -1317,6 +1545,7 @@ export class MemoryStore implements Store {
   async deleteSession(id: string): Promise<boolean> {
     this.events.delete(id)
     this.images.delete(id)
+    this.attachments.delete(id)
     return this.sessions.delete(id)
   }
   async saveImage(sessionId: string, name: string, bytes: Buffer) {
@@ -1350,10 +1579,21 @@ export class MemoryStore implements Store {
     }
     return null
   }
-  async listRuns(sessionId: string, { unfinishedOnly = false } = {}): Promise<Run[]> {
-    return [...this.runs.values()]
+  async openTurn(sessionId: string) {
+    for (const event of await this.listEvents(sessionId)) {
+      if (event.kind !== "user_message" || !event.runId) continue
+      const run = this.runs.get(event.runId)
+      if (run && !run.finishedAt) return { run: { ...run }, source: event.payload.source }
+    }
+  }
+  async listRuns(sessionId: string, { unfinishedOnly = false, authored = false } = {}): Promise<Run[]> {
+    const runs = [...this.runs.values()]
       .filter((r) => r.sessionId === sessionId && (!unfinishedOnly || r.finishedAt === null))
       .sort((a, b) => b.startedAt.localeCompare(a.startedAt))
+    if (!authored || !runs.length) return runs
+    const messages = new Map(this.events.get(sessionId)?.filter(e => e.kind === "user_message" && e.payload.source && !e.payload.steered)
+      .map(e => [e.runId, String(e.payload.text)]))
+    return runs.map(run => ({ ...run, prompt: messages.get(run.id) ?? run.prompt }))
   }
   async hasCompletedRun(sessionId: string) {
     for (const run of this.runs.values()) {
@@ -1416,6 +1656,10 @@ export class MemoryStore implements Store {
       if (!visible.has(event.kind)) continue
       const seq = ++target.latestEventSeq
       let payload = event.runId === null ? event.payload : { ...event.payload, sourceRunId: event.runId }
+      if (event.kind === "generated_image" && typeof payload.name === "string") {
+        const bytes = this.images.get(source.id)?.get(payload.name)
+        if (bytes) await this.saveImage(targetId, payload.name, Buffer.from(bytes))
+      }
       if (event.kind === "assistant_delta" || event.kind === "assistant_message") {
         const harnessId = String(payload.harnessId ?? source.harnessId)
         payload = { ...payload, harnessId, harnessName: payload.harnessName ?? (harnessId === source.harnessId ? harnessName : harnessId) }
@@ -1433,8 +1677,13 @@ export class MemoryStore implements Store {
   }
 
   async turnStart(sessionId: string, runId: string) {
+    const event = this.events.get(sessionId)?.find(e => e.runId === runId && e.kind === "user_message")
+    if (event) return { seq: event.seq, mentions: event.payload.mentions, source: event.payload.source }
+  }
+
+  async latestUserMessage(sessionId: string, runId: string) {
     const event = this.events.get(sessionId)?.findLast(e => e.runId === runId && e.kind === "user_message")
-    if (event) return { seq: event.seq, mentions: event.payload.mentions }
+    if (typeof event?.payload.text === "string") return { text: event.payload.text, source: event.payload.source }
   }
 
   async recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff") {
@@ -1447,6 +1696,8 @@ export class MemoryStore implements Store {
         if (event.kind === "user_message" && event.runId) priorRuns.add(event.runId)
       }
     }
+    // Only model history and handoff follow the server-authored context reference.
+    // Include the expanded prompt in the budget, without exposing it in copied events.
     const fields = mode === "history" ? ["text"] : transcriptFields
     const result: TranscriptEntry[] = []
     let truncated = false
@@ -1456,19 +1707,30 @@ export class MemoryStore implements Store {
       if (mode === "history" ? (runId ? !priorRuns.has(runId) : seq >= before) || !payload.text
         : runId !== null || (kind === "assistant_delta" && payload.handoffCompleted === true)) continue
       if (budget <= 0) { truncated = true; break }
+      if (kind === "user_message" && payload.source && typeof payload.contextRunId === "string") {
+        const run = this.runs.get(payload.contextRunId)
+        if (!run || (run.status !== "completed" && !this.events.get(run.sessionId)?.some(e => e.runId === run.id && (
+          ((e.kind === "error" || e.kind === "status") && e.payload.submitted === true)
+          || e.kind === "tool_call" || e.kind === "assistant_delta" || e.kind === "approval_request")))) continue
+      }
       const projected: SessionEvent["payload"] = { isError: payload.isError }
+      if (kind === "user_message" && (payload.steered || (payload.source as { ownerId?: string } | undefined)?.ownerId)) {
+        projected.steered = payload.steered
+        projected.speaker = payload.source
+      }
       let chars = 0
       for (const field of fields) {
-        if (payload[field] == null) continue
-        const contextRun = kind === "user_message" && field === "text" && typeof payload.contextRunId === "string"
-          ? this.runs.get(payload.contextRunId)
-          : undefined
-        const value = String(contextRun?.prompt ?? payload[field])
+        const raw = field === "text" && kind === "user_message" && typeof payload.contextRunId === "string"
+          ? this.runs.get(payload.contextRunId)?.prompt ?? payload.text
+          : payload[field]
+        if (raw == null) continue
+        const value = String(raw)
         const remaining = budget - chars
         if (remaining > 0) projected[field] = value.length > remaining ? value.slice(-remaining) : value
         chars += value.length
       }
       truncated ||= chars > budget
+      if (projected.speaker && chars > budget) break
       budget -= Math.max(1, chars)
       result.push({ kind, payload: projected })
     }
@@ -1490,7 +1752,22 @@ export class MemoryStore implements Store {
     return this.approvals.get(id) ?? null
   }
   async listApprovals(sessionId?: string): Promise<Approval[]> {
-    return [...this.approvals.values()].filter((a) => !sessionId || a.sessionId === sessionId)
+    return [...this.approvals.values()]
+      .filter(a => !sessionId || a.sessionId === sessionId)
+      .map(a => {
+        if (a.status === "pending") {
+          const run = this.runs.get(a.runId)
+          if (run?.finishedAt) return { ...a, status: "expired" as const }
+        }
+        return a
+      })
+  }
+  async expirePendingApprovals(runId: string): Promise<void> {
+    for (const a of this.approvals.values()) {
+      if (a.runId === runId && a.status === "pending") {
+        this.approvals.set(a.id, { ...a, status: "expired" })
+      }
+    }
   }
   async changeApproval(expected: Approval, target: Session, decision: ApprovalDecision): Promise<Approval | null> {
     const approval = this.approvals.get(expected.id)
@@ -1551,6 +1828,9 @@ export class MemoryStore implements Store {
     if (this.webhooks.has(deliveryId)) return false
     this.webhooks.add(deliveryId)
     return true
+  }
+  async hasWebhookDelivery(deliveryId: string) {
+    return this.webhooks.has(deliveryId)
   }
 
   private users = new Map<string, DirectoryUser>()

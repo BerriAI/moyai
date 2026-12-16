@@ -1,28 +1,34 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { Check, Github, Slack, KeyRound, Minus, MoreHorizontal, Plus, Server, ShieldCheck, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
-import type { GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, MoyaiUser, SsoSettingsView, TeamView, UserRole } from "@moyai/shared"
+import { Check, Github, Slack, KeyRound, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
+import type { GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SsoSettingsView, TeamView, UserRole } from "@moyai/shared"
+import { preferredHarness } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
-import { api } from "../v2-api"
+import { api, type ModelItem, type SessionDefaults, type SessionDefaultsView } from "../v2-api"
 import type { AccountUpdate, GatewayAccount } from "./GatewaySignIn"
 import { CopyValue, EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import { Initials } from "../brand"
 import { SidebarPane } from "./Sidebar"
 import { SearchSelect } from "./SearchSelect"
 import { GitHubAccess } from "./GitHubAccess"
+import { SlackAccess } from "./SlackAccount"
 import "./settings.css"
 
 const WorkspaceIntegrations = React.lazy(() => import("./WorkspaceIntegrations"))
 
-export type SettingsSection = "profile" | "team" | "roles" | "members" | "sso" | "slack" | "github" | "gateway"
+export type SettingsSection = "profile" | "team" | "roles" | "members" | "sso" | "slack" | "github" | "gateway" | "session-defaults"
 
 const ROLE_LABEL: Record<UserRole, string> = { admin: "Admin", member: "Member" }
 const roles = (["member", "admin"] as const).map(value => ({ value, label: ROLE_LABEL[value] }))
 
-export default function Settings({ account, onAccountChange, section, onSelectSection, collapsed, onCollapse, githubReturn, onGitHubReturnHandled, onGatewayChange }: {
+export default function Settings({ account, onAccountChange, section, onSelectSection, collapsed, onCollapse, githubReturn, onGitHubReturnHandled, onGatewayChange, harnesses, models, modelsError, onSessionDefaultsChange }: {
   account?: GatewayAccount
   onAccountChange: AccountUpdate
   onGatewayChange: (settings: GatewaySettingsView) => void
+  harnesses: HarnessEntry[]
+  models: ModelItem[]
+  modelsError: string
+  onSessionDefaultsChange: (defaults: SessionDefaults) => void
   collapsed: boolean
   onCollapse: () => void
   section: SettingsSection
@@ -37,11 +43,14 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     ...(directory ? [["members", "Users", UsersRound] as [SettingsSection, string, LucideIcon]] : []),
     ...(account?.mode === "accounts" ? [["sso", "Single sign-on", KeyRound] as [SettingsSection, string, LucideIcon]] : []),
     ...(account?.mode === "accounts" ? [["gateway", "AI Gateway", Server] as [SettingsSection, string, LucideIcon]] : []),
+    ...(directory ? [["session-defaults", "Session defaults", SlidersHorizontal] as [SettingsSection, string, LucideIcon]] : []),
     ["slack", "Slack", Slack],
     ["github", "GitHub", Github],
   ]
   const groups: Array<{ label: string; items: Array<[SettingsSection, string, LucideIcon]> }> = [
-    { label: "Account", items: admin ? [["profile", "Profile", UserRound]] : [["profile", "Profile", UserRound], ["github", "GitHub", Github]] },
+    { label: "Account", items: admin ? [["profile", "Profile", UserRound]] : [
+      ["profile", "Profile", UserRound], ["slack", "Slack", Slack], ["github", "GitHub", Github],
+    ] },
     ...(directory ? [{ label: "Team", items: [["team", "Team members", Users], ["roles", "Roles & permissions", ShieldCheck]] as Array<[SettingsSection, string, LucideIcon]> }] : []),
     ...(admin ? [{ label: "Organization", items: organization }] : []),
   ]
@@ -65,7 +74,16 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
         {active === "sso" && admin && <SsoSettings />}
         {active === "gateway" && admin && account?.mode === "accounts" &&
           <GatewaySettings onSave={onGatewayChange} signedInWithSso={account.signIn === "sso"} />}
-        {active === "slack" && admin && <React.Suspense fallback={<p role="status">Loading Slack settings…</p>}><WorkspaceIntegrations /></React.Suspense>}
+        {active === "session-defaults" && admin && <SessionDefaultsSettings harnesses={harnesses} models={models}
+          modelsError={modelsError} onSave={onSessionDefaultsChange} />}
+        {active === "slack" && (admin
+          ? <React.Suspense fallback={<p role="status">Loading Slack settings…</p>}>
+              <WorkspaceIntegrations allowToolChoice={account?.gatewaySignIn} />
+            </React.Suspense>
+          : <section className="settings-section">
+              <PanelHeader title="Slack" />
+              <SlackAccess allowToolChoice={account?.gatewaySignIn} />
+            </section>)}
         {active === "github" && <section className="settings-section">
           <PanelHeader title="GitHub" />
           <GitHubAccess admin={admin} result={githubReturn.result} returnError={githubReturn.error} onReturnHandled={onGitHubReturnHandled} />
@@ -349,6 +367,73 @@ function RemoveUser({ user, onClose, onRemoved }: { user: MoyaiUser; onClose: ()
   </ManagementDialog>
 }
 
+function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {
+  harnesses: HarnessEntry[]
+  models: ModelItem[]
+  modelsError: string
+  onSave: (defaults: SessionDefaults) => void
+}) {
+  const { data, setData, error } = useLoad(api.sessionDefaults)
+  const [draft, setDraft] = React.useState<Partial<Pick<SessionDefaultsView, "harnessId" | "modelId">>>({})
+  const [busy, setBusy] = React.useState(false)
+  const [saveError, setSaveError] = React.useState("")
+  const [saved, setSaved] = React.useState(false)
+
+  function edit(next: typeof draft) {
+    setDraft({ ...draft, ...next })
+    setSaved(false)
+  }
+
+  async function save(input: typeof draft) {
+    setBusy(true)
+    setSaveError("")
+    setSaved(false)
+    try {
+      const next = await api.saveSessionDefaults(input)
+      setData(next)
+      setDraft({})
+      setSaved(true)
+      const modelId = next.modelId ?? next.fallback.modelId
+      onSave({ harnessId: next.harnessId ?? preferredHarness(modelId), modelId })
+    } catch (err) { setSaveError(errorMessage(err)) } finally { setBusy(false) }
+  }
+
+  const modelOptions = models.map(({ id }) => ({ value: id, label: id }))
+  if (data?.modelId && !models.some(model => model.id === data.modelId)) {
+    modelOptions.push({ value: data.modelId, label: data.modelId + " (unavailable)" })
+  }
+
+  return <section className="settings-section">
+    <PanelHeader title="Session defaults" />
+    {(error || saveError) && <ErrorNotice>{error || saveError}</ErrorNotice>}
+    {data && <form className="settings-card" onSubmit={event => { event.preventDefault(); void save(draft) }}>
+      <div className="settings-card-body">
+        <p className="management-muted">Choose the default harness and model for new sessions. Model availability depends on each user's AI Gateway access.</p>
+        {modelsError && <ErrorNotice>{modelsError}</ErrorNotice>}
+        <div className="settings-form-grid">
+          <Field label="Default harness">
+            <SearchSelect label="Default harness" value={(draft.harnessId === undefined ? data.harnessId : draft.harnessId) ?? ""}
+              disabled={busy} onChange={harnessId => edit({ harnessId })}
+              options={[{ value: "", label: "Automatic (based on model)" },
+                ...harnesses.map(harness => ({ value: harness.id, label: harness.name }))]} />
+          </Field>
+          <Field label="Default model">
+            <SearchSelect label="Default model" value={(draft.modelId === undefined ? data.modelId : draft.modelId) ?? ""}
+              disabled={busy} onChange={modelId => edit({ modelId })}
+              options={[{ value: "", label: "Deployment default (" + data.fallback.modelId + ")" }, ...modelOptions]} />
+          </Field>
+        </div>
+      </div>
+      <footer className="settings-card-footer">
+        <span role="status" className="management-muted">{saved ? "Session defaults saved." : ""}</span>
+        <Button type="submit" disabled={busy || !Object.keys(draft).length}>Save changes</Button>
+        <Button type="button" variant="outline" disabled={busy || (!data.harnessId && !data.modelId && !Object.keys(draft).length)}
+          onClick={() => void save({ harnessId: null, modelId: null })}>Reset to deployment defaults</Button>
+      </footer>
+    </form>}
+  </section>
+}
+
 function GatewaySettings({ onSave, signedInWithSso }: {
   onSave: (settings: GatewaySettingsView) => void
   signedInWithSso: boolean
@@ -491,7 +576,7 @@ function SsoSettings() {
             </Field>
               {settings.hasClientSecret && <label className="management-check"><input type="checkbox" name="removeClientSecret" /> Remove the saved secret</label>}
             </div>
-            <Field label="Team claim" hint="The ID token claim that holds the LiteLLM team ID.">
+            <Field label="Team claim" hint="Your identity provider must include this claim in the ID token with the LiteLLM team ID.">
               <input className="management-input" name="teamClaim" defaultValue={settings.teamClaim} required />
             </Field>
           </div>

@@ -15,12 +15,19 @@ const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 })
 const installation = { id: 17, app_id: 42, account: { login: "Example", type: "Organization" },
   repository_selection: "selected", permissions: { contents: "write", pull_requests: "write" } }
 
-it("pushes and opens a draft with the linked user's OAuth token even when an App is configured", async () => {
+it("pushes and opens a ready-for-review pull request with the linked user's OAuth token even when an App is configured", async () => {
   const { github, actorToken, calls } = await setup()
   const result = await github.openSessionPullRequest(user.id, input, async value => {
     assert.equal(value, actorToken)
     calls.push("push")
   })
+  assert.deepEqual(calls, ["repository", "push", "draft"])
+  assert.deepEqual(result, { url: "https://github.com/Example/project/pull/19" })
+})
+
+it("opens a draft only when draft is explicitly requested", async () => {
+  const { github, calls } = await setup(200, "", { draft: true })
+  const result = await github.openSessionPullRequest(user.id, { ...input, draft: true }, async () => { calls.push("push") })
   assert.deepEqual(calls, ["repository", "push", "draft"])
   assert.deepEqual(result, { url: "https://github.com/Example/project/pull/19" })
 })
@@ -51,6 +58,45 @@ it("rejects a missing base before pushing the branch", async () => {
   await assert.rejects(github.openSessionPullRequest(user.id, { ...input, baseBranch: stackedBase }, async () => assert.fail()),
     { statusCode: 422, message: /base branch does not exist/ })
   assert.deepEqual(calls, ["repository", "base"])
+})
+
+it("updates an open PR by head even when its original base was deleted", async () => {
+  const { github, actorToken, calls } = await setup(200, "", { base: stackedBase, baseStatus: 404, openPR: true })
+  const update = OpenSessionPullRequest.parse({ ...input, baseBranch: stackedBase, updateExisting: true })
+  const result = await github.openSessionPullRequest(user.id, update, async token => {
+    assert.equal(token, actorToken)
+    calls.push("push")
+  })
+  assert.deepEqual(calls, ["repository", "existing", "push"])
+  assert.deepEqual(result, { url: "https://github.com/Example/project/pull/19" })
+})
+
+it("rejects pushing the base or default branch before looking for an open PR", async () => {
+  for (const branch of [stackedBase, "main"]) {
+    const { github, calls } = await setup(200, "", { base: stackedBase, openPR: true })
+    await assert.rejects(github.openSessionPullRequest(user.id, {
+      ...input, branch, baseBranch: stackedBase, updateExisting: true,
+    }, async () => assert.fail()), { statusCode: 422, message: /Create a feature branch/ })
+    assert.deepEqual(calls, ["repository"])
+  }
+})
+
+it("still validates the base when an update would need to open a new draft", async () => {
+  const { github, calls } = await setup(200, "", { base: stackedBase, baseStatus: 404 })
+  await assert.rejects(github.openSessionPullRequest(user.id, {
+    ...input, baseBranch: stackedBase, updateExisting: true,
+  }, async () => assert.fail()), { statusCode: 422, message: /base branch does not exist/ })
+  assert.deepEqual(calls, ["repository", "existing", "base"])
+})
+
+it("reads the current stacked base and head commit from GitHub with a read-only App grant", async () => {
+  const { github, calls } = await setup(200, "", {
+    appFallback: true, base: stackedBase, openPR: true, readOnly: true,
+  })
+  assert.deepEqual(await github.sessionPullRequest("another-user", input.repository, input.branch), {
+    url: "https://github.com/Example/project/pull/19", baseBranch: stackedBase, commit: input.commit,
+  })
+  assert.deepEqual(calls, ["installation", "grant", "existing"])
 })
 
 it("reports permission and validation failures without exposing GitHub response bodies", async () => {
@@ -94,7 +140,7 @@ it("accepts the active environment App installation even with an older stored Ap
 })
 
 async function setup(status = 200, validation = "", {
-  storedApp = false, installationAppId = installation.app_id, appFallback = false, base = "main", baseStatus = 200,
+  storedApp = false, installationAppId = installation.app_id, appFallback = false, base = "main", baseStatus = 200, openPR = false, readOnly = false, draft = false,
 } = {}) {
   const token = randomBytes(32).toString("base64url")
   const scoped = randomBytes(32).toString("base64url")
@@ -135,7 +181,7 @@ async function setup(status = 200, validation = "", {
       case "/app/installations/17/access_tokens":
         calls.push("grant")
         assert.deepEqual(JSON.parse(String(init?.body)),
-          { repositories: ["project"], permissions: { contents: "write", pull_requests: "write" } })
+          { repositories: ["project"], permissions: readOnly ? { pull_requests: "read" } : { contents: "write", pull_requests: "write" } })
         return Response.json({ token: scoped, expires_at: new Date(Date.now() + 3600_000).toISOString() }, { status: 201 })
       case `/repos/Example/project/branches/${encodeURIComponent(base)}`:
         calls.push("base")
@@ -147,16 +193,16 @@ async function setup(status = 200, validation = "", {
           calls.push("existing")
           const query = new URL(String(resource)).searchParams
           assert.equal(query.get("head"), "Example:feature/docs")
-          assert.equal(query.get("base"), base)
+          assert.equal(query.get("base"), status === 422 ? base : null)
           assert.equal(query.get("state"), "open")
           assert.equal(new Headers(init.headers).get("authorization"), `Bearer ${actorToken}`)
-          return Response.json([{ number: 19 }])
+          return Response.json(openPR || status === 422 ? [{ number: 19, base: { ref: base }, head: { sha: input.commit } }] : [])
         }
         calls.push("draft")
         assert.equal(new Headers(init?.headers).get("authorization"), `Bearer ${actorToken}`)
         assert.equal(init?.method, "POST")
         assert.deepEqual(JSON.parse(String(init?.body)), {
-          title: input.title, body: input.body, head: input.branch, base, draft: true,
+          title: input.title, body: input.body, head: input.branch, base, draft,
         })
         return status === 422 ? Response.json({ errors: [{ message: validation }] }, { status }) : Response.json({ number: 19 }, { status: 201 })
       default: throw new Error("Unexpected GitHub path")

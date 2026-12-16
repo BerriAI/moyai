@@ -1,16 +1,24 @@
 import { describe, it, type TestContext } from "node:test"
 import assert from "node:assert/strict"
+import { spawnSync } from "node:child_process"
 import { randomBytes, randomUUID } from "node:crypto"
 import { request } from "node:http"
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { Readable } from "node:stream"
+import { fileURLToPath } from "node:url"
 import pg from "pg"
 import { loadConfig } from "../config.js"
 import { createServer } from "../index.js"
 import { CheckpointArchiveGone, PostgresStore } from "../db/store.js"
 import { checkpointBackend, createCheckpointStorage } from "./storage.js"
-import { CHECKPOINT_MAX_BYTES, PostgresCheckpointStore, validCheckpointKey } from "./checkpoint-postgres.js"
+import { checkpointMigrationErrorMessage, migrateLocalCheckpoints } from "./checkpoint-migrate-local.js"
+import { PostgresCheckpointStore, validCheckpointKey, CHECKPOINT_TRANSFER_TIMEOUT_MS } from "./checkpoint-postgres.js"
+import { CHECKPOINT_URL_TTL_MS } from "./checkpoint-auth.js"
+import {
+  CHECKPOINT_RECOVERY_MARGIN_MS, CHECKPOINT_RUNNER_BUDGET_MS, checkpointAbandonedAfterMs, checkpointRunnerBudgetMs,
+} from "./checkpoint-policy.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 const baseUrl = "https://moyai.example.test"
@@ -40,9 +48,55 @@ describe("checkpoint backend selection", () => {
     assert.match(await storage.getUploadUrl("checkpoints/a/b.tar.gz"), /^https:\/\/moyai\.example\.test\/api\/internal\/checkpoints\/.+\?expires=\d+&signature=[a-f0-9]{64}$/)
   })
 
+  it("budgets the runner and abandonment window for every transfer the relay accepts, and only for it", () => {
+    const secret = randomBytes(32).toString("hex")
+    const proxy = { MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: secret, MOYAI_PUBLIC_URL: baseUrl, MOYAI_TEMPORAL_ENABLED: "false" }
+    const relay = createCheckpointStorage(loadConfig({ ...proxy, DATABASE_URL: "postgres://unused.invalid/db" }))
+    assert.equal(relay.checkpointTransferTimeoutMs, CHECKPOINT_TRANSFER_TIMEOUT_MS)
+    // 512 MiB at 5 MiB/s is under the relay deadline (and under the 1 GiB cap) but beyond the old 90s budget.
+    const MiB = 1024 ** 2
+    const transferMs = (512 * MiB) / (5 * MiB) * 1000
+    assert.ok(transferMs <= CHECKPOINT_TRANSFER_TIMEOUT_MS && transferMs > CHECKPOINT_RUNNER_BUDGET_MS)
+    // The caller outlasts bundling plus the full relay transfer, so the relay always finishes or times out first.
+    assert.ok(checkpointRunnerBudgetMs(relay) >= CHECKPOINT_RUNNER_BUDGET_MS + transferMs)
+    assert.equal(checkpointRunnerBudgetMs(relay), CHECKPOINT_RUNNER_BUDGET_MS + CHECKPOINT_TRANSFER_TIMEOUT_MS)
+    // Another worker may supersede the checkpoint only after the caller's deadline plus its margin...
+    assert.equal(checkpointAbandonedAfterMs(relay), checkpointRunnerBudgetMs(relay) + CHECKPOINT_RECOVERY_MARGIN_MS)
+    assert.ok(checkpointAbandonedAfterMs(relay) > CHECKPOINT_RUNNER_BUDGET_MS + transferMs, "a live transfer is not superseded")
+    // ...and the signed upload URL stays valid for the whole window the caller waits.
+    assert.ok(checkpointRunnerBudgetMs(relay) < CHECKPOINT_URL_TTL_MS)
+    // Backends without a relay deadline keep the original budget.
+    assert.equal(checkpointRunnerBudgetMs({}), CHECKPOINT_RUNNER_BUDGET_MS)
+    const local = createCheckpointStorage(loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local" }))
+    assert.equal(local.checkpointTransferTimeoutMs, undefined)
+    assert.equal(checkpointRunnerBudgetMs(local), CHECKPOINT_RUNNER_BUDGET_MS)
+  })
+
   it("accepts only relative checkpoint keys made of safe segments", () => {
     assert.equal(validCheckpointKey("checkpoints/9b2c/epoch-2-1765.tar.gz"), true)
     for (const key of ["", "/abs", "../x", "a/../b", "a//b", "a/./b", "a/b/", "a b", "a\\b", "x".repeat(256)]) assert.equal(validCheckpointKey(key), false, key)
+  })
+})
+
+describe("checkpoint migration CLI", () => {
+  it("prints both the checkpoint migration error and its underlying reason", () => {
+    const message = "Checkpoint migration failed for checkpoints/session/epoch-1.tar.gz"
+    const reason = "Destination archive differs from the source"
+    assert.equal(checkpointMigrationErrorMessage(new Error(message, { cause: new Error(reason) })), `${message}: ${reason}`)
+    assert.equal(checkpointMigrationErrorMessage(new Error(message)), message)
+  })
+
+  it("runs through a symlinked entry point", async t => {
+    const directory = await mkdtemp(join(tmpdir(), "moyai-checkpoint-cli-"))
+    t.after(() => rm(directory, { recursive: true, force: true }))
+    const entry = join(directory, "checkpoint-migrate-local.ts")
+    await symlink(fileURLToPath(new URL("./checkpoint-migrate-local.ts", import.meta.url)), entry)
+    const result = spawnSync(process.execPath, ["--import", "tsx", entry], {
+      encoding: "utf8", env: { ...process.env, DATABASE_URL: "" },
+    })
+    assert.ifError(result.error)
+    assert.equal(result.status, 1)
+    assert.match(result.stderr, /Usage: DATABASE_URL=/)
   })
 })
 
@@ -68,6 +122,43 @@ describe("PostgreSQL checkpoint relay", { skip: !databaseUrl }, () => {
     const idle = () => pool.totalCount === pool.idleCount
     return { pool, track, rows, idle, sessionIds }
   }
+
+  it("copies each referenced local archive once under the same key and verifies the stored bytes", async t => {
+    const { pool, track, rows } = await connect(t)
+    const root = await mkdtemp(join(tmpdir(), "moyai-checkpoint-stage-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const key = track()
+    const absent = track()
+    const source = join(root, key)
+    const expected = randomBytes(130)
+    await mkdir(dirname(source), { recursive: true })
+    await writeFile(source, expected)
+    const store = new PostgresCheckpointStore(pool, { chunkBytes: 64 })
+    const db = await pool.connect()
+    try {
+      await db.query("CREATE TEMP TABLE sessions (latest_checkpoint_key text)")
+      await db.query("INSERT INTO sessions VALUES ($1), ($1), (NULL)", [key])
+      const bounded = new PostgresCheckpointStore(pool, { maxBytes: expected.length - 1 })
+      await assert.rejects(migrateLocalCheckpoints(db, bounded, root), (error: Error) =>
+        error.cause instanceof Error && /exceeds the PostgreSQL relay limit/.test(error.cause.message))
+      assert.deepEqual(await rows(key), { archives: 0, chunks: 0 })
+      assert.deepEqual(await migrateLocalCheckpoints(db, store, root), { copied: 1, alreadyVerified: 0 })
+      assert.deepEqual(await read((await store.open(key))!.stream), expected)
+      assert.deepEqual(await migrateLocalCheckpoints(db, store, root), { copied: 0, alreadyVerified: 1 })
+
+      await writeFile(source, randomBytes(expected.length))
+      await assert.rejects(migrateLocalCheckpoints(db, store, root), (error: Error) =>
+        error.cause instanceof Error && /Destination archive differs/.test(error.cause.message))
+      assert.deepEqual(await read((await store.open(key))!.stream), expected)
+
+      await db.query("UPDATE sessions SET latest_checkpoint_key = $1", [absent])
+      await assert.rejects(migrateLocalCheckpoints(db, store, root), (error: Error) =>
+        (error.cause as NodeJS.ErrnoException)?.code === "ENOENT")
+      assert.deepEqual(await rows(absent), { archives: 0, chunks: 0 })
+    } finally {
+      db.release(true)
+    }
+  })
 
   it("serves a signed PUT on one server and the exact bytes from a GET on another", async t => {
     const secret = randomBytes(32).toString("hex")
@@ -113,8 +204,14 @@ describe("PostgreSQL checkpoint relay", { skip: !databaseUrl }, () => {
 
     // Oversize uploads are refused up front and publish nothing.
     const huge = track()
-    const tooLarge = await fetch(origin(a) + relativeUrl(await storage.getUploadUrl(huge)), { method: "PUT", body: Buffer.alloc(CHECKPOINT_MAX_BYTES + 1) }).catch(() => ({ status: 413 }))
-    assert.equal(tooLarge.status, 413)
+    const hugeUrl = origin(a) + relativeUrl(await storage.getUploadUrl(huge))
+    assert.equal(await new Promise<number | undefined>(resolve => {
+      const req = request(hugeUrl, { method: "PUT", headers: { "content-length": String(1024 ** 3 + 1) } }, res => {
+        res.resume()
+        resolve(res.statusCode)
+      })
+      req.end()
+    }), 413)
     assert.equal((await rows(huge)).archives, 0)
 
     // A client that disconnects mid-upload publishes nothing.
@@ -129,6 +226,52 @@ describe("PostgreSQL checkpoint relay", { skip: !databaseUrl }, () => {
     await new Promise(resolve => setTimeout(resolve, 300))
     assert.deepEqual(await rows(partial), { archives: 0, chunks: 0 })
     assert.equal((await fetch(origin(b) + relativeUrl(await storage.getDownloadUrl(partial)))).status, 404)
+  })
+
+  it("streams archives above the old limit and enforces the configured relay limit", async t => {
+    const { track, rows } = await connect(t)
+    const megabyte = 1024 * 1024
+    const bytes = 65 * megabyte
+    const config = loadConfig({
+      DATABASE_URL: databaseUrl, MOYAI_TEMPORAL_ENABLED: "false", MOYAI_PUBLIC_URL: baseUrl,
+      MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: randomBytes(32).toString("hex"),
+      MOYAI_CHECKPOINT_MAX_BYTES: String(bytes),
+    })
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const origin = await server.app.listen({ host: "127.0.0.1", port: 0 })
+    const storage = createCheckpointStorage(config)
+    const key = track()
+    const upload = origin + relativeUrl(await storage.getUploadUrl(key))
+    const chunk = new Uint8Array(megabyte)
+    let remaining = bytes
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (!remaining) return controller.close()
+        remaining -= chunk.length
+        controller.enqueue(chunk)
+      },
+    })
+    const options = { method: "PUT", headers: { "content-length": String(bytes) }, body, duplex: "half" as const }
+    const response = await fetch(upload, options)
+    assert.equal(response.status, 200, await response.text())
+    assert.equal((await rows(key)).chunks, 65)
+    const download = await fetch(origin + relativeUrl(await storage.getDownloadUrl(key)))
+    assert.equal(download.status, 200)
+    let received = 0
+    for await (const chunk of download.body!) received += chunk.length
+    assert.equal(received, bytes)
+
+    const rejected = await new Promise<number | undefined>((resolve, reject) => {
+      const req = request(upload, { method: "PUT", headers: { "content-length": String(bytes + 1) } }, res => {
+        res.resume()
+        resolve(res.statusCode)
+      })
+      req.on("error", reject)
+      req.end()
+    })
+    assert.equal(rejected, 413)
+    assert.equal((await rows(key)).chunks, 65)
   })
 
   it("rolls back failed, oversize and mismatched uploads and keeps the previous archive on failed replacement", async t => {

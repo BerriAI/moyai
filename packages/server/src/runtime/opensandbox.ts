@@ -1,6 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises"
 import { AsyncLocalStorage } from "node:async_hooks"
-import { createHash, randomUUID } from "node:crypto"
+import { createHash, createPrivateKey, createPublicKey, randomUUID, sign, type KeyObject } from "node:crypto"
 import {
   ConnectionConfig,
   DefaultAdapterFactory,
@@ -9,11 +9,22 @@ import {
   SandboxApiException,
 } from "@alibaba-group/opensandbox"
 import type { Blueprint, RunnerActivity, RuntimeProfile } from "@moyai/shared"
+import { RUNNER_RESET_TTL_MS, RunnerResetSchema, type RunnerReset } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import { injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
 import { LocalWarmSlots, type WarmSlot, type WarmSlots } from "./warm-slots.js"
+import { allowedCheckpointOrigins } from "./storage.js"
 
 const CREATE_ID_LABEL = "moyai.create-id"
+const MAX_WARM_ATTACH_ATTEMPTS = 3
+const WARM_ATTACH_TIMEOUT_MS = 10_000
+
+function bindSigningKey(pem?: string) {
+  if (!pem) return
+  const key = createPrivateKey(pem)
+  if (key.asymmetricKeyType !== "ed25519") throw new Error("Runner bind key must be Ed25519")
+  return key
+}
 
 function isConnectionRefused(error: unknown): boolean {
   if (!(error instanceof Error)) return false
@@ -33,9 +44,31 @@ function isTransient(error: unknown): boolean {
   return isTransient(error.cause)
 }
 
+const quotaMessage = /exceeded quota|quota exceeded|resourcequota/i
+
+class SandboxQuotaRejected extends Error {}
+
+function refillError(error: unknown) {
+  if (error instanceof SandboxQuotaRejected || (error instanceof SandboxApiException &&
+    quotaMessage.test(`${error.error.code} ${error.message}`))) return "quota_rejected"
+  if (error instanceof Error && error.name === "TimeoutError") return "readiness_timeout"
+  return "prepare_failed"
+}
+
 function backoff(attempt: number, signal: AbortSignal) {
   const cap = Math.min(2000, 200 * 2 ** Math.min(attempt, 4))
   return delay(cap / 2 + Math.random() * cap / 2, undefined, { signal })
+}
+
+// The settled operation keeps running after an abort; callers must tolerate it completing later.
+function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason)
+    if (signal.aborted) onAbort()
+    else signal.addEventListener("abort", onAbort, { once: true })
+    promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort))
+  })
 }
 
 async function retryTransient<T>(operation: () => Promise<T>, signal: AbortSignal, retry = isTransient): Promise<T> {
@@ -53,6 +86,8 @@ async function retryTransient<T>(operation: () => Promise<T>, signal: AbortSigna
 class TracedSandboxFactory extends DefaultAdapterFactory {
   readonly rejectedCreates = new WeakSet<SandboxApiException>()
   readonly budget = new AsyncLocalStorage<AbortSignal>()
+
+  constructor(private readonly inspectQuota: boolean) { super() }
 
   override createLifecycleStack(options: Parameters<DefaultAdapterFactory["createLifecycleStack"]>[0]) {
     const config = options.connectionConfig
@@ -87,7 +122,20 @@ class TracedSandboxFactory extends DefaultAdapterFactory {
     const getEndpoint = stack.sandboxes.getSandboxEndpoint.bind(stack.sandboxes)
     stack.sandboxes.getSandboxEndpoint = (id, port, proxy, signal) => {
       const budget = this.budget.getStore()
-      const call = () => getEndpoint(id, port, proxy, signal)
+      const call = async () => {
+        try {
+          return await getEndpoint(id, port, proxy, signal)
+        } catch (error) {
+          if (this.inspectQuota && error instanceof SandboxApiException &&
+            error.error.code === "KUBERNETES::POD_IP_NOT_AVAILABLE") {
+            const info = await stack.sandboxes.getSandbox(id).catch(() => undefined)
+            if (info && quotaMessage.test(`${info.status.reason ?? ""} ${info.status.message ?? ""}`)) {
+              throw new SandboxQuotaRejected("OpenSandbox namespace quota rejected the sandbox")
+            }
+          }
+          throw error
+        }
+      }
       return budget ? retryTransient(call, budget, error => isTransient(error) ||
         (error instanceof SandboxApiException && error.statusCode === 404 &&
           error.error.code === "KUBERNETES::POD_IP_NOT_AVAILABLE")) : call()
@@ -139,6 +187,7 @@ export interface AllocatedSandbox extends RunnerEndpoint {
   sandboxId: string
   fromWarmPool: boolean
   profile: RuntimeProfile
+  leaseRenewed?: boolean
 }
 
 export interface PoolStatus {
@@ -147,14 +196,16 @@ export interface PoolStatus {
   warmAvailable: number
   boundActive: number
   totalCapacity: number
+  warmRefillError?: ReturnType<typeof refillError>
 }
 
 export interface SandboxProvider {
   warmup?(blueprint: Blueprint): void
-  allocate(sessionId: string, blueprint: Blueprint): Promise<AllocatedSandbox>
+  ready?(): Promise<boolean>
+  allocate(sessionId: string, blueprint: Blueprint, signal?: AbortSignal): Promise<AllocatedSandbox>
   release(sandboxId: string, endpoint?: string, sessionId?: string): Promise<void>
   connect?(sandboxId: string): Promise<RunnerEndpoint>
-  renew?(sandboxId: string, seconds: number): Promise<void>
+  renew?(sandboxId: string, seconds: number, signal?: AbortSignal): Promise<void>
   checkActivity(endpoint: string, headers?: Record<string, string>): Promise<RunnerActivity>
   status(): PoolStatus | Promise<PoolStatus>
   close(): Promise<void>
@@ -167,64 +218,92 @@ export interface SandboxProvider {
 export class OpenSandboxProvider implements SandboxProvider {
   private readonly connectionConfig: ConnectionConfig
   private readonly manager: SandboxManager
-  private readonly adapterFactory = new TracedSandboxFactory()
+  private readonly adapterFactory: TracedSandboxFactory
   private readonly preparing = new Map<string, Promise<void>>()
   private blueprint?: Blueprint
-  private compatibility = ""
+  private compatibility?: Promise<string>
+  private checkpointOrigins?: Promise<string[]>
+  private readonly bindPublicKey?: string
   private timer?: ReturnType<typeof setInterval>
   private refillTask?: Promise<void>
   private refillRequested = false
   private retryAt = 0
   private failures = 0
   private failureGeneration = 0
+  private reserveReady = false
+  private lastRefillError?: ReturnType<typeof refillError>
   private closed = false
   private readonly shutdown = new AbortController()
 
   constructor(
     private readonly config: AppConfig,
     private readonly countBound: () => Promise<number> = async () => 0,
-    private readonly slots: WarmSlots = new LocalWarmSlots(),
+    private slots: WarmSlots = new LocalWarmSlots(),
   ) {
+    this.adapterFactory = new TracedSandboxFactory(Boolean(config.openSandboxReadyReserve))
+    const key = bindSigningKey(config.runnerBindPrivateKey)
+    this.bindPublicKey = key && createPublicKey(key).export({ type: "spki", format: "pem" }).toString()
     this.connectionConfig = new ConnectionConfig({
       domain: config.openSandboxDomain,
       apiKey: config.openSandboxApiKey,
       protocol: config.openSandboxProtocol,
       requestTimeoutSeconds: Math.max(90, config.openSandboxReadyTimeoutSeconds),
     })
-    this.manager = SandboxManager.create({ connectionConfig: this.connectionConfig })
+    this.manager = SandboxManager.create({ connectionConfig: this.connectionConfig, adapterFactory: this.adapterFactory })
   }
 
   warmup(blueprint: Blueprint): void {
-    if (this.closed || this.blueprint || !this.config.openSandboxWarmPoolMax) return
+    if (this.closed || this.blueprint || !(this.config.openSandboxReadyReserve ?? this.config.openSandboxWarmPoolMax)) return
     this.blueprint = blueprint
-    this.compatibility = createHash("sha256").update(JSON.stringify(this.creationSpec(blueprint))).digest("hex")
+    this.compatibility = this.creationSpec(blueprint).then(spec => {
+      const compatibility = createHash("sha256").update(JSON.stringify(spec)).digest("hex")
+      if (this.config.openSandboxReadyReserve) this.slots = this.slots.forGeneration?.(compatibility) ?? this.slots
+      return compatibility
+    })
     this.timer = setInterval(() => this.refill(), 1000)
     this.timer.unref()
     this.refill()
+  }
+
+  async ready(): Promise<boolean> {
+    const reserve = this.config.openSandboxReadyReserve
+    if (!reserve) return true
+    if (this.reserveReady) return true
+    if (!this.compatibility || this.closed) return false
+    const compatibility = await this.compatibility
+    if (await this.slots.count(reserve, compatibility) >= reserve) this.reserveReady = true
+    return this.reserveReady
   }
 
   private refill(): void {
     const blueprint = this.blueprint
     if (!blueprint || this.closed || this.refillTask || Date.now() < this.retryAt) return
     this.refillRequested = false
-    this.refillTask = this.fill(blueprint).catch(() => this.backoffRefill()).finally(() => {
+    this.refillTask = this.fill(blueprint).catch(error => this.backoffRefill(error)).finally(() => {
       this.refillTask = undefined
       if (this.refillRequested) this.refill()
     })
   }
 
-  private backoffRefill() {
+  private backoffRefill(error: unknown) {
+    this.lastRefillError = refillError(error)
     if (this.closed || Date.now() < this.retryAt) return
     this.failureGeneration++
     this.retryAt = Date.now() + Math.min(60_000, 1000 * 2 ** Math.min(6, this.failures++))
-    console.warn("OpenSandbox warm pool refill failed; retrying with backoff.")
+    console.warn(`OpenSandbox warm pool refill failed (${this.lastRefillError}); retrying with backoff.`)
   }
 
   private async fill(blueprint: Blueprint) {
-    const bounds = { min: this.config.openSandboxWarmPoolMin, max: this.config.openSandboxWarmPoolMax }
+    const compatibility = await this.compatibility!
+    const reserve = this.config.openSandboxReadyReserve
+    const bounds = { min: reserve ?? this.config.openSandboxWarmPoolMin, max: reserve ?? this.config.openSandboxWarmPoolMax }
     const expired = await this.slots.retire(false, undefined, [...this.preparing.keys()])
-    const surplus = await this.slots.trim(bounds, this.compatibility)
-    await Promise.all([...expired, ...surplus].map(entry => this.retire(entry)))
+    const surplus = await this.slots.trim(bounds, compatibility)
+    const cleanup = new Map([...expired, ...surplus].map(entry => [entry.owner, entry]))
+    const retired = await Promise.allSettled([...cleanup.values()].map(entry => this.retire(entry)))
+    if (retired.some(result => result.status === "rejected")) {
+      console.warn("OpenSandbox idle cleanup failed; retrying on the next refill.")
+    }
     // Keep an ambiguous create reserved until its server-side TTL has elapsed.
     const holdSeconds = blueprint.idleTimeoutSeconds + this.connectionConfig.requestTimeoutSeconds + 30
     const limit = this.config.openSandboxWarmPoolMaxConcurrentCreates
@@ -232,11 +311,8 @@ export class OpenSandboxProvider implements SandboxProvider {
     const target = await this.slots.target(bounds)
     let launched = 0
     while (!this.closed && Date.now() >= this.retryAt && this.preparing.size < limit && launched < limit) {
-      const reserved = await this.slots.reserve(target, holdSeconds * 1000, this.compatibility)
-      if (!reserved) {
-        if (this.preparing.size === 0) this.failures = 0
-        break
-      }
+      const reserved = await this.slots.reserve(target, holdSeconds * 1000, compatibility)
+      if (!reserved) break
       if (this.closed || Date.now() < this.retryAt) {
         await this.slots.free(reserved)
         break
@@ -244,8 +320,11 @@ export class OpenSandboxProvider implements SandboxProvider {
       launched++
       const failureGeneration = this.failureGeneration
       const preparation = this.prepareIdle(blueprint, reserved).then(() => {
-        if (failureGeneration === this.failureGeneration) this.failures = 0
-      }, () => this.backoffRefill()).finally(() => {
+        if (failureGeneration === this.failureGeneration) {
+          this.failures = 0
+          this.lastRefillError = undefined
+        }
+      }, error => this.backoffRefill(error)).finally(() => {
         this.preparing.delete(reserved.owner)
         this.requestRefill()
       })
@@ -295,7 +374,8 @@ export class OpenSandboxProvider implements SandboxProvider {
     await this.slots.free(entry)
   }
 
-  private creationSpec(blueprint: Blueprint) {
+  private async creationSpec(blueprint: Blueprint) {
+    const origins = await (this.checkpointOrigins ??= allowedCheckpointOrigins(this.config))
     return {
       image: this.config.sandboxImage || blueprint.imageRef,
       entrypoint: ["node", "/app/packages/runner/dist/index.js"],
@@ -310,12 +390,15 @@ export class OpenSandboxProvider implements SandboxProvider {
         ...(this.config.otelEndpoint
           ? {
               OTEL_EXPORTER_OTLP_ENDPOINT: this.config.otelEndpoint,
+              OTEL_METRICS_EXPORTER: "none",
               OTEL_SERVICE_NAME: "moyai-runner",
             }
           : {}),
         ...blueprint.env,
         MOYAI_PUBLIC_URL: this.config.publicUrl,
         MOYAI_INTERNAL_URL: this.config.internalUrl || this.config.publicUrl,
+        MOYAI_ALLOWED_CHECKPOINT_ORIGINS: origins.join(","),
+        MOYAI_RUNNER_BIND_PUBLIC_KEY: this.bindPublicKey ?? "",
         ...(this.prewarmsAcp ? { MOYAI_ACP_PREWARM: "true" } : {}),
       },
     }
@@ -328,15 +411,18 @@ export class OpenSandboxProvider implements SandboxProvider {
 
   private create(blueprint: Blueprint, seconds: number, signal?: AbortSignal) {
     const budget = this.sandboxBudget(signal)
-    return withSpan("moyai.sandbox.create", {}, () => this.adapterFactory.budget.run(budget, () => Sandbox.create({
-      ...this.creationSpec(blueprint),
-      adapterFactory: this.adapterFactory,
-      connectionConfig: this.connectionConfig,
-      timeoutSeconds: seconds,
-      readyTimeoutSeconds: this.config.openSandboxReadyTimeoutSeconds,
-      skipHealthCheck: true,
-      signal: budget,
-    })))
+    return withSpan("moyai.sandbox.create", {}, async () => {
+      const spec = await this.creationSpec(blueprint)
+      return this.adapterFactory.budget.run(budget, () => Sandbox.create({
+        ...spec,
+        adapterFactory: this.adapterFactory,
+        connectionConfig: this.connectionConfig,
+        timeoutSeconds: seconds,
+        readyTimeoutSeconds: this.config.openSandboxReadyTimeoutSeconds,
+        skipHealthCheck: true,
+        signal: budget,
+      }))
+    })
   }
 
   private async readyRunner(sandbox: Sandbox, signal?: AbortSignal) {
@@ -384,7 +470,7 @@ export class OpenSandboxProvider implements SandboxProvider {
   }
 
   private async prewarmRunner({ endpoint, headers }: RunnerEndpoint): Promise<void> {
-    const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(5000)])
+    const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(20_000)])
     await withSpan("moyai.sandbox.acp_prewarm", {}, async span => {
       try {
         const response = await fetch(`${endpoint}/acp/prewarm`, {
@@ -412,7 +498,7 @@ export class OpenSandboxProvider implements SandboxProvider {
     }
   }
 
-  async allocate(sessionId: string, blueprint: Blueprint): Promise<AllocatedSandbox> {
+  async allocate(sessionId: string, blueprint: Blueprint, signal?: AbortSignal): Promise<AllocatedSandbox> {
     return withSpan(
       "moyai.sandbox.allocate",
       {
@@ -424,36 +510,64 @@ export class OpenSandboxProvider implements SandboxProvider {
       async (span) => {
         if (this.closed) throw new Error("Sandbox provider is closed")
         const metric = { blueprint: blueprint.id, profile: blueprint.runtimeProfile }
-        const max = this.config.openSandboxWarmPoolMax
+        const reserve = this.config.openSandboxReadyReserve
+        const max = reserve ?? this.config.openSandboxWarmPoolMax
+        const waitForWarm = Boolean(reserve && this.blueprint?.id === blueprint.id)
+        const waitSignal = signal ? AbortSignal.any([signal, this.shutdown.signal]) : this.shutdown.signal
         let reason = !max ? "disabled" : !this.blueprint ? "not_started"
           : this.blueprint.id !== blueprint.id ? "blueprint_mismatch" : "empty"
         if (reason === "empty") {
-          let entry: WarmSlot | undefined
-          const demand = this.slots.recordAllocation(max - this.config.openSandboxWarmPoolMin)
-          const take = withSpan("moyai.sandbox.take_warm_slot", {},
-            () => this.slots.take(max, this.compatibility))
-          const [claim] = await Promise.allSettled([take, demand])
-          if (claim.status === "fulfilled") entry = claim.value
-          else reason = "pool_unavailable"
-          this.requestRefill()
-          if (entry) {
-            try {
-              const runner = await withSpan("moyai.sandbox.attach_warm", {}, async () => {
-                const runner = await this.connect(entry.sandboxId)
-                if (!(await this.probeRunner(runner))) throw new Error("Warm sandbox runner is no longer healthy")
-                await this.renew(entry.sandboxId, leaseSeconds(blueprint))
-                return runner
-              })
-              moyaiMetrics.warmPoolHits.add(1, metric)
-              span.setAttribute("moyai.sandbox.id", entry.sandboxId)
-              span.setAttribute("moyai.sandbox.from_warm_pool", true)
-              return { ...runner, sandboxId: entry.sandboxId, fromWarmPool: true, profile: blueprint.runtimeProfile }
-            } catch {
-              reason = "unhealthy_idle"
-              void this.manager.killSandbox(entry.sandboxId, AbortSignal.timeout(5000)).catch(() => {})
-            }
+          const compatibility = await this.compatibility!
+          if (waitForWarm) {
+            while (!await this.ready()) await delay(200, undefined, { signal: waitSignal })
+          } else {
+            void this.slots.recordAllocation(max - this.config.openSandboxWarmPoolMin)
+              .catch(() => {}).finally(() => this.requestRefill())
           }
+          do {
+            const deadline = AbortSignal.any([waitSignal, AbortSignal.timeout(
+              Math.min(WARM_ATTACH_TIMEOUT_MS, this.config.openSandboxReadyTimeoutSeconds * 1000),
+            )])
+            for (let attempt = 0; attempt < Math.min(max, MAX_WARM_ATTACH_ATTEMPTS) && !deadline.aborted; attempt++) {
+              let entry: WarmSlot | undefined
+              try {
+                entry = await withSpan("moyai.sandbox.take_warm_slot", {},
+                  () => this.slots.take(max, compatibility))
+              } catch {
+                reason = "pool_unavailable"
+              }
+              if (attempt === 0 || entry) this.requestRefill()
+              if (!entry) break
+              try {
+                const runner = await withSpan("moyai.sandbox.attach_warm", {}, async () => {
+                  const runner = await this.connect(entry.sandboxId, deadline)
+                  if (!(await this.probeRunner(runner, deadline))) throw new Error("Warm sandbox runner is no longer healthy")
+                  const activity = await this.checkActivity(runner.endpoint, runner.headers, deadline)
+                  if (!(activity.canStartTurn ?? activity.canRelease)) {
+                    throw new Error(`Warm sandbox is not admission-ready: ${activity.reason ?? "active work detected"}`)
+                  }
+                  await this.renew(entry.sandboxId, leaseSeconds(blueprint), deadline)
+                  deadline.throwIfAborted()
+                  return runner
+                })
+                moyaiMetrics.warmPoolHits.add(1, metric)
+                span.setAttribute("moyai.sandbox.id", entry.sandboxId)
+                span.setAttribute("moyai.sandbox.from_warm_pool", true)
+                return {
+                  ...runner, sandboxId: entry.sandboxId, fromWarmPool: true, profile: blueprint.runtimeProfile, leaseRenewed: true,
+                }
+              } catch {
+                reason = "unhealthy_idle"
+                void this.manager.killSandbox(entry.sandboxId, AbortSignal.timeout(5000)).catch(() => {})
+              }
+            }
+            if (waitForWarm) {
+              span.setAttribute("moyai.sandbox.warm_pool_waiting", true)
+              await delay(200, undefined, { signal: waitSignal })
+            }
+          } while (waitForWarm)
         }
+        waitSignal.throwIfAborted()
         span.setAttribute("moyai.sandbox.from_warm_pool", false)
         span.setAttribute("moyai.sandbox.warm_pool_miss_reason", reason)
         moyaiMetrics.warmPoolMisses.add(1, metric)
@@ -471,8 +585,8 @@ export class OpenSandboxProvider implements SandboxProvider {
     return { endpoint, headers: ep.headers }
   }
 
-  async connect(sandboxId: string): Promise<RunnerEndpoint> {
-    const budget = this.sandboxBudget()
+  async connect(sandboxId: string, signal?: AbortSignal): Promise<RunnerEndpoint> {
+    const budget = this.sandboxBudget(signal)
     return this.adapterFactory.budget.run(budget, async () => {
       const sandbox = await Sandbox.connect({
         sandboxId, connectionConfig: this.connectionConfig, adapterFactory: this.adapterFactory,
@@ -486,7 +600,12 @@ export class OpenSandboxProvider implements SandboxProvider {
     })
   }
 
-  async renew(sandboxId: string, seconds: number) {
+  async renew(sandboxId: string, seconds: number, signal?: AbortSignal) {
+    if (signal) {
+      signal.throwIfAborted()
+      await abortable(this.adapterFactory.budget.run(signal, () => this.manager.renewSandbox(sandboxId, seconds)), signal)
+      return
+    }
     await this.manager.renewSandbox(sandboxId, seconds)
   }
 
@@ -500,21 +619,24 @@ export class OpenSandboxProvider implements SandboxProvider {
     )
   }
 
-  async checkActivity(endpoint: string, headers?: Record<string, string>): Promise<RunnerActivity> {
+  async checkActivity(endpoint: string, headers?: Record<string, string>, signal?: AbortSignal): Promise<RunnerActivity> {
+    const timeout = AbortSignal.timeout(3000)
     const res = await fetch(`${endpoint}/activity`, {
       headers: injectTraceHeaders(headers),
       redirect: "error",
-      signal: AbortSignal.timeout(3000),
+      signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
     })
     if (!res.ok) throw new Error(`Activity probe failed (${res.status})`)
     return (await res.json()) as RunnerActivity
   }
 
   async status(): Promise<PoolStatus> {
-    const warmAvailable = this.blueprint ? await this.slots.count(this.config.openSandboxWarmPoolMax, this.compatibility) : 0
+    const warmAvailable = this.compatibility ? await this.slots.count(
+      this.config.openSandboxReadyReserve ?? this.config.openSandboxWarmPoolMax, await this.compatibility) : 0
     const boundActive = await this.countBound()
     return { provider: "opensandbox", profile: this.config.runtimeProfile, warmAvailable,
-      boundActive, totalCapacity: warmAvailable + boundActive }
+      boundActive, totalCapacity: warmAvailable + boundActive,
+      ...(this.lastRefillError && { warmRefillError: this.lastRefillError }) }
   }
 
   async close(): Promise<void> {
@@ -543,12 +665,16 @@ export class OpenSandboxProvider implements SandboxProvider {
 export class WarmEndpointPoolProvider implements SandboxProvider {
   private readonly allEndpoints: string[]
   private readonly bound = new Map<string, string>() // sandboxId -> endpoint
+  private readonly bindKey?: KeyObject
+  private checkpointOrigins?: Promise<string[]>
 
   constructor(
     endpoints: string[],
     private readonly profile: RuntimeProfile = "portable",
     private readonly countBound?: () => Promise<number>,
+    private readonly config?: AppConfig,
   ) {
+    this.bindKey = bindSigningKey(config?.runnerBindPrivateKey)
     this.allEndpoints = endpoints
       .map((e) => {
         let s = e.trim()
@@ -556,6 +682,33 @@ export class WarmEndpointPoolProvider implements SandboxProvider {
         return s
       })
       .filter(Boolean)
+  }
+
+  private async reset(endpoint: string, action: RunnerReset["action"], sessionId?: string) {
+    const signal = AbortSignal.timeout(5000)
+    const options = { signal, redirect: "error" as const }
+    let body: object = { [action]: sessionId }
+    if (this.bindKey && this.config) {
+      const origins = action === "bind" ? await (this.checkpointOrigins ??= allowedCheckpointOrigins(this.config)) : []
+      const challengeResponse = await fetch(`${endpoint}/reset/challenge`, {
+        ...options, headers: injectTraceHeaders(),
+      })
+      if (!challengeResponse.ok) {
+        await challengeResponse.body?.cancel()
+        throw new Error("Runner reset challenge unavailable")
+      }
+      const { challenge } = await challengeResponse.json() as { challenge: unknown }
+      const payload = JSON.stringify(RunnerResetSchema.parse({
+        challenge, nonce: randomUUID(), expiresAt: Date.now() + RUNNER_RESET_TTL_MS - 5_000, action, sessionId, origins,
+      }))
+      body = { payload, signature: sign(null, Buffer.from(payload), this.bindKey).toString("base64url") }
+    }
+    const response = await fetch(`${endpoint}/reset`, {
+      ...options, method: "POST", headers: injectTraceHeaders({ "content-type": "application/json" }),
+      body: JSON.stringify(body),
+    })
+    await response.body?.cancel()
+    return response
   }
 
   async allocate(sessionId: string, blueprint: Blueprint): Promise<AllocatedSandbox> {
@@ -569,12 +722,7 @@ export class WarmEndpointPoolProvider implements SandboxProvider {
       },
       async (span) => {
         for (const endpoint of this.allEndpoints) {
-          const response = await fetch(`${endpoint}/reset`, {
-            method: "POST",
-            headers: injectTraceHeaders({ "content-type": "application/json" }),
-            body: JSON.stringify({ bind: sessionId }),
-            signal: AbortSignal.timeout(5000),
-          }).catch(() => null)
+          const response = await this.reset(endpoint, "bind", sessionId).catch(() => null)
           if (!response?.ok) continue
           const sandboxId = `sbx-${sessionId}-${Date.now().toString(36)}`
           if (!this.countBound) this.bound.set(sandboxId, endpoint)
@@ -595,12 +743,7 @@ export class WarmEndpointPoolProvider implements SandboxProvider {
       "moyai.sandbox.release",
       { "moyai.sandbox.id": sandboxId, "moyai.sandbox.provider": "warm-endpoints" },
       async () => {
-        const response = await fetch(`${endpoint}/reset`, {
-          method: "POST",
-          headers: injectTraceHeaders({ "content-type": "application/json" }),
-          body: JSON.stringify({ release: sessionId }),
-          signal: AbortSignal.timeout(5000),
-        })
+        const response = await this.reset(endpoint, "release", sessionId)
         if (!response.ok) throw new Error(`Runner reset failed (${response.status})`)
         this.bound.delete(sandboxId)
       },
@@ -640,5 +783,5 @@ export function createSandboxProvider(config: AppConfig, countBound?: () => Prom
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean)
-  return new WarmEndpointPoolProvider(endpoints, config.runtimeProfile, countBound)
+  return new WarmEndpointPoolProvider(endpoints, config.runtimeProfile, countBound, config)
 }

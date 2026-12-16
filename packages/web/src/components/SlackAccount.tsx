@@ -3,6 +3,7 @@ import { Slack } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { ErrorNotice, Field, ManagementDialog, errorMessage } from "./ManagementUI"
+import { SearchSelect } from "./SearchSelect"
 
 interface SlackAccessProps {
   onSetup?: () => void
@@ -23,7 +24,9 @@ export function SlackAccess({ onSetup, allowToolChoice, compact }: SlackAccessPr
   }, [retry])
 
   if (slack?.bot && slack.workspace) return <SlackAccount key={`${slack.workspace}:${slack.bot}`}
-    bot={slack.bot} workspace={slack.workspace} initiallyLinked={slack.linked} allowToolChoice={allowToolChoice} compact={compact} />
+    bot={slack.bot} workspace={slack.workspace} initiallyLinked={slack.linked}
+    initialChannelTools={slack.allowChannelTools} initialOrganization={slack.allowOrganization}
+    allowToolChoice={allowToolChoice} compact={compact} />
   if (slack?.available === false) return null
   if (compact) return slack && onSetup ? <button onClick={onSetup}><Slack size={16} />Connect Slack</button> : null
 
@@ -39,9 +42,13 @@ export function SlackAccess({ onSetup, allowToolChoice, compact }: SlackAccessPr
   </section>
 }
 
-function SlackAccount({ bot, workspace, initiallyLinked, allowToolChoice, compact }: SlackAccessProps & { bot: string; workspace: string; initiallyLinked: boolean }) {
+function SlackAccount({ bot, workspace, initiallyLinked, initialChannelTools, initialOrganization, allowToolChoice, compact }: SlackAccessProps & {
+  bot: string; workspace: string; initiallyLinked: boolean; initialChannelTools?: boolean; initialOrganization?: boolean
+}) {
   const [open, setOpen] = React.useState(false)
   const [linked, setLinked] = React.useState(initiallyLinked)
+  const [channelTools, setChannelTools] = React.useState(initialChannelTools)
+  const [organization, setOrganization] = React.useState(initialOrganization)
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
   const formId = React.useId()
@@ -53,9 +60,24 @@ function SlackAccount({ bot, workspace, initiallyLinked, allowToolChoice, compac
     setBusy(true)
     setError("")
     try {
-      await api.linkSlack(String(form.get("code")), Boolean(allowToolChoice && form.has("allowTools")))
+      const enabled = Boolean(allowToolChoice && form.has("allowTools"))
+      await api.linkSlack(String(form.get("code")), enabled)
+      setChannelTools(enabled)
+      setOrganization(false)
       setOpen(false)
       setLinked(true)
+    } catch (err) { setError(errorMessage(err)) }
+    finally { setBusy(false) }
+  }
+
+  async function update(changes: Parameters<typeof api.setSlackPreferences>[0]) {
+    if (busy) return
+    setBusy(true)
+    setError("")
+    try {
+      await api.setSlackPreferences(changes)
+      if (changes.allowChannelTools !== undefined) setChannelTools(changes.allowChannelTools)
+      if (changes.allowOrganization !== undefined) setOrganization(changes.allowOrganization)
     } catch (err) { setError(errorMessage(err)) }
     finally { setBusy(false) }
   }
@@ -69,15 +91,33 @@ function SlackAccount({ bot, workspace, initiallyLinked, allowToolChoice, compac
           <div className="management-row-copy">
             <h2>Slack · {workspace}</h2>
             <p role="status">{linked ? "Account linked. " : ""}Message @{bot} to start a session.</p>
+            {allowToolChoice && linked && channelTools !== undefined && <label className="management-check">
+              <input type="checkbox" checked={channelTools} disabled={busy}
+                onChange={e => void update({ allowChannelTools: e.target.checked })} />
+              Use my tools and skills in channel sessions
+            </label>}
+            {error && !open && <ErrorNotice>{error}</ErrorNotice>}
           </div>
           <Button variant="outline" onClick={start}>{linked ? "Link another account" : "Link Slack"}</Button>
         </section>}
+    {!compact && linked && organization !== undefined && <div className="management-row">
+      <div className="management-row-copy">
+        <h2>Who can steer my Slack threads</h2>
+        <p>{organization ? "Linked teammates in the channel can direct your session using your tools."
+          : <>To add someone in one thread, reply <code>@{bot} allow @teammate</code>.</>}</p>
+      </div>
+      <SearchSelect compact label="Slack steering" disabled={busy}
+        options={[{ value: "owner", label: "Only me" }, { value: "org", label: "Anyone in my organization" }]}
+        value={organization ? "org" : "owner"} onChange={value => void update({ allowOrganization: value === "org" })} />
+    </div>}
     <ManagementDialog open={open} onOpenChange={value => { if (!busy) setOpen(value) }} title="Link Slack"
       description={`Send “link” in a direct message to @${bot} in ${workspace}. Enter the code from your own DM to start sessions as you.`}
       footer={<Button form={formId} type="submit" disabled={busy}>{busy ? "Linking…" : "Link account"}</Button>}>
       <form className="management-form" id={formId} onSubmit={link}>
         <Field label="Private code"><input required type="password" name="code" autoComplete="off" /></Field>
-        {allowToolChoice && <label className="management-check"><input type="checkbox" name="allowTools" /> Allow my Gateway MCP tools in direct messages</label>}
+        {allowToolChoice && <label className="management-check">
+          <input type="checkbox" name="allowTools" defaultChecked /> Use my tools and skills for my DMs and channel requests
+        </label>}
         <p className="management-muted">Send “unlink” in a DM to remove access.</p>
         {error && <ErrorNotice>{error}</ErrorNotice>}
       </form>

@@ -2,6 +2,28 @@ import { z } from "zod"
 import { SkillSelection } from "./skills.js"
 import { HarnessEntrySchema } from "./catalog.js"
 
+export const RUNNER_RESET_TTL_MS = 15_000
+/** Deadline the PostgreSQL checkpoint relay enforces on a single upload or download transfer. */
+export const CHECKPOINT_TRANSFER_TIMEOUT_MS = 5 * 60_000
+/** Slack the runner's upload keeps past the relay deadline so the relay, not the client, reports the timeout. */
+export const CHECKPOINT_UPLOAD_MARGIN_MS = 15_000
+/** Runner-side budget for the checkpoint PUT: slightly longer than the relay's own transfer deadline. */
+export const CHECKPOINT_UPLOAD_TIMEOUT_MS = CHECKPOINT_TRANSFER_TIMEOUT_MS + CHECKPOINT_UPLOAD_MARGIN_MS
+// File transfers run in parallel before prompt delivery. The steering RPC
+// must allow this time in addition to its normal round-trip deadline.
+export const INPUT_TRANSFER_TIMEOUT_MS = 45_000
+export const GATEWAY_REQUEST_BYTES = 16 * 1024 * 1024
+export const RunnerResetSchema = z.object({
+  challenge: z.string().uuid(),
+  nonce: z.string().uuid(),
+  expiresAt: z.number().int(),
+  sessionId: z.string().min(1),
+  action: z.enum(["bind", "release"]),
+  origins: z.array(z.string()).max(3),
+}).strict()
+
+export type RunnerReset = z.infer<typeof RunnerResetSchema>
+
 export const AttributionHeadersSchema = z.object({
   "x-moyai-user-id": z.string(),
   "x-moyai-team-id": z.string().optional(),
@@ -29,12 +51,25 @@ export const ImageRequestSchema = z.object({
 
 export const GeneratedImageName = z.string().regex(/^image-[a-f0-9-]{36}\.(png|jpeg|webp)$/)
 
+// Only trusted ingress adapters supply attachment references. The provider
+// reads the bytes separately so event replay never carries binary content.
+export const InputFiles = z.object({
+  messageId: z.string().min(1),
+  files: z.array(z.object({ id: z.string().min(1), name: z.string().optional() })),
+})
+export type InputFiles = z.infer<typeof InputFiles>
+
 export const RunnerTurnRequestSchema = z.object({
   sessionId: z.string(),
   runId: z.string(),
   writerEpoch: z.number().int().min(1),
   prompt: z.string().min(1),
+  workspaceInstructions: z.string().min(1).optional(),
+  inputFiles: InputFiles.optional(),
   history: z.array(ConversationMessageSchema).default([]),
+  // "handoff": the prompt already embeds the prior conversation, so a new native session
+  // must not also be given the history.
+  priorContext: z.literal("handoff").optional(),
   harness: HarnessEntrySchema,
   modelId: z.string(),
   nativeSessionId: z.string().nullable().default(null),
@@ -43,6 +78,11 @@ export const RunnerTurnRequestSchema = z.object({
   gatewayMcpToken: z.string().optional(),
   gatewayImageToken: z.string().min(1).optional(),
   skills: z.object({ token: z.string().min(1), selected: SkillSelection }).optional(),
+  slackToken: z.string().min(1).optional(),
+  // Also emit each completed assistant message, independently of the transcript.
+  streamMessages: z.boolean().optional(),
+  // A workspace request names its reply transport. This never grants access.
+  replyServer: z.string().min(1).optional(),
   delegation: McpEndpointSchema.optional(),
   hindsight: McpEndpointSchema.optional(),
   attribution: AttributionHeadersSchema,
@@ -51,11 +91,24 @@ export const RunnerTurnRequestSchema = z.object({
   env: z.record(z.string()).default({}),
   callbackUrl: z.string().optional(),
   computerKey: z.string().optional(),
+  steeringKey: z.string().min(1).optional(),
 })
 export type RunnerTurnRequest = z.infer<typeof RunnerTurnRequestSchema>
 
 export const RUNNER_TURN_SCOPE_HEADER = "x-moyai-runner-turn-scope"
 export const RUNNER_SCOPED_TURN_CONTENT_TYPE = "application/vnd.moyai.scoped-turn+json"
+export const RUNNER_TURN_INTERRUPTED_HEADER = "x-moyai-runner-turn-interrupted"
+
+export const RunnerSteerRequestSchema = z.object({
+  sessionId: z.string().min(1),
+  writerEpoch: z.number().int().positive(),
+  operationKey: z.string().min(1),
+  text: z.string().min(1),
+  inputFiles: InputFiles.optional(),
+}).strict()
+export type RunnerSteerRequest = z.infer<typeof RunnerSteerRequestSchema>
+export const SteeringOutcome = z.enum(["injected", "promptRequired", "pending", "uncertain"])
+export type SteeringOutcome = z.infer<typeof SteeringOutcome>
 
 export const RunnerCheckpointRequestSchema = z.object({
   sessionId: z.string(),
@@ -114,6 +167,7 @@ export const ToolActivityDetailsSchema = z.object({
     path: z.string().min(1).max(TOOL_ACTIVITY_LIMITS.path),
     oldText: z.string().max(TOOL_ACTIVITY_LIMITS.editText).nullable(),
     newText: z.string().max(TOOL_ACTIVITY_LIMITS.editText),
+    truncated: z.boolean().optional(),
   })).max(TOOL_ACTIVITY_LIMITS.edits).optional(),
   editsTruncated: z.boolean().optional(),
 })
@@ -129,7 +183,7 @@ export const RunnerStreamEventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("tool_call"), callId: z.string(), name: z.string(), input: z.record(z.unknown()), details: ToolActivityDetailsSchema.optional() }),
   z.object({ type: z.literal("tool_result"), callId: z.string(), output: z.string(), isError: z.boolean().default(false), details: ToolActivityDetailsSchema.optional() }),
   z.object({ type: z.literal("approval_request"), approvalId: z.string(), toolName: z.string(), summary: z.string(), input: z.record(z.unknown()) }),
-  z.object({ type: z.literal("status"), message: z.string() }),
+  z.object({ type: z.literal("status"), message: z.string(), code: z.enum(["reply_unavailable", "checkpoint_missing"]).optional() }),
   z.object({ type: z.literal("interrupted"), reason: z.literal("sandbox_shutdown").optional() }),
   z.object({ type: z.literal("complete"), text: z.string(), segments: z.array(z.string()).optional(), usage: z.record(z.number()).optional() }),
   z.object({ type: z.literal("error"), message: z.string() }),

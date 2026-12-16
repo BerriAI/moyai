@@ -1,7 +1,8 @@
-import type { SessionEvent, SlackThreadMessage, SlackThreadPage } from "@moyai/shared"
+import { slackVisibleText, type SessionEvent, type SlackThreadMessage, type SlackThreadPage } from "@moyai/shared"
 
 export interface SlackMessageView extends SlackThreadMessage {
   channel: string
+  threadTs?: string
   mine: boolean
 }
 
@@ -20,13 +21,6 @@ function authored(text: string) {
   return end === -1 ? text : text.slice(0, end)
 }
 
-function visibleText(text: string, botUserId?: string) {
-  return (botUserId ? text.replaceAll(`<@${botUserId}>`, "@Moyai") : text)
-    .replace(/<https?:\/\/([^>|]+)\|([^>]+)>/g, "$2")
-    .replace(/<@([A-Z0-9]+)>/g, "@$1").replace(/<#\w+\|([^>]+)>/g, "#$1")
-    .replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&")
-}
-
 // Keep the private event order intact. Slack timestamps only position the
 // shared messages that have no corresponding turn in this person's session.
 export function slackTimeline(events: SessionEvent[], page?: SlackThreadPage) {
@@ -37,6 +31,7 @@ export function slackTimeline(events: SessionEvent[], page?: SlackThreadPage) {
     if (event.kind === "conversation_changed" && event.payload.mirrored) messages.delete(String(event.payload.ts))
   }
   const local: SessionEvent[] = []
+  const turnTimes: number[] = []
   for (const event of events) {
     if (event.kind === "conversation_changed") continue
     if (event.kind !== "user_message") {
@@ -53,13 +48,20 @@ export function slackTimeline(events: SessionEvent[], page?: SlackThreadPage) {
       local.push(event)
       continue
     }
+    turnTimes.push(Number(ts))
     messages.delete(ts)
     const senderId = origin?.senderId ?? page!.senderId
     const mine = page?.senderId === senderId
     const body = deleted.has(ts) ? "Message deleted" : remote?.edited ? remote.text : legacy ? authored(text) : text
     const slack: SlackMessageView = {
-      channel: origin?.channel ?? page!.channel, senderId, ts, mine, edited: remote?.edited,
-      author: mine ? "You" : senderId, text: visibleText(body, page?.botUserId),
+      channel: origin?.channel ?? page!.channel, threadTs: page?.threadTs, senderId, ts, mine, edited: remote?.edited,
+      author: mine ? "You" : senderId, text: slackVisibleText(body, page?.botUserId),
+    }
+    if (!mine && remote?.senderId === senderId && remote.author !== "You") slack.author = remote.author
+    if (!deleted.has(ts)) {
+      const direct = mine && page?.channel === slack.channel && slack.channel.startsWith("D")
+      const files = direct ? event.payload.files : remote?.files
+      if (Array.isArray(files) && files.length) slack.files = files
     }
     local.push({ ...event, payload: { ...event.payload, text: slack.text, slack } })
   }
@@ -72,17 +74,20 @@ export function slackTimeline(events: SessionEvent[], page?: SlackThreadPage) {
     while (next < shared.length && Number(shared[next].ts) <= until) {
       const message = shared[next++]
       const mine = !message.bot && message.senderId === page!.senderId
-      const slack: SlackMessageView = { ...message, channel: page!.channel, mine,
+      const slack: SlackMessageView = { ...message, channel: page!.channel, threadTs: page!.threadTs, mine,
         author: mine ? "You" : message.author === "You" ? message.senderId : message.author,
-        text: visibleText(message.text, page!.botUserId) }
+        text: slackVisibleText(message.text, page!.botUserId) }
       const id = `slack-${message.ts}`
       result.push({ id, sessionId: events[0]?.sessionId ?? "", runId: id, kind: "user_message",
         seq: 0, createdAt: new Date(Number(message.ts) * 1000).toISOString(), payload: { text: slack.text, slack } })
     }
   }
+  // The worker may see a Slack turn late. A local event must not pull
+  // later Slack replies ahead of that turn, even after a restart.
+  let turn = 0
   for (const event of local) {
-    const origin = event.payload.slack as SlackMessageView | undefined
-    insertBefore(origin ? Number(origin.ts) : Date.parse(event.createdAt) / 1000)
+    insertBefore(event.payload.slack ? turnTimes[turn++]
+      : Math.min(Date.parse(event.createdAt) / 1000, turnTimes[turn] ?? Infinity))
     result.push(event)
   }
   insertBefore(Infinity)

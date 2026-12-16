@@ -67,6 +67,8 @@ opensandbox:
   warmPoolSize: null
   # Concurrent prewarm creates per server replica; the pool maximum is shared.
   warmPoolMaxConcurrentCreates: 3
+  # Set to at least 17 when the cluster can hold two reserves during a rollout.
+  readyReserve: null
   # Override CPU and/or memory for new OpenSandbox workspaces by blueprint ID.
   # Omitted fields inherit the built-in defaults. Static runner Pods are sized separately.
   blueprintResources: {}
@@ -77,6 +79,11 @@ opensandbox:
   #     memory: 16Gi
   # Optional comma-separated runner endpoints for static/local dev pools when OpenSandbox is not used
   staticEndpoints: ""
+
+runnerBind:
+  # Existing Secret in the release namespace containing an Ed25519 private PEM.
+  existingSecret: ""
+  secretKey: ""
 
 # Cache the OpenSandbox runner image on nodes that run Kubernetes sandboxes.
 sandboxImagePrepull:
@@ -95,6 +102,9 @@ sandboxImagePrepull:
 
 # External PostgreSQL / Aurora database (users bring their own DB)
 database:
+  # Main pool connections per server replica; one is reserved for LISTEN/NOTIFY.
+  # PostgreSQL checkpoint storage uses a separate pool of up to five connections.
+  poolMax: 10
   # Existing Kubernetes Secret with key DATABASE_URL (recommended for production / Aurora)
   existingSecret: ""
   secretKey: "DATABASE_URL"
@@ -110,6 +120,7 @@ temporal:
   namespace: "default"
   # Defaults to <release namespace>-<moyai fullname>-sessions. Replicas share this queue.
   taskQueue: ""
+  commandSequenceEnabled: false
 
 # LiteLLM AI Gateway
 gateway:

@@ -188,12 +188,12 @@ export class GitHubAccess {
     return { organization: scopeLabel, repositories }
   }
 
-  async openSessionPullRequest(userId: string, input: OpenSessionPullRequest, push: (token: string) => Promise<void>) {
+  private async sessionPullRequestAccess(userId: string, repository: string, write: boolean) {
     const settings = await this.connections.settings()
     const link = await this.connections.token(userId, this.connections.client(settings))
     const app = this.connections.app(settings)
     if (!link && !app) throw new GitHubAccessError("Connect your GitHub account or ask an administrator to configure the GitHub App.", 403)
-    const [owner, name] = input.repository.split("/")
+    const [owner, name] = repository.split("/")
     const repoPath = `/repos/${encodeURIComponent(owner!)}/${encodeURIComponent(name!)}`
     if (!this.matchesOrganization(owner!)) {
       throw new GitHubAccessError("This repository is outside the configured GitHub organization.", 403)
@@ -208,15 +208,42 @@ export class GitHubAccess {
           (!this.connections.legacyApp && !settings?.installations.some(item => item.id === installation.data.id))) {
         throw pullRequestError(404)
       }
-      if (permission(installation.data.permissions.contents) !== "write" ||
-          permission(installation.data.permissions.pull_requests) !== "write") {
+      if (write && (permission(installation.data.permissions.contents) !== "write" ||
+          permission(installation.data.permissions.pull_requests) !== "write")) {
         throw new GitHubAccessError("The GitHub App needs Contents and Pull requests write access for this repository.", 403)
       }
+      if (!write && permission(installation.data.permissions.pull_requests) === "none") throw pullRequestError(403)
       return this.createInstallationToken(app!, installation.data.id, {
-        repositories: [name!], permissions: { contents: "write", pull_requests: "write" },
+        repositories: [name!], permissions: write ? { contents: "write", pull_requests: "write" } : { pull_requests: "read" },
       })
     }
     const token = link?.token ?? await installationToken()
+    const prUrl = (number: number) => ({ url: `https://github.com/${owner}/${name}/pull/${number}` })
+    return { link, repoPath, token, prUrl, owner: owner! }
+  }
+
+  private async openPullRequestsForHead(repoPath: string, token: string, owner: string, branch: string, base?: string) {
+    const query = new URLSearchParams({ state: "open", head: `${owner}:${branch}`, per_page: "1" })
+    if (base !== undefined) query.set("base", base)
+    const response = await this.request(`${repoPath}/pulls?${query}`, token)
+    if (!response.ok) throw pullRequestError(response.status)
+    return this.readJson(response)
+  }
+
+  async sessionPullRequest(userId: string, repository: string, branch: string) {
+    const { repoPath, token, prUrl, owner } = await this.sessionPullRequestAccess(userId, repository, false)
+    const parsed = z.object({
+      number: z.number().int().positive(),
+      base: z.object({ ref: z.string() }),
+      head: z.object({ sha: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/) }),
+    }).array().safeParse(await this.openPullRequestsForHead(repoPath, token, owner, branch))
+    if (!parsed.success) throw new GitHubAccessError("GitHub returned invalid pull request details.")
+    const pr = parsed.data[0]
+    if (pr) return { ...prUrl(pr.number), baseBranch: pr.base.ref, commit: pr.head.sha }
+  }
+
+  async openSessionPullRequest(userId: string, input: OpenSessionPullRequest, push: (token: string) => Promise<void>) {
+    const { link, repoPath, token, prUrl } = await this.sessionPullRequestAccess(userId, input.repository, true)
     const response = await this.request(repoPath, token)
     if (!response.ok) throw pullRequestError(response.status)
     const parsedRepo = UserRepoSchema.extend({ permissions: z.object({ push: z.boolean() }).optional() })
@@ -228,8 +255,21 @@ export class GitHubAccess {
       throw new GitHubAccessError("Your GitHub identity needs write access to a repository that is not archived.", 403)
     }
     const base = input.baseBranch ?? repo.default_branch
-    if (input.branch === base) {
+    if (input.branch === base || input.branch === repo.default_branch) {
       throw new GitHubAccessError("Create a feature branch and commit your changes before opening a pull request.", 422)
+    }
+    const pullRequestNumber = z.object({ number: z.number().int().positive() })
+    const findOpenPullRequest = async (base?: string) => {
+      const existing = pullRequestNumber.array().safeParse(await this.openPullRequestsForHead(repoPath, token, repo.owner.login, input.branch, base))
+      if (!existing.success) throw new GitHubAccessError("GitHub returned invalid pull request details.")
+      return existing.data[0]?.number
+    }
+    if (input.updateExisting) {
+      const existing = await findOpenPullRequest()
+      if (existing !== undefined) {
+        await push(token)
+        return prUrl(existing)
+      }
     }
     if (input.baseBranch !== undefined) {
       const missingBase = () => new GitHubAccessError("The base branch does not exist in this GitHub repository.", 422)
@@ -243,18 +283,13 @@ export class GitHubAccess {
     }
     await push(token)
     const created = await this.request(`${repoPath}/pulls`, token, "POST", JSON.stringify({
-      title: input.title, body: input.body, head: input.branch, base, draft: true,
+      title: input.title, body: input.body, head: input.branch, base, draft: input.draft ?? false,
     }))
-    const pullRequestNumber = z.object({ number: z.number().int().positive() })
-    const prUrl = (number: number) => ({ url: `https://github.com/${owner}/${name}/pull/${number}` })
     if (created.status === 422) {
       const validation = await created.text().catch(() => "")
       if (/pull request already exists/i.test(validation)) {
-        const query = new URLSearchParams({ state: "open", head: `${owner}:${input.branch}`, base, per_page: "1" })
-        const response = await this.request(`${repoPath}/pulls?${query}`, token)
-        if (!response.ok) throw pullRequestError(response.status)
-        const existing = pullRequestNumber.array().safeParse(await this.readJson(response))
-        if (existing.success && existing.data[0]) return prUrl(existing.data[0].number)
+        const existing = await findOpenPullRequest(base)
+        if (existing !== undefined) return prUrl(existing)
       }
       throw pullRequestError(422, validation)
     }
@@ -329,11 +364,11 @@ export class GitHubAccess {
         "The repositories listed in .moyai/repositories.json at the workspace root are available to this session.",
         "Read that catalog and choose the repositories relevant to the user's task; clone only what you need into repositories/<owner>/<name> under the workspace root using the catalog's HTTPS clone URLs.",
         "Reuse existing checkouts across turns. Keep origin pointed at the catalog's HTTPS URL. Create a task branch from the requested base branch, or the default branch if none is specified, then review and commit the requested changes.",
-        "Leave the task branch checked out so the user can push it and open a draft pull request from Moyai. Do not push or open a pull request yourself unless requested.",
-        `Git authentication is already available for each listed repository. ${scopedSecrets.length > 1
-          ? "For GitHub API requests, use the token from the Git credential helper for the target repository."
-          : "If the GitHub CLI is unavailable, use the GitHub REST API with the token from the Git credential helper."}`,
-        "Do not print credentials or place literal credentials in commands, remote URLs, or workspace files.",
+        "If the task calls for changing an authorized repository, deliver the changes as a pull request without waiting for a separate request: commit on the task branch, push it to origin, and open a PR with gh pr create using the catalog repository and the intended head and base. Reuse an existing open PR for that head instead of creating a duplicate.",
+        "Keep any configured Git author identity. If none is configured, use Moyai <moyai@users.noreply.github.com> for the commit without changing global Git settings.",
+        "Never push to a default or base branch. Do not push without GitHub authorization for the repository. Honor requests not to push or open a PR; if asked not to open a PR, also leave the branch local unless the user separately requested a push. Do not push for read-only work.",
+        "Use Moyai's Git credential helper. If gh has no suitable token, use git credential fill with the catalog HTTPS clone URL and pass the returned password as GH_TOKEN only to the gh command for that repository. Do not log in interactively, print credentials, or put them in command arguments, remote URLs, or files.",
+        "In your final reply, include the PR URL and any rendered preview URL available from the PR's deployments or CI checks. Do not invent a preview URL or wait indefinitely for one; if you cannot open the PR, say why and report what you left locally.",
         "[/Moyai organization repositories]",
       ].join("\n") : "",
       // Overwrite a restored catalog even after access is removed, without persisting credentials.

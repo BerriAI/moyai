@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { ErrorNotice, errorMessage, Field, ManagementDialog } from "./ManagementUI"
 import { SearchSelect } from "./SearchSelect"
-import { matchesPullRequest, pullRequestAction, updateGitStatus, upstreamSummary, type OpenedPullRequest } from "./sessionGitState"
+import { currentPullRequest, draftPullRequestState, matchesPullRequest, pullRequestAction, pullRequestBase, updateGitStatus, upstreamSummary, type OpenedPullRequest } from "./sessionGitState"
 
 export function SessionGit({ session, completedTurn, busy }: { session: Session; completedTurn?: string; busy: boolean }) {
   const { id, sandboxId, status, writerEpoch } = session
@@ -26,7 +26,7 @@ export function SessionGit({ session, completedTurn, busy }: { session: Session;
       setOpened(current => {
         if (!current) return
         const repo = result.repositories.find(repo => repo.path === current.path)
-        return (repo ? matchesPullRequest(repo, current) : result.truncated) ? current : undefined
+        return (repo ? !repo.openPullRequest && matchesPullRequest(repo, current) : result.truncated) ? current : undefined
       })
     }).catch(() => {
       if (!controller.signal.aborted) setGitStatus(null)
@@ -35,8 +35,10 @@ export function SessionGit({ session, completedTurn, busy }: { session: Session;
   }, [id, sandboxId, writerEpoch, ready, refresh, completedTurn])
 
   const repo = repositories.find(item => item.path === path) ?? repositories[0]
-  const matchingPR = opened && repo && matchesPullRequest(repo, opened) ? opened : undefined
-  const draftPR = opened && draft && matchesPullRequest(draft, opened) ? opened : undefined
+  const matchingPR = repo && currentPullRequest(repo, opened)
+  const draftState = draft && draftPullRequestState(repositories, draft, opened)
+  const draftRepo = draftState?.repo
+  const draftPR = draftState?.pullRequest
   const action = repo && pullRequestAction(repo, matchingPR)
   const canOpen = ready && !busy && !failed && Boolean(repo?.branch && repo.lastCommit)
   const ahead = repo?.ahead == null ? "" : ` · ↑${repo.ahead}`
@@ -75,13 +77,13 @@ export function SessionGit({ session, completedTurn, busy }: { session: Session;
         </Button>}
       </>
     )}
-    {draft && <DraftPullRequest id={id} repo={draft} disabled={!ready || busy || failed}
-      updating={pullRequestAction(draft, opened) === "Update PR"}
+    {draft && <DraftPullRequest id={id} repo={draftRepo ?? draft} disabled={!ready || busy || failed || !draftRepo}
+      updating={Boolean(draftPR)}
       initialBaseBranch={draftPR?.baseBranch}
       onClose={() => setDraft(null)}
       onOpened={(url, baseBranch) => {
-        if (draft.lastCommit) {
-          setOpened({ path: draft.path, repository: draft.repository, branch: draft.branch, commit: draft.lastCommit.id, url, baseBranch })
+        if (draftRepo?.lastCommit) {
+          setOpened({ path: draftRepo.path, repository: draftRepo.repository, branch: draftRepo.branch, commit: draftRepo.lastCommit.id, url, baseBranch })
         }
         setDraft(null)
       }} />}
@@ -93,8 +95,10 @@ function DraftPullRequest({ id, repo, disabled, updating, initialBaseBranch, onC
   onClose: () => void; onOpened: (url: string, baseBranch: string | undefined) => void;
 }) {
   const [baseBranch, setBaseBranch] = React.useState(initialBaseBranch ?? "")
+  const base = pullRequestBase(updating, initialBaseBranch, baseBranch)
   const [title, setTitle] = React.useState(repo.lastCommit?.subject || repo.branch || "")
   const [body, setBody] = React.useState(repo.lastCommit?.body || (repo.lastCommit ? `- ${repo.lastCommit.subject}` : ""))
+  const [draft, setDraft] = React.useState(false)
   const [error, setError] = React.useState("")
   const [saving, setSaving] = React.useState(false)
   const formId = React.useId()
@@ -104,10 +108,10 @@ function DraftPullRequest({ id, repo, disabled, updating, initialBaseBranch, onC
     setSaving(true)
     setError("")
     try {
-      const base = baseBranch.trim() || undefined
       const { url } = await api.openPullRequest(id, {
         path: repo.path, repository: repo.repository, branch: repo.branch,
-        commit: repo.lastCommit.id, title, body, baseBranch: base,
+        commit: repo.lastCommit.id, title, body, baseBranch: base, updateExisting: updating || !base || undefined,
+        draft: draft || undefined,
       })
       onOpened(url, base)
     } catch (err) {
@@ -117,24 +121,27 @@ function DraftPullRequest({ id, repo, disabled, updating, initialBaseBranch, onC
     }
   }
   return <ManagementDialog open onOpenChange={open => { if (!open && !saving) onClose() }}
-    title={updating ? "Update pull request" : "Open draft pull request"}
-    description={updating ? `Push ${repo.branch} to ${repo.repository} to update the pull request, or open a draft if it was closed.`
-      : `Push ${repo.branch} to ${repo.repository} and open a draft pull request.`}
+    title={updating ? "Update pull request" : "Open pull request"}
+    description={updating ? `Push ${repo.branch} to ${repo.repository} to update the pull request, or open a new one if it was closed.`
+      : `Push ${repo.branch} to ${repo.repository} and open a pull request.`}
     footer={<>
       <Button type="button" variant="ghost" disabled={saving} onClick={onClose}>Cancel</Button>
       <Button type="submit" form={formId} disabled={disabled || saving || !title.trim()}>
-        {updating ? (saving ? "Updating…" : "Update PR") : (saving ? "Opening…" : "Open draft PR")}
+        {updating ? (saving ? "Updating…" : "Update PR") : (saving ? "Opening…" : "Open PR")}
       </Button>
     </>}>
     <form id={formId} className="grid gap-4" onSubmit={submit}>
       {repo.dirty && <p className="management-muted">Uncommitted changes will not be included.</p>}
-      {updating && <p className="management-muted">Title and description are used only if a new draft is opened.</p>}
+      {updating && <p className="management-muted">Title, description, and the draft option are used only if a new pull request is opened.</p>}
       {error && <ErrorNotice>{error}</ErrorNotice>}
-      <Field label="Base branch" hint="Leave blank to use the repository’s default branch.">
-        <input value={baseBranch} readOnly={updating} disabled={saving} onChange={event => setBaseBranch(event.target.value)} />
+      <Field label="Base branch" hint={updating ? "The existing pull request keeps its base branch." : "Leave blank to use the repository’s default branch."}>
+        <input value={updating ? base ?? "" : baseBranch} readOnly={updating} disabled={saving} onChange={event => setBaseBranch(event.target.value)} />
       </Field>
       <Field label="Title"><input required maxLength={256} value={title} disabled={saving} onChange={event => setTitle(event.target.value)} /></Field>
       <Field label="Description"><textarea rows={5} maxLength={65_536} value={body} disabled={saving} onChange={event => setBody(event.target.value)} /></Field>
+      <label className="management-check">
+        <input type="checkbox" checked={draft} disabled={saving} onChange={event => setDraft(event.target.checked)} /> Create as draft
+      </label>
     </form>
   </ManagementDialog>
 }

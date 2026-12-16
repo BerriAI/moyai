@@ -30,7 +30,7 @@ describe("@moyai/shared schemas", () => {
 
   it("validates session creation defaults", () => {
     const parsed = CreateSessionInputSchema.parse({ title: "Fix auth bug" })
-    assert.equal(parsed.harnessId, "claude-code")
+    assert.equal(parsed.harnessId, undefined)
     assert.equal(parsed.blueprintId, "portable-default")
   })
 

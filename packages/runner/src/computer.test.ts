@@ -10,11 +10,13 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { DEFAULT_HARNESSES, RunnerTurnRequestSchema, type RunnerStreamEvent } from "@moyai/shared"
 import { AcpBridge, turnMcpServers } from "./acp-bridge.js"
 import { Computer } from "./computer/computer.js"
+import { Capture } from "./computer/capture.js"
 import { Display } from "./computer/display.js"
 import { CaptureFiles } from "./computer/files.js"
 import { createRunnerApp } from "./index.js"
 import { registerComputer } from "./computer/routes.js"
 import { computerEvents } from "./computer/events.js"
+import { openAttachment } from "./attachments.js"
 
 const req = RunnerTurnRequestSchema.parse({
   sessionId: "session", runId: "first", writerEpoch: 1, prompt: "Test desktop",
@@ -55,6 +57,44 @@ it("allows MCP discovery only inside the current turn and never starts a desktop
   assert.throws(() => computer.begin({ ...req, computerKey: randomUUID() }, first.signal), /binding changed/)
   await computer.reset()
   assert.equal((await app.inject({ method: "GET", url: "/computer", headers: owner })).statusCode, 403)
+})
+
+it("only a turn with computer access can attach a published desktop capture", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "desktop-attachment-"))
+  const app = Fastify()
+  const desktop = registerComputer(app)
+  await app.listen({ port: 0 })
+  t.after(async () => { await app.close(); await rm(dir, { recursive: true, force: true }) })
+  t.mock.method(Display, "start", async () => ({ dir, close: async () => {} }))
+  let path = ""
+  t.mock.method(Capture.prototype, "screenshot", async function (this: Capture) {
+    const data = Buffer.from("captured")
+    path = await this.files.save("screenshot", file => writeFile(file, data))
+    return { data, path }
+  })
+  const first = desktop.begin(req, new AbortController().signal)!
+  const capture = await app.inject({ method: "POST", url: "/computer", headers: { "x-moyai-computer": req.computerKey! },
+    payload: { action: "screenshot" } })
+  assert.equal(capture.statusCode, 200)
+  await desktop.end()
+  assert.equal(desktop.begin({ ...req, runId: "second", computerKey: undefined }, new AbortController().signal), undefined)
+  const probe = await app.inject({ method: "POST", url: "/computer/mcp",
+    headers: { authorization: "Bearer " + first.token }, payload: {} })
+  assert.equal(probe.statusCode, 403)
+  const attach = () => openAttachment(join(dir, "workspace"), path, desktop.readCapture)
+  await assert.rejects(attach)
+  const next = new AbortController()
+  assert.ok(desktop.begin({ ...req, runId: "third" }, next.signal))
+  const file = await attach()
+  try { assert.equal(await file.handle.readFile("utf8"), "captured") }
+  finally { await file.handle.close() }
+  next.abort()
+  await assert.rejects(attach)
+  await desktop.end()
+  await desktop.reset()
+  assert.ok(desktop.begin({ ...req, runId: "fresh" }, new AbortController().signal))
+  await assert.rejects(attach)
+  await desktop.end()
 })
 
 it("keeps benchmark captures until removed and never serves a replacement symlink", async t => {

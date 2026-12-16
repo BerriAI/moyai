@@ -37,6 +37,17 @@ export interface ModelItem {
   provider: string
 }
 
+export interface SessionDefaults {
+  harnessId: string
+  modelId: string
+}
+
+export interface SessionDefaultsView {
+  harnessId: string | null
+  modelId: string | null
+  fallback: SessionDefaults
+}
+
 export interface PoolStatus {
   provider: string
   profile: string
@@ -112,6 +123,9 @@ export const api = {
   saveGateway: (body: GatewaySettingsInput) =>
     req<GatewaySettingsView>("/api/admin/integrations/gateway", { method: "PUT", body: JSON.stringify(body) }),
   testGateway: () => req<{ modelCount: number }>("/api/admin/integrations/gateway/test", { method: "POST" }),
+  sessionDefaults: () => req<SessionDefaultsView>("/api/admin/settings/session-defaults"),
+  saveSessionDefaults: (body: Partial<Pick<SessionDefaultsView, "harnessId" | "modelId">>) =>
+    req<SessionDefaultsView>("/api/admin/settings/session-defaults", { method: "PUT", body: JSON.stringify(body) }),
   startGatewayLogin: () => req<{ url: string }>("/api/auth/litellm/start", { method: "POST" }),
   startOidcLogin: () => req<{ url: string }>("/api/auth/oidc/start", { method: "POST" }),
   logout: async () => {
@@ -130,7 +144,7 @@ export const api = {
   }),
   disconnectGitHub: () => req<{ ok: true }>("/api/github/disconnect", { method: "POST" }),
   health: () => req<{ status: string; version: string; runtimeProfile: string }>("/api/health"),
-  harnesses: () => req<{ harnesses: HarnessEntry[] }>("/api/harnesses"),
+  harnesses: () => req<{ harnesses: HarnessEntry[]; defaults: SessionDefaults }>("/api/harnesses"),
   blueprints: () => req<{ blueprints: Blueprint[] }>("/api/blueprints"),
   models: () => req<{ models: ModelItem[] }>("/api/models"),
   runtimeStatus: () => req<{ pool: PoolStatus }>("/api/runtime/status"),
@@ -163,9 +177,9 @@ export const api = {
     title?: string
     prompt?: string
     mentions?: Mention[]
-    harnessId: string
+    harnessId?: string
     blueprintId?: string
-    modelId: string
+    modelId?: string
     operationKey?: string
   }) => req<{ session: Session; run: Run | null; event: SessionEvent | null }>("/api/sessions", { method: "POST", body: JSON.stringify(body) }),
   computer: (id: string, command?: ComputerAction) =>
@@ -220,7 +234,12 @@ export const api = {
     req<{ url: string }>("/api/admin/integrations/slack/oauth/start", { method: "POST" }),
   disconnectSlack: (revision: string) =>
     req<SlackStatus>("/api/admin/integrations/slack", { method: "DELETE", body: JSON.stringify({ revision }) }).then(slackChanged),
-  slackBot: () => req<{ available: boolean; bot: string | null; workspace: string | null; linked: boolean }>("/api/integrations/slack"),
+  slackBot: () => req<{
+    available: boolean; bot: string | null; workspace: string | null; linked: boolean
+    allowChannelTools?: boolean; allowOrganization?: boolean
+  }>("/api/integrations/slack"),
+  setSlackPreferences: (changes: { allowChannelTools?: boolean; allowOrganization?: boolean }) =>
+    req("/api/integrations/slack/preferences", { method: "PATCH", body: JSON.stringify(changes) }),
   slackSessions: (signal: AbortSignal) => req<{ sessions: string[] }>("/api/integrations/slack/threads", { signal }),
   slackThread: (id: string, signal: AbortSignal, cursor?: string, oldest?: string) => {
     const query = new URLSearchParams()
@@ -229,11 +248,13 @@ export const api = {
     return req<SlackThreadPage>(`/api/integrations/slack/threads/${encodeURIComponent(id)}?${query}`, { signal })
   },
   linkSlack: (code: string, allowTools: boolean) =>
-    req("/api/integrations/slack/link", { method: "POST", body: JSON.stringify({ code, allowTools }) }).then(slackChanged),
+    req("/api/integrations/slack/link", {
+      method: "POST", body: JSON.stringify({ code, allowTools, allowChannelTools: allowTools }),
+    }).then(slackChanged),
   previewSlackProfileLink: (token: string) =>
     req<SlackProfileLinkPreview>("/api/integrations/slack/profile-link/preview", { method: "POST", body: JSON.stringify({ token }) }),
-  confirmSlackProfileLink: (token: string) =>
-    req("/api/integrations/slack/profile-link", { method: "POST", body: JSON.stringify({ token }) }).then(slackChanged),
+  confirmSlackProfileLink: (token: string, allowTools: boolean) =>
+    req("/api/integrations/slack/profile-link", { method: "POST", body: JSON.stringify({ token, allowTools }) }).then(slackChanged),
   listGatewayMcps: (signal?: AbortSignal) => req<{ mcps: GatewayMcpServer[]; dashboardUrl?: string }>("/api/integrations/mcps", { signal }),
   triggerStatus: () => req<TriggerStatus>("/api/integrations/triggers/status"),
   listConnections: () => req<{ connections: Connection[] }>("/api/connections"),
