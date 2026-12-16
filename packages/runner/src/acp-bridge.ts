@@ -712,6 +712,7 @@ export class AcpBridge {
   private readonly relay = new AcpRelay()
   private readonly maxProcesses: number
   private readonly idleMs: number
+  private readonly relayIdleMs: number
   private readonly preparedIdleMs: number
   private readonly setupTimeoutMs: number
   private readonly promptTimeoutMs: number
@@ -729,7 +730,9 @@ export class AcpBridge {
     toolUpdateIntervalMs?: number
   } = {}) {
     this.maxProcesses = positiveInteger(options.maxProcesses ?? process.env.MOYAI_ACP_MAX_PROCESSES, PREWARM_MODELS.size)
-    this.idleMs = positiveInteger(options.idleMs ?? process.env.MOYAI_ACP_IDLE_MS, 5 * 60_000)
+    const idleMs = options.idleMs ?? process.env.MOYAI_ACP_IDLE_MS
+    this.idleMs = positiveInteger(idleMs, 5 * 60_000)
+    this.relayIdleMs = positiveInteger(idleMs, 15 * 60_000)
     this.preparedIdleMs = positiveInteger(options.preparedIdleMs ?? process.env.MOYAI_ACP_PREPARED_IDLE_MS, (900 - 60) * 1000)
     this.setupTimeoutMs = positiveInteger(options.setupTimeoutMs ?? process.env.MOYAI_ACP_SETUP_TIMEOUT_MS, 20_000)
     this.promptTimeoutMs = positiveInteger(options.promptTimeoutMs ?? process.env.MOYAI_ACP_PROMPT_TIMEOUT_MS, DEFAULT_PROMPT_TIMEOUT_MS)
@@ -1802,7 +1805,7 @@ export class AcpBridge {
                   await this.dispose(entry)
                 } else {
                   entry.busy = false
-                  entry.idleTimer = setTimeout(expire, this.idleMs).unref()
+                  entry.idleTimer = setTimeout(expire, useGatewayRelay ? this.relayIdleMs : this.idleMs).unref()
                 }
               }
             }
