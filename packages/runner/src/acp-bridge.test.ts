@@ -948,6 +948,38 @@ describe("ACP process reuse", () => {
     assert.notEqual(nativeEvent.nativeSessionId, req.nativeSessionId)
   })
 
+  it("replays prior history in a new native session after restoring a checkpoint, including on retry", async t => {
+    const bridge = new AcpBridge({ idleMs: 60_000 })
+    t.after(() => bridge.close())
+    const req = {
+      ...request(),
+      nativeSessionId: null,
+      restoreUrl: "https://checkpoints.example/previous.tar.gz",
+      history: [
+        { role: "user" as const, content: "earlier question" },
+        { role: "assistant" as const, content: "earlier answer" },
+      ],
+      prompt: "continue after reclaim",
+    }
+    const events: RunnerStreamEvent[] = []
+    await assert.rejects(bridge.runTurn({ ...req, prompt: "stop before recovery completes" }, root,
+      new AbortController().signal, event => events.push(event)), /ACP stopped with max_tokens/)
+    assert.ok(!events.some(event => event.type === "native_session"))
+
+    for (const restoreUrl of [null, req.restoreUrl]) {
+      events.length = 0
+      await bridge.runTurn({ ...req, restoreUrl }, root, new AbortController().signal, event => events.push(event))
+      const rpc = (await messages()).slice(-4)
+      assert.deepEqual(rpc.map(line => line.method), ["initialize", "session/new", "session/set_model", "session/prompt"])
+      const complete = events.at(-1)
+      assert.ok(complete?.type === "complete")
+      assert.match(complete.text, /Prior conversation history:[\s\S]*earlier question[\s\S]*earlier answer[\s\S]*Current request:[\s\S]*continue after reclaim/)
+      const nativeEvent = events.at(-2)
+      assert.ok(nativeEvent?.type === "native_session")
+      await turn(bridge, { ...req, runId: "after-recovery", nativeSessionId: nativeEvent.nativeSessionId, restoreUrl: null, prompt: "continue normally" })
+    }
+  })
+
   it("surfaces actionable gateway error and logs bounded redacted stderr on opaque Internal error", async (t) => {
     const upstream = createServer((_req, res) => {
       res.writeHead(400, { "content-type": "application/json" })

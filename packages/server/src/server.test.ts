@@ -1117,7 +1117,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
 
   it("fails a reclaimed turn and restores its checkpoint on the next turn", async t => {
     const restoreUrl = "https://checkpoints.example/previous.tar.gz"
-    const submissions: Array<{ restoreUrl: string | null }> = []
+    const submissions: Array<{ restoreUrl: string | null; nativeSessionId: string | null }> = []
     const runner = createHttpServer(async (req, res) => {
       if (req.url === "/activity") {
         res.end(JSON.stringify({ canRelease: true }))
@@ -1131,6 +1131,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
       const chunks: Buffer[] = []
       for await (const chunk of req) chunks.push(Buffer.from(chunk))
       submissions.push(JSON.parse(Buffer.concat(chunks).toString("utf8")))
+      if (submissions.length === 1) res.write(JSON.stringify({ type: "native_session", nativeSessionId: "not-in-checkpoint" }) + "\n")
       res.end(JSON.stringify(submissions.length === 1
         ? { type: "interrupted", reason: "sandbox_shutdown" }
         : { type: "complete", text: "Restored" }) + "\n")
@@ -1173,6 +1174,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(error?.payload.message, failed.error)
     assert.equal((await turn("Continue after eviction")).status, "completed")
     assert.equal(submissions[1]?.restoreUrl, restoreUrl)
+    assert.equal(submissions[1]?.nativeSessionId, null)
   })
 
   it("does not replay a submitted turn on a replacement runner", { skip: !process.env.MOYAI_TEST_DATABASE_URL }, async t => {

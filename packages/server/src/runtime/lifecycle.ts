@@ -1096,7 +1096,7 @@ export class SessionOrchestrator {
               await store.updateSession(sessionId, {
                 sandboxId: null,
                 sandboxEndpoint: null,
-                ...(!session.latestCheckpointKey ? { nativeSessionId: null } : {}),
+                nativeSessionId: null,
               })
               await this.record(store, sessionId, run.id, "sandbox_released", { sandboxId: reclaimed.sandboxId })
             }
