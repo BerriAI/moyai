@@ -454,17 +454,26 @@ function relaySpawnEnvironment(
   if (harness.id === "claude-code" && env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS === undefined) {
     env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS = "0"
   }
+  if (harness.command === "codex-acp" && process.env.MOYAI_CODEX_BUILTIN_CATALOG) {
+    const config = JSON.parse(env.CODEX_CONFIG || "{}")
+    // Keep the app-server catalog fixed when the authenticated model list arrives.
+    env.CODEX_CONFIG = JSON.stringify({
+      ...config, model_catalog_json: config?.model_catalog_json ?? process.env.MOYAI_CODEX_BUILTIN_CATALOG,
+    })
+  }
   return env
 }
 
 function configureCodexProvider(
   agent: LiveProcess["connection"]["agent"], baseUrl: string, apiKey: string, traceHeaders: Record<string, string> = {},
+  refreshCatalog = false,
 ) {
   const headers = { ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}), ...traceHeaders }
   return withRunnerSpan("moyai.runner.acp.providers_set", { "moyai.harness_id": "codex" }, () =>
     agent.request(methods.agent.providers.set, {
       providerId: "openai", apiType: "openai", baseUrl: stripTrailingSlashes(baseUrl),
       ...(Object.keys(headers).length > 0 ? { headers } : {}),
+      ...(refreshCatalog ? { _meta: { jetbrains: { air: { modelList: { revision: 1 } } } } } : {}),
     }))
 }
 
@@ -1108,6 +1117,7 @@ export class AcpBridge {
           const segments: string[] = []
           const seenToolCalls = new Set<string>()
           const isCodex = req.harness.command === "codex-acp"
+          const codexGatewayCatalog = Boolean(isCodex && useGatewayRelay && process.env.MOYAI_CODEX_BUILTIN_CATALOG)
           let currentSegment = ""
           let messageId: string | undefined
           const finishSegment = () => {
@@ -1398,6 +1408,7 @@ export class AcpBridge {
               signal.throwIfAborted()
               entry.relay?.begin(useGatewayRelay ? { url: gatewayBase,
                 headers: { Authorization: `Bearer ${req.gatewayApiKey}` },
+                codexCatalog: codexGatewayCatalog,
                 ...(req.gatewayModelMetadata && { modelMetadata: { ...req.gatewayModelMetadata, selected: req.modelId } }),
               } : undefined, upstreamMcp, acpTraceHeaders, signal, resetPromptTimeout)
               entry.git?.begin(req.env)
@@ -1421,8 +1432,9 @@ export class AcpBridge {
               if (!sessionId || !entry.capabilities) {
                 const init = entry.initialized ?? await this.initialize(entry, req.harness.id)
                 const caps = init.agentCapabilities ?? {}
-                if (req.harness.command === "codex-acp" && caps?.providers && !isOpenAiDirect) {
-                  await configureCodexProvider(agent, modelBaseUrl, modelApiKey, turnScoped ? acpTraceHeaders : {})
+                const useCodexCatalog = codexGatewayCatalog && Boolean(caps.providers)
+                if (isCodex && caps.providers && !isOpenAiDirect) {
+                  await configureCodexProvider(agent, modelBaseUrl, modelApiKey, turnScoped ? acpTraceHeaders : {}, useCodexCatalog)
                 } else {
                   const auth = init.authMethods?.find(m => ["api-key", "openai-api-key", "codex-api-key"].includes(m.id))
                   if (auth && modelApiKey) {
@@ -1515,7 +1527,7 @@ export class AcpBridge {
                   model?.type === "select" && model.options.some(option => "value" in option && option.value === req.modelId),
                 )
                 const modelAlreadySelected =
-                  !hermesGatewayModel && model?.type === "select" &&
+                  !useCodexCatalog && !hermesGatewayModel && model?.type === "select" &&
                   (model.currentValue === req.modelId ||
                     (!resumedSession && req.harness.id === "claude-code" && !modelInOptions && !modelChanged))
                 if (modelAlreadySelected) {
@@ -1523,7 +1535,11 @@ export class AcpBridge {
                 } else {
                   try {
                     await withRunnerSpan("moyai.runner.acp.set_model", { "moyai.model_id": req.modelId }, async () => {
-                      if (!hermesGatewayModel && model?.type === "select" && (modelInOptions || (modelChanged && req.harness.id === "claude-code"))) {
+                      if (useCodexCatalog) {
+                        await agent.request(methods.agent.session.setConfigOption, {
+                          sessionId: sessionId!, configId: "model", value: req.modelId,
+                        })
+                      } else if (!hermesGatewayModel && model?.type === "select" && (modelInOptions || (modelChanged && req.harness.id === "claude-code"))) {
                         await agent.request(methods.agent.session.setConfigOption, {
                           sessionId: sessionId!, configId: model.id, value: req.modelId,
                         })
