@@ -187,6 +187,8 @@ export function normalizeToolActivity(
   update: ToolCall | ToolCallUpdate,
   previous: ToolActivityDetails = {},
   terminal?: ToolActivityOutput,
+  stderrBuffer?: ToolActivityOutput,
+  inlineOutput?: ToolActivityOutput,
 ): ToolActivityDetails {
   const details = { ...previous }
   if (update.kind === "execute" || (update.kind === "edit" && details.kind !== "execute")) details.kind = update.kind
@@ -215,6 +217,7 @@ export function normalizeToolActivity(
   const hadProvisional = provisionalEdits.has(previous)
   const edits = new Map(hadProvisional && hasDiffBlock ? [] : details.edits?.map(edit => [edit.path, edit]))
   const output = new ToolActivityOutput()
+  const contentChunks: string[] = []
   for (const block of blocks.slice(0, MAX_TOOL_CONTENT_BLOCKS)) {
     if (!block || typeof block !== "object") continue
     if (block.type === "diff" && typeof block.path === "string" && block.path && typeof block.newText === "string") {
@@ -231,7 +234,9 @@ export function normalizeToolActivity(
       const text = block.content.text
       const consoleBody = /^(`{3,})console\r?\n([\s\S]*?)\r?\n\1\s*$/.exec(text)?.[2]
       if (canInferExecute && consoleBody !== undefined) details.kind ??= "execute"
-      output.append(consoleBody ?? text)
+      const chunk = consoleBody ?? text
+      output.append(chunk)
+      contentChunks.push(chunk)
     }
   }
   if (details.kind === "edit" && blocks.length > MAX_TOOL_CONTENT_BLOCKS) details.editsTruncated = true
@@ -253,21 +258,51 @@ export function normalizeToolActivity(
   if (canInferExecute && !details.kind && exitCode !== undefined) details.kind = "execute"
   const execute = details.kind === "execute"
   if (execute || (canInferExecute && !details.kind && !details.path && update.status === "failed")) {
+    const final = update.status === "completed" || update.status === "failed"
+    const inProgress = update.status === "in_progress"
     const result = typeof raw === "string" ? raw : textField(raw, "output") || stdout
     const error = stderr || (update.status === "failed" ? textField(raw, "error") : undefined)
-    if (error) details.stderr = activityText(error, limits.output)
-    const inProgress = update.status === "in_progress"
+    if (error) {
+      if (!final) {
+        if (stderrBuffer) {
+          stderrBuffer.appendSnapshot(error, false)
+          const safeErr = stderrBuffer.preview(false)
+          if (safeErr) details.stderr = safeErr
+        } else {
+          const errPreview = new ToolActivityOutput()
+          errPreview.append(error)
+          const safeErr = errPreview.preview(false)
+          if (safeErr) details.stderr = safeErr
+        }
+      } else {
+        if (stderrBuffer) {
+          stderrBuffer.appendSnapshot(error, true)
+          const finalErr = stderrBuffer.preview()
+          if (finalErr) details.stderr = finalErr
+        } else {
+          details.stderr = activityText(error, limits.output)
+        }
+      }
+    } else if (final) {
+      const bufferedErr = stderrBuffer?.preview()
+      if (bufferedErr) details.stderr = bufferedErr
+    }
     let preview: string | undefined
     if (execute) {
       if (command?.trim()) details.command = activityText(command, limits.command)
       if (exitCode !== undefined) details.exitCode = exitCode
-      const final = update.status === "completed" || update.status === "failed"
       if (delta) terminal?.append(delta)
       else if (snapshot) terminal?.appendSnapshot(snapshot, final)
+      const bufferedInline = contentChunks.join("") || result
+      if (inlineOutput && bufferedInline) inlineOutput.appendSnapshot(bufferedInline, final)
       const terminalOutput = final ? terminal?.preview() : inProgress ? terminal?.preview(false) : undefined
-      preview = terminalOutput || output.preview(!inProgress)
+      const inlinePreview = inlineOutput
+        ? (final ? inlineOutput.preview() : inlineOutput.preview(false))
+        : undefined
+      preview = terminalOutput || inlinePreview
+      if (!preview && !inlineOutput) preview = output.preview(!inProgress)
     }
-    if (!preview && result) {
+    if (!preview && result && (!execute || !inlineOutput)) {
       if (inProgress) {
         const rawPreview = new ToolActivityOutput()
         rawPreview.append(result)
@@ -983,6 +1018,8 @@ export class AcpBridge {
             name: string
             details?: ToolActivityDetails
             terminal?: ToolActivityOutput
+            stderrBuffer?: ToolActivityOutput
+            inlineOutput?: ToolActivityOutput
             lastEmittedDetails?: string
             lastEmittedAt: number
             progressTimer?: NodeJS.Timeout
@@ -1018,7 +1055,7 @@ export class AcpBridge {
             }
             clearThoughtFlushTimer()
             let rawSlice = thoughtStream.output
-            if (!force) {
+            if (!final) {
               const lineEnd = lastCompleteLineEnd(thoughtStream.output)
               if (lineEnd < 0) return
               rawSlice = thoughtStream.output.slice(0, lineEnd + 1)
@@ -1088,7 +1125,9 @@ export class AcpBridge {
                   activeTools.delete(oldest)
                 }
                 const terminal = computerName ? undefined : new ToolActivityOutput()
-                const details = computerName ? undefined : normalizeToolActivity(update, undefined, terminal)
+                const stderrBuffer = computerName ? undefined : new ToolActivityOutput()
+                const inlineOutput = computerName ? undefined : new ToolActivityOutput()
+                const details = computerName ? undefined : normalizeToolActivity(update, undefined, terminal, stderrBuffer, inlineOutput)
                 const name = computerName ?? activityText(
                   typeof update.name === "string" ? update.name : typeof update.title === "string" ? update.title : "Tool", 256,
                 )
@@ -1110,6 +1149,8 @@ export class AcpBridge {
                   name,
                   details,
                   terminal,
+                  stderrBuffer,
+                  inlineOutput,
                   lastEmittedDetails: serialized,
                   lastEmittedAt: Date.now(),
                   computer: !!computerName,
@@ -1118,8 +1159,12 @@ export class AcpBridge {
                 emit({ type: "tool_call", callId, name, input: {}, details })
               } else if (tool && update.sessionUpdate === "tool_call_update") {
                 tool.computer ||= !!computerName
-                if (tool.computer) tool.terminal = undefined
-                tool.details = tool.computer ? undefined : normalizeToolActivity(update, tool.details, tool.terminal)
+                if (tool.computer) {
+                  tool.terminal = undefined
+                  tool.stderrBuffer = undefined
+                  tool.inlineOutput = undefined
+                }
+                tool.details = tool.computer ? undefined : normalizeToolActivity(update, tool.details, tool.terminal, tool.stderrBuffer, tool.inlineOutput)
               }
               if (update.status !== "completed" && update.status !== "failed") {
                 if (tool && update.sessionUpdate === "tool_call_update" && tool.details) {
@@ -1432,6 +1477,7 @@ export class AcpBridge {
               }
               throw formatAcpError(error, req.modelId, gatewayError)
             } finally {
+              if (streamingPrompt) flushThought(true, true)
               clearThoughtFlushTimer()
               let cleaned = false
               try {
