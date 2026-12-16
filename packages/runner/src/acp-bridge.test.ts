@@ -737,7 +737,7 @@ describe("ACP process reuse", () => {
     const response = await (submitted ?? submit())
     assert.equal(response.statusCode, 200)
     const events = response.body.trim().split("\n").map(line => RunnerStreamEventSchema.parse(JSON.parse(line)))
-    assert.equal(events.some(event => event.type === "prepared_mcp_prompt"), !refuse && !refuseDelegation)
+    assert.ok(events.some(event => event.type === "prepared_mcp_prompt"))
     assert.equal(events.at(-1)?.type, "complete")
     assert.equal(events.find(event => event.type === "complete")?.text,
       github ? "download_file,send_file,open_pull_request" : "download_file,send_file")
@@ -797,6 +797,55 @@ describe("ACP process reuse", () => {
       "prewarmed process must not receive prompt after runId mismatch")
     assert.ok(active.some(line => line.pid !== prepared.pid && line.method === "session/prompt"),
       "a fresh process should receive the prompt instead")
+    await waitForExit(prepared.pid)
+  })
+
+  it("emits prepared_mcp_prompt on the fresh ACP fallback when early-attach is rejected (runId mismatch)", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const previous = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_LOG = log
+    const flag = join(root, "attach-mcp")
+    await writeFile(flag, "attach")
+    t.after(async () => {
+      if (previous === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = previous
+      await rm(flag)
+    })
+    const upstream = createServer(async (request, response) => {
+      if (request.method === "DELETE") { response.writeHead(204).end(); return }
+      const chunks: Buffer[] = []
+      for await (const chunk of request) chunks.push(chunk)
+      const { method } = JSON.parse(Buffer.concat(chunks).toString())
+      if (method === "initialize") response.setHeader("mcp-session-id", "slack")
+      response.setHeader("content-type", "application/json")
+      response.end(JSON.stringify({}))
+    })
+    await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+    t.after(() => { upstream.closeAllConnections(); upstream.close() })
+    const origin = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`
+    const start = (await messages()).length
+    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(3000)), true)
+    const idle = (await messages()).slice(start)
+    const prepared = idle.find(line => line.command === claude.command && line.method === "session/new")!
+    const req = request()
+    await bridge.earlyAttachPreparedMcp({
+      runId: "abandoned-turn",
+      sessionId: req.sessionId,
+      writerEpoch: req.writerEpoch,
+      gatewayBaseUrl: origin + "/api/internal/gateway/v1",
+      slack: { url: origin + "/slack/mcp", token: "<SLACK_GRANT>" },
+    })
+    const events: RunnerStreamEvent[] = []
+    await bridge.runTurn(req, root, new AbortController().signal, event => events.push(event))
+    assert.ok(events.some(event => event.type === "prepared_mcp_prompt"),
+      "fresh ACP fallback must emit prepared_mcp_prompt at prompt dispatch")
+    assert.deepEqual(events.at(-1), { type: "complete", text: req.prompt, usage: undefined })
+    const active = (await messages()).slice(start + idle.length)
+    assert.ok(!active.some(line => line.pid === prepared.pid && line.method === "session/prompt"),
+      "prewarmed process must not receive prompt after runId mismatch")
+    assert.ok(active.some(line => line.pid !== prepared.pid && line.method === "session/prompt"),
+      "a fresh process must receive the prompt on the fallback path")
     await waitForExit(prepared.pid)
   })
 

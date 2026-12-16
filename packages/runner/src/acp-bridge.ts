@@ -1738,7 +1738,7 @@ export class AcpBridge {
                     { type: "text" as const, text },
                     ...(entry.capabilities?.promptCapabilities?.image && images ? images : []),
                   ]
-                  if (entry.earlyAttach) emit({ type: "prepared_mcp_prompt" })
+                  emit({ type: "prepared_mcp_prompt" })
                   const result = agent.request<PromptResponse>(methods.agent.session.prompt, {
                     sessionId: sessionId!,
                     prompt: blocks(prompt, req.inputImages),
