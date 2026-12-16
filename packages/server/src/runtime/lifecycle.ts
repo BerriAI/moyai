@@ -1165,7 +1165,7 @@ export class SessionOrchestrator {
         })
       }
     }
-    if (task && status !== "interrupted" && !followup) followup = await this.enqueueTaskFollowup(store, task)
+    if (task && !followup) followup = await this.enqueueTaskFollowup(store, task)
     // Publish only once the run and session are saved, so a refresh the event triggers sees the run finished.
     // Inside a transaction, its commit notifies viewers instead.
     if (!this.durable && store === this.store) {

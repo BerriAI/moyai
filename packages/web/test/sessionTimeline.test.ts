@@ -27,6 +27,20 @@ test("a generated image appears once between activity and the final response", (
   assert.ok(linked[0].kind === "image" && linked[0].sessionId === "original")
 })
 
+test("shows the result and continuation without an automatic user bubble", () => {
+  const prompt = event("user_message", { text: "Check the tests." }, "original")
+  const result = event("task_result", { taskId: "child", text: "Tests passed." }, null)
+  const automatic = event("user_message", { text: "Continue using the delegated result.", automatic: true }, "continuation")
+  const response = event("assistant_message", { text: "The tests passed." }, "continuation")
+  const timeline = createSessionTimeline([prompt, result])
+  assert.equal(timeline.append(automatic), false)
+  timeline.append(response)
+  const snapshot = timeline.snapshot()
+  assert.equal(snapshot.lastUserMessageId, prompt.id)
+  assert.equal(snapshot.completedTurn, response.id)
+  assert.deepEqual(snapshot.items.map(item => item.kind === "message" && item.event.id), [prompt.id, result.id, response.id])
+})
+
 test("exposes turn completion even without a running status event", () => {
   const first = event("assistant_message", { text: "Done." }, "first")
   const timeline = createSessionTimeline([first])

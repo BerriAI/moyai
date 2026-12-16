@@ -356,6 +356,25 @@ async function scriptedRunnerFixture(t: TestContext, streams: Record<string, unk
 }
 
 describe("@moyai/server end-to-end lifecycle", () => {
+  it("reserves delegation continuation keys on both client message routes", async t => {
+    const server = await createServer({
+      config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
+    })
+    t.after(() => server.close())
+    const operationKey = "delegation-result:child-run"
+    const create = await server.app.inject({
+      method: "POST", url: "/api/sessions", payload: { prompt: "Check the tests", operationKey },
+    })
+    assert.equal(create.statusCode, 400)
+    assert.deepEqual((await server.app.inject("/api/sessions")).json().sessions, [])
+    const session = (await server.app.inject({ method: "POST", url: "/api/sessions" })).json().session
+    const send = await server.app.inject({
+      method: "POST", url: `/api/sessions/${session.id}/messages`, payload: { content: "Check the tests", operationKey },
+    })
+    assert.equal(send.statusCode, 400)
+    assert.deepEqual(await server.store.listRuns(session.id), [])
+  })
+
   it("defaults new sessions to Claude Code with Fable 5 when no harness or model is supplied", async t => {
     const server = await createServer({
       config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
