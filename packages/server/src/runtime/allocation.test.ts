@@ -8,6 +8,7 @@ import { DEFAULT_BLUEPRINTS } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { PostgresStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
+import { GitHubAccess } from "../github.js"
 import { SessionOrchestrator } from "./lifecycle.js"
 import { OpenSandboxProvider, type SandboxProvider } from "./opensandbox.js"
 import { LocalWarmSlots } from "./warm-slots.js"
@@ -24,8 +25,23 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
   const config = loadConfig({ DATABASE_URL: databaseUrl, MOYAI_TEMPORAL_ENABLED: "true" })
   const sandboxId = "warm-sandbox"
   const endpoint = "http://runner.test"
+  let allocated!: () => void
+  const allocating = new Promise<void>(resolve => { allocated = resolve })
+  let finishAllocation!: () => void
+  const allocationGate = new Promise<void>(resolve => { finishAllocation = resolve })
+  let startedGitHub!: () => void
+  const githubStarted = new Promise<void>(resolve => { startedGitHub = resolve })
+  const github = new GitHubAccess(config)
+  const workspaceContext = t.mock.method(github, "workspaceContext", async () => {
+    startedGitHub()
+    return { promptPrefix: "", env: {}, workspaceFiles: {} }
+  })
   const sandboxes: SandboxProvider = {
-    allocate: async () => ({ sandboxId, endpoint, fromWarmPool: true, profile: "portable" }),
+    allocate: async () => {
+      allocated()
+      await allocationGate
+      return { sandboxId, endpoint, fromWarmPool: true, profile: "portable" }
+    },
     release: async () => {},
     renew: async () => {},
     checkActivity: async () => ({ activeTurns: 0, backgroundProcesses: 0, canRelease: true,
@@ -33,18 +49,30 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
     status: () => ({ provider: "opensandbox", profile: "portable", warmAvailable: 1, boundActive: 0, totalCapacity: 1 }),
     close: async () => {},
   }
-  const sessions = new SessionOrchestrator(config, store, sandboxes, {} as never, new LiteLLMGateway(config))
+  const sessions = new SessionOrchestrator(config, store, sandboxes, {} as never, new LiteLLMGateway(config), github)
   const session = await sessions.createSession({ userId: "warm-turn-trace-test" })
   t.after(async () => { await store.deleteSession(session.id); await store.close() })
   let atSubmit: string[] = []
+  let reattachRun: string | undefined
   const submit = t.mock.method(globalThis, "fetch", async (url: string, options?: RequestInit) => {
-    assert.equal(url, endpoint + "/turns")
-    assert.equal(options?.method, "POST")
+    if (reattachRun) {
+      assert.match(url, new RegExp(`^http://runner[.]test/turns/${reattachRun}/events[?]`))
+      assert.equal(options?.method ?? "GET", "GET")
+    } else {
+      assert.equal(url, endpoint + "/turns")
+      assert.equal(options?.method, "POST")
+    }
     atSubmit = exporter.getFinishedSpans().map(span => span.name)
     return new Response(JSON.stringify({ type: "complete", text: "Warm turn worked" }) + "\n")
   })
   const { run } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Test" })
-  await sessions.recoverTurn({ id: run.id, runId: run.id, sessionId: session.id, kind: "turn" }, new AbortController().signal)
+  const execute = (runId: string) => sessions.recoverTurn({ id: runId, runId, sessionId: session.id, kind: "turn" }, new AbortController().signal)
+  const executing = execute(run.id)
+  await allocating
+  const overlapped = await Promise.race([githubStarted.then(() => true), delay(100, false, { ref: false })])
+  finishAllocation()
+  await executing
+  assert.equal(overlapped, true, "GitHub context should start while allocation is still pending")
   const completed = await store.getRun(run.id)
   assert.equal(completed?.status, "completed", completed?.error ?? undefined)
   assert.equal(submit.mock.callCount(), 1)
@@ -63,6 +91,13 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
     const parent = name.startsWith("moyai.session.build_request.") ? requestSpan! : runSpan
     assert.equal(span.parentSpanId, parent.spanContext().spanId, name)
   }
+  const { run: reattach } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Resume" })
+  await store.markSubmitted(reattach.id, "test-scope", false)
+  reattachRun = reattach.id
+  await execute(reattach.id)
+  assert.equal((await store.getRun(reattach.id))?.status, "completed")
+  assert.equal(submit.mock.callCount(), 2)
+  assert.equal(workspaceContext.mock.callCount(), 1, "reattach must not build GitHub context")
 })
 
 // Regression: a warm sandbox with an orphaned active run must be rejected at attach

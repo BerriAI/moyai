@@ -39,6 +39,21 @@ function installationRefs(installations: Installation[]): Install[] {
 const RepositoryPageSchema = z.object({
   repositories: z.array(UserRepoSchema),
 })
+const maxRepositoryPages = 10_000
+const repositoryPageConcurrency = 8
+
+function lastRepositoryPage(link: string | null, path: string): number | undefined {
+  for (const part of link?.split(",") ?? []) {
+    const match = /^\s*<([^>]+)>\s*;\s*rel="last"\s*$/.exec(part)
+    if (!match) continue
+    try {
+      const url = new URL(match[1]!)
+      const page = Number(url.searchParams.get("page"))
+      if (url.origin === "https://api.github.com" && url.pathname === path &&
+        url.searchParams.get("per_page") === "100" && Number.isInteger(page) && page > 1 && page <= maxRepositoryPages) return page
+    } catch { return undefined }
+  }
+}
 const scopedCredentialsKey = "MOYAI_GITHUB_REPO_TOKENS"
 
 const UserInstallationsSchema = z.object({
@@ -58,6 +73,7 @@ export interface RepositoryWorkspaceContext {
 
 export class GitHubAccess {
   readonly connections: GitHubConnections
+  private readonly multiPageCatalogs = new Set<string>()
 
   constructor(
     private readonly config: AppConfig,
@@ -172,7 +188,8 @@ export class GitHubAccess {
     return withSpan("moyai.github.user_installations", {}, async () => {
       const installs: Install[] = []
       for (let page = 1; ; page++) {
-        const response = await this.request(`/user/installations?per_page=100&page=${page}`, token)
+        const response = await withSpan("moyai.github.user_installations.page", { "moyai.github.page": page }, () =>
+          this.request(`/user/installations?per_page=100&page=${page}`, token))
         const parsed = response.ok ? UserInstallationsSchema.safeParse(await this.readJson(response)) : null
         if (!parsed?.success) throw new GitHubAccessError("GitHub App installations could not be loaded. Try again shortly.")
         for (const item of parsed.data.installations) {
@@ -310,12 +327,24 @@ export class GitHubAccess {
       if (!settings || !app || this.connections.legacyClient) {
         return { token: link.token, scopeLabel: link.login, repositories: await this.repositoriesForUserToken(link.token) }
       }
-      const accessible = new Set((await this.userInstallations(link.token)).map(item => item.id))
-      const repositories = await Promise.all(settings.installations.filter(item => accessible.has(item.id)).map(async item => {
-        const installation = await this.refreshInstallation(app, item)
+      const accessible = this.userInstallations(link.token).then(items => new Set(items.map(item => item.id)))
+      const repositories = await Promise.all(settings.installations.map(async item => {
+        const path = `/user/installations/${item.id}/repositories`
+        const hint = requireContents && userId ? JSON.stringify([userId, item.id]) : undefined
+        const permission = requireContents ? this.findInstallationById(app, item.id) : undefined
+        const firstPage = requireContents ? this.repositoryPage(link.token, path, 1) : undefined
+        const secondPage = hint && this.multiPageCatalogs.has(hint) ? this.repositoryPage(link.token, path, 2) : undefined
+        void permission?.catch(() => {})
+        void firstPage?.catch(() => {})
+        void secondPage?.catch(() => {})
+        if (hint) this.multiPageCatalogs.delete(hint)
+        if (!(await accessible).has(item.id)) return []
+        const installation = permission ? await permission : await this.findInstallationById(app, item.id)
+        if (installation) await this.connections.refreshOrganization(app.id, item, installation.account.login)
         if (!installation || installation.suspended_at || !hasContentsAccess(installation)) return []
-        return this.repositoriesForToken(link.token, `/user/installations/${installation.id}/repositories`, installation.account.login)
+        return this.repositoriesForToken(link.token, path, installation.account.login, firstPage, secondPage, hint)
       }))
+      if (!settings.installations.length) await accessible
       const accessibleRepositories = repositories.flat()
       return { token: accessibleRepositories.length ? link.token : "", scopeLabel: link.login, repositories: accessibleRepositories }
     }
@@ -529,15 +558,34 @@ export class GitHubAccess {
     })
   }
 
-  private async repositoriesForToken(token: string, path: string, organization: string): Promise<GitHubRepository[]> {
+  private async repositoryPage(token: string, path: string, page: number) {
+    return withSpan("moyai.github.repositories.page", { "moyai.github.page": page }, async span => {
+      const response = await this.request(`${path}?per_page=100&page=${page}`, token)
+      if (!response.ok) throw new GitHubAccessError(`Authorized GitHub repositories could not be loaded (${response.status}). Try again shortly.`)
+      const parsed = RepositoryPageSchema.safeParse(await this.readJson(response))
+      if (!parsed.success) throw new GitHubAccessError("GitHub returned an invalid repository list. Try again shortly.")
+      span.setAttribute("moyai.github.repository_count", parsed.data.repositories.length)
+      return { repositories: parsed.data.repositories, link: response.headers.get("link") }
+    })
+  }
+
+  private async repositoriesForToken(
+    token: string, path: string, organization: string, firstPage?: ReturnType<GitHubAccess["repositoryPage"]>,
+    secondPage?: ReturnType<GitHubAccess["repositoryPage"]>, hint?: string,
+  ): Promise<GitHubRepository[]> {
     return withSpan("moyai.github.repositories", { "moyai.github.organization": organization }, async (span) => {
       const repositories = new Map<string, GitHubRepository>()
+      const pending = new Map<number, ReturnType<GitHubAccess["repositoryPage"]>>()
+      if (secondPage) pending.set(2, secondPage)
+      let lastPage: number | undefined
+      let pages = 0
       for (let page = 1; ; page++) {
-        const response = await this.request(`${path}?per_page=100&page=${page}`, token)
-        if (!response.ok) throw new GitHubAccessError(`Authorized GitHub repositories could not be loaded (${response.status}). Try again shortly.`)
-        const parsed = RepositoryPageSchema.safeParse(await this.readJson(response))
-        if (!parsed.success) throw new GitHubAccessError("GitHub returned an invalid repository list. Try again shortly.")
-        for (const repository of parsed.data.repositories) {
+        const result = await (page === 1 && firstPage ? firstPage : pending.get(page) ?? this.repositoryPage(token, path, page))
+        pending.delete(page)
+        pages = page
+        span.setAttribute("moyai.github.page_count", page)
+        if (page === 1 && firstPage) lastPage = lastRepositoryPage(result.link, path)
+        for (const repository of result.repositories) {
           if (repository.owner.login.toLowerCase() !== organization.toLowerCase()) {
             throw new GitHubAccessError("GitHub returned a repository outside the configured organization.")
           }
@@ -549,8 +597,20 @@ export class GitHubAccess {
             defaultBranch: repository.default_branch, private: repository.private, archived: repository.archived,
           })
         }
-        if (parsed.data.repositories.length < 100) break
-        if (page >= 10_000) throw new GitHubAccessError("The GitHub repository list could not be loaded completely. Ask your deployment administrator to investigate.")
+        if (result.repositories.length < 100) break
+        if (page >= maxRepositoryPages) throw new GitHubAccessError("The GitHub repository list could not be loaded completely. Ask your deployment administrator to investigate.")
+        if (lastPage && page < lastPage) {
+          for (let next = page + 1; next <= Math.min(lastPage, page + repositoryPageConcurrency); next++) {
+            if (pending.has(next)) continue
+            const request = this.repositoryPage(token, path, next)
+            void request.catch(() => {})
+            pending.set(next, request)
+          }
+        }
+      }
+      if (hint && pages > 1) {
+        if (this.multiPageCatalogs.size >= 1024) this.multiPageCatalogs.delete(this.multiPageCatalogs.values().next().value!)
+        this.multiPageCatalogs.add(hint)
       }
       span.setAttribute("moyai.github.repository_count", repositories.size)
       return [...repositories.values()].sort((a, b) => a.fullName.localeCompare(b.fullName))

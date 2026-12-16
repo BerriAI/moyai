@@ -178,6 +178,9 @@ describe("self-service GitHub access", () => {
     let installationSuspended = false
     let installationRemoved = false
     let userInstallationsUnavailable = false
+    let parallelCatalog: {
+      started: string[]; first: Promise<void>; tail: Promise<void>; denied?: "membership" | "permission"
+    } | undefined
     let rejectRefresh = false
     let organization = "Example"
     let installationPermissions: Record<string, string> = installation.permissions
@@ -216,6 +219,11 @@ describe("self-service GitHub access", () => {
       }
       if (url.pathname === "/user/installations") {
         assert.ok([userToken, refreshedToken].some(token => auth === `Bearer ${token}`))
+        if (parallelCatalog) {
+          parallelCatalog.started.push("membership")
+          await parallelCatalog.first
+          if (parallelCatalog.denied === "membership") return json({ installations: [] })
+        }
         if (userInstallationsUnavailable) return json({}, 503)
         return json({ installations: accessibleInstall ? [installation, { ...installation, id: 18, account: { login: "Unapproved", type: "Organization" } }] : [] })
       }
@@ -223,6 +231,11 @@ describe("self-service GitHub access", () => {
         return json([{ ...installation, account: { ...installation.account, login: organization }, permissions: installationPermissions }])
       }
       if (url.pathname === "/app/installations/17") {
+        if (parallelCatalog) {
+          parallelCatalog.started.push("permission")
+          await parallelCatalog.first
+          if (parallelCatalog.denied === "permission") return json({ ...installation, permissions: { pull_requests: "write" } })
+        }
         if (installationRemoved) return json({}, 404)
         assert.equal(typeof auth, "string")
         assert.equal(JSON.parse(Buffer.from(auth!.split(".")[1]!, "base64url").toString()).iss, "42")
@@ -231,7 +244,15 @@ describe("self-service GitHub access", () => {
       }
       if (url.pathname === "/user") return json({ login: "octocat" })
       if (url.pathname === "/user/installations/17/repositories") {
-        assert.ok(installationPermissions.contents, "should not request repositories without Contents permission")
+        if (parallelCatalog) {
+          const page = Number(url.searchParams.get("page"))
+          parallelCatalog.started.push(`page${page}`)
+          await (page === 1 ? parallelCatalog.first : parallelCatalog.tail)
+          const response = json({ repositories: Array.from({ length: page < 3 ? 100 : 1 }, (_, i) => repository((page - 1) * 100 + i + 1)) })
+          response.headers.set("link", '<https://api.github.com/user/installations/17/repositories?per_page=100&page=3>; rel="last"')
+          return response
+        }
+        if (!installationPermissions.contents) return json({}, 403)
         return json({ repositories: [{ ...repository(1), owner: { login: organization }, permissions: { push: false } }] })
       }
       if (url.pathname === "/app/installations/17/access_tokens") {
@@ -337,6 +358,44 @@ describe("self-service GitHub access", () => {
     assert.equal(scopedSecrets, undefined)
     assert.ok(!JSON.stringify(workspaceFiles).includes(refreshedToken))
     assert.equal(appTokens.length, appTokenCount)
+    for (const { denied, warmed } of [
+      { denied: "membership", warmed: false },
+      { warmed: false },
+      { warmed: true },
+      { denied: "permission", warmed: true },
+    ] as const) {
+      let releaseFirst!: () => void
+      const first = new Promise<void>(resolve => { releaseFirst = resolve })
+      let releaseTail!: () => void
+      const tail = new Promise<void>(resolve => { releaseTail = resolve })
+      const started: string[] = []
+      parallelCatalog = { started, first, tail, denied }
+      const context = restarted.github.workspaceContext(memberId)
+      try {
+        const expected = warmed ? ["membership", "page1", "page2", "permission"] : ["membership", "page1", "permission"]
+        for (let tries = 0; tries < 20 && started.length < expected.length; tries++) await new Promise(resolve => setImmediate(resolve))
+        assert.deepEqual([...started].sort(), expected)
+        releaseFirst()
+        if (!denied) {
+          for (let tries = 0; tries < 20 && started.length < 5; tries++) await new Promise(resolve => setImmediate(resolve))
+          assert.deepEqual(started.slice(expected.length).sort(), warmed ? ["page3"] : ["page2", "page3"])
+        }
+        releaseTail()
+        const result = await context
+        assert.equal(JSON.parse(result.workspaceFiles[".moyai/repositories.json"]!).repositories.length, denied ? 0 : 201)
+        assert.deepEqual(result.env, { GH_TOKEN: denied ? "" : refreshedToken, GITHUB_TOKEN: denied ? "" : refreshedToken })
+        if (denied) {
+          assert.equal(result.promptPrefix, "")
+          assert.equal(result.scopedSecrets, undefined)
+          assert.equal(started.length, expected.length, "revoked access must not fetch any further pages")
+        }
+      } finally {
+        releaseFirst()
+        releaseTail()
+        await context.catch(() => {})
+        parallelCatalog = undefined
+      }
+    }
     accessibleInstall = false
     assert.deepEqual((await restarted.github.workspaceContext(memberId)).env, { GH_TOKEN: "", GITHUB_TOKEN: "" })
     accessibleInstall = true

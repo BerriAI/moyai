@@ -1091,22 +1091,26 @@ export class SessionOrchestrator {
     })
   }
 
+  private prepareGitHubContext(session: Session, actor: TurnActor) {
+    const context = withSpan("moyai.github.workspace_context",
+      { "moyai.session_id": session.id, "moyai.user_id": actor.userId },
+      () => this.github.workspaceContext(session.userId))
+    void context.catch(() => {})
+    return context
+  }
+
   private async runnerRequest(
     session: Session, run: Run, blueprint: Blueprint, actor: TurnActor,
     traceparent: string, restoreUrl: string | null, secrets: string[],
+    githubContext: ReturnType<SessionOrchestrator["prepareGitHubContext"]>,
   ) {
     const { sessionId } = run
     const { userId, teamId, interactive } = actor
-    // Both promises are attached to a single Promise.all immediately so neither can
-    // float unhandled if the other rejects first. GitHub context overlaps with the
-    // DB reads in turnContext, shaving ~500–900 ms on warm turns.
     const [{ history, mentions, before, source }, repositories] = await Promise.all([
       withSpan("moyai.sandbox.turn_context",
         { "moyai.session_id": sessionId, "moyai.run_id": run.id },
         () => this.turnContext(run)),
-      withPreSubmitSpan("build_request.github_context", () => withSpan("moyai.github.workspace_context",
-        { "moyai.session_id": sessionId, "moyai.user_id": userId },
-        () => this.github.workspaceContext(session.userId))),
+      withPreSubmitSpan("build_request.github_context", () => githubContext),
     ])
     const steeringKey = source && !session.botId ? this.steeringKey(session, run.id) : undefined
     if (steeringKey) secrets.push(steeringKey)
@@ -1265,6 +1269,8 @@ export class SessionOrchestrator {
         if (!current) return
         const blueprint = this.getBlueprint(current.blueprintId)
         if (this.gateway.login && current.userId !== actor.userId) throw new Error("Session owner mismatch")
+        recovery?.signal.throwIfAborted()
+        const githubContext = !submitted ? this.prepareGitHubContext(current, actor) : undefined
         const openSandbox = Boolean(this.config.openSandboxDomain)
         const checkAdmission = !submitted && Boolean(recovery || openSandbox)
         let workspace: Awaited<ReturnType<SessionOrchestrator["bindWorkspace"]>>
@@ -1335,7 +1341,7 @@ export class SessionOrchestrator {
             effectiveRestoreUrl = await this.storage.getDownloadUrl(session.latestCheckpointKey)
           }
           turnBody = await withPreSubmitSpan("build_request",
-            () => this.runnerRequest(session, run, blueprint, actor, traceparent, effectiveRestoreUrl, secrets))
+            () => this.runnerRequest(session, run, blueprint, actor, traceparent, effectiveRestoreUrl, secrets, githubContext!))
           if (recovery) {
             await withPreSubmitSpan("submit_write", () => this.writeRun(run, recovery, async store => {
               if (store instanceof PostgresStore) {
@@ -1379,11 +1385,12 @@ export class SessionOrchestrator {
               // Only the same runner reservation can distinguish a lost admission from a lost journal.
               if (response.status === 404 && recovery.cursor === 0 && admissionScope) {
                 await response.body?.cancel()
+                await this.durable!.withSession(sessionId, tx => this.assertTurnOwnership(tx, run.id, recovery))
                 const download = recovery.restore && session.latestCheckpointKey
                   ? await this.storage.getDownloadUrl(session.latestCheckpointKey)
                   : null
                 const body = await withPreSubmitSpan("build_request",
-                  () => this.runnerRequest(session, run, blueprint, actor, traceparent, download, secrets))
+                  () => this.runnerRequest(session, run, blueprint, actor, traceparent, download, secrets, this.prepareGitHubContext(session, actor)))
                 await this.durable!.withSession(sessionId, tx => this.assertTurnOwnership(tx, run.id, recovery))
                 response = await postTurn(body)
               }
