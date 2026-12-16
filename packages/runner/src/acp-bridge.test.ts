@@ -38,7 +38,8 @@ createInterface({ input: process.stdin }).on("line", async line => {
   }
   fs.appendFileSync(process.env.ACP_TEST_LOG, JSON.stringify({
     pid: process.pid, command: basename(process.argv[1]), method, nativeId: params?.sessionId, processCwd: process.cwd(), setupCwd: params?.cwd,
-    model: params?.value, systemPrompt: params?.systemPrompt, mcpNames: params?.mcpServers?.map(server => server.name), mcpToolTimeout: process.env.MCP_TOOL_TIMEOUT,
+    model: params?.value ?? params?.modelId, customBase: process.env.CUSTOM_BASE_URL, openAiBase: process.env.OPENAI_BASE_URL,
+    systemPrompt: params?.systemPrompt, mcpNames: params?.mcpServers?.map(server => server.name), mcpToolTimeout: process.env.MCP_TOOL_TIMEOUT,
     mcpStartupWait: process.env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS, turnContext: params?._meta?.moyai,
     envSession: process.env.MOYAI_SESSION_ID, envRun: process.env.MOYAI_RUN_ID, envTrace: process.env.TRACEPARENT,
   }) + "\\n")
@@ -309,7 +310,7 @@ describe("ACP process reuse", () => {
       if (error.code !== "ENOENT") throw error
       return ""
     })).trim().split("\n").filter(Boolean)
-      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; systemPrompt?: { mode: string; content: Array<{ type: string; text: string }> }; mcpNames?: string[]; mcpToolTimeout?: string; mcpStartupWait?: string; turnContext?: Record<string, string>; envSession?: string; envRun?: string; envTrace?: string })
+      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; customBase?: string; openAiBase?: string; systemPrompt?: { mode: string; content: Array<{ type: string; text: string }> }; mcpNames?: string[]; mcpToolTimeout?: string; mcpStartupWait?: string; turnContext?: Record<string, string>; envSession?: string; envRun?: string; envTrace?: string })
   }
 
   function request() {
@@ -435,6 +436,33 @@ describe("ACP process reuse", () => {
       if (harness.id === "hermes") {
         assert.deepEqual(prompt.turnContext, { sessionId: req.sessionId, runId: req.runId, traceparent })
       }
+    }
+  })
+
+  it("pins Hermes model switches to the Moyai gateway on cold and prewarmed turns", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const hermes = DEFAULT_HARNESSES.find(harness => harness.id === "hermes")!
+    const executable = join(root, hermes.command)
+    await writeFile(executable, adapter, { mode: 0o700 })
+    t.after(() => rm(executable))
+    const oldLog = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_LOG = log
+    t.after(() => {
+      if (oldLog === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = oldLog
+    })
+    for (const warm of [false, true]) {
+      if (warm) assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(3000)), true)
+      const before = (await messages()).length
+      const req = { ...request(), harness: hermes, modelId: "anthropic/claude-fable-5",
+        gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
+      await turn(bridge, req)
+      const active = (await messages()).slice(before)
+      const selected = active.find(line => line.method === "session/set_model")!
+      assert.equal(selected.model, "custom:anthropic/claude-fable-5")
+      assert.equal(selected.customBase, selected.openAiBase)
+      assert.equal(active.some(line => line.method === "initialize"), !warm)
     }
   })
 
