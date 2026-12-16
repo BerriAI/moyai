@@ -7,11 +7,11 @@ type Appearance = Pick<Bot, "avatarIcon" | "avatarColor">
 // Display the original template icons as portraits without rewriting saved bots.
 function presetFor(icon: Bot["avatarIcon"]): BotAvatarPreset {
   switch (icon) {
-    case "code": return "cat"
-    case "terminal": return "desktop"
-    case "shield": return "chip"
-    case "sparkles": return "mug"
-    case "workflow": return "disk"
+    case "code": return "fox"
+    case "shield": return "owl"
+    case "terminal": return "frog"
+    case "sparkles": return "rabbit"
+    case "workflow": return "penguin"
     default: return icon
   }
 }
@@ -24,10 +24,7 @@ export function BotAvatar({ bot }: { bot: Appearance }) {
 }
 
 function label(value: string) {
-  if (value === "bot") return "Robot"
-  if (value === "clip") return "Paperclip"
-  if (value === "disk") return "Floppy disk"
-  return value[0].toUpperCase() + value.slice(1)
+  return value === "bot" ? "Robot" : value[0].toUpperCase() + value.slice(1)
 }
 
 export function BotAvatarPicker({ bot, onChange }: { bot: Appearance; onChange: (next: Appearance) => void }) {

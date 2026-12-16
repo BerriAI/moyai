@@ -44,10 +44,10 @@ describe("bot customization and delegation", () => {
     const { app, close } = await fixture()
     t.after(close)
     const created = await app.inject({ method: "POST", url: "/api/bots",
-      payload: { name: "Scout", avatarIcon: "chip", avatarColor: "original", maxChildSessions: 0 } })
+      payload: { name: "Scout", avatarIcon: "owl", avatarColor: "original", maxChildSessions: 0 } })
     assert.equal(created.statusCode, 201)
     const original = created.json().bot
-    assert.equal(original.avatarIcon, "chip")
+    assert.equal(original.avatarIcon, "owl")
     for (const avatarIcon of botAvatarPresets) {
       const saved = await app.inject({ method: "PATCH", url: `/api/bots/${original.id}`, payload: { avatarIcon } })
       assert.equal(saved.statusCode, 200)

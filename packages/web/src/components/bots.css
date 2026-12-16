@@ -4,7 +4,11 @@
 [data-bot-color="amber"] { --tint: #f4b366; }
 [data-bot-color="rose"] { --tint: #f3a2b9; }
 [data-bot-color="slate"] { --tint: #a5b0c2; }
-.bot-avatar { width: 32px; height: 32px; pointer-events: none; }
+.bot-avatar {
+  width: 32px; height: 32px; pointer-events: none;
+  --shade: color-mix(in srgb, var(--tint), #232438 35%);
+  --highlight: color-mix(in srgb, var(--tint), white 50%);
+}
 .bot-template-picker { display: grid; gap: 16px; }
 .bot-template-picker .management-search { width: 100%; }
 .bot-template {

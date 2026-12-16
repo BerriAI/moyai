@@ -62,7 +62,7 @@ export const ConnectionSchema = z.object({
 export type Connection = z.infer<typeof ConnectionSchema>
 
 export const botAvatarPresets = [
-  "moyai", "desktop", "clip", "chip", "bug", "disk", "duck", "cat", "mug", "bot", "handheld", "penguin",
+  "moyai", "bot", "fox", "owl", "frog", "rabbit", "penguin", "cat", "bear", "chick", "axolotl", "mushroom",
 ] as const
 
 export type BotAvatarPreset = typeof botAvatarPresets[number]

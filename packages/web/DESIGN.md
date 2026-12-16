@@ -33,7 +33,7 @@ Start from [Skills](src/components/Skills.tsx) for a collection and [Settings](s
 
 ## Bot portraits
 
-Use [BotAvatar](src/components/BotAvatar.tsx) anywhere a bot appears. Draw each character as a transparent SVG with a silhouette that reads at 32px. Use 64px for the preview. Start custom bots with the Moyai rock. Show the selected portrait beside the name, with the built-in choices and color swatches below. Choose Original to restore the preset colors. Keep task settings separate.
+Use [BotAvatar](src/components/BotAvatar.tsx) anywhere a bot appears. Use upright SVG illustrations on a shared 40-unit grid. Give each a distinct silhouette that reads at 32px. Use 64px for the preview. Start custom bots with the Moyai rock. Show the selected portrait beside the name, with the built-in choices and color swatches below. Choose Original to restore the preset colors. Keep task settings separate.
 
 ## Chat
 
