@@ -938,6 +938,19 @@ test("separate Slack threads get separate sessions while replies in one thread s
   }
 })
 
+test("a bare Slack mention from a linked sender gets a prompt hint instead of silence", async () => {
+  const { send, link, starts, signIn, workspace } = await setup()
+  try {
+    await signIn("first")
+    const code = (await send(slackEvent("link")))!.split("`")[1]
+    await link(code, false)
+    assert.equal(await send(slackEvent("", "channel", "U2", { ts: "1700.100" })), "Send a text prompt to start a task.")
+    assert.equal(starts.length, 0)
+  } finally {
+    await workspace.close()
+  }
+})
+
 test("an in-thread Slack mention starts with earlier thread context; other turns do not fetch it", async t => {
   const { send, link, starts, signIn, store, workspace } = await setup()
   const root = "1700.100"
