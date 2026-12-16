@@ -204,7 +204,11 @@ test("only a linked sender's opted-in DM can request interactive Gateway tools",
   assert.match((await send(slackEvent("link", "channel")))!, /direct message/)
   const code = (await send(slackEvent("link")))!.split("`")[1]
   await assert.rejects(workspace.messages.link("another-installation", code, user, true))
+  const { installation } = (await workspace.current())!
+  assert.equal(await workspace.messages.isLinked(installation, user.id), false)
   await link(code, true)
+  assert.equal(await workspace.messages.isLinked(installation, user.id), true)
+  assert.equal(await workspace.messages.isLinked(installation, "someone-else"), false)
   await assert.rejects(link(code, true))
   const dm = slackEvent("hello")
   assert.equal(await send(dm), "answer")
@@ -226,6 +230,7 @@ test("only a linked sender's opted-in DM can request interactive Gateway tools",
   await send(slackEvent("no tools"))
   assert.equal(starts.at(-1)?.interactive, false)
   await send(slackEvent("unlink"))
+  assert.equal(await workspace.messages.isLinked(installation, user.id), false)
   assert.match((await send(slackEvent("after unlink")))!, /direct message/)
   assert.equal(starts.length, 4)
 })
@@ -307,7 +312,7 @@ test("Slack discovery reports workspace support unavailable when no Slack worksp
   registerSlackRoutes(app, loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }))
   const response = await app.inject({ url: "/api/integrations/slack" })
   assert.equal(response.statusCode, 200)
-  assert.deepEqual(response.json(), { available: false, bot: null, workspace: null })
+  assert.deepEqual(response.json(), { available: false, bot: null, workspace: null, linked: false })
 })
 
 test("operator-provided credentials start Slack OAuth directly and the callback stores the installation", async () => {
@@ -338,7 +343,7 @@ test("operator-provided credentials start Slack OAuth directly and the callback 
     const status = await app.inject({ url: "/api/admin/integrations/slack" })
     assert.equal(status.json().state, "pending")
     assert.equal(status.json().revision, null)
-    assert.deepEqual((await app.inject({ url: "/api/integrations/slack" })).json(), { available: true, bot: null, workspace: null })
+    assert.deepEqual((await app.inject({ url: "/api/integrations/slack" })).json(), { available: true, bot: null, workspace: null, linked: false })
     assert.equal(status.json().clientId, appCreds.clientId)
     assert.equal(status.json().clientSecretSet, true)
     assert.equal(status.json().signingSecretSet, true)
@@ -365,7 +370,7 @@ test("operator-provided credentials start Slack OAuth directly and the callback 
     const installed = await app.inject({ url: `${callback}?code=install-code&state=${state}`, headers: { cookie } })
     assert.equal(installed.statusCode, 302)
     assert.equal(installed.headers.location, `${config.publicUrl}/?slack=connected`)
-    assert.deepEqual((await app.inject({ url: "/api/integrations/slack" })).json(), { available: true, bot: "Moyai", workspace: "Workspace" })
+    assert.deepEqual((await app.inject({ url: "/api/integrations/slack" })).json(), { available: true, bot: "Moyai", workspace: "Workspace", linked: false })
     assert.equal((await workspace.current())?.workspaceId, "T1")
     assert.ok(!(await store.getGatewayGrant("slack:workspace"))!.includes("bot-token-from-oauth"))
     const connected = (await app.inject({ url: "/api/admin/integrations/slack" })).json()

@@ -23,7 +23,7 @@ export function SlackAccess({ onSetup, allowToolChoice, compact }: SlackAccessPr
   }, [retry])
 
   if (slack?.bot && slack.workspace) return <SlackAccount key={`${slack.workspace}:${slack.bot}`}
-    bot={slack.bot} workspace={slack.workspace} allowToolChoice={allowToolChoice} compact={compact} />
+    bot={slack.bot} workspace={slack.workspace} initiallyLinked={slack.linked} allowToolChoice={allowToolChoice} compact={compact} />
   if (slack?.available === false) return null
   if (compact) return slack && onSetup ? <button onClick={onSetup}><Slack size={16} />Connect Slack</button> : null
 
@@ -39,9 +39,9 @@ export function SlackAccess({ onSetup, allowToolChoice, compact }: SlackAccessPr
   </section>
 }
 
-function SlackAccount({ bot, workspace, allowToolChoice, compact }: SlackAccessProps & { bot: string; workspace: string }) {
+function SlackAccount({ bot, workspace, initiallyLinked, allowToolChoice, compact }: SlackAccessProps & { bot: string; workspace: string; initiallyLinked: boolean }) {
   const [open, setOpen] = React.useState(false)
-  const [linked, setLinked] = React.useState(false)
+  const [linked, setLinked] = React.useState(initiallyLinked)
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
   const formId = React.useId()
