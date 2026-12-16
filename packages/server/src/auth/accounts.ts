@@ -12,6 +12,10 @@ const KEY_LENGTH = 64
 export const MIN_PASSWORD_LENGTH = 12
 export const SSO_SETTING_KEY = "sso"
 
+interface SsoAvailability {
+  signInAvailable(store: Store): Promise<boolean>
+}
+
 function isActiveAdmin(user: DirectoryUser): boolean {
   return user.role === "admin" && !user.disabled
 }
@@ -65,7 +69,7 @@ export class Accounts {
   private readonly secure: boolean
   private readonly decoy: Promise<string>
 
-  constructor(private readonly config: AppConfig, private readonly store: Store) {
+  constructor(private readonly config: AppConfig, private readonly store: Store, private readonly sso?: SsoAvailability) {
     const secret = config.sessionSecret.trim()
     if (isUserScopedAuth(config) && (secret === DEFAULT_SESSION_SECRET || secret.length < 32)) {
       throw new Error("Moyai sign-in requires a random MOYAI_SESSION_SECRET with at least 32 characters.")
@@ -197,7 +201,7 @@ export class Accounts {
   /** SSO admins cannot sign in while single sign-on is off, so they do not count toward the last admin. */
   private async keepReachableAdmin(store: Store, leaving: string) {
     if (this.config.authMode !== "accounts") return
-    const ssoOn = Boolean(await store.getSetting(SSO_SETTING_KEY))
+    const ssoOn = Boolean(await this.sso?.signInAvailable(store))
     const users = await store.listUsers()
     if (!users.some(user => user.id !== leaving && isActiveAdmin(user) && (user.passwordHash || ssoOn))) {
       throw new AccountError("Keep at least one admin who can sign in to Moyai.", 409)

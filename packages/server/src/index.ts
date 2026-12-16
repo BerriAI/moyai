@@ -64,20 +64,19 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
 
   const store =
     deps.store ?? (config.databaseUrl ? new PostgresStore(config.databaseUrl) : new MemoryStore())
-  const accounts = usesDirectory(config) ? new Accounts(config, store) : undefined
+  const sso = config.authMode === "accounts" ? new SsoConfiguration(config, store) : undefined
+  const accounts = usesDirectory(config) ? new Accounts(config, store, sso) : undefined
   let sessionLogin: SessionLogin | undefined
   let gatewayLogin: DelegatedGatewayLogin | undefined
   let litellmLogin: GatewayLogin | undefined
-  let sso: SsoConfiguration | undefined
   if (config.authMode === "litellm") {
     const login = new GatewayLogin(config, store)
     litellmLogin = login
     sessionLogin = gatewayLogin = new AccountLogin(config, store, {
       startPath: login.startPath, callbackPath: login.callbackPath, current: async () => login,
     })
-  } else if (config.authMode === "accounts") {
-    const settings = new SsoConfiguration(config, store)
-    sso = settings
+  } else if (sso) {
+    const settings = sso
     const login = new AccountLogin(config, store, {
       startPath: "/api/auth/oidc/start", callbackPath: "/auth/oidc/callback", current: () => settings.login(),
     })

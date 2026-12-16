@@ -134,6 +134,12 @@ export class SsoConfiguration {
     return this.view()
   }
 
+  /** Whether people can sign in with the settings saved in `store`, read without the cache. */
+  async signInAvailable(store: Store): Promise<boolean> {
+    const stored = await store.getSetting(SETTING_KEY)
+    return Boolean(stored && this.restore(stored.value))
+  }
+
   /** Unreadable settings (for example after the session secret changes) turn SSO off until an admin saves them again. */
   private restore(value: unknown): OidcLogin | null {
     const settings = parseStored(value)

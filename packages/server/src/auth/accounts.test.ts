@@ -71,7 +71,7 @@ async function moyai(t: TestContext, options = config) {
 describe("accounts, roles and settings", () => {
   it("keeps an admin who can sign in through SSO shutdown and identity provider changes", async (t) => {
     const idp = identityProvider(t)
-    const { call, cookieFrom } = await moyai(t)
+    const { call, cookieFrom, store } = await moyai(t)
     const ada = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
     const adaId = (await call("GET", "/api/me", ada)).json().user.id
     await call("PUT", "/api/admin/sso", ada, { issuer: idpIssuer, clientId: "moyai-web" })
@@ -98,6 +98,8 @@ describe("accounts, roles and settings", () => {
     assert.equal((await call("PATCH", `/api/admin/users/${adaId}`, ada, { role: "member" })).statusCode, 409)
     assert.equal((await call("PATCH", `/api/admin/users/${adaId}`, ada, { disabled: true })).statusCode, 409)
     assert.equal((await call("DELETE", `/api/admin/users/${adaId}`, ada)).statusCode, 409)
+    await store.putSetting("sso", { issuer: idpIssuer, clientId: "moyai-web", clientSecret: "unreadable", scopes: "openid", teamClaim: "groups", audience: null })
+    assert.equal((await call("PATCH", `/api/admin/users/${adaId}`, ada, { role: "member" })).statusCode, 409)
     assert.equal((await call("GET", "/api/me", ada)).json().user.role, "admin")
   })
 
