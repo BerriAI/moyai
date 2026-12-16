@@ -537,6 +537,11 @@ export class PostgresStore implements Store {
         // a session subscription; fail the probe so watchEvents keeps 500ms polling.
         const probe = `__probe__:${randomUUID()}`
         const probeArrived = await new Promise<boolean>((resolve) => {
+          // The probe is opportunistic: do not queue behind application queries.
+          if (!this.pool.idleCount && this.pool.totalCount >= (this.pool.options.max ?? 10)) {
+            resolve(false)
+            return
+          }
           const finish = (ok: boolean) => {
             clearTimeout(timer)
             activeClient.off("notification", onProbe)
