@@ -1,0 +1,501 @@
+import { setTimeout as sleep } from "node:timers/promises"
+import { z } from "zod"
+import type { OpenSessionPullRequest, Session } from "@moyai/shared"
+import type { PullRequestReviewer, SessionPullRequest, Store } from "../db/store.js"
+
+export const GREPTILE_TRIGGER = "@greptileai"
+export const BUGBOT_TRIGGER = "bugbot run"
+const GREPTILE_AUTHOR = "greptile-apps[bot]"
+const BUGBOT_AUTHOR = "cursor[bot]"
+// Repository collaborators may steer the owning session; outside commenters may not.
+const TRUSTED_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"])
+const FAILING_CONCLUSIONS = new Set(["failure", "timed_out", "startup_failure"])
+const DETAIL_CHAR_LIMIT = 4_000
+// GitHub only redelivers webhooks on request, so transient failures retry in-process first.
+const RETRY_DELAYS_MS = [250, 1_000]
+const IDLE_POLL_MS = 2_000
+const CONFLICT_POLL_MS = 30_000
+
+export interface PullRequestDetails {
+  state: "open" | "closed"
+  mergeable: boolean | null
+  mergeableState: string
+  headSha: string
+}
+
+/** The GitHub operations the loop needs, implemented by GitHubAccess. */
+export interface PullRequestGateway {
+  appSlug(): Promise<string | null>
+  sessionPullRequestDetails(userId: string, repository: string, prNumber: number): Promise<PullRequestDetails>
+  commentOnSessionPullRequest(userId: string, repository: string, prNumber: number, body: string): Promise<void>
+}
+
+export interface SessionWaker {
+  startTurn(params: {
+    sessionId: string
+    prompt: string
+    operationKey: string
+    userId: string
+    teamId?: string | null
+  }): Promise<unknown>
+}
+
+const prNumberSchema = z.number().int().positive()
+const repositorySchema = z.object({ full_name: z.string().min(1) })
+const actorSchema = z.object({ login: z.string().min(1) })
+
+const PullRequestEvent = z.object({
+  action: z.string(),
+  repository: repositorySchema,
+  pull_request: z.object({ number: prNumberSchema, head: z.object({ sha: z.string().min(1) }) }),
+})
+
+const CommentEvent = z.object({
+  action: z.string(),
+  repository: repositorySchema,
+  sender: actorSchema.optional(),
+  comment: z.object({
+    body: z.string().default(""),
+    user: actorSchema,
+    author_association: z.string().optional(),
+    commit_id: z.string().optional(),
+  }).optional(),
+  review: z.object({
+    body: z.string().nullable().default(""),
+    user: actorSchema,
+    author_association: z.string().optional(),
+    commit_id: z.string().optional(),
+  }).optional(),
+  issue: z.object({ number: prNumberSchema, pull_request: z.object({}).passthrough().optional() }).optional(),
+  pull_request: z.object({ number: prNumberSchema }).optional(),
+})
+
+const checkSchema = z.object({
+  head_sha: z.string().min(1),
+  conclusion: z.string().nullable().default(null),
+  name: z.string().optional(),
+  app: z.object({ name: z.string() }).nullable().optional(),
+  pull_requests: z.array(z.object({ number: prNumberSchema })).default([]),
+})
+
+const CheckEvent = z.object({
+  action: z.string(),
+  repository: repositorySchema,
+  check_run: checkSchema.optional(),
+  check_suite: checkSchema.optional(),
+})
+
+/**
+ * Both reviewers announce a clean pass in prose; anything else counts as findings.
+ * Scans whitespace-split tokens so adversarial comment bodies cannot cause regex backtracking.
+ */
+export function isCleanReview(body: string): boolean {
+  const words = body.toLowerCase().split(/[^0-9a-z/]+/)
+  let confident = false
+  for (let i = 0; i < words.length; i++) {
+    const word = words[i]
+    if (word === "found" && i >= 2 && ["issue", "issues", "bug", "bugs"].includes(words[i - 1])) {
+      const count = words[i - 2] === "potential" && i >= 3 ? words[i - 3] : words[i - 2]
+      if (count === "no" || count === "0") return true
+      if (/^[0-9]+$/.test(count)) return false
+    }
+    if (word === "confidence") {
+      const score = words[i + 1] === "score" ? i + 2 : i + 1
+      if (words[score] === "5/5" || (words[score] === "5" && words[score + 1] === "/" && words[score + 2] === "5")) {
+        confident = true
+      }
+    }
+  }
+  return confident
+}
+
+const isHex = (code: number) => (code >= 48 && code <= 57) || (code >= 97 && code <= 102)
+
+// Reviewer summaries link the commit they reviewed, e.g. …/commit/<sha> or "for commit <sha>".
+// A single character scan accepts 40-to-64 hex digit hashes without regex backtracking.
+function reviewedSha(body: string): string | null {
+  const text = body.toLowerCase()
+  for (let at = text.indexOf("commit"); at !== -1; at = text.indexOf("commit", at + 6)) {
+    const separator = at + 6
+    if (text[separator] !== "/" && text[separator] !== " ") continue
+    let end = separator + 1
+    while (end < text.length && isHex(text.charCodeAt(end))) end++
+    const length = end - separator - 1
+    if (length >= 40 && length <= 64) return text.slice(separator + 1, end)
+  }
+  return null
+}
+
+function excerpt(text: string): string {
+  const trimmed = text.trim()
+  return trimmed.length > DETAIL_CHAR_LIMIT ? `${trimmed.slice(0, DETAIL_CHAR_LIMIT)}…` : trimmed
+}
+
+/**
+ * Keeps a session looping on its own pull requests: triggers Greptile and Cursor Bugbot
+ * once per pushed commit, wakes the owning session on findings, review comments and
+ * failing checks, and stops once both reviewers are clean on the same head commit.
+ * Conflicted pull requests are left alone until their conflicts are cleared.
+ */
+export class PullRequestReviewLoop {
+  /** Pull requests with a live wake watcher, keyed by lowercased `repository#prNumber`. */
+  private readonly watchers = new Set<string>()
+
+  /** Watcher keys asked to restart while their watcher was still running. */
+  private readonly pendingWatcherRechecks = new Set<string>()
+  private readonly triggerWatchers = new Set<string>()
+  private readonly pendingTriggerRechecks = new Set<string>()
+
+  constructor(
+    private readonly store: Store,
+    private readonly github: PullRequestGateway,
+    private readonly sessions: SessionWaker,
+    private readonly options: { retryDelaysMs?: readonly number[]; idlePollMs?: number; conflictPollMs?: number } = {},
+  ) {}
+
+  // Bounded retries for transient failures (busy sessions, flaky GitHub reads). The last
+  // error still propagates, failing the delivery so its claim is released for a redelivery.
+  private async withRetries<T>(operation: () => Promise<T>): Promise<T> {
+    for (const delay of this.options.retryDelaysMs ?? RETRY_DELAYS_MS) {
+      try {
+        return await operation()
+      } catch {
+        await sleep(delay)
+      }
+    }
+    return operation()
+  }
+
+  /** Record a pull request a session opened or updated, then trigger both reviewers once per commit. */
+  async trackPullRequest(session: Session, input: OpenSessionPullRequest, url: string): Promise<void> {
+    const prNumber = Number(/\/pull\/(\d+)$/.exec(url)?.[1])
+    if (!Number.isSafeInteger(prNumber) || prNumber <= 0) return
+    const existing = await this.store.getSessionPullRequest(input.repository, prNumber)
+    const headSha = input.commit
+    const row = await this.store.upsertSessionPullRequest({
+      repository: input.repository,
+      prNumber,
+      sessionId: session.id,
+      branch: input.branch,
+      headSha,
+      greptileCleanSha: existing?.greptileCleanSha === headSha ? headSha : null,
+      bugbotCleanSha: existing?.bugbotCleanSha === headSha ? headSha : null,
+      greptileTriggeredSha: existing && existing.headSha === headSha ? existing.greptileTriggeredSha : null,
+      bugbotTriggeredSha: existing && existing.headSha === headSha ? existing.bugbotTriggeredSha : null,
+      pendingPrompt: existing && existing.headSha === headSha ? existing.pendingPrompt : null,
+      pendingOperationKey: existing && existing.headSha === headSha ? existing.pendingOperationKey : null,
+      status: existing?.greptileCleanSha === headSha && existing?.bugbotCleanSha === headSha ? "clean" : "open",
+    })
+    await this.triggerReviews(session.userId, row)
+  }
+
+  async handleWebhook(event: string, payload: Record<string, unknown>, eventId: string): Promise<{ handled: boolean; woke?: boolean }> {
+    switch (event) {
+      case "pull_request":
+        return this.onPullRequest(payload)
+      case "pull_request_review":
+      case "pull_request_review_comment":
+      case "issue_comment":
+        return this.onComment(payload, eventId)
+      case "check_suite":
+      case "check_run":
+        return this.onCheck(event, payload, eventId)
+      default:
+        return { handled: false }
+    }
+  }
+
+  private async triggerReviews(userId: string, row: SessionPullRequest): Promise<void> {
+    if (row.status !== "open") return
+    const pending: PullRequestReviewer[] = (["greptile", "bugbot"] as const)
+      .filter(reviewer => (reviewer === "greptile" ? row.greptileTriggeredSha : row.bugbotTriggeredSha) !== row.headSha)
+    if (!pending.length) return
+    const details = await this.withRetries(() =>
+      this.github.sessionPullRequestDetails(userId, row.repository, row.prNumber))
+    if (details.state === "closed") return
+    if (details.mergeable === false || details.mergeableState === "dirty") {
+      // A base-branch update can clear a conflict without a new push; keep watching so
+      // skipped reviewer requests fire automatically once mergeability clears.
+      void this.watchPendingTriggers(row.repository, row.prNumber).catch(() => {})
+      return
+    }
+    for (const reviewer of pending) {
+      // Claim each reviewer before posting so a concurrent or retried delivery never
+      // double-posts, and release the claim when the post fails so a retry posts it.
+      if (!await this.store.claimPullRequestTrigger(row.repository, row.prNumber, row.headSha, reviewer)) continue
+      try {
+        await this.github.commentOnSessionPullRequest(userId, row.repository, row.prNumber,
+          reviewer === "greptile" ? GREPTILE_TRIGGER : BUGBOT_TRIGGER)
+      } catch (error) {
+        await this.store.releasePullRequestTrigger(row.repository, row.prNumber, row.headSha, reviewer).catch(() => {})
+        throw error
+      }
+    }
+  }
+
+  // Errors propagate so a persistent GitHub failure fails the delivery and is retried.
+  private async conflicted(userId: string, row: SessionPullRequest): Promise<boolean> {
+    const details = await this.withRetries(() =>
+      this.github.sessionPullRequestDetails(userId, row.repository, row.prNumber))
+    return details.mergeable === false || details.mergeableState === "dirty"
+  }
+
+  private async onPullRequest(payload: Record<string, unknown>): Promise<{ handled: boolean }> {
+    const parsed = PullRequestEvent.safeParse(payload)
+    if (!parsed.success) return { handled: false }
+    const { action, repository, pull_request } = parsed.data
+    const row = await this.store.getSessionPullRequest(repository.full_name, pull_request.number)
+    if (!row) return { handled: false }
+    if (action === "closed") {
+      await this.store.updateSessionPullRequest(row.repository, row.prNumber, {
+        status: "closed", pendingPrompt: null, pendingOperationKey: null,
+      })
+      return { handled: true }
+    }
+    if (action === "synchronize" || action === "reopened") {
+      const headSha = pull_request.head.sha
+      // Preserve same-head clean verdicts, trigger claims, and queued wakes atomically in SQL
+      // so overlapping reopened/synchronize webhooks never erase concurrent updates.
+      const updated = await this.store.upsertSessionPullRequest({
+        repository: row.repository,
+        prNumber: row.prNumber,
+        sessionId: row.sessionId,
+        branch: row.branch,
+        headSha,
+        greptileCleanSha: null,
+        bugbotCleanSha: null,
+        greptileTriggeredSha: row.greptileTriggeredSha,
+        bugbotTriggeredSha: row.bugbotTriggeredSha,
+        pendingPrompt: null,
+        pendingOperationKey: null,
+        status: "open",
+      })
+      // The owning agent's own pushes arrive here, so each new commit re-requests both reviewers.
+      if ((action === "synchronize" || action === "reopened") && updated) {
+        const session = await this.store.getSession(updated.sessionId)
+        if (session) await this.triggerReviews(session.userId, updated)
+      }
+      // A reopen can keep a queued wake whose watcher exited on a closed lookup; re-arm it.
+      if (updated?.pendingPrompt) void this.deliverWhenIdle(updated.repository, updated.prNumber).catch(() => {})
+      return { handled: true }
+    }
+    return { handled: false }
+  }
+
+  private async onComment(payload: Record<string, unknown>, eventId: string): Promise<{ handled: boolean; woke?: boolean }> {
+    const parsed = CommentEvent.safeParse(payload)
+    if (!parsed.success || !["created", "submitted"].includes(parsed.data.action)) return { handled: false }
+    const { repository, comment, review, issue, pull_request } = parsed.data
+    const prNumber = pull_request?.number ?? (issue?.pull_request ? issue.number : undefined)
+    if (prNumber === undefined) return { handled: false }
+    const row = await this.store.getSessionPullRequest(repository.full_name, prNumber)
+    if (!row || row.status !== "open") return { handled: false }
+    const author = comment?.user.login ?? review?.user.login ?? parsed.data.sender?.login
+    const body = comment?.body ?? review?.body ?? ""
+    if (!author || !body?.trim()) return { handled: false }
+    // A comment pinned to an earlier commit is stale; verdicts always apply to the tracked head.
+    const commitId = comment?.commit_id ?? review?.commit_id
+    if (commitId && commitId !== row.headSha) return { handled: false }
+    if (author === GREPTILE_AUTHOR || author === BUGBOT_AUTHOR) {
+      const reviewed = reviewedSha(body)
+      if (reviewed && reviewed !== row.headSha.toLowerCase()) return { handled: false }
+      const reviewer = author === GREPTILE_AUTHOR ? "greptile" : "bugbot"
+      if (isCleanReview(body)) {
+        // Only a verdict that names the head commit (the review's commit_id or an explicit
+        // SHA in the body) earns credit: an unattributed pass may describe an older commit.
+        if (commitId !== row.headSha && reviewed !== row.headSha) return { handled: false }
+        await this.store.markPullRequestReviewerClean(row.repository, row.prNumber, row.headSha, reviewer)
+        return { handled: true, woke: false }
+      }
+      const name = reviewer === "greptile" ? "Greptile" : "Cursor Bugbot"
+      return { handled: true, woke: await this.wake(row, eventId, `${name} reported findings:\n${excerpt(body)}`) }
+    }
+    // Only repository collaborators may steer the owning session; outside commenters are ignored.
+    const association = comment?.author_association ?? review?.author_association
+    if (!TRUSTED_ASSOCIATIONS.has(association ?? "")) return { handled: false }
+    // Ignore our own app and anything carrying the reviewer trigger commands, including our own.
+    const lowered = body.toLowerCase()
+    if (lowered.includes(GREPTILE_TRIGGER) || lowered.includes(BUGBOT_TRIGGER)) return { handled: false }
+    const appSlug = await this.github.appSlug().catch(() => null)
+    if (appSlug && author === `${appSlug}[bot]`) return { handled: false }
+    return { handled: true, woke: await this.wake(row, eventId, `${author} commented:\n${excerpt(body)}`) }
+  }
+
+  private async onCheck(event: string, payload: Record<string, unknown>, eventId: string): Promise<{ handled: boolean; woke?: boolean }> {
+    const parsed = CheckEvent.safeParse(payload)
+    if (!parsed.success || parsed.data.action !== "completed") return { handled: false }
+    const check = event === "check_run" ? parsed.data.check_run : parsed.data.check_suite
+    if (!check?.conclusion || !FAILING_CONCLUSIONS.has(check.conclusion)) return { handled: false }
+    const name = check.name ?? check.app?.name ?? event
+    let woke = false
+    for (const { number } of check.pull_requests) {
+      const row = await this.store.getSessionPullRequest(parsed.data.repository.full_name, number)
+      if (!row || row.status === "closed" || check.head_sha !== row.headSha) continue
+      // A failing check on the head commit reopens a loop both reviewers had passed.
+      if (row.status === "clean") await this.store.updateSessionPullRequest(row.repository, row.prNumber, { status: "open" })
+      woke = await this.wake({ ...row, status: "open" }, eventId,
+        `CI check "${name}" concluded ${check.conclusion} on commit ${check.head_sha}.`) || woke
+    }
+    return { handled: woke, woke }
+  }
+
+  // A transient failure throws, failing the delivery so GitHub retries it. A busy session
+  // queues the wake durably instead, delivered as soon as its active turn completes.
+  private async wake(row: SessionPullRequest, eventId: string, detail: string): Promise<boolean> {
+    if (row.status !== "open") return false
+    const session = await this.store.getSession(row.sessionId)
+    if (!session) return false
+    if (await this.conflicted(session.userId, row)) return false
+    const prompt = [
+      `GitHub reported activity on your pull request ${row.repository}#${row.prNumber} (branch ${row.branch}, commit ${row.headSha}).`,
+      detail,
+      "Address what is actionable in the existing checkout: fix the findings, commit, and push the update through the Moyai pull request flow for this branch.",
+      `Do not post pull request comments from this session and never write ${GREPTILE_TRIGGER} or "${BUGBOT_TRIGGER}": Moyai re-requests both reviewers automatically on your next push, and your own replies would wake this session again. When a finding needs no change, explain that in your turn summary instead.`,
+    ].join("\n\n")
+    const operationKey = `pr-review:${row.prNumber}:${row.headSha}:${eventId}`
+    try {
+      await this.withRetries(() => this.sessions.startTurn({
+        sessionId: session.id, userId: session.userId, teamId: session.teamId, prompt, operationKey,
+      }))
+    } catch (error) {
+      if ((error as { statusCode?: number }).statusCode !== 409) throw error
+      // The newest wake wins; once delivered, the session sees the pull request's full state.
+      await this.store.updateSessionPullRequest(row.repository, row.prNumber, {
+        pendingPrompt: prompt, pendingOperationKey: operationKey,
+      })
+      void this.deliverWhenIdle(row.repository, row.prNumber).catch(() => {})
+    }
+    return true
+  }
+
+  /** Re-arm queued wakes and conflict-skipped review triggers after a restart. */
+  async resumePendingWakes(): Promise<void> {
+    for (const row of await this.store.listPendingPullRequestWakes()) {
+      void this.deliverWhenIdle(row.repository, row.prNumber).catch(() => {})
+    }
+    for (const row of await this.store.listPendingPullRequestTriggers()) {
+      void this.watchPendingTriggers(row.repository, row.prNumber).catch(() => {})
+    }
+  }
+
+  private async watchPendingTriggers(repository: string, prNumber: number): Promise<void> {
+    const watcher = `${repository.toLowerCase()}#${prNumber}`
+    if (this.triggerWatchers.has(watcher)) {
+      this.pendingTriggerRechecks.add(watcher)
+      return
+    }
+    this.triggerWatchers.add(watcher)
+    try {
+      const delays = this.options.retryDelaysMs ?? RETRY_DELAYS_MS
+      let failures = 0
+      for (;;) {
+        await sleep(this.options.conflictPollMs ?? CONFLICT_POLL_MS, undefined, { ref: false })
+        const row = await this.store.getSessionPullRequest(repository, prNumber)
+        if (!row || row.status !== "open") return
+        if (row.greptileTriggeredSha === row.headSha && row.bugbotTriggeredSha === row.headSha) return
+        const session = await this.store.getSession(row.sessionId)
+        if (!session) return
+        try {
+          const details = await this.withRetries(() =>
+            this.github.sessionPullRequestDetails(session.userId, row.repository, row.prNumber))
+          failures = 0
+          if (details.state === "closed" || (details.headSha && details.headSha !== row.headSha)) return
+          if (details.mergeable !== true || details.mergeableState === "dirty" || details.mergeableState === "unknown") continue
+          await this.triggerReviews(session.userId, row)
+          return
+        } catch {
+          if (failures >= delays.length) return
+          await sleep(delays[failures++], undefined, { ref: false })
+        }
+      }
+    } finally {
+      this.triggerWatchers.delete(watcher)
+      if (this.pendingTriggerRechecks.delete(watcher)) {
+        const row = await this.store.getSessionPullRequest(repository, prNumber)
+        if (row?.status === "open" && (row.greptileTriggeredSha !== row.headSha || row.bugbotTriggeredSha !== row.headSha)) {
+          void this.watchPendingTriggers(repository, prNumber).catch(() => {})
+        }
+      }
+    }
+  }
+
+  // A new push clears the queued wake with its head commit, and startTurn deduplicates
+  // by operation key, so polling until the turn finishes can only deliver it once. A wake
+  // queued on a loop that went clean still delivers; only a closed pull request drops it.
+  private async deliverWhenIdle(repository: string, prNumber: number): Promise<void> {
+    const watcher = `${repository.toLowerCase()}#${prNumber}`
+    if (this.watchers.has(watcher)) {
+      // A restart request (e.g. a reopen racing a stale closed lookup) must survive the
+      // active watcher's exit: record it so the release below rechecks the row.
+      this.pendingWatcherRechecks.add(watcher)
+      return
+    }
+    this.watchers.add(watcher)
+    try {
+      await this.watchPendingWake(repository, prNumber)
+    } finally {
+      this.watchers.delete(watcher)
+      if (this.pendingWatcherRechecks.delete(watcher)) {
+        const row = await this.store.getSessionPullRequest(repository, prNumber)
+        if (row?.pendingPrompt && row.pendingOperationKey && row.status !== "closed") {
+          void this.deliverWhenIdle(repository, prNumber).catch(() => {})
+        }
+      }
+    }
+  }
+
+  private async watchPendingWake(repository: string, prNumber: number): Promise<void> {
+    const delays = this.options.retryDelaysMs ?? RETRY_DELAYS_MS
+    let failures = 0
+    for (;;) {
+      await sleep(this.options.idlePollMs ?? IDLE_POLL_MS, undefined, { ref: false })
+      const row = await this.store.getSessionPullRequest(repository, prNumber)
+      if (!row?.pendingPrompt || !row.pendingOperationKey || row.status === "closed") return
+      const session = await this.store.getSession(row.sessionId)
+      if (!session) return
+      if (await this.store.hasUnfinishedRun(row.sessionId)) continue
+      try {
+        const details = await this.withRetries(() =>
+          this.github.sessionPullRequestDetails(session.userId, row.repository, row.prNumber))
+        // A lookup that came back refills the transient budget, so isolated flakes
+        // spread across a long conflict park never add up to an abandoned wake.
+        failures = 0
+        // A reopen can land while this lookup is in flight; the `pull_request: closed`
+        // webhook owns the closed status and pending cleanup, so only stop watching.
+        if (details.state === "closed") return
+        if (details.headSha && details.headSha !== row.headSha) {
+          // GitHub already has a newer commit; never deliver a wake for an older one.
+          await this.store.clearPendingPullRequestWake(repository, prNumber, row.pendingOperationKey)
+          return
+        }
+        // A base-branch change can clear a conflict without a push to this branch, so a
+        // conflicted pull request parks the queued wake and keeps checking. Unknown
+        // mergeability means GitHub is still computing it; wait for a confirmed answer.
+        if (details.mergeable !== true || details.mergeableState === "dirty" || details.mergeableState === "unknown") {
+          await sleep(this.options.conflictPollMs ?? CONFLICT_POLL_MS, undefined, { ref: false })
+          continue
+        }
+        // The checks take time; deliver only the exact wake read above.
+        const current = await this.store.getSessionPullRequest(repository, prNumber)
+        if (!current || current.status === "closed") return
+        if (current.headSha !== row.headSha || current.pendingOperationKey !== row.pendingOperationKey) continue
+        await this.sessions.startTurn({
+          sessionId: session.id, userId: session.userId, teamId: session.teamId,
+          prompt: row.pendingPrompt, operationKey: row.pendingOperationKey,
+        })
+      } catch (error) {
+        if ((error as { statusCode?: number }).statusCode === 409) {
+          // The session is merely busy again, not failing; keep the budget full.
+          failures = 0
+          continue
+        }
+        // Bounded backoff for transient failures; the row survives for a later resume.
+        if (failures >= delays.length) return
+        await sleep(delays[failures++], undefined, { ref: false })
+        continue
+      }
+      await this.store.clearPendingPullRequestWake(repository, prNumber, row.pendingOperationKey)
+      return
+    }
+  }
+}

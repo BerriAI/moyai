@@ -151,6 +151,8 @@ hooks:
   slackSigningSecretExistingSecret: ""
   # Existing Secret with key MOYAI_WEBHOOK_SECRET
   webhookSecretExistingSecret: ""
+  # Existing Secret with key GITHUB_WEBHOOK_SECRET, for GitHub App webhooks on /hooks/github
+  githubWebhookSecretExistingSecret: ""
 
 # Customer-owned object storage for workspace bundles & checkpoints
 storage:

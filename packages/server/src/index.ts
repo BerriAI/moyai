@@ -42,7 +42,7 @@ import { registerSlackFiles } from "./slack/files.js"
 import { registerSlackTools } from "./slack/tools.js"
 import { SlackWorkspace } from "./slack/workspace.js"
 import { GitHubAccess } from "./github.js"
-import { registerGitHubRoutes } from "./routes/github.js"
+import { registerGitHubHook, registerGitHubRoutes } from "./routes/github.js"
 import { registerStaticWeb } from "./static-web.js"
 import {
   applicationOrigin, createAuthenticator, registerProxyApiAuthentication, registerProxyOriginProtection, usesDirectory, validateDeploymentAuth,
@@ -222,6 +222,11 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     app.addHook("onClose", async () => slack.close())
   }
   registerGitHubRoutes(app, config, github)
+  registerGitHubHook(app, config, store, orchestrator.pullRequestReviews)
+  // PR wakes queued behind busy sessions survive restarts; re-arm their delivery watchers.
+  app.addHook("onReady", async () => {
+    void orchestrator.pullRequestReviews.resumePendingWakes().catch(() => {})
+  })
 
   // Internal checkpoint blob relay for remote sandbox Pods. Direct S3 needs no relay.
   const secret = checkpointSecret(config)
