@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { createReadStream } from "node:fs"
+import { createReadStream, realpathSync } from "node:fs"
 import { realpath, stat } from "node:fs/promises"
 import { isAbsolute, relative, resolve, sep } from "node:path"
 import { Readable } from "node:stream"
@@ -129,9 +129,23 @@ async function main() {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+export function checkpointMigrationErrorMessage(error: unknown) {
+  if (!(error instanceof Error)) return "Checkpoint migration failed"
+  return error.cause instanceof Error ? `${error.message}: ${error.cause.message}` : error.message
+}
+
+function isMain(entry: string | undefined) {
+  if (!entry) return false
+  try {
+    return import.meta.url === pathToFileURL(realpathSync(entry)).href
+  } catch {
+    return false
+  }
+}
+
+if (isMain(process.argv[1])) {
   main().catch(error => {
-    console.error(error instanceof Error ? error.message : "Checkpoint migration failed")
+    console.error(checkpointMigrationErrorMessage(error))
     process.exitCode = 1
   })
 }

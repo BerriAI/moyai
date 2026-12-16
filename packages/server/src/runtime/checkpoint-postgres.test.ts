@@ -1,17 +1,19 @@
 import { describe, it, type TestContext } from "node:test"
 import assert from "node:assert/strict"
+import { spawnSync } from "node:child_process"
 import { randomBytes, randomUUID } from "node:crypto"
 import { request } from "node:http"
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { Readable } from "node:stream"
+import { fileURLToPath } from "node:url"
 import pg from "pg"
 import { loadConfig } from "../config.js"
 import { createServer } from "../index.js"
 import { CheckpointArchiveGone, PostgresStore } from "../db/store.js"
 import { checkpointBackend, createCheckpointStorage } from "./storage.js"
-import { migrateLocalCheckpoints } from "./checkpoint-migrate-local.js"
+import { checkpointMigrationErrorMessage, migrateLocalCheckpoints } from "./checkpoint-migrate-local.js"
 import { PostgresCheckpointStore, validCheckpointKey, CHECKPOINT_TRANSFER_TIMEOUT_MS } from "./checkpoint-postgres.js"
 import { CHECKPOINT_URL_TTL_MS } from "./checkpoint-auth.js"
 import {
@@ -73,6 +75,28 @@ describe("checkpoint backend selection", () => {
   it("accepts only relative checkpoint keys made of safe segments", () => {
     assert.equal(validCheckpointKey("checkpoints/9b2c/epoch-2-1765.tar.gz"), true)
     for (const key of ["", "/abs", "../x", "a/../b", "a//b", "a/./b", "a/b/", "a b", "a\\b", "x".repeat(256)]) assert.equal(validCheckpointKey(key), false, key)
+  })
+})
+
+describe("checkpoint migration CLI", () => {
+  it("prints both the checkpoint migration error and its underlying reason", () => {
+    const message = "Checkpoint migration failed for checkpoints/session/epoch-1.tar.gz"
+    const reason = "Destination archive differs from the source"
+    assert.equal(checkpointMigrationErrorMessage(new Error(message, { cause: new Error(reason) })), `${message}: ${reason}`)
+    assert.equal(checkpointMigrationErrorMessage(new Error(message)), message)
+  })
+
+  it("runs through a symlinked entry point", async t => {
+    const directory = await mkdtemp(join(tmpdir(), "moyai-checkpoint-cli-"))
+    t.after(() => rm(directory, { recursive: true, force: true }))
+    const entry = join(directory, "checkpoint-migrate-local.ts")
+    await symlink(fileURLToPath(new URL("./checkpoint-migrate-local.ts", import.meta.url)), entry)
+    const result = spawnSync(process.execPath, ["--import", "tsx", entry], {
+      encoding: "utf8", env: { ...process.env, DATABASE_URL: "" },
+    })
+    assert.ifError(result.error)
+    assert.equal(result.status, 1)
+    assert.match(result.stderr, /Usage: DATABASE_URL=/)
   })
 })
 
