@@ -332,18 +332,23 @@ export class GitHubAccess {
         identity: token && requireContents ? await this.linkedGitIdentity(token) : undefined }
     }
     if (app && this.appConfigured) {
+      const speculativeBot = requireContents ? this.botGitIdentity(app) : undefined
       const installation = await this.findInstallation()
       if (installation && !installation.suspended_at) {
         if (requireContents && !hasContentsAccess(installation)) {
           throw new GitHubAccessError("The GitHub App needs repository Contents permission. Ask your organization administrator to approve code access.")
         }
         const token = await this.createInstallationToken(app, installation.id)
-        return { token, scopeLabel: this.organization, repositories: await this.repositoriesForToken(token, "/installation/repositories", this.organization!),
-          identity: requireContents ? await this.botGitIdentity(app, token) : undefined }
+        const repositories = await this.repositoriesForToken(token, "/installation/repositories", this.organization!)
+        const identity = requireContents
+          ? ((await speculativeBot) ?? await this.botGitIdentity(app, token))
+          : undefined
+        return { token, scopeLabel: this.organization, repositories, identity }
       }
       return { token: "", scopeLabel: this.organization, repositories: [] }
     }
     if (!settings || !app) return { token: "", scopeLabel: null, repositories: [] }
+    const speculativeBot = requireContents && settings.installations.length > 0 ? this.botGitIdentity(app) : undefined
     const grants = await Promise.all(settings.installations.map(async item => {
       const installation = await this.refreshInstallation(app, item)
       if (!installation || installation.suspended_at) return null
@@ -367,7 +372,7 @@ export class GitHubAccess {
       token: "", scoped,
       scopeLabel: [...new Set(active.map(grant => grant.organization))].join(", ") || null,
       repositories: active.flatMap(grant => grant.repositories),
-      identity: scoped.size ? await this.botGitIdentity(app, active[0]!.token) : undefined,
+      identity: scoped.size ? ((await speculativeBot) ?? await this.botGitIdentity(app, active[0]!.token)) : undefined,
     }
   }
 
@@ -385,8 +390,10 @@ export class GitHubAccess {
     }
   }
 
-  /** The commit identity for an app grant: the app's bot user, whose id differs from the App id and the installation id. Best-effort. */
-  private async botGitIdentity(app: AppKey, token: string): Promise<GitIdentity | undefined> {
+  /** The commit identity for an app grant: the app's bot user, whose id differs from the App id and the installation id.
+   *  Called without a token for a speculative unauthenticated lookup; called with a token for the authenticated fallback.
+   *  Both paths share the same validation and per-app cache. Best-effort. */
+  private async botGitIdentity(app: AppKey, token?: string): Promise<GitIdentity | undefined> {
     const key = `${app.id}:${app.slug}`
     const cached = this.botIdentities.get(key)
     if (cached) return cached
@@ -493,14 +500,14 @@ export class GitHubAccess {
     }
   }
 
-  private async request(path: string, token: string, method = "GET", body = "{}", authScheme = "Bearer"): Promise<Response> {
+  private async request(path: string, token?: string, method = "GET", body = "{}", authScheme = "Bearer"): Promise<Response> {
     try {
       const response = await this.fetcher(`https://api.github.com${path}`, {
         method,
         redirect: "error",
         headers: {
           accept: "application/vnd.github+json",
-          authorization: `${authScheme} ${token}`,
+          ...(token !== undefined ? { authorization: `${authScheme} ${token}` } : {}),
           "x-github-api-version": "2026-03-10",
           "user-agent": "Moyai",
           ...(method === "POST" ? { "content-type": "application/json" } : {}),
