@@ -198,6 +198,7 @@ export interface AllocatedSandbox extends RunnerEndpoint {
   sandboxId: string
   fromWarmPool: boolean
   profile: RuntimeProfile
+  leaseRenewed?: boolean
 }
 
 export interface PoolStatus {
@@ -480,7 +481,7 @@ export class OpenSandboxProvider implements SandboxProvider {
   }
 
   private async prewarmRunner({ endpoint, headers }: RunnerEndpoint): Promise<void> {
-    const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(5000)])
+    const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(20_000)])
     await withSpan("moyai.sandbox.acp_prewarm", {}, async span => {
       try {
         const response = await fetch(`${endpoint}/acp/prewarm`, {
@@ -563,7 +564,9 @@ export class OpenSandboxProvider implements SandboxProvider {
                 moyaiMetrics.warmPoolHits.add(1, metric)
                 span.setAttribute("moyai.sandbox.id", entry.sandboxId)
                 span.setAttribute("moyai.sandbox.from_warm_pool", true)
-                return { ...runner, sandboxId: entry.sandboxId, fromWarmPool: true, profile: blueprint.runtimeProfile }
+                return {
+                  ...runner, sandboxId: entry.sandboxId, fromWarmPool: true, profile: blueprint.runtimeProfile, leaseRenewed: true,
+                }
               } catch {
                 reason = "unhealthy_idle"
                 void this.manager.killSandbox(entry.sandboxId, AbortSignal.timeout(5000)).catch(() => {})

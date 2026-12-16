@@ -37,6 +37,7 @@ export class SlackSteering {
     private readonly messages: WorkspaceMessages,
     private readonly threads: SlackThreadEvents,
     private readonly client: (installation: string) => Promise<WebClient>,
+    private readonly sessionCommand?: (request: SlackRequest, sender: SenderProfile) => Promise<string>,
   ) {}
 
   private async read(id: string) {
@@ -85,7 +86,7 @@ export class SlackSteering {
 
   private async change(request: SlackRequest, workspaceId: string, sender: SenderProfile, current?: Admission["current"]) {
     const { installation, channel, threadTs, ts, command } = request
-    if (!threadTs || !command) return
+    if (!threadTs || !command || (command.action !== "allow" && command.action !== "revoke")) return
     const { target, action } = command
     if (target === sender.senderId) return "You already own this session."
     if (sender.allowOrganization) return "Anyone in your organization can steer. Switch to Only me in Slack settings to limit access."
@@ -115,14 +116,20 @@ export class SlackSteering {
   }
 
   async route(request: SlackRequest, workspaceId: string, sender: SenderProfile, current?: Admission["current"]): Promise<ConversationRoute | string | undefined> {
-    const thread = await this.thread(request, sender)
     const { installation, isMention, command, threadTs, ts, channel } = request
+    if (command?.action === "help") return this.sessionCommand?.(request, sender)
+    const steers = command?.action === "allow" || command?.action === "revoke"
+    const thread = await this.thread(request, sender)
     if (!thread || !threadTs) return command ? "Start a session in this thread first." : undefined
     if (isOwner(thread.owner, sender)) {
-      if (command) return this.change(request, workspaceId, sender, current)
+      if (steers) return this.change(request, workspaceId, sender, current)
+      if (command) return this.sessionCommand?.(request, sender)
       return { owner: sender }
     }
-    if (command) return "Only the session owner can change who can steer."
+    if (command) {
+      return steers ? "Only the session owner can change who can steer."
+        : "Only the session owner can change the agent or model."
+    }
     const owner = await this.messages.profile(installation, thread.owner.senderId)
     if (!owner || !isOwner(thread.owner, owner)) return isMention ? "The owner needs to reconnect this session." : undefined
     const permissionId = permission(thread, owner, sender, ts)
