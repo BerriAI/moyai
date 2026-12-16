@@ -16,7 +16,9 @@ import {
   type Run,
   type Session,
   type OpenSessionPullRequest,
+  SESSION_GIT_PATCH_LIMITS,
   SESSION_GIT_TIMEOUTS,
+  SessionGitFilePatch,
   SessionGitStatus,
   type SessionEvent,
   type SessionEventKind,
@@ -1189,6 +1191,20 @@ export class SessionOrchestrator {
     return { ...parsed.data, repositories }
   }
 
+  async gitFilePatch(session: Session, path: string, file: string): Promise<Buffer> {
+    if (!session.sandboxId || !session.sandboxEndpoint || !["idle", "failed"].includes(session.status)) {
+      throw new GitHubAccessError("The session workspace is not ready. Try again shortly.", 409)
+    }
+    const query = new URLSearchParams({ sessionId: session.id, writerEpoch: String(session.writerEpoch), path, file })
+    const body = await this.gitRequest(session, `/git/patch?${query}`)
+    const parsed = SessionGitFilePatch.safeParse(body)
+    const patch = parsed.success ? Buffer.from(parsed.data.patch, "base64") : null
+    if (!patch?.length || patch.length > SESSION_GIT_PATCH_LIMITS.maxBytes) {
+      throw new GitHubAccessError("The session workspace returned an invalid file patch.")
+    }
+    return patch
+  }
+
   async openPullRequest(session: Session, input: OpenSessionPullRequest) {
     const { repositories } = await this.gitStatus(session, input.path)
     const repo = repositories.find(item => item.path === input.path)
@@ -1206,6 +1222,35 @@ export class SessionOrchestrator {
         body: JSON.stringify({
           sessionId: session.id, writerEpoch: session.writerEpoch, path: input.path,
           repository: input.repository, branch: input.branch, commit: input.commit, token,
+        }),
+      })
+    })
+  }
+
+  /**
+   * Agent-initiated PR path: called from the open_pull_request MCP tool during an active run.
+   * Does not require idle/failed session status — the agent IS the running turn.
+   * Fences: sandbox and writer epoch must match the run's binding; session must have an active sandbox.
+   */
+  async openPullRequestFromRun(run: Run, input: OpenSessionPullRequest): Promise<{ url: string }> {
+    const session = await this.store.getSession(run.sessionId)
+    if (!session || !session.sandboxId || !session.sandboxEndpoint) {
+      throw new GitHubAccessError("Session workspace is not active.", 409)
+    }
+    if (!run.sandboxId || run.sandboxId !== session.sandboxId || run.writerEpoch !== session.writerEpoch) {
+      throw new GitHubAccessError("Session workspace has changed. Commit on the current branch and try again.", 409)
+    }
+    return this.github.openSessionPullRequest(session.userId, { ...input, updateExisting: true }, async token => {
+      const current = await this.store.getSession(session.id)
+      if (!current || current.sandboxId !== session.sandboxId || current.writerEpoch !== session.writerEpoch) {
+        throw new GitHubAccessError("Session workspace changed before push. Try again.", 409)
+      }
+      await this.gitRequest(session, "/git/push", {
+        method: "POST",
+        body: JSON.stringify({
+          sessionId: session.id, writerEpoch: session.writerEpoch, path: input.path,
+          repository: input.repository, branch: input.branch, commit: input.commit, token,
+          runId: run.id,
         }),
       })
     })
@@ -1410,9 +1455,12 @@ export class SessionOrchestrator {
     const botId = session.isBotChat || session.taskKey ? session.botId : null
     const bot = botId ? await this.store.getBot(botId) : null
     if (botId && !bot?.enabled) throw new Error("Bot is unavailable")
-    const delegation = session.isBotChat && bot?.maxChildSessions && !run.operationKey.startsWith(taskFollowupPrefix)
-      ? delegationAccess(this.config, run.id) : undefined
-    if (delegation) secrets.push(delegation.token)
+    // Always provide delegation so the open_pull_request tool is available to all coding sessions.
+    // The endpoint still gates delegate_task behind the bot-chat check.
+    const delegation = delegationAccess(this.config, run.id)
+    secrets.push(delegation.token)
+    const delegationPayload = !run.operationKey.startsWith(taskFollowupPrefix)
+      && ((session.isBotChat && bot?.maxChildSessions) || repositories.promptPrefix) ? delegation : undefined
     const hindsight = botId ? this.config.hindsightMcp?.[session.userId]?.[botId] : undefined
     if (hindsight) secrets.push(hindsight.token)
     const testServices = this.testServiceEnv(blueprint.id, bot, session.userId)
@@ -1422,7 +1470,7 @@ export class SessionOrchestrator {
     const body = JSON.stringify({
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
       workspacePreparation,
-      delegation, hindsight,
+      delegation: delegationPayload, hindsight,
       computerKey: allowTools && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
       workspaceInstructions,
       prompt: [repositories.promptPrefix, bot?.systemPrompt, connectorHint, handoff.prompt].filter(Boolean).join("\n\n"),

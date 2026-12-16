@@ -25,6 +25,9 @@ const selection = z.object({
 export const OpenSessionPullRequest = selection.extend({
   baseBranch: z.string().trim().min(1).optional(),
   updateExisting: z.boolean().optional(),
+  // When true, also PATCH the existing open PR's title and body. Must be explicitly set;
+  // ordinary agent retries that only push commits must omit this.
+  updateDescription: z.boolean().optional(),
   draft: z.boolean().optional(),
   title: z.string().trim().min(1).max(256),
   body: z.string().max(65_536),
@@ -33,6 +36,8 @@ export type OpenSessionPullRequest = z.infer<typeof OpenSessionPullRequest>
 
 export const SessionGitRepository = selection.pick({ path: true, repository: true }).extend({
   branch: z.string().nullable(),
+  // Advisory hint from the agent-writable workspace catalog; the server re-checks the default branch before opening a pull request.
+  defaultBranch: z.string().min(1).max(255).optional(),
   dirty: z.boolean(),
   ahead: z.number().int().nonnegative().nullable(),
   upstream: z.string().nullable(),
@@ -48,4 +53,16 @@ export const SessionGitStatus = z.object({
 export type SessionGitStatus = z.infer<typeof SessionGitStatus>
 
 export const SessionGitBinding = z.object({ sessionId: z.string().min(1), writerEpoch: z.number().int().positive() })
-export const RunnerGitPush = SessionGitBinding.merge(selection).extend({ token: z.string().min(1) })
+export const RunnerGitPush = SessionGitBinding.merge(selection).extend({
+  token: z.string().min(1),
+  // When present, the push comes from an active run via the open_pull_request MCP tool.
+  // The runner allows it without canRelease; absent means the browser/idle path (requires canRelease).
+  runId: z.string().optional(),
+})
+
+/** Full file patches stay well above the 8 KiB transcript previews but bounded in memory. */
+export const SESSION_GIT_PATCH_LIMITS = { maxBytes: 1024 * 1024 }
+export const SessionGitFilePatch = z.object({
+  patch: z.string().max(Math.ceil(SESSION_GIT_PATCH_LIMITS.maxBytes / 3) * 4 + 4).regex(/^[A-Za-z0-9+/]+={0,2}$/),
+})
+export type SessionGitFilePatch = z.infer<typeof SessionGitFilePatch>

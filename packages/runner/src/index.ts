@@ -20,6 +20,7 @@ import {
   workspacePreparationPayload,
   SessionGitBinding,
   type RunnerStreamEvent,
+  type RunnerTurnRequest,
 } from "@moyai/shared"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
 import { TurnStream } from "./turn-stream.js"
@@ -29,12 +30,12 @@ import { slackServer } from "./slack.js"
 import { registerSkills } from "./skills.js"
 import { registerImages } from "./images.js"
 import { registerComputer } from "./computer/routes.js"
-import { prepareInputs } from "./attachments.js"
+import { prepareInputs, type ReadCapture } from "./attachments.js"
 import { registerSlackFiles, slackInputs } from "./slack-files.js"
 import { prepareWorkspace, workspacePreparationState } from "./workspace-preparation.js"
 import { AcpBridge } from "./acp-bridge.js"
 import { scopedGitHubTokens } from "./github-credentials.js"
-import { GitPushError, pushWorkspaceBranch, workspaceRepositories } from "./session-git.js"
+import { GitPatchError, GitPushError, pushWorkspaceBranch, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
 import {
   initRunnerTelemetry,
   redactRunnerError,
@@ -46,6 +47,7 @@ import {
 } from "./telemetry.js"
 import {
   CheckpointObjectMissing,
+  clearWorkspace,
   createWorkspaceBundle,
   downloadBundle,
   extractWorkspaceBundle,
@@ -55,6 +57,15 @@ import {
 
 export { initRunnerTelemetry, shutdownRunnerTelemetry } from "./telemetry.js"
 
+export interface ComputerHandle {
+  readonly busy: boolean
+  readonly hasHumanControl: boolean
+  readCapture: ReadCapture
+  reset(): Promise<void>
+  begin(req: RunnerTurnRequest, signal: AbortSignal): { url: string; token: string } | undefined
+  end(): Promise<void>
+}
+
 export interface RunnerOptions {
   workspaceDir?: string
   port?: number
@@ -62,7 +73,11 @@ export interface RunnerOptions {
   computer?: boolean
   bindPublicKey?: string
   allowedCheckpointOrigins?: string[]
+  /** Test seam: replaces fs.rm for restore workspace cleanup. */
+  removeWorkspaceEntry?: typeof rm
   preparationTimeoutMs?: number
+  /** @internal For testing only — overrides the internal computer with a stub. */
+  _computer?: ComputerHandle
 }
 
 const SECRET_ENV_KEY_RE = /(?:TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL|AUTH|DATABASE_URL|DB_URL)/i
@@ -136,7 +151,9 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const bridge = new AcpBridge()
   const skills = registerSkills(app)
   const images = registerImages(app, workspaceDir)
-  const computer = (options.computer ?? process.env.MOYAI_COMPUTER_ENABLED === "true") ? registerComputer(app) : undefined
+  const computer = options._computer !== undefined
+    ? options._computer
+    : (options.computer ?? process.env.MOYAI_COMPUTER_ENABLED === "true") ? registerComputer(app) : undefined
   const attachments = registerSlackFiles(app, workspaceDir, computer?.readCapture)
   let turn: TurnStream | undefined
   let steering: TurnSteering | undefined
@@ -228,12 +245,47 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     return status
   })
 
+  app.get("/git/patch", async (request, reply) => {
+    const query = request.query as { sessionId?: string; writerEpoch?: string; path?: unknown; file?: unknown }
+    const parsed = SessionGitBinding.safeParse({ ...query, writerEpoch: Number(query.writerEpoch) })
+    if (!parsed.success) return reply.status(400).send({ error: "Invalid workspace binding." })
+    if (typeof query.path !== "string" || typeof query.file !== "string") {
+      return reply.status(400).send({ error: "Invalid file selection." })
+    }
+    const { sessionId, writerEpoch } = parsed.data
+    if (!ownsGitWorkspace(sessionId, writerEpoch)) throw new StaleWriterError("The workspace changed. Try again.")
+    let patch: Buffer
+    try {
+      patch = await workspaceFilePatch(resolve(workspaceDir), query.path, query.file)
+    } catch (error) {
+      if (error instanceof GitPatchError) return reply.status(error.statusCode).send({ error: error.message })
+      throw error
+    }
+    if (!ownsGitWorkspace(sessionId, writerEpoch)) throw new StaleWriterError("The workspace changed. Try again.")
+    return { patch: patch.toString("base64") }
+  })
+
   app.post("/git/push", async (request, reply) => {
     const parsed = RunnerGitPush.safeParse(request.body)
     if (!parsed.success) return reply.status(400).send({ error: "Invalid branch push request." })
-    if (!ownsGitWorkspace(parsed.data.sessionId, parsed.data.writerEpoch) ||
-        !activity.getActivity().canRelease || computer?.busy) {
-      throw new StaleWriterError("Wait for the session to finish working before opening a pull request.")
+    if (pushing) throw new StaleWriterError("A branch push is already in progress.")
+    const { sessionId, writerEpoch, runId } = parsed.data
+    if (runId !== undefined) {
+      // Same-active-run path: the agent's MCP tool calls this during its own turn.
+      // canRelease is false because the calling turn is running — that is expected.
+      if (!activity.isRunActive(runId) || !ownsGitWorkspace(sessionId, writerEpoch)) {
+        throw new StaleWriterError("This run is no longer active or the workspace has changed.")
+      }
+      // Passive viewers and recordings don't conflict with git; block only when a
+      // human has taken control or a handoff is pending (workspace may be modified).
+      if (computer?.hasHumanControl) {
+        throw new StaleWriterError("A person is using the desktop. Wait for them to finish and try again.")
+      }
+    } else {
+      // Browser/idle path: requires the workspace to be fully idle.
+      if (!ownsGitWorkspace(sessionId, writerEpoch) || !activity.getActivity().canRelease || computer?.busy) {
+        throw new StaleWriterError("Wait for the session to finish working before opening a pull request.")
+      }
     }
     pushing = true
     const operation = "git-push"
@@ -503,10 +555,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
                     restorePending = true
                     await writeFile(restoreMarker, "1", "utf8")
                   }
-                  const entries = await readdir(workspaceDir)
-                  await Promise.all(
-                    entries.map((entry) => rm(join(workspaceDir, entry), { recursive: true, force: true })),
-                  )
+                  await clearWorkspace(workspaceDir, options.removeWorkspaceEntry)
                   await extract?.()
                   await rm(restoreMarker, { force: true })
                   restorePending = false

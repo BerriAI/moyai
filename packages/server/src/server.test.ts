@@ -308,6 +308,82 @@ it("distinguishes a workspace finishing a turn from an available workspace with 
   assert.deepEqual(empty.json(), { repositories: [], truncated: false })
 })
 
+it("passes the workspace catalog default branch through the session Git status", async t => {
+  const repo = {
+    path: "repositories/example/project", repository: "example/project", branch: "develop", defaultBranch: "develop",
+    dirty: false, ahead: 0, upstream: "origin/develop",
+    lastCommit: { id: "a".repeat(40), subject: "Update docs", body: "" },
+  }
+  const runner = createHttpServer((_req, res) => {
+    res.writeHead(200, { "content-type": "application/json" })
+    res.end(JSON.stringify({ repositories: [repo], truncated: false }))
+  })
+  await new Promise<void>(resolve => runner.listen(0, "127.0.0.1", resolve))
+  t.after(() => new Promise<void>(resolve => runner.close(() => resolve())))
+  const address = runner.address()
+  assert.ok(address && typeof address !== "string")
+  const endpoint = `http://127.0.0.1:${address.port}`
+  const server = await createServer({
+    config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SANDBOX_ENDPOINTS: endpoint }),
+  })
+  t.after(() => server.close())
+  const session = await server.orchestrator.createSession({ userId: "user-dev", harnessId: "codex" })
+  await server.store.updateSession(session.id, { sandboxId: "workspace", sandboxEndpoint: endpoint, status: "idle" })
+  const response = await server.app.inject({ url: `/api/sessions/${session.id}/git` })
+  assert.equal(response.statusCode, 200, response.body)
+  assert.deepEqual(response.json(), { repositories: [repo], truncated: false })
+})
+
+it("downloads a session file patch as an attachment for its owner and keeps the runner's size error explicit", async t => {
+  const patch = Buffer.from(`diff --git a/src/notes.txt b/src/notes.txt\n${"+x\n".repeat(4000)}`)
+  assert.ok(patch.byteLength > 8192, `expected a patch above the preview size, got ${patch.byteLength} bytes`)
+  const requests: string[] = []
+  const runner = createHttpServer((req, res) => {
+    requests.push(req.url ?? "")
+    const url = new URL(req.url ?? "/", "http://127.0.0.1")
+    res.setHeader("content-type", "application/json")
+    if (url.pathname !== "/git/patch") return void res.end(JSON.stringify({ repositories: [], truncated: false }))
+    if (url.searchParams.get("file") === "big.txt") {
+      res.statusCode = 413
+      return void res.end(JSON.stringify({ error: "This file's patch is larger than 1 MiB. Commit and push the branch to review it on GitHub." }))
+    }
+    res.end(JSON.stringify({ patch: patch.toString("base64") }))
+  })
+  await new Promise<void>(resolve => runner.listen(0, "127.0.0.1", resolve))
+  t.after(() => new Promise<void>(resolve => runner.close(() => resolve())))
+  const address = runner.address()
+  assert.ok(address && typeof address !== "string")
+  const endpoint = `http://127.0.0.1:${address.port}`
+  const server = await createServer({
+    config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SANDBOX_ENDPOINTS: endpoint }),
+  })
+  t.after(() => server.close())
+
+  // The dev-mode caller is user-dev; a session owned by someone else stays hidden.
+  const foreign = await server.orchestrator.createSession({ userId: "user-other", harnessId: "codex" })
+  await server.store.updateSession(foreign.id, { sandboxId: "workspace", sandboxEndpoint: endpoint, status: "idle", writerEpoch: 7 })
+  const denied = await server.app.inject({ url: `/api/sessions/${foreign.id}/git/patch?path=.&file=src/notes.txt` })
+  assert.equal(denied.statusCode, 404, denied.body)
+  assert.deepEqual(requests, [])
+
+  const session = await server.orchestrator.createSession({ userId: "user-dev", harnessId: "codex" })
+  await server.store.updateSession(session.id, { sandboxId: "workspace", sandboxEndpoint: endpoint, status: "idle", writerEpoch: 3 })
+  const download = await server.app.inject({ url: `/api/sessions/${session.id}/git/patch?path=.&file=src/notes.txt` })
+  assert.equal(download.statusCode, 200, download.body)
+  assert.equal(download.headers["content-disposition"], 'attachment; filename="notes.txt.patch"')
+  assert.equal(download.headers["x-content-type-options"], "nosniff")
+  assert.ok(!String(download.headers["content-type"]).includes("html"), String(download.headers["content-type"]))
+  assert.deepEqual(download.rawPayload, patch)
+  assert.deepEqual(requests, [`/git/patch?${new URLSearchParams({ sessionId: session.id, writerEpoch: "3", path: ".", file: "src/notes.txt" })}`])
+
+  const oversize = await server.app.inject({ url: `/api/sessions/${session.id}/git/patch?path=.&file=big.txt` })
+  assert.equal(oversize.statusCode, 413, oversize.body)
+  assert.match((oversize.json() as { error: string }).error, /1 MiB/)
+
+  const invalid = await server.app.inject({ url: `/api/sessions/${session.id}/git/patch?path=.` })
+  assert.equal(invalid.statusCode, 400, invalid.body)
+})
+
 async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise<void>, databaseUrl?: string, gatewayApiKey?: string) {
   const directory = await mkdtemp(join(tmpdir(), "moyai-switch-"))
   const { privateKey, publicKey } = runnerBindKeys()

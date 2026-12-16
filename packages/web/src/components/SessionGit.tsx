@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { ErrorNotice, errorMessage, Field, ManagementDialog } from "./ManagementUI"
 import { SearchSelect } from "./SearchSelect"
-import { currentPullRequest, draftPullRequestState, matchesPullRequest, pullRequestAction, pullRequestBase, updateGitStatus, upstreamSummary, type OpenedPullRequest } from "./sessionGitState"
+import { currentPullRequest, draftPullRequestState, matchesPullRequest, pullRequestAction, pullRequestBase, pullRequestBranchGuard, updateGitStatus, upstreamSummary, type OpenedPullRequest } from "./sessionGitState"
 
 export function SessionGit({ session, completedTurn, busy }: { session: Session; completedTurn?: string; busy: boolean }) {
   const { id, sandboxId, status, writerEpoch } = session
@@ -40,7 +40,8 @@ export function SessionGit({ session, completedTurn, busy }: { session: Session;
   const draftRepo = draftState?.repo
   const draftPR = draftState?.pullRequest
   const action = repo && pullRequestAction(repo, matchingPR)
-  const canOpen = ready && !busy && !failed && Boolean(repo?.branch && repo.lastCommit)
+  const branchGuard = repo && pullRequestBranchGuard(repo)
+  const canOpen = ready && !busy && !failed && !branchGuard && Boolean(repo?.branch && repo.lastCommit)
   const ahead = repo?.ahead == null ? "" : ` · ↑${repo.ahead}`
   const branch = repo?.branch ?? "Detached HEAD"
   const worktree = repo && `${repo.dirty ? "Dirty" : "Clean"} · ${repo.lastCommit?.id.slice(0, 7) ?? "No commits"}${ahead}`
@@ -71,10 +72,11 @@ export function SessionGit({ session, completedTurn, busy }: { session: Session;
         </Button>}
         {action && <Button variant="ghost" size="sm" disabled={!canOpen}
           title={!canOpen && ready && !busy ? failed ? "Refresh Git status before opening a pull request"
-            : "Check out a branch with at least one commit" : undefined}
+            : branchGuard ?? "Check out a branch with at least one commit" : undefined}
           onClick={() => setDraft(repo)}>
           <GitPullRequest size={15} />{action}
         </Button>}
+        {action && branchGuard && !failed && <span className="session-git-note" role="note">{branchGuard}</span>}
       </>
     )}
     {draft && <DraftPullRequest id={id} repo={draftRepo ?? draft} disabled={!ready || busy || failed || !draftRepo}
@@ -96,6 +98,7 @@ function DraftPullRequest({ id, repo, disabled, updating, initialBaseBranch, onC
 }) {
   const [baseBranch, setBaseBranch] = React.useState(initialBaseBranch ?? "")
   const base = pullRequestBase(updating, initialBaseBranch, baseBranch)
+  const branchGuard = pullRequestBranchGuard(repo, base)
   const [title, setTitle] = React.useState(repo.lastCommit?.subject || repo.branch || "")
   const [body, setBody] = React.useState(repo.lastCommit?.body || (repo.lastCommit ? `- ${repo.lastCommit.subject}` : ""))
   const [draft, setDraft] = React.useState(false)
@@ -104,7 +107,7 @@ function DraftPullRequest({ id, repo, disabled, updating, initialBaseBranch, onC
   const formId = React.useId()
   const submit = async (event: React.FormEvent) => {
     event.preventDefault()
-    if (saving || disabled || !repo.branch || !repo.lastCommit || !title.trim()) return
+    if (saving || disabled || branchGuard || !repo.branch || !repo.lastCommit || !title.trim()) return
     setSaving(true)
     setError("")
     try {
@@ -126,13 +129,14 @@ function DraftPullRequest({ id, repo, disabled, updating, initialBaseBranch, onC
       : `Push ${repo.branch} to ${repo.repository} and open a pull request.`}
     footer={<>
       <Button type="button" variant="ghost" disabled={saving} onClick={onClose}>Cancel</Button>
-      <Button type="submit" form={formId} disabled={disabled || saving || !title.trim()}>
+      <Button type="submit" form={formId} disabled={disabled || saving || Boolean(branchGuard) || !title.trim()}>
         {updating ? (saving ? "Updating…" : "Update PR") : (saving ? "Opening…" : "Open PR")}
       </Button>
     </>}>
     <form id={formId} className="grid gap-4" onSubmit={submit}>
       {repo.dirty && <p className="management-muted">Uncommitted changes will not be included.</p>}
       {updating && <p className="management-muted">Title, description, and the draft option are used only if a new pull request is opened.</p>}
+      {branchGuard && <p className="management-muted" role="note">{branchGuard}</p>}
       {error && <ErrorNotice>{error}</ErrorNotice>}
       <Field label="Base branch" hint={updating ? "The existing pull request keeps its base branch." : "Leave blank to use the repository’s default branch."}>
         <input value={updating ? base ?? "" : baseBranch} readOnly={updating} disabled={saving} onChange={event => setBaseBranch(event.target.value)} />

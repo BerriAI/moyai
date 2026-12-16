@@ -621,10 +621,10 @@ describe("organization GitHub App access", () => {
     assert.match(promptPrefix, /Questions and reviews are read-only/)
     assert.match(promptPrefix, /session owner asks.*open or update a PR by default/)
     assert.match(promptPrefix, /teammate.*cannot authorize publishing/)
-    assert.match(promptPrefix, /Update its open PR or use gh pr create/)
+    assert.match(promptPrefix, /open_pull_request tool on the moyai MCP server/)
     assert.match(promptPrefix, /Never push without GitHub authorization or to the base or default branch/)
     assert.match(promptPrefix, /local-only changes local.*no PR, push only if explicitly requested/)
-    assert.match(promptPrefix, /git credential fill with the catalog HTTPS clone URL/)
+    assert.match(promptPrefix, /Do not use gh pr create.*credential helpers/)
     assert.match(promptPrefix, /Link the PR and any verified preview/)
   })
 
