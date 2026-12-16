@@ -440,7 +440,7 @@ createInterface({ input: process.stdin }).on("line", line => {
     const src = join(root, "source")
     await mkdir(src)
     let now = 1_000
-    t.mock.method(Date, "now", () => {
+    t.mock.method(performance, "now", () => {
       const current = now
       now += 500
       return current
@@ -451,6 +451,20 @@ createInterface({ input: process.stdin }).on("line", line => {
         { code: 1, message: /file changed as we read it/ },
       ))
     assert.equal(attempts, 1)
+  })
+
+  it("still archives on the first attempt when the retry budget is exhausted", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-tar-expired-retry-budget-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    const restored = join(root, "restored")
+    await mkdir(src)
+    await writeFile(join(src, "example"), "checkpoint contents")
+    t.mock.method(performance, "now", () => 2_000)
+    const { attempts } = await withStubTar(t, changedWhileReadTar(0), () =>
+      createWorkspaceBundle(src, [], bundle => extractWorkspaceBundle(restored, bundle), 1_000))
+    assert.equal(attempts, 1)
+    assert.equal(await readFile(join(restored, "example"), "utf8"), "checkpoint contents")
   })
 
   // The three stderr lines of the original production failure (Tempo trace

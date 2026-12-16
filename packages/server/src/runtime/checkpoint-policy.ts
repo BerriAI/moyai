@@ -1,10 +1,7 @@
-import { CHECKPOINT_UPLOAD_MARGIN_MS } from "@moyai/shared"
 import type { CheckpointStorage } from "./storage.js"
 
-/** Runner request budget when the backend has no relay deadline of its own. */
+/** Runner request budget for bundling and uploading when the backend has no relay deadline of its own. */
 export const CHECKPOINT_RUNNER_BUDGET_MS = 90_000
-/** Leave time for upload and the response, in addition to any relay transfer allowance. */
-export const CHECKPOINT_ARCHIVE_BUDGET_MS = CHECKPOINT_RUNNER_BUDGET_MS - CHECKPOINT_UPLOAD_MARGIN_MS
 /** Slack past the request deadline before another worker may treat a "checkpointing" session as abandoned. */
 export const CHECKPOINT_RECOVERY_MARGIN_MS = 30_000
 

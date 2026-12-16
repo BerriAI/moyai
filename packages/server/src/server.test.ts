@@ -12,7 +12,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import { brotliCompressSync, brotliDecompressSync, gzipSync, gunzipSync } from "node:zlib"
 import pg from "pg"
 import { createRunnerApp } from "@moyai/runner"
-import type { RunnerTurnRequest } from "@moyai/shared"
+import { CHECKPOINT_UPLOAD_MARGIN_MS, type RunnerTurnRequest } from "@moyai/shared"
 import { Sandbox, SandboxApiException } from "@alibaba-group/opensandbox"
 import { loadConfig } from "./config.js"
 import { MemoryStore, PostgresStore } from "./db/store.js"
@@ -1844,21 +1844,29 @@ describe("@moyai/server end-to-end lifecycle", () => {
 
   it("reserves time for upload before the runner checkpoint request expires", async t => {
     const { server, createSource } = await harnessSwitchFixture(t)
-    const sourceId = await createSource("Start on Claude Code")
+    const sourceIds = [
+      await createSource("Start on Claude Code"),
+      await createSource("Another Claude Code session"),
+    ]
+    const orchestrator = server.orchestrator as unknown as { storage: CheckpointStorage }
+    const local = orchestrator.storage
+    const relay: CheckpointStorage = { ...local, checkpointTransferTimeoutMs: CHECKPOINT_TRANSFER_TIMEOUT_MS }
     const realFetch = globalThis.fetch
-    let archiveWindow: number | undefined
+    const archiveBudgets: unknown[] = []
     t.mock.method(globalThis, "fetch", (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
       if (String(input).endsWith("/checkpoint")) {
-        const { archiveDeadlineMs } = JSON.parse(String(init?.body)) as { archiveDeadlineMs: number }
-        archiveWindow = archiveDeadlineMs - Date.now()
+        const { archiveBudgetMs } = JSON.parse(String(init?.body)) as { archiveBudgetMs?: number }
+        archiveBudgets.push(archiveBudgetMs)
       }
       return realFetch(input, init)
     })
 
-    await server.orchestrator.checkpointAndRelease(sourceId)
+    await server.orchestrator.checkpointAndRelease(sourceIds[0]!)
+    orchestrator.storage = relay
+    await server.orchestrator.checkpointAndRelease(sourceIds[1]!)
 
-    assert.ok(archiveWindow !== undefined && archiveWindow > 0 && archiveWindow < checkpointRunnerBudgetMs({}),
-      "the archive deadline leaves part of the request window for upload")
+    assert.deepEqual(archiveBudgets, [local, relay].map(storage =>
+      checkpointRunnerBudgetMs(storage) - CHECKPOINT_UPLOAD_MARGIN_MS))
   })
 
   it("resumes only the checkpointed native session after an interrupted turn loses its sandbox", { skip: !process.env.MOYAI_TEST_DATABASE_URL }, async t => {
