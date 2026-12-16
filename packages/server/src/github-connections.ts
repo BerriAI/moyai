@@ -1,4 +1,4 @@
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto"
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
 import { z } from "zod"
 import type { AuthUser } from "./auth/auth.js"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "./config.js"
@@ -27,7 +27,7 @@ export type AppKey = { id: string; slug: string; pem: string }
 type OAuthClient = { id: string; secret: string }
 export type Install = { id: number; organization: string }
 type AppSettings = { app: GitHubApp; installations: Install[]; ownerId?: string }
-type Link = { clientId: string; login: string; token: string; expires?: number; refreshToken?: string; refreshExpires?: number }
+type Link = { clientId: string; login: string; linkId?: string; token: string; expires?: number; refreshToken?: string; refreshExpires?: number }
 
 const appKey = "workspace:github:app"
 const developmentSecret = randomBytes(32).toString("base64url")
@@ -229,7 +229,9 @@ export class GitHubConnections {
     }
     const profile = await this.request(`${api}/user`, OAuthUserSchema, { headers: { authorization: `Bearer ${response.access_token}` } })
     const key = linkKey(user.id)
-    await this.store.updateGatewayGrant(key, async () => this.box.seal(key, this.linkFrom(client.id, profile.login, response)))
+    await this.store.updateGatewayGrant(key, async () => this.box.seal(key, this.linkFrom({
+      clientId: client.id, login: profile.login, linkId: randomUUID(),
+    }, response)))
     return false
   }
 
@@ -258,7 +260,7 @@ export class GitHubConnections {
         return raw
       }
       try {
-        result = this.linkFrom(client.id, current.login, await this.exchange(client, {
+        result = this.linkFrom(current, await this.exchange(client, {
           grant_type: "refresh_token", refresh_token: current.refreshToken,
         }))
         return this.box.seal(key, result)
@@ -278,9 +280,9 @@ export class GitHubConnections {
     await this.store.updateGatewayGrant(linkKey(userId), async () => null)
   }
 
-  private linkFrom(clientId: string, login: string, response: z.infer<typeof OAuthTokenSchema>): Link {
+  private linkFrom({ clientId, login, linkId }: Pick<Link, "clientId" | "login" | "linkId">, response: z.infer<typeof OAuthTokenSchema>): Link {
     return {
-      clientId, login, token: response.access_token, refreshToken: response.refresh_token,
+      clientId, login, linkId, token: response.access_token, refreshToken: response.refresh_token,
       expires: response.expires_in ? this.now() + response.expires_in * 1000 : undefined,
       refreshExpires: response.refresh_token_expires_in ? this.now() + response.refresh_token_expires_in * 1000 : undefined,
     }
