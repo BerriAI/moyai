@@ -1164,6 +1164,9 @@ export class AcpBridge {
           }
           let streamingPrompt = false
           let firstTokenRecorded = false
+          let firstThoughtRecorded = false
+          let firstMessageRecorded = false
+          let firstTextRecorded = false
           let sessionId = entry.sessionId
           let cancelTimer: NodeJS.Timeout | undefined
           let promptContext: Context = context.active()
@@ -1244,6 +1247,14 @@ export class AcpBridge {
               if (!streamingPrompt || params?.sessionId !== sessionId || !params?.update) return
               resetPromptTimeout()
               const { update } = params
+              if (!firstThoughtRecorded && update.sessionUpdate === "agent_thought_chunk") {
+                firstThoughtRecorded = true
+                promptSpan?.addEvent("first_thought")
+              }
+              if (!firstMessageRecorded && update.sessionUpdate === "agent_message_chunk") {
+                firstMessageRecorded = true
+                promptSpan?.addEvent("first_message")
+              }
               if (update.sessionUpdate === "agent_thought_chunk" && update.content?.type === "text" && typeof update.content.text === "string") {
                 thoughtStream.output = appendBoundedText(thoughtStream, update.content.text, MAX_RAW_THOUGHT_BYTES)
                 if (!thoughtTimer && !thoughtEmitted.endsWith(TRUNCATED)) {
@@ -1270,6 +1281,10 @@ export class AcpBridge {
                 if (id && messageId && id !== messageId) finishSegment()
                 messageId = id ?? messageId
                 currentSegment += update.content.text
+                if (!firstTextRecorded && update.content.text) {
+                  firstTextRecorded = true
+                  promptSpan?.addEvent("first_text")
+                }
                 emit({ type: "delta", text: update.content.text })
                 return
               }
