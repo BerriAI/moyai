@@ -100,7 +100,7 @@ export interface SenderProfile {
 export interface ConversationRoute {
   owner: SenderProfile
   source?: Record<string, string>
-  configure?(session?: Session): Promise<string | undefined>
+  configure?(session?: Session): Promise<string | null | undefined>
   openingSettings?(defaultModel: string): Promise<Partial<Pick<Session, "harnessId" | "modelId">> | string | undefined>
   allowed?(): Promise<boolean>
   beforeSubmit?(runId: string): Promise<() => Promise<void>>
@@ -641,7 +641,7 @@ export class WorkspaceMessages {
           || await this.profileId(installation, owner.senderId) !== owner.linkId
           || await context.isCurrentInstallation?.() === false) return
         const response = await route.configure()
-        if (response !== undefined) return response
+        if (response !== undefined) return response ?? undefined
       }
       if ((context.followUpOnly || owner.senderId !== sender.id) && !existing) return
       if (!prompt) {
@@ -727,7 +727,7 @@ export class WorkspaceMessages {
               }, followUpLeaseMs / 3).unref()
               try {
                 const response = await configure(session)
-                if (response !== undefined) return response
+                if (response !== undefined) return response ?? undefined
                 configure = undefined
               } finally {
                 if (heartbeat) clearInterval(heartbeat)
