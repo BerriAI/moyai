@@ -138,3 +138,35 @@ test("falls back cleanly to global/us Bedrock models when no direct Anthropic mo
   assert.equal(sorted[0]?.id, "bedrock/global.anthropic.claude-opus-5")
   assert.equal(sorted[1]?.id, "bedrock/us.anthropic.claude-opus-5")
 })
+
+test("ranks LiteLLM auto routers above every direct model, by flag or by name", () => {
+  const models = [
+    { id: "anthropic/claude-fable-5", provider: "anthropic" },
+    { id: "smart-router", provider: "openai", isAutoRouter: true },
+    { id: "openai/gpt-6.2-sol", provider: "openai" },
+    { id: "auto_router/dev", provider: "openai" },
+  ]
+  const sorted = sortModels(models)
+  assert.deepEqual(sorted.slice(0, 2).map((m) => m.id).sort(), ["auto_router/dev", "smart-router"])
+  assert.equal(sorted[2]?.id, "anthropic/claude-fable-5")
+})
+
+test("uses an auto router for a harness switch only when no family model exists", () => {
+  const router = { id: "smart-router", provider: "openai", isAutoRouter: true }
+  const withClaude = sortModels([router, { id: "anthropic/claude-fable-5", provider: "anthropic" }])
+  assert.equal(modelForHarness(withClaude, "claude-code"), "anthropic/claude-fable-5")
+  assert.equal(modelForHarness(withClaude, "codex"), "smart-router")
+  assert.equal(modelForHarness([router], "claude-code"), "smart-router")
+  assert.equal(modelForHarness([router], "hermes"), undefined)
+})
+
+test("prefers direct family models over auto routers with family tokens in their aliases", () => {
+  const models = sortModels([
+    { id: "auto-router-gpt-5" },
+    { id: "claude-smart", isAutoRouter: true },
+    { id: "openai/gpt-5.5" },
+    { id: "anthropic/claude-sonnet" },
+  ])
+  assert.equal(modelForHarness(models, "codex"), "openai/gpt-5.5")
+  assert.equal(modelForHarness(models, "claude-code"), "anthropic/claude-sonnet")
+})

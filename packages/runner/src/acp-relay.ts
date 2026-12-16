@@ -2,10 +2,14 @@ import { randomBytes } from "node:crypto"
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http"
 import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
+import { applyModelPolicy, GATEWAY_REQUEST_BYTES, type ModelPolicy } from "@moyai/shared"
 import type { McpServer } from "@agentclientprotocol/sdk/unstable"
+import { Agent } from "undici"
+import { BACKGROUND_WAIT_TRANSPORT_TIMEOUT_MS } from "./background-wait.js"
 
 type HttpMcp = Extract<McpServer, { type: "http" }>
 type Endpoint = { url: string; headers: Record<string, string> }
+type Gateway = Endpoint & { codexCatalog?: boolean; modelMetadata?: { selected: string; nonChat: string[]; policy?: ModelPolicy } }
 type Route = {
   initialize?: string
   initialized?: string
@@ -13,13 +17,14 @@ type Route = {
 }
 type GatewayError = { status: number; message: string }
 type ActiveTurn = {
-  gateway?: Endpoint
+  gateway?: Gateway
   mcp: Map<string, Endpoint>
   sessions: Map<string, Promise<string | undefined>>
   abort: AbortController
   signal: AbortSignal
   traceHeaders: Record<string, string>
   onActivity?: () => void
+  discoveryOnly?: boolean
   lastGatewayError?: GatewayError
 }
 
@@ -35,6 +40,7 @@ async function* tapStream(
 
 const MAX_RELAY_ERROR_BYTES = 16 * 1024
 const MAX_RELAY_ERROR_CHARS = 300
+const waitDispatcher = new Agent({ headersTimeout: BACKGROUND_WAIT_TRANSPORT_TIMEOUT_MS })
 
 function extractErrorMessage(raw: string): string {
   const trimmed = raw.trim()
@@ -73,12 +79,12 @@ const forwardHeaders = [
 ] as const
 const responseHeaders = ["content-type", "retry-after", "allow"] as const
 
-async function mcpBody(request: IncomingMessage): Promise<string> {
+async function requestBody(request: IncomingMessage): Promise<string> {
   const chunks: Buffer[] = []
   let size = 0
   for await (const chunk of request) {
     size += chunk.length
-    if (size > 16 * 1024 * 1024) throw new Error("MCP request too large")
+    if (size > GATEWAY_REQUEST_BYTES) throw new Error("Relay request too large")
     chunks.push(chunk)
   }
   return Buffer.concat(chunks).toString("utf8")
@@ -98,22 +104,32 @@ export class AcpRelaySession {
   }
 
   begin(
-    gateway: Endpoint | undefined,
+    gateway: Gateway | undefined,
     servers: HttpMcp[],
     traceHeaders: Record<string, string>,
     signal: AbortSignal,
     onActivity?: () => void,
+    discoveryOnly?: boolean,
   ): void {
     const abort = new AbortController()
     this.active = {
       gateway, mcp: new Map(servers.map(server => [server.name, {
         url: server.url, headers: Object.fromEntries(server.headers.map(({ name, value }) => [name, value])),
-      }])), sessions: new Map(), traceHeaders, onActivity, abort, signal: AbortSignal.any([abort.signal, signal]),
+      }])), sessions: new Map(), traceHeaders, onActivity, discoveryOnly, abort, signal: AbortSignal.any([abort.signal, signal]),
     }
   }
 
   setTraceHeaders(headers: Record<string, string>): void {
     if (this.active) this.active.traceHeaders = headers
+  }
+
+  extendDiscovery(servers: HttpMcp[]): boolean {
+    const turn = this.active
+    if (!turn?.discoveryOnly || turn.signal.aborted || servers.some(server => turn.mcp.has(server.name))) return false
+    for (const server of servers) {
+      turn.mcp.set(server.name, { url: server.url, headers: Object.fromEntries(server.headers.map(({ name, value }) => [name, value])) })
+    }
+    return true
   }
 
   lastGatewayError(): GatewayError | undefined {
@@ -206,11 +222,16 @@ export class AcpRelaySession {
         return
       }
       if (method === "POST") {
-        data = await mcpBody(request)
+        data = await requestBody(request)
         try { rpc = (JSON.parse(data) as { method?: string } | null)?.method } catch {
           reply.writeHead(400).end()
           return
         }
+      }
+      if (turn.discoveryOnly && method === "POST" &&
+          !["initialize", "notifications/initialized", "tools/list", "ping"].includes(rpc ?? "")) {
+        reply.writeHead(403).end()
+        return
       }
       if (supplied) {
         let session = turn.sessions.get(name)
@@ -227,10 +248,21 @@ export class AcpRelaySession {
         if (id) headers.set("mcp-session-id", id)
       }
     }
+    const metadata = model ? turn.gateway?.modelMetadata : undefined
+    if (metadata?.policy && method === "POST" && model !== "messages/count_tokens") {
+      data = await requestBody(request)
+      try {
+        const body = JSON.parse(data) as Record<string, unknown> | null
+        if (body?.model === metadata.selected) data = JSON.stringify(applyModelPolicy(model, body, metadata.policy))
+      } catch {
+        // Let the gateway handle an invalid request as it does without metadata.
+      }
+    }
     signal.throwIfAborted()
     const response = await fetch(model ? endpoint.url + "/" + model : endpoint.url, {
       method, headers, signal, redirect: "error",
-      ...(method === "POST" ? { body: name ? data : Readable.toWeb(request), duplex: "half" } : {}),
+      ...(name === "wait" && rpc === "tools/call" ? { dispatcher: waitDispatcher } : {}),
+      ...(method === "POST" ? { body: data ?? Readable.toWeb(request), duplex: "half" } : {}),
     } as RequestInit)
     if (route && response.ok) {
       if (rpc === "initialize") {
@@ -248,6 +280,30 @@ export class AcpRelaySession {
         turn.sessions.delete(name)
         this.routes.delete(name)
       }
+    }
+    const codexCatalog = turn.gateway?.codexCatalog
+    if (model === "models" && (codexCatalog || metadata?.nonChat.length) && response.ok) {
+      const catalog = await response.text()
+      let filtered = catalog
+      try {
+        const parsed = JSON.parse(catalog)
+        if (Array.isArray(parsed?.data)) {
+          const excluded = new Set(metadata?.nonChat)
+          const data = parsed.data.filter((entry: { id?: string } | null) => !excluded.has(entry?.id ?? ""))
+          // The Codex ACP model-list format preserves gateway IDs outside the native catalog.
+          filtered = JSON.stringify(codexCatalog ? {
+            ...parsed,
+            data: data.filter((entry: { id?: string } | null) => typeof entry?.id === "string")
+              .map((entry: { id: string }, rank: number) => ({ ...entry, x_air: { v: 1, key: entry.id, rank } })),
+            x_air: { v: 1, onlyCompatible: false, keepOrder: true },
+          } : { ...parsed, data })
+        }
+      } catch {
+        // A nonstandard catalog is passed through unchanged.
+      }
+      turn.lastGatewayError = undefined
+      reply.writeHead(response.status, { "cache-control": "no-store", "content-type": response.headers.get("content-type") ?? "application/json" }).end(filtered)
+      return
     }
     for (const header of responseHeaders) {
       const value = response.headers.get(header)

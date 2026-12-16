@@ -1,6 +1,7 @@
 import { z } from "zod"
+import { ModelPolicySchema } from "./model-policy.js"
 import { SkillSelection } from "./skills.js"
-import { HarnessEntrySchema } from "./catalog.js"
+import { HarnessEntrySchema, PrepareCommands } from "./catalog.js"
 
 export const RUNNER_RESET_TTL_MS = 15_000
 /** Deadline the PostgreSQL checkpoint relay enforces on a single upload or download transfer. */
@@ -83,6 +84,11 @@ export const RunnerTurnRequestSchema = z.object({
   writerEpoch: z.number().int().min(1),
   prompt: z.string().min(1),
   workspaceInstructions: z.string().min(1).optional(),
+  workspacePreparation: z.object({
+    commands: PrepareCommands.min(1),
+    expiresAt: z.number().int(),
+    signature: z.string().regex(/^[\w-]{86}$/),
+  }).optional(),
   inputFiles: InputFiles.optional(),
   history: z.array(ConversationMessageSchema).default([]),
   // "handoff": the prompt already embeds the prior conversation, so a new native session
@@ -93,6 +99,7 @@ export const RunnerTurnRequestSchema = z.object({
   nativeSessionId: z.string().nullable().default(null),
   gatewayBaseUrl: z.string(),
   gatewayApiKey: z.string(),
+  gatewayModelMetadata: z.object({ nonChat: z.array(z.string()), policy: ModelPolicySchema.optional() }).optional(),
   gatewayMcpToken: z.string().optional(),
   gatewayImageToken: z.string().min(1).optional(),
   skills: z.object({ token: z.string().min(1), selected: SkillSelection }).optional(),
@@ -112,6 +119,17 @@ export const RunnerTurnRequestSchema = z.object({
   steeringKey: z.string().min(1).optional(),
 })
 export type RunnerTurnRequest = z.infer<typeof RunnerTurnRequestSchema>
+
+export const WORKSPACE_PREPARATION_TTL_MS = 5 * 60_000
+
+export function workspacePreparationPayload(
+  turn: Pick<RunnerTurnRequest, "sessionId" | "runId" | "writerEpoch">,
+  scope: string,
+  commands: string[],
+  expiresAt: number,
+): Buffer {
+  return Buffer.from(JSON.stringify(["moyai-workspace-preparation-v1", turn.sessionId, turn.runId, turn.writerEpoch, scope, commands, expiresAt]))
+}
 
 export const RUNNER_TURN_SCOPE_HEADER = "x-moyai-runner-turn-scope"
 export const RUNNER_SCOPED_TURN_CONTENT_TYPE = "application/vnd.moyai.scoped-turn+json"
@@ -149,10 +167,13 @@ export const RunnerActivitySchema = z.object({
   canRelease: z.boolean(),
   writerEpoch: z.number().int().min(0),
   sessionId: z.string().nullable(),
+  sandboxId: z.string().optional(),
   reason: z.string().optional(),
   needsRestore: z.boolean().optional(),
   canStartTurn: z.boolean().optional(),
   turnAdmissionScope: z.string().uuid().optional(),
+  supportsWorkspacePreparation: z.boolean().optional(),
+  supportsPreparedMcpAttach: z.boolean().optional(),
 })
 export type RunnerActivity = z.infer<typeof RunnerActivitySchema>
 
@@ -192,6 +213,7 @@ export const ToolActivityDetailsSchema = z.object({
 export type ToolActivityDetails = z.infer<typeof ToolActivityDetailsSchema>
 
 export const RunnerStreamEventSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("prepared_mcp_prompt") }),
   z.object({ type: z.literal("native_session"), nativeSessionId: z.string() }),
   z.object({ type: z.literal("delta"), text: z.string() }),
   z.object({ type: z.literal("generated_image"), name: GeneratedImageName }),
