@@ -360,3 +360,24 @@ describe("Moyai Helm chart checkpoint storage", () => {
     assert.throws(() => renderDeployment(["storage.backend=disk"]), /(must be postgres, s3 or local|backend)/)
   })
 })
+
+describe("Moyai Helm chart sandbox test services", () => {
+  const sets = [
+    "testServices.existingSecret=moyai-test-services",
+    "testServices.blueprints={fast-sandbox-kvm}",
+  ]
+
+  it("stays absent by default and requires an explicit blueprint opt-in", () => {
+    assert.doesNotMatch(renderDeployment([]), /MOYAI_SANDBOX_TEST/)
+    assert.throws(() => renderDeployment(["testServices.existingSecret=moyai-test-services"]),
+      /testServices\.blueprints/)
+  })
+
+  it("references the existing Secret for both test service values without plaintext", () => {
+    const deployment = renderDeployment(sets)
+    assert.match(deployment, /name: MOYAI_SANDBOX_TEST_SERVICES_BLUEPRINTS\n\s+value: "fast-sandbox-kvm"/)
+    assert.match(deployment, /name: MOYAI_SANDBOX_TEST_DATABASE_URL\n\s+valueFrom:\n\s+secretKeyRef:\n\s+name: "moyai-test-services"\n\s+key: "MOYAI_TEST_DATABASE_URL"\n\s+optional: true/)
+    assert.match(deployment, /name: MOYAI_SANDBOX_TEST_TEMPORAL_ADDRESS\n\s+valueFrom:\n\s+secretKeyRef:\n\s+name: "moyai-test-services"\n\s+key: "MOYAI_TEST_TEMPORAL_ADDRESS"\n\s+optional: true/)
+    assert.doesNotMatch(deployment, /name: MOYAI_SANDBOX_TEST_DATABASE_URL\n\s+value:/)
+  })
+})
