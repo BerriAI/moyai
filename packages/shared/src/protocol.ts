@@ -1,7 +1,7 @@
 import { z } from "zod"
+import { ModelPolicySchema } from "./model-policy.js"
 import { SkillSelection } from "./skills.js"
 import { HarnessEntrySchema } from "./catalog.js"
-import { ModelPolicySchema } from "./model-policy.js"
 
 export const RUNNER_RESET_TTL_MS = 15_000
 /** Deadline the PostgreSQL checkpoint relay enforces on a single upload or download transfer. */
