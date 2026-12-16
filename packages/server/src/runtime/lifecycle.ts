@@ -63,7 +63,7 @@ interface NewSession {
   linkedFromSessionId?: string | null
   botId?: string | null
   isBotChat?: boolean
-  conversation?: { key: string; loginRevision?: string }
+  conversation?: { key: string; loginRevision?: string; openingMessageId?: string }
 }
 
 export interface AuthoredMessage {
@@ -758,7 +758,7 @@ export class SessionOrchestrator {
             session = existing
             return raw
           }
-          const reference = this.box.seal(key, { id: session.id })
+          const reference = this.box.seal(key, { id: session.id, openingMessageId: conversation.openingMessageId })
           await tx.createSession(session)
           return reference
         })
@@ -981,7 +981,11 @@ export class SessionOrchestrator {
       return current
     })
     if (!session) return
-    await this.interruptRunner(session, command.runId)
+    // The lost turn may still be executing inside the runner. Require the fence to be
+    // acknowledged (or the sandbox to be gone) before recording the failure, so a later
+    // turn is not refused admission by a workspace still working on this one. An
+    // unacknowledged fence fails the activity, which retries the whole recovery.
+    if (session.sandboxId && session.sandboxEndpoint) await this.fenceRunner(session, command.runId)
     await this.durable.withSession(command.sessionId, async tx => {
       if (!await tx.ownsTurn(command.runId, workerId)) return
       const run = await tx.getRun(command.runId)
@@ -1691,11 +1695,26 @@ export class SessionOrchestrator {
           turnBody = request.body
           admissionScope = request.admissionScope
           if (recovery) {
+            // A Stop already delivered for this turn (for example replayed together with
+            // the turn after its workflow closed) must win before the prompt reaches the
+            // runner. Its deliverControl retries cannot land while the turn is unbound,
+            // so decide here, in the same transaction that would mark the turn submitted.
+            let stopped = false
             await withPreSubmitSpan("submit_write", () => this.writeRun(run, recovery, async store => {
-              if (store instanceof PostgresStore) {
-                await store.markSubmitted(run.id, admissionScope ?? null, Boolean(request.restoreUrl))
+              if (!(store instanceof PostgresStore)) return
+              const current = await store.getRun(run.id)
+              if (!current || current.finishedAt) {
+                stopped = true
+                return
               }
+              if (await store.hasDeliveredInterrupt(run.id)) {
+                await this.finishRun(store, current, "interrupted", "Run interrupted by user")
+                stopped = true
+                return
+              }
+              await store.markSubmitted(run.id, admissionScope ?? null, Boolean(effectiveRestoreUrl))
             }))
+            if (stopped) return
           }
           submitted = true
         }
