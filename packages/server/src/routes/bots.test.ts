@@ -8,7 +8,7 @@ import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
 
 function fixture() {
   return createServer({
-    config: loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
+    config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
     sandboxes: new WarmEndpointPoolProvider([]),
   })
 }
@@ -89,7 +89,7 @@ describe("bot customization and delegation", () => {
 
   it("keeps a shared bot's chats and its delegation capability private to their owners", async t => {
     const secret = "test-proxy-secret-32-characters-long"
-    const config = loadConfig({ MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: secret, MOYAI_TEMPORAL_ENABLED: "false" })
+    const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: secret, MOYAI_TEMPORAL_ENABLED: "false" })
     const { app, store, close } = await createServer({ config, sandboxes: new WarmEndpointPoolProvider([]) })
     t.after(close)
     const headers = (name: string) => ({ "x-moyai-auth-secret": secret, "x-moyai-user-email": `${name}@example.org` })
@@ -119,6 +119,7 @@ describe("bot customization and delegation", () => {
   it("scopes Hindsight to the configured user and bot and keeps task reports out of prompts", async t => {
     const endpoint = { url: "https://memory.example.org/mcp/reviewer/", token: "test-memory-token" }
     const config = loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
       MOYAI_TEMPORAL_ENABLED: "false",
       MOYAI_HINDSIGHT_MCP: JSON.stringify({ alex: { reviewer: endpoint } }),
     })

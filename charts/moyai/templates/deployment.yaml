@@ -8,6 +8,29 @@
 {{- if lt (int .Values.rollout.terminationGracePeriodSeconds) (add (int .Values.rollout.preStopSeconds) $drain 10) -}}
 {{- fail "rollout.terminationGracePeriodSeconds must cover rollout.preStopSeconds, rollout.drainSeconds, and 10 seconds for cleanup" -}}
 {{- end -}}
+{{- $storage := .Values.storage | default dict -}}
+{{- $hasDatabase := or .Values.database.existingSecret .Values.database.url -}}
+{{- $backend := $storage.backend | default (ternary "s3" (ternary "postgres" "local" (not (empty $hasDatabase))) (not (empty $storage.s3Bucket))) -}}
+{{- if not (has $backend (list "postgres" "s3" "local")) }}
+{{- fail "storage.backend must be postgres, s3 or local" }}
+{{- end }}
+{{- if and (eq $backend "s3") (not $storage.s3Bucket) }}
+{{- fail "storage.backend=s3 requires storage.s3Bucket" }}
+{{- end }}
+{{- if eq $backend "postgres" }}
+{{- if not $hasDatabase }}
+{{- fail "storage.backend=postgres requires database.existingSecret or database.url" }}
+{{- end }}
+{{- if not (has .Values.auth.mode (list "proxy" "litellm" "accounts")) }}
+{{- fail (printf "storage.backend=postgres requires auth.mode=proxy, litellm, or accounts to sign checkpoint transfers; auth.mode=%v is not supported" .Values.auth.mode) }}
+{{- end }}
+{{- end }}
+{{- if and (eq $backend "local") (gt (int .Values.replicaCount) 1) }}
+{{- fail "storage.backend=local keeps checkpoints in one pod's filesystem and cannot be used with replicaCount > 1; use postgres or s3" }}
+{{- end }}
+{{- if and (eq $backend "local") .Values.autoscaling.enabled (gt (int .Values.autoscaling.maxReplicas) 1) }}
+{{- fail "storage.backend=local cannot be used with autoscaling.maxReplicas > 1; use postgres or s3" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -26,10 +49,14 @@ spec:
   {{- end }}
   minReadySeconds: {{ .Values.rollout.minReadySeconds }}
   strategy:
+    {{- if eq $backend "local" }}
+    type: Recreate
+    {{- else }}
     type: RollingUpdate
     rollingUpdate:
       maxSurge: 1
       maxUnavailable: 0
+    {{- end }}
   selector:
     matchLabels:
       {{- include "moyai.selectorLabels" . | nindent 6 }}
@@ -238,6 +265,8 @@ spec:
                   name: {{ .Values.hooks.webhookSecretExistingSecret | quote }}
                   key: MOYAI_WEBHOOK_SECRET
             {{- end }}
+            - name: MOYAI_CHECKPOINT_STORAGE
+              value: {{ $backend | quote }}
             {{- if .Values.storage.s3Bucket }}
             - name: MOYAI_S3_BUCKET
               value: {{ .Values.storage.s3Bucket | quote }}

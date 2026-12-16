@@ -30,7 +30,7 @@ it("distinguishes a workspace finishing a turn from an available workspace with 
   assert.ok(address && typeof address !== "string")
   const endpoint = `http://127.0.0.1:${address.port}`
   const server = await createServer({
-    config: loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SANDBOX_ENDPOINTS: endpoint }),
+    config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SANDBOX_ENDPOINTS: endpoint }),
   })
   t.after(() => server.close())
   const session = await server.orchestrator.createSession({ userId: "user-dev", harnessId: "codex" })
@@ -92,6 +92,7 @@ async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise
   const address = gateway.address()
   assert.ok(address && typeof address !== "string")
   const server = await createServer({ config: loadConfig({
+    MOYAI_CHECKPOINT_STORAGE: "local",
     MOYAI_AUTH_MODE: "dev",
     MOYAI_TEMPORAL_ENABLED: "false",
     MOYAI_SANDBOX_ENDPOINTS: runners.map(runner => runner.endpoint).join(","),
@@ -147,7 +148,7 @@ async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise
 describe("@moyai/server end-to-end lifecycle", () => {
   it("refreshes session state without reloading the transcript or run history", async t => {
     const server = await createServer({
-      config: loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
+      config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
     })
     t.after(() => server.close())
     const { session } = (await server.app.inject({ method: "POST", url: "/api/sessions" })).json()
@@ -182,7 +183,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
 
   it("rejects invalid afterSeq and Last-Event-ID cursors before opening SSE", async t => {
     const server = await createServer({
-      config: loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
+      config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
     })
     t.after(() => server.close())
     const { session } = (await server.app.inject({ method: "POST", url: "/api/sessions" })).json()
@@ -196,7 +197,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
   })
 
   it("drains active HTTP requests and ends session event streams on shutdown", async () => {
-    const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "false" })
+    const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_TEMPORAL_ENABLED: "false" })
     const server = await createServer({ config })
     let start!: () => void
     let release!: () => void
@@ -231,7 +232,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
   })
 
   it("closes unfinished HTTP connections after the configured drain timeout", async t => {
-    const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "false", MOYAI_HTTP_DRAIN_SECONDS: "1" })
+    const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_HTTP_DRAIN_SECONDS: "1" })
     const server = await createServer({ config })
     let start!: () => void
     let release!: () => void
@@ -264,14 +265,14 @@ describe("@moyai/server end-to-end lifecycle", () => {
         options.signal?.addEventListener("abort", () => reject(options.signal?.reason), { once: true })
       })
     })
-    const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "false", OPENSANDBOX_DOMAIN: "opensandbox.example.internal" })
+    const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_TEMPORAL_ENABLED: "false", OPENSANDBOX_DOMAIN: "opensandbox.example.internal" })
     const server = await createServer({ config })
     t.after(() => server.close())
     assert.equal(server.app.server.listening, false)
     assert.equal(await started, "portable-default")
   })
   it("defaults to Temporal and requires Postgres for session recovery", async () => {
-    const config = loadConfig({})
+    const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local" })
     assert.equal(config.temporalEnabled, true)
     assert.equal(config.temporalAddress, "127.0.0.1:7233")
     await assert.rejects(createServer({ config }), /requires DATABASE_URL/)
@@ -281,6 +282,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
 
   it("applies per-blueprint resource overrides and inherits omitted limits", async t => {
     const config = loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
       MOYAI_TEMPORAL_ENABLED: "false",
       MOYAI_BLUEPRINT_RESOURCES: JSON.stringify({
         "portable-default": { cpu: 4, memory: "32Gi" },
@@ -358,6 +360,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const runnerPort = (runner.server.address() as { port: number }).port
 
     const config = loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
       MOYAI_AUTH_MODE: "dev",
       MOYAI_TEMPORAL_ENABLED: "false",
       MOYAI_TEMPORAL_ADDRESS: "unused.invalid:7233",
@@ -707,7 +710,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
 
   it("truncates automatic session titles to 64 UTF-16 units without splitting surrogate pairs", async t => {
     const server = await createServer({
-      config: loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
+      config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
     })
     const sessionIds: string[] = []
     t.after(async () => {
@@ -1343,6 +1346,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const address = opensandbox.address()
     assert.ok(address && typeof address !== "string")
     const server = await createServer({ config: loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
       MOYAI_AUTH_MODE: "dev",
       MOYAI_TEMPORAL_ENABLED: "false",
       OPENSANDBOX_DOMAIN: `127.0.0.1:${address.port}`,
@@ -1452,7 +1456,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
       status: () => assert.fail("unexpected pool status"),
       close: async () => {},
     }
-    const server = await createServer({ config: loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }), sandboxes: provider })
+    const server = await createServer({ config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }), sandboxes: provider })
     t.after(() => server.close())
     for (const sandboxId of ["deleted-1", "deleted-2"]) {
       const session = await server.orchestrator.createSession({ userId: "reaper-test" })

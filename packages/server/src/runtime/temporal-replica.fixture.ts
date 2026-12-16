@@ -15,6 +15,7 @@ if (process.env.MOYAI_TEST_CRASH_BEFORE_ADMISSION === "true") {
 
 const server = await createServer({
   config: loadConfig({
+    MOYAI_CHECKPOINT_STORAGE: "local",
     DATABASE_URL: process.env.MOYAI_TEST_DATABASE_URL,
     MOYAI_TEMPORAL_ADDRESS: process.env.MOYAI_TEST_TEMPORAL_ADDRESS,
     MOYAI_TEMPORAL_TASK_QUEUE: process.env.MOYAI_TEST_TASK_QUEUE,

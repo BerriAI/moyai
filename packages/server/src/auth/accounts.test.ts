@@ -21,6 +21,7 @@ const adminPassword = "correct horse battery"
 const memberPassword = "member password 42"
 
 const config = loadConfig({
+  MOYAI_CHECKPOINT_STORAGE: "local",
   MOYAI_AUTH_MODE: "accounts",
   MOYAI_PUBLIC_URL: publicUrl,
   MOYAI_SESSION_SECRET: sessionSecret,
@@ -140,6 +141,7 @@ describe("accounts, roles and settings", () => {
   it("keeps password sign-in working when saved SSO settings cannot be read or the gateway has no key", async (t) => {
     identityProvider(t)
     const { call, cookieFrom, store } = await moyai(t, loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
       MOYAI_AUTH_MODE: "accounts", MOYAI_PUBLIC_URL: publicUrl, MOYAI_SESSION_SECRET: sessionSecret,
       LITELLM_API_URL: gatewayUrl, MOYAI_TEMPORAL_ENABLED: "false",
     }))
@@ -373,7 +375,8 @@ describe("accounts, roles and settings", () => {
 
   it("seeds an accounts-only LITELLM_API_BASE and key as a service account, and rejects unsafe gateway roots", async (t) => {
     const idp = identityProvider(t)
-    const env = { MOYAI_AUTH_MODE: "accounts", MOYAI_PUBLIC_URL: publicUrl, MOYAI_SESSION_SECRET: sessionSecret, MOYAI_TEMPORAL_ENABLED: "false", LITELLM_API_KEY: deploymentKey }
+    const local = { MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "accounts", MOYAI_PUBLIC_URL: publicUrl, MOYAI_SESSION_SECRET: sessionSecret, MOYAI_TEMPORAL_ENABLED: "false" }
+    const env = { ...local, LITELLM_API_KEY: deploymentKey }
     const base = await moyai(t, loadConfig({ ...env, LITELLM_API_BASE: gatewayUrl + "/v1/" }))
     const row = await base.store.getSetting("ai_gateway")
     assert.equal(row?.value.method, "service-account")
@@ -391,7 +394,7 @@ describe("accounts, roles and settings", () => {
 
     const stored = new MemoryStore()
     await stored.putSetting("ai_gateway", { url: "https://gateway.example.test?x=1", method: "service-account" })
-    const persisted = await moyai(t, loadConfig({ MOYAI_AUTH_MODE: "accounts", MOYAI_PUBLIC_URL: publicUrl, MOYAI_SESSION_SECRET: sessionSecret, MOYAI_TEMPORAL_ENABLED: "false" }), stored)
+    const persisted = await moyai(t, loadConfig(local), stored)
     const admin = persisted.cookieFrom(await persisted.call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
     assert.equal((await persisted.call("GET", "/api/admin/integrations/gateway", admin)).json().url, "")
     assert.deepEqual(idp.gatewayAuth, [])
@@ -400,6 +403,7 @@ describe("accounts, roles and settings", () => {
   it("preserves a deployment-configured HTTP gateway without allowing other non-loopback HTTP settings", async t => {
     const idp = identityProvider(t)
     const options = loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
       MOYAI_AUTH_MODE: "accounts", MOYAI_PUBLIC_URL: publicUrl, MOYAI_SESSION_SECRET: sessionSecret, MOYAI_TEMPORAL_ENABLED: "false",
       LITELLM_API_BASE: legacyHttpGateway + "/v1/", LITELLM_API_KEY: deploymentKey,
     })
@@ -418,7 +422,7 @@ describe("accounts, roles and settings", () => {
 
   it("accepts a freshly saved in-cluster HTTP gateway and an HTTP accounts bootstrap, but not unsafe or browser-facing HTTP", async t => {
     const idp = identityProvider(t)
-    const env = { MOYAI_AUTH_MODE: "accounts", MOYAI_PUBLIC_URL: publicUrl, MOYAI_SESSION_SECRET: sessionSecret, MOYAI_TEMPORAL_ENABLED: "false", LITELLM_API_KEY: deploymentKey }
+    const env = { MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "accounts", MOYAI_PUBLIC_URL: publicUrl, MOYAI_SESSION_SECRET: sessionSecret, MOYAI_TEMPORAL_ENABLED: "false", LITELLM_API_KEY: deploymentKey }
     const bootstrapped = loadConfig({ ...env, LITELLM_API_URL: legacyHttpGateway + "/v1" })
     assert.equal(bootstrapped.litellmApiUrl, legacyHttpGateway)
     assert.equal(bootstrapped.litellmApiBase, legacyHttpGateway + "/v1")
@@ -611,6 +615,7 @@ describe("accounts, roles and settings", () => {
   it("starts a deployment with SSO from Helm values, no setup screen, and the first sign-in as admin", async (t) => {
     const idp = identityProvider(t)
     const seeded = loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
       MOYAI_AUTH_MODE: "accounts", MOYAI_PUBLIC_URL: publicUrl, MOYAI_SESSION_SECRET: sessionSecret, MOYAI_TEMPORAL_ENABLED: "false",
       MOYAI_SSO_ISSUER: `${idpIssuer}/`, MOYAI_SSO_CLIENT_ID: "moyai-web", MOYAI_SSO_CLIENT_SECRET: "idp-client-value",
     })
@@ -667,7 +672,7 @@ describe("accounts, roles and settings", () => {
 
     assert.equal(await sso.seed(seed), "applied")
     assert.equal((await sso.view()).issuer, idpIssuer)
-    const rotated = loadConfig({ MOYAI_AUTH_MODE: "accounts", MOYAI_PUBLIC_URL: publicUrl, MOYAI_SESSION_SECRET: `${sessionSecret}-rotated` })
+    const rotated = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "accounts", MOYAI_PUBLIC_URL: publicUrl, MOYAI_SESSION_SECRET: `${sessionSecret}-rotated` })
     assert.equal(await new SsoConfiguration(rotated, store).seed(seed), "applied")
     assert.equal(await sso.seed(seed), "applied")
     await store.putSetting(SSO_SETTING_KEY, null)

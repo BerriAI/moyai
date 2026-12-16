@@ -78,6 +78,7 @@ describe("@moyai/server end-to-end OTel traces", () => {
 
     // Real control-plane server pointed at the real runner + fake gateway
     const config = loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
       PORT: "0",
       MOYAI_AUTH_MODE: "dev",
       MOYAI_TEMPORAL_ENABLED: "false",
@@ -259,6 +260,7 @@ describe("@moyai/server end-to-end OTel traces", () => {
     const address = runner.address()
     assert.ok(address && typeof address === "object")
     const { app, store } = await createMoyaiServer({ config: loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
       MOYAI_AUTH_MODE: "dev",
       MOYAI_TEMPORAL_ENABLED: "false",
       MOYAI_SANDBOX_ENDPOINTS: `http://127.0.0.1:${address.port}`,
@@ -297,6 +299,7 @@ describe("@moyai/server end-to-end OTel traces", () => {
     const runnerUrl = await runner.listen({ host: "127.0.0.1", port: 0 })
 
     const config = loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
       PORT: "0",
       MOYAI_AUTH_MODE: "dev",
       MOYAI_TEMPORAL_ENABLED: "false",

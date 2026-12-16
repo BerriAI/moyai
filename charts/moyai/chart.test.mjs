@@ -31,7 +31,7 @@ describe("Moyai Helm chart node drain protection", () => {
   })
 
   it("allows one evacuation with multiple replicas and spreads replicas across eligible nodes", () => {
-    const sets = ["replicaCount=3"]
+    const sets = ["replicaCount=3", "storage.s3Bucket=moyai-checkpoints"]
     const budget = renderTemplate("poddisruptionbudget", sets)
     assert.match(budget, /minAvailable: 2\n/)
     assert.match(budget, serverSelector)
@@ -131,12 +131,18 @@ describe("Moyai Helm chart rolling availability", () => {
   })
 
   it("keeps the old replica serving while its replacement starts and allows time to drain", () => {
-    const deployment = renderDeployment([])
+    const deployment = renderDeployment(["auth.mode=accounts", "database.existingSecret=moyai-database"])
     assert.match(deployment, /type: RollingUpdate\s+rollingUpdate:\s+maxSurge: 1\s+maxUnavailable: 0/)
     assert.match(deployment, /minReadySeconds: 10/)
     assert.match(deployment, /terminationGracePeriodSeconds: 100/)
     assert.match(deployment, /preStop:\s+sleep:\s+seconds: 35/)
     assert.match(deployment, /startupProbe:\s+httpGet:\s+path: \/api\/health/)
+  })
+
+  it("recreates deployments with pod-local checkpoints without a surge pod", () => {
+    const deployment = renderDeployment([])
+    assert.match(deployment, /strategy:\s+type: Recreate/)
+    assert.doesNotMatch(deployment, /rollingUpdate:/)
   })
 
   it("routes an opt-in IP ALB to the service with a consistent drain budget", () => {
@@ -176,7 +182,7 @@ describe("Moyai Helm chart rolling availability", () => {
 describe("Moyai Helm chart autoscaling", () => {
   it("lets the HPA manage replicas and uses its minimum for placement and eviction protection", () => {
     assert.doesNotMatch(renderTemplate(undefined), /kind: HorizontalPodAutoscaler/)
-    const sets = ["autoscaling.enabled=true", "autoscaling.minReplicas=3", "replicaCount=0"]
+    const sets = ["autoscaling.enabled=true", "autoscaling.minReplicas=3", "replicaCount=0", "storage.s3Bucket=moyai-checkpoints"]
     const hpa = renderTemplate("hpa", sets)
     assert.match(hpa, /apiVersion: autoscaling\/v2/)
     assert.match(hpa, /minReplicas: 3\s+maxReplicas: 5/)
@@ -190,12 +196,12 @@ describe("Moyai Helm chart autoscaling", () => {
   })
 
   it("renders the configured replica count when it exceeds the HPA minimum and no live Deployment is available", () => {
-    const deployment = renderDeployment(["autoscaling.enabled=true", "autoscaling.minReplicas=2", "replicaCount=4"])
+    const deployment = renderDeployment(["autoscaling.enabled=true", "autoscaling.minReplicas=2", "replicaCount=4", "storage.s3Bucket=moyai-checkpoints"])
     assert.match(deployment, /\breplicas: 4\n/)
   })
 
   it("caps replicas at the HPA maximum when no live Deployment is available", () => {
-    const deployment = renderDeployment(["autoscaling.enabled=true", "autoscaling.maxReplicas=5", "replicaCount=7"])
+    const deployment = renderDeployment(["autoscaling.enabled=true", "autoscaling.maxReplicas=5", "replicaCount=7", "storage.s3Bucket=moyai-checkpoints"])
     assert.match(deployment, /\breplicas: 5\n/)
   })
 
@@ -236,14 +242,14 @@ describe("Moyai Helm chart autoscaling", () => {
         "template", "moyai", chartDir, "--show-only", "templates/deployment.yaml",
         "--dry-run=server", "--disable-openapi-validation", "--namespace", "default", "--kubeconfig", "/dev/null",
         "--kube-apiserver", `http://127.0.0.1:${server.address().port}`,
-        "--set", "autoscaling.enabled=true,autoscaling.minReplicas=2,autoscaling.maxReplicas=5",
+        "--set", "autoscaling.enabled=true,autoscaling.minReplicas=2,autoscaling.maxReplicas=5,storage.s3Bucket=moyai-checkpoints",
       ])
       assert.match(stdout, new RegExp(`^  replicas: ${expected}$`, "m"), `live replica count: ${live}`)
     }
   })
 
   it("rejects missing resource requests", () => {
-    assert.throws(() => renderTemplate("hpa", ["autoscaling.enabled=true", "resources.requests.cpu=null"]), /requires resources.requests.cpu and resources.requests.memory/)
+    assert.throws(() => renderTemplate("hpa", ["autoscaling.enabled=true", "storage.s3Bucket=moyai-checkpoints", "resources.requests.cpu=null"]), /requires resources.requests.cpu and resources.requests.memory/)
   })
 })
 describe("Moyai Helm chart gateway env wiring", () => {
@@ -299,5 +305,36 @@ describe("Moyai Helm chart single sign-on", () => {
     assert.doesNotMatch(renderDeployment(["auth.mode=accounts"]), /MOYAI_SSO_/)
     assert.doesNotMatch(renderDeployment(["auth.mode=litellm", `gateway.apiBase=${gatewayUrl}`, ...sso]), /MOYAI_SSO_/)
     assert.throws(() => renderDeployment(["auth.mode=accounts", "auth.sso.issuer=https://example.okta.com"]), /requires auth\.sso\.clientId/)
+  })
+})
+
+describe("Moyai Helm chart checkpoint storage", () => {
+  const backend = (sets = []) => renderDeployment(sets).match(/name: MOYAI_CHECKPOINT_STORAGE\n\s+value: "([^"]+)"/)?.[1]
+  const database = ["auth.mode=accounts", "database.existingSecret=moyai-database"]
+
+  it("selects local for a default install, PostgreSQL with a database, and S3 with a bucket", () => {
+    assert.equal(backend(), "local")
+    assert.doesNotMatch(renderDeployment([]), /MOYAI_S3_BUCKET/)
+    assert.equal(backend(database), "postgres")
+    assert.equal(backend(["auth.mode=accounts", "database.url=postgresql://database.example.test/moyai"]), "postgres")
+    assert.equal(backend([...database, "storage.s3Bucket=moyai-checkpoints"]), "s3")
+    assert.match(renderDeployment(["storage.s3Bucket=moyai-checkpoints"]), /name: MOYAI_S3_BUCKET\n\s+value: "moyai-checkpoints"/)
+    assert.equal(backend([...database, "storage.backend=postgres", "replicaCount=2"]), "postgres")
+    assert.equal(backend(["storage.backend=local"]), "local")
+  })
+
+  it("rejects PostgreSQL checkpoints without a database or a supported signing mode", () => {
+    assert.throws(() => renderDeployment(["storage.backend=postgres", "auth.mode=accounts"]), /requires database\.existingSecret or database\.url/)
+    assert.throws(() => renderDeployment(["database.existingSecret=moyai-database"]), /auth\.mode=dev is not supported/)
+    assert.throws(() => renderDeployment(["storage.backend=postgres", "database.existingSecret=moyai-database"]), /auth\.mode=dev is not supported/)
+    assert.throws(() => renderDeployment(["auth.mode=local", "database.existingSecret=moyai-database"]), /requires auth\.mode=proxy, litellm, or accounts.*auth\.mode=local is not supported/)
+  })
+
+  it("rejects pod-local checkpoints with several replicas and invalid backends", () => {
+    assert.throws(() => renderDeployment(["replicaCount=2"]), /cannot be used with replicaCount > 1/)
+    assert.throws(() => renderDeployment(["storage.backend=local", "replicaCount=2"]), /cannot be used with replicaCount > 1/)
+    assert.throws(() => renderDeployment(["storage.backend=local", "autoscaling.enabled=true"]), /cannot be used with autoscaling.maxReplicas > 1/)
+    assert.throws(() => renderDeployment(["storage.backend=s3"]), /requires storage\.s3Bucket/)
+    assert.throws(() => renderDeployment(["storage.backend=disk"]), /(must be postgres, s3 or local|backend)/)
   })
 })

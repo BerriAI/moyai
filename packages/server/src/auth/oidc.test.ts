@@ -68,6 +68,7 @@ function discoveryDoc() {
 }
 
 const accountsConfig = loadConfig({
+  MOYAI_CHECKPOINT_STORAGE: "local",
   MOYAI_AUTH_MODE: "accounts",
   MOYAI_PUBLIC_URL: publicUrl,
   LITELLM_API_URL: gatewayUrl,
@@ -108,7 +109,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
       () => loadConfig({ MOYAI_AUTH_MODE: "litellm", MOYAI_SESSION_SECRET: testSecret, LITELLM_API_URL: "http://gateway.example.test" }),
       /LITELLM_API_URL/,
     )
-    const standalone = loadConfig({ MOYAI_AUTH_MODE: "accounts", MOYAI_SESSION_SECRET: testSecret })
+    const standalone = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "accounts", MOYAI_SESSION_SECRET: testSecret })
     assert.equal(standalone.litellmApiUrl, undefined)
 
     assert.throws(
@@ -457,6 +458,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     })
 
     const standaloneConfig = loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
       MOYAI_AUTH_MODE: "accounts",
       MOYAI_PUBLIC_URL: publicUrl,
       MOYAI_SESSION_SECRET: testSecret,

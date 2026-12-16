@@ -143,6 +143,12 @@ hooks:
 
 # Customer-owned object storage for workspace bundles & checkpoints
 storage:
+  # Where runner checkpoints are kept: postgres, s3 or local.
+  # Empty selects s3 with s3Bucket, postgres with a database, or local with neither.
+  # postgres needs proxy, litellm, or accounts auth. local is for single-pod development;
+  # it is rejected with replicaCount > 1 or autoscaling above one replica.
+  # local uses Recreate (downtime during updates); postgres and s3 use RollingUpdate.
+  backend: ""
   s3Bucket: ""
   s3Region: "us-west-1"
   s3Endpoint: ""

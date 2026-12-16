@@ -62,6 +62,7 @@ it("authorizes the owner and origin on HTTP, media and live streams and fences s
   const secret = randomUUID()
   t.after(() => runner.close())
   const config = loadConfig({
+    MOYAI_CHECKPOINT_STORAGE: "local",
     MOYAI_TEMPORAL_ENABLED: "false", MOYAI_AUTH_MODE: "proxy",
     MOYAI_AUTH_PROXY_SECRET: secret, MOYAI_PUBLIC_URL: origin,
   })

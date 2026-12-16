@@ -58,6 +58,13 @@ export interface StoredSetting {
   updatedAt: string
 }
 
+export class CheckpointArchiveGone extends Error {
+  statusCode = 409
+  constructor(key: string) {
+    super(`Checkpoint archive ${key} is no longer available. Retry with a current checkpoint.`)
+  }
+}
+
 export class DirectoryConflict extends Error {
   statusCode = 409
 }
@@ -99,7 +106,7 @@ export interface Store {
   createSession(session: Session): Promise<Session>
   getSession(id: string, lock?: "update"): Promise<Session | null>
   listSessions(userId?: string): Promise<Session[]>
-  updateSession(id: string, patch: Partial<Session>): Promise<Session | null>
+  updateSession(id: string, patch: Partial<Session>, requireCheckpointArchive?: boolean): Promise<Session | null>
   deleteSession(id: string): Promise<boolean>
   incrementWriterEpoch(id: string): Promise<number>
 
@@ -649,16 +656,23 @@ export class PostgresStore implements Store {
     return rows.map(mapSession)
   }
 
-  async updateSession(id: string, patch: Partial<Session>): Promise<Session | null> {
+  async updateSession(id: string, patch: Partial<Session>, requireCheckpointArchive = false): Promise<Session | null> {
     const values: Record<string, unknown> = { ...patch, updatedAt: new Date() }
     if (patch.lastActiveAt) values.lastActiveAt = new Date(patch.lastActiveAt)
     if (patch.createdAt) delete values.createdAt
-    const [row] = await this.db
-      .update(sessionsTable)
-      .set(values)
-      .where(eq(sessionsTable.id, id))
-      .returning()
-    return row ? mapSession(row) : null
+    const update = async (db: typeof this.db) => {
+      const [row] = await db.update(sessionsTable).set(values).where(eq(sessionsTable.id, id)).returning()
+      return row ? mapSession(row) : null
+    }
+    const key = patch.latestCheckpointKey
+    if (!requireCheckpointArchive || !key) return update(this.db)
+    // The reference and archive lock commit together. Cleanup skips locked rows and a
+    // publisher that loses to cleanup cannot point at a missing archive.
+    return this.db.transaction(async tx => {
+      const archive = await tx.execute(sql`SELECT 1 FROM checkpoint_archives WHERE key = ${key} FOR SHARE`)
+      if (!archive.rows.length) throw new CheckpointArchiveGone(key)
+      return update(tx)
+    })
   }
 
   async deleteSession(id: string): Promise<boolean> {
