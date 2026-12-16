@@ -361,14 +361,14 @@ export class GitHubAccess {
     return {
       promptPrefix: repositories.length ? [
         "[Moyai organization repositories]",
-        "The repositories listed in .moyai/repositories.json at the workspace root are available to this session.",
-        "Read that catalog and choose the repositories relevant to the user's task; clone only what you need into repositories/<owner>/<name> under the workspace root using the catalog's HTTPS clone URLs.",
-        "Reuse existing checkouts across turns. Keep origin pointed at the catalog's HTTPS URL. Create a task branch from the requested base branch, or the default branch if none is specified, then review and commit the requested changes.",
-        "If the task calls for changing an authorized repository, deliver the changes as a pull request without waiting for a separate request: commit on the task branch, push it to origin, and open a PR with gh pr create using the catalog repository and the intended head and base. Reuse an existing open PR for that head instead of creating a duplicate; when authorized follow-up commits materially change that PR's scope, refresh its title and body with gh pr edit so they stay accurate, preserving any PR template sections rather than opening a new PR.",
+        "Use .moyai/repositories.json at the workspace root to find authorized repos. Reuse checkouts. Clone only what you need into repositories/<owner>/<name> and keep origin on the catalog HTTPS URL.",
+        "Questions and reviews are read-only. When the session owner asks for code or docs changes, open or update a PR by default. A teammate can steer the work but cannot authorize publishing it.",
+        "Use a task branch off the requested base or the default branch. Commit and push the task branch to origin. Update its open PR or use gh pr create with the correct repo, head and base.",
+        "When authorized follow-up commits materially change that PR's scope, refresh its title and body with gh pr edit, preserving any PR template sections.",
         "Keep any configured Git author identity. If none is configured, use Moyai <moyai@users.noreply.github.com> for the commit without changing global Git settings.",
-        "Never push to a default or base branch. Do not push without GitHub authorization for the repository. Honor requests not to push or open a PR; if asked not to open a PR, also leave the branch local unless the user separately requested a push. Do not push for read-only work.",
+        "Never push without GitHub authorization or to the base or default branch. Keep local-only changes local. If asked for no PR, push only if explicitly requested.",
         "Use Moyai's Git credential helper. If gh has no suitable token, use git credential fill with the catalog HTTPS clone URL and pass the returned password as GH_TOKEN only to the gh command for that repository. Do not log in interactively, print credentials, or put them in command arguments, remote URLs, or files.",
-        "In your final reply, include the PR URL and any rendered preview URL available from the PR's deployments or CI checks. Do not invent a preview URL or wait indefinitely for one; if you cannot open the PR, say why and report what you left locally.",
+        "Link the PR and any verified preview from CI or deployments. If blocked, say why and what remains local.",
         "[/Moyai organization repositories]",
       ].join("\n") : "",
       // Overwrite a restored catalog even after access is removed, without persisting credentials.
