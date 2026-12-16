@@ -565,3 +565,43 @@ test("an empty final phase marks prior text as complete", () => {
   ])
   assert.ok(row.kind === "message" && row.event.kind === "assistant_segment")
 })
+
+test("split replies retain spaces across two directions without displaying blank rows", () => {
+  assert.deepEqual(rows([
+    event("assistant_delta", { text: "Looking." }),
+    event("tool_call", { name: "Read", callId: "a" }),
+    event("assistant_delta", { text: "Hello" }),
+    event("user_message", { text: "First" }),
+    event("assistant_delta", { text: " " }),
+    event("user_message", { text: "Second" }),
+    event("assistant_delta", { text: "world" }),
+    event("assistant_message", { text: "Hello world", segments: ["Looking.", "Hello world"] }),
+  ]), ["Looking.", ["Read"], "Hello", "First", "Second", "world"])
+})
+
+test("a blank tail cannot hide a corrected final answer or cross a boundary", () => {
+  for (const direction of [false, true]) {
+    const events = [
+      event("assistant_delta", { text: "Partial" }),
+      event("assistant_segment", { text: "Partial" }),
+      ...(direction ? [event("user_message", { text: "Correction" })] : []),
+      event("assistant_delta", { text: " " }),
+      event("assistant_message", { text: "Complete" }),
+    ]
+    assert.deepEqual(rows(events), direction ? ["Partial", "Correction", "Complete"] : ["Complete"])
+  }
+})
+
+test("an incomplete continuation cannot repeat the start of its phase after a direction", () => {
+  for (const segments of [["Checking.", "Hello world!"], ["Hello world!"], undefined]) {
+    const events = [
+      event("assistant_delta", { text: "Checking." }),
+      event("tool_call", { name: "Read", callId: "a" }),
+      event("assistant_delta", { text: "Hello" }),
+      event("user_message", { text: "Finish" }),
+      event("assistant_delta", { text: " wo" }),
+      event("assistant_message", { text: "Hello world!", segments }),
+    ]
+    assert.deepEqual(rows(events), ["Checking.", ["Read"], "Hello", "Finish", " world!"])
+  }
+})

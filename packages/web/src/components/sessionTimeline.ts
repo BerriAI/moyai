@@ -91,7 +91,7 @@ function appendBoundedThought(current: string, delta: string): string {
 
 // Older adapters return the concatenated transcript, newer ones return
 // individual phases or just the final answer. Only strip a confirmed prefix.
-function finalParts(event: SessionEvent, messages: Message[], atTail: boolean) {
+function finalParts(event: SessionEvent, messages: Message[], atTail: boolean, streamed: string[]) {
   const { text, segments } = event.payload
   const existing = messages.map(message => message.text)
   const parts = Array.isArray(segments)
@@ -100,19 +100,33 @@ function finalParts(event: SessionEvent, messages: Message[], atTail: boolean) {
   // A terminal correction can only replace the text at the insertion point.
   // Prior rows might have a tool or a user direction between them and it.
   const prefix = atTail ? existing.slice(0, -1) : existing
-  if (parts.length) {
-    if (parts.join("") === existing.join("") || (parts.length > prefix.length && prefix.every((part, i) => parts[i] === part))) return parts
-    const last = parts.at(-1)!
-    return last === existing.at(-1) ? existing : [...prefix, last]
-  }
-  if (typeof text !== "string" || !text.trim() || text === existing.at(-1) ||
-    text === existing.join("") || text === joinTextSegments(existing)) return existing
-  for (const prior of [joinTextSegments(prefix), prefix.join("")]) {
-    if (prior && text.startsWith(prior) && /^\s/.test(text.slice(prior.length))) {
-      return [...prefix, text.slice(prior.length).trimStart()]
+  if (parts.length && (parts.join("") === existing.join("") ||
+    (parts.length > prefix.length && prefix.every((part, i) => parts[i] === part)))) return parts
+  const answer = parts.at(-1) ?? text
+  if (typeof answer !== "string" || !answer.trim() || answer === existing.at(-1) ||
+    answer === existing.join("") || answer === joinTextSegments(existing)) return existing
+
+  // The last ACP phase may span several inserts. Match whole rows at its
+  // start, keeping whitespace inside the phase even when it has no own row.
+  const prior = atTail ? streamed.slice(0, -1) : streamed
+  const joined = prior.join("")
+  for (const full of parts.length > 1 ? [parts.join(""), answer] : [answer]) {
+    let offset = 0
+    for (const row of prior) {
+      if (joined.length - offset < full.length && row.trim() && full.startsWith(joined.slice(offset))) {
+        const rest = full.slice(joined.length - offset)
+        if (atTail && rest.startsWith(existing.at(-1)!)) return [...prefix, rest]
+        if (rest.trim() && /^\s/.test(rest)) return [...prefix, rest.trimStart()]
+      }
+      offset += row.length
     }
   }
-  return [...prefix, text]
+  for (const prior of [joinTextSegments(prefix), prefix.join("")]) {
+    if (prior && answer.startsWith(prior) && /^\s/.test(answer.slice(prior.length))) {
+      return [...prefix, answer.slice(prior.length).trimStart()]
+    }
+  }
+  return [...prefix, answer]
 }
 
 // A single delta stream can span ACP phases. Conversely, a steer can split a
@@ -190,8 +204,11 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       items.delete(messageKey(message.event.id))
       return false
     })
+    if (tail && !items.has(tail)) tail = [...items.keys()].at(-1)
     const atTail = messages.length > 0 && tail === messageKey(messages.at(-1)!.event.id)
-    const slots = messageSlots(finalParts(event, messages, atTail), messages)
+    const streamed = turn.messages.map(message => message.text)
+    while (streamed.length && !streamed.at(-1)!.trim()) streamed.pop()
+    const slots = messageSlots(finalParts(event, messages, atTail, streamed), messages)
     const { segments } = event.payload
     const hasAnswer = Boolean(event.payload.text) || (Array.isArray(segments) && Boolean(segments.at(-1)))
     for (const [index, parts] of slots.entries()) {
