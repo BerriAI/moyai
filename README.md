@@ -147,7 +147,7 @@ Moyai commits each run, user message and pending command together. The relay sig
 
 After a worker exits, a replacement reconnects to the same sandbox and reads from the last committed event. The runner retains up to 8 MiB of the current or most recent turn. If the runner or cursor is gone, Moyai reports an uncertain outcome. Check the workspace and external actions before submitting a new turn. A portable checkpoint restores files and native conversation state on a later allocation. It cannot restore an interrupted process. The local checkpoint relay accepts archives up to 64 MiB. Use S3 for larger workspaces.
 
-OpenSandbox renews active leases every minute, including during permission waits. The idle reaper uses the blueprint timeout after activity stops. Warm pool counts reflect the local SDK pool on the responding replica. Each replica manages its own warm pool.
+OpenSandbox renews active leases every minute, including during permission waits. The idle reaper uses the blueprint timeout after activity stops. The server prewarms the default blueprint; other blueprints start on demand. Set `opensandbox.warmPoolSize` in Helm or `MOYAI_OPENSANDBOX_WARM_POOL_SIZE` in the environment (default 2, range 0–10). Replicas using the same PostgreSQL database and `MOYAI_INTERNAL_URL` share that capacity. Without PostgreSQL, the pool is local to the server process.
 
 Moyai's approval button selects an offered one-time permission. The runner cancels requests that offer only persistent access.
 

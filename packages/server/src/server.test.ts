@@ -5,10 +5,26 @@ import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createRunnerApp } from "@moyai/runner"
+import { Sandbox } from "@alibaba-group/opensandbox"
 import { loadConfig } from "./config.js"
 import { createServer } from "./index.js"
 
 describe("@moyai/server end-to-end lifecycle", () => {
+  it("starts prewarming the default blueprint before listening without waiting for the runner", { timeout: 2_000 }, async t => {
+    let start!: (image: unknown) => void
+    const started = new Promise(resolve => { start = resolve })
+    t.mock.method(Sandbox, "create", (options: Parameters<typeof Sandbox.create>[0]) => {
+      start(options.metadata?.["moyai.blueprint"])
+      return new Promise((_resolve, reject) => {
+        options.signal?.addEventListener("abort", () => reject(options.signal?.reason), { once: true })
+      })
+    })
+    const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "false", OPENSANDBOX_DOMAIN: "opensandbox.example.internal" })
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    assert.equal(server.app.server.listening, false)
+    assert.equal(await started, "portable-default")
+  })
   it("defaults to Temporal and requires Postgres for session recovery", async () => {
     const config = loadConfig({})
     assert.equal(config.temporalEnabled, true)

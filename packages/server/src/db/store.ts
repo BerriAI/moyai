@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto"
 import pg from "pg"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
 import { and, asc, desc, eq, gt, isNotNull, sql } from "drizzle-orm"
+import { PostgresWarmSlots } from "../runtime/warm-slots.js"
 import type {
   Approval,
   Automation,
@@ -197,6 +198,10 @@ export class PostgresStore implements Store {
   constructor(connection: string | pg.Pool, db?: NodePgDatabase<Record<string, unknown>>) {
     this.pool = typeof connection === "string" ? new pg.Pool({ connectionString: connection, max: 10 }) : connection
     this.db = db ?? drizzle(this.pool)
+  }
+
+  warmSlots(pool: string) {
+    return new PostgresWarmSlots(this.pool, pool)
   }
 
   // Use the same lock order as changeApproval. Network operations stay outside

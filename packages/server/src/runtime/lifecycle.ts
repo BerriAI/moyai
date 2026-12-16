@@ -136,7 +136,7 @@ export class SessionOrchestrator {
     return [...this.blueprints.values()]
   }
 
-  getBlueprint(id: string): Blueprint {
+  getBlueprint(id = "portable-default"): Blueprint {
     const b = this.blueprints.get(id)
     if (!b) throw new Error(`Unknown blueprint '${id}'`)
     return b
@@ -217,7 +217,7 @@ export class SessionOrchestrator {
   async createSession(params: NewSession): Promise<Session> {
     const { conversation } = params
     const harness = this.getHarness(params.harnessId ?? "claude-code")
-    const blueprint = this.getBlueprint(params.blueprintId ?? "portable-default")
+    const blueprint = this.getBlueprint(params.blueprintId)
     return withSpan(
       "moyai.session.create",
       {
@@ -255,7 +255,7 @@ export class SessionOrchestrator {
 
   private newSession(params: NewSession): Session {
     const harness = this.getHarness(params.harnessId ?? "claude-code")
-    const blueprint = this.getBlueprint(params.blueprintId ?? "portable-default")
+    const blueprint = this.getBlueprint(params.blueprintId)
     const now = new Date().toISOString()
     return {
       id: `sess-${randomUUID()}`,
