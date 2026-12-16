@@ -1196,6 +1196,65 @@ test("preserves command, exit code and bounded error output for failed shell cal
   }, call).exitCode, undefined)
 })
 
+test("buffers unterminated in-progress stderr and flushes it on terminal update", () => {
+  const terminal = new ToolActivityOutput()
+  const stderrBuffer = new ToolActivityOutput()
+  const call = normalizeToolActivity(
+    { toolCallId: "shell-err", kind: "execute", rawInput: { command: "cat /root/secret" } },
+    undefined,
+    terminal,
+    stderrBuffer,
+  )
+  const mid = normalizeToolActivity(
+    { toolCallId: "shell-err", status: "in_progress", rawOutput: { stderr: "permission denied" } },
+    call,
+    terminal,
+    stderrBuffer,
+  )
+  assert.equal(mid.stderr, undefined)
+  const done = normalizeToolActivity(
+    { toolCallId: "shell-err", status: "failed", rawOutput: { exit_code: 1 } },
+    mid,
+    terminal,
+    stderrBuffer,
+  )
+  assert.equal(done.exitCode, 1)
+  assert.equal(done.stderr, "permission denied")
+})
+
+test("redacts secrets split across in-progress inline stdout updates", async () => {
+  const secret = ["split", "inline", "token", "98765"].join("-")
+  await withRedactedSecrets([secret], async () => {
+    const terminal = new ToolActivityOutput()
+    const stderrBuffer = new ToolActivityOutput()
+    const inlineOutput = new ToolActivityOutput()
+    const call = normalizeToolActivity(
+      { toolCallId: "shell-split", kind: "execute", rawInput: { command: "echo secret" } },
+      undefined,
+      terminal,
+      stderrBuffer,
+      inlineOutput,
+    )
+    const part1 = normalizeToolActivity(
+      { toolCallId: "shell-split", status: "in_progress", rawOutput: { stdout: `val=${secret.slice(0, 12)}` } },
+      call,
+      terminal,
+      stderrBuffer,
+      inlineOutput,
+    )
+    assert.equal(part1.output, undefined)
+    const part2 = normalizeToolActivity(
+      { toolCallId: "shell-split", status: "in_progress", rawOutput: { stdout: `${secret.slice(12)}\n` } },
+      part1,
+      terminal,
+      stderrBuffer,
+      inlineOutput,
+    )
+    assert.equal(part2.output, "val=[REDACTED]\n")
+    assert.doesNotMatch(part2.output!, /98765/)
+  })
+})
+
 test("ignores malformed, unsupported and arbitrary raw payloads", () => {
   const malformed = { toolCallId: "test", kind: "execute", rawInput: { command: ["ls"] },
     rawOutput: { internal: "not shown" }, content: [null, { type: "content" }, { type: "diff", path: "bad" }] }

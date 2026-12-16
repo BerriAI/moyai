@@ -10,8 +10,15 @@ function LiveOutputPre({ output, live, label = "Output" }: { output: string; liv
   const follow = useRef(true)
   useLayoutEffect(() => {
     const el = ref.current
-    if (!el || !live || !follow.current) return
-    el.scrollTop = el.scrollHeight
+    if (!el || !live) return
+    const snap = () => {
+      if (follow.current && el.clientHeight > 0) el.scrollTop = el.scrollHeight
+    }
+    snap()
+    if (typeof ResizeObserver === "undefined") return
+    const observer = new ResizeObserver(snap)
+    observer.observe(el)
+    return () => observer.disconnect()
   }, [output, live])
   return <pre
     ref={ref}
