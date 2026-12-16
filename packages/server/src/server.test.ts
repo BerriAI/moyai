@@ -277,6 +277,12 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const gwPort = (gatewayServer.address() as { port: number }).port
 
     const runner = createRunnerApp({ workspaceDir: wsDir })
+    let rejectCheckpoint = false
+    runner.addHook("onRequest", async (request, reply) => {
+      if (rejectCheckpoint && request.method === "POST" && request.url === "/checkpoint") {
+        return reply.code(503).send("Checkpoint storage unavailable")
+      }
+    })
     await runner.listen({ port: 0, host: "127.0.0.1" })
     const runnerPort = (runner.server.address() as { port: number }).port
 
@@ -443,6 +449,74 @@ describe("@moyai/server end-to-end lifecycle", () => {
         capturedPrompts.at(-1)!.messages.some((m) => m.role === "assistant" && m.content.includes("Hello from Moyai v2!")),
         "turn 2 must receive prior assistant message for continuity",
       )
+
+      const warm = await server.store.getSession(linked.id)
+      assert.equal(warm?.status, "idle")
+      assert.ok(warm?.sandboxId)
+      assert.ok(warm.latestCheckpointKey, "the warm session already has an older checkpoint")
+      const draft = join(wsDir, "uncommitted.txt")
+      await writeFile(draft, "Uncommitted workspace change")
+      await server.store.appendEvent(linked.id, null, "user_message", { text: "Check the draft" })
+      await server.store.appendEvent(linked.id, null, "assistant_delta", { text: "I started checking." })
+      await server.store.appendEvent(linked.id, null, "tool_call", { name: "Read", callId: "read", input: { path: "raw-input-marker" } })
+      await server.store.appendEvent(linked.id, null, "tool_result", { callId: "read", output: "raw-output-marker" })
+      await server.store.appendEvent(linked.id, null, "status", { message: "A visible run notice" })
+      await server.store.appendEvent(linked.id, null, "task_result", {
+        taskId: "background-task",
+        title: "Background check",
+        text: "Background check completed",
+      })
+      const switchBack = () => server.app.inject({
+        method: "POST",
+        url: `/api/sessions/${linked.id}/switch-harness`,
+        payload: { harnessId: "claude-code" },
+      })
+
+      rejectCheckpoint = true
+      const failedSwitch = await switchBack()
+      assert.equal(failedSwitch.statusCode, 500, failedSwitch.body)
+      assert.match(failedSwitch.json().error, /Checkpoint failed \(503\)/)
+      assert.equal((await server.store.listSessions()).length, 2)
+      const retained = await server.store.getSession(linked.id)
+      assert.equal(retained?.status, "idle")
+      assert.equal(retained?.sandboxId, warm.sandboxId)
+      assert.equal(await readFile(draft, "utf8"), "Uncommitted workspace change")
+
+      rejectCheckpoint = false
+      const warmSwitch = await switchBack()
+      assert.equal(warmSwitch.statusCode, 201, warmSwitch.body)
+      const resumed = warmSwitch.json().session
+      assert.ok(resumed.latestCheckpointKey)
+      assert.notEqual(resumed.latestCheckpointKey, warm.latestCheckpointKey)
+      const history = await server.store.listEvents(resumed.id)
+      assert.deepEqual(
+        history.filter(e => e.kind === "assistant_message").map(e => e.payload.harnessId),
+        ["claude-code", "codex", "codex"],
+      )
+      assert.ok(history.some(e => e.kind === "assistant_delta" && e.payload.text === "I started checking." && e.payload.harnessId === "codex"))
+      assert.ok(history.some(e => e.kind === "status" && e.payload.message === "A visible run notice"))
+      assert.ok(history.some(e => e.kind === "task_result" && e.payload.text === "Background check completed"))
+
+      await rm(draft, { force: true })
+      const resumedTurn = await server.app.inject({
+        method: "POST",
+        url: `/api/sessions/${resumed.id}/messages`,
+        payload: { content: "Continue with the workspace change" },
+      })
+      assert.equal(resumedTurn.statusCode, 202)
+      for (let i = 0; i < 40; i++) {
+        if ((await server.store.getSession(resumed.id))?.status === "idle" && capturedPrompts.length >= 4) break
+        await new Promise((r) => setTimeout(r, 50))
+      }
+      assert.equal(await readFile(draft, "utf8"), "Uncommitted workspace change")
+      const resumedHandoff = await readFile(join(wsDir, ".moyai/handoff-context.md"), "utf8")
+      assert.match(resumedHandoff, /### Assistant \(Claude Code\)/)
+      assert.match(resumedHandoff, /### Assistant \(Codex\)/)
+      assert.match(resumedHandoff, /I started checking\./)
+      assert.match(resumedHandoff, /Tool completed: Read/)
+      assert.doesNotMatch(resumedHandoff, /raw-input-marker|raw-output-marker/)
+      assert.match(resumedHandoff, /A visible run notice/)
+      assert.match(resumedHandoff, /Background check completed/)
 
       // 7. Trigger hooks (Slack mention + generic webhook deduplication) & Gateway MCP listing
       const mcpsRes = await server.app.inject({ method: "GET", url: "/api/integrations/mcps" })

@@ -102,7 +102,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
             const agentId = String(payload.harnessId ?? session.harnessId)
             const name = String(payload.harnessName ?? harnesses.find(h => h.id === agentId)?.name ?? agentId)
             return <article key={id} className="message assistant-message" aria-label={name}>
-              {agentId !== session.harnessId && <small>{name}</small>}
+              <small>{name}</small>
               <ResponseText sessionId={session.id} media={media} text={text} />
               {kind === "assistant_message" && text && <CopyResponse text={text} />}
             </article>

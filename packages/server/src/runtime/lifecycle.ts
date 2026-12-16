@@ -96,6 +96,10 @@ function isDeletedSandbox(error: unknown): boolean {
   return error instanceof SandboxApiException && error.statusCode === 404 &&
     error.error.code !== "KUBERNETES::POD_IP_NOT_AVAILABLE"
 }
+const transcriptKinds = new Set<SessionEventKind>([
+  "user_message", "assistant_delta", "assistant_message", "tool_call", "tool_result",
+  "task_started", "task_result", "status", "error", "harness_switched",
+])
 
 export class SessionBusy extends Error {
   readonly statusCode = 409
@@ -759,7 +763,7 @@ export class SessionOrchestrator {
   ) {
     const { sessionId } = run
     const { userId, teamId, interactive } = actor
-    const { events, history, mentions } = await this.turnContext(run)
+    const { history, mentions, events } = await this.turnContext(run)
     const allowTools = interactive && !session.botId
     const access = await this.gateway.runnerAccess(
       userId, run.id, traceparent, allowTools, actor.loginRevision ?? undefined,
@@ -1105,7 +1109,7 @@ export class SessionOrchestrator {
       if (event.kind === "user_message") history.push({ role: "user", content: event.payload.text })
       if (event.kind === "assistant_message") history.push({ role: "assistant", content: event.payload.text })
     }
-    return { events, history, mentions }
+    return { history, mentions, events }
   }
 
   async deleteSession(sessionId: string) {
@@ -1272,7 +1276,7 @@ export class SessionOrchestrator {
    * Checkpoints workspace + native harness state to durable storage and releases the sandbox.
    * Checks the active-work probe first and retains the sandbox if checkpointing fails.
    */
-  async checkpointAndRelease(sessionId: string): Promise<{ checkpointKey: string }> {
+  async checkpointAndRelease(sessionId: string, { requireFresh = false } = {}): Promise<{ checkpointKey: string }> {
     return withSpan("moyai.sandbox.checkpoint", { "moyai.session_id": sessionId }, async () => {
       const session = await this.store.getSession(sessionId)
       if (!session || !session.sandboxId || !session.sandboxEndpoint) {
@@ -1285,6 +1289,7 @@ export class SessionOrchestrator {
         throw Object.assign(new Error(activity.reason ?? "Cannot release sandbox while work is active"), { statusCode: 409 })
       }
       if (activity.needsRestore) {
+        if (requireFresh) throw new Error("The workspace is unavailable for a fresh checkpoint. Resume the session before switching agents.")
         if (this.durable) {
           await this.durable.withSession(sessionId, async (tx, current) => {
             if (!["idle", "failed"].includes(current.status) || current.writerEpoch !== session.writerEpoch ||
@@ -1382,15 +1387,13 @@ export class SessionOrchestrator {
     const source = await this.store.getSession(params.sessionId)
     if (!source) throw new Error(`Session ${params.sessionId} not found`)
 
-    // Checkpoint source workspace if active so linked session inherits files
+    if (["allocating", "running", "waiting_approval", "checkpointing"].includes(source.status)) {
+      throw new SessionBusy()
+    }
     let checkpointKey = source.latestCheckpointKey
-    if (source.sandboxId && source.sandboxEndpoint && source.status === "idle") {
-      try {
-        const result = await this.checkpointAndRelease(source.id)
-        checkpointKey = result.checkpointKey
-      } catch {
-        // continue with previous checkpoint if active
-      }
+    if (source.sandboxId) {
+      const result = await this.checkpointAndRelease(source.id, { requireFresh: true })
+      checkpointKey = result.checkpointKey
     }
 
     const linked = await this.createSession({
@@ -1412,23 +1415,12 @@ export class SessionOrchestrator {
     const targetHarnessName = this.harnesses.get(params.harnessId)?.name ?? params.harnessId
     const priorEvents = await this.store.listEvents(source.id)
     for (const ev of priorEvents) {
-      if (
-        ev.kind === "user_message" ||
-        ev.kind === "assistant_message" ||
-        ev.kind === "tool_call" ||
-        ev.kind === "tool_result" ||
-        ev.kind === "error"
-      ) {
-        const payload =
-          ev.kind === "assistant_message"
-            ? {
-                ...ev.payload,
-                harnessId: ev.payload.harnessId ?? source.harnessId,
-                harnessName: ev.payload.harnessName ?? sourceHarnessName,
-              }
-            : ev.payload
-        await this.emitEvent(linked.id, null, ev.kind, payload)
-      }
+      if (!transcriptKinds.has(ev.kind)) continue
+      const harnessId = String(ev.payload.harnessId ?? source.harnessId)
+      const payload = ev.kind === "assistant_message" || ev.kind === "assistant_delta"
+        ? { ...ev.payload, harnessId, harnessName: ev.payload.harnessName ?? this.harnesses.get(harnessId)?.name ?? harnessId }
+        : ev.payload
+      await this.emitEvent(linked.id, null, ev.kind, payload)
     }
     await this.emitEvent(linked.id, null, "status", {
       message: `Switched agent from ${sourceHarnessName} to ${targetHarnessName}`,
@@ -1468,7 +1460,6 @@ export class SessionOrchestrator {
     const sourceHarness = this.harnesses.get(source.harnessId)
     const sourceHarnessName = sourceHarness?.name ?? source.harnessId
     const statePaths = sourceHarness?.nativeStatePaths ?? []
-
     const transcriptLines: string[] = [
       `# Prior Session Handoff`,
       ``,
@@ -1482,25 +1473,60 @@ export class SessionOrchestrator {
       ``,
     ]
 
-    let hasMessages = false
-    for (const evt of events) {
-      if (evt.runId !== null) continue
-      if (evt.kind === "user_message") {
-        hasMessages = true
-        transcriptLines.push(`### User`, ``, String(evt.payload.text ?? ""), ``)
-      } else if (evt.kind === "assistant_message") {
-        hasMessages = true
-        const harnessName = evt.payload.harnessName ?? sourceHarnessName
-        transcriptLines.push(`### Assistant (${harnessName})`, ``, String(evt.payload.text ?? ""), ``)
-      } else if (evt.kind === "tool_call") {
-        hasMessages = true
-        transcriptLines.push(`> Tool call: ${String(evt.payload.name ?? "tool")}`, ``)
+    const startOfTranscript = transcriptLines.length
+    const finishedTasks = new Set(events.filter(e => e.kind === "task_result").map(e => e.payload.taskId))
+    const tools = new Map<unknown, string>()
+    let streaming: { name: string; text: string } | undefined
+    function flushStreaming() {
+      if (streaming?.text.trim()) transcriptLines.push(`### Assistant (${streaming.name})`, "", streaming.text, "")
+      streaming = undefined
+    }
+    for (const { kind, payload, runId } of events) {
+      if (runId === run.id) break
+      if (runId !== null || !transcriptKinds.has(kind)) continue
+      const text = String(payload.text ?? payload.message ?? "")
+      const name = String(payload.harnessName ?? sourceHarnessName)
+      switch (kind) {
+        case "assistant_delta":
+          streaming ??= { name, text: "" }
+          streaming.text += text
+          break
+        case "assistant_message":
+          streaming = undefined
+          transcriptLines.push(`### Assistant (${name})`, "", text, "")
+          break
+        case "user_message":
+          flushStreaming()
+          tools.clear()
+          transcriptLines.push("### User", "", text, "")
+          break
+        case "tool_call":
+          if (tools.has(payload.callId)) break
+          flushStreaming()
+          tools.set(payload.callId, String(payload.name ?? "tool"))
+          transcriptLines.push(`> Tool call: ${tools.get(payload.callId)}`, "")
+          break
+        case "tool_result":
+          if (tools.has(payload.callId)) {
+            transcriptLines.push(`> Tool ${payload.isError ? "failed" : "completed"}: ${tools.get(payload.callId)}`, "")
+          }
+          break
+        case "task_started":
+        case "task_result":
+          if (kind === "task_started" && finishedTasks.has(payload.taskId)) break
+          transcriptLines.push(`### Background task: ${String(payload.title ?? "")}`, "", text || String(payload.status ?? "Started"), "")
+          break
+        case "status":
+        case "error":
+        case "harness_switched":
+          if (kind === "error" || payload.status === "interrupted") flushStreaming()
+          if (text) transcriptLines.push(text, "")
+          else if (kind === "harness_switched") transcriptLines.push("Agent switched", "")
+          break
       }
     }
-
-    if (!hasMessages) {
-      transcriptLines.push(`(No prior conversation messages recorded.)`, ``)
-    }
+    flushStreaming()
+    if (transcriptLines.length === startOfTranscript) transcriptLines.push("(No prior conversation messages recorded.)", "")
 
     const handoffPath = ".moyai/handoff-context.md"
     const stateNote =
