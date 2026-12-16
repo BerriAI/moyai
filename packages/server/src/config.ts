@@ -97,6 +97,7 @@ const ConfigSchema = z.object({
   s3Endpoint: z.string().optional(),
   // postgres (default without S3), s3 (default with MOYAI_S3_BUCKET) or local (development only).
   checkpointStorage: z.enum(["postgres", "s3", "local"]).optional(),
+  checkpointMaxBytes: z.coerce.number().int().positive().max(1024 ** 3).optional(),
   localCheckpointDir: z.string().default("/tmp/moyai-checkpoints"),
 
   // Proxy mode verifies a shared secret from the deployment's identity-aware access proxy.
@@ -220,6 +221,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     s3Region: env.AWS_REGION ?? env.MOYAI_S3_REGION,
     s3Endpoint: env.MOYAI_S3_ENDPOINT,
     checkpointStorage: env.MOYAI_CHECKPOINT_STORAGE?.trim() || undefined,
+    checkpointMaxBytes: env.MOYAI_CHECKPOINT_MAX_BYTES?.trim() || undefined,
     localCheckpointDir: env.MOYAI_LOCAL_CHECKPOINT_DIR,
     authMode: env.MOYAI_AUTH_MODE,
     authProxySecret: env.MOYAI_AUTH_PROXY_SECRET,

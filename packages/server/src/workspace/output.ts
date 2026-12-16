@@ -7,7 +7,7 @@ export function workspaceOutput(events: SessionEvent[], streaming: boolean) {
   const terminal = events.find(event => event.kind === "assistant_message")
   if (streaming || messages.length) {
     const last = terminal && events.findLast(event => event.seq < terminal.seq &&
-      (event.kind === "tool_call" || (event.kind === "assistant_segment" &&
+      (event.kind === "tool_call" || event.kind === "approval_request" || (event.kind === "assistant_segment" &&
         typeof event.payload.text === "string" && event.payload.text.trim())))
     const output = messages.map(event => ({ seq: event.seq, index: undefined, text: event.payload.text, final: event === last }))
     if (last?.kind === "tool_call" && typeof terminal?.payload.text === "string" && terminal.payload.text.trim()) {
