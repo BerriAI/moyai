@@ -71,6 +71,51 @@ describe("Moyai Helm chart image wiring", () => {
   })
 })
 
+describe("Moyai Helm chart sandbox image pre-pull", () => {
+  const enabled = "sandboxImagePrepull.enabled=true"
+  const sandboxImage = deployment => deployment.match(/name: MOYAI_SANDBOX_IMAGE\n\s+value: "([^"]+)"/)?.[1]
+  const initImage = daemonSet => daemonSet.match(/initContainers:\n\s+- name: sandbox-image\n\s+image: "([^"]+)"/)?.[1]
+
+  it("does not render a DaemonSet by default", () => {
+    assert.doesNotMatch(renderTemplate(undefined), /kind: DaemonSet/)
+  })
+
+  it("shares the sandbox reference for a server image fallback and a digest-pinned override", () => {
+    const fallback = ["image.repository=registry.example.test/moyai", "image.tag=canary"]
+    const override = `opensandbox.sandboxImage=registry.example.test/runner@sha256:${"a".repeat(64)}`
+    const before = renderTemplate("sandbox-image-prepull", [enabled, ...fallback])
+    const after = renderTemplate("sandbox-image-prepull", [enabled, ...fallback, override])
+    assert.equal(initImage(before), "registry.example.test/moyai:canary")
+    assert.equal(initImage(before), sandboxImage(renderDeployment(fallback)))
+    assert.equal(initImage(after), override.split("=")[1])
+    assert.equal(initImage(after), sandboxImage(renderDeployment([...fallback, override])))
+    assert.match(after, /kind: DaemonSet/)
+    assert.match(after, /imagePullPolicy: IfNotPresent/)
+    assert.match(after, /name: pause\n\s+image: registry\.k8s\.io\/pause:/)
+  })
+
+  it("configures sandbox-node placement and keeps the pre-pull pods out of the server selector", () => {
+    const daemonSet = renderTemplate("sandbox-image-prepull", [
+      enabled,
+      "sandboxImagePrepull.nodeSelector.pool=sandboxes",
+      "sandboxImagePrepull.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution[0].weight=1",
+      "sandboxImagePrepull.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution[0].preference.matchExpressions[0].key=pool",
+      "sandboxImagePrepull.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution[0].preference.matchExpressions[0].operator=Exists",
+      "sandboxImagePrepull.tolerations[0].key=sandbox",
+      "sandboxImagePrepull.tolerations[0].operator=Exists",
+      "sandboxImagePrepull.priorityClassName=prepull",
+      "sandboxImagePrepull.resources.requests.cpu=10m",
+    ])
+    assert.match(daemonSet, /nodeSelector:\n\s+pool: sandboxes/)
+    assert.match(daemonSet, /affinity:\n\s+nodeAffinity:/)
+    assert.match(daemonSet, /tolerations:\n\s+- key: sandbox/)
+    assert.match(daemonSet, /priorityClassName: "prepull"/)
+    assert.equal([...daemonSet.matchAll(/cpu: 10m/g)].length, 2)
+    assert.match(daemonSet, /app.kubernetes.io\/component: sandbox-image-prepull/)
+    assert.match(renderTemplate("service"), /app.kubernetes.io\/component: server/)
+  })
+})
+
 describe("Moyai Helm chart gateway env wiring", () => {
   it("forwards SSO users to LITELLM_API_URL in accounts mode and keeps the key for password accounts", () => {
     const accountsWithGatewayAndSecret = renderDeployment([
