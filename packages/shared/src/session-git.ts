@@ -33,6 +33,8 @@ export type OpenSessionPullRequest = z.infer<typeof OpenSessionPullRequest>
 
 export const SessionGitRepository = selection.pick({ path: true, repository: true }).extend({
   branch: z.string().nullable(),
+  // Advisory hint from the agent-writable workspace catalog; the server re-checks the default branch before opening a pull request.
+  defaultBranch: z.string().min(1).max(255).optional(),
   dirty: z.boolean(),
   ahead: z.number().int().nonnegative().nullable(),
   upstream: z.string().nullable(),

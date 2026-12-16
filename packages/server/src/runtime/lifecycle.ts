@@ -1199,10 +1199,10 @@ export class SessionOrchestrator {
     if (!parsed.success) throw new GitHubAccessError("The session workspace returned invalid Git status.")
     if (path !== undefined) return parsed.data
     const repositories = await Promise.all(parsed.data.repositories.map(async repo => {
-      const openPullRequest = repo.branch && repo.lastCommit
-        ? await this.github.sessionPullRequest(session.userId, repo.repository, repo.branch).catch(() => undefined)
+      const status = repo.branch && repo.lastCommit
+        ? await this.github.sessionPullRequestStatus(session.userId, repo.repository, repo.branch).catch(() => undefined)
         : undefined
-      return { ...repo, openPullRequest }
+      return { ...repo, defaultBranch: status?.defaultBranch, openPullRequest: status?.openPullRequest }
     }))
     return { ...parsed.data, repositories }
   }

@@ -1,11 +1,11 @@
 import { execFile } from "node:child_process"
 import { constants } from "node:fs"
-import { copyFile, lstat, mkdtemp, open, opendir, realpath, rm } from "node:fs/promises"
+import { copyFile, lstat, mkdtemp, open, opendir, readFile, realpath, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import { promisify } from "node:util"
 import { GitHubRepoName, SESSION_GIT_PATCH_LIMITS, SESSION_GIT_TIMEOUTS, type RunnerGitPush, type SessionGitRepository, type SessionGitStatus } from "@moyai/shared"
-import type { z } from "zod"
+import { z } from "zod"
 import { withGitHubCredentials } from "./github-credentials.js"
 
 const exec = promisify(execFile)
@@ -64,6 +64,27 @@ async function directories(path: string) {
   return { paths: paths.sort((a, b) => a.localeCompare(b)), truncated: seen > 256 }
 }
 
+const CatalogRepository = z.object({ fullName: GitHubRepoName, defaultBranch: z.string().min(1).max(255) })
+
+/** The catalog is agent-writable, so its default branches only advise the UI; the server re-checks before opening a pull request. */
+async function catalogDefaultBranches(root: string): Promise<Map<string, string>> {
+  const branches = new Map<string, string>()
+  try {
+    const file = join(root, ".moyai", "repositories.json")
+    const stats = await lstat(file)
+    if (!stats.isFile() || stats.size > 8 * 1024 * 1024) return branches
+    const catalog = z.object({ repositories: z.unknown().array() }).safeParse(JSON.parse(await readFile(file, "utf8")))
+    if (!catalog.success) return branches
+    for (const entry of catalog.data.repositories) {
+      const parsed = CatalogRepository.safeParse(entry)
+      if (parsed.success) branches.set(parsed.data.fullName.toLowerCase(), parsed.data.defaultBranch)
+    }
+  } catch {
+    return branches
+  }
+  return branches
+}
+
 async function repositoryIdentity(cwd: string, signal: AbortSignal) {
   const dotGit = await lstat(join(cwd, ".git")).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error
@@ -77,7 +98,9 @@ async function repositoryIdentity(cwd: string, signal: AbortSignal) {
     }))
 }
 
-async function inspectRepo(path: string, cwd: string, signal: AbortSignal): Promise<SessionGitRepository | null> {
+async function inspectRepo(
+  path: string, cwd: string, signal: AbortSignal, defaultBranches: Map<string, string>,
+): Promise<SessionGitRepository | null> {
   if (signal.aborted) return null
   const readGit = (args: string[]) => git(cwd, args, gitEnv, undefined, signal)
   const repository = await repositoryIdentity(cwd, signal).catch(() => undefined)
@@ -98,8 +121,10 @@ async function inspectRepo(path: string, cwd: string, signal: AbortSignal): Prom
       }
     }
   }
+  const defaultBranch = defaultBranches.get(repository.toLowerCase())
   return {
     path, repository, ...status,
+    ...(defaultBranch === undefined ? {} : { defaultBranch }),
     lastCommit: id ? { id, subject: subject.slice(0, 256), body: body.trim().slice(0, 8_000) } : null,
   }
 }
@@ -136,9 +161,10 @@ async function withCheckout<T>(root: string, path: string, use: (cwd: string) =>
 
 export async function workspaceRepositories(root: string, path?: string): Promise<SessionGitStatus> {
   const signal = AbortSignal.timeout(SESSION_GIT_TIMEOUTS.scanMs)
+  const defaultBranches = await catalogDefaultBranches(root)
   if (path !== undefined) {
     try {
-      const repo = await withCheckout(root, path, cwd => inspectRepo(path, cwd, signal))
+      const repo = await withCheckout(root, path, cwd => inspectRepo(path, cwd, signal, defaultBranches))
       return repo ? { repositories: [repo], truncated: false } : { repositories: [], truncated: signal.aborted }
     } catch {
       return { repositories: [], truncated: true }
@@ -171,7 +197,7 @@ export async function workspaceRepositories(root: string, path?: string): Promis
       truncated = true
       break
     }
-    const batch = await Promise.all(candidates.slice(i, Math.min(i + 8, limit)).map(cwd => inspectRepo(relative(root, cwd) || ".", cwd, signal).catch(() => {
+    const batch = await Promise.all(candidates.slice(i, Math.min(i + 8, limit)).map(cwd => inspectRepo(relative(root, cwd) || ".", cwd, signal, defaultBranches).catch(() => {
       truncated = true
       return null
     })))

@@ -93,10 +93,11 @@ it("reads the current stacked base and head commit from GitHub with a read-only 
   const { github, calls } = await setup(200, "", {
     appFallback: true, base: stackedBase, openPR: true, readOnly: true,
   })
-  assert.deepEqual(await github.sessionPullRequest("another-user", input.repository, input.branch), {
-    url: "https://github.com/Example/project/pull/19", baseBranch: stackedBase, commit: input.commit,
+  assert.deepEqual(await github.sessionPullRequestStatus("another-user", input.repository, input.branch), {
+    defaultBranch: "main",
+    openPullRequest: { url: "https://github.com/Example/project/pull/19", baseBranch: stackedBase, commit: input.commit },
   })
-  assert.deepEqual(calls, ["installation", "grant", "existing"])
+  assert.deepEqual(calls, ["installation", "grant", "repository", "existing"])
 })
 
 it("reports permission and validation failures without exposing GitHub response bodies", async () => {
