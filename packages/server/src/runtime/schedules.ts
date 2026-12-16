@@ -22,8 +22,12 @@ export function scheduleExpressions(expression: string) {
   const time = [field(pattern.second), field(pattern.minute), field(pattern.hour)].join(" ")
   const month = field(pattern.month, 1)
   const weekday = field(pattern.dayOfWeek)
-  // The activity verifies the precise last day or nth weekday at the scheduled time.
-  const day = pattern.lastDayOfMonth ? "*" : field(pattern.day, 1)
+  // Croner resolves a DOM '?' at parse time; the activity parses it again at delivery.
+  const dynamicDay = pattern.lastDayOfMonth && expression.trim().split(/\s+/).at(-3)?.includes("?")
+  const days = pattern.lastDayOfMonth
+    ? pattern.day.map((value, index) => index >= 27 ? 1 : value)
+    : pattern.day
+  const day = dynamicDay ? "*" : field(days, 1)
   if (!pattern.starDOM && !pattern.starDOW) {
     // Croner combines the day fields with OR. Temporal combines them with AND.
     return [`${time} * ${month} ${weekday} *`, `${time} ${day} ${month} * *`]

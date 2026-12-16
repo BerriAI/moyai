@@ -38,6 +38,39 @@ describe("automation management", () => {
     assert.deepEqual(scheduleExpressions("0 9 1 * 1"), ["0 0 9 * * 1 *", "0 0 9 1 * * *"])
   })
 
+  it("narrows last-day-of-month (L) candidates to days 28-31 instead of scheduling every day", () => {
+    // L-only: should fire only on possible last days, not every day of the month
+    assert.deepEqual(scheduleExpressions("0 0 L * *"), ["0 0 0 28,29,30,31 * * *"])
+    // L combined with an explicit calendar day: both the explicit day and 28-31 must be covered
+    assert.deepEqual(scheduleExpressions("0 0 L,15 * *"), ["0 0 0 15,28,29,30,31 * * *"])
+    // L with a DOW (OR case): DOW expression unchanged; DOM expression narrows to 28-31
+    assert.deepEqual(scheduleExpressions("0 0 L * 1"), ["0 0 0 * * 1 *", "0 0 0 28,29,30,31 * * *"])
+  })
+
+  it("handles wildcard/full-range L combinations and deduplicates overlapping days", () => {
+    // L,* and L,1-31 match every day — Temporal DOM must stay '*', not '*,28,29,30,31'
+    assert.deepEqual(scheduleExpressions("0 0 L,* * *"), ["0 0 0 * * * *"])
+    assert.deepEqual(scheduleExpressions("0 0 L,1-31 * *"), ["0 0 0 * * * *"])
+    // L,28 overlaps with the 28-31 window — deduplicate to '28,29,30,31'
+    assert.deepEqual(scheduleExpressions("0 0 L,28 * *"), ["0 0 0 28,29,30,31 * * *"])
+    // L,30-31 partially overlaps — deduplicate and sort to '28,29,30,31'
+    assert.deepEqual(scheduleExpressions("0 0 L,30-31 * *"), ["0 0 0 28,29,30,31 * * *"])
+  })
+
+  it("keeps future Croner matches when L is combined with a dynamic day of month", async t => {
+    t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 1, 10, 12) })
+    const context = setup()
+    t.after(context.close)
+    const auto = automation({ cronExpression: "0 9 L,? * *" })
+    await context.store.upsertAutomation(auto)
+    const candidates = scheduleExpressions(auto.cronExpression!)
+    const delivery = new Date(2026, 1, 11, 9)
+    t.mock.timers.setTime(delivery.getTime())
+    await context.scheduler.fire(auto.id, timestamp, "tick", delivery)
+    assert.equal(context.calls.length, 1)
+    assert.deepEqual(candidates, ["0 0 9 * * * *"])
+  })
+
   it("rejects stale schedule deliveries after edits, pauses or deletion", async t => {
     const context = setup()
     t.after(context.close)
