@@ -1760,3 +1760,111 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(final?.status, "running")
   })
 })
+
+describe("stale approval expiry", () => {
+  it("listApprovals returns expired for a pending approval whose run has already finished", async t => {
+    const server = await createServer({
+      config: loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_CHECKPOINT_STORAGE: "local" }),
+    })
+    t.after(() => server.close())
+    const session = await server.orchestrator.createSession({ userId: "user-dev" })
+    const run = await server.store.createRun({
+      id: `run-stale-${session.id}`, sessionId: session.id, operationKey: "op-stale",
+      status: "completed", prompt: "hello", harnessId: session.harnessId, modelId: session.modelId,
+      sandboxId: null, writerEpoch: 0, traceId: null, error: null,
+      startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(),
+    })
+    // Simulate a pre-fix row: approval is still "pending" even though the run has finished
+    await server.store.createApproval({
+      id: `ap-stale-${session.id}`, sessionId: session.id, runId: run.id,
+      toolName: "write_file", summary: "Write config", input: {},
+      status: "pending", decidedBy: null, decidedAt: null, createdAt: new Date().toISOString(),
+    })
+    // Reset session status so createApproval's side-effect doesn't interfere
+    await server.store.updateSession(session.id, { status: "idle" })
+
+    const storeList = await server.store.listApprovals(session.id)
+    assert.equal(storeList.find(a => a.id === `ap-stale-${session.id}`)?.status, "expired",
+      "store.listApprovals must coerce stale pending approval to expired")
+
+    const list = await server.app.inject({ url: "/api/approvals" })
+    assert.equal(list.statusCode, 200)
+    const listed = (list.json().approvals as Array<{ id: string; status: string }>)
+      .find(a => a.id === `ap-stale-${session.id}`)
+    assert.equal(listed?.status, "expired", "GET /api/approvals must return expired for stale approval")
+
+    const detail = await server.app.inject({ url: `/api/sessions/${session.id}` })
+    assert.equal(detail.statusCode, 200)
+    const detailApproval = (detail.json().approvals as Array<{ id: string; status: string }>)
+      .find(a => a.id === `ap-stale-${session.id}`)
+    assert.equal(detailApproval?.status, "expired", "session detail approvals must show expired for stale approval")
+  })
+
+  it("decide on a stale pending approval returns 409 instead of 500", async t => {
+    const server = await createServer({
+      config: loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_CHECKPOINT_STORAGE: "local" }),
+    })
+    t.after(() => server.close())
+    const session = await server.orchestrator.createSession({ userId: "user-dev" })
+    const run = await server.store.createRun({
+      id: `run-decide-${session.id}`, sessionId: session.id, operationKey: "op-decide",
+      status: "completed", prompt: "hello", harnessId: session.harnessId, modelId: session.modelId,
+      sandboxId: null, writerEpoch: 0, traceId: null, error: null,
+      startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(),
+    })
+    await server.store.createApproval({
+      id: `ap-decide-${session.id}`, sessionId: session.id, runId: run.id,
+      toolName: "bash", summary: "Run build", input: {},
+      status: "pending", decidedBy: null, decidedAt: null, createdAt: new Date().toISOString(),
+    })
+    await server.store.updateSession(session.id, { status: "idle" })
+
+    const decide = await server.app.inject({
+      method: "POST", url: `/api/approvals/ap-decide-${session.id}/decide`,
+      payload: { approved: true },
+    })
+    assert.equal(decide.statusCode, 409, `expected 409 but got ${decide.statusCode}: ${decide.body}`)
+    assert.match(decide.json().error, /no longer active/, "error message should mention approval is no longer active")
+  })
+
+  it("finishRun expires pending approvals on the completed run", async t => {
+    const runner = createHttpServer(async (req, res) => {
+      const chunks: Buffer[] = []
+      for await (const chunk of req) chunks.push(Buffer.from(chunk))
+      res.writeHead(200, { "content-type": "application/x-ndjson" })
+      res.write(JSON.stringify({ type: "approval_request", approvalId: `ap-finish-run`, toolName: "bash", summary: "Run tests", input: {} }) + "\n")
+      res.end(JSON.stringify({ type: "complete", text: "Done" }) + "\n")
+    })
+    await new Promise<void>(resolve => runner.listen(0, "127.0.0.1", resolve))
+    t.after(() => new Promise<void>(resolve => runner.close(() => resolve())))
+    const address = runner.address()
+    assert.ok(address && typeof address !== "string")
+    const endpoint = `http://127.0.0.1:${address.port}`
+    const server = await createServer({
+      config: loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_SANDBOX_ENDPOINTS: endpoint }),
+    })
+    t.after(() => server.close())
+
+    const session = await server.orchestrator.createSession({ userId: "user-dev" })
+    await server.store.updateSession(session.id, { sandboxId: "sb-approval", sandboxEndpoint: endpoint })
+    const response = await server.app.inject({
+      method: "POST", url: `/api/sessions/${session.id}/messages`, payload: { content: "Run tests" },
+    })
+    assert.equal(response.statusCode, 202, response.body)
+    const runId = response.json().run.id
+
+    // Wait for the run to finish
+    for (let i = 0; i < 100; i++) {
+      const run = await server.store.getRun(runId)
+      if (run?.finishedAt) break
+      await delay(20)
+    }
+    const finishedRun = await server.store.getRun(runId)
+    assert.ok(finishedRun?.finishedAt, "run must have finished")
+
+    const approvals = await server.store.listApprovals(session.id)
+    const approval = approvals.find(a => a.id === "ap-finish-run")
+    assert.equal(approval?.status, "expired",
+      "pending approval must be expired once its run finishes")
+  })
+})
