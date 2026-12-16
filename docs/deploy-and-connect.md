@@ -1,8 +1,12 @@
 # Deploy and connect Moyai
 
+This guide is for platform teams rolling out Moyai v2026.1216.14 across their organization. Start with one team and representative repositories, models, and MCP tools. Measure peak usage through your ingress, test a backup restore, then add teams in waves as each wave meets your capacity and latency targets.
+
+**Before you start:** Have a Kubernetes cluster with Helm, kubectl, and sandbox node capacity; a DNS name and HTTPS ingress; external PostgreSQL; and a LiteLLM gateway. Use an S3-compatible bucket for production checkpoints, and have an Okta admin, a GitHub organization owner or app manager, and a Slack app installer available for the integrations you plan to use.
+
 ## 1. Deploy Moyai with Helm
 
-Use a Kubernetes cluster with Helm and kubectl. Bring your own PostgreSQL. Moyai needs its own database and a user that can create tables. Install Temporal and OpenSandbox as separate Helm releases before installing Moyai.
+Moyai needs its own PostgreSQL database and a user that can create tables. Install Temporal and OpenSandbox as separate Helm releases before installing Moyai.
 
 ### Install Temporal
 
@@ -49,7 +53,7 @@ Moyai connects to `temporal-frontend.temporal.svc.cluster.local:7233` in the Tem
 
 ### Install OpenSandbox
 
-Run these commands once from the root of the Moyai checkout. They install the [OpenSandbox 1.3.1 chart](https://github.com/alibaba/OpenSandbox/blob/release-1.3.1/manifests/HELM-DEPLOYMENT.md) from its release tag and put the same generated API key in both Kubernetes namespaces that need it.
+Run these commands once from your working directory. They install the [OpenSandbox 1.3.1 chart](https://github.com/alibaba/OpenSandbox/blob/release-1.3.1/manifests/HELM-DEPLOYMENT.md) from its release tag and put the same generated API key in both Kubernetes namespaces that need it.
 
 ```bash
 git clone --depth 1 --branch release-1.3.1 https://github.com/alibaba/OpenSandbox.git ../opensandbox-v1.3.1
@@ -81,6 +85,8 @@ EOF
 ```
 
 Moyai uses `opensandbox-server.opensandbox-system.svc.cluster.local:80` over HTTP. Use the default Kubernetes runtime and keep the OpenSandbox service internal. Moyai must be able to reach runner Pods in `opensandbox` on TCP port `8788`; runners must be able to reach Moyai's Service. The Moyai and sandbox Pods both need access to `ghcr.io` to pull the published image.
+
+If you restrict sandbox egress, allow DNS, Moyai's server for callbacks and relays, your checkpoint bucket, GitHub (`github.com` and `api.github.com`) if used, and any package registries or other destinations required by your workflows. Test a clone, a model turn, and checkpoint restore under that policy during the pilot.
 
 ### Install Moyai
 
@@ -126,9 +132,9 @@ These steps use [Moyai v2026.1216.14](https://github.com/BerriAI/moyai/releases/
 
 ### Size a production deployment
 
-**Treat hundreds of concurrent sessions as a load-test target, not a capacity claim for v2026.1216.14.** Preliminary live testing completed 9/9 turns at 3 concurrent coding sessions with no errors. A separate local test with PostgreSQL, Temporal, and a controlled runner completed 228/228 turns across ramps up to 40 sessions. At 40, p95 turn completion was 2.5 seconds and the single Moyai process peaked at about 1.5 CPU cores. That test did not measure live sandbox or server memory usage.
+Size for peak concurrent sessions, not the number of developer accounts. For example, if 500 enrolled developers need up to 200 sessions at once, budget for at least 200 live sandboxes and test that many sessions through your ingress before expanding the rollout. This release has not been validated at that scale.
 
-**Moyai.** Add this to `moyai-values.yaml` as a starting point for testing. The CPU request leaves room above the measured local peak; memory is a starting allocation, not a benchmark result.
+**Moyai.** Add this to `moyai-values.yaml` as a starting point for testing. One server process peaked at about 1.5 CPU cores in a separate controlled-runner test that ramped up to 40 sessions. The memory settings are starting allocations, not benchmark results.
 
 ```yaml
 replicaCount: 1
@@ -141,11 +147,17 @@ resources:
     memory: 2Gi
 ```
 
-Keep one Moyai replica on this release. Each replica runs a Temporal worker and a command relay, and the relay does not claim pending commands exclusively. The chart creates a PodDisruptionBudget with `minAvailable: 1` at one replica, but does not ship an HPA. Use a bucket via `storage.s3Bucket` and `storage.s3Region` for durable checkpoints; the fallback uses pod-local files. Shared checkpoints alone do not make additional replicas safe. Configure your ingress to stream SSE without buffering and to support WebSocket upgrades if you use computer sessions.
+Keep one Moyai replica on this release. Each replica runs a Temporal worker and a command relay, and the relay does not claim pending commands exclusively. Multi-replica support is planned for a later release. The chart creates a PodDisruptionBudget with `minAvailable: 1` at one replica, but does not ship an HPA. Use a bucket via `storage.s3Bucket` and `storage.s3Region` for durable checkpoints; the fallback uses pod-local files. Configure your ingress to stream SSE without buffering and to support WebSocket upgrades if you use computer sessions.
 
 **Temporal and PostgreSQL.** Use the external PostgreSQL databases above. Set `server.config.persistence.numHistoryShards` at first install (the example uses the chart default of 512); it cannot be changed in place. For Temporal availability, set `server.frontend.replicaCount`, `server.history.replicaCount`, and `server.matching.replicaCount` to 2 and spread their pods across nodes. That is an availability starting point, not a throughput estimate. Moyai does not expose Temporal SDK worker concurrency in this release. When setting PostgreSQL `max_connections`, budget 10 connections per Moyai process (its fixed pool maximum), plus Temporal's persistence pools for every service replica, and room for migrations, monitoring, and administration.
 
+Use a PostgreSQL service with automatic failover and point-in-time recovery. Back up the Moyai database and both Temporal databases, and test recovery together with the checkpoint bucket. Temporal replicas do not replace backups or protect against a database outage.
+
 **OpenSandbox.** Plan for one pod per live sandbox. The default `portable-default` blueprint requests 500m CPU and 1 GiB of memory; 200 sandboxes alone need **100 CPU cores and 200 GiB** of schedulable capacity and corresponding quota before overhead. Add headroom for warm and idle sandboxes, system pods, and pod placement. Enable cluster autoscaling for the sandbox nodes, and keep enough capacity ready for the bursts you expect. Adjust per-sandbox requests via `opensandbox.blueprintResources.portable-default.cpu` and `opensandbox.blueprintResources.portable-default.memory` only after measuring your workloads. This release keeps at most two idle sandboxes per blueprint per Moyai process; the warm pool does not reserve capacity for hundreds.
+
+Use the built-in warm pool for quick binds, and pre-pull the exact runner image onto sandbox nodes (including new autoscaled nodes) with node bootstrap or an image-cache DaemonSet. The published chart has no warm-pool sizing or image pre-pull setting. The default portable workspace becomes eligible for checkpoint and release after 15 minutes of inactivity; use Pause to release it sooner.
+
+**Benchmark reference.** On a development build, 50/50 new-session attempts completed across serial runs and two 5-session bursts. Both bursts used cached images but cold sandboxes: p95 bind was about 7 seconds and p95 completion was 13–15 seconds on tool-free prompts. Warm binds typically took about 0.1 seconds. Observed pulls of the 1.38 GB runner image took 46–131 seconds before bind finished. In a separate one-session cold run on a development build, 3/3 turns completed. Server peak usage was 76m CPU and 266 MiB, the sandbox peaked at 275m CPU and 308 MiB, and the server pod held 2–4 PostgreSQL connections. Those samples are not sizing ceilings for real repositories or larger cohorts.
 
 **Before onboarding.** Ramp real sessions and viewers together through the production ingress. A live run at 20 sessions with viewers hit the fixed **600 requests/minute per IP** limit and returned HTTP 429; this release has no Helm or environment knob for it. Each SSE subscriber also polls PostgreSQL every 500 ms. Watch 429s, turn queue time, sandbox startup and pending Pods, server CPU and memory, and PostgreSQL reads and connections. Do not onboard hundreds until the target load through your ingress passes with headroom.
 
@@ -181,5 +193,5 @@ See [Connect GitHub for v2026.1216.14](https://github.com/BerriAI/moyai/blob/v20
 ## 6. Add users and teams
 
 1. Create teams in LiteLLM and grant access to the models and MCP servers they need. Use the same team ID in the Okta claim and LiteLLM, or configure LiteLLM's alias mapping. Moyai picks one team per sign-in, taking the first group in alphabetical order if there are several. Filter the claim to one Moyai team group per user so both systems resolve the same team.
-2. For SSO users, assign them to the Moyai app and their team group in Okta. They appear in **Settings → Users** as members when they first sign in. For a password user, open **Settings → Users → Add user**, enter their details, and use their LiteLLM team ID in **Team**.
+2. Use Okta group assignments for bulk onboarding. Assign the pilot group to the Moyai app first and verify that its users land in the expected team with the right models and MCP tools. Then assign the remaining groups in waves. SSO users appear as members in **Settings → Users** at first sign-in. For an individual password account, choose **Add user** and enter its LiteLLM team ID in **Team**.
 3. From **Settings → Users**, admins can change roles, reset passwords for password users, or disable or remove users. Each user can see their team under **Settings → Members**. Change SSO team membership in Okta.
