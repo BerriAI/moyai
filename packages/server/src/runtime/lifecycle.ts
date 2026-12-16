@@ -5,6 +5,7 @@ import { SandboxApiException } from "@alibaba-group/opensandbox"
 import {
   DEFAULT_BLUEPRINTS,
   DEFAULT_HARNESSES,
+  joinTextSegments,
   type Blueprint,
   type HarnessEntry,
   type RunnerStreamEvent,
@@ -605,12 +606,14 @@ export class SessionOrchestrator {
 
   private async finishRun(
     store: Store, run: Run, status: "completed" | "interrupted" | "failed", text: string,
-    { preserveSessionStatus, usage }: { preserveSessionStatus?: boolean; usage?: Record<string, number> } = {},
+    { preserveSessionStatus, usage, segments }: { preserveSessionStatus?: boolean; usage?: Record<string, number>; segments?: string[] } = {},
   ) {
     const { sessionId } = run
     const failed = status === "failed"
     if (failed) moyaiMetrics.runFailures.add(1, { harness: run.harnessId })
-    if (status === "completed") await this.record(store, sessionId, run.id, "assistant_message", usage ? { text, usage } : { text })
+    if (status === "completed") await this.record(store, sessionId, run.id, "assistant_message", {
+      text, ...(usage ? { usage } : {}), ...(segments && segments.length > 1 ? { segments } : {}),
+    })
     else await this.record(store, sessionId, run.id, failed ? "error" : "status", { message: text, status })
     await store.updateRun(run.id, { status, error: failed ? text : null, finishedAt: new Date().toISOString() })
     if (!preserveSessionStatus) await store.updateSession(sessionId, { status: failed ? "failed" : "idle" })
@@ -642,7 +645,7 @@ export class SessionOrchestrator {
       let boundSession: Session | undefined
       let response: Response | undefined
       const finish = async (
-        status: "completed" | "interrupted" | "failed", text: string, usage?: Record<string, number>,
+        status: "completed" | "interrupted" | "failed", text: string, completion?: { usage?: Record<string, number>; segments?: string[] },
       ): Promise<boolean> => {
         const finished = await this.writeRun(run, recovery, async store => {
           const current = await store.getRun(run.id)
@@ -652,7 +655,7 @@ export class SessionOrchestrator {
             }
             return false
           }
-          await this.finishRun(store, current, status, text, { usage })
+          await this.finishRun(store, current, status, text, completion)
           return true
         })
         if (finished && status === "failed") {
@@ -767,10 +770,22 @@ export class SessionOrchestrator {
                 `Runner error (${response.status}): ${redactTokens(await response.text().catch(() => ""), ...secrets)}`,
               )
             }
-            let finalText = ""
+            const streamedSegments: string[] = []
+            const seenToolCalls = new Set<string>()
+            let currentSegment = ""
             for await (const event of runnerEvents(response.body, secrets)) {
               if (event.type === "complete") {
-                await finish("completed", event.text || finalText, event.usage)
+                let { text, segments } = event
+                if (!segments?.length) {
+                  const hasFinalSegment = Boolean(currentSegment.trim())
+                  if (currentSegment) streamedSegments.push(currentSegment)
+                  if (!text || (streamedSegments.length > 1 && text === redactTokens(streamedSegments.join(""), ...secrets))) {
+                    const filtered = streamedSegments.filter(segment => segment.trim()).map(segment => redactTokens(segment, ...secrets))
+                    if (hasFinalSegment && filtered.length > 1) segments = filtered
+                    text = joinTextSegments(filtered)
+                  }
+                }
+                await finish("completed", text, { usage: event.usage, segments })
                 return
               }
               if (event.type === "interrupted") {
@@ -782,8 +797,13 @@ export class SessionOrchestrator {
                 await finish("failed", event.message)
                 return
               }
+              if (event.type === "tool_call" && !seenToolCalls.has(event.callId)) {
+                seenToolCalls.add(event.callId)
+                if (currentSegment) streamedSegments.push(currentSegment)
+                currentSegment = ""
+              }
               if (event.type === "delta") {
-                finalText += event.text
+                currentSegment += event.text
                 if (!firstTokenRecorded) {
                   firstTokenRecorded = true
                   span.addEvent("first_token")

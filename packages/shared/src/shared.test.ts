@@ -5,7 +5,14 @@ import {
   DEFAULT_HARNESSES,
   CreateSessionInputSchema,
   RunnerTurnRequestSchema,
+  joinTextSegments,
 } from "./index.js"
+
+it("joins text phases with one paragraph break without altering the outer formatting", () => {
+  assert.equal(joinTextSegments([]), "")
+  assert.equal(joinTextSegments(["\nOnly answer.\n"]), "\nOnly answer.\n")
+  assert.equal(joinTextSegments(["\nRunning tests.\r\n", "", "\n", "\n\nRenamed the file.\n"]), "\nRunning tests.\n\nRenamed the file.\n")
+})
 
 describe("@moyai/shared schemas", () => {
   it("provides certified default harnesses for Claude Code, Codex, Hermes, and Custom", () => {

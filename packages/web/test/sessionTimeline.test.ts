@@ -114,6 +114,21 @@ test("progress folds when a new tool starts and the final answer appears once", 
   assert.ok(complete[1].kind === "message" && complete[1].text === "All clear.")
 })
 
+test("paragraph-separated progress is not duplicated when a turn ends on a tool", () => {
+  const text = "Step 1.\n\nStep 2."
+  const [activity, message] = sessionTimeline([
+    event("assistant_delta", { text: "Step 1." }),
+    event("tool_call", { name: "Read", callId: "a" }),
+    event("assistant_delta", { text: "Step 2." }),
+    event("tool_call", { name: "Run", callId: "b" }),
+    event("assistant_message", { text }),
+  ])
+  assert.ok(activity.kind === "activity")
+  assert.deepEqual(activity.notes, [])
+  assert.ok(message.kind === "message")
+  assert.equal(message.text, text)
+})
+
 test("late results and duplicate calls leave the streamed answer visible", () => {
   const events = [
     event("assistant_delta", { text: "Checking." }),
@@ -224,6 +239,29 @@ test("missing or invalid reasoning counts create no disclosure", () => {
     const result = sessionTimeline([event("assistant_message", { text: "Hello", usage })])
     assert.equal(result.length, 1)
     assert.equal(result[0].kind, "message")
+  }
+})
+
+test("copied ACP phases restore the activity notes and the final answer without deltas", () => {
+  const result = sessionTimeline([
+    event("user_message", { text: "Rename the file" }, null),
+    event("tool_call", { callId: "a", name: "Run" }, null),
+    event("tool_result", { callId: "a", isError: false }, null),
+    event("assistant_message", {
+      text: "Running tests.\n\nRenamed the file.",
+      segments: ["Running tests.", "Renamed the file."],
+    }, null),
+  ])
+  assert.equal(result.length, 3)
+  assert.ok(result[1].kind === "activity" && result[1].finished)
+  assert.deepEqual(result[1].notes, ["Running tests."])
+  assert.ok(result[2].kind === "message" && result[2].text === "Renamed the file.")
+})
+
+test("empty or malformed segment metadata leaves a legacy answer intact", () => {
+  for (const segments of [[], ["", null], "Not an array"]) {
+    const [answer] = sessionTimeline([event("assistant_message", { text: "Done.", segments })])
+    assert.ok(answer.kind === "message" && answer.text === "Done.")
   }
 })
 
