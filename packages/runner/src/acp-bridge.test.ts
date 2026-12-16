@@ -30,6 +30,7 @@ if (fs.existsSync(join(process.cwd(), "slow-exit"))) {
 let active
 let mcp, mcpId
 let approval
+let codexModels = []
 createInterface({ input: process.stdin }).on("line", async line => {
   const { id, method, params, result } = JSON.parse(line)
   if (id === "approve") {
@@ -74,7 +75,16 @@ createInterface({ input: process.stdin }).on("line", async line => {
       send({ id, error: { code: -32603, message: "Model catalog unavailable" } })
       return
     }
-    if (models.ok) await models.json()
+    if (models.ok) {
+      const catalog = await models.json()
+      if (process.env.ACP_TEST_CODEX_CATALOG === "1") {
+        const revision = params._meta?.jetbrains?.air?.modelList?.revision
+        const config = JSON.parse(process.env.CODEX_CONFIG || "{}")
+        if (revision > 0 && config.model_catalog_json && catalog.x_air?.v === 1) {
+          codexModels = catalog.data.filter(model => model.x_air?.v === 1 && model.x_air.key === model.id).map(model => model.id)
+        }
+      }
+    }
     reply({})
   } else if (method === "session/new") {
     if (process.env.ACP_TEST_NO_PREPARED_SESSION === "1") {
@@ -108,9 +118,17 @@ createInterface({ input: process.stdin }).on("line", async line => {
     if (gatewayStatus !== 403 || process.env.GH_TOKEN || fs.existsSync(process.env.MOYAI_GITHUB_CREDENTIAL_FILE)) process.exit(1)
     reply({ knownModels: [], knownCandidates: [] })
   } else if (method === "session/set_config_option") {
+    if (process.env.ACP_TEST_CODEX_CATALOG === "1" && !codexModels.includes(params.value)) {
+      send({ id, error: { code: -32602, message: "Model is not in the catalog" } })
+      return
+    }
     reply({ configOptions: [{ id: "model", category: "model", type: "select", currentValue: params.value,
       options: [{ value: params.value, name: params.value }] }] })
   } else if (method === "session/set_model") {
+    if (process.env.ACP_TEST_CODEX_CATALOG === "1" && basename(process.argv[1]) === "codex-acp") {
+      send({ id, error: { code: -32603, message: "Internal error" } })
+      return
+    }
     if (basename(process.argv[1]) === "hermes" && fs.existsSync(join(process.cwd(), "reject-hermes-model"))) {
       send({ id, error: { code: -32602, message: "Hermes rejected model selection" } })
       return
@@ -1139,6 +1157,50 @@ describe("ACP process reuse", () => {
     assert.deepEqual(requests, [{
       url: "/api/internal/gateway/v1/models",
       authorization: `Bearer ${req.gatewayApiKey}`,
+    }])
+  })
+
+  it("switches the prepared Codex session to an exact model ID from the authenticated gateway catalog", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const modelId = "openai/gpt-5.4"
+    const requests: { url?: string; authorization?: string }[] = []
+    const upstream = createServer((req, res) => {
+      requests.push({ url: req.url, authorization: req.headers.authorization })
+      res.setHeader("content-type", "application/json")
+      res.end(JSON.stringify({ object: "list", data: [{ id: modelId, object: "model" }] }))
+    })
+    await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+    t.after(() => { upstream.closeAllConnections(); upstream.close() })
+    const gatewayBaseUrl = `http://127.0.0.1:${(upstream.address() as { port: number }).port}/api/internal/gateway/v1`
+    const env = { ACP_TEST_LOG: log, ACP_TEST_PROVIDERS: "1", ACP_TEST_CODEX_CATALOG: "1", MOYAI_CODEX_BUILTIN_CATALOG: join(root, "bundled.json") }
+    const previous = Object.entries(env).map(([key, value]) => {
+      const saved = process.env[key]
+      process.env[key] = value
+      return [key, saved] as const
+    })
+    t.after(() => {
+      for (const [key, value] of previous) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    })
+    const req = { ...request(), env, harness: codex, modelId, gatewayBaseUrl, gatewayApiKey: randomUUID() }
+    const before = (await messages()).length
+    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(1000)), true)
+    assert.deepEqual(requests, [])
+    const idle = await messages()
+    const prepared = idle.slice(before).find(line => line.command === codex.command && line.method === "session/new")!
+
+    assert.equal(await turn(bridge, req), `native-${prepared.pid}`)
+    const active = (await messages()).slice(idle.length)
+    assert.deepEqual(active.map(line => [line.method, line.model]), [
+      ["moyai/health", undefined], ["providers/set", undefined],
+      ["session/set_config_option", modelId], ["session/prompt", undefined],
+    ])
+    assert.ok(active.every(line => line.pid === prepared.pid))
+    assert.deepEqual(requests, [{
+      url: "/api/internal/gateway/v1/models", authorization: `Bearer ${req.gatewayApiKey}`,
     }])
   })
 

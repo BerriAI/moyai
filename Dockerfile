@@ -60,6 +60,8 @@ RUN --mount=type=cache,target=/root/.npm \
     cp /opt/moyai/claude-acp-prepared-mcp.mjs "$adapter/dist/v1/moyai-prepared-mcp.mjs" && \
     ln -sf /usr/local/bin/claude-agent-acp /usr/local/bin/claude-code-acp && \
     rm -rf /var/lib/apt/lists/*
+RUN codex debug models --bundled > /opt/codex-bundled-models.json
+ENV MOYAI_CODEX_BUILTIN_CATALOG=/opt/codex-bundled-models.json
 
 FROM sandbox-tools AS moyai
 COPY --from=hermes /opt/hermes-python /opt/hermes-python

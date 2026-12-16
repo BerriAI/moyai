@@ -7,7 +7,7 @@ import type { McpServer } from "@agentclientprotocol/sdk/unstable"
 
 type HttpMcp = Extract<McpServer, { type: "http" }>
 type Endpoint = { url: string; headers: Record<string, string> }
-type Gateway = Endpoint & { modelMetadata?: { selected: string; nonChat: string[]; policy?: ModelPolicy } }
+type Gateway = Endpoint & { codexCatalog?: boolean; modelMetadata?: { selected: string; nonChat: string[]; policy?: ModelPolicy } }
 type Route = {
   initialize?: string
   initialized?: string
@@ -261,14 +261,22 @@ export class AcpRelaySession {
         this.routes.delete(name)
       }
     }
-    if (model === "models" && metadata?.nonChat.length && response.ok) {
+    const codexCatalog = turn.gateway?.codexCatalog
+    if (model === "models" && (codexCatalog || metadata?.nonChat.length) && response.ok) {
       const catalog = await response.text()
       let filtered = catalog
       try {
         const parsed = JSON.parse(catalog)
         if (Array.isArray(parsed?.data)) {
-          const excluded = new Set(metadata.nonChat)
-          filtered = JSON.stringify({ ...parsed, data: parsed.data.filter((entry: { id?: string } | null) => !excluded.has(entry?.id ?? "")) })
+          const excluded = new Set(metadata?.nonChat)
+          const data = parsed.data.filter((entry: { id?: string } | null) => !excluded.has(entry?.id ?? ""))
+          // The Codex ACP model-list format preserves gateway IDs outside the native catalog.
+          filtered = JSON.stringify(codexCatalog ? {
+            ...parsed,
+            data: data.filter((entry: { id?: string } | null) => typeof entry?.id === "string")
+              .map((entry: { id: string }, rank: number) => ({ ...entry, x_air: { v: 1, key: entry.id, rank } })),
+            x_air: { v: 1, onlyCompatible: false, keepOrder: true },
+          } : { ...parsed, data })
         }
       } catch {
         // A nonstandard catalog is passed through unchanged.
