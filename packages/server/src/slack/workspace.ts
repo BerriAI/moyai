@@ -864,7 +864,10 @@ export class SlackWorkspace {
       conversation: { id: conversationId },
       signal: this.abort.signal,
       followUpOnly: isChannelReply,
-      progress: activity?.update,
+      progress: activity && ((phase, detail) => {
+        activity.update(phase, detail)
+        if (phase === "queued" && isMention && admission?.linkId) activity.start()
+      }),
       isCurrentInstallation: async () => {
         const current = await this.current()
         return Boolean(current?.botToken && current.installation === settings.installation
