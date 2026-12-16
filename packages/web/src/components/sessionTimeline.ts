@@ -119,7 +119,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     } else if (kind === "task_started") {
       if (finishedTasks.has(payload.taskId)) return false
       pendingTasks.set(payload.taskId, event.id)
-    } else if (!["user_message", "tool_call", "tool_result", "thought_delta", "plan", "assistant_delta", "assistant_message", "error", "status", "harness_switched"].includes(kind)) {
+    } else if (!["user_message", "generated_image", "tool_call", "tool_result", "thought_delta", "plan", "assistant_delta", "assistant_message", "error", "status", "harness_switched"].includes(kind)) {
       return false
     }
     const turnId = runId ?? (typeof payload.sourceRunId === "string" ? payload.sourceRunId : null)
@@ -132,8 +132,9 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     if (kind === "generated_image") {
       const name = GeneratedImageName.safeParse(payload.name)
       const sessionId = typeof payload.sourceSession === "string" ? payload.sourceSession : event.sessionId
-      if (name.success) items.push({ kind: "image", id: event.id, sessionId, name: name.data })
-      continue
+      if (!name.success) return false
+      items.set(messageKey(event.id), { kind: "image", id: event.id, sessionId, name: name.data })
+      return true
     }
     if (kind === "tool_call" || kind === "tool_result") {
       if (typeof payload.callId !== "string" || !payload.callId) return false
