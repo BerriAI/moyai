@@ -2260,14 +2260,14 @@ test("the owner saves, lists, applies and deletes agent × model profiles", asyn
   const source = (await store.getSession(starts[0].sessionId))!
   assert.match((await send(reply("1700.101", "/agent codex", "U2")))!, /Switching agents isn’t available here/)
   assert.match((await send(reply("1700.102", "/profile save fast", "U3")))!, /Only the session owner/)
-  assert.match((await send(reply("1700.103", "/profile save fast", "U2")))!, /Saved `fast` → 🧠 Claude Code · `anthropic\/claude-fable-5`/)
-  assert.match((await send(reply("1700.104", "/profile", "U2")))!, /Now running 🧠 Claude Code/)
+  assert.match((await send(reply("1700.103", "/profile save fast", "U2")))!, /Saved `fast` → Claude Code · `anthropic\/claude-fable-5`/)
+  assert.match((await send(reply("1700.104", "/profile", "U2")))!, /Now running Claude Code/)
   const picker = delivered.at(-1)!
   const actions = (picker.blocks as Array<Record<string, unknown>>).find(block => block.type === "actions")!
   assert.equal(actions.block_id, `moyai_profile:${root}`)
   const buttons = actions.elements as Array<{ value: string; text: { text: string }; style?: string }>
   assert.deepEqual(buttons.map(button => [button.value, button.text.text, button.style]),
-    [["fast", "🧠 fast", "primary"]])
+    [["fast", "fast", "primary"]])
   // Applying a profile on the same agent only moves the model back.
   await store.updateSession(source.id, { modelId: "test/drifted" })
   assert.match((await send(reply("1700.105", "/profile fast", "U2")))!, /Switching to `anthropic\/claude-fable-5`/)
@@ -2279,7 +2279,7 @@ test("the owner saves, lists, applies and deletes agent × model profiles", asyn
   })
   assert.match((await send(reply("1700.106", "/agent codex test/model-y", "U2")))!,
     /Switched to Codex with model `test\/model-y`.*continues there/)
-  assert.match((await send(reply("1700.107", "/profile save beast", "U2")))!, /Saved `beast` → 🌀 Codex · `test\/model-y`/)
+  assert.match((await send(reply("1700.107", "/profile save beast", "U2")))!, /Saved `beast` → Codex · `test\/model-y`/)
   assert.match((await send(reply("1700.108", "/profile delete fast", "U2")))!, /Deleted profile `fast`/)
   assert.match((await send(reply("1700.109", "/profile fast", "U2")))!, /No profile named `fast`/)
   assert.equal(starts.length, 1)

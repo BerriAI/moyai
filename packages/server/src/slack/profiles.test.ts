@@ -25,38 +25,50 @@ test("profiles persist per account and respect the limit", async () => {
   assert.equal((await profiles.all("inst", "user")).fast, undefined)
 })
 
+const logo = (id: string) => `https://moyai.example/harness-logos/${id}.png`
+
 test("the profile list renders one-tap buttons with the active profile highlighted", () => {
   const reply = profileListReply("1700.100", { harnessId: "codex", modelId: "m1" }, {
     fast: { harnessId: "codex", modelId: "m1" },
     deep: { harnessId: "claude-code", modelId: "m2" },
-  }, id => id)
-  assert.match(reply.text, /Now running 🌀 codex · `m1`/)
-  assert.match(reply.text, /• 🧠 claude-code · `m2` \(`deep`\)/)
-  const blocks = reply.blocks as Array<Record<string, unknown>>
-  assert.ok(blocks.some(block => block.type === "section" && JSON.stringify(block.fields ?? []).includes("claude-code · `m2`")))
+  }, id => id, logo)
+  assert.match(reply.text, /Now running codex · `m1`/)
+  assert.match(reply.text, /• claude-code · `m2` \(`deep`\)/)
+  const blocks = reply.blocks as Array<Record<string, any>>
+  assert.equal(blocks[0].accessory.image_url, logo("codex"))
+  const lines = blocks.filter(block => block.type === "context" && block.elements[0]?.type === "image")
+  assert.deepEqual(lines.map(line => [line.elements[0].image_url, line.elements[1].text]), [
+    [logo("claude-code"), "claude-code · `m2` (`deep`)"],
+    [logo("codex"), "codex · `m1` (`fast`)"],
+  ])
   const actions = blocks.find(block => block.type === "actions")!
   assert.equal(actions.block_id, "moyai_profile:1700.100")
   const buttons = actions.elements as Array<{ action_id: string; value: string; text: { text: string }; style?: string }>
   assert.deepEqual(buttons.map(button => [button.action_id, button.value, button.text.text, button.style]), [
-    ["apply_profile_0", "deep", "🧠 deep", undefined],
-    ["apply_profile_1", "fast", "🌀 fast", "primary"],
+    ["apply_profile_0", "deep", "deep", undefined],
+    ["apply_profile_1", "fast", "fast", "primary"],
   ])
-  assert.equal((profileListReply("1700.100", { harnessId: "codex", modelId: "m1" }, {}, id => id).blocks as unknown[]).length, 2)
+  assert.equal((profileListReply("1700.100", { harnessId: "codex", modelId: "m1" }, {}, id => id, logo).blocks as unknown[]).length, 2)
 })
 
 test("the agent picker renders one button per agent with the active one highlighted", () => {
   const harnesses = [{ id: "claude-code", name: "Claude Code" }, { id: "codex", name: "Codex" }]
-  const reply = agentPickerReply("fallback", "1700.100", { harnessId: "codex", modelId: "m1" }, harnesses, id => id)
+  const reply = agentPickerReply("fallback", "1700.100", { harnessId: "codex", modelId: "m1" }, harnesses, id => id, logo)
   assert.equal(reply.text, "fallback")
-  const agents = (reply.blocks as Array<Record<string, any>>).find(block => block.block_id === "moyai_pick:1700.100")!
-  assert.deepEqual(agents.elements.map((e: any) => [e.action_id, e.value, e.text.text, e.style]), [
-    ["pick_agent_0", "claude-code", "🧠 Claude Code", undefined],
-    ["pick_agent_1", "codex", "🌀 Codex", "primary"],
+  const blocks = reply.blocks as Array<Record<string, any>>
+  assert.equal(blocks[0].accessory.image_url, logo("codex"))
+  const legend = blocks.find(block => block.type === "context" && block.elements[0]?.type === "image")!
+  assert.deepEqual(legend.elements.map((e: any) => e.image_url ?? e.text),
+    [logo("claude-code"), "*Claude Code*", logo("codex"), "*Codex*"])
+  const agents = blocks.find(block => block.block_id === "moyai_pick:1700.100")!
+  assert.deepEqual((agents.elements as any[]).map((e: any) => [e.action_id, e.value, e.text.text, e.style]), [
+    ["pick_agent_0", "claude-code", "Claude Code", undefined],
+    ["pick_agent_1", "codex", "Codex", "primary"],
   ])
 })
 
 test("the model picker renders a dropdown within Slack's option limits", () => {
-  const reply = modelPickerReply("fallback", "1700.100", { harnessId: "codex", modelId: "m1" }, ["m1", "m2"], id => id)
+  const reply = modelPickerReply("fallback", "1700.100", { harnessId: "codex", modelId: "m1" }, ["m1", "m2"], id => id, logo)
   assert.equal(reply.text, "fallback")
   const models = (reply.blocks as Array<Record<string, any>>).find(block => block.block_id === "moyai_pick_model:1700.100")!
   const select = models.elements[0]
@@ -64,10 +76,10 @@ test("the model picker renders a dropdown within Slack's option limits", () => {
   assert.deepEqual(select.options.map((option: any) => option.value), ["m1", "m2"])
   assert.equal(select.initial_option.value, "m1")
   // Oversized ids cannot exceed Slack's option-value limit; an empty catalog falls back to text.
-  const long = modelPickerReply("fallback", "1700.100", { harnessId: "codex", modelId: "m1" }, ["x".repeat(151), "m1"], id => id)
+  const long = modelPickerReply("fallback", "1700.100", { harnessId: "codex", modelId: "m1" }, ["x".repeat(151), "m1"], id => id, logo)
   const longSelect = (long.blocks as Array<Record<string, any>>).find(block => block.block_id === "moyai_pick_model:1700.100")!
   assert.deepEqual(longSelect.elements[0].options.map((option: any) => option.value), ["m1"])
-  assert.deepEqual(modelPickerReply("fallback", "1700.100", { harnessId: "codex", modelId: "m1" }, ["x".repeat(151)], id => id),
+  assert.deepEqual(modelPickerReply("fallback", "1700.100", { harnessId: "codex", modelId: "m1" }, ["x".repeat(151)], id => id, logo),
     { text: "fallback" })
 })
 

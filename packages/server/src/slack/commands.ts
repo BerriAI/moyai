@@ -5,7 +5,7 @@ import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { SessionBusy, type SessionOrchestrator } from "../runtime/lifecycle.js"
 import type { SenderProfile, WorkspaceMessages, WorkspaceReply, WorkspaceSessions } from "../workspace/messages.js"
 import type { Admission, SlackCommand, SlackRequest } from "./inbox.js"
-import { agentPickerReply, modelPickerReply, profileLine, profileListReply, profileNamePattern, type SessionProfile, type SlackProfiles } from "./profiles.js"
+import { agentPickerReply, modelPickerReply, profileLine, profileListReply, profileNamePattern, type HarnessLogo, type SessionProfile, type SlackProfiles } from "./profiles.js"
 import type { SlackThreadEvents } from "./thread.js"
 
 export type SlackWorkspaceSessions = WorkspaceSessions
@@ -133,6 +133,7 @@ export class SlackSessionCommands {
     private readonly threads: SlackThreadEvents,
     private readonly sessions: SlackWorkspaceSessions,
     private readonly sessionLink: (sessionId: string) => string | undefined,
+    private readonly logo: HarnessLogo,
     private readonly listModels?: SlackModelCatalog,
     private readonly profiles?: SlackProfiles,
   ) {}
@@ -232,7 +233,7 @@ export class SlackSessionCommands {
     if (!command.harnessId) {
       return agentPickerReply(`${current} Available agents: ${this.available()}.`, threadTs,
         { harnessId: session.harnessId, modelId: session.modelId },
-        this.harnesses().map(({ id, name }) => ({ id, name })), id => this.harnessName(id))
+        this.harnesses().map(({ id, name }) => ({ id, name })), id => this.harnessName(id), this.logo)
     }
     const target = this.findHarness(command.harnessId)
     if (!target) return `I don’t know the agent \`${command.harnessId}\`. Available agents: ${this.available()}.`
@@ -280,7 +281,7 @@ export class SlackSessionCommands {
     }
     if (!models.length) return fallback
     return modelPickerReply(fallback, threadTs,
-      { harnessId: session.harnessId, modelId: session.modelId }, models, id => this.harnessName(id))
+      { harnessId: session.harnessId, modelId: session.modelId }, models, id => this.harnessName(id), this.logo)
   }
 
   /** Applies an agent button or model dropdown pick for the thread owner. */
@@ -333,7 +334,7 @@ export class SlackSessionCommands {
       if (!profile) return `No profile named \`${command.name}\`. Send \`@Moyai /profile\` to see yours.`
       return this.applyProfile(request, sender.senderId, session, profile)
     }
-    return profileListReply(threadTs, { harnessId: session.harnessId, modelId: session.modelId }, profiles, name)
+    return profileListReply(threadTs, { harnessId: session.harnessId, modelId: session.modelId }, profiles, name, this.logo)
   }
 
   private async setModel(sessionId: string, currentModelId: string, modelId: string) {

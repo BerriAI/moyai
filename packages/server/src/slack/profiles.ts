@@ -22,16 +22,16 @@ const selectOptionLimit = 100
 const selectValueMax = 150
 const selectTextMax = 75
 
-const harnessEmojis: Record<string, string> = {
-  "claude-code": "🧠",
-  codex: "🌀",
-  hermes: "🪽",
-  custom: "🧩",
+// Tiles bundled with the web app; Slack fetches them from the public URL.
+const harnessLogoFiles = new Set(["claude-code", "codex", "hermes", "custom"])
+
+/** Resolves a harness id to its logo tile URL; unknown harnesses get the generic terminal mark. */
+export function harnessLogoUrl(baseUrl: string, harnessId: string) {
+  const file = harnessLogoFiles.has(harnessId) ? harnessId : "custom"
+  return `${baseUrl}/harness-logos/${file}.png`
 }
 
-export function harnessEmoji(harnessId: string) {
-  return harnessEmojis[harnessId] ?? "🤖"
-}
+export type HarnessLogo = (harnessId: string) => string
 
 function profilesKey(installation: string, userId: string) {
   return `slack:profiles:${installation}:${userId}`
@@ -78,8 +78,20 @@ export class SlackProfiles {
 }
 
 export function profileLine(name: string, profile: SessionProfile, harnessName: (id: string) => string) {
-  return `${harnessEmoji(profile.harnessId)} ${harnessName(profile.harnessId)} · \`${profile.modelId}\`` +
+  return `${harnessName(profile.harnessId)} · \`${profile.modelId}\`` +
     (name ? ` (\`${name}\`)` : "")
+}
+
+function logoElement(logo: HarnessLogo, harnessId: string, harnessName: (id: string) => string) {
+  return { type: "image", image_url: logo(harnessId), alt_text: harnessName(harnessId) }
+}
+
+function nowRunning(current: SessionProfile, harnessName: (id: string) => string, logo: HarnessLogo) {
+  return {
+    type: "section",
+    text: { type: "mrkdwn", text: `Now running *${harnessName(current.harnessId)}* · \`${current.modelId}\`` },
+    accessory: logoElement(logo, current.harnessId, harnessName),
+  }
 }
 
 export function profileListReply(
@@ -87,6 +99,7 @@ export function profileListReply(
   current: SessionProfile,
   profiles: Record<string, SessionProfile>,
   harnessName: (id: string) => string,
+  logo: HarnessLogo,
 ): WorkspaceReply {
   const names = Object.keys(profiles).sort((a, b) => a.localeCompare(b, "en"))
   const summary = `Now running ${profileLine("", current, harnessName)}.`
@@ -98,12 +111,15 @@ export function profileListReply(
     ...names.map(name => `• ${profileLine(name, profiles[name], harnessName)}`),
     hint,
   ].join("\n")
-  const blocks: unknown[] = [{ type: "section", text: { type: "mrkdwn", text: summary } }]
+  const blocks: unknown[] = [nowRunning(current, harnessName, logo)]
   if (names.length) {
-    blocks.push({
-      type: "section",
-      fields: names.map(name => ({ type: "mrkdwn", text: profileLine(name, profiles[name], harnessName) })),
-    })
+    blocks.push(...names.map(name => ({
+      type: "context",
+      elements: [
+        logoElement(logo, profiles[name].harnessId, harnessName),
+        { type: "mrkdwn", text: profileLine(name, profiles[name], harnessName) },
+      ],
+    })))
     blocks.push({
       type: "actions",
       block_id: `${profileActionBlock}:${threadTs}`,
@@ -111,7 +127,7 @@ export function profileListReply(
         type: "button",
         action_id: `apply_profile_${index}`,
         value: name,
-        text: { type: "plain_text", text: `${harnessEmoji(profiles[name].harnessId)} ${name}`, emoji: true },
+        text: { type: "plain_text", text: name },
         ...(profiles[name].harnessId === current.harnessId && profiles[name].modelId === current.modelId
           ? { style: "primary" }
           : {}),
@@ -129,17 +145,27 @@ export function agentPickerReply(
   current: SessionProfile,
   harnesses: Array<{ id: string; name: string }>,
   harnessName: (id: string) => string,
+  logo: HarnessLogo,
 ): WorkspaceReply {
+  const shown = harnesses.slice(0, 25)
   const blocks: unknown[] = [
-    { type: "section", text: { type: "mrkdwn", text: `Now running ${profileLine("", current, harnessName)}.` } },
+    nowRunning(current, harnessName, logo),
+    // Buttons cannot carry images, so the real logos ride in a context row above them.
+    ...(shown.length * 2 <= 10 ? [{
+      type: "context",
+      elements: shown.flatMap(harness => [
+        logoElement(logo, harness.id, harnessName),
+        { type: "mrkdwn", text: `*${harness.name}*` },
+      ]),
+    }] : []),
     {
       type: "actions",
       block_id: `${pickAgentBlock}:${threadTs}`,
-      elements: harnesses.slice(0, 25).map((harness, index) => ({
+      elements: shown.map((harness, index) => ({
         type: "button",
         action_id: `pick_agent_${index}`,
         value: harness.id,
-        text: { type: "plain_text", text: `${harnessEmoji(harness.id)} ${harness.name}`, emoji: true },
+        text: { type: "plain_text", text: harness.name },
         ...(harness.id === current.harnessId ? { style: "primary" } : {}),
       })),
     },
@@ -155,6 +181,7 @@ export function modelPickerReply(
   current: SessionProfile,
   models: string[],
   harnessName: (id: string) => string,
+  logo: HarnessLogo,
 ): WorkspaceReply {
   const options = models
     .filter(id => id.length <= selectValueMax)
@@ -166,7 +193,7 @@ export function modelPickerReply(
   if (!options.length) return { text }
   const active = options.find(option => option.value === current.modelId)
   const blocks: unknown[] = [
-    { type: "section", text: { type: "mrkdwn", text: `Now running ${profileLine("", current, harnessName)}.` } },
+    nowRunning(current, harnessName, logo),
     {
       type: "actions",
       block_id: `${pickModelBlock}:${threadTs}`,
