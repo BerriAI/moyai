@@ -237,7 +237,7 @@ export function SessionView({
           </details>}
           {!session.isBotChat && <SessionGit key={`git-${session.id}`} session={session}
             completedTurn={timeline.completedTurn}
-            busy={running || busy || Boolean(desktopBusy)} />}
+            busy={busy || Boolean(desktopBusy)} />}
           <ComputerButton computer={computer} />
           {session.sandboxId && session.status === "idle" &&
             <Button variant="ghost" size="sm" disabled={desktopBusy || busy}
