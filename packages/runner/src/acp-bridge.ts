@@ -961,8 +961,8 @@ export class AcpBridge {
           : prewarmEnvironmentMismatch(prepared.env, withoutGitHubCredentials(relaySpawnEnvironment(
             req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, entry.prewarmModel!, entry.relay!.gatewayUrl,
           )))
-        let finalizeRejection: PrewarmRejection | undefined
         if (!rejection && early) {
+          let finalizeRejection: PrewarmRejection | undefined
           const routes = turnMcpServers(req, entry.initialized?.agentCapabilities, {})
           const additions = routeAdditions(early.routes, routes)
           if (req.history.length || early.key !== this.cancelKey(req) || this.cancelledAttaches.has(early.key) || !additions) {
@@ -981,8 +981,13 @@ export class AcpBridge {
               else early.routes = routes
             }
           }
+          if (finalizeRejection) {
+            reportPrewarmRejection(finalizeRejection)
+            await this.dispose(entry)
+            continue
+          }
         }
-        if (!rejection && !finalizeRejection) {
+        if (!rejection) {
           this.prepared.delete(req.harness.id)
           clearTimeout(entry.idleTimer)
           entry.fingerprint = fingerprint
@@ -994,7 +999,7 @@ export class AcpBridge {
           reportCache("prewarmed")
           return entry
         }
-        reportPrewarmRejection(rejection ?? finalizeRejection!)
+        reportPrewarmRejection(rejection)
         await this.dispose(entry)
         continue
       }
