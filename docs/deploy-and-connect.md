@@ -21,6 +21,7 @@ helm upgrade --install temporal temporal --repo https://temporalio.github.io/hel
 server:
   config:
     persistence:
+      numHistoryShards: 512
       datastores:
         default:
           sql: &postgres
@@ -122,6 +123,31 @@ These steps use [Moyai v2026.1216.14](https://github.com/BerriAI/moyai/releases/
    ```
 
 4. Open your Moyai URL. On **Set up Moyai**, enter your name, email, and a password of at least 12 characters, then choose **Create admin account**. The setup screen closes once the first admin exists.
+
+### Size a production deployment
+
+**Treat hundreds of concurrent sessions as a load-test target, not a capacity claim for v2026.1216.14.** Preliminary live testing completed 9/9 turns at 3 concurrent coding sessions with no errors. A separate local test with PostgreSQL, Temporal, and a controlled runner completed 228/228 turns across ramps up to 40 sessions. At 40, p95 turn completion was 2.5 seconds and the single Moyai process peaked at about 1.5 CPU cores. That test did not measure live sandbox or server memory usage.
+
+**Moyai.** Add this to `moyai-values.yaml` as a starting point for testing. The CPU request leaves room above the measured local peak; memory is a starting allocation, not a benchmark result.
+
+```yaml
+replicaCount: 1
+resources:
+  requests:
+    cpu: "2"
+    memory: 1Gi
+  limits:
+    cpu: "4"
+    memory: 2Gi
+```
+
+Keep one Moyai replica on this release. Each replica runs a Temporal worker and a command relay, and the relay does not claim pending commands exclusively. The chart creates a PodDisruptionBudget with `minAvailable: 1` at one replica, but does not ship an HPA. Use a bucket via `storage.s3Bucket` and `storage.s3Region` for durable checkpoints; the fallback uses pod-local files. Shared checkpoints alone do not make additional replicas safe. Configure your ingress to stream SSE without buffering and to support WebSocket upgrades if you use computer sessions.
+
+**Temporal and PostgreSQL.** Use the external PostgreSQL databases above. Set `server.config.persistence.numHistoryShards` at first install (the example uses the chart default of 512); it cannot be changed in place. For Temporal availability, set `server.frontend.replicaCount`, `server.history.replicaCount`, and `server.matching.replicaCount` to 2 and spread their pods across nodes. That is an availability starting point, not a throughput estimate. Moyai does not expose Temporal SDK worker concurrency in this release. When setting PostgreSQL `max_connections`, budget 10 connections per Moyai process (its fixed pool maximum), plus Temporal's persistence pools for every service replica, and room for migrations, monitoring, and administration.
+
+**OpenSandbox.** Plan for one pod per live sandbox. The default `portable-default` blueprint requests 500m CPU and 1 GiB of memory; 200 sandboxes alone need **100 CPU cores and 200 GiB** of schedulable capacity and corresponding quota before overhead. Add headroom for warm and idle sandboxes, system pods, and pod placement. Enable cluster autoscaling for the sandbox nodes, and keep enough capacity ready for the bursts you expect. Adjust per-sandbox requests via `opensandbox.blueprintResources.portable-default.cpu` and `opensandbox.blueprintResources.portable-default.memory` only after measuring your workloads. This release keeps at most two idle sandboxes per blueprint per Moyai process; the warm pool does not reserve capacity for hundreds.
+
+**Before onboarding.** Ramp real sessions and viewers together through the production ingress. A live run at 20 sessions with viewers hit the fixed **600 requests/minute per IP** limit and returned HTTP 429; this release has no Helm or environment knob for it. Each SSE subscriber also polls PostgreSQL every 500 ms. Watch 429s, turn queue time, sandbox startup and pending Pods, server CPU and memory, and PostgreSQL reads and connections. Do not onboard hundreds until the target load through your ingress passes with headroom.
 
 ## 2. Connect Okta
 
