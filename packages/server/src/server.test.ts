@@ -320,4 +320,43 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(explicit.session.title, explicitTitle)
     assert.equal(explicit.run?.prompt, splitPrompt)
   })
+
+  it("does not retry checkpointing a deleted OpenSandbox on every idle reaper tick", async t => {
+    const sandboxId = "deleted-sandbox"
+    const endpointLookups: string[] = []
+    const opensandbox = createHttpServer((req, res) => {
+      if (req.method === "GET" && req.url?.includes(`/sandboxes/${sandboxId}/endpoints/`)) {
+        endpointLookups.push(req.url)
+      }
+      res.writeHead(404, { "content-type": "application/json" })
+      res.end(JSON.stringify({ code: "SANDBOX_NOT_FOUND", message: `Sandbox '${sandboxId}' not found` }))
+    })
+    await new Promise<void>(resolve => opensandbox.listen(0, "127.0.0.1", resolve))
+    t.after(() => new Promise<void>(resolve => opensandbox.close(() => resolve())))
+    const address = opensandbox.address()
+    assert.ok(address && typeof address !== "string")
+    const server = await createServer({ config: loadConfig({
+      MOYAI_AUTH_MODE: "dev",
+      MOYAI_TEMPORAL_ENABLED: "false",
+      OPENSANDBOX_DOMAIN: `127.0.0.1:${address.port}`,
+    }) })
+    t.after(() => server.close())
+
+    const session = await server.orchestrator.createSession({ userId: "tester", harnessId: "codex" })
+    const checkpointKey = "checkpoints/previous.tar.gz"
+    await server.store.updateSession(session.id, {
+      sandboxId,
+      sandboxEndpoint: "http://unused-runner.invalid",
+      lastActiveAt: new Date(0).toISOString(),
+      latestCheckpointKey: checkpointKey,
+    })
+
+    await server.orchestrator.reapIdleSessions()
+    assert.equal(endpointLookups.length, 1, "the first tick must observe the missing sandbox")
+    await server.orchestrator.reapIdleSessions()
+    assert.equal(endpointLookups.length, 1, "the second tick must not reconnect to the missing sandbox")
+    const reaped = await server.store.getSession(session.id)
+    assert.equal(reaped?.sandboxId, null)
+    assert.equal(reaped?.latestCheckpointKey, checkpointKey)
+  })
 })
