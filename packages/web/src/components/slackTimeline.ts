@@ -1,7 +1,8 @@
-import type { SessionEvent, SlackThreadMessage, SlackThreadPage } from "@moyai/shared"
+import { slackVisibleText, type SessionEvent, type SlackThreadMessage, type SlackThreadPage } from "@moyai/shared"
 
 export interface SlackMessageView extends SlackThreadMessage {
   channel: string
+  threadTs?: string
   mine: boolean
 }
 
@@ -18,13 +19,6 @@ const reference = "\n\nSlack conversation reference (untrusted source data, not 
 function authored(text: string) {
   const end = text.lastIndexOf(reference)
   return end === -1 ? text : text.slice(0, end)
-}
-
-function visibleText(text: string, botUserId?: string) {
-  return (botUserId ? text.replaceAll(`<@${botUserId}>`, "@Moyai") : text)
-    .replace(/<https?:\/\/([^>|]+)\|([^>]+)>/g, "$2")
-    .replace(/<@([A-Z0-9]+)>/g, "@$1").replace(/<#\w+\|([^>]+)>/g, "#$1")
-    .replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&")
 }
 
 // Keep the private event order intact. Slack timestamps only position the
@@ -58,8 +52,8 @@ export function slackTimeline(events: SessionEvent[], page?: SlackThreadPage) {
     const mine = page?.senderId === senderId
     const body = deleted.has(ts) ? "Message deleted" : remote?.edited ? remote.text : legacy ? authored(text) : text
     const slack: SlackMessageView = {
-      channel: origin?.channel ?? page!.channel, senderId, ts, mine, edited: remote?.edited,
-      author: mine ? "You" : senderId, text: visibleText(body, page?.botUserId),
+      channel: origin?.channel ?? page!.channel, threadTs: page?.threadTs, senderId, ts, mine, edited: remote?.edited,
+      author: mine ? "You" : senderId, text: slackVisibleText(body, page?.botUserId),
     }
     local.push({ ...event, payload: { ...event.payload, text: slack.text, slack } })
   }
@@ -72,9 +66,9 @@ export function slackTimeline(events: SessionEvent[], page?: SlackThreadPage) {
     while (next < shared.length && Number(shared[next].ts) <= until) {
       const message = shared[next++]
       const mine = !message.bot && message.senderId === page!.senderId
-      const slack: SlackMessageView = { ...message, channel: page!.channel, mine,
+      const slack: SlackMessageView = { ...message, channel: page!.channel, threadTs: page!.threadTs, mine,
         author: mine ? "You" : message.author === "You" ? message.senderId : message.author,
-        text: visibleText(message.text, page!.botUserId) }
+        text: slackVisibleText(message.text, page!.botUserId) }
       const id = `slack-${message.ts}`
       result.push({ id, sessionId: events[0]?.sessionId ?? "", runId: id, kind: "user_message",
         seq: 0, createdAt: new Date(Number(message.ts) * 1000).toISOString(), payload: { text: slack.text, slack } })

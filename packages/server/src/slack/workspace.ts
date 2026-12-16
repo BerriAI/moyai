@@ -392,7 +392,7 @@ export class SlackWorkspace {
         !await this.messages.ownsConversation(installation, senderId, `${channel}:${threadTs}`, session)) {
       throw new WorkspaceError("Slack thread not found.", 404)
     }
-    return { ...base, messages: page.messages, nextCursor: page.nextCursor }
+    return { ...base, threadTs, messages: page.messages, nextCursor: page.nextCursor }
   }
 
   async sessionThread(owner: Pick<AuthUser, "id" | "teamId">, id: string, cursor?: string, oldest?: string) {

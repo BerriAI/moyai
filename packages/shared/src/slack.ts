@@ -95,6 +95,7 @@ export interface SlackThreadMessage {
 
 export interface SlackThreadPage {
   channel: string
+  threadTs?: string
   senderId: string
   botUserId: string
   messages: SlackThreadMessage[]
@@ -114,4 +115,16 @@ export function slackCredentialFormState(status: Pick<SlackStatus, "clientId" | 
     clientSecret: secretField(status.clientSecretSet),
     signingSecret: secretField(status.signingSecretSet),
   }
+}
+
+export function slackVisibleText(text: string, botUserId?: string) {
+  return (botUserId ? text.replaceAll(`<@${botUserId}>`, "@Moyai") : text)
+    .replace(/<https?:\/\/[^<>|]+\|([^<>]+)>/g, "$1")
+    .replace(/<@([A-Z0-9]+)>/g, "@$1").replace(/<#\w+\|([^<>]+)>/g, "#$1")
+    .replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&")
+}
+
+export function slackMessageUrl(channel: string, ts: string, threadTs?: string) {
+  const url = `https://slack.com/archives/${encodeURIComponent(channel)}/p${encodeURIComponent(ts.replace(".", ""))}`
+  return threadTs && ts !== threadTs ? `${url}?${new URLSearchParams({ thread_ts: threadTs, cid: channel })}` : url
 }
