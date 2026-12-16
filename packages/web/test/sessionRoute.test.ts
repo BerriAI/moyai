@@ -1,6 +1,21 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { buildSessionUrl, parseSessionId, sessionPath } from "../src/sessionRoute"
+import {
+  buildSessionUrl,
+  consumePendingSessionId,
+  parseSessionId,
+  savePendingSessionId,
+  sessionPath,
+} from "../src/sessionRoute"
+
+function memoryStorage() {
+  const map = new Map<string, string>()
+  return {
+    getItem: (key: string) => map.get(key) ?? null,
+    setItem: (key: string, value: string) => { map.set(key, value) },
+    removeItem: (key: string) => { map.delete(key) },
+  }
+}
 
 test("sessionPath formats new session and encoded session URLs", () => {
   assert.equal(sessionPath(null), "/")
@@ -29,4 +44,19 @@ test("buildSessionUrl updates pathname without duplicating identical URLs", () =
   assert.equal(buildSessionUrl("https://moyai.example.com/sessions/sess-123", "sess-456"), "/sessions/sess-456")
   assert.equal(buildSessionUrl("https://moyai.example.com/sessions/sess-123", null), "/")
   assert.equal(buildSessionUrl("https://moyai.example.com/sessions/sess-123?tab=1#top", "sess-456"), "/sessions/sess-456?tab=1#top")
+})
+
+test("savePendingSessionId and consumePendingSessionId preserve deep links across SSO redirects", () => {
+  const storage = memoryStorage()
+  savePendingSessionId("/sessions/sess-abc", storage)
+  assert.equal(consumePendingSessionId("/", storage), "sess-abc")
+  assert.equal(consumePendingSessionId("/", storage), null)
+
+  savePendingSessionId("/sessions/sess-abc", storage)
+  assert.equal(consumePendingSessionId("/sessions/sess-other", storage), null)
+  assert.equal(consumePendingSessionId("/", storage), null)
+
+  savePendingSessionId("/sessions/sess-abc", storage)
+  savePendingSessionId("/", storage)
+  assert.equal(consumePendingSessionId("/", storage), null)
 })

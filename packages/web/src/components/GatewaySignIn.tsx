@@ -4,6 +4,7 @@ import "./sign-in.css"
 import type { AuthOptions, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { MoyaiBrand } from "../brand"
+import { buildSessionUrl, consumePendingSessionId, savePendingSessionId } from "../sessionRoute"
 import { api } from "../v2-api"
 import { ErrorNotice, Field, errorMessage } from "./ManagementUI"
 
@@ -75,6 +76,7 @@ export function GatewaySignIn({ children }: {
       if (config.setupRequired && config.mode === "accounts") return setStatus("setup")
       if (straightToSso(config)) {
         try {
+          savePendingSessionId(location.pathname)
           return location.replace((await api.startOidcLogin()).url)
         } catch (err) {
           setError(errorMessage(err))
@@ -87,7 +89,16 @@ export function GatewaySignIn({ children }: {
       const { user, signIn, skillsEnabled, skillsHubUrl } = await response.json()
       setAccount({ ...user, signIn, skillsEnabled, skillsHubUrl, mode: config.mode, gatewaySignIn: config.mode === "litellm", canSignOut: config.mode === "accounts" || config.mode === "litellm" })
     }
-    setStatus(config.setupRequired && claimsSetup(config.mode) ? "setup" : "ready")
+    if (config.setupRequired && claimsSetup(config.mode)) {
+      setStatus("setup")
+      return
+    }
+    const pendingSession = consumePendingSessionId(location.pathname)
+    if (pendingSession) {
+      const nextUrl = buildSessionUrl(location.href, pendingSession)
+      if (nextUrl) history.replaceState(history.state, "", nextUrl)
+    }
+    setStatus("ready")
   }, [])
 
   React.useEffect(() => {
@@ -129,6 +140,7 @@ export function GatewaySignIn({ children }: {
         try { sessionStorage.setItem(signInDraft, draft) }
         catch { throw new Error("This browser can’t keep your draft through sign-in. Copy it, then clear the field to continue.") }
       }
+      savePendingSessionId(location.pathname)
       location.assign(url)
     } catch (err) {
       setError(errorMessage(err))
