@@ -3229,9 +3229,19 @@ describe("Codex workspace-write sandbox network access", () => {
   let gatewayBaseUrl: string
   let gateway: ReturnType<typeof createServer>
   const originalPath = process.env.PATH
+  // Ambient personal settings change the effective Codex policy: an inherited
+  // CODEX_CONFIG makes spawnEnvironment defer to it (deliberate in production),
+  // and INITIAL_AGENT_MODE overrides the adapter's mode selection. Isolate both
+  // for the suite and restore them afterwards.
+  const isolatedEnv = ["CODEX_CONFIG", "INITIAL_AGENT_MODE"] as const
+  const ambient = new Map<string, string | undefined>()
   const codexHarness = DEFAULT_HARNESSES.find(harness => harness.command === "codex-acp")!
 
   before(async () => {
+    for (const name of isolatedEnv) {
+      ambient.set(name, process.env[name])
+      delete process.env[name]
+    }
     root = await mkdtemp(join(tmpdir(), "moyai-codex-network-"))
     appServerLog = join(root, "app-server.log")
     // The exact adapter package version the sandbox image installs.
@@ -3258,6 +3268,11 @@ describe("Codex workspace-write sandbox network access", () => {
   })
 
   after(async () => {
+    for (const name of isolatedEnv) {
+      const value = ambient.get(name)
+      if (value === undefined) delete process.env[name]
+      else process.env[name] = value
+    }
     if (originalPath === undefined) delete process.env.PATH
     else process.env.PATH = originalPath
     await new Promise(resolve => gateway.close(resolve))
