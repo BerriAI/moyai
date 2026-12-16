@@ -6,6 +6,16 @@
 .session-heading h1 { font-size: 16px; line-height: 1.5; font-weight: 550; letter-spacing: -.022em; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .session-heading .session-status { flex: none; }
 .session-heading [data-status=idle] { display: none; }
+.stream-status {
+  display: inline-flex; align-items: center; gap: 6px; flex: none;
+  font-size: 12px; color: var(--ui-muted); white-space: nowrap;
+}
+.stream-status[data-state=closed] { color: var(--ui-danger); }
+.stream-status button {
+  padding: 2px 8px; border-radius: 6px; border: 1px solid var(--ui-border);
+  font-size: 12px; color: var(--ui-foreground); background: var(--ui-background);
+}
+.stream-status button:hover { background: var(--ui-secondary); }
 .header-controls { gap: 4px; flex-wrap: wrap; }
 .workspace { display: grid; flex: 1; min-height: 0; grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
 .workspace.computer-expanded .chat { display: none; }

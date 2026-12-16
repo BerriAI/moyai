@@ -57,11 +57,12 @@ interface TranscriptProps {
   harnesses: HarnessEntry[]
   media?: ComputerMedia[]
   running: boolean
+  queued?: boolean
   onSelectSession: (id: string) => void
   onDecideApproval: (approvalId: string, approved: boolean) => Promise<void>
 }
 
-export function Transcript({ session, sessions, timeline, approvals, harnesses, media, running, onSelectSession, onDecideApproval }: TranscriptProps) {
+export function Transcript({ session, sessions, timeline, approvals, harnesses, media, running, queued = false, onSelectSession, onDecideApproval }: TranscriptProps) {
   const { items, lastUserMessageId } = timeline
   const viewport = React.useRef<HTMLDivElement>(null)
   const follow = React.useRef(true)
@@ -128,7 +129,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
         })}
         {running && !usingTool && !pending.length && !(last?.kind === "message" && last.event.kind === "assistant_delta") &&
           <div className="working" role="status"><LoaderCircle size={15} className="spinning" />
-            {session.status === "allocating" ? "Starting session…" : "Working…"}</div>}
+            {queued ? "Queued…" : session.status === "allocating" ? "Starting session…" : "Working…"}</div>}
         {pending.map(a => <ApprovalRequest key={a.id} approval={a} onDecide={onDecideApproval} />)}
       </div>
     </div>

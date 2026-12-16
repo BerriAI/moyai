@@ -1,5 +1,5 @@
 import React from "react"
-import { ArrowUp, AtSign, BookOpen, FileCode, Layers, LoaderCircle, PauseCircle, Square } from "lucide-react"
+import { ArrowUp, AtSign, BookOpen, FileCode, Layers, LoaderCircle, PauseCircle, Square, WifiOff } from "lucide-react"
 import type { Approval, HarnessEntry, Mention, Session, SkillRef } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { ComputerButton, ComputerPanel } from "./ComputerPanel"
@@ -13,7 +13,7 @@ import type { PromptEditor } from "./PromptInput"
 import { useComputer } from "./useComputer"
 import "./session.css"
 import "../home.css"
-import type { ModelItem } from "../v2-api"
+import type { ModelItem, StreamState } from "../v2-api"
 import { HomeBots, useDelegateTask } from "./BotsPanel"
 import type { MessageDraft } from "./Mention"
 import { GitHubSessionAccess } from "./GitHubAccess"
@@ -30,6 +30,9 @@ interface SessionViewProps {
   models: ModelItem[]
   selectedHarness: string
   selectedModel: string
+  queued?: boolean
+  streamState?: StreamState
+  onReconnectStream?: () => void
   onSelectSession: (id: string) => void
   onViewBots: () => void
   pendingSkill?: SkillRef
@@ -57,6 +60,9 @@ export function SessionView({
   models,
   selectedHarness,
   selectedModel,
+  queued = false,
+  streamState = "open",
+  onReconnectStream,
   onSelectSession,
   onViewBots,
   pendingSkill,
@@ -79,7 +85,9 @@ export function SessionView({
   const [submissionError, setSubmissionError] = React.useState("")
   const editor = React.useRef<PromptEditor>(null)
   const promptRef = React.useRef<HTMLTextAreaElement>(null)
-  const running = session?.status === "running" || session?.status === "allocating" || session?.status === "waiting_approval"
+  const activeStatus = session?.status === "running" || session?.status === "allocating" || session?.status === "waiting_approval"
+  const isQueued = Boolean(session && queued && !activeStatus && session.status !== "checkpointing")
+  const running = activeStatus || isQueued
   const desktopBusy = computer.open || computer.state?.recording || computer.state?.controlled
   const [busy, setBusy] = React.useState(false)
   const blocked = busy || submitting || session?.status === "checkpointing"
@@ -202,7 +210,20 @@ export function SessionView({
       <header className="topbar">
         <div className="session-heading">
           <h1 title={session.title}>{session.title}</h1>
-          <SessionStatus status={session.status} />
+          <SessionStatus status={isQueued ? "queued" : session.status} />
+          {streamState === "reconnecting" && (
+            <span className="stream-status" data-state="reconnecting" role="status">
+              <LoaderCircle size={13} className="spinning" aria-hidden />
+              Reconnecting…
+            </span>
+          )}
+          {streamState === "closed" && (
+            <span className="stream-status" data-state="closed" role="alert">
+              <WifiOff size={13} aria-hidden />
+              Disconnected
+              {onReconnectStream && <button type="button" onClick={onReconnectStream}>Reconnect</button>}
+            </span>
+          )}
         </div>
         <div className="header-controls">
           {parent && session.taskKey &&
@@ -226,7 +247,7 @@ export function SessionView({
       <div className={`workspace${computer.expanded && computer.open ? " computer-expanded" : ""}`}>
         <div className="chat">
           <Transcript session={session} sessions={sessions} timeline={timeline} approvals={approvals}
-            harnesses={harnesses} media={computer.state?.media} running={running}
+            harnesses={harnesses} media={computer.state?.media} running={running} queued={isQueued}
             onSelectSession={onSelectSession} onDecideApproval={onDecideApproval} />
           <div className="composer-wrap">{composer}</div>
         </div>
