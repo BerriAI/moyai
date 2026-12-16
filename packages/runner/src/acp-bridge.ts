@@ -18,6 +18,7 @@ import {
 } from "@moyai/shared"
 import { computerToolName } from "./computer/events.js"
 import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
+import { BACKGROUND_WAIT_INSTRUCTIONS, BACKGROUND_WAIT_TRANSPORT_TIMEOUT_MS } from "./background-wait.js"
 import { AcpRelay, type AcpRelaySession } from "./acp-relay.js"
 import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, withGitHubCredentials, withoutGitHubCredentials, type GitHubTurnFiles } from "./github-credentials.js"
 import { getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
@@ -440,11 +441,13 @@ function spawnEnvironment(
     OPENAI_API_KEY: gatewayKey, CODEX_API_KEY: gatewayKey, ANTHROPIC_API_KEY: anthropicKey,
     OPENAI_MODEL: model, ANTHROPIC_MODEL: model, MOYAI_MODEL_ID: model,
     ...(harness.command === "hermes" && moyaiGateway ? { CUSTOM_BASE_URL: gateway } : {}),
-    // A user sign-in can outlive Claude Code's default one-minute tool timeout.
-    ...(computer && harness.id === "claude-code" && !overrides.MCP_TOOL_TIMEOUT && !process.env.MCP_TOOL_TIMEOUT
-      ? { MCP_TOOL_TIMEOUT: "900000" } : {}),
+    // Prewarmed Claude processes can serve a background wait on their first turn.
+    ...(harness.id === "claude-code" && !overrides.MCP_TOOL_TIMEOUT && !process.env.MCP_TOOL_TIMEOUT
+      ? { MCP_TOOL_TIMEOUT: String(computer ? 900_000 : BACKGROUND_WAIT_TRANSPORT_TIMEOUT_MS) } : {}),
   }
 }
+
+const DEFAULT_MCP_STARTUP_WAIT_MS = "5000"
 
 function relaySpawnEnvironment(
   harness: AcpTurn["harness"], computer: boolean, overrides: NodeJS.ProcessEnv, model: string, gateway: string,
@@ -452,7 +455,7 @@ function relaySpawnEnvironment(
   const env = spawnEnvironment(harness, computer, overrides, model, gateway, "<RUNNER_RELAY>",
     gateway.slice(0, -3), "<RUNNER_RELAY>", true)
   if (harness.id === "claude-code" && env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS === undefined) {
-    env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS = "0"
+    env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS = DEFAULT_MCP_STARTUP_WAIT_MS
   }
   if (harness.command === "codex-acp" && process.env.MOYAI_CODEX_BUILTIN_CATALOG) {
     const config = JSON.parse(env.CODEX_CONFIG || "{}")
@@ -1726,6 +1729,7 @@ export class AcpBridge {
                     entry.capabilities?.sessionCapabilities?.systemPrompt ? null : MOYAI_PRODUCT_PROMPT,
                     req.workspaceInstructions,
                     req.skillServer && entry.capabilities?.mcpCapabilities?.http ? req.skillServer.instructions : null,
+                    req.additionalServers?.wait && entry.capabilities?.mcpCapabilities?.http ? BACKGROUND_WAIT_INSTRUCTIONS : null,
                     cwd !== workspaceRoot ? [
                       `Moyai workspace root: ${workspaceRoot} (separate from the repository working directory).`,
                       `Resolve Moyai workspace-relative paths against this root, not the current repository. Use absolute paths for workspace metadata, prior harness state, and checkout destinations (for example, ${join(workspaceRoot, ".moyai/handoff-context.md")}, ${join(workspaceRoot, ".moyai/repositories.json")}, and ${join(workspaceRoot, "repositories/<owner>/<name>")}).`,

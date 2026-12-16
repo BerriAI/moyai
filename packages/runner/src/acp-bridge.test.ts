@@ -1361,7 +1361,7 @@ describe("ACP process reuse", () => {
     const active = (await messages()).slice(idle.length)
     assert.deepEqual(active.map(line => line.method), ["initialize", "session/new", "session/set_model", "session/prompt"])
     assert.notEqual(active[0].pid, prepared.pid)
-    assert.ok(active.every(line => line.mcpToolTimeout === undefined))
+    assert.ok(active.every(line => line.mcpToolTimeout === "660000"))
     const acp = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.acp")
     assert.equal(acp?.attributes["moyai.acp.prewarm.rejection"], "mcp_timeout_mismatch")
     await waitForExit(prepared.pid)
@@ -1438,8 +1438,8 @@ describe("ACP process reuse", () => {
     assert.equal(initializes, 0)
     assert.deepEqual(active.map(line => line.method),
       ["moyai/health", "session/set_config_option", "session/prompt"])
-    assert.ok(active.every(line => line.pid === prepared.pid && line.mcpToolTimeout === undefined))
-    assert.equal(prepared.mcpToolTimeout, undefined)
+    assert.ok(active.every(line => line.pid === prepared.pid && line.mcpToolTimeout === "660000"))
+    assert.equal(prepared.mcpToolTimeout, "660000")
     assert.equal(active[1].model, req.modelId)
   })
 
@@ -1466,7 +1466,7 @@ describe("ACP process reuse", () => {
     assert.ok(active.every(line => line.pid === idle.filter(line => line.command === claude.command).at(-1)!.pid))
   })
 
-  it("defaults relayed Claude startup to no MCP wait and honors an explicit override", async t => {
+  it("defaults relayed Claude startup to a bounded MCP wait and honors an explicit override", async t => {
     const bridge = new AcpBridge({ maxProcesses: 1 })
     t.after(() => bridge.close())
     const key = "CLAUDE_CODE_MCP_STARTUP_WAIT_MS"
@@ -1478,7 +1478,7 @@ describe("ACP process reuse", () => {
     delete process.env[key]
     const req = { ...request(), modelId: "claude-model", gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
     await turn(bridge, req)
-    assert.equal((await messages()).at(-1)!.mcpStartupWait, "0")
+    assert.equal((await messages()).at(-1)!.mcpStartupWait, "5000")
     await turn(bridge, { ...req, env: { ...req.env, [key]: "500" } })
     assert.equal((await messages()).at(-1)!.mcpStartupWait, "500")
   })
