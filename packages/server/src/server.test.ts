@@ -190,6 +190,13 @@ describe("@moyai/server end-to-end lifecycle", () => {
       await server.store.appendEvent(session.id, queued.id, "status", { status: "interrupted", submitted: true })
       const { events } = await history()
       assert.equal(events[0].payload.text, queued.prompt)
+      const source = { kind: "slack", senderId: "U2", ownerId: "U1" }
+      await server.store.appendEvent(session.id, null, "user_message", { source, text: "Teammate U2\ncontinue" })
+      for (const mode of ["history", "handoff"] as const) {
+        const clipped = await server.store.recentTranscript(session.id, 4, ["user_message"], 8, mode)
+        assert.equal(clipped.truncated, true)
+        assert.deepEqual(clipped.events, [])
+      }
     })
   }
 

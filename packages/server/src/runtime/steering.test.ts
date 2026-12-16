@@ -1,18 +1,18 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
-import { test } from "node:test"
+import { test, type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import { RunSchema, SessionSchema, type RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
-import { SecretBox, WorkspaceAccessRevoked } from "../workspace/messages.js"
+import { SecretBox, WorkspaceAccessRevoked, workspaceDirection } from "../workspace/messages.js"
 import { SessionOrchestrator } from "./lifecycle.js"
 import { createSandboxProvider } from "./opensandbox.js"
 import { createCheckpointStorage } from "./storage.js"
 import { steer, type Direction } from "./steering.js"
 
-test("history and harness handoff keep stopped work but exclude directions rejected before submission", async t => {
+async function historyFixture(t: TestContext) {
   const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SESSION_SECRET: randomUUID() })
   const store = new MemoryStore()
   const sandboxes = createSandboxProvider(config)
@@ -52,6 +52,11 @@ test("history and harness handoff keep stopped work but exclude directions rejec
     assert.equal((await store.getRun(run.id))?.status, status)
   }
   await run(session.id, "started work", "interrupted")
+  return { config, turns, sessions, userId, session, source, run, store }
+}
+
+test("history and harness handoff keep stopped work but exclude directions rejected before submission", async t => {
+  const { turns, sessions, userId, session, run, store } = await historyFixture(t)
   assert.ok(!JSON.stringify(await store.listEvents(session.id)).includes("F123"))
   await run(session.id, "revoked", "failed")
   const next = await sessions.switchHarness({ sessionId: session.id, userId, harnessId: "claude-code" })
@@ -64,6 +69,33 @@ test("history and harness handoff keep stopped work but exclude directions rejec
   assert.match(handoff, /started work/)
   assert.match(handoff, /attachment F123/)
   assert.doesNotMatch(handoff, /revoked/)
+})
+
+test("history and harness handoff never split a correction from its speaker", async t => {
+  const { config, turns, sessions, userId, source, run, store } = await historyFixture(t)
+  // Only the authored text is stored in the clear. The accepted prompt can
+  // be longer than the remaining space in any of the three transcripts.
+  const speaker = { ...source, senderId: "U2", ownerId: "U1" }
+  const correction = "change the destination"
+  const prompt = workspaceDirection(speaker, "F123".repeat(200) + "\n" + correction)
+  const box = new SecretBox(config.sessionSecret)
+  for (const padding of [63_965, 63_500, 15_800]) {
+    const original = await sessions.createSession({ userId, harnessId: "codex" })
+    await store.appendEvent(original.id, null, "user_message", {
+      text: correction, source: speaker, steered: box.seal("steer:prompt", { prompt }),
+    })
+    await store.appendEvent(original.id, null, "assistant_message", { text: "x".repeat(padding) + "recent" })
+    const switched = await sessions.switchHarness({ sessionId: original.id, userId, harnessId: "claude-code" })
+    await run(switched.id, "continue", "completed")
+    const turn = turns.at(-1)!
+    const history = turn.history.map(m => m.content).join("\n")
+    const handoff = turn.workspaceFiles[".moyai/handoff-context.md"]
+    for (const transcript of [history, handoff, turn.prompt]) {
+      assert.ok(transcript.includes("recent"))
+      assert.ok(!transcript.includes(correction) || transcript.includes(prompt), "correction lost its speaker")
+    }
+    if (padding === 15_800) assert.ok(history.includes(prompt) && handoff.includes(prompt))
+  }
 })
 
 async function fixture(privateTurn = false) {
