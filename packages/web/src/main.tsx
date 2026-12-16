@@ -316,7 +316,7 @@ function App({ account, onAccountChange, initialDraft }: {
   }, [activeSessionId, dismissApproval, navigateSession, refreshSessions, transcriptCache])
 
   const handleSubmitPrompt = async (prompt: string, mentions?: Mention[]) => {
-    if (account && !selectedModel) throw new Error(modelError || "Waiting for your LiteLLM models.")
+    if (account && !activeSession?.isBotChat && !selectedModel) throw new Error(modelError || "Waiting for your LiteLLM models.")
     if (!activeSessionId) {
       const res = await api.createSession({
         prompt, mentions,
