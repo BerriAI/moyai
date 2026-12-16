@@ -184,6 +184,29 @@ it("fails a running turn when its Temporal workflow is terminated without a term
   assert.match(updated.error ?? "", /TERMINATED/)
 })
 
+it("does not overwrite the session status when reconciling a run older than a completed turn", { skip: !enabled, timeout: 65_000 }, async t => {
+  const { store, client, replica, createTurn } = await fixture(t, true)
+  const { url } = await replica()
+  const { session, run } = await createTurn(url)
+  await until(async () => (await store.listEvents(session.id)).find(event => event.runId === run.id && event.kind === "assistant_delta"))
+  await store.withSession(session.id, async tx => {
+    await tx.createRun({
+      ...run, id: `run-${randomUUID()}`, status: "completed",
+      startedAt: new Date(Date.parse(run.startedAt) + 1).toISOString(),
+      finishedAt: new Date().toISOString(),
+    })
+    await tx.updateSession(session.id, { status: "idle" })
+  })
+  await client.workflow.getHandle(session.id).terminate("Test old workflow termination")
+
+  const reconciled = await until(async () => {
+    const current = await store.getRun(run.id)
+    if (current?.finishedAt) return current
+  }, 40_000)
+  assert.equal(reconciled.status, "failed")
+  assert.equal((await store.getSession(session.id))?.status, "idle")
+})
+
 it("another worker completes a turn after its submitter dies before runner admission", { skip: !enabled, timeout: 60_000 }, async t => {
   const { store, pool, admissions, executions, replica, createTurn } = await fixture(t)
   const a = await replica(true)

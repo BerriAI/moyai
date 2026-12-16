@@ -379,9 +379,10 @@ export class PostgresStore implements Store {
     return rows.length > 0
   }
 
-  async hasOtherUnfinishedRun(sessionId: string, runId: string) {
-    const { rows } = await this.db.execute(sql`SELECT 1 FROM runs
-      WHERE session_id = ${sessionId} AND id <> ${runId} AND finished_at IS NULL LIMIT 1`)
+  async hasOtherUnfinishedOrNewerRun(sessionId: string, runId: string) {
+    const { rows } = await this.db.execute(sql`SELECT 1 FROM runs candidate JOIN runs stranded ON stranded.id = ${runId}
+      WHERE candidate.session_id = ${sessionId} AND candidate.id <> stranded.id
+        AND (candidate.finished_at IS NULL OR candidate.started_at > stranded.started_at) LIMIT 1`)
     return rows.length > 0
   }
 
