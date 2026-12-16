@@ -18,7 +18,7 @@ it("falls back to polling after a lost wakeup and drains queued commands in orde
     isEventPushConnected: () => false,
     pendingCommands: async () => queue.slice(0, 1),
     dispatchCommand: async (command, send) => {
-      await send(command)
+      await send(command, true)
       queue.shift()
       return true
     },

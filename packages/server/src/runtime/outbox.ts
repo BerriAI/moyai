@@ -5,7 +5,7 @@ const recoveryBatch = 16
 
 export function startOutbox(
   store: Pick<PostgresStore, "pendingCommands" | "dispatchCommand" | "subscribeCommands" | "isEventPushConnected">,
-  send: (command: SessionCommand) => Promise<string | void>,
+  send: (command: SessionCommand, allowWorkflowStart: boolean) => Promise<string | void>,
 ) {
   let pending: Promise<void> | undefined
   let dirty = false

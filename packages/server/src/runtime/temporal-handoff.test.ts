@@ -702,6 +702,118 @@ it("replays a closed workflow's unsubmitted turn without failing it", { skip: !e
   assert.equal(replacement.status.name, "RUNNING")
 })
 
+it("replays a closed workflow's unsubmitted turn before a newer turn", { skip: !enabled, timeout: 60_000 }, async t => {
+  const capacity = gate()
+  t.after(() => capacity.resolve())
+  const { store, pool, client, admissions, executions, replica, createTurn } = await fixture(t, false, false, false, capacity.promise)
+  const a = await replica()
+  const { session, run: first } = await createTurn(a.url)
+  await until(async () => {
+    const { rows: [state] } = await pool.query(
+      `SELECT c.delivered, c.submitted, s.status FROM session_commands c
+       JOIN sessions s ON s.id = c.session_id WHERE c.id = $1`, [first.id],
+    )
+    return state?.delivered && !state.submitted && state.status === "allocating" ? state : undefined
+  }, 4_000)
+  const handle = client.workflow.getHandle(session.id)
+  const original = await handle.describe()
+  await a.stop()
+  await client.workflow.getHandle(session.id, original.runId).terminate()
+  assert.equal((await handle.describe()).status.name, "TERMINATED")
+  await pool.query("UPDATE session_commands SET delivered_at = now() WHERE id = $1", [first.id])
+  const b = await replica()
+  const response = await fetch(`${b.url}/api/sessions/${session.id}/messages`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ content: "Second turn" }),
+    signal: AbortSignal.timeout(10_000),
+  })
+  assert.equal(response.status, 202)
+  const { run: second } = await response.json() as { run: Run }
+  const firstSignal = await until(async () => {
+    const replacement = await handle.describe()
+    if (replacement.runId === original.runId) return undefined
+    const history = await client.workflow.getHandle(session.id, replacement.runId).fetchHistory()
+    const signal = history.events?.find(event =>
+      event.workflowExecutionSignaledEventAttributes?.signalName === "sessionCommand")
+    const payload = signal?.workflowExecutionSignaledEventAttributes?.input?.payloads?.[0]
+    return payload && defaultPayloadConverter.fromPayload<SessionCommand>(payload)
+  }, 20_000)
+  assert.equal(firstSignal.runId, first.id, "the replacement workflow must receive the original turn first")
+  const replacement = await handle.describe()
+  const secondDelivery = await until(async () => {
+    const { rows: [state] } = await pool.query(
+      `SELECT second.workflow_run_id, first.submitted AS first_submitted
+       FROM session_commands second JOIN session_commands first ON first.id = $1
+       WHERE second.id = $2 AND second.delivered`, [first.id, second.id],
+    )
+    return state
+  }, 10_000)
+  assert.equal(secondDelivery.workflow_run_id, replacement.runId)
+  assert.equal(secondDelivery.first_submitted, false)
+  capacity.resolve()
+  for (const run of [first, second]) {
+    const finished = await until(async () => {
+      const current = await store.getRun(run.id)
+      return current?.finishedAt ? current : undefined
+    }, 20_000)
+    assert.equal(finished.status, "completed", finished.error ?? undefined)
+  }
+  assert.deepEqual(admissions, [first.id, second.id])
+  assert.deepEqual(executions, [first.id, second.id])
+})
+
+it("replays a delivered Stop with the unsubmitted turn from a closed workflow", { skip: !enabled, timeout: 60_000 }, async t => {
+  const capacity = gate()
+  t.after(() => capacity.resolve())
+  const { store, pool, client, replica, createTurn } = await fixture(t, true, false, false, capacity.promise)
+  const a = await replica()
+  const { session, run } = await createTurn(a.url)
+  await until(async () => {
+    const { rows: [state] } = await pool.query(
+      `SELECT c.delivered, c.submitted, s.status FROM session_commands c
+       JOIN sessions s ON s.id = c.session_id WHERE c.id = $1`, [run.id],
+    )
+    return state?.delivered && !state.submitted && state.status === "allocating" ? state : undefined
+  }, 4_000)
+  const stopped = await fetch(`${a.url}/api/sessions/${session.id}/interrupt`, {
+    method: "POST",
+    signal: AbortSignal.timeout(10_000),
+  })
+  assert.equal(stopped.status, 200)
+  assert.deepEqual(await stopped.json(), { ok: true })
+  const handle = client.workflow.getHandle(session.id)
+  const original = await handle.describe()
+  const stopId = `interrupt-${run.id}`
+  const delivery = await until(async () => {
+    const { rows: [state] } = await pool.query(
+      "SELECT workflow_run_id FROM session_commands WHERE id = $1 AND delivered", [stopId],
+    )
+    return state
+  }, 4_000)
+  assert.equal(delivery.workflow_run_id, original.runId)
+  await a.stop()
+  await client.workflow.getHandle(session.id, original.runId).terminate()
+  await pool.query("UPDATE session_commands SET delivered_at = now() - interval '10 seconds' WHERE id = $1", [run.id])
+  await replica()
+  capacity.resolve()
+  const finished = await until(async () => {
+    const current = await store.getRun(run.id)
+    return current?.finishedAt ? current : undefined
+  }, 15_000)
+  assert.equal(finished.status, "interrupted")
+  const replacement = await handle.describe()
+  assert.notEqual(replacement.runId, original.runId)
+  const history = await client.workflow.getHandle(session.id, replacement.runId).fetchHistory()
+  const commands = (history.events ?? []).flatMap(event => {
+    const signal = event.workflowExecutionSignaledEventAttributes
+    const payload = signal?.input?.payloads?.[0]
+    return signal?.signalName === "sessionCommand" && payload
+      ? [defaultPayloadConverter.fromPayload<SessionCommand>(payload).id] : []
+  })
+  assert.deepEqual(commands, [run.id, stopId])
+})
+
 it("a running worker reconnects and executes turns after Temporal restarts", { skip: !enabled, timeout: 60_000 }, async t => {
   const { address, startTemporal } = await disposableTemporal(t)
   const stopTemporal = await startTemporal()

@@ -74,19 +74,32 @@ export async function startSessionWorker(config: AppConfig, store: PostgresStore
     process.kill(process.pid, "SIGTERM")
   })
 
-  const stopOutbox = startOutbox(store, async command => {
+  const stopOutbox = startOutbox(store, async (command, allowWorkflowStart) => {
     // The high-level client generates a fresh request ID on every call.
     // Keep it stable across a lost response or crash before DB acknowledgement.
-    const response = await connection.withDeadline(Date.now() + 3000, () => client.workflowService.signalWithStartWorkflowExecution({
+    const signal = {
       namespace, identity: client.workflow.options.identity,
       requestId: command.id,
-      workflowId: command.sessionId,
-      workflowType: { name: sessionWorkflow.name },
-      taskQueue: { name: taskQueue },
       signalName: sessionCommand.name,
-      signalInput: { payloads: [defaultPayloadConverter.toPayload(command)] },
-    }))
-    return response.runId ?? undefined
+    }
+    const input = { payloads: [defaultPayloadConverter.toPayload(command)] }
+    return connection.withDeadline(Date.now() + 3000, async () => {
+      if (!allowWorkflowStart) {
+        const { runId } = await client.workflow.getHandle(command.sessionId).describe()
+        await client.workflowService.signalWorkflowExecution({
+          ...signal, workflowExecution: { workflowId: command.sessionId, runId }, input,
+        })
+        return runId
+      }
+      const response = await client.workflowService.signalWithStartWorkflowExecution({
+        ...signal,
+        workflowId: command.sessionId,
+        workflowType: { name: sessionWorkflow.name },
+        taskQueue: { name: taskQueue },
+        signalInput: input,
+      })
+      return response.runId ?? undefined
+    })
   })
   const stopReconciliation = startWorkflowReconciliation(
     store, sessions, client, fn => connection.withDeadline(Date.now() + 3_000, fn),
