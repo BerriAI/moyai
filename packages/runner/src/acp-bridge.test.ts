@@ -997,6 +997,33 @@ describe("ACP process reuse", () => {
     }
   })
 
+  it("sends a handoff prompt without a history prefix and publishes its native session before the prompt", async t => {
+    const bridge = new AcpBridge({ idleMs: 60_000 })
+    t.after(() => bridge.close())
+    const req = {
+      ...request(),
+      nativeSessionId: null,
+      priorContext: "handoff" as const,
+      history: [
+        { role: "user" as const, content: "earlier question" },
+        { role: "assistant" as const, content: "earlier answer" },
+      ],
+      prompt: "[Moyai Harness Handoff] Prior conversation: earlier question, earlier answer. User request: continue after switch",
+    }
+    const events: RunnerStreamEvent[] = []
+    await assert.rejects(bridge.runTurn({ ...req, prompt: "stop before recovery completes" }, root,
+      new AbortController().signal, event => events.push(event)), /ACP stopped with max_tokens/)
+    const started = events.find(event => event.type === "native_session")
+    assert.ok(started?.type === "native_session", "the new native session must be published even when its first prompt fails")
+
+    // The adapter echoes its prompt, so an exact match proves that no history was prepended.
+    assert.equal(await turn(bridge, { ...req, runId: "retry", nativeSessionId: started.nativeSessionId }), started.nativeSessionId)
+    assert.ok(await turn(bridge, { ...req, runId: "fresh" }), "a new native session must be published")
+    const replaced = await turn(bridge, { ...req, runId: "lost", nativeSessionId: "missing-native" })
+    assert.ok(replaced)
+    assert.notEqual(replaced, "missing-native")
+  })
+
   it("surfaces actionable gateway error and logs bounded redacted stderr on opaque Internal error", async (t) => {
     const upstream = createServer((_req, res) => {
       res.writeHead(400, { "content-type": "application/json" })

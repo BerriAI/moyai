@@ -1292,6 +1292,9 @@ export class AcpBridge {
                 }
               }
               let recoveringNativeSession = false
+              // A handoff prompt already embeds the prior conversation. It needs no history prefix, and
+              // every retry carries it again, so a new native session can be published before the prompt.
+              const promptHasContext = req.priorContext === "handoff"
               if (!sessionId || !entry.capabilities) {
                 const init = entry.initialized ?? await this.initialize(entry, req.harness.id)
                 const caps = init.agentCapabilities ?? {}
@@ -1357,11 +1360,11 @@ export class AcpBridge {
                   } catch (resumeError) {
                     if (!isNativeSessionNotFound(resumeError)) throw resumeError
                     await createNewSession()
-                    recoveringNativeSession = true
+                    recoveringNativeSession = !promptHasContext
                   }
                 } else {
                   await createNewSession()
-                  recoveringNativeSession = req.history.length > 0
+                  recoveringNativeSession = !promptHasContext && req.history.length > 0
                 }
                 const model = options?.find(option => option.category === "model")
                 const modelChanged = entry.prewarmModel !== undefined && entry.prewarmModel !== req.modelId
