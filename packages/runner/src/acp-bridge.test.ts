@@ -67,8 +67,21 @@ createInterface({ input: process.stdin }).on("line", async line => {
       helper.unref()
     }
     active = id
-    send({ method: "session/update", params: { sessionId: params.sessionId,
-      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } })
+    const update = update => send({ method: "session/update", params: { sessionId: params.sessionId, update } })
+    const chunk = text => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } })
+    if (text === "segmented" || text === "tool only") {
+      if (text === "segmented") chunk("Running tests.")
+      else chunk("  ")
+      update({ sessionUpdate: "tool_call", toolCallId: "test", title: "Run tests", status: "pending" })
+      if (text === "segmented") chunk("Ren")
+      update({ sessionUpdate: "tool_call_update", toolCallId: "test", status: "completed" })
+      if (text === "segmented") {
+        update({ sessionUpdate: "tool_call", toolCallId: "test", title: "Run tests", status: "completed" })
+        chunk("amed the file.")
+      }
+    } else {
+      chunk(text)
+    }
     if (text !== "hang") reply({ stopReason: "end_turn" })
   } else if (method === "session/cancel") {
     send({ id: active, result: { stopReason: "cancelled" } })
@@ -131,6 +144,30 @@ describe("ACP process reuse", () => {
     }
     assert.fail(`ACP process ${pid} did not exit`)
   }
+
+  it("separates ACP phases without splitting a word around a tool result", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const events: RunnerStreamEvent[] = []
+    const req = { ...request(), prompt: "segmented", env: { ACP_TEST_LOG: join(root, "phases.log") } }
+    await bridge.runTurn(req, root, new AbortController().signal, event => events.push(event))
+    assert.deepEqual(events.filter(e => e.type === "delta").map(e => e.text), ["Running tests.", "Ren", "amed the file."])
+    const complete = events.at(-1)
+    assert.deepEqual(complete, {
+      type: "complete", text: "Running tests.\n\nRenamed the file.",
+      segments: ["Running tests.", "Renamed the file."], usage: undefined,
+    })
+    assert.deepEqual(RunnerStreamEventSchema.parse(complete), complete)
+  })
+
+  it("does not store an empty ACP phase as an answer", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const events: RunnerStreamEvent[] = []
+    const req = { ...request(), prompt: "tool only", env: { ACP_TEST_LOG: join(root, "phases.log") } }
+    await bridge.runTurn(req, root, new AbortController().signal, event => events.push(event))
+    assert.deepEqual(events.at(-1), { type: "complete", text: "", usage: undefined })
+  })
 
   it("goes directly to prompt and replaces the adapter for model, credentials and harness changes", async t => {
     const bridge = new AcpBridge()

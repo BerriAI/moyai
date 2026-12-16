@@ -190,6 +190,29 @@ test("missing or invalid reasoning counts create no disclosure", () => {
   }
 })
 
+test("copied ACP phases restore the activity notes and the final answer without deltas", () => {
+  const result = sessionTimeline([
+    event("user_message", { text: "Rename the file" }, null),
+    event("tool_call", { callId: "a", name: "Run" }, null),
+    event("tool_result", { callId: "a", isError: false }, null),
+    event("assistant_message", {
+      text: "Running tests.\n\nRenamed the file.",
+      segments: ["Running tests.", "Renamed the file."],
+    }, null),
+  ])
+  assert.equal(result.length, 3)
+  assert.ok(result[1].kind === "activity" && result[1].finished)
+  assert.deepEqual(result[1].notes, ["Running tests."])
+  assert.ok(result[2].kind === "message" && result[2].text === "Renamed the file.")
+})
+
+test("empty or malformed segment metadata leaves a legacy answer intact", () => {
+  for (const segments of [[], ["", null], "Not an array"]) {
+    const [answer] = sessionTimeline([event("assistant_message", { text: "Done.", segments })])
+    assert.ok(answer.kind === "message" && answer.text === "Done.")
+  }
+})
+
 test("use short tool names and keep arguments out of the title", () => {
   assert.equal(toolLabel("mcp__litellm__list_issues"), "List issues")
   assert.equal(toolLabel("Read /tmp/example.txt"), "Read file")
