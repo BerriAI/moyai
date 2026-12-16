@@ -15,6 +15,7 @@ import { useComputer } from "./useComputer"
 import "./session.css"
 import "../home.css"
 import type { ModelItem, StreamState } from "../v2-api"
+import { draftAwaitingModels } from "../modelSelection"
 import { HomeBots, useDelegateTask } from "./BotsPanel"
 import type { MessageDraft } from "./Mention"
 import { GitHubSessionAccess } from "./GitHubAccess"
@@ -28,6 +29,7 @@ interface SessionViewProps {
   approvals: Approval[]
   harnesses: HarnessEntry[]
   models: ModelItem[]
+  modelsLoading?: boolean
   selectedHarness: string
   selectedModel: string
   queued?: boolean
@@ -57,6 +59,7 @@ export function SessionView({
   approvals,
   harnesses,
   models,
+  modelsLoading = false,
   selectedHarness,
   selectedModel,
   queued = false,
@@ -90,6 +93,7 @@ export function SessionView({
   const desktopBusy = computer.open || computer.state?.recording || computer.state?.controlled
   const [busy, setBusy] = React.useState(false)
   const blocked = busy || submitting || session?.status === "checkpointing"
+  const awaitingModels = draftAwaitingModels(Boolean(session), modelsLoading)
 
   async function perform(action: () => Promise<void>) {
     if (busy) return
@@ -115,7 +119,7 @@ export function SessionView({
   const submit = async (e?: React.FormEvent, background = false) => {
     e?.preventDefault()
     const trimmed = prompt.trim()
-    if (!trimmed || blocked || (running && !background)) return
+    if (!trimmed || blocked || awaitingModels || (running && !background)) return
     setSubmitting(true)
     setSubmissionError("")
     try {
@@ -178,9 +182,11 @@ export function SessionView({
         {running
           ? <button type="button" className="composer-send" aria-label="Stop task" title="Stop task" disabled={busy}
               onClick={() => void perform(onInterrupt)}><Square size={15} fill="currentColor" /></button>
-          : <button type="submit" className="composer-send" aria-label={submitting ? "Sending…" : "Send message"}
-              title="Send message (Enter)" disabled={blocked || !prompt.trim()}>
-              {submitting ? <LoaderCircle size={19} className="spinning" /> : <ArrowUp size={20} />}
+          : <button type="submit" className="composer-send"
+              aria-label={awaitingModels ? "Loading models…" : submitting ? "Sending…" : "Send message"}
+              title={awaitingModels ? "Loading models…" : "Send message (Enter)"}
+              disabled={blocked || awaitingModels || !prompt.trim()}>
+              {submitting || awaitingModels ? <LoaderCircle size={19} className="spinning" /> : <ArrowUp size={20} />}
             </button>}
       </div>
     </form>
