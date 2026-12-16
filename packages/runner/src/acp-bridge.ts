@@ -1514,9 +1514,27 @@ export class AcpBridge {
                 }
                 const preparedSession = !sessionId && !req.history.length ? entry.preparedSession : undefined
                 const canRestore = caps.sessionCapabilities?.resume || caps.loadSession
-                const reconfigurePrepared = preparedSession && mcpServers.length > 0 && canRestore &&
+                const preparedClaudeNeedsMcp = preparedSession && mcpServers.length > 0 &&
                   req.harness.command === "claude-code-acp"
-                if (sessionId || reconfigurePrepared) {
+                let attachedMcp = false
+                if (preparedClaudeNeedsMcp && entry.relay && init._meta?.moyaiPreparedMcp === true) {
+                  const names = mcpServers.map(server => server.name).sort()
+                  const result = await withRunnerSpan("moyai.runner.acp.attach_prepared_mcp", {},
+                    () => agent.request<{ attached: boolean; servers?: string[] }>("_moyai/attach_prepared_mcp", {
+                      sessionId: preparedSession.sessionId, mcpServers,
+                    }).catch((error: unknown) => {
+                      if ((error as { code?: number } | null)?.code === -32601) return { attached: false } as const
+                      throw error
+                    }))
+                  if (result?.attached !== false) {
+                    if (result?.attached !== true || !Array.isArray(result.servers) ||
+                      !isDeepStrictEqual([...result.servers].sort(), names)) {
+                      throw new Error("Claude ACP did not attach the authorized MCP servers")
+                    }
+                    attachedMcp = true
+                  }
+                }
+                if (sessionId || (preparedClaudeNeedsMcp && canRestore && !attachedMcp)) {
                   sessionId ??= preparedSession!.sessionId
                   try {
                     if (caps?.sessionCapabilities?.resume) {
@@ -1541,7 +1559,7 @@ export class AcpBridge {
                     await createNewSession()
                     recoveringNativeSession = !promptHasContext
                   }
-                } else if (preparedSession && !mcpServers.length) {
+                } else if (preparedSession && (!mcpServers.length || attachedMcp)) {
                   sessionId = preparedSession.sessionId
                   options = preparedSession.configOptions
                 } else {

@@ -56,7 +56,8 @@ createInterface({ input: process.stdin }).on("line", async line => {
       if (fault === "crash") process.exit(1)
       return
     }
-    reply({ protocolVersion: 1, agentCapabilities: {
+    const attach = fs.existsSync(join(process.cwd(), "attach-mcp"))
+    reply({ protocolVersion: 1, ...(attach && { _meta: { moyaiPreparedMcp: true } }), agentCapabilities: {
       sessionCapabilities: {
         ...(process.env.ACP_TEST_LOAD_ONLY === "1" ? {} : { resume: {} }),
         ...(process.env.ACP_TEST_NO_SYSTEM_PROMPT === "1" ? {} : { systemPrompt: {} }),
@@ -83,12 +84,19 @@ createInterface({ input: process.stdin }).on("line", async line => {
       ? [{ id: "model", category: "model", type: "select", currentValue: "default", options: [{ value: "default", name: "Default" }] }]
       : undefined
     reply({ sessionId: "native-" + process.pid, ...(configOptions ? { configOptions } : {}) })
+  } else if (method === "_moyai/attach_prepared_mcp") {
+    const mode = fs.readFileSync(join(process.cwd(), "attach-mcp"), "utf8")
+    if (mode === "refuse") { reply({ attached: false }); return }
+    const server = params.mcpServers.find(server => server.name === "slack")
+    if (params.sessionId !== "native-" + process.pid || !server) process.exit(1)
+    mcp = server.url
+    reply({ attached: true, servers: mode === "partial" ? [] : params.mcpServers.map(server => server.name) })
   } else if (method === "session/resume" || method === "session/load") {
     if (params?.sessionId === "missing-native") {
       send({ id, error: { code: -32002, message: "Resource not found" } })
       return
     }
-    mcp = params.mcpServers?.find(server => server.name === "litellm")?.url
+    mcp = params.mcpServers?.find(server => ["litellm", "slack"].includes(server.name))?.url
     const configOptions = process.env.MOCK_CONFIG_OPTIONS === "1"
       ? [{ id: "model", category: "model", type: "select", currentValue: "default", options: [{ value: "default", name: "Default" }] }]
       : undefined
@@ -108,6 +116,16 @@ createInterface({ input: process.stdin }).on("line", async line => {
     send({ id, error: { code: -32601, message: "Method not found" } })
   } else if (method === "session/prompt") {
     let text = params.prompt[0].text
+    if (text === "check Slack tools") {
+      const call = (url, method, id) => fetch(url, {
+        method: "POST", headers: { "content-type": "application/json", ...(id && { "mcp-session-id": id }) },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method }),
+      })
+      const started = await call(mcp, "initialize")
+      const tools = await call(mcp, "tools/list", started.headers.get("mcp-session-id"))
+      const denied = await call(new URL("computer", mcp), "initialize")
+      text = JSON.stringify({ tools: await tools.json(), denied: denied.status })
+    }
     if (text.endsWith("stop before recovery completes")) {
       reply({ stopReason: "max_tokens" })
       return
@@ -445,6 +463,55 @@ describe("ACP process reuse", () => {
         assert.deepEqual(prompt.turnContext, { sessionId: req.sessionId, runId: req.runId, traceparent })
       }
     }
+  })
+
+  for (const mode of ["attach", "refuse", "partial"] as const) it(`configures authorized Slack tools on prepared Claude (${mode})`, async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const previous = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_LOG = log
+    const flag = join(root, "attach-mcp")
+    await writeFile(flag, mode)
+    t.after(async () => {
+      if (previous === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = previous
+      await rm(flag)
+    })
+    const upstream = createServer(async (request, response) => {
+      assert.equal(request.headers.authorization, "Bearer <SLACK_GRANT>")
+      if (request.method === "DELETE") { response.writeHead(204).end(); return }
+      const chunks: Buffer[] = []
+      for await (const chunk of request) chunks.push(chunk)
+      const { method } = JSON.parse(Buffer.concat(chunks).toString())
+      if (method === "initialize") response.setHeader("mcp-session-id", "slack")
+      response.setHeader("content-type", "application/json")
+      response.end(JSON.stringify(method === "tools/list" ? ["send_message"] : {}))
+    })
+    await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+    t.after(() => { upstream.closeAllConnections(); upstream.close() })
+    const origin = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`
+    const start = (await messages()).length
+    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(3000)), true)
+    const idle = (await messages()).slice(start)
+    const prepared = idle.find(line => line.command === claude.command && line.method === "session/new")!
+    assert.deepEqual(prepared.mcpNames, [])
+    const req = { ...request(), modelId: "anthropic/claude-fable-5", prompt: "check Slack tools",
+      gatewayBaseUrl: origin + "/api/internal/gateway/v1",
+      additionalServers: { slack: { url: origin + "/slack/mcp", token: "<SLACK_GRANT>" } } }
+    if (mode === "partial") {
+      await assert.rejects(bridge.runTurn(req, root, AbortSignal.timeout(3000), () => {}), /MCP/)
+    } else {
+      const nativeId = await turn(bridge, req, root, JSON.stringify({ tools: ["send_message"], denied: 404 }))
+      assert.equal(nativeId, `native-${prepared.pid}`)
+    }
+    const active = (await messages()).slice(start + idle.length)
+    const attachment = active.find(line => line.method === "_moyai/attach_prepared_mcp")
+    assert.deepEqual(attachment?.mcpNames, ["slack"])
+    assert.equal(attachment?.nativeId, `native-${prepared.pid}`)
+    assert.ok(active.every(line => line.pid === prepared.pid))
+    assert.ok(!active.some(line => ["initialize", "session/load", "session/new"].includes(line.method)))
+    assert.equal(active.some(line => line.method === "session/resume"), mode === "refuse")
+    assert.equal(active.some(line => line.method === "session/prompt"), mode !== "partial")
   })
 
   it("creates an MCP session on the already warm Hermes process instead of resuming the idle session", async t => {
