@@ -1701,9 +1701,14 @@ describe("ACP process reuse", () => {
     const req = { ...request(), modelId: "claude-model", gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
     await turn(bridge, req)
     const acp = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.acp")!
+    // Without the retention timer the entry stays in the pool and is claimed as "prewarmed".
     assert.equal(acp.attributes["moyai.acp.cache.outcome"], "miss",
       "evicted adapter must result in a cold start; test fails if retention timer is removed")
-    assert.equal(acp.attributes["moyai.acp.prewarm.rejection"], "absent")
+    // Rejection is "absent" if the entry fully cleaned up before acquire() ran, "dead" if
+    // disposal was still in progress. Both indicate the timer fired.
+    assert.ok(acp.attributes["moyai.acp.prewarm.rejection"] === "absent" ||
+              acp.attributes["moyai.acp.prewarm.rejection"] === "dead",
+      `expected absent or dead, got ${acp.attributes["moyai.acp.prewarm.rejection"]}`)
   })
 
   it("reuses the process while gateway, stateful MCP and GitHub grants rotate", async t => {
