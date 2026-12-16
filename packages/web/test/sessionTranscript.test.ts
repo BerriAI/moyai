@@ -3,7 +3,7 @@ import test from "node:test"
 import type { Run, SessionEvent } from "@moyai/shared"
 import {
   appendSessionEvent, interruptedRunSettlement, recordInterruptedRun, SessionTranscriptCache,
-  settleFinishedRun, settleSessionSnapshot, settleSessionStatus, transcriptCursor,
+  sessionStatusSettled, settleFinishedRun, settleSessionSnapshot, settleSessionStatus, transcriptCursor,
   type FinishedRunSettlement,
 } from "../src/sessionTranscript"
 
@@ -191,6 +191,103 @@ test("later interruptions and terminal events leave earlier settlements pending"
   assert.deepEqual(settled.runs.map(r => r.status), ["interrupted", "interrupted", "queued"])
   // The remaining queued run keeps the session's controls.
   assert.equal(settled.session.status, "running")
+})
+
+test("an earlier interruption settlement never masks a later run's failure", () => {
+  const settlements = new Map<string, FinishedRunSettlement>()
+  // Turn one: run-1 is interrupted while refresh revision 1 may be in flight.
+  recordInterruptedRun(settlements, interruption("run-1"), 1)
+  // The refresh issued after the event (revision 2) acknowledges the finished
+  // run: the metadata snapshot omits it and the session row already reads idle.
+  const acknowledged = settleSessionSnapshot({
+    session: { id: "session", status: "idle" as const },
+    runs: [] as Run[],
+    approvals: [],
+  }, settlements, 2)
+  assert.equal(acknowledged.session.status, "idle")
+  // Turn two: run-2 fails, and its terminal error event reaches the client
+  // before any refresh. Only the server knows the run finished as failed.
+  recordInterruptedRun(settlements, {
+    id: "event-9", seq: 9, sessionId: "session", runId: "run-2", kind: "error",
+    payload: { message: "Adapter crashed." }, createdAt: "2026-12-16T10:05:00.000Z",
+  }, 3)
+  // The follow-up refresh races the failure: the session row still reads
+  // running while the finished failed run is omitted from unfinished runs.
+  const mixed = {
+    session: { id: "session", status: "running" as const },
+    runs: [] as Run[],
+    approvals: [],
+  }
+  const settled = settleSessionSnapshot(mixed, settlements, 4)
+  // The stale status belongs to run-2, whose authoritative status (failed)
+  // only the next refresh can report; run-1's interruption must not force it
+  // to idle and have the terminal retry accept the masked snapshot.
+  assert.equal(settled.session.status, "running")
+})
+
+test("a later failed run defers the idle override while an interruption is still pending", () => {
+  const settlements = new Map<string, FinishedRunSettlement>()
+  recordInterruptedRun(settlements, interruption("run-1"), 1)
+  recordInterruptedRun(settlements, {
+    id: "event-9", seq: 9, sessionId: "session", runId: "run-2", kind: "error",
+    payload: { message: "Adapter crashed." }, createdAt: "2026-12-16T10:05:00.000Z",
+  }, 2)
+  // A Stop refresh issued before both events lands last: run-1 still settles,
+  // but the session row could be reporting run-2, so idle must wait for the
+  // authoritative refresh instead of standing in for failed.
+  const stale = {
+    session: { id: "session", status: "running" as const },
+    runs: [run("run-1", "running")],
+    approvals: [],
+  }
+  const settled = settleSessionSnapshot(stale, settlements, 0)
+  assert.equal(settled.runs[0].status, "interrupted")
+  assert.equal(settled.session.status, "running")
+  // When the newest terminal run is itself an interruption, idle is its
+  // authoritative settled status and still applies immediately.
+  const reversed = new Map<string, FinishedRunSettlement>()
+  recordInterruptedRun(reversed, {
+    id: "event-6", seq: 6, sessionId: "session", runId: "run-2", kind: "error",
+    payload: { message: "Adapter crashed." }, createdAt: "2026-12-16T09:58:00.000Z",
+  }, 1)
+  recordInterruptedRun(reversed, interruption("run-3", 8), 2)
+  const afterInterruption = settleSessionSnapshot({
+    session: { id: "session", status: "running" as const },
+    runs: [] as Run[],
+    approvals: [],
+  }, reversed, 0)
+  assert.equal(afterInterruption.session.status, "idle")
+})
+
+test("an acknowledged settlement retires instead of outliving its run", () => {
+  const settlements = new Map<string, FinishedRunSettlement>()
+  recordInterruptedRun(settlements, interruption("run-1"), 5)
+  const omitted = () => ({
+    session: { id: "session", status: "running" as const },
+    runs: [] as Run[],
+    approvals: [],
+  })
+  // A response to a request issued before the event is not authoritative for
+  // the run, so it settles and the guard stays for the next stale response.
+  assert.equal(settleSessionSnapshot(omitted(), settlements, 5).session.status, "idle")
+  assert.equal(settlements.size, 1)
+  // A request issued after the event saw the persisted run: omitted now means
+  // finished. The snapshot still settles once, then the guard retires so it
+  // can never speak for a later run's terminal status.
+  assert.equal(settleSessionSnapshot(omitted(), settlements, 6).session.status, "idle")
+  assert.equal(settlements.size, 0)
+  assert.equal(settleSessionSnapshot(omitted(), settlements, 7).session.status, "running")
+})
+
+test("a terminal retry only ends on a snapshot that explains the session status", () => {
+  // An omitted run is finished, but a run-driven live status with no live run
+  // to drive it is still a stale session row the retry must refresh past.
+  assert.equal(sessionStatusSettled({ id: "session", status: "running" }, []), false)
+  assert.equal(sessionStatusSettled({ id: "session", status: "running" }, [run("run-2", "queued")]), true)
+  assert.equal(sessionStatusSettled({ id: "session", status: "failed" }, []), true)
+  assert.equal(sessionStatusSettled({ id: "session", status: "idle" }, []), true)
+  const foreign = run("run-2", "running", { sessionId: "other" })
+  assert.equal(sessionStatusSettled({ id: "session", status: "waiting_approval" }, [foreign]), false)
 })
 
 test("inactive transcripts are bounded without keeping a partial history", () => {
