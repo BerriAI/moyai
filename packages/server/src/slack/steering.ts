@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto"
 import { WebAPIPlatformError, type WebClient } from "@slack/web-api"
 import type { Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
+import { SignInRequired } from "../gateway/login.js"
 import { WorkspaceError, type ConversationRoute, type SecretBox, type SenderProfile, type WorkspaceMessages } from "../workspace/messages.js"
 import type { SlackSessionCommands } from "./commands.js"
 import type { Admission, SlackRequest } from "./inbox.js"
@@ -91,9 +92,20 @@ export class SlackSteering {
     const { target, action } = command
     if (target === sender.senderId) return "You already own this session."
     if (sender.allowOrganization) return "Anyone in your organization can steer. Switch to Only me in Slack settings to limit access."
-    const other = action === "allow" ? await this.messages.profile(installation, target) : undefined
-    if (action === "allow" && (!other || !await this.members(installation, workspaceId, channel, sender.senderId, target))) {
-      return "Choose a teammate in this channel who has linked Slack to Moyai."
+    let other: SenderProfile | undefined
+    if (action === "allow") {
+      if (!await this.members(installation, workspaceId, channel, sender.senderId, target)) {
+        return "I couldn’t verify channel membership. Choose a full member of this workspace who’s in this channel."
+      }
+      try {
+        other = await this.messages.profile(installation, target)
+      } catch (error) {
+        // The teammate's renewal failed, so the owner shouldn't be asked to sign in.
+        if (!(error instanceof SignInRequired)) throw error
+      }
+      if (!other) {
+        return "Ask your teammate to mention me in this channel and follow the private link to connect or reconnect. Then try `allow` again."
+      }
     }
     // Slack I/O can overlap a withdrawal, unlink, or a change in policy.
     const latest = await this.messages.profile(installation, sender.senderId)

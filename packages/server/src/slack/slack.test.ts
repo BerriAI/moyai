@@ -2133,8 +2133,61 @@ async function sharedThread(t: import("node:test").TestContext, listModels?: Sla
   await send(slackEvent("start", "channel", "U2", { ts: root }))
   const reply = (ts: string, text: string, sender = "U3", type = "app_mention") =>
     slackEvent(text, "channel", sender, { ts, threadTs: root, type })
-  return { ...ctx, installation, root, reply, controls }
+  return { ...ctx, installation, root, reply, controls, teammate }
 }
+
+test("a stale link blocks feedback and steering until the teammate reconnects", async t => {
+  const { starts, store, send, reply, controls, teammate, turns, login, workspace, installation } = await sharedThread(t)
+  await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
+  // A sign-in on the old server replaced the linked revision without retaining it.
+  await store.updateGatewayGrant(teammate.id, async () => login.seal(`grant:${teammate.id}`, {
+    user: teammate, revision: "replacement", expires: Date.now() + 60_000, renewAt: Date.now() + 60_000,
+  }))
+  const notices: Array<{ target: SlackTarget; text: string }> = []
+  const replica = new SlackWorkspace(store, config, turns, login, undefined, undefined, undefined,
+    async () => assert.fail("Unexpected public delivery"),
+    async (_, target, text) => { notices.push({ target, text }) }, async () => {})
+  const app = Fastify()
+  registerSlackRoutes(app, config, replica)
+  t.after(async () => { await app.close(); await replica.close() })
+  const feedback = (ts: string) => {
+    const event = slackEvent("/feedback change the description", "channel", "U3", { ts, subtype: "file_share" })
+    return { ...event, event: { ...event.event, files: [{ id: "F12345", name: "image.png" }] } }
+  }
+  await signedEvent(app, feedback("1701.100"))
+  assert.equal(notices.length, 1)
+  assert.equal(notices[0].target.senderId, "U3")
+  const link = notices[0].text.match(/<([^>]+)>/)?.[1]
+  assert.ok(link)
+  const token = new URLSearchParams(new URL(link).hash.slice(1)).get("slack_profile_link")
+  assert.ok(token)
+  const allow = (ts: string) => send(reply(ts, "allow <@U3>", "U2"))
+  assert.match((await allow("1701.101"))!, /mention me.*private link/i)
+  assert.equal(await send(reply("1701.102", "continue", "U3", "message")), undefined)
+  assert.equal(starts.length, 1)
+
+  await replica.confirmProfileLink(token, teammate)
+  controls.member = false
+  assert.match((await allow("1701.103"))!, /channel membership/)
+  controls.member = true
+  assert.match((await allow("1701.104"))!, /can now steer/)
+  await send(reply("1701.105", "continue", "U3", "message"))
+  assert.equal(starts.at(-1)?.message?.source.senderId, "U3")
+  await signedEvent(app, feedback("1702.100"))
+  assert.equal(starts.at(-1)?.userId, teammate.id)
+  assert.equal(starts.at(-1)?.loginRevision, "replacement")
+})
+
+test("a teammate’s failed sign-in renewal does not prompt the owner to link", async t => {
+  const { login, teammate, send, reply, workspace, installation } = await sharedThread(t)
+  await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
+  const account = login.account.bind(login)
+  t.mock.method(login, "account", async (...args: Parameters<typeof account>) => {
+    if (args[0] === teammate.id) throw new SignInRequired()
+    return account(...args)
+  })
+  assert.match((await send(reply("1701.101", "allow <@U3>", "U2")))!, /teammate.*private link/i)
+})
 
 test("legacy threads skip archived sessions and stale timeline entries when choosing an owner", async t => {
   const { store, root, installation, starts, send, reply } = await sharedThread(t)
