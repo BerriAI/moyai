@@ -5,7 +5,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises
 import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
-import { after, before, describe, it, test } from "node:test"
+import { after, before, describe, it, test, type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import type { ToolCallUpdate } from "@agentclientprotocol/sdk/unstable"
 import { trace } from "@opentelemetry/api"
@@ -49,8 +49,9 @@ createInterface({ input: process.stdin }).on("line", async line => {
   }) + "\\n")
   const reply = result => send({ id, result })
   if (method === "initialize") {
-    if (basename(process.argv[1]) === "hermes" && process.env.ACP_TEST_SLOW_HERMES === "1") {
-      await new Promise(resolve => setTimeout(resolve, 1200))
+    if (basename(process.argv[1]) === "hermes" && process.env.ACP_TEST_HERMES_INIT_BARRIER) {
+      const response = await fetch(process.env.ACP_TEST_HERMES_INIT_BARRIER)
+      await response.arrayBuffer()
     }
     const flag = join(process.cwd(), "fault")
     const fault = fs.existsSync(flag) && fs.readFileSync(flag, "utf8")
@@ -347,6 +348,21 @@ createInterface({ input: process.stdin }).on("line", async line => {
   }
 })
 `
+
+async function hermesInitializeBarrier(t: TestContext) {
+  let markReached!: () => void
+  let release!: () => void
+  const reached = new Promise<void>(resolve => { markReached = resolve })
+  const released = new Promise<void>(resolve => { release = resolve })
+  const server = createServer(async (_request, response) => {
+    markReached()
+    await released
+    response.end()
+  })
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+  t.after(() => { release(); server.closeAllConnections(); server.close() })
+  return { url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, reached, release }
+}
 
 describe("ACP process reuse", () => {
   let root: string
@@ -1319,12 +1335,13 @@ describe("ACP process reuse", () => {
     assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(3000), ["claude-code", "codex"]), false)
   })
 
-  it("publishes prewarm readiness after Claude and Codex without waiting for Hermes", async t => {
+  it("publishes prewarm readiness after Claude and Codex without waiting for Hermes", { timeout: 25000 }, async t => {
     const hermes = DEFAULT_HARNESSES.find(harness => harness.id === "hermes")!
     const executable = join(root, hermes.command)
     await writeFile(executable, adapter, { mode: 0o700 })
     t.after(() => rm(executable))
-    const env = { ACP_TEST_LOG: log, MOYAI_ACP_PREWARM: "true", ACP_TEST_SLOW_HERMES: "1" }
+    const barrier = await hermesInitializeBarrier(t)
+    const env = { ACP_TEST_LOG: log, MOYAI_ACP_PREWARM: "true", ACP_TEST_HERMES_INIT_BARRIER: barrier.url }
     for (const [key, value] of Object.entries(env)) {
       const previous = process.env[key]
       process.env[key] = value
@@ -1336,11 +1353,10 @@ describe("ACP process reuse", () => {
     const app = createRunnerApp({ workspaceDir: await mkdtemp(join(root, "workspace-")) })
     t.after(() => app.close())
     const before = (await messages()).length
-    const start = performance.now()
     const response = await app.inject({ method: "POST", url: "/acp/prewarm" })
-    t.diagnostic(`prewarm HTTP response: ${Math.round(performance.now() - start)}ms`)
     assert.equal(response.statusCode, 200, response.body)
     assert.equal(response.json().prewarmed, true)
+    await barrier.reached
     const idle = (await messages()).slice(before)
     assert.equal(idle.filter(line => line.method === "session/new" && line.command !== "hermes").length, 2)
     assert.ok(!idle.some(line => line.method === "session/new" && line.command === "hermes"))
@@ -1349,7 +1365,9 @@ describe("ACP process reuse", () => {
     assert.ok(starting, "Hermes is still initializing")
     const req = { ...request(), harness: hermes, modelId: "gpt-5.4",
       gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
-    const result = await app.inject({ method: "POST", url: "/turns", payload: req })
+    const turn = app.inject({ method: "POST", url: "/turns", payload: req })
+    barrier.release()
+    const result = await turn
     assert.equal(result.statusCode, 200, result.body)
     assert.match(result.body, /"type":"complete"/)
     assert.ok(result.body.includes(`native-${starting.pid}`))
@@ -1358,12 +1376,13 @@ describe("ACP process reuse", () => {
     assert.ok(active.every(line => line.pid === starting.pid))
   })
 
-  it("adopts Hermes when background preparation outlives the prewarm request", async t => {
+  it("adopts Hermes when background preparation outlives the prewarm request", { timeout: 25000 }, async t => {
     const hermes = DEFAULT_HARNESSES.find(harness => harness.id === "hermes")!
     const executable = join(root, hermes.command)
     await writeFile(executable, adapter, { mode: 0o700 })
     t.after(() => rm(executable))
-    for (const [key, value] of Object.entries({ ACP_TEST_LOG: log, ACP_TEST_SLOW_HERMES: "1" })) {
+    const barrier = await hermesInitializeBarrier(t)
+    for (const [key, value] of Object.entries({ ACP_TEST_LOG: log, ACP_TEST_HERMES_INIT_BARRIER: barrier.url })) {
       const previous = process.env[key]
       process.env[key] = value
       t.after(() => {
@@ -1376,6 +1395,7 @@ describe("ACP process reuse", () => {
     const before = (await messages()).length
     const caller = new AbortController()
     assert.equal(await bridge.prewarm(root, false, caller.signal, ["claude-code", "codex"]), true)
+    await barrier.reached
     const idle = (await messages()).slice(before)
     const starting = idle.find(line => line.command === hermes.command && line.method === "initialize")
     assert.ok(starting)
@@ -1383,6 +1403,7 @@ describe("ACP process reuse", () => {
     const pendingTurn = turn(bridge, { ...request(), harness: hermes, modelId: "gpt-5.4",
       gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" })
     caller.abort(new DOMException("Prewarm request timed out", "TimeoutError"))
+    barrier.release()
     assert.equal(await pendingTurn, `native-${starting.pid}`)
   })
 
