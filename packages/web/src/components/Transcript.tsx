@@ -70,9 +70,11 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   const previousUserMessageId = React.useRef<string | undefined>(undefined)
   const [showJump, setShowJump] = React.useState(false)
   const pending = approvals.filter(a => a.status === "pending")
-  const usingTool = running && items.some(item => item.kind === "activity" && !item.finished && item.tools.some(t => t.state === "pending"))
-  const thinking = running && items.some(item => item.kind === "activity" && item.thinking)
   const last = items.at(-1)
+  const live = running && !pending.length
+  const active = live && !queued && last?.kind === "activity" && !last.finished &&
+    (last.thinking || last.tools.some(tool => tool.state === "pending")) ? last : undefined
+  const streaming = last?.kind === "message" && last.event.kind === "assistant_delta"
 
   function jump() {
     const node = viewport.current
@@ -82,7 +84,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   }
 
   React.useLayoutEffect(() => {
-    const sent = lastUserMessageId !== previousUserMessageId.current
+    const sent = lastUserMessageId && lastUserMessageId !== previousUserMessageId.current
     previousUserMessageId.current = lastUserMessageId
     if (follow.current || sent) jump()
   }, [items, lastUserMessageId, approvals, running])
@@ -99,7 +101,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
       }}>
         {items.map(item => {
           if (item.kind === "activity") return <SessionActivity key={`activity-${item.id}`}
-            notes={item.notes} tools={item.tools} omitted={item.omitted} thought={item.thought} thinking={item.thinking} plan={item.plan}
+            active={item === active} thinking={item.thinking} tools={item.tools} omitted={item.omitted} thought={item.thought} plan={item.plan}
             reasoningTokens={item.reasoningTokens} running={running && !item.finished} />
           if (item.kind === "image") return <GeneratedImage key={item.id} sessionId={item.sessionId} name={item.name} />
           const { event: { id, kind, payload }, text } = item
@@ -117,20 +119,23 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
           if (kind === "user_message") return <article key={id} className="message user-message" aria-label="You">
             <MessageText text={text} mentions={payload.mentions} />
           </article>
-          if (kind === "assistant_message" || kind === "assistant_delta") {
+          if (kind === "assistant_message" || kind === "assistant_delta" || kind === "assistant_segment") {
             const agentId = String(payload.harnessId ?? session.harnessId)
             const name = String(payload.harnessName ?? harnessNames.get(agentId) ?? agentId)
             return <article key={id} className="message assistant-message" aria-label={name}>
-              <small>{name}</small>
+              {agentId !== session.harnessId && <small>{name}</small>}
               <ResponseText sessionId={session.id} media={media} text={text} />
-              {kind === "assistant_message" && text && <CopyResponse text={text} />}
+              {kind === "assistant_message" && text && <div className="response-actions">
+                <CopyResponse text={text} />
+                {item.reasoningTokens && <span>{item.reasoningTokens.toLocaleString()} reasoning token{item.reasoningTokens === 1 ? "" : "s"}</span>}
+              </div>}
             </article>
           }
           if (kind === "error") return <ErrorNotice key={id}>{text || "This turn failed. Try again."}</ErrorNotice>
           if (kind === "status") return <p key={id} role="status" className="management-muted">{text || "Run interrupted"}</p>
           return <p key={id} className="management-muted">{text || "Agent switched"}</p>
         })}
-        {running && !usingTool && !thinking && !pending.length && !(last?.kind === "message" && last.event.kind === "assistant_delta") &&
+        {live && !active && (queued || !streaming) &&
           <div className="working" role="status"><LoaderCircle size={15} className="spinning" />
             {queued ? "Queued…" : session.status === "allocating" ? "Starting session…" : "Working…"}</div>}
         {pending.map(a => <ApprovalRequest key={a.id} approval={a} onDecide={onDecideApproval} />)}
