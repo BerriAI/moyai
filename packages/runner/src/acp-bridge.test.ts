@@ -233,7 +233,7 @@ describe("ACP process reuse", () => {
     const calls: { auth: string | undefined; trace: string | undefined; method: string }[] = []
     const upstream = createServer(async (request, reply) => {
       const auth = request.headers.authorization
-      const trace = request.headers.traceparent
+      const trace = typeof request.headers.traceparent === "string" ? request.headers.traceparent : undefined
       if (request.url?.endsWith("/models")) {
         calls.push({ auth, trace, method: "models" })
         reply.end(auth)
