@@ -148,10 +148,11 @@ SSO users do not need a shared gateway key. To give password users access to mod
 
 ## 4. Connect GitHub
 
-1. As the Moyai admin or the person who should own the connection, open **Integrations → GitHub → Connect GitHub**. Follow GitHub's prompts to create the app, approve its installation in your organization, and choose the repositories it can access.
-2. Each user opens **Integrations → GitHub → Connect your GitHub account** and authorizes access. **View repositories** lists repositories allowed by both the app installation and their GitHub account.
+1. Use an existing GitHub App or create one in GitHub. In its settings, set the callback URL to your Moyai public URL plus `/api/github/oauth/callback` and the setup URL to your Moyai public URL plus `/api/github/install/callback`. Leave **Request user authorization (OAuth) during installation** unchecked.
+2. As a Moyai admin, open **Settings > Organization > GitHub > Configure existing GitHub App**. Enter the app's Client ID, client secret, and private key, then select **Save credentials**. Choose **Install GitHub App** and approve the organization and repositories in GitHub.
+3. Each user opens **Settings > GitHub > Connect your GitHub account** and authorizes access. **View repositories** lists repositories allowed by both the app installation and their GitHub account.
 
-See [Connect GitHub](github-access.md) for installation approval and optional OAuth overrides.
+See [Connect GitHub](github-access.md) for app permissions, installation approval, and optional OAuth overrides.
 
 ## 5. Connect Slack
 

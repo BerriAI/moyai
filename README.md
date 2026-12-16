@@ -181,4 +181,4 @@ In Helm, set `auth.mode=accounts`, `auth.sessionSecretExistingSecret`, `database
 
 ## GitHub organization access
 
-See [Connect GitHub](docs/github-access.md) to approve organization repositories and link individual GitHub accounts.
+A Moyai administrator can connect an existing GitHub App from **Settings > Organization > GitHub** and approve repositories in GitHub. Users then link their GitHub accounts so their agents can discover the repositories they can access. See [Connect GitHub](docs/github-access.md).
