@@ -73,6 +73,8 @@ async function setup(options: {
   sandboxMissing?: boolean
   /** When set, the PR list returns an open PR with this base branch instead of an empty list. */
   existingPrBase?: string
+  /** Simulates a concurrent creation race: first pr-list empty, POST returns 422 duplicate, recovery pr-list returns a PR. */
+  concurrentRace?: boolean
 } = {}) {
   const sandboxId = "sandbox-abc"
   const writerEpoch = 3
@@ -162,13 +164,21 @@ async function setup(options: {
           })
         case "/repos/Example/project/pulls":
           if (new URL(String(resource)).searchParams.get("state") === "open") {
+            const listCount = githubCalls.filter(c => c === "pr-list").length
             githubCalls.push("pr-list")
             if (options.existingPrBase !== undefined) {
               return Response.json([{ number: 99, base: { ref: options.existingPrBase } }])
             }
-            return Response.json([])  // no existing open PR
+            if (options.concurrentRace && listCount > 0) {
+              // Recovery lookup: another caller created the PR between our first check and POST
+              return Response.json([{ number: 99, base: { ref: "main" } }])
+            }
+            return Response.json([])  // first lookup (or no race): no existing open PR
           }
           githubCalls.push("pr-create")
+          if (options.concurrentRace) {
+            return new Response("A pull request already exists for this branch.", { status: 422 })
+          }
           return Response.json({ number: 42 }, { status: 201 })
         default:
           throw new Error(`Unexpected GitHub API path: ${path}`)
@@ -249,4 +259,36 @@ it("does not patch PR metadata on an ordinary agent retry without update_descrip
   assert.equal(pushBodies.length, 1, "branch must still be pushed on retry")
   assert.equal(patchBodies.length, 0, "must not PATCH PR metadata without explicit opt-in")
   assert.ok(!githubCalls.includes("pr-create"), "must not create a duplicate PR")
+})
+
+it("applies updateDescription PATCH via the duplicate-422 recovery path when a concurrent caller races creation", async () => {
+  // Sequence: first pr-list empty → push → POST 422 duplicate → recovery pr-list returns PR → PATCH
+  const { sessions, run, pushBodies, patchBodies, githubCalls, runnerServer } = await setup({ concurrentRace: true })
+  after(() => runnerServer.close())
+
+  const result = await sessions.openPullRequestFromRun(run, { ...prInput, updateDescription: true })
+
+  assert.equal(result.url, "https://github.com/Example/project/pull/99")
+  assert.equal(pushBodies.length, 1, "must push exactly once despite the creation race")
+  assert.ok(githubCalls.includes("pr-create"), "POST must have been attempted")
+  assert.ok(githubCalls.includes("pr-patch-99"), "must PATCH via recovery path")
+  assert.equal(patchBodies.length, 1)
+  const patch = patchBodies[0] as { number: number; body: { title: string; body: string } }
+  assert.equal(patch.body.title, prInput.title)
+  assert.equal(patch.body.body, prInput.body)
+  // push came before the PATCH (recovery does not re-push)
+  assert.ok(githubCalls.indexOf("pr-patch-99") > githubCalls.indexOf("pr-create"))
+})
+
+it("does not PATCH via the duplicate-422 recovery path without explicit update_description", async () => {
+  // Same race, no opt-in: recovery returns the URL without touching PR metadata
+  const { sessions, run, pushBodies, patchBodies, githubCalls, runnerServer } = await setup({ concurrentRace: true })
+  after(() => runnerServer.close())
+
+  const result = await sessions.openPullRequestFromRun(run, { ...prInput })
+
+  assert.equal(result.url, "https://github.com/Example/project/pull/99")
+  assert.equal(pushBodies.length, 1, "must push exactly once")
+  assert.ok(githubCalls.includes("pr-create"), "POST must have been attempted")
+  assert.equal(patchBodies.length, 0, "must not PATCH without explicit opt-in")
 })
