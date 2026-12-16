@@ -35,7 +35,7 @@ export function createCheckpointStorage(config: AppConfig): CheckpointStorage {
 
   if (config.openSandboxDomain || (config.sandboxEndpoints && config.publicUrl !== "http://localhost:8787")) {
     const secret = checkpointSecret(config)
-    let baseUrl = config.publicUrl
+    let baseUrl = config.internalUrl ?? config.publicUrl
     while (baseUrl.endsWith("/")) baseUrl = baseUrl.slice(0, -1)
     return {
       async getUploadUrl(key: string): Promise<string> {

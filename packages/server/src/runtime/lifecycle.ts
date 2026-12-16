@@ -515,7 +515,7 @@ export class SessionOrchestrator {
     const setupScripts = await resolveSetupScripts(this.store, session.userId)
     const hasSafeControlSecret =
       this.config.authMode === "dev" || this.config.sessionSecret !== DEFAULT_SESSION_SECRET
-    let controlBase = this.config.publicUrl.trim()
+    let controlBase = (this.config.internalUrl ?? this.config.publicUrl).trim()
     while (controlBase.endsWith("/")) controlBase = controlBase.slice(0, -1)
     const sessionControl = {
       ...(hasSafeControlSecret
