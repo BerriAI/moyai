@@ -80,9 +80,15 @@ describe("accounts, roles and settings", () => {
     const flow = cookieFrom(start, "__Host-moyai_oidc_login")
     const state = encodeURIComponent(authorize.searchParams.get("state")!)
     idp.nonce = authorize.searchParams.get("nonce")!
-    const alice = cookieFrom(await call("GET", `/auth/oidc/callback?code=code&state=${state}`, flow), "__Host-moyai_session")
+    cookieFrom(await call("GET", `/auth/oidc/callback?code=code&state=${state}`, flow), "__Host-moyai_session")
     const aliceId = (await call("GET", "/api/admin/users", ada)).json().users.find((u: { email: string }) => u.email === "alice@example.test").id
     await call("PATCH", `/api/admin/users/${aliceId}`, ada, { role: "admin" })
+    const again = await call("POST", "/api/auth/oidc/start")
+    const againUrl = new URL(again.json().url)
+    idp.nonce = againUrl.searchParams.get("nonce")!
+    const relogin = await call("GET", `/auth/oidc/callback?code=code&state=${encodeURIComponent(againUrl.searchParams.get("state")!)}`, cookieFrom(again, "__Host-moyai_oidc_login"))
+    const alice = cookieFrom(relogin, "__Host-moyai_session")
+    assert.equal((await call("GET", "/api/me", alice)).json().user.role, "admin")
     await call("PATCH", `/api/admin/users/${adaId}`, alice, { role: "member" })
     const switched = await call("PUT", "/api/admin/sso", alice, { issuer: "https://other-idp.example.test", clientId: "moyai-web" })
     assert.equal(switched.statusCode, 409)
