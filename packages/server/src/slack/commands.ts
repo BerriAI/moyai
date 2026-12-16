@@ -2,7 +2,7 @@ import { DEFAULT_HARNESSES } from "@moyai/shared"
 import type { Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
-import type { SessionOrchestrator } from "../runtime/lifecycle.js"
+import { SessionBusy, type SessionOrchestrator } from "../runtime/lifecycle.js"
 import type { SenderProfile, WorkspaceMessages, WorkspaceSessions } from "../workspace/messages.js"
 import type { Admission, SlackCommand, SlackRequest } from "./inbox.js"
 import type { SlackThreadEvents } from "./thread.js"
@@ -192,7 +192,7 @@ export class SlackSessionCommands {
 
   private async run(
     request: SlackRequest, sender: SenderProfile, session?: Session, chat?: ChatSwitch, isCurrent?: Admission["current"],
-  ): Promise<string | undefined> {
+  ): Promise<string | null | undefined> {
     const { installation, channel, threadTs } = request
     let { command } = request
     if (command && (command.action !== "model" && command.action !== "agent")) return slackCommandHelp
@@ -204,7 +204,7 @@ export class SlackSessionCommands {
       const resolved = await this.resolveChatSwitch(chat, sender, session.modelId)
       if (!resolved || typeof resolved === "string") return resolved
       if (await isCurrent?.() === false ||
-        (await this.messages.profile(installation, sender.senderId))?.linkId !== sender.linkId) return
+        (await this.messages.profile(installation, sender.senderId))?.linkId !== sender.linkId) return null
       command = resolved
     }
     if (!command) return
@@ -226,6 +226,7 @@ export class SlackSessionCommands {
         sessionId: session.id, harnessId: target.id, modelId: command.modelId, userId: session.userId,
       })
     } catch (error) {
+      if (error instanceof SessionBusy) return `${error.message} Try again after the current turn finishes.`
       // 4xx reasons (busy, already switched) are written for the requester.
       const statusCode = error instanceof Error && "statusCode" in error ? error.statusCode : undefined
       if (error instanceof Error && typeof statusCode === "number" && statusCode < 500) return error.message

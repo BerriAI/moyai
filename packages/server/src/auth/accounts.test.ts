@@ -8,8 +8,10 @@ import { GatewayLogin } from "../gateway/login.js"
 import { Accounts, SSO_SETTING_KEY } from "./accounts.js"
 import { SsoConfiguration } from "./sso.js"
 import { createServer } from "../index.js"
+import { LiteLLMGateway } from "../gateway/litellm.js"
 import { GatewaySettings } from "../gateway/settings.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
+import { SecretBox, WorkspaceMessages } from "../workspace/messages.js"
 
 const publicUrl = "https://moyai.example.test"
 const idpIssuer = "https://idp.example.test"
@@ -570,6 +572,45 @@ describe("accounts, roles and settings", () => {
     await assert.rejects(login.account(id, legacy), { statusCode: 401 })
     await accounts.updateUser(id, { teamId: "team-alpha" })
     assert.equal(await login.senderLogin.hasActiveGrant(id, legacy), false)
+  })
+
+  it("uses the current request revision for a password Slack link's model catalog", async t => {
+    const idp = identityProvider(t)
+    const store = new MemoryStore()
+    const accounts = new Accounts(config, store)
+    const { id } = await accounts.setup({ name: "Ada", email: "ada@example.test", password: adminPassword })
+    const settings = new GatewaySettings(config, store)
+    await settings.seed()
+    await settings.save({ url: gatewayUrl, method: "service-account", token: randomUUID() })
+    const login = new AccountLogin(config, store, { startPath: "", callbackPath: "", current: async () => null }, settings)
+    const gateway = new LiteLLMGateway(config, login, settings)
+    const { user, revision: legacy } = await login.account(id)
+    const { revision: linked } = await login.senderLogin.account(id)
+    assert.equal(legacy, `${linked}:${(await settings.current())?.revision}`)
+    const box = new SecretBox(config.sessionSecret)
+    const key = "slack:sender:test:U1"
+    const saveLink = (revision: string) => store.updateGatewayGrant(key, async () => box.seal(key, {
+      linkId: "link", account: { userId: id, teamId: user.teamId, revision },
+    }))
+    const messages = new WorkspaceMessages({ id: "slack", name: "Slack" }, store, config, {
+      createSession: async () => assert.fail("unexpected session"),
+      startTurn: async () => assert.fail("unexpected turn"),
+      watchEvents: () => assert.fail("unexpected event watch"),
+    }, login.senderLogin)
+
+    for (const stored of [legacy, linked]) {
+      await saveLink(stored)
+      const profile = await messages.profile("test", "U1")
+      assert.equal(profile?.account.revision, linked)
+      assert.deepEqual((await gateway.listModels(id, profile.account.revision, "sender")).map(model => model.id), ["claude-opus-4-6"])
+    }
+    assert.deepEqual(idp.gatewayRequests, Array(2).fill(gatewayUrl + "/v1/models"))
+    await settings.save({ url: nextGatewayUrl, method: "service-account", token: randomUUID() })
+    await assert.rejects(login.request(id, "/v1/models", {}, legacy), { statusCode: 401 })
+    await store.updateUser(id, { revokeSessions: true })
+    assert.equal(await messages.profile("test", "U1"), undefined)
+    await assert.rejects(gateway.listModels(id, linked, "sender"), { statusCode: 401 })
+    assert.equal(idp.gatewayRequests.length, 2)
   })
 
   it("binds a fresh password Slack link dispatch to the current gateway revision", async () => {
