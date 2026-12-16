@@ -19,7 +19,7 @@ const CREATE_ID_LABEL = "moyai.create-id"
 const MAX_WARM_ATTACH_ATTEMPTS = 3
 const WARM_ATTACH_TIMEOUT_MS = 10_000
 const TRANSITIONAL_SANDBOX_STATES = new Set(["Creating", "Pending", "Resuming", "Pausing", "Stopping"])
-const TERMINAL_SANDBOX_STATES = new Set(["Failed", "Error", "Deleting", "Deleted", "Terminated"])
+const UNUSABLE_SANDBOX_STATES = new Set(["Failed", "Error", "Deleting", "Deleted", "Terminated", "Paused"])
 
 export class StaleSandboxError extends Error {
   constructor(readonly sandboxId: string, detail: string) {
@@ -604,7 +604,7 @@ export class OpenSandboxProvider implements SandboxProvider {
         for (let attempt = 0; ; attempt++) {
           const info = await retryTransient(() => this.manager.getSandboxInfo(sandboxId), budget)
           state = info.status?.state ?? "unknown"
-          if (info.id !== sandboxId || TERMINAL_SANDBOX_STATES.has(state)) {
+          if (info.id !== sandboxId || UNUSABLE_SANDBOX_STATES.has(state)) {
             throw new StaleSandboxError(sandboxId, info.id !== sandboxId
               ? `the control plane resolved sandbox ${info.id}`
               : `the control plane reports state ${state}`)
