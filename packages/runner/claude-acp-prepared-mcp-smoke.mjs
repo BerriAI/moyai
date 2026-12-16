@@ -22,15 +22,17 @@ const upstream = createServer(async (req, res) => {
   for await (const chunk of req) chunks.push(chunk)
   const body = JSON.parse(Buffer.concat(chunks))
   calls.push(body.method)
+  if (req.url.endsWith("/moyai")) delegationCalls.push(body.method)
   if (req.url.endsWith("/broken")) { res.writeHead(403).end(); return }
   if (body.method.startsWith("notifications/")) { res.writeHead(202).end(); return }
   const result = body.method === "initialize"
     ? { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "slack-files", version: "1" } }
-    : { tools: [{ name: "slack_reply", inputSchema: { type: "object" } }] }
+    : { tools: [{ name: req.url.endsWith("/moyai") ? "open_pull_request" : "slack_reply", inputSchema: { type: "object" } }] }
   res.writeHead(200, { "content-type":"application/json" }).end(JSON.stringify({jsonrpc:"2.0", id: body.id, result}))
 })
 await new Promise(resolve => upstream.listen(0, "127.0.0.1", resolve))
 const port = upstream.address().port
+const delegationCalls = []
 const child = spawn(process.execPath, [join(adapter,"dist/index.js")], {
   cwd, env: { PATH:process.env.PATH, HOME:cwd, ANTHROPIC_BASE_URL:"http://127.0.0.1:9",
     ANTHROPIC_API_KEY:"<API_KEY>", ANTHROPIC_MODEL:"claude-sonnet-4-6", CLAUDE_CODE_MCP_STARTUP_WAIT_MS:"0" },
@@ -60,10 +62,16 @@ try {
   const original = await children()
   assert.ok(original, "native Claude process must be running")
   const server = name => ({name,type:"http",url:"http://127.0.0.1:"+port+"/"+"a".repeat(43)+"/mcp/"+name,headers:[]})
-  const attached = await request("_moyai/attach_prepared_mcp",{sessionId,mcpServers:[server("slack-files")]})
+  const attached = await request("_moyai/attach_prepared_mcp",{sessionId,mcpServers:[server("slack-files")],exact:true})
   assert.deepEqual(attached.result, {attached:true,servers:["slack-files"]}, JSON.stringify(attached))
   assert.equal(await children(), original)
   assert.ok(calls.includes("tools/list"),JSON.stringify(calls))
+  const finalized = await request("_moyai/attach_prepared_mcp",{
+    sessionId, mcpServers:[server("slack-files"),server("moyai")], exact:true,
+  })
+  assert.deepEqual(finalized.result, {attached:true,servers:["slack-files","moyai"]}, JSON.stringify(finalized))
+  assert.equal(await children(), original)
+  assert.ok(delegationCalls.includes("tools/list"), JSON.stringify(delegationCalls))
   console.log(JSON.stringify({adapter:JSON.parse(await readFile(join(adapter,"package.json"))).version,
     sdk:JSON.parse(await Promise.any(sdkPackage.map(path => readFile(path)))).version,
     sameNativeProcess:true, calls}))

@@ -120,6 +120,15 @@ export class AcpRelaySession {
     if (this.active) this.active.traceHeaders = headers
   }
 
+  extendDiscovery(servers: HttpMcp[]): boolean {
+    const turn = this.active
+    if (!turn?.discoveryOnly || turn.signal.aborted || servers.some(server => turn.mcp.has(server.name))) return false
+    for (const server of servers) {
+      turn.mcp.set(server.name, { url: server.url, headers: Object.fromEntries(server.headers.map(({ name, value }) => [name, value])) })
+    }
+    return true
+  }
+
   lastGatewayError(): GatewayError | undefined {
     return this.active?.lastGatewayError
   }
