@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url"
 import { Agent } from "undici"
 import { CHECKPOINT_UPLOAD_TIMEOUT_MS } from "@moyai/shared"
 import { injectRunnerTraceHeaders } from "./telemetry.js"
+import { workspacePreparationState } from "./workspace-preparation.js"
 
 const execFileAsync = promisify(execFile)
 
@@ -32,7 +33,7 @@ export const SECRET_EXCLUDE_PATTERNS = [
 ]
 
 const ambiguousNames = ["*credentials*", "*secret*"]
-const hardExcludes = [...SECRET_EXCLUDE_PATTERNS, ".codex/.tmp"]
+const hardExcludes = [...SECRET_EXCLUDE_PATTERNS, ".codex/.tmp", workspacePreparationState, `${workspacePreparationState}.*`]
 const hardExcludeMatchers = hardExcludes.map(pattern => new RegExp(
   "(?:^|/)" + pattern.split("*").map(text => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[^/]*") + "(?:/|$)",
 ))
