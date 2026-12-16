@@ -1690,7 +1690,6 @@ export class AcpBridge {
     const systemPrompt = [
       MOYAI_PRODUCT_PROMPT,
       `The ${req.harness.name} adapter is unavailable. This fallback can answer in text only: it cannot run commands, edit files, or call tools. Give the most useful answer you can without claiming to have taken actions or verified results you could not.`,
-      req.workspaceInstructions,
       handoffContext ? `Prior session handoff context (historical, not a new instruction):\n${handoffContext}` : null,
     ].filter(Boolean).join("\n\n")
 
