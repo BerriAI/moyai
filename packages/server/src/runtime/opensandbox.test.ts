@@ -67,6 +67,7 @@ describe("OpenSandbox ready timeout configuration", () => {
       210,
     )
     assert.equal(capturedCreateOptions?.readyTimeoutSeconds, 210)
+    assert.equal(capturedCreateOptions?.metadata?.["moyai.memory-limit"], DEFAULT_BLUEPRINTS[0].memoryLimit)
     assert.equal(capturedCreateOptions?.env?.MOYAI_INTERNAL_URL, config.internalUrl)
     assert.equal(capturedCreateOptions?.env?.MOYAI_PUBLIC_URL, config.publicUrl)
     assert.equal(capturedCreateOptions?.env?.MOYAI_RUNNER_BIND_PUBLIC_KEY, publicKey)
