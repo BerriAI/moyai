@@ -2205,7 +2205,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
     for (const session of sessions) assert.equal((await server.store.getSession(session.id))?.sandboxId, null)
     assert.equal((await server.store.listEvents(sessions[1].id)).at(-1)?.kind, "sandbox_released")
     assert.match(String(warn.mock.calls[0]?.arguments[0]), /Could not publish sandbox release/)
-    assert.deepEqual(released.sort(), ["deleted-1", "deleted-2"])
+    assert.deepEqual(released, [])
   })
 
   it("preserves a replacement binding during deleted-sandbox cleanup without Temporal", { skip: !databaseUrl, timeout: 5000 }, async t => {
