@@ -81,6 +81,14 @@ interface OidcGrant {
   tokens: OidcTokenState | null
 }
 
+// A short-lived bearer can expire before the Moyai grant. Keep the grant
+// for same-account sign-in continuity, but deny access until then.
+function needsSignIn(grant: OidcGrant): boolean {
+  const { expires, tokens } = grant
+  const now = Date.now()
+  return expires <= now || Boolean(tokens && !tokens.refreshToken && tokens.renewAt <= now)
+}
+
 interface VerifiedIdToken {
   sub: string
   email: string | null
@@ -590,7 +598,7 @@ export class OidcLogin implements DelegatedGatewayLogin {
   private async grant(userId: string, revision?: string, scope?: "sender"): Promise<OidcGrant> {
     const purpose = `oidc-grant:${userId}`
     const current = this.open<OidcGrant>(purpose, await this.store.getGatewayGrant(userId))
-    if (!current?.user.subject || current.expires <= Date.now() ||
+    if (!current?.user.subject || needsSignIn(current) ||
       (revision && (scope === "sender" ? current.senderRevision ?? current.revision : current.revision) !== revision)) {
       throw new SignInRequired("Sign in with your organization identity provider again.")
     }
@@ -606,7 +614,7 @@ export class OidcLogin implements DelegatedGatewayLogin {
         refreshed = saved
         return encrypted
       }
-      if (!saved.tokens.refreshToken) return null
+      if (!saved.tokens.refreshToken) return encrypted
       try {
         const metadata = await this.discovery()
         const tokenRes = await this.requestIdpToken(metadata, {
@@ -662,7 +670,7 @@ export class OidcLogin implements DelegatedGatewayLogin {
 
   async hasActiveGrant(userId: string, expectedRevision?: string, scope?: "sender"): Promise<boolean> {
     const current = this.open<OidcGrant>(`oidc-grant:${userId}`, await this.store.getGatewayGrant(userId))
-    return Boolean(current?.user.subject && current.expires > Date.now() &&
+    return Boolean(current?.user.subject && !needsSignIn(current) &&
       (!expectedRevision || (scope === "sender" ? current.senderRevision ?? current.revision : current.revision) === expectedRevision))
   }
 

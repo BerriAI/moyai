@@ -623,6 +623,7 @@ function App({ account, onAccountChange }: {
         {activeTab === "harnesses" && <HarnessesPanel />}
         {activeTab === "bots" && (
           <BotsPanel
+            accountId={accountId}
             onOpenSession={(id) => {
               setActiveTab("sessions")
               navigateSession(id)

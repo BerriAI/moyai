@@ -107,6 +107,25 @@ const DUPLICATE_EMAIL = "A password account with this email already exists."
 
 type ApprovalDecision = Pick<Approval, "status" | "decidedBy" | "decidedAt">
 
+interface ConversationMessage {
+  seq: number
+  role: "user" | "assistant"
+  text: string
+  at: string
+}
+
+export interface SessionTextMatch {
+  session: Session
+  /** The most recent matching conversation message, or null when only the title matched. */
+  match: string | null
+}
+
+const sessionSearchKinds = ["user_message", "assistant_message"] as const satisfies readonly SessionEventKind[]
+
+function likePattern(query: string): string {
+  return "%" + query.replace(/[\\%_]/g, c => "\\" + c) + "%"
+}
+
 // Compare the decision and sandbox binding again under the lock. A delayed
 // response must never reopen a finished run or affect a replacement sandbox.
 function canChangeApproval(
@@ -139,6 +158,10 @@ export interface Store {
   createSession(session: Session): Promise<Session>
   getSession(id: string, lock?: "update"): Promise<Session | null>
   listSessions(userId?: string): Promise<Session[]>
+  /** Sessions `userId` owns whose title or conversation text contains `query` (case-insensitive), most recently active first. */
+  searchSessions(userId: string, query: string, limit: number): Promise<SessionTextMatch[]>
+  /** Newest first, excluding non-conversation events. */
+  conversationPage(sessionId: string, beforeSeq: number | undefined, limit: number, maxChars: number): Promise<ConversationMessage[]>
   updateSession(id: string, patch: Partial<Session>, requireCheckpointArchive?: boolean): Promise<Session | null>
   deleteSession(id: string): Promise<boolean>
   incrementWriterEpoch(id: string): Promise<number>
@@ -194,6 +217,7 @@ export interface Store {
   upsertBot(bot: Bot): Promise<Bot>
   listBots(): Promise<Bot[]>
   getBot(id: string): Promise<Bot | null>
+  botInUse(id: string): Promise<boolean>
   deleteBot(id: string): Promise<boolean>
 
   // Automations
@@ -969,6 +993,40 @@ export class PostgresStore implements Store {
     return rows.map(mapSession)
   }
 
+  async conversationPage(sessionId: string, beforeSeq: number | undefined, limit: number, maxChars: number) {
+    const result = await this.db.execute(sql`
+      SELECT seq, CASE WHEN kind = 'user_message' THEN 'user' ELSE 'assistant' END AS role,
+             left(payload->>'text', ${maxChars}) AS text, created_at
+      FROM session_events
+      WHERE session_id = ${sessionId}
+        ${beforeSeq === undefined ? sql`` : sql`AND seq < ${beforeSeq}`}
+        AND kind IN ('user_message', 'assistant_message') AND jsonb_typeof(payload->'text') = 'string'
+      ORDER BY seq DESC LIMIT ${limit}`)
+    return result.rows.map(row => ({
+      seq: Number(row.seq), role: row.role as ConversationMessage["role"], text: String(row.text), at: toIso(row.created_at as Date),
+    }))
+  }
+
+  async searchSessions(userId: string, query: string, limit: number): Promise<SessionTextMatch[]> {
+    const pattern = likePattern(query)
+    // Drizzle drops column qualifiers in single-table projections. Keep the
+    // outer sessions.id explicit so it never resolves to session_events.id.
+    const match = sql<string | null>`(
+      SELECT payload->>'text' FROM session_events
+      WHERE session_id = sessions.id
+        AND jsonb_typeof(payload->'text') = 'string'
+        AND kind IN ('user_message', 'assistant_message')
+        AND payload->>'text' ILIKE ${pattern}
+      ORDER BY seq DESC LIMIT 1)`
+    const rows = await this.db
+      .select({ ...getTableColumns(sessionsTable), match })
+      .from(sessionsTable)
+      .where(and(eq(sessionsTable.userId, userId), sql`(${sessionsTable.title} ILIKE ${pattern} OR ${match} IS NOT NULL)`))
+      .orderBy(desc(sessionsTable.updatedAt))
+      .limit(limit)
+    return rows.map(({ match, ...row }) => ({ session: mapSession(row), match }))
+  }
+
   async updateSession(id: string, patch: Partial<Session>, requireCheckpointArchive = false): Promise<Session | null> {
     const values: Record<string, unknown> = { ...patch, updatedAt: new Date() }
     if (patch.lastActiveAt) values.lastActiveAt = new Date(patch.lastActiveAt)
@@ -1369,6 +1427,13 @@ export class PostgresStore implements Store {
   async getBot(id: string): Promise<Bot | null> {
     const [r] = await this.db.select().from(botsTable).where(eq(botsTable.id, id))
     return r ? { ...r, createdAt: toIso(r.createdAt), updatedAt: toIso(r.updatedAt) } : null
+  }
+
+  async botInUse(id: string): Promise<boolean> {
+    const result = await this.db.execute(sql`SELECT
+      EXISTS (SELECT 1 FROM sessions WHERE bot_id = ${id} AND (is_bot_chat OR task_key IS NOT NULL))
+      OR EXISTS (SELECT 1 FROM automations WHERE bot_id = ${id}) AS used`)
+    return result.rows[0].used === true
   }
 
   async deleteBot(id: string): Promise<boolean> {
@@ -1912,6 +1977,31 @@ export class MemoryStore implements Store {
       .filter((s) => !userId || s.userId === userId)
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
   }
+  async conversationPage(sessionId: string, beforeSeq: number | undefined, limit: number, maxChars: number) {
+    const events = this.events.get(sessionId) ?? []
+    const page: ConversationMessage[] = []
+    for (let i = events.length - 1; i >= 0 && page.length < limit; i--) {
+      const { seq, kind, payload, createdAt } = events[i]
+      if (beforeSeq !== undefined && seq >= beforeSeq) continue
+      if ((kind !== "user_message" && kind !== "assistant_message") || typeof payload.text !== "string") continue
+      page.push({ seq, role: kind === "user_message" ? "user" : "assistant", text: payload.text.slice(0, maxChars), at: createdAt })
+    }
+    return page
+  }
+
+  async searchSessions(userId: string, query: string, limit: number): Promise<SessionTextMatch[]> {
+    const needle = query.toLowerCase()
+    const results: SessionTextMatch[] = []
+    for (const session of await this.listSessions(userId)) {
+      if (results.length >= limit) break
+      const match = (this.events.get(session.id) ?? []).findLast(e =>
+        (sessionSearchKinds as readonly string[]).includes(e.kind) &&
+        typeof e.payload.text === "string" && e.payload.text.toLowerCase().includes(needle))
+      if (match) results.push({ session: { ...session }, match: String(match.payload.text) })
+      else if (session.title.toLowerCase().includes(needle)) results.push({ session: { ...session }, match: null })
+    }
+    return results
+  }
   async updateSession(id: string, patch: Partial<Session>): Promise<Session | null> {
     const existing = this.sessions.get(id)
     if (!existing) return null
@@ -2188,6 +2278,11 @@ export class MemoryStore implements Store {
   }
   async getBot(id: string): Promise<Bot | null> {
     return this.bots.get(id) ?? null
+  }
+  async botInUse(id: string): Promise<boolean> {
+    for (const s of this.sessions.values()) if (s.botId === id && (s.isBotChat || s.taskKey != null)) return true
+    for (const a of this.automations.values()) if (a.botId === id) return true
+    return false
   }
   async deleteBot(id: string): Promise<boolean> {
     return this.bots.delete(id)

@@ -36,6 +36,7 @@ import { registerCatalogRoutes } from "./routes/catalog.js"
 import { registerHarnessAndSetupRoutes } from "./routes/harnesses.js"
 import { registerSessionControlRoutes } from "./routes/session-control.js"
 import { registerDelegation } from "./routes/delegation.js"
+import { registerSessionLookup } from "./routes/session-lookup.js"
 import { registerBotRoutes } from "./routes/bots.js"
 import { AutomationScheduler, registerAutomationRoutes } from "./routes/automations.js"
 import { registerIntegrationRoutes } from "./routes/integrations.js"
@@ -216,6 +217,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerSessionControlRoutes(app, config, store, orchestrator, gateway, sandboxes)
   registerBotRoutes(app, config, store, orchestrator)
   registerDelegation(app, config, store, orchestrator)
+  registerSessionLookup(app, config, store)
   registerAutomationRoutes(app, config, store, scheduler)
   registerIntegrationRoutes(app, config, store, scheduler, gateway)
   registerSlackRoutes(app, config, slack, store)
