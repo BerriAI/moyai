@@ -47,6 +47,15 @@ const installation = {
 async function makeRunnerServer(options: { pushStatus?: number } = {}) {
   const pushBodies: unknown[] = []
   const server = createServer((req, res) => {
+    if (req.url?.startsWith("/git?") && req.method === "GET") {
+      const { path, repository, branch, commit } = prInput
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify({ repositories: [{
+        path, repository, branch, dirty: true, ahead: 1, upstream: null,
+        lastCommit: { id: commit, subject: prInput.title, body: "" },
+      }] }))
+      return
+    }
     if (req.url === "/git/push" && req.method === "POST") {
       let body = ""
       req.on("data", chunk => { body += chunk })
@@ -204,6 +213,21 @@ async function setup(options: {
 
   return { sessions, run, session, store, githubCalls, pushBodies, patchBodies, runnerServer }
 }
+
+it("opens a browser PR during a running turn only for the selected commit", async t => {
+  const { sessions, session, pushBodies, runnerServer } = await setup()
+  t.after(() => { runnerServer.close() })
+  await assert.rejects(sessions.openPullRequest(session, { ...prInput, commit: "b".repeat(40) }),
+    /checkout changed/i)
+  assert.equal(pushBodies.length, 0)
+
+  const result = await sessions.openPullRequest(session, prInput)
+  assert.equal(result.url, "https://github.com/Example/project/pull/42")
+  assert.equal(pushBodies.length, 1)
+  const push = pushBodies[0] as Record<string, unknown>
+  assert.equal(push.commit, prInput.commit)
+  assert.equal(push.runId, undefined)
+})
 
 it("opens a ready-for-review PR from an active run via the agent tool path", async () => {
   const { sessions, run, store, pushBodies, runnerServer } = await setup()
