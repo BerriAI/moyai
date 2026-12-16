@@ -15,34 +15,42 @@ const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 })
 const installation = { id: 17, app_id: 42, account: { login: "Example", type: "Organization" },
   repository_selection: "selected", permissions: { contents: "write", pull_requests: "write" } }
 
-it("pushes and opens a draft with the linked user's OAuth token even when an App is configured", async () => {
+it("opens a new pull request ready for review, not as a draft", async () => {
+  const { github, calls, createPayloads } = await setup()
+  await github.openSessionPullRequest(user.id, input, async () => { calls.push("push") })
+  assert.deepEqual(createPayloads, [{
+    title: input.title, body: input.body, head: input.branch, base: "main", draft: false,
+  }])
+})
+
+it("pushes and opens a pull request with the linked user's OAuth token even when an App is configured", async () => {
   const { github, actorToken, calls } = await setup()
   const result = await github.openSessionPullRequest(user.id, input, async value => {
     assert.equal(value, actorToken)
     calls.push("push")
   })
-  assert.deepEqual(calls, ["repository", "push", "draft"])
+  assert.deepEqual(calls, ["repository", "push", "create"])
   assert.deepEqual(result, { url: "https://github.com/Example/project/pull/19" })
 })
 
-it("pushes and opens a draft with the repository-scoped app token when OAuth is not linked", async () => {
+it("pushes and opens a pull request with the repository-scoped app token when OAuth is not linked", async () => {
   const { github, scoped, calls } = await setup(200, "", { appFallback: true })
   const result = await github.openSessionPullRequest("another-user", input, async value => {
     assert.equal(value, scoped)
     calls.push("push")
   })
-  assert.deepEqual(calls, ["installation", "grant", "repository", "push", "draft"])
+  assert.deepEqual(calls, ["installation", "grant", "repository", "push", "create"])
   assert.deepEqual(result, { url: "https://github.com/Example/project/pull/19" })
 })
 
-it("validates an explicit base and opens a stacked draft with the same GitHub identity", async () => {
+it("validates an explicit base and opens a stacked pull request with the same GitHub identity", async () => {
   const { github, scoped, calls } = await setup(200, "", { appFallback: true, base: stackedBase })
   const stacked = OpenSessionPullRequest.parse({ ...input, baseBranch: stackedBase })
   const result = await github.openSessionPullRequest("another-user", stacked, async value => {
     assert.equal(value, scoped)
     calls.push("push")
   })
-  assert.deepEqual(calls, ["installation", "grant", "repository", "base", "push", "draft"])
+  assert.deepEqual(calls, ["installation", "grant", "repository", "base", "push", "create"])
   assert.deepEqual(result, { url: "https://github.com/Example/project/pull/19" })
 })
 
@@ -74,7 +82,7 @@ it("rejects pushing the base or default branch before looking for an open PR", a
   }
 })
 
-it("still validates the base when an update would need to open a new draft", async () => {
+it("still validates the base when an update would need to open a new pull request", async () => {
   const { github, calls } = await setup(200, "", { base: stackedBase, baseStatus: 404 })
   await assert.rejects(github.openSessionPullRequest(user.id, {
     ...input, baseBranch: stackedBase, updateExisting: true,
@@ -102,7 +110,7 @@ it("reports permission and validation failures without exposing GitHub response 
   ] as const) {
     const { github, calls } = await setup(status, validation)
     await assert.rejects(github.openSessionPullRequest(user.id, input, async () => { calls.push("push") }), message)
-    assert.deepEqual(calls, status === 422 ? ["repository", "push", "draft"] : ["repository"])
+    assert.deepEqual(calls, status === 422 ? ["repository", "push", "create"] : ["repository"])
   }
   const { github, calls } = await setup()
   await assert.rejects(github.openSessionPullRequest(user.id, { ...input, branch: "main" }, async () => assert.fail()),
@@ -113,14 +121,14 @@ it("reports permission and validation failures without exposing GitHub response 
 it("returns the existing PR on a retry without opening another", async () => {
   const { github, calls } = await setup(422, "A pull request already exists")
   const result = await github.openSessionPullRequest(user.id, input, async () => { calls.push("push") })
-  assert.deepEqual(calls, ["repository", "push", "draft", "existing"])
+  assert.deepEqual(calls, ["repository", "push", "create", "existing"])
   assert.deepEqual(result, { url: "https://github.com/Example/project/pull/19" })
 })
 
 it("looks up the existing PR against the explicit base on a retry", async () => {
   const { github, calls } = await setup(422, "A pull request already exists", { base: stackedBase })
   const result = await github.openSessionPullRequest(user.id, { ...input, baseBranch: stackedBase }, async () => { calls.push("push") })
-  assert.deepEqual(calls, ["repository", "base", "push", "draft", "existing"])
+  assert.deepEqual(calls, ["repository", "base", "push", "create", "existing"])
   assert.deepEqual(result, { url: "https://github.com/Example/project/pull/19" })
 })
 
@@ -139,6 +147,7 @@ async function setup(status = 200, validation = "", {
   const scoped = randomBytes(32).toString("base64url")
   const actorToken = appFallback ? scoped : token
   const calls: string[] = []
+  const createPayloads: unknown[] = []
   const store = new MemoryStore()
   const config = {
     MOYAI_AUTH_MODE: "accounts", MOYAI_PUBLIC_URL: origin,
@@ -191,17 +200,18 @@ async function setup(status = 200, validation = "", {
           assert.equal(new Headers(init.headers).get("authorization"), `Bearer ${actorToken}`)
           return Response.json(openPR || status === 422 ? [{ number: 19, base: { ref: base }, head: { sha: input.commit } }] : [])
         }
-        calls.push("draft")
+        calls.push("create")
         assert.equal(new Headers(init?.headers).get("authorization"), `Bearer ${actorToken}`)
         assert.equal(init?.method, "POST")
-        assert.deepEqual(JSON.parse(String(init?.body)), {
-          title: input.title, body: input.body, head: input.branch, base, draft: true,
-        })
+        const payload = JSON.parse(String(init?.body))
+        createPayloads.push(payload)
+        const { draft: _draft, ...rest } = payload
+        assert.deepEqual(rest, { title: input.title, body: input.body, head: input.branch, base })
         return status === 422 ? Response.json({ errors: [{ message: validation }] }, { status }) : Response.json({ number: 19 }, { status: 201 })
       default: throw new Error("Unexpected GitHub path")
     }
   }, undefined, store)
   const url = new URL(await github.connections.authorizeUrl(user, origin))
   await github.completeOAuth("link-code", url.searchParams.get("state")!, user, origin)
-  return { github, scoped, actorToken, calls }
+  return { github, scoped, actorToken, calls, createPayloads }
 }

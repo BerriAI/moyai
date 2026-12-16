@@ -119,18 +119,18 @@ function DraftPullRequest({ id, repo, disabled, updating, initialBaseBranch, onC
     }
   }
   return <ManagementDialog open onOpenChange={open => { if (!open && !saving) onClose() }}
-    title={updating ? "Update pull request" : "Open draft pull request"}
-    description={updating ? `Push ${repo.branch} to ${repo.repository} to update the pull request, or open a draft if it was closed.`
-      : `Push ${repo.branch} to ${repo.repository} and open a draft pull request.`}
+    title={updating ? "Update pull request" : "Open pull request"}
+    description={updating ? `Push ${repo.branch} to ${repo.repository} to update the pull request, or open a new one if it was closed.`
+      : `Push ${repo.branch} to ${repo.repository} and open a pull request.`}
     footer={<>
       <Button type="button" variant="ghost" disabled={saving} onClick={onClose}>Cancel</Button>
       <Button type="submit" form={formId} disabled={disabled || saving || !title.trim()}>
-        {updating ? (saving ? "Updating…" : "Update PR") : (saving ? "Opening…" : "Open draft PR")}
+        {updating ? (saving ? "Updating…" : "Update PR") : (saving ? "Opening…" : "Open PR")}
       </Button>
     </>}>
     <form id={formId} className="grid gap-4" onSubmit={submit}>
       {repo.dirty && <p className="management-muted">Uncommitted changes will not be included.</p>}
-      {updating && <p className="management-muted">Title and description are used only if a new draft is opened.</p>}
+      {updating && <p className="management-muted">Title and description are used only if a new pull request is opened.</p>}
       {error && <ErrorNotice>{error}</ErrorNotice>}
       <Field label="Base branch" hint={updating ? "The existing pull request keeps its base branch." : "Leave blank to use the repository’s default branch."}>
         <input value={updating ? base ?? "" : baseBranch} readOnly={updating} disabled={saving} onChange={event => setBaseBranch(event.target.value)} />
