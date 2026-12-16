@@ -5,6 +5,7 @@ import { createServer } from "node:http"
 import { test, type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import { Sandbox, SandboxManager, type SandboxInfo } from "@alibaba-group/opensandbox"
+import { RUNNER_TURN_SCOPE_HEADER } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore, PostgresStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
@@ -58,6 +59,7 @@ test("connect consults authoritative state and rejects a Failed sandbox despite 
 interface PodRunner {
   activity: Record<string, unknown>
   turns: string[]
+  eventLookups?: string[]
   complete: boolean
 }
 
@@ -110,7 +112,14 @@ async function incidentFixture(t: TestContext, durable = false) {
     if (!pod) throw new Error(`No pod serves ${url.origin}`)
     if (url.pathname === "/health") return new Response(null, { status: 200 })
     if (url.pathname === "/activity") return Response.json(pod.activity)
+    if (/^\/turns\/[^/]+\/events$/.test(url.pathname) && pod.eventLookups) {
+      const scope = new Headers(init?.headers).get(RUNNER_TURN_SCOPE_HEADER)
+      assert.equal(scope, pod.activity.turnAdmissionScope)
+      pod.eventLookups.push(url.pathname)
+      return new Response(null, { status: 404 })
+    }
     if (url.pathname === "/turns" && init?.method === "POST") {
+      if (pod.eventLookups) assert.equal(new Headers(init.headers).get(RUNNER_TURN_SCOPE_HEADER), pod.activity.turnAdmissionScope)
       const { prompt } = JSON.parse(String(init.body)) as { prompt: string }
       pod.turns.push(prompt)
       if (!pod.complete) {
@@ -134,7 +143,7 @@ async function incidentFixture(t: TestContext, durable = false) {
     assert.ok(finished?.finishedAt, "turn did not finish")
     return finished
   }
-  return { store, sessions, session, states, pods, healthy, turn, renew, allocations: () => created }
+  return { store, sessions, session, states, podBySandbox, pods, healthy, turn, renew, allocations: () => created }
 }
 
 test("admits a legacy runner on first bind but rejects an unbound legacy runner on reconnect", async t => {
@@ -234,6 +243,34 @@ test("fails without submitting if the replacement runner is also invalid", async
   assert.deepEqual(wrongRunner.turns, [])
   assert.equal((await f.store.getSession(f.session.id))?.sandboxId, null)
 })
+
+for (const sameScope of [true, false]) test(
+  sameScope ? "recovers an unsent prompt on the original legacy runner" : "does not resend an unsent prompt on a replacement legacy runner",
+  { skip: !databaseUrl }, async t => {
+    const f = await incidentFixture(t, true)
+    assert.ok(f.store instanceof PostgresStore)
+    const binding = { sandboxId: "sandbox-1", writerEpoch: 1 }
+    const pod = f.healthy(binding.sandboxId)
+    delete pod.activity.sandboxId
+    pod.eventLookups = []
+    f.podBySandbox.set(binding.sandboxId, "http://pod-1.test")
+    f.pods.set("http://pod-1.test", pod)
+    await f.store.updateSession(f.session.id, { ...binding, sandboxEndpoint: "http://pod-1.test" })
+    const { run } = await f.sessions.startTurn({ sessionId: f.session.id, userId: f.session.userId, prompt: "Unsent" })
+    await f.store.updateRun(run.id, binding)
+    const scope = pod.activity.turnAdmissionScope
+    assert.ok(typeof scope === "string")
+    await f.store.markSubmitted(run.id, sameScope ? scope : randomUUID(), false)
+
+    await f.sessions.recoverTurn({ id: run.id, runId: run.id, sessionId: f.session.id, kind: "turn" }, new AbortController().signal)
+
+    const result = await f.store.getRun(run.id)
+    assert.equal(result?.status, sameScope ? "completed" : "failed", result?.error ?? undefined)
+    assert.deepEqual(pod.eventLookups, sameScope ? [`/turns/${run.id}/events`] : [])
+    assert.deepEqual(pod.turns, sameScope ? ["Unsent"] : [])
+    assert.equal(f.allocations(), 0)
+  },
+)
 
 test("clears a failed submitted binding without allocating or replaying", { skip: !databaseUrl }, async t => {
   const f = await incidentFixture(t, true)
