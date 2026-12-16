@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks"
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
-import { access, constants } from "node:fs/promises"
+import { access, constants, lstat, readdir } from "node:fs/promises"
 import { delimiter, join, resolve } from "node:path"
 import { Readable, Writable } from "node:stream"
 import { createHash, randomUUID } from "node:crypto"
@@ -233,6 +233,40 @@ function positiveInteger(value: number | string | undefined, fallback: number): 
   return Number.isInteger(number) && number > 0 && number <= 2_147_483_647 ? number : fallback
 }
 
+async function repositoryCwd(workspace: string): Promise<string> {
+  const missing = (error: unknown) => {
+    const code = (error as NodeJS.ErrnoException).code
+    return code === "ENOENT" || code === "ENOTDIR"
+  }
+  const entries = async (path: string) => {
+    try {
+      return await readdir(path, { withFileTypes: true })
+    } catch (error) {
+      if (missing(error)) return []
+      throw error
+    }
+  }
+  const stat = (path: string) => lstat(path).catch(error => {
+    if (!missing(error)) throw error
+  })
+  const repositories = join(workspace, "repositories")
+  if (!(await stat(repositories))?.isDirectory()) return workspace
+  let checkout: string | undefined
+  for (const owner of await entries(repositories)) {
+    if (!owner.isDirectory()) continue
+    const directory = join(repositories, owner.name)
+    for (const repo of await entries(directory)) {
+      if (!repo.isDirectory()) continue
+      const path = join(directory, repo.name)
+      const git = await stat(join(path, ".git"))
+      if (!git?.isDirectory() && !git?.isFile()) continue
+      if (checkout) return workspace
+      checkout = path
+    }
+  }
+  return checkout ?? workspace
+}
+
 function signalHarness(child: ChildProcessWithoutNullStreams, signal: NodeJS.Signals): void {
   if (process.platform === "win32" || !child.pid) {
     child.kill(signal)
@@ -385,14 +419,16 @@ export class AcpBridge {
     addSecret?: (secret: string) => void,
   ): Promise<void> {
     if (this.closed) throw new Error("ACP bridge is closed")
-    const key = JSON.stringify([resolve(workspaceDir), req.sessionId, req.writerEpoch,
+    const workspaceRoot = resolve(workspaceDir)
+    const key = JSON.stringify([workspaceRoot, req.sessionId, req.writerEpoch,
       req.attribution["x-moyai-user-id"], req.attribution["x-moyai-team-id"]])
     const cached = this.processes.get(key)
     if (cached?.command === req.harness.command || await isCommandAvailable(req.harness.command)) {
+      const cwd = await repositoryCwd(workspaceRoot)
       if (REUSABLE_HARNESS_COMMANDS.has(req.harness.command)) {
-        await this.runAcpStdio(req, workspaceDir, key, signal, emit, addSecret)
+        await this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, addSecret)
       } else {
-        await withGitHubCredentialFile(req.env, file => this.runAcpStdio(req, workspaceDir, key, signal, emit, addSecret, file))
+        await withGitHubCredentialFile(req.env, file => this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, addSecret, file))
       }
       return
     }
@@ -420,7 +456,8 @@ export class AcpBridge {
 
   private async runAcpStdio(
     req: AcpTurn,
-    workspaceDir: string,
+    cwd: string,
+    workspaceRoot: string,
     key: string,
     signal: AbortSignal,
     emit: (event: RunnerStreamEvent) => void,
@@ -498,14 +535,14 @@ export class AcpBridge {
         }
 
         const fingerprint = createHash("sha256").update(JSON.stringify([
-          req.harness, req.modelId, req.gatewayBaseUrl, useGatewayRelay ? undefined : req.gatewayApiKey,
+          cwd, req.harness, req.modelId, req.gatewayBaseUrl, useGatewayRelay ? undefined : req.gatewayApiKey,
           Object.entries(turnScoped ? req.env : withoutGitHubCredentials(req.env)).sort(([left], [right]) => left.localeCompare(right)),
           upstreamMcp.map(server => server.name), leaseGit,
           turnScoped ? req.runId : undefined,
         ])).digest("hex")
         let nativeSessionId = req.nativeSessionId
         for (let attempt = 0; ; attempt++) {
-          const entry = await this.acquire(key, fingerprint, { ...req, nativeSessionId }, workspaceDir, environment, signal, relayBase, leaseGit)
+          const entry = await this.acquire(key, fingerprint, { ...req, nativeSessionId }, cwd, environment, signal, relayBase, leaseGit)
           const relaySecret = entry.relay && new URL(entry.relay.url).pathname.slice(1)
           if (relaySecret) addSecret?.(relaySecret)
           const modelBaseUrl = useGatewayRelay ? entry.relay!.gatewayUrl : req.gatewayBaseUrl
@@ -720,7 +757,7 @@ export class AcpBridge {
                   }
                 }
                 const mcpServers = !caps.mcpCapabilities?.http ? [] : entry.relay?.localMcp(upstreamMcp) ?? upstreamMcp
-                const setup = { cwd: workspaceDir, mcpServers }
+                const setup = { cwd, mcpServers }
                 let options: SessionConfigOption[] | null | undefined
                 const resumedSession = Boolean(sessionId)
                 if (sessionId) {
@@ -801,10 +838,14 @@ export class AcpBridge {
                   entry.relay?.setTraceHeaders(traceHeaders())
                   signal.throwIfAborted()
                   promptSent = streamingPrompt = true
+                  const prompt = [
+                    req.skillServer && entry.capabilities?.mcpCapabilities?.http ? req.skillServer.instructions : null,
+                    cwd !== workspaceRoot ? `Moyai workspace root: ${workspaceRoot} (separate from the repository working directory).` : null,
+                    req.prompt,
+                  ].filter(Boolean).join("\n\n")
                   return agent.request<PromptResponse>(methods.agent.session.prompt, {
                     sessionId: sessionId!,
-                    prompt: [{ type: "text", text: req.skillServer && entry.capabilities?.mcpCapabilities?.http
-                      ? `${req.skillServer.instructions}\n\n${req.prompt}` : req.prompt }],
+                    prompt: [{ type: "text", text: prompt }],
                   })
                 },
               )

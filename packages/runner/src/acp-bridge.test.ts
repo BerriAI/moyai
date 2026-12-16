@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { execFileSync } from "node:child_process"
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
@@ -21,7 +22,9 @@ let active
 let mcp, mcpId
 createInterface({ input: process.stdin }).on("line", async line => {
   const { id, method, params } = JSON.parse(line)
-  fs.appendFileSync(process.env.ACP_TEST_LOG, JSON.stringify({ pid: process.pid, method, nativeId: params?.sessionId }) + "\\n")
+  fs.appendFileSync(process.env.ACP_TEST_LOG, JSON.stringify({
+    pid: process.pid, method, nativeId: params?.sessionId, processCwd: process.cwd(), setupCwd: params?.cwd,
+  }) + "\\n")
   const reply = result => send({ id, result })
   if (method === "initialize") {
     const flag = join(process.cwd(), "fault")
@@ -135,7 +138,7 @@ describe("ACP process reuse", () => {
 
   async function messages() {
     return (await readFile(log, "utf8")).trim().split("\n")
-      .map(line => JSON.parse(line) as { pid: number; method: string; nativeId?: string })
+      .map(line => JSON.parse(line) as { pid: number; method: string; nativeId?: string; processCwd: string; setupCwd?: string })
   }
 
   function request() {
@@ -149,10 +152,10 @@ describe("ACP process reuse", () => {
     })
   }
 
-  async function turn(bridge: AcpBridge, req: ReturnType<typeof request>, workspace = root) {
+  async function turn(bridge: AcpBridge, req: ReturnType<typeof request>, workspace = root, expectedPrompt = req.prompt) {
     const events: RunnerStreamEvent[] = []
     await bridge.runTurn(req, workspace, new AbortController().signal, event => events.push(event))
-    assert.deepEqual(events.at(-1), { type: "complete", text: req.prompt, usage: undefined })
+    assert.deepEqual(events.at(-1), { type: "complete", text: expectedPrompt, usage: undefined })
     return events.find(event => event.type === "native_session")?.nativeSessionId ?? req.nativeSessionId
   }
 
@@ -230,6 +233,43 @@ describe("ACP process reuse", () => {
       assert.notEqual(recent[0].pid, recent[1].pid)
       assert.equal(recent[2].nativeId, nativeSessionId)
     }
+  })
+
+  it("starts and resumes in the sole checkout, falling back to the workspace when ambiguous", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const workspace = await mkdtemp(join(root, "workspace-"))
+    const repo = join(workspace, "repositories", "example", "project")
+    const other = join(workspace, "repositories", "example", "other-project")
+    await mkdir(repo, { recursive: true })
+    await mkdir(other)
+
+    const req = request()
+    const nativeSessionId = await turn(bridge, req, workspace)
+    let setup = (await messages()).findLast(line => line.method === "session/new")
+    assert.equal(setup?.processCwd, workspace)
+    assert.equal(setup?.setupCwd, workspace)
+
+    execFileSync("git", ["init", "--quiet", repo])
+    const resumed = { ...req, nativeSessionId, runId: "after-clone" }
+    const repoPrompt = `Moyai workspace root: ${workspace} (separate from the repository working directory).\n\n${req.prompt}`
+    await turn(bridge, resumed, workspace, repoPrompt)
+    setup = (await messages()).findLast(line => line.method === "session/resume")
+    assert.equal(setup?.processCwd, repo)
+    assert.equal(setup?.setupCwd, repo)
+    await turn(bridge, { ...resumed, runId: "warm-repo" }, workspace, repoPrompt)
+    assert.equal((await messages()).at(-1)?.pid, setup?.pid)
+
+    await turn(bridge, request(), workspace, repoPrompt)
+    setup = (await messages()).findLast(line => line.method === "session/new")
+    assert.equal(setup?.processCwd, repo)
+    assert.equal(setup?.setupCwd, repo)
+
+    execFileSync("git", ["init", "--quiet", other])
+    await turn(bridge, request(), workspace)
+    setup = (await messages()).findLast(line => line.method === "session/new")
+    assert.equal(setup?.processCwd, workspace)
+    assert.equal(setup?.setupCwd, workspace)
   })
 
   it("cancels a prompt, keeps a responsive process, and never replays a dispatched prompt", async t => {
