@@ -8,6 +8,21 @@ Deploy the latest Moyai with Helm, then connect Okta, LiteLLM, GitHub, and Slack
 
 Moyai needs its own PostgreSQL database and a user that can create tables. Install Temporal and OpenSandbox as separate Helm releases before installing Moyai.
 
+```mermaid
+flowchart LR
+  users([Users]) --> ingress[Ingress]
+  subgraph cluster[Kubernetes cluster]
+    ingress --> moyai[Moyai]
+    moyai --> temporal[Temporal]
+    moyai --> opensandbox[OpenSandbox]
+    opensandbox --> sandboxes[Sandbox Pods]
+    moyai <--> sandboxes
+  end
+  moyai --> postgres[(PostgreSQL)]
+  temporal --> postgres
+  moyai --> litellm[LiteLLM gateway]
+```
+
 ### Install with the script
 
 [`scripts/install.sh`](../scripts/install.sh) runs the steps in this section: it creates the Secrets, then installs Temporal, OpenSandbox, and Moyai with the values shown below. It asks before changing the cluster and is safe to run again to upgrade or change settings. It needs `kubectl`, `helm`, `curl`, and `openssl`.
