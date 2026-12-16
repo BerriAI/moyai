@@ -8,7 +8,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { z } from "zod"
 import { SkillName, type RunnerTurnRequest, type SkillPage, type SkillRef } from "@moyai/shared"
 import { readSkillArchive, readSkillZip } from "@moyai/shared/skill-archive"
-import { assertHttpUrl } from "./acp-bridge.js"
+import { configuredRelay, configuredServer } from "./relay.js"
 
 const instructions = "This workspace keeps its skills in LiteLLM. For a requested skill or a task that depends on team procedures, templates or conventions, consult search_skills and use load_skill for relevant matches. Omit the query to browse. If the catalog is unavailable, continue without it."
 
@@ -101,20 +101,7 @@ function skillsMcp(turn: TurnSkills) {
   return server
 }
 
-// Only the deployment can choose the relay. An incoming turn may opt into
-// this endpoint, but cannot redirect the runner or its credential elsewhere.
-function configuredRelay(publicUrl?: string) {
-  if (!publicUrl) return
-  try {
-    const url = assertHttpUrl(publicUrl)
-    if (url.search || url.hash) return
-    return url.href.replace(/\/+$/, "") + "/api/internal/gateway/v1"
-  } catch {
-    return undefined
-  }
-}
-
-export function registerSkills(app: FastifyInstance, serverUrl = process.env.MOYAI_INTERNAL_URL || process.env.MOYAI_PUBLIC_URL) {
+export function registerSkills(app: FastifyInstance, serverUrl?: string) {
   const relay = configuredRelay(serverUrl)
   let current: TurnSkills | undefined
   app.post("/skills/mcp", async (request, reply) => {
@@ -132,7 +119,7 @@ export function registerSkills(app: FastifyInstance, serverUrl = process.env.MOY
   return {
     async begin(req: RunnerTurnRequest, signal: AbortSignal) {
       if (!req.skills) return
-      if (!relay || relay !== req.gatewayBaseUrl) {
+      if (!relay || relay !== configuredServer(req.gatewayBaseUrl)) {
         if (req.skills.selected.length) throw new Error("Match the runner's MOYAI_INTERNAL_URL or MOYAI_PUBLIC_URL to the server to use skills.")
         return
       }

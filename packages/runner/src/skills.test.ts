@@ -45,6 +45,11 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
   const controller = new AbortController()
   assert.equal(await skills.begin(request, controller.signal), undefined)
   const authorized = { ...request, skills: { token: "example-skills", selected: [] } }
+  const equivalent = registerSkills(Fastify(), "https://moyai.example")
+  assert.ok(await equivalent.begin({
+    ...authorized, gatewayBaseUrl: "https://MOYAI.example:443/api/internal/gateway/v1",
+  }, controller.signal))
+  await equivalent.end()
   const wrongServer = { ...authorized, gatewayBaseUrl: "https://other.example/api/internal/gateway/v1" }
   assert.equal(await skills.begin(wrongServer, controller.signal), undefined)
   await assert.rejects(skills.begin({ ...wrongServer, skills: { ...authorized.skills, selected: [ref] } }, controller.signal), /MOYAI_PUBLIC_URL/)

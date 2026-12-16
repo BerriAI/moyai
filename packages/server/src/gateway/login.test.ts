@@ -4,7 +4,10 @@ import { describe, it } from "node:test"
 import { zipSync, strToU8 } from "fflate"
 import type { RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
-import { MemoryStore } from "../db/store.js"
+import { MemoryStore, PostgresStore } from "../db/store.js"
+import { SessionOrchestrator } from "../runtime/lifecycle.js"
+import { createSandboxProvider } from "../runtime/opensandbox.js"
+import { createCheckpointStorage } from "../runtime/storage.js"
 import { createServer } from "../index.js"
 import { LiteLLMGateway } from "./litellm.js"
 import { GatewayLogin, SignInRequired } from "./login.js"
@@ -319,6 +322,42 @@ describe("delegated LiteLLM sign-in", () => {
       assert.equal(turn.computerKey, undefined)
       assert.equal(turn.skills, undefined)
     }
+  })
+
+  it("binds an interactive turn without mentions to the sign-in used at admission", async t => {
+    const memory = new MemoryStore()
+    const login = new GatewayLogin(config, memory)
+    const gateway = new LiteLLMGateway(config, delegated(login, memory))
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      if (url === `${issuer}/revoke`) return new Response()
+      assert.equal(url, `${issuer}/token`)
+      return Response.json(token)
+    })
+    const signIn = async () => {
+      const { flow, url } = await login.begin()
+      const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
+      return login.account((await login.identify(cookie)).id)
+    }
+    const { user: { id: userId }, revision } = await signIn()
+    // Exercise durable admission without requiring a Temporal worker or database in unit tests.
+    const store = new PostgresStore("")
+    t.after(() => store.close())
+    for (const name of ["createSession", "findRunByOperationKey", "createRun", "appendEvent"] as const) {
+      t.mock.method(store, name, memory[name].bind(memory))
+    }
+    const sessions = new SessionOrchestrator(
+      { ...config, temporalEnabled: true }, store, createSandboxProvider(config), createCheckpointStorage(config), gateway,
+    )
+    const session = await sessions.createSession({ userId })
+    t.mock.method(store, "withSession", (_id: string, apply: Parameters<typeof store.withSession>[1]) => apply(store, session))
+    const queued = t.mock.method(store, "enqueue", async () => {})
+    const { run } = await sessions.startTurn({ userId, sessionId: session.id, prompt: "hello", interactive: true })
+    const [command, actor, , interactive, , , saved] = queued.mock.calls[0].arguments
+    assert.ok(command && actor && interactive)
+    assert.equal(command.runId, run.id)
+    assert.equal(saved, revision)
+    assert.notEqual((await signIn()).revision, revision)
+    await assert.rejects(gateway.runnerAccess(actor, command.runId, "trace", interactive, saved), SignInRequired)
   })
 
   it("scopes HTTP MCP sessions to a chat run and signs each upstream request", async (t) => {
