@@ -56,6 +56,14 @@ export interface TriggerStatus {
 
 let signingOut = false
 
+export class ApiError extends Error {
+  readonly status: number
+  constructor(message: string, status: number) {
+    super(message)
+    this.status = status
+  }
+}
+
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     ...init,
@@ -67,7 +75,7 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
   if (res.status === 401 && !signingOut) window.dispatchEvent(new Event("moyai-session-ended"))
   if (!res.ok) {
     const body = await res.json().catch(() => ({}))
-    throw Object.assign(new Error((body as { error?: string }).error ?? `Request failed (${res.status})`), { status: res.status })
+    throw new ApiError((body as { error?: string }).error ?? `Request failed (${res.status})`, res.status)
   }
   return res.json() as Promise<T>
 }
@@ -133,7 +141,7 @@ export const api = {
   listSessions: () => req<{ sessions: Session[] }>("/api/sessions"),
   getSession: (id: string, metadataOnly = false) =>
     req<{ session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] }>(
-      `/api/sessions/${id}${metadataOnly ? "?metadataOnly=true" : ""}`,
+      `/api/sessions/${encodeURIComponent(id)}${metadataOnly ? "?metadataOnly=true" : ""}`,
     ),
   createSession: (body: {
     title?: string
@@ -145,21 +153,21 @@ export const api = {
     operationKey?: string
   }) => req<{ session: Session; run: Run | null; event: SessionEvent | null }>("/api/sessions", { method: "POST", body: JSON.stringify(body) }),
   computer: (id: string, command?: ComputerAction) =>
-    req<ComputerState>(`/api/sessions/${id}/computer`, command && { method: "POST", body: JSON.stringify(command) }),
-  deleteSession: (id: string) => req<{ ok: boolean }>(`/api/sessions/${id}`, { method: "DELETE" }),
+    req<ComputerState>(`/api/sessions/${encodeURIComponent(id)}/computer`, command && { method: "POST", body: JSON.stringify(command) }),
+  deleteSession: (id: string) => req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }),
   sendMessage: (sessionId: string, content: string, modelId?: string, mentions?: Mention[]) =>
-    req<{ run: Run; deduplicated: boolean }>(`/api/sessions/${sessionId}/messages`, {
+    req<{ run: Run; deduplicated: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
       method: "POST",
       body: JSON.stringify({ content, modelId, mentions, operationKey: `op-${crypto.randomUUID()}` }),
     }),
   interruptSession: (sessionId: string) =>
-    req<{ ok: boolean }>(`/api/sessions/${sessionId}/interrupt`, { method: "POST" }),
+    req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/interrupt`, { method: "POST" }),
   checkpointSession: (sessionId: string) =>
-    req<{ ok: boolean; checkpointKey: string }>(`/api/sessions/${sessionId}/checkpoint`, {
+    req<{ ok: boolean; checkpointKey: string }>(`/api/sessions/${encodeURIComponent(sessionId)}/checkpoint`, {
       method: "POST",
     }),
   switchHarness: (sessionId: string, harnessId: string, modelId?: string) =>
-    req<{ session: Session }>(`/api/sessions/${sessionId}/switch-harness`, {
+    req<{ session: Session }>(`/api/sessions/${encodeURIComponent(sessionId)}/switch-harness`, {
       method: "POST",
       body: JSON.stringify({ harnessId, modelId }),
     }),
@@ -229,7 +237,7 @@ export function subscribeSessionEvents(
   let closedByCaller = false
   let openedOnce = false
   onStateChange?.("connecting")
-  const es = new EventSource(`/api/sessions/${sessionId}/events?afterSeq=${afterSeq}`)
+  const es = new EventSource(`/api/sessions/${encodeURIComponent(sessionId)}/events?afterSeq=${afterSeq}`)
   es.onopen = () => {
     if (closedByCaller) return
     openedOnce = true
