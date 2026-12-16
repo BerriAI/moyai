@@ -100,10 +100,16 @@ export interface SenderProfile {
   policyId: string
 }
 
+/** A workspace reply with optional native layout (e.g. Slack Block Kit); text is the fallback. */
+export interface WorkspaceReply {
+  text: string
+  blocks?: unknown[]
+}
+
 export interface ConversationRoute {
   owner: SenderProfile
   source?: Record<string, string>
-  configure?(session?: Session): Promise<string | null | undefined>
+  configure?(session?: Session): Promise<string | WorkspaceReply | null | undefined>
   openingSettings?(defaultModel: string): Promise<Partial<Pick<Session, "harnessId" | "modelId">> | string | undefined>
   allowed?(): Promise<boolean>
   beforeSubmit?(runId: string): Promise<() => Promise<void>>
@@ -559,7 +565,7 @@ export class WorkspaceMessages {
     return true
   }
 
-  async handle(installation: string, context: WorkspaceContext, direct: boolean): Promise<string | undefined> {
+  async handle(installation: string, context: WorkspaceContext, direct: boolean): Promise<string | WorkspaceReply | undefined> {
     const { message, sender, signal } = context
     if (signal.aborted || !sender.id) return
     const dedupe = () => this.store.recordWebhookDelivery(`${installation}:${message.id}`, this.channel.id)
