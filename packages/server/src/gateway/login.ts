@@ -33,6 +33,7 @@ const Token = z.object({
 interface Grant {
   user: AuthUser
   revision: string
+  senderRevision?: string
   expires: number
   privateKey: string
   clientId: string
@@ -59,9 +60,9 @@ export interface DelegatedGatewayLogin extends SessionLogin {
   readonly mcpDashboardUrl?: string
   seal(purpose: string, value: object): string
   open<T>(purpose: string, sealed?: string | null): T | null
-  account(userId: string, expectedRevision?: string): Promise<{ user: AuthUser; revision: string }>
+  account(userId: string, expectedRevision?: string, scope?: "sender"): Promise<{ user: AuthUser; revision: string; senderRevision?: string }>
   /** Whether a saved sign-in is still valid, without renewing it. */
-  hasActiveGrant(userId: string, expectedRevision?: string): Promise<boolean>
+  hasActiveGrant(userId: string, expectedRevision?: string, scope?: "sender"): Promise<boolean>
   request(userId: string, path: string, init?: RequestInit, revision?: string, onUpstreamRequest?: () => AbortSignal | void): Promise<Response>
 }
 
@@ -231,16 +232,20 @@ export class GatewayLogin implements DelegatedGatewayLogin {
     let previous: Grant | null = null
     await this.store.updateGatewayGrant(userId, async (current) => {
       previous = this.open<Grant>(`grant:${userId}`, current)
+      if (previous?.user.subject && previous.user.subject === grant.user.subject && previous.expires > Date.now()) {
+        grant.senderRevision = previous.senderRevision ?? previous.revision
+      }
       return this.seal(`grant:${userId}`, grant)
     })
     if (previous) await this.revoke(previous)
     return this.seal("session", { userId, revision })
   }
 
-  private async grant(userId: string, revision?: string): Promise<Grant> {
+  private async grant(userId: string, revision?: string, scope?: "sender"): Promise<Grant> {
     const purpose = `grant:${userId}`
     const current = this.open<Grant>(purpose, await this.store.getGatewayGrant(userId))
-    if (!current?.user.subject || current.expires <= Date.now() || (revision && current.revision !== revision)) throw new SignInRequired()
+    if (!current?.user.subject || current.expires <= Date.now() ||
+      (revision && (scope === "sender" ? current.senderRevision ?? current.revision : current.revision) !== revision)) throw new SignInRequired()
     if (current.renewAt > Date.now()) return current
     let refreshed: Grant | null = null
     await this.store.updateGatewayGrant(userId, async (encrypted) => {
@@ -272,14 +277,15 @@ export class GatewayLogin implements DelegatedGatewayLogin {
     return (await this.grant(ref.userId, ref.revision)).user
   }
 
-  async account(userId: string, expectedRevision?: string) {
-    const { user, revision } = await this.grant(userId, expectedRevision)
-    return { user, revision }
+  async account(userId: string, expectedRevision?: string, scope?: "sender") {
+    const { user, revision, senderRevision } = await this.grant(userId, expectedRevision, scope)
+    return { user, revision, ...(scope === "sender" && { senderRevision: senderRevision ?? revision }) }
   }
 
-  async hasActiveGrant(userId: string, expectedRevision?: string): Promise<boolean> {
+  async hasActiveGrant(userId: string, expectedRevision?: string, scope?: "sender"): Promise<boolean> {
     const current = this.open<Grant>(`grant:${userId}`, await this.store.getGatewayGrant(userId))
-    return Boolean(current?.user.subject && current.expires > Date.now() && (!expectedRevision || current.revision === expectedRevision))
+    return Boolean(current?.user.subject && current.expires > Date.now() &&
+      (!expectedRevision || (scope === "sender" ? current.senderRevision ?? current.revision : current.revision) === expectedRevision))
   }
 
   async request(userId: string, path: string, init: RequestInit = {}, revision?: string, onUpstreamRequest?: () => AbortSignal | void) {
