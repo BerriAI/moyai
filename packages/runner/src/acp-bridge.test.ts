@@ -754,9 +754,10 @@ describe("ACP process reuse", () => {
     assert.ok(idle.length > 0)
     assert.ok(idle.every(line => line.nodeEnv === undefined))
     const prepared = idle.filter(line => line.command === claude.command).at(-1)!
+    assert.ok(idle.some(line => line.pid === prepared.pid && line.method === "session/new"))
     await turn(bridge, req)
     const active = (await messages()).slice(before + idle.length)
-    assert.deepEqual(active.map(line => line.method), ["moyai/health", "session/new", "session/set_model", "session/prompt"])
+    assert.deepEqual(active.map(line => line.method), ["moyai/health", "session/set_model", "session/prompt"])
     assert.ok(active.every(line => line.pid === prepared.pid))
     assert.ok(active.every(line => line.nodeEnv === undefined))
   })
