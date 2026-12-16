@@ -9,7 +9,7 @@ import {
   type AgentCapabilities, type McpServer, type SessionConfigOption, type NewSessionResponse, type PromptResponse,
 } from "@agentclientprotocol/sdk/unstable"
 import type { RunnerStreamEvent, RunnerTurnRequest } from "@moyai/shared"
-import { withGitHubCredentials } from "./github-credentials.js"
+import { withGitHubCredentialFile, withGitHubCredentials } from "./github-credentials.js"
 import { getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, withRunnerSpan } from "./telemetry.js"
 
 const ALLOWED_HARNESS_COMMANDS = new Set([
@@ -146,7 +146,7 @@ export class AcpBridge {
   ): Promise<void> {
     const hasBinary = await isCommandAvailable(req.harness.command)
     if (hasBinary) {
-      await this.runAcpStdio(req, workspaceDir, signal, emit)
+      await withGitHubCredentialFile(req.env, file => this.runAcpStdio(req, workspaceDir, signal, emit, file))
       return
     }
     emit({
@@ -175,6 +175,7 @@ export class AcpBridge {
     workspaceDir: string,
     signal: AbortSignal,
     emit: (event: RunnerStreamEvent) => void,
+    githubCredentialFile?: string,
   ): Promise<void> {
     await withRunnerSpan(
       "moyai.runner.acp",
@@ -223,7 +224,7 @@ export class AcpBridge {
           MOYAI_MODEL_ID: req.modelId,
           ...(effectiveTraceparent ? { TRACEPARENT: effectiveTraceparent } : {}),
           ...(effectiveTracestate ? { TRACESTATE: effectiveTracestate } : {}),
-        }, req.env)
+        }, req.env, githubCredentialFile)
 
         if (!ALLOWED_HARNESS_COMMANDS.has(req.harness.command)) {
           throw new Error(`Harness command '${req.harness.command}' is not in the certified allowlist`)

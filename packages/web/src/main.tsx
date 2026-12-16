@@ -23,6 +23,10 @@ const Settings = React.lazy(() => import("./components/Settings"))
 initializeAppearance()
 
 function App({ account, onAccountChange }: { account?: GatewayAccount; onAccountChange: AccountUpdate }) {
+  const [githubReturn, setGitHubReturn] = React.useState(() => {
+    const params = new URLSearchParams(window.location.search)
+    return { result: params.get("github"), error: params.get("github_error") }
+  })
   const [automationTrigger, setAutomationTrigger] = React.useState<"slack" | "webhook" | undefined>()
   const [collapsed, setCollapsed] = React.useState(false)
   const [mobileOpen, setMobileOpen] = React.useState(false)
@@ -30,8 +34,18 @@ function App({ account, onAccountChange }: { account?: GatewayAccount; onAccount
     const params = new URLSearchParams(window.location.search)
     return account?.role === "admin" && (params.has("slack") || params.has("slack_error"))
   }, [account])
-  const [activeTab, setActiveTab] = React.useState<NavTab>(slackReturn ? "settings" : "sessions")
+  const [activeTab, setActiveTab] = React.useState<NavTab>(() => {
+    if (githubReturn.result || githubReturn.error) return "integrations"
+    return slackReturn ? "settings" : "sessions"
+  })
   const [settingsSection, setSettingsSection] = React.useState<SettingsSection>(slackReturn ? "slack" : "profile")
+  React.useEffect(() => {
+    const url = new URL(window.location.href)
+    if (!url.searchParams.has("github") && !url.searchParams.has("github_error")) return
+    url.searchParams.delete("github")
+    url.searchParams.delete("github_error")
+    window.history.replaceState(window.history.state, "", url)
+  }, [])
   const [sessions, setSessions] = React.useState<Session[]>([])
   const [activeSessionId, setActiveSessionId] = React.useState<string | null>(null)
   const [activeSession, setActiveSession] = React.useState<Session | null>(null)
@@ -294,7 +308,7 @@ function App({ account, onAccountChange }: { account?: GatewayAccount; onAccount
             }}
           />
         )}
-        {activeTab === "integrations" && <IntegrationsPanel gatewaySignIn={Boolean(account?.gatewaySignIn)} onCreateAutomation={(provider) => { setAutomationTrigger(provider); setActiveTab("automations") }} />}
+        {activeTab === "integrations" && <IntegrationsPanel githubReturn={githubReturn} onGitHubReturnHandled={() => setGitHubReturn(current => current.error ? { ...current, error: null } : current)} gatewaySignIn={Boolean(account?.gatewaySignIn)} onCreateAutomation={(provider) => { setAutomationTrigger(provider); setActiveTab("automations") }} />}
         {activeTab === "settings" && account && (
           <React.Suspense fallback={<p role="status">Loading settings…</p>}>
             <Settings account={account} onAccountChange={onAccountChange} section={settingsSection} onSelectSection={setSettingsSection} />

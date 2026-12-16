@@ -150,6 +150,18 @@ spec:
                   name: {{ .Values.github.existingSecret | quote }}
                   key: {{ .Values.github.privateKeySecretKey | quote }}
             {{- end }}
+            {{- if .Values.github.userAppExistingSecret }}
+            - name: GITHUB_USER_APP_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.github.userAppExistingSecret | quote }}
+                  key: GITHUB_USER_APP_CLIENT_ID
+            - name: GITHUB_USER_APP_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.github.userAppExistingSecret | quote }}
+                  key: GITHUB_USER_APP_CLIENT_SECRET
+            {{- end }}
             {{- if .Values.hooks.slackSigningSecretExistingSecret }}
             - name: SLACK_SIGNING_SECRET
               valueFrom:

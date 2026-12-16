@@ -75,13 +75,15 @@ gateway:
 hindsight:
   existingSecret: ""
 
-# One organization authorizes repositories through this GitHub App.
+# Optional legacy GitHub overrides. Leave blank to connect GitHub in Moyai.
 github:
   organization: ""
   appId: ""
   appSlug: ""
   existingSecret: ""
   privateKeySecretKey: "GITHUB_APP_PRIVATE_KEY"
+  # Existing Kubernetes Secret with GITHUB_USER_APP_CLIENT_ID and GITHUB_USER_APP_CLIENT_SECRET.
+  userAppExistingSecret: ""
 
 # Optional inbound trigger secrets. Required for the corresponding hook outside dev.
 hooks:
@@ -102,7 +104,7 @@ auth:
   # admin and configures single sign-on in Settings.
   # For litellm, set gateway.apiBase, publicUrl and sessionSecretExistingSecret.
   # Connect publicUrl in the gateway dashboard.
-  # GitHub organization access requires proxy mode, an organization-restricted access proxy,
+  # Legacy shared GitHub installation overrides require proxy mode, an organization-restricted access proxy,
   # and publicUrl set to the external browser URL.
   mode: dev
   proxy:
