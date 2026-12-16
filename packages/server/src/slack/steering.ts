@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto"
-import type { WebClient } from "@slack/web-api"
+import { WebAPIPlatformError, type WebClient } from "@slack/web-api"
 import type { Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
-import type { ConversationRoute, SecretBox, SenderProfile, WorkspaceMessages } from "../workspace/messages.js"
+import { WorkspaceError, type ConversationRoute, type SecretBox, type SenderProfile, type WorkspaceMessages } from "../workspace/messages.js"
 import type { SlackRequest } from "./inbox.js"
 import { checkMembership, type SlackThreadEvents } from "./thread.js"
 
@@ -69,11 +69,18 @@ export class SlackSteering {
     const bot = await this.client(installation)
     // An event's team_id names the receiving installation. Slack Connect
     // can deliver messages here from someone in another organization.
-    const { user } = await bot.users.info({ user: participant })
-    if (!user || user.id !== participant || user.team_id !== workspaceId || user.deleted || user.is_stranger
-      || user.is_restricted || user.is_ultra_restricted || user.is_bot || user.is_app_user) return false
-    await checkMembership(bot, channel, owner, participant)
-    return true
+    try {
+      const { user } = await bot.users.info({ user: participant })
+      if (!user || user.id !== participant || user.team_id !== workspaceId || user.deleted || user.is_stranger
+        || user.is_restricted || user.is_ultra_restricted || user.is_bot || user.is_app_user) return false
+      await checkMembership(bot, channel, owner, participant)
+      return true
+    } catch (error) {
+      // A temporary lookup failure must leave the inbox or reply available for retry.
+      if (error instanceof WorkspaceError && error.statusCode === 403) return false
+      if (error instanceof WebAPIPlatformError && ["user_not_found", "channel_not_found", "not_in_channel"].includes(error.data.error)) return false
+      throw error
+    }
   }
 
   private async change(request: SlackRequest, workspaceId: string, sender: SenderProfile, current?: () => Promise<boolean>) {
@@ -83,7 +90,7 @@ export class SlackSteering {
     if (target === sender.senderId) return "You already own this session."
     if (sender.allowOrganization) return "Anyone in your organization can steer. Switch to Only me in Slack settings to limit access."
     const other = action === "allow" ? await this.messages.profile(installation, target) : undefined
-    if (action === "allow" && (!other || !await this.members(installation, workspaceId, channel, sender.senderId, target).catch(() => false))) {
+    if (action === "allow" && (!other || !await this.members(installation, workspaceId, channel, sender.senderId, target))) {
       return "Choose a teammate in this channel who has linked Slack to Moyai."
     }
     // Slack I/O can overlap a withdrawal, unlink, or a change in policy.
@@ -152,7 +159,7 @@ export class SlackSteering {
     const { channel, threadTs, ownerId, senderId, ts } = source
     if (!ownerId || !threadTs || !senderId || !channel || !ts) return false
     if (!checked?.has(senderId)) {
-      if (!await this.members(installation, workspaceId, channel, ownerId, senderId).catch(() => false)) return false
+      if (!await this.members(installation, workspaceId, channel, ownerId, senderId)) return false
       checked?.add(senderId)
     }
     const [owner, participant, thread] = await Promise.all([

@@ -48,6 +48,7 @@ async function canPost(
 
 export async function replyInPlace(
   store: Store, box: SecretBox, workspace: SlackWorkspace, session: Session, run: Run, watch: Destination,
+  renew: () => Promise<void>,
 ) {
   const { target, installation, linkId } = watch
   const start = await store.turnStart(session.id, run.id)
@@ -64,6 +65,7 @@ export async function replyInPlace(
       // Fetch credentials before claiming a delivery. A failed refresh
       // cannot have sent anything, so the next worker can safely retry.
       const post = await workspace.prepareReply(installation)
+      await renew()
       const key = `slack:turn:${run.id}:native:${seq}:${index ?? 0}`
       const sent = await deliverOnce(store, box, key, { target, text }, async () => {
         const ts = await post(target, text)

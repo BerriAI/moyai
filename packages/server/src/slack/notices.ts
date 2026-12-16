@@ -12,6 +12,8 @@ interface Watch extends Destination {
   lease?: { id: string; until: number }
 }
 
+const leaseMs = 60_000
+
 const messages = {
   failed: "The task failed. Open the session in Moyai for details.",
   interrupted: "The task was interrupted in Moyai.",
@@ -46,18 +48,28 @@ export class SlackNotices {
       if ((notice === "completed" || notice === "message") && (current.retryAt ?? 0) > Date.now()) return raw
       if (current.sent?.includes(kind) || (current.lease && current.lease.until > Date.now())) return raw
       watch = current
-      return this.box.seal(key, { ...current, lease: { id, until: Date.now() + 60_000 } })
+      return this.box.seal(key, { ...current, lease: { id, until: Date.now() + leaseMs } })
     })
     if (!watch) return
     const claimed: Watch = watch
+    // A paginated membership check or a batch of posts can outlast one
+    // lease. Only its current owner may extend it or start another post.
+    const renew = () => this.store.updateGatewayGrant(key, async raw => {
+      const current = this.box.open<Watch>(key, raw)
+      if (current?.lease?.id !== id) throw new Error("Slack delivery lease was reassigned")
+      current.lease.until = Date.now() + leaseMs
+      return this.box.seal(key, current)
+    })
+    const heartbeat = setInterval(() => void renew().catch(() => {}), leaseMs / 2)
     let sent = false
     try {
-      await this.send(runId, claimed, notice)
+      await this.send(runId, claimed, notice, renew)
       sent = true
     } catch (error) {
       if (!(error instanceof WebAPIRateLimitedError)) throw error
       claimed.retryAt = Date.now() + error.retryAfter * 1000
     } finally {
+      clearInterval(heartbeat)
       await this.store.updateGatewayGrant(key, async raw => {
         const current = this.box.open<Watch>(key, raw)
         if (current?.lease?.id !== id) return raw
@@ -73,7 +85,7 @@ export class SlackNotices {
     }
   }
 
-  private async send(runId: string, watch: Watch, notice: TurnNotice) {
+  private async send(runId: string, watch: Watch, notice: TurnNotice, renew: () => Promise<void>) {
     const run = await this.store.getRun(runId)
     if (!run || (await this.workspace.current())?.installation !== watch.installation) return
     const session = await this.store.getSession(run.sessionId)
@@ -83,7 +95,7 @@ export class SlackNotices {
     if (notice === "completed" || notice === "message") {
       if (run.status === "interrupted" || run.status === "failed") return
       if (!watch.nativeReply) return
-      await replyInPlace(this.store, this.box, this.workspace, session, run, watch)
+      await replyInPlace(this.store, this.box, this.workspace, session, run, watch, renew)
       // Let later messages through even if an update failed. Report any
       // delivery problems once, privately, when the turn actually ends.
       if (notice !== "completed") return

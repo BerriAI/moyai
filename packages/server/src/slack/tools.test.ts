@@ -43,6 +43,7 @@ async function fixture(
     member: true, unavailable: false, unlinkOnRead: false, leaveOnRead: false,
     stream: [] as RunnerStreamEvent[], question: "check", offlineTools: false,
     body: undefined as ReadableStream<Uint8Array> | undefined,
+    teammate: false, lookup: async () => {},
   }
   const notices: string[] = []
   const turns: RunnerTurnRequest[] = []
@@ -82,26 +83,42 @@ async function fixture(
   await workspace.completeOAuth("admin", "example", new URL(url).searchParams.get("state")!, stateCookie)
   const { installation } = (await workspace.current())!
   let seq = 0
-  const dm = (text: string) => workspace.handleEvent({
+  const dm = (text: string, user = "U2") => workspace.handleEvent({
     type: "event_callback", team_id: "T1",
-    event: { type: "message", channel_type: "im", channel: "D1", user: "U2", ts: `1700.${++seq}`, text },
+    event: { type: "message", channel_type: "im", channel: "D1", user, ts: `1700.${++seq}`, text },
   })
   const link = async () => {
     await dm("link")
     await workspace.messages.link(installation, notices.pop()!.split("`")[1], { id: actor.userId, teamId: actor.teamId }, false)
   }
   await link()
+  async function join(runId: string) {
+    controls.teammate = true
+    await dm("link", "U3")
+    await workspace.messages.link(installation, notices.pop()!.split("`")[1], { id: "teammate", teamId: "team" }, false)
+    await workspace.messages.setPreferences(installation, { id: actor.userId, teamId: actor.teamId }, { allowOrganization: true })
+    const teammate = await workspace.messages.profile(installation, "U3")
+    const route = await workspace.steering.route({
+      installation, channel: "C1", threadTs: "1700.123", ts: "1700.124", userId: "U3",
+      isChannelReply: true, isMention: false, direct: false, message: { id: "C1:1700.124", text: "continue", metadata: {} },
+    }, "T1", teammate!)
+    assert.ok(route && typeof route !== "string" && route.beforeSubmit)
+    await route.beforeSubmit(runId)
+  }
   const files = { thread: "1700.123", posts: [] as Record<string, unknown>[] }
   t.mock.method(WebClient.prototype, "apiCall", async (method: string, args: Record<string, unknown>) => {
     if (controls.unavailable) throw new Error("private Slack diagnostic")
     switch (method) {
+      case "users.info":
+        await controls.lookup()
+        return { ok: true, user: { id: args.user, team_id: "T1" } }
       case "users.conversations": return { ok: true, channels: [{ id: "C1", name: "dev" }, { id: "C2", name: "private" }] }
       case "conversations.info": return { ok: true, channel: {
         id: args.channel, is_member: args.channel !== "C3", is_mpim: args.channel === "G1", is_channel: true,
       } }
       case "conversations.members": return args.cursor
         ? { ok: true, members: controls.member && args.channel !== "C2" ? ["U2"] : [] }
-        : { ok: true, members: ["U1"], response_metadata: { next_cursor: "next" } }
+        : { ok: true, members: controls.teammate ? ["U1", "U3"] : ["U1"], response_metadata: { next_cursor: "next" } }
       case "conversations.replies":
         if (controls.unlinkOnRead) await dm("unlink")
         if (controls.leaveOnRead) controls.member = false
@@ -165,7 +182,7 @@ async function fixture(
     assert.equal((await store.getRun(runId))?.status, "completed")
     return store.listEvents(sessionId)
   }
-  return { store, start, complete, workspace, sessions, call, rpc, sends, notices, link, controls, app, files }
+  return { store, start, complete, workspace, sessions, call, rpc, sends, notices, link, join, controls, app, files }
 }
 
 test("file-only history retains visible names even when Slack omits a file ID", () => {
@@ -329,6 +346,70 @@ test("a failure before sending a message leaves no claim and recovery can retry"
   await replica.recover()
   assert.deepEqual(attempts, ["Results"])
 })
+
+test("a second worker cannot skip a slow in-flight post or send a false failure notice", async t => {
+  const { store, start, workspace, sessions, complete, controls } = await fixture(t)
+  controls.stream = [{ type: "complete", text: "One. Two.", segments: ["One.", "Two."] }]
+  await start()
+  await workspace.close()
+  await complete()
+  const posts: string[] = [], notices: string[] = []
+  let ready!: () => void, release!: () => void
+  const started = new Promise<void>(resolve => { ready = resolve })
+  const held = new Promise<void>(resolve => { release = resolve })
+  const replica = () => new SlackWorkspace(store, config, sessions, undefined, undefined, undefined, undefined,
+    async (_token, _target, text) => {
+      posts.push(text)
+      if (text === "One.") { ready(); await held }
+    }, async (_token, _target, text) => { notices.push(text) })
+  const first = replica(), other = replica()
+  t.after(async () => { await first.close(); await other.close() })
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.now() })
+  const recovery = first.recover()
+  await started
+  try {
+    for (let i = 0; i < 3; i++) {
+      t.mock.timers.tick(30_000)
+      await new Promise(resolve => setImmediate(resolve))
+    }
+    await other.recover()
+    assert.deepEqual(posts, ["One."])
+  } finally {
+    release()
+    await recovery
+  }
+  await other.recover()
+  assert.deepEqual(posts, ["One.", "Two."])
+  assert.deepEqual(notices, [])
+  assert.deepEqual(await store.listGatewayGrants("slack:turn:"), [])
+})
+
+for (const removed of [false, true]) {
+  test(`a failed speaker lookup retries after recovery and rechecks access (removed: ${removed})`, async t => {
+    const { store, start, workspace, sessions, complete, controls, join } = await fixture(t)
+    controls.stream = [{ type: "complete", text: "Answer" }]
+    const { runId } = await start()
+    await join(runId)
+    await workspace.close()
+    await complete()
+    const posts: string[] = []
+    const replica = new SlackWorkspace(store, config, sessions, undefined, undefined, undefined, undefined,
+      async (_token, _target, text) => { posts.push(text) })
+    t.after(() => replica.close())
+    controls.lookup = async () => {
+      throw removed ? new WebAPIRateLimitedError(0) : new Error("Slack temporarily offline")
+    }
+    await replica.recover()
+    assert.deepEqual(posts, [])
+    assert.ok(await store.getGatewayGrant(`slack:turn:${runId}:watch`))
+    controls.teammate = !removed
+    controls.lookup = async () => {}
+    await replica.recover()
+    await replica.recover()
+    assert.deepEqual(posts, removed ? [] : ["Answer"])
+    assert.deepEqual(await store.listGatewayGrants("slack:turn:"), [])
+  })
+}
 
 test("a legacy completion can resume at its second message after rate limiting", async t => {
   const { store, start, workspace, sessions, complete, controls } = await fixture(t)
