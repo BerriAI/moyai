@@ -31,6 +31,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
         title: z.string().trim().min(1).max(256).describe("Pull request title"),
         body: z.string().max(65_536).describe("Pull request description in Markdown"),
         baseBranch: z.string().trim().min(1).optional().describe("Base branch to merge into (defaults to the repository default branch)"),
+        updateDescription: z.boolean().optional().describe("When true, also update the existing open PR's title and body. Omit on retries that push commits only — do not set unless the agent was explicitly asked to update the PR description."),
       },
     }, async (input) => {
       try {

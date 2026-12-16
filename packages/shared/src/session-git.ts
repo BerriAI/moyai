@@ -25,6 +25,9 @@ const selection = z.object({
 export const OpenSessionPullRequest = selection.extend({
   baseBranch: z.string().trim().min(1).optional(),
   updateExisting: z.boolean().optional(),
+  // When true, also PATCH the existing open PR's title and body. Must be explicitly set;
+  // ordinary agent retries that only push commits must omit this.
+  updateDescription: z.boolean().optional(),
   draft: z.boolean().optional(),
   title: z.string().trim().min(1).max(256),
   body: z.string().max(65_536),

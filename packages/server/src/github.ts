@@ -258,17 +258,26 @@ export class GitHubAccess {
     if (input.branch === base || input.branch === repo.default_branch) {
       throw new GitHubAccessError("Create a feature branch and commit your changes before opening a pull request.", 422)
     }
-    const pullRequestNumber = z.object({ number: z.number().int().positive() })
-    const findOpenPullRequest = async (base?: string) => {
-      const existing = pullRequestNumber.array().safeParse(await this.openPullRequestsForHead(repoPath, token, repo.owner.login, input.branch, base))
+    const prSchema = z.object({ number: z.number().int().positive(), base: z.object({ ref: z.string() }) })
+    const findOpenPullRequest = async (baseFilter?: string) => {
+      const existing = prSchema.array().safeParse(await this.openPullRequestsForHead(repoPath, token, repo.owner.login, input.branch, baseFilter))
       if (!existing.success) throw new GitHubAccessError("GitHub returned invalid pull request details.")
-      return existing.data[0]?.number
+      return existing.data[0]
     }
     if (input.updateExisting) {
       const existing = await findOpenPullRequest()
       if (existing !== undefined) {
-        await push(token)
-        return prUrl(existing)
+        if (input.updateDescription) {
+          if (existing.base.ref !== base) {
+            throw new GitHubAccessError(`The existing pull request targets ${existing.base.ref}, not ${base}. Retarget it manually before updating the description.`, 422)
+          }
+          await push(token)
+          const patched = await this.request(`${repoPath}/pulls/${existing.number}`, token, "PATCH", JSON.stringify({ title: input.title, body: input.body }))
+          if (!patched.ok) throw pullRequestError(patched.status)
+        } else {
+          await push(token)
+        }
+        return prUrl(existing.number)
       }
     }
     if (input.baseBranch !== undefined) {
@@ -289,12 +298,12 @@ export class GitHubAccess {
       const validation = await created.text().catch(() => "")
       if (/pull request already exists/i.test(validation)) {
         const existing = await findOpenPullRequest(base)
-        if (existing !== undefined) return prUrl(existing)
+        if (existing !== undefined) return prUrl(existing.number)
       }
       throw pullRequestError(422, validation)
     }
     if (!created.ok) throw pullRequestError(created.status)
-    const result = pullRequestNumber.safeParse(await this.readJson(created))
+    const result = z.object({ number: z.number().int().positive() }).safeParse(await this.readJson(created))
     if (!result.success) throw new GitHubAccessError("GitHub returned an invalid pull request response.")
     return prUrl(result.data.number)
   }
@@ -448,9 +457,9 @@ export class GitHubAccess {
           authorization: `${authScheme} ${token}`,
           "x-github-api-version": "2026-03-10",
           "user-agent": "Moyai",
-          ...(method === "POST" ? { "content-type": "application/json" } : {}),
+          ...(method === "POST" || method === "PATCH" ? { "content-type": "application/json" } : {}),
         },
-        ...(method === "POST" ? { body } : {}),
+        ...(method === "POST" || method === "PATCH" ? { body } : {}),
         signal: AbortSignal.timeout(10_000),
       })
       return response

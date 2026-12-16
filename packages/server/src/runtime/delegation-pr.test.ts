@@ -71,11 +71,14 @@ async function setup(options: {
   foreignRepo?: boolean
   runFinished?: boolean
   sandboxMissing?: boolean
+  /** When set, the PR list returns an open PR with this base branch instead of an empty list. */
+  existingPrBase?: string
 } = {}) {
   const sandboxId = "sandbox-abc"
   const writerEpoch = 3
   const scoped = randomBytes(32).toString("base64url")
   const githubCalls: string[] = []
+  const patchBodies: Array<{ number: number; body: unknown }> = []
 
   const { server: runnerServer, endpoint: runnerEndpoint, pushBodies } = await makeRunnerServer()
 
@@ -130,8 +133,16 @@ async function setup(options: {
 
   const github = new GitHubAccess(
     loadConfig({ ...baseConfigValues, GITHUB_ORGANIZATION: targetOrg }),
-    async (resource) => {
+    async (resource, init?) => {
       const path = new URL(String(resource)).pathname
+      const method = (init?.method ?? "GET").toUpperCase()
+      if (method === "PATCH" && path.startsWith("/repos/Example/project/pulls/")) {
+        const num = Number(path.split("/").at(-1))
+        const body = init?.body ? JSON.parse(String(init.body)) : {}
+        patchBodies.push({ number: num, body })
+        githubCalls.push(`pr-patch-${num}`)
+        return Response.json({ number: num })
+      }
       switch (path) {
         case "/repos/Example/project/installation":
           githubCalls.push("installation")
@@ -152,6 +163,9 @@ async function setup(options: {
         case "/repos/Example/project/pulls":
           if (new URL(String(resource)).searchParams.get("state") === "open") {
             githubCalls.push("pr-list")
+            if (options.existingPrBase !== undefined) {
+              return Response.json([{ number: 99, base: { ref: options.existingPrBase } }])
+            }
             return Response.json([])  // no existing open PR
           }
           githubCalls.push("pr-create")
@@ -167,7 +181,7 @@ async function setup(options: {
   const config = loadConfig(baseConfigValues)
   const sessions = new SessionOrchestrator(config, store, {} as never, {} as never, new LiteLLMGateway(config), github)
 
-  return { sessions, run, session, githubCalls, pushBodies, runnerServer }
+  return { sessions, run, session, githubCalls, pushBodies, patchBodies, runnerServer }
 }
 
 it("opens a ready-for-review PR from an active run via the agent tool path", async () => {
@@ -205,4 +219,34 @@ it("rejects a foreign repository outside the configured GitHub organization", as
     sessions.openPullRequestFromRun(run, prInput),
     { message: /outside the configured GitHub organization/ },
   )
+})
+
+it("patches title and body when update_description is explicitly set and base matches", async () => {
+  const { sessions, run, pushBodies, patchBodies, githubCalls, runnerServer } = await setup({ existingPrBase: "main" })
+  after(() => runnerServer.close())
+
+  const result = await sessions.openPullRequestFromRun(run, {
+    ...prInput, updateDescription: true,
+  })
+
+  assert.equal(result.url, "https://github.com/Example/project/pull/99")
+  assert.equal(pushBodies.length, 1, "branch must be pushed")
+  assert.ok(githubCalls.includes("pr-patch-99"), "must PATCH the existing PR")
+  assert.equal(patchBodies.length, 1)
+  const patch = patchBodies[0] as { number: number; body: { title: string; body: string } }
+  assert.equal(patch.body.title, prInput.title)
+  assert.equal(patch.body.body, prInput.body)
+  assert.ok(!githubCalls.includes("pr-create"), "must not create a duplicate PR")
+})
+
+it("does not patch PR metadata on an ordinary agent retry without update_description", async () => {
+  const { sessions, run, pushBodies, patchBodies, githubCalls, runnerServer } = await setup({ existingPrBase: "main" })
+  after(() => runnerServer.close())
+
+  const result = await sessions.openPullRequestFromRun(run, { ...prInput })
+
+  assert.equal(result.url, "https://github.com/Example/project/pull/99")
+  assert.equal(pushBodies.length, 1, "branch must still be pushed on retry")
+  assert.equal(patchBodies.length, 0, "must not PATCH PR metadata without explicit opt-in")
+  assert.ok(!githubCalls.includes("pr-create"), "must not create a duplicate PR")
 })
