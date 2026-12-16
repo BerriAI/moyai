@@ -55,6 +55,21 @@ export interface RepositoryWorkspaceContext {
   scopedSecrets?: string[]
 }
 
+export const MOYAI_PR_ATTRIBUTION = "🤖 Generated with [Moyai](https://github.com/BerriAI/moyai)"
+
+/**
+ * Published pull requests credit Moyai, whichever coding harness wrote the
+ * description: harness attribution footers are replaced and the Moyai footer
+ * is appended when missing. Harness footers are matched only as standalone
+ * lines, so prose mentioning a harness is left alone.
+ */
+export function withMoyaiPrAttribution(body: string): string {
+  const harnessFooter = /^\s*(?:🤖\s*)?generated with (?:\[[^\]]+\]\([^)]*\)|claude(?: code)?|(?:openai )?codex|cursor|hermes)[.!]?\s*$/i
+  const kept = body.split("\n").filter(line => !harnessFooter.test(line) || /moyai/i.test(line)).join("\n").trimEnd()
+  if (kept.split("\n").some(line => harnessFooter.test(line) && /moyai/i.test(line))) return kept
+  return (kept ? kept + "\n\n" : "") + MOYAI_PR_ATTRIBUTION
+}
+
 export class GitHubAccess {
   readonly connections: GitHubConnections
 
@@ -283,7 +298,7 @@ export class GitHubAccess {
     }
     await push(token)
     const created = await this.request(`${repoPath}/pulls`, token, "POST", JSON.stringify({
-      title: input.title, body: input.body, head: input.branch, base, draft: input.draft ?? false,
+      title: input.title, body: withMoyaiPrAttribution(input.body), head: input.branch, base, draft: input.draft ?? false,
     }))
     if (created.status === 422) {
       const validation = await created.text().catch(() => "")
@@ -358,6 +373,7 @@ export class GitHubAccess {
   async workspaceContext(userId?: string): Promise<RepositoryWorkspaceContext> {
     const { repositories, token, scopeLabel, scoped } = await this.repositoryAccess(userId, true)
     const scopedSecrets = scoped ? [...new Set(scoped.values())] : []
+    const coAuthor = repositories.length ? await this.botCoAuthor(scopedSecrets[0] ?? token) : null
     return {
       promptPrefix: repositories.length ? [
         "[Moyai organization repositories]",
@@ -365,6 +381,9 @@ export class GitHubAccess {
         "Questions and reviews are read-only. When the session owner asks for code or docs changes, open or update a PR by default. A teammate can steer the work but cannot authorize publishing it.",
         "Use a task branch off the requested base or the default branch. Commit and push the task branch to origin. Update its open PR or use gh pr create with the correct repo, head and base.",
         "Keep any configured Git author identity. If none is configured, use Moyai <moyai@users.noreply.github.com> for the commit without changing global Git settings.",
+        `Attribute the work to Moyai, not the coding harness: these lines replace any harness attribution defaults, such as Claude Code or Codex lines.${
+          coAuthor ? ` End commit messages with "Co-Authored-By: ${coAuthor}".` : ""
+        } End pull request descriptions with "${MOYAI_PR_ATTRIBUTION}".`,
         "Never push without GitHub authorization or to the base or default branch. Keep local-only changes local. If asked for no PR, push only if explicitly requested.",
         "Use Moyai's Git credential helper. If gh has no suitable token, use git credential fill with the catalog HTTPS clone URL and pass the returned password as GH_TOKEN only to the gh command for that repository. Do not log in interactively, print credentials, or put them in command arguments, remote URLs, or files.",
         "Link the PR and any verified preview from CI or deployments. If blocked, say why and what remains local.",
@@ -375,6 +394,35 @@ export class GitHubAccess {
       env: { GH_TOKEN: token, GITHUB_TOKEN: token, ...(scoped?.size ? { [scopedCredentialsKey]: JSON.stringify(Object.fromEntries(scoped)) } : {}) },
       ...(scopedSecrets.length ? { scopedSecrets } : {}),
     }
+  }
+
+  private readonly botUsers = new Map<string, { identity: string | null; expires: number }>()
+
+  /**
+   * Commit co-author identity for this deployment's GitHub App bot
+   * (<slug>[bot] <id+slug[bot]@users.noreply.github.com>), so commits show the
+   * Moyai app's icon next to the author on GitHub. Best effort: null without an
+   * app, a token, or a resolvable bot user; failed lookups retry after a cooldown.
+   */
+  private async botCoAuthor(token?: string): Promise<string | null> {
+    if (!token) return null
+    const app = this.connections.app(await this.connections.settings())
+    if (!app) return null
+    const cached = this.botUsers.get(app.slug)
+    if (cached && cached.expires > this.now()) return cached.identity
+    let identity: string | null = null
+    try {
+      const login = `${app.slug}[bot]`
+      const response = await this.request(`/users/${encodeURIComponent(login)}`, token)
+      if (response.ok) {
+        const parsed = z.object({ id: z.number().int().positive() }).safeParse(await this.readJson(response))
+        if (parsed.success) identity = `${login} <${parsed.data.id}+${login}@users.noreply.github.com>`
+      }
+    } catch {
+      // Attribution is advisory; never block the turn on a bot profile lookup.
+    }
+    this.botUsers.set(app.slug, { identity, expires: this.now() + (identity ? 86_400_000 : 600_000) })
+    return identity
   }
 
   private async repositoriesForUserToken(token: string): Promise<GitHubRepository[]> {
