@@ -35,9 +35,9 @@ async function fixture(t: TestContext, env: NodeJS.ProcessEnv) {
     return new Response(JSON.stringify({ type: "complete", text: "done" }) + "\n")
   })
   const sessions = new SessionOrchestrator(config, store, sandboxes, createCheckpointStorage(config), new LiteLLMGateway(config))
-  async function addBot(id: string) {
+  async function addBot(id: string, ownerId = "owner") {
     const now = new Date().toISOString()
-    await store.upsertBot(BotSchema.parse({ id, name: id, ownerId: "owner", createdAt: now, updatedAt: now }))
+    await store.upsertBot(BotSchema.parse({ id, name: id, ownerId, createdAt: now, updatedAt: now }))
   }
   // A bot turn follows the server-resolved bot path: the session is a persisted
   // bot chat and the orchestrator loads the enabled bot from the store itself.
@@ -62,9 +62,10 @@ test("forwards test services only to configured QA bot turns on opted-in bluepri
     MOYAI_SANDBOX_TEST_DATABASE_URL: testDatabaseUrl,
     MOYAI_SANDBOX_TEST_TEMPORAL_ADDRESS: testTemporalAddress,
     MOYAI_SANDBOX_TEST_SERVICES_BLUEPRINTS: "fast-sandbox-kvm",
-    MOYAI_SANDBOX_TEST_SERVICES_BOTS: "bot-qa",
+    MOYAI_SANDBOX_TEST_SERVICES_BOTS: "bot-qa, bot-qa-2",
   })
   await addBot("bot-qa")
+  await addBot("bot-qa-2")
   await addBot("bot-other")
 
   const optedIn = await turnEnv("fast-sandbox-kvm", "bot-qa")
@@ -84,8 +85,14 @@ test("forwards test services only to configured QA bot turns on opted-in bluepri
   assert.equal(unlistedBot.MOYAI_TEST_DATABASE_URL, undefined)
   assert.equal(unlistedBot.MOYAI_TEST_TEMPORAL_ADDRESS, undefined)
 
-  // The QA bot on a blueprint that did not opt in receives nothing.
-  const otherBlueprint = await turnEnv("portable-default", "bot-qa", "owner-2")
+  // Another authenticated user chatting with or delegating to the same QA bot
+  // is not its owner and receives nothing, even on the opted-in blueprint.
+  const nonOwner = await turnEnv("fast-sandbox-kvm", "bot-qa", "intruder")
+  assert.equal(nonOwner.MOYAI_TEST_DATABASE_URL, undefined)
+  assert.equal(nonOwner.MOYAI_TEST_TEMPORAL_ADDRESS, undefined)
+
+  // A listed QA bot on a blueprint that did not opt in receives nothing.
+  const otherBlueprint = await turnEnv("portable-default", "bot-qa-2")
   assert.equal(otherBlueprint.MOYAI_TEST_DATABASE_URL, undefined)
   assert.equal(otherBlueprint.MOYAI_TEST_TEMPORAL_ADDRESS, undefined)
 
