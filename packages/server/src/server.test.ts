@@ -2191,11 +2191,12 @@ describe("@moyai/server end-to-end lifecycle", () => {
   })
 
   it("keeps reaping other deleted sandboxes when publishing a release fails", async t => {
+    const released: string[] = []
     const provider: SandboxProvider = {
       connect: async () => { throw new SandboxApiException({ statusCode: 404 }) },
       allocate: async () => assert.fail("unexpected allocation"),
       checkActivity: async () => assert.fail("unexpected activity probe"),
-      release: async () => assert.fail("unexpected release"),
+      release: async sandboxId => { released.push(sandboxId) },
       status: () => assert.fail("unexpected pool status"),
       close: async () => {},
     }
@@ -2218,6 +2219,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
     for (const session of sessions) assert.equal((await server.store.getSession(session.id))?.sandboxId, null)
     assert.equal((await server.store.listEvents(sessions[1].id)).at(-1)?.kind, "sandbox_released")
     assert.match(String(warn.mock.calls[0]?.arguments[0]), /Could not publish sandbox release/)
+    assert.deepEqual(released.sort(), ["deleted-1", "deleted-2"])
   })
 
   it("preserves a replacement binding during deleted-sandbox cleanup without Temporal", { skip: !databaseUrl, timeout: 5000 }, async t => {
