@@ -35,7 +35,6 @@ function straightToSso(options: AuthOptions) {
 }
 
 const SIGNIN_MESSAGES: Record<string, string> = {
-  signed_out: "You’re signed out.",
   cancelled: "Sign-in cancelled.",
   failed: "Sign-in failed. Please try again.",
   disabled: "Your Moyai account is disabled. Ask an admin to restore access.",
@@ -145,12 +144,13 @@ export function GatewaySignIn({ children }: { children: (account: GatewayAccount
   </div></main>
 
   const sso = options?.ssoSignIn
+  const signedOut = new URLSearchParams(location.search).get("signin") === "signed_out"
   const password = options?.passwordSignIn && (!sso || options.mode !== "accounts" || new URLSearchParams(location.search).has("local"))
   return <main className="center"><div className="login">
     <MoyaiBrand />
     <div className="login-heading">
       <h1>Sign in to Moyai</h1>
-      <p className="muted">{options?.mode === "litellm"
+      <p className="muted">{signedOut ? "You’re signed out." : options?.mode === "litellm"
         ? "Use your team’s models and tools through LiteLLM Gateway."
         : sso ? "Continue with your organization’s identity provider." : "Sign in with your Moyai account."}</p>
     </div>
