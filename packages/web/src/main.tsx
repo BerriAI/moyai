@@ -19,12 +19,18 @@ import {
   BotsPanel,
   IntegrationsPanel,
 } from "./components/Panels"
-import { ApiError, api, subscribeSessionEvents, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
-import { applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, openCreatedSession, openSessionTranscript, SessionTranscriptCache } from "./sessionTranscript"
+import { ApiError, api, subscribeSessionEvents, subscribeSessions, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
+import {
+  applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, isTerminalRunEvent,
+  openCreatedSession, openSessionTranscript, recordInterruptedRun, SessionTranscriptCache, sessionStatusSettled,
+  settleFinishedRun, settleSessionSnapshot, settleSessionStatus, type FinishedRunSettlement,
+} from "./sessionTranscript"
 import { buildSessionUrl, parseSessionId } from "./sessionRoute"
 import { draftSessionOptions, modelForHarness, selectDraftDefaults, selectDraftHarness, sortModels } from "./modelSelection"
 import { runStartupFetches } from "./startup"
 import { refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
+import { ErrorBoundary } from "./components/ErrorBoundary"
+import { installChunkReloadHandlers, isChunkLoadError, reloadOnceOnChunkError, type ChunkReloadDeps } from "./chunkReload"
 
 const Settings = React.lazy(() => import("./components/Settings"))
 const emptyTimeline = createSessionTimeline().snapshot()
@@ -99,6 +105,8 @@ function App({ account, onAccountChange }: {
   }, [pendingSkill, activeSession, activeSessionId, navigateSession])
   const [timeline, setTimeline] = React.useState(emptyTimeline)
   const [runs, setRuns] = React.useState<Run[]>([])
+  const runsRef = React.useRef(runs)
+  runsRef.current = runs
   const [approvals, setApprovals] = React.useState<Approval[]>([])
   const [streamState, setStreamState] = React.useState<StreamState>("open")
   const transcriptRef = React.useRef<ReturnType<typeof openSessionTranscript> | null>(null)
@@ -159,11 +167,17 @@ function App({ account, onAccountChange }: {
   const sessionRefreshRef = React.useRef(0)
   const appliedSessionRevision = React.useRef(0)
   const initializedSessionSelection = React.useRef<string | null>(null)
-  const applySessionState = React.useCallback((detail: { session: Session; runs: Run[]; approvals: Approval[] }) => {
+  // Runs the stream reported finished, kept until a later-issued refresh
+  // acknowledges them or the session view resets. Every snapshot funnels
+  // through here so no fetch path can apply one unsettled.
+  const settledRuns = React.useRef(new Map<string, FinishedRunSettlement>())
+  const applySessionState = React.useCallback((fresh: { session: Session; runs: Run[]; approvals: Approval[] }, revision = 0) => {
+    const detail = settleSessionSnapshot(fresh, settledRuns.current, revision)
     setActiveSession(detail.session)
     initializeSessionChoice(initializedSessionSelection, detail.session, setSessionChoice)
     setRuns(detail.runs)
     setApprovals(detail.approvals.filter(a => !decidedApprovals.current.has(a.id)))
+    return detail
   }, [])
 
   React.useEffect(() => {
@@ -199,9 +213,22 @@ function App({ account, onAccountChange }: {
   const openSlackSettings = account?.role === "admin" ? () => openSettings("slack") : undefined
   const openGitHubSettings = () => openSettings("github")
 
+  const lastAppliedSessionsGeneration = React.useRef(0)
+  const onSessionsAppliedRef = React.useRef<(() => void) | null>(null)
+
   const refreshSessions = React.useCallback(
     (accept: () => boolean = () => true) =>
-      refreshRecentSessions(() => api.listSessions(), recentSessionsGeneration, accept, setSessions, setRecentSessionsError),
+      refreshRecentSessions(
+        () => api.listSessions(),
+        recentSessionsGeneration,
+        accept,
+        (nextSessions) => {
+          lastAppliedSessionsGeneration.current = recentSessionsGeneration.current
+          setSessions(nextSessions)
+          onSessionsAppliedRef.current?.()
+        },
+        setRecentSessionsError,
+      ),
     [],
   )
 
@@ -240,12 +267,56 @@ function App({ account, onAccountChange }: {
       },
       () => {},
     )
-    return () => { cancelled = true }
+    let retryTimer: number | undefined
+    let retryDelayMs = 1_000
+    const clearRetry = () => {
+      if (retryTimer !== undefined) {
+        window.clearTimeout(retryTimer)
+        retryTimer = undefined
+      }
+    }
+    onSessionsAppliedRef.current = () => {
+      clearRetry()
+      retryDelayMs = 1_000
+    }
+    const scheduleRetry = (requiredGeneration: number) => {
+      if (cancelled || lastAppliedSessionsGeneration.current >= requiredGeneration) return
+      clearRetry()
+      const delay = retryDelayMs
+      retryDelayMs = Math.min(retryDelayMs * 2, 10_000)
+      retryTimer = window.setTimeout(syncSessionsFromStream, delay)
+    }
+    const syncSessionsFromStream = () => {
+      if (cancelled) return
+      clearRetry()
+      const requiredGeneration = recentSessionsGeneration.current + 1
+      void refreshSessions(() => !cancelled).then(
+        () => {
+          if (lastAppliedSessionsGeneration.current < requiredGeneration) {
+            scheduleRetry(requiredGeneration)
+          }
+        },
+        (error) => {
+          if (error instanceof ApiError && (error.status === 401 || error.status === 403)) return
+          scheduleRetry(requiredGeneration)
+        },
+      )
+    }
+    const unsubscribeSessions = typeof EventSource === "undefined"
+      ? undefined
+      : subscribeSessions(syncSessionsFromStream)
+    return () => {
+      cancelled = true
+      onSessionsAppliedRef.current = null
+      clearRetry()
+      unsubscribeSessions?.()
+    }
   }, [refreshSessions, accountId, gatewayRevision])
 
   React.useEffect(() => {
     appliedSessionRevision.current = ++sessionRefreshRef.current
     decidedApprovals.current.clear()
+    settledRuns.current.clear()
     transcriptRef.current = null
     setSessionLoadError("")
     if (!activeSessionId) {
@@ -285,11 +356,15 @@ function App({ account, onAccountChange }: {
         await api.getSession(activeSessionId, true).then((fresh) => {
           if (cancelled) return
           applySessionRevision(revision, appliedSessionRevision, () => {
-            applySessionState(fresh)
+            const detail = applySessionState(fresh, revision)
+            // An omitted run is finished, but a session row read before the
+            // finish can still pair it with a stale live status; keep retrying
+            // until the snapshot also explains the session's status.
             if (
               expectFinishedRunId &&
               revision > expectFinishedRevision &&
-              !fresh.runs.some(r => r.id === expectFinishedRunId && !r.finishedAt)
+              !detail.runs.some(r => r.id === expectFinishedRunId && !r.finishedAt) &&
+              sessionStatusSettled(detail.session, detail.runs)
             ) {
               expectFinishedRunId = null
               terminalRetriesLeft = 0
@@ -346,16 +421,19 @@ function App({ account, onAccountChange }: {
           evt.kind === "approval_request" ||
           evt.kind === "error"
         ) {
-          const isTerminal =
-            evt.kind === "assistant_message" ||
-            evt.kind === "error" ||
-            (evt.kind === "status" && (evt.payload.status === "idle" || evt.payload.status === "error" || evt.payload.status === "interrupted"))
-          if (isTerminal && evt.runId) {
+          if (isTerminalRunEvent(evt) && evt.runId) {
             expectFinishedRunId = evt.runId
             expectFinishedRevision = sessionRefreshRef.current
             terminalRetriesLeft = 2
             clearTimeout(terminalRetryTimer)
             terminalRetryTimer = undefined
+            const settlement = recordInterruptedRun(settledRuns.current, evt, sessionRefreshRef.current)
+            if (settlement) {
+              setRuns(current => settleFinishedRun(current, settlement))
+              setActiveSession(current => current?.id === evt.sessionId
+                ? settleSessionStatus(current, runsRef.current, settlement)
+                : current)
+            }
           }
           void syncSession()
         }
@@ -431,7 +509,7 @@ function App({ account, onAccountChange }: {
             if (revision === sessionRefreshRef.current) setSessionError("Couldn’t refresh this session.")
             return
           }
-          applySessionRevision(revision, appliedSessionRevision, () => applySessionState(fresh))
+          applySessionRevision(revision, appliedSessionRevision, () => applySessionState(fresh, revision))
         },
       )
     }
@@ -521,7 +599,7 @@ function App({ account, onAccountChange }: {
                 const revision = ++sessionRefreshRef.current
                 const fresh = await api.getSession(sessionId, true).catch(() => null)
                 if (fresh && activeSessionIdRef.current === sessionId) {
-                  applySessionRevision(revision, appliedSessionRevision, () => applySessionState(fresh))
+                  applySessionRevision(revision, appliedSessionRevision, () => applySessionState(fresh, revision))
                 }
               }
               if (!res.ok) {
@@ -612,4 +690,19 @@ function Root({ initialSlackToken }: { initialSlackToken: string | null }) {
     : <App account={account} onAccountChange={update} />}</GatewaySignIn>
 }
 
-createRoot(document.getElementById("root")!).render(<Root initialSlackToken={readSlackProfileLink()} />)
+const chunkReloadDeps: ChunkReloadDeps = {
+  storage: {
+    getItem: key => window.sessionStorage.getItem(key),
+    setItem: (key, value) => window.sessionStorage.setItem(key, value),
+  },
+  reload: () => window.location.reload(),
+  now: Date.now,
+  href: () => window.location.href,
+}
+installChunkReloadHandlers(window, chunkReloadDeps)
+
+createRoot(document.getElementById("root")!).render(
+  <ErrorBoundary onError={(error) => { if (isChunkLoadError(error)) reloadOnceOnChunkError(chunkReloadDeps) }}>
+    <Root initialSlackToken={readSlackProfileLink()} />
+  </ErrorBoundary>,
+)

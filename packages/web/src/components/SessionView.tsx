@@ -202,7 +202,7 @@ export function SessionView({
             options={harnesses.map(h => ({ value: h.id, label: h.name }))}
             onChange={id => session ? void perform(() => onSwitchHarness(id)) : onChangeHarness(id)} />}
           <SearchSelect compact label="Model" value={selectedModel} disabled={blocked}
-            options={models.map(m => ({ value: m.id, label: m.id }))} onChange={onChangeModel} />
+            options={models.map(m => ({ value: m.id, label: m.isAutoRouter ? `${m.id} (auto router)` : m.id }))} onChange={onChangeModel} />
         </div>}
         {controls.stop.visible &&
           <button type="button" className="composer-stop" aria-label="Stop task" title="Stop task" disabled={controls.stop.disabled}
