@@ -244,11 +244,16 @@ describe("Sandbox Git identity", () => {
         "image-wide Git settings still apply beneath the granted identity")
       execFileSync("git", ["config", "user.name", "Explicit Override"], { cwd: repo, env })
       execFileSync("git", ["config", "user.email", "explicit@example.test"], { cwd: repo, env })
-      assert.equal(commit(repo, env, "override"), "Explicit Override <explicit@example.test>|Explicit Override <explicit@example.test>",
-        "an explicit repository identity wins over the granted default")
+      execFileSync("git", ["config", "author.name", "Repository Author"], { cwd: repo, env })
+      execFileSync("git", ["config", "committer.email", "repository-committer@example.test"], { cwd: repo, env })
+      assert.equal(commit(repo, env, "grant over repository"), `${grantedIdent}|${grantedIdent}`)
       assert.equal(await readFile(join(home, ".gitconfig"), "utf8"), imageConfig, "the grant never mutates global configuration")
       lease.end()
       lease.begin({ GITHUB_TOKEN: token })
+      assert.equal(commit(repo, env, "repository without grant"),
+        "Repository Author <explicit@example.test>|Explicit Override <repository-committer@example.test>")
+      execFileSync("git", ["config", "--unset", "author.name"], { cwd: repo, env })
+      execFileSync("git", ["config", "--unset", "committer.email"], { cwd: repo, env })
       execFileSync("git", ["config", "--unset", "user.name"], { cwd: repo, env })
       execFileSync("git", ["config", "--unset", "user.email"], { cwd: repo, env })
       assert.equal(commit(repo, env, "image"), "Image Default <image@example.test>|Image Default <image@example.test>",
@@ -301,10 +306,10 @@ describe("Sandbox Git identity", () => {
       lease.begin(turnEnv)
       assert.equal(execFileSync("git", ["config", "--get", "core.editor"], { cwd: repo, env, encoding: "utf8" }).trim(),
         "session-editor", "a setting saved during one turn is still saved in the next turn")
-      const saved = `${identity.name} <saved@example.test>`
-      assert.equal(commit(repo, env, "saved"), `${saved}|${saved}`,
-        "an identity saved explicitly during the session overrides the granted default")
+      assert.equal(commit(repo, env, "grant over session settings"), `${grantedIdent}|${grantedIdent}`)
       lease.end()
+      const saved = "Image Default <saved@example.test>"
+      assert.equal(commit(repo, env, "saved without grant"), `${saved}|${saved}`)
       assert.equal(execFileSync("git", ["config", "--get", "core.editor"], { cwd: repo, env, encoding: "utf8" }).trim(),
         "session-editor", "ending a turn removes only the granted identity, not saved settings")
       assert.equal(await readFile(join(home, ".gitconfig"), "utf8"), imageConfig,
@@ -415,6 +420,7 @@ describe("Sandbox Git identity", () => {
         const env = withGitHubCredentials({ ...base, ...turnEnv }, turnEnv, files)
         assert.equal(env.MOYAI_GIT_COMMITTER, undefined)
         repo = await initRepo(env)
+        execFileSync("git", ["config", "author.email", "repository-author@example.test"], { cwd: repo, env })
         assert.equal(commit(repo, env, "granted"), `${grantedIdent}|${grantedIdent}`)
       })
       await assert.rejects(access(gitConfigFile!), { code: "ENOENT" })
@@ -434,6 +440,7 @@ describe("Sandbox Git identity", () => {
         const env = withGitHubCredentials({ ...base, ...turnEnv }, turnEnv, files)
         repo = await initRepo(env)
         execFileSync("git", ["config", "--global", "core.editor", "turn-editor"], { cwd: repo, env })
+        execFileSync("git", ["config", "--global", "committer.name", "Saved Committer"], { cwd: repo, env })
         assert.equal(commit(repo, env, "granted"), `${grantedIdent}|${grantedIdent}`)
       }, home)
       await withGitHubCredentialFile(turnEnv, async files => {
@@ -442,6 +449,12 @@ describe("Sandbox Git identity", () => {
           "turn-editor", "a setting saved in one turn-scoped turn is still saved in the next turn")
         assert.equal(commit(repo!, env, "next"), `${grantedIdent}|${grantedIdent}`,
           "the granted identity still applies in the next turn")
+      }, home)
+      const credentialOnly = { GITHUB_TOKEN: token }
+      await withGitHubCredentialFile(credentialOnly, async files => {
+        const env = withGitHubCredentials(base, credentialOnly, files)
+        assert.equal(commit(repo!, env, "without grant"),
+          "Image Default <image@example.test>|Saved Committer <image@example.test>")
       }, home)
       assert.equal(await readFile(join(home, ".gitconfig"), "utf8"), imageConfig,
         "settings saved in the session never mutate the inherited global file")

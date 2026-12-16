@@ -420,7 +420,7 @@ export class GitHubAccess {
         "Link the PR and any verified preview from CI or deployments. If blocked, say why and what remains local.",
         "[/Moyai organization repositories]",
       ].map(line => identity && line.startsWith("Keep any configured Git author identity.")
-        ? `Use the granted Git author and committer identity, ${identity.name} <${identity.email}>, for commits. If repository or session settings override it, use per-command overrides for the commit; do not set a competing identity or change persistent Git settings.`
+        ? `Use the granted Git author and committer identity, ${identity.name} <${identity.email}>, for commits. It takes precedence over saved Git identity settings for this turn; do not set a competing identity or change persistent Git settings.`
         : line).join("\n") : "",
       // Overwrite a restored catalog even after access is removed, without persisting credentials.
       workspaceFiles: { ".moyai/repositories.json": JSON.stringify({ organization: scopeLabel, repositories }, null, 2) + "\n" },
