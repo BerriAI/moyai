@@ -1,5 +1,7 @@
 import { SecretBox } from "./workspace/messages.js"
 import { WebClient } from "@slack/web-api"
+import Fastify from "fastify"
+import { MemoryStore } from "./db/store.js"
 import { describe, it, type TestContext } from "node:test"
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
@@ -13,8 +15,6 @@ import pg from "pg"
 import { createRunnerApp } from "@moyai/runner"
 import type { RunnerTurnRequest } from "@moyai/shared"
 import { Sandbox, SandboxApiException } from "@alibaba-group/opensandbox"
-import Fastify from "fastify"
-import * as stores from "./db/store.js"
 import { loadConfig } from "./config.js"
 import { PostgresStore } from "./db/store.js"
 import { LiteLLMGateway } from "./gateway/litellm.js"
@@ -2282,7 +2282,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
       MOYAI_CHECKPOINT_STORAGE: "local",
       MOYAI_TEMPORAL_ENABLED: "false",
     })
-    const store = new stores.MemoryStore()
+    const store = new MemoryStore()
     await store.init()
     const orchestrator = new SessionOrchestrator(config, store, {} as never, {} as never, {} as never)
     let revoked = false
