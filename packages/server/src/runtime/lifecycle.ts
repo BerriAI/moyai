@@ -1,6 +1,7 @@
 import { createHmac, randomBytes, randomUUID } from "node:crypto"
 import { EventEmitter } from "node:events"
 import { SpanKind, SpanStatusCode } from "@opentelemetry/api"
+import { SandboxApiException } from "@alibaba-group/opensandbox"
 import {
   DEFAULT_BLUEPRINTS,
   DEFAULT_HARNESSES,
@@ -1254,6 +1255,22 @@ export class SessionOrchestrator {
     }
   }
 
+  private async forgetDeletedSandbox(session: Session): Promise<boolean> {
+    const clear = async (store: Store, current: Session) => {
+      if (!["idle", "failed"].includes(current.status) || current.writerEpoch !== session.writerEpoch ||
+          current.sandboxId !== session.sandboxId) return false
+      await store.updateSession(current.id, {
+        sandboxId: null,
+        sandboxEndpoint: null,
+        status: current.latestCheckpointKey ? "paused" : "failed",
+      })
+      return true
+    }
+    if (this.store instanceof PostgresStore) return this.store.withSession(session.id, clear)
+    const current = await this.store.getSession(session.id)
+    return current ? clear(this.store, current) : false
+  }
+
   async reapIdleSessions(): Promise<number> {
     const sessions = await this.store.listSessions()
     const now = Date.now()
@@ -1267,7 +1284,14 @@ export class SessionOrchestrator {
       try {
         await this.checkpointAndRelease(s.id)
         released += 1
-      } catch {
+      } catch (error) {
+        if (error instanceof SandboxApiException && error.statusCode === 404 &&
+            error.error.code !== "KUBERNETES::POD_IP_NOT_AVAILABLE") {
+          if (await this.forgetDeletedSandbox(s).catch(() => false)) {
+            await this.emitEvent(s.id, null, "sandbox_released", { sandboxId: s.sandboxId })
+          }
+          continue
+        }
         if (blueprint) await this.sandboxes.renew?.(s.sandboxId, leaseSeconds(blueprint)).catch(() => {})
       }
     }
