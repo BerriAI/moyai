@@ -1,5 +1,6 @@
 import { SpanKind } from "@opentelemetry/api"
 import type { AttributionHeaders, GatewayMcpServer, SkillRef } from "@moyai/shared"
+import { AccountError } from "../auth/accounts.js"
 import { SignInRequired, type DelegatedGatewayLogin } from "./login.js"
 import { SkillsHub } from "./skills.js"
 import { stripTrailingSlashes } from "./url.js"
@@ -118,7 +119,7 @@ export class LiteLLMGateway {
           }
           return models.length > 0 ? models : this.fallbackModels()
         } catch (error) {
-          if (error instanceof SignInRequired) throw error
+          if (error instanceof SignInRequired || (error instanceof AccountError && error.statusCode === 403)) throw error
           if (this.login) throw Object.assign(new Error("Could not load your LiteLLM models."), { statusCode: 502 })
           return this.fallbackModels()
         }
