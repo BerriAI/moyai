@@ -1014,7 +1014,15 @@ for (const origin of ["channel", "dm"] as const) {
   test(`plain text is the only reply path in a native Slack ${origin}`, async t => {
     const { start, call, controls, sends, complete, workspace, notices } = await fixture(t, undefined, origin)
     controls.stream = [{ type: "complete", text: "Done." }]
-    await start()
+    const turn = await start()
+    assert.match(turn.prompt, /1 or 2 short, plain sentences/)
+    assert.match(turn.prompt, /answer, result, or blocker/)
+    assert.match(turn.prompt, /most useful link/)
+    assert.match(turn.prompt, /recap of tests or counts/)
+    assert.match(turn.prompt, /restating the request/)
+    assert.match(turn.prompt, /narration after the opening acknowledgement/)
+    assert.match(turn.prompt, /caveat that changes what the reader should do/)
+    assert.match(turn.prompt, /one short line, before the first tool call/)
     for (const target of [{}, { channel: "C1" }, { channel: "D1" }, { channel: "C5" }, { threadTs: "1700.123" }]) {
       assert.ok((await call(1, "send_message", { ...target, text: "Done." })).isError)
     }
