@@ -11,6 +11,7 @@ import type { SettingsSection } from "./components/Settings"
 import { MoyaiBrand, SidebarToggle } from "./brand"
 import { SkillsPanel } from "./components/Skills"
 import { SessionView } from "./components/SessionView"
+import { latestCompletedTurn } from "./components/sessionGitState"
 import { createSessionTimeline } from "./components/sessionTimeline"
 import {
   AutomationsPanel,
@@ -362,6 +363,7 @@ function App({ account, onAccountChange, initialDraft }: {
             session={activeSession}
             sessions={sessions}
             timeline={timeline}
+            completedTurn={latestCompletedTurn(runs)}
             approvals={approvals}
             harnesses={harnesses}
             models={models}

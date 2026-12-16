@@ -7,7 +7,7 @@ import { ErrorNotice, errorMessage, Field, ManagementDialog } from "./Management
 import { SearchSelect } from "./SearchSelect"
 import { matchesPullRequest, pullRequestAction, updateGitStatus, upstreamSummary, type OpenedPullRequest } from "./sessionGitState"
 
-export function SessionGit({ session, busy }: { session: Session; busy: boolean }) {
+export function SessionGit({ session, completedTurn, busy }: { session: Session; completedTurn?: string; busy: boolean }) {
   const { id, sandboxId, status, writerEpoch } = session
   const ready = Boolean(sandboxId) && (status === "idle" || status === "failed")
   const [{ repositories, truncated, failed }, setGitStatus] = React.useReducer(updateGitStatus,
@@ -32,7 +32,7 @@ export function SessionGit({ session, busy }: { session: Session; busy: boolean 
       if (!controller.signal.aborted) setGitStatus(null)
     })
     return () => controller.abort()
-  }, [id, sandboxId, writerEpoch, ready, refresh])
+  }, [id, sandboxId, writerEpoch, ready, refresh, completedTurn])
 
   const repo = repositories.find(item => item.path === path) ?? repositories[0]
   const matchingPR = opened && repo && matchesPullRequest(repo, opened) ? opened : undefined
