@@ -7,7 +7,7 @@ import { it } from "node:test"
 import { promisify } from "node:util"
 import { SESSION_GIT_TIMEOUTS } from "@moyai/shared"
 import { createRunnerApp } from "./index.js"
-import { parseGitStatus, pushWorkspaceBranch, withIsolatedGitObjects, workspaceRepositories } from "./session-git.js"
+import { parseGitStatus, pushWorkspaceBranch, withIsolatedGitObjects, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
 
 it("reads porcelain branch and worktree status, including detached HEAD", () => {
   assert.deepEqual(parseGitStatus([
@@ -289,4 +289,44 @@ esac
     console.log(JSON.stringify(result))
   `, cwd], { env: { ...process.env, PATH: `${root}:${process.env.PATH}` } })
   assert.deepEqual(JSON.parse(stdout), { statusCode: 503, message: "Couldn't read the file's changes; try again." })
+})
+
+it("reads a patch without using checkout filter configuration", async t => {
+  const cwd = await mkdtemp(join(tmpdir(), "moyai-git-patch-filter-"))
+  t.after(() => rm(cwd, { recursive: true, force: true }))
+  const git = (...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" })
+  git("init", "-b", "main")
+  git("remote", "add", "origin", "https://github.com/example/project.git")
+  await writeFile(join(cwd, "notes.txt"), "committed\n")
+  git("add", "notes.txt")
+  git("-c", "user.name=Moyai Test", "-c", "user.email=test@example.com", "commit", "-m", "Add notes")
+  await writeFile(join(cwd, "notes.txt"), "edited\n")
+  const expected = git("diff", "HEAD", "--", "notes.txt")
+  await writeFile(join(cwd, ".gitattributes"), "notes.txt filter=fixture\n")
+  git("config", "--local", "filter.fixture.required", "true")
+
+  assert.deepEqual(await workspaceFilePatch(cwd, ".", "notes.txt"), expected)
+})
+
+it("reports a transient origin lookup failure as retryable", async t => {
+  const root = await mkdtemp(join(tmpdir(), "moyai-git-originfail-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const cwd = join(root, "checkout")
+  await mkdir(cwd)
+  execFileSync("git", ["init", "-b", "main"], { cwd, stdio: "pipe" })
+  await assert.rejects(workspaceFilePatch(cwd, ".", "notes.txt"), { statusCode: 409 })
+  execFileSync("git", ["remote", "add", "origin", "https://github.com/example/project.git"], { cwd, stdio: "pipe" })
+  await symlink(execFileSync("which", ["git"]).toString().trim(), join(root, "real-git"))
+  await writeFile(join(root, "git"), `#!/bin/sh
+case " $* " in
+  *" config --local --get remote.origin.url "*) exit 128 ;;
+  *) exec "$(dirname "$0")/real-git" "$@" ;;
+esac
+`, { mode: 0o700 })
+  const { stdout } = await promisify(execFile)(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+    const { workspaceFilePatch } = await import(${JSON.stringify(new URL("./session-git.ts", import.meta.url).href)})
+    await workspaceFilePatch(process.argv[1], ".", "notes.txt").catch(error => console.log(error.statusCode))
+  `, cwd], { env: { ...process.env, PATH: `${root}:${process.env.PATH}` } })
+
+  assert.equal(stdout.trim(), "503")
 })
