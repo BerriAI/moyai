@@ -29,6 +29,51 @@ describe("gateway MCP registry", () => {
     assert.deepEqual(paths, ["https://gateway.example/v1/mcp/server", "https://gateway.example/mcp/server"])
   })
 
+  it("extracts safe https logo URLs from mcp_info or top-level fields and ignores unsafe values", async (t) => {
+    t.mock.method(globalThis, "fetch", async () => Response.json([
+      {
+        server_id: "linear",
+        alias: "linear",
+        transport: "http",
+        mcp_info: { logo_url: "https://cdn.simpleicons.org/linear" },
+      },
+      {
+        server_id: "granola",
+        alias: "kb_granola",
+        icon_url: "https://www.granola.ai/favicon/favicon.svg",
+      },
+      {
+        server_id: "unsafe-js",
+        alias: "unsafe_js",
+        mcp_info: { logo_url: "javascript:alert(1)" },
+      },
+      {
+        server_id: "unsafe-http",
+        alias: "unsafe_http",
+        logo_url: "http://internal.example/logo.png",
+      },
+      {
+        server_id: "unsafe-creds",
+        alias: "unsafe_creds",
+        logo_url: ["https://", "u", ":", "p", "@cdn.example/logo.png"].join(""),
+      },
+      {
+        server_id: "relative-logo",
+        alias: "kb_slack",
+        mcp_info: { logo_url: "/ui/assets/logos/slack.svg" },
+      },
+    ]))
+    const servers = await new LiteLLMGateway(config).listMcpServers()
+    assert.deepEqual(servers, [
+      { id: "linear", name: "linear", transport: "http", logoUrl: "https://cdn.simpleicons.org/linear" },
+      { id: "granola", name: "kb_granola", logoUrl: "https://www.granola.ai/favicon/favicon.svg" },
+      { id: "unsafe-js", name: "unsafe_js" },
+      { id: "unsafe-http", name: "unsafe_http" },
+      { id: "unsafe-creds", name: "unsafe_creds" },
+      { id: "relative-logo", name: "kb_slack" },
+    ])
+  })
+
   it("rejects malformed responses instead of showing an empty registry", async (t) => {
     t.mock.method(globalThis, "fetch", async () => Response.json({ data: [null, { message: "unexpected response" }] }))
     await assert.rejects(new LiteLLMGateway(config).listMcpServers(), /MCP registry unavailable/)

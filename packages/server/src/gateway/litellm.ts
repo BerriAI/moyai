@@ -12,6 +12,26 @@ export interface ModelEntry {
   ownedBy?: string
 }
 
+function safeLogoUrl(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined
+  const trimmed = value.trim()
+  if (!trimmed) return undefined
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password) return undefined
+    return parsed.href
+  } catch {
+    return undefined
+  }
+}
+
+function extractLogoUrl(rec: Record<string, unknown>): string | undefined {
+  const mcpInfo = rec.mcp_info && typeof rec.mcp_info === "object" && !Array.isArray(rec.mcp_info)
+    ? (rec.mcp_info as Record<string, unknown>)
+    : undefined
+  return safeLogoUrl(mcpInfo?.logo_url) ?? safeLogoUrl(rec.logo_url) ?? safeLogoUrl(rec.icon_url)
+}
+
 export class LiteLLMGateway {
   readonly skills: SkillsHub
 
@@ -142,12 +162,14 @@ export class LiteLLMGateway {
                 const id = String(rec.server_id ?? rec.id ?? rec.alias ?? rec.server_name ?? "")
                 const name = String(rec.alias ?? rec.server_name ?? rec.name ?? id)
                 if (!id) return null
+                const logoUrl = extractLogoUrl(rec)
                 return {
                   id,
                   name,
                   ...(rec.url ? { url: String(rec.url) } : {}),
                   ...(rec.transport ? { transport: String(rec.transport) } : {}),
                   ...(rec.description ? { description: String(rec.description) } : {}),
+                  ...(logoUrl ? { logoUrl } : {}),
                 } satisfies GatewayMcpServer
               })
               .filter((x): x is GatewayMcpServer => x !== null)

@@ -15,6 +15,10 @@
 .integration-card:hover { border-color: var(--ui-control-border); background: var(--ui-subtle); }
 .integration-card-top { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; width: 100%; margin-bottom: 16px; }
 .integration-icon { display: grid; place-items: center; width: 38px; height: 38px; flex: none; border: 1px solid var(--ui-border); border-radius: 9px; background: var(--ui-secondary); color: var(--ui-primary); }
+.integration-icon-logo { background: rgba(255, 255, 255, 0.94); border-color: rgba(255, 255, 255, 0.14); padding: 6px; }
+.mcp-logo-img { width: 20px; height: 20px; object-fit: contain; display: block; }
+.mcp-logo-badge-compact { display: inline-grid; place-items: center; width: 18px; height: 18px; flex: none; border-radius: 4px; background: rgba(255, 255, 255, 0.94); padding: 2px; }
+.mcp-logo-img-compact { width: 14px; height: 14px; object-fit: contain; display: block; }
 .integration-icon-slack { color: var(--ui-chart-violet); }
 .integration-icon-webhook { color: var(--ui-chart-teal); }
 .integration-status { border: 1px solid var(--ui-border); border-radius: 5px; padding: 2px 6px; color: var(--ui-muted); font-size: 10px; line-height: 1.5; }

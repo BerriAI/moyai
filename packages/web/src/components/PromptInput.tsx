@@ -13,7 +13,8 @@ import { HistoryPlugin } from "@lexical/react/LexicalHistoryPlugin"
 import { LexicalErrorBoundary } from "@lexical/react/LexicalErrorBoundary"
 import { SkillRefSchema, type GatewayMcpServer, type MentionRef, type SkillRef } from "@moyai/shared"
 import { api } from "../v2-api"
-import { ConnectorIcon, type MessageDraft } from "./Mention"
+import { McpServerLogo } from "./McpServerLogo"
+import { type MessageDraft } from "./Mention"
 import { $readDraft, MentionNode } from "./MentionNode"
 import { useSkillCatalog } from "./useSkillCatalog"
 
@@ -174,7 +175,7 @@ function Editor({ value, onChange, onSend, pendingSkill, onInserted, label, plac
           {items?.map((item, i) => (
             <button type="button" role="option" tabIndex={-1} aria-selected={i === index} id={`${id}-${i}`}
               key={item.id} onMouseMove={() => setActive(i)} onClick={() => choose(i)}>
-              {slash ? <BookOpen size={16} aria-hidden /> : <ConnectorIcon name={item.name} />}
+              {slash ? <BookOpen size={16} aria-hidden /> : <McpServerLogo server={item as GatewayMcpServer} size={14} compact />}
               <span><strong>{item.name}</strong>{item.description && <small>{item.description}</small>}</span>
               {i === index && <CornerDownLeft size={14} aria-hidden />}
             </button>

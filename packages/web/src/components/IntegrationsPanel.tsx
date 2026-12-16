@@ -6,6 +6,7 @@ import { api, type TriggerStatus } from "../v2-api"
 import { ErrorNotice, ManagementDialog, PanelHeader, SearchField } from "./ManagementUI"
 import "./integrations.css"
 import { GitHubAccess } from "./GitHubAccess"
+import { McpServerLogo } from "./McpServerLogo"
 import { SlackAccount } from "./SlackAccount"
 
 const MCP_DOCS = "https://docs.litellm.ai/docs/mcp"
@@ -172,7 +173,7 @@ export function IntegrationsPanel({ githubReturn, onGitHubReturnHandled, gateway
           {toolsLoading && mcps.length === 0 ? <div className="integration-empty" role="status"><Loader2 className="integration-spinning" size={20} /><p>Loading gateway servers…</p></div> : visibleServers.length > 0 ? (
             <div className="integration-grid">
               {visibleServers.map((server) => <button type="button" key={server.id} className="integration-card" onClick={() => setSelectedServer(server)}>
-                <div className="integration-card-top"><span className="integration-icon"><Plug size={19} /></span><span className="integration-status">Registered</span></div>
+                <div className="integration-card-top"><McpServerLogo server={server} /><span className="integration-status">Registered</span></div>
                 <h3>{server.name}</h3>
                 <p>{server.description || `Tools managed through ${endpointHost(server.url)}.`}</p>
                 <div className="integration-card-footer"><span>{server.transport ? server.transport.toUpperCase() : "MCP"}</span><span>View details <ArrowUpRight size={13} /></span></div>

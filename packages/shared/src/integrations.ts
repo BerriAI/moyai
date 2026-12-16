@@ -9,6 +9,7 @@ export const GatewayMcpServerSchema = z.object({
   url: z.string().optional(),
   transport: z.string().optional(),
   description: z.string().optional(),
+  logoUrl: z.string().optional(),
 })
 export type GatewayMcpServer = z.infer<typeof GatewayMcpServerSchema>
 
