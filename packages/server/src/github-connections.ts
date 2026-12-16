@@ -101,6 +101,19 @@ export class GitHubConnections {
     return this.decode<AppSettings>(appKey, await this.store.getGatewayGrant(appKey))
   }
 
+  async syncInstallations(previous: AppSettings, installations: Install[]): Promise<void> {
+    const matchesPrevious = (list: Install[]) => list.length === previous.installations.length &&
+      list.every((item, index) => item.id === previous.installations[index]?.id &&
+        item.organization === previous.installations[index]?.organization)
+    if (matchesPrevious(installations)) return
+    await this.store.updateGatewayGrant(appKey, async raw => {
+      const settings = this.decode<AppSettings>(appKey, raw)
+      if (!settings || settings.app.id !== previous.app.id || settings.app.pem !== previous.app.pem ||
+        !matchesPrevious(settings.installations)) return raw
+      return this.box.seal(appKey, { ...settings, installations })
+    })
+  }
+
   async refreshOrganization(appId: string, previous: Install, organization: string): Promise<void> {
     if (previous.organization === organization) return
     await this.store.updateGatewayGrant(appKey, async raw => {
@@ -153,19 +166,19 @@ export class GitHubConnections {
     return state
   }
 
-  async saveApp(user: AuthUser, loadApp: () => Promise<GitHubApp>): Promise<void> {
+  async saveApp(user: AuthUser, loadApp: () => Promise<Pick<AppSettings, "app" | "installations">>): Promise<void> {
     if (user.role !== "admin") throw new GitHubAccessError("Only a Moyai administrator can configure GitHub.", 403)
     if (this.legacyApp || this.legacyClient) {
       throw new GitHubAccessError("GitHub credentials are already configured by this deployment.", 409)
     }
     this.requireSecret()
-    const app = await loadApp()
+    const { app, installations } = await loadApp()
     await this.store.updateGatewayGrant(appKey, async raw => {
       const settings = this.decode<AppSettings>(appKey, raw)
       if (settings && settings.app.id !== app.id) {
         throw new GitHubAccessError("These credentials belong to a different GitHub App.", 409)
       }
-      return this.box.seal(appKey, { ...settings, app, installations: settings?.installations ?? [] } satisfies AppSettings)
+      return this.box.seal(appKey, { ...settings, app, installations } satisfies AppSettings)
     })
   }
 
