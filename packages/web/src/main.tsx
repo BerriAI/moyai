@@ -136,6 +136,7 @@ function App({ account, onAccountChange }: {
   const [recentSessionsError, setRecentSessionsError] = React.useState("")
   const recentSessionsGeneration = React.useRef(0)
   const [modelError, setModelError] = React.useState("")
+  const [modelsLoading, setModelsLoading] = React.useState(true)
   const modelFor = (harness: string) => modelForHarness(models, harness)
   const setSelectedHarness = (harness: string) => {
     if (activeSessionId) setSessionChoice({ harnessId: harness, modelId: modelFor(harness) ?? selectedModel })
@@ -223,6 +224,7 @@ function App({ account, onAccountChange }: {
   React.useEffect(() => {
     let cancelled = false
     setModelError("")
+    setModelsLoading(true)
     const failed = (error: unknown) => {
       if (!cancelled) setModelError(error instanceof Error ? error.message : String(error))
     }
@@ -234,6 +236,7 @@ function App({ account, onAccountChange }: {
       }).catch(failed),
       api.models().then((r) => {
         if (cancelled) return
+        setModelsLoading(false)
         const sorted = sortModels(r.models)
         setModels(sorted)
         if (accountId && !sorted.length) {
@@ -246,6 +249,7 @@ function App({ account, onAccountChange }: {
       refreshSessions(() => !cancelled),
       (error) => {
         if (cancelled) return
+        setModelsLoading(false)
         setModels([])
         failed(error)
       },
@@ -559,6 +563,7 @@ function App({ account, onAccountChange }: {
             approvals={approvals}
             harnesses={harnesses}
             models={models}
+            modelsLoading={modelsLoading}
             selectedHarness={selectedHarness}
             selectedModel={selectedModel}
             queued={runs.some(r => r.sessionId === activeSessionId && (r.status === "queued" || r.status === "running") && !r.finishedAt)}

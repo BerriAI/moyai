@@ -66,6 +66,12 @@ export function selectDraftDefaults(
   }
 }
 
+// The draft composer must hold the first prompt while the model catalog is
+// still loading: submitting earlier would make draftSessionOptions reject it.
+export function draftAwaitingModels(hasSession: boolean, modelsLoading: boolean): boolean {
+  return !hasSession && modelsLoading
+}
+
 export function draftSessionOptions(
   models: readonly { id: string }[], selectedModel: string, draftChoice: Partial<SessionDefaults> | undefined,
   defaults: SessionDefaults | undefined, signedIn: boolean, modelError: string,
