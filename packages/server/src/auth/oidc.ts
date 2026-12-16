@@ -6,8 +6,8 @@ import { z } from "zod"
 import type { AuthUser } from "./auth.js"
 import type { Store } from "../db/store.js"
 import {
-  SESSION_SECONDS, SignInRequired, RenewalUnavailable,
-  type DelegatedGatewayLogin, type LoginRef,
+  SESSION_SECONDS, SignInRequired, RenewalUnavailable, matchesGrant, endBrowserSession,
+  type AccountScope, type DelegatedGatewayLogin, type GrantIdentity, type LoginRef,
 } from "../gateway/login.js"
 import { gatewayRoot, signInEndpoint, stripTrailingSlashes } from "../gateway/url.js"
 
@@ -73,26 +73,21 @@ interface OidcTokenState {
   renewAt: number
 }
 
-interface OidcGrant {
-  user: AuthUser
+interface OidcGrant extends GrantIdentity {
   sub: string
   accessSub?: string | null
   accessIss?: string | null
   accessHasTeamClaim?: boolean
-  revision: string
-  senderRevision?: string
   runRevision?: string
   awaitingSignIn?: boolean
-  expires: number
   tokens: OidcTokenState | null
 }
 
-// A short-lived bearer can expire before the Moyai grant. Keep the grant
-// for same-account sign-in continuity, but deny access until then.
+// Retain the identity binding when the provider needs interactive sign-in.
 function needsSignIn(grant: OidcGrant): boolean {
-  const { expires, tokens } = grant
+  const { tokens } = grant
   const now = Date.now()
-  return grant.awaitingSignIn === true || expires <= now || Boolean(tokens && !tokens.refreshToken && tokens.renewAt <= now)
+  return grant.awaitingSignIn === true || Boolean(tokens && !tokens.refreshToken && tokens.renewAt <= now)
 }
 
 interface VerifiedIdToken {
@@ -594,7 +589,8 @@ export class OidcLogin implements DelegatedGatewayLogin {
     let previous: OidcGrant | null = null
     await this.store.updateGatewayGrant(user.id, async (current) => {
       previous = this.open<OidcGrant>(`oidc-grant:${user.id}`, current)
-      if (previous?.user.subject && previous.user.subject === user.subject && previous.expires > Date.now()) {
+      if (previous?.user.subject && previous.user.subject === user.subject
+          && previous.user.id === user.id && previous.user.teamId === user.teamId) {
         grant.senderRevision = previous.senderRevision ?? previous.revision
         grant.runRevision = previous.runRevision ?? previous.revision
       }
@@ -607,11 +603,10 @@ export class OidcLogin implements DelegatedGatewayLogin {
     return this.seal("session", { userId: user.id, revision } satisfies LoginRef)
   }
 
-  private async grant(userId: string, revision?: string, scope?: "sender"): Promise<OidcGrant> {
+  private async grant(userId: string, revision?: string, scope?: AccountScope | "browser"): Promise<OidcGrant> {
     const purpose = `oidc-grant:${userId}`
     const current = this.open<OidcGrant>(purpose, await this.store.getGatewayGrant(userId))
-    if (!current?.user.subject || needsSignIn(current) ||
-      (revision && (scope === "sender" ? current.senderRevision ?? current.revision : current.revision) !== revision)) {
+    if (!current || !matchesGrant(current, userId, revision, scope) || needsSignIn(current)) {
       throw new SignInRequired("Sign in with your organization identity provider again.")
     }
     if (!current.tokens || current.tokens.renewAt > Date.now()) return current
@@ -619,7 +614,7 @@ export class OidcLogin implements DelegatedGatewayLogin {
     let refreshed: OidcGrant | null = null
     await this.store.updateGatewayGrant(userId, async (encrypted) => {
       const saved = this.open<OidcGrant>(purpose, encrypted)
-      if (!saved || !saved.tokens || saved.revision !== current.revision || saved.expires <= Date.now()) {
+      if (!saved || !saved.tokens || saved.revision !== current.revision || !matchesGrant(saved, userId, revision, scope)) {
         return encrypted
       }
       if (saved.tokens.renewAt > Date.now()) {
@@ -682,23 +677,23 @@ export class OidcLogin implements DelegatedGatewayLogin {
   async identify(cookie?: string): Promise<AuthUser> {
     const ref = this.open<LoginRef>("session", cookie)
     if (!ref) throw new SignInRequired("Sign in with your organization identity provider again.")
-    return (await this.grant(ref.userId, ref.revision)).user
+    return (await this.grant(ref.userId, ref.revision, "browser")).user
   }
 
-  async hasActiveGrant(userId: string, expectedRevision?: string, scope?: "sender"): Promise<boolean> {
+  async hasActiveGrant(userId: string, expectedRevision?: string, scope?: "sender" | "binding"): Promise<boolean> {
     const current = this.open<OidcGrant>(`oidc-grant:${userId}`, await this.store.getGatewayGrant(userId))
-    return Boolean(current?.user.subject && !needsSignIn(current) &&
-      (!expectedRevision || (scope === "sender" ? current.senderRevision ?? current.revision : current.revision) === expectedRevision))
+    return Boolean(current && matchesGrant(current, userId, expectedRevision, scope) &&
+      (scope === "binding" || !needsSignIn(current)))
   }
 
-  async account(userId: string, expectedRevision?: string, scope?: "sender") {
+  async account(userId: string, expectedRevision?: string, scope?: AccountScope) {
     const { user, revision, senderRevision, runRevision } = await this.grant(userId, expectedRevision, scope)
     return { user, revision, runRevision: runRevision ?? revision, ...(scope === "sender" && { senderRevision: senderRevision ?? revision }) }
   }
 
   async resolveRunRevision(userId: string, runRevision: string) {
     const current = this.open<OidcGrant>(`oidc-grant:${userId}`, await this.store.getGatewayGrant(userId))
-    if (!current?.user.subject || current.user.id !== userId || current.expires <= Date.now() ||
+    if (!current?.user.subject || current.user.id !== userId ||
         (current.runRevision ?? current.revision) !== runRevision) {
       throw new SignInRequired("This run’s sign-in is no longer active.")
     }
@@ -748,11 +743,15 @@ export class OidcLogin implements DelegatedGatewayLogin {
         return
       }
     } catch {
-      // Best-effort revocation on logout.
+      // Best-effort revocation of superseded or rejected grants.
     }
   }
 
-  async logout(cookie?: string) {
+  logout(cookie?: string) {
+    return endBrowserSession(this.store, this, "oidc-grant", cookie)
+  }
+
+  async revokeGrant(cookie: string) {
     const ref = this.open<LoginRef>("session", cookie)
     if (!ref) return
     let removed: OidcGrant | null = null
