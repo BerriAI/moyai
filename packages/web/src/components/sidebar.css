@@ -2,9 +2,12 @@
 .sidebar-rail, .sidebar-rail :is(nav, footer), .sidebar-pane { display: flex; flex-direction: column; }
 .sidebar-rail {
   width: 56px; flex-shrink: 0; gap: 17px; padding: 14px 0; align-items: center;
-  overflow-y: auto; scrollbar-width: none; color: var(--ui-muted);
+  color: var(--ui-muted);
 }
 .sidebar-rail :is(nav, footer) { align-items: center; gap: 6px; }
+/* In short windows only the middle nav section scrolls; brand and footer stay in place. */
+.sidebar-rail nav { min-height: 0; overflow-y: auto; scrollbar-width: none; }
+.sidebar-rail nav > * { flex-shrink: 0; }
 .sidebar-rail footer { margin-top: auto; }
 .sidebar-brand-row { display: flex; align-items: center; justify-content: space-between; color: var(--ui-foreground); }
 .rail-button, .account-menu, .sidebar-rail nav .sidebar-toggle, .sidebar-rail .moyai-brand {
@@ -58,7 +61,7 @@
   .mobile-sidebar .sidebar-rail { gap: 8px; }
   .mobile-sidebar .sidebar-brand-row { padding-left: 10px; }
   .mobile-sidebar .sidebar-brand-row .moyai-brand { width: auto; }
-  .mobile-sidebar .sidebar-rail nav { gap: 0; }
+  .mobile-sidebar .sidebar-rail nav { gap: 0; overflow: visible; }
   .mobile-sidebar .sidebar-rail footer { display: grid; grid-template-columns: 1fr auto; gap: 0; margin-bottom: 8px; }
   .mobile-sidebar .sidebar-rail footer .rail-button { grid-column: 1; }
   .mobile-sidebar .account-menu { grid-column: 2; grid-row: 1; }
