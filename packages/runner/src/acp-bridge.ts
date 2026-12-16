@@ -114,6 +114,7 @@ export class ToolActivityOutput {
   private buffer?: Buffer
   private length = 0
   private truncated = false
+  private streamedDelta = false
 
   append(data: string) {
     if (this.truncated || !data) return
@@ -124,10 +125,20 @@ export class ToolActivityOutput {
     this.truncated = data.length > written || Buffer.byteLength(data) > written
   }
 
+  appendDelta(data: string) {
+    this.streamedDelta = true
+    this.append(data)
+  }
+
   appendSnapshot(data: string, final: boolean) {
     const previous = this.buffer?.toString("utf8", 0, this.length) ?? ""
     const completedLines = previous.slice(0, previous.lastIndexOf("\n") + 1)
-    if (final || (previous && data.startsWith(previous)) || (completedLines && data.startsWith(completedLines))) {
+    // A producer that distinguishes the keys (it streamed terminal_output_delta
+    // before) sends terminal_output only as a whole-output replacement, which
+    // may not extend the streamed bytes: claude-agent-acp re-sends a foreground
+    // command's result as a snapshot of the trimmed structured stdout. Only a
+    // producer that uses terminal_output alone may mean it as a chunk.
+    if (final || this.streamedDelta || (previous && data.startsWith(previous)) || (completedLines && data.startsWith(completedLines))) {
       this.length = 0
       this.truncated = false
     }
@@ -345,7 +356,7 @@ export function normalizeToolActivity(
     if (execute) {
       if (command?.trim()) details.command = activityText(command, limits.command)
       if (exitCode !== undefined) details.exitCode = exitCode
-      if (delta) terminal?.append(delta)
+      if (delta) terminal?.appendDelta(delta)
       else if (snapshot) terminal?.appendSnapshot(snapshot, final)
       const bufferedInline = contentChunks.join("") || result
       if (inlineOutput && bufferedInline) inlineOutput.appendSnapshot(bufferedInline, final)
