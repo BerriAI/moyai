@@ -231,6 +231,56 @@ type LiveProcess = {
   handlers?: TurnHandlers
   relay?: AcpRelaySession
   git?: GitHubCredentialLease
+  stderrTail: string
+}
+
+const MAX_STDERR_BYTES = 8 * 1024
+const MAX_ERROR_DETAIL_CHARS = 300
+
+function appendBoundedStderr(current: string, chunk: string): string {
+  const combined = current + chunk
+  if (Buffer.byteLength(combined, "utf8") <= MAX_STDERR_BYTES) return combined
+  return Buffer.from(combined, "utf8").subarray(-MAX_STDERR_BYTES).toString("utf8")
+}
+
+function isNativeSessionNotFound(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false
+  const code = (error as { code?: unknown }).code
+  if (code === -32002) return true
+  const message = error instanceof Error ? error.message : String(error)
+  return /resource not found|session not found/i.test(message)
+}
+
+function extractRpcDetail(error: unknown): string {
+  if (!error || typeof error !== "object") return ""
+  const data = (error as { data?: unknown }).data
+  if (typeof data === "string") return data.trim()
+  if (data && typeof data === "object" && !Array.isArray(data)) {
+    const rec = data as Record<string, unknown>
+    for (const key of ["details", "message", "error"]) {
+      if (typeof rec[key] === "string" && rec[key].trim()) return rec[key].trim()
+    }
+  }
+  return ""
+}
+
+function formatAcpError(
+  error: unknown,
+  modelId: string,
+  gatewayError?: { status: number; message: string },
+): Error {
+  const baseMessage = error instanceof Error ? error.message : String(error)
+  const isGeneric = /^(internal error|unknown error|request failed)$/i.test(baseMessage.trim())
+  if (gatewayError && (isGeneric || !baseMessage.includes(gatewayError.message))) {
+    const detail = gatewayError.message.slice(0, MAX_ERROR_DETAIL_CHARS)
+    return new Error(`Model '${modelId}' request failed (HTTP ${gatewayError.status}): ${detail}`)
+  }
+  const rpcDetail = extractRpcDetail(error)
+  if (rpcDetail && !baseMessage.includes(rpcDetail)) {
+    const trimmed = rpcDetail.replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, MAX_ERROR_DETAIL_CHARS)
+    return new Error(isGeneric ? trimmed : `${baseMessage}: ${trimmed}`)
+  }
+  return error instanceof Error ? error : new Error(baseMessage)
 }
 
 function positiveInteger(value: number | string | undefined, fallback: number): number {
@@ -495,8 +545,6 @@ export class AcpBridge {
       git?.close()
       throw error
     }
-    // Adapter diagnostics may contain credentials.
-    child.stderr.resume()
     const exited = new Promise<void>(resolve => child.once("close", () => resolve()))
     let entry: LiveProcess
     const connection = client({ name: "moyai-runner" })
@@ -504,7 +552,12 @@ export class AcpBridge {
       .onRequest(methods.client.session.requestPermission, async ({ params }) =>
         entry.handlers?.permission(params) ?? { outcome: { outcome: "cancelled" } })
       .connect(ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout)))
-    entry = { command: harness.command, fingerprint, directGatewayKey, child, exited, connection, busy: true, sessionId, relay, git }
+    entry = { command: harness.command, fingerprint, directGatewayKey, child, exited, connection, busy: true, sessionId, relay, git, stderrTail: "" }
+    // Capture a bounded tail of adapter stderr for redacted server-side diagnostics only.
+    child.stderr.setEncoding("utf8")
+    child.stderr.on("data", (chunk: string) => {
+      entry.stderrTail = appendBoundedStderr(entry.stderrTail, chunk)
+    })
     child.once("error", () => void this.dispose(entry))
     void exited.then(() => this.dispose(entry))
     void connection.closed.then(() => this.dispose(entry))
@@ -660,6 +713,7 @@ export class AcpBridge {
         for (let attempt = 0; ; attempt++) {
           const entry = await this.acquire(key, fingerprint, directGatewayKey, { ...req, nativeSessionId }, cwd,
             environment, signal, reportCache, useGatewayRelay, relayBase, leaseGit)
+          entry.stderrTail = ""
           const relaySecret = entry.relay && new URL(entry.relay.url).pathname.slice(1)
           if (relaySecret) addSecret?.(relaySecret)
           const modelBaseUrl = useGatewayRelay ? entry.relay!.gatewayUrl : req.gatewayBaseUrl
@@ -879,26 +933,8 @@ export class AcpBridge {
                 const mcpServers = !caps.mcpCapabilities?.http ? [] : entry.relay?.localMcp(upstreamMcp) ?? upstreamMcp
                 const setup = { cwd, mcpServers }
                 let options: SessionConfigOption[] | null | undefined
-                const resumedSession = Boolean(sessionId)
-                if (sessionId) {
-                  if (caps?.sessionCapabilities?.resume) {
-                    const resumed = await withRunnerSpan(
-                      "moyai.runner.acp.session_resume",
-                      { "moyai.session_id": req.sessionId, "moyai.native_session_id": sessionId },
-                      () => agent.request(methods.agent.session.resume, { ...setup, sessionId: sessionId! }),
-                    )
-                    options = resumed?.configOptions
-                  } else if (caps?.loadSession) {
-                    const loaded = await withRunnerSpan(
-                      "moyai.runner.acp.session_load",
-                      { "moyai.session_id": req.sessionId, "moyai.native_session_id": sessionId },
-                      () => agent.request(methods.agent.session.load, { ...setup, sessionId: sessionId! }),
-                    )
-                    options = loaded?.configOptions
-                  } else {
-                    throw new Error("Adapter cannot restore this conversation. Start a new session to continue.")
-                  }
-                } else {
+                let resumedSession = Boolean(sessionId)
+                const createNewSession = async () => {
                   const created = await withRunnerSpan(
                     "moyai.runner.acp.session_new",
                     { "moyai.session_id": req.sessionId },
@@ -906,6 +942,33 @@ export class AcpBridge {
                   )
                   sessionId = created.sessionId
                   options = created.configOptions
+                  resumedSession = false
+                }
+                if (sessionId) {
+                  try {
+                    if (caps?.sessionCapabilities?.resume) {
+                      const resumed = await withRunnerSpan(
+                        "moyai.runner.acp.session_resume",
+                        { "moyai.session_id": req.sessionId, "moyai.native_session_id": sessionId },
+                        () => agent.request(methods.agent.session.resume, { ...setup, sessionId: sessionId! }),
+                      )
+                      options = resumed?.configOptions
+                    } else if (caps?.loadSession) {
+                      const loaded = await withRunnerSpan(
+                        "moyai.runner.acp.session_load",
+                        { "moyai.session_id": req.sessionId, "moyai.native_session_id": sessionId },
+                        () => agent.request(methods.agent.session.load, { ...setup, sessionId: sessionId! }),
+                      )
+                      options = loaded?.configOptions
+                    } else {
+                      throw new Error("Adapter cannot restore this conversation. Start a new session to continue.")
+                    }
+                  } catch (resumeError) {
+                    if (!isNativeSessionNotFound(resumeError)) throw resumeError
+                    await createNewSession()
+                  }
+                } else {
+                  await createNewSession()
                 }
                 const model = options?.find(option => option.category === "model")
                 const modelInOptions = Boolean(
@@ -941,7 +1004,7 @@ export class AcpBridge {
               requestTimer = timeout("prompt", this.promptTimeoutMs)
               signal.throwIfAborted()
               entry.connection.signal.throwIfAborted()
-              if (!nativeSessionId && sessionId) {
+              if ((!nativeSessionId || nativeSessionId !== sessionId) && sessionId) {
                 nativeSessionId = sessionId
                 emit({ type: "native_session", nativeSessionId: sessionId })
               }
@@ -982,14 +1045,23 @@ export class AcpBridge {
               return true
             } catch (error) {
               signal.throwIfAborted()
+              const gatewayError = entry.relay?.lastGatewayError()
+              const stderrTail = entry.stderrTail.trim()
+              if (stderrTail) {
+                const safeStderr = redactRunnerText(stderrTail, [relaySecret])
+                console.error(
+                  `[moyai-runner] ACP adapter '${req.harness.command}' error run=${req.runId} model=${req.modelId}: ${safeStderr}`,
+                )
+              }
               if (entry.connection.signal.aborted || entry.child.exitCode !== null ||
                   entry.child.signalCode !== null || entry.child.stdout.readableEnded) {
                 // A prompt may have already executed tools, so only retry setup.
                 if (!promptSent && attempt === 0 && !this.closed) return false
                 if (timedOut) throw new Error(`ACP adapter '${req.harness.command}' timed out during ${timedOut}`)
+                if (gatewayError) throw formatAcpError(error, req.modelId, gatewayError)
                 throw new Error(`ACP adapter '${req.harness.command}' is not running`)
               }
-              throw error
+              throw formatAcpError(error, req.modelId, gatewayError)
             } finally {
               const relayClosed = entry.relay?.end()
               entry.git?.end()

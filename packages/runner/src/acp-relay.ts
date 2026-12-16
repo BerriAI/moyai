@@ -11,6 +11,7 @@ type Route = {
   initialized?: string
   localId?: string
 }
+type GatewayError = { status: number; message: string }
 type ActiveTurn = {
   gateway?: Endpoint
   mcp: Map<string, Endpoint>
@@ -18,6 +19,34 @@ type ActiveTurn = {
   abort: AbortController
   signal: AbortSignal
   traceHeaders: Record<string, string>
+  lastGatewayError?: GatewayError
+}
+
+const MAX_RELAY_ERROR_BYTES = 16 * 1024
+const MAX_RELAY_ERROR_CHARS = 300
+
+function extractErrorMessage(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return ""
+  let message = ""
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>
+    const err = parsed.error
+    if (err && typeof err === "object" && !Array.isArray(err) && typeof (err as Record<string, unknown>).message === "string") {
+      message = (err as Record<string, unknown>).message as string
+    } else if (typeof err === "string") {
+      message = err
+    } else if (typeof parsed.message === "string") {
+      message = parsed.message
+    } else if (typeof parsed.detail === "string") {
+      message = parsed.detail
+    }
+  } catch {
+    message = trimmed
+  }
+  const firstLine = message.split(/\r?\n/).map(line => line.trim()).find(Boolean) ?? ""
+  const cleaned = firstLine.replace(/[\u0000-\u001f\u007f]+/g, " ").trim()
+  return cleaned.length > MAX_RELAY_ERROR_CHARS ? `${cleaned.slice(0, MAX_RELAY_ERROR_CHARS - 1)}…` : cleaned
 }
 
 const modelPaths = new Map([
@@ -68,6 +97,10 @@ export class AcpRelaySession {
 
   setTraceHeaders(headers: Record<string, string>): void {
     if (this.active) this.active.traceHeaders = headers
+  }
+
+  lastGatewayError(): GatewayError | undefined {
+    return this.active?.lastGatewayError
   }
 
   end(): Promise<void> | undefined {
@@ -200,8 +233,36 @@ export class AcpRelaySession {
     }
     reply.writeHead(response.status, { "cache-control": "no-store", "x-accel-buffering": "no" })
     reply.flushHeaders()
-    if (response.body) await pipeline(Readable.fromWeb(response.body), reply)
-    else reply.end()
+    if (model && !response.ok && response.body) {
+      const reader = response.body.getReader()
+      const captured: Uint8Array[] = []
+      let capturedBytes = 0
+      try {
+        for (;;) {
+          const { value, done } = await reader.read()
+          if (done) break
+          if (!value) continue
+          if (capturedBytes < MAX_RELAY_ERROR_BYTES) {
+            const take = Math.min(value.byteLength, MAX_RELAY_ERROR_BYTES - capturedBytes)
+            captured.push(take === value.byteLength ? value : value.subarray(0, take))
+            capturedBytes += take
+          }
+          if (!reply.destroyed) reply.write(value)
+        }
+      } finally {
+        reader.releaseLock()
+        if (!reply.destroyed) reply.end()
+      }
+      const message = extractErrorMessage(Buffer.concat(captured).toString("utf8"))
+      turn.lastGatewayError = { status: response.status, message: message || `HTTP ${response.status}` }
+    } else if (response.body) {
+      await pipeline(Readable.fromWeb(response.body), reply)
+    } else {
+      if (model && !response.ok) {
+        turn.lastGatewayError = { status: response.status, message: `HTTP ${response.status}` }
+      }
+      reply.end()
+    }
   }
 }
 
