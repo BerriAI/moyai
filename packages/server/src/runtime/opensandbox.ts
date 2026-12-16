@@ -76,6 +76,7 @@ export class OpenSandboxProvider implements SandboxProvider {
   private readonly connectionConfig: ConnectionConfig
   private readonly manager: SandboxManager
   private readonly adapterFactory = new TracedSandboxFactory()
+  private readonly preparing = new Map<string, Promise<void>>()
   private blueprint?: Blueprint
   private compatibility = ""
   private timer?: ReturnType<typeof setInterval>
@@ -83,6 +84,7 @@ export class OpenSandboxProvider implements SandboxProvider {
   private refillRequested = false
   private retryAt = 0
   private failures = 0
+  private failureGeneration = 0
   private closed = false
   private readonly shutdown = new AbortController()
 
@@ -101,7 +103,7 @@ export class OpenSandboxProvider implements SandboxProvider {
   }
 
   warmup(blueprint: Blueprint): void {
-    if (this.closed || this.blueprint || !this.config.openSandboxWarmPoolSize) return
+    if (this.closed || this.blueprint || !this.config.openSandboxWarmPoolMax) return
     this.blueprint = blueprint
     this.compatibility = createHash("sha256").update(JSON.stringify(this.creationSpec(blueprint))).digest("hex")
     this.timer = setInterval(() => this.refill(), 1000)
@@ -113,35 +115,55 @@ export class OpenSandboxProvider implements SandboxProvider {
     const blueprint = this.blueprint
     if (!blueprint || this.closed || this.refillTask || Date.now() < this.retryAt) return
     this.refillRequested = false
-    this.refillTask = this.fill(blueprint).then(() => {
-      this.failures = 0
-    }).catch(() => {
-      if (this.closed) return
-      this.retryAt = Date.now() + Math.min(60_000, 1000 * 2 ** Math.min(6, this.failures++))
-      console.warn("OpenSandbox warm pool refill failed; retrying with backoff.")
-    }).finally(() => {
+    this.refillTask = this.fill(blueprint).catch(() => this.backoffRefill()).finally(() => {
       this.refillTask = undefined
       if (this.refillRequested) this.refill()
     })
   }
 
+  private backoffRefill() {
+    if (this.closed || Date.now() < this.retryAt) return
+    this.failureGeneration++
+    this.retryAt = Date.now() + Math.min(60_000, 1000 * 2 ** Math.min(6, this.failures++))
+    console.warn("OpenSandbox warm pool refill failed; retrying with backoff.")
+  }
+
   private async fill(blueprint: Blueprint) {
-    await Promise.all((await this.slots.retire(false)).map(entry => this.retire(entry)))
-    const size = this.config.openSandboxWarmPoolSize
+    const bounds = { min: this.config.openSandboxWarmPoolMin, max: this.config.openSandboxWarmPoolMax }
+    const expired = await this.slots.retire(false, undefined, [...this.preparing.keys()])
+    const surplus = await this.slots.trim(bounds, this.compatibility)
+    await Promise.all([...expired, ...surplus].map(entry => this.retire(entry)))
     // Keep an ambiguous create reserved until its server-side TTL has elapsed.
     const holdSeconds = blueprint.idleTimeoutSeconds + this.connectionConfig.requestTimeoutSeconds + 30
-    const work: Promise<boolean>[] = []
-    try {
-      for (let i = 0; i < size && !this.closed; i++) {
-        const reserved = await this.slots.reserve(size, holdSeconds * 1000, this.compatibility)
-        if (!reserved) break
-        work.push(this.prepareIdle(blueprint, reserved).then(() => true, () => false))
+    const limit = this.config.openSandboxWarmPoolMaxConcurrentCreates
+    if (this.closed || Date.now() < this.retryAt || this.preparing.size >= limit) return
+    const target = await this.slots.target(bounds)
+    let launched = 0
+    while (!this.closed && Date.now() >= this.retryAt && this.preparing.size < limit && launched < limit) {
+      const reserved = await this.slots.reserve(target, holdSeconds * 1000, this.compatibility)
+      if (!reserved) {
+        if (this.preparing.size === 0) this.failures = 0
+        break
       }
-    } finally {
-      if ((await Promise.all(work)).includes(false)) {
-        throw new Error("Could not prepare warm sandbox")
+      if (this.closed || Date.now() < this.retryAt) {
+        await this.slots.free(reserved)
+        break
       }
+      launched++
+      const failureGeneration = this.failureGeneration
+      const preparation = this.prepareIdle(blueprint, reserved).then(() => {
+        if (failureGeneration === this.failureGeneration) this.failures = 0
+      }, () => this.backoffRefill()).finally(() => {
+        this.preparing.delete(reserved.owner)
+        this.requestRefill()
+      })
+      this.preparing.set(reserved.owner, preparation)
     }
+  }
+
+  private requestRefill() {
+    this.refillRequested = true
+    this.refill()
   }
 
   private async prepareIdle(blueprint: Blueprint, reserved: Omit<WarmSlot, "sandboxId">) {
@@ -273,19 +295,19 @@ export class OpenSandboxProvider implements SandboxProvider {
       async (span) => {
         if (this.closed) throw new Error("Sandbox provider is closed")
         const metric = { blueprint: blueprint.id, profile: blueprint.runtimeProfile }
-        let reason = !this.config.openSandboxWarmPoolSize ? "disabled" : !this.blueprint ? "not_started"
+        const max = this.config.openSandboxWarmPoolMax
+        let reason = !max ? "disabled" : !this.blueprint ? "not_started"
           : this.blueprint.id !== blueprint.id ? "blueprint_mismatch" : "empty"
         if (reason === "empty") {
           let entry: WarmSlot | undefined
-          try {
-            entry = await withSpan("moyai.sandbox.take_warm_slot", {},
-              () => this.slots.take(this.config.openSandboxWarmPoolSize, this.compatibility))
-          } catch {
-            reason = "pool_unavailable"
-          }
+          const demand = this.slots.recordAllocation(max - this.config.openSandboxWarmPoolMin)
+          const take = withSpan("moyai.sandbox.take_warm_slot", {},
+            () => this.slots.take(max, this.compatibility))
+          const [claim] = await Promise.allSettled([take, demand])
+          if (claim.status === "fulfilled") entry = claim.value
+          else reason = "pool_unavailable"
+          this.requestRefill()
           if (entry) {
-            this.refillRequested = true
-            this.refill()
             try {
               const runner = await withSpan("moyai.sandbox.attach_warm", {}, async () => {
                 const runner = await this.connect(entry.sandboxId)
@@ -354,7 +376,7 @@ export class OpenSandboxProvider implements SandboxProvider {
   }
 
   async status(): Promise<PoolStatus> {
-    const warmAvailable = this.blueprint ? await this.slots.count(this.config.openSandboxWarmPoolSize, this.compatibility) : 0
+    const warmAvailable = this.blueprint ? await this.slots.count(this.config.openSandboxWarmPoolMax, this.compatibility) : 0
     const boundActive = await this.countBound()
     return { provider: "opensandbox", profile: this.config.runtimeProfile, warmAvailable,
       boundActive, totalCapacity: warmAvailable + boundActive }
@@ -366,6 +388,7 @@ export class OpenSandboxProvider implements SandboxProvider {
     clearInterval(this.timer)
     this.shutdown.abort()
     await this.refillTask
+    await Promise.all(this.preparing.values())
     try {
       const results = await Promise.allSettled((await this.slots.retire(true)).map(entry => this.retire(entry)))
       if (results.some(result => result.status === "rejected")) console.warn("OpenSandbox idle shutdown cleanup failed; leases will expire.")

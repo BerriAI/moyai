@@ -226,6 +226,10 @@ describe("@moyai/server end-to-end lifecycle", () => {
         messages: body.messages ?? [],
       })
       res.writeHead(200, { "content-type": "text/event-stream" })
+      if (capturedPrompts.at(-1)?.user.endsWith("Pause during handoff")) {
+        res.write(": waiting for interrupt\n\n")
+        return
+      }
       res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "Hello " } }] })}\n\n`)
       res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "from Moyai v2!" } }] })}\n\n`)
       res.write("data: [DONE]\n\n")
@@ -339,6 +343,26 @@ describe("@moyai/server end-to-end lifecycle", () => {
       assert.equal(linked.linkedFromSessionId, session.id)
       assert.equal(linked.latestCheckpointKey, paused?.latestCheckpointKey)
 
+      const stopped = await server.app.inject({
+        method: "POST",
+        url: `/api/sessions/${linked.id}/messages`,
+        payload: { content: "Pause during handoff" },
+      })
+      assert.equal(stopped.statusCode, 202)
+      for (let i = 0; i < 40 && capturedPrompts.length < 2; i++) {
+        await new Promise((r) => setTimeout(r, 50))
+      }
+      assert.match(capturedPrompts.at(-1)!.user, /\[Moyai Harness Handoff\][\s\S]+Pause during handoff/)
+      const interrupt = await server.app.inject({ method: "POST", url: `/api/sessions/${linked.id}/interrupt` })
+      assert.equal(interrupt.json().ok, true)
+      const stoppedRunId = stopped.json().run.id
+      for (let i = 0; i < 40; i++) {
+        const cur = await server.store.getSession(linked.id)
+        if (cur?.status === "idle" && (await server.store.getRun(stoppedRunId))?.finishedAt) break
+        await new Promise((r) => setTimeout(r, 50))
+      }
+      assert.equal((await server.store.getRun(stoppedRunId))?.status, "interrupted")
+
       // 6b. Turn 1 on linked session writes .moyai/handoff-context.md and injects handoff prompt
       const linkedTurn1 = await server.app.inject({
         method: "POST",
@@ -373,7 +397,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
       assert.equal(linkedTurn2.statusCode, 202)
       for (let i = 0; i < 40; i++) {
         const cur = await server.store.getSession(linked.id)
-        if (cur?.status === "idle" && capturedPrompts.length >= 3) break
+        if (cur?.status === "idle" && capturedPrompts.length >= 4) break
         await new Promise((r) => setTimeout(r, 50))
       }
       assert.equal(capturedPrompts.at(-1)!.user, "Second turn without handoff")

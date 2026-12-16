@@ -37,8 +37,103 @@ it("enforces shared warm capacity and claims each sandbox at most once", { skip:
   await b.publish(next, 2500)
   assert.deepEqual(await a.retire(true), [])
   assert.deepEqual(await b.retire(true), [next])
+  assert.deepEqual(await b.retire(false, undefined, [next.owner]), [])
+  assert.deepEqual(await b.retire(false), [next])
   assert.equal(await a.take(1), undefined)
   assert.equal(await a.reserve(1, 5000), undefined)
   await b.free(next)
   assert.ok(await a.reserve(1, 5000))
+})
+
+it("shares the hard maximum across replicas with different refill targets", { skip: !databaseUrl }, async t => {
+  const db = new pg.Pool({ connectionString: databaseUrl, max: 4 })
+  const store = new PostgresStore(db)
+  const pool = randomUUID()
+  t.after(async () => {
+    await db.query("DELETE FROM sandbox_warm_slots WHERE pool = $1", [pool])
+    await store.close()
+  })
+  await store.init()
+  const a = store.warmSlots(pool)
+  const b = store.warmSlots(pool)
+  assert.ok(await a.reserve(1, 5000))
+  for (let i = 0; i < 3; i++) {
+    await Promise.all([a.reserve(3, 5000), b.reserve(3, 5000)])
+  }
+  assert.equal(await a.reserve(1, 5000), undefined)
+  assert.equal(await b.reserve(3, 5000), undefined)
+  const result = await db.query("SELECT slot FROM sandbox_warm_slots WHERE pool = $1 ORDER BY slot", [pool])
+  assert.deepEqual(result.rows, [{ slot: 1 }, { slot: 2 }, { slot: 3 }])
+})
+
+it("trims only ready idle slots above the shared target", { skip: !databaseUrl }, async t => {
+  const db = new pg.Pool({ connectionString: databaseUrl, max: 4 })
+  const store = new PostgresStore(db)
+  const pool = randomUUID()
+  t.after(async () => {
+    await db.query("DELETE FROM sandbox_warm_slots WHERE pool = $1", [pool])
+    await store.close()
+  })
+  await store.init()
+  const a = store.warmSlots(pool)
+  const b = store.warmSlots(pool)
+  const first = { ...(await a.reserve(2, 5000))!, sandboxId: "minimum" }
+  const second = { ...(await b.reserve(2, 5000))!, sandboxId: "surplus" }
+  await a.record(first)
+  await b.record(second)
+  await b.publish(second, 2500)
+  const bounds = { min: 1, max: 1 }
+  assert.deepEqual(await b.trim(bounds), [])
+  await a.publish(first, 2500)
+  assert.deepEqual(await a.trim(bounds), [])
+  const claimant = await db.connect()
+  try {
+    await claimant.query("BEGIN")
+    await claimant.query("SELECT slot FROM sandbox_warm_slots WHERE pool = $1 AND slot = $2 FOR UPDATE", [pool, second.slot])
+    assert.deepEqual(await b.trim(bounds), [])
+  } finally {
+    await claimant.query("ROLLBACK")
+    claimant.release()
+  }
+  assert.deepEqual(await b.trim(bounds), [second])
+  assert.deepEqual(await b.take(2), first)
+})
+
+it("shares bounded recent allocation demand so idle replicas preserve burst capacity", { skip: !databaseUrl }, async t => {
+  const db = new pg.Pool({ connectionString: databaseUrl, max: 4 })
+  const store = new PostgresStore(db)
+  const pool = randomUUID()
+  t.after(async () => {
+    await db.query("DELETE FROM sandbox_warm_slots WHERE pool = $1", [pool])
+    await db.query("DELETE FROM sandbox_warm_demand WHERE pool = $1", [pool])
+    await store.close()
+  })
+  await store.init()
+  const busy = store.warmSlots(pool)
+  const idle = store.warmSlots(pool)
+  const otherPool = store.warmSlots(randomUUID())
+  const bounds = { min: 1, max: 3 }
+  const limit = bounds.max - bounds.min
+  assert.equal(await idle.target(bounds), 1)
+  await Promise.all(Array.from({ length: 5 }, () => busy.recordAllocation(limit)))
+  assert.equal(await idle.target(bounds), 3)
+  assert.equal(await otherPool.target(bounds), 1)
+  const { rows } = await db.query(
+    "SELECT cardinality(allocations) AS count FROM sandbox_warm_demand WHERE pool = $1", [pool])
+  assert.equal(rows[0].count, limit)
+
+  const first = { ...(await busy.reserve(await busy.target(bounds), 5000))!, sandboxId: "minimum" }
+  const second = { ...(await idle.reserve(await idle.target(bounds), 5000))!, sandboxId: "burst" }
+  await busy.record(first)
+  await busy.publish(first, 2500)
+  await idle.record(second)
+  await idle.publish(second, 2500)
+  assert.deepEqual(await idle.trim(bounds), [])
+  assert.equal(await busy.count(3), 2)
+
+  await db.query(`UPDATE sandbox_warm_demand SET allocations = ARRAY[clock_timestamp() - interval '61 seconds']
+    WHERE pool = $1`, [pool])
+  assert.equal(await idle.target(bounds), 1)
+  assert.deepEqual(await idle.trim(bounds), [second])
+  assert.deepEqual(await busy.take(3), first)
 })
