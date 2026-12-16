@@ -3,7 +3,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
 import { access, constants, lstat, readdir } from "node:fs/promises"
 import { delimiter, join, resolve } from "node:path"
 import { Readable, Writable } from "node:stream"
-import { createHash, randomUUID } from "node:crypto"
+import { createHmac, randomBytes, randomUUID } from "node:crypto"
 import { stripVTControlCharacters } from "node:util"
 import { context, SpanKind, SpanStatusCode, type Context, type Span } from "@opentelemetry/api"
 import {
@@ -290,6 +290,7 @@ function signalHarness(child: ChildProcessWithoutNullStreams, signal: NodeJS.Sig
 export class AcpBridge {
   private pendingApprovals = new Map<string, ApprovalResolver>()
   private readonly processes = new Map<string, LiveProcess>()
+  private readonly fingerprintKey = randomBytes(32)
   private readonly relay = new AcpRelay()
   private readonly maxProcesses: number
   private readonly idleMs: number
@@ -534,7 +535,7 @@ export class AcpBridge {
           throw new Error(`Harness command '${req.harness.command}' is not in the certified allowlist`)
         }
 
-        const fingerprint = createHash("sha256").update(JSON.stringify([
+        const fingerprint = createHmac("sha256", this.fingerprintKey).update(JSON.stringify([
           cwd, req.harness, req.modelId, req.gatewayBaseUrl, useGatewayRelay ? undefined : req.gatewayApiKey,
           Object.entries(turnScoped ? req.env : withoutGitHubCredentials(req.env)).sort(([left], [right]) => left.localeCompare(right)),
           upstreamMcp.map(server => server.name), leaseGit,
