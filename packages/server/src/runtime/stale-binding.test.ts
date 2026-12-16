@@ -130,6 +130,33 @@ async function incidentFixture(t: TestContext, durable = false) {
   return { store, sessions, session, states, pods, healthy, turn, allocations: () => created }
 }
 
+test("admits a legacy runner on first bind but rejects an unbound legacy runner on reconnect", async t => {
+  const f = await incidentFixture(t)
+  const legacy = f.healthy("sandbox-1")
+  delete legacy.activity.sandboxId
+  f.pods.set("http://pod-1.test", legacy)
+  const first = await f.turn("First bind")
+  assert.equal(first.status, "completed", first.error ?? undefined)
+  assert.equal(f.allocations(), 1)
+  assert.deepEqual(legacy.turns, ["First bind"])
+
+  legacy.activity.sessionId = f.session.id
+  legacy.activity.writerEpoch = (await f.store.getSession(f.session.id))!.writerEpoch
+  const second = await f.turn("Same binding")
+  assert.equal(second.status, "completed", second.error ?? undefined)
+  assert.equal(f.allocations(), 1)
+
+  const unbound = f.healthy("other-sandbox")
+  delete unbound.activity.sandboxId
+  f.pods.set("http://pod-1.test", unbound)
+  const replacement = f.healthy("sandbox-2")
+  f.pods.set("http://pod-2.test", replacement)
+  const third = await f.turn("After reconnect")
+  assert.equal(third.status, "completed", third.error ?? undefined)
+  assert.deepEqual(unbound.turns, [])
+  assert.deepEqual(replacement.turns, ["After reconnect"])
+})
+
 test("a Failed sandbox binding is invalidated instead of reaching a reused pod IP", async t => {
   const f = await incidentFixture(t)
   f.pods.set("http://pod-1.test", f.healthy("sandbox-1"))

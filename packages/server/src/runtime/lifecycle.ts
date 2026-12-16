@@ -979,6 +979,7 @@ export class SessionOrchestrator {
     let target: RunnerEndpoint
     let restoreUrl: string | null = null
     let restore = recovery?.restore ?? false
+    let freshlyBound = false
     if (recovery?.submitted) {
       if (run.sandboxId !== session.sandboxId || run.writerEpoch !== session.writerEpoch) {
         throw new Error("Workspace ownership changed")
@@ -1009,6 +1010,7 @@ export class SessionOrchestrator {
             })
             return bound!
           })
+          freshlyBound = true
         } catch (error) {
           const current = await this.store.getSession(sessionId)
           if (current?.sandboxId !== allocated.sandboxId) {
@@ -1028,12 +1030,13 @@ export class SessionOrchestrator {
         restoreUrl = await this.storage.getDownloadUrl(session.latestCheckpointKey)
       }
     }
-    return { session, target, restoreUrl }
+    return { session, target, restoreUrl, freshlyBound }
   }
 
-  private assertRunnerIdentity(session: Session, activity: RunnerActivity) {
+  private assertRunnerIdentity(session: Session, activity: RunnerActivity, freshlyBound: boolean) {
     const matches = activity.sandboxId === undefined
-      ? activity.sessionId === session.id && activity.writerEpoch === session.writerEpoch
+      ? (activity.sessionId === session.id && activity.writerEpoch === session.writerEpoch) ||
+        (freshlyBound && activity.sessionId === null && activity.writerEpoch === 0)
       : activity.sandboxId === session.sandboxId
     if (!matches || (activity.sessionId !== null && activity.sessionId !== session.id) ||
         activity.writerEpoch > session.writerEpoch) {
@@ -1217,13 +1220,13 @@ export class SessionOrchestrator {
           try {
             workspace = await this.bindWorkspace(current, blueprint, run, span.spanContext().traceId, recovery)
             boundSession = workspace.session
-            const { session, target, restoreUrl } = workspace
+            const { session, target, restoreUrl, freshlyBound } = workspace
             if (openSandbox || checkAdmission || (!submitted && !restoreUrl && session.latestCheckpointKey)) {
               activity = await this.sandboxes.checkActivity(target.endpoint, target.headers).catch(error => {
                 if (checkAdmission) throw new RunnerBusy()
                 throw error
               })
-              if (openSandbox) this.assertRunnerIdentity(session, activity)
+              if (openSandbox) this.assertRunnerIdentity(session, activity, freshlyBound)
               if (checkAdmission && (!(activity.canStartTurn ?? activity.canRelease) ||
                   (openSandbox && !activity.turnAdmissionScope))) {
                 if (recovery && !(activity.canStartTurn ?? activity.canRelease) && activity.sessionId !== session.id) {
