@@ -18,9 +18,10 @@ export interface AuthRouteOptions {
   login?: SessionLogin
   accounts?: Accounts
   sso?: SsoConfiguration
+  skillsEnabled?: boolean
 }
 
-export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { login, accounts, sso }: AuthRouteOptions = {}): void {
+export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { login, accounts, sso, skillsEnabled = false }: AuthRouteOptions = {}): void {
   app.get("/api/health", async () => ({
     status: "ok",
     version: "2.0.0",
@@ -38,7 +39,7 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const account = await accounts?.me(user)
-    return { user, signIn: account?.signIn ?? null }
+    return { user, signIn: account?.signIn ?? null, skillsEnabled, skillsHubUrl: login?.skillsHubUrl }
   })
 
   app.post("/api/auth/login", async (request, reply) => {

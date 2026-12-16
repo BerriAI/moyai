@@ -1,3 +1,5 @@
+import { z } from "zod"
+import { SkillName } from "@moyai/shared"
 import { getRequestUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { FastifyInstance } from "fastify"
@@ -23,6 +25,24 @@ export function registerCatalogRoutes(
   app.get("/api/models", async (request) => ({
     models: await gateway.listModels(getRequestUser(request, config)?.id),
   }))
+
+  app.get("/api/skills", async (request, reply) => {
+    reply.header("cache-control", "private, no-store")
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const { query, offset } = z.object({
+      query: z.string().default(""), offset: z.coerce.number().int().nonnegative().default(0),
+    }).parse(request.query)
+    return gateway.skills.list(user.id, query, offset)
+  })
+
+  app.get("/api/skills/:name", async (request, reply) => {
+    reply.header("cache-control", "private, no-store")
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const { name } = z.object({ name: SkillName }).parse(request.params)
+    return gateway.skills.inspect(user.id, name)
+  })
 
   app.get("/api/runtime/status", async () => ({
     pool: await sandboxes.status(),

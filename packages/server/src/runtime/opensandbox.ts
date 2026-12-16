@@ -122,6 +122,7 @@ export class OpenSandboxProvider implements SandboxProvider {
               }
             : {}),
           ...blueprint.env,
+          MOYAI_PUBLIC_URL: this.config.publicUrl,
         },
       },
     })
