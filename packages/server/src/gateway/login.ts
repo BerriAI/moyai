@@ -60,10 +60,17 @@ export interface DelegatedGatewayLogin extends SessionLogin {
   readonly mcpDashboardUrl?: string
   seal(purpose: string, value: object): string
   open<T>(purpose: string, sealed?: string | null): T | null
-  account(userId: string, expectedRevision?: string, scope?: "sender"): Promise<{ user: AuthUser; revision: string; senderRevision?: string }>
+  account(userId: string, expectedRevision?: string, scope?: "sender"): Promise<{ user: AuthUser; revision: string; senderRevision?: string; runRevision?: string }>
+  /** Resolve a sealed, active run's OIDC session. Null means waiting for a fresh sign-in. */
+  resolveRunRevision?(userId: string, runRevision: string): Promise<string | null>
   /** Whether a saved sign-in is still valid, without renewing it. */
   hasActiveGrant(userId: string, expectedRevision?: string, scope?: "sender"): Promise<boolean>
   request(userId: string, path: string, init?: RequestInit, revision?: string, onUpstreamRequest?: () => AbortSignal | void): Promise<Response>
+}
+
+export class RenewalUnavailable extends Error {
+  statusCode = 503
+  constructor() { super("OIDC token renewal is temporarily unavailable.") }
 }
 
 export class SignInRequired extends Error {

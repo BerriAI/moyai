@@ -107,6 +107,12 @@ export class AccountLogin implements DelegatedGatewayLogin {
     return Boolean(login && await login.hasActiveGrant(userId, expectedRevision, providerScope))
   }
 
+  async resolveRunRevision(userId: string, runRevision: string) {
+    const login = await this.login()
+    if (!login.resolveRunRevision) throw new SignInRequired()
+    return login.resolveRunRevision(userId, runRevision)
+  }
+
   async request(userId: string, path: string, init: RequestInit = {}, revision?: string, onUpstreamRequest?: () => AbortSignal | void): Promise<Response> {
     const password = await this.passwordAccount(userId, revision)
     if (this.gateway) {
