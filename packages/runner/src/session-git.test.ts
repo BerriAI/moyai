@@ -294,6 +294,74 @@ it("downloads a staged file patch from a checkout that has no commits yet", asyn
   assert.deepEqual(Buffer.from((response.json() as { patch: string }).patch, "base64"), expected)
 })
 
+it("rejects a patch if a restore completed during the read at the same writer epoch", async t => {
+  const root = await mkdtemp(join(tmpdir(), "moyai-git-patch-restore-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const cwd = join(root, "checkout")
+  await mkdir(cwd)
+  const git = (...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" })
+  git("init", "-b", "main")
+  git("remote", "add", "origin", "https://github.com/example/project.git")
+  await writeFile(join(cwd, "notes.txt"), "base\n")
+  git("add", "notes.txt")
+  git("-c", "user.name=Moyai Test", "-c", "user.email=test@example.com", "commit", "-m", "Add notes")
+  await writeFile(join(cwd, "notes.txt"), "restored\n")
+  await symlink(execFileSync("which", ["git"]).toString().trim(), join(root, "real-git"))
+  await writeFile(join(root, "git"), `#!/bin/sh
+set -eu
+dir="$(dirname "$0")"
+case " $* " in
+  *" diff --no-ext-diff --no-textconv "*)
+    if [ ! -e "$dir/release-diff" ]; then
+      "$dir/real-git" "$@"
+      touch "$dir/diff-ready"
+      while [ ! -e "$dir/release-diff" ]; do sleep 0.01; done
+      exit 0
+    fi
+    ;;
+esac
+exec "$dir/real-git" "$@"
+`, { mode: 0o700 })
+  const { stdout } = await promisify(execFile)(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+    import assert from "node:assert/strict"
+    import { readFile, writeFile } from "node:fs/promises"
+    import { existsSync } from "node:fs"
+    import { join } from "node:path"
+    import { setTimeout as delay } from "node:timers/promises"
+    import { pathToFileURL } from "node:url"
+    const { createRunnerApp } = await import(${JSON.stringify(new URL("./index.ts", import.meta.url).href)})
+    const root = process.argv[1], workspaceDir = join(root, "checkout")
+    const app = createRunnerApp({ workspaceDir })
+    const url = pathToFileURL(join(root, "checkpoint.tar.gz")).href
+    const binding = { sessionId: "session", writerEpoch: 1 }
+    const patchUrl = "/git/patch?sessionId=session&writerEpoch=1&path=.&file=notes.txt"
+    try {
+      const saved = await app.inject({ method: "POST", url: "/checkpoint", payload: { ...binding, uploadUrl: url } })
+      assert.equal(saved.statusCode, 200, saved.body)
+      await writeFile(join(workspaceDir, "notes.txt"), "before restore\\n")
+      const pending = app.inject(patchUrl).then(response => response)
+      try {
+        const deadline = Date.now() + 3000
+        while (!existsSync(join(root, "diff-ready")) && Date.now() < deadline) await delay(10)
+        assert.ok(existsSync(join(root, "diff-ready")), "patch diff reached the barrier")
+        const restored = await app.inject({ method: "POST", url: "/restore", payload: { ...binding, downloadUrl: url } })
+        assert.equal(restored.statusCode, 200, restored.body)
+        assert.equal(await readFile(join(workspaceDir, "notes.txt"), "utf8"), "restored\\n")
+      } finally {
+        await writeFile(join(root, "release-diff"), "")
+      }
+      const response = await pending
+      const fresh = await app.inject(patchUrl)
+      assert.equal(fresh.statusCode, 200, fresh.body)
+      assert.match(Buffer.from(fresh.json().patch, "base64").toString(), /\\+restored/)
+      console.log(response.statusCode)
+    } finally {
+      await app.close()
+    }
+  `, root], { env: { ...process.env, PATH: `${root}:${process.env.PATH}` } })
+  assert.equal(stdout.trim(), "409")
+})
+
 it("fails explicitly instead of serving an empty-tree patch when the HEAD lookup fails transiently", async t => {
   const root = await mkdtemp(join(tmpdir(), "moyai-git-headfail-"))
   t.after(() => rm(root, { recursive: true, force: true }))
@@ -340,6 +408,27 @@ it("reads a patch without using checkout filter configuration", async t => {
   git("config", "--local", "filter.fixture.required", "true")
 
   assert.deepEqual(await workspaceFilePatch(cwd, ".", "notes.txt"), expected)
+})
+
+it("finds untracked files in the selected checkout despite a different core.worktree", async t => {
+  const root = await mkdtemp(join(tmpdir(), "moyai-git-untracked-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const cwd = join(root, "checkout")
+  const other = join(root, "other")
+  await Promise.all([mkdir(cwd), mkdir(other)])
+  const git = (...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" })
+  git("init", "-b", "main")
+  git("remote", "add", "origin", "https://github.com/example/project.git")
+  git("config", "--local", "core.worktree", other)
+  await writeFile(join(cwd, "notes.txt"), "new in the checkout\n")
+  await writeFile(join(cwd, ".gitignore"), "ignored.txt\n")
+  await writeFile(join(cwd, ".git", "info", "exclude"), "local-ignore.txt\n")
+  await writeFile(join(cwd, "ignored.txt"), "ignored by the worktree\n")
+  await writeFile(join(cwd, "local-ignore.txt"), "ignored by the repository\n")
+
+  assert.match((await workspaceFilePatch(root, "checkout", "notes.txt")).toString(), /\+new in the checkout/)
+  await assert.rejects(workspaceFilePatch(root, "checkout", "ignored.txt"), { statusCode: 404 })
+  await assert.rejects(workspaceFilePatch(root, "checkout", "local-ignore.txt"), { statusCode: 404 })
 })
 
 it("reports a transient origin lookup failure as retryable", async t => {
