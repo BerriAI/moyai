@@ -605,8 +605,17 @@ export class WorkspaceMessages {
         if (signal.aborted || !await this.canDeliver(installation, owner.senderId, userId, revision)
           || await this.profileId(installation, owner.senderId) !== owner.linkId
           || await context.isCurrentInstallation?.() === false) return
-        const response = await route.configure()
-        if (response !== undefined) return response
+        const id = waiter
+        const heartbeat = id && setInterval(() => {
+          void this.updateFollowUp(queueKey, id, "claim").catch(() => {})
+          void context.isCurrentInstallation?.().catch(() => {})
+        }, followUpLeaseMs / 3).unref()
+        try {
+          const response = await route.configure()
+          if (response !== undefined) return response
+        } finally {
+          if (heartbeat) clearInterval(heartbeat)
+        }
         binding = await readBinding()
       }
       const { onQueued } = context
@@ -654,11 +663,19 @@ export class WorkspaceMessages {
       let started: Awaited<ReturnType<WorkspaceSessions["startTurn"]>>
       for (;;) {
         if (signal.aborted) return
-        if (await this.store.findRunByOperationKey(session.id, message.id)) return
-        if (session.status === "archived") throw new SessionBusy()
         const admission = waiter ? await this.updateFollowUp(queueKey, waiter, "claim") : "admitted"
         if (signal.aborted || admission === "expired") return
         if (admission === "admitted") {
+          const current = await this.conversationSession(installation, owner.senderId, userId, context.conversation.id)
+          if (!current || current.teamId !== teamId) return
+          if (this.login && (await this.login.account(userId, revision)).user.teamId !== current.teamId) return
+          if (current.id !== session.id) {
+            threadContext = undefined
+            await context.onSession?.(current.id, owner.senderId)
+          }
+          session = current
+          if (await this.store.findRunByOperationKey(session.id, message.id)) return
+          if (session.status === "archived") throw new SessionBusy()
           try {
             if (session.status === "checkpointing" || session.status === "waiting_approval") throw new SessionBusy()
             if (await route.allowed?.() === false
@@ -696,14 +713,6 @@ export class WorkspaceMessages {
         await delay(1000, undefined, { signal }).catch(() => {})
         if (signal.aborted || await context.isCurrentInstallation?.() === false
           || !await this.canDeliver(installation, owner.senderId, userId, revision)) return
-        const current = await this.conversationSession(installation, owner.senderId, userId, context.conversation.id)
-        if (!current || current.userId !== userId || current.teamId !== teamId) return
-        if (this.login && (await this.login.account(userId, revision)).user.teamId !== current.teamId) return
-        if (current.id !== session.id) {
-          threadContext = undefined
-          await context.onSession?.(current.id, owner.senderId)
-        }
-        session = current
       }
       await releaseAdmission()
       await release()

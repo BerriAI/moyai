@@ -2017,6 +2017,44 @@ test("a pending model lookup does not let a later harness command overtake it", 
   assert.equal(starts.length, 1)
 })
 
+test("a slow Slack harness switch keeps admission until the conversation is rebound", { timeout: 5000 }, async t => {
+  const { reply, signIn, starts, store, turns, workspace } = await sharedThread(t)
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.now() })
+  const app = Fastify()
+  registerSlackRoutes(app, config, workspace)
+  t.after(() => app.close())
+  let entered!: () => void
+  let resume!: () => void
+  const switching = new Promise<void>(resolve => { entered = resolve })
+  const switchGate = new Promise<void>(resolve => { resume = resolve })
+  turns.switchHarness = async params => {
+    entered()
+    await switchGate
+    const source = (await store.getSession(params.sessionId))!
+    return store.createSession({
+      ...source, id: `sess-${randomUUID()}`, harnessId: params.harnessId, linkedFromSessionId: source.id,
+    })
+  }
+  try {
+    await signedEvent(app, reply("1700.201", "switch to codex", "U2", "message"))
+    await switching
+    for (let step = 0; step < 4; step++) {
+      t.mock.timers.tick(20_000)
+      await new Promise<void>(resolve => setImmediate(resolve))
+    }
+    await signIn("first")
+    await signedEvent(app, reply("1700.202", "continue the task", "U2", "message"))
+    assert.equal(starts.length, 1)
+  } finally {
+    resume()
+  }
+  for (let attempt = 0; attempt < 80 && starts.length < 2; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 30))
+  }
+  assert.equal(starts.length, 2)
+  assert.equal((await store.getSession(starts[1].sessionId))?.linkedFromSessionId, starts[0].sessionId)
+})
+
 test("ordinary switch instructions still reach the harness when model discovery fails", async t => {
   const { delivered, reply, send, starts } = await sharedThread(t, async () => { throw new Error("Catalog unavailable") })
   await send(reply("1700.201", "switch to release", "U2", "message"))
