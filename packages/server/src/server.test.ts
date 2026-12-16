@@ -6,11 +6,12 @@ import { execFileSync } from "node:child_process"
 import { createServer as createHttpServer } from "node:http"
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { delimiter, join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { brotliCompressSync, brotliDecompressSync, gzipSync, gunzipSync } from "node:zlib"
 import pg from "pg"
 import { createRunnerApp } from "@moyai/runner"
+import type { RunnerTurnRequest } from "@moyai/shared"
 import { Sandbox, SandboxApiException } from "@alibaba-group/opensandbox"
 import { loadConfig } from "./config.js"
 import { PostgresStore } from "./db/store.js"
@@ -289,8 +290,9 @@ async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise
     runner.app.addHook("preHandler", async (request, reply) => {
       if (request.method === "POST" && request.url === "/checkpoint") await onCheckpoint?.()
       if (request.method !== "POST" || request.url !== "/turns") return
-      const { prompt } = request.body as { prompt: string }
-      const stream = runnerStreams.get(prompt)
+      const turn = request.body as RunnerTurnRequest
+      turn.harness.command = "fixture-gateway-direct"
+      const stream = runnerStreams.get(turn.prompt)
       if (stream) return reply.type("application/x-ndjson").send(stream.map(event => JSON.stringify(event) + "\n").join(""))
     })
     runner.endpoint = await runner.app.listen({ port: 0, host: "127.0.0.1" })
@@ -467,6 +469,22 @@ describe("@moyai/server end-to-end lifecycle", () => {
       }
     })
   }
+
+  it("uses the fake gateway even when claude-code-acp is on PATH", async t => {
+    const bin = await mkdtemp(join(tmpdir(), "moyai-fixture-bin-"))
+    const path = process.env.PATH
+    t.after(async () => {
+      if (path === undefined) delete process.env.PATH
+      else process.env.PATH = path
+      await rm(bin, { recursive: true, force: true })
+    })
+    await writeFile(join(bin, "claude-code-acp"), "#!/bin/sh\necho 'unexpected native claude-code-acp' >&2\nexit 1\n", { mode: 0o755 })
+    process.env.PATH = [bin, path].filter(Boolean).join(delimiter)
+
+    const { createSource, prompts } = await harnessSwitchFixture(t)
+    await createSource("Use the fake gateway")
+    assert.deepEqual(prompts, ["Use the fake gateway"])
+  })
 
   it("continues in a fresh workspace when the saved checkpoint is missing", async t => {
     const { server, checkpointDir, createSource, send, workspaceFor } = await harnessSwitchFixture(t)
@@ -723,6 +741,11 @@ describe("@moyai/server end-to-end lifecycle", () => {
 
     const { privateKey, publicKey } = runnerBindKeys()
     const runner = createRunnerApp({ workspaceDir: wsDir, bindPublicKey: publicKey })
+    runner.addHook("preHandler", async request => {
+      if (request.method !== "POST" || request.url !== "/turns") return
+      const turn = request.body as RunnerTurnRequest
+      turn.harness.command = "fixture-gateway-direct"
+    })
     let rejectCheckpoint = false
     let heldCheckpoint: { reached: () => void; release: Promise<void> } | undefined
     runner.addHook("onRequest", async (request, reply) => {
