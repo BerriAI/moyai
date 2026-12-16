@@ -1,0 +1,68 @@
+import { createHash, timingSafeEqual } from "node:crypto"
+import { RunnerSteerRequestSchema, type RunnerTurnRequest, type SteeringOutcome } from "@moyai/shared"
+import type { FastifyInstance } from "fastify"
+
+type Turn = Pick<RunnerTurnRequest, "runId" | "sessionId" | "writerEpoch" | "steeringKey">
+type Inject = (text: string) => Promise<{ outcome: string }>
+
+// Keep receipts until the next turn. A retry after a lost HTTP response can
+// find its outcome even when the adapter has already finished the prompt.
+export class TurnSteering {
+  private receipts = new Map<string, { digest: string; result: Promise<SteeringOutcome> }>()
+  private inject?: Inject
+  private ended = false
+
+  constructor(readonly turn: Turn) {}
+
+  connect(inject: Inject) {
+    this.inject = inject
+  }
+
+  async disconnect() {
+    if (this.ended) return
+    this.ended = true
+    this.inject = undefined
+    if (!this.receipts.size) return
+    // The prompt response can precede a steering response on the same
+    // stream. Give those requests a chance to settle before closing ACP.
+    // A broken adapter must not hold up the completed turn indefinitely.
+    let timer: NodeJS.Timeout | undefined
+    try {
+      await Promise.race([
+        Promise.all([...this.receipts.values()].map(receipt => receipt.result)),
+        new Promise<void>(resolve => { timer = setTimeout(resolve, 2000) }),
+      ])
+    } finally { clearTimeout(timer) }
+  }
+
+  submit(id: string, text: string): Promise<SteeringOutcome> {
+    const digest = createHash("sha256").update(text).digest("hex")
+    const previous = this.receipts.get(id)
+    if (previous) return previous.digest === digest ? previous.result : Promise.resolve("uncertain")
+    if (this.ended) return Promise.resolve("promptRequired")
+    // An unsteerable adapter can still be actively working.
+    if (!this.inject) return Promise.resolve("pending")
+    const result = this.inject(text).then<SteeringOutcome>(({ outcome }) =>
+      outcome === "injected" || outcome === "promptRequired" ? outcome : "uncertain",
+    ).catch(() => "uncertain" as const)
+    this.receipts.set(id, { digest, result })
+    return result
+  }
+}
+
+export function registerSteering(app: FastifyInstance, current: () => TurnSteering | undefined) {
+  app.post("/turns/:runId/steer", async (request, reply) => {
+    const { runId } = request.params as { runId: string }
+    const steering = current()
+    const key = steering?.turn.steeringKey
+    const credential = request.headers["x-moyai-steering"]
+    if (!steering || steering.turn.runId !== runId || !key || typeof credential !== "string"
+      || Buffer.byteLength(key) !== Buffer.byteLength(credential)
+      || !timingSafeEqual(Buffer.from(key), Buffer.from(credential))) return reply.status(403).send()
+    const parsed = RunnerSteerRequestSchema.safeParse(request.body)
+    if (!parsed.success) return reply.status(400).send()
+    const { sessionId, writerEpoch, operationKey, text } = parsed.data
+    if (steering.turn.sessionId !== sessionId || steering.turn.writerEpoch !== writerEpoch) return reply.status(409).send()
+    return { outcome: await steering.submit(operationKey, text) }
+  })
+}

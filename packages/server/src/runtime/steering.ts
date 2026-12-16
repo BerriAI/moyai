@@ -1,0 +1,96 @@
+import { createHash } from "node:crypto"
+import { SteeringOutcome, type Session } from "@moyai/shared"
+import type { Store } from "../db/store.js"
+import type { SecretBox } from "../workspace/messages.js"
+import type { AuthoredMessage } from "./lifecycle.js"
+import type { RunnerEndpoint } from "./opensandbox.js"
+
+export interface Direction {
+  userId: string
+  teamId: string | null
+  sessionId: string
+  operationKey: string
+  prompt: string
+  message: AuthoredMessage
+  /** Limit the running turn's tools before its harness can act on new input. */
+  beforeSubmit?(runId: string): Promise<() => Promise<void>>
+}
+
+type Attempt = { runId: string; digest: string }
+
+// A timed-out POST might already have changed the active prompt. Pin any
+// retry to that runner turn until it confirms whether input was accepted.
+export async function steer(
+  store: Store, box: SecretBox, input: Direction,
+  connect: (session: Session, runId: string) => Promise<RunnerEndpoint | undefined>,
+  notify: () => void,
+): Promise<SteeringOutcome> {
+  const { sessionId, operationKey, message, prompt } = input
+  const session = await store.getSession(sessionId)
+  if (!session || session.userId !== input.userId || session.teamId !== input.teamId || session.status === "archived"
+    || session.taskKey || session.automationId || session.parentSessionId || session.botId || session.isBotChat) return "uncertain"
+  const hash = (value: string) => createHash("sha256").update(value).digest("hex")
+  const id = `steer:${sessionId}:${hash(operationKey)}`
+  const previous = box.open<Attempt>(id, await store.getGatewayGrant(id))
+  if (await store.hasWebhookDelivery(id)) return "injected"
+  const turn = await store.openTurn(sessionId)
+  const active = turn?.run
+  if (previous && previous.runId !== active?.id) return "uncertain"
+  if (!active) return session.status === "allocating" ? "pending" : "promptRequired"
+  // A private web turn in the same session has a different audience and
+  // potentially different permissions. Let it finish before the next turn.
+  const origin = turn?.source as Record<string, unknown> | undefined
+  if (active.status !== "running" || !origin || origin.kind !== message.source.kind || origin.linkId !== message.source.linkId
+    || origin.channel !== message.source.channel) return "pending"
+  if (!session.sandboxId || !session.sandboxEndpoint || session.sandboxId !== active.sandboxId
+    || session.writerEpoch !== active.writerEpoch) return "pending"
+  const target = await connect(session, active.id)
+  if (!target) return previous ? "uncertain" : "pending"
+  const attempt = { runId: active.id, digest: hash(prompt) }
+  let admitted = false
+  let retry = !!previous
+  await store.updateGatewayGrant(id, async raw => {
+    const prior = box.open<Attempt>(id, raw)
+    if (raw && (prior?.runId !== active.id || prior.digest !== attempt.digest)) return raw
+    retry ||= !!raw
+    admitted = true
+    return raw ?? box.seal(id, attempt)
+  })
+  if (!admitted) return "uncertain"
+  const release = await input.beforeSubmit?.(active.id)
+  const submit = async (): Promise<SteeringOutcome> => {
+    const response = await fetch(`${target.endpoint}/turns/${active.id}/steer`, {
+      method: "POST", headers: { ...target.headers, "content-type": "application/json" },
+      body: JSON.stringify({ operationKey, sessionId, writerEpoch: session.writerEpoch, text: prompt }),
+      redirect: "error", signal: AbortSignal.timeout(10_000),
+    })
+    if (!response.ok) {
+      await response.body?.cancel()
+      if (!retry && response.status === 404) return "promptRequired"
+      if (!retry && response.status === 403) return "pending"
+      return "uncertain"
+    }
+    const result = await response.json() as { outcome?: unknown }
+    return SteeringOutcome.parse(result.outcome)
+  }
+  const outcome = await submit().catch(() => {
+    retry = true
+    return submit().catch(() => "uncertain" as const)
+  })
+  if (outcome === "uncertain") return outcome
+  if (outcome !== "injected") await release?.()
+  await store.updateGatewayGrant(id, async (raw, tx) => {
+    if (outcome === "injected" && await tx.recordWebhookDelivery(id, "steering")) {
+      // Keep the exact accepted input (including attachment references) with
+      // the event across harness switches. Only the authored text is public.
+      await tx.appendEvent(sessionId, active.id, "user_message", {
+        ...message, userId: input.userId, steered: box.seal("steer:prompt", { prompt }),
+      })
+    }
+    return box.open<Attempt>(id, raw)?.runId === active.id ? null : raw
+  })
+  if (outcome === "injected") notify()
+  // The adapter can finish just before the host commits its terminal event.
+  // Only a fresh lookup with no active run can admit a separate prompt.
+  return outcome === "promptRequired" ? "pending" : outcome
+}

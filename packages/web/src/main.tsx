@@ -512,7 +512,8 @@ function Root({ initialSlackToken }: { initialSlackToken: string | null }) {
   React.useLayoutEffect(initializeAppearance, [])
   const [slackToken, setSlackToken] = React.useState(initialSlackToken)
   return <GatewaySignIn>{(account, update, draft) => slackToken
-    ? <SlackProfileLink token={slackToken} account={account?.email || account?.name} onDone={() => setSlackToken(null)} />
+    ? <SlackProfileLink token={slackToken} account={account?.email || account?.name}
+        allowToolChoice={account?.gatewaySignIn} onDone={() => setSlackToken(null)} />
     : <App account={account} onAccountChange={update} initialDraft={draft} />}</GatewaySignIn>
 }
 

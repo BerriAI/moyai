@@ -44,10 +44,13 @@ function SlackIdentity({ profile }: { profile: SlackProfileLinkPreview }) {
   </div>
 }
 
-export function SlackProfileLink({ token, account, onDone }: { token: string; account?: string; onDone: () => void }) {
+export function SlackProfileLink({ token, account, allowToolChoice, onDone }: {
+  token: string; account?: string; allowToolChoice?: boolean; onDone: () => void
+}) {
   const [profile, setProfile] = React.useState<SlackProfileLinkPreview>()
   const [busy, setBusy] = React.useState(false)
   const [linked, setLinked] = React.useState(false)
+  const [tools, setTools] = React.useState(true)
   const [error, setError] = React.useState("")
 
   React.useEffect(() => {
@@ -65,7 +68,7 @@ export function SlackProfileLink({ token, account, onDone }: { token: string; ac
     setBusy(true)
     setError("")
     try {
-      await api.confirmSlackProfileLink(token)
+      await api.confirmSlackProfileLink(token, !!allowToolChoice && tools)
       clearSlackProfileLink()
       setLinked(true)
     } catch (error) {
@@ -90,6 +93,10 @@ export function SlackProfileLink({ token, account, onDone }: { token: string; ac
           ? <>
             <SlackIdentity profile={profile} />
             <p>Link this profile to {account ? <strong>{account}</strong> : "your Moyai account"}?</p>
+            {allowToolChoice && <label className="management-check">
+              <input type="checkbox" checked={tools} disabled={busy} onChange={e => setTools(e.target.checked)} />
+              Use my tools and skills for my DMs and channel requests
+            </label>}
           </>
           : !error && <p role="status">Checking your Slack link…</p>}
       {error && <ErrorNotice>{error}</ErrorNotice>}

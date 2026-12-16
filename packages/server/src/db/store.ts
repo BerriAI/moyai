@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import pg from "pg"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
-import { and, asc, desc, eq, gt, isNotNull, isNull, lte, sql } from "drizzle-orm"
+import { and, asc, desc, eq, getTableColumns, gt, isNotNull, isNull, lte, sql } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
 import type {
   Approval,
@@ -98,7 +98,7 @@ export interface Store {
   hasUnfinishedRun(sessionId: string): Promise<boolean>
   getGatewayGrant(userId: string): Promise<string | null>
   updateGatewayGrant(userId: string, update: GrantUpdate): Promise<void>
-  listGatewayGrants(prefix: string): Promise<{ key: string; encrypted: string }[]>
+  listGatewayGrants(prefix: string, suffix?: string): Promise<{ key: string; encrypted: string }[]>
   init(): Promise<void>
   close(): Promise<void>
 
@@ -124,7 +124,8 @@ export interface Store {
   createRun(run: Run): Promise<Run>
   getRun(id: string): Promise<Run | null>
   findRunByOperationKey(sessionId: string, operationKey: string): Promise<Run | null>
-  listRuns(sessionId: string, options?: { unfinishedOnly?: boolean }): Promise<Run[]>
+  openTurn(sessionId: string): Promise<{ run: Run; source: unknown } | undefined>
+  listRuns(sessionId: string, options?: { unfinishedOnly?: boolean; authored?: boolean }): Promise<Run[]>
   hasCompletedRun(sessionId: string): Promise<boolean>
   updateRun(id: string, patch: Partial<Run>): Promise<Run | null>
 
@@ -142,7 +143,7 @@ export interface Store {
   isEventPushConnected?(): boolean
   copyTranscript(source: Session, targetId: string, kinds: readonly SessionEventKind[], harnessName: string): Promise<void>
   latestSwitch(sessionId: string): Promise<SessionEvent["payload"] | undefined>
-  turnStart(sessionId: string, runId: string): Promise<{ seq: number; mentions: unknown } | undefined>
+  turnStart(sessionId: string, runId: string): Promise<{ seq: number; mentions: unknown; source?: unknown } | undefined>
   recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff"): Promise<TranscriptContext>
 
   // Approvals
@@ -168,6 +169,7 @@ export interface Store {
   listConnections(ownerId?: string): Promise<Connection[]>
   deleteConnection(id: string): Promise<boolean>
   recordWebhookDelivery(deliveryId: string, provider: string): Promise<boolean>
+  hasWebhookDelivery(deliveryId: string): Promise<boolean>
 
   // User directory. Changes that would leave no active admin throw DirectoryConflict.
   // createFirstAdmin promotes an existing row with the same id, and returns null once an admin exists.
@@ -597,8 +599,9 @@ export class PostgresStore implements Store {
     return result.rows[0]?.encrypted ?? null
   }
 
-  async listGatewayGrants(prefix: string): Promise<{ key: string; encrypted: string }[]> {
-    const pattern = `${prefix.replace(/[\\%_]/g, "\\$&")}%`
+  async listGatewayGrants(prefix: string, suffix = ""): Promise<{ key: string; encrypted: string }[]> {
+    const escape = (part: string) => part.replace(/[\\%_]/g, "\\$&")
+    const pattern = `${escape(prefix)}%${escape(suffix)}`
     const result = await this.pool.query("SELECT user_id, encrypted FROM gateway_grants WHERE user_id LIKE $1", [pattern])
     return result.rows.map(row => ({ key: row.user_id as string, encrypted: row.encrypted as string }))
   }
@@ -726,9 +729,27 @@ export class PostgresStore implements Store {
     return row ? mapRun(row) : null
   }
 
-  async listRuns(sessionId: string, { unfinishedOnly = false } = {}): Promise<Run[]> {
+  // The first authored input fixes the audience of a running turn. Avoid
+  // replaying the entire session (including tool output) on each live input.
+  async openTurn(sessionId: string) {
+    const [row] = await this.db.select({ run: runsTable, source: sql<unknown>`${sessionEventsTable.payload}->'source'` })
+      .from(runsTable).innerJoin(sessionEventsTable, and(
+        eq(sessionEventsTable.sessionId, runsTable.sessionId), eq(sessionEventsTable.runId, runsTable.id),
+        eq(sessionEventsTable.kind, "user_message"),
+      ))
+      .where(and(eq(runsTable.sessionId, sessionId), isNull(runsTable.finishedAt)))
+      .orderBy(asc(sessionEventsTable.seq)).limit(1)
+    if (row) return { run: mapRun(row.run), source: row.source }
+  }
+
+  async listRuns(sessionId: string, { unfinishedOnly = false, authored = false } = {}): Promise<Run[]> {
+    const prompt = authored ? sql<string>`COALESCE((
+      SELECT payload->>'text' FROM session_events WHERE session_id = runs.session_id
+        AND run_id = runs.id AND kind = 'user_message' AND payload ? 'source' AND NOT (payload ? 'steered')
+      ORDER BY seq LIMIT 1
+    ), runs.prompt)` : runsTable.prompt
     const rows = await this.db
-      .select()
+      .select({ ...getTableColumns(runsTable), prompt })
       .from(runsTable)
       .where(and(eq(runsTable.sessionId, sessionId), unfinishedOnly ? isNull(runsTable.finishedAt) : undefined))
       .orderBy(desc(runsTable.startedAt))
@@ -821,6 +842,16 @@ export class PostgresStore implements Store {
       WHERE session_id = ${source.id} AND seq <= ${source.latestEventSeq}
         AND kind IN (${sql.join(kinds.map(kind => sql`${kind}`), sql`, `)})
     `)
+    // Images are deleted with their session. Keep the new transcript self-contained.
+    if (copied.rowCount && kinds.includes("generated_image")) {
+      await this.db.execute(sql`
+        INSERT INTO session_images (session_id, name, bytes)
+        SELECT ${targetId}, name, bytes FROM session_images
+        WHERE session_id = ${source.id} AND name IN (
+          SELECT payload->>'name' FROM session_events WHERE session_id = ${targetId} AND kind = 'generated_image'
+        )
+      `)
+    }
     if (copied.rowCount) await this.updateSession(targetId, { latestEventSeq: copied.rowCount })
   }
 
@@ -833,19 +864,23 @@ export class PostgresStore implements Store {
   }
 
   async turnStart(sessionId: string, runId: string) {
-    const result = await this.db.execute<{ seq: number; mentions: unknown }>(sql`
-      SELECT seq, payload->'mentions' AS mentions FROM session_events
+    const result = await this.db.execute<{ seq: number; mentions: unknown; source?: unknown }>(sql`
+      SELECT seq, payload->'mentions' AS mentions, payload->'source' AS source FROM session_events
       WHERE session_id = ${sessionId} AND run_id = ${runId} AND kind = 'user_message'
-      ORDER BY seq DESC LIMIT 1
+      ORDER BY seq ASC LIMIT 1
     `)
     return result.rows[0]
   }
 
   async recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff") {
+    // Only model history and handoff follow the server-authored context reference.
+    // Include the expanded prompt in the budget, without exposing it in copied events.
     const fields = mode === "history" ? ["text"] : transcriptFields
     const result = await this.db.execute<TranscriptEntry & { truncated: boolean }>(sql`
       WITH projected AS (
-        SELECT kind, seq, payload->'isError' AS is_error, jsonb_strip_nulls(jsonb_build_object(
+        SELECT kind, seq, payload->'isError' AS is_error,
+          CASE WHEN kind = 'user_message' AND payload ? 'steered' THEN payload->'source' END AS speaker,
+          CASE WHEN kind = 'user_message' THEN payload->'steered' END AS steered, jsonb_strip_nulls(jsonb_build_object(
           ${sql.join(fields.map(field => field === "text"
             ? sql`'text', COALESCE((SELECT prompt FROM runs WHERE id = event.payload->>'contextRunId'
               AND event.kind = 'user_message'), event.payload->>'text')`
@@ -853,6 +888,11 @@ export class PostgresStore implements Store {
         )) AS fields
         FROM session_events event
         WHERE session_id = ${sessionId}
+          AND NOT (kind = 'user_message' AND payload ? 'contextRunId' AND payload ? 'source'
+            AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.id = event.payload->>'contextRunId' AND (
+              r.status = 'completed' OR EXISTS (SELECT 1 FROM session_events s WHERE s.run_id = r.id
+              AND s.session_id = r.session_id AND (s.kind IN ('tool_call', 'assistant_delta', 'approval_request')
+              OR (s.kind IN ('error', 'status') AND s.payload @> '{"submitted":true}'))))))
           AND kind IN (${sql.join(kinds.map(kind => sql`${kind}`), sql`, `)})
           ${mode === "handoff" ? sql`AND seq < ${before} AND run_id IS NULL
             AND NOT (kind = 'assistant_delta' AND payload @> '{"handoffCompleted":true}')` : sql`
@@ -877,7 +917,7 @@ export class PostgresStore implements Store {
           ), 0) AS available
           FROM jsonb_each_text(fields)
         ) boundary WHERE available > 0
-      ), '{}'::jsonb) END) || jsonb_strip_nulls(jsonb_build_object('isError', is_error)) AS payload,
+      ), '{}'::jsonb) END) || jsonb_strip_nulls(jsonb_build_object('isError', is_error, 'speaker', speaker, 'steered', steered)) AS payload,
       total > ${budget} AS truncated
       FROM recent WHERE used - chars < ${budget}
       ORDER BY seq
@@ -1091,6 +1131,12 @@ export class PostgresStore implements Store {
     return res.length > 0
   }
 
+  async hasWebhookDelivery(deliveryId: string) {
+    const [row] = await this.db.select().from(webhookDeliveriesTable)
+      .where(eq(webhookDeliveriesTable.deliveryId, deliveryId))
+    return !!row
+  }
+
   async getUser(id: string): Promise<DirectoryUser | null> {
     const [row] = await this.db.select().from(usersTable).where(eq(usersTable.id, id))
     return row ? mapUser(row) : null
@@ -1213,8 +1259,9 @@ export class MemoryStore implements Store {
     return this.grants.get(userId) ?? null
   }
 
-  async listGatewayGrants(prefix: string): Promise<{ key: string; encrypted: string }[]> {
-    return [...this.grants].filter(([key]) => key.startsWith(prefix)).map(([key, encrypted]) => ({ key, encrypted }))
+  async listGatewayGrants(prefix: string, suffix = ""): Promise<{ key: string; encrypted: string }[]> {
+    return [...this.grants].filter(([key]) => key.startsWith(prefix) && key.endsWith(suffix))
+      .map(([key, encrypted]) => ({ key, encrypted }))
   }
 
   async updateGatewayGrant(userId: string, update: GrantUpdate): Promise<void> {
@@ -1350,10 +1397,21 @@ export class MemoryStore implements Store {
     }
     return null
   }
-  async listRuns(sessionId: string, { unfinishedOnly = false } = {}): Promise<Run[]> {
-    return [...this.runs.values()]
+  async openTurn(sessionId: string) {
+    for (const event of await this.listEvents(sessionId)) {
+      if (event.kind !== "user_message" || !event.runId) continue
+      const run = this.runs.get(event.runId)
+      if (run && !run.finishedAt) return { run: { ...run }, source: event.payload.source }
+    }
+  }
+  async listRuns(sessionId: string, { unfinishedOnly = false, authored = false } = {}): Promise<Run[]> {
+    const runs = [...this.runs.values()]
       .filter((r) => r.sessionId === sessionId && (!unfinishedOnly || r.finishedAt === null))
       .sort((a, b) => b.startedAt.localeCompare(a.startedAt))
+    if (!authored || !runs.length) return runs
+    const messages = new Map(this.events.get(sessionId)?.filter(e => e.kind === "user_message" && e.payload.source && !e.payload.steered)
+      .map(e => [e.runId, String(e.payload.text)]))
+    return runs.map(run => ({ ...run, prompt: messages.get(run.id) ?? run.prompt }))
   }
   async hasCompletedRun(sessionId: string) {
     for (const run of this.runs.values()) {
@@ -1416,6 +1474,10 @@ export class MemoryStore implements Store {
       if (!visible.has(event.kind)) continue
       const seq = ++target.latestEventSeq
       let payload = event.runId === null ? event.payload : { ...event.payload, sourceRunId: event.runId }
+      if (event.kind === "generated_image" && typeof payload.name === "string") {
+        const bytes = this.images.get(source.id)?.get(payload.name)
+        if (bytes) await this.saveImage(targetId, payload.name, Buffer.from(bytes))
+      }
       if (event.kind === "assistant_delta" || event.kind === "assistant_message") {
         const harnessId = String(payload.harnessId ?? source.harnessId)
         payload = { ...payload, harnessId, harnessName: payload.harnessName ?? (harnessId === source.harnessId ? harnessName : harnessId) }
@@ -1433,8 +1495,8 @@ export class MemoryStore implements Store {
   }
 
   async turnStart(sessionId: string, runId: string) {
-    const event = this.events.get(sessionId)?.findLast(e => e.runId === runId && e.kind === "user_message")
-    if (event) return { seq: event.seq, mentions: event.payload.mentions }
+    const event = this.events.get(sessionId)?.find(e => e.runId === runId && e.kind === "user_message")
+    if (event) return { seq: event.seq, mentions: event.payload.mentions, source: event.payload.source }
   }
 
   async recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff") {
@@ -1447,6 +1509,8 @@ export class MemoryStore implements Store {
         if (event.kind === "user_message" && event.runId) priorRuns.add(event.runId)
       }
     }
+    // Only model history and handoff follow the server-authored context reference.
+    // Include the expanded prompt in the budget, without exposing it in copied events.
     const fields = mode === "history" ? ["text"] : transcriptFields
     const result: TranscriptEntry[] = []
     let truncated = false
@@ -1456,7 +1520,17 @@ export class MemoryStore implements Store {
       if (mode === "history" ? (runId ? !priorRuns.has(runId) : seq >= before) || !payload.text
         : runId !== null || (kind === "assistant_delta" && payload.handoffCompleted === true)) continue
       if (budget <= 0) { truncated = true; break }
+      if (kind === "user_message" && payload.source && typeof payload.contextRunId === "string") {
+        const run = this.runs.get(payload.contextRunId)
+        if (!run || (run.status !== "completed" && !this.events.get(run.sessionId)?.some(e => e.runId === run.id && (
+          ((e.kind === "error" || e.kind === "status") && e.payload.submitted === true)
+          || e.kind === "tool_call" || e.kind === "assistant_delta" || e.kind === "approval_request")))) continue
+      }
       const projected: SessionEvent["payload"] = { isError: payload.isError }
+      if (kind === "user_message" && payload.steered) {
+        projected.steered = payload.steered
+        projected.speaker = payload.source
+      }
       let chars = 0
       for (const field of fields) {
         if (payload[field] == null) continue
@@ -1551,6 +1625,9 @@ export class MemoryStore implements Store {
     if (this.webhooks.has(deliveryId)) return false
     this.webhooks.add(deliveryId)
     return true
+  }
+  async hasWebhookDelivery(deliveryId: string) {
+    return this.webhooks.has(deliveryId)
   }
 
   private users = new Map<string, DirectoryUser>()

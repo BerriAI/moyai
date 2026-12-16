@@ -1,5 +1,6 @@
+import { slackMessageUrl } from "@moyai/shared"
 import React from "react"
-import { Slack } from "lucide-react"
+import { Paperclip, Slack } from "lucide-react"
 import type { Session, SessionEvent, SlackThreadPage } from "@moyai/shared"
 import { api } from "../v2-api"
 import { accessDenied, slackHistory } from "./slackHistory"
@@ -94,7 +95,7 @@ export function useSlackThread(sessionId: string, events: SessionEvent[]) {
 export function SlackMessage({ message }: { message: SlackMessageView }) {
   const { author, channel, mine, text, ts, edited } = message
   const date = new Date(Number(ts) * 1000)
-  const url = `https://slack.com/archives/${encodeURIComponent(channel)}/p${encodeURIComponent(ts.replace(".", ""))}`
+  const url = slackMessageUrl(channel, ts, message.threadTs)
   return <article className={`message slack-message${mine ? " user-message" : ""}`} aria-label={`${author} on Slack`}>
     <a href={url} target="_blank" rel="noreferrer" title="Open in Slack">
       <Slack size={13} aria-label="Slack" /><strong>{author}</strong>
@@ -104,5 +105,8 @@ export function SlackMessage({ message }: { message: SlackMessageView }) {
       {edited && <span>Edited</span>}
     </a>
     {text}
+    {message.files?.map(file => <a key={file.id} href={url} target="_blank" rel="noreferrer" title="View file in Slack">
+      <Paperclip size={13} />{file.name || file.id}
+    </a>)}
   </article>
 }

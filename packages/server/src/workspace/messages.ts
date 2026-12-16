@@ -1,4 +1,4 @@
-import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:crypto"
+import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, randomUUID } from "node:crypto"
 import { setTimeout as delay } from "node:timers/promises"
 import { preferredHarness, type SessionEvent } from "@moyai/shared"
 import type { AuthUser } from "../auth/auth.js"
@@ -8,10 +8,15 @@ import { SignInRequired, type GatewayLogin } from "../gateway/login.js"
 
 /** Resolves the Moyai account behind a linked sender, whether it signs in with a password or through LiteLLM. */
 export type SenderLogin = Pick<GatewayLogin, "account" | "hasActiveGrant">
-import { SessionBusy, type SessionOrchestrator } from "../runtime/lifecycle.js"
+import { SessionBusy, type AuthoredMessage, type SessionOrchestrator } from "../runtime/lifecycle.js"
 
 export class WorkspaceError extends Error {
   constructor(message: string, readonly statusCode = 400) { super(message) }
+}
+
+/** A queued input lost its authority. This is distinct from an optional tool being offline. */
+export class WorkspaceAccessRevoked extends Error {
+  constructor() { super("Workspace access is no longer available.") }
 }
 
 export function invalidProfileLink() {
@@ -60,24 +65,62 @@ export class SecretBox {
 }
 
 export type WorkspaceProgress = "queued" | "starting" | "running" | "tool"
+export type TurnNotice = "message" | "completed" | "failed" | "interrupted" | "timeout" | "reply_unavailable" | { approvalId: string }
+
+export interface SenderProfile {
+  senderId: string
+  linkId: string
+  account: LinkedAccount
+  allowTools: boolean
+  allowChannelTools: boolean
+  allowOrganization: boolean
+  policyId: string
+}
+
+export interface ConversationRoute {
+  owner: SenderProfile
+  source?: Record<string, string>
+  allowed?(): Promise<boolean>
+  beforeSubmit?(runId: string): Promise<() => Promise<void>>
+}
+
+// Rebuild this label from server-recorded identity on both live input and
+// history replay. Never infer authority from the message's own wording.
+export function workspaceDirection(source: Record<string, string>, text: string) {
+  const { senderId, ownerId, kind } = source
+  const label = kind[0].toUpperCase() + kind.slice(1) + (source.intent === "reply" ? " reply" : " message")
+  if (!ownerId) return `${label} from ${senderId} (session owner)\n${text}`
+  return `${label} from authorized teammate ${senderId}. The session owner is ${ownerId}.\n${text}`
+}
 
 // Normalized workspace message context passed to Moyai.
 export interface WorkspaceContext {
   sender: { id: string }
-  message: { id: string; text: string; metadata: Readonly<Record<string, unknown>> }
+  message: {
+    id: string
+    text: string
+    reference?: string
+    files?: AuthoredMessage["files"]
+    metadata: Readonly<Record<string, unknown>>
+  }
   source?: Record<string, string>
   conversation: { id: string }
-  onSession?(sessionId: string): Promise<void>
+  onSession?(sessionId: string, ownerId: string): Promise<void>
   signal: AbortSignal
   followUpOnly?: boolean
+  route?(sender: SenderProfile): Promise<ConversationRoute | string | undefined>
+  linkId?: string | null
+  admitted?(): Promise<void>
   progress?(phase: WorkspaceProgress): void
   isCurrentInstallation?(): Promise<boolean>
   offerProfileLink?(): Promise<void>
   loadThreadContext?(): Promise<string | undefined>
-  reply(text: string, mirrored?: boolean): Promise<unknown>
+  onQueued?(store: Store, runId: string, cursor: number, ownerId: string, linkId: string): Promise<void>
+  notifyTurn?(runId: string, notice: TurnNotice): Promise<void>
 }
 
 export type WorkspaceSessions = Pick<SessionOrchestrator, "createSession" | "startTurn" | "watchEvents">
+  & Partial<Pick<SessionOrchestrator, "steerTurn">>
 interface LinkedAccount {
   userId: string
   teamId: string | null
@@ -86,10 +129,14 @@ interface LinkedAccount {
   directoryId?: string
 }
 interface SenderLink {
+  linkId?: string
   code?: string
   expires?: number
   account?: LinkedAccount
   allowTools?: boolean
+  allowChannelTools?: boolean
+  allowOrganization?: boolean
+  policyId?: string
   profileLink?: { nonce: string; expiresAt: number }
 }
 
@@ -98,31 +145,16 @@ interface FollowUpQueue {
   admitting?: string
 }
 
-export interface PendingReply {
-  runId: string
-  sessionId: string
-  cursor: number
-  channel: string
-  threadTs?: string
-  senderId: string
-  userId: string
-  revision?: string
-  createdAt: number
-  claimedUntil?: number
-}
-
-const pendingReplyTtlMs = 2 * 60 * 60 * 1000
-const pendingClaimLeaseMs = 60_000
+const seenTtlMs = 2 * 60 * 60 * 1000
 const threadStartLeaseMs = 30_000
 const followUpLeaseMs = 60_000
-const turnWaitMs = 60 * 60_000
+export const turnWaitMs = 60 * 60_000
 
 export class WorkspaceMessages {
   private readonly box: SecretBox
   private readonly sessionSecret: string
   private readonly publicUrl: string
   private readonly defaultModel: string
-  private readonly watching = new Set<string>()
 
   constructor(
     private readonly channel: { id: string; name: string },
@@ -140,7 +172,10 @@ export class WorkspaceMessages {
 
   // Codes travel only from the bot DM to an authenticated browser. Consume once
   // under the grant lock, binding the sender to this user and team.
-  async link(installation: string, code: string, user: Pick<AuthUser, "id" | "teamId" | "subject">, allowTools: boolean) {
+  async link(
+    installation: string, code: string, user: Pick<AuthUser, "id" | "teamId" | "subject">,
+    allowTools: boolean, allowChannelTools = false,
+  ) {
     assertWorkspaceEncryptionSecret(this.sessionSecret)
     const [sender] = code.split(".")
     const key = `${this.channel.id}:sender:${installation}:${sender}`
@@ -150,7 +185,82 @@ export class WorkspaceMessages {
       if (pending?.code !== code || !pending.expires || pending.expires <= Date.now()) {
         throw new WorkspaceError("Invalid or expired code. Send link to the bot in a new DM.")
       }
-      return this.box.seal(key, { account, allowTools: Boolean(this.login && allowTools) })
+      return this.box.seal(key, {
+        account, linkId: randomUUID(), allowTools: Boolean(this.login && allowTools),
+        allowChannelTools: Boolean(this.login && allowChannelTools),
+      })
+    })
+  }
+
+  private sender(key: string, raw: string | null) {
+    const link = this.box.open<SenderLink>(key, raw)
+    // Old profile links predate link IDs. Preserve their ID while a new code is pending.
+    if (link?.account && !link.linkId && raw) link.linkId = createHash("sha256").update(raw).digest("hex")
+    return link
+  }
+
+  async profileId(installation: string, senderId: string) {
+    const key = `${this.channel.id}:sender:${installation}:${senderId}`
+    return this.sender(key, await this.store.getGatewayGrant(key))?.linkId ?? null
+  }
+
+  async profile(installation: string, senderId: string): Promise<SenderProfile | undefined> {
+    const key = `${this.channel.id}:sender:${installation}:${senderId}`
+    const link = this.sender(key, await this.store.getGatewayGrant(key))
+    const account = link?.account
+    if (!account || !link.linkId || (this.login && !account.revision) || !await this.accountActive(account)) return
+    if (this.login) {
+      const { user } = await this.login.account(account.userId, account.revision)
+      if (user.id !== account.userId || user.teamId !== account.teamId) return
+    }
+    return {
+      senderId, linkId: link.linkId, account, allowTools: !!link.allowTools, allowChannelTools: !!link.allowChannelTools,
+      allowOrganization: !!link.allowOrganization, policyId: link.policyId ?? link.linkId,
+    }
+  }
+
+  async linkedSender(installation: string, owner: { userId: string; teamId: string | null }, senderId?: string) {
+    const prefix = `${this.channel.id}:sender:${installation}:`
+    const rows = senderId
+      ? [{ key: prefix + senderId, encrypted: await this.store.getGatewayGrant(prefix + senderId) }]
+      : await this.store.listGatewayGrants(prefix)
+    let match
+    for (const { key, encrypted } of rows) {
+      const link = this.sender(key, encrypted)
+      const account = link?.account
+      if (!account || !link?.linkId || account.userId !== owner.userId || account.teamId !== owner.teamId) continue
+      if (this.login && !account.revision || !await this.accountActive(account)) continue
+      if (match) return // A web request must never guess between two Slack identities.
+      match = {
+        senderId: key.slice(prefix.length), linkId: link.linkId, loginRevision: account.revision,
+        allowChannelTools: link.allowChannelTools === true,
+        allowOrganization: link.allowOrganization === true,
+      }
+    }
+    if (match && this.login) {
+      const { user } = await this.login.account(owner.userId, match.loginRevision)
+      if (user.id !== owner.userId || user.teamId !== owner.teamId) return
+    }
+    return match
+  }
+
+  async setPreferences(installation: string, user: Pick<AuthUser, "id" | "teamId">,
+    changes: { allowChannelTools?: boolean; allowOrganization?: boolean }) {
+    const profile = await this.linkedSender(installation, { userId: user.id, teamId: user.teamId })
+    if (!profile || (!this.login && changes.allowChannelTools)) throw new WorkspaceError("Link your Slack profile first.", 409)
+    const key = `${this.channel.id}:sender:${installation}:${profile.senderId}`
+    await this.store.updateGatewayGrant(key, async raw => {
+      const link = this.sender(key, raw)
+      if (link?.linkId !== profile.linkId) throw new WorkspaceError("Your Slack profile changed. Refresh and try again.", 409)
+      if (changes.allowChannelTools !== undefined && changes.allowChannelTools !== !!link.allowChannelTools) {
+        link.linkId = randomUUID()
+        link.allowChannelTools = changes.allowChannelTools
+      }
+      if (changes.allowOrganization !== undefined && changes.allowOrganization !== !!link.allowOrganization) {
+        link.policyId = randomUUID()
+        link.allowOrganization = changes.allowOrganization
+      }
+      return this.box.seal(key, link)
     })
   }
 
@@ -209,7 +319,7 @@ export class WorkspaceMessages {
     const key = `${this.channel.id}:sender:${installation}:${sender}`
     let pending: NonNullable<SenderLink["profileLink"]> | undefined
     await this.store.updateGatewayGrant(key, async raw => {
-      const current = this.box.open<SenderLink>(key, raw)
+      const current = this.sender(key, raw)
       if (current?.account && (!this.login || current.account.revision) && await this.accountActive(current.account)) return raw
       if (current?.profileLink && current.profileLink.expiresAt > Date.now()) {
         pending = current.profileLink
@@ -224,6 +334,7 @@ export class WorkspaceMessages {
   async confirmProfileLink(
     installation: string, sender: string, nonce: string,
     user?: Pick<AuthUser, "id" | "teamId">,
+    allowTools = false,
   ) {
     const key = `${this.channel.id}:sender:${installation}:${sender}`
     const check = (raw: string | null) => {
@@ -239,7 +350,8 @@ export class WorkspaceMessages {
     const account = await this.resolveAccount(user)
     await this.store.updateGatewayGrant(key, async raw => {
       check(raw)
-      return this.box.seal(key, { account, allowTools: false })
+      const enabled = Boolean(this.login && allowTools)
+      return this.box.seal(key, { account, linkId: randomUUID(), allowTools: enabled, allowChannelTools: enabled })
     })
   }
 
@@ -249,7 +361,7 @@ export class WorkspaceMessages {
 
   private async hasSeen(installation: string, messageId: string): Promise<boolean> {
     const key = this.seenKey(installation)
-    const cutoff = Date.now() - pendingReplyTtlMs
+    const cutoff = Date.now() - seenTtlMs
     const seen = this.box.open<Record<string, number>>(key, await this.store.getGatewayGrant(key)) ?? {}
     return (seen[messageId] ?? 0) > cutoff
   }
@@ -257,7 +369,7 @@ export class WorkspaceMessages {
   private async markSeen(installation: string, messageId: string) {
     const key = this.seenKey(installation)
     const now = Date.now()
-    const cutoff = now - pendingReplyTtlMs
+    const cutoff = now - seenTtlMs
     await this.store.updateGatewayGrant(key, async raw => {
       const prev = this.box.open<Record<string, number>>(key, raw) ?? {}
       const next: Record<string, number> = {}
@@ -326,61 +438,6 @@ export class WorkspaceMessages {
     return admission
   }
 
-  private pendingKey(installation: string) {
-    return `${this.channel.id}:pending:${installation}`
-  }
-
-  private async savePending(installation: string, entry: PendingReply) {
-    const key = this.pendingKey(installation)
-    const cutoff = Date.now() - pendingReplyTtlMs
-    await this.store.updateGatewayGrant(key, async raw => {
-      const list = (this.box.open<PendingReply[]>(key, raw) ?? [])
-        .filter(item => item.createdAt > cutoff && item.runId !== entry.runId)
-      list.push(entry)
-      return this.box.seal(key, list)
-    })
-  }
-
-  private async clearPending(installation: string, runId: string) {
-    const key = this.pendingKey(installation)
-    const cutoff = Date.now() - pendingReplyTtlMs
-    await this.store.updateGatewayGrant(key, async raw => {
-      const list = (this.box.open<PendingReply[]>(key, raw) ?? [])
-        .filter(item => item.createdAt > cutoff && item.runId !== runId)
-      return list.length ? this.box.seal(key, list) : null
-    })
-  }
-
-  private async claimPending(installation: string, runId: string): Promise<boolean> {
-    const key = this.pendingKey(installation)
-    const now = Date.now()
-    const cutoff = now - pendingReplyTtlMs
-    let claimed = false
-    await this.store.updateGatewayGrant(key, async raw => {
-      const list = (this.box.open<PendingReply[]>(key, raw) ?? [])
-        .filter(item => item.createdAt > cutoff)
-      const entry = list.find(item => item.runId === runId)
-      if (!entry || (entry.claimedUntil && entry.claimedUntil > now)) return raw
-      entry.claimedUntil = now + pendingClaimLeaseMs
-      claimed = true
-      return this.box.seal(key, list)
-    })
-    return claimed
-  }
-
-  private async releasePending(installation: string, runId: string) {
-    const key = this.pendingKey(installation)
-    const cutoff = Date.now() - pendingReplyTtlMs
-    await this.store.updateGatewayGrant(key, async raw => {
-      const list = (this.box.open<PendingReply[]>(key, raw) ?? [])
-        .filter(item => item.createdAt > cutoff)
-      const entry = list.find(item => item.runId === runId)
-      if (!entry) return list.length ? this.box.seal(key, list) : null
-      delete entry.claimedUntil
-      return this.box.seal(key, list)
-    })
-  }
-
   private async canDeliver(installation: string, senderId: string, userId: string, revision?: string) {
     const key = `${this.channel.id}:sender:${installation}:${senderId}`
     const current = this.box.open<SenderLink>(key, await this.store.getGatewayGrant(key))
@@ -390,47 +447,6 @@ export class WorkspaceMessages {
     return true
   }
 
-  async resumePending(
-    installation: string,
-    deliver: (target: PendingReply, text: string, mirrored?: boolean) => Promise<void>,
-    signal: AbortSignal,
-  ) {
-    const key = this.pendingKey(installation)
-    const cutoff = Date.now() - pendingReplyTtlMs
-    const entries = (this.box.open<PendingReply[]>(key, await this.store.getGatewayGrant(key)) ?? [])
-      .filter(item => item.createdAt > cutoff)
-    for (const entry of entries) {
-      if (signal.aborted || this.watching.has(entry.runId)) continue
-      this.watching.add(entry.runId)
-      void (async () => {
-        try {
-          const answer = await this.waitForReply(
-            installation,
-            { signal, reply: text => deliver(entry, text) },
-            entry.sessionId, entry.runId, entry.cursor,
-          )
-          if (signal.aborted) return
-          if (answer && await this.canDeliver(installation, entry.senderId, entry.userId, entry.revision)) {
-            if (!await this.claimPending(installation, entry.runId)) return
-            try {
-              await deliver(entry, answer.text, answer.mirrored)
-            } catch (error) {
-              await this.releasePending(installation, entry.runId).catch(() => {})
-              throw error
-            }
-          }
-          await this.clearPending(installation, entry.runId)
-        } catch (error) {
-          if (error instanceof SignInRequired) {
-            await this.clearPending(installation, entry.runId).catch(() => {})
-          }
-        } finally {
-          this.watching.delete(entry.runId)
-        }
-      })()
-    }
-  }
-
   async handle(installation: string, context: WorkspaceContext, direct: boolean): Promise<string | undefined> {
     const { message, sender, signal } = context
     if (signal.aborted || !sender.id) return
@@ -438,22 +454,29 @@ export class WorkspaceMessages {
     const key = `${this.channel.id}:sender:${installation}:${sender.id}`
     const prompt = message.text.trim()
     if (direct && prompt.toLowerCase() === "unlink") {
-      if (!await dedupe()) return
-      await this.store.updateGatewayGrant(key, async () => null)
-      return `Your ${this.channel.name} account is unlinked.`
+      let removed = false
+      await this.store.updateGatewayGrant(key, async (raw, tx) => {
+        if (context.linkId !== undefined && context.linkId !== (this.sender(key, raw)?.linkId ?? null)) return raw
+        if (!await tx.recordWebhookDelivery(`${installation}:${message.id}`, this.channel.id)) return raw
+        removed = true
+        return null
+      })
+      if (removed) return `Your ${this.channel.name} account is unlinked.`
+      return
     }
     if (direct && prompt.toLowerCase() === "link") {
       if (!await dedupe()) return
       const code = `${sender.id}.${randomBytes(16).toString("hex")}`
       await this.store.updateGatewayGrant(key, async raw => {
-        const current = this.box.open<SenderLink>(key, raw)
+        const current = this.sender(key, raw)
         return this.box.seal(key, { ...current, code, expires: Date.now() + 300_000 })
       })
       return `Open ${this.publicUrl} → Integrations → Link ${this.channel.name}. Paste this private code within five minutes: \`${code}\``
     }
     const instruction = "Send me `link` in a direct message to connect your Moyai account."
-    const threadStartKey = `${this.channel.id}:starting:${installation}:${sender.id}:${context.conversation.id}`
-    const queueKey = `${this.channel.id}:follow-ups:${installation}:${sender.id}:${context.conversation.id}`
+    // Follow-ups share a single admission queue, including directions from teammates.
+    const threadStartKey = `${this.channel.id}:starting:${installation}:${context.conversation.id}`
+    const queueKey = `${this.channel.id}:follow-ups:${installation}:${context.conversation.id}`
     let claim: string | undefined
     let waiter: string | undefined
     const releaseAdmission = async () => {
@@ -482,25 +505,33 @@ export class WorkspaceMessages {
         await this.updateThreadStarts(threadStartKey, claim, true)
       }
       if (!context.followUpOnly) context.progress?.("queued")
-      const link = this.box.open<SenderLink>(key, await this.store.getGatewayGrant(key))
-      if (!link?.account || (this.login && !link.account.revision) || !(await this.accountActive(link.account))) {
+      const author = await this.profile(installation, sender.id)
+      if (context.linkId !== undefined && context.linkId !== (author?.linkId ?? null)) return
+      if (!author) {
         if (context.followUpOnly || !await dedupe()) return
         if (context.offerProfileLink && await context.offerProfileLink().then(() => true, () => false)) return
         return instruction
       }
-      const { userId, teamId, revision } = link.account
-      const conversationKey = `${this.channel.id}:conversation:${installation}:${sender.id}:${userId}:${context.conversation.id}`
-      const binding = context.followUpOnly
-        ? this.box.open<{ id: string }>(conversationKey, await this.store.getGatewayGrant(conversationKey))
-        : null
+      const route = context.route ? await context.route(author) : { owner: author }
+      if (!route || typeof route === "string") return route
+      const { owner } = route
+      const { userId, teamId, revision } = owner.account
+      const conversationKey = `${this.channel.id}:conversation:${installation}:${owner.senderId}:${userId}:${context.conversation.id}`
+      const binding = this.box.open<{ id: string }>(conversationKey, await this.store.getGatewayGrant(conversationKey))
+      const { onQueued } = context
       const existing = binding && await this.store.getSession(binding.id)
-      if (context.followUpOnly && (!existing || existing.userId !== userId || existing.teamId !== teamId)) return
+      if (existing && (existing.userId !== userId || existing.teamId !== teamId)) return
+      if ((context.followUpOnly || owner.senderId !== sender.id) && !existing) return
       if (!prompt) {
         if (context.followUpOnly || !await dedupe()) return
         return "Send a text prompt to start a task."
       }
       if (await this.hasSeen(installation, message.id)) return
       if (existing && this.login && (await this.login.account(userId, revision)).user.teamId !== existing.teamId) return
+      if (existing && !waiter && typeof message.metadata.ts === "string") {
+        waiter = randomUUID()
+        await this.updateFollowUp(queueKey, waiter, { timestamp: message.metadata.ts })
+      }
       if (context.followUpOnly) context.progress?.("queued")
       if (!existing) context.progress?.("starting")
       let session = existing ?? await this.sessions.createSession({
@@ -511,11 +542,14 @@ export class WorkspaceMessages {
         },
       })
       let threadContext: string | undefined
-      await context.onSession?.(session.id)
-      if (!existing && session.latestEventSeq === 0 && context.loadThreadContext) {
+      await context.onSession?.(session.id, owner.senderId)
+      // A receiver can exit after creating the conversation but before
+      // enqueueing its first turn. Thread notifications may already exist.
+      if (context.loadThreadContext && (!session.latestEventSeq
+        || (session.writerEpoch === 0 && !(await this.store.listRuns(session.id)).length))) {
         threadContext = await context.loadThreadContext().catch(() => undefined)
         if (signal.aborted || await context.isCurrentInstallation?.() === false
-          || !await this.canDeliver(installation, sender.id, userId, revision)) return
+          || !await this.canDeliver(installation, owner.senderId, userId, revision)) return
         const current = await this.store.getSession(session.id)
         if (!current || current.userId !== userId || current.teamId !== session.teamId) return
         session = current
@@ -534,12 +568,30 @@ export class WorkspaceMessages {
         if (admission === "admitted") {
           try {
             if (session.status === "checkpointing" || session.status === "waiting_approval") throw new SessionBusy()
-            started = await this.sessions.startTurn({
+            if (await route.allowed?.() === false
+              || await this.profileId(installation, owner.senderId) !== owner.linkId
+              || !await this.canDeliver(installation, owner.senderId, userId, revision)
+              || await context.isCurrentInstallation?.() === false || signal.aborted) return
+            const source = context.source && { ...context.source, ...route.source, linkId: owner.linkId }
+            const text = source && route.source ? workspaceDirection(source, prompt) : prompt
+            const authored = source && { text: prompt, source, ...(message.files && { files: message.files }) }
+            const turn = {
               userId, sessionId: session.id, teamId: session.teamId,
-              message: context.source && { text: prompt, source: context.source },
-              prompt: threadContext ? `${prompt}\n\n${threadContext}` : prompt, operationKey: message.id,
-              interactive: Boolean(this.login && direct && link.allowTools === true), loginRevision: revision,
-            })
+              onQueued: onQueued ? (tx: Store, id: string, cursor: number) => onQueued(tx, id, cursor, owner.senderId, owner.linkId) : undefined,
+              message: authored,
+              prompt: [threadContext, message.reference, text].filter(Boolean).join("\n\n"), operationKey: message.id,
+              interactive: Boolean(this.login && (direct ? owner.allowTools : owner.allowChannelTools)), loginRevision: revision,
+            }
+            if (existing && authored && this.sessions.steerTurn) {
+              const outcome = await this.sessions.steerTurn({
+                ...turn, message: authored, beforeSubmit: route.beforeSubmit,
+                prompt: route.source ? turn.prompt : workspaceDirection(authored.source, turn.prompt),
+              })
+              if (outcome === "injected") return
+              if (outcome === "pending") throw new SessionBusy()
+              if (outcome === "uncertain") return "I couldn’t confirm this direction. Check the session before sending it again."
+            }
+            started = await this.sessions.startTurn(turn)
             break
           } catch (error) {
             if (!waiter || !(error instanceof SessionBusy)) throw error
@@ -549,7 +601,7 @@ export class WorkspaceMessages {
         if (Date.now() >= deadline) throw new SessionBusy()
         await delay(1000, undefined, { signal }).catch(() => {})
         if (signal.aborted || await context.isCurrentInstallation?.() === false
-          || !await this.canDeliver(installation, sender.id, userId, revision)) return
+          || !await this.canDeliver(installation, owner.senderId, userId, revision)) return
         const current = await this.store.getSession(session.id)
         if (!current || current.userId !== userId || current.teamId !== teamId) return
         if (this.login && (await this.login.account(userId, revision)).user.teamId !== current.teamId) return
@@ -558,51 +610,18 @@ export class WorkspaceMessages {
       await releaseAdmission()
       await release()
       const { run, deduplicated } = started
+      await context.admitted?.()
       if (deduplicated) return
       await this.markSeen(installation, message.id).catch(() => {})
-      const channel = typeof message.metadata.channel === "string"
-        ? message.metadata.channel
-        : context.conversation.id
-      const threadTs = typeof message.metadata.thread_ts === "string"
-        ? message.metadata.thread_ts
-        : (typeof message.metadata.ts === "string" && !direct ? message.metadata.ts : undefined)
-      const pendingSaved = await this.savePending(installation, {
-        runId: run.id, sessionId: session.id, cursor: session.latestEventSeq,
-        channel, threadTs, senderId: sender.id, userId, revision, createdAt: Date.now(),
-      }).then(() => true, () => false)
-      this.watching.add(run.id)
-      let answer: { text: string; mirrored: boolean } | undefined
-      try {
-        answer = await this.waitForReply(installation, context, session.id, run.id, session.latestEventSeq)
-      } finally {
-        this.watching.delete(run.id)
-      }
-      if (signal.aborted) return
-      const allowed = await this.canDeliver(installation, sender.id, userId, revision)
-      if (allowed && answer) {
-        if (pendingSaved) {
-          try {
-            if (!await this.claimPending(installation, run.id)) return
-          } catch {
-            return
-          }
-          try {
-            await context.reply(answer.text, answer.mirrored)
-          } catch {
-            await this.releasePending(installation, run.id).catch(() => {})
-            return
-          }
-          await this.clearPending(installation, run.id).catch(() => {})
-          return
-        }
-        await context.reply(answer.text, answer.mirrored)
-        return
-      }
-      if (pendingSaved) await this.clearPending(installation, run.id).catch(() => {})
+      const notice = await this.watchRun(context, session.id, run.id, session.latestEventSeq)
+      if (notice && !signal.aborted) await context.notifyTurn?.(run.id, notice).catch(() => {})
     } catch (error) {
       if (error instanceof WatchError) return
       if (error instanceof SignInRequired) return context.followUpOnly ? undefined : instruction
       if (error instanceof SessionBusy) return error.message
+      // An inbox owns this event until admission succeeds. Let it retry
+      // transient failures rather than acknowledging an unsaved turn.
+      if (context.admitted && (!(error instanceof WorkspaceError) || error.statusCode >= 500)) throw error
       if (!signal.aborted) return "I couldn’t finish this task. Check the session in Moyai."
     } finally {
       await releaseAdmission()
@@ -610,34 +629,39 @@ export class WorkspaceMessages {
     }
   }
 
-  private async waitForReply(
-    installation: string,
-    context: Pick<WorkspaceContext, "signal" | "reply" | "progress">,
+  private async watchRun(
+    context: Pick<WorkspaceContext, "signal" | "notifyTurn" | "progress">,
     sessionId: string,
     runId: string,
     cursor: number,
   ) {
     const signal = AbortSignal.any([context.signal, AbortSignal.timeout(turnWaitMs)])
-    let finish: (text: string | undefined, mirrored?: boolean) => void
+    let finish: (notice: TurnNotice | undefined) => void
     let fail: (error: Error) => void
-    const result = new Promise<{ text: string; mirrored: boolean } | undefined>((resolve, reject) => {
-      finish = (text, mirrored = false) => resolve(text ? { text, mirrored } : undefined)
+    const result = new Promise<TurnNotice | undefined>((resolve, reject) => {
+      finish = resolve
       fail = reject
     })
-    const abort = () => finish(context.signal.aborted ? undefined : "This task is taking longer than expected. Check its progress in Moyai.")
+    const abort = () => finish(context.signal.aborted ? undefined : "timeout")
+    let replyUnavailable = false
+    let pending = Promise.resolve()
+    const notify = (notice: TurnNotice) => {
+      pending = pending.then(async () => {
+        if (!context.signal.aborted) await context.notifyTurn?.(runId, notice)
+      }).catch(() => {})
+    }
     const receive = (event: SessionEvent) => {
       if (event.runId !== runId || signal.aborted) return
       if (event.kind === "tool_call") context.progress?.("tool")
       if (event.kind === "sandbox_allocated" || event.kind === "sandbox_resumed" ||
         event.kind === "tool_result" || event.kind === "assistant_delta") context.progress?.("running")
-      if (event.kind === "assistant_message") finish(String(event.payload.text || "Task completed."), Boolean(event.payload.text))
-      if (event.kind === "error") finish("The task failed. Open the session in Moyai for details.")
-      if (event.kind === "status" && event.payload.status === "interrupted") finish("The task was interrupted in Moyai.")
-      if (event.kind === "approval_request") {
-        const approvalId = typeof event.payload.approvalId === "string" ? event.payload.approvalId : String(event.seq)
-        void this.notifyApproval(installation, runId, approvalId, () =>
-          context.reply(`Review the pending approval in your session at ${this.publicUrl}.`),
-        ).catch(() => {})
+      if (event.kind === "status" && event.payload.code === "reply_unavailable") replyUnavailable = true
+      if (event.kind === "assistant_segment") notify("message")
+      if (event.kind === "assistant_message") finish(replyUnavailable ? "reply_unavailable" : "completed")
+      if (event.kind === "error") finish("failed")
+      if (event.kind === "status" && event.payload.status === "interrupted") finish("interrupted")
+      if (event.kind === "approval_request" && typeof event.payload.approvalId === "string") {
+        notify({ approvalId: event.payload.approvalId })
       }
     }
     const unsubscribe = this.sessions.watchEvents(sessionId, cursor, receive, error => {
@@ -646,33 +670,12 @@ export class WorkspaceMessages {
     signal.addEventListener("abort", abort)
     try {
       if (signal.aborted) return
-      return await result
+      const notice = await result
+      await pending
+      return notice
     } finally {
       unsubscribe()
       signal.removeEventListener("abort", abort)
-    }
-  }
-
-  private async notifyApproval(installation: string, runId: string, approvalId: string, send: () => Promise<unknown>) {
-    const key = `${this.channel.id}:approval:${installation}:${runId}:${approvalId}`
-    const now = Date.now()
-    let claimed = false
-    await this.store.updateGatewayGrant(key, async raw => {
-      const state = this.box.open<{ sent?: boolean; claimedUntil?: number }>(key, raw)
-      if (state?.sent || (state?.claimedUntil && state.claimedUntil > now)) return raw
-      claimed = true
-      return this.box.seal(key, { claimedUntil: now + pendingClaimLeaseMs })
-    })
-    if (!claimed) return
-    try {
-      await send()
-      await this.store.updateGatewayGrant(key, async () => this.box.seal(key, { sent: true }))
-    } catch (error) {
-      await this.store.updateGatewayGrant(key, async raw => {
-        const state = this.box.open<{ sent?: boolean }>(key, raw)
-        return state?.sent ? raw : null
-      }).catch(() => {})
-      throw error
     }
   }
 }

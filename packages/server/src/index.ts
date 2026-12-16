@@ -36,6 +36,9 @@ import { registerBotRoutes } from "./routes/bots.js"
 import { AutomationScheduler, registerAutomationRoutes } from "./routes/automations.js"
 import { registerIntegrationRoutes } from "./routes/integrations.js"
 import { registerSlackRoutes } from "./routes/slack.js"
+import { SlackTools } from "./slack/access.js"
+import { registerSlackFiles } from "./slack/files.js"
+import { registerSlackTools } from "./slack/tools.js"
 import { SlackWorkspace } from "./slack/workspace.js"
 import { GitHubAccess } from "./github.js"
 import { registerGitHubRoutes } from "./routes/github.js"
@@ -111,7 +114,19 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const sandboxes = deps.sandboxes ?? createSandboxProvider(config, countBound, warmSlots)
   const gateway = new LiteLLMGateway(config, gatewayLogin, gatewaySettings)
   const github = deps.github ?? new GitHubAccess(config, fetch, Date.now, store)
-  const orchestrator = new SessionOrchestrator(config, store, sandboxes, storage, gateway, github)
+  let tools: SlackTools | undefined
+  const orchestrator = new SessionOrchestrator(
+    config, store, sandboxes, storage, gateway, github,
+    async (...args) => tools?.forTurn(...args),
+  )
+  const slack = config.databaseUrl
+    ? new SlackWorkspace(
+      store, config, orchestrator, slackLogin?.senderLogin,
+      undefined, undefined, undefined, undefined, undefined, undefined,
+      accounts && (id => accounts.isActive(id)),
+    )
+    : undefined
+  if (slack) tools = new SlackTools(store, config.sessionSecret, slack)
   const scheduler = new AutomationScheduler(store, orchestrator, config.temporalEnabled)
   const checkpoints = checkpointBackend === "postgres"
     ? new PostgresCheckpointStore(createCheckpointPool(config.databaseUrl!))
@@ -177,15 +192,12 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerDelegation(app, config, store, orchestrator)
   registerAutomationRoutes(app, config, store, scheduler)
   registerIntegrationRoutes(app, config, store, scheduler, gateway)
-  const slack = config.databaseUrl
-    ? new SlackWorkspace(
-      store, config, orchestrator, slackLogin?.senderLogin,
-      undefined, undefined, undefined, undefined, undefined, undefined,
-      accounts && (id => accounts.isActive(id)),
-    )
-    : undefined
   registerSlackRoutes(app, config, slack)
   if (slack) {
+    if (tools) {
+      registerSlackTools(app, tools)
+      registerSlackFiles(app, tools)
+    }
     app.addHook("onReady", async () => slack.start())
     app.addHook("onClose", async () => slack.close())
   }

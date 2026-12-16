@@ -1,8 +1,8 @@
 import { z } from "zod"
 
 export const slackBotScopes = ["app_mentions:read", "chat:write", "im:history", "channels:history", "groups:history", "users:read"]
-// Existing installations can still handle mentions without these membership scopes.
-export const slackInstallScopes = [...slackBotScopes, "channels:read", "groups:read"]
+// Existing installations can still handle mentions without membership or file access.
+export const slackInstallScopes = [...slackBotScopes, "channels:read", "groups:read", "files:read", "files:write"]
 export const slackBotEvents = ["app_mention", "message.im", "message.channels", "message.groups"]
 const strings = z.array(z.string()).default([])
 
@@ -84,7 +84,22 @@ export interface SlackProfileLinkPreview {
   avatarUrl?: string
 }
 
+export const SlackDestination = {
+  channel: z.string().regex(/^[CGD][A-Z0-9]+$/).optional().describe("Channel ID. Omit for the originating conversation."),
+  threadTs: z.string().regex(/^\d+\.\d+$/).optional().describe("Thread root timestamp. Omit to reply here."),
+}
+export const SlackDownload = z.object({ ...SlackDestination, fileId: z.string().regex(/^F[A-Z0-9]+$/) }).strict()
+export const SlackUpload = z.object({
+  ...SlackDestination,
+  filename: z.string().min(1).refine(name => !/[\\/\p{Cc}]/u.test(name) && !name.startsWith(".")),
+  requestId: z.union([z.string(), z.number()]),
+  text: z.string().trim().min(1).optional(),
+}).strict()
+export const SlackFileRef = z.object({ id: z.string().regex(/^F[A-Z0-9]+$/), name: z.string().optional() })
+export type SlackFileRef = z.infer<typeof SlackFileRef>
+
 export interface SlackThreadMessage {
+  files?: SlackFileRef[]
   ts: string
   author: string
   senderId: string
@@ -95,6 +110,7 @@ export interface SlackThreadMessage {
 
 export interface SlackThreadPage {
   channel: string
+  threadTs?: string
   senderId: string
   botUserId: string
   messages: SlackThreadMessage[]
@@ -114,4 +130,16 @@ export function slackCredentialFormState(status: Pick<SlackStatus, "clientId" | 
     clientSecret: secretField(status.clientSecretSet),
     signingSecret: secretField(status.signingSecretSet),
   }
+}
+
+export function slackVisibleText(text: string, botUserId?: string) {
+  return (botUserId ? text.replaceAll(`<@${botUserId}>`, "@Moyai") : text)
+    .replace(/<https?:\/\/[^<>|]+\|([^<>]+)>/g, "$1")
+    .replace(/<@([A-Z0-9]+)>/g, "@$1").replace(/<#\w+\|([^<>]+)>/g, "#$1")
+    .replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&")
+}
+
+export function slackMessageUrl(channel: string, ts: string, threadTs?: string) {
+  const url = `https://slack.com/archives/${encodeURIComponent(channel)}/p${encodeURIComponent(ts.replace(".", ""))}`
+  return threadTs && ts !== threadTs ? `${url}?${new URLSearchParams({ thread_ts: threadTs, cid: channel })}` : url
 }

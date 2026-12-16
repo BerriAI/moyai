@@ -18,7 +18,7 @@ import { getRequestUser } from "../auth/auth.js"
 // A web retry can replay a workspace run. Both responses must show only the
 // authored text, keeping any additional execution context inside the runner.
 function visibleRuns(runs: Run[], events: SessionEvent[]) {
-  const authored = new Map(events.filter(e => e.kind === "user_message" && e.payload.source)
+  const authored = new Map(events.filter(e => e.kind === "user_message" && e.payload.source && !e.payload.steered)
     .map(e => [e.runId, String(e.payload.text)]))
   return runs.map(run => ({ ...run, prompt: authored.get(run.id) ?? run.prompt }))
 }
@@ -117,10 +117,11 @@ export function registerSessionRoutes(
     const metadataOnly = (request.query as { metadataOnly?: string }).metadataOnly === "true"
     const [events, runs, approvals] = await Promise.all([
       metadataOnly ? [] : store.listEvents(id, 0),
-      store.listRuns(id, { unfinishedOnly: metadataOnly }),
+      // The event snapshot may predate a just-queued run or be omitted entirely.
+      store.listRuns(id, { unfinishedOnly: metadataOnly, authored: true }),
       store.listApprovals(id),
     ])
-    return { session: { ...session, sandboxEndpoint: null }, events, approvals, runs: visibleRuns(runs, events) }
+    return { session: { ...session, sandboxEndpoint: null }, events, approvals, runs }
   })
 
   app.get<{ Params: { id: string; name: string } }>("/api/sessions/:id/images/:name", async (request, reply) => {
