@@ -51,34 +51,63 @@ it("falls back to polling after a lost wakeup and drains queued commands in orde
 })
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
-async function isolatedDatabase(t: TestContext) {
-  const name = `moyai_outbox_${randomUUID().replaceAll("-", "")}`
-  const url = new URL(databaseUrl!)
-  if (url.protocol === "socket:") url.searchParams.set("db", name)
-  else url.pathname = `/${name}`
+// These tests count LISTEN/NOTIFY wakes. Parallel test files share the configured
+// database and its notification channels, so every observation must run against an
+// isolated database or concurrent commits elsewhere inflate the counters.
+async function isolatedDatabase(databaseUrl: string) {
+  const database = `moyai_outbox_${randomUUID().replaceAll("-", "")}`
   const admin = new pg.Pool({ connectionString: databaseUrl })
-  const stores: PostgresStore[] = []
-  let created = false
-  t.after(async () => {
+  try {
+    await admin.query(`CREATE DATABASE "${database}"`)
+  } catch (error) {
+    await admin.end()
+    throw error
+  }
+  // Call after every pool into the database is closed. Closed client sockets can
+  // take a moment to disappear server-side, so wait for them instead of forcing
+  // them off, which would race their teardown with a termination error.
+  const drop = async () => {
     try {
-      await Promise.all(stores.map(store => store.close()))
-      if (created) await admin.query(`DROP DATABASE "${name}"`)
+      for (let i = 0; i < 100; i++) {
+        const { rows } = await admin.query(
+          "SELECT count(*)::int AS open FROM pg_stat_activity WHERE datname = $1", [database])
+        if (rows[0].open === 0) break
+        await delay(50)
+      }
+      await admin.query(`DROP DATABASE "${database}"`)
     } finally {
       await admin.end()
     }
+  }
+  const isolatedUrl = new URL(databaseUrl)
+  if (isolatedUrl.protocol === "socket:") isolatedUrl.searchParams.set("db", database)
+  else isolatedUrl.pathname = `/${database}`
+  return { url: isolatedUrl.toString(), drop }
+}
+
+async function connectToIsolatedDatabase(t: TestContext) {
+  const { url, drop } = await isolatedDatabase(databaseUrl!)
+  const stores: PostgresStore[] = []
+  t.after(async () => {
+    try {
+      await Promise.all(stores.map(store => store.close()))
+    } finally {
+      await drop()
+    }
   })
-  await admin.query(`CREATE DATABASE "${name}"`)
-  created = true
-  return (max = 2) => {
-    const pool = new pg.Pool({ connectionString: url.toString(), max })
-    const store = new PostgresStore(pool)
-    stores.push(store)
-    return { pool, store }
+  return {
+    url,
+    connect(max = 2) {
+      const pool = new pg.Pool({ connectionString: url, max })
+      const store = new PostgresStore(pool)
+      stores.push(store)
+      return { pool, store }
+    },
   }
 }
 
 it("shares one listener for both channels and reconnects after losing it", { skip: !databaseUrl, timeout: 10000 }, async t => {
-  const connect = await isolatedDatabase(t)
+  const { connect } = await connectToIsolatedDatabase(t)
   const { pool, store } = connect()
   const acquired: pg.PoolClient[] = []
   pool.on("acquire", client => acquired.push(client))
@@ -108,12 +137,12 @@ it("shares one listener for both channels and reconnects after losing it", { ski
 })
 
 it("wakes two replicas on commit, claims once, and never skips an earlier command", { skip: !databaseUrl, timeout: 10000 }, async t => {
-  const connect = await isolatedDatabase(t)
+  const { connect, url } = await connectToIsolatedDatabase(t)
   const { store: writer, pool } = connect()
   const { store: replicaA } = connect()
   const { store: replicaB } = connect()
   await writer.init()
-  const config = loadConfig({ DATABASE_URL: databaseUrl, MOYAI_TEMPORAL_ENABLED: "false" })
+  const config = loadConfig({ DATABASE_URL: url, MOYAI_TEMPORAL_ENABLED: "false" })
   const sessions = new SessionOrchestrator(config, writer, {} as never, {} as never, {} as never)
   const session = await sessions.createSession({ userId: "outbox", title: "outbox" })
   const first = { id: `${session.id}-1`, sessionId: session.id, runId: `${session.id}-run`, kind: "turn" } as const
