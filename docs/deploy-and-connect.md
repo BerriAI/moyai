@@ -176,24 +176,33 @@ Use the built-in warm pool for quick binds. For predictable startup, pre-pull th
 
 No HTTP 429s or 5xx responses were observed, and the one- and six-session runs had no errors or stuck turns. The 10- and 16-session counts use a 240-second deadline. One Codex turn in each run finished after the deadline: about 1.5 seconds late at ten sessions and about 277 seconds total at sixteen, on its first Temporal attempt. Neither turn got stuck.
 
-| Client-observed latency (p50 / p95) | 6 sessions | 10 sessions | 16 sessions |
-| --- | ---: | ---: | ---: |
-| All turns: first SSE event | 27 / 217 ms | 26.2 / 189.9 ms | 24.5 / 310.3 ms |
-| All turns: first assistant delta | 20.8 / 79.1 s | 18.26 / 44.56 s | 16.57 / 47.94 s |
-| All turns: terminal event | 33.6 / 110.6 s | 38.34 / 86.06 s | 36.66 / 126.20 s |
-| New sessions: create acknowledgment | 100 / 159 ms | 102.6 / 177.8 ms | 240.3 / 279.7 ms |
-| New sessions: first SSE event | 188 / 217 ms | 140.9 / 191.5 ms | 297.7 / 311.8 ms |
-| New sessions: sandbox ready | 56.9 / 70.9 s | 7.91 / 9.04 s | 7.87 / 56.74 s |
-| New sessions: first assistant delta | 65.3 / 79.1 s | 15.49 / 18.26 s | 15.40 / 66.33 s |
-| New sessions: first turn complete | 84.9 / 110.6 s | 43.89 / 53.23 s | 40.73 / 97.96 s |
+**Warm-pool and two-replica load tests (main-based build).** Both runs used image `moyai-load-84b446e1` (main plus an unreleased pool-size change) and had no errors, HTTP 429s, HTTP 5xx responses, or deadline misses. These results do not validate `2026.1216.14`.
 
-Peak server CPU rose roughly linearly from 76m to 330m across these four runs. The ten-session peak still fit the published chart's default requests of 250m CPU and 512 MiB, with little CPU headroom; the sixteen-session CPU peak exceeded the default request. Sandbox peaks stayed below 500m CPU and 1 GiB. At sixteen sessions, free cluster CPU did not drop below 39.4 cores. Established PostgreSQL connections ranged from 2–4, 2–10, 3–10, and 2–10 at 1, 6, 10, and 16 sessions, respectively. The latter three runs hit the fixed pool ceiling of 10, but acquisition waits were not measured. A configurable pool maximum and metrics for in-use, idle, and waiting connections are planned for a later release.
+| Run | Sessions / turns completed | Server peak per pod | Per-sandbox peak |
+| --- | ---: | ---: | ---: |
+| 10 sessions, one replica, 10 warm sandboxes | 10/10 / 30/30 | 221m CPU / 288 MiB | 496m CPU / 319 MiB |
+| 16 sessions, two replicas | 16/16 / 48/48 | 175m CPU / 260 MiB | 438m CPU / 473 MiB |
+
+The warm pool served all 10 first allocations. Median sandbox readiness was 0.93 seconds, compared with 7.91 seconds in the cold ten-session run. In the two-replica run, 7/16 first allocations used leftover warm sandboxes even though the pool was disabled. Each replica ran 24 turns, SSE streams split 13/11 across the pods, and 30 turns streamed through a different replica from the one running them. The sandbox-readiness p95 came from a cold image pull. This verifies two-replica load and cross-replica SSE on the main-based build only; keep one replica on the published release.
+
+| Client-observed latency (p50 / p95) | 6 cold | 10 cold | 16 cold | 10 warm | 16, two replicas |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| All turns: first SSE event | 27 / 217 ms | 26.2 / 189.9 ms | 24.5 / 310.3 ms | 21.6 / 133.6 ms | 18.9 / 303.8 ms |
+| All turns: first assistant delta | 20.8 / 79.1 s | 18.26 / 44.56 s | 16.57 / 47.94 s | 10.65 / 51.81 s | 21.74 / 53.34 s |
+| All turns: terminal event | 33.6 / 110.6 s | 38.34 / 86.06 s | 36.66 / 126.20 s | 34.67 / 54.20 s | 40.28 / 68.51 s |
+| New sessions: create acknowledgment | 100 / 159 ms | 102.6 / 177.8 ms | 240.3 / 279.7 ms | 99.3 / 128.4 ms | 129.1 / 303.7 ms |
+| New sessions: first SSE event | 188 / 217 ms | 140.9 / 191.5 ms | 297.7 / 311.8 ms | 131.8 / 147.3 ms | 218.8 / 312.8 ms |
+| New sessions: sandbox ready | 56.9 / 70.9 s | 7.91 / 9.04 s | 7.87 / 56.74 s | 0.93 / 0.96 s | 7.44 / 54.90 s |
+| New sessions: first assistant delta | 65.3 / 79.1 s | 15.49 / 18.26 s | 15.40 / 66.33 s | 7.40 / 9.21 s | 14.06 / 61.99 s |
+| New sessions: first turn complete | 84.9 / 110.6 s | 43.89 / 53.23 s | 40.73 / 97.96 s | 34.13 / 47.53 s | 42.36 / 92.41 s |
+
+Peak server CPU rose roughly linearly from 76m to 330m in the four cold runs. The ten-session peak still fit the published chart's default requests of 250m CPU and 512 MiB, with little CPU headroom; the sixteen-session CPU peak exceeded the default request. Sandbox peaks stayed below 500m CPU and 1 GiB. At sixteen cold sessions, free cluster CPU did not drop below 39.4 cores.
+
+Both main-based runs used a pool of 10 application connections per replica and held 3–10 PostgreSQL connections per pod. No callers were waiting for a connection at the 15-second samples, so there was no observed pool bottleneck at those loads. The one-replica cold run reached 16 sessions, but did not measure acquisition waits.
 
 With the image cached, cold sandboxes were typically ready in about 8 seconds. A 47-second pull of the 1.38 GB runner image accounted for part of the 57–71 second readiness at six sessions. At sixteen sessions a roughly 48-second pull of the same image onto an uncached node drove the p95 outlier, despite the `IfNotPresent` pull policy. Pre-pull the image on sandbox nodes or keep a warm pool to avoid the pull on the startup path. Three Temporal activity retries at six sessions are still under investigation.
 
 **Before onboarding.** Ramp real sessions and viewers together through the production ingress. A live run at 20 sessions with viewers hit the fixed **600 requests/minute per IP** limit and returned HTTP 429; this release has no Helm or environment knob for it. Each SSE subscriber also polls PostgreSQL every 500 ms. Watch 429s, turn queue time, sandbox startup and pending Pods, server CPU and memory, and PostgreSQL reads and connections. Do not onboard hundreds until the target load through your ingress passes with headroom.
-
-**Pending verification:** warm-pool and two-replica load-ramp results.
 
 ## 2. Connect Okta
 
