@@ -60,7 +60,7 @@ export class OpenSandboxProvider implements SandboxProvider {
       domain: config.openSandboxDomain,
       apiKey: config.openSandboxApiKey,
       protocol: config.openSandboxProtocol,
-      requestTimeoutSeconds: 90,
+      requestTimeoutSeconds: 185,
     })
     this.manager = SandboxManager.create({ connectionConfig: this.connectionConfig })
   }
