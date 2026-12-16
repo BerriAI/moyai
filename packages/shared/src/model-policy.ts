@@ -24,6 +24,14 @@ export function applyModelPolicy(path: string, body: Record<string, unknown>, po
       }
     }
   }
+  if (path === "messages" && next.max_tokens !== body.max_tokens && typeof next.max_tokens === "number") {
+    const thinking = next.thinking
+    if (thinking && typeof thinking === "object" && "type" in thinking && thinking.type === "enabled"
+      && "budget_tokens" in thinking && typeof thinking.budget_tokens === "number" && thinking.budget_tokens >= next.max_tokens) {
+      const budget = next.max_tokens - 1
+      next.thinking = budget >= 1024 ? { ...thinking, budget_tokens: budget } : { type: "disabled" }
+    }
+  }
   if (policy.reasoningEffort && !["reasoning_effort", "reasoning", "thinking", "output_config"].some(field => field in next)) {
     if (path === "chat/completions") next.reasoning_effort = policy.reasoningEffort
     if (path === "responses") next.reasoning = { effort: policy.reasoningEffort }

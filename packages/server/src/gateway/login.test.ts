@@ -1,6 +1,8 @@
 import assert from "node:assert/strict"
 import { createHash, createPublicKey, verify } from "node:crypto"
+import { request as httpRequest } from "node:http"
 import { describe, it } from "node:test"
+import { setImmediate } from "node:timers/promises"
 import { zipSync, strToU8 } from "fflate"
 import type { RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
@@ -294,6 +296,63 @@ describe("delegated LiteLLM sign-in", () => {
     await store.updateRun(run.id, { status: "completed" })
     assert.equal((await relay(session.modelId)).statusCode, 403)
     assert.equal((await login.identify(second)).teamId, team)
+  })
+
+  it("does not forward inference when the client disconnects during model metadata lookup", { timeout: 5_000 }, async (t) => {
+    const server = await createServer({ config })
+    const { app, store } = server
+    const login = new GatewayLogin(config, store)
+    const gateway = new LiteLLMGateway(config, delegated(login, store))
+    let start!: () => void
+    let release!: () => void
+    let disconnect!: () => void
+    const started = new Promise<void>(resolve => { start = resolve })
+    const released = new Promise<void>(resolve => { release = resolve })
+    const disconnected = new Promise<void>(resolve => { disconnect = resolve })
+    t.after(async () => {
+      release()
+      await server.close()
+    })
+    app.addHook("preHandler", async (_request, reply) => {
+      reply.raw.once("close", disconnect)
+    })
+    const requests = t.mock.method(AccountLogin.prototype, "request")
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      if (url === `${issuer}/token`) return Response.json(token)
+      assert.equal(url, `${issuer}/model/info`)
+      start()
+      await released
+      return Response.json({ data: [] })
+    })
+    const flow = await login.begin()
+    const cookie = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code")
+    const { id: userId } = await login.identify(cookie)
+    const session = await server.orchestrator.createSession({ userId })
+    const run = await store.createRun({
+      id: "relay-disconnect", sessionId: session.id, operationKey: "relay-disconnect", status: "running", prompt: "hello",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    const access = await gateway.runnerAccess(userId, run.id, "trace")
+    const address = await app.listen({ host: "127.0.0.1", port: 0 })
+    const payload = JSON.stringify({ input: "hello" })
+    const client = httpRequest(`${address}/api/internal/gateway/v1/responses`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${access.gatewayApiKey}`,
+        "content-type": "application/json",
+        "content-length": Buffer.byteLength(payload),
+      },
+    })
+    client.on("error", () => {})
+    t.after(() => { client.destroy() })
+    client.end(payload)
+    await started
+    client.destroy()
+    await disconnected
+    release()
+    await setImmediate()
+    assert.deepEqual(requests.mock.calls.map(call => call.arguments[1]), ["/model/info"])
   })
 
   it("grants interactive tools independently of web mentions and keeps unattended turns isolated", async (t) => {

@@ -263,6 +263,13 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
             }
             headers.set("mcp-session-id", id)
           }
+          // Some adapters disconnect immediately after sending DELETE. Give the
+          // gateway a bounded chance to release that session even on disconnect.
+          const abort = new AbortController()
+          if (!closing) {
+            reply.raw.once("close", () => abort.abort())
+            if (reply.raw.destroyed) abort.abort()
+          }
           let body: string | undefined
           if (!closing) {
             if (!request.body || typeof request.body !== "object" || Array.isArray(request.body)) {
@@ -277,10 +284,10 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
             body = JSON.stringify(mcp ? request.body
               : applyModelPolicy(path.slice("/v1/".length), { ...request.body, model: run.modelId }, policy))
           }
-          // Some adapters disconnect immediately after sending DELETE. Give the
-          // gateway a bounded chance to release that session even on disconnect.
-          const abort = new AbortController()
-          if (!closing) reply.raw.once("close", () => abort.abort())
+          if (abort.signal.aborted) {
+            endSpan()
+            return reply
+          }
           const response = await context.with(relayCtx, () =>
             login.request(access.userId, path, {
               method: request.method, headers, body, signal: closing ? AbortSignal.timeout(4000) : abort.signal,

@@ -19,3 +19,18 @@ it("uses the endpoint's reasoning and output parameters, preserving overrides be
   const untouched = { reasoning_effort: "low" }
   assert.equal(applyModelPolicy("chat/completions", untouched), untouched)
 })
+
+it("keeps explicit Messages thinking budgets valid when setting the output ceiling", () => {
+  const thinking = { type: "enabled", budget_tokens: 2048 }
+  assert.deepEqual(applyModelPolicy("messages", { thinking, max_tokens: 4096 }, { maxOutputTokens: 2048 }),
+    { thinking: { type: "enabled", budget_tokens: 2047 }, max_tokens: 2048 })
+  assert.deepEqual(applyModelPolicy("messages", { thinking }, { maxOutputTokens: 1025 }),
+    { thinking: { type: "enabled", budget_tokens: 1024 }, max_tokens: 1025 })
+  assert.deepEqual(applyModelPolicy("messages", { thinking, max_tokens: 4096 }, { maxOutputTokens: 1024 }),
+    { thinking: { type: "disabled" }, max_tokens: 1024 })
+  assert.deepEqual(applyModelPolicy("messages", { thinking, max_tokens: 4096 }, { maxOutputTokens: 3072 }),
+    { thinking, max_tokens: 3072 })
+  assert.deepEqual(applyModelPolicy("messages", { thinking, max_tokens: 4096 }, { maxOutputTokens: 4096 }),
+    { thinking, max_tokens: 4096 })
+  assert.equal(thinking.budget_tokens, 2048)
+})
