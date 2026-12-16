@@ -274,6 +274,14 @@ CREATE TABLE IF NOT EXISTS session_events (
 );
 CREATE INDEX IF NOT EXISTS session_events_transcript_run ON session_events (session_id, run_id, kind, seq)
   WHERE run_id IS NOT NULL AND kind IN ('user_message', 'assistant_message');
+CREATE TABLE IF NOT EXISTS request_budgets (
+  subject TEXT NOT NULL,
+  bucket TEXT NOT NULL,
+  window_start TIMESTAMPTZ NOT NULL,
+  used INTEGER NOT NULL,
+  PRIMARY KEY (subject, bucket)
+);
+CREATE INDEX IF NOT EXISTS request_budgets_window ON request_budgets (window_start);
 CREATE TABLE IF NOT EXISTS approvals (
   id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL,
