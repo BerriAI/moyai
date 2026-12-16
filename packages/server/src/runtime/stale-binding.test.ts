@@ -14,7 +14,10 @@ import { createCheckpointStorage } from "./storage.js"
 
 test("connect consults authoritative state and rejects a Failed sandbox despite 200 lookups", async t => {
   let host!: string
-  const states: Record<string, string> = { "sb-failed": "Failed", "sb-live": "Running" }
+  const states: Record<string, string[]> = {
+    "sb-failed": ["Failed"], "sb-live": ["Pending", "Running"],
+    "sb-stopping": ["Stopping", "Terminated"], "sb-stalled": ["Pending"],
+  }
   const server = createServer((req, res) => {
     const url = new URL(req.url!, `http://${host}`)
     const json = (status: number, body: unknown) =>
@@ -24,9 +27,11 @@ test("connect consults authoritative state and rejects a Failed sandbox despite 
       // The control plane keeps answering HTTP 200 for a Failed sandbox, and
       // its recorded pod IP may already front another live sandbox.
       if (match[2]) return json(200, { endpoint: host })
+      const sequence = states[match[1]]
+      const state = sequence.length > 1 ? sequence.shift() : sequence[0]
       return json(200, {
         id: match[1], entrypoint: [], metadata: {}, createdAt: new Date().toISOString(),
-        expiresAt: null, status: { state: states[match[1]] },
+        expiresAt: null, status: { state },
       })
     }
     return json(404, { code: "NOT_FOUND", message: "no such sandbox" })
@@ -46,6 +51,8 @@ test("connect consults authoritative state and rejects a Failed sandbox despite 
   t.after(() => provider.close())
   assert.equal((await provider.connect("sb-live")).endpoint, `http://${host}`)
   await assert.rejects(provider.connect("sb-failed"), /Failed/)
+  await assert.rejects(provider.connect("sb-stopping"), /Terminated/)
+  await assert.rejects(provider.connect("sb-stalled", AbortSignal.timeout(200)), /not ready \(state: Pending\)/)
 })
 
 interface PodRunner {
@@ -87,7 +94,7 @@ async function incidentFixture(t: TestContext, durable = false) {
   t.mock.method(SandboxManager.prototype, "getSandboxInfo", async (id: string) => ({
     id, status: { state: states.get(id) ?? "Running" },
   }) as unknown as SandboxInfo)
-  t.mock.method(SandboxManager.prototype, "renewSandbox", async () => {})
+  const renew = t.mock.method(SandboxManager.prototype, "renewSandbox", async () => {})
   t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
   // Each pod IP serves whatever runner currently sits behind it.
   const pods = new Map<string, PodRunner>()
@@ -127,7 +134,7 @@ async function incidentFixture(t: TestContext, durable = false) {
     assert.ok(finished?.finishedAt, "turn did not finish")
     return finished
   }
-  return { store, sessions, session, states, pods, healthy, turn, allocations: () => created }
+  return { store, sessions, session, states, pods, healthy, turn, renew, allocations: () => created }
 }
 
 test("admits a legacy runner on first bind but rejects an unbound legacy runner on reconnect", async t => {
@@ -180,6 +187,20 @@ test("a Failed sandbox binding is invalidated instead of reaching a reused pod I
   assert.deepEqual(replacement.turns, ["Retry on the failed binding"])
 })
 
+test("the idle reaper forgets a Terminated sandbox without renewing it", async t => {
+  const f = await incidentFixture(t)
+  f.states.set("sandbox-1", "Terminated")
+  await f.store.updateSession(f.session.id, {
+    sandboxId: "sandbox-1", sandboxEndpoint: "http://pod-1.test", status: "idle",
+    lastActiveAt: new Date(0).toISOString(),
+  })
+  await f.sessions.reapIdleSessions()
+  const session = await f.store.getSession(f.session.id)
+  assert.equal(session?.sandboxId, null)
+  assert.equal(session?.sandboxEndpoint, null)
+  assert.equal(f.renew.mock.callCount(), 0)
+})
+
 for (const [description, sandboxId, sessionId] of [
   ["another unbound sandbox", "wrong-sandbox", null],
   ["another session", "sandbox-1", "sess-other"],
@@ -230,7 +251,7 @@ test("clears a failed submitted binding without allocating or replaying", { skip
   assert.equal(f.allocations(), 0)
 })
 
-test("ends durable admission retries when the runner stays busy", { skip: !databaseUrl }, async t => {
+test("ends durable admission retries after four busy probes, not counting checkpoint waits", { skip: !databaseUrl }, async t => {
   const f = await incidentFixture(t, true)
   const pod = f.healthy("sandbox-1")
   pod.activity.canRelease = false
@@ -240,11 +261,16 @@ test("ends durable admission retries when the runner stays busy", { skip: !datab
   const { run } = await f.sessions.startTurn({ sessionId: f.session.id, userId: f.session.userId, prompt: "Not submitted" })
   const command = { id: run.id, runId: run.id, sessionId: f.session.id, kind: "turn" as const }
   const signal = new AbortController().signal
-  for (let attempt = 1; attempt < 4; attempt++) {
-    await assert.rejects(f.sessions.recoverTurn(command, signal, attempt))
+  await f.store.updateSession(f.session.id, { status: "checkpointing" })
+  for (let attempt = 0; attempt < 4; attempt++) {
+    await assert.rejects(f.sessions.recoverTurn(command, signal), /Checkpoint in progress/)
+  }
+  await f.store.updateSession(f.session.id, { status: "idle" })
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await assert.rejects(f.sessions.recoverTurn(command, signal))
     assert.equal((await f.store.getRun(run.id))?.status, "running")
   }
-  await f.sessions.recoverTurn(command, signal, 4)
+  await f.sessions.recoverTurn(command, signal)
   const failed = await f.store.getRun(run.id)
   assert.equal(failed?.status, "failed")
   assert.match(failed?.error ?? "", /no prompt was submitted/i)

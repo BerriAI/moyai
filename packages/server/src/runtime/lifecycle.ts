@@ -31,7 +31,7 @@ import { PostgresStore, type SessionCommand, type Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { currentTracestate, extractTraceContext, injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
-import { leaseSeconds, StaleSandboxError, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
+import { leaseSeconds, SandboxNotReady, StaleSandboxError, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
 import type { CheckpointStorage } from "./storage.js"
 import {
   CHECKPOINT_LEASE_RENEWAL_WINDOW_MS, checkpointAbandonedAfterMs, checkpointRunnerBudgetMs,
@@ -95,7 +95,6 @@ interface Recovery {
   cursor: number
   restore: boolean
   turnAdmissionScope: string | null
-  attempt: number
   traceparent?: string | null
   tracestate?: string | null
 }
@@ -741,7 +740,7 @@ export class SessionOrchestrator {
     return this.emitEvent(sessionId, runId, kind, payload)
   }
 
-  async recoverTurn(command: SessionCommand, signal: AbortSignal, attempt = 1) {
+  async recoverTurn(command: SessionCommand, signal: AbortSignal) {
     if (!await this.durable?.hasCommand(command)) return
     const workerId = randomUUID()
     const claim = await this.durable!.withSession(command.sessionId, async (tx, session) => {
@@ -759,7 +758,7 @@ export class SessionOrchestrator {
       }
       return { run, ...state }
     })
-    if (claim) await this.executeRun(claim.run, claim, { ...claim, workerId, signal, attempt })
+    if (claim) await this.executeRun(claim.run, claim, { ...claim, workerId, signal })
   }
 
   async failDisconnectedTurn(command: SessionCommand, workerId: string) {
@@ -1433,8 +1432,15 @@ export class SessionOrchestrator {
       } catch (error) {
         if (error instanceof LostOwnership) return
         if (error instanceof RunnerBusy) {
-          recovery?.signal.throwIfAborted()
-          if (recovery && recovery.attempt < maxAdmissionAttempts) throw error
+          if (recovery) {
+            const failures = await this.durable!.withSession(sessionId, async tx => {
+              if (recovery.signal.aborted) throw recovery.signal.reason
+              if (!await tx.ownsTurn(run.id, recovery.workerId)) return
+              return tx.recordAdmissionFailure(run.id)
+            })
+            if (failures === undefined) return
+            if (failures < maxAdmissionAttempts) throw error
+          }
           await finish("failed", admissionUnavailable)
           return
         }
@@ -1445,6 +1451,10 @@ export class SessionOrchestrator {
           return
         }
         if (recovery?.signal.aborted) throw error
+        if (!submitted && error instanceof SandboxNotReady) {
+          await finish("failed", admissionUnavailable)
+          return
+        }
         const candidate = boundSession ?? sessionBeforeBinding
         if (candidate?.sandboxId && isUnusableSandbox(error)) {
           await finish("failed", submitted ? sandboxReclaimed : admissionUnavailable, undefined, candidate)
@@ -2082,6 +2092,7 @@ export class SessionOrchestrator {
           }
           continue
         }
+        if (error instanceof SandboxNotReady) continue
         if (blueprint) await this.sandboxes.renew?.(s.sandboxId, leaseSeconds(blueprint)).catch(() => {})
       }
     }
