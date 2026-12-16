@@ -1,5 +1,5 @@
-{{- if .Values.sandboxImagePrepull.enabled }}
-{{- $prepull := .Values.sandboxImagePrepull }}
+{{- $prepull := .Values.sandboxImagePrepull | default dict }}
+{{- if $prepull.enabled }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
