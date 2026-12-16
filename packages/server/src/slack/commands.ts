@@ -1,10 +1,11 @@
 import { DEFAULT_HARNESSES } from "@moyai/shared"
-import type { Session } from "@moyai/shared"
+import type { HarnessEntry, Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { SessionBusy, type SessionOrchestrator } from "../runtime/lifecycle.js"
-import type { SenderProfile, WorkspaceMessages, WorkspaceSessions } from "../workspace/messages.js"
+import type { SenderProfile, WorkspaceMessages, WorkspaceReply, WorkspaceSessions } from "../workspace/messages.js"
 import type { Admission, SlackCommand, SlackRequest } from "./inbox.js"
+import { profileLine, profileListReply, profileNamePattern, type SessionProfile, type SlackProfiles } from "./profiles.js"
 import type { SlackThreadEvents } from "./thread.js"
 
 export type SlackWorkspaceSessions = WorkspaceSessions
@@ -17,11 +18,15 @@ export const slackCommandHelp = [
   "• `@Moyai /model <model-id>` — use another model from the next turn",
   "• `@Moyai /agent` — show the agent and the ones available",
   "• `@Moyai /agent <agent> [model-id]` — switch the coding agent; the thread continues in a linked session",
+  "• `@Moyai /switch <agent> <model-id>` — set the agent and model together in one command",
+  "• `@Moyai /profile` — your saved agent × model profiles as one-tap buttons",
+  "• `@Moyai /profile save <name>`, `/profile <name>`, `/profile delete <name>` — save, apply, or delete a profile",
   "• `@Moyai /allow @teammate` and `@Moyai /revoke @teammate` — change who can steer",
   "• `@Moyai /help` — show this list",
 ].join("\n")
 
-const commandKeywords = new Set(["model", "agent", "harness", "help", "commands", "allow", "revoke"])
+const commandKeywords = new Set(["model", "agent", "harness", "switch", "profile", "profiles", "help", "commands", "allow", "revoke"])
+const profileOps: Record<string, "save" | "delete"> = { save: "save", delete: "delete", remove: "delete", rm: "delete" }
 const modelIdMax = 512
 
 /**
@@ -48,6 +53,14 @@ export function parseSlackCommand(rawText: string, botUserId: string): SlackComm
     if (action === "model" && args.length <= 1) return { action: "model", modelId: args[0] }
     if ((action === "agent" || action === "harness") && args.length <= 2) {
       return { action: "agent", harnessId: args[0], modelId: args[1] }
+    }
+    if (action === "switch" && args.length === 2) return { action: "agent", harnessId: args[0], modelId: args[1] }
+    if (action === "profile" || action === "profiles") {
+      if (!args.length) return { action: "profile", op: "list" }
+      const op = args.length === 2 ? profileOps[args[0].toLowerCase()] : undefined
+      // A bare op word ("profile save") is missing its name and asks for usage.
+      const name = (args.length === 1 && !profileOps[args[0].toLowerCase()] ? args[0] : op ? args[1] : "").toLowerCase()
+      if (profileNamePattern.test(name)) return { action: "profile", op: op ?? "apply", name }
     }
   }
   return { action: "help" }
@@ -121,6 +134,7 @@ export class SlackSessionCommands {
     private readonly sessions: SlackWorkspaceSessions,
     private readonly sessionLink: (sessionId: string) => string | undefined,
     private readonly listModels?: SlackModelCatalog,
+    private readonly profiles?: SlackProfiles,
   ) {}
 
   private harnesses() {
@@ -192,10 +206,12 @@ export class SlackSessionCommands {
 
   private async run(
     request: SlackRequest, sender: SenderProfile, session?: Session, chat?: ChatSwitch, isCurrent?: Admission["current"],
-  ): Promise<string | null | undefined> {
-    const { installation, channel, threadTs } = request
+  ): Promise<string | WorkspaceReply | null | undefined> {
+    const { installation, threadTs } = request
     let { command } = request
-    if (command && (command.action !== "model" && command.action !== "agent")) return slackCommandHelp
+    if (command && command.action !== "model" && command.action !== "agent" && command.action !== "profile") {
+      return slackCommandHelp
+    }
     if (!threadTs) return
     if (!session) {
       return command ? "Start a session in this thread first." : undefined
@@ -208,6 +224,7 @@ export class SlackSessionCommands {
       command = resolved
     }
     if (!command) return
+    if (command.action === "profile") return this.profile(request, sender, session, command)
     const current = `This session runs ${this.harnessName(session.harnessId)} with model \`${session.modelId}\`.`
     if (command.action === "model") {
       return command.modelId ? this.setModel(session.id, session.modelId, command.modelId) : current
@@ -219,11 +236,19 @@ export class SlackSessionCommands {
       if (command.modelId) return this.setModel(session.id, session.modelId, command.modelId)
       return `${current} Pick a different agent to switch: ${this.available()}.`
     }
-    if (!this.sessions.switchHarness) return "Switching agents isn’t available here."
+    return this.switchTo(request, sender.senderId, session, target, command.modelId)
+  }
+
+  private async switchTo(
+    request: Pick<SlackRequest, "installation" | "channel" | "threadTs">,
+    senderId: string, session: Session, target: HarnessEntry, modelId: string | undefined,
+  ): Promise<string> {
+    const { installation, channel, threadTs } = request
+    if (!this.sessions.switchHarness || !threadTs) return "Switching agents isn’t available here."
     let linked
     try {
       linked = await this.sessions.switchHarness({
-        sessionId: session.id, harnessId: target.id, modelId: command.modelId, userId: session.userId,
+        sessionId: session.id, harnessId: target.id, modelId, userId: session.userId,
       })
     } catch (error) {
       if (error instanceof SessionBusy) return `${error.message} Try again after the current turn finishes.`
@@ -233,11 +258,50 @@ export class SlackSessionCommands {
       throw error
     }
     const rebound = await this.messages.rebindConversation(
-      installation, sender.senderId, session.userId, `${channel}:${threadTs}`, session.id, linked.id,
+      installation, senderId, session.userId, `${channel}:${threadTs}`, session.id, linked.id,
     )
-    if (rebound) await this.threads.watch(installation, channel, threadTs, linked.id, sender.senderId)
+    if (rebound) await this.threads.watch(installation, channel, threadTs, linked.id, senderId)
     const suffix = rebound ? " This thread now continues there." : ` Follow it in Moyai; this thread stays on the previous session.`
     return `Switched to ${target.name} with model \`${linked.modelId}\` in a linked session${withLink(this.sessionLink(linked.id))}.${suffix}`
+  }
+
+  /** Applies a saved profile for the thread owner; shared by the command and the one-tap buttons. */
+  async applyProfile(
+    request: Pick<SlackRequest, "installation" | "channel" | "threadTs">,
+    senderId: string, session: Session, profile: SessionProfile,
+  ): Promise<string> {
+    const target = this.findHarness(profile.harnessId)
+    if (!target) return `This profile uses the agent \`${profile.harnessId}\`, which isn’t available anymore.`
+    if (target.id === session.harnessId) return this.setModel(session.id, session.modelId, profile.modelId)
+    return this.switchTo(request, senderId, session, target, profile.modelId)
+  }
+
+  private async profile(
+    request: SlackRequest, sender: SenderProfile, session: Session,
+    command: SlackCommand & { action: "profile" },
+  ): Promise<string | WorkspaceReply> {
+    const { installation, threadTs } = request
+    if (!this.profiles || !threadTs) return "Profiles aren’t available here."
+    const { userId } = sender.account
+    const name = (id: string) => this.harnessName(id)
+    if (command.op === "save") {
+      const saved: SessionProfile = { harnessId: session.harnessId, modelId: session.modelId }
+      const refusal = await this.profiles.save(installation, userId, command.name, saved)
+      return refusal ?? `Saved \`${command.name}\` → ${profileLine("", saved, name)}. ` +
+        `Apply it anytime with \`@Moyai /profile ${command.name}\` or a tap in \`@Moyai /profile\`.`
+    }
+    if (command.op === "delete") {
+      return await this.profiles.remove(installation, userId, command.name)
+        ? `Deleted profile \`${command.name}\`.`
+        : `No profile named \`${command.name}\`.`
+    }
+    const profiles = await this.profiles.all(installation, userId)
+    if (command.op === "apply") {
+      const profile = profiles[command.name]
+      if (!profile) return `No profile named \`${command.name}\`. Send \`@Moyai /profile\` to see yours.`
+      return this.applyProfile(request, sender.senderId, session, profile)
+    }
+    return profileListReply(threadTs, { harnessId: session.harnessId, modelId: session.modelId }, profiles, name)
   }
 
   private async setModel(sessionId: string, currentModelId: string, modelId: string) {

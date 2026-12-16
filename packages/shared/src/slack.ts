@@ -25,11 +25,15 @@ const manifest = z.object({
     event_subscriptions: z.object({
       request_url: z.string().optional(), bot_events: strings,
     }).passthrough().default({}),
+    interactivity: z.object({
+      is_enabled: z.boolean().optional(), request_url: z.string().optional(),
+    }).passthrough().default({}),
   }).passthrough().default({}),
 }).passthrough()
 
 export interface SlackManifestUrls {
   eventsUrl?: string
+  interactiveUrl?: string
   redirectUrl?: string
 }
 
@@ -48,6 +52,9 @@ export function reviewSlackManifest(input: unknown, urls: SlackManifestUrls = {}
     ...slackInstallScopes.map(scope => ({ label: scope, ok: scopes.includes(scope) })),
     ...slackBotEvents.map(event => ({ label: event, ok: events.bot_events.includes(event) })),
     { label: "Events API URL", ok: urls.eventsUrl ? events.request_url === urls.eventsUrl : Boolean(events.request_url) },
+    { label: "Interactivity URL", ok: urls.interactiveUrl
+      ? settings.interactivity.is_enabled === true && settings.interactivity.request_url === urls.interactiveUrl
+      : settings.interactivity.is_enabled === true },
     { label: "OAuth redirect URL", ok: urls.redirectUrl ? redirectUrls.includes(urls.redirectUrl) : redirectUrls.length > 0 },
     { label: "HTTP Events API", ok: settings.socket_mode_enabled !== true },
   ]
@@ -57,6 +64,10 @@ export function reviewSlackManifest(input: unknown, urls: SlackManifestUrls = {}
   home.messages_tab_read_only_enabled = false
   settings.socket_mode_enabled = false
   if (urls.eventsUrl) events.request_url = urls.eventsUrl
+  if (urls.interactiveUrl) {
+    settings.interactivity.is_enabled = true
+    settings.interactivity.request_url = urls.interactiveUrl
+  }
   if (urls.redirectUrl && !redirectUrls.includes(urls.redirectUrl)) redirectUrls.push(urls.redirectUrl)
   scopes.push(...slackInstallScopes.filter(scope => !scopes.includes(scope)))
   events.bot_events.push(...slackBotEvents.filter(event => !events.bot_events.includes(event)))
@@ -72,6 +83,8 @@ export interface SlackStatus {
   signingSecretSet: boolean
   deploymentCredentials: boolean
   eventsUrl: string
+  /** Absent from servers predating one-tap profile buttons. */
+  interactiveUrl?: string
   redirectUrl: string
   state: "disconnected" | "pending" | "running" | "error"
   error?: string
