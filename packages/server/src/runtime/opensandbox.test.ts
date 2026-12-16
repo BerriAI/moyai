@@ -1098,6 +1098,40 @@ it("hands each released permit to the next depleted blueprint under a shared lim
   })
 })
 
+it("claims a warm sandbox while another blueprint is still unready", { timeout: 10000 }, async t => {
+  const provider = new OpenSandboxProvider(loadConfig({
+    ...reserveEnvironment, MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES: "1",
+  }))
+  const [portable, fast] = DEFAULT_BLUEPRINTS
+  let releaseFast!: () => void
+  const fastRefill = new Promise<void>(resolve => { releaseFast = resolve })
+  t.after(async () => { releaseFast(); await provider.close() })
+  let creates = 0
+  t.mock.method(Sandbox, "create", async (options: Parameters<typeof Sandbox.create>[0]) => {
+    const id = `${options.metadata!["moyai.blueprint"]}-${++creates}`
+    if (options.metadata!["moyai.blueprint"] === fast.id) await fastRefill
+    return fakeRolloutSandbox(id)
+  })
+  t.mock.method(Sandbox, "connect", async ({ sandboxId }: { sandboxId: string }) => fakeRolloutSandbox(sandboxId))
+  t.mock.method(SandboxManager.prototype, "getSandboxInfo",
+    async (id: string) => ({ id, status: { state: "Running" } }) as unknown as SandboxInfo)
+  t.mock.method(SandboxManager.prototype, "renewSandbox", async () => {})
+  t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
+  t.mock.method(globalThis, "fetch", async (url: string) => url.endsWith("/activity")
+    ? Response.json({ canStartTurn: true })
+    : new Response(null, { status: 200 }))
+
+  provider.warmup(portable)
+  await waitForReserve(async () => (await provider.status()).warmAvailable === 2)
+  provider.warmup(fast)
+  assert.equal(await provider.ready(), false)
+
+  const result = await provider.allocate("session-portable", portable, AbortSignal.timeout(1000))
+  assert.equal(result.fromWarmPool, true)
+  assert.match(result.sandboxId, /^portable-default-/)
+  assert.equal(await provider.ready(), false)
+})
+
 const rolloutDatabaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
 it("overlaps both ready generations until the new reserve meets capacity, queueing turns that arrive early",

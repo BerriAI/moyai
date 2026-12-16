@@ -332,18 +332,18 @@ export class OpenSandboxProvider implements SandboxProvider {
 
   async ready(): Promise<boolean> {
     for (const pool of this.pools.values()) {
-      if (!pool.reserve) continue
-      if (pool.reserveReady) continue
-      if (this.closed) return false
-      const compatibility = await pool.compatibility
-      const slots = await pool.generationSlots
-      if (await slots.count(pool.reserve, compatibility) >= pool.reserve) {
-        pool.reserveReady = true
-      } else {
-        return false
-      }
+      if (!await this.poolReady(pool)) return false
     }
     return true
+  }
+
+  private async poolReady(pool: BlueprintPool): Promise<boolean> {
+    if (!pool.reserve || pool.reserveReady) return true
+    if (this.closed) return false
+    const compatibility = await pool.compatibility
+    const slots = await pool.generationSlots
+    if (await slots.count(pool.reserve, compatibility) >= pool.reserve) pool.reserveReady = true
+    return pool.reserveReady
   }
 
   private refillPool(pool: BlueprintPool): void {
@@ -626,7 +626,7 @@ export class OpenSandboxProvider implements SandboxProvider {
           const compatibility = await pool!.compatibility
           const slots = await pool!.generationSlots
           if (waitForWarm) {
-            while (!await this.ready()) await delay(200, undefined, { signal: waitSignal })
+            while (!await this.poolReady(pool!)) await delay(200, undefined, { signal: waitSignal })
           } else {
             void slots.recordAllocation(max - this.config.openSandboxWarmPoolMin)
               .catch(() => {}).finally(() => this.refillPool(pool!))
