@@ -30,16 +30,26 @@ it("isolates same-IP user budgets for metadata, SSE, and turns while limiting an
   const b = user("b")
   const create = { method: "POST", url: "/api/sessions", headers: a } as const
   const turn = { method: "POST", url: "/api/sessions/test/messages", headers: a } as const
+  const stream = { url: "/api/sessions/test/events", headers: a } as const
+  const headStream = { method: "HEAD", url: "/api/sessions/test/events", headers: a } as const
   const malformed = { ...create, headers: { ...a, "content-type": "application/json" }, payload: "{" }
   assert.equal((await app.inject({ ...create, payload: { prompt: "Start a turn" } })).statusCode, 200)
   assert.equal((await app.inject({ ...create, payload: { title: "No prompt" } })).statusCode, 200)
-  for (const [url, remaining] of [["/api/me", 2_397], ["/api/sessions/test/events", 1_200]] as const) {
-    for (let i = 0; i < remaining; i++) assert.equal((await app.inject({ url, headers: a })).statusCode, 200)
-    if (url === "/api/me") assert.equal((await app.inject(malformed)).statusCode, 400)
-    const rejected = await app.inject({ url, headers: a })
+  for (let i = 0; i < 2_397; i++) assert.equal((await app.inject({ url: "/api/me", headers: a })).statusCode, 200)
+  assert.equal((await app.inject(malformed)).statusCode, 400)
+  {
+    const rejected = await app.inject({ url: "/api/me", headers: a })
     assert.equal(rejected.statusCode, 429)
     assert.equal(rejected.headers["retry-after"], "60")
-    assert.equal((await app.inject({ url, headers: b })).statusCode, 200)
+    assert.equal((await app.inject({ url: "/api/me", headers: b })).statusCode, 200)
+  }
+  for (let i = 0; i < 1_199; i++) assert.equal((await app.inject(stream)).statusCode, 200)
+  assert.equal((await app.inject(headStream)).statusCode, 200)
+  {
+    const rejected = await app.inject(stream)
+    assert.equal(rejected.statusCode, 429)
+    assert.equal(rejected.headers["retry-after"], "60")
+    assert.equal((await app.inject({ ...stream, headers: b })).statusCode, 200)
   }
 
   assert.equal((await app.inject(malformed)).statusCode, 429)
