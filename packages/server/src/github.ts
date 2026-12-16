@@ -2,6 +2,8 @@ import { createHmac, createPrivateKey, randomBytes, sign, timingSafeEqual } from
 import { z } from "zod"
 import type { GitHubRepository, GitHubStatus } from "@moyai/shared"
 import type { AppConfig } from "./config.js"
+import type { Store } from "./db/store.js"
+import { SecretBox } from "./workspace/messages.js"
 
 const OAuthTokenResponseSchema = z.object({
   access_token: z.string().min(1),
@@ -60,12 +62,41 @@ export interface RepositoryWorkspaceContext {
 /** Supports per-user GitHub OAuth (User App) or single-org GitHub App installation. */
 export class GitHubAccess {
   private readonly userTokens = new Map<string, { accessToken: string; login: string }>()
+  private readonly box: SecretBox
+  private loadedFromStore = false
 
   constructor(
     private readonly config: AppConfig,
     private readonly fetcher: typeof fetch = fetch,
     private readonly now: () => number = Date.now,
-  ) {}
+    private readonly store?: Pick<Store, "getSetting" | "setSetting">,
+  ) {
+    this.box = new SecretBox(config.sessionSecret)
+  }
+
+  private async ensureLoaded(): Promise<void> {
+    if (this.loadedFromStore || !this.store) return
+    this.loadedFromStore = true
+    try {
+      const raw = await this.store.getSetting("github_oauth_tokens")
+      if (!raw) return
+      const parsed = this.box.open<Record<string, { accessToken: string; login: string }>>("github-oauth", raw)
+      if (!parsed || typeof parsed !== "object") return
+      for (const [uid, entry] of Object.entries(parsed)) {
+        if (entry && typeof entry.accessToken === "string" && typeof entry.login === "string") {
+          this.userTokens.set(uid, { accessToken: entry.accessToken, login: entry.login })
+        }
+      }
+    } catch {
+      // Ignore corrupt or rotated encrypted entries
+    }
+  }
+
+  private async persistTokens(): Promise<void> {
+    if (!this.store) return
+    const payload = Object.fromEntries(this.userTokens.entries())
+    await this.store.setSetting("github_oauth_tokens", this.box.seal("github-oauth", payload))
+  }
 
   get appConfigured(): boolean {
     return Boolean(this.config.githubOrganization?.trim() && this.config.githubAppId?.trim()
@@ -156,18 +187,23 @@ export class GitHubAccess {
     if (!parsedUser.success) {
       throw new GitHubAccessError("GitHub returned an invalid user profile.")
     }
+    await this.ensureLoaded()
     this.userTokens.set(userId, {
       accessToken: parsedToken.data.access_token,
       login: parsedUser.data.login,
     })
+    await this.persistTokens()
     return { userId, login: parsedUser.data.login }
   }
 
-  disconnect(userId: string): void {
+  async disconnect(userId: string): Promise<void> {
+    await this.ensureLoaded()
     this.userTokens.delete(userId)
+    await this.persistTokens()
   }
 
   async status(userId?: string): Promise<GitHubStatus> {
+    await this.ensureLoaded()
     if (this.oauthConfigured && !this.appConfigured) {
       const token = userId ? this.userTokens.get(userId) : undefined
       const clientId = this.config.githubUserAppClientId!.trim()
@@ -210,6 +246,7 @@ export class GitHubAccess {
   }
 
   async listRepositories(userId?: string): Promise<GitHubRepository[]> {
+    await this.ensureLoaded()
     if (this.oauthConfigured && !this.appConfigured) {
       const oauth = userId ? this.userTokens.get(userId) : undefined
       if (!oauth) return []
@@ -224,6 +261,7 @@ export class GitHubAccess {
 
   /** Refresh both permissions and credentials for each turn, including warm resumes. */
   async workspaceContext(userId?: string): Promise<RepositoryWorkspaceContext> {
+    await this.ensureLoaded()
     let repositories: GitHubRepository[] = []
     let token = ""
     let scopeLabel = this.organization

@@ -61,7 +61,7 @@ export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, gi
   app.post("/api/github/disconnect", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    github.disconnect(user.id)
+    await github.disconnect(user.id)
     return { ok: true }
   })
 }
