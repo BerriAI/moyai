@@ -1416,15 +1416,13 @@ export class SessionOrchestrator {
       probe: () => Promise<{ activity: RunnerActivity; restoreUrl: string | null }>
     },
     recovery?: Recovery,
+    attachMcp?: (grants: { slackToken: string; gatewayBaseUrl: string; gatewayMcpToken?: string }) => void,
   ) {
     const { sessionId } = run
     const { userId, teamId, interactive } = actor
-    const [{ history, mentions, before, source }, repositories] = await Promise.all([
-      withSpan("moyai.sandbox.turn_context",
-        { "moyai.session_id": sessionId, "moyai.run_id": run.id },
-        () => this.turnContext(run)),
-      withPreSubmitSpan("build_request.github_context", () => githubContext),
-    ])
+    const { history, mentions, before, source } = await withSpan("moyai.sandbox.turn_context",
+      { "moyai.session_id": sessionId, "moyai.run_id": run.id },
+      () => this.turnContext(run))
     const steeringKey = source && !session.botId ? this.steeringKey(session, run.id) : undefined
     if (steeringKey) secrets.push(steeringKey)
     const allowTools = interactive && !session.botId
@@ -1446,6 +1444,13 @@ export class SessionOrchestrator {
       withSpan("moyai.sandbox.handoff", { "moyai.session_id": sessionId, "moyai.run_id": run.id }, () =>
         this.buildHarnessHandoff(session, run, before)),
     ])
+    if (workspace?.slackToken && !history.length && !restoreUrl && !session.nativeSessionId && !session.botId &&
+        !access.skills && !access.gatewayImageToken && run.harnessId === "claude-code") {
+      attachMcp?.({
+        slackToken: workspace.slackToken, gatewayBaseUrl: access.gatewayBaseUrl, gatewayMcpToken: access.gatewayMcpToken,
+      })
+    }
+    const repositories = await withPreSubmitSpan("build_request.github_context", () => githubContext)
     const gatewayModelMetadata = await this.gateway.directModelMetadata(run.modelId)
     const harness = this.getHarness(run.harnessId)
     const attribution = this.gateway.buildAttributionHeaders({
@@ -1616,6 +1621,8 @@ export class SessionOrchestrator {
       let boundSession: Session | undefined
       let sessionBeforeBinding: Session | undefined
       let response: Response | undefined
+      let cancelPreparedMcp: (() => Promise<boolean>) | undefined
+      const cancelOnAbort = () => { void cancelPreparedMcp?.() }
       let followup: QueuedFollowup | undefined
       const finish = async (
         status: "completed" | "interrupted" | "failed", text: string, completion?: { usage?: Record<string, number>; segments?: string[] },
@@ -1737,7 +1744,22 @@ export class SessionOrchestrator {
                 const probed = await probeAdmission()
                 return { activity: probed, restoreUrl: await restoreForActivity(probed) }
               },
-            }, recovery))
+            }, recovery, grants => {
+              if (!activity?.supportsPreparedMcpAttach || !admissionScope || signal?.aborted) return
+              const binding = { runId: run.id, sessionId, writerEpoch: session.writerEpoch, admissionScope }
+              const send = (method: "POST" | "DELETE", body: object) => fetch(`${endpoint}/acp/prepared-mcp-attach`, {
+                method, headers: injectTraceHeaders({ ...headers, "content-type": "application/json" }),
+                body: JSON.stringify(body), redirect: "error", signal: AbortSignal.timeout(10_000),
+              })
+              let cleanup: Promise<boolean> | undefined
+              cancelPreparedMcp = () => cleanup ??= send("DELETE", binding)
+                .then(async result => {
+                  await result.body?.cancel()
+                  return result.ok
+                }).catch(() => false)
+              signal?.addEventListener("abort", cancelOnAbort, { once: true })
+              void send("POST", { ...binding, ...grants }).then(result => result.body?.cancel()).catch(() => {})
+            }))
           turnBody = request.body
           admissionScope = request.admissionScope
           if (recovery) {
@@ -1795,10 +1817,13 @@ export class SessionOrchestrator {
                 response = await postTurn(body)
               }
             } else {
+              signal?.throwIfAborted()
               response = await postTurn(turnBody)
             }
             turnSpan.setAttribute("http.response.status_code", response.status)
+            if (cancelPreparedMcp) signal?.throwIfAborted()
             if (response.status === 409 && response.headers.get(RUNNER_TURN_INTERRUPTED_HEADER) === "true") {
+              if (cancelPreparedMcp && !await cancelPreparedMcp()) throw new Error("Could not discard prepared MCP session.")
               await finish("interrupted", "Run interrupted by user")
               return
             }
@@ -1830,7 +1855,17 @@ export class SessionOrchestrator {
             const seenToolCalls = new Set<string>()
             let currentSegment = ""
             for await (const event of runnerEvents(response.body, secrets)) {
+              if (event.type === "prepared_mcp_prompt") {
+                signal?.throwIfAborted()
+                cancelPreparedMcp = undefined
+                if (recovery) await this.writeRun(run, recovery, async store => {
+                  if (store instanceof PostgresStore) await store.advanceCursor(run.id)
+                })
+                continue
+              }
               if (event.type === "complete") {
+                // A normal terminal result also covers runners that fell back to a fresh adapter.
+                cancelPreparedMcp = undefined
                 let { text, segments } = event
                 if (!segments?.length) {
                   const hasFinalSegment = Boolean(currentSegment.trim())
@@ -1845,6 +1880,7 @@ export class SessionOrchestrator {
                 return
               }
               if (event.type === "interrupted") {
+                if (cancelPreparedMcp && !await cancelPreparedMcp()) throw new Error("Could not discard prepared MCP session.")
                 if (event.reason === "sandbox_shutdown") {
                   await finish("failed", sandboxReclaimed, undefined, session)
                 } else {
@@ -1853,6 +1889,7 @@ export class SessionOrchestrator {
                 return
               }
               if (event.type === "error") {
+                if (cancelPreparedMcp && !await cancelPreparedMcp()) throw new Error("Could not discard prepared MCP session.")
                 turnSpan.setStatus({ code: SpanStatusCode.ERROR, message: event.message })
                 await finish("failed", event.message)
                 return
@@ -1904,6 +1941,17 @@ export class SessionOrchestrator {
           { kind: SpanKind.CLIENT },
         )
       } catch (error) {
+        if (cancelPreparedMcp) {
+          const disposed = await cancelPreparedMcp()
+          if (!disposed) {
+            await finish("failed", "Could not discard prepared MCP session.", undefined, boundSession, true)
+            return
+          }
+          if (submitted && !recovery?.signal.aborted && !(error instanceof LostOwnership)) {
+            await finish("failed", redactTokens(error instanceof Error ? error.message : String(error), ...secrets))
+            return
+          }
+        }
         if (error instanceof LostOwnership) return
         if (error instanceof RunnerBusy) {
           if (recovery) {
@@ -1958,6 +2006,7 @@ export class SessionOrchestrator {
           await this.interruptRunner(boundSession, run.id)
         }
       } finally {
+        recovery?.signal.removeEventListener("abort", cancelOnAbort)
         clearInterval(heartbeat)
         clearInterval(renewal)
         await response?.body?.cancel().catch(() => {})
