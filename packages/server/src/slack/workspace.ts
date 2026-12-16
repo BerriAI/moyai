@@ -20,6 +20,7 @@ const progressText: Record<WorkspaceProgress, string> = {
   running: "is working…",
   tool: "is using tools…",
 }
+const statusPriority = [progressText.tool, progressText.running, progressText.starting, progressText.queued]
 
 export interface SlackAppCredentials {
   clientId: string
@@ -440,20 +441,21 @@ export class SlackWorkspace {
   }
 
   private async updateThreadStatus(
-    installation: string, channel: string, threadTs: string, messageTs: string, status: string,
+    installation: string, channel: string, threadTs: string, handlerId: string, status: string,
   ) {
     const key = `slack:thread-status:${installation}:${channel}:${threadTs}`
     await this.store.updateGatewayGrant(key, async raw => {
       const entries = activeStatuses(this.box.open<ThreadStatuses>(key, raw))
-      if (status) entries[messageTs] = { status, expiresAt: Date.now() + statusLeaseMs }
-      else delete entries[messageTs]
+      if (status) entries[handlerId] = { status, expiresAt: Date.now() + statusLeaseMs }
+      else delete entries[handlerId]
       return Object.keys(entries).length ? this.box.seal(key, entries) : null
     })
     const token = await this.activeBotToken(installation)
     if (!token) return
     const readStatus = async () => {
       const entries = activeStatuses(this.box.open<ThreadStatuses>(key, await this.store.getGatewayGrant(key)))
-      return Object.values(entries)[0]?.status ?? ""
+      const statuses = Object.values(entries).map(entry => entry.status)
+      return statusPriority.find(status => statuses.includes(status)) ?? ""
     }
     let next = await readStatus()
     for (;;) {
@@ -520,12 +522,10 @@ export class SlackWorkspace {
     const threadTs = eventThreadTs ?? (!direct ? ts : undefined)
     const conversationId = threadTs ? `${channel}:${threadTs}` : channel
     const text = stripBotMention(rawText, settings.botUserId)
-    let ownsProgress: boolean | undefined
-    const activity = threadTs && (isMention || isChannelReply) ? threadProgress(async status => {
-      ownsProgress ??= await this.store.recordWebhookDelivery(`slack:status:${settings.installation}:${channel}:${ts}`, "slack")
-      if (!ownsProgress) return
-      await this.updateThreadStatus(settings.installation, channel, threadTs, ts, status)
-    }) : undefined
+    const handlerId = randomUUID()
+    const activity = threadTs && (isMention || isChannelReply)
+      ? threadProgress(status => this.updateThreadStatus(settings.installation, channel, threadTs, handlerId, status))
+      : undefined
     const target: PendingReply = {
       runId: "",
       sessionId: "",
