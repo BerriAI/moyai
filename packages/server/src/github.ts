@@ -1,9 +1,9 @@
 import { createPrivateKey, randomBytes, sign } from "node:crypto"
 import { z } from "zod"
 import type { GitHubRepository, GitHubStatus, OpenSessionPullRequest } from "@moyai/shared"
-import { DEFAULT_SESSION_SECRET, type AppConfig } from "./config.js"
+import type { AppConfig } from "./config.js"
 import { MemoryStore, type Store } from "./db/store.js"
-import { GitHubAccessError, GitHubConnections, needsTokenRefresh, type AppKey, type Install } from "./github-connections.js"
+import { GitHubAccessError, GitHubConnections, githubDeploymentSecret, needsTokenRefresh, type AppKey, type Install } from "./github-connections.js"
 import type { AuthUser } from "./auth/auth.js"
 import { withSpan } from "./telemetry.js"
 import { SecretBox } from "./workspace/messages.js"
@@ -78,7 +78,6 @@ type RefreshScope = { appId: string; installationId: number; repositoryId: numbe
 type TurnBinding = { runId: string; sessionId: string; userId: string; writerEpoch: number; sandboxId: string }
 type RefreshGrant = { expiresAt: number; scopes: Record<string, RefreshScope> }
 const refreshPurpose = "github-installation-turn"
-const developmentSecret = randomBytes(32).toString("base64url")
 
 function refreshGrant(app: AppKey, grants: { installation: Installation; issued: InstallationToken; repositories: GitHubRepository[] }[]): RefreshGrant {
   const scopes = Object.fromEntries(grants.flatMap(({ installation, repositories }) => repositories.map(repo => [
@@ -152,7 +151,7 @@ export class GitHubAccess {
   private readonly multiPageCatalogs = new Set<string>()
   private readonly installationTokens = new Map<string, { token: string; expires: number }>()
   private legacyInstallationId?: number
-  private readonly turnCredentials: SecretBox
+  private readonly turnCredentials?: SecretBox
 
   constructor(
     private readonly config: AppConfig,
@@ -161,8 +160,8 @@ export class GitHubAccess {
     private readonly store: Store = new MemoryStore(),
   ) {
     this.connections = new GitHubConnections(config, store, fetcher, now)
-    this.turnCredentials = new SecretBox(config.sessionSecret !== DEFAULT_SESSION_SECRET && config.sessionSecret.length >= 32
-      ? config.sessionSecret : developmentSecret)
+    const secret = githubDeploymentSecret(config, store)
+    if (secret) this.turnCredentials = new SecretBox(secret, "moyai-github-turn-v1")
   }
 
   get appConfigured(): boolean {
@@ -696,7 +695,7 @@ export class GitHubAccess {
   }
 
   turnRefresh(binding: TurnBinding, grant: RefreshGrant) {
-    if (!Object.keys(grant.scopes).length) return undefined
+    if (!this.turnCredentials || !Object.keys(grant.scopes).length) return undefined
     return {
       capability: this.turnCredentials.seal(refreshPurpose, { ...binding, scopes: grant.scopes, expires: this.now() + RUN_CREDENTIAL_TTL_MS }),
       expiresAt: grant.expiresAt,
@@ -705,7 +704,7 @@ export class GitHubAccess {
   }
 
   async refreshTurnCredential(capability: string, repository: string) {
-    const access = this.turnCredentials.open<TurnBinding & { scopes: Record<string, RefreshScope>; expires: number }>(refreshPurpose, capability)
+    const access = this.turnCredentials?.open<TurnBinding & { scopes: Record<string, RefreshScope>; expires: number }>(refreshPurpose, capability)
     if (!access || access.expires <= this.now() || !Object.hasOwn(access.scopes, repository)) return null
     const scope = access.scopes[repository]!
     const active = async () => {

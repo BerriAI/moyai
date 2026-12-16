@@ -465,10 +465,10 @@ describe("self-service GitHub access", () => {
 
 function githubFixture(options: { missing?: boolean; suspended?: boolean; wrongOrg?: boolean; count?: number;
   installationId?: number; rejectCatalog?: number; rejectPage2?: number; clock?: number;
-  pageGate?: Promise<void>; pageStarts?: number[]; missingIdentity?: boolean } = {}, store?: MemoryStore) {
+  pageGate?: Promise<void>; pageStarts?: number[]; missingIdentity?: boolean } = {}, store?: MemoryStore, appConfig = config) {
   const calls: Array<{ url: string; authorization: string; body?: string }> = []
   let tokens = 0
-  const github = new GitHubAccess(config, async (input, init) => {
+  const github = new GitHubAccess(appConfig, async (input, init) => {
     const url = String(input)
     const authorization = new Headers(init?.headers).get("authorization") ?? ""
     calls.push({ url, authorization, body: init?.body as string | undefined })
@@ -501,13 +501,18 @@ function githubFixture(options: { missing?: boolean; suspended?: boolean; wrongO
 }
 
 describe("organization GitHub App access", () => {
-  it("denies a revoked installation during an active turn without minting a replacement", async t => {
+  it("refreshes an active turn across proxy replicas and denies a revoked installation without minting a replacement", async t => {
     const store = new MemoryStore()
     const options = { count: 1, suspended: false }
-    const { github, calls } = githubFixture(options, store)
+    const proxyConfig = { ...config, authMode: "proxy" as const, authProxySecret: randomBytes(32).toString("base64url") }
+    const { github } = githubFixture(options, store, proxyConfig)
+    const { github: replica, calls } = githubFixture(options, store, proxyConfig)
+    const { github: otherDeployment, calls: otherCalls } = githubFixture(options, store, {
+      ...proxyConfig, authProxySecret: randomBytes(32).toString("base64url"),
+    })
     const app = Fastify()
     t.after(() => app.close())
-    registerGitHubRoutes(app, config, github)
+    registerGitHubRoutes(app, proxyConfig, replica)
     const sandboxes = {
       async allocate() { return { sandboxId: "bound-sandbox", endpoint: "http://fixture-runner", fromWarmPool: true, profile: "portable" as const } },
       async release() {}, async close() {},
@@ -515,23 +520,24 @@ describe("organization GitHub App access", () => {
       status() { return { provider: "warm-endpoints" as const, profile: "portable" as const, warmAvailable: 1, boundActive: 0, totalCapacity: 1 } },
     }
     const storage = { async getUploadUrl() { return "file:///unused" }, async getDownloadUrl() { return "file:///unused" } }
-    const orchestrator = new SessionOrchestrator(config, store, sandboxes, storage, new LiteLLMGateway(config), github)
+    const orchestrator = new SessionOrchestrator(proxyConfig, store, sandboxes, storage, new LiteLLMGateway(proxyConfig), github)
     const session = await orchestrator.createSession({ userId: "user-test" })
     let report!: () => void
     let reject!: (reason: unknown) => void
     const exercised = new Promise<void>((resolve, fail) => { report = resolve; reject = fail })
-    let result: { active: number; denied: number; minted: number; scope: unknown } | undefined
+    let result: { active: number; denied: number; foreignDenied: boolean; minted: number; scope: unknown } | undefined
     t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
       if (!String(_url).startsWith("http://fixture-runner/")) return json({ data: [] })
       try {
         const body = JSON.parse(String(init.body))
+        const foreignDenied = await otherDeployment.refreshTurnCredential(body.gitHubRefresh?.capability, "example/repo-1") === null
         const refresh = () => app.inject({ method: "POST", url: "/api/internal/github/credential",
           payload: { capability: body.gitHubRefresh?.capability ?? "<CAPABILITY>", repository: "example/repo-1" } })
         const active = await refresh()
         const count = calls.filter(call => call.url.endsWith("/access_tokens")).length
         options.suspended = true
         const denied = await refresh()
-        result = { active: active.statusCode, denied: denied.statusCode,
+        result = { active: active.statusCode, denied: denied.statusCode, foreignDenied,
           minted: calls.filter(call => call.url.endsWith("/access_tokens")).length - count,
           scope: JSON.parse(calls.findLast(call => call.url.endsWith("/access_tokens"))?.body ?? "null") }
       } catch (error) {
@@ -547,6 +553,8 @@ describe("organization GitHub App access", () => {
     assert.equal(result.active, 200, "an active grant must allow refresh")
     assert.equal(result.minted, 0)
     assert.deepEqual(result.scope, { repository_ids: [1], permissions: { contents: "write", pull_requests: "write" } })
+    assert.equal(result.foreignDenied, true, "a replica with a different proxy secret must reject the capability")
+    assert.equal(otherCalls.length, 0)
   })
 
   it("posts the exact review command and finds only matching comments from the configured actor", async () => {
