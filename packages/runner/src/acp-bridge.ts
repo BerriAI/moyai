@@ -214,6 +214,17 @@ function terminalText(update: ToolCall | ToolCallUpdate, key: "terminal_output" 
   if (textField(value, "terminal_id") === update.toolCallId) return textField(value, "data")
 }
 
+function claudePermissionDenial(update: ToolCall | ToolCallUpdate) {
+  if (update.status !== "failed" || !field(update._meta?.claudeCode, "toolResponse") || !Array.isArray(update.content)) return
+  for (const block of update.content.slice(0, MAX_TOOL_CONTENT_BLOCKS)) {
+    if (block?.type !== "content" || block.content?.type !== "text") continue
+    const text = block.content.text
+    if (typeof text === "string" && text.startsWith("Permission denied: ")) {
+      return activityText(text, TOOL_ACTIVITY_LIMITS.output)
+    }
+  }
+}
+
 const provisionalEdits = new WeakSet<ToolActivityDetails>()
 
 export function normalizeToolActivity(
@@ -1321,7 +1332,9 @@ export class AcpBridge {
                 tool.span.setStatus({ code: isError ? SpanStatusCode.ERROR : SpanStatusCode.OK })
                 tool.span.end()
               }
-              emit({ type: "tool_result", callId, output: "", details: tool?.details, isError })
+              const denial = req.harness.id === "claude-code" ? claudePermissionDenial(update) : undefined
+              const details = denial ? { ...tool?.details, output: denial } : tool?.details
+              emit({ type: "tool_result", callId, output: "", details, isError })
             }),
             permission: AsyncLocalStorage.bind(async (params: RequestPermissionRequest): Promise<RequestPermissionResponse> => {
               const once = params.options.find(option => option.kind === "allow_once")

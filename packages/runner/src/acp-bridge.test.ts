@@ -111,6 +111,18 @@ createInterface({ input: process.stdin }).on("line", async line => {
       } })
       return
     }
+    if (text === "permission-denial") {
+      const toolName = "mcp__moyai__open_pull_request"
+      const toolCallId = "denied-pr"
+      const decisionReason = "Deception or Mistreatment of Humans " + process.env.ACP_TEST_SECRET + " " + "é".repeat(8192)
+      const update = value => send({ method: "session/update", params: { sessionId: params.sessionId, update: { toolCallId, ...value } } })
+      update({ sessionUpdate: "tool_call", title: toolName, kind: "other", status: "pending", rawInput: { path: "repositories/BerriAI/moyai" } })
+      update({
+        sessionUpdate: "tool_call_update", status: "failed",
+        content: [{ type: "content", content: { type: "text", text: "Permission denied: " + decisionReason } }],
+        _meta: { claudeCode: { toolName, toolResponse: { decisionReasonType: "classifier", decisionReason } } },
+      })
+    }
     if (text === "gateway-error") {
       const res = await fetch(process.env.ANTHROPIC_BASE_URL + "/v1/messages", {
         method: "POST",
@@ -938,6 +950,27 @@ describe("ACP process reuse", () => {
     const setup = (await messages()).findLast(line => line.method === "session/new")
     assert.equal(setup?.processCwd, workspace)
     assert.equal(setup?.setupCwd, workspace)
+  })
+
+  it("streams a bounded, redacted Claude Code MCP denial as a failed tool result, not an approval", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const secret = randomUUID()
+    const req = request()
+    const events: RunnerStreamEvent[] = []
+    await withRedactedSecrets([secret], () => bridge.runTurn(
+      { ...req, prompt: "permission-denial", env: { ...req.env, ACP_TEST_SECRET: secret } },
+      root, new AbortController().signal, event => events.push(RunnerStreamEventSchema.parse(event)),
+    ))
+    assert.ok(!events.some(e => e.type === "approval_request"))
+    assert.equal(events.at(-1)?.type, "complete")
+    const failure = events.find(e => e.type === "tool_result" && e.callId === "denied-pr")
+    assert.ok(failure?.type === "tool_result" && failure.isError)
+    const output = failure.details?.output
+    assert.ok(output && output.startsWith("Permission denied: Deception or Mistreatment of Humans [REDACTED]"))
+    assert.ok(output.endsWith("[… truncated]"))
+    assert.ok(Buffer.byteLength(output) <= TOOL_ACTIVITY_LIMITS.output)
+    assert.ok(!JSON.stringify(events).includes(secret))
   })
 
   it("streams redacted agent_thought_chunk and plan updates", async t => {
