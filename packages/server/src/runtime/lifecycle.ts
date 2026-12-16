@@ -38,6 +38,7 @@ import {
 import { GitHubAccess, GitHubAccessError } from "../github.js"
 import { SecretBox, WorkspaceAccessRevoked, workspaceDirection, workspaceInputs } from "../workspace/messages.js"
 import { workspaceReply } from "../workspace/reply.js"
+import { defaultAgentInstructions } from "./agent-instructions.js"
 import { admitTask, chatSettings, reportTask, taskError, taskKey, type TaskRequest } from "./tasks.js"
 import { delegationAccess } from "./delegation-access.js"
 import { steer, type Direction } from "./steering.js"
@@ -1073,7 +1074,7 @@ export class SessionOrchestrator {
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
       delegation, hindsight,
       computerKey: allowTools && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
-      prompt: [repositories.promptPrefix, bot?.systemPrompt, connectorHint, handoff.prompt].filter(Boolean).join("\n\n"),
+      prompt: [defaultAgentInstructions(), repositories.promptPrefix, bot?.systemPrompt, connectorHint, handoff.prompt].filter(Boolean).join("\n\n"),
       history, priorContext: handoff.priorContext,
       harness, modelId: run.modelId, nativeSessionId: session.nativeSessionId,
       slackToken: workspace?.slackToken, steeringKey, inputFiles: workspaceInputs(source, this.box),

@@ -94,7 +94,7 @@ async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise
       if (request.method === "POST" && request.url === "/checkpoint") await onCheckpoint?.()
       if (request.method !== "POST" || request.url !== "/turns") return
       const { prompt } = request.body as { prompt: string }
-      const stream = runnerStreams.get(prompt)
+      const stream = runnerStreams.get(prompt) ?? [...runnerStreams.entries()].find(([key]) => prompt.endsWith(key))?.[1]
       if (stream) return reply.type("application/x-ndjson").send(stream.map(event => JSON.stringify(event) + "\n").join(""))
     })
     runner.endpoint = await runner.app.listen({ port: 0, host: "127.0.0.1" })
@@ -719,7 +719,8 @@ describe("@moyai/server end-to-end lifecycle", () => {
       assert.equal((await server.store.getRun(linkedRun2))?.status, "completed")
       const turn2Prompt = capturedPrompts.find(prompt => prompt.runId === linkedRun2)
       assert.ok(turn2Prompt)
-      assert.equal(turn2Prompt.user, "Second turn without handoff")
+      assert.ok(turn2Prompt.user.endsWith("Second turn without handoff"))
+      assert.doesNotMatch(turn2Prompt.user, /handoff-context\.md/)
       assert.ok(turn2Prompt.messages.some(m => m.role === "user" && m.content.includes(context)))
       assert.ok(
         turn2Prompt.messages.some((m) => m.role === "assistant" && m.content.includes("Hello from Moyai v2!")),

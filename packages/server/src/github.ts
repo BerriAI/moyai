@@ -362,12 +362,13 @@ export class GitHubAccess {
       promptPrefix: repositories.length ? [
         "[Moyai organization repositories]",
         "The repositories listed in .moyai/repositories.json at the workspace root are available to this session.",
-        "Read that catalog and choose the repositories relevant to the user's task; clone only what you need into repositories/<owner>/<name> under the workspace root using the catalog's HTTPS clone URLs.",
+        "For PR/issue/release lookups or analytics, prefer the `gh` CLI or GitHub Search/REST API (`GET /search/issues?q=...`, defaulting to `is:pr is:merged` for shipped PR metrics) over cloning repositories.",
+        "Read that catalog and choose the repositories relevant to the user's task; when cloning is needed, clone only what you need into repositories/<owner>/<name> under the workspace root using `git clone --depth 1` by default (fetch history/tags only if specifically required).",
         "Reuse existing checkouts across turns. Keep origin pointed at the catalog's HTTPS URL. Create a task branch from the requested base branch, or the default branch if none is specified, then review and commit the requested changes.",
         "Leave the task branch checked out so the user can push it and open a draft pull request from Moyai. Do not push or open a pull request yourself unless requested.",
         `Git authentication is already available for each listed repository. ${scopedSecrets.length > 1
-          ? "For GitHub API requests, use the token from the Git credential helper for the target repository."
-          : "If the GitHub CLI is unavailable, use the GitHub REST API with the token from the Git credential helper."}`,
+          ? "For GitHub API requests, use `gh` or get a repo-scoped token in memory via `printf \"protocol=https\\nhost=github.com\\npath=<owner>/<repo>.git\\n\\n\" | git credential fill`."
+          : "If the GitHub CLI is unavailable, use the GitHub REST API with a token from `printf \"protocol=https\\nhost=github.com\\npath=<owner>/<repo>.git\\n\\n\" | git credential fill`."}`,
         "Do not print credentials or place literal credentials in commands, remote URLs, or workspace files.",
         "[/Moyai organization repositories]",
       ].join("\n") : "",
