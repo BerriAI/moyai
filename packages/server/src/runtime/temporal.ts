@@ -74,7 +74,7 @@ export async function startSessionWorker(config: AppConfig, store: PostgresStore
     process.kill(process.pid, "SIGTERM")
   })
 
-  const stopOutbox = startOutbox(store, async (command, allowWorkflowStart) => {
+  const stopOutbox = startOutbox(store, async (command, allowWorkflowStart, seq) => {
     // The high-level client generates a fresh request ID on every call.
     // Keep it stable across a lost response or crash before DB acknowledgement.
     const signal = {
@@ -82,7 +82,7 @@ export async function startSessionWorker(config: AppConfig, store: PostgresStore
       requestId: command.id,
       signalName: sessionCommand.name,
     }
-    const input = { payloads: [defaultPayloadConverter.toPayload(command)] }
+    const input = { payloads: [defaultPayloadConverter.toPayload(command), defaultPayloadConverter.toPayload(seq)] }
     return connection.withDeadline(Date.now() + 3000, async () => {
       if (!allowWorkflowStart) {
         const { runId } = await client.workflow.getHandle(command.sessionId).describe()

@@ -364,10 +364,10 @@ export class PostgresStore implements Store {
     `)
   }
 
-  async dispatchCommand(command: SessionCommand, send: (command: SessionCommand, allowWorkflowStart: boolean) => Promise<string | void>) {
+  async dispatchCommand(command: SessionCommand, send: (command: SessionCommand, allowWorkflowStart: boolean, seq: string) => Promise<string | void>) {
     return this.db.transaction(async tx => {
       if (!(await tx.execute(commandDispatchLock(command.sessionId))).rows[0]?.locked) return false
-      const result = await tx.execute<{ allowWorkflowStart: boolean }>(sql`SELECT NOT EXISTS (
+      const result = await tx.execute<{ allowWorkflowStart: boolean; seq: string }>(sql`SELECT c.seq::text AS seq, NOT EXISTS (
           SELECT 1 FROM session_commands earlier JOIN runs prior ON prior.id = earlier.run_id
           WHERE earlier.session_id = c.session_id AND earlier.seq < c.seq
             AND earlier.kind = 'turn' AND earlier.delivered AND NOT earlier.submitted AND prior.finished_at IS NULL
@@ -378,7 +378,7 @@ export class PostgresStore implements Store {
         ) FOR UPDATE OF c SKIP LOCKED`)
       const [pending] = result.rows
       if (!pending) return false
-      const workflowRunId = await send(command, pending.allowWorkflowStart)
+      const workflowRunId = await send(command, pending.allowWorkflowStart, pending.seq)
       await tx.execute(sql`UPDATE session_commands SET delivered = true, workflow_run_id = ${workflowRunId ?? null},
         delivered_at = clock_timestamp(), reconcile_after = NULL WHERE id = ${command.id}`)
       return true

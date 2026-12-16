@@ -29,7 +29,7 @@ const { deliverControl, failDisconnectedTurn, failInterruptedTurn, triggerAutoma
   retry: { maximumInterval: "10 seconds" },
 })
 
-export const sessionCommand = defineSignal<[SessionCommand]>("sessionCommand")
+export const sessionCommand = defineSignal<[SessionCommand, string?]>("sessionCommand")
 
 function disconnectedWorker(error: unknown): string | undefined {
   if (!(error instanceof ActivityFailure) || !(error.cause instanceof ApplicationFailure)) return
@@ -72,10 +72,14 @@ async function runTurn(command: SessionCommand, scope: CancellationScope, stoppe
 
 // One workflow per session. The agent may be waiting on a permission while the
 // turn activity is in flight, so control signals must bypass the turn queue.
-export async function sessionWorkflow(queue: SessionCommand[] = []): Promise<void> {
+export async function sessionWorkflow(queue: SessionCommand[] = [], lastCommandSeq?: string): Promise<void> {
   let active: { runId: string; scope: CancellationScope; stopped: boolean } | undefined
-  setHandler(sessionCommand, async command => {
+  setHandler(sessionCommand, async (command, seq) => {
     if (command.sessionId !== workflowInfo().workflowId) return
+    if (seq !== undefined) {
+      if (lastCommandSeq !== undefined && BigInt(seq) <= BigInt(lastCommandSeq)) return
+      lastCommandSeq = seq
+    }
     if (command.kind === "turn") queue.push(command)
     else {
       const finalized = await deliverControl(command)
@@ -88,7 +92,9 @@ export async function sessionWorkflow(queue: SessionCommand[] = []): Promise<voi
   for (;;) {
     if (workflowInfo().continueAsNewSuggested) {
       await condition(allHandlersFinished)
-      return continueAsNew<typeof sessionWorkflow>(queue)
+      return lastCommandSeq === undefined
+        ? continueAsNew<typeof sessionWorkflow>(queue)
+        : continueAsNew<typeof sessionWorkflow>(queue, lastCommandSeq)
     }
     if (!queue.length) {
       await condition(() => queue.length > 0, "1 hour")

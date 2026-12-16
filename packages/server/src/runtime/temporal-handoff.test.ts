@@ -13,6 +13,7 @@ import { createRunnerApp } from "@moyai/runner"
 import { runnerBindKeys } from "./runner-bind.fixture.js"
 import type { Run, RunnerTurnRequest, Session, SessionEvent } from "@moyai/shared"
 import { Client, Connection, defaultPayloadConverter, WorkflowNotFoundError } from "@temporalio/client"
+import { NativeConnection, Worker } from "@temporalio/worker"
 import pg from "pg"
 import { loadConfig } from "../config.js"
 import { PostgresStore, type DeliveredTurn, type SessionCommand } from "../db/store.js"
@@ -603,7 +604,7 @@ it("a Stop fenced before admission is not mistaken for a runner disconnection", 
   assert.deepEqual(executions, [])
 })
 
-async function disposableTemporal(t: TestContext) {
+async function disposableTemporal(t: TestContext, ...options: string[]) {
   const reserver = createHttpServer().listen(0, "127.0.0.1")
   await once(reserver, "listening")
   const { port } = reserver.address() as { port: number }
@@ -611,7 +612,7 @@ async function disposableTemporal(t: TestContext) {
   const address = `127.0.0.1:${port}`
   async function startTemporal() {
     const binary = process.env.RUNNER_TEMP ? join(process.env.RUNNER_TEMP, "temporal") : "temporal"
-    const child = spawn(binary, ["server", "start-dev", "--headless", "--port", String(port)], { stdio: "ignore" })
+    const child = spawn(binary, ["server", "start-dev", "--headless", "--port", String(port), ...options], { stdio: "ignore" })
     const exited = once(child, "exit")
     const stop = () => { child.kill("SIGKILL"); return exited }
     t.after(stop)
@@ -812,6 +813,81 @@ it("replays a delivered Stop with the unsubmitted turn from a closed workflow", 
       ? [defaultPayloadConverter.fromPayload<SessionCommand>(payload).id] : []
   })
   assert.deepEqual(commands, [run.id, stopId])
+})
+
+it("does not execute a queued command twice when its signal is retried after continue-as-new", { skip: !enabled, timeout: 45_000 }, async t => {
+  const { address, startTemporal } = await disposableTemporal(t, "--dynamic-config-value", "limit.historyCount.suggestContinueAsNew=20")
+  await startTemporal()
+  const connection = await Connection.connect({ address })
+  const native = await NativeConnection.connect({ address })
+  const finishedFirst = gate()
+  const finishedSecond = gate()
+  const executed: string[] = []
+  const taskQueue = `test-${randomUUID()}`
+  const workflowId = `sess-${randomUUID()}`
+  const command = (id: string): SessionCommand => ({ id, sessionId: workflowId, runId: id, kind: "turn" })
+  const worker = await Worker.create({
+    connection: native,
+    taskQueue,
+    workflowsPath: fileURLToPath(new URL("./session-workflow.ts", import.meta.url)),
+    activities: {
+      async executeTurn(turn: SessionCommand) {
+        executed.push(turn.id)
+        if (turn.id === "first") await finishedFirst.promise
+        if (turn.id === "second") await finishedSecond.promise
+      },
+    },
+  })
+  const client = new Client({ connection })
+  const handle = client.workflow.getHandle(workflowId)
+  const signal = (turn: SessionCommand, seq: string) => ({
+    namespace: "default",
+    requestId: turn.id,
+    signalName: "sessionCommand",
+    input: { payloads: [defaultPayloadConverter.toPayload(turn), defaultPayloadConverter.toPayload(seq)] },
+  })
+  try {
+    await worker.runUntil(async () => {
+      try {
+        const { input: signalInput, ...first } = signal(command("first"), "1")
+        const { runId: original } = await client.workflowService.signalWithStartWorkflowExecution({
+          ...first, signalInput, workflowId, taskQueue: { name: taskQueue }, workflowType: { name: "sessionWorkflow" },
+        })
+        await until(async () => executed.includes("first") ? true : undefined, 5_000)
+        const second = signal(command("second"), "2")
+        await client.workflowService.signalWorkflowExecution({
+          ...second, workflowExecution: { workflowId, runId: original },
+        })
+        for (let i = 0; i < 20; i++) {
+          await client.workflowService.signalWorkflowExecution({
+            ...signal({ ...command(`filler-${i}`), sessionId: "other-session" }, "3"),
+            workflowExecution: { workflowId, runId: original },
+          })
+        }
+        finishedFirst.resolve()
+        const successor = await until(async () => {
+          const { runId } = await handle.describe()
+          return runId === original ? undefined : runId
+        }, 10_000)
+        await client.workflowService.signalWorkflowExecution({
+          ...second, workflowExecution: { workflowId, runId: successor },
+        })
+        await client.workflowService.signalWorkflowExecution({
+          ...signal(command("third"), "3"), workflowExecution: { workflowId, runId: successor },
+        })
+        finishedSecond.resolve()
+        await until(async () => executed.includes("third") ? true : undefined, 10_000)
+        assert.deepEqual(executed, ["first", "second", "third"])
+      } finally {
+        finishedFirst.resolve()
+        finishedSecond.resolve()
+      }
+    })
+  } finally {
+    await handle.terminate().catch(() => {})
+    await connection.close()
+    await native.close()
+  }
 })
 
 it("a running worker reconnects and executes turns after Temporal restarts", { skip: !enabled, timeout: 60_000 }, async t => {
