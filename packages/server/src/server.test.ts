@@ -21,6 +21,9 @@ import {
   formatSwitchedSessionTitle,
 } from "./runtime/lifecycle.js"
 import { createSandboxProvider, type SandboxProvider } from "./runtime/opensandbox.js"
+import { CHECKPOINT_TRANSFER_TIMEOUT_MS } from "./runtime/checkpoint-postgres.js"
+import { checkpointRunnerBudgetMs } from "./runtime/checkpoint-policy.js"
+import type { CheckpointStorage } from "./runtime/storage.js"
 import { runnerBindKeys } from "./runtime/runner-bind.fixture.js"
 
 it("distinguishes a workspace finishing a turn from an available workspace with no repositories", async t => {
@@ -149,6 +152,55 @@ async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise
   }
 
   return { server, prompts, failures, runnerStreams, workspaceFor, createSource, send, switchToCodex }
+}
+
+// A runner that accepts every checkpoint and reset, and answers each submitted turn with the next scripted stream.
+async function scriptedRunnerFixture(t: TestContext, streams: Record<string, unknown>[][]) {
+  const submissions: Array<{
+    prompt: string; history: unknown[]; priorContext?: string; restoreUrl: string | null; nativeSessionId: string | null
+  }> = []
+  const runner = createHttpServer(async (req, res) => {
+    if (req.url === "/activity") {
+      res.end(JSON.stringify({ canRelease: true }))
+      return
+    }
+    const chunks: Buffer[] = []
+    for await (const chunk of req) chunks.push(Buffer.from(chunk))
+    if (req.url !== "/turns") {
+      res.end("{}")
+      return
+    }
+    submissions.push(JSON.parse(Buffer.concat(chunks).toString("utf8")))
+    const stream = streams[submissions.length - 1] ?? [{ type: "complete", text: "Done" }]
+    res.end(stream.map(event => JSON.stringify(event) + "\n").join(""))
+  })
+  await new Promise<void>(resolve => runner.listen(0, "127.0.0.1", resolve))
+  t.after(() => new Promise<void>(resolve => runner.close(() => resolve())))
+  const address = runner.address()
+  assert.ok(address && typeof address !== "string")
+  const server = await createServer({
+    config: loadConfig({
+      MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SANDBOX_ENDPOINTS: `http://127.0.0.1:${address.port}`,
+    }),
+    storage: {
+      async getUploadUrl(key) { return `https://checkpoints.example/upload/${key}` },
+      async getDownloadUrl(key) { return `https://checkpoints.example/${key}` },
+    },
+  })
+  t.after(() => server.close())
+
+  async function turn(sessionId: string, content: string) {
+    const response = await server.app.inject({ method: "POST", url: `/api/sessions/${sessionId}/messages`, payload: { content } })
+    assert.equal(response.statusCode, 202, response.body)
+    for (let i = 0; i < 150; i++) {
+      const [session, run] = await Promise.all([server.store.getSession(sessionId), server.store.getRun(response.json().run.id)])
+      if (run?.finishedAt && session?.status === (run.status === "failed" ? "failed" : "idle")) return run
+      await delay(20)
+    }
+    assert.fail("Turn did not finish")
+  }
+
+  return { server, submissions, turn }
 }
 
 describe("@moyai/server end-to-end lifecycle", () => {
@@ -341,6 +393,33 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(server.app.server.listening, false)
     assert.equal(await started, "portable-default")
   })
+
+  it("sends the default portable memory and CPU with an OpenSandbox create request", async t => {
+    const requests: Request[] = []
+    t.mock.method(globalThis, "fetch", async (...args: Parameters<typeof fetch>) => {
+      const request = new Request(...args)
+      if (request.method !== "POST" || new URL(request.url).pathname !== "/v1/sandboxes") {
+        return new Response(null, { status: 404 })
+      }
+      requests.push(request)
+      return Response.json({ code: "INVALID_PARAMETER", message: "test sandbox unavailable" }, { status: 400 })
+    })
+    const config = loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
+      MOYAI_TEMPORAL_ENABLED: "false",
+      OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+      MOYAI_OPENSANDBOX_WARM_POOL_MIN: "0",
+      MOYAI_OPENSANDBOX_WARM_POOL_MAX: "0",
+    })
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const blueprint = server.orchestrator.getBlueprint()
+    await assert.rejects(server.sandboxes.allocate("sess-default", blueprint), /test sandbox unavailable/)
+    assert.equal(requests.length, 1)
+    const payload = await requests[0].json() as { resourceLimits: unknown }
+    assert.deepEqual(payload.resourceLimits, { cpu: "500m", memory: "4Gi" })
+  })
+
   it("defaults to Temporal and requires Postgres for session recovery", async () => {
     const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local" })
     assert.equal(config.temporalEnabled, true)
@@ -1081,9 +1160,12 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.deepEqual(copied.map(e => [e.runId, e.payload.text, e.payload.segments]), [
       [null, text, segments], [null, text, segments], [null, "An independent answer.", undefined],
     ])
+    const copiedToolCalls = (await server.store.listEvents(linkedId)).filter(e => e.kind === "tool_call")
+    assert.deepEqual(new Set(copiedToolCalls.map(e => e.payload.sourceRunId)), runIds)
     await send(linkedId, "Continue from the switch")
     const handoff = await readFile(join(await workspaceFor(linkedId), ".moyai", "handoff-context.md"), "utf8")
     assert.equal(handoff.split(text).length - 1, 2)
+    assert.equal(handoff.match(/> Tool call: Run tests/g)?.length, runIds.size)
     assert.doesNotMatch(handoff, /tests\.Renamed/)
     assert.equal(handoff.split(segments[0]).length - 1, 2, "completed turns must not repeat deltas flushed before tool calls")
   })
@@ -1185,9 +1267,89 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal((await server.store.getSession(session.id))?.sandboxId, null)
     const error = (await server.store.listEvents(session.id)).find(event => event.kind === "error" && event.runId === failed.id)
     assert.equal(error?.payload.message, failed.error)
+    // This checkpoint predates native session provenance, so no native session is known to be in it.
+    assert.equal((await server.store.getSession(session.id))?.nativeSessionId, null)
     assert.equal((await turn("Continue after eviction")).status, "completed")
     assert.equal(submissions[1]?.restoreUrl, restoreUrl)
     assert.equal(submissions[1]?.nativeSessionId, null)
+  })
+
+  it("resumes only the native session saved with the latest checkpoint after a reclaim", async t => {
+    const { server, submissions, turn } = await scriptedRunnerFixture(t, [
+      [{ type: "native_session", nativeSessionId: "in-checkpoint" }, { type: "complete", text: "Checkpointed" }],
+      [{ type: "native_session", nativeSessionId: "not-in-checkpoint" }, { type: "interrupted", reason: "sandbox_shutdown" }],
+      [{ type: "complete", text: "Restored" }],
+    ])
+    const session = await server.orchestrator.createSession({ userId: "user-dev", harnessId: "codex" })
+    assert.equal((await turn(session.id, "Work before the checkpoint")).status, "completed")
+    const { checkpointKey } = await server.orchestrator.checkpointAndRelease(session.id)
+    const checkpointed = await server.store.getSession(session.id)
+    assert.equal(checkpointed?.latestCheckpointKey, checkpointKey)
+    assert.equal(checkpointed?.checkpointNativeSessionId, "in-checkpoint")
+
+    const failed = await turn(session.id, "Work before eviction")
+    assert.equal(failed.status, "failed")
+    assert.match(failed.error ?? "", /sandbox was reclaimed/i)
+    assert.equal(submissions[1]?.nativeSessionId, "in-checkpoint")
+    const reclaimed = await server.store.getSession(session.id)
+    assert.equal(reclaimed?.sandboxId, null)
+    assert.equal(reclaimed?.latestCheckpointKey, checkpointKey)
+    assert.equal(reclaimed?.checkpointNativeSessionId, "in-checkpoint")
+    assert.equal(reclaimed?.nativeSessionId, "in-checkpoint", "the native session started after the checkpoint is not in it")
+
+    assert.equal((await turn(session.id, "Continue after eviction")).status, "completed")
+    assert.equal(submissions[2]?.restoreUrl, `https://checkpoints.example/${checkpointKey}`)
+    assert.equal(submissions[2]?.nativeSessionId, "in-checkpoint")
+  })
+
+  it("marks the inline handoff for the runner and keeps a native session whose handoff prompt failed", async t => {
+    const { server, submissions, turn } = await scriptedRunnerFixture(t, [
+      [{ type: "native_session", nativeSessionId: "source-native" }, { type: "complete", text: "Source answer" }],
+      [{ type: "native_session", nativeSessionId: "target-native" }, { type: "error", message: "Handoff prompt failed" }],
+    ])
+    const source = await server.orchestrator.createSession({ userId: "user-dev", harnessId: "claude-code" })
+    assert.equal((await turn(source.id, "Source question")).status, "completed")
+    assert.equal(submissions[0]?.priorContext, undefined)
+    const linked = await server.orchestrator.switchHarness({ sessionId: source.id, harnessId: "codex", userId: "user-dev" })
+
+    // The archive holds the source harness's native session. The fork shares the archive but cannot resume that session.
+    const checkpointed = await server.store.getSession(source.id)
+    assert.ok(checkpointed?.latestCheckpointKey)
+    assert.equal(checkpointed.checkpointNativeSessionId, "source-native")
+    assert.equal(linked.latestCheckpointKey, checkpointed.latestCheckpointKey)
+    assert.equal(linked.checkpointNativeSessionId ?? null, null)
+    assert.equal(linked.nativeSessionId, null)
+
+    const failed = await turn(linked.id, "Continue on Codex")
+    assert.equal(failed.status, "failed")
+    assert.match(failed.error ?? "", /Handoff prompt failed/)
+    assert.match(submissions[1]?.prompt ?? "", /\[Moyai Harness Handoff\][\s\S]*Source question[\s\S]*Source answer[\s\S]*Continue on Codex/)
+    assert.equal(submissions[1]?.priorContext, "handoff")
+    assert.equal(submissions[1]?.nativeSessionId, null)
+    assert.ok(submissions[1]?.history.length, "the copied transcript is also sent as history, which the marker tells the runner to skip")
+    assert.equal((await server.store.getSession(linked.id))?.nativeSessionId, "target-native")
+
+    assert.equal((await turn(linked.id, "Retry on Codex")).status, "completed")
+    assert.match(submissions[2]?.prompt ?? "", /\[Moyai Harness Handoff\]/)
+    assert.equal(submissions[2]?.priorContext, "handoff")
+    assert.equal(submissions[2]?.nativeSessionId, "target-native")
+
+    assert.equal((await turn(linked.id, "Carry on")).status, "completed")
+    assert.doesNotMatch(submissions[3]?.prompt ?? "", /\[Moyai Harness Handoff\]/)
+    assert.equal(submissions[3]?.priorContext, undefined)
+
+    // Losing the fork's workspace restores the source archive, which holds none of the fork's native sessions.
+    const bound = await server.store.getSession(linked.id)
+    assert.ok(bound?.sandboxId)
+    await server.store.updateSession(linked.id, { lastActiveAt: new Date(0).toISOString() })
+    t.mock.method(server.orchestrator, "checkpointAndRelease", async () => {
+      throw new SandboxApiException({ statusCode: 404 })
+    }, { times: 1 })
+    await server.orchestrator.reapIdleSessions()
+    const lost = await server.store.getSession(linked.id)
+    assert.equal(lost?.sandboxId, null)
+    assert.equal(lost?.latestCheckpointKey, checkpointed.latestCheckpointKey)
+    assert.equal(lost?.nativeSessionId, null)
   })
 
   it("does not replay a submitted turn on a replacement runner", { skip: !process.env.MOYAI_TEST_DATABASE_URL }, async t => {
@@ -1252,6 +1414,87 @@ describe("@moyai/server end-to-end lifecycle", () => {
     await orchestrator.recoverTurn({ id: next.id, sessionId, runId: next.id, kind: "turn" }, signal)
     assert.equal((await store.getRun(next.id))?.status, "completed")
     assert.equal((await store.getSession(sessionId))?.writerEpoch, 2)
+  })
+
+  it("reports a failed checkpoint without publishing a linked session or losing the source workspace", async t => {
+    const { server, createSource, send, workspaceFor } = await harnessSwitchFixture(t, async () => {
+      throw new Error("Checkpoint upload failed (413): Request body is too large")
+    })
+    const sourceId = await createSource("Start on Claude Code")
+    const before = await server.store.getSession(sourceId)
+    await writeFile(join(await workspaceFor(sourceId), "uncommitted.txt"), "Keep this edit")
+
+    const response = await server.app.inject({
+      method: "POST", url: `/api/sessions/${sourceId}/switch-harness`, payload: { harnessId: "codex" },
+    })
+    assert.equal(response.statusCode, 500, response.body)
+    assert.match(response.json().error, /Could not switch agents:.*checkpoint.*413/i)
+    assert.equal((await server.store.listSessions()).length, 1)
+    assert.equal((await server.store.getSession(sourceId))?.status, "idle")
+    assert.equal((await server.store.getSession(sourceId))?.sandboxId, before?.sandboxId)
+    assert.ok(!(await server.store.listEvents(sourceId)).some(event => event.kind === "harness_switched"))
+    await send(sourceId, "Continue on Claude Code")
+    assert.equal(await readFile(join(await workspaceFor(sourceId), "uncommitted.txt"), "utf8"), "Keep this edit")
+  })
+
+  it("waits for a relay-bounded checkpoint transfer longer than the default runner budget", async t => {
+    const { server, createSource } = await harnessSwitchFixture(t)
+    const sourceId = await createSource("Start on Claude Code")
+    const orchestrator = server.orchestrator as unknown as { storage: CheckpointStorage }
+    const relay: CheckpointStorage = { ...orchestrator.storage, checkpointTransferTimeoutMs: CHECKPOINT_TRANSFER_TIMEOUT_MS }
+    orchestrator.storage = relay
+    const deadlines: number[] = []
+    const timeout = AbortSignal.timeout.bind(AbortSignal)
+    t.mock.method(AbortSignal, "timeout", (ms: number) => { deadlines.push(ms); return timeout(ms) })
+
+    await server.orchestrator.checkpointAndRelease(sourceId)
+
+    const budget = checkpointRunnerBudgetMs(relay)
+    assert.ok(budget > CHECKPOINT_TRANSFER_TIMEOUT_MS, "the caller outlasts the relay's own transfer deadline")
+    assert.ok(deadlines.includes(budget), `runner request used ${deadlines.join(", ")} instead of ${budget}`)
+  })
+
+  it("resumes only the checkpointed native session after an interrupted turn loses its sandbox", { skip: !process.env.MOYAI_TEST_DATABASE_URL }, async t => {
+    const store = new PostgresStore(process.env.MOYAI_TEST_DATABASE_URL!)
+    await store.init()
+    const connects: string[] = []
+    const provider: SandboxProvider = {
+      connect: async sandboxId => {
+        connects.push(sandboxId)
+        throw new SandboxApiException({ statusCode: 404 })
+      },
+      allocate: async () => assert.fail("unexpected allocation"),
+      checkActivity: async () => assert.fail("unexpected activity probe"),
+      release: async () => assert.fail("unexpected release"),
+      status: () => assert.fail("unexpected pool status"),
+      close: async () => {},
+    }
+    const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "true" })
+    const orchestrator = new SessionOrchestrator(config, store, provider, {} as never, new LiteLLMGateway(config))
+    const userId = "user-dev"
+    const { id: sessionId } = await orchestrator.createSession({ userId, harnessId: "codex" })
+    t.after(async () => {
+      try { await store.deleteSession(sessionId) } finally { await store.close() }
+    })
+    await store.updateSession(sessionId, {
+      sandboxId: "reclaimed", sandboxEndpoint: "http://reclaimed.invalid", writerEpoch: 1,
+      latestCheckpointKey: "previous.tar.gz", checkpointNativeSessionId: "in-checkpoint",
+      nativeSessionId: "not-in-checkpoint",
+    })
+    const { run } = await orchestrator.startTurn({ sessionId, userId, prompt: "Work before eviction" })
+    await store.markSubmitted(run.id, "original", false)
+
+    await orchestrator.failInterruptedTurn({ id: run.id, sessionId, runId: run.id, kind: "turn" }, false)
+    assert.deepEqual(connects, ["reclaimed"])
+    const failed = await store.getRun(run.id)
+    assert.equal(failed?.status, "failed")
+    assert.match(failed?.error ?? "", /turn activity was cancelled/i)
+    const reclaimed = await store.getSession(sessionId)
+    assert.equal(reclaimed?.sandboxId, null)
+    assert.equal(reclaimed?.sandboxEndpoint, null)
+    assert.equal(reclaimed?.latestCheckpointKey, "previous.tar.gz")
+    assert.equal(reclaimed?.checkpointNativeSessionId, "in-checkpoint")
+    assert.equal(reclaimed?.nativeSessionId, "in-checkpoint", "the native session started after the checkpoint is not in it")
   })
 
   it("publishes a checkpointed workspace exactly once when the switch client disconnects", async t => {

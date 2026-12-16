@@ -112,19 +112,74 @@ it("trims only ready idle slots above the shared target", { skip: !databaseUrl }
   await b.publish(second, 2500)
   const bounds = { min: 1, max: 1 }
   assert.deepEqual(await b.trim(bounds), [])
-  await a.publish(first, 2500)
   assert.deepEqual(await a.trim(bounds), [])
+  await a.publish(first, 2500)
   const claimant = await db.connect()
   try {
     await claimant.query("BEGIN")
     await claimant.query("SELECT slot FROM sandbox_warm_slots WHERE pool = $1 AND slot = $2 FOR UPDATE", [pool, second.slot])
     assert.deepEqual(await b.trim(bounds), [])
+    assert.deepEqual(await a.trim(bounds), [])
   } finally {
     await claimant.query("ROLLBACK")
     claimant.release()
   }
-  assert.deepEqual(await b.trim(bounds), [second])
+  assert.deepEqual(await a.trim(bounds), [second])
+  assert.deepEqual(await b.trim(bounds), [])
+  assert.deepEqual(await b.retire(true), [])
+  assert.deepEqual(await a.retire(false), [second])
   assert.deepEqual(await b.take(2), first)
+})
+
+it("reclaims incompatible capacity across replicas without retiring locked claims or the new generation", { skip: !databaseUrl }, async t => {
+  const db = new pg.Pool({ connectionString: databaseUrl, max: 4 })
+  const store = new PostgresStore(db)
+  const pool = randomUUID()
+  t.after(async () => {
+    await db.query("DELETE FROM sandbox_warm_slots WHERE pool = $1", [pool])
+    await db.query("DELETE FROM sandbox_warm_generations WHERE pool = $1", [pool])
+    await db.query("DELETE FROM sandbox_warm_cleanup WHERE pool = $1", [pool])
+    await store.close()
+  })
+  await store.init()
+  const old = store.warmSlots(pool)
+  const replacement = store.warmSlots(pool)
+  const bounds = { min: 2, max: 2 }
+  assert.deepEqual(await old.trim(bounds, "old"), [])
+  const idle = { ...(await old.reserve(2, 60_000, "old"))!, sandboxId: "old-idle" }
+  const claimed = { ...(await old.reserve(2, 60_000, "old"))!, sandboxId: "old-claimed" }
+  for (const entry of [idle, claimed]) {
+    assert.equal(await old.record(entry), true)
+    assert.equal(await old.publish(entry, 30_000), true)
+  }
+  const claimant = await db.connect()
+  try {
+    await claimant.query("BEGIN")
+    await claimant.query("SELECT slot FROM sandbox_warm_slots WHERE pool = $1 AND slot = $2 FOR UPDATE", [pool, claimed.slot])
+    assert.deepEqual(await replacement.trim(bounds, "new"), [idle])
+    await claimant.query("DELETE FROM sandbox_warm_slots WHERE pool = $1 AND slot = $2", [pool, claimed.slot])
+    await claimant.query("COMMIT")
+  } finally {
+    await claimant.query("ROLLBACK")
+    claimant.release()
+  }
+  assert.equal(await old.take(2, "old"), undefined)
+  assert.equal(await old.reserve(2, 60_000, "old"), undefined)
+  const next = { ...(await replacement.reserve(2, 60_000, "new"))!, sandboxId: "new-idle" }
+  assert.equal(next.slot, idle.slot)
+  assert.equal(await replacement.record(next), true)
+  assert.equal(await replacement.publish(next, 30_000), true)
+  assert.deepEqual(await old.trim(bounds, "old"), [])
+  const survivor = store.warmSlots(pool)
+  assert.deepEqual(await survivor.trim(bounds, "new"), [])
+  await db.query("UPDATE sandbox_warm_cleanup SET retry_at = clock_timestamp() WHERE pool = $1", [pool])
+  assert.deepEqual(await survivor.trim(bounds, "new"), [idle])
+  await survivor.free(idle)
+  assert.deepEqual(await survivor.trim(bounds, "new"), [])
+  assert.deepEqual(await replacement.take(2, "new"), next)
+  await db.query("UPDATE sandbox_warm_generations SET last_seen_at = '-infinity' WHERE pool = $1 AND compatibility = 'new'", [pool])
+  assert.deepEqual(await old.trim(bounds, "old"), [])
+  assert.ok(await old.reserve(2, 60_000, "old"))
 })
 
 it("shares bounded recent allocation demand so idle replicas preserve burst capacity", { skip: !databaseUrl }, async t => {

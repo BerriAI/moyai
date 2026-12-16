@@ -31,6 +31,7 @@ import { registerAuthRoutes } from "./routes/auth.js"
 import { registerSettingsRoutes } from "./routes/settings.js"
 import { registerComputerRoutes } from "./routes/computer.js"
 import { registerSessionRoutes } from "./routes/sessions.js"
+import { registerAuthenticatedRateLimits } from "./rate-limits.js"
 import { registerCatalogRoutes } from "./routes/catalog.js"
 import { registerDelegation } from "./routes/delegation.js"
 import { registerBotRoutes } from "./routes/bots.js"
@@ -134,7 +135,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const scheduler = new AutomationScheduler(store, orchestrator, config.temporalEnabled)
   const checkpointPool = checkpointBackend === "postgres" ? createCheckpointPool(config.databaseUrl!) : undefined
   const checkpoints = checkpointPool
-    ? new PostgresCheckpointStore(checkpointPool)
+    ? new PostgresCheckpointStore(checkpointPool, { maxBytes: config.checkpointMaxBytes })
     : undefined
   let abandonedTimer: ReturnType<typeof setInterval> | undefined
   if (!config.temporalEnabled && store instanceof PostgresStore) {
@@ -170,7 +171,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
       ? (request) => extractGatewayRelayTraceparent(request, gatewayLogin)
       : undefined,
   })
-  await app.register(fastifyRateLimit, { max: 600, timeWindow: "1 minute" })
+  await app.register(fastifyRateLimit, { global: false, max: 600, timeWindow: "1 minute" })
   await app.register(fastifyCookie)
   await app.register(websocket, { options: { maxPayload: 1024 * 1024 } })
   const upgradeSockets = new Set<Duplex>()
@@ -184,7 +185,9 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   })
   await app.register(fastifyCors, { origin: config.authMode === "proxy" || sessionLogin ? applicationOrigin(config) : true, credentials: true })
   registerProxyOriginProtection(app, config)
-  registerProxyApiAuthentication(app, config, authenticate, sessionLogin)
+  const limitAnonymous = app.rateLimit()
+  registerProxyApiAuthentication(app, config, authenticate, sessionLogin, limitAnonymous)
+  registerAuthenticatedRateLimits(app, config, store, limitAnonymous)
 
   app.setErrorHandler((err, _req, reply) => {
     if (err instanceof ZodError) {

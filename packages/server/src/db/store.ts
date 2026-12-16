@@ -144,6 +144,7 @@ export interface Store {
   copyTranscript(source: Session, targetId: string, kinds: readonly SessionEventKind[], harnessName: string): Promise<void>
   latestSwitch(sessionId: string): Promise<SessionEvent["payload"] | undefined>
   turnStart(sessionId: string, runId: string): Promise<{ seq: number; mentions: unknown; source?: unknown } | undefined>
+  latestUserMessage(sessionId: string, runId: string): Promise<{ text: string; source?: unknown } | undefined>
   recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff"): Promise<TranscriptContext>
 
   // Approvals
@@ -304,6 +305,38 @@ export class PostgresStore implements Store {
   async countBoundSandboxes() {
     const result = await this.db.execute(sql`SELECT count(*) FROM sessions WHERE sandbox_id IS NOT NULL`)
     return Number(result.rows[0].count)
+  }
+
+  async spendRequestBudget(subject: string, bucket: string, max: number, now?: Date): Promise<number | null> {
+    const at = now?.toISOString() ?? null
+    const { rows } = await this.db.execute(sql`
+      WITH tick AS (
+        SELECT date_trunc('minute', COALESCE(${at}::timestamptz, statement_timestamp())) AS window_start
+      ), spent AS (
+        INSERT INTO request_budgets (subject, bucket, window_start, used)
+        SELECT ${subject}, ${bucket}, window_start, 1 FROM tick
+        ON CONFLICT (subject, bucket) DO UPDATE SET
+          used = CASE WHEN request_budgets.window_start < excluded.window_start THEN 1 ELSE request_budgets.used + 1 END,
+          window_start = excluded.window_start
+        WHERE request_budgets.window_start < excluded.window_start
+          OR (request_budgets.window_start = excluded.window_start AND request_budgets.used < ${max})
+        RETURNING 1
+      )
+      SELECT CASE WHEN EXISTS (SELECT 1 FROM spent) THEN NULL
+        ELSE greatest(1, ceil(extract(epoch FROM window_start + interval '1 minute' - COALESCE(${at}::timestamptz, clock_timestamp()))))::int
+        END AS retry_after FROM tick
+    `)
+    return rows[0].retry_after as number | null
+  }
+
+  async pruneRequestBudgets(): Promise<void> {
+    await this.db.execute(sql`
+      DELETE FROM request_budgets WHERE (subject, bucket) IN (
+        SELECT subject, bucket FROM request_budgets
+        WHERE window_start < now() - interval '10 minutes'
+        ORDER BY window_start LIMIT 1000 FOR UPDATE SKIP LOCKED
+      )
+    `)
   }
 
   async dispatchCommand(command: SessionCommand, send: (command: SessionCommand) => Promise<void>) {
@@ -873,6 +906,15 @@ export class PostgresStore implements Store {
       SELECT seq, payload->'mentions' AS mentions, payload->'source' AS source FROM session_events
       WHERE session_id = ${sessionId} AND run_id = ${runId} AND kind = 'user_message'
       ORDER BY seq ASC LIMIT 1
+    `)
+    return result.rows[0]
+  }
+
+  async latestUserMessage(sessionId: string, runId: string) {
+    const result = await this.db.execute<{ text: string; source?: unknown }>(sql`
+      SELECT payload->>'text' AS text, payload->'source' AS source FROM session_events
+      WHERE session_id = ${sessionId} AND run_id = ${runId} AND kind = 'user_message'
+      ORDER BY seq DESC LIMIT 1
     `)
     return result.rows[0]
   }
@@ -1506,6 +1548,11 @@ export class MemoryStore implements Store {
   async turnStart(sessionId: string, runId: string) {
     const event = this.events.get(sessionId)?.find(e => e.runId === runId && e.kind === "user_message")
     if (event) return { seq: event.seq, mentions: event.payload.mentions, source: event.payload.source }
+  }
+
+  async latestUserMessage(sessionId: string, runId: string) {
+    const event = this.events.get(sessionId)?.findLast(e => e.runId === runId && e.kind === "user_message")
+    if (typeof event?.payload.text === "string") return { text: event.payload.text, source: event.payload.source }
   }
 
   async recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff") {

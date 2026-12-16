@@ -23,6 +23,7 @@ export const sessionsTable = pgTable("sessions", {
   sandboxEndpoint: text("sandbox_endpoint"),
   writerEpoch: integer("writer_epoch").notNull().default(0),
   latestCheckpointKey: text("latest_checkpoint_key"),
+  checkpointNativeSessionId: text("checkpoint_native_session_id"),
   latestEventSeq: integer("latest_event_seq").notNull().default(0),
   lastActiveAt: timestamp("last_active_at", { withTimezone: true }).notNull().defaultNow(),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
@@ -182,6 +183,22 @@ CREATE TABLE IF NOT EXISTS sandbox_warm_slots (
   sandbox_id TEXT,
   PRIMARY KEY (pool, slot)
 );
+CREATE TABLE IF NOT EXISTS sandbox_warm_generations (
+  pool TEXT NOT NULL,
+  compatibility TEXT NOT NULL,
+  generation BIGINT GENERATED ALWAYS AS IDENTITY,
+  last_seen_at TIMESTAMPTZ NOT NULL,
+  PRIMARY KEY (pool, compatibility)
+);
+CREATE TABLE IF NOT EXISTS sandbox_warm_cleanup (
+  pool TEXT NOT NULL,
+  owner TEXT NOT NULL,
+  slot INTEGER NOT NULL,
+  sandbox_id TEXT NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  retry_at TIMESTAMPTZ NOT NULL DEFAULT '-infinity',
+  PRIMARY KEY (pool, owner)
+);
 CREATE TABLE IF NOT EXISTS gateway_grants (
   user_id TEXT PRIMARY KEY,
   encrypted TEXT NOT NULL
@@ -213,6 +230,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS is_bot_chat BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS automation_id TEXT;
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS task_key TEXT;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS checkpoint_native_session_id TEXT;
 CREATE UNIQUE INDEX IF NOT EXISTS sessions_bot_chat ON sessions(user_id, bot_id) WHERE is_bot_chat;
 CREATE UNIQUE INDEX IF NOT EXISTS sessions_task_key ON sessions(task_key) WHERE task_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS sessions_bot_tasks ON sessions(bot_id) WHERE task_key IS NOT NULL;
@@ -274,6 +292,14 @@ CREATE TABLE IF NOT EXISTS session_events (
 );
 CREATE INDEX IF NOT EXISTS session_events_transcript_run ON session_events (session_id, run_id, kind, seq)
   WHERE run_id IS NOT NULL AND kind IN ('user_message', 'assistant_message');
+CREATE TABLE IF NOT EXISTS request_budgets (
+  subject TEXT NOT NULL,
+  bucket TEXT NOT NULL,
+  window_start TIMESTAMPTZ NOT NULL,
+  used INTEGER NOT NULL,
+  PRIMARY KEY (subject, bucket)
+);
+CREATE INDEX IF NOT EXISTS request_budgets_window ON request_budgets (window_start);
 CREATE TABLE IF NOT EXISTS approvals (
   id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL,

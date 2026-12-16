@@ -1,4 +1,4 @@
-import type { Run, Session } from "@moyai/shared"
+import type { Run, Session, SessionEvent } from "@moyai/shared"
 import { WebAPIPlatformError } from "@slack/web-api"
 import type { Store } from "../db/store.js"
 import { WorkspaceError, type SecretBox } from "../workspace/messages.js"
@@ -16,6 +16,7 @@ export interface Destination {
   nativeReply?: boolean
   issue?: "missing_scope" | "unavailable"
   through?: number
+  pendingDirection?: number
   legacyOffset?: number
 }
 
@@ -54,6 +55,26 @@ async function canPost(
   return current?.linkId === linkId && workspace.messages.ownsConversation(installation, target.senderId, conversation, latest)
 }
 
+// A correction can arrive halfway through a message. Wait for the first
+// reply that actually started after it, including on replay.
+function repliesToDirections(events: SessionEvent[], direction = 0) {
+  const replies = new Map<number, "pending" | "answered">
+  let started: number | undefined
+  for (const event of events) {
+    if (event.kind === "user_message" && event.payload.steered) direction = event.seq
+    // The runner omits empty segments, so whitespace alone cannot start a reply.
+    if (event.kind === "assistant_delta" && typeof event.payload.text === "string" && event.payload.text.trim()) started ??= event.seq
+    if (event.kind !== "assistant_segment") continue
+    if (direction) {
+      const answered = (started ?? event.seq) > direction
+      replies.set(event.seq, answered ? "answered" : "pending")
+      if (answered) direction = 0
+    }
+    started = undefined
+  }
+  return replies
+}
+
 export async function replyInPlace(
   store: Store, box: SecretBox, workspace: SlackWorkspace, session: Session, run: Run, watch: Destination,
   renew: () => Promise<void>,
@@ -64,15 +85,26 @@ export async function replyInPlace(
   if (!watch.nativeReply || source?.kind !== "slack" || source.linkId !== linkId ||
     source.channel !== target.channel || (source.ownerId ?? source.senderId) !== target.senderId) return
   const events = (await store.listEvents(session.id, watch.through ?? watch.cursor)).filter(e => e.runId === run.id)
+  // Send the opening live. Only completion distinguishes the answer (which can
+  // be a question) from another progress update. Approvals travel separately.
   const messages = workspaceOutput(events, watch.through !== undefined)
-  for (const { seq, index, text } of messages) {
+    .filter(message => typeof message.text === "string" && message.text.trim())
+  const replies = repliesToDirections(events, watch.pendingDirection)
+  // Only the model can acknowledge a request. A tool starting silently
+  // must not promote the next progress note to an opening.
+  const first = events.find(event => event.kind === "tool_call" || event.kind === "assistant_segment"
+    || (event.kind === "assistant_delta" && typeof event.payload.text === "string" && event.payload.text.trim()))
+  const opening = watch.through === undefined && watch.legacyOffset === undefined && first?.kind !== "tool_call"
+    ? messages[0] : undefined
+  for (const message of messages) {
+    if (!message.final && replies.get(message.seq) !== "answered" && message !== opening) continue
+    const { seq, index, text } = message
     if (index !== undefined && index < (watch.legacyOffset ?? 0)) continue
-    if (typeof text !== "string" || !text.trim()) continue
     try {
       if (!await canPost(store, workspace, session, run, watch, source)) return
       // Fetch credentials before claiming a delivery. A failed refresh
       // cannot have sent anything, so the next worker can safely retry.
-      const post = await workspace.prepareReply(installation)
+      const post = await workspace.prepareReply(installation, session.id)
       await renew()
       const key = `slack:turn:${run.id}:native:${seq}:${index ?? 0}`
       const sent = await deliverOnce(store, box, key, { target, text }, async () => {
@@ -93,7 +125,11 @@ export async function replyInPlace(
         throw error
       }
     }
-    if (index === undefined) watch.through = seq
-    else watch.legacyOffset = index + 1
+    if (index === undefined) {
+      // A direction can precede the delivery cursor when the opening was
+      // already streaming. Preserve it until a later message answers it.
+      watch.pendingDirection = replies.get(seq) === "pending" ? seq : undefined
+      watch.through = seq
+    } else watch.legacyOffset = index + 1
   }
 }

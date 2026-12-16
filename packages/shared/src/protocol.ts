@@ -47,6 +47,9 @@ export const RunnerTurnRequestSchema = z.object({
   writerEpoch: z.number().int().min(1),
   prompt: z.string().min(1),
   history: z.array(ConversationMessageSchema).default([]),
+  // "handoff": the prompt already embeds the prior conversation, so a new native session
+  // must not also be given the history.
+  priorContext: z.literal("handoff").optional(),
   harness: HarnessEntrySchema,
   modelId: z.string(),
   nativeSessionId: z.string().nullable().default(null),
@@ -74,6 +77,7 @@ export type RunnerTurnRequest = z.infer<typeof RunnerTurnRequestSchema>
 
 export const RUNNER_TURN_SCOPE_HEADER = "x-moyai-runner-turn-scope"
 export const RUNNER_SCOPED_TURN_CONTENT_TYPE = "application/vnd.moyai.scoped-turn+json"
+export const RUNNER_TURN_INTERRUPTED_HEADER = "x-moyai-runner-turn-interrupted"
 
 export const RunnerSteerRequestSchema = z.object({
   sessionId: z.string().min(1),

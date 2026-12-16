@@ -1,6 +1,8 @@
 import assert from "node:assert/strict"
 import { it } from "node:test"
-import { Sandbox, SandboxManager } from "@alibaba-group/opensandbox"
+import { setTimeout as delay } from "node:timers/promises"
+import { Sandbox, SandboxApiException, SandboxManager } from "@alibaba-group/opensandbox"
+import { DEFAULT_BLUEPRINTS } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { PostgresStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
@@ -32,53 +34,46 @@ it("rejects an admission-unready warm sandbox and falls back to a fresh one", { 
     try { await cleanup.deleteSession(session.id) } finally { await cleanup.close() }
   })
 
-  // Seed the warm pool with a "stale" sandbox that reports an active turn.
-  const warmEntry = { slot: 1, owner: "owner-1", sandboxId: "stale-warm-sandbox" }
-  await slots.reserve(1, 60_000, "compat-hash")
-  // Manually inject a published warm slot to bypass prepareIdle.
-  const reserved = await slots.reserve(1, 60_000)
-  assert.ok(reserved)
-  const entry = { ...reserved, sandboxId: "stale-warm-sandbox" }
-  await slots.record(entry)
-  await slots.publish(entry, 60_000)
-  void warmEntry  // suppress unused warning
-
+  const blueprint = DEFAULT_BLUEPRINTS[0]
   const kill = t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
   t.mock.method(SandboxManager.prototype, "renewSandbox", async () => {})
+  let warmCreates = 0
   let creates = 0
-  t.mock.method(Sandbox, "create", async () => {
+  const sandbox = (id: string) => ({
+    id,
+    close: async () => {},
+    getEndpoint: async () => ({ endpoint: `http://${id}.test` }),
+  }) as unknown as Sandbox
+  t.mock.method(Sandbox, "create", async (options: Parameters<typeof Sandbox.create>[0]) => {
+    if (options.timeoutSeconds === blueprint.idleTimeoutSeconds) return sandbox(`warm-${++warmCreates}`)
     creates++
-    return {
-      id: "fresh-sandbox",
-      close: async () => {},
-      getEndpoint: async () => ({ endpoint: "http://fresh.test" }),
-    } as unknown as Sandbox
+    return sandbox("fresh-sandbox")
   })
+  t.mock.method(Sandbox, "connect", async ({ sandboxId }: { sandboxId: string }) => sandbox(sandboxId))
   t.mock.method(globalThis, "fetch", async (url: string, options?: RequestInit) => {
-    if (url === "http://stale-warm-sandbox.test/health") return new Response(null)
+    if (url.endsWith("/health")) return new Response(null)
     // Stale warm sandbox: reports an orphaned active turn for a different session.
-    if (url === "http://stale-warm-sandbox.test/activity") {
+    if (url === "http://warm-1.test/activity") {
       return Response.json({
         activeTurns: 1, backgroundProcesses: 0, canRelease: false,
         writerEpoch: 3, sessionId: "some-other-session",
         reason: "Active work in progress (1 turns, 0 background processes)",
       })
     }
-    if (url === "http://fresh.test/health") return new Response(null)
-    if (url === "http://fresh.test/activity") return Response.json({ canStartTurn: true, canRelease: true })
-    if (url === "http://fresh.test/turns") {
+    if (url === "http://fresh-sandbox.test/activity") return Response.json({
+      activeTurns: 0, backgroundProcesses: 0, canRelease: true, writerEpoch: 0, sessionId: null,
+    })
+    if (url === "http://fresh-sandbox.test/turns") {
       assert.equal(options?.method, "POST")
       return new Response(JSON.stringify({ type: "complete", text: "Fresh sandbox worked" }) + "\n")
     }
     throw new Error(`Unexpected fetch: ${url}`)
   })
 
-  // Patch connect so stale-warm-sandbox maps to its test endpoint.
-  const origConnect = provider.connect.bind(provider)
-  t.mock.method(provider, "connect", async (sandboxId: string) => {
-    if (sandboxId === "stale-warm-sandbox") return { endpoint: "http://stale-warm-sandbox.test" }
-    return origConnect(sandboxId)
-  })
+  provider.warmup(blueprint)
+  const deadline = Date.now() + 500
+  while ((await provider.status()).warmAvailable < 1 && Date.now() < deadline) await delay(5)
+  assert.equal((await provider.status()).warmAvailable, 1)
 
   const { run } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Test" })
   const command = { id: run.id, runId: run.id, sessionId: session.id, kind: "turn" as const }
@@ -90,7 +85,7 @@ it("rejects an admission-unready warm sandbox and falls back to a fresh one", { 
     "should have fallen back to a fresh sandbox, not the stale warm one")
   // The stale warm sandbox must be killed during the failed attach.
   assert.ok(
-    kill.mock.calls.some(c => c.arguments[0] === "stale-warm-sandbox"),
+    kill.mock.calls.some(c => c.arguments[0] === "warm-1"),
     "stale warm sandbox should be killed on admission failure",
   )
   assert.equal(creates, 1, "exactly one fresh sandbox should be created")
@@ -99,7 +94,10 @@ it("rejects an admission-unready warm sandbox and falls back to a fresh one", { 
 // Regression: when the runner is busy because it is owned by a foreign session, the
 // recovery activity must fail the run immediately rather than retrying until the 24h
 // heartbeat deadline (as seen in trace 6ac90fa4e93c82f15336b9a14a3327e0 / 34c4d3c...).
-it("fails fast when the runner reports a foreign session on the activity probe", { skip: !databaseUrl }, async t => {
+for (const [description, sameSession] of [
+  ["fails fast when the runner reports a foreign session on the activity probe", false],
+  ["retries when the runner reports active work for the same session", true],
+] as const) it(description, { skip: !databaseUrl }, async t => {
   const store = new PostgresStore(databaseUrl!)
   t.after(() => store.close())
   await store.init()
@@ -130,10 +128,9 @@ it("fails fast when the runner reports a foreign session on the activity probe",
     if (url === "http://runner.test/health") return new Response(null)
     if (url === "http://runner.test/activity") {
       activityCalls++
-      // Runner is owned by a completely different session with an active turn.
       return Response.json({
         activeTurns: 1, backgroundProcesses: 0, canRelease: false,
-        writerEpoch: 7, sessionId: "foreign-session-id",
+        writerEpoch: 7, sessionId: sameSession ? session.id : "foreign-session-id",
         reason: "Active work in progress (1 turns, 0 background processes)",
       })
     }
@@ -143,14 +140,63 @@ it("fails fast when the runner reports a foreign session on the activity probe",
   const { run } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Test" })
   const command = { id: run.id, runId: run.id, sessionId: session.id, kind: "turn" as const }
 
-  // A single recoverTurn call must mark the run failed immediately.
-  await sessions.recoverTurn(command, new AbortController().signal)
-
-  const failed = await store.getRun(run.id)
-  assert.equal(failed?.status, "failed", "run should be marked failed on a foreign-session runner")
-  assert.ok(failed?.error?.includes("not available"), `unexpected error: ${failed?.error}`)
-  // The activity probe should have been called at most once per recovery attempt.
+  const recovery = sessions.recoverTurn(command, new AbortController().signal)
+  if (sameSession) {
+    await assert.rejects(recovery, /Active work in progress/)
+    assert.equal((await store.getRun(run.id))?.finishedAt, null)
+  } else {
+    await recovery
+    const failed = await store.getRun(run.id)
+    assert.equal(failed?.status, "failed", "run should be marked failed on a foreign-session runner")
+    assert.ok(failed?.error?.includes("not available"), `unexpected error: ${failed?.error}`)
+  }
   assert.equal(activityCalls, 1, "should probe activity exactly once and fail fast, not retry in a loop")
+})
+
+for (const [description, checkpointNativeSessionId] of [
+  ["clears the native session when an interrupted turn loses its sandbox even with a checkpoint", null],
+  ["restores the checkpoint's native session when an interrupted turn loses its sandbox", "captured-native-session"],
+] as const) it(description, { skip: !databaseUrl }, async t => {
+  const store = new PostgresStore(databaseUrl!)
+  t.after(() => store.close())
+  await store.init()
+  const config = loadConfig({
+    DATABASE_URL: databaseUrl,
+    MOYAI_TEMPORAL_ENABLED: "true",
+    OPENSANDBOX_DOMAIN: "opensandbox.test",
+    MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "0",
+  })
+  const provider = new OpenSandboxProvider(config)
+  t.after(() => provider.close())
+  const sessions = new SessionOrchestrator(config, store, provider, {} as never, new LiteLLMGateway(config))
+  const session = await sessions.createSession({ userId: "allocation-test" })
+  t.after(async () => {
+    const cleanup = new PostgresStore(databaseUrl!)
+    try { await cleanup.deleteSession(session.id) } finally { await cleanup.close() }
+  })
+  const binding = { sandboxId: "reclaimed-sandbox", writerEpoch: 1 }
+  await store.updateSession(session.id, {
+    ...binding,
+    sandboxEndpoint: "http://runner.test",
+    nativeSessionId: "created-after-checkpoint",
+    latestCheckpointKey: "previous-checkpoint",
+    checkpointNativeSessionId,
+  })
+  const { run } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Run a turn" })
+  await store.updateRun(run.id, binding)
+  await store.markSubmitted(run.id, null, false)
+  t.mock.method(provider, "connect", async () => {
+    throw new SandboxApiException({ statusCode: 404 })
+  })
+
+  await sessions.failInterruptedTurn({ id: run.id, runId: run.id, sessionId: session.id, kind: "turn" }, true)
+
+  const current = await store.getSession(session.id)
+  assert.equal(current?.sandboxId, null)
+  assert.equal(current.sandboxEndpoint, null)
+  assert.equal(current.nativeSessionId, checkpointNativeSessionId)
+  assert.equal(current.latestCheckpointKey, "previous-checkpoint")
+  assert.equal((await store.getRun(run.id))?.status, "failed")
 })
 
 for (const failure of ["create timeout", "endpoint failure"] as const) {
