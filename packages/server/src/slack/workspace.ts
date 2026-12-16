@@ -712,7 +712,7 @@ export class SlackWorkspace {
   sessionLink(sessionId: string) {
     const url = URL.parse(this.publicUrl)
     if (!url || (url.protocol !== "https:" && url.protocol !== "http:")) return
-    return `<${url.origin}/sessions/${encodeURIComponent(sessionId)}|[↗]>`
+    return `<${url.origin}/sessions/${encodeURIComponent(sessionId)}|[↗︎]>`
   }
 
   async prepareReply(installation: string, sessionId: string) {
