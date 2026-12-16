@@ -1,6 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks"
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
-import { access, constants, lstat, readdir } from "node:fs/promises"
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { access, constants, lstat, readdir, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
 import { delimiter, join, resolve } from "node:path"
 import { Readable, Writable } from "node:stream"
 import { createHmac, randomBytes, randomUUID } from "node:crypto"
@@ -553,8 +555,25 @@ function prewarmEnvironmentMismatch(prepared: NodeJS.ProcessEnv, expected: NodeJ
 const PREWARM_MODELS = new Map([
   ["claude-code", "anthropic/claude-fable-5"],
   ["codex", "gpt-5.4"],
-  ["hermes", "gpt-5.4"],
+  ["hermes", "anthropic/claude-fable-5"],
 ])
+
+function hermesRelayProfile(env: NodeJS.ProcessEnv, model: string, gatewayUrl: string) {
+  if (env.HERMES_MANAGED_DIR || existsSync("/etc/hermes")) return
+  const directory = mkdtempSync(join(tmpdir(), "moyai-hermes-route-"))
+  const name = `moyai-${randomUUID()}`
+  const provider = `custom:${name}`
+  try {
+    writeFileSync(join(directory, "config.yaml"), JSON.stringify({
+      providers: { [name]: { base_url: gatewayUrl, api_mode: "chat_completions" } },
+      model: { provider, default: model, base_url: gatewayUrl, api_mode: "chat_completions" },
+    }), { mode: 0o600 })
+    return { directory, gatewayUrl, selection: `${provider}:${model}` }
+  } catch (error) {
+    rmSync(directory, { recursive: true, force: true })
+    throw error
+  }
+}
 
 type LiveProcess = {
   command: string
@@ -573,6 +592,7 @@ type LiveProcess = {
   supportsSteering?: boolean
   prewarmModel?: string
   preparedSession?: NewSessionResponse
+  hermesRelayProfile?: ReturnType<typeof hermesRelayProfile>
   capabilities?: AgentCapabilities
   handlers?: TurnHandlers
   relay?: AcpRelaySession
@@ -584,7 +604,7 @@ type LiveProcess = {
 
 function canUsePrewarm(req: AcpTurn): boolean {
   return REUSABLE_HARNESS_COMMANDS.has(req.harness.command)
-    || (req.harness.command === "hermes" && !hasGitHubCredentials(req.env))
+    || req.harness.command === "hermes"
 }
 
 const MAX_STDERR_BYTES = 8 * 1024
@@ -851,7 +871,9 @@ export class AcpBridge {
       clearTimeout(force)
       if (process.platform !== "win32") signalHarness(entry.child, "SIGKILL")
     })
-    entry.disposal = Promise.allSettled([exited, relayClosed, gitClosed]).then(() => {
+    const profileRemoved = exited.then(() => entry.hermesRelayProfile &&
+      rm(entry.hermesRelayProfile.directory, { recursive: true, force: true }))
+    entry.disposal = Promise.allSettled([exited, relayClosed, gitClosed, profileRemoved]).then(() => {
       if (entry.earlyAttach) this.earlyAttaches.delete(entry.earlyAttach.key)
       for (const [id, prepared] of this.prepared) {
         if (prepared.entry === entry) this.prepared.delete(id)
@@ -928,11 +950,22 @@ export class AcpBridge {
     signal: AbortSignal, relayBase: string, requireSession: boolean, restore?: RunnerTurnRequest,
   ): Promise<boolean> {
     let env!: NodeJS.ProcessEnv
-    const entry = this.spawnProcess(harness, cwd, (relay, git) => {
-      env = withoutGitHubCredentials(relaySpawnEnvironment(harness, computer, restore?.env ?? {}, model, relay!.gatewayUrl))
-      const spawnEnv = restore ? { ...env, MOYAI_SESSION_ID: restore.sessionId } : env
-      return git ? git.environment(spawnEnv) : spawnEnv
-    }, "", undefined, restore?.nativeSessionId ?? null, relayBase, !restore || hasGitHubCredentials(restore.env) ? workspaceRoot : undefined)
+    let profile: ReturnType<typeof hermesRelayProfile>
+    let entry: LiveProcess
+    try {
+      entry = this.spawnProcess(harness, cwd, (relay, git) => {
+        const gatewayUrl = relay!.gatewayUrl
+        env = withoutGitHubCredentials(relaySpawnEnvironment(harness, computer, restore?.env ?? {}, model, gatewayUrl))
+        if (!restore && harness.command === "hermes") profile = hermesRelayProfile(env, model, gatewayUrl)
+        const spawnEnv = restore ? { ...env, MOYAI_SESSION_ID: restore.sessionId }
+          : profile ? { ...env, HERMES_MANAGED_DIR: profile.directory } : env
+        return git ? git.environment(spawnEnv) : spawnEnv
+      }, "", undefined, restore?.nativeSessionId ?? null, relayBase, !restore || hasGitHubCredentials(restore.env) ? workspaceRoot : undefined)
+    } catch (error) {
+      if (profile) await rm(profile.directory, { recursive: true, force: true })
+      throw error
+    }
+    entry.hermesRelayProfile = profile
     entry.prewarmModel = model
     let finish!: () => void
     const ready = new Promise<void>(resolve => { finish = resolve })
@@ -1725,6 +1758,7 @@ export class AcpBridge {
                   ...productSystemPromptField(caps),
                 }
                 let options: SessionConfigOption[] | null | undefined
+                let adoptedPreparedSession = false
                 let resumedSession = Boolean(sessionId)
                 const createNewSession = async () => {
                   const created = await withRunnerSpan(
@@ -1787,6 +1821,7 @@ export class AcpBridge {
                 } else if (preparedSession && (!mcpServers.length || attachedMcp)) {
                   sessionId = preparedSession.sessionId
                   options = preparedSession.configOptions
+                  adoptedPreparedSession = true
                 } else {
                   await createNewSession()
                   recoveringNativeSession = !promptHasContext && req.history.length > 0
@@ -1795,16 +1830,17 @@ export class AcpBridge {
                 const hermesGatewayModel = req.harness.command === "hermes" && moyaiGateway &&
                   /^(?:anthropic\/)?claude-/.test(req.modelId) ? `custom:${req.modelId}` : undefined
                 const modelChanged = entry.prewarmModel !== undefined && entry.prewarmModel !== req.modelId
+                const retryModelSwitch = modelChanged || (req.harness.command === "hermes" && entry.prewarmModel !== undefined)
                 const modelInOptions = Boolean(
                   model?.type === "select" && model.options.some(option => "value" in option && option.value === req.modelId),
                 )
                 const modelAlreadySelected =
-                  !useCodexCatalog && !hermesGatewayModel && model?.type === "select" &&
-                  (model.currentValue === req.modelId ||
-                    (!resumedSession && req.harness.id === "claude-code" && !modelInOptions && !modelChanged))
-                if (modelAlreadySelected) {
-                  // Fresh claude-code sessions already receive ANTHROPIC_MODEL in env; skip redundant set_model probe.
-                } else {
+                  !useCodexCatalog && model?.type === "select" && (hermesGatewayModel
+                    ? adoptedPreparedSession && useGatewayRelay && !modelChanged &&
+                      entry.hermesRelayProfile?.gatewayUrl === modelBaseUrl && model.currentValue === entry.hermesRelayProfile.selection
+                    : model.currentValue === req.modelId ||
+                      (!resumedSession && req.harness.id === "claude-code" && !modelInOptions && !modelChanged))
+                if (!modelAlreadySelected) {
                   try {
                     await withRunnerSpan("moyai.runner.acp.set_model", { "moyai.model_id": req.modelId }, async () => {
                       if (useCodexCatalog) {
@@ -1817,13 +1853,13 @@ export class AcpBridge {
                         })
                       } else {
                         await agent.request("session/set_model", { sessionId, modelId: hermesGatewayModel ?? req.modelId }).catch(error => {
-                          if (modelChanged || hermesGatewayModel) throw error
+                          if (retryModelSwitch || hermesGatewayModel) throw error
                         })
                       }
                     })
                   } catch (error) {
                     // Retry with the requested model in the child environment if the adapter will not switch.
-                    if (modelChanged && attempt === 0 && !signal.aborted && !this.closed) return false
+                    if (retryModelSwitch && attempt === 0 && !signal.aborted && !this.closed) return false
                     throw error
                   }
                 }

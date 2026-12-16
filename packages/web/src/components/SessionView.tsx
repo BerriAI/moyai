@@ -15,6 +15,8 @@ import { useComputer } from "./useComputer"
 import "./session.css"
 import "../home.css"
 import type { ModelItem, StreamState } from "../v2-api"
+import { acceptsSubmission, composerBlocked, composerControls, queueRefusalHint, submissionRefusal, submissionRefusalVisible, type QueueRefusal } from "./composerState"
+import { draftAwaitingModels } from "../modelSelection"
 import { HomeBots, useDelegateTask } from "./BotsPanel"
 import type { MessageDraft } from "./Mention"
 import { GitHubSessionAccess } from "./GitHubAccess"
@@ -28,9 +30,13 @@ interface SessionViewProps {
   approvals: Approval[]
   harnesses: HarnessEntry[]
   models: ModelItem[]
+  modelsLoading?: boolean
   selectedHarness: string
   selectedModel: string
   queued?: boolean
+  /** The active or queued run a refusal would be issued against, from activeOrQueuedRunId. */
+  activeRunId?: string | null
+  queuesFollowUps?: boolean
   streamState?: StreamState
   onReconnectStream?: () => void
   onSelectSession: (id: string) => void
@@ -57,9 +63,12 @@ export function SessionView({
   approvals,
   harnesses,
   models,
+  modelsLoading = false,
   selectedHarness,
   selectedModel,
   queued = false,
+  activeRunId = null,
+  queuesFollowUps,
   streamState = "open",
   onReconnectStream,
   onSelectSession,
@@ -82,6 +91,8 @@ export function SessionView({
   const prompt = draft.text
   const [submitting, setSubmitting] = React.useState(false)
   const [submissionError, setSubmissionError] = React.useState("")
+  /** The queue refusal from submissionRefusal, pinned to the run it described; visibility is derived each render. */
+  const [refusal, setRefusal] = React.useState<QueueRefusal | null>(null)
   const editor = React.useRef<PromptEditor>(null)
   const promptRef = React.useRef<HTMLTextAreaElement>(null)
   const activeStatus = session?.status === "running" || session?.status === "allocating" || session?.status === "waiting_approval"
@@ -89,12 +100,16 @@ export function SessionView({
   const running = activeStatus || isQueued
   const desktopBusy = computer.open || computer.state?.recording || computer.state?.controlled
   const [busy, setBusy] = React.useState(false)
-  const blocked = busy || submitting || session?.status === "checkpointing"
+  const flags = { running, busy, submitting, checkpointing: session?.status === "checkpointing", queuesFollowUps }
+  const blocked = composerBlocked(flags)
+  const controls = composerControls(prompt, flags)
+  const awaitingModels = draftAwaitingModels(Boolean(session), modelsLoading)
 
   async function perform(action: () => Promise<void>) {
     if (busy) return
     setBusy(true)
     setSubmissionError("")
+    setRefusal(null)
     try { await action() }
     catch (err) { setSubmissionError(errorMessage(err)) }
     finally { setBusy(false) }
@@ -115,9 +130,20 @@ export function SessionView({
   const submit = async (e?: React.FormEvent, background = false) => {
     e?.preventDefault()
     const trimmed = prompt.trim()
-    if (!trimmed || blocked || (running && !background)) return
+    if (awaitingModels) return
+    if (!acceptsSubmission(prompt, flags, background)) {
+      const reason = submissionRefusal(prompt, flags, background)
+      if (reason) {
+        setSubmissionError("")
+        // Without a run identity nothing is stored: the live queueRefusalHint
+        // already explains the hold, so no banner can outlive this turn.
+        setRefusal(activeRunId ? { message: reason, runId: activeRunId } : null)
+      }
+      return
+    }
     setSubmitting(true)
     setSubmissionError("")
+    setRefusal(null)
     try {
       if (background && session?.isBotChat && session.botId) {
         await delegate(session.botId, trimmed, session.id)
@@ -152,8 +178,11 @@ export function SessionView({
       }} />
   )
 
+  const shownRefusal = refusal && submissionRefusalVisible(refusal, activeRunId, flags) ? refusal.message : ""
+  const hint = submissionError || shownRefusal ? null : queueRefusalHint(prompt, activeRunId, flags)
   const composer = <>
-    {submissionError && <ErrorNotice>{submissionError}</ErrorNotice>}
+    {(submissionError || shownRefusal) && <ErrorNotice>{submissionError || shownRefusal}</ErrorNotice>}
+    {hint && <p className="composer-hint" role="status">{hint}</p>}
     <form className="composer" onSubmit={submit}>
       {input}
       <div className="composer-actions">
@@ -175,13 +204,16 @@ export function SessionView({
           <SearchSelect compact label="Model" value={selectedModel} disabled={blocked}
             options={models.map(m => ({ value: m.id, label: m.isAutoRouter ? `${m.id} (auto router)` : m.id }))} onChange={onChangeModel} />
         </div>}
-        {running
-          ? <button type="button" className="composer-send" aria-label="Stop task" title="Stop task" disabled={busy}
-              onClick={() => void perform(onInterrupt)}><Square size={15} fill="currentColor" /></button>
-          : <button type="submit" className="composer-send" aria-label={submitting ? "Sending…" : "Send message"}
-              title="Send message (Enter)" disabled={blocked || !prompt.trim()}>
-              {submitting ? <LoaderCircle size={19} className="spinning" /> : <ArrowUp size={20} />}
-            </button>}
+        {controls.stop.visible &&
+          <button type="button" className="composer-stop" aria-label="Stop task" title="Stop task" disabled={controls.stop.disabled}
+            onClick={() => void perform(onInterrupt)}><Square size={15} fill="currentColor" /></button>}
+        {controls.send.visible &&
+          <button type="submit" className="composer-send"
+            aria-label={awaitingModels ? "Loading models…" : submitting ? "Sending…" : "Send message"}
+            title={awaitingModels ? "Loading models…" : "Send message (Enter)"}
+            disabled={awaitingModels || controls.send.disabled}>
+            {submitting || awaitingModels ? <LoaderCircle size={19} className="spinning" /> : <ArrowUp size={20} />}
+          </button>}
       </div>
     </form>
   </>
