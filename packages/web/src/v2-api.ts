@@ -173,6 +173,10 @@ export const api = {
   slackBot: () => req<{ bot: string | null; workspace: string | null }>("/api/integrations/slack"),
   linkSlack: (code: string, allowTools: boolean) =>
     req("/api/integrations/slack/link", { method: "POST", body: JSON.stringify({ code, allowTools }) }),
+  previewSlackProfileLink: (token: string) =>
+    req<{ slackUserId: string; workspace: string }>("/api/integrations/slack/profile-link/preview", { method: "POST", body: JSON.stringify({ token }) }),
+  confirmSlackProfileLink: (token: string) =>
+    req("/api/integrations/slack/profile-link", { method: "POST", body: JSON.stringify({ token }) }),
   listGatewayMcps: () => req<{ mcps: GatewayMcpServer[]; gatewayBaseUrl: string }>("/api/integrations/mcps"),
   triggerStatus: () => req<TriggerStatus>("/api/integrations/triggers/status"),
   listConnections: () => req<{ connections: Connection[] }>("/api/connections"),
