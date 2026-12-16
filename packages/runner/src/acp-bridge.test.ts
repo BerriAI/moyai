@@ -1481,16 +1481,16 @@ describe("ACP process reuse", () => {
     //
     // maxProcesses:1 restricts preparation to a single adapter (claude-code-acp / the stub)
     // so the real hermes binary — which is in PATH but would stall — is excluded.
-    // ACP_TEST_SLOW_MS=200 makes initialize take ~200 ms, so total setup ≈ 230 ms. After
-    // prewarm() returns we wait 450 ms (total ~650 ms from invocation). If the timer had
-    // started at invocation, the adapter would expire at 500 ms and the claim at ~650 ms
+    // ACP_TEST_SLOW_MS=300 makes initialize take ~300 ms, so total setup ≈ 330 ms. After
+    // prewarm() returns we wait 300 ms (total ~630 ms from invocation). If the timer had
+    // started at invocation, the adapter would expire at 500 ms and the claim at ~630 ms
     // would miss. With the timer starting at prepare() completion, the window runs for
-    // 500 ms from ~230 ms, expiring at ~730 ms — well past the claim time.
+    // 500 ms from ~330 ms, expiring at ~830 ms — 200 ms past the claim time.
     const bridge = new AcpBridge({ idleMs: 50, preparedIdleMs: 500, maxProcesses: 1 })
     const prevLog = process.env.ACP_TEST_LOG
     const prevSlow = process.env.ACP_TEST_SLOW_MS
     process.env.ACP_TEST_LOG = log
-    process.env.ACP_TEST_SLOW_MS = "200"
+    process.env.ACP_TEST_SLOW_MS = "300"
     t.after(async () => {
       if (prevLog === undefined) delete process.env.ACP_TEST_LOG
       else process.env.ACP_TEST_LOG = prevLog
@@ -1502,7 +1502,7 @@ describe("ACP process reuse", () => {
     })
     const req = { ...request(), modelId: "claude-model", gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
     await bridge.prewarm(root, false, AbortSignal.timeout(10_000))
-    await delay(450)
+    await delay(300)
     await turn(bridge, req)
     const acp = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.acp")!
     assert.equal(acp.attributes["moyai.acp.cache.outcome"], "prewarmed",
@@ -1571,6 +1571,33 @@ describe("ACP process reuse", () => {
     assert.equal(acp.attributes["moyai.acp.cache.outcome"], "prewarmed",
       "Hermes claim must succeed past response-anchored TTL because retention timer starts at prepare() completion")
     assert.equal(acp.attributes["moyai.acp.prewarm.rejection"], undefined)
+  })
+
+  it("evicts the prepared adapter after preparedIdleMs and cold-starts the next claim", async t => {
+    // Bidirectional proof of the retention timer: confirms an unclaimed adapter IS evicted after
+    // preparedIdleMs and that the subsequent claim is a cold start. Without the retention timer
+    // the prepared entry would remain in the pool indefinitely and be claimed as "prewarmed".
+    const bridge = new AcpBridge({ idleMs: 50, preparedIdleMs: 100, maxProcesses: 1 })
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    const prevLog = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_LOG = log
+    t.after(async () => {
+      if (prevLog === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = prevLog
+      await bridge.close()
+      await provider.shutdown()
+      trace.disable()
+    })
+    await bridge.prewarm(root, false, AbortSignal.timeout(5_000))
+    await delay(250) // 250 ms > 100 ms preparedIdleMs; idle timer must have fired by now
+    const req = { ...request(), modelId: "claude-model", gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
+    await turn(bridge, req)
+    const acp = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.acp")!
+    assert.equal(acp.attributes["moyai.acp.cache.outcome"], "miss",
+      "evicted adapter must result in a cold start; test fails if retention timer is removed")
+    assert.equal(acp.attributes["moyai.acp.prewarm.rejection"], "absent")
   })
 
   it("reuses the process while gateway, stateful MCP and GitHub grants rotate", async t => {
