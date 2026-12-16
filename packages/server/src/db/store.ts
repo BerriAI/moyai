@@ -421,6 +421,7 @@ export class PostgresStore implements Store {
       updated_at = now()
       FROM latest
       WHERE sessions.id = ${sessionId}
+        AND sessions.status IN ('allocating', 'running', 'waiting_approval')
         AND NOT EXISTS (
           SELECT 1 FROM runs WHERE session_id = ${sessionId} AND finished_at IS NULL
         )
