@@ -65,6 +65,7 @@ export interface OpenSessionTranscript<D extends { events: SessionEvent[] }> {
   cancelFrame: (handle: number) => void
   /** Session metadata, runs and approvals. Runs before the first timeline and stream. */
   onLoaded: (detail: D) => void
+  onMissingRuns?: () => void
   onTimeline: (timeline: SessionTimeline) => void
   /** An event the transcript accepted; stale or duplicate sequences never reach this. */
   onEvent: (evt: SessionEvent) => void
@@ -79,7 +80,7 @@ export interface OpenSessionTranscript<D extends { events: SessionEvent[] }> {
  * possible), then streams only events after the last one received. Closing
  * puts the transcript back in the cache for the next visit.
  */
-export function openSessionTranscript<D extends { events: SessionEvent[] }>(options: OpenSessionTranscript<D>) {
+export function openSessionTranscript<D extends { events: SessionEvent[]; runs: { id: string }[] }>(options: OpenSessionTranscript<D>) {
   const { id, cache } = options
   let closed = false
   let unsubscribe: (() => void) | null = null
@@ -96,6 +97,12 @@ export function openSessionTranscript<D extends { events: SessionEvent[] }>(opti
   void load.then(detail => {
     if (closed) return
     options.onLoaded(detail)
+    if (!remembered && options.onMissingRuns) {
+      const loadedRunIds = new Set(detail.runs.map(run => run.id))
+      if (detail.events.some(event => event.kind === "user_message" && event.runId && !loadedRunIds.has(event.runId))) {
+        options.onMissingRuns()
+      }
+    }
     transcript = detail.events
     const timeline = createSessionTimeline(transcript)
     options.onTimeline(timeline.snapshot())
@@ -140,6 +147,31 @@ export function openSessionTranscript<D extends { events: SessionEvent[] }>(opti
       if (transcript) cache.remember(id, transcript)
     },
   }
+}
+
+export function applySessionRevision(revision: number, applied: { current: number }, apply: () => void) {
+  if (revision <= applied.current) return
+  applied.current = revision
+  apply()
+}
+
+export async function applySubmittedRun(
+  send: () => Promise<Run>,
+  issued: { current: number },
+  applied: { current: number },
+  isCurrent: () => boolean,
+  addRun: (run: Run) => void,
+  refresh: () => Promise<void>,
+) {
+  const revision = ++issued.current
+  const run = await send()
+  if (!isCurrent()) return
+  if (issued.current !== revision) {
+    // A snapshot taken during the send may predate the run or omit it because it finished.
+    await refresh()
+    return
+  }
+  applySessionRevision(++issued.current, applied, () => addRun(run))
 }
 
 export function coalesceSessionRefresh(refresh: () => Promise<void>, isClosed: () => boolean) {

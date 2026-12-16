@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { Run, SessionEvent } from "@moyai/shared"
-import { coalesceSessionRefresh, openCreatedSession, openSessionTranscript, SessionTranscriptCache } from "../src/sessionTranscript"
+import { applySessionRevision, applySubmittedRun, coalesceSessionRefresh, openCreatedSession, openSessionTranscript, SessionTranscriptCache } from "../src/sessionTranscript"
 import type { SessionTimeline } from "../src/components/sessionTimeline"
 
 interface Detail { session: { id: string }; events: SessionEvent[]; runs: Run[]; approvals: never[] }
@@ -24,7 +24,7 @@ const texts = (timeline: SessionTimeline) =>
 const settle = () => new Promise<void>(resolve => setImmediate(resolve))
 
 // A stand-in for the API and SSE endpoint, with App's real timeline model on top.
-function harness(server: Record<string, SessionEvent[]>, onEvent?: (event: SessionEvent) => void) {
+function harness(server: Record<string, SessionEvent[]>, onEvent?: (event: SessionEvent) => void, onMissingRuns?: () => void) {
   const requests: { id: string; metadataOnly: boolean }[] = []
   const subscriptions: Subscription[] = []
   const log: string[] = []
@@ -56,6 +56,7 @@ function harness(server: Record<string, SessionEvent[]>, onEvent?: (event: Sessi
     requestFrame: callback => { frames.set(nextFrame, callback); return nextFrame++ },
     cancelFrame: handle => { frames.delete(handle) },
     onLoaded: detail => { loaded.push(detail); log.push(`loaded:${detail.session.id}`) },
+    onMissingRuns,
     onTimeline: timeline => { timelines.push(timeline); log.push(`timeline:${texts(timeline).length}`) },
     onEvent: evt => { accepted.push(evt.seq); onEvent?.(evt) },
     onReconnect: () => { log.push("reconnect") },
@@ -73,6 +74,77 @@ function harness(server: Record<string, SessionEvent[]>, onEvent?: (event: Sessi
     hold() { let release!: () => void; gate = new Promise(resolve => { release = resolve }); return () => { gate = undefined; release() } },
   }
 }
+
+test("a newer applied metadata refresh prevents a delayed send response from restoring a finished run", () => {
+  const applied = { current: 0 }
+  let runs = ["queued"]
+  applySessionRevision(2, applied, () => { runs = [] })
+  applySessionRevision(1, applied, () => { runs.push("queued") })
+  assert.deepEqual(runs, [])
+  applySessionRevision(3, applied, () => { runs.push("next") })
+  assert.deepEqual(runs, ["next"])
+})
+
+test("an older successful refresh can apply when a newer request fails", async () => {
+  const applied = { current: 0 }
+  let nextRevision = 0
+  let state = "initial"
+  const refresh = async (request: Promise<string>) => {
+    const revision = ++nextRevision
+    const fresh = await request
+    applySessionRevision(revision, applied, () => { state = fresh })
+  }
+  let resolveEarlier!: (state: string) => void
+  const earlier = refresh(new Promise(resolve => { resolveEarlier = resolve }))
+  await assert.rejects(refresh(Promise.reject(new Error("request failed"))))
+  resolveEarlier("earlier successful snapshot")
+  await earlier
+  assert.equal(state, "earlier successful snapshot")
+  assert.equal(applied.current, 1)
+})
+
+test("a pre-commit refresh cannot hide an active run or bring back a finished one", async () => {
+  const run: Run = {
+    id: "run-new", sessionId: "A", operationKey: "queued", status: "queued", prompt: "Follow-up",
+    harnessId: "claude-code", modelId: "model", sandboxId: null, writerEpoch: 0, traceId: null,
+    error: null, startedAt: new Date(0).toISOString(), finishedAt: null,
+  }
+  for (const current of [[run], []]) {
+    const issued = { current: 0 }
+    const applied = { current: 0 }
+    let runs: Run[] = []
+    let resolveSend!: (run: Run) => void
+    const pending = applySubmittedRun(
+      () => new Promise(resolve => { resolveSend = resolve }),
+      issued,
+      applied,
+      () => true,
+      stale => { assert.fail(`Unexpected stale send response: ${stale.id}`) },
+      async () => { applySessionRevision(++issued.current, applied, () => { runs = current }) },
+    )
+    applySessionRevision(++issued.current, applied, () => { runs = [] })
+    resolveSend(run)
+    await pending
+    assert.deepEqual(runs, current)
+    assert.equal(applied.current, 3)
+  }
+})
+
+test("requests a metadata refresh when a full transcript already has a message for a missing run", async () => {
+  const server = { A: [{ ...message("A", 1), runId: "A-run" }, { ...message("A", 2), runId: "A-run" }] }
+  let refreshes = 0
+  const h = harness(server, undefined, () => { refreshes++ })
+  const cache = new SessionTranscriptCache()
+  const opened = h.open("A", cache)
+  await settle()
+  assert.equal(refreshes, 1, "multiple messages need only one refresh")
+  assert.equal(h.subscriptions[0].afterSeq, 2, "SSE cannot replay the missing-run messages")
+  opened.close()
+  const reopened = h.open("A", cache)
+  await settle()
+  assert.equal(refreshes, 1, "cached history is expected to include finished runs absent from metadata")
+  reopened.close()
+})
 
 test("a replay burst triggers one immediate and at most one trailing refresh", async () => {
   const server = { A: [message("A", 1)] }
