@@ -160,6 +160,13 @@ async function readMetadata(stream: Readable, length: number) {
   catch { throw new WorkspaceError("Invalid upload.") }
 }
 
+export function filePublisher(bot: WebClient, signal: AbortSignal) {
+  return new WebClient(bot.token, {
+    retryConfig: { retries: 0 }, rejectRateLimitedCalls: true,
+    fetch: (url, init) => fetch(url, { ...init, signal }),
+  })
+}
+
 async function upload(
   access: SlackToolAccess, length: number, size: number, stream: Readable, signal: AbortSignal,
 ) {
@@ -192,10 +199,7 @@ async function upload(
     // Completion waits for Slack to process the file. Use the upload's
     // cancellation signal instead of the short metadata request timeout.
     span?.setAttribute("moyai.slack.upload_stage", "complete")
-    const publisher = new WebClient(current.bot.token, {
-      retryConfig: { retries: 0 }, rejectRateLimitedCalls: true,
-      fetch: (url, init) => fetch(url, { ...init, signal }),
-    })
+    const publisher = filePublisher(current.bot, signal)
     try {
       await publisher.files.completeUploadExternal({
         files: [{ id: ticket.file_id, title: filename }], channel_id: channel,
