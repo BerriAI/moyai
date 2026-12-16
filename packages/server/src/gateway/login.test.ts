@@ -377,6 +377,7 @@ describe("delegated LiteLLM sign-in", () => {
     let team = token.team_id
     let hosted = true
     let direct = false
+    let editKey = "example/legacy"
     let refused = false
     let invalid = false
     let late = false
@@ -388,7 +389,7 @@ describe("delegated LiteLLM sign-in", () => {
       if (url === issuer + "/model/info") return Response.json({ data: [
         { model_name: "chat", model_info: { supported_endpoints: hosted ? ["/v1/responses"] : [] } },
         { model_name: "art", model_info: { mode: "image_generation", supported_endpoints: ["/v1/images/generations"] } },
-        { model_name: "edit", model_info: { mode: "image_generation", supported_endpoints: ["/v1/images/edits"] } },
+        { model_name: "edit", model_info: { key: editKey, mode: "image_generation", supported_endpoints: ["/v1/images/edits"] } },
         { model_name: "blocked", model_info: { mode: "image_generation", blocked: true } },
         { model_name: "hidden", model_info: { mode: "image_generation" } },
       ] })
@@ -511,23 +512,30 @@ describe("delegated LiteLLM sign-in", () => {
     assert.equal(form.get("model"), "edit")
     assert.equal(form.get("prompt"), reference.prompt)
     assert.equal(form.get("quality"), "medium")
+    assert.equal(form.get("response_format"), "b64_json")
+    assert.equal(form.get("drop_params"), "true")
     const file = form.get("image")
     assert.ok(file instanceof File)
     assert.equal(file.type, "image/png")
     assert.equal(Buffer.from(await file.arrayBuffer()).toString("base64"), png)
     assert.equal((await store.getSession(session.id))!.modelId, "chat")
+    editKey = "openai/gpt-image-1"
+    assert.equal((await relay({ ...reference, image_model: "edit" })).statusCode, 200)
+    const gptForm = calls.at(-1)!.body
+    assert.ok(gptForm instanceof FormData)
+    assert.equal(gptForm.has("response_format"), false, "GPT Image rejects this field even behind an alias")
     refused = true
     assert.equal((await relay(reference)).statusCode, 403)
-    assert.equal(calls.length, 7, "no retry or fallback on a refused edit")
+    assert.equal(calls.length, 8, "no retry or fallback on a refused edit")
     refused = false
     late = true
     assert.equal((await relay(reference)).statusCode, 403)
     assert.equal((await relay()).statusCode, 403)
-    assert.equal(calls.length, 8)
+    assert.equal(calls.length, 9)
     await store.updateRun("one", { status: "running" })
     await login.logout(cookie)
     assert.equal((await relay()).statusCode, 401)
-    assert.equal(calls.length, 8)
+    assert.equal(calls.length, 9)
     await store.deleteSession(session.id)
     assert.equal(await store.getImage(session.id, name), undefined)
   })
