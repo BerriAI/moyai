@@ -4,8 +4,9 @@ import { slackBotScopes, slackInstallScopes, type Session, type SlackProfileLink
 import { slackifyMarkdown } from "slackify-markdown"
 import { SlackNotices } from "./notices.js"
 import { SlackInbox, type Admission, type SlackRequest } from "./inbox.js"
+import { SlackInteractions } from "./interactions.js"
 import { parseSlackCommand, SlackSessionCommands, type SlackModelCatalog, type SlackWorkspaceSessions } from "./commands.js"
-import { parseSlackClick, SlackProfiles } from "./profiles.js"
+import { harnessLogoUrl, parseSlackClick, SlackProfiles, type SlackClick } from "./profiles.js"
 import { SlackSteering } from "./steering.js"
 import { checkMembership, replyPage, slackFiles, SlackThreadEvents, slackThreadContext, type SlackThread } from "./thread.js"
 import type { AuthUser } from "../auth/auth.js"
@@ -336,6 +337,7 @@ export class SlackWorkspace {
   private readonly threads: SlackThreadEvents
   private readonly notices: SlackNotices
   private readonly inbox: SlackInbox
+  private readonly interactions: SlackInteractions
   readonly steering: SlackSteering
   readonly eventsUrl: string
   readonly interactiveUrl: string
@@ -377,7 +379,8 @@ export class SlackWorkspace {
     this.notices = new SlackNotices(store, this.box, this, this.notifyRequester.bind(this))
     this.profiles = new SlackProfiles(store, this.box)
     const commands = new SlackSessionCommands(
-      store, this.messages, this.threads, sessions, id => this.sessionLink(id), listModels, this.profiles)
+      store, this.messages, this.threads, sessions, id => this.sessionLink(id),
+      id => harnessLogoUrl(this.publicUrl, id), listModels, this.profiles)
     this.commands = commands
     this.steering = new SlackSteering(store, this.box, this.messages, this.threads,
       installation => this.botClient(installation), commands)
@@ -387,6 +390,7 @@ export class SlackWorkspace {
         await this.dispatch(request, settings, admission)
       }
     })
+    this.interactions = new SlackInteractions(store, this.box, this.abort.signal, this.applyInteraction.bind(this))
   }
 
   private decode(raw: string | null) {
@@ -803,16 +807,29 @@ export class SlackWorkspace {
    * change someone else's session.
    */
   async handleInteraction(payload: unknown, verified?: SlackSettings): Promise<void> {
+    const key = await this.receiveInteraction(payload, verified)
+    if (key) await this.interactions.process(key)
+  }
+
+  async acceptInteraction(payload: unknown, verified: SlackSettings): Promise<void> {
+    const key = await this.receiveInteraction(payload, verified)
+    if (key) void this.interactions.process(key).catch(() => console.warn("Slack interaction handling failed"))
+  }
+
+  private async receiveInteraction(payload: unknown, verified?: SlackSettings) {
     const settings = await this.current()
     if (!settings?.botToken || !settings.workspaceId) return
     if (verified && (verified.installation !== settings.installation || verified.signingSecret !== settings.signingSecret)) return
     const click = parseSlackClick(payload)
     if (!click || click.teamId !== settings.workspaceId) return
-    // Apply each click once even if Slack redelivers the interaction.
-    if (!await this.store.recordWebhookDelivery(click.deliveryKey, "slack")) return
-    const respond = async (text: string) => {
-      if (click.responseUrl) await this.respondInteraction(click.responseUrl, text)
-    }
+    return this.interactions.receive(settings.installation, click)
+  }
+
+  private async applyInteraction(installation: string, click: SlackClick) {
+    const settings = await this.current()
+    if (!settings?.botToken || settings.installation !== installation || settings.workspaceId !== click.teamId) return
+    const responseUrl = click.responseUrl
+    const respond = (text: string) => responseUrl ? () => this.respondInteraction(responseUrl, text) : undefined
     const sender = await this.messages.profile(settings.installation, click.userId)
     if (!sender) return respond("Link your Slack profile to Moyai first, then mention me in this thread.")
     const session = await this.messages.conversationSession(
@@ -833,7 +850,7 @@ export class SlackWorkspace {
       return respond(await this.commands.applyProfile(request, click.userId, session, profile))
     }
     const pick = click.kind === "agent" ? { harnessId: click.harnessId } : { modelId: click.modelId }
-    await respond(await this.commands.applyPick(request, click.userId, session, pick))
+    return respond(await this.commands.applyPick(request, click.userId, session, pick))
   }
 
   async handleEvent(payload: unknown, verified?: SlackSettings): Promise<void> {
@@ -972,6 +989,7 @@ export class SlackWorkspace {
   async recover() {
     await this.inbox.recover()
     await this.notices.recover(this.abort.signal)
+    await this.interactions.recover()
   }
 
   start() {

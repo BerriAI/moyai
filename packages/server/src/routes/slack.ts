@@ -95,11 +95,11 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
         } catch {
           return { ok: true }
         }
-        // Acknowledge within Slack's deadline; the click applies in the background.
-        void slack.handleInteraction(payload, verified.settings).catch(() => {
-          // Errors can include private message text or Slack credentials.
-          console.warn("Slack interaction handling failed")
-        })
+        try {
+          await slack.acceptInteraction(payload, verified.settings)
+        } catch {
+          return reply.code(503).send({ error: "Could not accept Slack interaction." })
+        }
       }
       return { ok: true }
     })

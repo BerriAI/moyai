@@ -22,6 +22,17 @@ const selectOptionLimit = 100
 const selectValueMax = 150
 const selectTextMax = 75
 
+// Tiles bundled with the web app; Slack fetches them from the public URL.
+const harnessLogoFiles = new Set(["claude-code", "codex", "hermes", "custom"])
+
+/** Resolves a harness id to its logo tile URL; unknown harnesses get the generic terminal mark. */
+export function harnessLogoUrl(baseUrl: string, harnessId: string) {
+  const file = harnessLogoFiles.has(harnessId) ? harnessId : "custom"
+  return `${baseUrl}/harness-logos/${file}.png`
+}
+
+export type HarnessLogo = (harnessId: string) => string
+
 function profilesKey(installation: string, userId: string) {
   return `slack:profiles:${installation}:${userId}`
 }
@@ -80,11 +91,24 @@ function saveButton(actionId: string, primary = true) {
   }
 }
 
+function logoElement(logo: HarnessLogo, harnessId: string, harnessName: (id: string) => string) {
+  return { type: "image", image_url: logo(harnessId), alt_text: harnessName(harnessId) }
+}
+
+function nowRunning(current: SessionProfile, harnessName: (id: string) => string, logo: HarnessLogo) {
+  return {
+    type: "section",
+    text: { type: "mrkdwn", text: `Now running *${harnessName(current.harnessId)}* · \`${current.modelId}\`` },
+    accessory: logoElement(logo, current.harnessId, harnessName),
+  }
+}
+
 export function profileListReply(
   threadTs: string,
   current: SessionProfile,
   profiles: Record<string, SessionProfile>,
   harnessName: (id: string) => string,
+  logo: HarnessLogo,
 ): WorkspaceReply {
   const names = Object.keys(profiles).sort((a, b) => a.localeCompare(b, "en"))
   const summary = `Now running ${profileLine("", current, harnessName)}.`
@@ -96,12 +120,15 @@ export function profileListReply(
     ...names.map(name => `• ${profileLine(name, profiles[name], harnessName)}`),
     hint,
   ].join("\n")
-  const blocks: unknown[] = [{ type: "section", text: { type: "mrkdwn", text: summary } }]
+  const blocks: unknown[] = [nowRunning(current, harnessName, logo)]
   if (names.length) {
-    blocks.push({
-      type: "section",
-      fields: names.map(name => ({ type: "mrkdwn", text: profileLine(name, profiles[name], harnessName) })),
-    })
+    blocks.push(...names.map(name => ({
+      type: "context",
+      elements: [
+        logoElement(logo, profiles[name].harnessId, harnessName),
+        { type: "mrkdwn", text: profileLine(name, profiles[name], harnessName) },
+      ],
+    })))
   }
   blocks.push({
     type: "actions",
@@ -130,14 +157,24 @@ export function agentPickerReply(
   current: SessionProfile,
   harnesses: Array<{ id: string; name: string }>,
   harnessName: (id: string) => string,
+  logo: HarnessLogo,
 ): WorkspaceReply {
-  const options = harnesses.slice(0, selectOptionLimit).map(harness => ({
+  const shown = harnesses.slice(0, selectOptionLimit)
+  const options = shown.map(harness => ({
     text: { type: "plain_text", text: trimLabel(harness.name) },
     value: harness.id,
   }))
   const active = options.find(option => option.value === current.harnessId)
   const blocks: unknown[] = [
-    { type: "section", text: { type: "mrkdwn", text: `Now running ${profileLine("", current, harnessName)}.` } },
+    nowRunning(current, harnessName, logo),
+    // Slack allows up to ten elements in the logo legend.
+    ...(shown.length * 2 <= 10 ? [{
+      type: "context",
+      elements: shown.flatMap(harness => [
+        logoElement(logo, harness.id, harnessName),
+        { type: "mrkdwn", text: `*${harness.name}*` },
+      ]),
+    }] : []),
     {
       type: "actions",
       block_id: `${pickAgentBlock}:${threadTs}`,
@@ -168,6 +205,7 @@ export function modelPickerReply(
   current: SessionProfile,
   models: string[],
   harnessName: (id: string) => string,
+  logo: HarnessLogo,
 ): WorkspaceReply {
   const ids = models.filter(id => id.length <= selectValueMax).slice(0, selectOptionLimit)
   if (!ids.length) return { text }
@@ -183,14 +221,14 @@ export function modelPickerReply(
   })
   const active = options.find(option => option.value === current.modelId)
   const blocks: unknown[] = [
-    { type: "section", text: { type: "mrkdwn", text: `Now running ${profileLine("", current, harnessName)}.` } },
+    nowRunning(current, harnessName, logo),
     {
       type: "actions",
       block_id: `${pickModelBlock}:${threadTs}`,
       elements: [
         {
           type: "static_select",
-          action_id: "pick_model",
+          action_id: "stage_model",
           placeholder: { type: "plain_text", text: "Pick a model…" },
           option_groups: [...groups].map(([provider, grouped]) => ({
             label: { type: "plain_text", text: trimLabel(provider) },
@@ -287,8 +325,14 @@ export function parseSlackClick(payload: unknown): SlackClick | undefined {
     if (action.action_id === "save_agent" && !harnessId) return { ...base, kind: "incomplete", control: "agent" }
     return
   }
+  // Older menus have no Save button and apply their selection immediately.
+  if (block === pickModelBlock && action.action_id === "pick_model") {
+    const modelId = isRecord(action.selected_option) ? action.selected_option.value : undefined
+    if (typeof modelId === "string" && modelIdPattern.test(modelId)) return { ...base, kind: "model", modelId }
+    return
+  }
   if (block === pickModelBlock && action.action_id === "save_model") {
-    const modelId = selectedValue(payload, blockId, "pick_model") ?? ""
+    const modelId = selectedValue(payload, blockId, "stage_model") ?? ""
     if (modelIdPattern.test(modelId)) return { ...base, kind: "model", modelId }
     if (!modelId) return { ...base, kind: "incomplete", control: "model" }
   }
