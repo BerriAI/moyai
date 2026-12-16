@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process"
 import { chmod, mkdir, mkdtemp, writeFile, readFile, rename, rm, access, symlink } from "node:fs/promises"
 import { createServer } from "node:http"
 import { tmpdir } from "node:os"
-import { delimiter, join } from "node:path"
+import { delimiter, dirname, join } from "node:path"
 import {
   DEFAULT_HARNESSES, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER,
   RunnerTurnRequestSchema, type RunnerStreamEvent,
@@ -165,6 +165,52 @@ createInterface({ input: process.stdin }).on("line", line => {
     assert.equal(await readFile(join(restored, "repo", "github-credentials.ts"), "utf8"), "export const version = 2\n")
     await assert.rejects(access(join(restored, "fixture", "stored-credentials")), { code: "ENOENT" })
     await assert.rejects(access(join(restored, "corrupt", "stored-credentials")), { code: "ENOENT" })
+  })
+
+  it("applies hard exclusions to tracked files and their parent directories", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-tracked-excludes-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    const restored = join(root, "restored")
+    execFileSync("git", ["init", "--quiet", src])
+    const bin = join(root, "bin")
+    await mkdir(bin)
+    await writeFile(join(bin, "tar"), [
+      "#!/bin/sh",
+      "for arg do",
+      '  if [ "${previous:-}" = "-T" ]; then cp "$arg" "$(dirname "$0")/manifest" || exit; fi',
+      "  previous=$arg",
+      "done",
+      'PATH=${PATH#*:} exec tar "$@"',
+    ].join("\n"), { mode: 0o700 })
+    const excluded = [
+      "credentials/x.ts",
+      "node_modules/foo/secret.js",
+      "config/.env.local",
+      "config/.env.test/secret.ts",
+      "config/.hidden.key/secret.ts",
+      ".codex/.tmp/secret.ts",
+    ]
+    for (const name of ["github-credentials.ts", ...excluded]) {
+      await mkdir(dirname(join(src, name)), { recursive: true })
+      await writeFile(join(src, name), "fixture\n")
+    }
+    execFileSync("git", ["-C", src, "add", "-f", "--", "github-credentials.ts", ...excluded])
+
+    const path = process.env.PATH
+    process.env.PATH = [bin, path].filter(Boolean).join(delimiter)
+    try {
+      await extractWorkspaceBundle(restored, await createWorkspaceBundle(src))
+    } finally {
+      if (path === undefined) delete process.env.PATH
+      else process.env.PATH = path
+    }
+
+    assert.deepEqual((await readFile(join(bin, "manifest"), "latin1")).split("\0").filter(Boolean), ["./github-credentials.ts"])
+    assert.equal(await readFile(join(restored, "github-credentials.ts"), "utf8"), "fixture\n")
+    for (const name of excluded) {
+      await assert.rejects(access(join(restored, name)), { code: "ENOENT" }, name)
+    }
   })
 
   it("keeps the Git markers found before an unreadable directory", { skip: process.getuid?.() === 0 }, async t => {
