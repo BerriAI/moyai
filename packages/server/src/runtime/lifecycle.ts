@@ -1349,6 +1349,13 @@ export class SessionOrchestrator {
               }
               await this.writeRun(run, recovery, async store => {
                 const { type, ...payload } = event
+                if (event.type === "status" && event.code === "checkpoint_missing" && session.latestCheckpointKey) {
+                  const current = await store.getSession(sessionId)
+                  if (current?.latestCheckpointKey === session.latestCheckpointKey &&
+                      current.sandboxId === sandboxId && current.writerEpoch === session.writerEpoch) {
+                    await store.updateSession(sessionId, { latestCheckpointKey: null, nativeSessionId: null })
+                  }
+                }
                 if (type === "native_session") {
                   await store.updateSession(sessionId, { nativeSessionId: event.nativeSessionId })
                 } else if (type === "message") {

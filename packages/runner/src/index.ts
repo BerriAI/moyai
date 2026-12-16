@@ -42,6 +42,7 @@ import {
   withRunnerSpan,
 } from "./telemetry.js"
 import {
+  CheckpointObjectMissing,
   createWorkspaceBundle,
   downloadBundle,
   extractWorkspaceBundle,
@@ -463,6 +464,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           "moyai.writer_epoch": parsed.writerEpoch,
         },
         async () => {
+          let workspaceLost = false
           if (parsed.restoreUrl) {
             await bridge.clear()
             await withRunnerSpan(
@@ -475,9 +477,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
                   restorePending = true
                   await writeFile(restoreMarker, "1", "utf8")
                 }
-                await downloadBundle(parsed.restoreUrl!, allowedOrigins, async bundle => {
+                const restore = async (extract?: () => Promise<void>) => {
                   controller.signal.throwIfAborted()
-                  span.setAttribute("moyai.checkpoint.bytes", bundle.bytes)
                   if (!restorePending) {
                     restorePending = true
                     await writeFile(restoreMarker, "1", "utf8")
@@ -486,10 +487,25 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
                   await Promise.all(
                     entries.map((entry) => rm(join(workspaceDir, entry), { recursive: true, force: true })),
                   )
-                  await extractWorkspaceBundle(workspaceDir, bundle)
+                  await extract?.()
                   await rm(restoreMarker, { force: true })
                   restorePending = false
-                }, controller.signal)
+                }
+                try {
+                  await downloadBundle(parsed.restoreUrl!, allowedOrigins, async bundle => {
+                    span.setAttribute("moyai.checkpoint.bytes", bundle.bytes)
+                    await restore(() => extractWorkspaceBundle(workspaceDir, bundle))
+                  }, controller.signal)
+                } catch (error) {
+                  if (!(error instanceof CheckpointObjectMissing)) throw error
+                  await restore()
+                  workspaceLost = true
+                  emit({
+                    type: "status",
+                    code: "checkpoint_missing",
+                    message: "Workspace lost: the saved checkpoint could not be found. This turn is continuing in a fresh workspace.",
+                  })
+                }
               },
             )
           }
@@ -523,7 +539,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           const tokens = [local, prepared?.skillServer, ...Object.values(additionalServers)].flatMap(server => server ? [server.token] : [])
           secrets.push(...tokens)
           const inputs = parsed.inputFiles ? await prepare(prepared?.prompt ?? parsed.prompt, parsed.inputFiles) : undefined
-          const turn = { ...parsed, ...prepared, ...inputs, skills: undefined, computer: local, additionalServers, steering: input }
+          const turn = { ...parsed, ...prepared, ...inputs, skills: undefined, computer: local, additionalServers, steering: input,
+            ...(workspaceLost ? { nativeSessionId: null } : {}) }
           await withRedactedSecrets(tokens, () =>
             bridge.runTurn(turn, workspaceDir, controller.signal, local ? computerEvents(emit) : emit, secret => secrets.push(secret))
               .catch(error => { throw redactRunnerError(error) }),

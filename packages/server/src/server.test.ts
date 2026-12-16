@@ -300,7 +300,8 @@ async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise
     return response.json().session.id as string
   }
 
-  return { server, prompts, failures, runnerStreams, workspaceFor, createSource, send, switchToCodex }
+  return { server, prompts, failures, runnerStreams, workspaceFor, createSource, send, switchToCodex,
+    checkpointDir: join(directory, "checkpoints") }
 }
 
 // A runner that accepts every checkpoint and reset, and answers each submitted turn with the next scripted stream.
@@ -416,6 +417,27 @@ describe("@moyai/server end-to-end lifecycle", () => {
       }
     })
   }
+
+  it("continues in a fresh workspace when the saved checkpoint is missing", async t => {
+    const { server, checkpointDir, createSource, send, workspaceFor } = await harnessSwitchFixture(t)
+    const sessionId = await createSource("Start work")
+    await writeFile(join(await workspaceFor(sessionId), "work.txt"), "Previous work")
+    await server.store.updateSession(sessionId, { nativeSessionId: "old-native-session" })
+    const { checkpointKey } = await server.orchestrator.checkpointAndRelease(sessionId)
+    await rm(join(checkpointDir, checkpointKey))
+
+    const run = await send(sessionId, "Continue")
+    const events = (await server.store.listEvents(sessionId)).filter(event => event.runId === run.id)
+    const warnings = events.filter(event => event.kind === "status" && event.payload.code === "checkpoint_missing")
+    assert.equal(warnings.length, 1)
+    assert.match(String(warnings[0].payload.message), /Workspace lost:.*fresh workspace/)
+    const answer = events.find(event => event.kind === "assistant_message")
+    assert.ok(answer && warnings[0].seq < answer.seq)
+    const resumed = await server.store.getSession(sessionId)
+    assert.equal(resumed?.latestCheckpointKey, null)
+    assert.ok(resumed?.nativeSessionId && resumed.nativeSessionId !== "old-native-session")
+    await assert.rejects(access(join(await workspaceFor(sessionId), "work.txt")), { code: "ENOENT" })
+  })
 
   it("refreshes session state without reloading the transcript or run history", async t => {
     const server = await createServer({

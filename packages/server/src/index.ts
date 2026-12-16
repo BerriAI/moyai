@@ -252,9 +252,16 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
         return reply.status(401).send({ error: "A valid, unexpired checkpoint transfer signature is required." })
       }
       const full = safeCheckpointPath(req.params.key)
-      if (!existsSync(full)) return reply.status(404).send({ error: "Checkpoint not found" })
-      const buf = await readFile(full)
-      return reply.type("application/gzip").send(buf)
+      try {
+        const buf = await readFile(full)
+        return reply.type("application/gzip").send(buf)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+          return reply.status(404).send({ error: "Checkpoint not found" })
+        }
+        req.log.error({ err: error }, "Could not read checkpoint")
+        return reply.status(500).send({ error: "Could not read checkpoint" })
+      }
     })
   }
 
