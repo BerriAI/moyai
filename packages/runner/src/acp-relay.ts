@@ -1,0 +1,255 @@
+import { randomBytes } from "node:crypto"
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http"
+import { Readable } from "node:stream"
+import { pipeline } from "node:stream/promises"
+import type { McpServer } from "@agentclientprotocol/sdk/unstable"
+
+type HttpMcp = Extract<McpServer, { type: "http" }>
+type Endpoint = { url: string; headers: Record<string, string> }
+type Route = {
+  initialize?: string
+  initialized?: string
+  localId?: string
+}
+type ActiveTurn = {
+  gateway?: Endpoint
+  mcp: Map<string, Endpoint>
+  sessions: Map<string, Promise<string | undefined>>
+  abort: AbortController
+  signal: AbortSignal
+  traceHeaders: Record<string, string>
+}
+
+const modelPaths = new Map([
+  ["models", "GET"],
+  ["messages", "POST"],
+  ["messages/count_tokens", "POST"],
+  ["chat/completions", "POST"],
+  ["responses", "POST"],
+])
+const forwardHeaders = [
+  "accept", "content-type", "anthropic-version", "anthropic-beta", "openai-beta",
+  "mcp-protocol-version", "mcp-method", "mcp-name",
+] as const
+const responseHeaders = ["content-type", "retry-after", "allow"] as const
+
+async function mcpBody(request: IncomingMessage): Promise<string> {
+  const chunks: Buffer[] = []
+  let size = 0
+  for await (const chunk of request) {
+    size += chunk.length
+    if (size > 16 * 1024 * 1024) throw new Error("MCP request too large")
+    chunks.push(chunk)
+  }
+  return Buffer.concat(chunks).toString("utf8")
+}
+
+export class AcpRelaySession {
+  private active?: ActiveTurn
+  private cleanup?: Promise<void>
+  private readonly routes = new Map<string, Route>()
+
+  constructor(readonly url: string, private readonly remove: () => void) {}
+
+  get gatewayUrl(): string { return this.url + "/gateway/v1" }
+
+  localMcp(servers: HttpMcp[]): McpServer[] {
+    return servers.map(server => ({ ...server, url: this.url + "/mcp/" + server.name, headers: [] }))
+  }
+
+  begin(gateway: Endpoint | undefined, servers: HttpMcp[], traceHeaders: Record<string, string>, signal: AbortSignal): void {
+    const abort = new AbortController()
+    this.active = {
+      gateway, mcp: new Map(servers.map(server => [server.name, {
+        url: server.url, headers: Object.fromEntries(server.headers.map(({ name, value }) => [name, value])),
+      }])), sessions: new Map(), traceHeaders, abort, signal: AbortSignal.any([abort.signal, signal]),
+    }
+  }
+
+  setTraceHeaders(headers: Record<string, string>): void {
+    if (this.active) this.active.traceHeaders = headers
+  }
+
+  end(): Promise<void> | undefined {
+    const turn = this.active
+    if (!turn) return this.cleanup
+    this.active = undefined
+    turn.abort.abort()
+    if (!turn.sessions.size) return
+    const signal = AbortSignal.timeout(750)
+    this.cleanup = Promise.allSettled([...turn.sessions].map(async ([name, session]) => {
+      const id = await session
+      const endpoint = turn.mcp.get(name)
+      if (!id || !endpoint) return
+      const headers = new Headers({ ...endpoint.headers, ...turn.traceHeaders })
+      headers.set("mcp-session-id", id)
+      const response = await fetch(endpoint.url, { method: "DELETE", headers, signal, redirect: "error" })
+      await response.body?.cancel()
+    })).then(() => { this.cleanup = undefined })
+    return this.cleanup
+  }
+
+  close(): Promise<void> | undefined {
+    const cleanup = this.end()
+    this.remove()
+    return cleanup
+  }
+
+  private async connectMcp(
+    route: Route, endpoint: Endpoint, headers: Headers, signal: AbortSignal,
+  ): Promise<string | undefined> {
+    const response = await fetch(endpoint.url, {
+      method: "POST", headers, body: route.initialize, signal, redirect: "error",
+    })
+    await response.body?.cancel()
+    if (!response.ok) throw new Error("MCP upstream refused session initialization")
+    const id = response.headers.get("mcp-session-id") ?? undefined
+    if (id && route.initialized) {
+      const notify = await fetch(endpoint.url, {
+        method: "POST", headers: new Headers([...headers, ["mcp-session-id", id]]),
+        body: route.initialized, signal, redirect: "error",
+      })
+      await notify.body?.cancel()
+      if (!notify.ok) throw new Error("MCP upstream refused session notification")
+    }
+    return id
+  }
+
+  async handle(path: string, request: IncomingMessage, reply: ServerResponse): Promise<void> {
+    const turn = this.active
+    if (!turn || turn.signal.aborted) {
+      reply.writeHead(403).end()
+      return
+    }
+    const method = request.method ?? ""
+    const model = path.startsWith("gateway/v1/") ? path.slice("gateway/v1/".length) : ""
+    const name = path.startsWith("mcp/") ? path.slice("mcp/".length) : ""
+    const endpoint = model && modelPaths.get(model) === method ? turn.gateway : name ? turn.mcp.get(name) : undefined
+    if (!endpoint || (name && !["GET", "POST", "DELETE"].includes(method))) {
+      reply.writeHead(404).end()
+      return
+    }
+    const disconnected = new AbortController()
+    reply.once("close", () => disconnected.abort())
+    const signal = AbortSignal.any([disconnected.signal, turn.signal])
+    const headers = new Headers()
+    for (const key of forwardHeaders) {
+      const value = request.headers[key]
+      if (typeof value === "string") headers.set(key, value)
+    }
+    for (const [key, value] of Object.entries({ ...endpoint.headers, ...turn.traceHeaders })) headers.set(key, value)
+
+    let data: string | undefined
+    let route: Route | undefined
+    let rpc: string | undefined
+    if (name) {
+      route = this.routes.get(name) ?? {}
+      this.routes.set(name, route)
+      const supplied = request.headers["mcp-session-id"]
+      if (supplied !== undefined && (!route.localId || supplied !== route.localId)) {
+        reply.writeHead(404).end()
+        return
+      }
+      if (method === "POST") {
+        data = await mcpBody(request)
+        try { rpc = (JSON.parse(data) as { method?: string } | null)?.method } catch {
+          reply.writeHead(400).end()
+          return
+        }
+      }
+      if (supplied) {
+        let session = turn.sessions.get(name)
+        if (!session && method === "POST" && route.initialize) {
+          session = this.connectMcp(route, endpoint, headers, turn.signal)
+          turn.sessions.set(name, session)
+          void session.catch(() => { if (turn.sessions.get(name) === session) turn.sessions.delete(name) })
+        }
+        const id = await session
+        if (!id && method !== "POST") {
+          reply.writeHead(method === "GET" ? 405 : 404).end()
+          return
+        }
+        if (id) headers.set("mcp-session-id", id)
+      }
+    }
+    signal.throwIfAborted()
+    const response = await fetch(model ? endpoint.url + "/" + model : endpoint.url, {
+      method, headers, signal, redirect: "error",
+      ...(method === "POST" ? { body: name ? data : Readable.toWeb(request), duplex: "half" } : {}),
+    } as RequestInit)
+    if (route && response.ok) {
+      if (rpc === "initialize") {
+        route.initialize = data
+        route.initialized = undefined
+      }
+      if (rpc === "notifications/initialized") route.initialized = data
+      const id = response.headers.get("mcp-session-id")
+      if (id) {
+        route.localId ??= randomBytes(24).toString("base64url")
+        turn.sessions.set(name, Promise.resolve(id))
+        reply.setHeader("mcp-session-id", route.localId)
+      }
+      if (method === "DELETE") {
+        turn.sessions.delete(name)
+        this.routes.delete(name)
+      }
+    }
+    for (const header of responseHeaders) {
+      const value = response.headers.get(header)
+      if (value) reply.setHeader(header, value)
+    }
+    reply.writeHead(response.status, { "cache-control": "no-store", "x-accel-buffering": "no" })
+    reply.flushHeaders()
+    if (response.body) await pipeline(Readable.fromWeb(response.body), reply)
+    else reply.end()
+  }
+}
+
+export class AcpRelay {
+  private readonly sessions = new Map<string, AcpRelaySession>()
+  private readonly server = createServer((req, res) => {
+    const [, secret, ...parts] = (req.url ?? "").split("?")[0].split("/")
+    const session = this.sessions.get(secret)
+    if (!session) {
+      res.writeHead(404).end()
+      return
+    }
+    void session.handle(parts.join("/"), req, res).catch(() => {
+      if (res.headersSent) res.destroy()
+      else if (!res.destroyed) res.writeHead(502).end()
+    })
+  })
+  private listening?: Promise<string>
+
+  listen(): Promise<string> {
+    this.listening ??= new Promise((resolve, reject) => {
+      this.server.once("error", reject)
+      this.server.listen(0, "127.0.0.1", () => {
+        const address = this.server.address()
+        if (!address || typeof address === "string") return reject(new Error("ACP relay did not bind"))
+        this.server.unref()
+        resolve(`http://127.0.0.1:${address.port}`)
+      })
+    })
+    return this.listening
+  }
+
+  open(base: string): AcpRelaySession {
+    const secret = randomBytes(32).toString("base64url")
+    const session = new AcpRelaySession(base + "/" + secret, () => this.sessions.delete(secret))
+    this.sessions.set(secret, session)
+    return session
+  }
+
+  async close(): Promise<void> {
+    if (!this.listening) return
+    await this.listening.catch(() => {})
+    const cleanup = [...this.sessions.values()].map(session => session.close())
+    await Promise.all(cleanup)
+    if (!this.server.listening) return
+    await new Promise<void>(resolve => {
+      this.server.close(() => resolve())
+      this.server.closeAllConnections()
+    })
+  }
+}

@@ -1,27 +1,34 @@
+import { AsyncLocalStorage } from "node:async_hooks"
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
 import { access, constants } from "node:fs/promises"
-import { delimiter, join } from "node:path"
+import { delimiter, join, resolve } from "node:path"
 import { Readable, Writable } from "node:stream"
-import { randomUUID } from "node:crypto"
+import { createHmac, randomBytes, randomUUID } from "node:crypto"
 import { stripVTControlCharacters } from "node:util"
 import { context, SpanKind, SpanStatusCode, type Context, type Span } from "@opentelemetry/api"
 import {
   client, methods, ndJsonStream, PROTOCOL_VERSION,
-  type AgentCapabilities, type McpServer, type SessionConfigOption, type NewSessionResponse, type PromptResponse,
-  type ToolCall, type ToolCallUpdate,
+  type AgentCapabilities, type ClientConnection, type McpServer, type SessionConfigOption,
+  type NewSessionResponse, type PromptResponse, type RequestPermissionRequest, type RequestPermissionResponse,
+  type SessionNotification, type ToolCall, type ToolCallUpdate,
 } from "@agentclientprotocol/sdk/unstable"
 import { TOOL_ACTIVITY_LIMITS, type RunnerStreamEvent, type RunnerTurnRequest, type ToolActivityDetails } from "@moyai/shared"
 import { computerToolName } from "./computer/events.js"
-import { withGitHubCredentialFile, withGitHubCredentials } from "./github-credentials.js"
-import { getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, withRunnerSpan } from "./telemetry.js"
+import { AcpRelay, type AcpRelaySession } from "./acp-relay.js"
+import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, withGitHubCredentials, withoutGitHubCredentials } from "./github-credentials.js"
+import { getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
 
-const ALLOWED_HARNESS_COMMANDS = new Set([
-  "claude-agent-acp",
-  "claude-code-acp",
-  "codex-acp",
-  "hermes",
-  "moyai-custom-acp",
-])
+function certifiedHarnessCommand(command: string) {
+  switch (command) {
+    case "claude-agent-acp": return "claude-agent-acp"
+    case "claude-code-acp": return "claude-code-acp"
+    case "codex-acp": return "codex-acp"
+    case "hermes": return "hermes"
+    case "moyai-custom-acp": return "moyai-custom-acp"
+  }
+}
+const REUSABLE_HARNESS_COMMANDS = new Set(["claude-agent-acp", "claude-code-acp", "codex-acp"])
+const ACP_HEALTH_TIMEOUT_MS = 750
 
 const TRUNCATED = "\n[… truncated]"
 const MAX_ACTIVE_TOOLS = 128
@@ -256,8 +263,49 @@ export function turnMcpServers(
 
 export type ApprovalResolver = (decision: { approved: boolean; reason?: string }) => void
 
+type TurnHandlers = {
+  update: (params: SessionNotification) => void
+  permission: (params: RequestPermissionRequest) => Promise<RequestPermissionResponse>
+}
+
+type CacheOutcome = "miss" | "hit" | "config_changed" | "credential_changed" | "session_changed" | "disconnected" | "health_failed" | "turn_scoped"
+
+type LiveProcess = {
+  command: string
+  fingerprint: string
+  directGatewayKey?: string
+  connection: ClientConnection
+  child: ChildProcessWithoutNullStreams
+  exited: Promise<void>
+  disposal?: Promise<void>
+  idleTimer?: NodeJS.Timeout
+  busy: boolean
+  sessionId: string | null
+  capabilities?: AgentCapabilities
+  handlers?: TurnHandlers
+  relay?: AcpRelaySession
+  git?: GitHubCredentialLease
+}
+
+function positiveInteger(value: number | string | undefined, fallback: number): number {
+  const number = Number(value)
+  return Number.isInteger(number) && number > 0 && number <= 2_147_483_647 ? number : fallback
+}
+
+function signalHarness(child: ChildProcessWithoutNullStreams, signal: NodeJS.Signals): void {
+  if (process.platform === "win32" || !child.pid) {
+    child.kill(signal)
+    return
+  }
+  try {
+    process.kill(-child.pid, signal)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") child.kill(signal)
+  }
+}
+
 /**
- * Runs a single harness turn inside the sandbox:
+ * Runs harness turns inside the sandbox:
  * - Launches the configured ACP v1 harness adapter over stdio when available.
  * - Negotiates ACP capabilities (initialize -> session/new or session/load -> session/prompt).
  * - Bridges permission requests and streaming updates back to the control plane.
@@ -266,6 +314,130 @@ export type ApprovalResolver = (decision: { approved: boolean; reason?: string }
  */
 export class AcpBridge {
   private pendingApprovals = new Map<string, ApprovalResolver>()
+  private readonly processes = new Map<string, LiveProcess>()
+  private readonly fingerprintKey = randomBytes(32)
+  private readonly relay = new AcpRelay()
+  private readonly maxProcesses: number
+  private readonly idleMs: number
+  private readonly setupTimeoutMs: number
+  private readonly promptTimeoutMs: number
+  private closed = false
+
+  constructor(options: { maxProcesses?: number; idleMs?: number; setupTimeoutMs?: number; promptTimeoutMs?: number } = {}) {
+    this.maxProcesses = positiveInteger(options.maxProcesses ?? process.env.MOYAI_ACP_MAX_PROCESSES, 2)
+    this.idleMs = positiveInteger(options.idleMs ?? process.env.MOYAI_ACP_IDLE_MS, 5 * 60_000)
+    this.setupTimeoutMs = positiveInteger(options.setupTimeoutMs ?? process.env.MOYAI_ACP_SETUP_TIMEOUT_MS, 20_000)
+    this.promptTimeoutMs = positiveInteger(options.promptTimeoutMs ?? process.env.MOYAI_ACP_PROMPT_TIMEOUT_MS, 30 * 60_000)
+  }
+
+  async clear(): Promise<void> {
+    await Promise.all([...this.processes.values()].map(process => this.dispose(process)))
+  }
+
+  async close(): Promise<void> {
+    this.closed = true
+    await this.clear()
+    await this.relay.close()
+  }
+
+  private dispose(entry: LiveProcess): Promise<void> {
+    if (entry.disposal) return entry.disposal
+    clearTimeout(entry.idleTimer)
+    const relayClosed = Promise.resolve().then(() => entry.relay?.close())
+    const gitClosed = Promise.resolve().then(() => entry.git?.close())
+    entry.connection.close()
+    signalHarness(entry.child, "SIGTERM")
+    const force = setTimeout(() => signalHarness(entry.child, "SIGKILL"), 1000)
+    const exited = entry.exited.finally(() => {
+      clearTimeout(force)
+      if (process.platform !== "win32") signalHarness(entry.child, "SIGKILL")
+    })
+    entry.disposal = Promise.allSettled([exited, relayClosed, gitClosed]).then(() => {})
+    return entry.disposal
+  }
+
+  private async acquire(
+    key: string,
+    fingerprint: string,
+    directGatewayKey: string | undefined,
+    req: AcpTurn,
+    workspaceDir: string,
+    environment: (relay: AcpRelaySession | undefined, git: GitHubCredentialLease | undefined) => NodeJS.ProcessEnv,
+    signal: AbortSignal,
+    reportCache: (outcome: CacheOutcome) => void,
+    relayBase?: string,
+    leaseGit = false,
+  ): Promise<LiveProcess> {
+    const command = certifiedHarnessCommand(req.harness.command)
+    if (!command) throw new Error(`Harness command '${req.harness.command}' is not in the certified allowlist`)
+    for (;;) {
+      signal.throwIfAborted()
+      if (this.closed) throw new Error("ACP bridge is closed")
+      const current = this.processes.get(key)
+      if (current) {
+        if (current.disposal) {
+          await current.disposal
+          continue
+        }
+        if (current.busy) throw new Error("ACP session already has an active turn")
+        const invalidation = current.fingerprint !== fingerprint ? "config_changed"
+          : current.directGatewayKey !== directGatewayKey ? "credential_changed"
+          : current.sessionId !== req.nativeSessionId ? "session_changed"
+          : current.connection.signal.aborted || current.child.exitCode !== null || current.child.signalCode !== null
+            ? "disconnected" : undefined
+        if (invalidation) {
+          reportCache(invalidation)
+          await this.dispose(current)
+          continue
+        }
+        clearTimeout(current.idleTimer)
+        current.busy = true
+        this.processes.delete(key)
+        this.processes.set(key, current)
+        reportCache("hit")
+        return current
+      }
+      if (this.processes.size >= this.maxProcesses) {
+        const oldestIdle = [...this.processes.values()].find(entry => !entry.busy || entry.disposal)
+        if (!oldestIdle) throw new Error("ACP process capacity reached")
+        await this.dispose(oldestIdle)
+        continue
+      }
+      const relay = relayBase ? this.relay.open(relayBase) : undefined
+      let git: GitHubCredentialLease | undefined
+      let child: ChildProcessWithoutNullStreams
+      try {
+        git = leaseGit ? new GitHubCredentialLease() : undefined
+        child = spawn(command, req.harness.args, {
+          cwd: workspaceDir, env: environment(relay, git), stdio: ["pipe", "pipe", "pipe"],
+          detached: process.platform !== "win32",
+        })
+      } catch (error) {
+        relay?.close()
+        git?.close()
+        throw error
+      }
+      // Adapter diagnostics may contain credentials.
+      child.stderr.resume()
+      const exited = new Promise<void>(resolve => child.once("close", () => resolve()))
+      let entry: LiveProcess
+      const connection = client({ name: "moyai-runner" })
+        .onNotification(methods.client.session.update, ({ params }) => entry.handlers?.update(params))
+        .onRequest(methods.client.session.requestPermission, async ({ params }) =>
+          entry.handlers?.permission(params) ?? { outcome: { outcome: "cancelled" } })
+        .connect(ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout)))
+      entry = { command, fingerprint, directGatewayKey, child, exited, connection, busy: true, sessionId: req.nativeSessionId, relay, git }
+      this.processes.set(key, entry)
+      reportCache("miss")
+      child.once("error", () => void this.dispose(entry))
+      void exited.then(() => {
+        if (this.processes.get(key) === entry) this.processes.delete(key)
+        void this.dispose(entry)
+      })
+      void connection.closed.then(() => this.dispose(entry))
+      return entry
+    }
+  }
 
   resolveApproval(approvalId: string, approved: boolean, reason?: string): boolean {
     const resolve = this.pendingApprovals.get(approvalId)
@@ -280,12 +452,21 @@ export class AcpBridge {
     workspaceDir: string,
     signal: AbortSignal,
     emit: (event: RunnerStreamEvent) => void,
+    addSecret?: (secret: string) => void,
   ): Promise<void> {
-    const hasBinary = await isCommandAvailable(req.harness.command)
-    if (hasBinary) {
-      await withGitHubCredentialFile(req.env, file => this.runAcpStdio(req, workspaceDir, signal, emit, file))
+    if (this.closed) throw new Error("ACP bridge is closed")
+    const key = JSON.stringify([resolve(workspaceDir), req.sessionId, req.writerEpoch,
+      req.attribution["x-moyai-user-id"], req.attribution["x-moyai-team-id"]])
+    const cached = this.processes.get(key)
+    if (cached?.command === req.harness.command || await isCommandAvailable(req.harness.command)) {
+      if (REUSABLE_HARNESS_COMMANDS.has(req.harness.command)) {
+        await this.runAcpStdio(req, workspaceDir, key, signal, emit, addSecret)
+      } else {
+        await withGitHubCredentialFile(req.env, file => this.runAcpStdio(req, workspaceDir, key, signal, emit, addSecret, file))
+      }
       return
     }
+    if (cached && !cached.busy) await this.dispose(cached)
     emit({
       type: "status",
       message: `Adapter '${req.harness.command}' not installed in sandbox; routing via LiteLLM gateway`,
@@ -310,8 +491,10 @@ export class AcpBridge {
   private async runAcpStdio(
     req: AcpTurn,
     workspaceDir: string,
+    key: string,
     signal: AbortSignal,
     emit: (event: RunnerStreamEvent) => void,
+    addSecret?: (secret: string) => void,
     githubCredentialFile?: string,
   ): Promise<void> {
     await withRunnerSpan(
@@ -323,10 +506,29 @@ export class AcpBridge {
         "moyai.harness.command": req.harness.command,
         "moyai.model_id": req.modelId,
       },
-      async () => {
-        const acpTraceHeaders = injectRunnerTraceHeaders()
-        const effectiveTraceparent = acpTraceHeaders.traceparent ?? req.attribution.traceparent
-        const effectiveTracestate = acpTraceHeaders.tracestate ?? req.attribution.tracestate
+      async (span) => {
+        const turnScoped = !REUSABLE_HARNESS_COMMANDS.has(req.harness.command)
+        let cacheOutcome: CacheOutcome | undefined = turnScoped ? "turn_scoped" : undefined
+        const reportCache = (outcome: CacheOutcome) => {
+          if (cacheOutcome && outcome === "miss") return
+          cacheOutcome = outcome
+          span.setAttribute("moyai.acp.cache.outcome", outcome)
+        }
+        if (turnScoped) reportCache("turn_scoped")
+        const gatewayBase = stripTrailingSlashes(req.gatewayBaseUrl)
+        const useGatewayRelay = !turnScoped && gatewayBase.endsWith("/api/internal/gateway/v1")
+        if (useGatewayRelay) assertHttpUrl(gatewayBase)
+        const traceHeaders = (): Record<string, string> => {
+          const headers = injectRunnerTraceHeaders()
+          const traceparent = headers.traceparent ?? req.attribution.traceparent
+          const tracestate = headers.tracestate ?? req.attribution.tracestate
+          return { ...(traceparent && { traceparent }), ...(tracestate && { tracestate }) }
+        }
+        const acpTraceHeaders = traceHeaders()
+        const upstreamMcp = turnMcpServers(req, { mcpCapabilities: { http: true } }, turnScoped ? acpTraceHeaders : {})
+          .filter((server): server is Extract<McpServer, { type: "http" }> => "type" in server && server.type === "http")
+        const relayBase = !turnScoped && (useGatewayRelay || upstreamMcp.length) ? await this.relay.listen() : undefined
+        const leaseGit = !turnScoped && hasGitHubCredentials(req.env)
 
         let isOpenAiDirect = false
         try {
@@ -343,254 +545,291 @@ export class AcpBridge {
             ? req.env.ANTHROPIC_API_KEY
             : req.gatewayApiKey
 
-        const env = withGitHubCredentials({
-          ...process.env,
-          ...req.env,
-          OPENAI_BASE_URL: req.gatewayBaseUrl,
-          OPENAI_API_KEY: req.gatewayApiKey,
-          CODEX_API_KEY: req.gatewayApiKey,
-          OPENAI_MODEL: req.modelId,
-          ANTHROPIC_BASE_URL: anthropicBaseUrl,
-          ANTHROPIC_API_KEY: anthropicApiKey,
-          ANTHROPIC_MODEL: req.modelId,
-          // A user sign-in can outlive Claude Code's default one-minute tool timeout.
-          ...(req.computer && req.harness.id === "claude-code" && !req.env.MCP_TOOL_TIMEOUT && !process.env.MCP_TOOL_TIMEOUT
-            ? { MCP_TOOL_TIMEOUT: "900000" } : {}),
-          MOYAI_SESSION_ID: req.sessionId,
-          MOYAI_RUN_ID: req.runId,
-          MOYAI_MODEL_ID: req.modelId,
-          ...(effectiveTraceparent ? { TRACEPARENT: effectiveTraceparent } : {}),
-          ...(effectiveTracestate ? { TRACESTATE: effectiveTracestate } : {}),
-        }, req.env, githubCredentialFile)
-
-        if (!ALLOWED_HARNESS_COMMANDS.has(req.harness.command)) {
-          throw new Error(`Harness command '${req.harness.command}' is not in the certified allowlist`)
+        const environment = (relay: AcpRelaySession | undefined, git: GitHubCredentialLease | undefined) => {
+          const modelBaseUrl = useGatewayRelay ? relay!.gatewayUrl : req.gatewayBaseUrl
+          const modelApiKey = useGatewayRelay ? "<RUNNER_RELAY>" : req.gatewayApiKey
+          const env = {
+            ...process.env,
+            ...req.env,
+            OPENAI_BASE_URL: modelBaseUrl,
+            OPENAI_API_KEY: modelApiKey,
+            CODEX_API_KEY: modelApiKey,
+            OPENAI_MODEL: req.modelId,
+            ANTHROPIC_BASE_URL: useGatewayRelay ? modelBaseUrl.slice(0, -3) : anthropicBaseUrl,
+            ANTHROPIC_API_KEY: useGatewayRelay ? modelApiKey : anthropicApiKey,
+            ANTHROPIC_MODEL: req.modelId,
+            // A user sign-in can outlive Claude Code's default one-minute tool timeout.
+            ...(req.computer && req.harness.id === "claude-code" && !req.env.MCP_TOOL_TIMEOUT && !process.env.MCP_TOOL_TIMEOUT
+              ? { MCP_TOOL_TIMEOUT: "900000" } : {}),
+            MOYAI_SESSION_ID: req.sessionId,
+            ...(turnScoped ? { MOYAI_RUN_ID: req.runId } : {}),
+            MOYAI_MODEL_ID: req.modelId,
+            ...(turnScoped && acpTraceHeaders.traceparent ? { TRACEPARENT: acpTraceHeaders.traceparent } : {}),
+            ...(turnScoped && acpTraceHeaders.tracestate ? { TRACESTATE: acpTraceHeaders.tracestate } : {}),
+          }
+          return git ? git.environment(env) : withGitHubCredentials(env, req.env, githubCredentialFile)
         }
 
-        const args = [...req.harness.args]
-        const child: ChildProcessWithoutNullStreams = spawn(req.harness.command, args, {
-          cwd: workspaceDir,
-          env,
-          stdio: ["pipe", "pipe", "pipe"],
-        })
-
-        // Adapter diagnostics may contain credentials. Never forward stderr to the event log.
-        child.stderr.resume()
-        const exited = new Promise<void>((resolve) => {
-          child.once("close", () => resolve())
-          child.once("error", () => resolve())
-        })
-        const stream = ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout))
-        let accumulatedText = ""
-        let streamingPrompt = false
-        let firstTokenRecorded = false
-        let sessionId = req.nativeSessionId
-        let cancelTimer: NodeJS.Timeout | undefined
-        let promptContext: Context = context.active()
-        let promptSpan: Span | null = null
-        const activeTools = new Map<string, { span: Span; details?: ToolActivityDetails; terminal?: ToolActivityOutput; computer: boolean }>()
-        const activeApprovalSpans = new Map<string, Span>()
-        const pending = new Set<string>()
-        const cancelPermissions = () => {
-          for (const id of pending) this.resolveApproval(id, false)
-        }
-        const acp = client({ name: "moyai-runner" })
-          .onNotification(methods.client.session.update, ({ params }) => {
-            // session/load may replay history before the current prompt starts.
-            if (!streamingPrompt || params?.sessionId !== sessionId || !params?.update) return
-            const { update } = params
-            if (update.sessionUpdate === "agent_message_chunk" && update.content?.type === "text" && typeof update.content.text === "string") {
-              if (!firstTokenRecorded) {
-                firstTokenRecorded = true
-                promptSpan?.addEvent("first_token")
+        const directGatewayKey = useGatewayRelay ? undefined : req.gatewayApiKey
+        const fingerprint = createHmac("sha256", this.fingerprintKey).update(JSON.stringify([
+          req.harness, req.modelId, req.gatewayBaseUrl,
+          Object.entries(turnScoped ? req.env : withoutGitHubCredentials(req.env)).sort(([left], [right]) => left.localeCompare(right)),
+          upstreamMcp.map(server => server.name), leaseGit,
+          turnScoped ? req.runId : undefined,
+        ])).digest("hex")
+        let nativeSessionId = req.nativeSessionId
+        for (let attempt = 0; ; attempt++) {
+          const entry = await this.acquire(key, fingerprint, directGatewayKey, { ...req, nativeSessionId }, workspaceDir,
+            environment, signal, reportCache, relayBase, leaseGit)
+          const relaySecret = entry.relay && new URL(entry.relay.url).pathname.slice(1)
+          if (relaySecret) addSecret?.(relaySecret)
+          const modelBaseUrl = useGatewayRelay ? entry.relay!.gatewayUrl : req.gatewayBaseUrl
+          const modelApiKey = useGatewayRelay ? "<RUNNER_RELAY>" : req.gatewayApiKey
+          const agent = entry.connection.agent
+          let promptSent = false
+          let reusable = false
+          let accumulatedText = ""
+          let streamingPrompt = false
+          let firstTokenRecorded = false
+          let sessionId = entry.sessionId
+          let cancelTimer: NodeJS.Timeout | undefined
+          let promptContext: Context = context.active()
+          let promptSpan: Span | null = null
+          const activeTools = new Map<string, { span: Span; details?: ToolActivityDetails; terminal?: ToolActivityOutput; computer: boolean }>()
+          const activeApprovalSpans = new Map<string, Span>()
+          const pending = new Set<string>()
+          const cancelPermissions = () => {
+            for (const id of pending) this.resolveApproval(id, false)
+          }
+          entry.handlers = withRedactedSecrets([relaySecret], () => ({
+            update: AsyncLocalStorage.bind((params: SessionNotification) => {
+              // session/load may replay history before the current prompt starts.
+              if (!streamingPrompt || params?.sessionId !== sessionId || !params?.update) return
+              const { update } = params
+              if (update.sessionUpdate === "agent_message_chunk" && update.content?.type === "text" && typeof update.content.text === "string") {
+                if (!firstTokenRecorded) {
+                  firstTokenRecorded = true
+                  promptSpan?.addEvent("first_token")
+                }
+                accumulatedText += update.content.text
+                emit({ type: "delta", text: update.content.text })
+                return
               }
-              accumulatedText += update.content.text
-              emit({ type: "delta", text: update.content.text })
-              return
-            }
-            if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") return
-            const callId = update.toolCallId
-            if (typeof callId !== "string" || !callId || callId.length > 256) return
-            const computerName = computerToolName(
-              typeof update.name === "string" ? update.name : typeof update.title === "string" ? update.title : "",
-              { rawInput: update.rawInput },
-            )
-            let tool = activeTools.get(callId)
-            if (update.sessionUpdate === "tool_call" && !tool) {
-              if (activeTools.size === MAX_ACTIVE_TOOLS) {
-                const oldest = activeTools.keys().next().value!
-                activeTools.get(oldest)?.span.end()
-                activeTools.delete(oldest)
-              }
-              const terminal = computerName ? undefined : new ToolActivityOutput()
-              const details = computerName ? undefined : normalizeToolActivity(update, undefined, terminal)
-              const name = computerName ?? activityText(
-                typeof update.name === "string" ? update.name : typeof update.title === "string" ? update.title : "Tool", 256,
+              if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") return
+              const callId = update.toolCallId
+              if (typeof callId !== "string" || !callId || callId.length > 256) return
+              const computerName = computerToolName(
+                typeof update.name === "string" ? update.name : typeof update.title === "string" ? update.title : "",
+                { rawInput: update.rawInput },
               )
-              const toolSpan = getRunnerTracer().startSpan(
-                "moyai.runner.tool_call",
+              let tool = activeTools.get(callId)
+              if (update.sessionUpdate === "tool_call" && !tool) {
+                if (activeTools.size === MAX_ACTIVE_TOOLS) {
+                  const oldest = activeTools.keys().next().value!
+                  activeTools.get(oldest)?.span.end()
+                  activeTools.delete(oldest)
+                }
+                const terminal = computerName ? undefined : new ToolActivityOutput()
+                const details = computerName ? undefined : normalizeToolActivity(update, undefined, terminal)
+                const name = computerName ?? activityText(
+                  typeof update.name === "string" ? update.name : typeof update.title === "string" ? update.title : "Tool", 256,
+                )
+                const toolSpan = getRunnerTracer().startSpan(
+                  "moyai.runner.tool_call",
+                  {
+                    attributes: {
+                      "moyai.session_id": req.sessionId,
+                      "moyai.run_id": req.runId,
+                      "moyai.tool.call_id": callId,
+                      "moyai.tool.name": name,
+                    },
+                  },
+                  promptContext,
+                )
+                tool = { span: toolSpan, details, terminal, computer: !!computerName }
+                activeTools.set(callId, tool)
+                emit({ type: "tool_call", callId, name, input: {}, details })
+              } else if (tool && update.sessionUpdate === "tool_call_update") {
+                tool.computer ||= !!computerName
+                if (tool.computer) tool.terminal = undefined
+                tool.details = tool.computer ? undefined : normalizeToolActivity(update, tool.details, tool.terminal)
+              }
+              if (update.status !== "completed" && update.status !== "failed") return
+              const isError = update.status === "failed"
+              if (tool) {
+                activeTools.delete(callId)
+                tool.span.setStatus({ code: isError ? SpanStatusCode.ERROR : SpanStatusCode.OK })
+                tool.span.end()
+              }
+              emit({ type: "tool_result", callId, output: "", details: tool?.details, isError })
+            }),
+            permission: AsyncLocalStorage.bind(async (params: RequestPermissionRequest): Promise<RequestPermissionResponse> => {
+              const once = params.options.find(option => option.kind === "allow_once")
+              if (!once || signal.aborted || !streamingPrompt || params.sessionId !== sessionId) {
+                return { outcome: { outcome: "cancelled" } }
+              }
+              const approvalId = randomUUID()
+              const toolName = params.toolCall.title ?? "permission"
+              pending.add(approvalId)
+              const approvalSpan = getRunnerTracer().startSpan(
+                "moyai.runner.approval",
                 {
                   attributes: {
                     "moyai.session_id": req.sessionId,
                     "moyai.run_id": req.runId,
-                    "moyai.tool.call_id": callId,
-                    "moyai.tool.name": name,
+                    "moyai.approval_id": approvalId,
+                    "moyai.tool.name": redactRunnerText(toolName),
                   },
                 },
                 promptContext,
               )
-              tool = { span: toolSpan, details, terminal, computer: !!computerName }
-              activeTools.set(callId, tool)
-              emit({ type: "tool_call", callId, name, input: {}, details })
-            } else if (tool && update.sessionUpdate === "tool_call_update") {
-              tool.computer ||= !!computerName
-              if (tool.computer) tool.terminal = undefined
-              tool.details = tool.computer ? undefined : normalizeToolActivity(update, tool.details, tool.terminal)
-            }
-            if (update.status !== "completed" && update.status !== "failed") return
-            const isError = update.status === "failed"
-            if (tool) {
-              activeTools.delete(callId)
-              tool.span.setStatus({ code: isError ? SpanStatusCode.ERROR : SpanStatusCode.OK })
-              tool.span.end()
-            }
-            emit({ type: "tool_result", callId, output: "", details: tool?.details, isError })
-          })
-          .onRequest(methods.client.session.requestPermission, async ({ params }) => {
-            const once = params.options.find(option => option.kind === "allow_once")
-            if (!once || signal.aborted || !streamingPrompt || params.sessionId !== sessionId) {
-              return { outcome: { outcome: "cancelled" } }
-            }
-            const approvalId = randomUUID()
-            const toolName = params.toolCall.title ?? "permission"
-            pending.add(approvalId)
-            const approvalSpan = getRunnerTracer().startSpan(
-              "moyai.runner.approval",
-              {
-                attributes: {
-                  "moyai.session_id": req.sessionId,
-                  "moyai.run_id": req.runId,
-                  "moyai.approval_id": approvalId,
-                  "moyai.tool.name": redactRunnerText(toolName),
-                },
-              },
-              promptContext,
-            )
-            activeApprovalSpans.set(approvalId, approvalSpan)
-            const decision = new Promise<{ approved: boolean }>(resolve => this.pendingApprovals.set(approvalId, resolve))
-            emit({ type: "approval_request", approvalId, toolName,
-              summary: params.toolCall.kind ?? "Harness requested tool permission", input: params.toolCall })
-            const { approved } = await decision
-            pending.delete(approvalId)
-            if (activeApprovalSpans.delete(approvalId)) {
-              approvalSpan.setAttribute("moyai.approval.approved", approved)
-              approvalSpan.setStatus({ code: SpanStatusCode.OK })
-              approvalSpan.end()
-            }
-            return { outcome: approved && !signal.aborted
-              ? { outcome: "selected", optionId: once.optionId }
-              : { outcome: "cancelled" } }
-          })
-
-        try {
-          await acp.connectWith(stream, async agent => {
-            const onAbort = () => {
-              cancelPermissions()
-              if (sessionId) void agent.notify(methods.agent.session.cancel, { sessionId }).catch(() => {})
-              cancelTimer = setTimeout(() => child.kill("SIGKILL"), 2000)
-            }
-            signal.throwIfAborted()
-            signal.addEventListener("abort", onAbort, { once: true })
-            try {
-              const init = await withRunnerSpan(
-                "moyai.runner.acp.initialize",
-                { "moyai.harness_id": req.harness.id },
-                () => agent.request(methods.agent.initialize, {
-                  protocolVersion: PROTOCOL_VERSION,
-                  clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-                  clientInfo: { name: "moyai-runner", version: "2.0.0" },
-                }),
-              )
-              if (init.protocolVersion != null && init.protocolVersion !== PROTOCOL_VERSION) {
-                throw new Error(`Unsupported ACP version ${init.protocolVersion}`)
+              activeApprovalSpans.set(approvalId, approvalSpan)
+              const decision = new Promise<{ approved: boolean }>(resolve => this.pendingApprovals.set(approvalId, resolve))
+              emit({ type: "approval_request", approvalId, toolName,
+                summary: params.toolCall.kind ?? "Harness requested tool permission", input: params.toolCall })
+              const { approved } = await decision
+              pending.delete(approvalId)
+              if (activeApprovalSpans.delete(approvalId)) {
+                approvalSpan.setAttribute("moyai.approval.approved", approved)
+                approvalSpan.setStatus({ code: SpanStatusCode.OK })
+                approvalSpan.end()
               }
-              const caps = init.agentCapabilities
-              if (req.harness.command === "codex-acp" && caps?.providers && !isOpenAiDirect) {
-                const providerHeaders: Record<string, string> = {
-                  ...(req.gatewayApiKey ? { Authorization: `Bearer ${req.gatewayApiKey}` } : {}),
-                  ...acpTraceHeaders,
-                }
-                await withRunnerSpan(
-                  "moyai.runner.acp.providers_set",
+              return { outcome: approved && !signal.aborted
+                ? { outcome: "selected", optionId: once.optionId }
+                : { outcome: "cancelled" } }
+            }),
+          }))
+
+          const expire = () => void this.dispose(entry)
+          let timedOut: "setup" | "prompt" | undefined
+          const timeout = (phase: "setup" | "prompt", ms: number) => setTimeout(() => {
+            timedOut = phase
+            expire()
+          }, ms)
+          let requestTimer = timeout("setup", entry.capabilities
+            ? Math.min(this.setupTimeoutMs, ACP_HEALTH_TIMEOUT_MS) : this.setupTimeoutMs)
+          const onAbort = () => {
+            cancelPermissions()
+            if (!promptSent || !sessionId) {
+              expire()
+              return
+            }
+            void agent.notify(methods.agent.session.cancel, { sessionId }).catch(expire)
+            cancelTimer = setTimeout(expire, 2000)
+          }
+          signal.addEventListener("abort", onAbort, { once: true })
+          const finished = await withRedactedSecrets([relaySecret], async () => {
+            try {
+              signal.throwIfAborted()
+              entry.relay?.begin(useGatewayRelay ? { url: gatewayBase,
+                headers: { Authorization: `Bearer ${req.gatewayApiKey}` } } : undefined, upstreamMcp, acpTraceHeaders, signal)
+              entry.git?.begin(req.env)
+              if (sessionId && entry.capabilities) {
+                // A JSON-RPC method-not-found response also proves the transport is responsive.
+                await agent.request("moyai/health", {}).catch((error: unknown) => {
+                  if ((error as { code?: number } | null)?.code !== -32601) {
+                    reportCache("health_failed")
+                    throw error
+                  }
+                })
+              } else {
+                const init = await withRunnerSpan(
+                  "moyai.runner.acp.initialize",
                   { "moyai.harness_id": req.harness.id },
-                  () => agent.request(methods.agent.providers.set, {
-                    providerId: "openai", apiType: "openai", baseUrl: stripTrailingSlashes(req.gatewayBaseUrl),
-                    ...(Object.keys(providerHeaders).length > 0 ? { headers: providerHeaders } : {}),
+                  () => agent.request(methods.agent.initialize, {
+                    protocolVersion: PROTOCOL_VERSION,
+                    clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+                    clientInfo: { name: "moyai-runner", version: "2.0.0" },
                   }),
                 )
-              } else {
-                const auth = init.authMethods?.find(m => ["api-key", "openai-api-key", "codex-api-key"].includes(m.id))
-                if (auth && req.gatewayApiKey) {
+                if (init.protocolVersion != null && init.protocolVersion !== PROTOCOL_VERSION) {
+                  throw new Error(`Unsupported ACP version ${init.protocolVersion}`)
+                }
+                const caps = init.agentCapabilities ?? {}
+                if (req.harness.command === "codex-acp" && caps?.providers && !isOpenAiDirect) {
+                  const providerHeaders: Record<string, string> = {
+                    ...(modelApiKey ? { Authorization: `Bearer ${modelApiKey}` } : {}),
+                    ...(turnScoped ? acpTraceHeaders : {}),
+                  }
                   await withRunnerSpan(
-                    "moyai.runner.acp.authenticate",
+                    "moyai.runner.acp.providers_set",
                     { "moyai.harness_id": req.harness.id },
-                    () => agent.request(methods.agent.authenticate, {
-                      methodId: auth.id,
-                      ...(auth.id === "api-key" ? { _meta: { "api-key": { apiKey: req.gatewayApiKey } } } : {}),
+                    () => agent.request(methods.agent.providers.set, {
+                      providerId: "openai", apiType: "openai", baseUrl: stripTrailingSlashes(modelBaseUrl),
+                      ...(Object.keys(providerHeaders).length > 0 ? { headers: providerHeaders } : {}),
                     }),
                   )
-                }
-              }
-              const mcpServers = turnMcpServers(req, caps, acpTraceHeaders)
-              const setup = { cwd: workspaceDir, mcpServers }
-              let options: SessionConfigOption[] | null | undefined
-              if (sessionId) {
-                if (caps?.sessionCapabilities?.resume) {
-                  const resumed = await withRunnerSpan(
-                    "moyai.runner.acp.session_resume",
-                    { "moyai.session_id": req.sessionId, "moyai.native_session_id": sessionId },
-                    () => agent.request(methods.agent.session.resume, { ...setup, sessionId: sessionId! }),
-                  )
-                  options = resumed?.configOptions
-                } else if (caps?.loadSession) {
-                  const loaded = await withRunnerSpan(
-                    "moyai.runner.acp.session_load",
-                    { "moyai.session_id": req.sessionId, "moyai.native_session_id": sessionId },
-                    () => agent.request(methods.agent.session.load, { ...setup, sessionId: sessionId! }),
-                  )
-                  options = loaded?.configOptions
                 } else {
-                  throw new Error("Adapter cannot restore this conversation. Start a new session to continue.")
+                  const auth = init.authMethods?.find(m => ["api-key", "openai-api-key", "codex-api-key"].includes(m.id))
+                  if (auth && modelApiKey) {
+                    await withRunnerSpan(
+                      "moyai.runner.acp.authenticate",
+                      { "moyai.harness_id": req.harness.id },
+                      () => agent.request(methods.agent.authenticate, {
+                        methodId: auth.id,
+                        ...(auth.id === "api-key" ? { _meta: { "api-key": { apiKey: modelApiKey } } } : {}),
+                      }),
+                    )
+                  }
                 }
-              } else {
-                const created = await withRunnerSpan(
-                  "moyai.runner.acp.session_new",
-                  { "moyai.session_id": req.sessionId },
-                  () => agent.request<NewSessionResponse>(methods.agent.session.new, setup),
-                )
-                sessionId = created.sessionId
-                options = created.configOptions
-                emit({ type: "native_session", nativeSessionId: sessionId })
+                const mcpServers = !caps.mcpCapabilities?.http ? [] : entry.relay?.localMcp(upstreamMcp) ?? upstreamMcp
+                const setup = { cwd: workspaceDir, mcpServers }
+                let options: SessionConfigOption[] | null | undefined
+                if (sessionId) {
+                  if (caps?.sessionCapabilities?.resume) {
+                    const resumed = await withRunnerSpan(
+                      "moyai.runner.acp.session_resume",
+                      { "moyai.session_id": req.sessionId, "moyai.native_session_id": sessionId },
+                      () => agent.request(methods.agent.session.resume, { ...setup, sessionId: sessionId! }),
+                    )
+                    options = resumed?.configOptions
+                  } else if (caps?.loadSession) {
+                    const loaded = await withRunnerSpan(
+                      "moyai.runner.acp.session_load",
+                      { "moyai.session_id": req.sessionId, "moyai.native_session_id": sessionId },
+                      () => agent.request(methods.agent.session.load, { ...setup, sessionId: sessionId! }),
+                    )
+                    options = loaded?.configOptions
+                  } else {
+                    throw new Error("Adapter cannot restore this conversation. Start a new session to continue.")
+                  }
+                } else {
+                  const created = await withRunnerSpan(
+                    "moyai.runner.acp.session_new",
+                    { "moyai.session_id": req.sessionId },
+                    () => agent.request<NewSessionResponse>(methods.agent.session.new, setup),
+                  )
+                  sessionId = created.sessionId
+                  options = created.configOptions
+                  nativeSessionId = sessionId
+                  emit({ type: "native_session", nativeSessionId: sessionId })
+                }
+                const model = options?.find(option => option.category === "model")
+                if (model?.type === "select" && model.options.some(option => "value" in option && option.value === req.modelId)) {
+                  if (model.currentValue !== req.modelId) {
+                    await withRunnerSpan(
+                      "moyai.runner.acp.set_model",
+                      { "moyai.model_id": req.modelId },
+                      () => agent.request(methods.agent.session.setConfigOption, {
+                        sessionId: sessionId!, configId: model.id, value: req.modelId,
+                      }),
+                    )
+                  }
+                } else {
+                  // Legacy adapters also receive the model through their per-turn environment.
+                  await withRunnerSpan(
+                    "moyai.runner.acp.set_model",
+                    { "moyai.model_id": req.modelId },
+                    () => agent.request("session/set_model", { sessionId, modelId: req.modelId }).catch(() => {}),
+                  )
+                }
+                entry.capabilities = caps
+                entry.sessionId = sessionId
               }
-              const model = options?.find(option => option.category === "model")
-              if (model?.type === "select" && model.options.some(option => "value" in option && option.value === req.modelId)) {
-                await withRunnerSpan(
-                  "moyai.runner.acp.set_model",
-                  { "moyai.model_id": req.modelId },
-                  () => agent.request(methods.agent.session.setConfigOption, {
-                    sessionId: sessionId!, configId: model.id, value: req.modelId,
-                  }),
-                )
-              } else {
-                // Legacy adapters also receive the model through their per-turn environment.
-                await withRunnerSpan(
-                  "moyai.runner.acp.set_model",
-                  { "moyai.model_id": req.modelId },
-                  () => agent.request("session/set_model", { sessionId, modelId: req.modelId }).catch(() => {}),
-                )
-              }
+              clearTimeout(requestTimer)
+              requestTimer = timeout("prompt", this.promptTimeoutMs)
               signal.throwIfAborted()
-              streamingPrompt = true
+              entry.connection.signal.throwIfAborted()
               const result = await withRunnerSpan(
                 "moyai.runner.acp.prompt",
                 {
@@ -602,46 +841,73 @@ export class AcpBridge {
                 async (span) => {
                   promptSpan = span
                   promptContext = context.active()
+                  entry.relay?.setTraceHeaders(traceHeaders())
+                  signal.throwIfAborted()
+                  promptSent = streamingPrompt = true
                   return agent.request<PromptResponse>(methods.agent.session.prompt, {
                     sessionId: sessionId!,
-                    prompt: [{ type: "text", text: req.skillServer && caps?.mcpCapabilities?.http
+                    prompt: [{ type: "text", text: req.skillServer && entry.capabilities?.mcpCapabilities?.http
                       ? `${req.skillServer.instructions}\n\n${req.prompt}` : req.prompt }],
                   })
                 },
               )
+              reusable = true
+              signal.throwIfAborted()
               if (result.stopReason !== "end_turn") throw new Error(`ACP stopped with ${result.stopReason}`)
               // The remaining ACP usage metadata is opaque to Moyai.
               const thoughtTokens = result.usage?.thoughtTokens
               const usage = typeof thoughtTokens === "number" && Number.isSafeInteger(thoughtTokens) && thoughtTokens > 0
                 ? { thoughtTokens } : undefined
               emit({ type: "complete", text: accumulatedText, usage })
+              return true
+            } catch (error) {
+              signal.throwIfAborted()
+              if (entry.connection.signal.aborted || entry.child.exitCode !== null ||
+                  entry.child.signalCode !== null || entry.child.stdout.readableEnded) {
+                // A prompt may have already executed tools, so only retry setup.
+                if (!promptSent && attempt === 0 && !this.closed) return false
+                if (timedOut) throw new Error(`ACP adapter '${req.harness.command}' timed out during ${timedOut}`)
+                throw new Error(`ACP adapter '${req.harness.command}' is not running`)
+              }
+              throw error
             } finally {
-              signal.removeEventListener("abort", onAbort)
+              let cleaned = false
+              try {
+                const relayClosed = (async () => entry.relay?.end())()
+                try {
+                  entry.git?.end()
+                } finally {
+                  try {
+                    signal.removeEventListener("abort", onAbort)
+                    clearTimeout(requestTimer)
+                    clearTimeout(cancelTimer)
+                    entry.handlers = undefined
+                    cancelPermissions()
+                    for (const { span: toolSpan } of activeTools.values()) {
+                      toolSpan.end()
+                    }
+                    activeTools.clear()
+                    for (const approvalSpan of activeApprovalSpans.values()) {
+                      approvalSpan.setStatus({ code: SpanStatusCode.ERROR, message: "Turn ended while approval pending" })
+                      approvalSpan.end()
+                    }
+                    activeApprovalSpans.clear()
+                  } finally {
+                    await relayClosed
+                  }
+                }
+                cleaned = true
+              } finally {
+                if (!cleaned || !reusable || turnScoped || entry.connection.signal.aborted) {
+                  await this.dispose(entry)
+                } else {
+                  entry.busy = false
+                  entry.idleTimer = setTimeout(expire, this.idleMs).unref()
+                }
+              }
             }
           })
-        } catch (error) {
-          if (child.exitCode !== null || child.signalCode !== null || child.stdout.readableEnded) {
-            throw new Error(`ACP adapter '${req.harness.command}' is not running`)
-          }
-          throw error
-        } finally {
-          for (const { span: toolSpan } of activeTools.values()) {
-            toolSpan.end()
-          }
-          activeTools.clear()
-          for (const [approvalId, approvalSpan] of activeApprovalSpans) {
-            this.pendingApprovals.delete(approvalId)
-            approvalSpan.setStatus({ code: SpanStatusCode.ERROR, message: "Turn ended while approval pending" })
-            approvalSpan.end()
-          }
-          activeApprovalSpans.clear()
-          clearTimeout(cancelTimer)
-          cancelPermissions()
-          child.stdin.end()
-          child.kill("SIGTERM")
-          const force = setTimeout(() => child.kill("SIGKILL"), 1000)
-          await exited
-          clearTimeout(force)
+          if (finished) return
         }
       },
     )
@@ -737,11 +1003,12 @@ export class AcpBridge {
 }
 
 async function isCommandAvailable(cmd: string): Promise<boolean> {
-  if (!ALLOWED_HARNESS_COMMANDS.has(cmd)) return false
+  const command = certifiedHarnessCommand(cmd)
+  if (!command) return false
   const pathDirs = (process.env.PATH ?? "").split(delimiter).filter(Boolean)
   for (const dir of pathDirs) {
     try {
-      await access(join(dir, cmd), constants.X_OK)
+      await access(join(dir, command), constants.X_OK)
       return true
     } catch {
       // continue checking PATH
