@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { ModelPolicySchema } from "./model-policy.js"
 import { SkillSelection } from "./skills.js"
 import { HarnessEntrySchema, PrepareCommands } from "./catalog.js"
 
@@ -82,6 +83,7 @@ export const RunnerTurnRequestSchema = z.object({
   nativeSessionId: z.string().nullable().default(null),
   gatewayBaseUrl: z.string(),
   gatewayApiKey: z.string(),
+  gatewayModelMetadata: z.object({ nonChat: z.array(z.string()), policy: ModelPolicySchema.optional() }).optional(),
   gatewayMcpToken: z.string().optional(),
   gatewayImageToken: z.string().min(1).optional(),
   skills: z.object({ token: z.string().min(1), selected: SkillSelection }).optional(),

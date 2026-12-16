@@ -33,7 +33,9 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
     status: () => ({ provider: "opensandbox", profile: "portable", warmAvailable: 1, boundActive: 0, totalCapacity: 1 }),
     close: async () => {},
   }
-  const sessions = new SessionOrchestrator(config, store, sandboxes, {} as never, new LiteLLMGateway(config))
+  const gateway = new LiteLLMGateway(config)
+  t.mock.method(gateway, "directModelMetadata", async () => undefined)
+  const sessions = new SessionOrchestrator(config, store, sandboxes, {} as never, gateway)
   const session = await sessions.createSession({ userId: "warm-turn-trace-test" })
   t.after(async () => { await store.deleteSession(session.id); await store.close() })
   let atSubmit: string[] = []
