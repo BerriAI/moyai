@@ -748,7 +748,10 @@ test("user-authored Slack broadcast and file-share replies continue the thread, 
 
 test("a different Slack replica acknowledges a plain reply while waiting for the starting mention", async t => {
   const statuses: Array<{ threadTs: string; status: string }> = []
-  const { store, send, link, starts, delivered, signIn, workspace, makeWorkspace } = await setup(undefined, undefined,
+  let resumeFollowUp!: () => void
+  const pausedFollowUp = new Promise<void>(resolve => { resumeFollowUp = resolve })
+  const { store, send, link, starts, delivered, signIn, workspace, makeWorkspace } = await setup(undefined,
+    async prompt => { if (prompt === "continue") await pausedFollowUp },
     async (_token, _channel, threadTs, status) => { statuses.push({ threadTs, status }) },
   )
   const replica = makeWorkspace()
@@ -787,14 +790,20 @@ test("a different Slack replica acknowledges a plain reply while waiting for the
       { threadTs: root, status: "is getting ready…" },
     ])
     resumeStart()
-    await Promise.all([mention, followUp])
+    await mention
+    assert.ok(!statuses.some(({ status }) => status === ""))
+    assert.deepEqual(statuses.at(-1), { threadTs: root, status: "is getting ready…" })
+    resumeFollowUp()
+    await followUp
 
     assert.deepEqual(starts.map(turn => turn.prompt), ["start", "continue"])
     assert.equal(starts[0].sessionId, starts[1].sessionId)
     assert.deepEqual(delivered.slice(-2).map(({ target }) => target.threadTs), [root, root])
-    assert.equal(statuses.filter(({ status }) => status === "").length, 2)
+    assert.equal(statuses.filter(({ status }) => status === "").length, 1)
+    assert.deepEqual(statuses.at(-1), { threadTs: root, status: "" })
   } finally {
     resumeStart()
+    resumeFollowUp()
     await Promise.all([workspace.close(), replica.close()])
   }
 })

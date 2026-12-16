@@ -14,6 +14,7 @@ const oauthStateTtlMs = 10 * 60_000
 const refreshBufferMs = 5 * 60_000
 const profileLinkTtlMs = 5 * 60_000
 const statusRefreshMs = 60_000
+const statusLeaseMs = 2 * statusRefreshMs
 const progressText: Record<WorkspaceProgress, string> = {
   queued: "is getting ready…",
   starting: "is opening the workspace…",
@@ -183,16 +184,24 @@ async function setSlackThreadStatus(botToken: string, channel: string, threadTs:
   await client.assistant.threads.setStatus({ channel_id: channel, thread_ts: threadTs, status })
 }
 
-function threadProgress(write: (status: string) => Promise<void>) {
+type ThreadStatuses = Record<string, { status: string; expiresAt: number }>
+
+function activeStatuses(statuses: ThreadStatuses | null) {
+  const now = Date.now()
+  return Object.fromEntries(Object.entries(statuses ?? {}).filter(([, entry]) => entry.expiresAt > now))
+}
+
+function threadProgress(write: (status: string, replied: boolean) => Promise<void>) {
   let status: string | undefined
   let closed = false
+  let replied = false
   let pending: Promise<void> | undefined
   let refresh: NodeJS.Timeout | undefined
   const publish = () => {
     if (status === undefined || pending) return
     const send = async (value: string) => {
       for (;;) {
-        await write(value).catch(() => {})
+        await write(value, replied).catch(() => {})
         if (status === undefined || status === value) return
         value = status
       }
@@ -207,11 +216,12 @@ function threadProgress(write: (status: string) => Promise<void>) {
       refresh ??= setInterval(publish, statusRefreshMs).unref()
       publish()
     },
-    finish(replied: boolean) {
+    finish(didReply: boolean) {
       closed = true
+      replied = didReply
       clearInterval(refresh)
       if (status === undefined) return
-      status = replied ? "" : undefined
+      status = ""
       publish()
       return pending
     },
@@ -432,6 +442,32 @@ export class SlackWorkspace {
     return true
   }
 
+  private async updateThreadStatus(
+    installation: string, channel: string, threadTs: string, messageTs: string, status: string, replied: boolean,
+  ) {
+    const key = `slack:thread-status:${installation}:${channel}:${threadTs}`
+    await this.store.updateGatewayGrant(key, async raw => {
+      const entries = activeStatuses(this.box.open<ThreadStatuses>(key, raw))
+      if (status) entries[messageTs] = { status, expiresAt: Date.now() + statusLeaseMs }
+      else delete entries[messageTs]
+      return Object.keys(entries).length ? this.box.seal(key, entries) : null
+    })
+    if (!status && !replied) return
+    const token = await this.activeBotToken(installation)
+    if (!token) return
+    const readStatus = async () => {
+      const entries = activeStatuses(this.box.open<ThreadStatuses>(key, await this.store.getGatewayGrant(key)))
+      return Object.values(entries)[0]?.status ?? ""
+    }
+    let next = await readStatus()
+    for (;;) {
+      await this.setStatus(token, channel, threadTs, next)
+      const current = await readStatus()
+      if (current === next) return
+      next = current
+    }
+  }
+
   private profileLinkSignature(payload: string) {
     return createHmac("sha256", this.sessionSecret).update(`slack-profile-link:${payload}`).digest("base64url")
   }
@@ -490,11 +526,10 @@ export class SlackWorkspace {
     const conversationId = threadTs ? `${channel}:${threadTs}` : channel
     const text = stripBotMention(rawText, settings.botUserId)
     let ownsProgress: boolean | undefined
-    const activity = threadTs && (isMention || isChannelReply) ? threadProgress(async status => {
+    const activity = threadTs && (isMention || isChannelReply) ? threadProgress(async (status, replied) => {
       ownsProgress ??= await this.store.recordWebhookDelivery(`slack:status:${settings.installation}:${channel}:${ts}`, "slack")
       if (!ownsProgress) return
-      const token = await this.activeBotToken(settings.installation)
-      if (token) await this.setStatus(token, channel, threadTs, status)
+      await this.updateThreadStatus(settings.installation, channel, threadTs, ts, status, replied)
     }) : undefined
     const target: PendingReply = {
       runId: "",
