@@ -50,6 +50,14 @@ For single-process development, `MOYAI_TEMPORAL_ENABLED=false npm run dev` runs 
 
 In a Codex or Claude Code chat, use **Computer** to watch the sandbox desktop, take control, and return it to the agent. [Try a handoff or test the runner image](docs/computer.md).
 
+### Skills and connectors
+
+Sign in with a linked LiteLLM account. Open **Skills** in the sidebar to preview a skill from LiteLLM Skills Hub, then select **Use in chat**. You can also type `/` to pick a skill or `@` to mention a connector. Check that its name appears in blue before sending.
+
+In a regular chat, Claude Code and Codex can search for a relevant skill even if you don’t name it. A selected skill applies to that message. If a skill is missing, check access for the current LiteLLM team and confirm that the skill has a downloadable `SKILL.md`.
+
+OpenSandbox sets `MOYAI_PUBLIC_URL` on new runners automatically. For a static runner, set it to the same HTTPS address as the Moyai server and restart the runner. It must be able to reach Moyai at that address.
+
 ### Bot chats and automations
 
 Open **Bots → Chat** to resume your private conversation with a bot. Moyai keeps one chat per user and bot. The ACP harness owns the conversation and resumes its native session. Bot instructions apply on each turn.

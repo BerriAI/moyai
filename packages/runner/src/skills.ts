@@ -18,12 +18,10 @@ class TurnSkills {
   private readonly directories = new Set<string>()
   private readonly loaded = new Map<string, Promise<string>>()
 
-  constructor(private readonly base: string, private readonly credential: string, readonly signal: AbortSignal) {}
+  constructor(private readonly endpoint: string, private readonly credential: string, readonly signal: AbortSignal) {}
 
   private async request(body: object) {
-    const url = assertHttpUrl(this.base)
-    if (!url.pathname.endsWith("/api/internal/gateway/v1")) throw new Error("Skills require a gateway login.")
-    return fetch(`${url.origin}${url.pathname}/skills`, {
+    return fetch(this.endpoint, {
       method: "POST", body: JSON.stringify(body), redirect: "error",
       headers: { authorization: `Bearer ${this.credential}`, "content-type": "application/json" },
       signal: AbortSignal.any([this.done.signal, this.signal, AbortSignal.timeout(45_000)]),
@@ -103,7 +101,21 @@ function skillsMcp(turn: TurnSkills) {
   return server
 }
 
-export function registerSkills(app: FastifyInstance) {
+// Only the deployment can choose the relay. An incoming turn may opt into
+// this endpoint, but cannot redirect the runner or its credential elsewhere.
+function configuredRelay(publicUrl?: string) {
+  if (!publicUrl) return
+  try {
+    const url = assertHttpUrl(publicUrl)
+    if (url.search || url.hash) return
+    return url.href.replace(/\/+$/, "") + "/api/internal/gateway/v1"
+  } catch {
+    return undefined
+  }
+}
+
+export function registerSkills(app: FastifyInstance, publicUrl = process.env.MOYAI_PUBLIC_URL) {
+  const relay = configuredRelay(publicUrl)
   let current: TurnSkills | undefined
   app.post("/skills/mcp", async (request, reply) => {
     if (!current || current.signal.aborted || request.headers.authorization !== `Bearer ${current.token}`) {
@@ -120,7 +132,11 @@ export function registerSkills(app: FastifyInstance) {
   return {
     async begin(req: RunnerTurnRequest, signal: AbortSignal) {
       if (!req.skills) return
-      const turn = new TurnSkills(req.gatewayBaseUrl, req.skills.token, signal)
+      if (!relay || relay !== req.gatewayBaseUrl) {
+        if (req.skills.selected.length) throw new Error("This runner needs the same MOYAI_PUBLIC_URL as the server to use skills.")
+        return
+      }
+      const turn = new TurnSkills(relay + "/skills", req.skills.token, signal)
       current = turn
       const selected = []
       for (const skill of req.skills.selected) {

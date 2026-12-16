@@ -15,8 +15,6 @@ const archive = Buffer.from(zipSync({ "SKILL.md": strToU8("Use notes.txt"), "not
 
 it("offers lazy discovery, isolates credentials and cleans up selected files at turn end", async t => {
   const app = Fastify()
-  const skills = registerSkills(app)
-  t.after(async () => { await skills.end(); await app.close() })
   const calls: unknown[] = []
   let offline = false
   app.post("/api/internal/gateway/v1/skills", async (request, reply) => {
@@ -29,6 +27,11 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
     return reply.type("application/zip").send(archive)
   })
   const root = await app.listen({ port: 0, host: "localhost" })
+  t.after(() => app.close())
+  const runner = Fastify()
+  const skills = registerSkills(runner, root + "/")
+  t.after(async () => { await skills.end(); await runner.close() })
+  await runner.listen({ port: 0, host: "localhost" })
   const request = RunnerTurnRequestSchema.parse({
     sessionId: "example", runId: "first", writerEpoch: 1, prompt: "Prepare a handoff",
     harness: DEFAULT_HARNESSES[0], modelId: "test", gatewayApiKey: "example-model",
@@ -38,6 +41,9 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
   const controller = new AbortController()
   assert.equal(await skills.begin(request, controller.signal), undefined)
   const authorized = { ...request, skills: { token: "example-skills", selected: [] } }
+  const wrongServer = { ...authorized, gatewayBaseUrl: "https://other.example/api/internal/gateway/v1" }
+  assert.equal(await skills.begin(wrongServer, controller.signal), undefined)
+  await assert.rejects(skills.begin({ ...wrongServer, skills: { ...authorized.skills, selected: [ref] } }, controller.signal), /MOYAI_PUBLIC_URL/)
   const first = await skills.begin(authorized, controller.signal)
   const local = first!.skillServer!
   assert.equal(first?.prompt, request.prompt)
@@ -65,7 +71,7 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
   assert.equal(calls.length, 3)
   const directory = /Directory: (.+)/.exec((loaded.content as { text: string }[])[0].text)![1]
   assert.equal(await readFile(join(directory, "notes.txt"), "utf8"), "Test notes")
-  const probe = () => app.inject({ method: "POST", url: "/skills/mcp", headers, payload: {} })
+  const probe = () => runner.inject({ method: "POST", url: "/skills/mcp", headers, payload: {} })
   controller.abort()
   assert.equal((await probe()).statusCode, 403)
   await skills.end()
