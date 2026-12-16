@@ -98,7 +98,10 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const countBound = async () => store instanceof PostgresStore
     ? store.countBoundSandboxes()
     : (await store.listSessions()).filter(session => session.sandboxId).length
-  const sandboxes = deps.sandboxes ?? createSandboxProvider(config, countBound)
+  const warmSlots = config.openSandboxDomain && store instanceof PostgresStore
+    ? store.warmSlots(config.internalUrl)
+    : undefined
+  const sandboxes = deps.sandboxes ?? createSandboxProvider(config, countBound, warmSlots)
   const gateway = new LiteLLMGateway(config, gatewayLogin)
   const github = deps.github ?? new GitHubAccess(config, fetch, Date.now, store)
   const orchestrator = new SessionOrchestrator(config, store, sandboxes, storage, gateway, github)
@@ -109,6 +112,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     abandonedTimer = setInterval(() => void store.recoverAbandonedRuns().catch(() => {}), 60_000)
     abandonedTimer.unref()
   }
+  sandboxes.warmup?.(orchestrator.getBlueprint())
   const stopWorker = config.temporalEnabled && store instanceof PostgresStore
     ? await (await import("./runtime/temporal.js")).startSessionWorker(config, store, orchestrator, scheduler)
     : undefined

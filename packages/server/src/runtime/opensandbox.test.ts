@@ -1,9 +1,11 @@
-import { describe, it, mock } from "node:test"
+import { describe, it } from "node:test"
 import assert from "node:assert/strict"
-import { Sandbox, SandboxPool, PooledSandboxCreateReason } from "@alibaba-group/opensandbox"
+import { setTimeout as delay } from "node:timers/promises"
+import { Sandbox, SandboxManager } from "@alibaba-group/opensandbox"
 import { DEFAULT_BLUEPRINTS } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { OpenSandboxProvider } from "./opensandbox.js"
+import { LocalWarmSlots } from "./warm-slots.js"
 
 describe("OpenSandbox ready timeout configuration", () => {
   it("defaults openSandboxReadyTimeoutSeconds to 180 and validates overrides", () => {
@@ -15,8 +17,7 @@ describe("OpenSandbox ready timeout configuration", () => {
     assert.throws(() => loadConfig({ MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: "abc" }))
   })
 
-  it("propagates openSandboxReadyTimeoutSeconds to ConnectionConfig, SandboxPool, and Sandbox.create", async (t) => {
-    let capturedPoolOptions: Parameters<typeof SandboxPool.create>[0] | undefined
+  it("propagates openSandboxReadyTimeoutSeconds to ConnectionConfig and Sandbox.create", async (t) => {
     let capturedCreateOptions: Parameters<typeof Sandbox.create>[0] | undefined
 
     const fakeSandbox = {
@@ -30,29 +31,6 @@ describe("OpenSandbox ready timeout configuration", () => {
       capturedCreateOptions = opts
       return fakeSandbox
     })
-    t.mock.method(SandboxPool, "create", (opts: Parameters<typeof SandboxPool.create>[0]) => {
-      capturedPoolOptions = opts
-      return {
-        start: async () => {},
-        acquire: async () => {
-          await opts.sandboxCreator?.({
-            poolName: opts.poolName,
-            ownerId: opts.ownerId ?? "test",
-            idleTimeoutSeconds: opts.idleTimeoutSeconds ?? 900,
-            reason: PooledSandboxCreateReason.DIRECT_CREATE,
-            readyTimeoutSeconds: opts.acquireReadyTimeoutSeconds ?? 30,
-            healthCheckPollingIntervalMillis: 200,
-            skipHealthCheck: true,
-            connectionConfig: opts.connectionConfig as never,
-            createConnectionConfig: opts.connectionConfig as never,
-            creationSpec: opts.creationSpec!,
-          })
-          return fakeSandbox
-        },
-        snapshot: async () => ({ idleCount: 0 }),
-        shutdown: async () => {},
-      } as unknown as SandboxPool
-    })
     t.mock.method(globalThis, "fetch", async () => new Response("ok", { status: 200 }))
 
     const config = loadConfig({
@@ -65,16 +43,83 @@ describe("OpenSandbox ready timeout configuration", () => {
     await provider.allocate("sess-1", DEFAULT_BLUEPRINTS[0])
     await provider.close()
 
-    assert.equal(capturedPoolOptions?.acquireReadyTimeoutSeconds, 210)
-    assert.equal(capturedPoolOptions?.warmupReadyTimeoutSeconds, 210)
     assert.equal(
-      (capturedPoolOptions?.connectionConfig as { requestTimeoutSeconds?: number } | undefined)?.requestTimeoutSeconds,
+      capturedCreateOptions?.connectionConfig?.requestTimeoutSeconds,
       210,
     )
     assert.equal(capturedCreateOptions?.readyTimeoutSeconds, 210)
     assert.equal(capturedCreateOptions?.env?.MOYAI_INTERNAL_URL, config.internalUrl)
     assert.equal(capturedCreateOptions?.env?.MOYAI_PUBLIC_URL, config.publicUrl)
 
-    mock.restoreAll()
+  })
+})
+
+describe("OpenSandbox warm capacity", () => {
+  it("defaults to two, permits disabling, and rejects unbounded capacity", () => {
+    assert.equal(loadConfig({}).openSandboxWarmPoolSize, 2)
+    assert.equal(loadConfig({ MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "0" }).openSandboxWarmPoolSize, 0)
+    assert.throws(() => loadConfig({ MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "11" }))
+  })
+
+  it("refills after taking an idle sandbox and releases only idle sandboxes on close", async t => {
+    const config = loadConfig({ OPENSANDBOX_DOMAIN: "opensandbox.example.internal", MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "1" })
+    const slots = new LocalWarmSlots()
+    const provider = new OpenSandboxProvider(config, undefined, slots)
+    t.after(() => provider.close())
+    const blueprint = DEFAULT_BLUEPRINTS[0]
+    const sandbox = (id: string) => ({
+      id, close: async () => {},
+      getEndpoint: async () => ({ endpoint: "http://runner.test" }),
+    }) as unknown as Sandbox
+    let created = 0
+    t.mock.method(Sandbox, "create", async () => sandbox(`sandbox-${++created}`))
+    t.mock.method(Sandbox, "connect", async ({ sandboxId }: { sandboxId: string }) => sandbox(sandboxId))
+    const renew = t.mock.method(SandboxManager.prototype, "renewSandbox", async () => {})
+    const kill = t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
+    t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 200 }))
+
+    async function ready() {
+      const end = Date.now() + 500
+      while ((await provider.status()).warmAvailable < 1 && Date.now() < end) await delay(5)
+      assert.equal((await provider.status()).warmAvailable, 1)
+    }
+    provider.warmup(blueprint)
+    await ready()
+    const first = await provider.allocate("session-first", blueprint)
+    assert.equal(first.fromWarmPool, true)
+    assert.equal(first.sandboxId, "sandbox-1")
+    assert.equal(renew.mock.callCount(), 1)
+    await ready()
+
+    const other = await provider.allocate("session-other", DEFAULT_BLUEPRINTS[1])
+    assert.equal(other.fromWarmPool, false)
+    assert.equal(other.sandboxId, "sandbox-3")
+    await provider.close()
+    assert.deepEqual(kill.mock.calls.map(call => call.arguments[0]), ["sandbox-2"])
+  })
+
+  it("backs off failed refills and recovers without an allocation request", async t => {
+    t.mock.timers.enable({ apis: ["Date", "setInterval"] })
+    const config = loadConfig({ OPENSANDBOX_DOMAIN: "opensandbox.example.internal", MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "1" })
+    const slots = new LocalWarmSlots()
+    const provider = new OpenSandboxProvider(config, undefined, slots)
+    t.after(() => provider.close())
+    const reserve = t.mock.method(slots, "reserve", async () => {
+      if (reserve.mock.callCount() <= 2) throw new Error("store unavailable")
+      return undefined
+    })
+    const flush = () => new Promise(resolve => setImmediate(resolve))
+    provider.warmup(DEFAULT_BLUEPRINTS[0])
+    await flush()
+    assert.equal(reserve.mock.callCount(), 1)
+    t.mock.timers.tick(1000)
+    await flush()
+    assert.equal(reserve.mock.callCount(), 2)
+    t.mock.timers.tick(1000)
+    await flush()
+    assert.equal(reserve.mock.callCount(), 2)
+    t.mock.timers.tick(1000)
+    await flush()
+    assert.equal(reserve.mock.callCount(), 3)
   })
 })
