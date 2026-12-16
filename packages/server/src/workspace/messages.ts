@@ -56,6 +56,8 @@ export class SecretBox {
   }
 }
 
+export type WorkspaceProgress = "queued" | "starting" | "running" | "tool"
+
 // Normalized workspace message context passed to Moyai.
 export interface WorkspaceContext {
   sender: { id: string }
@@ -63,8 +65,7 @@ export interface WorkspaceContext {
   conversation: { id: string }
   signal: AbortSignal
   followUpOnly?: boolean
-  reportProgress?: boolean
-  acknowledge?(): Promise<void>
+  progress?(phase: WorkspaceProgress): void
   isCurrentInstallation?(): Promise<boolean>
   offerProfileLink?(): Promise<void>
   reply(text: string): Promise<unknown>
@@ -224,13 +225,13 @@ export class WorkspaceMessages {
     })
   }
 
-  private async waitForThreadStart(key: string, signal: AbortSignal, acknowledge?: () => Promise<void>) {
+  private async waitForThreadStart(key: string, signal: AbortSignal, progress?: WorkspaceContext["progress"]) {
     const deadline = Date.now() + threadStartLeaseMs
     while (!signal.aborted && Date.now() < deadline) {
       const starts = this.box.open<Record<string, number>>(key, await this.store.getGatewayGrant(key))
       if (!starts || Object.values(starts).every(expires => expires <= Date.now())) return
-      await acknowledge?.()
-      acknowledge = undefined
+      progress?.("queued")
+      progress = undefined
       await delay(100, undefined, { signal }).catch(() => {})
     }
   }
@@ -418,14 +419,14 @@ export class WorkspaceMessages {
         if (!prompt || typeof timestamp !== "string") return
         waiter = randomBytes(16).toString("hex")
         await this.updateFollowUp(queueKey, waiter, { timestamp })
-        await this.waitForThreadStart(threadStartKey, signal, context.acknowledge)
+        await this.waitForThreadStart(threadStartKey, signal, context.progress)
         if (signal.aborted || await context.isCurrentInstallation?.() === false) return
       } else if (!direct && prompt) {
         // Publish before reading the sender link so a reply on another replica can wait for admission.
         claim = randomBytes(16).toString("hex")
         await this.updateThreadStarts(threadStartKey, claim, true)
       }
-      if (!context.followUpOnly) await context.acknowledge?.()
+      if (!context.followUpOnly) context.progress?.("queued")
       const link = this.box.open<SenderLink>(key, await this.store.getGatewayGrant(key))
       if (!link?.account || (this.login && !link.account.revision)) {
         if (context.followUpOnly || !await dedupe()) return
@@ -445,7 +446,8 @@ export class WorkspaceMessages {
       }
       if (await this.hasSeen(installation, message.id)) return
       if (existing && this.login && (await this.login.account(userId, revision)).user.teamId !== existing.teamId) return
-      if (context.followUpOnly) await context.acknowledge?.()
+      if (context.followUpOnly) context.progress?.("queued")
+      if (!existing) context.progress?.("starting")
       let session = existing ?? await this.sessions.createSession({
         userId, teamId: teamId ?? undefined, title: `${this.channel.name} · ${prompt.slice(0, 48)}`, harnessId: preferredHarness(this.defaultModel),
         conversation: {
@@ -499,16 +501,10 @@ export class WorkspaceMessages {
         channel, threadTs, senderId: sender.id, userId, revision, createdAt: Date.now(),
       }).then(() => true, () => false)
       this.watching.add(run.id)
-      const progress = context.reportProgress ? setTimeout(() => {
-        void this.canDeliver(installation, sender.id, userId, revision).then(allowed => {
-          if (allowed && this.watching.has(run.id) && !signal.aborted) return context.reply("Working on it in Moyai.")
-        }).catch(() => {})
-      }, 3000).unref() : undefined
       let answer: string | undefined
       try {
         answer = await this.waitForReply(installation, context, session.id, run.id, session.latestEventSeq)
       } finally {
-        clearTimeout(progress)
         this.watching.delete(run.id)
       }
       if (signal.aborted) return
@@ -545,7 +541,7 @@ export class WorkspaceMessages {
 
   private async waitForReply(
     installation: string,
-    context: Pick<WorkspaceContext, "signal" | "reply">,
+    context: Pick<WorkspaceContext, "signal" | "reply" | "progress">,
     sessionId: string,
     runId: string,
     cursor: number,
@@ -560,6 +556,9 @@ export class WorkspaceMessages {
     const abort = () => finish(context.signal.aborted ? undefined : "This task is taking longer than expected. Check its progress in Moyai.")
     const receive = (event: SessionEvent) => {
       if (event.runId !== runId || signal.aborted) return
+      if (event.kind === "tool_call") context.progress?.("tool")
+      if (event.kind === "sandbox_allocated" || event.kind === "sandbox_resumed" ||
+        event.kind === "tool_result" || event.kind === "assistant_delta") context.progress?.("running")
       if (event.kind === "assistant_message") finish(String(event.payload.text || "Task completed."))
       if (event.kind === "error") finish("The task failed. Open the session in Moyai for details.")
       if (event.kind === "status" && event.payload.status === "interrupted") finish("The task was interrupted in Moyai.")

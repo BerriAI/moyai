@@ -6,13 +6,20 @@ import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { GatewayLogin } from "../gateway/login.js"
-import { assertWorkspaceEncryptionSecret, invalidProfileLink, SecretBox, WorkspaceError, WorkspaceMessages, type PendingReply, type WorkspaceContext, type WorkspaceSessions } from "../workspace/messages.js"
+import { assertWorkspaceEncryptionSecret, invalidProfileLink, SecretBox, WorkspaceError, WorkspaceMessages, type PendingReply, type WorkspaceContext, type WorkspaceProgress, type WorkspaceSessions } from "../workspace/messages.js"
 
 const settingsKey = "slack:workspace"
 const oauthStateKey = "slack:oauth-state"
 const oauthStateTtlMs = 10 * 60_000
 const refreshBufferMs = 5 * 60_000
 const profileLinkTtlMs = 5 * 60_000
+const statusRefreshMs = 60_000
+const progressText: Record<WorkspaceProgress, string> = {
+  queued: "is getting ready…",
+  starting: "is opening the workspace…",
+  running: "is working…",
+  tool: "is using tools…",
+}
 
 export interface SlackAppCredentials {
   clientId: string
@@ -171,9 +178,44 @@ function stripBotMention(text: string, botUserId: string): string {
   return text.replaceAll(`<@${botUserId}>`, "").trim()
 }
 
-async function reactToSlackMessage(botToken: string, action: "add" | "remove", channel: string, timestamp: string) {
+async function setSlackThreadStatus(botToken: string, channel: string, threadTs: string, status: string) {
   const client = new WebClient(botToken, { ...slackClientOptions, timeout: 3_000 })
-  await client.reactions[action]({ channel, timestamp, name: "eyes" })
+  await client.assistant.threads.setStatus({ channel_id: channel, thread_ts: threadTs, status })
+}
+
+function threadProgress(write: (status: string) => Promise<void>) {
+  let status: string | undefined
+  let closed = false
+  let pending: Promise<void> | undefined
+  let refresh: NodeJS.Timeout | undefined
+  const publish = () => {
+    if (status === undefined || pending) return
+    const send = async (value: string) => {
+      for (;;) {
+        await write(value).catch(() => {})
+        if (status === undefined || status === value) return
+        value = status
+      }
+    }
+    pending = send(status).finally(() => { pending = undefined })
+  }
+  return {
+    update(phase: WorkspaceProgress) {
+      const next = progressText[phase]
+      if (status === next || closed) return
+      status = next
+      refresh ??= setInterval(publish, statusRefreshMs).unref()
+      publish()
+    },
+    finish(replied: boolean) {
+      closed = true
+      clearInterval(refresh)
+      if (status === undefined) return
+      status = replied ? "" : undefined
+      publish()
+      return pending
+    },
+  }
 }
 
 export class SlackWorkspace {
@@ -198,7 +240,7 @@ export class SlackWorkspace {
     private readonly refreshToken = refreshOAuthToken,
     private readonly deliver = deliverSlackReply,
     private readonly deliverEphemeral = deliverEphemeralReply,
-    private readonly react = reactToSlackMessage,
+    private readonly setStatus = setSlackThreadStatus,
   ) {
     this.sessionSecret = config.sessionSecret
     this.providedApp = config.slackApp
@@ -385,8 +427,9 @@ export class SlackWorkspace {
 
   private async postMessage(expectedInstallation: string, target: PendingReply, text: string) {
     const botToken = await this.activeBotToken(expectedInstallation)
-    if (!botToken) return
+    if (!botToken) return false
     await this.deliver(botToken, target, text)
+    return true
   }
 
   private profileLinkSignature(payload: string) {
@@ -397,13 +440,14 @@ export class SlackWorkspace {
     const botToken = await this.activeBotToken(installation)
     if (!botToken) throw new WorkspaceError("Slack is not connected.")
     const pending = await this.messages.issueProfileLink(installation, target.senderId, Date.now() + profileLinkTtlMs)
-    if (!pending) return
+    if (!pending) return false
     const data: SlackProfileLink = { ...pending, installation, workspaceId, slackUserId: target.senderId }
     const payload = Buffer.from(JSON.stringify(data)).toString("base64url")
     const url = new URL(`${this.publicUrl}/`)
     url.hash = `slack_profile_link=${payload}.${this.profileLinkSignature(payload)}`
     await this.deliverEphemeral(botToken, target,
       `[Link your Slack profile to Moyai](<${url}>). Sign in if prompted, confirm the link, then mention me again. This link expires shortly.`)
+    return true
   }
 
   async confirmProfileLink(token: string, user?: Pick<AuthUser, "id" | "teamId">) {
@@ -445,20 +489,13 @@ export class SlackWorkspace {
     const threadTs = eventThreadTs ?? (!direct ? ts : undefined)
     const conversationId = threadTs ? `${channel}:${threadTs}` : channel
     const text = stripBotMention(rawText, settings.botUserId)
-    let attemptedAck = false
-    let acknowledged = false
-    const acknowledge = async () => {
-      if (attemptedAck || this.abort.signal.aborted) return
-      attemptedAck = true
-      try {
-        const token = await this.activeBotToken(settings.installation)
-        if (!token || !await this.store.recordWebhookDelivery(`slack:ack:${settings.installation}:${channel}:${ts}`, "slack")) return
-        await this.react(token, "add", channel, ts)
-        acknowledged = true
-      } catch {
-        // Reactions are best effort, including for apps not yet reinstalled with reactions:write.
-      }
-    }
+    let ownsProgress: boolean | undefined
+    const activity = threadTs && (isMention || isChannelReply) ? threadProgress(async status => {
+      ownsProgress ??= await this.store.recordWebhookDelivery(`slack:status:${settings.installation}:${channel}:${ts}`, "slack")
+      if (!ownsProgress) return
+      const token = await this.activeBotToken(settings.installation)
+      if (token) await this.setStatus(token, channel, threadTs, status)
+    }) : undefined
     const target: PendingReply = {
       runId: "",
       sessionId: "",
@@ -468,6 +505,10 @@ export class SlackWorkspace {
       senderId: userId,
       userId: "",
       createdAt: Date.now(),
+    }
+    let replied = false
+    const reply = async (text: string) => {
+      if (await this.postMessage(settings.installation, target, text)) replied = true
     }
     const context: WorkspaceContext = {
       message: {
@@ -485,30 +526,27 @@ export class SlackWorkspace {
       conversation: { id: conversationId },
       signal: this.abort.signal,
       followUpOnly: isChannelReply,
-      reportProgress: !direct,
-      acknowledge: isMention || isChannelReply ? acknowledge : undefined,
+      progress: activity?.update,
       isCurrentInstallation: async () => {
         const current = await this.current()
         return Boolean(current?.botToken && current.installation === settings.installation)
       },
       offerProfileLink: isMention && !direct
-        ? () => this.offerProfileLink(settings.installation, settings.workspaceId!, {
-          ...target, threadTs: eventThreadTs !== ts ? eventThreadTs : undefined,
-        })
+        ? async () => {
+          if (await this.offerProfileLink(settings.installation, settings.workspaceId!, {
+            ...target, threadTs: eventThreadTs !== ts ? eventThreadTs : undefined,
+          })) replied = true
+        }
         : undefined,
-      reply: replyText => this.postMessage(settings.installation, target, replyText),
+      reply,
     }
     try {
       const response = await this.messages.handle(settings.installation, context, direct)
       if (response) {
-        await this.postMessage(settings.installation, target, response)
+        await reply(response)
       }
     } finally {
-      if (acknowledged) {
-        await this.activeBotToken(settings.installation).then(token =>
-          token ? this.react(token, "remove", channel, ts) : undefined,
-        ).catch(() => {})
-      }
+      await activity?.finish(replied)
     }
   }
 
@@ -517,7 +555,7 @@ export class SlackWorkspace {
     if (!settings?.botToken || this.abort.signal.aborted) return
     await this.messages.resumePending(
       settings.installation,
-      (target, text) => this.postMessage(settings.installation, target, text),
+      async (target, text) => { await this.postMessage(settings.installation, target, text) },
       this.abort.signal,
     )
   }
