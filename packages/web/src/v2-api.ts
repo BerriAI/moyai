@@ -13,6 +13,7 @@ import type {
   Run,
   Session,
   SessionEvent,
+  SlackProfileLinkPreview,
   SlackStatus,
   AuthOptions,
   MoyaiUser,
@@ -187,7 +188,7 @@ export const api = {
   linkSlack: (code: string, allowTools: boolean) =>
     req("/api/integrations/slack/link", { method: "POST", body: JSON.stringify({ code, allowTools }) }),
   previewSlackProfileLink: (token: string) =>
-    req<{ slackUserId: string; workspace: string }>("/api/integrations/slack/profile-link/preview", { method: "POST", body: JSON.stringify({ token }) }),
+    req<SlackProfileLinkPreview>("/api/integrations/slack/profile-link/preview", { method: "POST", body: JSON.stringify({ token }) }),
   confirmSlackProfileLink: (token: string) =>
     req("/api/integrations/slack/profile-link", { method: "POST", body: JSON.stringify({ token }) }),
   listGatewayMcps: (signal?: AbortSignal) => req<{ mcps: GatewayMcpServer[]; gatewayBaseUrl: string }>("/api/integrations/mcps", { signal }),
