@@ -786,23 +786,23 @@ export class AcpBridge {
     const preparation = new AbortController()
     const onAbort = () => preparation.abort(signal.reason)
     signal.addEventListener("abort", onAbort, { once: true })
-    try {
-      const preparations = candidates
-        .filter((_, index) => available[index])
-        .slice(0, this.maxProcesses)
-        .map(harness => ({
-          id: harness.id,
-          ready: this.prepare(harness, PREWARM_MODELS.get(harness.id)!, cwd, resolve(workspaceDir), computer, preparation.signal, relayBase, waitFor !== undefined)
-            .catch(() => false),
-        }))
-      if (waitFor) {
-        const preferred = await Promise.all(preparations.filter(({ id }) => waitFor.includes(id)).map(({ ready }) => ready))
-        if (preferred.some(Boolean)) return true
-      }
-      return (await Promise.all(preparations.map(({ ready }) => ready))).some(Boolean)
-    } finally {
-      signal.removeEventListener("abort", onAbort)
+    const preparations = candidates
+      .filter((_, index) => available[index])
+      .slice(0, this.maxProcesses)
+      .map(harness => ({
+        id: harness.id,
+        ready: this.prepare(harness, PREWARM_MODELS.get(harness.id)!, cwd, resolve(workspaceDir), computer, preparation.signal, relayBase, waitFor !== undefined)
+          .catch(() => false),
+      }))
+    // Remove the listener only after all background work settles so that background adapters
+    // (e.g. Hermes on the #1152 early-return path) still receive the route deadline abort.
+    const allReady = Promise.all(preparations.map(({ ready }) => ready))
+      .finally(() => signal.removeEventListener("abort", onAbort))
+    if (waitFor) {
+      const preferred = await Promise.all(preparations.filter(({ id }) => waitFor.includes(id)).map(({ ready }) => ready))
+      if (preferred.some(Boolean)) return true
     }
+    return (await allReady).some(Boolean)
   }
 
   private async prepare(harness: AcpTurn["harness"], model: string, cwd: string, workspaceRoot: string, computer: boolean, signal: AbortSignal,
