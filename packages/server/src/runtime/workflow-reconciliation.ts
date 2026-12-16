@@ -58,7 +58,9 @@ export function startWorkflowReconciliation(
           }
           const { successor, closedStatus } = await execution
           if (successor && !await store.advanceDeliveredTurnWorkflow(command, successor)) continue
-          if (closedStatus) await sessions.failClosedWorkflowTurn(command, closedStatus)
+          if (closedStatus) await sessions.failClosedWorkflowTurn(
+            successor ? { ...command, workflowRunId: successor } : command, closedStatus,
+          )
         } catch {
           console.warn("Moyai could not reconcile a Temporal session turn")
         }
