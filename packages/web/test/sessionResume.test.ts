@@ -181,7 +181,7 @@ test("a stale full transcript load requests one authoritative metadata refresh i
   const completed: Run = { ...queued, status: "completed", finishedAt: new Date(1).toISOString() }
   // The transcript carries the completion, and it names a run the load already
   // returns, so the missing-run fallback alone cannot recover the newer state.
-  const server = {
+  const server: Record<string, SessionEvent[]> = {
     A: [
       { ...message("A", 1), runId: queued.id },
       { ...message("A", 2, "Finished"), kind: "assistant_message", runId: queued.id },
