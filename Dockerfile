@@ -66,6 +66,13 @@ COPY --from=hermes /opt/hermes-python /opt/hermes-python
 COPY --from=hermes /opt/hermes /opt/hermes
 COPY --from=hermes /opt/hermes-src /opt/hermes-src
 ENV PATH="/opt/hermes/bin:${PATH}"
+# Sandbox agents get pip only by bootstrapping a repo-local venv: the default
+# python3 ships without pip, and ensurepip installs it from the wheel bundled
+# with the uv-managed CPython without touching the network. Fail the build if
+# a uv or Python bump drops that wheel.
+RUN python3 -m venv /tmp/venv-smoke && \
+    /tmp/venv-smoke/bin/python3 -m pip --version && \
+    rm -rf /tmp/venv-smoke
 # The agent and browser share one headful X display. Start it on demand, never at image build time.
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
