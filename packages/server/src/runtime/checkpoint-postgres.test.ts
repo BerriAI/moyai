@@ -10,7 +10,7 @@ import { loadConfig } from "../config.js"
 import { createServer } from "../index.js"
 import { CheckpointArchiveGone, PostgresStore } from "../db/store.js"
 import { checkpointBackend, createCheckpointStorage } from "./storage.js"
-import { CHECKPOINT_MAX_BYTES, PostgresCheckpointStore, validCheckpointKey } from "./checkpoint-postgres.js"
+import { PostgresCheckpointStore, validCheckpointKey } from "./checkpoint-postgres.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 const baseUrl = "https://moyai.example.test"
@@ -113,8 +113,14 @@ describe("PostgreSQL checkpoint relay", { skip: !databaseUrl }, () => {
 
     // Oversize uploads are refused up front and publish nothing.
     const huge = track()
-    const tooLarge = await fetch(origin(a) + relativeUrl(await storage.getUploadUrl(huge)), { method: "PUT", body: Buffer.alloc(CHECKPOINT_MAX_BYTES + 1) }).catch(() => ({ status: 413 }))
-    assert.equal(tooLarge.status, 413)
+    const hugeUrl = origin(a) + relativeUrl(await storage.getUploadUrl(huge))
+    assert.equal(await new Promise<number | undefined>(resolve => {
+      const req = request(hugeUrl, { method: "PUT", headers: { "content-length": String(1024 ** 3 + 1) } }, res => {
+        res.resume()
+        resolve(res.statusCode)
+      })
+      req.end()
+    }), 413)
     assert.equal((await rows(huge)).archives, 0)
 
     // A client that disconnects mid-upload publishes nothing.
@@ -129,6 +135,52 @@ describe("PostgreSQL checkpoint relay", { skip: !databaseUrl }, () => {
     await new Promise(resolve => setTimeout(resolve, 300))
     assert.deepEqual(await rows(partial), { archives: 0, chunks: 0 })
     assert.equal((await fetch(origin(b) + relativeUrl(await storage.getDownloadUrl(partial)))).status, 404)
+  })
+
+  it("streams archives above the old limit and enforces the configured relay limit", async t => {
+    const { track, rows } = await connect(t)
+    const megabyte = 1024 * 1024
+    const bytes = 65 * megabyte
+    const config = loadConfig({
+      DATABASE_URL: databaseUrl, MOYAI_TEMPORAL_ENABLED: "false", MOYAI_PUBLIC_URL: baseUrl,
+      MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: randomBytes(32).toString("hex"),
+      MOYAI_CHECKPOINT_MAX_BYTES: String(bytes),
+    })
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const origin = await server.app.listen({ host: "127.0.0.1", port: 0 })
+    const storage = createCheckpointStorage(config)
+    const key = track()
+    const upload = origin + relativeUrl(await storage.getUploadUrl(key))
+    const chunk = new Uint8Array(megabyte)
+    let remaining = bytes
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (!remaining) return controller.close()
+        remaining -= chunk.length
+        controller.enqueue(chunk)
+      },
+    })
+    const options = { method: "PUT", headers: { "content-length": String(bytes) }, body, duplex: "half" }
+    const response = await fetch(upload, options)
+    assert.equal(response.status, 200, await response.text())
+    assert.equal((await rows(key)).chunks, 65)
+    const download = await fetch(origin + relativeUrl(await storage.getDownloadUrl(key)))
+    assert.equal(download.status, 200)
+    let received = 0
+    for await (const chunk of download.body!) received += chunk.length
+    assert.equal(received, bytes)
+
+    const rejected = await new Promise<number | undefined>((resolve, reject) => {
+      const req = request(upload, { method: "PUT", headers: { "content-length": String(bytes + 1) } }, res => {
+        res.resume()
+        resolve(res.statusCode)
+      })
+      req.on("error", reject)
+      req.end()
+    })
+    assert.equal(rejected, 413)
+    assert.equal((await rows(key)).chunks, 65)
   })
 
   it("rolls back failed, oversize and mismatched uploads and keeps the previous archive on failed replacement", async t => {

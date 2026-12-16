@@ -1254,6 +1254,27 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal((await store.getSession(sessionId))?.writerEpoch, 2)
   })
 
+  it("reports a failed checkpoint without publishing a linked session or losing the source workspace", async t => {
+    const { server, createSource, send, workspaceFor } = await harnessSwitchFixture(t, async () => {
+      throw new Error("Checkpoint upload failed (413): Request body is too large")
+    })
+    const sourceId = await createSource("Start on Claude Code")
+    const before = await server.store.getSession(sourceId)
+    await writeFile(join(await workspaceFor(sourceId), "uncommitted.txt"), "Keep this edit")
+
+    const response = await server.app.inject({
+      method: "POST", url: `/api/sessions/${sourceId}/switch-harness`, payload: { harnessId: "codex" },
+    })
+    assert.equal(response.statusCode, 502, response.body)
+    assert.match(response.json().error, /Could not switch agents:.*checkpoint.*413/i)
+    assert.equal((await server.store.listSessions()).length, 1)
+    assert.equal((await server.store.getSession(sourceId))?.status, "idle")
+    assert.equal((await server.store.getSession(sourceId))?.sandboxId, before?.sandboxId)
+    assert.ok(!(await server.store.listEvents(sourceId)).some(event => event.kind === "harness_switched"))
+    await send(sourceId, "Continue on Claude Code")
+    assert.equal(await readFile(join(await workspaceFor(sourceId), "uncommitted.txt"), "utf8"), "Keep this edit")
+  })
+
   it("publishes a checkpointed workspace exactly once when the switch client disconnects", async t => {
     let reach!: () => void
     let release!: () => void
