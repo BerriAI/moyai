@@ -211,6 +211,21 @@ const LISTENER_MIN_BACKOFF_MS = 500
 const LISTENER_MAX_BACKOFF_MS = 10_000
 const LISTENER_PROBE_TIMEOUT_MS = 2_000
 
+type TurnRecoveryCandidate = { id: string; sessionId: string; seq: string }
+
+const recoverableTurn = sql`
+  c.kind = 'turn' AND c.delivered AND NOT c.submitted AND r.finished_at IS NULL
+  AND COALESCE(c.delivered_at, r.started_at) <= now() - interval '10 seconds'
+  AND NOT EXISTS (
+    SELECT 1 FROM session_commands earlier JOIN runs prior ON prior.id = earlier.run_id
+    WHERE earlier.session_id = c.session_id AND earlier.kind = 'turn' AND earlier.seq < c.seq
+      AND prior.finished_at IS NULL
+  )`
+
+function commandDispatchLock(sessionId: string) {
+  return sql`SELECT pg_try_advisory_xact_lock(hashtextextended(${`moyai:session-command:${sessionId}`}, 0)) AS locked`
+}
+
 export class PostgresStore implements Store {
   private pool: pg.Pool
   private db: NodePgDatabase<Record<string, unknown>>
@@ -297,6 +312,14 @@ export class PostgresStore implements Store {
     return result.rows.length === 1
   }
 
+  async hasSubmittedWorkflowTurn(command: DeliveredTurn) {
+    const result = await this.db.execute(sql`SELECT 1 FROM session_commands
+      WHERE id = ${command.id} AND run_id = ${command.runId} AND session_id = ${command.sessionId}
+        AND kind = 'turn' AND delivered AND submitted
+        AND workflow_run_id IS NOT DISTINCT FROM ${command.workflowRunId}`)
+    return result.rows.length === 1
+  }
+
   async getCommandTrace(command: SessionCommand): Promise<{ traceparent: string | null; tracestate: string | null } | null> {
     const result = await this.db.execute(sql`SELECT traceparent, tracestate FROM session_commands
       WHERE id = ${command.id} AND run_id = ${command.runId} AND session_id = ${command.sessionId} AND kind = ${command.kind}`)
@@ -343,6 +366,7 @@ export class PostgresStore implements Store {
 
   async dispatchCommand(command: SessionCommand, send: (command: SessionCommand) => Promise<string | void>) {
     return this.db.transaction(async tx => {
+      if (!(await tx.execute(commandDispatchLock(command.sessionId))).rows[0]?.locked) return false
       const result = await tx.execute(sql`SELECT c.id FROM session_commands c
         WHERE c.id = ${command.id} AND NOT c.delivered AND NOT EXISTS (
           SELECT 1 FROM session_commands earlier
@@ -350,7 +374,8 @@ export class PostgresStore implements Store {
         ) FOR UPDATE OF c SKIP LOCKED`)
       if (!result.rows.length) return false
       const workflowRunId = await send(command)
-      await tx.execute(sql`UPDATE session_commands SET delivered = true, workflow_run_id = ${workflowRunId ?? null} WHERE id = ${command.id}`)
+      await tx.execute(sql`UPDATE session_commands SET delivered = true, workflow_run_id = ${workflowRunId ?? null},
+        delivered_at = clock_timestamp(), reconcile_after = NULL WHERE id = ${command.id}`)
       return true
     })
   }
@@ -359,7 +384,7 @@ export class PostgresStore implements Store {
     const { rows } = await this.db.execute(sql`
       WITH candidates AS (
         SELECT id FROM session_commands
-        WHERE delivered AND kind = 'turn' AND (reconcile_after IS NULL OR reconcile_after <= now())
+        WHERE delivered AND submitted AND kind = 'turn' AND (reconcile_after IS NULL OR reconcile_after <= now())
         ORDER BY reconcile_after NULLS FIRST, seq LIMIT ${limit}
         FOR UPDATE SKIP LOCKED
       )
@@ -373,7 +398,7 @@ export class PostgresStore implements Store {
   async advanceDeliveredTurnWorkflow(command: DeliveredTurn, successorRunId: string): Promise<boolean> {
     const { rows } = await this.db.execute(sql`
       UPDATE session_commands SET workflow_run_id = ${successorRunId}
-      WHERE id = ${command.id} AND delivered AND kind = 'turn'
+      WHERE id = ${command.id} AND delivered AND submitted AND kind = 'turn'
         AND workflow_run_id IS NOT DISTINCT FROM ${command.workflowRunId}
       RETURNING id
     `)
@@ -400,6 +425,37 @@ export class PostgresStore implements Store {
           SELECT 1 FROM runs WHERE session_id = ${sessionId} AND finished_at IS NULL
         )
     `)
+  }
+
+  async turnRecoveryCandidates(afterSeq: string, limit: number): Promise<TurnRecoveryCandidate[]> {
+    const result = await this.db.execute(sql`
+      SELECT c.id, c.session_id AS "sessionId", c.seq::text AS seq
+      FROM session_commands c JOIN runs r ON r.id = c.run_id
+      WHERE c.seq > ${afterSeq}::bigint AND ${recoverableTurn}
+      ORDER BY c.seq LIMIT ${limit}`)
+    return result.rows as TurnRecoveryCandidate[]
+  }
+
+  async requeueLostTurns(candidate: TurnRecoveryCandidate, workflowNeedsRestart: (id: string) => Promise<boolean>) {
+    await this.db.transaction(async tx => {
+      if (!(await tx.execute(commandDispatchLock(candidate.sessionId))).rows[0]?.locked) return
+      if (!await workflowNeedsRestart(candidate.sessionId)) return
+      const session = await tx.execute(sql`SELECT id FROM sessions WHERE id = ${candidate.sessionId} FOR UPDATE SKIP LOCKED`)
+      if (!session.rows.length) return
+      const eligible = await tx.execute(sql`
+        SELECT c.id FROM session_commands c JOIN runs r ON r.id = c.run_id
+        WHERE c.id = ${candidate.id} AND c.session_id = ${candidate.sessionId} AND ${recoverableTurn}`)
+      if (!eligible.rows.length) return
+      await tx.execute(sql`
+        WITH requeued AS (
+        UPDATE session_commands c SET delivered = false, delivered_at = NULL, worker_id = NULL,
+          workflow_run_id = NULL, reconcile_after = NULL
+          FROM runs r WHERE r.id = c.run_id AND r.finished_at IS NULL
+            AND c.session_id = ${candidate.sessionId} AND c.kind = 'turn' AND c.delivered AND NOT c.submitted
+          RETURNING c.id
+        )
+        SELECT pg_notify(${SESSION_COMMANDS_CHANNEL}, '') WHERE EXISTS (SELECT 1 FROM requeued)`)
+    })
   }
 
   async hasUnfinishedRun(sessionId: string) {

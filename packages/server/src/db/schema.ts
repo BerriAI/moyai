@@ -264,8 +264,12 @@ ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS workflow_run_id TEXT;
 ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS reconcile_after TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS session_commands_reconcile ON session_commands (reconcile_after NULLS FIRST, seq)
   WHERE delivered AND kind = 'turn';
+ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS delivered_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS session_commands_pending ON session_commands (session_id, seq) WHERE NOT delivered;
 CREATE INDEX IF NOT EXISTS session_commands_run ON session_commands (run_id);
+CREATE INDEX IF NOT EXISTS session_commands_turn_order ON session_commands (session_id, seq) WHERE kind = 'turn';
+CREATE INDEX IF NOT EXISTS session_commands_turn_recovery ON session_commands (seq)
+  WHERE kind = 'turn' AND delivered AND NOT submitted;
 CREATE TABLE IF NOT EXISTS session_events (
   id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL,
