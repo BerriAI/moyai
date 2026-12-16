@@ -61,6 +61,11 @@ export function slackTimeline(events: SessionEvent[], page?: SlackThreadPage) {
       channel: origin?.channel ?? page!.channel, senderId, ts, mine, edited: remote?.edited,
       author: mine ? "You" : senderId, text: visibleText(body, page?.botUserId),
     }
+    if (!deleted.has(ts)) {
+      const direct = mine && page?.channel === slack.channel && slack.channel.startsWith("D")
+      const files = direct ? event.payload.files : remote?.files
+      if (Array.isArray(files) && files.length) slack.files = files
+    }
     local.push({ ...event, payload: { ...event.payload, text: slack.text, slack } })
   }
   if (!page || !messages.size) return local

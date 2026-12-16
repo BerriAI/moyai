@@ -49,9 +49,15 @@ interface NewSession {
   conversation?: { key: string; loginRevision?: string }
 }
 
+export interface AuthoredMessage {
+  text: string
+  source: Record<string, string>
+  files?: { id: string; name?: string }[]
+}
+
 interface TurnInput {
   /** The authored message can differ from the execution prompt on a workspace turn. */
-  message?: { text: string; source: Record<string, string> }
+  message?: AuthoredMessage
   /** Persist local delivery state in the same transaction as a newly admitted turn. */
   onQueued?(store: Store, runId: string, cursor: number): Promise<void>
   mentions?: Mention[]

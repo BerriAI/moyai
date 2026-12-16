@@ -35,6 +35,7 @@ import { AutomationScheduler, registerAutomationRoutes } from "./routes/automati
 import { registerIntegrationRoutes } from "./routes/integrations.js"
 import { registerSlackRoutes } from "./routes/slack.js"
 import { SlackTools } from "./slack/access.js"
+import { registerSlackFiles } from "./slack/files.js"
 import { registerSlackTools } from "./slack/tools.js"
 import { SlackWorkspace } from "./slack/workspace.js"
 import { GitHubAccess } from "./github.js"
@@ -182,7 +183,10 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerIntegrationRoutes(app, config, store, scheduler, gateway)
   registerSlackRoutes(app, config, slack)
   if (slack) {
-    if (tools) registerSlackTools(app, tools)
+    if (tools) {
+      registerSlackTools(app, tools)
+      registerSlackFiles(app, tools)
+    }
     app.addHook("onReady", async () => slack.start())
     app.addHook("onClose", async () => slack.close())
   }

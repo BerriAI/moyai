@@ -140,12 +140,14 @@ export class SlackToolAccess {
     return bot
   }
 
-  async resolve(target: Partial<Target> = {}) {
+  // Channel reads can follow search results to another thread. A reply from
+  // Slack stays in its originating thread, and DMs always require an exact match.
+  async resolve(target: Partial<Target> = {}, action: "send" | "read" = "send") {
     const channel = target.channel ?? this.origin?.channel
     if (!channel) throw new WorkspaceError("Choose a Slack channel with list_channels.")
     const threadTs = target.threadTs ?? (channel === this.origin?.channel ? this.origin.threadTs : undefined)
     const same = channel === this.origin?.channel && threadTs === this.origin.threadTs
-    if (!same && (this.fromSlack || channel.startsWith("D"))) throw originOnly()
+    if (!same && (channel.startsWith("D") || (this.fromSlack && action === "send"))) throw originOnly()
     const bot = same && channel.startsWith("D") ? (await this.clients()).bot : await this.channel(channel)
     return { bot, channel, threadTs }
   }
@@ -169,7 +171,8 @@ export class SlackToolAccess {
     if (previous) return previous
     const receipt = await send().catch(async error => {
       // A rejected request is safe to retry. Timeouts and server failures are ambiguous.
-      if (error instanceof WebAPIRateLimitedError || (error instanceof WebAPIPlatformError
+      if ((error instanceof WorkspaceError && error.statusCode === 403) ||
+        error instanceof WebAPIRateLimitedError || (error instanceof WebAPIPlatformError
         && !["internal_error", "fatal_error", "request_timeout", "service_unavailable", "timeout"].includes(error.data.error))) {
         await this.store.updateGatewayGrant(key, async () => null)
         if (error instanceof WebAPIPlatformError && error.data.error !== "missing_scope") {

@@ -23,6 +23,7 @@ import { slackServer } from "./slack.js"
 import { registerSkills } from "./skills.js"
 import { registerImages } from "./images.js"
 import { registerComputer } from "./computer/routes.js"
+import { registerSlackFiles } from "./slack-files.js"
 import { AcpBridge } from "./acp-bridge.js"
 import { scopedGitHubTokens } from "./github-credentials.js"
 import { GitPushError, pushWorkspaceBranch, workspaceRepositories } from "./session-git.js"
@@ -122,6 +123,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const skills = registerSkills(app)
   const images = registerImages(app, workspaceDir)
   const computer = (options.computer ?? process.env.MOYAI_COMPUTER_ENABLED === "true") ? registerComputer(app) : undefined
+  const attachments = registerSlackFiles(app, workspaceDir, computer?.readCapture)
   let turn: TurnStream | undefined
   let turnAdmissionScope = randomUUID()
   let restorePending = false
@@ -466,7 +468,11 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           const additionalServers: Record<string, { url: string; token: string }> = {}
           const prepared = await skills.begin(parsed, controller.signal)
           const slack = slackServer(parsed.slackToken)
-          if (slack) additionalServers.slack = slack
+          if (slack) {
+            additionalServers.slack = slack
+            const files = attachments.begin(slack, controller.signal)
+            if (files) additionalServers.slack_files = files
+          }
           controller.signal.throwIfAborted()
           const imageServer = images.begin(parsed, controller.signal, emit)
           if (imageServer) additionalServers.images = imageServer
@@ -493,6 +499,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
         await skills.end().catch(() => {
           stream.emit({ type: "status", message: "Could not remove temporary skill files." }, secrets)
         })
+        attachments.end()
         await computer?.end().catch(() => {
           stream.emit({ type: "status", message: "Could not finish the screen recording." }, secrets)
         })

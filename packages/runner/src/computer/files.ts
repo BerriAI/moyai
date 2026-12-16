@@ -52,6 +52,12 @@ export class CaptureFiles {
     return [...this.saved.values()].map(f => f.item)
   }
 
+  readPath(path: string) {
+    for (const [id, file] of this.saved) {
+      if (path === join(this.dir, file.name)) return this.read(id)
+    }
+  }
+
   async read(id: string) {
     const file = this.saved.get(id)
     if (!file) return
@@ -59,7 +65,7 @@ export class CaptureFiles {
     const handle = await open(join(this.dir, file.name), flags).catch(() => undefined)
     if (!handle) return
     const info = await handle.stat().catch(() => undefined)
-    if (!info?.isFile()) {
+    if (!info?.isFile() || info.nlink !== 1) {
       await handle.close()
       return
     }

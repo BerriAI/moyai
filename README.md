@@ -227,6 +227,8 @@ Moyai verifies incoming Slack events and stores the app credentials and OAuth to
 
 Moyai shows Slack's native working indicator in the thread while preparing and running a reply. It uses the existing `chat:write` bot scope and does not require the assistant split view.
 
+To share files, attach a screenshot and ask Moyai to review it or ask for a demo recording in the thread. For an existing Slack app, an admin can add the `files:read` and `files:write` bot scopes under **OAuth & Permissions** and reinstall the app. Text still works without these scopes.
+
 Invite Moyai to a channel and @mention it. Follow the private link to sign in and confirm your Slack profile, then mention Moyai again to start a session. You can also send `link` in a DM and paste the five-minute code into **Integrations → Link Slack**. Send `unlink` in a DM to disconnect.
 
 Moyai can read a thread or send a message as the bot in channels you both belong to. From Slack it replies in the original conversation when useful. In a web chat, ask it to post to a specific channel or thread. The final chat response stays private. Review approvals in Moyai. With LiteLLM sign-in, the DM code flow lets you opt into personal Gateway MCP tools in DMs.

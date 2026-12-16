@@ -1,4 +1,4 @@
-import type { SlackThreadMessage } from "@moyai/shared"
+import { SlackFileRef, type SlackThreadMessage } from "@moyai/shared"
 import type { ConversationsHistoryResponse, ConversationsRepliesResponse, WebClient } from "@slack/web-api"
 import type { Store } from "../db/store.js"
 import { type SecretBox, WorkspaceError, type WorkspaceMessages } from "../workspace/messages.js"
@@ -94,15 +94,31 @@ export function pageInfo(page: ConversationsHistoryResponse | ConversationsRepli
   }
 }
 
+// Signed events and history can include private file URLs, thumbnails and
+// snippets. Pass only references. Resolve a fresh download on explicit use.
+export function slackFiles(value: unknown): SlackFileRef[] {
+  if (!Array.isArray(value)) return []
+  const files = new Map<string, SlackFileRef>()
+  for (const item of value) {
+    const ref = SlackFileRef.safeParse(item)
+    if (ref.success) files.set(ref.data.id, ref.data)
+  }
+  return [...files.values()]
+}
+
 export function threadMessage(message: SlackMessage, botUserId: string): SlackThreadMessage | undefined {
   if (!message.ts || !/^\d{1,11}(?:\.\d+)?$/.test(message.ts) || ("hidden" in message && message.hidden)) return
   if ("subtype" in message && (message.subtype === "message_deleted" || message.subtype === "tombstone")) return
-  const text = message.text?.trim() || message.files?.map(f => f.name).filter(Boolean).join(", ")
-  if (!text || /^(?:!aside|\(aside\))/i.test(text)) return
+  const files = slackFiles(message.files)
+  // Slack can return a visible filename without a downloadable file ID.
+  const text = message.text?.trim() || message.files?.flatMap(file =>
+    !file?.id && file?.name ? [file.name] : []).join(", ") || ""
+  if ((!text && !files.length) || /^(?:!aside|\(aside\))/i.test(text)) return
   const senderId = message.user ?? message.bot_id ?? ""
   const username = "username" in message && typeof message.username === "string" ? message.username : undefined
   const author = message.bot_profile?.name ?? username ?? (senderId === botUserId ? "Moyai" : senderId || "Unknown")
-  return { ts: message.ts, senderId, author, text, ...(message.edited && { edited: true }), ...(message.bot_id && { bot: true }) }
+  return { ts: message.ts, senderId, author, text, ...(files.length && { files }),
+    ...(message.edited && { edited: true }), ...(message.bot_id && { bot: true }) }
 }
 
 export async function replyPage(
@@ -131,7 +147,7 @@ const historyMaxMessageChars = 2_000
 export async function slackThreadContext(
   client: WebClient, channel: string, threadTs: string, messageTs: string, botUserId: string,
 ) {
-  const messages = new Map<string, { ts: string; author: string; text: string }>()
+  const messages = new Map<string, Pick<SlackThreadMessage, "ts" | "author" | "text" | "files">>()
   const seen = new Set<string>()
   let chars = 0
   let cursor: string | undefined
@@ -140,10 +156,10 @@ export async function slackThreadContext(
   try {
     do {
       const page = await replyPage(client, channel, threadTs, botUserId, cursor, messageTs)
-      for (const { ts, author, text } of page.messages) {
+      for (const { ts, author, text, files } of page.messages) {
         if (messages.has(ts)) continue
         const truncated = text.length > historyMaxMessageChars
-        const entry = { ts, author, text: truncated ? `${text.slice(0, historyMaxMessageChars)}…` : text }
+        const entry = { ts, author, files, text: truncated ? `${text.slice(0, historyMaxMessageChars)}…` : text }
         messages.set(ts, entry)
         chars += JSON.stringify(entry).length + 1
         partial ||= truncated

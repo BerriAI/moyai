@@ -1,5 +1,7 @@
 import assert from "node:assert/strict"
 import { createHmac } from "node:crypto"
+import { buffer } from "node:stream/consumers"
+import { Readable } from "node:stream"
 import { test, type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import Fastify from "fastify"
@@ -13,6 +15,8 @@ import { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { createSandboxProvider } from "../runtime/opensandbox.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
 import { SlackTools } from "./access.js"
+import { registerSlackFiles } from "./files.js"
+import { threadMessage } from "./thread.js"
 import { registerSlackTools } from "./tools.js"
 import { SlackWorkspace } from "./workspace.js"
 
@@ -24,7 +28,9 @@ const config = loadConfig({
 const actor = { userId: "owner", teamId: "team" }
 const appCredentials = { clientId: "example-id", clientSecret: "example-secret", signingSecret: "example-signature" }
 
-async function fixture(t: TestContext) {
+async function fixture(
+  t: TestContext, attachment?: { id: string; name: string; url_private: string }, origin: "dm" | "channel" = "channel",
+) {
   const store = new MemoryStore()
   const sandboxes = createSandboxProvider(config)
   t.mock.method(sandboxes, "allocate", async () => ({
@@ -64,6 +70,7 @@ async function fixture(t: TestContext) {
   const app = Fastify()
   registerSlackRoutes(app, config, workspace)
   registerSlackTools(app, tools)
+  registerSlackFiles(app, tools)
   t.after(async () => { finish(); await workspace.close(); await app.close(); await sandboxes.close() })
   await workspace.saveApp(null, appCredentials)
   const { url, stateCookie } = await workspace.startOAuth("admin")
@@ -79,6 +86,7 @@ async function fixture(t: TestContext) {
     await workspace.messages.link(installation, notices.pop()!.split("`")[1], { id: actor.userId, teamId: actor.teamId }, false)
   }
   await link()
+  const files = { thread: "1700.123", posts: [] as Record<string, unknown>[] }
   t.mock.method(WebClient.prototype, "apiCall", async (method: string, args: Record<string, unknown>) => {
     if (controls.unavailable) throw new Error("private Slack diagnostic")
     switch (method) {
@@ -92,7 +100,17 @@ async function fixture(t: TestContext) {
       case "conversations.replies":
         if (controls.unlinkOnRead) await dm("unlink")
         if (controls.leaveOnRead) controls.member = false
-        return { ok: true, messages: [{ ts: args.ts, user: "U3", text: "Thread context" }] }
+        return { ok: true, messages: [{ ts: args.ts, user: "U3", text: "Thread context", files: attachment ? [attachment] : [] }] }
+      case "files.info":
+        if (controls.missingScope) throw new WebAPIPlatformError({ ok: false, error: "missing_scope" })
+        return { ok: true, file: { ...attachment, size: 4, shares: { private: { C1: [{ thread_ts: files.thread }] } } } }
+      case "files.getUploadURLExternal":
+        if (controls.missingScope) throw new WebAPIPlatformError({ ok: false, error: "missing_scope" })
+        return { ok: true, file_id: "F2", upload_url: "https://files.slack.com/upload/example" }
+      case "files.completeUploadExternal":
+        files.posts.push(args)
+        if (controls.timeout) throw new Error("private network error")
+        return { ok: true, files: [{ id: "F2" }] }
       case "chat.postMessage":
         if (controls.missingScope) throw new WebAPIPlatformError({ ok: false, error: "missing_scope" })
         if (controls.reject) throw new WebAPIRateLimitedError(15)
@@ -106,7 +124,10 @@ async function fixture(t: TestContext) {
   async function start(fromSlack = true, interactive = true) {
     if (fromSlack) {
       const payload = JSON.stringify({ type: "event_callback", event_id: "E1", team_id: "T1", event: {
-        type: "app_mention", channel_type: "channel", channel: "C1", user: "U2", ts: "1700.123", text: "<@U1> check",
+        ...(origin === "dm" ? { type: "message", channel_type: "im", channel: "D1" }
+          : { type: "app_mention", channel_type: "channel", channel: "C1" }),
+        user: "U2", ts: "1700.123",
+        ...(attachment ? { subtype: "file_share", files: [attachment] } : { text: "<@U1> check" }),
       } })
       const timestamp = String(Math.floor(Date.now() / 1000))
       const sig = createHmac("sha256", appCredentials.signingSecret).update(`v0:${timestamp}:${payload}`).digest("hex")
@@ -139,8 +160,166 @@ async function fixture(t: TestContext) {
     assert.equal((await store.getRun(runId))?.status, "completed")
     return store.listEvents(sessionId)
   }
-  return { store, start, complete, workspace, sessions, call, rpc, sends, notices, link, controls }
+  return { store, start, complete, workspace, sessions, call, rpc, sends, notices, link, controls, app, files }
 }
+
+test("file-only history retains visible names even when Slack omits a file ID", () => {
+  const file = { name: "R&amp;D.txt", preview: "private snippet" }
+  const plain = threadMessage({ ts: "1.2", files: [file] }, "U1")
+  assert.equal(plain?.text, file.name)
+  assert.equal(plain?.files, undefined)
+  const linked = threadMessage({ ts: "1.2", files: [{ ...file, id: "F1" }] }, "U1")
+  assert.equal(linked?.text, "")
+  assert.deepEqual(linked?.files, [{ id: "F1", name: file.name }])
+})
+
+test("a signed DM saves only attachment references without fetching private DM history", async t => {
+  const attachment = { id: "F2", name: "review.pdf", url_private: "https://files.example.com/private" }
+  const { start, complete, workspace } = await fixture(t, attachment, "dm")
+  const turn = await start()
+  const authored = (await complete()).find(event => event.kind === "user_message")!
+  assert.deepEqual(authored.payload.files, [{ id: "F2", name: "review.pdf" }])
+  assert.equal(JSON.stringify(authored).includes(attachment.url_private), false)
+  const page = await workspace.sessionThread({ id: actor.userId, teamId: actor.teamId }, turn.sessionId)
+  assert.deepEqual(page.messages, [])
+})
+
+test("Slack downloads verify every redirect and never send credentials to delivery hosts", async t => {
+  const attachment = { id: "F1", name: "plot.png", url_private: "https://files.slack.com/files-pri/example/plot.png" }
+  const { start, app, controls } = await fixture(t, attachment)
+  const turn = await start()
+  const download = () => app.inject({
+    method: "POST", url: "/api/internal/slack/download",
+    headers: { authorization: "Bearer " + turn.slackToken }, payload: { fileId: "F1" },
+  })
+  const hops = [
+    "download/plot.png", "https://files-edge.slack.com/example", "https://files-origin.slack.com/example",
+    "https://downloads.slack-edge.com/example", "https://slack-files.com/example",
+  ]
+  const calls: [string, boolean][] = []
+  let cancelled = 0
+  let revoke = false
+  t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
+    assert.equal(init.redirect, "manual")
+    calls.push([url.hostname, new Headers(init.headers).has("authorization")])
+    const location = hops.shift()
+    if (location) return new Response(new ReadableStream({ cancel() { cancelled++ } }), {
+      status: 302, headers: { location },
+    })
+    if (revoke) controls.member = false
+    return new Response("plot")
+  })
+  const result = await download()
+  assert.equal(result.rawPayload.toString(), "plot")
+  assert.deepEqual(calls, [
+    ["files.slack.com", true], ["files.slack.com", true],
+    ["files-edge.slack.com", false], ["files-origin.slack.com", false],
+    ["downloads.slack-edge.com", false], ["slack-files.com", false],
+  ])
+  assert.equal(cancelled, 5)
+  for (const target of ["https://files.slack.com.example.org/demo", "http://slack-files.com/demo", "https://example.org"]) {
+    calls.length = 0
+    hops.push("https://slack-files.com/example", target)
+    assert.equal((await download()).statusCode, 403)
+    assert.deepEqual(calls, [["files.slack.com", true], ["slack-files.com", false]])
+  }
+  hops.push("https://slack-files.com/example", attachment.url_private)
+  revoke = true
+  assert.equal((await download()).statusCode, 403)
+  assert.deepEqual(calls.at(-1), ["files.slack.com", false])
+})
+
+test("signed file-only mentions and thread history expose references, and only explicit sends publish", async t => {
+  const attachment = { id: "F1", name: "plot.png", url_private: "https://files.slack.com/files-pri/example/plot.png" }
+  const { start, complete, app, files, controls, call, sends } = await fixture(t, attachment)
+  const turn = await start()
+  const read = await call(1, "read_thread", {})
+  for (const text of [turn.prompt, read.content[0].text]) {
+    assert.match(text, /"id":"F1","name":"plot.png"/)
+    assert.doesNotMatch(text, /files-pri|url_private/)
+  }
+  const headers = { authorization: "Bearer " + turn.slackToken }
+  const download = (payload: object = {}) => app.inject({
+    method: "POST", url: "/api/internal/slack/download", headers, payload: { fileId: "F1", ...payload },
+  })
+  const upload = (requestId: number, target: object = {}, length?: number) => {
+    const meta = Buffer.from(JSON.stringify({ requestId, filename: "clip.mp4", text: "Demo", ...target }))
+    const bytes = Buffer.from("demo")
+    // Split the metadata and coalesce its final byte with the file.
+    const payload = Readable.from([meta.subarray(0, -1), Buffer.concat([meta.subarray(-1), bytes])])
+    return app.inject({
+      method: "POST", url: "/api/internal/slack/upload", payload,
+      headers: { ...headers, "content-type": "application/vnd.moyai.slack-file",
+        "content-length": String(meta.length + bytes.length), "x-moyai-upload-length": String(length ?? meta.length) },
+    })
+  }
+  const transferred: string[] = []
+  let revoke = false
+  t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
+    assert.equal(init.redirect, url.href === attachment.url_private ? "manual" : "error")
+    transferred.push(url.pathname)
+    if (url.href === attachment.url_private) {
+      assert.equal(new Headers(init.headers).get("authorization"), "Bearer example-bot")
+      return new Response("plot")
+    }
+    assert.equal(url.href, "https://files.slack.com/upload/example")
+    assert.equal(new Headers(init.headers).has("authorization"), false)
+    assert.equal((await buffer(init.body as Readable)).toString(), "demo")
+    if (revoke) controls.member = false
+    return new Response("ok")
+  })
+  assert.equal((await download({ channel: "C4" })).statusCode, 403)
+  assert.equal((await download({ channel: "D2" })).statusCode, 403)
+  assert.equal((await download({ fileId: "F3" })).statusCode, 403)
+  files.thread = "1700.000"
+  assert.equal((await download()).statusCode, 403)
+  files.thread = "1700.123"
+  attachment.url_private = "https://other.example.test/files-pri/example"
+  assert.equal((await download()).statusCode, 403)
+  attachment.url_private = "https://files.slack.com/files-pri/example/plot.png"
+  assert.equal(transferred.length, 0)
+  files.thread = "1700.000"
+  const other = { threadTs: files.thread }
+  assert.equal((await download(other)).rawPayload.toString(), "plot")
+  assert.equal((await upload(1, other)).statusCode, 403)
+  files.thread = "1700.123"
+  const image = await download()
+  assert.equal(image.rawPayload.toString(), "plot")
+  assert.equal(image.headers["x-moyai-extension"], ".png")
+  assert.equal(image.headers["cache-control"], "private, no-store")
+  assert.equal(files.posts.length, 0)
+  controls.missingScope = true
+  assert.equal((await download()).statusCode, 424)
+  assert.equal((await upload(1)).statusCode, 424)
+  controls.missingScope = false
+  assert.equal((await upload(1, { channel: "C2" })).statusCode, 403)
+  assert.equal((await upload(1, { filename: "../clip" })).statusCode, 400)
+  for (const length of [0, -1, 1, 0.5, NaN, 2 ** 30]) {
+    assert.equal((await upload(1, {}, length)).statusCode, 400)
+  }
+  const caption = { text: "工具".repeat(4_000) }
+  const sent = await upload(1, caption)
+  assert.deepEqual(sent.json(), { channel: "C1", fileId: "F2" })
+  assert.deepEqual((await upload(1, caption)).json(), sent.json())
+  assert.equal(files.posts.length, 1)
+  assert.equal(files.posts[0].channel_id, "C1")
+  assert.equal(files.posts[0].thread_ts, "1700.123")
+  assert.equal(files.posts[0].initial_comment, caption.text)
+  controls.timeout = true
+  assert.equal((await upload(2)).statusCode, 409)
+  assert.equal((await upload(2)).statusCode, 409)
+  assert.equal(files.posts.length, 2)
+  controls.timeout = false
+  revoke = true
+  assert.equal((await upload(3)).statusCode, 403)
+  assert.equal(files.posts.length, 2)
+  assert.equal(transferred.length, 5)
+  const authored = (await complete()).find(event => event.kind === "user_message")!
+  assert.equal(authored.payload.files, undefined)
+  assert.equal((await download()).statusCode, 403)
+  assert.equal((await upload(4)).statusCode, 403)
+  assert.equal(sends.length, 0)
+})
 
 test("a signed mention binds one thread, replay across servers posts once and private output stays private", async t => {
   const { store, start, complete, workspace, call, rpc, sends, notices } = await fixture(t)

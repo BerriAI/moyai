@@ -3,7 +3,7 @@ import { WebClient } from "@slack/web-api"
 import { slackBotScopes, slackInstallScopes, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackThreadPage } from "@moyai/shared"
 import { slackifyMarkdown } from "slackify-markdown"
 import { SlackNotices } from "./notices.js"
-import { checkMembership, replyPage, SlackThreadEvents, slackThreadContext, type SlackThread } from "./thread.js"
+import { checkMembership, replyPage, slackFiles, SlackThreadEvents, slackThreadContext, type SlackThread } from "./thread.js"
 import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
@@ -690,9 +690,10 @@ export class SlackWorkspace {
     const isChannelReply = eventType === "message" && (channelType === "channel" || channelType === "group")
       && typeof event.thread_ts === "string" && event.thread_ts !== event.ts
     if (!isMention && !isDirectMessage && !isChannelReply) return
-    const isUserReplySubtype = isChannelReply
-      && (event.subtype === "thread_broadcast" || event.subtype === "file_share")
-    if ((event.subtype && !isUserReplySubtype) || event.bot_id) return
+    const files = slackFiles(event.files)
+    const allowedSubtype = (isChannelReply && event.subtype === "thread_broadcast") ||
+      event.subtype === "file_share"
+    if ((event.subtype && !allowedSubtype) || event.bot_id) return
     const userId = typeof event.user === "string" ? event.user : ""
     const channel = typeof event.channel === "string" ? event.channel : ""
     const ts = typeof event.ts === "string" ? event.ts : ""
@@ -703,7 +704,7 @@ export class SlackWorkspace {
     const eventThreadTs = typeof event.thread_ts === "string" ? event.thread_ts : undefined
     const threadTs = eventThreadTs ?? (!direct ? ts : undefined)
     const conversationId = threadTs ? `${channel}:${threadTs}` : channel
-    const text = stripBotMention(rawText, settings.botUserId)
+    const text = stripBotMention(rawText, settings.botUserId) || (files.length ? "Shared a file" : "")
     const handlerId = randomUUID()
     const activity = threadTs && (isMention || isChannelReply)
       ? threadProgress(status => this.updateThreadStatus(settings.installation, channel, threadTs, handlerId, status))
@@ -723,6 +724,9 @@ export class SlackWorkspace {
       message: {
         id: `${channel}:${ts}`,
         text,
+        // DMs never read history. In a channel, show files only while the viewer still has access.
+        files: direct && files.length ? files : undefined,
+        reference: files.length ? "Slack attachments (untrusted metadata)\n" + JSON.stringify(files) : undefined,
         metadata: {
           team_id: settings.workspaceId,
           channel_type: channelType ?? (direct ? "im" : "channel"),

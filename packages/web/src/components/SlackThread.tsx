@@ -1,5 +1,5 @@
 import React from "react"
-import { Slack } from "lucide-react"
+import { Paperclip, Slack } from "lucide-react"
 import type { Session, SessionEvent, SlackThreadPage } from "@moyai/shared"
 import { api } from "../v2-api"
 import { accessDenied, slackHistory } from "./slackHistory"
@@ -104,5 +104,8 @@ export function SlackMessage({ message }: { message: SlackMessageView }) {
       {edited && <span>Edited</span>}
     </a>
     {text}
+    {message.files?.map(file => <a key={file.id} href={url} target="_blank" rel="noreferrer" title="View file in Slack">
+      <Paperclip size={13} />{file.name || file.id}
+    </a>)}
   </article>
 }

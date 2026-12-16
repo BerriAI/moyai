@@ -8,7 +8,7 @@ import { SignInRequired, type GatewayLogin } from "../gateway/login.js"
 
 /** Resolves the Moyai account behind a linked sender, whether it signs in with a password or through LiteLLM. */
 export type SenderLogin = Pick<GatewayLogin, "account" | "hasActiveGrant">
-import { SessionBusy, type SessionOrchestrator } from "../runtime/lifecycle.js"
+import { SessionBusy, type AuthoredMessage, type SessionOrchestrator } from "../runtime/lifecycle.js"
 
 export class WorkspaceError extends Error {
   constructor(message: string, readonly statusCode = 400) { super(message) }
@@ -65,7 +65,13 @@ export type TurnNotice = "completed" | "failed" | "interrupted" | "timeout" | "r
 // Normalized workspace message context passed to Moyai.
 export interface WorkspaceContext {
   sender: { id: string }
-  message: { id: string; text: string; metadata: Readonly<Record<string, unknown>> }
+  message: {
+    id: string
+    text: string
+    reference?: string
+    files?: AuthoredMessage["files"]
+    metadata: Readonly<Record<string, unknown>>
+  }
   source?: Record<string, string>
   conversation: { id: string }
   onSession?(sessionId: string): Promise<void>
@@ -459,10 +465,10 @@ export class WorkspaceMessages {
             started = await this.sessions.startTurn({
               userId, sessionId: session.id, teamId: session.teamId,
               message: context.source && linkId ? {
-                text: prompt, source: { ...context.source, linkId },
+                text: prompt, source: { ...context.source, linkId }, ...(message.files && { files: message.files }),
               } : undefined,
               onQueued: onQueued && linkId ? (tx, id, cursor) => onQueued(tx, id, cursor, sender.id, linkId) : undefined,
-              prompt: threadContext ? `${prompt}\n\n${threadContext}` : prompt, operationKey: message.id,
+              prompt: [prompt, message.reference, threadContext].filter(Boolean).join("\n\n"), operationKey: message.id,
               interactive: Boolean(this.login && direct && link.allowTools === true), loginRevision: revision,
             })
             break
