@@ -4,6 +4,7 @@ import { test } from "node:test"
 import Fastify from "fastify"
 import fastifyCookie from "@fastify/cookie"
 import { RunSchema } from "@moyai/shared"
+import { WebClient } from "@slack/web-api"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { GatewayLogin, SignInRequired } from "../gateway/login.js"
@@ -13,7 +14,7 @@ import { SessionBusy, SessionOrchestrator } from "../runtime/lifecycle.js"
 import { createSandboxProvider } from "../runtime/opensandbox.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
 import { SecretBox, WorkspaceError, type PendingReply, type WorkspaceSessions } from "../workspace/messages.js"
-import { SlackWorkspace, type SlackOAuthToken } from "./workspace.js"
+import { deliverSlackReply, SlackWorkspace, type SlackOAuthToken } from "./workspace.js"
 
 const config = loadConfig({
   MOYAI_TEMPORAL_ENABLED: "false",
@@ -129,6 +130,7 @@ async function setup(
     async (botToken, target, text) => {
       delivered.push({ botToken, target, text })
     },
+    async () => { throw new Error("Ephemeral delivery unavailable") },
   )
   const workspace = makeWorkspace()
   await workspace.saveApp(null, appCreds)
@@ -142,6 +144,55 @@ async function setup(
   const link = (code: string, allowTools: boolean) => workspace.messages.link(installation, code, user, allowTools)
   return { store, login, starts, signIn, send, link, workspace, makeWorkspace, delivered, status, getRefreshes: () => refreshes }
 }
+
+test("outbound Slack messages render agent Markdown as mrkdwn", async t => {
+  const calls = t.mock.method(WebClient.prototype, "apiCall", async () => ({ ok: true }))
+  const target: PendingReply = {
+    runId: "run", sessionId: "session", cursor: 0, channel: "C1", threadTs: "1700.100",
+    senderId: "U2", userId: user.id, createdAt: Date.now(),
+  }
+  await deliverSlackReply("bot-oauth-token", target, [
+    "# Report",
+    "",
+    "**133** and *italic* with [a link](https://example.com).",
+    "",
+    "- One",
+    "- Two",
+    "",
+    "1. First",
+    "2. Second",
+    "",
+    "```ts",
+    'const literal = "**133**";',
+    "```",
+  ].join("\n"))
+  assert.equal(calls.mock.callCount(), 1)
+  const [method, payload] = calls.mock.calls[0].arguments as unknown[]
+  assert.equal(method, "chat.postMessage")
+  assert.deepEqual(payload, {
+    channel: "C1",
+    thread_ts: "1700.100",
+    text: [
+      "*Report*",
+      "",
+      "\u200b*133*\u200b and \u200b_italic_\u200b with <https://example.com|a link>.",
+      "",
+      "•   One",
+      "•   Two",
+      "",
+      "1.  First",
+      "2.  Second",
+      "",
+      "```",
+      'const literal = "**133**";',
+      "```",
+    ].join("\n"),
+  })
+  const malformedLink = "[example](https://example.com/%zz)"
+  await deliverSlackReply("bot-oauth-token", target, malformedLink)
+  const fallback = (calls.mock.calls[1].arguments as unknown[])[1]
+  assert.deepEqual(fallback, { channel: "C1", thread_ts: "1700.100", text: malformedLink })
+})
 
 test("only a linked sender's opted-in DM can request interactive Gateway tools", async () => {
   const { workspace, send, link, starts, signIn, login } = await setup()
@@ -400,6 +451,109 @@ test("signed HTTP Events API verifies signatures, answers url_verification, and 
   } finally {
     await workspace.close()
     await app.close()
+  }
+})
+
+test("an unlinked Slack mention offers a private, signed link that only one confirmation can redeem", async t => {
+  const devConfig = { ...config, authMode: "dev" as const }
+  const store = new MemoryStore()
+  const sessions = new SessionOrchestrator(
+    devConfig, store, createSandboxProvider(devConfig), createCheckpointStorage(devConfig), new LiteLLMGateway(devConfig),
+  )
+  const starts: Parameters<SessionOrchestrator["startTurn"]>[0][] = []
+  const startTurn = async (params: Parameters<SessionOrchestrator["startTurn"]>[0]) => {
+    starts.push(params)
+    const run = RunSchema.parse({
+      ...params, id: randomUUID(), status: "completed", modelId: devConfig.defaultModel,
+      harnessId: "codex", writerEpoch: 1, startedAt: new Date().toISOString(),
+    })
+    await store.appendEvent(params.sessionId, run.id, "assistant_message", { text: "answer" })
+    return { run, deduplicated: false }
+  }
+  const workspace = new SlackWorkspace(
+    store, devConfig, {
+      createSession: sessions.createSession.bind(sessions), startTurn, watchEvents: sessions.watchEvents.bind(sessions),
+    }, undefined,
+    async () => ({ workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Moyai" }),
+    async () => ({ botToken: "oauth-bot-token" }),
+  )
+  const calls = t.mock.method(WebClient.prototype, "apiCall", async (_method: string, _body?: Record<string, unknown>) => ({ ok: true }))
+  const app = Fastify()
+  const unauthenticated = Fastify()
+  registerSlackRoutes(app, devConfig, workspace)
+  registerSlackRoutes(unauthenticated, config, workspace)
+  const preview = "/api/integrations/slack/profile-link/preview"
+  const redeem = "/api/integrations/slack/profile-link"
+  const post = (app: ReturnType<typeof Fastify>, url: string, token: string) =>
+    app.inject({ method: "POST", url, payload: { token } })
+  const offer = async (sender: string, threadTs?: string, ts?: string) => {
+    const mention = slackEvent("first prompt", "channel", sender, { threadTs, ts })
+    const previousCalls = calls.mock.callCount()
+    await workspace.handleEvent(mention)
+    await workspace.handleEvent(mention)
+    assert.equal(calls.mock.callCount(), previousCalls + 1)
+    const [method, body] = calls.mock.calls.at(-1)!.arguments
+    assert.equal(method, "chat.postEphemeral")
+    assert.equal(body?.user, sender)
+    assert.equal(body?.channel, "C1")
+    if (threadTs && threadTs !== ts) {
+      assert.equal(body?.thread_ts, threadTs)
+    } else {
+      assert.ok(body && !Object.hasOwn(body, "thread_ts"))
+    }
+    const text = String(body?.text)
+    assert.match(text, /confirm the link, then mention me again/)
+    assert.match(text, /^<[^|<>]+\|Link your Slack profile to Moyai>\./)
+    const url = new URL(text.match(/^<([^|]+)\|/)![1])
+    assert.equal(url.origin, devConfig.publicUrl)
+    assert.equal(url.search, "")
+    return new URLSearchParams(url.hash.slice(1)).get("slack_profile_link")!
+  }
+  try {
+    await workspace.saveApp(null, appCreds)
+    await installOAuth(workspace)
+    const token = await offer("U2", "1700.100")
+    const invalidLink = { error: "This Slack link is invalid or expired. Mention Moyai again for a new one." }
+    assert.equal(calls.mock.callCount(), 1)
+    assert.equal((await post(unauthenticated, preview, token)).statusCode, 401)
+    assert.equal((await post(unauthenticated, redeem, token)).statusCode, 401)
+    for (const route of [preview, redeem]) {
+      const malformed = await post(app, route, "not-a-token")
+      assert.equal(malformed.statusCode, 400)
+      assert.deepEqual(malformed.json(), invalidLink)
+    }
+    assert.equal((await post(app, preview, token + "a")).statusCode, 400)
+    assert.deepEqual((await post(app, preview, token)).json(), { slackUserId: "U2", workspace: "Workspace" })
+    assert.equal(starts.length, 0)
+    const redemption = await Promise.all([post(app, redeem, token), post(app, redeem, token)])
+    assert.deepEqual(redemption.map(result => result.statusCode).sort(), [200, 400])
+    const used = await post(app, preview, token)
+    assert.equal(used.statusCode, 400)
+    assert.deepEqual(used.json(), invalidLink)
+    await workspace.handleEvent(slackEvent("mention again", "channel"))
+    assert.equal(starts.length, 1)
+    assert.equal(starts[0].userId, "user-dev")
+    assert.equal(starts[0].interactive, false)
+
+    const next = await offer("U3")
+    await offer("U4", "1700.200", "1700.200")
+    const now = Date.now()
+    const clock = t.mock.method(Date, "now", () => now + 300_001)
+    try {
+      assert.equal((await post(app, preview, next)).statusCode, 400)
+      const expired = await post(app, redeem, next)
+      assert.equal(expired.statusCode, 400)
+      assert.deepEqual(expired.json(), invalidLink)
+    } finally {
+      clock.mock.restore()
+    }
+    await workspace.saveApp((await workspace.status()).revision, null)
+    await workspace.saveApp(null, appCreds)
+    await installOAuth(workspace)
+    assert.equal((await post(app, redeem, next)).statusCode, 400)
+  } finally {
+    await workspace.close()
+    await Promise.all([app.close(), unauthenticated.close()])
   }
 })
 

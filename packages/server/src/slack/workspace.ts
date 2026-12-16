@@ -1,15 +1,18 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
 import { WebClient } from "@slack/web-api"
 import { slackBotScopes, type SlackStatus } from "@moyai/shared"
+import { slackifyMarkdown } from "slackify-markdown"
+import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { GatewayLogin } from "../gateway/login.js"
-import { assertWorkspaceEncryptionSecret, SecretBox, WorkspaceError, WorkspaceMessages, type PendingReply, type WorkspaceContext, type WorkspaceSessions } from "../workspace/messages.js"
+import { assertWorkspaceEncryptionSecret, invalidProfileLink, SecretBox, WorkspaceError, WorkspaceMessages, type PendingReply, type WorkspaceContext, type WorkspaceSessions } from "../workspace/messages.js"
 
 const settingsKey = "slack:workspace"
 const oauthStateKey = "slack:oauth-state"
 const oauthStateTtlMs = 10 * 60_000
 const refreshBufferMs = 5 * 60_000
+const profileLinkTtlMs = 5 * 60_000
 
 export interface SlackAppCredentials {
   clientId: string
@@ -46,6 +49,14 @@ interface OAuthStatePayload {
   nonce: string
   userId: string
   revision: string
+  expiresAt: number
+}
+
+interface SlackProfileLink {
+  installation: string
+  workspaceId: string
+  slackUserId: string
+  nonce: string
   expiresAt: number
 }
 
@@ -130,11 +141,29 @@ async function testSlackToken(botToken: string): Promise<SlackBotIdentity> {
   }
 }
 
-async function deliverSlackReply(botToken: string, target: PendingReply, text: string) {
+function formatSlackReply(text: string) {
+  try {
+    return slackifyMarkdown(text).trimEnd() || text
+  } catch {
+    // An unparseable link must not prevent delivery of the reply.
+    return text
+  }
+}
+
+export async function deliverSlackReply(botToken: string, target: PendingReply, text: string) {
   await new WebClient(botToken, { timeout: 10_000, retryConfig: { retries: 0 } }).chat.postMessage({
     channel: target.channel,
     ...(target.threadTs ? { thread_ts: target.threadTs } : {}),
-    text,
+    text: formatSlackReply(text),
+  })
+}
+
+async function deliverEphemeralReply(botToken: string, target: PendingReply, text: string) {
+  await new WebClient(botToken, slackClientOptions).chat.postEphemeral({
+    channel: target.channel,
+    user: target.senderId,
+    ...(target.threadTs ? { thread_ts: target.threadTs } : {}),
+    text: formatSlackReply(text),
   })
 }
 
@@ -148,6 +177,7 @@ export class SlackWorkspace {
   readonly redirectUrl: string
   private readonly box: SecretBox
   private readonly sessionSecret: string
+  private readonly publicUrl: string
   private readonly providedApp?: SlackAppCredentials
   private readonly abort = new AbortController()
   private timer?: NodeJS.Timeout
@@ -162,13 +192,14 @@ export class SlackWorkspace {
     private readonly exchangeCode = exchangeOAuthCode,
     private readonly refreshToken = refreshOAuthToken,
     private readonly deliver = deliverSlackReply,
+    private readonly deliverEphemeral = deliverEphemeralReply,
   ) {
     this.sessionSecret = config.sessionSecret
     this.providedApp = config.slackApp
     this.box = new SecretBox(config.sessionSecret)
-    const baseUrl = trimTrailingSlashes(config.publicUrl)
-    this.eventsUrl = `${baseUrl}/hooks/slack/events`
-    this.redirectUrl = `${baseUrl}/api/admin/integrations/slack/oauth/callback`
+    this.publicUrl = trimTrailingSlashes(config.publicUrl)
+    this.eventsUrl = `${this.publicUrl}/hooks/slack/events`
+    this.redirectUrl = `${this.publicUrl}/api/admin/integrations/slack/oauth/callback`
     this.messages = new WorkspaceMessages({ id: "slack", name: "Slack" }, store, config, sessions, login)
   }
 
@@ -352,6 +383,34 @@ export class SlackWorkspace {
     await this.deliver(botToken, target, text)
   }
 
+  private profileLinkSignature(payload: string) {
+    return createHmac("sha256", this.sessionSecret).update(`slack-profile-link:${payload}`).digest("base64url")
+  }
+
+  private async offerProfileLink(installation: string, workspaceId: string, target: PendingReply) {
+    const botToken = await this.activeBotToken(installation)
+    if (!botToken) throw new WorkspaceError("Slack is not connected.")
+    const pending = await this.messages.issueProfileLink(installation, target.senderId, Date.now() + profileLinkTtlMs)
+    if (!pending) return
+    const data: SlackProfileLink = { ...pending, installation, workspaceId, slackUserId: target.senderId }
+    const payload = Buffer.from(JSON.stringify(data)).toString("base64url")
+    const url = new URL(`${this.publicUrl}/`)
+    url.hash = `slack_profile_link=${payload}.${this.profileLinkSignature(payload)}`
+    await this.deliverEphemeral(botToken, target,
+      `[Link your Slack profile to Moyai](<${url}>). Sign in if prompted, confirm the link, then mention me again. This link expires shortly.`)
+  }
+
+  async confirmProfileLink(token: string, user?: Pick<AuthUser, "id" | "teamId">) {
+    const [payload, signature, extra] = token.split(".")
+    if (!payload || !signature || extra !== undefined || !equalSecret(signature, this.profileLinkSignature(payload))) throw invalidProfileLink()
+    const data = JSON.parse(Buffer.from(payload, "base64url").toString()) as SlackProfileLink
+    const settings = await this.current()
+    if (!settings?.botToken || data.installation !== settings.installation
+      || data.workspaceId !== settings.workspaceId || data.expiresAt <= Date.now()) throw invalidProfileLink()
+    await this.messages.confirmProfileLink(data.installation, data.slackUserId, data.nonce, user)
+    return { slackUserId: data.slackUserId, workspace: settings.workspace || data.workspaceId }
+  }
+
   async handleEvent(payload: unknown, verified?: SlackSettings): Promise<void> {
     if (!isRecord(payload) || payload.type !== "event_callback" || !isRecord(payload.event)) return
     const settings = await this.current()
@@ -376,7 +435,8 @@ export class SlackWorkspace {
     if (!userId || userId === settings.botUserId || !channel || !ts) return
     if (isChannelReply && rawText.includes(`<@${settings.botUserId}>`)) return
     const direct = channelType === "im"
-    const threadTs = typeof event.thread_ts === "string" ? event.thread_ts : (!direct ? ts : undefined)
+    const eventThreadTs = typeof event.thread_ts === "string" ? event.thread_ts : undefined
+    const threadTs = eventThreadTs ?? (!direct ? ts : undefined)
     const conversationId = threadTs ? `${channel}:${threadTs}` : channel
     const text = stripBotMention(rawText, settings.botUserId)
     const target: PendingReply = {
@@ -398,7 +458,7 @@ export class SlackWorkspace {
           channel_type: channelType ?? (direct ? "im" : "channel"),
           channel,
           ts,
-          ...(typeof event.thread_ts === "string" ? { thread_ts: event.thread_ts } : {}),
+          ...(eventThreadTs !== undefined ? { thread_ts: eventThreadTs } : {}),
         },
       },
       sender: { id: userId },
@@ -410,6 +470,11 @@ export class SlackWorkspace {
         const current = await this.current()
         return Boolean(current?.botToken && current.installation === settings.installation)
       },
+      offerProfileLink: isMention && !direct
+        ? () => this.offerProfileLink(settings.installation, settings.workspaceId!, {
+          ...target, threadTs: eventThreadTs !== ts ? eventThreadTs : undefined,
+        })
+        : undefined,
       reply: replyText => this.postMessage(settings.installation, target, replyText),
     }
     const response = await this.messages.handle(settings.installation, context, direct)
