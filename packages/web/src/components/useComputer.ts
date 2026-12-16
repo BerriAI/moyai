@@ -2,6 +2,33 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import type { ComputerAction, ComputerState, Session } from "@moyai/shared"
 import { api } from "../v2-api"
 
+/**
+ * Core polling loop extracted for testability.
+ * `schedule(fn, ms)` is called instead of window.setTimeout so tests can
+ * drive the loop manually without real timers.
+ * Returns a dispose function that prevents further scheduling.
+ */
+export function createComputerPoller(
+  sync: () => Promise<boolean>,
+  watch: boolean,
+  schedule: (fn: () => void, ms: number) => void,
+): () => void {
+  let disposed = false
+  let delay = 1500
+  const read = async () => {
+    const ok = await sync()
+    if (disposed || (!watch && ok)) return
+    if (ok) {
+      delay = 1500
+    } else {
+      delay = Math.min(delay * 2, 30000)
+    }
+    schedule(read, delay)
+  }
+  void read()
+  return () => { disposed = true }
+}
+
 // Polling is read-only. A regular coding turn must never start a display.
 export function useComputer(session: Session | null) {
   const id = session?.sandboxId ? session.id : undefined
@@ -60,18 +87,10 @@ export function useComputer(session: Session | null) {
   const watch = active || open || !!state?.controlled || !!state?.recording || !!state?.request
   useEffect(() => {
     if (!id) return
-    let disposed = false
     let timer: number
-    let delay = 1500
-    const read = async () => {
-      const ok = await sync()
-      if (disposed || (!watch && ok)) return
-      timer = window.setTimeout(read, delay)
-      if (!watch) delay = Math.min(delay * 2, 30000)
-    }
-    void read()
+    const dispose = createComputerPoller(sync, watch, (fn, ms) => { timer = window.setTimeout(fn, ms) })
     return () => {
-      disposed = true
+      dispose()
       window.clearTimeout(timer)
     }
   }, [sync, id, session?.writerEpoch, watch])
