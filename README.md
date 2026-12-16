@@ -63,6 +63,10 @@ In a regular chat, Claude Code and Codex can search for a relevant skill even if
 
 OpenSandbox sets `MOYAI_PUBLIC_URL` on new runners automatically. For a static runner, set it to the same HTTPS address as the Moyai server and restart the runner. It must be able to reach Moyai at that address.
 
+### Session lookup
+
+In an interactive chat, ACP harnesses that advertise HTTP MCP get a `sessions` MCP server with two read-only tools: `search_sessions` (title and conversation text search) and `read_session` (paged transcript reads). Both are scoped to the session owner: the agent can see exactly the sessions its user can already see, nothing more. Access is granted per turn with a run-scoped token that expires when the turn finishes, and bot turns never receive it. Ask the agent things like “find my session about the Helm migration and summarize what we decided.”
+
 ### Bot chats and automations
 
 Open **Bots → Chat** to resume your private conversation with a bot. Moyai keeps one chat per user and bot. The ACP harness owns the conversation and resumes its native session. Bot instructions apply on each turn.
@@ -142,9 +146,26 @@ opensandbox:
 ```
 
 Specify CPU in cores or millicores (`500m`) and memory with a unit (`512Mi`, `16Gi`).
-Omitted fields inherit the blueprint defaults of `500m` and `4Gi` for `portable-default`,
-or `2` and `4Gi` for `fast-sandbox-kvm`. After the rollout, check `cpuLimit` and `memoryLimit`
-with `GET /api/blueprints`. Existing sandboxes pick up the new size on their next allocation.
+Omitted fields inherit the blueprint defaults of `1` CPU and `4Gi` for `portable-default`,
+or `2` CPUs and `4Gi` for `fast-sandbox-kvm`. After the rollout, check `cpuLimit`, `cpuRequest`
+and `memoryLimit` with `GET /api/blueprints`. Existing sandboxes pick up the new size on their
+next allocation.
+
+Kubernetes schedules on CPU requests and throttles at CPU limits. By default `portable-default`
+still requests `500m` and can burst up to `1` CPU when node capacity is available. Memory always
+requests its full limit, and `fast-sandbox-kvm` requests its full CPU limit by default.
+Setting `cpu` keeps the legacy sizing: the sandbox then reserves the explicit limit you set.
+Add `cpuRequest` (at most `cpu`) to reserve less than the limit and keep bursting:
+
+```yaml
+opensandbox:
+  blueprintResources:
+    portable-default:
+      cpu: "2"
+      cpuRequest: 500m
+```
+
+A memory-only override keeps the default `500m` CPU request for `portable-default`.
 
 The chart's top-level `resources` sets the Moyai server size. If you use
 `opensandbox.staticEndpoints`, set resources on the runner Pods directly.
@@ -260,7 +281,7 @@ To share files, attach a screenshot and ask Moyai to review it or ask for a demo
 
 Invite Moyai to a channel and @mention it. Follow the private link to sign in and confirm your Slack profile, then mention Moyai again to start a session. You can also send `link` in a DM and paste the five-minute code into **Integrations → Link Slack**. Send `unlink` in a DM to disconnect.
 
-Only you can direct your session by default. Reply `@Moyai allow @teammate` or `@Moyai revoke @teammate` to change access in one thread. To let linked teammates in your channel steer by default, choose **Anyone in my organization** under **Who can steer my Slack threads**. They work in your session with your enabled tools. You keep control of approvals.
+Linked teammates in the channel can direct your session by default. To keep a session to yourself, choose **Only me** under **Who can steer my Slack threads**; then reply `@Moyai allow @teammate` or `@Moyai revoke @teammate` to change access in one thread. Teammates work in your session with your enabled tools. You keep control of approvals.
 
 A thread's session also takes slash commands in a mention. `@Moyai /model` shows the session's agent and model, `@Moyai /model <model-id>` uses another model from the next turn, and `@Moyai /agent <agent> [model-id]` switches the coding agent — the thread continues in a linked session. `@Moyai /help` lists the commands. Only the session owner can change the agent or model; other slash text still reaches the coding agent as a prompt.
 

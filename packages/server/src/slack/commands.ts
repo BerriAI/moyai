@@ -235,6 +235,7 @@ export class SlackSessionCommands {
     try {
       linked = await this.sessions.switchHarness({
         sessionId: session.id, harnessId: target.id, modelId: command.modelId, userId: session.userId,
+        loginRevision: sender.account.revision,
       })
     } catch (error) {
       if (error instanceof SessionBusy) return `${error.message} Try again after the current turn finishes.`

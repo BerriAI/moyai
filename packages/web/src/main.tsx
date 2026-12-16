@@ -12,7 +12,9 @@ import { Sidebar, type NavTab } from "./components/Sidebar"
 import type { SettingsSection } from "./components/Settings"
 import { MoyaiBrand, SidebarToggle } from "./brand"
 import { SkillsPanel } from "./components/Skills"
+import { SessionOpening } from "./components/SessionOpening"
 import { SessionView } from "./components/SessionView"
+import { activeOrQueuedRunId } from "./components/composerState"
 import { createSessionTimeline } from "./components/sessionTimeline"
 import {
   AutomationsPanel,
@@ -121,6 +123,10 @@ function App({ account, onAccountChange }: {
     setApprovals(current => current.filter(a => a.id !== id))
   }, [])
   const [harnesses, setHarnesses] = React.useState<HarnessEntry[]>([])
+  // Undefined until /api/harnesses reports the capability; stays undefined when
+  // the catalog fails or an older server omits the field, so the composer
+  // submits and lets the server decide instead of silently refusing.
+  const [queuesFollowUps, setQueuesFollowUps] = React.useState<boolean | undefined>(undefined)
   const [models, setModels] = React.useState<ModelItem[]>([])
   const [gatewayRevision, setGatewayRevision] = React.useState<string | null>(null)
 
@@ -138,6 +144,7 @@ function App({ account, onAccountChange }: {
   const [recentSessionsError, setRecentSessionsError] = React.useState("")
   const recentSessionsGeneration = React.useRef(0)
   const [modelError, setModelError] = React.useState("")
+  const [modelsLoading, setModelsLoading] = React.useState(true)
   const modelFor = (harness: string) => modelForHarness(models, harness)
   const setSelectedHarness = (harness: string) => {
     if (activeSessionId) setSessionChoice({ harnessId: harness, modelId: modelFor(harness) ?? selectedModel })
@@ -231,6 +238,7 @@ function App({ account, onAccountChange }: {
   React.useEffect(() => {
     let cancelled = false
     setModelError("")
+    setModelsLoading(true)
     const failed = (error: unknown) => {
       if (!cancelled) setModelError(error instanceof Error ? error.message : String(error))
     }
@@ -238,10 +246,12 @@ function App({ account, onAccountChange }: {
       api.harnesses().then(r => {
         if (cancelled) return
         setHarnesses(r.harnesses)
+        setQueuesFollowUps(typeof r.queuesFollowUps === "boolean" ? r.queuesFollowUps : undefined)
         setDefaults(r.defaults)
       }).catch(failed),
       api.models().then((r) => {
         if (cancelled) return
+        setModelsLoading(false)
         const sorted = sortModels(r.models)
         setModels(sorted)
         if (accountId && !sorted.length) {
@@ -254,6 +264,7 @@ function App({ account, onAccountChange }: {
       refreshSessions(() => !cancelled),
       (error) => {
         if (cancelled) return
+        setModelsLoading(false)
         setModels([])
         failed(error)
       },
@@ -573,7 +584,7 @@ function App({ account, onAccountChange }: {
           <div className="loading-session" role="alert">{sessionLoadError} <button onClick={() => setSessionLoadAttempt(n => n + 1)}>Retry</button></div>
         )}
         {activeTab === "sessions" && activeSessionId && !sessionLoadError && activeSession?.id !== activeSessionId && (
-          <div className="loading-session" role="status">Opening session…</div>
+          <SessionOpening />
         )}
         {(activeSession?.id ?? null) === activeSessionId &&
         <React.Activity mode={activeTab === "sessions" ? "visible" : "hidden"}>
@@ -585,9 +596,12 @@ function App({ account, onAccountChange }: {
             approvals={approvals}
             harnesses={harnesses}
             models={models}
+            modelsLoading={modelsLoading}
             selectedHarness={selectedHarness}
             selectedModel={selectedModel}
             queued={runs.some(r => r.sessionId === activeSessionId && (r.status === "queued" || r.status === "running") && !r.finishedAt)}
+            activeRunId={activeOrQueuedRunId(runs, activeSessionId)}
+            queuesFollowUps={queuesFollowUps}
             streamState={streamState}
             onReconnectStream={() => { transcriptRef.current?.reconnect(); retryThread() }}
             onSelectSession={(id) => { navigateSession(id); void refreshSessions().catch(() => {}) }}
@@ -643,6 +657,7 @@ function App({ account, onAccountChange }: {
         {activeTab === "skills" && account?.skillsEnabled && <SkillsPanel onUse={addSkill} hubUrl={account.skillsHubUrl} />}
         {activeTab === "bots" && (
           <BotsPanel
+            accountId={accountId}
             onOpenSession={(id) => {
               setActiveTab("sessions")
               navigateSession(id)
