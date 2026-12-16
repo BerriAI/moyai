@@ -77,12 +77,16 @@ interface TranscriptProps {
   running: boolean
   queued?: boolean
   followUpRuns?: Array<{ id: string }>
+  /** The ID of the currently active run; enables the 'Send now' action on queued follow-ups. */
+  activeRunId?: string
   compactionStartedAt?: string
   onSelectSession: (id: string) => void
   onDecideApproval: (approvalId: string, approved: boolean) => Promise<void>
+  /** Called when the user clicks 'Send now' on a queued message. */
+  onSendNow?: (activeRunId: string) => void
 }
 
-export function Transcript({ session, sessions, timeline, approvals, harnesses, media, running, queued = false, followUpRuns, compactionStartedAt, onSelectSession, onDecideApproval }: TranscriptProps) {
+export function Transcript({ session, sessions, timeline, approvals, harnesses, media, running, queued = false, followUpRuns, activeRunId, compactionStartedAt, onSelectSession, onDecideApproval, onSendNow }: TranscriptProps) {
   const { items, lastUserMessageId } = timeline
   const harnessNames = React.useMemo(() => new Map(harnesses.map(h => [h.id, h.name])), [harnesses])
   const viewport = React.useRef<HTMLDivElement>(null)
@@ -142,6 +146,11 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
               <MessageText text={text} mentions={payload.mentions} />
               {queuePos >= 0 && <span className="queue-badge" role="status">
                 Queued · {queuePos + 1} of {followUpRuns?.length}
+                {activeRunId && onSendNow && <button
+                  className="send-now-action"
+                  onClick={() => onSendNow(activeRunId)}
+                  aria-label="Send now"
+                >Send now</button>}
               </span>}
             </article>
           }

@@ -578,6 +578,7 @@ function App({ account, onAccountChange }: {
             queued={runs.some(r => r.sessionId === activeSessionId && (r.status === "queued" || r.status === "running") && !r.finishedAt)}
             queuesFollowUps={queuesFollowUps}
             followUpRuns={activeSessionId ? computeFollowUpRuns(runs, activeSessionId) : undefined}
+            activeRunId={activeSessionId ? runs.find(r => r.sessionId === activeSessionId && r.status === "running" && !r.finishedAt)?.id : undefined}
             compactionStartedAt={timeline.compactions.get(runs.find(run =>
               run.sessionId === activeSessionId && run.status === "running" && !run.finishedAt)?.id ?? "")?.startedAt}
             streamState={streamState}
@@ -629,6 +630,10 @@ function App({ account, onAccountChange }: {
             onDecideApproval={async (approvalId, approved) => {
               await api.decideApproval(approvalId, approved)
               dismissApproval(approvalId)
+            }}
+            onSendNow={async (activeRunId) => {
+              if (!activeSessionId) return
+              await api.sendNow(activeSessionId, activeRunId)
             }}
           />
         </React.Activity>}

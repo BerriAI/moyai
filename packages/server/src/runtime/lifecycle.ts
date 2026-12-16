@@ -1157,6 +1157,31 @@ export class SessionOrchestrator {
     }, () => this.bus.emit(`session:${input.sessionId}`))
   }
 
+  /**
+   * Attempts to steer a web/API follow-up into the currently running turn.
+   * Returns the outcome and the active run when steering was attempted, or
+   * undefined when there is no running turn to steer into.
+   */
+  async steerWebTurn(params: {
+    sessionId: string; userId: string; teamId: string | null;
+    operationKey: string; prompt: string;
+  }): Promise<{ outcome: "injected" | "promptRequired" | "pending" | "uncertain"; activeRun: Run } | undefined> {
+    const turn = await this.store.openTurn(params.sessionId)
+    if (!turn?.run || turn.run.status !== "running") return undefined
+    const outcome = await steer(
+      this.store, this.box,
+      { ...params, message: { text: params.prompt }, interactive: true },
+      async (session, runId) => {
+        const key = this.steeringKey(session, runId)
+        if (!key) return
+        const { endpoint, headers } = await this.runner(session)
+        return { endpoint, headers: { ...headers, "x-moyai-steering": key } }
+      },
+      () => this.bus.emit(`session:${params.sessionId}`),
+    )
+    return { outcome, activeRun: turn.run }
+  }
+
   private async runner(session: Session): Promise<RunnerEndpoint> {
     if (!session.sandboxId || !session.sandboxEndpoint) throw new Error("Session sandbox is not active")
     return this.sandboxes.connect?.(session.sandboxId) ?? { endpoint: session.sandboxEndpoint }
@@ -2042,13 +2067,19 @@ export class SessionOrchestrator {
     return this.store.deleteSession(sessionId)
   }
 
-  async interruptSession(sessionId: string): Promise<boolean> {
+  /**
+   * Interrupts the active run for a session. When `activeRunId` is provided the
+   * interrupt only fires if that specific run is still active — guards the
+   * 'Send now' action against races where the turn already ended.
+   */
+  async interruptSession(sessionId: string, activeRunId?: string): Promise<boolean> {
     const session = await this.store.getSession(sessionId)
     if (!session) return false
     const runs = await this.store.listRuns(sessionId)
     const active = runs.find((r) => r.status === "running" || r.status === "waiting_approval")
       ?? runs.find((r) => r.status === "queued")
     if (!active) return false
+    if (activeRunId && active.id !== activeRunId) return false
     if (this.durable) {
       return this.durable.withSession(sessionId, async (tx, current) => {
         const run = await tx.getRun(active.id)

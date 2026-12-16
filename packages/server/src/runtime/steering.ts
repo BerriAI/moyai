@@ -2,7 +2,6 @@ import { createHash } from "node:crypto"
 import { INPUT_TRANSFER_TIMEOUT_MS, SteeringOutcome, type Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import { workspaceInputs, type SecretBox } from "../workspace/messages.js"
-import type { AuthoredMessage } from "./lifecycle.js"
 import type { RunnerEndpoint } from "./opensandbox.js"
 
 export interface Direction {
@@ -11,7 +10,12 @@ export interface Direction {
   sessionId: string
   operationKey: string
   prompt: string
-  message: AuthoredMessage
+  message: { text: string; source?: Record<string, string>; files?: { id: string; name?: string }[] }
+  /**
+   * When true the caller is an interactive web/API follow-up and origin-channel
+   * matching is skipped. The user/team and sandbox guards still apply.
+   */
+  interactive?: boolean
   /** Limit the running turn's tools before its harness can act on new input. */
   beforeSubmit?(runId: string): Promise<() => Promise<void>>
 }
@@ -48,16 +52,19 @@ export async function steer(
   const active = turn?.run
   if (previous && previous.runId !== active?.id) return "uncertain"
   if (!active) return session.status === "allocating" ? "pending" : "promptRequired"
-  // A private web turn in the same session has a different audience and
-  // potentially different permissions. Let it finish before the next turn.
-  const origin = turn?.source as Record<string, unknown> | undefined
-  if (active.status !== "running" || !origin || origin.kind !== message.source.kind || origin.linkId !== message.source.linkId
-    || origin.channel !== message.source.channel) return "pending"
+  if (active.status !== "running") return "pending"
+  if (!input.interactive) {
+    // Workspace follow-ups require a matching source channel and kind so that
+    // a Slack message cannot inject into a private web turn (or vice versa).
+    const origin = turn?.source as Record<string, unknown> | undefined
+    if (!origin || origin.kind !== message.source?.kind || origin.linkId !== message.source?.linkId
+      || origin.channel !== message.source?.channel) return "pending"
+  }
   if (!session.sandboxId || !session.sandboxEndpoint || session.sandboxId !== active.sandboxId
     || session.writerEpoch !== active.writerEpoch) return "pending"
   const target = await connect(session, active.id)
   if (!target) return previous ? "uncertain" : "pending"
-  const inputFiles = workspaceInputs(message.source, box)
+  const inputFiles = message.source ? workspaceInputs(message.source, box) : undefined
   const attempt = { runId: active.id, digest: hash(inputFiles ? JSON.stringify([prompt, inputFiles]) : prompt) }
   let admitted = false
   let retry = !!previous
@@ -96,7 +103,11 @@ export async function steer(
       // Keep the exact accepted input (including attachment references) with
       // the event across harness switches. Only the authored text is public.
       await tx.appendEvent(sessionId, active.id, "user_message", {
-        ...message, userId: input.userId, steered: box.seal("steer:prompt", { prompt }),
+        text: message.text,
+        ...(message.source && { source: message.source }),
+        ...(message.files && { files: message.files }),
+        userId: input.userId,
+        steered: box.seal("steer:prompt", { prompt }),
       })
     }
     return box.open<Attempt>(id, raw)?.runId === active.id ? null : raw

@@ -177,7 +177,7 @@ test("a private run, replaced identity, changed audience or stale writer cannot 
 test("steering carries sealed attachments to the active run without publishing names", async t => {
   const { send, store, session, input, box } = await fixture()
   const inputFiles = { messageId: "1700.123", files: [{ id: "F1", name: "graph.png" }] }
-  input.message.source.inputs = box.seal("workspace:inputs", inputFiles)
+  input.message.source!.inputs = box.seal("workspace:inputs", inputFiles)
   const deadlines = t.mock.method(AbortSignal, "timeout")
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
     assert.deepEqual(JSON.parse(String(init.body)).inputFiles, inputFiles)
@@ -186,4 +186,121 @@ test("steering carries sealed attachments to the active run without publishing n
   assert.equal(await send(), "injected")
   assert.ok(deadlines.mock.calls.some(call => call.arguments[0] > INPUT_TRANSFER_TIMEOUT_MS))
   assert.doesNotMatch(JSON.stringify(await store.listEvents(session.id)), /graph\.png/)
+})
+
+// --- web interactive steer tests ---
+
+async function webFixture() {
+  const store = new MemoryStore()
+  const box = new SecretBox(randomUUID())
+  const now = new Date().toISOString()
+  const session = await store.createSession(SessionSchema.parse({
+    id: "session", userId: "owner", title: "Session", harnessId: "codex", modelId: "test", blueprintId: "test",
+    sandboxId: "sandbox", sandboxEndpoint: "https://runner.example", writerEpoch: 2, status: "running",
+    createdAt: now, updatedAt: now, lastActiveAt: now,
+  }))
+  const run = await store.createRun(RunSchema.parse({
+    ...session, sessionId: session.id, id: "run", operationKey: "original", prompt: "begin", startedAt: now,
+  }))
+  // Web UI turn has no source in the user_message event.
+  await store.appendEvent(session.id, run.id, "user_message", { text: run.prompt, userId: "owner" })
+  const webInput: Direction = {
+    sessionId: session.id, userId: session.userId, teamId: null, operationKey: "follow-up",
+    prompt: "web follow-up", message: { text: "web follow-up" }, interactive: true,
+  }
+  const send = (change: Partial<Direction> = {}) => steer(store, box, { ...webInput, ...change },
+    async () => ({ endpoint: session.sandboxEndpoint! }), () => {})
+  return { store, run, session, send, webInput, box }
+}
+
+test("interactive web follow-up injects into a running turn without a source check", async t => {
+  const { store, run, send } = await webFixture()
+  t.mock.method(globalThis, "fetch", async () => Response.json({ outcome: "injected" }))
+  assert.equal(await send(), "injected")
+  // Event is recorded without a source field.
+  const events = await store.listEvents(run.sessionId)
+  const steered = events.find(e => e.kind === "user_message" && e.payload.steered)
+  assert.ok(steered)
+  assert.equal(steered.payload.source, undefined)
+  assert.equal(steered.payload.text, "web follow-up")
+})
+
+test("interactive steer returns uncertain on lost acknowledgement and pins to that run", async t => {
+  const { store, run, send } = await webFixture()
+  let attempts = 0
+  t.mock.method(globalThis, "fetch", async () => {
+    if (++attempts === 1) throw new Error("Connection closed")
+    return new Response(null, { status: 404 })
+  })
+  assert.equal(await send(), "uncertain")
+  // The original run finishes; no replacement active turn.
+  await store.updateRun(run.id, { status: "completed", finishedAt: new Date().toISOString() })
+  // Same operationKey is pinned to the old run → still uncertain (no duplicate commit risk).
+  assert.equal(await send(), "uncertain")
+  // A fresh operationKey with no active run returns promptRequired, not uncertain.
+  assert.equal(await send({ operationKey: "new-key" }), "promptRequired")
+  assert.equal(attempts, 2)
+})
+
+test("interactive steer falls back to pending when adapter returns pending (no steering support)", async t => {
+  const { send } = await webFixture()
+  t.mock.method(globalThis, "fetch", async () => Response.json({ outcome: "pending" }))
+  assert.equal(await send(), "pending")
+})
+
+test("interactive steer is a no-op when the turn has already ended", async t => {
+  const { store, run, send } = await webFixture()
+  await store.updateRun(run.id, { status: "completed", finishedAt: new Date().toISOString() })
+  // No fetch should be made since there is no active running turn.
+  const posts = t.mock.method(globalThis, "fetch", async () => Response.json({ outcome: "injected" }))
+  assert.equal(await send(), "promptRequired")
+  assert.equal(posts.mock.callCount(), 0)
+})
+
+// --- targeted interrupt (Send now) tests ---
+
+async function interruptSessionFixture(t: TestContext) {
+  const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SESSION_SECRET: randomUUID() })
+  const store = new MemoryStore()
+  const sandboxes = createSandboxProvider(config)
+  t.after(() => sandboxes.close())
+  const sessions = new SessionOrchestrator(
+    config, store, sandboxes, createCheckpointStorage(config), new LiteLLMGateway(config), undefined,
+  )
+  const session = await sessions.createSession({ userId: "owner", harnessId: "codex" })
+  const now = new Date().toISOString()
+  const activeRun = await store.createRun(RunSchema.parse({
+    id: "run-active", sessionId: session.id, operationKey: "op-active", status: "running",
+    prompt: "first", harnessId: session.harnessId, modelId: session.modelId,
+    sandboxId: "sandbox", writerEpoch: 0, traceId: null, error: null,
+    startedAt: now, finishedAt: null,
+  }))
+  await store.updateSession(session.id, {
+    sandboxId: "sandbox", sandboxEndpoint: "https://runner.example", status: "running",
+  })
+  return { sessions, session, store, activeRun }
+}
+
+test("Send now interrupts only the specified active run", async t => {
+  const { sessions, session, activeRun } = await interruptSessionFixture(t)
+  t.mock.method(globalThis, "fetch", async () => Response.json({ ok: true }))
+  // Guard matches the active run → interrupt fires.
+  assert.equal(await sessions.interruptSession(session.id, activeRun.id), true)
+})
+
+test("Send now is a no-op when the target run was replaced before the request arrived", async t => {
+  const { sessions, session, store, activeRun } = await interruptSessionFixture(t)
+  // The original run finished and a replacement started.
+  await store.updateRun(activeRun.id, { status: "completed", finishedAt: new Date().toISOString() })
+  const replacement = await store.createRun(RunSchema.parse({
+    id: "run-replacement", sessionId: session.id, operationKey: "op-replacement", status: "running",
+    prompt: "second", harnessId: session.harnessId, modelId: session.modelId,
+    sandboxId: "sandbox", writerEpoch: 0, traceId: null, error: null,
+    startedAt: new Date().toISOString(), finishedAt: null,
+  }))
+  const posts = t.mock.method(globalThis, "fetch", async () => Response.json({ ok: true }))
+  // Guard mismatch (old run id) → returns false without interrupting the replacement.
+  assert.equal(await sessions.interruptSession(session.id, activeRun.id), false)
+  assert.equal(posts.mock.callCount(), 0)
+  assert.equal((await store.getRun(replacement.id))?.finishedAt, null)
 })

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto"
 import type { FastifyInstance } from "fastify"
 import type { ServerResponse } from "node:http"
 import { z } from "zod"
@@ -291,13 +292,28 @@ export function registerSessionRoutes(
     const { id } = request.params as { id: string }
     const input = SendMessageInputSchema.parse(request.body)
     if (input.operationKey?.startsWith(taskFollowupPrefix)) return reply.code(400).send({ error: "Reserved operation key." })
+    const operationKey = input.operationKey ?? `op-${randomUUID()}`
+
+    // Attempt to steer the follow-up into the active running turn. When the
+    // adapter supports steering the message is injected at the next tool step
+    // and no new run is queued. "uncertain" means we may have already injected
+    // so we must not replay; "pending" means the adapter cannot accept right now
+    // (or there is no active turn) and we fall through to the queue path.
+    const steered = await orchestrator.steerWebTurn({
+      sessionId: id, userId: user.id, teamId: user.teamId, operationKey, prompt: input.content,
+    })
+    if (steered) {
+      if (steered.outcome === "injected") return reply.status(202).send({ run: steered.activeRun, steered: true })
+      if (steered.outcome === "uncertain") return reply.status(202).send({ deduplicated: true })
+    }
+
     const result = await orchestrator.startTurn({
       interactive: true,
       sessionId: id,
       prompt: input.content,
       ...await skills.select(user.id, input.content, input.mentions),
       modelId: input.modelId,
-      operationKey: input.operationKey,
+      operationKey,
       userId: user.id,
       teamId: user.teamId,
     })
@@ -312,7 +328,11 @@ export function registerSessionRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
-    const ok = await orchestrator.interruptSession(id)
+    // 'Send now': optional guard so the interrupt only fires when the caller's
+    // expected active run is still running (prevents hitting a replacement turn).
+    const body = request.body as { activeRunId?: unknown } | undefined
+    const activeRunId = typeof body?.activeRunId === "string" ? body.activeRunId : undefined
+    const ok = await orchestrator.interruptSession(id, activeRunId)
     return { ok }
   })
 
