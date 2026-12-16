@@ -165,15 +165,24 @@ async function until<T>(fn: () => Promise<T | undefined>, timeout = 30_000): Pro
   return assert.fail("Timed out waiting for Temporal turn")
 }
 
-async function strandedTurnFixture(t: TestContext) {
+async function strandedTurnFixture(t: TestContext, checkpoint?: { endpoint: string; release: () => Promise<void> }) {
   const store = new PostgresStore(databaseUrl!)
   t.after(() => store.close())
   await store.init()
   const sessions = new SessionOrchestrator(
     loadConfig({ DATABASE_URL: databaseUrl, MOYAI_TEMPORAL_ENABLED: "true" }),
     store,
-    {} as never,
-    {} as never,
+    checkpoint ? {
+      allocate: async () => assert.fail("Unexpected sandbox allocation"),
+      release: checkpoint.release,
+      checkActivity: async () => ({ activeTurns: 0, backgroundProcesses: 0, canRelease: true, writerEpoch: 0, sessionId: null }),
+      status: () => assert.fail("Unexpected pool status probe"),
+      close: async () => {},
+    } : {} as never,
+    checkpoint ? {
+      getUploadUrl: async () => `${checkpoint.endpoint}/upload`,
+      getDownloadUrl: async () => assert.fail("Unexpected checkpoint download"),
+    } : {} as never,
     {} as never,
   )
   const session = await sessions.createSession({ userId: `handoff-${randomUUID()}`, title: "Temporal handoff" })
@@ -233,6 +242,37 @@ for (const newerFirst of [true, false]) {
       assert.equal((await store.getSession(session.id))?.status, "failed")
     })
 }
+
+it("finishes a checkpoint when the last stranded turn is reconciled during upload", { skip: !databaseUrl }, async t => {
+  let released = false
+  const runner = createHttpServer()
+  t.after(() => { runner.closeAllConnections(); runner.close() })
+  runner.listen(0, "127.0.0.1")
+  await once(runner, "listening")
+  const endpoint = `http://127.0.0.1:${(runner.address() as { port: number }).port}`
+  const { store, sessions, session, olderCommand, newerCommand } = await strandedTurnFixture(t, {
+    endpoint, release: async () => { released = true },
+  })
+  await sessions.failClosedWorkflowTurn(olderCommand, "TERMINATED")
+  await store.updateSession(session.id, { status: "idle", sandboxId: "sandbox", sandboxEndpoint: endpoint })
+
+  const duringUpload = once(runner, "request")
+  const checkpoint = sessions.checkpointAndRelease(session.id)
+  const [, response] = await duringUpload
+  try {
+    await sessions.failClosedWorkflowTurn(newerCommand, "TERMINATED")
+    assert.equal((await store.getRun(newerCommand.runId))?.status, "failed")
+    assert.equal((await store.getSession(session.id))?.status, "checkpointing")
+  } finally {
+    response.end()
+    await checkpoint
+  }
+  const { checkpointKey } = await checkpoint
+  const finalized = await store.getSession(session.id)
+  assert.equal(finalized?.status, "paused")
+  assert.equal(finalized.latestCheckpointKey, checkpointKey)
+  assert.equal(released, true)
+})
 
 it("fails a running turn when its Temporal workflow is terminated without a terminal event", { skip: !enabled, timeout: 65_000 }, async t => {
   const { store, client, replica, createTurn } = await fixture(t, true)
