@@ -437,15 +437,14 @@ function spawnEnvironment(
   const env = { ...inherited, ...overrides }
   return {
     ...env,
+    // OpenSandbox still constrains egress; the adapter keeps its approval,
+    // reviewer and filesystem policies when applying this workspace-write default.
+    ...(harness.command === "codex-acp" && !overrides.CODEX_CONFIG && !process.env.CODEX_CONFIG
+      ? { CODEX_CONFIG: JSON.stringify({ sandbox_workspace_write: { network_access: true } }) } : {}),
     OPENAI_BASE_URL: gateway, ANTHROPIC_BASE_URL: anthropicBase,
     OPENAI_API_KEY: gatewayKey, CODEX_API_KEY: gatewayKey, ANTHROPIC_API_KEY: anthropicKey,
     OPENAI_MODEL: model, ANTHROPIC_MODEL: model, MOYAI_MODEL_ID: model,
     ...(harness.command === "hermes" && moyaiGateway ? { CUSTOM_BASE_URL: gateway } : {}),
-    // Codex workspace-write commands may use the network: OpenSandbox still constrains
-    // all egress, and the adapter keeps its approval policy, reviewer and filesystem
-    // policy when it builds the turn sandbox policy from this configuration.
-    ...(harness.command === "codex-acp" && !overrides.CODEX_CONFIG && !process.env.CODEX_CONFIG
-      ? { CODEX_CONFIG: JSON.stringify({ sandbox_workspace_write: { network_access: true } }) } : {}),
     // Prewarmed Claude processes can serve a background wait on their first turn.
     ...(harness.id === "claude-code" && !overrides.MCP_TOOL_TIMEOUT && !process.env.MCP_TOOL_TIMEOUT
       ? { MCP_TOOL_TIMEOUT: String(computer ? 900_000 : BACKGROUND_WAIT_TRANSPORT_TIMEOUT_MS) } : {}),

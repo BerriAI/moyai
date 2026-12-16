@@ -5,9 +5,8 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises
 import { createServer } from "node:http"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
-import { delimiter, dirname, join } from "node:path"
+import { delimiter, join } from "node:path"
 import { after, before, describe, it, test } from "node:test"
-import { fileURLToPath } from "node:url"
 import { setTimeout as delay } from "node:timers/promises"
 import type { ToolCallUpdate } from "@agentclientprotocol/sdk/unstable"
 import { trace } from "@opentelemetry/api"
@@ -3225,7 +3224,7 @@ describe("Codex workspace-write sandbox network access", () => {
     root = await mkdtemp(join(tmpdir(), "moyai-codex-network-"))
     appServerLog = join(root, "app-server.log")
     // The exact adapter package version the sandbox image installs.
-    adapterDir = dirname(createRequire(import.meta.url).resolve("@agentclientprotocol/codex-acp/package.json"))
+    adapterDir = join(createRequire(import.meta.url).resolve("@agentclientprotocol/codex-acp/package.json"), "..")
     const bin = join(root, "bin")
     await mkdir(bin)
     await writeFile(join(bin, "codex-acp"),
@@ -3309,7 +3308,7 @@ describe("Codex workspace-write sandbox network access", () => {
     const dist = await readFile(join(adapterDir, "dist", "index.js"), "utf8")
     assert.match(dist, /type: "readOnly",\n {6}networkAccess: false/)
     // The sandbox image installs the adapter version this regression test drives.
-    const dockerfile = await readFile(fileURLToPath(new URL("../../../Dockerfile", import.meta.url)), "utf8")
+    const dockerfile = await readFile(new URL("../../../Dockerfile", import.meta.url), "utf8")
     const manifest = JSON.parse(await readFile(join(adapterDir, "package.json"), "utf8")) as { version: string }
     assert.ok(dockerfile.includes(`@agentclientprotocol/codex-acp@${manifest.version}`),
       `Dockerfile must install the codex-acp version the regression test drives (${manifest.version})`)
