@@ -544,6 +544,7 @@ type LiveProcess = {
   supportsSteering?: boolean
   prewarmModel?: string
   preparedSession?: NewSessionResponse
+  preparedSessionInvalidated?: boolean
   capabilities?: AgentCapabilities
   handlers?: TurnHandlers
   relay?: AcpRelaySession
@@ -716,6 +717,13 @@ export class AcpBridge {
     await this.relay.close()
   }
 
+  invalidatePreparedHermesSession(): void {
+    const entry = this.prepared.get("hermes")?.entry
+    if (!entry) return
+    entry.preparedSessionInvalidated = true
+    entry.preparedSession = undefined
+  }
+
   private dispose(entry: LiveProcess): Promise<void> {
     if (entry.disposal) return entry.disposal
     clearTimeout(entry.idleTimer)
@@ -817,8 +825,9 @@ export class AcpBridge {
           cwd, mcpServers: [], ...productSystemPromptField(entry.initialized?.agentCapabilities),
         })
       }
-      entry.preparedSession = await prepareSession().catch(() => undefined)
-      if (requireSession && !entry.preparedSession?.sessionId) {
+      const session = entry.preparedSessionInvalidated ? undefined : await prepareSession().catch(() => undefined)
+      if (!entry.preparedSessionInvalidated) entry.preparedSession = session
+      if (requireSession && !entry.preparedSessionInvalidated && !entry.preparedSession?.sessionId) {
         await expire()
         return false
       }

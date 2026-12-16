@@ -105,6 +105,7 @@ export async function prepareWorkspace(
   signal: AbortSignal,
   emit: (event: RunnerStreamEvent) => void,
   timeoutMs = 120_000,
+  beforeMutation?: () => void,
 ): Promise<string | undefined> {
   const commands = turn.workspacePreparation?.commands
   if (!commands) return
@@ -113,6 +114,7 @@ export async function prepareWorkspace(
   if (await preparationState(path, turn.sessionId, hash)) return
 
   signal.throwIfAborted()
+  beforeMutation?.()
   emit({ type: "status", message: "Running workspace preparation." })
   let outcome: Awaited<ReturnType<typeof runScript>>
   try {

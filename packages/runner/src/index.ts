@@ -532,6 +532,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           }
           controller.signal.throwIfAborted()
           if (files.length > 0) {
+            bridge.invalidatePreparedHermesSession()
             await withRunnerSpan(
               "moyai.runner.workspace_files",
               { "moyai.session_id": parsed.sessionId, "moyai.workspace.file_count": files.length },
@@ -545,7 +546,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
             )
           }
           controller.signal.throwIfAborted()
-          const preparationNotice = await prepareWorkspace(parsed, wsRoot, controller.signal, emit, options.preparationTimeoutMs)
+          const preparationNotice = await prepareWorkspace(parsed, wsRoot, controller.signal, emit, options.preparationTimeoutMs,
+            () => bridge.invalidatePreparedHermesSession())
           if (preparationNotice) parsed.prompt = `${preparationNotice}\n\nCurrent request:\n${parsed.prompt}`
           controller.signal.throwIfAborted()
           const additionalServers: Record<string, { url: string; token: string }> = {}
