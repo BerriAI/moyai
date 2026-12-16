@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { acceptsSubmission, composerBlocked, composerControls, submissionRefusal } from "../src/components/composerState"
+import { acceptsSubmission, composerBlocked, composerControls, submissionRefusal, submissionRefusalStands } from "../src/components/composerState"
 
 const idle = { running: false, busy: false, submitting: false, checkpointing: false, queuesFollowUps: true }
 const noQueue = { ...idle, queuesFollowUps: false }
@@ -94,6 +94,32 @@ test("composer without queuing behaves normally while idle", () => {
   const controls = composerControls("hello", noQueue)
   assert.equal(controls.stop.visible, false)
   assert.deepEqual(controls.send, { visible: true, disabled: false })
+})
+
+test("a surfaced queue refusal expires once the turn is no longer running or queued", () => {
+  const refusing = { ...noQueue, running: true }
+  assert.ok(submissionRefusal("also update the docs", refusing))
+  assert.equal(submissionRefusalStands(refusing), true)
+  assert.equal(submissionRefusalStands({ ...refusing, running: false }), false)
+})
+
+test("a surfaced queue refusal expires once the server no longer explicitly lacks queue support", () => {
+  const refusing = { ...noQueue, running: true }
+  assert.equal(submissionRefusalStands({ ...refusing, queuesFollowUps: undefined }), false)
+  assert.equal(submissionRefusalStands({ ...refusing, queuesFollowUps: true }), false)
+})
+
+test("a surfaced queue refusal stands while its cause holds, even during in-flight actions", () => {
+  const refusing = { ...noQueue, running: true }
+  assert.equal(submissionRefusalStands({ ...refusing, busy: true }), true)
+  assert.equal(submissionRefusalStands({ ...refusing, submitting: true }), true)
+  assert.equal(submissionRefusalStands({ ...refusing, checkpointing: true }), true)
+})
+
+test("a refusal never expires at the moment it is issued", () => {
+  for (const flags of [{ ...noQueue, running: true }, { ...unknownQueue, running: true }, { ...idle, running: true }, noQueue]) {
+    if (submissionRefusal("follow-up", flags)) assert.equal(submissionRefusalStands(flags), true)
+  }
 })
 
 test("blocked reflects in-flight work but never the running turn", () => {
