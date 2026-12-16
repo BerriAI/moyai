@@ -121,7 +121,6 @@ export function registerSessionRoutes(
 
     let pendingSessions: Session[] | null = null
     let flushing = false
-    let initialSent = false
     const flushSessions = async () => {
       if (flushing || closed) return
       flushing = true
@@ -129,19 +128,16 @@ export function registerSessionRoutes(
         while (pendingSessions && !closed) {
           const next = pendingSessions
           pendingSessions = null
-          if (initialSent) {
-            const authState = await verifyViewer()
-            if (authState === "revoked") {
-              close()
-              return
-            }
-            if (authState === "error") {
-              if (!pendingSessions) pendingSessions = next
-              return
-            }
+          const authState = await verifyViewer()
+          if (authState === "revoked") {
+            close()
+            return
+          }
+          if (authState === "error") {
+            if (!pendingSessions) pendingSessions = next
+            return
           }
           if (closed || reply.raw.writableEnded) return
-          initialSent = true
           sendSse({ sessions: next })
         }
       } finally {

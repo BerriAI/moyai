@@ -422,7 +422,7 @@ export class PostgresStore implements Store {
   }
 
   async reconcileSessionStatusFromNewestRun(sessionId: string) {
-    await this.db.execute(sql`
+    const result = await this.db.execute(sql`
       WITH latest AS (
         SELECT r.status FROM runs r
         WHERE r.session_id = ${sessionId}
@@ -441,7 +441,10 @@ export class PostgresStore implements Store {
         AND NOT EXISTS (
           SELECT 1 FROM runs WHERE session_id = ${sessionId} AND finished_at IS NULL
         )
+      RETURNING sessions.user_id AS "userId"
     `)
+    const userId = (result.rows[0] as { userId?: string } | undefined)?.userId
+    if (userId) await this.notifyUserSessions(this.db, userId)
   }
 
   async turnRecoveryCandidates(afterSeq: string, limit: number): Promise<TurnRecoveryCandidate[]> {
