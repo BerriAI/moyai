@@ -27,6 +27,7 @@ interface Turn {
   activityId?: string
   streaming?: Message
   tools: Map<string, ToolStep>
+  evictedTools?: Set<string>
 }
 
 // ACP titles may contain commands or arguments. Only display short tool identifiers.
@@ -145,12 +146,21 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
           return true
         }
         return filesChanged
-      } else if (!step && !cards.has(event.id)) {
+      } else if (step && step.state === "pending") {
+        const details = toolDetails(payload.details)
+        if (!details) return false
+        const entry = activity(turn, event)
+        const next: ToolStep = { ...step, details: { ...step.details, ...details } }
+        turn.tools.set(key, next)
+        setActivity(turn, { ...entry, tools: entry.tools.map(tool => tool === step ? next : tool) })
+        return true
+      } else if (!step && !cards.has(event.id) && !turn.evictedTools?.has(key)) {
         if (cards.size >= MAX_TOOL_CARDS) {
           const oldestId = cards.keys().next().value!
           const oldest = cards.get(oldestId)!
           cards.delete(oldestId)
           oldest.turn.tools.delete(oldest.callId)
+          ;(oldest.turn.evictedTools ??= new Set()).add(oldest.callId)
           const entry = activity(oldest.turn, event)
           setActivity(oldest.turn, { ...entry, omitted: entry.omitted + 1,
             tools: entry.tools.filter(tool => tool.id !== oldestId) })
