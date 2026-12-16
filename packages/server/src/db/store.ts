@@ -483,7 +483,7 @@ export class PostgresStore implements Store {
     await this.db.execute(sql`UPDATE sessions SET updated_at = now() WHERE id = ${sessionId}`)
   }
 
-  async recoverAbandonedRuns(sessionId?: string) {
+  async recoverAbandonedRuns(sessionId?: string, onRecovered?: (store: Store, session: Session) => Promise<void>) {
     await this.db.transaction(async tx => {
       const abandoned = sessionId
         ? await tx.execute(sql`
@@ -532,6 +532,13 @@ export class PostgresStore implements Store {
           WHERE id = ${id} AND status IN ('queued', 'starting', 'running', 'waiting_approval')
         `)
         await tx.execute(sql`SELECT pg_notify(${SESSION_EVENTS_CHANNEL}, ${id})`)
+      }
+      if (onRecovered && sessionIds.length) {
+        const store = new PostgresStore(this.pool, tx)
+        for (const id of sessionIds) {
+          const session = await store.getSession(id)
+          if (session) await onRecovered(store, session)
+        }
       }
     })
   }

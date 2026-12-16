@@ -139,8 +139,8 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     : undefined
   let abandonedTimer: ReturnType<typeof setInterval> | undefined
   if (!config.temporalEnabled && store instanceof PostgresStore) {
-    await store.recoverAbandonedRuns()
-    abandonedTimer = setInterval(() => void store.recoverAbandonedRuns().catch(() => {}), 60_000)
+    await orchestrator.recoverAbandonedRuns()
+    abandonedTimer = setInterval(() => void orchestrator.recoverAbandonedRuns().catch(() => {}), 60_000)
     abandonedTimer.unref()
   }
   sandboxes.warmup?.(orchestrator.getBlueprint())

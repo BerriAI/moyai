@@ -828,8 +828,18 @@ export class SessionOrchestrator {
         await this.record(tx, session.id, run.id, "sandbox_released", { sandboxId: session.sandboxId })
       }
       const reason = timedOut ? "The turn activity timed out" : "The turn activity was cancelled"
-      await this.finishRun(tx, current, "failed", `${reason}. Review the workspace and any external actions before retrying.`)
+      await this.finishRun(tx, current, timedOut ? "failed" : "interrupted", `${reason}. Review the workspace and any external actions before retrying.`)
     })
+  }
+
+  async recoverAbandonedRuns() {
+    if (this.durable || !(this.store instanceof PostgresStore)) return
+    const followups: QueuedFollowup[] = []
+    await this.store.recoverAbandonedRuns(undefined, async (tx, session) => {
+      const followup = await this.enqueueTaskFollowup(tx, session)
+      if (followup) followups.push(followup)
+    })
+    for (const followup of followups) this.dispatchTaskFollowup(followup)
   }
 
   async failClosedWorkflowTurn(command: DeliveredTurn, status: string) {
@@ -1792,7 +1802,10 @@ export class SessionOrchestrator {
           sandboxEndpoint: null,
           status: "paused",
         }, fork && (async (store, current) => {
-          if (current.latestEventSeq !== session.latestEventSeq) throw new SessionBusy()
+          if (current.latestEventSeq !== session.latestEventSeq) {
+            const events = await store.listEvents(session.id, session.latestEventSeq)
+            if (events.some(event => event.kind !== "task_result" || !event.payload.followup)) throw new SessionBusy()
+          }
           await fork.publish(store, current, checkpointKey)
         }))
       } catch (err) {
@@ -1854,7 +1867,7 @@ export class SessionOrchestrator {
         ...patch,
         ...(patch.latestCheckpointKey ? { checkpointNativeSessionId: current.nativeSessionId } : {}),
       }, this.storage.requiresArchive)
-      if (updated && !publish) return this.enqueueTaskFollowup(store, updated)
+      if (updated) return this.enqueueTaskFollowup(store, updated)
     }
     return this.store.withSession(session.id, finish)
   }

@@ -1841,9 +1841,10 @@ describe("@moyai/server end-to-end lifecycle", () => {
 
     await orchestrator.failInterruptedTurn({ id: run.id, sessionId, runId: run.id, kind: "turn" }, false)
     assert.deepEqual(connects, ["reclaimed"])
-    const failed = await store.getRun(run.id)
-    assert.equal(failed?.status, "failed")
-    assert.match(failed?.error ?? "", /turn activity was cancelled/i)
+    const interrupted = await store.getRun(run.id)
+    assert.equal(interrupted?.status, "interrupted")
+    const event = (await store.listEvents(sessionId)).find(event => event.runId === run.id && event.payload.status === "interrupted")
+    assert.match(String(event?.payload.message ?? ""), /turn activity was cancelled/i)
     const reclaimed = await store.getSession(sessionId)
     assert.equal(reclaimed?.sandboxId, null)
     assert.equal(reclaimed?.sandboxEndpoint, null)
