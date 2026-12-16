@@ -5,16 +5,7 @@ import { DEFAULT_SESSION_SECRET, type AppConfig } from "./config.js"
 import { MemoryStore, type Store } from "./db/store.js"
 import { SecretBox } from "./workspace/messages.js"
 
-const slug = z.string().regex(/^[a-zA-Z0-9-]+$/)
 const identifier = z.number().int().positive()
-const AppSchema = z.object({
-  id: identifier,
-  slug,
-  client_id: z.string().min(1),
-  client_secret: z.string().min(1),
-  pem: z.string().min(1),
-  webhook_secret: z.string().nullable(),
-})
 const OAuthTokenSchema = z.object({
   access_token: z.string().min(1),
   expires_in: identifier.optional(),
@@ -23,7 +14,7 @@ const OAuthTokenSchema = z.object({
 })
 const OAuthUserSchema = z.object({ login: z.string().min(1) })
 const StateSchema = z.object({
-  kind: z.enum(["manifest", "install", "link", "verify-install"]),
+  kind: z.enum(["install", "link", "verify-install"]),
   userId: z.string(),
   origin: z.string(),
   exp: z.number(),
@@ -31,7 +22,7 @@ const StateSchema = z.object({
 })
 
 type State = z.infer<typeof StateSchema>
-type GitHubApp = z.infer<typeof AppSchema>
+type GitHubApp = { id: number; slug: string; client_id: string; client_secret: string; pem: string }
 export type AppKey = { id: string; slug: string; pem: string }
 type OAuthClient = { id: string; secret: string }
 export type Install = { id: number; organization: string }
@@ -82,10 +73,6 @@ export class GitHubConnections {
       : null
   }
 
-  get overrideConfigured(): boolean {
-    return Boolean(this.legacyApp || this.legacyClient)
-  }
-
   private requireSecret(): void {
     if (!this.secret) {
       throw new GitHubAccessError("GitHub credentials require a secure deployment session secret.", 503)
@@ -93,9 +80,7 @@ export class GitHubConnections {
   }
 
   canManage(userId: string | undefined, admin: boolean, settings: AppSettings | null): boolean {
-    return Boolean(userId && (admin || (settings
-      ? settings.ownerId === userId
-      : this.config.authMode === "accounts" && !this.overrideConfigured)))
+    return Boolean(userId && (admin || settings?.ownerId === userId))
   }
 
   private assertCanManage(user: AuthUser, settings: AppSettings | null): void {
@@ -168,40 +153,20 @@ export class GitHubConnections {
     return state
   }
 
-  async manifest(user: AuthUser, origin: string, organization?: string): Promise<{ action: string; manifest: string }> {
-    const settings = await this.settings()
-    this.assertCanManage(user, settings)
-    if (this.overrideConfigured || settings) throw new GitHubAccessError("A GitHub App is already configured.", 409)
-    if (organization && !slug.safeParse(organization).success) throw new GitHubAccessError("Enter a valid GitHub organization name.", 400)
-    const action = new URL(organization ? `/organizations/${encodeURIComponent(organization)}/settings/apps/new` : "/settings/apps/new", "https://github.com")
-    action.searchParams.set("state", this.signState(user, origin, "manifest"))
-    return {
-      action: action.toString(),
-      manifest: JSON.stringify({
-        name: `Moyai ${randomBytes(4).toString("hex")}`,
-        url: origin,
-        callback_urls: [new URL(callbackPath, origin).href],
-        setup_url: new URL("/api/github/install/callback", origin).href,
-        redirect_url: new URL("/api/github/manifest/callback", origin).href,
-        public: true,
-        default_permissions: { metadata: "read", contents: "write", pull_requests: "write" },
-      }),
+  async saveApp(user: AuthUser, loadApp: () => Promise<GitHubApp>): Promise<void> {
+    if (user.role !== "admin") throw new GitHubAccessError("Only a Moyai administrator can configure GitHub.", 403)
+    if (this.legacyApp || this.legacyClient) {
+      throw new GitHubAccessError("GitHub credentials are already configured by this deployment.", 409)
     }
-  }
-
-  async convertManifest(code: string, state: string | undefined, user: AuthUser, origin: string): Promise<string> {
-    this.state(state, user, origin, ["manifest"])
-    if (this.overrideConfigured) throw new GitHubAccessError("A GitHub App is already configured.", 409)
+    this.requireSecret()
+    const app = await loadApp()
     await this.store.updateGatewayGrant(appKey, async raw => {
       const settings = this.decode<AppSettings>(appKey, raw)
-      this.assertCanManage(user, settings)
-      if (settings) throw new GitHubAccessError("A GitHub App is already configured.", 409)
-      const app = await this.request(`${api}/app-manifests/${encodeURIComponent(code)}/conversions`, AppSchema, {
-        method: "POST", body: "{}",
-      })
-      return this.box.seal(appKey, { app, installations: [], ownerId: user.id } satisfies AppSettings)
+      if (settings && settings.app.id !== app.id) {
+        throw new GitHubAccessError("These credentials belong to a different GitHub App.", 409)
+      }
+      return this.box.seal(appKey, { ...settings, app, installations: settings?.installations ?? [] } satisfies AppSettings)
     })
-    return this.installUrl(user, origin)
   }
 
   async installUrl(user: AuthUser, origin: string): Promise<string> {

@@ -35,11 +35,10 @@ function App({ account, onAccountChange }: { account?: GatewayAccount; onAccount
     const params = new URLSearchParams(window.location.search)
     return account?.role === "admin" && (params.has("slack") || params.has("slack_error"))
   }, [account])
-  const [activeTab, setActiveTab] = React.useState<NavTab>(() => {
-    if (githubReturn.result || githubReturn.error) return "integrations"
-    return slackReturn ? "settings" : "sessions"
-  })
-  const [settingsSection, setSettingsSection] = React.useState<SettingsSection>(slackReturn ? "slack" : "profile")
+  const [activeTab, setActiveTab] = React.useState<NavTab>(() =>
+    githubReturn.result || githubReturn.error || slackReturn ? "settings" : "sessions")
+  const [settingsSection, setSettingsSection] = React.useState<SettingsSection>(() =>
+    githubReturn.result || githubReturn.error ? "github" : slackReturn ? "slack" : "profile")
   React.useEffect(() => {
     const url = new URL(window.location.href)
     if (!url.searchParams.has("github") && !url.searchParams.has("github_error")) return
@@ -268,7 +267,7 @@ function App({ account, onAccountChange }: { account?: GatewayAccount; onAccount
             pendingSkill={pendingSkill}
             onSkillInserted={() => setChat({ id: activeSessionId })}
             onViewSkills={account?.skillsEnabled && !activeSession?.botId ? () => selectTab("skills") : undefined}
-            onManageRepositories={() => setActiveTab("integrations")}
+            onManageRepositories={() => { setSettingsSection("github"); setActiveTab("settings") }}
             onChangeHarness={setSelectedHarness}
             onChangeModel={setSelectedModel}
             onSubmitPrompt={handleSubmitPrompt}
@@ -324,10 +323,11 @@ function App({ account, onAccountChange }: { account?: GatewayAccount; onAccount
             }}
           />
         )}
-        {activeTab === "integrations" && <IntegrationsPanel githubReturn={githubReturn} onGitHubReturnHandled={() => setGitHubReturn(current => current.error ? { ...current, error: null } : current)} gatewaySignIn={Boolean(account?.gatewaySignIn)} onCreateAutomation={(provider) => { setAutomationTrigger(provider); setActiveTab("automations") }} onOpenSlackSettings={account?.role === "admin" ? () => { setSettingsSection("slack"); selectTab("settings") } : undefined} />}
+        {activeTab === "integrations" && <IntegrationsPanel gatewaySignIn={Boolean(account?.gatewaySignIn)} onCreateAutomation={(provider) => { setAutomationTrigger(provider); setActiveTab("automations") }} onOpenSlackSettings={account?.role === "admin" ? () => { setSettingsSection("slack"); selectTab("settings") } : undefined} />}
         {activeTab === "settings" && account && (
           <React.Suspense fallback={<p role="status">Loading settings…</p>}>
-            <Settings account={account} onAccountChange={onAccountChange} section={settingsSection} onSelectSection={setSettingsSection} />
+            <Settings account={account} onAccountChange={onAccountChange} section={settingsSection} onSelectSection={setSettingsSection}
+              githubReturn={githubReturn} onGitHubReturnHandled={() => setGitHubReturn(current => current.error ? { ...current, error: null } : current)} />
           </React.Suspense>
         )}
       </main>
