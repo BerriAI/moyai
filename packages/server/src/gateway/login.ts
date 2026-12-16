@@ -278,7 +278,7 @@ export class GatewayLogin implements DelegatedGatewayLogin {
     const headers = new Headers(init.headers)
     const token = grant.accessToken
     headers.set("authorization", `${grant.bound ? "DPoP" : "Bearer"} ${token}`)
-    if (grant.bound) headers.set("dpop", dpopProof(grant.privateKey, init.method ?? "GET", this.issuer + path, token))
+    if (grant.bound) headers.set("dpop", dpopProof(grant.privateKey, init.method ?? "GET", this.issuer + path.split("?")[0], token))
     return fetch(this.root + path, { ...init, headers, redirect: "error" })
   }
 

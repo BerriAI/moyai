@@ -1,6 +1,6 @@
 import React from "react"
 import { createRoot } from "react-dom/client"
-import { preferredHarness, type Approval, type HarnessEntry, type Session, type SessionEvent } from "@moyai/shared"
+import { preferredHarness, type Approval, type HarnessEntry, type Session, type SessionEvent, type Mention, type SkillRef } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
 import "./product-shell.css"
@@ -8,6 +8,7 @@ import { initializeAppearance } from "./appearance"
 import { GatewaySignIn, type GatewayAccount } from "./components/GatewaySignIn"
 import { Sidebar, type NavTab } from "./components/Sidebar"
 import { SidebarToggle } from "./brand"
+import { SkillsDialog } from "./components/Skills"
 import { SessionView } from "./components/SessionView"
 import {
   AutomationsPanel,
@@ -34,6 +35,14 @@ function App({ account }: { account?: GatewayAccount }) {
   const [sessions, setSessions] = React.useState<Session[]>([])
   const [activeSessionId, setActiveSessionId] = React.useState<string | null>(null)
   const [activeSession, setActiveSession] = React.useState<Session | null>(null)
+  const [skillsOpen, setSkillsOpen] = React.useState(false)
+  const [pendingSkill, setPendingSkill] = React.useState<SkillRef>()
+  const addSkill = (skill: SkillRef) => {
+    setPendingSkill(skill)
+    if (activeTab !== "sessions" || activeSession?.botId) setActiveSessionId(null)
+    setActiveTab("sessions")
+    setSkillsOpen(false)
+  }
   const [events, setEvents] = React.useState<SessionEvent[]>([])
   const [approvals, setApprovals] = React.useState<Approval[]>([])
   const [harnesses, setHarnesses] = React.useState<HarnessEntry[]>([])
@@ -66,8 +75,9 @@ function App({ account }: { account?: GatewayAccount }) {
   }, [activeTab])
 
   const selectTab = (tab: NavTab) => {
-    setActiveTab(tab)
     setMobileOpen(false)
+    if (tab === "skills") return setSkillsOpen(true)
+    setActiveTab(tab)
   }
 
   const selectSession = (id: string | null) => {
@@ -179,20 +189,20 @@ function App({ account }: { account?: GatewayAccount }) {
     }
   }, [activeSessionId, refreshSessions])
 
-  const handleSubmitPrompt = async (prompt: string) => {
+  const handleSubmitPrompt = async (prompt: string, mentions?: Mention[]) => {
     if (account && !selectedModel) throw new Error(modelError || "Waiting for your LiteLLM models.")
     if (!activeSessionId) {
       const res = await api.createSession({
-        prompt,
+        prompt, mentions,
         harnessId: selectedHarness,
         modelId: selectedModel,
         operationKey: `op-${crypto.randomUUID()}`,
       })
       await refreshSessions()
       setActiveSessionId(res.session.id)
-      return
+    } else {
+      await api.sendMessage(activeSessionId, prompt, activeSession?.isBotChat ? undefined : selectedModel, mentions)
     }
-    await api.sendMessage(activeSessionId, prompt, activeSession?.isBotChat ? undefined : selectedModel)
   }
 
   return (
@@ -237,6 +247,9 @@ function App({ account }: { account?: GatewayAccount }) {
             selectedModel={selectedModel}
             onSelectSession={(id) => { setActiveSessionId(id); void refreshSessions() }}
             onViewBots={() => setActiveTab("bots")}
+            pendingSkill={pendingSkill}
+            onSkillInserted={() => setPendingSkill(undefined)}
+            onViewSkills={account?.skillsEnabled && !activeSession?.botId ? () => setSkillsOpen(true) : undefined}
             onManageRepositories={() => setActiveTab("integrations")}
             onChangeHarness={setSelectedHarness}
             onChangeModel={setSelectedModel}
@@ -298,6 +311,7 @@ function App({ account }: { account?: GatewayAccount }) {
             <WorkspaceIntegrations />
           </React.Suspense>
         )}
+        {skillsOpen && <SkillsDialog onClose={() => setSkillsOpen(false)} onUse={addSkill} />}
       </main>
     </div>
   )

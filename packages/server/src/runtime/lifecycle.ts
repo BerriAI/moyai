@@ -11,7 +11,11 @@ import {
   type Session,
   type SessionEvent,
   type SessionEventKind,
+  Mentions,
+  type Mention,
+  type SkillRef,
 } from "@moyai/shared"
+import { selectedSkills } from "../gateway/skills.js"
 import type { AppConfig } from "../config.js"
 import { PostgresStore, type SessionCommand, type Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
@@ -40,6 +44,7 @@ interface NewSession {
 }
 
 interface TurnInput {
+  mentions?: Mention[]
   interactive?: boolean
   loginRevision?: string
   sessionId: string
@@ -329,6 +334,7 @@ export class SessionOrchestrator {
     if (!this.durable && store instanceof PostgresStore && await store.hasUnfinishedRun(session.id)) {
       throw new SessionBusy()
     }
+    if (session.botId && params.mentions?.length) throw taskError(400, "Mentions require a chat session.")
     let modelId = params.modelId ?? session.modelId
     if (session.isBotChat && session.botId) {
       const bot = await store.getBot(session.botId)
@@ -343,7 +349,9 @@ export class SessionOrchestrator {
       sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
     })
-    const event = await store.appendEvent(session.id, run.id, "user_message", { text: params.prompt, userId: params.userId })
+    const event = await store.appendEvent(session.id, run.id, "user_message", {
+      text: params.prompt, userId: params.userId, ...(params.mentions && { mentions: params.mentions }),
+    })
     const actor: TurnActor = {
       userId: params.userId, teamId: params.teamId ?? session.teamId,
       interactive: params.interactive === true, loginRevision: params.loginRevision,
@@ -530,7 +538,11 @@ export class SessionOrchestrator {
   ) {
     const { sessionId } = run
     const { userId, teamId, interactive } = actor
-    const access = await this.gateway.runnerAccess(userId, run.id, traceparent, interactive && !session.botId, actor.loginRevision ?? undefined)
+    const { history, skills } = await this.turnContext(run)
+    const allowTools = interactive && !session.botId
+    const access = await this.gateway.runnerAccess(
+      userId, run.id, traceparent, allowTools, actor.loginRevision ?? undefined, allowTools ? skills : undefined,
+    )
     const harness = this.getHarness(run.harnessId)
     const attribution = this.gateway.buildAttributionHeaders({
       userId, teamId: this.gateway.login ? access.teamId : teamId,
@@ -540,7 +552,7 @@ export class SessionOrchestrator {
     const repositories = await this.github.workspaceContext(session.userId)
     secrets.push(repositories.env.GH_TOKEN ?? "", access.gatewayApiKey)
     if (access.gatewayMcpToken) secrets.push(access.gatewayMcpToken)
-    const history = await this.history(run)
+    if (access.skills) secrets.push(access.skills.token)
     const botId = session.isBotChat || session.taskKey ? session.botId : null
     const bot = botId ? await this.store.getBot(botId) : null
     if (botId && !bot?.enabled) throw new Error("Bot is unavailable")
@@ -555,7 +567,7 @@ export class SessionOrchestrator {
       prompt: [repositories.promptPrefix, bot?.systemPrompt, handoff.prompt].filter(Boolean).join("\n\n"),
       history, harness, modelId: run.modelId, nativeSessionId: session.nativeSessionId,
       gatewayBaseUrl: access.gatewayBaseUrl, gatewayApiKey: access.gatewayApiKey,
-      gatewayMcpToken: access.gatewayMcpToken, attribution, restoreUrl,
+      gatewayMcpToken: access.gatewayMcpToken, skills: access.skills, attribution, restoreUrl,
       workspaceFiles: { ...handoff.workspaceFiles, ...repositories.workspaceFiles },
       env: {
         ...blueprint.env, ...repositories.env,
@@ -769,12 +781,17 @@ export class SessionOrchestrator {
     }, { parentContext })
   }
 
-  private async history(run: Run) {
+  private async turnContext(run: Run) {
+    let skills: SkillRef[] | undefined
     const history: Array<{ role: "user" | "assistant"; content: string }> = []
     const events = await this.store.listEvents(run.sessionId)
     const prior = new Set<string | null>([null])
     for (const event of events) {
-      if (event.runId === run.id) break
+      if (event.runId === run.id) {
+        // Read only the current message, including after a durable worker restart.
+        if (event.kind === "user_message" && event.payload.mentions) skills = selectedSkills(Mentions.parse(event.payload.mentions))
+        break
+      }
       if (event.kind === "user_message") prior.add(event.runId)
     }
     for (const event of events) {
@@ -782,7 +799,7 @@ export class SessionOrchestrator {
       if (event.kind === "user_message") history.push({ role: "user", content: event.payload.text })
       if (event.kind === "assistant_message") history.push({ role: "assistant", content: event.payload.text })
     }
-    return history
+    return { history, skills }
   }
 
   async deleteSession(sessionId: string) {

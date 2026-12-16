@@ -3,7 +3,7 @@ import type { AppConfig } from "../config.js"
 import { SESSION_SECONDS, type SessionLogin } from "../gateway/login.js"
 import { clearSessionCookie, getRequestUser, setSessionCookie } from "../auth/auth.js"
 
-export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, login?: SessionLogin): void {
+export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, login?: SessionLogin, skillsEnabled = false): void {
   app.get("/api/health", async () => ({
     status: "ok",
     version: "2.0.0",
@@ -12,6 +12,7 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, logi
 
   app.get("/api/auth/config", async () => ({
     mode: config.authMode,
+    skillsEnabled,
     oidcEnabled: Boolean(config.oidcIssuer && config.oidcClientId),
     oidcIssuer: config.oidcIssuer ?? null,
   }))
