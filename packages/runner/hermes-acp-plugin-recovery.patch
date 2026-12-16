@@ -1,0 +1,21 @@
+diff --git a/gateway/run_platform_reconcile.py b/gateway/run_platform_reconcile.py
+--- a/gateway/run_platform_reconcile.py
++++ b/gateway/run_platform_reconcile.py
+@@ -31,6 +31,7 @@
+ import hashlib
+ import json
+ import logging
++import os
+ import threading
+ import time
+ from dataclasses import dataclass, fields, replace
+@@ -1024,7 +1025,8 @@ async def recover_plugins_for_start(*, skip: bool = False) -> tuple:
+     if skip:
+         return False, None
+     recovery = _recover_beside_start()
+-    done, _pending = await asyncio.wait({recovery}, timeout=_RECOVERY_HEAD_START_SECS)
++    head_start = 0.25 if os.environ.get("MOYAI_HERMES_ACP") == "1" else _RECOVERY_HEAD_START_SECS
++    done, _pending = await asyncio.wait({recovery}, timeout=head_start)
+     if done:
+         return bool(recovery.result()), None
+     logger.info("Plugin install for this profile's platforms continues beside the start; "

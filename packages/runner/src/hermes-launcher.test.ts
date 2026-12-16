@@ -55,3 +55,34 @@ with TemporaryDirectory() as root:
   assert.ifError(result.error)
   assert.equal(result.status, 0, result.stderr)
 })
+
+test("limits gateway plugin recovery wait only for ACP launches", (t) => {
+  const launcher = fileURLToPath(new URL("../hermes-launcher.py", import.meta.url))
+  const result = spawnSync("python3", ["-c", `
+import os
+import sys
+from pathlib import Path
+from runpy import run_path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import patch
+
+launcher = sys.argv[1]
+with TemporaryDirectory() as root:
+    home = Path(root)
+    cache = home / "cache"
+    cache.mkdir()
+    (cache / "model_catalog.json").touch()
+    for command, expected in [("acp", "1"), ("gateway", None)]:
+        with patch.dict(os.environ), patch.dict(sys.modules, {
+            "hermes_constants": SimpleNamespace(get_hermes_home=lambda: home)
+        }), patch.object(sys, "argv", [launcher, command]), patch.object(os, "execv") as execv:
+            os.environ.pop("MOYAI_HERMES_ACP", None)
+            run_path(launcher, run_name="__main__")
+            execv.assert_called_once_with("/opt/hermes/bin/hermes-cli", ["hermes", command])
+            assert os.environ.get("MOYAI_HERMES_ACP") == expected
+`, launcher], { encoding: "utf8" })
+  if ((result.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return t.skip("python3 not installed")
+  assert.ifError(result.error)
+  assert.equal(result.status, 0, result.stderr)
+})
