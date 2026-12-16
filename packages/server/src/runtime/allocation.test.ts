@@ -14,6 +14,73 @@ import { LocalWarmSlots } from "./warm-slots.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
+for (const [scenario, expected] of [
+  ["confirmed on disconnect", /sandbox ran out of memory \(1Gi limit\)/i],
+  ["confirmed after reattachment retries", /sandbox ran out of memory \(configured limit: 4Gi\)/i],
+  ["unconfirmed exit 137", /runner result unavailable/i],
+] as const) it(`reports a submitted turn's runner loss: ${scenario}`, { skip: !databaseUrl }, async t => {
+  const store = new PostgresStore(databaseUrl!)
+  await store.init()
+  const config = loadConfig({
+    DATABASE_URL: databaseUrl,
+    MOYAI_TEMPORAL_ENABLED: "true",
+    OPENSANDBOX_DOMAIN: "opensandbox.test",
+    MOYAI_BLUEPRINT_RESOURCES: JSON.stringify({ "portable-default": { memory: "4Gi" } }),
+  })
+  const provider = new OpenSandboxProvider(config)
+  const sessions = new SessionOrchestrator(config, store, provider, {} as never, new LiteLLMGateway(config))
+  const session = await sessions.createSession({ userId: "sandbox-oom-test" })
+  t.after(async () => {
+    await provider.close()
+    await store.deleteSession(session.id)
+    await store.close()
+  })
+  const sandboxId = "oom-sandbox"
+  const endpoint = "http://runner.test"
+  t.mock.method(provider, "allocate", async () => ({ sandboxId, endpoint, fromWarmPool: false, profile: "portable" }))
+  t.mock.method(provider, "connect", async () => ({ endpoint }))
+  t.mock.method(provider, "renew", async () => {})
+  t.mock.method(provider, "checkActivity", async () => ({
+    activeTurns: 0, backgroundProcesses: 0, canRelease: true, writerEpoch: 0, sessionId: null,
+  }))
+  const status = t.mock.method(SandboxManager.prototype, "getSandboxInfo", async (id: string) => {
+    assert.equal(id, sandboxId)
+    if (scenario === "confirmed after reattachment retries" && status.mock.callCount() === 0) {
+      return { id, status: { state: "Running" } }
+    }
+    return { id, metadata: scenario === "confirmed on disconnect" ? { "moyai.memory-limit": "1Gi" } : {},
+      status: { state: "Failed", reason: "ContainerFailed",
+        message: "1/1 observed pods failed; sample detail=Pod oom-sandbox-0 container sandbox exited with code 137"
+          + (scenario === "unconfirmed exit 137" ? " (SIGKILL)" : " (OOMKilled)") } }
+  })
+  const requests: string[] = []
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    requests.push(url)
+    if (url.endsWith("/interrupt")) return new Response(null, { status: 404 })
+    throw new TypeError("runner stream disconnected")
+  })
+  const { run } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Test" })
+  const command = { id: run.id, runId: run.id, sessionId: session.id, kind: "turn" as const }
+  const execution = sessions.recoverTurn(command, new AbortController().signal)
+  if (scenario === "confirmed on disconnect") await execution
+  else {
+    let workerId: string | undefined
+    await assert.rejects(execution, error => {
+      if (!(error instanceof Error) || !("workerId" in error) || typeof error.workerId !== "string") return false
+      workerId = error.workerId
+      return true
+    })
+    await sessions.failDisconnectedTurn(command, workerId!)
+  }
+  const failed = await store.getRun(run.id)
+  assert.equal(failed?.status, "failed")
+  assert.match(failed?.error ?? "", expected)
+  const errors = (await store.listEvents(session.id)).filter(event => event.runId === run.id && event.kind === "error")
+  assert.deepEqual(errors.map(event => event.payload.message), [failed?.error])
+  assert.equal(status.mock.callCount(), scenario === "confirmed on disconnect" ? 1 : 2)
+  assert.equal(requests.filter(url => url === endpoint + "/turns").length, 1)
+})
+
 it("traces warm turn pre-submit stages before sending POST /turns", { skip: !databaseUrl }, async t => {
   const exporter = new InMemorySpanExporter()
   const tracing = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
