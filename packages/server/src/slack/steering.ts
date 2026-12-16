@@ -118,7 +118,7 @@ export class SlackSteering {
 
   async route(request: SlackRequest, workspaceId: string, sender: SenderProfile, current?: Admission["current"]): Promise<ConversationRoute | string | undefined> {
     const { installation, isMention, command, threadTs, ts, channel } = request
-    if (command?.action === "help") return this.sessionCommands.prepare(request, sender)?.configure()
+    if (command?.action === "help") return await this.sessionCommands.prepare(request, sender)?.configure() ?? undefined
     const chatCommand = !command && this.sessionCommands.isChatCommand(request.message.text)
     const steers = command?.action === "allow" || command?.action === "revoke"
     const thread = await this.thread(request, sender)
