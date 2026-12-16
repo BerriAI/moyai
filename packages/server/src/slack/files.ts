@@ -1,11 +1,12 @@
 import { extname } from "node:path"
 import { Readable } from "node:stream"
-import { WebAPIPlatformError, WebAPIRateLimitedError } from "@slack/web-api"
+import { trace } from "@opentelemetry/api"
+import { WebAPIPlatformError, WebAPIRateLimitedError, WebClient } from "@slack/web-api"
 import type { FastifyInstance, FastifyReply } from "fastify"
 import { z } from "zod"
 import { SlackDownload, SlackUpload } from "@moyai/shared"
 import type { AttachmentStore } from "../db/attachments.js"
-import { digestOf } from "./delivery.js"
+import { definitelyRejected, digestOf } from "./delivery.js"
 import { WorkspaceError } from "../workspace/messages.js"
 import type { SlackToolAccess, SlackTools } from "./access.js"
 
@@ -165,7 +166,10 @@ async function upload(
   const input = await readMetadata(stream, length)
   const { filename, requestId, text, ...target } = input
   const { bot, channel, threadTs } = await access.resolve(target)
-  return access.once("file:" + requestId, { channel, threadTs, filename, size, text }, async () => {
+  const span = trace.getActiveSpan()
+  span?.setAttributes({ "moyai.session_id": access.sessionId, "moyai.run_id": access.runId })
+  const receipt = await access.once("file:" + requestId, { channel, threadTs, filename, size, text }, async () => {
+    span?.setAttribute("moyai.slack.upload_stage", "ticket")
     const ticket = await bot.files.getUploadURLExternal({ filename, length: size })
     if (!ticket.ok || !ticket.file_id) throw new Error("Slack did not accept the upload.")
     const url = slackUrl(ticket.upload_url, "/upload/")
@@ -176,6 +180,7 @@ async function upload(
       // iterator over the remaining file bytes without buffering the upload.
       body: stream.iterator(),
     } as const
+    span?.setAttribute("moyai.slack.upload_stage", "transfer")
     const response = await fetch(url, init)
     await response.body?.cancel()
     if (!response.ok) throw new Error("Upload failed.")
@@ -184,16 +189,45 @@ async function upload(
     // membership, the current run, and the installation before publishing.
     const current = await access.resolve({ channel, threadTs })
     signal.throwIfAborted()
-    const completed = await current.bot.files.completeUploadExternal({
-      files: [{ id: ticket.file_id, title: filename }], channel_id: channel,
-      ...(threadTs && { thread_ts: threadTs }),
-      initial_comment: current.sessionLink ? [text, current.sessionLink].filter(Boolean).join(" ") : text,
+    // Completion waits for Slack to process the file. Use the upload's
+    // cancellation signal instead of the short metadata request timeout.
+    span?.setAttribute("moyai.slack.upload_stage", "complete")
+    const publisher = new WebClient(current.bot.token, {
+      retryConfig: { retries: 0 }, rejectRateLimitedCalls: true,
+      fetch: (url, init) => fetch(url, { ...init, signal }),
     })
-    if (!completed.ok || !completed.files?.some(file => file.id === ticket.file_id)) {
-      throw new Error("Slack did not confirm delivery.")
+    try {
+      await publisher.files.completeUploadExternal({
+        files: [{ id: ticket.file_id, title: filename }], channel_id: channel,
+        ...(threadTs && { thread_ts: threadTs }),
+        initial_comment: current.sessionLink ? [text, current.sessionLink].filter(Boolean).join(" ") : text,
+      })
+    } catch (error) {
+      if (definitelyRejected(error)) throw error
+      // A lost response can still mean Slack posted the file. Keep its ID
+      // so recovery can check the share without uploading another copy.
+      span?.setAttribute("moyai.slack.completion_uncertain", true)
     }
     return { channel, fileId: ticket.file_id }
   })
+
+  // A file ID proves staging only. Verify the actual destination on every
+  // attempt, including replays while Slack is still processing the upload.
+  span?.setAttribute("moyai.slack.upload_stage", "verify")
+  const unconfirmed = () => new WorkspaceError("Slack file share unconfirmed.", 409)
+  if (!receipt.fileId) throw unconfirmed()
+  const result = await bot.files.info({ file: receipt.fileId }).catch(error => {
+    if (error instanceof WebAPIPlatformError && error.data.error === "missing_scope") throw error
+    throw unconfirmed()
+  })
+  const file = result.file
+  const shares = file?.shares
+  const matches = [...(shares?.public?.[channel] ?? []), ...(shares?.private?.[channel] ?? [])]
+  if (!result.ok || file?.id !== receipt.fileId || !matches.some(share =>
+    share.ts && (threadTs ? share.thread_ts === threadTs : !share.thread_ts || share.thread_ts === share.ts)
+  )) throw unconfirmed()
+  span?.setAttribute("moyai.slack.upload_stage", "confirmed")
+  return receipt
 }
 
 export function registerSlackFiles(app: FastifyInstance, tools: Pick<SlackTools, "access">) {
