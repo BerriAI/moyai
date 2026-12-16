@@ -14,6 +14,7 @@ import type { AllocatedSandbox, PoolStatus, SandboxProvider } from "./opensandbo
 function blockedSandboxProvider() {
   let rejectAllocate!: (err: Error) => void
   const blocked = new Promise<AllocatedSandbox>((_, reject) => { rejectAllocate = reject })
+  void blocked.catch(() => {})
   const provider: SandboxProvider = {
     allocate: (_sessionId: string, _blueprint: Blueprint) => blocked,
     release: async () => {},
