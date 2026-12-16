@@ -7,9 +7,15 @@ import { api } from "../v2-api"
  * `schedule(fn, ms)` is called instead of window.setTimeout so tests can
  * drive the loop manually without real timers.
  * Returns a dispose function that prevents further scheduling.
+ *
+ * sync return values:
+ *   true  — success: reset delay to 1500ms (watch) or stop (idle)
+ *   false — real failure: apply exponential backoff
+ *   null  — skip (action in progress, stale generation): reschedule at the
+ *           current delay without counting it as a failure or resetting it
  */
 export function createComputerPoller(
-  sync: () => Promise<boolean>,
+  sync: () => Promise<boolean | null>,
   watch: boolean,
   schedule: (fn: () => void, ms: number) => void,
 ): () => void {
@@ -17,13 +23,25 @@ export function createComputerPoller(
   let delay = 1500
   const read = async () => {
     const ok = await sync()
-    if (disposed || (!watch && ok)) return
-    if (ok) {
-      delay = 1500
+    if (disposed) return
+    if (ok === null) {
+      // Skip: neither a failure nor a success. Reschedule at the current
+      // cadence so the next real result lands promptly.
+      schedule(read, delay)
+      return
+    }
+    if (!watch && ok) return  // idle success: stop polling
+    if (watch) {
+      // In watch mode update delay before scheduling so the reschedule
+      // immediately reflects the new rate.
+      delay = ok ? 1500 : Math.min(delay * 2, 30000)
+      schedule(read, delay)
     } else {
+      // Idle failure: preserve original order — schedule at current delay,
+      // then back off so the next iteration waits longer.
+      schedule(read, delay)
       delay = Math.min(delay * 2, 30000)
     }
-    schedule(read, delay)
   }
   void read()
   return () => { disposed = true }
@@ -88,7 +106,21 @@ export function useComputer(session: Session | null) {
   useEffect(() => {
     if (!id) return
     let timer: number
-    const dispose = createComputerPoller(sync, watch, (fn, ms) => { timer = window.setTimeout(fn, ms) })
+    // Wrap sync so the poller distinguishes real failures from two skip cases:
+    //   pending.current — an action is in-flight; the read result would race it
+    //   stale generation — session/binding changed while the request was in
+    //                      flight; the result belongs to the previous context
+    // Both should leave the current backoff delay unchanged.
+    const pollSync = async (): Promise<boolean | null> => {
+      if (pending.current) return null
+      const snap = generation.current
+      const ok = await sync()
+      // sync() increments generation exactly once per non-early-exit call, so
+      // any value other than snap+1 means something changed while we awaited.
+      if (generation.current !== snap + 1) return null
+      return ok
+    }
+    const dispose = createComputerPoller(pollSync, watch, (fn, ms) => { timer = window.setTimeout(fn, ms) })
     return () => {
       dispose()
       window.clearTimeout(timer)
