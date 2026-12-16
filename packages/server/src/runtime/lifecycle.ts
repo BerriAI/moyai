@@ -1146,7 +1146,7 @@ export class SessionOrchestrator {
       : undefined
     const reply = workspaceReply(source)
     const connectorHint = [selection, reply?.instructions, workspace?.instructions].filter(Boolean).join("\n\n")
-    secrets.push(repositories.env.GH_TOKEN ?? "", ...(repositories.scopedSecrets ?? []), access.gatewayApiKey)
+    secrets.push(access.gatewayApiKey)
     if (access.gatewayMcpToken) secrets.push(access.gatewayMcpToken)
     if (access.gatewayImageToken) secrets.push(access.gatewayImageToken)
     if (access.skills) secrets.push(access.skills.token)
@@ -1157,6 +1157,8 @@ export class SessionOrchestrator {
     if (delegation) secrets.push(delegation.token)
     const hindsight = botId ? this.config.hindsightMcp?.[session.userId]?.[botId] : undefined
     if (hindsight) secrets.push(hindsight.token)
+    const githubEnv = repositories.credentialsForRunner ? await repositories.credentialsForRunner() : repositories.env
+    secrets.push(githubEnv.GH_TOKEN ?? "", ...(repositories.scopedSecrets ?? []))
     return JSON.stringify({
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
       delegation, hindsight,
@@ -1172,7 +1174,7 @@ export class SessionOrchestrator {
       gatewayMcpToken: access.gatewayMcpToken, skills: access.skills, attribution, restoreUrl,
       workspaceFiles: { ...handoff.workspaceFiles, ...repositories.workspaceFiles },
       env: {
-        ...blueprint.env, ...repositories.env,
+        ...blueprint.env, ...githubEnv,
         ...(!this.gateway.login && this.config.anthropicApiKey ? { ANTHROPIC_API_KEY: this.config.anthropicApiKey } : {}),
       },
     })

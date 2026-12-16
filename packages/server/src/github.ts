@@ -3,7 +3,7 @@ import { z } from "zod"
 import type { GitHubRepository, GitHubStatus, OpenSessionPullRequest } from "@moyai/shared"
 import type { AppConfig } from "./config.js"
 import { MemoryStore, type Store } from "./db/store.js"
-import { GitHubAccessError, GitHubConnections, type AppKey, type Install } from "./github-connections.js"
+import { GitHubAccessError, GitHubConnections, needsTokenRefresh, type AppKey, type Install } from "./github-connections.js"
 import type { AuthUser } from "./auth/auth.js"
 import { withSpan } from "./telemetry.js"
 
@@ -69,6 +69,7 @@ export interface RepositoryWorkspaceContext {
   workspaceFiles: Record<string, string>
   env: Record<string, string>
   scopedSecrets?: string[]
+  credentialsForRunner?: () => Promise<Record<string, string>>
 }
 
 export class GitHubAccess {
@@ -319,13 +320,32 @@ export class GitHubAccess {
     return prUrl(result.data.number)
   }
 
-  private async repositoryAccess(userId?: string, requireContents = false) {
+  private async repositoryAccess(userId?: string, requireContents = false): Promise<{
+    token: string
+    scopeLabel: string | null
+    repositories: GitHubRepository[]
+    scoped?: Map<string, string>
+    credentialsForRunner?: RepositoryWorkspaceContext["credentialsForRunner"]
+  }> {
     const settings = await this.connections.settings()
-    const link = await this.connections.token(userId, this.connections.client(settings))
+    const client = this.connections.client(settings)
+    const link = await this.connections.token(userId, client)
     const app = this.connections.app(settings)
     if (link) {
+      const linkedAccess = (repositories: GitHubRepository[], token: string) => ({
+        token, scopeLabel: link.login, repositories,
+        credentialsForRunner: token && link.expires !== undefined ? async () => {
+          if (!needsTokenRefresh(link.expires, this.now())) return { GH_TOKEN: token, GITHUB_TOKEN: token }
+          const currentClient = this.connections.client(await this.connections.settings())
+          const fresh = currentClient?.id === client?.id ? await this.connections.token(userId, currentClient) : null
+          if (!fresh || fresh.login !== link.login || needsTokenRefresh(fresh.expires, this.now())) {
+            throw new GitHubAccessError("Your GitHub account authorization changed. Try the turn again.", 403)
+          }
+          return { GH_TOKEN: fresh.token, GITHUB_TOKEN: fresh.token }
+        } : undefined,
+      })
       if (!settings || !app || this.connections.legacyClient) {
-        return { token: link.token, scopeLabel: link.login, repositories: await this.repositoriesForUserToken(link.token) }
+        return linkedAccess(await this.repositoriesForUserToken(link.token), link.token)
       }
       const accessible = this.userInstallations(link.token).then(items => new Set(items.map(item => item.id)))
       const repositories = await Promise.all(settings.installations.map(async item => {
@@ -346,7 +366,7 @@ export class GitHubAccess {
       }))
       if (!settings.installations.length) await accessible
       const accessibleRepositories = repositories.flat()
-      return { token: accessibleRepositories.length ? link.token : "", scopeLabel: link.login, repositories: accessibleRepositories }
+      return linkedAccess(accessibleRepositories, accessibleRepositories.length ? link.token : "")
     }
     if (app && this.appConfigured) {
       const installation = await this.findInstallation()
@@ -388,7 +408,7 @@ export class GitHubAccess {
 
   /** Refresh both permissions and credentials for each turn, including warm resumes. */
   async workspaceContext(userId?: string): Promise<RepositoryWorkspaceContext> {
-    const { repositories, token, scopeLabel, scoped } = await this.repositoryAccess(userId, true)
+    const { repositories, token, scopeLabel, scoped, credentialsForRunner } = await this.repositoryAccess(userId, true)
     const scopedSecrets = scoped ? [...new Set(scoped.values())] : []
     return {
       promptPrefix: repositories.length ? [
@@ -406,6 +426,7 @@ export class GitHubAccess {
       // Overwrite a restored catalog even after access is removed, without persisting credentials.
       workspaceFiles: { ".moyai/repositories.json": JSON.stringify({ organization: scopeLabel, repositories }, null, 2) + "\n" },
       env: { GH_TOKEN: token, GITHUB_TOKEN: token, ...(scoped?.size ? { [scopedCredentialsKey]: JSON.stringify(Object.fromEntries(scoped)) } : {}) },
+      ...(credentialsForRunner ? { credentialsForRunner } : {}),
       ...(scopedSecrets.length ? { scopedSecrets } : {}),
     }
   }

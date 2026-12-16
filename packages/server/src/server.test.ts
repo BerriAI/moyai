@@ -2284,6 +2284,7 @@ it("consumes workspaceContext rejection when turnContext rejects concurrently", 
   t.after(() => process.off("unhandledRejection", listener))
 
   const githubError = new Error("github-unreachable")
+  const workspaceContext = t.mock.fn(() => new Promise<never>((_, rej) => setImmediate(() => rej(githubError))))
   const store = new MemoryStore()
   const orchestrator = new SessionOrchestrator(
     loadConfig({ MOYAI_TEMPORAL_ENABLED: "false" }),
@@ -2291,7 +2292,7 @@ it("consumes workspaceContext rejection when turnContext rejects concurrently", 
     {} as never,  // sandboxes (not reached)
     {} as never,  // storage (not reached)
     {} as never,  // gateway (not reached)
-    { workspaceContext: () => new Promise<never>((_, rej) => setImmediate(() => rej(githubError))) } as unknown as GitHubAccess,
+    { workspaceContext } as unknown as GitHubAccess,
   )
 
   // Make turnContext reject synchronously — simulates DB being unavailable while
@@ -2300,24 +2301,30 @@ it("consumes workspaceContext rejection when turnContext rejects concurrently", 
 
   const session = await orchestrator.createSession({ userId: "u-test", harnessId: "codex" })
   t.after(() => store.deleteSession(session.id))
+  const actor = { userId: "u-test", teamId: null, interactive: false }
+  const internal = orchestrator as unknown as {
+    prepareGitHubContext(session: unknown, actor: unknown): Promise<unknown>
+    runnerRequest(...a: unknown[]): Promise<unknown>
+  }
 
   await assert.rejects(
-    () => (orchestrator as unknown as { runnerRequest(...a: unknown[]): Promise<unknown> })
-      .runnerRequest(
-        session,
-        { id: "run-test", sessionId: session.id },
-        {},
-        { userId: "u-test", teamId: null, interactive: false },
-        "00-0000000000000000000000000000000-0000000000000000-00",
-        null,
-        [],
-      ),
+    () => internal.runnerRequest(
+      session,
+      { id: "run-test", sessionId: session.id },
+      {},
+      actor,
+      "00-0000000000000000000000000000000-0000000000000000-00",
+      null,
+      [],
+      internal.prepareGitHubContext(session, actor),
+    ),
     /db-down/,
   )
 
   // Drain the event loop so the deferred github rejection has time to settle.
   await new Promise(resolve => setImmediate(resolve))
 
+  assert.equal(workspaceContext.mock.callCount(), 1)
   assert.equal(unhandled.length, 0, "workspaceContext rejection must be consumed by Promise.all, not leaked")
 })
 })

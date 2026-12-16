@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { randomBytes } from "node:crypto"
 import { it } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import { Sandbox, SandboxApiException, SandboxManager, type SandboxInfo } from "@alibaba-group/opensandbox"
@@ -9,11 +10,105 @@ import { loadConfig } from "../config.js"
 import { PostgresStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { GitHubAccess } from "../github.js"
+import { SecretBox } from "../workspace/messages.js"
 import { SessionOrchestrator } from "./lifecycle.js"
 import { OpenSandboxProvider, type SandboxProvider } from "./opensandbox.js"
 import { LocalWarmSlots } from "./warm-slots.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason: Error) => void
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej })
+  return { promise, resolve, reject }
+}
+
+for (const rejectCatalog of [false, true]) {
+  it(rejectCatalog ? "consumes a GitHub rejection while allocation is pending" :
+    "refreshes a GitHub token that expires while allocating a sandbox", { skip: !databaseUrl }, async t => {
+    const store = new PostgresStore(databaseUrl!)
+    t.after(() => store.close())
+    await store.init()
+    const secret = randomBytes(32).toString("hex")
+    const config = loadConfig({
+      DATABASE_URL: databaseUrl, MOYAI_TEMPORAL_ENABLED: "true", MOYAI_SESSION_SECRET: secret,
+      GITHUB_USER_APP_CLIENT_ID: "test-client", GITHUB_USER_APP_CLIENT_SECRET: randomBytes(32).toString("hex"),
+    })
+    let now = Date.now()
+    const oldToken = randomBytes(32).toString("hex")
+    const newToken = randomBytes(32).toString("hex")
+    const refreshToken = randomBytes(32).toString("hex")
+    const userId = "allocation-github-test"
+    const grantKey = `workspace:github:link:${userId}`
+    const box = new SecretBox(secret, "moyai-github-v1")
+    await store.updateGatewayGrant(grantKey, async () => box.seal(grantKey, {
+      clientId: "test-client", login: "test-account", token: oldToken, expires: now + 31_000, refreshToken,
+    }))
+    t.after(async () => {
+      const cleanup = new PostgresStore(databaseUrl!)
+      try { await cleanup.updateGatewayGrant(grantKey, async () => null) } finally { await cleanup.close() }
+    })
+    const catalogStarted = deferred<void>()
+    const catalog = deferred<Response>()
+    const githubFetch = t.mock.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      const path = new URL(String(url)).pathname
+      if (path === "/user/repos") {
+        assert.equal(new Headers(init?.headers).get("authorization"), `Bearer ${oldToken}`)
+        catalogStarted.resolve()
+        return catalog.promise
+      }
+      assert.equal(path, "/login/oauth/access_token")
+      assert.equal(JSON.parse(String(init?.body)).refresh_token, refreshToken)
+      return Response.json({ access_token: newToken, expires_in: 3600 })
+    })
+    const github = new GitHubAccess(config, githubFetch, () => now, store)
+    const allocationStarted = deferred<void>()
+    const allocation = deferred<void>()
+    const sandboxes: SandboxProvider = {
+      allocate: async () => {
+        allocationStarted.resolve()
+        await allocation.promise
+        return { sandboxId: "github-allocation", endpoint: "http://runner.test", fromWarmPool: false, profile: "portable" }
+      },
+      release: async () => {},
+      checkActivity: async () => ({ activeTurns: 0, backgroundProcesses: 0, canRelease: true,
+        writerEpoch: 0, sessionId: null, turnAdmissionScope: "test-scope" }),
+      status: () => ({ provider: "opensandbox", profile: "portable", warmAvailable: 0, boundActive: 0, totalCapacity: 1 }),
+      close: async () => {},
+    }
+    const sessions = new SessionOrchestrator(config, store, sandboxes, {} as never, new LiteLLMGateway(config), github)
+    const session = await sessions.createSession({ userId })
+    t.after(async () => {
+      const cleanup = new PostgresStore(databaseUrl!)
+      try { await cleanup.deleteSession(session.id) } finally { await cleanup.close() }
+    })
+    let sentFreshToken = false
+    const submit = t.mock.method(globalThis, "fetch", async (url: string, options?: RequestInit) => {
+      assert.equal(url, "http://runner.test/turns")
+      const { env } = JSON.parse(String(options?.body))
+      sentFreshToken = env.GH_TOKEN === newToken && env.GITHUB_TOKEN === newToken
+      return new Response(JSON.stringify({ type: "complete", text: "Done" }) + "\n")
+    })
+    const { run } = await sessions.startTurn({ sessionId: session.id, userId, prompt: "Test" })
+    const executing = sessions.recoverTurn({ id: run.id, runId: run.id, sessionId: session.id, kind: "turn" }, new AbortController().signal)
+    await allocationStarted.promise
+    const overlapped = await Promise.race([catalogStarted.promise.then(() => true), delay(100, false)])
+    if (rejectCatalog) catalog.reject(new Error("github unavailable during allocation"))
+    else catalog.resolve(Response.json([]))
+    await new Promise(resolve => setImmediate(resolve))
+    now += 180_000
+    allocation.resolve()
+    await executing
+    assert.equal(overlapped, true)
+    const completed = await store.getRun(run.id)
+    assert.equal(completed?.status, rejectCatalog ? "failed" : "completed", completed?.error ?? undefined)
+    assert.equal(submit.mock.callCount(), rejectCatalog ? 0 : 1)
+    if (rejectCatalog) assert.match(completed?.error ?? "", /GitHub could not be reached/)
+    else assert.ok(sentFreshToken, "runner received stale credentials")
+    assert.equal(githubFetch.mock.callCount(), rejectCatalog ? 1 : 2)
+  })
+}
 
 it("traces warm turn pre-submit stages before sending POST /turns", { skip: !databaseUrl }, async t => {
   const exporter = new InMemorySpanExporter()
