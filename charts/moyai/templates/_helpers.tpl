@@ -25,3 +25,11 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
+
+{{- define "moyai.image" -}}
+{{- printf "%s:%s" .Values.image.repository (.Values.image.tag | toString) -}}
+{{- end -}}
+
+{{- define "moyai.sandboxImage" -}}
+{{- .Values.opensandbox.sandboxImage | default (include "moyai.image" .) -}}
+{{- end -}}

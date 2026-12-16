@@ -1,0 +1,73 @@
+{{- if .Values.sandboxImagePrepull.enabled }}
+{{- $prepull := .Values.sandboxImagePrepull }}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "moyai.fullname" . | trunc 47 | trimSuffix "-" }}-sandbox-prepull
+  labels:
+    {{- include "moyai.labels" . | nindent 4 }}
+    app.kubernetes.io/component: sandbox-image-prepull
+spec:
+  selector:
+    matchLabels:
+      {{- include "moyai.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: sandbox-image-prepull
+  template:
+    metadata:
+      labels:
+        {{- include "moyai.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: sandbox-image-prepull
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 0
+      {{- with $prepull.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $prepull.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $prepull.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $prepull.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $prepull.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: sandbox-image
+          image: {{ include "moyai.sandboxImage" . | quote }}
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/true"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
+          {{- with $prepull.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      containers:
+        - name: pause
+          image: registry.k8s.io/pause:3.10.1
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
+          {{- with $prepull.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+{{- end }}

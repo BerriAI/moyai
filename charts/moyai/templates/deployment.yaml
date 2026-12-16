@@ -1,7 +1,6 @@
 {{- $temporal := .Values.temporal | default dict -}}
 {{- $address := $temporal.address | default "" | trim -}}
 {{- $namespace := $temporal.namespace | default "default" -}}
-{{- $image := printf "%s:%s" .Values.image.repository (.Values.image.tag | toString) -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -53,7 +52,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: moyai
-          image: {{ $image | quote }}
+          image: {{ include "moyai.image" . | quote }}
           command: ["node", "/app/packages/server/dist/index.js"]
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           securityContext:
@@ -112,7 +111,7 @@ spec:
               value: {{ .Values.opensandbox.protocol | quote }}
             {{- end }}
             - name: MOYAI_SANDBOX_IMAGE
-              value: {{ .Values.opensandbox.sandboxImage | default $image | quote }}
+              value: {{ include "moyai.sandboxImage" . | quote }}
             {{- if .Values.opensandbox.readyTimeoutSeconds }}
             - name: MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS
               value: {{ .Values.opensandbox.readyTimeoutSeconds | quote }}
