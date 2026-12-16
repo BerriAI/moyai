@@ -496,9 +496,10 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
     const mention = slackEvent("first prompt", "channel", sender, { threadTs, ts })
     const previousCalls = calls.mock.callCount()
     await workspace.handleEvent(mention)
-    await workspace.handleEvent(mention)
     const newCalls = calls.mock.calls.slice(previousCalls).map(call => call.arguments)
     assert.deepEqual(newCalls.map(([method]) => method), ["assistant.threads.setStatus", "chat.postEphemeral", "assistant.threads.setStatus"])
+    await workspace.handleEvent(mention)
+    assert.equal(calls.mock.calls.slice(previousCalls).filter(call => call.arguments[0] === "chat.postEphemeral").length, 1)
     for (const index of [0, 2]) {
       const [, status] = newCalls[index]
       assert.equal(status?.channel_id, "C1")
@@ -919,6 +920,128 @@ test("Slack updates thread status from run events and a duplicate does not clear
     assert.equal(await handling, "answer")
     assert.equal(statuses.at(-1), "")
   } finally {
+    await Promise.all([workspace.close(), replica.close()])
+  }
+})
+
+test("a Slack delivery that sets status first cannot clear the duplicate that watches the run", { timeout: 5000 }, async t => {
+  const statuses: string[] = []
+  const { store, turns, send, link, signIn, starts, workspace, makeWorkspace } = await setup(undefined, undefined,
+    async (_token, _channel, _threadTs, status) => { statuses.push(status) },
+  )
+  const replica = makeWorkspace()
+  let readSender!: () => void
+  let releaseSender!: () => void
+  const senderRead = new Promise<void>(resolve => { readSender = resolve })
+  const senderPaused = new Promise<void>(resolve => { releaseSender = resolve })
+  let receive!: Parameters<WorkspaceSessions["watchEvents"]>[2]
+  t.mock.method(turns, "watchEvents", (_sessionId: string, _after: number, listener: typeof receive) => {
+    receive = listener
+    return () => {}
+  })
+  try {
+    await signIn("first")
+    await link((await send(slackEvent("link")))!.split("`")[1], false)
+    const readGrant = store.getGatewayGrant.bind(store)
+    let pause = true
+    t.mock.method(store, "getGatewayGrant", async (key: string) => {
+      if (pause && key.startsWith("slack:sender:")) {
+        pause = false
+        readSender()
+        await senderPaused
+      }
+      return readGrant(key)
+    })
+    const event = slackEvent("status-progress", "channel", "U2", { ts: "1700.330" })
+    const first = workspace.handleEvent(event)
+    await senderRead
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.deepEqual(statuses, ["is getting ready…"])
+    const watching = replica.handleEvent(event)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    const { sessionId } = starts[0]
+    const runId = (await store.listEvents(sessionId, 0)).find(event => event.kind === "status")!.runId!
+    releaseSender()
+    await first
+    assert.equal(starts.length, 1)
+    assert.ok(!statuses.includes(""))
+    receive(await store.appendEvent(sessionId, runId, "tool_call", {}))
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.equal(statuses.at(-1), "is using tools…")
+    receive(await store.appendEvent(sessionId, runId, "assistant_message", { text: "answer" }))
+    await watching
+    assert.equal(statuses.at(-1), "")
+  } finally {
+    releaseSender()
+    await Promise.all([workspace.close(), replica.close()])
+  }
+})
+
+test("a queued Slack follow-up registered first does not mask the active run's progress", { timeout: 5000 }, async t => {
+  const statuses: string[] = []
+  const { store, turns, send, link, signIn, starts, workspace, makeWorkspace } = await setup(undefined, undefined,
+    async (_token, _channel, _threadTs, status) => { statuses.push(status) },
+  )
+  const replica = makeWorkspace()
+  let releaseStatus!: () => void
+  let releaseSender!: () => void
+  let readSender!: () => void
+  const statusPaused = new Promise<void>(resolve => { releaseStatus = resolve })
+  const senderPaused = new Promise<void>(resolve => { releaseSender = resolve })
+  const senderRead = new Promise<void>(resolve => { readSender = resolve })
+  let receive!: Parameters<WorkspaceSessions["watchEvents"]>[2]
+  const watchEvents = turns.watchEvents.bind(turns)
+  let watchInitial = true
+  t.mock.method(turns, "watchEvents", (sessionId: string, after: number, listener: typeof receive, onError: Parameters<WorkspaceSessions["watchEvents"]>[3]) => {
+    if (!watchInitial) return watchEvents(sessionId, after, listener, onError)
+    watchInitial = false
+    receive = listener
+    return () => {}
+  })
+  try {
+    await signIn("first")
+    await link((await send(slackEvent("link")))!.split("`")[1], false)
+    const updateGrant = store.updateGatewayGrant.bind(store)
+    let pauseStatus = true
+    t.mock.method(store, "updateGatewayGrant", async (...args: Parameters<typeof updateGrant>) => {
+      if (pauseStatus && args[0].startsWith("slack:thread-status:")) {
+        pauseStatus = false
+        await statusPaused
+      }
+      return updateGrant(...args)
+    })
+    const readGrant = store.getGatewayGrant.bind(store)
+    let pauseSender = true
+    t.mock.method(store, "getGatewayGrant", async (key: string) => {
+      if (pauseSender && key.startsWith("slack:sender:")) {
+        pauseSender = false
+        readSender()
+        await senderPaused
+      }
+      return readGrant(key)
+    })
+    const root = "1700.340"
+    const initial = workspace.handleEvent(slackEvent("status-progress", "channel", "U2", { ts: root }))
+    await senderRead
+    const followUp = replica.handleEvent(slackEvent("continue", "channel", "U2", {
+      type: "message", threadTs: root, ts: "1700.341",
+    }))
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.deepEqual(statuses, ["is getting ready…"])
+    releaseStatus()
+    releaseSender()
+    await new Promise<void>(resolve => setImmediate(resolve))
+    const { sessionId } = starts[0]
+    const runId = (await store.listEvents(sessionId, 0)).find(event => event.kind === "status")!.runId!
+    receive(await store.appendEvent(sessionId, runId, "tool_call", {}))
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.equal(statuses.at(-1), "is using tools…")
+    receive(await store.appendEvent(sessionId, runId, "assistant_message", { text: "answer" }))
+    await Promise.all([initial, followUp])
+    assert.equal(statuses.at(-1), "")
+  } finally {
+    releaseStatus()
+    releaseSender()
     await Promise.all([workspace.close(), replica.close()])
   }
 })
