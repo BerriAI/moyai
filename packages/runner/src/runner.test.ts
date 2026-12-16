@@ -1,17 +1,19 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
+import { generateKeyPairSync, randomUUID, sign } from "node:crypto"
 import { chmod, mkdir, mkdtemp, writeFile, readFile, rename, rm, access, symlink } from "node:fs/promises"
 import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { delimiter, dirname, join } from "node:path"
+import { pathToFileURL } from "node:url"
 import {
   DEFAULT_HARNESSES, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER,
   RunnerTurnRequestSchema, type RunnerStreamEvent,
 } from "@moyai/shared"
 import { AcpBridge, gatewayMcpServers, turnMcpServers } from "./acp-bridge.js"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
-import { createWorkspaceBundle, downloadBundle, extractWorkspaceBundle, uploadBundle } from "./workspace.js"
+import { checkpointOrigins, createWorkspaceBundle, downloadBundle, extractWorkspaceBundle, uploadBundle } from "./workspace.js"
 import { createRunnerApp } from "./index.js"
 
 describe("@moyai/runner", () => {
@@ -337,18 +339,81 @@ createInterface({ input: process.stdin }).on("line", line => {
 
   it("rejects cloud metadata and link-local checkpoint URLs", async () => {
     await assert.rejects(
-      () => uploadBundle("http://169.254.169.254/latest/meta-data/", Buffer.from("x")),
+      () => uploadBundle("http://169.254.169.254/latest/meta-data/", Buffer.from("x"), new Set()),
       /Disallowed checkpoint host/,
     )
     await assert.rejects(
-      () => downloadBundle("http://metadata.google.internal/computeMetadata/v1/"),
+      () => downloadBundle("http://metadata.google.internal/computeMetadata/v1/", new Set()),
       /Disallowed checkpoint host/,
     )
   })
 
+  it("transfers checkpoints only to exact configured origins and handles local files", async t => {
+    const body = Buffer.from("checkpoint")
+    const listen = async () => {
+      const server = createServer(async (req, res) => {
+        if (req.url === "/redirect") {
+          res.writeHead(307, { location: "/archive" }).end()
+          return
+        }
+        if (req.method === "PUT") {
+          const chunks = []
+          for await (const chunk of req) chunks.push(chunk)
+          res.writeHead(Buffer.concat(chunks).equals(body) ? 200 : 400).end()
+        } else {
+          res.end(body)
+        }
+      })
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+      t.after(() => new Promise<void>(resolve => server.close(() => resolve())))
+      return `http://127.0.0.1:${(server.address() as { port: number }).port}`
+    }
+    const relay = await listen()
+    const s3 = await listen()
+    const unrelated = await listen()
+    const allowed = checkpointOrigins([relay, s3])
+    await assert.rejects(uploadBundle(unrelated, body, allowed), /origin is not allowed/)
+    await assert.rejects(downloadBundle(unrelated, allowed), /origin is not allowed/)
+    await assert.rejects(downloadBundle(relay.replace("http:", "https:"), allowed), /origin is not allowed/)
+    await assert.rejects(uploadBundle(relay + "/redirect", body, allowed))
+    await assert.rejects(downloadBundle(relay + "/redirect", allowed))
+    const workspace = await mkdtemp(join(tmpdir(), "moyai-checkpoint-test-"))
+    t.after(() => rm(workspace, { recursive: true, force: true }))
+    for (const url of [relay + "/archive", s3 + "/archive", pathToFileURL(join(workspace, "archive")).href]) {
+      await uploadBundle(url, body, allowed)
+      assert.deepEqual(await downloadBundle(url, allowed), body)
+    }
+  })
+
+  it("requires a fresh signature covering the whole runner bind", async t => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-bind-"))
+    const keys = generateKeyPairSync("ed25519")
+    const other = generateKeyPairSync("ed25519")
+    const app = createRunnerApp({ workspaceDir, bindPublicKey: keys.publicKey.export({ format: "pem", type: "spki" }).toString() })
+    t.after(async () => {
+      await app.close()
+      await rm(workspaceDir, { recursive: true, force: true })
+    })
+    const { challenge } = (await app.inject("/reset/challenge")).json()
+    const bind = { challenge, nonce: randomUUID(), expiresAt: Date.now() + 10_000, action: "bind", sessionId: "session", origins: ["https://relay.example.test"] }
+    const signed = (data: object, key = keys.privateKey) => {
+      const payload = JSON.stringify(data)
+      return { payload, signature: sign(null, Buffer.from(payload), key).toString("base64url") }
+    }
+    const reset = (payload: object) => app.inject({ method: "POST", url: "/reset", payload })
+    const valid = signed(bind)
+    assert.equal((await reset({})).statusCode, 401)
+    assert.equal((await reset(signed(bind, other.privateKey))).statusCode, 401)
+    assert.equal((await reset(signed({ ...bind, expiresAt: Date.now() - 1 }))).statusCode, 401)
+    assert.equal((await reset({ ...valid, payload: JSON.stringify({ ...bind, origins: ["https://unrelated.example.test"] }) })).statusCode, 401)
+    assert.equal((await reset(valid)).statusCode, 200)
+    assert.equal((await reset(valid)).statusCode, 401)
+  })
+
   it("replays only the matching turn and rejects a second execution or another session's reset", async t => {
     const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-replay-"))
-    const app = createRunnerApp({ workspaceDir })
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519")
+    const app = createRunnerApp({ workspaceDir, bindPublicKey: publicKey.export({ format: "pem", type: "spki" }).toString() })
     t.after(async () => {
       await app.close()
       await rm(workspaceDir, { recursive: true, force: true })
@@ -383,10 +448,15 @@ createInterface({ input: process.stdin }).on("line", line => {
     assert.equal(repeated.body, first.body)
     assert.equal((await retry({ ...payload, writerEpoch: 2 })).statusCode, 409)
     assert.equal((await retry({ ...payload, sessionId: "other" })).statusCode, 409)
-    const reset = (body: object) => app.inject({ method: "POST", url: "/reset", payload: body })
-    assert.equal((await reset({ bind: "other" })).statusCode, 409)
-    assert.equal((await reset({ bind: "session" })).statusCode, 200)
-    assert.equal((await reset({ release: "session" })).statusCode, 200)
+    const reset = async (action: string, sessionId: string) => {
+      const { challenge } = (await app.inject("/reset/challenge")).json()
+      const payload = JSON.stringify({ action, sessionId, challenge, nonce: randomUUID(), expiresAt: Date.now() + 10_000, origins: [] })
+      const signature = sign(null, Buffer.from(payload), privateKey).toString("base64url")
+      return app.inject({ method: "POST", url: "/reset", payload: { payload, signature } })
+    }
+    assert.equal((await reset("bind", "other")).statusCode, 409)
+    assert.equal((await reset("bind", "session")).statusCode, 200)
+    assert.equal((await reset("release", "session")).statusCode, 200)
     assert.equal((await app.inject(replay + "0")).statusCode, 404)
     assert.equal((await retry()).statusCode, 409)
     assert.equal((await app.inject({ url: replay + "0", headers })).statusCode, 409)

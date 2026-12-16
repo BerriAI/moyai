@@ -2,6 +2,7 @@ import { mkdir } from "node:fs/promises"
 import { join } from "node:path"
 import { S3Client, PutObjectCommand, GetObjectCommand } from "@aws-sdk/client-s3"
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner"
+import { getEndpointFromInstructions } from "@smithy/core/endpoints"
 import type { AppConfig } from "../config.js"
 import { checkpointSecret, signCheckpointUrl } from "./checkpoint-auth.js"
 
@@ -38,10 +39,7 @@ export function assertCheckpointStorage(config: AppConfig): CheckpointBackend {
 export function createCheckpointStorage(config: AppConfig): CheckpointStorage {
   const backend = assertCheckpointStorage(config)
   if (backend === "s3") {
-    const client = new S3Client({
-      region: config.s3Region,
-      ...(config.s3Endpoint ? { endpoint: config.s3Endpoint, forcePathStyle: true } : {}),
-    })
+    const client = new S3Client(checkpointS3Config(config))
     const bucket = config.s3Bucket
     return {
       async getUploadUrl(key: string): Promise<string> {
@@ -87,4 +85,30 @@ export function createCheckpointStorage(config: AppConfig): CheckpointStorage {
       return `file://${join(baseDir, key)}`
     },
   }
+}
+
+function checkpointS3Config(config: AppConfig) {
+  return {
+    region: config.s3Region,
+    ...(config.s3Endpoint ? { endpoint: config.s3Endpoint, forcePathStyle: true } : {}),
+  }
+}
+
+export async function allowedCheckpointOrigins(config: AppConfig): Promise<string[]> {
+  const origins = new Set([new URL(config.internalUrl).origin])
+  if (checkpointBackend(config) === "s3" && config.s3Bucket) {
+    const client = new S3Client(checkpointS3Config(config))
+    try {
+      const location = { Bucket: config.s3Bucket, Key: "checkpoint" }
+      const [upload, download] = await Promise.all([
+        getEndpointFromInstructions(location, PutObjectCommand, client.config),
+        getEndpointFromInstructions(location, GetObjectCommand, client.config),
+      ])
+      origins.add(upload.url.origin)
+      origins.add(download.url.origin)
+    } finally {
+      client.destroy()
+    }
+  }
+  return [...origins]
 }

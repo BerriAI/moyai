@@ -20,6 +20,7 @@ import {
   formatSwitchedSessionTitle,
 } from "./runtime/lifecycle.js"
 import { createSandboxProvider, type SandboxProvider } from "./runtime/opensandbox.js"
+import { runnerBindKeys } from "./runtime/runner-bind.fixture.js"
 
 it("distinguishes a workspace finishing a turn from an available workspace with no repositories", async t => {
   const runner = createHttpServer((_req, res) => {
@@ -48,9 +49,10 @@ it("distinguishes a workspace finishing a turn from an available workspace with 
 
 async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise<void>, databaseUrl?: string, gatewayApiKey?: string) {
   const directory = await mkdtemp(join(tmpdir(), "moyai-switch-"))
+  const { privateKey, publicKey } = runnerBindKeys()
   const runners = ["source", "target"].map(name => {
     const workspace = join(directory, name)
-    return { workspace, app: createRunnerApp({ workspaceDir: workspace, computer: false }), endpoint: "" }
+    return { workspace, app: createRunnerApp({ workspaceDir: workspace, computer: false, bindPublicKey: publicKey }), endpoint: "" }
   })
   const prompts: string[] = []
   const failures = new Map<string, string>()
@@ -98,6 +100,7 @@ async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise
     MOYAI_AUTH_MODE: "dev",
     MOYAI_TEMPORAL_ENABLED: "false",
     MOYAI_SANDBOX_ENDPOINTS: runners.map(runner => runner.endpoint).join(","),
+    MOYAI_RUNNER_BIND_PRIVATE_KEY: privateKey,
     LITELLM_API_BASE: `http://127.0.0.1:${address.port}/v1`,
     LITELLM_API_KEY: gatewayApiKey,
     DATABASE_URL: databaseUrl,
@@ -402,7 +405,8 @@ describe("@moyai/server end-to-end lifecycle", () => {
     await new Promise<void>((r) => gatewayServer.listen(0, "127.0.0.1", r))
     const gwPort = (gatewayServer.address() as { port: number }).port
 
-    const runner = createRunnerApp({ workspaceDir: wsDir })
+    const { privateKey, publicKey } = runnerBindKeys()
+    const runner = createRunnerApp({ workspaceDir: wsDir, bindPublicKey: publicKey })
     let rejectCheckpoint = false
     let heldCheckpoint: { reached: () => void; release: Promise<void> } | undefined
     runner.addHook("onRequest", async (request, reply) => {
@@ -420,6 +424,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
       MOYAI_TEMPORAL_ENABLED: "false",
       MOYAI_TEMPORAL_ADDRESS: "unused.invalid:7233",
       MOYAI_SANDBOX_ENDPOINTS: `http://127.0.0.1:${runnerPort}`,
+      MOYAI_RUNNER_BIND_PRIVATE_KEY: privateKey,
       LITELLM_API_BASE: `http://127.0.0.1:${gwPort}/v1`,
       LITELLM_API_KEY: "test-gateway-key",
       DATABASE_URL: process.env.MOYAI_TEST_DATABASE_URL,
