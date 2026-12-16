@@ -2043,6 +2043,38 @@ test("extracts live terminal output without leaking split secrets or corrupting 
   })
 })
 
+test("result snapshot replaces streamed terminal deltas instead of duplicating the output", () => {
+  // claude-agent-acp 0.118.0 streams a foreground command's output live as
+  // terminal_output_delta chunks, then its tool result re-sends the whole
+  // output as a terminal_output replacement snapshot in a status-less update
+  // before the completed update. The snapshot is the structured stdout, which
+  // the CLI trims, so it is not an extension of the streamed bytes.
+  const lines = Array.from({ length: 90 }, (_, i) => `qa-tool-line-${String(i + 1).padStart(3, "0")}`).join("\n")
+  const terminal = new ToolActivityOutput()
+  const stderrBuffer = new ToolActivityOutput()
+  const inlineOutput = new ToolActivityOutput()
+  const call = normalizeToolActivity(
+    { toolCallId: "sh-live", kind: "execute", rawInput: { command: "sleep 4; seq -f qa-tool-line-%03g 1 90" } },
+    undefined, terminal, stderrBuffer, inlineOutput,
+  )
+  const streamed = normalizeToolActivity({
+    toolCallId: "sh-live",
+    _meta: { terminal_output_delta: { terminal_id: "sh-live", data: lines + "\n" } },
+  }, call, terminal, stderrBuffer, inlineOutput)
+  const replaced = normalizeToolActivity({
+    toolCallId: "sh-live",
+    _meta: { terminal_output: { terminal_id: "sh-live", data: lines } },
+  }, streamed, terminal, stderrBuffer, inlineOutput)
+  const done = normalizeToolActivity({
+    toolCallId: "sh-live",
+    status: "completed",
+    _meta: { terminal_exit: { terminal_id: "sh-live", exit_code: 0 } },
+    content: [{ type: "terminal", terminalId: "sh-live" }],
+  }, replaced, terminal, stderrBuffer, inlineOutput)
+  assert.equal(done.exitCode, 0)
+  assert.equal(done.output, lines)
+})
+
 test("normalizePlanEntries bounds entries, validates statuses, and redacts secrets", () => {
   const secret = ["plan", randomUUID().replaceAll("-", "")].join("_")
   withRedactedSecrets([secret], () => {
