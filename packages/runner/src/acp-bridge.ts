@@ -1729,39 +1729,49 @@ export class AcpBridge {
     }
 
     const reader = res.body.getReader()
+    const cancel = () => { void reader.cancel(signal.reason).catch(() => {}) }
+    signal.addEventListener("abort", cancel, { once: true })
     const decoder = new TextDecoder()
     let buffer = ""
     let fullText = ""
     let firstTokenRecorded = false
 
-    while (true) {
-      const { value, done } = await reader.read()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
-      const lines = buffer.split("\n")
-      buffer = lines.pop() ?? ""
-      for (const line of lines) {
-        const trimmed = line.trim()
-        if (!trimmed.startsWith("data:")) continue
-        const payload = trimmed.slice(5).trim()
-        if (payload === "[DONE]") continue
-        try {
-          const chunk = JSON.parse(payload) as {
-            choices?: Array<{ delta?: { content?: string } }>
-          }
-          const delta = chunk.choices?.[0]?.delta?.content
-          if (delta) {
-            if (!firstTokenRecorded) {
-              firstTokenRecorded = true
-              span?.addEvent("first_token")
+    try {
+      if (signal.aborted) cancel()
+      while (true) {
+        const { value, done } = await reader.read()
+        if (done) break
+        signal.throwIfAborted()
+        buffer += decoder.decode(value, { stream: true })
+        const lines = buffer.split("\n")
+        buffer = lines.pop() ?? ""
+        for (const line of lines) {
+          const trimmed = line.trim()
+          if (!trimmed.startsWith("data:")) continue
+          const payload = trimmed.slice(5).trim()
+          if (payload === "[DONE]") continue
+          try {
+            const chunk = JSON.parse(payload) as {
+              choices?: Array<{ delta?: { content?: string } }>
             }
-            fullText += delta
-            emit({ type: "delta", text: delta })
+            const delta = chunk.choices?.[0]?.delta?.content
+            if (delta) {
+              if (!firstTokenRecorded) {
+                firstTokenRecorded = true
+                span?.addEvent("first_token")
+              }
+              fullText += delta
+              emit({ type: "delta", text: delta })
+            }
+          } catch {
+            // ignore malformed SSE keepalives
           }
-        } catch {
-          // ignore malformed SSE keepalives
         }
       }
+      signal.throwIfAborted()
+    } finally {
+      signal.removeEventListener("abort", cancel)
+      reader.releaseLock()
     }
 
     emit({ type: "complete", text: fullText })
