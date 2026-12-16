@@ -27,6 +27,7 @@ export function ComputerPanel({ computer, session }: { computer: Computer; sessi
   const control = mode !== "view"
   const [subscription, setSubscription] = React.useState<"claude" | "codex">()
   const [launchFailed, setLaunchFailed] = React.useState(false)
+  const releasing = React.useRef(false)
   const connecting = mode === "connecting"
   const [fullscreen, setFullscreen] = React.useState(false)
   const panel = React.useRef<HTMLElement>(null)
@@ -44,16 +45,20 @@ export function ComputerPanel({ computer, session }: { computer: Computer; sessi
   const connection = React.useCallback((connected: boolean) => {
     setMode(connected ? "control" : "view")
     if (!connected) {
-      setLaunchFailed(!!subscription)
+      setLaunchFailed(!!subscription && !releasing.current)
       setSubscription(undefined)
       void sync()
     }
   }, [sync, subscription])
 
   const finish = async (action: "release" | "confirm" | "cancel") => {
+    // The runner closes the stream before the release request returns.
+    if (releasing.current) return
+    releasing.current = true
     const done = action === "release"
       ? await sync({ action, clientId })
       : request && await sync({ action, clientId, requestId: request.id })
+    releasing.current = false
     if (done) {
       setSubscription(undefined)
       setMode("view")
