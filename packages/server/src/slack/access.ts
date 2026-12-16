@@ -124,6 +124,8 @@ export class SlackToolAccess {
 
   get binding() { return this.grant.binding }
   get runId() { return this.grant.runId }
+  get sessionId() { return this.grant.sessionId }
+  get attachments() { return this.store.attachments }
   get origin() { return this.grant.origin }
   get fromSlack() { return this.grant.fromSlack }
   get nativeReply() { return this.grant.nativeReply === true }
@@ -268,7 +270,8 @@ export class SlackToolAccess {
     const same = channel === this.origin?.channel && threadTs === this.origin.threadTs
     if (!same && (channel.startsWith("D") || (this.fromSlack && action === "send"))) throw originOnly()
     const bot = same && channel.startsWith("D") ? (await this.clients()).bot : await this.channel(channel)
-    return { bot, channel, threadTs }
+    const sessionLink = same && this.fromSlack ? this.workspace.sessionLink(this.grant.sessionId) : undefined
+    return { bot, channel, threadTs, sessionLink }
   }
 
   // Commit the attempt before crossing the network. If Slack accepts a post

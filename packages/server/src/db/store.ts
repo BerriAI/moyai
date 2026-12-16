@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto"
 import pg from "pg"
+import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./attachments.js"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
 import { and, asc, desc, eq, getTableColumns, gt, isNotNull, isNull, lte, sql } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
@@ -94,6 +95,7 @@ function canChangeApproval(
 }
 
 export interface Store {
+  readonly attachments: AttachmentStore
   withSession<T>(id: string, fn: (store: Store, session: Session) => Promise<T>): Promise<T>
   hasUnfinishedRun(sessionId: string): Promise<boolean>
   getGatewayGrant(userId: string): Promise<string | null>
@@ -152,6 +154,7 @@ export interface Store {
   getApproval(id: string): Promise<Approval | null>
   listApprovals(sessionId?: string): Promise<Approval[]>
   changeApproval(expected: Approval, session: Session, decision: ApprovalDecision): Promise<Approval | null>
+  expirePendingApprovals(runId: string): Promise<void>
 
   // Bots
   upsertBot(bot: Bot): Promise<Bot>
@@ -203,13 +206,31 @@ export type SessionCommand = {
   kind: "turn" | "approval" | "interrupt"
 }
 
+export type DeliveredTurn = SessionCommand & { workflowRunId: string | null }
+
 const SESSION_EVENTS_CHANNEL = "moyai_session_events"
 const SESSION_COMMANDS_CHANNEL = "moyai_session_commands"
 const LISTENER_MIN_BACKOFF_MS = 500
 const LISTENER_MAX_BACKOFF_MS = 10_000
 const LISTENER_PROBE_TIMEOUT_MS = 2_000
 
+type TurnRecoveryCandidate = { id: string; sessionId: string; seq: string }
+
+const recoverableTurn = sql`
+  c.kind = 'turn' AND c.delivered AND NOT c.submitted AND r.finished_at IS NULL
+  AND COALESCE(c.delivered_at, r.started_at) <= now() - interval '10 seconds'
+  AND NOT EXISTS (
+    SELECT 1 FROM session_commands earlier JOIN runs prior ON prior.id = earlier.run_id
+    WHERE earlier.session_id = c.session_id AND earlier.kind = 'turn' AND earlier.seq < c.seq
+      AND prior.finished_at IS NULL
+  )`
+
+function commandDispatchLock(sessionId: string) {
+  return sql`SELECT pg_try_advisory_xact_lock(hashtextextended(${`moyai:session-command:${sessionId}`}, 0)) AS locked`
+}
+
 export class PostgresStore implements Store {
+  readonly attachments: PostgresAttachments
   private pool: pg.Pool
   private db: NodePgDatabase<Record<string, unknown>>
   private readonly eventListeners = new Map<string, Set<() => void>>()
@@ -225,6 +246,7 @@ export class PostgresStore implements Store {
   constructor(connection: string | pg.Pool, db?: NodePgDatabase<Record<string, unknown>>) {
     this.pool = typeof connection === "string" ? new pg.Pool({ connectionString: connection, max: 10 }) : connection
     this.db = db ?? drizzle(this.pool)
+    this.attachments = new PostgresAttachments(this.pool)
   }
 
   warmSlots(pool: string) {
@@ -295,6 +317,14 @@ export class PostgresStore implements Store {
     return result.rows.length === 1
   }
 
+  async hasSubmittedWorkflowTurn(command: DeliveredTurn) {
+    const result = await this.db.execute(sql`SELECT 1 FROM session_commands
+      WHERE id = ${command.id} AND run_id = ${command.runId} AND session_id = ${command.sessionId}
+        AND kind = 'turn' AND delivered AND submitted
+        AND workflow_run_id IS NOT DISTINCT FROM ${command.workflowRunId}`)
+    return result.rows.length === 1
+  }
+
   async getCommandTrace(command: SessionCommand): Promise<{ traceparent: string | null; tracestate: string | null } | null> {
     const result = await this.db.execute(sql`SELECT traceparent, tracestate FROM session_commands
       WHERE id = ${command.id} AND run_id = ${command.runId} AND session_id = ${command.sessionId} AND kind = ${command.kind}`)
@@ -339,17 +369,107 @@ export class PostgresStore implements Store {
     `)
   }
 
-  async dispatchCommand(command: SessionCommand, send: (command: SessionCommand) => Promise<void>) {
+  async dispatchCommand(command: SessionCommand, send: (command: SessionCommand, allowWorkflowStart: boolean, seq: string) => Promise<string | void>) {
     return this.db.transaction(async tx => {
-      const result = await tx.execute(sql`SELECT c.id FROM session_commands c
+      if (!(await tx.execute(commandDispatchLock(command.sessionId))).rows[0]?.locked) return false
+      const result = await tx.execute<{ allowWorkflowStart: boolean; seq: string }>(sql`SELECT c.seq::text AS seq, NOT EXISTS (
+          SELECT 1 FROM session_commands earlier JOIN runs prior ON prior.id = earlier.run_id
+          WHERE earlier.session_id = c.session_id AND earlier.seq < c.seq
+            AND earlier.kind = 'turn' AND earlier.delivered AND NOT earlier.submitted AND prior.finished_at IS NULL
+        ) AS "allowWorkflowStart" FROM session_commands c
         WHERE c.id = ${command.id} AND NOT c.delivered AND NOT EXISTS (
           SELECT 1 FROM session_commands earlier
           WHERE earlier.session_id = c.session_id AND NOT earlier.delivered AND earlier.seq < c.seq
         ) FOR UPDATE OF c SKIP LOCKED`)
-      if (!result.rows.length) return false
-      await send(command)
-      await tx.execute(sql`UPDATE session_commands SET delivered = true WHERE id = ${command.id}`)
+      const [pending] = result.rows
+      if (!pending) return false
+      const workflowRunId = await send(command, pending.allowWorkflowStart, pending.seq)
+      await tx.execute(sql`UPDATE session_commands SET delivered = true, workflow_run_id = ${workflowRunId ?? null},
+        delivered_at = clock_timestamp(), reconcile_after = NULL WHERE id = ${command.id}`)
       return true
+    })
+  }
+
+  async leaseDeliveredTurns(limit: number): Promise<DeliveredTurn[]> {
+    const { rows } = await this.db.execute(sql`
+      WITH candidates AS (
+        SELECT id FROM session_commands
+        WHERE delivered AND submitted AND kind = 'turn' AND (reconcile_after IS NULL OR reconcile_after <= now())
+        ORDER BY reconcile_after NULLS FIRST, seq LIMIT ${limit}
+        FOR UPDATE SKIP LOCKED
+      )
+      UPDATE session_commands c SET reconcile_after = now() + interval '30 seconds'
+      FROM candidates WHERE c.id = candidates.id
+      RETURNING c.id, c.session_id AS "sessionId", c.run_id AS "runId", c.kind, c.workflow_run_id AS "workflowRunId"
+    `)
+    return rows as DeliveredTurn[]
+  }
+
+  async advanceDeliveredTurnWorkflow(command: DeliveredTurn, successorRunId: string): Promise<boolean> {
+    const { rows } = await this.db.execute(sql`
+      UPDATE session_commands SET workflow_run_id = ${successorRunId}
+      WHERE id = ${command.id} AND delivered AND submitted AND kind = 'turn'
+        AND workflow_run_id IS NOT DISTINCT FROM ${command.workflowRunId}
+      RETURNING id
+    `)
+    return rows.length > 0
+  }
+
+  async reconcileSessionStatusFromNewestRun(sessionId: string) {
+    await this.db.execute(sql`
+      WITH latest AS (
+        SELECT r.status FROM runs r
+        WHERE r.session_id = ${sessionId}
+        ORDER BY r.started_at DESC, (
+          SELECT min(e.seq) FROM session_events e
+          WHERE e.session_id = r.session_id AND e.run_id = r.id AND e.kind = 'user_message'
+        ) DESC NULLS LAST, r.id DESC
+        LIMIT 1
+      )
+      UPDATE sessions
+      SET status = CASE WHEN latest.status = 'failed' THEN 'failed' ELSE 'idle' END,
+      updated_at = now()
+      FROM latest
+      WHERE sessions.id = ${sessionId}
+        AND sessions.status IN ('allocating', 'running', 'waiting_approval')
+        AND NOT EXISTS (
+          SELECT 1 FROM runs WHERE session_id = ${sessionId} AND finished_at IS NULL
+        )
+    `)
+  }
+
+  async turnRecoveryCandidates(afterSeq: string, limit: number): Promise<TurnRecoveryCandidate[]> {
+    const result = await this.db.execute(sql`
+      SELECT c.id, c.session_id AS "sessionId", c.seq::text AS seq
+      FROM session_commands c JOIN runs r ON r.id = c.run_id
+      WHERE c.seq > ${afterSeq}::bigint AND ${recoverableTurn}
+      ORDER BY c.seq LIMIT ${limit}`)
+    return result.rows as TurnRecoveryCandidate[]
+  }
+
+  async requeueLostTurns(candidate: TurnRecoveryCandidate, workflowNeedsRestart: (id: string) => Promise<boolean>) {
+    await this.db.transaction(async tx => {
+      if (!(await tx.execute(commandDispatchLock(candidate.sessionId))).rows[0]?.locked) return
+      if (!await workflowNeedsRestart(candidate.sessionId)) return
+      const session = await tx.execute(sql`SELECT id FROM sessions WHERE id = ${candidate.sessionId} FOR UPDATE SKIP LOCKED`)
+      if (!session.rows.length) return
+      const eligible = await tx.execute(sql`
+        SELECT c.id FROM session_commands c JOIN runs r ON r.id = c.run_id
+        WHERE c.id = ${candidate.id} AND c.session_id = ${candidate.sessionId} AND ${recoverableTurn}`)
+      if (!eligible.rows.length) return
+      await tx.execute(sql`
+        WITH replayed_turns AS (
+          SELECT c.id, c.run_id FROM session_commands c JOIN runs r ON r.id = c.run_id
+          WHERE c.session_id = ${candidate.sessionId} AND c.kind = 'turn' AND c.delivered AND NOT c.submitted
+            AND r.finished_at IS NULL
+        ), requeued AS (
+          UPDATE session_commands c SET delivered = false, delivered_at = NULL, worker_id = NULL,
+            workflow_run_id = NULL, reconcile_after = NULL
+          FROM replayed_turns t WHERE c.run_id = t.run_id AND c.delivered
+            AND (c.id = t.id OR c.kind IN ('approval', 'interrupt'))
+          RETURNING c.id
+        )
+        SELECT pg_notify(${SESSION_COMMANDS_CHANNEL}, '') WHERE EXISTS (SELECT 1 FROM requeued)`)
     })
   }
 
@@ -997,14 +1117,23 @@ export class PostgresStore implements Store {
   }
 
   async listApprovals(sessionId?: string): Promise<Approval[]> {
-    const rows = sessionId
-      ? await this.db
-          .select()
-          .from(approvalsTable)
-          .where(eq(approvalsTable.sessionId, sessionId))
-          .orderBy(desc(approvalsTable.createdAt))
-      : await this.db.select().from(approvalsTable).orderBy(desc(approvalsTable.createdAt))
-    return rows.map(mapApproval)
+    const base = this.db.select().from(approvalsTable)
+      .leftJoin(runsTable, eq(approvalsTable.runId, runsTable.id))
+      .orderBy(desc(approvalsTable.createdAt))
+    const rows = sessionId ? await base.where(eq(approvalsTable.sessionId, sessionId)) : await base
+    return rows.map(row => {
+      const approval = mapApproval(row.approvals)
+      if (approval.status === "pending" && row.runs?.finishedAt != null) {
+        return { ...approval, status: "expired" as const }
+      }
+      return approval
+    })
+  }
+
+  async expirePendingApprovals(runId: string): Promise<void> {
+    await this.db.update(approvalsTable)
+      .set({ status: "expired" })
+      .where(and(eq(approvalsTable.runId, runId), eq(approvalsTable.status, "pending")))
   }
 
   async changeApproval(expected: Approval, session: Session, decision: ApprovalDecision): Promise<Approval | null> {
@@ -1303,6 +1432,7 @@ export class PostgresStore implements Store {
 }
 
 export class MemoryStore implements Store {
+  readonly attachments = new MemoryAttachments()
   private grants = new Map<string, string>()
   private grantUpdates = new Map<string, Promise<void>>()
 
@@ -1415,6 +1545,7 @@ export class MemoryStore implements Store {
   async deleteSession(id: string): Promise<boolean> {
     this.events.delete(id)
     this.images.delete(id)
+    this.attachments.delete(id)
     return this.sessions.delete(id)
   }
   async saveImage(sessionId: string, name: string, bytes: Buffer) {
@@ -1621,7 +1752,22 @@ export class MemoryStore implements Store {
     return this.approvals.get(id) ?? null
   }
   async listApprovals(sessionId?: string): Promise<Approval[]> {
-    return [...this.approvals.values()].filter((a) => !sessionId || a.sessionId === sessionId)
+    return [...this.approvals.values()]
+      .filter(a => !sessionId || a.sessionId === sessionId)
+      .map(a => {
+        if (a.status === "pending") {
+          const run = this.runs.get(a.runId)
+          if (run?.finishedAt) return { ...a, status: "expired" as const }
+        }
+        return a
+      })
+  }
+  async expirePendingApprovals(runId: string): Promise<void> {
+    for (const a of this.approvals.values()) {
+      if (a.runId === runId && a.status === "pending") {
+        this.approvals.set(a.id, { ...a, status: "expired" })
+      }
+    }
   }
   async changeApproval(expected: Approval, target: Session, decision: ApprovalDecision): Promise<Approval | null> {
     const approval = this.approvals.get(expected.id)

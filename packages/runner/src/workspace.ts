@@ -1,9 +1,13 @@
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
-import { lstat, mkdir, mkdtemp, open, readFile, realpath, rm, writeFile } from "node:fs/promises"
+import { createReadStream, createWriteStream } from "node:fs"
+import { copyFile, lstat, mkdir, mkdtemp, open, realpath, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join, relative } from "node:path"
-import { randomUUID } from "node:crypto"
+import { pipeline } from "node:stream/promises"
+import { fileURLToPath } from "node:url"
+import { Agent } from "undici"
+import { CHECKPOINT_UPLOAD_TIMEOUT_MS } from "@moyai/shared"
 import { injectRunnerTraceHeaders } from "./telemetry.js"
 
 const execFileAsync = promisify(execFile)
@@ -125,10 +129,13 @@ async function trackedWorkspacePaths(workspaceDir: string): Promise<Buffer> {
   return Buffer.from([...tracked].map(path => `${path}\0`).join(""), "latin1")
 }
 
-export async function createWorkspaceBundle(
+type WorkspaceBundle = { path: string; bytes: number }
+
+export async function createWorkspaceBundle<T>(
   workspaceDir: string,
-  extraPaths: string[] = [],
-): Promise<Buffer> {
+  extraPaths: string[],
+  use: (bundle: WorkspaceBundle) => Promise<T>,
+): Promise<T> {
   await mkdir(workspaceDir, { recursive: true })
   const scratch = await mkdtemp(join(tmpdir(), "moyai-checkpoint-"))
   const outPath = join(scratch, "workspace.tar.gz")
@@ -151,7 +158,7 @@ export async function createWorkspaceBundle(
       ...[".env.*", ...ambiguousNames].flatMap(pattern => ["--exclude", pattern]),
       ...new Set(targets),
     ])
-    return await readFile(outPath)
+    return await use({ path: outPath, bytes: (await stat(outPath)).size })
   } finally {
     await rm(scratch, { recursive: true, force: true })
   }
@@ -159,16 +166,10 @@ export async function createWorkspaceBundle(
 
 export async function extractWorkspaceBundle(
   workspaceDir: string,
-  bundle: Buffer,
+  bundle: WorkspaceBundle,
 ): Promise<void> {
   await mkdir(workspaceDir, { recursive: true })
-  const inPath = join(tmpdir(), `moyai-restore-${randomUUID()}.tar.gz`)
-  try {
-    await writeFile(inPath, bundle)
-    await execFileAsync("tar", ["-xzf", inPath, "-C", workspaceDir])
-  } finally {
-    await rm(inPath, { force: true })
-  }
+  await execFileAsync("tar", ["-xzf", bundle.path, "-C", workspaceDir])
 }
 
 export function checkpointOrigins(values: string[]): ReadonlySet<string> {
@@ -198,37 +199,92 @@ function assertBundleUrl(parsed: URL): void {
   }
 }
 
-export async function uploadBundle(url: string, data: Buffer, allowed: ReadonlySet<string>): Promise<void> {
+// Selects the destination from the configured allowlist (never from the request URL) and copies only
+// the already-normalized path and presigned query onto it, so the approved origin cannot change.
+function trustedCheckpointUrl(parsed: URL, allowed: ReadonlySet<string>): URL {
+  for (const origin of allowed) {
+    if (origin !== parsed.origin) continue
+    const trusted = new URL(origin)
+    trusted.pathname = parsed.pathname
+    trusted.search = parsed.search
+    return trusted
+  }
+  throw new Error("Checkpoint origin is not allowed")
+}
+
+/**
+ * A streamed PUT to the relay gets no response until the relay finishes storing it, which can exceed undici's
+ * default 300s headers/body timeouts. The upload's AbortSignal is the only deadline.
+ */
+export const checkpointUploadDispatcher = new Agent({ headersTimeout: 0, bodyTimeout: 0 })
+
+export async function uploadBundle(url: string, bundle: WorkspaceBundle, allowed: ReadonlySet<string>): Promise<void> {
   const parsed = new URL(url)
   assertBundleUrl(parsed)
   if (parsed.protocol === "file:") {
-    const filePath = parsed.pathname
+    const filePath = fileURLToPath(parsed)
     await mkdir(join(filePath, ".."), { recursive: true })
-    await writeFile(filePath, data)
+    await copyFile(bundle.path, filePath)
     return
   }
-  if (!allowed.has(parsed.origin)) throw new Error("Checkpoint origin is not allowed")
-  const res = await fetch(parsed, {
-    method: "PUT",
-    redirect: "error",
-    headers: injectRunnerTraceHeaders({ "content-type": "application/gzip" }),
-    body: new Uint8Array(data),
-  })
-  if (!res.ok) {
-    throw new Error(`Checkpoint upload failed (${res.status}): ${await res.text()}`)
+  const target = trustedCheckpointUrl(parsed, allowed)
+  const body = createReadStream(bundle.path)
+  const options = {
+    method: "PUT", redirect: "error" as const, duplex: "half" as const,
+    signal: AbortSignal.timeout(CHECKPOINT_UPLOAD_TIMEOUT_MS),
+    dispatcher: checkpointUploadDispatcher,
+    headers: injectRunnerTraceHeaders({ "content-type": "application/gzip", "content-length": String(bundle.bytes) }),
+    body,
+  }
+  try {
+    const res = await fetch(target, options)
+    if (!res.ok) {
+      throw new Error(`Checkpoint upload failed (${res.status}): ${await res.text()}`)
+    }
+    await res.body?.cancel()
+  } finally {
+    body.destroy()
   }
 }
 
-export async function downloadBundle(url: string, allowed: ReadonlySet<string>): Promise<Buffer> {
+export class CheckpointObjectMissing extends Error {
+  constructor() {
+    super("Checkpoint not found")
+  }
+}
+
+export async function downloadBundle<T>(
+  url: string,
+  allowed: ReadonlySet<string>,
+  use: (bundle: WorkspaceBundle) => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
   const parsed = new URL(url)
   assertBundleUrl(parsed)
   if (parsed.protocol === "file:") {
-    return await readFile(parsed.pathname)
+    signal?.throwIfAborted()
+    const path = fileURLToPath(parsed)
+    const info = await stat(path).catch(error => {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new CheckpointObjectMissing()
+      throw error
+    })
+    return use({ path, bytes: info.size })
   }
-  if (!allowed.has(parsed.origin)) throw new Error("Checkpoint origin is not allowed")
-  const res = await fetch(parsed, { redirect: "error" })
-  if (!res.ok) {
-    throw new Error(`Checkpoint download failed (${res.status}): ${await res.text()}`)
+  const target = trustedCheckpointUrl(parsed, allowed)
+  const scratch = await mkdtemp(join(tmpdir(), "moyai-restore-"))
+  const path = join(scratch, "workspace.tar.gz")
+  try {
+    const res = await fetch(target, { redirect: "error", signal })
+    if (!res.ok || !res.body) {
+      const body = await res.text()
+      if (res.status === 404 && (
+        body === '{"error":"Checkpoint not found"}' || /<Error>\s*<Code>NoSuchKey<\/Code>/.test(body)
+      )) throw new CheckpointObjectMissing()
+      throw new Error(`Checkpoint download failed (${res.status}): ${body}`)
+    }
+    await pipeline(res.body, createWriteStream(path), { signal })
+    return await use({ path, bytes: (await stat(path)).size })
+  } finally {
+    await rm(scratch, { recursive: true, force: true })
   }
-  return Buffer.from(await res.arrayBuffer())
 }

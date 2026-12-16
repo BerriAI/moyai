@@ -15,12 +15,19 @@ const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 })
 const installation = { id: 17, app_id: 42, account: { login: "Example", type: "Organization" },
   repository_selection: "selected", permissions: { contents: "write", pull_requests: "write" } }
 
-it("pushes and opens a draft with the linked user's OAuth token even when an App is configured", async () => {
+it("pushes and opens a ready-for-review pull request with the linked user's OAuth token even when an App is configured", async () => {
   const { github, actorToken, calls } = await setup()
   const result = await github.openSessionPullRequest(user.id, input, async value => {
     assert.equal(value, actorToken)
     calls.push("push")
   })
+  assert.deepEqual(calls, ["repository", "push", "draft"])
+  assert.deepEqual(result, { url: "https://github.com/Example/project/pull/19" })
+})
+
+it("opens a draft only when draft is explicitly requested", async () => {
+  const { github, calls } = await setup(200, "", { draft: true })
+  const result = await github.openSessionPullRequest(user.id, { ...input, draft: true }, async () => { calls.push("push") })
   assert.deepEqual(calls, ["repository", "push", "draft"])
   assert.deepEqual(result, { url: "https://github.com/Example/project/pull/19" })
 })
@@ -133,7 +140,7 @@ it("accepts the active environment App installation even with an older stored Ap
 })
 
 async function setup(status = 200, validation = "", {
-  storedApp = false, installationAppId = installation.app_id, appFallback = false, base = "main", baseStatus = 200, openPR = false, readOnly = false,
+  storedApp = false, installationAppId = installation.app_id, appFallback = false, base = "main", baseStatus = 200, openPR = false, readOnly = false, draft = false,
 } = {}) {
   const token = randomBytes(32).toString("base64url")
   const scoped = randomBytes(32).toString("base64url")
@@ -195,7 +202,7 @@ async function setup(status = 200, validation = "", {
         assert.equal(new Headers(init?.headers).get("authorization"), `Bearer ${actorToken}`)
         assert.equal(init?.method, "POST")
         assert.deepEqual(JSON.parse(String(init?.body)), {
-          title: input.title, body: input.body, head: input.branch, base, draft: true,
+          title: input.title, body: input.body, head: input.branch, base, draft,
         })
         return status === 422 ? Response.json({ errors: [{ message: validation }] }, { status }) : Response.json({ number: 19 }, { status: 201 })
       default: throw new Error("Unexpected GitHub path")

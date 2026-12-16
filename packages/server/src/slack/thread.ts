@@ -127,7 +127,7 @@ export function pageInfo(page: ConversationsHistoryResponse | ConversationsRepli
 }
 
 // Signed events and history can include private file URLs, thumbnails and
-// snippets. Pass only references. Resolve a fresh download on explicit use.
+// snippets. Pass only references. Resolve the original only after checking access.
 export function slackFiles(value: unknown): SlackFileRef[] {
   if (!Array.isArray(value)) return []
   const files = new Map<string, SlackFileRef>()
