@@ -112,6 +112,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
               "url.path": path,
               "moyai.gateway.kind": catalog ? "catalog" : mcp ? "mcp" : "model",
               ...(mcpMethod ? { "mcp.method": mcpMethod } : {}),
+              ...(mcp ? { "mcp.request.session_id_present": Boolean(request.headers["mcp-session-id"]) } : {}),
             },
           },
           parentCtx,
@@ -193,6 +194,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
             }, access.revision),
           )
           relaySpan.setAttribute("http.response.status_code", response.status)
+          if (mcp) relaySpan.setAttribute("mcp.response.session_id_present", response.headers.has("mcp-session-id"))
           if (!response.ok || (!mcp && !response.body)) {
             await response.body?.cancel()
             const kind = mcp ? "MCP" : "model"

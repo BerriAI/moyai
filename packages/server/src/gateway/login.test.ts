@@ -1,6 +1,8 @@
 import assert from "node:assert/strict"
 import { createHash, createPublicKey, verify } from "node:crypto"
 import { describe, it } from "node:test"
+import { trace } from "@opentelemetry/api"
+import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { zipSync, strToU8 } from "fflate"
 import type { RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
@@ -315,6 +317,13 @@ describe("delegated LiteLLM sign-in", () => {
   })
 
   it("scopes HTTP MCP sessions to a chat run and signs each upstream request", async (t) => {
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    assert.ok(trace.setGlobalTracerProvider(provider))
+    t.after(async () => {
+      trace.disable()
+      await provider.shutdown()
+    })
     const server = await createServer({ config })
     t.after(() => server.close())
     const { app, store } = server
@@ -402,6 +411,18 @@ describe("delegated LiteLLM sign-in", () => {
     await login.logout(cookie)
     assert.equal((await relay("initialize", undefined, other.gatewayMcpToken)).statusCode, 401)
     assert.equal(proofs.size, 5)
+    assert.deepEqual(exporter.getFinishedSpans()
+      .filter(span => span.name === "moyai.gateway.mcp_request" && "mcp.response.session_id_present" in span.attributes)
+      .map(({ attributes }) => [
+        attributes["mcp.method"], attributes["http.response.status_code"],
+        attributes["mcp.request.session_id_present"], attributes["mcp.response.session_id_present"],
+      ]), [
+      ["initialize", 200, false, true],
+      ["notifications/initialized", 202, true, false],
+      ["tools/list", 200, true, true],
+      ["tools/call", 403, true, false],
+      [undefined, 204, true, false],
+    ])
   })
 
   it("preserves sign-in errors from the delegated MCP registry", async (t) => {
