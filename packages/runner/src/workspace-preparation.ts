@@ -4,6 +4,7 @@ import { constants } from "node:fs"
 import { mkdir, mkdtemp, open, rename, rm, unlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { StringDecoder } from "node:string_decoder"
 import { stripVTControlCharacters } from "node:util"
 import type { RunnerStreamEvent, RunnerTurnRequest } from "@moyai/shared"
 import { withGitHubCredentialFile, withGitHubCredentials } from "./github-credentials.js"
@@ -59,9 +60,12 @@ function capture(stream: NodeJS.ReadableStream) {
     truncated ||= copied < chunk.length
   })
   return (partial: boolean) => {
-    const clean = stripVTControlCharacters(buffer.toString("utf8", 0, length))
+    const incomplete = truncated || partial
+    const bytes = buffer.subarray(0, length)
+    const decoded = incomplete ? new StringDecoder("utf8").write(bytes) : bytes.toString("utf8")
+    const clean = stripVTControlCharacters(decoded)
       .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "")
-    return redactRunnerText(clean, undefined, truncated || partial).trim() + (truncated ? "\n[output truncated]" : "")
+    return redactRunnerText(clean, undefined, incomplete).trim() + (truncated ? "\n[output truncated]" : "")
   }
 }
 
