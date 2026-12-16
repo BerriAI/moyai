@@ -1392,6 +1392,52 @@ test("an earlier Slack follow-up waiting for the first turn is admitted before a
   }
 })
 
+test("Slack follow-ups wait for session creation when the first mention looks like a switch command", { timeout: 5000 }, async t => {
+  const { store, send, link, starts, signIn, turns, workspace, makeWorkspace } = await setup()
+  const replica = makeWorkspace()
+  const app = Fastify()
+  const secondApp = Fastify()
+  registerSlackRoutes(app, config, workspace)
+  registerSlackRoutes(secondApp, config, replica)
+  t.after(async () => {
+    await Promise.all([workspace.close(), replica.close(), app.close(), secondApp.close()])
+  })
+  await signIn("first")
+  const code = (await send(slackEvent("link")))!.split("`")[1]
+  await link(code, false)
+  let entered!: () => void
+  let resume!: () => void
+  const creating = new Promise<void>(resolve => { entered = resolve })
+  const creationGate = new Promise<void>(resolve => { resume = resolve })
+  const createSession = turns.createSession
+  t.mock.method(turns, "createSession", async (params: Parameters<typeof createSession>[0]) => {
+    entered()
+    await creationGate
+    return createSession(params)
+  })
+  let sawStart!: (marked: boolean) => void
+  const startRead = new Promise<boolean>(resolve => { sawStart = resolve })
+  const root = "1700.100"
+  try {
+    await signedEvent(app, slackEvent("switch to the bugfix branch", "channel", "U2", { ts: "1700.101", threadTs: root }))
+    await creating
+    const readGrant = store.getGatewayGrant.bind(store)
+    t.mock.method(store, "getGatewayGrant", async (key: string) => {
+      const grant = await readGrant(key)
+      if (key.startsWith("slack:starting:")) sawStart(Boolean(grant))
+      return grant
+    })
+    await signedEvent(secondApp, slackEvent("continue", "channel", "U2", { type: "message", ts: "1700.102", threadTs: root }))
+    assert.equal(await startRead, true)
+  } finally {
+    resume()
+  }
+  const deadline = Date.now() + 2000
+  while (starts.length < 2 && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20))
+  assert.deepEqual(starts.map(turn => turn.message?.text), ["switch to the bugfix branch", "continue"])
+  assert.equal(starts[0].sessionId, starts[1].sessionId)
+})
+
 test("Slack replicas admit registered replies in timestamp order and discard expired waiters", async () => {
   let sawBusy!: () => void
   const busy = new Promise<void>(resolve => { sawBusy = resolve })

@@ -584,9 +584,15 @@ export class WorkspaceMessages {
       if (!route || typeof route === "string") return route
       const { owner } = route
       const { userId, teamId, revision } = owner.account
+      const conversationKey = `${this.channel.id}:conversation:${installation}:${owner.senderId}:${userId}:${context.conversation.id}`
+      const readBinding = async () =>
+        this.box.open<{ id: string }>(conversationKey, await this.store.getGatewayGrant(conversationKey))
+      let binding = await readBinding()
       if (route.configure) {
-        await registerFollowUp()
-        await release()
+        if (binding) {
+          await registerFollowUp()
+          await release()
+        }
         const deadline = Date.now() + turnWaitMs
         for (;;) {
           if (signal.aborted || await context.isCurrentInstallation?.() === false) return
@@ -601,9 +607,8 @@ export class WorkspaceMessages {
           || await context.isCurrentInstallation?.() === false) return
         const response = await route.configure()
         if (response !== undefined) return response
+        binding = await readBinding()
       }
-      const conversationKey = `${this.channel.id}:conversation:${installation}:${owner.senderId}:${userId}:${context.conversation.id}`
-      const binding = this.box.open<{ id: string }>(conversationKey, await this.store.getGatewayGrant(conversationKey))
       const { onQueued } = context
       const existing = binding && await this.store.getSession(binding.id)
       if (existing && (existing.userId !== userId || existing.teamId !== teamId)) return
