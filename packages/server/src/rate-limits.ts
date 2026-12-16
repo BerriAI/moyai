@@ -58,8 +58,8 @@ export function registerAuthenticatedRateLimits(
   }
 
   app.addHook("onRequest", async (request, reply) => {
-    const path = request.routeOptions.url
-    const user = path?.startsWith("/api/") && !path.startsWith("/api/internal/") && getRequestUser(request, config)
+    const path = request.routeOptions.url ?? request.url.split("?")[0]
+    const user = path.startsWith("/api/") && !path.startsWith("/api/internal/") && getRequestUser(request, config)
     if (!user) {
       if (request.routeOptions.config.rateLimit === undefined) await limitAnonymous(request, reply)
       return

@@ -70,6 +70,35 @@ it("isolates same-IP user budgets for metadata, SSE, and turns while limiting an
   assert.equal((await app.inject({ url: "/api/me", headers: b })).statusCode, 200)
 })
 
+it("charges signed-in unmatched API routes against the user's metadata budget instead of the shared anonymous budget", async t => {
+  t.mock.method(Date, "now", () => 60_000)
+  const proxySecret = randomUUID()
+  const config = loadConfig({ MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: proxySecret })
+  const app = Fastify()
+  t.after(() => app.close())
+  await app.register(fastifyRateLimit, { global: false, max: 600, timeWindow: "1 minute" })
+  const limitAnonymous = app.rateLimit()
+  registerProxyApiAuthentication(app, config, createAuthenticator(config), undefined, limitAnonymous)
+  registerAuthenticatedRateLimits(app, config, new MemoryStore(), limitAnonymous)
+
+  app.get("/api/me", async () => ({}))
+
+  const headers = {
+    "x-moyai-auth-secret": proxySecret,
+    "x-moyai-user-email": "signed-in@example.test",
+  }
+  for (let i = 0; i < 2_400; i++) {
+    const response = await app.inject({ url: `/api/missing?attempt=${i}`, headers })
+    assert.equal(response.statusCode, 404)
+  }
+  {
+    const rejected = await app.inject({ url: "/api/missing?attempt=overflow", headers })
+    assert.equal(rejected.statusCode, 429)
+    assert.equal(rejected.headers["retry-after"], "60")
+  }
+  assert.equal((await app.inject({ url: "/api/me" })).statusCode, 401)
+})
+
 it("enforces a single atomic per-user budget across PostgreSQL store instances", async t => {
   const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
   if (!databaseUrl) return t.skip("MOYAI_TEST_DATABASE_URL not set")
