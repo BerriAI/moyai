@@ -3,9 +3,10 @@ import { execFileSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { createServer } from "node:http"
+import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
-import { after, before, describe, it, test } from "node:test"
+import { after, before, describe, it, test, type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import type { ToolCallUpdate } from "@agentclientprotocol/sdk/unstable"
 import { trace } from "@opentelemetry/api"
@@ -45,11 +46,15 @@ createInterface({ input: process.stdin }).on("line", async line => {
     systemPrompt: params?.systemPrompt, mcpNames: params?.mcpServers?.map(server => server.name), mcpToolTimeout: process.env.MCP_TOOL_TIMEOUT,
     mcpStartupWait: process.env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS, turnContext: params?._meta?.moyai, nodeEnv: process.env.NODE_ENV,
     envSession: process.env.MOYAI_SESSION_ID, envRun: process.env.MOYAI_RUN_ID, envTrace: process.env.TRACEPARENT,
-    hasGitCredentials: Boolean(process.env.GH_TOKEN && process.env.GH_TOKEN === process.env.GITHUB_TOKEN),
+    hasGitCredentials: fs.existsSync(process.env.MOYAI_GITHUB_CREDENTIAL_FILE || ""),
     usesGatewayRelay: process.env.OPENAI_API_KEY === "<RUNNER_RELAY>",
   }) + "\\n")
   const reply = result => send({ id, result })
   if (method === "initialize") {
+    if (basename(process.argv[1]) === "hermes" && process.env.ACP_TEST_HERMES_INIT_BARRIER) {
+      const response = await fetch(process.env.ACP_TEST_HERMES_INIT_BARRIER)
+      await response.arrayBuffer()
+    }
     const flag = join(process.cwd(), "fault")
     const fault = fs.existsSync(flag) && fs.readFileSync(flag, "utf8")
     if (fault) {
@@ -85,6 +90,10 @@ createInterface({ input: process.stdin }).on("line", async line => {
     }
     reply({})
   } else if (method === "session/new") {
+    if (process.env.ACP_TEST_NO_PREPARED_SESSION === "1") {
+      send({ id, error: { code: -32603, message: "Could not prepare session" } })
+      return
+    }
     mcp = params.mcpServers.find(server => server.name === "litellm")?.url
     slackFiles = params.mcpServers.find(server => server.name === "slack_files")?.url
     delegation = params.mcpServers.find(server => server.name === "moyai")?.url
@@ -151,9 +160,9 @@ createInterface({ input: process.stdin }).on("line", async line => {
     send({ id, error: { code: -32601, message: "Method not found" } })
   } else if (method === "session/prompt") {
     let text = params.prompt[0].text
-    const userPrompt = text.split("\\n\\n").at(-1)
-    if (userPrompt === "list attached Slack file tools" || userPrompt === "list attached Slack and delegation tools") {
-      const withDelegation = userPrompt === "list attached Slack and delegation tools"
+    const toolProbe = join(process.cwd(), "list-attached-tools")
+    if (fs.existsSync(toolProbe)) {
+      const withDelegation = fs.readFileSync(toolProbe, "utf8") === "slack-and-delegation"
       if (!slackFiles) process.exit(1)
       const response = await fetch(slackFiles, {
         method: "POST",
@@ -193,6 +202,41 @@ createInterface({ input: process.stdin }).on("line", async line => {
         options: [{ optionId: "yes", name: "Approve", kind: "allow_once" }],
       } })
       return
+    }
+    if (text === "permission-denial") {
+      const toolName = "mcp__moyai__open_pull_request"
+      const toolCallId = "denied-pr"
+      const decisionReason = "Deception or Mistreatment of Humans " + process.env.ACP_TEST_SECRET + " " + "é".repeat(8192)
+      const update = value => send({ method: "session/update", params: { sessionId: params.sessionId, update: { toolCallId, ...value } } })
+      update({ sessionUpdate: "tool_call", name: toolName, title: toolName, kind: "other", status: "pending", rawInput: { path: "repositories/BerriAI/moyai" }, _meta: { claudeCode: { toolName } } })
+      update({
+        sessionUpdate: "tool_call_update", status: "failed",
+        content: [{ type: "content", content: { type: "text", text: "Permission denied: " + decisionReason } }],
+        _meta: { claudeCode: { toolResponse: { decisionReasonType: "classifier", decisionReason, message: "The auto-mode classifier blocked this tool call." } } },
+      })
+      update({
+        sessionUpdate: "tool_call_update", status: "failed",
+        content: [{ type: "content", content: { type: "text", text: "The auto-mode classifier blocked this tool call." } }],
+        _meta: { claudeCode: { nonExecutionKind: "automode-blocked" } },
+      })
+    }
+    if (text === "permission-refusal") {
+      const update = value => send({ method: "session/update", params: { sessionId: params.sessionId, update: value } })
+      update({ sessionUpdate: "tool_call", toolCallId: "refused-pr", name: "mcp__moyai__open_pull_request", title: "mcp__moyai__open_pull_request", kind: "other", status: "pending", rawInput: { path: "repositories/BerriAI/moyai" } })
+      update({
+        sessionUpdate: "tool_call_update", toolCallId: "refused-pr", status: "failed",
+        content: [{ type: "content", content: { type: "text", text: "The auto-mode classifier blocked this tool call." } }],
+        _meta: { claudeCode: { nonExecutionKind: "automode-blocked" } },
+      })
+      update({ sessionUpdate: "tool_call", toolCallId: "failed-command", name: "Bash", title: "Bash", kind: "execute", status: "pending" })
+      update({ sessionUpdate: "tool_call_update", toolCallId: "failed-command",
+        _meta: { terminal_output_delta: { terminal_id: "failed-command", data: "Earlier command output" } },
+      })
+      update({
+        sessionUpdate: "tool_call_update", toolCallId: "failed-command", status: "failed",
+        content: [{ type: "content", content: { type: "text", text: "Permission denied: opening file" } }],
+        _meta: { claudeCode: { toolResponse: { exitCode: 1 } } },
+      })
     }
     if (text === "gateway-error") {
       const res = await fetch(process.env.ANTHROPIC_BASE_URL + "/v1/messages", {
@@ -364,6 +408,21 @@ createInterface({ input: process.stdin }).on("line", async line => {
   }
 })
 `
+
+async function hermesInitializeBarrier(t: TestContext) {
+  let markReached!: () => void
+  let release!: () => void
+  const reached = new Promise<void>(resolve => { markReached = resolve })
+  const released = new Promise<void>(resolve => { release = resolve })
+  const server = createServer(async (_request, response) => {
+    markReached()
+    await released
+    response.end()
+  })
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+  t.after(() => { release(); server.closeAllConnections(); server.close() })
+  return { url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, reached, release }
+}
 
 describe("ACP process reuse", () => {
   let root: string
@@ -726,6 +785,7 @@ describe("ACP process reuse", () => {
     })
     const workspaceDir = await mkdtemp(join(root, "slack-workspace-"))
     await writeFile(join(workspaceDir, "attach-mcp"), refuseDelegation ? "refuse-delegation" : refuse ? "gated-refuse" : "attach")
+    await writeFile(join(workspaceDir, "list-attached-tools"), github ? "slack-and-delegation" : "slack-files")
     const app = createRunnerApp({ workspaceDir })
     t.after(() => app.close())
     await app.listen({ host: "127.0.0.1", port: 0 })
@@ -733,7 +793,7 @@ describe("ACP process reuse", () => {
     assert.deepEqual((await app.inject({ method: "POST", url: "/acp/prewarm" })).json(), { prewarmed: true })
     const admissionScope = (await app.inject("/activity")).json().turnAdmissionScope
     const req = { ...request(), modelId: "anthropic/claude-fable-5",
-      prompt: github ? "list attached Slack and delegation tools" : "list attached Slack file tools", slackToken: randomUUID(),
+      prompt: "Continue the Slack turn", slackToken: randomUUID(),
       ...(github && {
         delegation: { url: `http://127.0.0.1:${(upstream.address() as { port: number }).port}/api/internal/delegation/first`, token },
         env: { GH_TOKEN: token, GITHUB_TOKEN: token },
@@ -1397,6 +1457,94 @@ describe("ACP process reuse", () => {
     assert.equal(exitedBeforeNewSession, true)
   })
 
+  it("does not report prewarm readiness when adapters initialize but cannot create a session", async t => {
+    const previous = process.env.ACP_TEST_NO_PREPARED_SESSION
+    const previousLog = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_NO_PREPARED_SESSION = "1"
+    process.env.ACP_TEST_LOG = log
+    t.after(() => {
+      if (previous === undefined) delete process.env.ACP_TEST_NO_PREPARED_SESSION
+      else process.env.ACP_TEST_NO_PREPARED_SESSION = previous
+      if (previousLog === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = previousLog
+    })
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(3000), ["claude-code", "codex"]), false)
+  })
+
+  it("publishes prewarm readiness after Claude and Codex without waiting for Hermes", { timeout: 25000 }, async t => {
+    const hermes = DEFAULT_HARNESSES.find(harness => harness.id === "hermes")!
+    const executable = join(root, hermes.command)
+    await writeFile(executable, adapter, { mode: 0o700 })
+    t.after(() => rm(executable))
+    const barrier = await hermesInitializeBarrier(t)
+    const env = { ACP_TEST_LOG: log, MOYAI_ACP_PREWARM: "true", ACP_TEST_HERMES_INIT_BARRIER: barrier.url }
+    for (const [key, value] of Object.entries(env)) {
+      const previous = process.env[key]
+      process.env[key] = value
+      t.after(() => {
+        if (previous === undefined) delete process.env[key]
+        else process.env[key] = previous
+      })
+    }
+    const app = createRunnerApp({ workspaceDir: await mkdtemp(join(root, "workspace-")) })
+    t.after(() => app.close())
+    const before = (await messages()).length
+    const response = await app.inject({ method: "POST", url: "/acp/prewarm" })
+    assert.equal(response.statusCode, 200, response.body)
+    assert.equal(response.json().prewarmed, true)
+    await barrier.reached
+    const idle = (await messages()).slice(before)
+    assert.equal(idle.filter(line => line.method === "session/new" && line.command !== "hermes").length, 2)
+    assert.ok(!idle.some(line => line.method === "session/new" && line.command === "hermes"))
+
+    const starting = idle.find(line => line.command === hermes.command && line.method === "initialize")
+    assert.ok(starting, "Hermes is still initializing")
+    const req = { ...request(), harness: hermes, modelId: "gpt-5.4",
+      gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
+    const turn = app.inject({ method: "POST", url: "/turns", payload: req })
+    barrier.release()
+    const result = await turn
+    assert.equal(result.statusCode, 200, result.body)
+    assert.match(result.body, /"type":"complete"/)
+    assert.ok(result.body.includes(`native-${starting.pid}`))
+    const active = (await messages()).slice(before + idle.length).filter(line => line.command === hermes.command)
+    assert.deepEqual(active.map(line => line.method), ["session/new", "moyai/health", "session/set_model", "session/prompt"])
+    assert.ok(active.every(line => line.pid === starting.pid))
+  })
+
+  it("adopts Hermes when background preparation outlives the prewarm request", { timeout: 25000 }, async t => {
+    const hermes = DEFAULT_HARNESSES.find(harness => harness.id === "hermes")!
+    const executable = join(root, hermes.command)
+    await writeFile(executable, adapter, { mode: 0o700 })
+    t.after(() => rm(executable))
+    const barrier = await hermesInitializeBarrier(t)
+    for (const [key, value] of Object.entries({ ACP_TEST_LOG: log, ACP_TEST_HERMES_INIT_BARRIER: barrier.url })) {
+      const previous = process.env[key]
+      process.env[key] = value
+      t.after(() => {
+        if (previous === undefined) delete process.env[key]
+        else process.env[key] = previous
+      })
+    }
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const before = (await messages()).length
+    const caller = new AbortController()
+    assert.equal(await bridge.prewarm(root, false, caller.signal, ["claude-code", "codex"]), true)
+    await barrier.reached
+    const idle = (await messages()).slice(before)
+    const starting = idle.find(line => line.command === hermes.command && line.method === "initialize")
+    assert.ok(starting)
+    assert.ok(!idle.some(line => line.command === hermes.command && line.method === "session/new"))
+    const pendingTurn = turn(bridge, { ...request(), harness: hermes, modelId: "gpt-5.4",
+      gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" })
+    caller.abort(new DOMException("Prewarm request timed out", "TimeoutError"))
+    barrier.release()
+    assert.equal(await pendingTurn, `native-${starting.pid}`)
+  })
+
   it("adopts the prepared Claude PID on a computer-capable runner without computer or image grants", async t => {
     const env = { ACP_TEST_LOG: log, MOCK_CONFIG_OPTIONS: "1", MOYAI_ACP_PREWARM: "true" }
     const previous = { ACP_TEST_LOG: process.env.ACP_TEST_LOG, MOCK_CONFIG_OPTIONS: process.env.MOCK_CONFIG_OPTIONS,
@@ -1889,6 +2037,42 @@ describe("ACP process reuse", () => {
     const setup = (await messages()).findLast(line => line.method === "session/new")
     assert.equal(setup?.processCwd, workspace)
     assert.equal(setup?.setupCwd, workspace)
+  })
+
+  it("streams a bounded, redacted Claude Code MCP denial as a failed tool result, not an approval", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const secret = randomUUID()
+    const req = request()
+    const events: RunnerStreamEvent[] = []
+    await withRedactedSecrets([secret], () => bridge.runTurn(
+      { ...req, prompt: "permission-denial", env: { ...req.env, ACP_TEST_SECRET: secret } },
+      root, new AbortController().signal, event => events.push(RunnerStreamEventSchema.parse(event)),
+    ))
+    assert.ok(!events.some(e => e.type === "approval_request"))
+    assert.equal(events.at(-1)?.type, "complete")
+    const failure = events.find(e => e.type === "tool_result" && e.callId === "denied-pr")
+    assert.ok(failure?.type === "tool_result" && failure.isError)
+    const output = failure.details?.output
+    assert.ok(output && output.startsWith("Permission denied: Deception or Mistreatment of Humans [REDACTED]"))
+    assert.ok(output.endsWith("[… truncated]"))
+    assert.ok(Buffer.byteLength(output) <= TOOL_ACTIVITY_LIMITS.output)
+    assert.ok(!JSON.stringify(events).includes(secret))
+    assert.deepEqual(events.flatMap(e => e.type === "tool_result" && e.callId === "denied-pr" && e.details?.output ? [e.details.output] : []), [output])
+  })
+
+  it("surfaces a Claude Code non-execution refusal without replacing ordinary command output", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const events: RunnerStreamEvent[] = []
+    await bridge.runTurn({ ...request(), prompt: "permission-refusal" }, root, new AbortController().signal, event => events.push(event))
+    const refusal = events.find(e => e.type === "tool_result" && e.callId === "refused-pr")
+    const command = events.find(e => e.type === "tool_result" && e.callId === "failed-command")
+    assert.ok(refusal?.type === "tool_result" && refusal.isError)
+    assert.equal(refusal.details?.output, "The auto-mode classifier blocked this tool call.")
+    assert.ok(command?.type === "tool_result" && command.isError)
+    assert.equal(command.details?.output, "Earlier command output")
+    assert.ok(!events.some(e => e.type === "approval_request"))
   })
 
   it("streams redacted agent_thought_chunk and plan updates", async t => {
@@ -3127,6 +3311,38 @@ test("extracts live terminal output without leaking split secrets or corrupting 
   })
 })
 
+test("result snapshot replaces streamed terminal deltas instead of duplicating the output", () => {
+  // claude-agent-acp 0.118.0 streams a foreground command's output live as
+  // terminal_output_delta chunks, then its tool result re-sends the whole
+  // output as a terminal_output replacement snapshot in a status-less update
+  // before the completed update. The snapshot is the structured stdout, which
+  // the CLI trims, so it is not an extension of the streamed bytes.
+  const lines = Array.from({ length: 90 }, (_, i) => `qa-tool-line-${String(i + 1).padStart(3, "0")}`).join("\n")
+  const terminal = new ToolActivityOutput()
+  const stderrBuffer = new ToolActivityOutput()
+  const inlineOutput = new ToolActivityOutput()
+  const call = normalizeToolActivity(
+    { toolCallId: "sh-live", kind: "execute", rawInput: { command: "sleep 4; seq -f qa-tool-line-%03g 1 90" } },
+    undefined, terminal, stderrBuffer, inlineOutput,
+  )
+  const streamed = normalizeToolActivity({
+    toolCallId: "sh-live",
+    _meta: { terminal_output_delta: { terminal_id: "sh-live", data: lines + "\n" } },
+  }, call, terminal, stderrBuffer, inlineOutput)
+  const replaced = normalizeToolActivity({
+    toolCallId: "sh-live",
+    _meta: { terminal_output: { terminal_id: "sh-live", data: lines } },
+  }, streamed, terminal, stderrBuffer, inlineOutput)
+  const done = normalizeToolActivity({
+    toolCallId: "sh-live",
+    status: "completed",
+    _meta: { terminal_exit: { terminal_id: "sh-live", exit_code: 0 } },
+    content: [{ type: "terminal", terminalId: "sh-live" }],
+  }, replaced, terminal, stderrBuffer, inlineOutput)
+  assert.equal(done.exitCode, 0)
+  assert.equal(done.output, lines)
+})
+
 test("normalizePlanEntries bounds entries, validates statuses, and redacts secrets", () => {
   const secret = ["plan", randomUUID().replaceAll("-", "")].join("_")
   withRedactedSecrets([secret], () => {
@@ -3160,5 +3376,182 @@ test("extracts redacted rawInput edit previews before diff content arrives", () 
       content: [{ type: "diff", path: "src/app.ts", oldText: "old", newText: "final" }],
     }, started)
     assert.deepEqual(completed.edits, [{ path: "src/app.ts", oldText: "old", newText: "final" }])
+  })
+})
+
+// A Codex app-server test double. The production codex-acp adapter spawns it via
+// CODEX_PATH, negotiates the app-server handshake, and sends the effective
+// thread/start and turn/start requests to it, which it logs for assertions.
+const fakeCodexAppServer = `#!${process.execPath}
+const fs = require("node:fs")
+const { createInterface } = require("node:readline")
+const log = entry => fs.appendFileSync(process.env.FAKE_CODEX_LOG, JSON.stringify(entry) + "\\n")
+const send = value => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...value }) + "\\n")
+const notify = (method, params) => send({ method, params })
+let threads = 0
+let turns = 0
+createInterface({ input: process.stdin }).on("line", line => {
+  const { id, method, params } = JSON.parse(line)
+  if (method === undefined) return
+  log({ method, params })
+  const reply = result => send({ id, result })
+  switch (method) {
+    case "initialize":
+      return reply({ userAgent: "fake-codex", codexHome: process.env.CODEX_HOME })
+    case "config/read":
+      return reply({ config: {}, layers: [], origins: {} })
+    case "configRequirements/read":
+      return reply({ requirements: null })
+    case "account/read":
+      return reply({ account: { type: "apiKey" }, requiresOpenaiAuth: false })
+    case "model/list":
+      return reply({ data: [{ id: "gpt-5.4", model: "gpt-5.4", displayName: "GPT 5.4", description: "",
+        supportedReasoningEfforts: [], defaultReasoningEffort: "medium", isDefault: true, isRecommended: true }], nextCursor: null })
+    case "thread/start": {
+      const thread = { id: "thread-" + ++threads, parentThreadId: null, status: { type: "idle" },
+        path: null, cwd: params.cwd, preset: null, metadata: null }
+      reply({ thread })
+      return notify("thread/started", { thread })
+    }
+    case "thread/read":
+      return reply({ thread: { id: params.threadId, parentThreadId: null, status: { type: "notLoaded" },
+        path: null, cwd: null, preset: null, metadata: null } })
+    case "thread/resume":
+      // Carries the permissions Codex persisted for the session, as the real app-server
+      // does, so the adapter restores the matching agent mode instead of the default.
+      return reply({ thread: { id: params.threadId, parentThreadId: null, status: { type: "idle" },
+        path: null, cwd: params.cwd ?? null, preset: null, metadata: null,
+        sandbox: { type: "workspaceWrite" }, approvalPolicy: "on-request", approvalsReviewer: "auto_review" } })
+    case "turn/start": {
+      const turn = { id: "turn-" + ++turns, clientTurnId: null, rootTurnId: null, items: [], itemsView: "notLoaded",
+        status: "completed", error: null, startedAt: null, completedAt: null, durationMs: null }
+      reply({ turn: { ...turn, status: "inProgress" } })
+      notify("turn/started", { threadId: params.threadId, turn: { ...turn, status: "inProgress" } })
+      notify("item/completed", { threadId: params.threadId, turnId: turn.id,
+        item: { id: "item-" + turns, type: "agentMessage", text: "ok", phase: null } })
+      return notify("turn/completed", { threadId: params.threadId, turn, usage: null })
+    }
+    default:
+      return reply({})
+  }
+})
+`
+
+describe("Codex workspace-write sandbox network access", () => {
+  let root: string
+  let adapterDir: string
+  let appServerLog: string
+  let gatewayBaseUrl: string
+  let gateway: ReturnType<typeof createServer>
+  const originalPath = process.env.PATH
+  // Ambient personal settings change the effective Codex policy: an inherited
+  // CODEX_CONFIG makes spawnEnvironment defer to it (deliberate in production),
+  // and INITIAL_AGENT_MODE overrides the adapter's mode selection. Isolate both
+  // for the suite and restore them afterwards.
+  const isolatedEnv = ["CODEX_CONFIG", "INITIAL_AGENT_MODE"] as const
+  const ambient = new Map<string, string | undefined>()
+  const codexHarness = DEFAULT_HARNESSES.find(harness => harness.command === "codex-acp")!
+
+  before(async () => {
+    for (const name of isolatedEnv) {
+      ambient.set(name, process.env[name])
+      delete process.env[name]
+    }
+    root = await mkdtemp(join(tmpdir(), "moyai-codex-network-"))
+    appServerLog = join(root, "app-server.log")
+    // The exact adapter package version the sandbox image installs.
+    adapterDir = join(createRequire(import.meta.url).resolve("@agentclientprotocol/codex-acp/package.json"), "..")
+    const bin = join(root, "bin")
+    await mkdir(bin)
+    await writeFile(join(bin, "codex-acp"),
+      `#!/bin/sh\nexec "${process.execPath}" "${join(adapterDir, "dist", "index.js")}" "$@"\n`, { mode: 0o700 })
+    await writeFile(join(root, "codex"), fakeCodexAppServer, { mode: 0o700 })
+    await mkdir(join(root, "codex-home"))
+    await mkdir(join(root, "workspace"))
+    process.env.PATH = [bin, originalPath].filter(Boolean).join(delimiter)
+    gateway = createServer((req, res) => {
+      if (req.url?.endsWith("/models")) {
+        res.setHeader("content-type", "application/json")
+        res.end(JSON.stringify({ object: "list", data: [{ id: "gpt-5.4", object: "model", created: 0, owned_by: "openai" }] }))
+        return
+      }
+      res.statusCode = 404
+      res.end("{}")
+    })
+    await new Promise<void>(resolve => gateway.listen(0, "127.0.0.1", resolve))
+    gatewayBaseUrl = `http://127.0.0.1:${(gateway.address() as { port: number }).port}/v1`
+  })
+
+  after(async () => {
+    for (const name of isolatedEnv) {
+      const value = ambient.get(name)
+      if (value === undefined) delete process.env[name]
+      else process.env[name] = value
+    }
+    if (originalPath === undefined) delete process.env.PATH
+    else process.env.PATH = originalPath
+    await new Promise(resolve => gateway.close(resolve))
+    await rm(root, { recursive: true, force: true })
+  })
+
+  function codexRequest(runId: string, nativeSessionId?: string) {
+    return RunnerTurnRequestSchema.parse({
+      sessionId: "codex-network-session", runId, writerEpoch: 1, prompt: "hello", harness: codexHarness,
+      modelId: "gpt-5.4", gatewayBaseUrl, gatewayApiKey: "<API_KEY>",
+      attribution: { "x-moyai-user-id": "owner", "x-moyai-session-id": "codex-network-session",
+        "x-moyai-run-id": runId, "x-moyai-harness-id": codexHarness.id },
+      env: { CODEX_PATH: join(root, "codex"), CODEX_HOME: join(root, "codex-home"), FAKE_CODEX_LOG: appServerLog },
+      ...(nativeSessionId ? { nativeSessionId } : {}),
+    })
+  }
+
+  async function runCodexTurn(req: ReturnType<typeof codexRequest>) {
+    const bridge = new AcpBridge()
+    const events: RunnerStreamEvent[] = []
+    try {
+      await bridge.runTurn(req, join(root, "workspace"), new AbortController().signal, event => events.push(event))
+    } finally {
+      await bridge.close()
+    }
+    assert.deepEqual(events.at(-1), { type: "complete", text: "ok", usage: undefined })
+    return events.find(event => event.type === "native_session")?.nativeSessionId
+  }
+
+  async function turnStarts() {
+    return (await readFile(appServerLog, "utf8")).trim().split("\n").filter(Boolean)
+      .map(line => JSON.parse(line) as { method: string; params: Record<string, unknown> })
+      .filter(entry => entry.method === "turn/start")
+      .map(({ params }) => ({
+        approvalPolicy: params.approvalPolicy,
+        approvalsReviewer: params.approvalsReviewer,
+        sandboxPolicy: params.sandboxPolicy,
+      }))
+  }
+
+  it("starts fresh and resumed Codex turns with workspace-write network access and unchanged approvals", async () => {
+    // The Codex command sandbox may reach the network: OpenSandbox still constrains all egress,
+    // while the approval policy, the Guardian auto-review reviewer and the filesystem policy stay as shipped.
+    const expected = {
+      approvalPolicy: "on-request",
+      approvalsReviewer: "auto_review",
+      sandboxPolicy: {
+        type: "workspaceWrite", writableRoots: [], networkAccess: true,
+        excludeTmpdirEnvVar: false, excludeSlashTmp: false,
+      },
+    }
+    const nativeSessionId = await runCodexTurn(codexRequest("first"))
+    assert.ok(nativeSessionId)
+    assert.deepEqual(await turnStarts(), [expected])
+    // A resumed session on a fresh adapter process keeps the same effective policy.
+    await runCodexTurn(codexRequest("second", nativeSessionId))
+    assert.deepEqual(await turnStarts(), [expected, expected])
+    // The read-only mode stays network-denied in the shipped adapter.
+    const dist = await readFile(join(adapterDir, "dist", "index.js"), "utf8")
+    assert.match(dist, /type: "readOnly",\n {6}networkAccess: false/)
+    // The sandbox image installs the adapter version this regression test drives.
+    const dockerfile = await readFile(new URL("../../../Dockerfile", import.meta.url), "utf8")
+    const manifest = JSON.parse(await readFile(join(adapterDir, "package.json"), "utf8")) as { version: string }
+    assert.ok(dockerfile.includes(`@agentclientprotocol/codex-acp@${manifest.version}`),
+      `Dockerfile must install the codex-acp version the regression test drives (${manifest.version})`)
   })
 })
