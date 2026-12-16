@@ -640,6 +640,7 @@ describe("organization GitHub App access", () => {
     const crashed = new Error("Worker lost before runner admission")
     const calls: string[] = []
     t.mock.method(globalThis, "fetch", async (input: string, init: RequestInit) => {
+      if (new URL(input).pathname === "/model/info") return json({ data: [] })
       calls.push(init.method ?? "GET")
       assert.equal(new Headers(init.headers).get(RUNNER_TURN_SCOPE_HEADER), scope)
       if (init.method !== "POST") {
