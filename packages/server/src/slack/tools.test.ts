@@ -760,6 +760,54 @@ test("an owner can select a new thread in the current channel and redirect it wi
   assert.deepEqual(sends.map(m => [m.channel, m.thread_ts]), [["C1", undefined], ["C5", undefined]])
 })
 
+for (const outcome of ["injected", "uncertain", "pending"] as const) {
+  test(`a live correction blocks new posts until the runner settles it (${outcome})`, async t => {
+    const { start, call, controls, sends, sessions, store } = await fixture(t)
+    controls.question = "Post in <#C1>."
+    const { sessionId, runId } = await start()
+    const source = (await store.turnStart(sessionId, runId))!.source as Record<string, string>
+    const post = (id: number, channel: string) => call(id, "send_message", { channel, text: "Result" })
+    const during: boolean[] = []
+    t.mock.method(globalThis, "fetch", async () => {
+      for (const channel of ["C1", "C5"]) during.push(Boolean((await post(1, channel)).isError))
+      return Response.json({ outcome })
+    })
+    const text = "Use <#C5> instead."
+    assert.equal(await sessions.steerTurn({
+      ...actor, sessionId, operationKey: "redirect", prompt: text, message: { source, text },
+    }), outcome)
+    assert.deepEqual(during, [true, true])
+    assert.equal(sends.length, 0)
+    for (const channel of ["C1", "C5"]) {
+      const allowed = outcome === "injected" ? channel === "C5" : outcome === "pending" && channel === "C1"
+      assert.equal(Boolean((await post(2, channel)).isError), !allowed)
+    }
+    assert.deepEqual(sends.map(s => s.channel), outcome === "uncertain" ? [] : [outcome === "injected" ? "C5" : "C1"])
+  })
+}
+
+test("a failed authority check before sending leaves the same request safe to retry", async t => {
+  const { start, call, controls, sends, store } = await fixture(t)
+  controls.question = "Post in <#C5>."
+  const { runId } = await start()
+  const latest = store.latestUserMessage.bind(store)
+  let failed = false
+  t.mock.method(store, "latestUserMessage", async (...args: Parameters<typeof latest>) => {
+    if (!failed && (await store.listGatewayGrants(`slack:turn:${runId}:delivery:`)).length) {
+      failed = true
+      throw new Error("database unavailable")
+    }
+    return latest(...args)
+  })
+  const post = () => call(1, "send_message", { channel: "C5", text: "Ready." })
+  assert.ok((await post()).isError)
+  assert.equal(failed, true)
+  assert.deepEqual(sends, [])
+  assert.equal((await post()).isError, undefined)
+  assert.equal((await post()).isError, undefined)
+  assert.equal(sends.length, 1)
+})
+
 test("new conversations require owner and app membership in local channels", async t => {
   const { start, call, controls, sends } = await fixture(t)
   controls.question = "Post in <#C2> <#C3> <#C5> <#G1>."

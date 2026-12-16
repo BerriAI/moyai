@@ -4,6 +4,7 @@ import type { Session } from "@moyai/shared"
 import { z } from "zod"
 import type { Store } from "../db/store.js"
 import type { WorkspaceTools } from "../runtime/lifecycle.js"
+import { steeringPending } from "../runtime/steering.js"
 import { SecretBox, WorkspaceAccessRevoked, WorkspaceError } from "../workspace/messages.js"
 import { workspaceReply } from "../workspace/reply.js"
 import { checkMembership } from "./thread.js"
@@ -224,7 +225,11 @@ export class SlackToolAccess {
   // prompt may also contain other people's messages and attachment metadata.
   async requireDestination(channel: string) {
     if (!this.nativeReply) return
-    const latest = await this.store.latestUserMessage(this.grant.sessionId, this.runId)
+    const { sessionId, runId } = this.grant
+    if (await steeringPending(this.store, this.box, sessionId, runId)) {
+      throw new WorkspaceError("A correction is pending. Confirm the destination before posting.", 403)
+    }
+    const latest = await this.store.latestUserMessage(sessionId, runId)
     const author = sourceSchema.safeParse(latest?.source)
     if (!latest?.text || !author.success || author.data.senderId !== this.binding.senderId
       || author.data.linkId !== this.binding.linkId || author.data.channel !== this.origin?.channel
@@ -262,12 +267,13 @@ export class SlackToolAccess {
 
   // Commit the attempt before crossing the network. If Slack accepts a post
   // but the worker loses the response, a replay must not post a second copy.
-  async once(requestId: string | number, payload: object, send: () => Promise<Receipt>): Promise<Receipt> {
+  async once(
+    requestId: string | number, payload: object, send: () => Promise<Receipt>, checkTarget?: () => Promise<void>,
+  ): Promise<Receipt> {
     const key = `slack:turn:${this.runId}:delivery:${digestOf(requestId)}`
-    return deliverOnce(this.store, this.box, key, payload, async () => {
-      // A teammate can join while another worker holds the delivery lock.
+    return deliverOnce(this.store, this.box, key, payload, send, async () => {
       await this.validate()
-      return send()
+      await checkTarget?.()
     })
   }
 }

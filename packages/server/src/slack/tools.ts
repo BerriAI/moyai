@@ -34,13 +34,12 @@ function slackServer(access: SlackToolAccess) {
   const send: ToolCallback<typeof message> = ({ text, ...target }, extra) => result(async () => {
     const { bot, channel, threadTs } = await access.postTarget(target)
     return access.once(extra.requestId, { channel, threadTs, text }, async () => {
-      await access.requireDestination(channel)
       const sent = await bot.chat.postMessage({
         channel, ...(threadTs && { thread_ts: threadTs }), text: formatSlackReply(text), unfurl_links: false, unfurl_media: false,
       })
       if (!sent.ok || !sent.ts) throw new WorkspaceError("Slack did not confirm delivery.")
       return { channel, ts: sent.ts }
-    })
+    }, () => access.requireDestination(channel))
   })
   if (access.nativeReply) {
     const channel = z.string().regex(/^[CG][A-Z0-9]+$/).describe("Channel ID tagged by the session owner")
