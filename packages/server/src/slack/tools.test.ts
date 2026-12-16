@@ -737,6 +737,61 @@ for (const scenario of ["live", "restarted"] as const) {
   })
 }
 
+for (const failure of ["append", "release"] as const) {
+  test(`a restarted Slack notifier records exactly one refusal after a failed ${failure}`, async t => {
+    const { start, complete, workspace, controls, store, sessions, notices, sends } = await fixture(t)
+    controls.member = false
+    controls.stream = [{ type: "complete", text: "Result" }]
+    const { runId, sessionId } = await start()
+    await workspace.close()
+    await complete()
+
+    const replica = () => new SlackWorkspace(store, config, sessions, undefined, undefined, undefined, undefined,
+      async () => { assert.fail("Unexpected public delivery") },
+      async () => { assert.fail("Unexpected private notice") })
+    const first = replica()
+    t.after(() => first.close())
+    const appendEvent = store.appendEvent.bind(store)
+    const updateGatewayGrant = store.updateGatewayGrant.bind(store)
+    const watchKey = `slack:turn:${runId}:watch`
+    let appended = false
+    let failed = false
+    t.mock.method(store, "appendEvent", async (...args: Parameters<MemoryStore["appendEvent"]>) => {
+      if (args[3].code !== "reply_refused") return appendEvent(...args)
+      if (failure === "append" && !failed) {
+        failed = true
+        throw new Error("Refusal write failed")
+      }
+      const event = await appendEvent(...args)
+      appended = true
+      return event
+    })
+    t.mock.method(store, "updateGatewayGrant", async (...args: Parameters<MemoryStore["updateGatewayGrant"]>) => {
+      if (failure === "release" && args[0] === watchKey && appended && !failed) {
+        failed = true
+        throw new Error("Worker lost after committing refusal")
+      }
+      await updateGatewayGrant(...args)
+    })
+    t.mock.method(console, "warn", () => {})
+    const refusals = async () => (await store.listEvents(sessionId))
+      .filter(event => event.runId === runId && event.kind === "status" && event.payload.code === "reply_refused")
+    await first.recover()
+    assert.equal(failed, true)
+    assert.equal((await refusals()).length, failure === "append" ? 0 : 1)
+    await first.close()
+
+    const later = Date.now() + 61_000
+    t.mock.method(Date, "now", () => later)
+    const restarted = replica()
+    t.after(() => restarted.close())
+    await restarted.recover()
+    assert.deepEqual((await refusals()).map(event => event.payload.reason), ["channel_access"])
+    assert.deepEqual(notices, [])
+    assert.deepEqual(sends, [])
+  })
+}
+
 test("a reply after the requester relinks is withheld with its reason recorded", async t => {
   const { start, complete, workspace, controls, store, link, notices, sends } = await fixture(t)
   controls.stream = [{ type: "complete", text: "Result" }]
