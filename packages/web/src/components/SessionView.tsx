@@ -179,7 +179,7 @@ export function SessionView({
   const currentRefusal = reconcileQueueRefusal(refusal, activeRunId, flags)
   if (currentRefusal !== refusal) setRefusal(currentRefusal)
   const shownRefusal = currentRefusal && submissionRefusalVisible(currentRefusal, activeRunId, flags) ? currentRefusal.message : ""
-  const hint = submissionError || shownRefusal ? null : queueRefusalHint(prompt, activeRunId, flags)
+  const hint = submissionError || shownRefusal ? null : queueRefusalHint(prompt, flags)
   const composer = <>
     {(submissionError || shownRefusal) && <ErrorNotice>{submissionError || shownRefusal}</ErrorNotice>}
     {hint && <p className="composer-hint" role="status">{hint}</p>}

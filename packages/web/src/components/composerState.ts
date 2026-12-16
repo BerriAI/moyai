@@ -62,10 +62,10 @@ export function submissionRefusal(text: string, flags: ComposerFlags, background
 export const submissionRefusalStands = ({ running, queuesFollowUps }: ComposerFlags) =>
   running && queuesFollowUps === false
 
-/** A refusal surfaced by submissionRefusal, pinned once the blocking run is known. */
+/** A refusal surfaced by submissionRefusal. */
 export interface QueueRefusal {
   message: string
-  /** The active or queued run the refusal described, or null while its id is pending. */
+  /** The active or queued run the refusal described, if known when refused. */
   runId: string | null
 }
 
@@ -75,7 +75,7 @@ export function reconcileQueueRefusal(
   flags: ComposerFlags,
 ): QueueRefusal | null {
   if (!refusal || !submissionRefusalStands(flags)) return null
-  if (!refusal.runId) return activeRunId ? { ...refusal, runId: activeRunId } : refusal
+  if (!refusal.runId) return activeRunId ? null : refusal
   return refusal.runId === activeRunId ? refusal : null
 }
 
@@ -120,17 +120,11 @@ export function submissionRefusalVisible(
 }
 
 /**
- * A live status hint for the window where a turn is reported running on a
- * server that cannot queue, but the run's identity has not arrived yet, so a
- * refusal cannot be pinned to a run. Derived entirely from current state —
- * nothing is stored, so nothing can outlive the turn: it vanishes the moment a
- * run id arrives (the pinned refusal takes over), the draft empties, an
- * in-flight action's spinner explains the hold, or the turn stops blocking
- * submissions. It keeps Enter from being refused silently in that window and
- * is a status, not an action or submission error.
+ * A live status hint while a running turn prevents follow-up submissions.
+ * Derived from current state rather than a previous submission.
  */
-export function queueRefusalHint(text: string, activeRunId: string | null | undefined, flags: ComposerFlags): string | null {
-  if (activeRunId || !text.trim() || composerBlocked(flags) || !submissionRefusalStands(flags)) return null
+export function queueRefusalHint(text: string, flags: ComposerFlags): string | null {
+  if (!text.trim() || composerBlocked(flags) || !submissionRefusalStands(flags)) return null
   return queueRefusalMessage
 }
 
