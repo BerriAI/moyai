@@ -12,7 +12,7 @@ import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { RunnerStreamEventSchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, DEFAULT_HARNESSES, RunnerTurnRequestSchema, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER, type RunnerStreamEvent } from "@moyai/shared"
 import { AcpBridge, normalizePlanEntries, normalizeToolActivity, ToolActivityOutput } from "./acp-bridge.js"
-import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
+import { MOYAI_DOCS_URL, MOYAI_PRODUCT_PROMPT, moyaiDeploymentBlurb } from "./product-prompt.js"
 import { GitHubCredentialLease } from "./github-credentials.js"
 import { createRunnerApp } from "./index.js"
 import { withRedactedSecrets } from "./telemetry.js"
@@ -151,8 +151,9 @@ createInterface({ input: process.stdin }).on("line", async line => {
     send({ id, error: { code: -32601, message: "Method not found" } })
   } else if (method === "session/prompt") {
     let text = params.prompt[0].text
-    if (text === "list attached Slack file tools" || text === "list attached Slack and delegation tools") {
-      const withDelegation = text === "list attached Slack and delegation tools"
+    const userPrompt = text.split("\\n\\n").at(-1)
+    if (userPrompt === "list attached Slack file tools" || userPrompt === "list attached Slack and delegation tools") {
+      const withDelegation = userPrompt === "list attached Slack and delegation tools"
       if (!slackFiles) process.exit(1)
       const response = await fetch(slackFiles, {
         method: "POST",
@@ -771,10 +772,10 @@ describe("ACP process reuse", () => {
       github ? "download_file,send_file,open_pull_request" : "download_file,send_file")
     const active = (await messages()).slice(start)
     const attached = active.filter(line => line.method === "_moyai/attach_prepared_mcp")
-    assert.equal(attached.length, github ? 2 : 1)
+    assert.equal(attached.length, refuse ? 1 : 2)
     assert.deepEqual(attached[0]?.mcpNames, ["slack", "slack_files"])
-    if (github) {
-      assert.deepEqual(attached[1]?.mcpNames, ["slack", "slack_files", "moyai"])
+    if (!refuse) {
+      assert.deepEqual(attached[1]?.mcpNames, ["slack", "slack_files", "wait", ...(github ? ["moyai"] : [])])
       assert.equal(attached[1]?.pid, attached[0]?.pid)
     }
     const promptPid = active.find(line => line.method === "session/prompt")?.pid
@@ -2541,6 +2542,40 @@ describe("ACP process reuse", () => {
     const active = (await messages()).slice(before + idle.length)
     assert.ok(active.some(line => line.method === "session/prompt" && line.pid === prepared.pid))
     assert.ok(!active.some(line => line.method === "session/new" || line.method === "initialize"))
+  })
+
+  it("describes Moyai capabilities and Slack slash commands in MOYAI_PRODUCT_PROMPT", () => {
+    for (const token of [
+      "isolated coding sandboxes",
+      "Claude Code",
+      "Codex",
+      "Hermes",
+      "GitHub",
+      "MCP",
+      "Skills Hub",
+      "Computer use",
+      "automations",
+      "/model",
+      "/agent",
+      "/harness",
+      "/allow",
+      "/revoke",
+      "/help",
+      "/commands",
+      MOYAI_DOCS_URL,
+    ]) {
+      assert.ok(MOYAI_PRODUCT_PROMPT.includes(token), `MOYAI_PRODUCT_PROMPT missing ${token}`)
+    }
+  })
+
+  it("includes the deployment web UI URL in the setup blurb only when MOYAI_PUBLIC_URL is a usable http(s) URL", () => {
+    assert.equal(
+      moyaiDeploymentBlurb("https://moyai.example.com/"),
+      `This deployment's Moyai web UI is at https://moyai.example.com. Moyai setup and admin docs: ${MOYAI_DOCS_URL}`,
+    )
+    assert.equal(moyaiDeploymentBlurb(""), `Moyai setup and admin docs: ${MOYAI_DOCS_URL}`)
+    assert.equal(moyaiDeploymentBlurb("  "), `Moyai setup and admin docs: ${MOYAI_DOCS_URL}`)
+    assert.equal(moyaiDeploymentBlurb("ftp://nope"), `Moyai setup and admin docs: ${MOYAI_DOCS_URL}`)
   })
 
   it("surfaces actionable gateway error and logs bounded redacted stderr on opaque Internal error", async (t) => {
