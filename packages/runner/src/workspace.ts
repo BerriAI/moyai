@@ -14,7 +14,6 @@ const execFileAsync = promisify(execFile)
  */
 export const SECRET_EXCLUDE_PATTERNS = [
   ".env",
-  ".env.*",
   "*.pem",
   "*.key",
   "*.p12",
@@ -28,7 +27,7 @@ export const SECRET_EXCLUDE_PATTERNS = [
 ]
 
 const ambiguousNames = ["*credentials*", "*secret*"]
-const gitPaths = ambiguousNames.flatMap(name => [`:(glob)**/${name}`, `:(glob)**/${name}/**`])
+const gitPaths = [":(glob)**/.env.example", ...ambiguousNames.flatMap(name => [`:(glob)**/${name}`, `:(glob)**/${name}/**`])]
 const pathOutput = { maxBuffer: 16 * 1024 * 1024, encoding: "buffer" } as const
 
 function* nullPaths(output: Buffer) {
@@ -102,7 +101,9 @@ async function trackedWorkspacePaths(workspaceDir: string): Promise<Buffer> {
       throw error
     }
     for (const file of files) {
-      if (file.split("/").some(part => !part || part === "." || part === ".." || part === ".git")) continue
+      const parts = file.split("/")
+      if (parts.some((part, i) => part.startsWith(".env.") && (part !== ".env.example" || i !== parts.length - 1))) continue
+      if (parts.some(part => !part || part === "." || part === ".." || part === ".git")) continue
       const path = join(cwd, file)
       const bytes = Buffer.from(path, "latin1")
       try {
@@ -141,7 +142,7 @@ export async function createWorkspaceBundle(
       workspaceDir,
       // GNU tar applies exclusions to subsequent inputs; hard exclusions apply to both.
       "--no-recursion", "--null", "-T", manifest, "--recursion",
-      ...ambiguousNames.flatMap(pattern => ["--exclude", pattern]),
+      ...[".env.*", ...ambiguousNames].flatMap(pattern => ["--exclude", pattern]),
       ...new Set(targets),
     ])
     return await readFile(outPath)
