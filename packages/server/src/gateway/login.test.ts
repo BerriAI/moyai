@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { createHash, createPublicKey, verify } from "node:crypto"
+import { createCipheriv, createHash, createPublicKey, hkdfSync, randomBytes, verify } from "node:crypto"
 import { describe, it } from "node:test"
 import { zipSync, strToU8 } from "fflate"
 import type { RunnerTurnRequest } from "@moyai/shared"
@@ -206,6 +206,47 @@ describe("delegated LiteLLM sign-in", () => {
     t.mock.method(globalThis, "fetch", async () => { throw new Error("gateway unavailable") })
     assert.equal(await sessions.hasActiveGrant(id, revision), true)
     assert.equal(await sessions.hasActiveGrant(id, "stale"), false)
+  })
+
+  it("keeps existing grants when the API route moves behind a private URL for the same issuer", async (t) => {
+    const store = new MemoryStore()
+    const login = new GatewayLogin(config, store)
+    t.mock.method(globalThis, "fetch", async () => Response.json(token))
+    const { url, flow } = await login.begin()
+    const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
+    const { id } = await login.identify(cookie)
+    const { revision } = await login.account(id)
+    const purpose = `grant:${id}`
+    await store.updateGatewayGrant(id, async (sealed) => {
+      const grant = login.open(purpose, sealed)
+      const key = Buffer.from(hkdfSync("sha256", config.sessionSecret, "moyai-gateway-v2", JSON.stringify([issuer, issuer, callback]), 32))
+      const iv = randomBytes(12)
+      const cipher = createCipheriv("aes-256-gcm", key, iv)
+      cipher.setAAD(Buffer.from(purpose))
+      const ciphertext = Buffer.concat([cipher.update(JSON.stringify(grant)), cipher.final()])
+      return Buffer.concat([iv, cipher.getAuthTag(), ciphertext]).toString("base64url")
+    })
+    const root = "https://private-gateway.example.test"
+    const moved = new GatewayLogin({
+      ...config,
+      litellmApiBase: root + "/v1",
+      gatewayLoginRegistration: JSON.stringify({
+        issuer, gateway: root, callback, authorize: issuer + "/authorize", client_id: "test-client",
+      }),
+    }, store)
+    assert.equal(await moved.hasActiveGrant(id, revision), true)
+    assert.deepEqual(await moved.account(id, revision), await login.account(id, revision))
+    await assert.rejects(moved.identify(cookie), SignInRequired)
+    await login.logout(cookie)
+    assert.equal(await moved.hasActiveGrant(id, revision), false)
+
+    const next = await moved.begin()
+    const nextCookie = await moved.finish(next.flow, new URL(next.url).searchParams.get("state"), "code")
+    const newRevision = (await moved.account(id)).revision
+    assert.equal(await login.hasActiveGrant(id, newRevision), true)
+    assert.equal(await login.hasActiveGrant(id, revision), false)
+    await moved.logout(nextCookie)
+    assert.equal(await login.hasActiveGrant(id, newRevision), false)
   })
 
   it("asks people to sign in again when a saved grant predates per-person directory keys", async (t) => {

@@ -725,7 +725,7 @@ export class SlackWorkspace {
     const url = new URL(`${this.publicUrl}/`)
     url.hash = `slack_profile_link=${payload}.${this.profileLinkSignature(payload)}`
     await this.deliverEphemeral(botToken, target,
-      `[Link your Slack profile to Moyai](<${url}>). Sign in if prompted, confirm the link, then mention me again. This link expires shortly.`)
+      `[Link your Slack profile to Moyai](<${url}>). If you already linked your profile, reconnect it here. Sign in if prompted, confirm the link, then mention me again. This link expires shortly.`)
   }
 
   async confirmProfileLink(token: string, user?: Pick<AuthUser, "id" | "teamId">, allowTools = false): Promise<SlackProfileLinkPreview> {

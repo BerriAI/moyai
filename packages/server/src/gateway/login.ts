@@ -94,6 +94,8 @@ export class GatewayLogin implements DelegatedGatewayLogin {
   private readonly callback: string
   private readonly issuer: string
   private readonly key: Buffer
+  private readonly grantKey: Buffer
+  private readonly issuerRouteKey: Buffer
   private readonly configured?: Registration
   private cached?: { registration: Registration; until: number }
 
@@ -114,12 +116,15 @@ export class GatewayLogin implements DelegatedGatewayLogin {
       this.configured = registration
     }
     this.issuer = issuer
-    this.key = Buffer.from(hkdfSync("sha256", config.sessionSecret, "moyai-gateway-v2", JSON.stringify([this.root, this.issuer, this.callback]), 32))
+    const legacyKey = (root: string) => Buffer.from(hkdfSync("sha256", config.sessionSecret, "moyai-gateway-v2", JSON.stringify([root, issuer, this.callback]), 32))
+    this.key = legacyKey(this.root)
+    this.issuerRouteKey = this.root === issuer ? this.key : legacyKey(issuer)
+    this.grantKey = Buffer.from(hkdfSync("sha256", config.sessionSecret, "moyai-gateway-grant-v1", JSON.stringify([issuer, this.callback]), 32))
   }
 
   seal(purpose: string, value: object): string {
     const iv = randomBytes(12)
-    const cipher = createCipheriv("aes-256-gcm", this.key, iv)
+    const cipher = createCipheriv("aes-256-gcm", purpose.startsWith("grant:") ? this.grantKey : this.key, iv)
     cipher.setAAD(Buffer.from(purpose))
     const ciphertext = Buffer.concat([cipher.update(JSON.stringify(value)), cipher.final()])
     return Buffer.concat([iv, cipher.getAuthTag(), ciphertext]).toString("base64url")
@@ -127,15 +132,19 @@ export class GatewayLogin implements DelegatedGatewayLogin {
 
   open<T>(purpose: string, sealed?: string | null): T | null {
     if (!sealed) return null
-    try {
-      const data = Buffer.from(sealed, "base64url")
-      const decipher = createDecipheriv("aes-256-gcm", this.key, data.subarray(0, 12))
-      decipher.setAAD(Buffer.from(purpose))
-      decipher.setAuthTag(data.subarray(12, 28))
-      return JSON.parse(Buffer.concat([decipher.update(data.subarray(28)), decipher.final()]).toString()) as T
-    } catch {
-      return null
+    const data = Buffer.from(sealed, "base64url")
+    const keys = purpose.startsWith("grant:") ? new Set([this.grantKey, this.key, this.issuerRouteKey]) : [this.key]
+    for (const key of keys) {
+      try {
+        const decipher = createDecipheriv("aes-256-gcm", key, data.subarray(0, 12))
+        decipher.setAAD(Buffer.from(purpose))
+        decipher.setAuthTag(data.subarray(12, 28))
+        return JSON.parse(Buffer.concat([decipher.update(data.subarray(28)), decipher.final()]).toString()) as T
+      } catch {
+        continue
+      }
     }
+    return null
   }
 
   // Use the browser-facing issuer, which can differ from the API address.

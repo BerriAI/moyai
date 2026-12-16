@@ -656,6 +656,7 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
       assert.ok(body && !Object.hasOwn(body, "thread_ts"))
     }
     const text = String(body?.text)
+    assert.match(text, /If you already linked your profile, reconnect it here/)
     assert.match(text, /confirm the link, then mention me again/)
     assert.match(text, /^<[^|<>]+\|Link your Slack profile to Moyai>\./)
     const url = new URL(text.match(/^<([^|]+)\|/)![1])
