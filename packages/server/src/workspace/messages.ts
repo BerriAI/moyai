@@ -171,6 +171,13 @@ interface SenderLink {
   profileLink?: { nonce: string; expiresAt: number }
 }
 
+// Carry over the steering choice only for the same Slack sender and Moyai
+// account. New link IDs still invalidate per-thread grants and queued input.
+function steeringPreference(previous: SenderLink, account: LinkedAccount) {
+  return previous.account?.userId === account.userId && previous.account.teamId === account.teamId
+    ? previous.allowOrganization : undefined
+}
+
 interface FollowUpQueue {
   waiters: Record<string, { timestamp: string; expiresAt: number }>
   admitting?: string
@@ -211,16 +218,19 @@ export class WorkspaceMessages {
     const [sender] = code.split(".")
     const key = `${this.channel.id}:sender:${installation}:${sender}`
     const account = await this.resolveAccount(user)
+    let allowOrganization: boolean | undefined
     await this.store.updateGatewayGrant(key, async raw => {
       const pending = this.box.open<SenderLink>(key, raw)
       if (pending?.code !== code || !pending.expires || pending.expires <= Date.now()) {
         throw new WorkspaceError("Invalid or expired code. Send link to the bot in a new DM.")
       }
+      allowOrganization = steeringPreference(pending, account)
       return this.box.seal(key, {
         account, linkId: randomUUID(), allowTools: Boolean(this.login && allowTools),
-        allowChannelTools: Boolean(this.login && allowChannelTools),
+        allowChannelTools: Boolean(this.login && allowChannelTools), allowOrganization,
       })
     })
+    return { allowOrganization: allowOrganization !== false }
   }
 
   private sender(key: string, raw: string | null) {
@@ -404,10 +414,12 @@ export class WorkspaceMessages {
   ) {
     const key = `${this.channel.id}:sender:${installation}:${sender}`
     const check = (raw: string | null) => {
-      const pending = this.box.open<SenderLink>(key, raw)?.profileLink
-      if (!pending || pending.nonce !== nonce || pending.expiresAt <= Date.now()) {
+      const previous = this.box.open<SenderLink>(key, raw)
+      const pending = previous?.profileLink
+      if (!previous || !pending || pending.nonce !== nonce || pending.expiresAt <= Date.now()) {
         throw invalidProfileLink()
       }
+      return previous
     }
     if (!user) {
       check(await this.store.getGatewayGrant(key))
@@ -415,9 +427,12 @@ export class WorkspaceMessages {
     }
     const account = await this.resolveAccount(user)
     await this.store.updateGatewayGrant(key, async raw => {
-      check(raw)
+      const previous = check(raw)
       const enabled = Boolean(this.login && allowTools)
-      return this.box.seal(key, { account, linkId: randomUUID(), allowTools: enabled, allowChannelTools: enabled })
+      return this.box.seal(key, {
+        account, linkId: randomUUID(), allowTools: enabled, allowChannelTools: enabled,
+        allowOrganization: steeringPreference(previous, account),
+      })
     })
   }
 

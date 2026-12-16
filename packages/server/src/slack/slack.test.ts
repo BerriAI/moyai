@@ -761,6 +761,18 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
     assert.equal(starts.length, 2)
     assert.equal(starts[1].loginRevision, revision)
 
+    const preferences = await app.inject({ method: "PATCH", url: "/api/integrations/slack/preferences",
+      payload: { allowOrganization: false } })
+    assert.equal(preferences.statusCode, 200)
+    const { installation } = (await workspace.current())!
+    const code = await workspace.messages.handle(installation, {
+      message: { id: "relink", text: "link", metadata: {} }, sender: { id: "U2" },
+      conversation: { id: "D1" }, signal: new AbortController().signal,
+    }, true)
+    const relink = await app.inject({ method: "POST", url: "/api/integrations/slack/link",
+      payload: { code: code!.split("`")[1], allowTools: false } })
+    assert.deepEqual(relink.json(), { ok: true, allowOrganization: false })
+
     const next = await offer("U3")
     await offer("U4", "1700.200", "1700.200")
     const now = Date.now()
@@ -2244,6 +2256,37 @@ test("only the owner can grant steering, and a grant never transfers the session
   assert.equal(directions.length, 2)
   assert.equal(await workspace.steering.authorized(installation, "T1", (await store.getSession(initial.sessionId))!, next.message!.source), false)
   assert.equal(starts.length, 2)
+})
+
+for (const method of ["DM code", "profile link"]) test(`Only me survives reconnecting the same owner by ${method}`, async t => {
+  const { workspace, installation, send, reply, starts, signIn, store, teammate } = await sharedThread(t)
+  const { messages } = workspace
+  await messages.setPreferences(installation, user, { allowOrganization: false })
+  const original = await messages.profile(installation, "U2")
+  assert.ok(original)
+  // An old sign-in was lost. A new revision for the same account can reclaim the link.
+  await store.updateGatewayGrant(user.id, async () => null)
+  await signIn("replacement")
+  if (method === "DM code") {
+    const code = (await send(slackEvent("link")))!.split("`")[1]
+    await messages.link(installation, code, user, false)
+  } else {
+    const pending = await messages.issueProfileLink(installation, "U2", Date.now() + 60_000)
+    assert.ok(pending)
+    await messages.confirmProfileLink(installation, "U2", pending.nonce, user)
+  }
+  const restored = await messages.profile(installation, "U2")
+  assert.ok(restored)
+  assert.notEqual(restored.linkId, original.linkId)
+  assert.equal(restored.allowTools, false)
+  assert.equal(restored.allowOrganization, false)
+  assert.match((await send(reply("1701.101", "continue")))!, /can’t steer/)
+  assert.equal(starts.length, 1)
+
+  // A different account must get the new-link default.
+  const code = (await send(slackEvent("link")))!.split("`")[1]
+  await messages.link(installation, code, teammate, false)
+  assert.equal((await messages.profile(installation, "U2"))?.allowOrganization, true)
 })
 
 test("a linked teammate steers a shared thread by default until the owner opts out", async t => {
