@@ -49,6 +49,17 @@ export function submissionRefusal(text: string, flags: ComposerFlags, background
 }
 
 /**
+ * Whether a refusal surfaced by submissionRefusal still applies. The refusal
+ * reports a standing condition — a turn running (or queued) on a server that
+ * explicitly cannot queue follow-ups — not a failed action, so it must expire
+ * the moment that condition lapses: the turn ended, or the server no longer
+ * reports it cannot queue. Errors from failed submissions or actions report
+ * past events and must not expire this way.
+ */
+export const submissionRefusalStands = ({ running, queuesFollowUps }: ComposerFlags) =>
+  running && queuesFollowUps === false
+
+/**
  * Unless the server reported it cannot queue, Send stays available while a turn
  * runs and Stop appears alongside it. When it cannot, Stop takes Send's place
  * until the turn finishes.

@@ -15,7 +15,7 @@ import { useComputer } from "./useComputer"
 import "./session.css"
 import "../home.css"
 import type { ModelItem, StreamState } from "../v2-api"
-import { acceptsSubmission, composerBlocked, composerControls, submissionRefusal } from "./composerState"
+import { acceptsSubmission, composerBlocked, composerControls, submissionRefusal, submissionRefusalStands } from "./composerState"
 import { draftAwaitingModels } from "../modelSelection"
 import { HomeBots, useDelegateTask } from "./BotsPanel"
 import type { MessageDraft } from "./Mention"
@@ -92,6 +92,8 @@ export function SessionView({
   const prompt = draft.text
   const [submitting, setSubmitting] = React.useState(false)
   const [submissionError, setSubmissionError] = React.useState("")
+  /** The queue refusal from submissionRefusal, kept apart from submissionError because only it expires with its cause. */
+  const [refusal, setRefusal] = React.useState("")
   const editor = React.useRef<PromptEditor>(null)
   const promptRef = React.useRef<HTMLTextAreaElement>(null)
   const activeStatus = session?.status === "running" || session?.status === "allocating" || session?.status === "waiting_approval"
@@ -108,10 +110,16 @@ export function SessionView({
     if (busy) return
     setBusy(true)
     setSubmissionError("")
+    setRefusal("")
     try { await action() }
     catch (err) { setSubmissionError(errorMessage(err)) }
     finally { setBusy(false) }
   }
+
+  const refusalStands = submissionRefusalStands(flags)
+  React.useEffect(() => {
+    if (!refusalStands) setRefusal("")
+  }, [refusalStands])
 
   React.useEffect(() => {
     document.title = session ? `${session.title} · Moyai` : "New session · Moyai"
@@ -130,12 +138,16 @@ export function SessionView({
     const trimmed = prompt.trim()
     if (awaitingModels) return
     if (!acceptsSubmission(prompt, flags, background)) {
-      const refusal = submissionRefusal(prompt, flags, background)
-      if (refusal) setSubmissionError(refusal)
+      const reason = submissionRefusal(prompt, flags, background)
+      if (reason) {
+        setSubmissionError("")
+        setRefusal(reason)
+      }
       return
     }
     setSubmitting(true)
     setSubmissionError("")
+    setRefusal("")
     try {
       if (background && session?.isBotChat && session.botId) {
         await delegate(session.botId, trimmed, session.id)
@@ -171,7 +183,7 @@ export function SessionView({
   )
 
   const composer = <>
-    {submissionError && <ErrorNotice>{submissionError}</ErrorNotice>}
+    {(submissionError || refusal) && <ErrorNotice>{submissionError || refusal}</ErrorNotice>}
     <form className="composer" onSubmit={submit}>
       {input}
       <div className="composer-actions">
