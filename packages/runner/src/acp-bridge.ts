@@ -518,12 +518,22 @@ type CacheOutcome = "miss" | "hit" | "prewarmed" | "config_changed" | "credentia
 type PrewarmRejection = "absent" | "not_ready" | "dead" | "relay_ineligible" | "resume_ineligible"
   | "workspace_mismatch" | "harness_mismatch" | "mcp_timeout_mismatch" | "spawn_env_mismatch"
 
+// The default MCP_TOOL_TIMEOUT injected for computer/image turns. Prewarm always runs without
+// computer=true (idle sandbox has no grants yet), so a prepared adapter never carries this
+// value. Allowing adoption when the turn would only add this default avoids a cold start for
+// the common computer-use case; an explicit non-default value still triggers mcp_timeout_mismatch.
+const CLAUDE_COMPUTER_DEFAULT_TOOL_TIMEOUT = "900000"
+
 function prewarmEnvironmentMismatch(prepared: NodeJS.ProcessEnv, expected: NodeJS.ProcessEnv): PrewarmRejection | undefined {
   if (isDeepStrictEqual(prepared, expected)) return
   const { MCP_TOOL_TIMEOUT: preparedTimeout, ...preparedEnv } = prepared
   const { MCP_TOOL_TIMEOUT: expectedTimeout, ...expectedEnv } = expected
-  return preparedTimeout !== expectedTimeout && isDeepStrictEqual(preparedEnv, expectedEnv)
-    ? "mcp_timeout_mismatch" : "spawn_env_mismatch"
+  if (!isDeepStrictEqual(preparedEnv, expectedEnv)) return "spawn_env_mismatch"
+  if (preparedTimeout === expectedTimeout) return
+  // Prepared adapters have no MCP_TOOL_TIMEOUT (idle sandbox has no grants). Allow adoption
+  // when the turn only wants the automatic computer-use default; the relay enforces the limit.
+  if (preparedTimeout === undefined && expectedTimeout === CLAUDE_COMPUTER_DEFAULT_TOOL_TIMEOUT) return
+  return "mcp_timeout_mismatch"
 }
 
 const PREWARM_MODELS = new Map([
@@ -682,6 +692,7 @@ export class AcpBridge {
   private readonly relay = new AcpRelay()
   private readonly maxProcesses: number
   private readonly idleMs: number
+  private readonly preparedIdleMs: number
   private readonly setupTimeoutMs: number
   private readonly promptTimeoutMs: number
   private readonly maxPromptDurationMs: number
@@ -691,6 +702,7 @@ export class AcpBridge {
   constructor(options: {
     maxProcesses?: number
     idleMs?: number
+    preparedIdleMs?: number
     setupTimeoutMs?: number
     promptTimeoutMs?: number
     maxPromptDurationMs?: number
@@ -698,6 +710,7 @@ export class AcpBridge {
   } = {}) {
     this.maxProcesses = positiveInteger(options.maxProcesses ?? process.env.MOYAI_ACP_MAX_PROCESSES, PREWARM_MODELS.size)
     this.idleMs = positiveInteger(options.idleMs ?? process.env.MOYAI_ACP_IDLE_MS, 5 * 60_000)
+    this.preparedIdleMs = positiveInteger(options.preparedIdleMs ?? process.env.MOYAI_ACP_PREPARED_IDLE_MS, (900 - 60) * 1000)
     this.setupTimeoutMs = positiveInteger(options.setupTimeoutMs ?? process.env.MOYAI_ACP_SETUP_TIMEOUT_MS, 20_000)
     this.promptTimeoutMs = positiveInteger(options.promptTimeoutMs ?? process.env.MOYAI_ACP_PROMPT_TIMEOUT_MS, DEFAULT_PROMPT_TIMEOUT_MS)
     const defaultMaxDuration = Math.max(DEFAULT_MAX_PROMPT_DURATION_MS, this.promptTimeoutMs)
@@ -830,7 +843,7 @@ export class AcpBridge {
       setup.throwIfAborted()
       entry.connection.signal.throwIfAborted()
       entry.busy = false
-      entry.idleTimer = setTimeout(dispose, this.idleMs).unref()
+      entry.idleTimer = setTimeout(dispose, this.preparedIdleMs).unref()
       return true
     } catch {
       await expire()
