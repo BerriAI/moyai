@@ -7,7 +7,7 @@ import { dirname, join, resolve, sep } from "node:path"
 import type { HarnessFlavor, RunnerStreamEvent, RunnerTurnRequest } from "@moyai/shared"
 import { MOYAI_CLI_SCRIPT } from "./moyai-cli.js"
 
-const SETUP_TRAP = `trap 'code=$?; echo "line $((LINENO-1)) failed with code $code: $BASH_COMMAND" >&2' ERR`
+const SETUP_RUNNER = `script=$(cat); exec </dev/null; trap 'code=$?; echo "line $LINENO failed with code $code: $BASH_COMMAND" >&2' ERR; source <(printf '%s\\n' "$script")`
 
 const BASE_INSTRUCTIONS = `# Moyai Sandbox Session
 
@@ -74,13 +74,13 @@ async function runFailFastScript(
       reject(signal.reason)
       return
     }
-    const child = spawn("bash", ["-Eeo", "pipefail", "-s"], {
+    const child = spawn("bash", ["-Eeo", "pipefail", "-c", SETUP_RUNNER], {
       cwd,
       env,
       stdio: ["pipe", "pipe", "pipe"],
     })
     child.stdin.on("error", () => {})
-    child.stdin.end(`${SETUP_TRAP}\n${scriptContent}\n`, "utf8")
+    child.stdin.end(scriptContent, "utf8")
     let output = ""
     const append = (chunk: Buffer) => {
       output = (output + chunk.toString("utf8")).slice(-16_000)

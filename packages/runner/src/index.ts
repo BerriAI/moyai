@@ -390,6 +390,12 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       if (preparedMcp) await dropPreparedMcp(preparedMcp)
       await jobs.stopAll()
       lastJobEnv = {}
+      const tmpEntries = await readdir(tmpdir()).catch(() => [])
+      await Promise.all(
+        tmpEntries
+          .filter((entry) => entry.startsWith("moyai-control-token-"))
+          .map((entry) => rm(join(tmpdir(), entry), { force: true })),
+      )
       await bridge.clear()
       await computer?.reset()
       turn = undefined
