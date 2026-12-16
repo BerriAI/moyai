@@ -2329,6 +2329,67 @@ test("bare /agent and /model render controls that apply directly", async t => {
   assert.equal(starts.length, 1)
 })
 
+test("a model click waits for an in-flight agent click and updates the linked session", async t => {
+  const { store, starts, turns, workspace, root } = await sharedThread(t)
+  const source = (await store.getSession(starts[0].sessionId))!
+  let entered!: () => void
+  let release!: () => void
+  const switching = new Promise<void>(resolve => { entered = resolve })
+  const resume = new Promise<void>(resolve => { release = resolve })
+  turns.switchHarness = async params => {
+    entered()
+    await resume
+    return store.createSession({
+      ...source, id: `sess-${randomUUID()}`, harnessId: params.harnessId, linkedFromSessionId: source.id,
+    })
+  }
+  const click = (action: object) => ({
+    type: "block_actions", team: { id: "T1" }, user: { id: "U2" }, channel: { id: "C1" }, actions: [action],
+  })
+  const agent = workspace.handleInteraction(click({
+    action_ts: "1701.001", block_id: `moyai_pick:${root}`, action_id: "pick_agent_1", value: "codex",
+  }))
+  await switching
+  const model = workspace.handleInteraction(click({
+    action_ts: "1701.002", block_id: `moyai_pick_model:${root}`, action_id: "pick_model",
+    selected_option: { value: "test/new-model" },
+  }))
+  try {
+    await Promise.race([model, new Promise(resolve => setImmediate(resolve))])
+  } finally {
+    release()
+  }
+  await Promise.all([agent, model])
+  const linked = (await store.listSessions()).find(session => session.linkedFromSessionId === source.id)
+  assert.equal(linked?.modelId, "test/new-model")
+  assert.equal((await store.getSession(source.id))?.modelId, source.modelId)
+})
+
+test("a failed signed click remains pending and is recovered without Slack redelivery", async t => {
+  const { store, starts, workspace, root } = await sharedThread(t)
+  const source = (await store.getSession(starts[0].sessionId))!
+  const update = store.updateSession.bind(store)
+  let failed = false
+  t.mock.method(store, "updateSession", async (...args: Parameters<typeof store.updateSession>) => {
+    if (!failed) {
+      failed = true
+      throw new Error("temporary storage failure")
+    }
+    return update(...args)
+  })
+  const click = {
+    type: "block_actions", team: { id: "T1" }, user: { id: "U2" }, channel: { id: "C1" },
+    actions: [{
+      action_ts: "1701.001", block_id: `moyai_pick_model:${root}`, action_id: "pick_model",
+      selected_option: { value: "test/recovered-model" },
+    }],
+  }
+  await assert.rejects(workspace.handleInteraction(click), /temporary storage failure/)
+  assert.equal((await store.getSession(source.id))?.modelId, source.modelId)
+  await workspace.recover()
+  assert.equal((await store.getSession(source.id))?.modelId, "test/recovered-model")
+})
+
 test("a one-tap profile button applies the saved agent and model for the owner only", async t => {
   const { send, reply, store, starts, turns, workspace, responses, root } = await sharedThread(t)
   const app = Fastify()
