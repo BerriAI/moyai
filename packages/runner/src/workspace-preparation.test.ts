@@ -6,7 +6,7 @@ import { join } from "node:path"
 import { it } from "node:test"
 import {
   DEFAULT_HARNESSES, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER,
-  workspacePreparationPayload, type RunnerStreamEvent,
+  WORKSPACE_PREPARATION_TTL_MS, workspacePreparationPayload, type RunnerStreamEvent,
 } from "@moyai/shared"
 import { AcpBridge } from "./acp-bridge.js"
 import { createRunnerApp } from "./index.js"
@@ -38,9 +38,8 @@ it("runs signed preparation before the agent and versions the result in the boun
   const scope = activity.turnAdmissionScope as string
   const sessionId = "bound-session"
   const commands = ["test -f .moyai/repositories.json", "printf a >> prepared", "printf 'first log\n'", 'printf "%s" "$HOME" > setup-home']
-  const submit = (version: string[], tamper = false, env?: Record<string, string>) => {
+  const submit = (version: string[], tamper = false, env?: Record<string, string>, expiresAt = Date.now() + 10_000) => {
     const turn = { sessionId, runId: randomUUID(), writerEpoch: 1 }
-    const expiresAt = Date.now() + 10_000
     const signature = sign(null, workspacePreparationPayload(turn, scope, version, expiresAt), privateKey).toString("base64url")
     return app.inject({
       method: "POST", url: "/turns",
@@ -55,9 +54,12 @@ it("runs signed preparation before the agent and versions the result in the boun
     })
   }
   assert.equal((await submit(commands, true)).statusCode, 401)
+  assert.equal((await submit(commands, false, undefined, Date.now() - 1)).statusCode, 401)
+  assert.equal((await submit(commands, false, undefined, Date.now() + WORKSPACE_PREPARATION_TTL_MS + 10_000)).statusCode, 401)
   assert.equal((await app.inject("/activity")).json().sessionId, null)
   const events = (body: string): RunnerStreamEvent[] => body.trim().split("\n").map(line => JSON.parse(line))
-  assert.deepEqual(events((await submit(commands)).body), [
+  const slightlyAhead = Date.now() + WORKSPACE_PREPARATION_TTL_MS + 4_000
+  assert.deepEqual(events((await submit(commands, false, undefined, slightlyAhead)).body), [
     { type: "status", message: "Running workspace preparation." },
     { type: "status", message: "Workspace preparation completed.\nfirst log" },
     { type: "complete", text: "a" },

@@ -66,6 +66,7 @@ export interface RunnerOptions {
 }
 
 const SECRET_ENV_KEY_RE = /(?:TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL|AUTH)/i
+const WORKSPACE_PREPARATION_CLOCK_SKEW_MS = 5_000
 
 function isEnvironmentSecret(key: string, value: string | undefined): value is string {
   return SECRET_ENV_KEY_RE.test(key) && typeof value === "string"
@@ -425,7 +426,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     if (preparation) {
       const now = Date.now()
       if (!publicKey || !scoped || typeof scope !== "string" ||
-          preparation.expiresAt <= now || preparation.expiresAt > now + WORKSPACE_PREPARATION_TTL_MS ||
+          preparation.expiresAt <= now || preparation.expiresAt > now + WORKSPACE_PREPARATION_TTL_MS + WORKSPACE_PREPARATION_CLOCK_SKEW_MS ||
           !verify(null, workspacePreparationPayload(parsed, scope, preparation.commands, preparation.expiresAt),
             publicKey, Buffer.from(preparation.signature, "base64url"))) {
         return reply.code(401).send({ error: "Invalid workspace preparation authorization" })
