@@ -18,7 +18,7 @@ import {
 } from "@moyai/shared"
 import { computerToolName } from "./computer/events.js"
 import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
-import { BACKGROUND_WAIT_INSTRUCTIONS } from "./background-wait.js"
+import { BACKGROUND_WAIT_INSTRUCTIONS, MAX_WAIT_SECONDS } from "./background-wait.js"
 import { AcpRelay, type AcpRelaySession } from "./acp-relay.js"
 import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, withGitHubCredentials, withoutGitHubCredentials } from "./github-credentials.js"
 import { getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
@@ -436,9 +436,9 @@ function spawnEnvironment(
     OPENAI_BASE_URL: gateway, ANTHROPIC_BASE_URL: anthropicBase,
     OPENAI_API_KEY: gatewayKey, CODEX_API_KEY: gatewayKey, ANTHROPIC_API_KEY: anthropicKey,
     OPENAI_MODEL: model, ANTHROPIC_MODEL: model, MOYAI_MODEL_ID: model,
-    // A user sign-in can outlive Claude Code's default one-minute tool timeout.
-    ...(computer && harness.id === "claude-code" && !overrides.MCP_TOOL_TIMEOUT && !process.env.MCP_TOOL_TIMEOUT
-      ? { MCP_TOOL_TIMEOUT: "900000" } : {}),
+    // Prewarmed Claude processes can serve a background wait on their first turn.
+    ...(harness.id === "claude-code" && !overrides.MCP_TOOL_TIMEOUT && !process.env.MCP_TOOL_TIMEOUT
+      ? { MCP_TOOL_TIMEOUT: String(computer ? 900_000 : (MAX_WAIT_SECONDS + 60) * 1000) } : {}),
   }
 }
 

@@ -622,7 +622,7 @@ describe("ACP process reuse", () => {
     const active = (await messages()).slice(idle.length)
     assert.deepEqual(active.map(line => line.method), ["initialize", "session/new", "session/set_model", "session/prompt"])
     assert.notEqual(active[0].pid, prepared.pid)
-    assert.ok(active.every(line => line.mcpToolTimeout === undefined))
+    assert.ok(active.every(line => line.mcpToolTimeout === "660000"))
     const acp = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.acp")
     assert.equal(acp?.attributes["moyai.acp.prewarm.rejection"], "mcp_timeout_mismatch")
     await waitForExit(prepared.pid)
@@ -699,8 +699,8 @@ describe("ACP process reuse", () => {
     assert.equal(initializes, 0)
     assert.deepEqual(active.map(line => line.method),
       ["moyai/health", "session/set_config_option", "session/prompt"])
-    assert.ok(active.every(line => line.pid === prepared.pid && line.mcpToolTimeout === undefined))
-    assert.equal(prepared.mcpToolTimeout, undefined)
+    assert.ok(active.every(line => line.pid === prepared.pid && line.mcpToolTimeout === "660000"))
+    assert.equal(prepared.mcpToolTimeout, "660000")
     assert.equal(active[1].model, req.modelId)
   })
 

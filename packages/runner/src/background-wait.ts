@@ -10,20 +10,20 @@ export const BACKGROUND_WAIT_INSTRUCTIONS =
   "Never monitor a background shell command with fixed sleeps or repeated polling commands. " +
   "Use the shell's background mode with fresh workspace paths for the log and atomic exit-status file, for example: " +
   "(cmd) > task.log 2>&1; printf '%s' $? > task.status.tmp && mv task.status.tmp task.status. " +
-  "then call wait_for_task with the status file, and optionally the log file with a literal pattern, " +
+  "Then call wait_for_task with the absolute status and log paths under that shell's working directory, " +
   "to pause until the command exits, the pattern appears, or the bounded timeout lapses."
 
 const POLL_MS = 250
 const STATUS_BYTES = 256
 const SCAN_BYTES = 256 * 1024
 const TAIL_BYTES = 4096
-const MAX_WAIT_SECONDS = 600
+export const MAX_WAIT_SECONDS = 600
 
 const WaitInput = {
   status_file: z.string().min(1).optional()
-    .describe("Workspace-relative path of the exit-status file the command wrapper moves into place when it exits."),
+    .describe("Absolute path inside the workspace or workspace-root-relative path of the atomic exit-status file."),
   log_file: z.string().min(1).optional()
-    .describe("Workspace-relative path of the command's log file, used for the pattern and the reported tail."),
+    .describe("Absolute path inside the workspace or workspace-root-relative path of the log for the pattern and tail."),
   pattern: z.string().min(1).max(512).optional()
     .describe("Literal text (not a regular expression) that ends the wait when found in the most recent 256 KiB of the log."),
   timeout_seconds: z.number().int().min(1).max(MAX_WAIT_SECONDS).default(120)
@@ -62,7 +62,8 @@ function waitMcp(workspace: string, signal: AbortSignal) {
   server.registerTool("wait_for_task", {
     description: "Wait for a background shell command instead of fixed sleeps. Watches a workspace log and the " +
       "atomic exit-status file its wrapper writes, for example: (cmd) > task.log 2>&1; " +
-      "printf '%s' $? > task.status.tmp && mv task.status.tmp task.status. Returns when the status file appears, " +
+      "printf '%s' $? > task.status.tmp && mv task.status.tmp task.status. Pass absolute paths under the shell's " +
+      "working directory. Returns when the status file appears, " +
       "a literal pattern shows up in the log, or the bounded timeout lapses. Regular, non-hidden workspace files only.",
     inputSchema: WaitInput,
   }, async ({ status_file, log_file, pattern, timeout_seconds }, extra) => {
@@ -92,7 +93,7 @@ function waitMcp(workspace: string, signal: AbortSignal) {
         }
         const remaining = deadline - Date.now()
         if (remaining <= 0) return await finish({ outcome: "timeout" })
-        await delay(Math.min(POLL_MS, remaining), { signal: active })
+        await delay(Math.min(POLL_MS, remaining), undefined, { signal: active })
       }
     } catch {
       if (active.aborted) return failure("The wait ended with the turn. The background task may still be running.")

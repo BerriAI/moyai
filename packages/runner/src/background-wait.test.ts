@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { it } from "node:test"
@@ -49,6 +49,12 @@ it("waits for a wrapped background command to exit or log a pattern, bounded and
   assert.equal(exited.outcome, "exited")
   assert.equal(exited.exitCode, 3)
   assert.match(String(exited.logTail), /broken pipe/)
+
+  const checkout = join(workspace, "repository")
+  await mkdir(checkout)
+  await writeFile(join(checkout, "task.status"), "0")
+  const fromCheckout = payload(await call({ status_file: join(checkout, "task.status") }))
+  assert.equal(fromCheckout.exitCode, 0)
 
   const exitTimer = setTimeout(() => { void writeFile(join(workspace, "pending.status"), "0") }, 300)
   t.after(() => clearTimeout(exitTimer))
