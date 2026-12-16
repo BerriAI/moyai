@@ -205,7 +205,7 @@ for (const selected of ["A", "B"]) {
     let activeId: string | null = null
     const opening = openCreatedSession(() => response, () => activeId, () => {
       assert.fail("the creation response must not replace an already-open session")
-    })
+    }, { current: 0 })
     activeId = selected
     const opened = h.open(activeId, cache)
     await settle()
@@ -221,6 +221,47 @@ for (const selected of ["A", "B"]) {
     }
   })
 }
+
+test("after returning to the composer, only the newest pending creation opens", async () => {
+  const generation = { current: 0 }
+  let activeId: string | null = null
+  const opened: string[] = []
+  const submit = (id: string) => {
+    let resolve!: (response: { session: { id: string }; event: SessionEvent }) => void
+    const response = new Promise<{ session: { id: string }; event: SessionEvent }>(done => { resolve = done })
+    const pending = openCreatedSession(() => response, () => activeId, ({ session }) => {
+      activeId = session.id
+      opened.push(session.id)
+    }, generation)
+    return async () => {
+      resolve({ session: { id }, event: message(id, 1) })
+      await pending
+    }
+  }
+
+  const finishOld = submit("old")
+  activeId = "existing"
+  generation.current++
+  activeId = null
+  generation.current++
+  const finishNew = submit("new")
+  await finishOld()
+  await finishNew()
+  assert.deepEqual(opened, ["new"])
+})
+
+test("returning to the composer does not revive an abandoned creation", async () => {
+  const generation = { current: 0 }
+  let activeId: string | null = null
+  const pending = openCreatedSession(async () => ({ session: { id: "abandoned" } }), () => activeId, () => {
+    assert.fail("the abandoned creation must not open")
+  }, generation)
+  activeId = "existing"
+  generation.current++
+  activeId = null
+  generation.current++
+  await pending
+})
 
 test("reopening A after B resumes from A's last sequence without reloading its transcript", async () => {
   const server = { A: [message("A", 1)], B: [message("B", 1)] }
