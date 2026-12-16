@@ -167,6 +167,21 @@ describe("delegated LiteLLM sign-in", () => {
     assert.deepEqual([me.role, me.teamId], ["admin", "finance"])
   })
 
+  it("resolves password accounts for background work alongside LiteLLM sign-ins", async () => {
+    const store = new MemoryStore()
+    const sessions = delegated(new GatewayLogin(config, store), store)
+    await store.createUser({
+      id: "user-pat", email: "pat@example.test", name: "Pat", role: "member", teamId: "team-a", passwordHash: "hash",
+      disabled: false, sessionEpoch: 0, grantIds: [], createdAt: new Date().toISOString(), lastSignInAt: null,
+    })
+    const { revision, user } = await sessions.account("user-pat")
+    assert.equal(user.teamId, "team-a")
+    assert.deepEqual([await sessions.hasActiveGrant("user-pat", revision), await sessions.hasActiveGrant("user-pat", "stale")], [true, false])
+    await store.updateUser("user-pat", { disabled: true })
+    assert.equal(await sessions.hasActiveGrant("user-pat", revision), false)
+    assert.equal(await sessions.hasActiveGrant("user-unknown"), false)
+  })
+
   it("asks people to sign in again when a saved grant predates per-person directory keys", async (t) => {
     const server = await createServer({ config })
     t.after(() => server.close())

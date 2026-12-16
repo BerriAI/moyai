@@ -68,11 +68,10 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const accounts = usesDirectory(config) ? new Accounts(config, store, sso) : undefined
   let sessionLogin: SessionLogin | undefined
   let gatewayLogin: DelegatedGatewayLogin | undefined
-  let litellmLogin: GatewayLogin | undefined
+  let slackLogin: AccountLogin | undefined
   if (config.authMode === "litellm") {
     const login = new GatewayLogin(config, store)
-    litellmLogin = login
-    sessionLogin = gatewayLogin = new AccountLogin(config, store, {
+    sessionLogin = gatewayLogin = slackLogin = new AccountLogin(config, store, {
       startPath: login.startPath, callbackPath: login.callbackPath, current: async () => login,
     })
   } else if (sso) {
@@ -139,7 +138,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerIntegrationRoutes(app, config, store, scheduler, gateway)
   const slack = config.databaseUrl
     ? new SlackWorkspace(
-      store, config, orchestrator, litellmLogin,
+      store, config, orchestrator, slackLogin,
       undefined, undefined, undefined, undefined, undefined, undefined,
       accounts && (id => accounts.isActive(id)),
     )

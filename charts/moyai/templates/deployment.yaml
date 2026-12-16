@@ -117,7 +117,7 @@ spec:
             - name: DATABASE_URL
               value: {{ .Values.database.url | quote }}
             {{- end }}
-            {{- if and (ne .Values.auth.mode "litellm") .Values.gateway.existingSecret }}
+            {{- if .Values.gateway.existingSecret }}
             - name: LITELLM_API_KEY
               valueFrom:
                 secretKeyRef:

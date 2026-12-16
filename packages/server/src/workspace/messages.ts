@@ -5,6 +5,9 @@ import type { AuthUser } from "../auth/auth.js"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { SignInRequired, type GatewayLogin } from "../gateway/login.js"
+
+/** Resolves the Moyai account behind a linked sender, whether it signs in with a password or through LiteLLM. */
+export type SenderLogin = Pick<GatewayLogin, "account" | "hasActiveGrant">
 import { SessionBusy, type SessionOrchestrator } from "../runtime/lifecycle.js"
 
 export class WorkspaceError extends Error {
@@ -123,7 +126,7 @@ export class WorkspaceMessages {
     private readonly store: Store,
     config: Pick<AppConfig, "sessionSecret" | "publicUrl" | "defaultModel">,
     private readonly sessions: WorkspaceSessions,
-    private readonly login?: GatewayLogin,
+    private readonly login?: SenderLogin,
     private readonly isActive?: (directoryId: string) => Promise<boolean>,
   ) {
     this.sessionSecret = config.sessionSecret

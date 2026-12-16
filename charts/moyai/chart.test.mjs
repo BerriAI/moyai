@@ -64,5 +64,12 @@ describe("Moyai Helm chart gateway env wiring", () => {
     assert.match(proxyWithGatewayAndSecret, /name: LITELLM_API_BASE\n\s+value: "https:\/\/gateway\.example\.test"/)
     assert.match(proxyWithGatewayAndSecret, /name: LITELLM_API_KEY\b/)
     assert.doesNotMatch(proxyWithGatewayAndSecret, /name: LITELLM_API_URL\b/)
+
+    const litellmWithSecret = renderDeployment([
+      "auth.mode=litellm",
+      `gateway.apiBase=${gatewayUrl}`,
+      "gateway.existingSecret=litellm-gateway-secret",
+    ])
+    assert.match(litellmWithSecret, /name: LITELLM_API_KEY\b/)
   })
 })
