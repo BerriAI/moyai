@@ -61,6 +61,8 @@ function App({ account, onAccountChange, initialDraft }: {
   }>(() => ({ id: parseSessionId(window.location.pathname) }))
   const activeSessionIdRef = React.useRef(activeSessionId)
   activeSessionIdRef.current = activeSessionId
+  const pendingSkillRef = React.useRef(pendingSkill)
+  pendingSkillRef.current = pendingSkill
   const navigateSession = React.useCallback((
     id: string | null,
     options?: { replace?: boolean; pendingSkill?: SkillRef },
@@ -78,7 +80,7 @@ function App({ account, onAccountChange, initialDraft }: {
   const newSession = React.useRef<{ session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] } | null>(null)
   const addSkill = (skill: SkillRef) => {
     const selected = activeSession?.id === activeSessionId ? activeSession : sessions.find(s => s.id === activeSessionId)
-    const targetId = selected ? (selected.botId ? null : selected.id) : activeSessionId
+    const targetId = selected ? (selected.botId ? null : selected.id) : (sessionLoadError ? null : activeSessionId)
     navigateSession(targetId, { pendingSkill: skill })
     setActiveTab("sessions")
   }
@@ -109,6 +111,7 @@ function App({ account, onAccountChange, initialDraft }: {
   const transcriptCache = React.useMemo(() => new SessionTranscriptCache(), [accountId])
   const [sessionError, setSessionError] = React.useState("")
   const [sessionLoadError, setSessionLoadError] = React.useState("")
+  const [sessionLoadAttempt, setSessionLoadAttempt] = React.useState(0)
   const [modelError, setModelError] = React.useState("")
   const modelFor = (harness: string) => modelForHarness(models, harness)
   const setSelectedHarness = (harness: string) => {
@@ -304,7 +307,7 @@ function App({ account, onAccountChange, initialDraft }: {
       onError: (error) => {
         if (error instanceof ApiError && (error.status === 403 || error.status === 404 || error.status === 410)) {
           setSessionError(error.message)
-          navigateSession(null, { replace: true })
+          navigateSession(null, { replace: true, pendingSkill: pendingSkillRef.current })
         } else {
           setSessionLoadError(error.message)
         }
@@ -318,7 +321,7 @@ function App({ account, onAccountChange, initialDraft }: {
       reconnectStreamRef.current = null
       transcript.close()
     }
-  }, [activeSessionId, dismissApproval, navigateSession, refreshSessions, transcriptCache])
+  }, [activeSessionId, sessionLoadAttempt, dismissApproval, navigateSession, refreshSessions, transcriptCache])
 
   const handleSubmitPrompt = async (prompt: string, mentions?: Mention[]) => {
     if (account && !activeSession?.isBotChat && !selectedModel) throw new Error(modelError || "Waiting for your LiteLLM models.")
@@ -381,7 +384,7 @@ function App({ account, onAccountChange, initialDraft }: {
         {sessionError && <div className="action-toast" role="alert">{sessionError}<button onClick={() => setSessionError("")}>Dismiss</button></div>}
         {/* Opening settings or connecting a tool must not discard the draft or its undo history. */}
         {activeTab === "sessions" && activeSessionId && sessionLoadError && (
-          <div className="loading-session" role="alert">{sessionLoadError} <button onClick={() => location.reload()}>Retry</button></div>
+          <div className="loading-session" role="alert">{sessionLoadError} <button onClick={() => setSessionLoadAttempt(n => n + 1)}>Retry</button></div>
         )}
         {activeTab === "sessions" && activeSessionId && !sessionLoadError && activeSession?.id !== activeSessionId && (
           <div className="loading-session" role="status">Opening session…</div>
