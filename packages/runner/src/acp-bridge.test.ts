@@ -382,6 +382,34 @@ describe("ACP process reuse", () => {
     assert.equal(events.find(event => event.type === "complete")?.text, "Result")
   })
 
+  it("cancels a stalled gateway response body when the turn is interrupted", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const req = { ...request(), harness: { ...claude, command: "moyai-test-missing-adapter" } }
+    const controller = new AbortController()
+    const reason = new Error("Turn interrupted")
+    let response!: ReadableStreamDefaultController<Uint8Array>
+    let canceled: unknown
+    const body = new ReadableStream<Uint8Array>({
+      start(stream) {
+        response = stream
+        stream.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"Partial"}}]}\n\n'))
+      },
+      cancel(value) { canceled = value },
+    })
+    t.mock.method(globalThis, "fetch", async () => new Response(body))
+    const events: RunnerStreamEvent[] = []
+    await assert.rejects(bridge.runTurn(req, root, controller.signal, event => {
+      events.push(event)
+      if (event.type === "delta") setImmediate(() => {
+        controller.abort(reason)
+        if (canceled === undefined) response.close()
+      })
+    }), error => error === reason)
+    assert.equal(canceled, reason)
+    assert.equal(events.some(event => event.type === "complete"), false)
+  })
+
   it("rejects adapter arguments outside the runner allowlist", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
