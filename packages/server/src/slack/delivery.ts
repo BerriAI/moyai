@@ -10,6 +10,12 @@ const unknownDelivery = () => new DeliveryError("Delivery is unconfirmed. Check 
 
 export const digestOf = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex")
 
+export function definitelyRejected(error: unknown) {
+  return (error instanceof WorkspaceError && error.statusCode === 403) ||
+    error instanceof WebAPIRateLimitedError || (error instanceof WebAPIPlatformError
+      && !["internal_error", "fatal_error", "request_timeout", "service_unavailable", "timeout"].includes(error.data.error))
+}
+
 // Native messages and explicit MCP posts use separate IDs but share the
 // same rule for distinguishing a rejection from an uncertain delivery.
 export async function deliverOnce(
@@ -37,9 +43,7 @@ export async function deliverOnce(
   }
   const receipt = await send().catch(async error => {
     // A rejected request is safe to retry. Timeouts and server failures are ambiguous.
-    if ((error instanceof WorkspaceError && error.statusCode === 403) ||
-      error instanceof WebAPIRateLimitedError || (error instanceof WebAPIPlatformError
-      && !["internal_error", "fatal_error", "request_timeout", "service_unavailable", "timeout"].includes(error.data.error))) {
+    if (definitelyRejected(error)) {
       await store.updateGatewayGrant(key, async () => null)
       if (error instanceof WebAPIPlatformError && error.data.error !== "missing_scope") {
         throw new DeliveryError(error.data.error === "msg_too_long"
