@@ -1,6 +1,6 @@
 import React from "react"
 import { createRoot } from "react-dom/client"
-import { preferredHarness, type Approval, type HarnessEntry, type Session, type SessionEvent } from "@moyai/shared"
+import { preferredHarness, type Approval, type HarnessEntry, type Session, type SessionEvent, type Mention, type SkillRef } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
 import "./product-shell.css"
@@ -9,6 +9,7 @@ import { GatewaySignIn, type GatewayAccount } from "./components/GatewaySignIn"
 import { readSlackProfileLink, SlackProfileLink } from "./components/SlackProfileLink"
 import { Sidebar, type NavTab } from "./components/Sidebar"
 import { SidebarToggle } from "./brand"
+import { SkillsPanel } from "./components/Skills"
 import { SessionView } from "./components/SessionView"
 import {
   AutomationsPanel,
@@ -45,8 +46,17 @@ function App({ account }: { account?: GatewayAccount }) {
     window.history.replaceState(window.history.state, "", url)
   }, [])
   const [sessions, setSessions] = React.useState<Session[]>([])
-  const [activeSessionId, setActiveSessionId] = React.useState<string | null>(null)
+  // Navigating away also discards any skill waiting for this chat's editor.
+  const [{ id: activeSessionId, pendingSkill }, setChat] = React.useState<{
+    id: string | null
+    pendingSkill?: SkillRef
+  }>({ id: null })
   const [activeSession, setActiveSession] = React.useState<Session | null>(null)
+  const addSkill = (skill: SkillRef) => {
+    const selected = activeSession?.id === activeSessionId ? activeSession : sessions.find(s => s.id === activeSessionId)
+    setChat({ id: selected && !selected.botId ? selected.id : null, pendingSkill: skill })
+    setActiveTab("sessions")
+  }
   const [events, setEvents] = React.useState<SessionEvent[]>([])
   const [approvals, setApprovals] = React.useState<Approval[]>([])
   const [harnesses, setHarnesses] = React.useState<HarnessEntry[]>([])
@@ -79,12 +89,12 @@ function App({ account }: { account?: GatewayAccount }) {
   }, [activeTab])
 
   const selectTab = (tab: NavTab) => {
-    setActiveTab(tab)
     setMobileOpen(false)
+    setActiveTab(tab)
   }
 
   const selectSession = (id: string | null) => {
-    setActiveSessionId(id)
+    setChat({ id })
     setMobileOpen(false)
   }
 
@@ -182,7 +192,7 @@ function App({ account }: { account?: GatewayAccount }) {
     }).catch(error => {
       if (cancelled) return
       setSessionError(error.message)
-      setActiveSessionId(null)
+      setChat({ id: null })
       void refreshSessions()
     })
 
@@ -192,20 +202,20 @@ function App({ account }: { account?: GatewayAccount }) {
     }
   }, [activeSessionId, refreshSessions])
 
-  const handleSubmitPrompt = async (prompt: string) => {
+  const handleSubmitPrompt = async (prompt: string, mentions?: Mention[]) => {
     if (account && !selectedModel) throw new Error(modelError || "Waiting for your LiteLLM models.")
     if (!activeSessionId) {
       const res = await api.createSession({
-        prompt,
+        prompt, mentions,
         harnessId: selectedHarness,
         modelId: selectedModel,
         operationKey: `op-${crypto.randomUUID()}`,
       })
       await refreshSessions()
-      setActiveSessionId(res.session.id)
-      return
+      setChat({ id: res.session.id })
+    } else {
+      await api.sendMessage(activeSessionId, prompt, activeSession?.isBotChat ? undefined : selectedModel, mentions)
     }
-    await api.sendMessage(activeSessionId, prompt, activeSession?.isBotChat ? undefined : selectedModel)
   }
 
   return (
@@ -224,7 +234,7 @@ function App({ account }: { account?: GatewayAccount }) {
         onDeleteSession={async (id) => {
           try {
             await api.deleteSession(id)
-            if (activeSessionId === id) setActiveSessionId(null)
+            if (activeSessionId === id) setChat({ id: null })
             await refreshSessions()
           } catch (error) {
             setSessionError(error instanceof Error ? error.message : "Could not delete this session.")
@@ -237,7 +247,9 @@ function App({ account }: { account?: GatewayAccount }) {
         </div>
         {modelError && <div className="action-toast" role="alert">{modelError}<button onClick={() => location.reload()}>Retry</button></div>}
         {sessionError && <div className="action-toast" role="alert">{sessionError}<button onClick={() => setSessionError("")}>Dismiss</button></div>}
-        {activeTab === "sessions" && (activeSession?.id ?? null) === activeSessionId && (
+        {/* Keep the draft and undo history when browsing the skill library. */}
+        {(activeTab === "sessions" || activeTab === "skills") && (activeSession?.id ?? null) === activeSessionId &&
+        <React.Activity mode={activeTab === "sessions" ? "visible" : "hidden"}>
           <SessionView
             key={activeSessionId}
             session={activeSession}
@@ -248,8 +260,11 @@ function App({ account }: { account?: GatewayAccount }) {
             models={models}
             selectedHarness={selectedHarness}
             selectedModel={selectedModel}
-            onSelectSession={(id) => { setActiveSessionId(id); void refreshSessions() }}
+            onSelectSession={(id) => { setChat({ id }); void refreshSessions() }}
             onViewBots={() => setActiveTab("bots")}
+            pendingSkill={pendingSkill}
+            onSkillInserted={() => setChat({ id: activeSessionId })}
+            onViewSkills={account?.skillsEnabled && !activeSession?.botId ? () => selectTab("skills") : undefined}
             onManageRepositories={() => setActiveTab("integrations")}
             onChangeHarness={setSelectedHarness}
             onChangeModel={setSelectedModel}
@@ -273,7 +288,7 @@ function App({ account }: { account?: GatewayAccount }) {
               if (!activeSessionId) return
               const res = await api.switchHarness(activeSessionId, harnessId, modelFor(harnessId))
               await refreshSessions()
-              setActiveSessionId(res.session.id)
+              setChat({ id: res.session.id })
             }}
             onDecideApproval={async (approvalId, approved) => {
               await api.decideApproval(approvalId, approved)
@@ -283,12 +298,13 @@ function App({ account }: { account?: GatewayAccount }) {
               }
             }}
           />
-        )}
+        </React.Activity>}
+        {activeTab === "skills" && account?.skillsEnabled && <SkillsPanel onUse={addSkill} hubUrl={account.skillsHubUrl} />}
         {activeTab === "bots" && (
           <BotsPanel
             onOpenSession={(id) => {
               setActiveTab("sessions")
-              setActiveSessionId(id)
+              setChat({ id })
               void refreshSessions()
             }}
           />
@@ -300,7 +316,7 @@ function App({ account }: { account?: GatewayAccount }) {
             onNavigateIntegrations={() => setActiveTab("integrations")}
             onOpenSession={(id) => {
               setActiveTab("sessions")
-              setActiveSessionId(id)
+              setChat({ id })
               void refreshSessions()
             }}
           />

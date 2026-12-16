@@ -1,6 +1,7 @@
 import { SpanKind } from "@opentelemetry/api"
-import type { AttributionHeaders, GatewayMcpServer } from "@moyai/shared"
+import type { AttributionHeaders, GatewayMcpServer, SkillRef } from "@moyai/shared"
 import { SignInRequired, type DelegatedGatewayLogin } from "./login.js"
+import { SkillsHub } from "./skills.js"
 import { stripTrailingSlashes } from "./url.js"
 import type { AppConfig } from "../config.js"
 import { injectTraceHeaders, withSpan } from "../telemetry.js"
@@ -12,22 +13,28 @@ export interface ModelEntry {
 }
 
 export class LiteLLMGateway {
+  readonly skills: SkillsHub
+
   constructor(private readonly config: AppConfig, readonly login?: DelegatedGatewayLogin) {
     if (config.authMode === "litellm" && !login) throw new SignInRequired()
+    this.skills = new SkillsHub(login)
   }
 
   get baseUrl(): string {
     return this.config.litellmApiBase
   }
 
-  async runnerAccess(userId: string, runId: string, traceparent: string, allowMcp = false, loginRevision?: string) {
-    if (!this.login) return { gatewayBaseUrl: this.baseUrl, gatewayApiKey: this.config.litellmApiKey }
-    const { revision, user } = await this.login.account(userId, loginRevision)
+  async runnerAccess(userId: string, runId: string, traceparent: string, allowMcp = false, loginRevision?: string, skills?: SkillRef[]) {
+    const login = this.login
+    if (!login && skills) throw new SignInRequired()
+    if (!login) return { gatewayBaseUrl: this.baseUrl, gatewayApiKey: this.config.litellmApiKey }
+    const { revision, user } = await login.account(userId, loginRevision)
     const access = { userId, revision, runId, traceparent, expires: Date.now() + 3600000 }
     return {
-      gatewayBaseUrl: `${this.login.publicUrl}/api/internal/gateway/v1`,
-      gatewayApiKey: this.login.seal("run", access),
-      gatewayMcpToken: allowMcp ? this.login.seal("run-mcp", access) : undefined,
+      gatewayBaseUrl: `${login.publicUrl}/api/internal/gateway/v1`,
+      gatewayApiKey: login.seal("run", access),
+      gatewayMcpToken: allowMcp ? login.seal("run-mcp", access) : undefined,
+      skills: skills && { selected: skills, token: login.seal("run-skills", access) },
       teamId: user.teamId,
     }
   }

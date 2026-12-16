@@ -44,6 +44,7 @@ interface Grant {
 export interface LoginRef { userId: string; revision: string }
 
 export interface SessionLogin {
+  readonly skillsHubUrl?: string
   readonly publicUrl: string
   readonly sessionCookie: string
   readonly startPath: string
@@ -133,6 +134,9 @@ export class GatewayLogin implements DelegatedGatewayLogin {
       return null
     }
   }
+
+  // Use the browser-facing issuer, which can differ from the API address.
+  get skillsHubUrl() { return this.issuer + "/ui/skills" }
 
   private async registration(): Promise<Registration> {
     if (this.configured) return this.configured
@@ -278,7 +282,7 @@ export class GatewayLogin implements DelegatedGatewayLogin {
     const headers = new Headers(init.headers)
     const token = grant.accessToken
     headers.set("authorization", `${grant.bound ? "DPoP" : "Bearer"} ${token}`)
-    if (grant.bound) headers.set("dpop", dpopProof(grant.privateKey, init.method ?? "GET", this.issuer + path, token))
+    if (grant.bound) headers.set("dpop", dpopProof(grant.privateKey, init.method ?? "GET", this.issuer + path.split("?")[0], token))
     return fetch(this.root + path, { ...init, headers, redirect: "error" })
   }
 

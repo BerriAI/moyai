@@ -113,9 +113,9 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     return reply.status(status).send({ error: message })
   })
 
-  registerAuthRoutes(app, config, sessionLogin)
+  registerAuthRoutes(app, config, sessionLogin, Boolean(gatewayLogin))
   if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
-  registerSessionRoutes(app, config, store, orchestrator)
+  registerSessionRoutes(app, config, store, orchestrator, gateway.skills)
   registerComputerRoutes(app, config, store, orchestrator, sessionLogin)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config)
   registerBotRoutes(app, config, store, orchestrator)

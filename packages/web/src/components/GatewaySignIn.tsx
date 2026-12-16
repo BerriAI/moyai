@@ -8,6 +8,8 @@ export interface GatewayAccount {
   teamId: string | null
   role: "member" | "admin"
   gatewaySignIn?: boolean
+  skillsEnabled?: boolean
+  skillsHubUrl?: string
   canSignOut?: boolean
 }
 
@@ -61,9 +63,9 @@ export function GatewaySignIn({ children }: { children: (account?: GatewayAccoun
           return signIn()
         }
         if (!response.ok) throw new Error()
-        const { user } = await response.json()
+        const { user, skillsEnabled, skillsHubUrl } = await response.json()
         if (cancelled) return
-        setAccount({ ...user, gatewaySignIn: mode === "litellm", canSignOut: true })
+        setAccount({ ...user, skillsEnabled, skillsHubUrl, gatewaySignIn: mode === "litellm", canSignOut: true })
       } else {
         const response = await fetch("/api/me").catch(() => null)
         if (cancelled) return

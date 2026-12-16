@@ -3,6 +3,7 @@ import ReactMarkdown from "react-markdown"
 import remarkGfm from "remark-gfm"
 import {
   ArrowUpRight,
+  BookOpen,
   Check,
   ChevronDown,
   Clock3,
@@ -13,7 +14,7 @@ import {
   Square,
   X,
 } from "lucide-react"
-import type { Approval, HarnessEntry, Session, SessionEvent } from "@moyai/shared"
+import type { Approval, HarnessEntry, Mention, Session, SessionEvent, SkillRef } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { ComputerButton, ComputerPanel } from "./ComputerPanel"
 import { captureLinks } from "./computerMedia"
@@ -22,7 +23,10 @@ import { SpaceBackdrop } from "../space-backdrop"
 import "../home.css"
 import type { ModelItem } from "../v2-api"
 import { HomeBots, useDelegateTask } from "./BotsPanel"
+import { MessageText, type MessageDraft } from "./Mention"
 import { GitHubSessionAccess } from "./GitHubAccess"
+
+const PromptInput = React.lazy(() => import("./PromptInput"))
 
 function SessionSelect({ className = "", children, ...props }: React.ComponentProps<"select">) {
   return (
@@ -44,10 +48,13 @@ interface SessionViewProps {
   selectedModel: string
   onSelectSession: (id: string) => void
   onViewBots: () => void
+  pendingSkill?: SkillRef
+  onViewSkills?: () => void
+  onSkillInserted: () => void
   onManageRepositories: () => void
   onChangeHarness: (id: string) => void
   onChangeModel: (id: string) => void
-  onSubmitPrompt: (prompt: string) => Promise<void>
+  onSubmitPrompt: (prompt: string, mentions?: Mention[]) => Promise<void>
   onInterrupt: () => Promise<void>
   onCheckpoint: () => Promise<void>
   onSwitchHarness: (harnessId: string) => Promise<void>
@@ -65,6 +72,9 @@ export function SessionView({
   selectedModel,
   onSelectSession,
   onViewBots,
+  pendingSkill,
+  onViewSkills,
+  onSkillInserted,
   onManageRepositories,
   onChangeHarness,
   onChangeModel,
@@ -76,7 +86,8 @@ export function SessionView({
 }: SessionViewProps) {
   const harness = harnesses.find(h => h.id === session?.harnessId)
   const computer = useComputer(harness?.capabilities.supportsComputerUse && !session?.botId ? session : null)
-  const [prompt, setPrompt] = React.useState("")
+  const [draft, setDraft] = React.useState<MessageDraft>({ text: "", mentions: [] })
+  const prompt = draft.text
   const [submitting, setSubmitting] = React.useState(false)
   const [submissionError, setSubmissionError] = React.useState("")
   const endRef = React.useRef<HTMLDivElement>(null)
@@ -97,6 +108,11 @@ export function SessionView({
     input.style.height = `${Math.min(input.scrollHeight, 240)}px`
   }, [prompt, session?.id])
 
+  const skillButton = onViewSkills && (
+    <Button type="button" variant="ghost" size="sm" disabled={submitting} onClick={onViewSkills}>
+      <BookOpen size={14} /> Skills
+    </Button>
+  )
   const delegate = useDelegateTask()
   const submit = async (e?: React.FormEvent, background = false) => {
     e?.preventDefault()
@@ -108,15 +124,35 @@ export function SessionView({
       if (background && session?.isBotChat && session.botId) {
         await delegate(session.botId, trimmed, session.id)
       } else {
-        await onSubmitPrompt(trimmed)
+        const leading = prompt.length - prompt.trimStart().length
+        await onSubmitPrompt(trimmed, draft.mentions.map(item => ({ ...item, start: item.start - leading })))
       }
-      setPrompt((current) => current.trim() === trimmed ? "" : current)
+      setDraft(current => current.text === prompt ? { text: "", mentions: [] } : current)
     } catch (error) {
       setSubmissionError(error instanceof Error ? error.message : "Could not send your message. Please try again.")
     } finally {
       setSubmitting(false)
     }
   }
+
+  const label = session ? "Follow-up message" : "Message"
+  const placeholder = !session ? "Describe a change, paste an error, or ask a question…"
+    : session.isBotChat ? `Message ${session.title}…` : "Send a follow-up message…"
+  const input = onViewSkills ? (
+    <React.Suspense fallback={<textarea aria-label={label} placeholder={placeholder} disabled />}>
+      <PromptInput value={prompt} onChange={setDraft} onSend={() => void submit()}
+        pendingSkill={pendingSkill} onInserted={onSkillInserted} label={label} placeholder={placeholder} />
+    </React.Suspense>
+  ) : (
+    <textarea ref={promptRef} aria-label={label} value={prompt} placeholder={placeholder} rows={session ? 1 : 4}
+      onChange={e => setDraft({ text: e.target.value, mentions: [] })}
+      onKeyDown={e => {
+        if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+          e.preventDefault()
+          void submit()
+        }
+      }} />
+  )
 
   // Group streaming assistant_delta events between non-delta events
   const timeline = React.useMemo(() => {
@@ -177,24 +213,9 @@ export function SessionView({
           {submissionError && <p className="home-connection-error" role="alert">{submissionError}</p>}
           <form className="home-form" onSubmit={submit}>
             <div className="composer home-composer">
-              <div className="home-editor-input">
-                <textarea
-                  ref={promptRef}
-                  aria-label="Message"
-                  value={prompt}
-                  onChange={(e) => setPrompt(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && !e.shiftKey) {
-                      e.preventDefault()
-                      void submit()
-                    }
-                  }}
-                  placeholder="Describe a change, paste an error, or ask a question…"
-                  rows={4}
-                />
-              </div>
+              {input}
               <div className="composer-actions">
-                <div className="home-composer-tools"><GitHubSessionAccess onManage={onManageRepositories} /></div>
+                <div className="home-composer-tools"><GitHubSessionAccess onManage={onManageRepositories} />{skillButton}</div>
                 <div className="send-actions">
                   {harnesses.length > 0 && (
                     <SessionSelect
@@ -235,7 +256,7 @@ export function SessionView({
             </div>
             <div className="home-composer-hint">
               {submitting && <span role="status">Sending…</span>}
-              <span>Enter to send · Shift+Enter for new line</span>
+              <span>{onViewSkills ? "/ Skills · @ Connectors" : "Enter to send · Shift+Enter for new line"}</span>
             </div>
           </form>
 
@@ -309,7 +330,7 @@ export function SessionView({
                   <article key={item.id} className="message user">
                     <div className="message-author">You</div>
                     <div className="user-bubble">
-                      <div className="message-content">{item.text}</div>
+                      <div className="message-content"><MessageText text={item.text ?? ""} mentions={item.payload.mentions} /></div>
                     </div>
                   </article>
                 )
@@ -389,20 +410,7 @@ export function SessionView({
             {submissionError && <p className="home-connection-error" role="alert">{submissionError}</p>}
             <form onSubmit={submit} className="composer">
               <div className="composer-entry">
-                <textarea
-                  ref={promptRef}
-                  aria-label="Follow-up message"
-                  value={prompt}
-                  onChange={(e) => setPrompt(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && !e.shiftKey) {
-                      e.preventDefault()
-                      void submit()
-                    }
-                  }}
-                  placeholder={session.isBotChat ? `Message ${session.title}…` : "Send a follow-up message…"}
-                  rows={1}
-                />
+                {input}
                 <div className="send-actions">
                   {isRunning ? (
                     <Button type="button" variant="ghost" size="icon" aria-label="Stop task" title="Stop task" onClick={() => void onInterrupt()}>
@@ -416,6 +424,7 @@ export function SessionView({
                 </div>
               </div>
               <div className="composer-actions">
+                {skillButton}
                 {session.isBotChat ? (
                   <Button type="button" variant="ghost" size="sm" disabled={submitting || !prompt.trim()}
                     onClick={() => void submit(undefined, true)}>
@@ -458,7 +467,7 @@ export function SessionView({
                 </>}
               </div>
             </form>
-            <div className="composer-hint">Enter to send · Shift+Enter for new line</div>
+            <div className="composer-hint">{onViewSkills ? "/ Skills · @ Connectors" : "Enter to send · Shift+Enter for new line"}</div>
           </div>
         </div>
         {computer.open && <ComputerPanel key={session.writerEpoch} computer={computer} session={session} />}

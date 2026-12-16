@@ -3,7 +3,7 @@ import type { AppConfig } from "../config.js"
 import { SESSION_SECONDS, type SessionLogin } from "../gateway/login.js"
 import { clearSessionCookie, getRequestUser, setSessionCookie } from "../auth/auth.js"
 
-export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, login?: SessionLogin): void {
+export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, login?: SessionLogin, skillsEnabled = false): void {
   app.get("/api/health", async () => ({
     status: "ok",
     version: "2.0.0",
@@ -19,7 +19,7 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, logi
   app.get("/api/me", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    return { user }
+    return { user, skillsEnabled, skillsHubUrl: login?.skillsHubUrl }
   })
 
   app.post("/api/auth/login", async (request, reply) => {
