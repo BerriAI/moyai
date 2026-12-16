@@ -227,7 +227,7 @@ export async function uploadBundle(url: string, bundle: WorkspaceBundle, allowed
 export async function downloadBundle<T>(
   url: string,
   allowed: ReadonlySet<string>,
-  use: (bundle: WorkspaceBundle, allowed: ReadonlySet<string>) => Promise<T>,
+  use: (bundle: WorkspaceBundle) => Promise<T>,
   signal?: AbortSignal,
 ): Promise<T> {
   const parsed = new URL(url)
