@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { fork, spawn } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { once } from "node:events"
-import { mkdtemp, rm } from "node:fs/promises"
+import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { createServer as createHttpServer } from "node:http"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -13,7 +13,7 @@ import { createRunnerApp } from "@moyai/runner"
 import { runnerBindKeys } from "./runner-bind.fixture.js"
 import type { Run, RunnerTurnRequest, Session, SessionEvent } from "@moyai/shared"
 import { Client, Connection, defaultPayloadConverter, WorkflowNotFoundError } from "@temporalio/client"
-import { NativeConnection, Worker } from "@temporalio/worker"
+import { bundleWorkflowCode, NativeConnection, Worker } from "@temporalio/worker"
 import pg from "pg"
 import { loadConfig } from "../config.js"
 import { PostgresStore, type DeliveredTurn, type SessionCommand } from "../db/store.js"
@@ -22,6 +22,21 @@ import { SessionOrchestrator } from "./lifecycle.js"
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 const temporalAddress = process.env.MOYAI_TEST_TEMPORAL_ADDRESS
 const enabled = Boolean(databaseUrl && temporalAddress)
+
+// Webpack-bundling the workflow code on every Worker.create dominates replica
+// startup; bundle it once per test process and share the file with every fork.
+let workflowBundle: Promise<string> | undefined
+function prebundledWorkflows(): Promise<string> {
+  return workflowBundle ??= (async () => {
+    const { code } = await bundleWorkflowCode({
+      workflowsPath: fileURLToPath(new URL("./session-workflow.ts", import.meta.url)),
+    })
+    const dir = await mkdtemp(join(tmpdir(), "moyai-workflow-bundle-"))
+    const codePath = join(dir, "session-workflow.bundle.js")
+    await writeFile(codePath, code)
+    return codePath
+  })()
+}
 
 async function fixture(t: TestContext, holdFirstExecution = false, loseFirstResult = false, stallFirstStream = false,
   allocationGate?: Promise<void>, address = temporalAddress,
@@ -134,6 +149,7 @@ async function fixture(t: TestContext, holdFirstExecution = false, loseFirstResu
         MOYAI_RUNNER_BIND_PRIVATE_KEY: privateKey,
         MOYAI_TEST_GATEWAY_URL: `http://127.0.0.1:${gatewayPort}/v1`,
         MOYAI_TEST_CRASH_BEFORE_ADMISSION: String(crashBeforeAdmission),
+        MOYAI_TEST_WORKFLOW_BUNDLE: await prebundledWorkflows(),
       },
     })
     const exited = once(child, "exit")
@@ -833,7 +849,7 @@ async function replaySignalRetryAfterContinueAsNew(t: TestContext, deduplicate: 
   const worker = await Worker.create({
     connection: native,
     taskQueue,
-    workflowsPath,
+    workflowBundle: { codePath: await prebundledWorkflows() },
     patchActivationCallback: deduplicate ? undefined : () => false,
     activities: {
       async executeTurn(turn: SessionCommand) {

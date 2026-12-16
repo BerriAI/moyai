@@ -18,7 +18,11 @@ export async function startSessionWorker(config: AppConfig, store: PostgresStore
   const client = new Client({ connection, namespace })
   const worker = await Worker.create({
     connection, namespace, taskQueue,
-    workflowsPath: fileURLToPath(new URL(`./session-workflow.${import.meta.url.endsWith(".ts") ? "ts" : "js"}`, import.meta.url)),
+    // Bundling workflow code webpacks it on every worker start; a prebuilt bundle
+    // lets multi-replica deployments (and test fixtures) pay that cost once.
+    ...(config.temporalWorkflowBundle
+      ? { workflowBundle: { codePath: config.temporalWorkflowBundle } }
+      : { workflowsPath: fileURLToPath(new URL(`./session-workflow.${import.meta.url.endsWith(".ts") ? "ts" : "js"}`, import.meta.url)) }),
     // The SDK throttles outgoing heartbeats to 0.8 x the activity's heartbeat timeout
     // (12s for executeTurn), so one delayed RPC on a loaded host reads as a lost worker
     // and silently restarts the turn. Send the 3-second heartbeats as recorded.
