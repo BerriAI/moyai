@@ -60,7 +60,7 @@ interface NewSession {
   linkedFromSessionId?: string | null
   botId?: string | null
   isBotChat?: boolean
-  conversation?: { key: string; loginRevision?: string }
+  conversation?: { key: string; loginRevision?: string; openingMessageId?: string }
 }
 
 export interface AuthoredMessage {
@@ -767,7 +767,7 @@ export class SessionOrchestrator {
             session = existing
             return raw
           }
-          const reference = this.box.seal(key, { id: session.id })
+          const reference = this.box.seal(key, { id: session.id, openingMessageId: conversation.openingMessageId })
           await tx.createSession(session)
           return reference
         })

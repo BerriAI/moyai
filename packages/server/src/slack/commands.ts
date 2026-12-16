@@ -1,12 +1,15 @@
 import { DEFAULT_HARNESSES } from "@moyai/shared"
+import type { Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
+import type { LiteLLMGateway } from "../gateway/litellm.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import type { SenderProfile, WorkspaceMessages, WorkspaceSessions } from "../workspace/messages.js"
-import type { SlackCommand, SlackRequest } from "./inbox.js"
+import type { Admission, SlackCommand, SlackRequest } from "./inbox.js"
 import type { SlackThreadEvents } from "./thread.js"
 
 export type SlackWorkspaceSessions = WorkspaceSessions
   & Partial<Pick<SessionOrchestrator, "switchHarness" | "listHarnesses">>
+export type SlackModelCatalog = LiteLLMGateway["listModels"]
 
 export const slackCommandHelp = [
   "Commands for this thread:",
@@ -50,6 +53,63 @@ export function parseSlackCommand(rawText: string, botUserId: string): SlackComm
   return { action: "help" }
 }
 
+function chatSwitch(text: string) {
+  const match = /^(?:please\s+)?(?:(?:switch|change)(?:\s+(?:(?:my|the|this)\s+)?(model|agent|harness))?\s+to|use)\s+([^\n]+?)[.!]?$/i.exec(text)
+  if (!match) return
+  const [, noun, selection] = match
+  const kind = noun?.toLowerCase()
+  const unquote = (value: string) => value.trim().replace(/^`([^`]+)`$/, "$1")
+  if (kind === "model") return { kind, target: unquote(selection.split(/\s+with\s+/i, 1)[0]) }
+  const [target, model, extra] = selection.split(/\s+with\s+(?:model\s+)?/i)
+  if (extra !== undefined || (model !== undefined && !unquote(model))) return
+  return { kind, target: unquote(target), model: model && unquote(model) }
+}
+
+type ChatSwitch = NonNullable<ReturnType<typeof chatSwitch>>
+
+const claudeTier = /^(?:haiku|sonnet|opus|fable)$/
+const modelPath = (id: string) => id.toLowerCase().split("/")
+
+function modelRelease(name: string) {
+  const alias = name.endsWith("-latest")
+  const numbers = name.split(/[-.@:]/).filter(token => /^\d+$/.test(token))
+  const version = numbers.filter(token => token.length !== 8).map(Number)
+  const date = Number(numbers.find(token => /^\d{8}$/.test(token)) ?? 0)
+  return { alias, version, date }
+}
+
+function matchingModels(ids: string[], target: string, currentModel: string) {
+  const name = target.toLowerCase()
+  const currentPath = modelPath(currentModel)
+  const provider = currentPath.length > 1 ? currentPath[0] : undefined
+  const sameProvider = (id: string) => modelPath(id).length > 1 && modelPath(id)[0] === provider
+  const tieBreak = (a: string, b: string) => Number(sameProvider(b)) - Number(sameProvider(a)) || a.localeCompare(b, "en")
+  const exact = ids.filter(id => id.toLowerCase() === name)
+  if (exact.length) return exact.includes(target) ? [target] : exact
+  const byName = ids.filter(id => modelPath(id).at(-1) === name)
+  if (byName.length) return [byName.sort(tieBreak)[0]]
+  if (!/^[a-z0-9]+$/.test(name)) return []
+  const matches = ids.filter(id => modelPath(id).at(-1)!.split(/[^a-z0-9]+/).includes(name))
+  if (!claudeTier.test(name) || matches.length < 2) return matches
+  const releases = matches.map(id => ({ id, basename: modelPath(id).at(-1)! }))
+  if (!releases.every(({ basename }) => /(?:^|\.)claude-/.test(basename))) return matches
+  const ranked = releases.map(({ id, basename }) => ({ id, ...modelRelease(basename) }))
+  ranked.sort((a, b) => {
+    const concrete = Number(a.alias) - Number(b.alias)
+    const preferred = Number(sameProvider(b.id)) - Number(sameProvider(a.id))
+    if (concrete || preferred) return concrete || preferred
+    if (!a.alias) {
+      for (let index = 0; index < Math.max(a.version.length, b.version.length); index++) {
+        const diff = (b.version[index] ?? 0) - (a.version[index] ?? 0)
+        if (diff) return diff
+      }
+      if (a.date !== b.date) return b.date - a.date
+    }
+    return tieBreak(a.id, b.id)
+  })
+  return [ranked[0].id]
+}
+
 // Executes a session command for the thread owner. Ownership was already
 // established by SlackSteering; the conversation binding scopes every change
 // to the session this sender owns in this thread.
@@ -60,6 +120,7 @@ export class SlackSessionCommands {
     private readonly threads: SlackThreadEvents,
     private readonly sessions: SlackWorkspaceSessions,
     private readonly sessionLink: (sessionId: string) => string | undefined,
+    private readonly listModels?: SlackModelCatalog,
   ) {}
 
   private harnesses() {
@@ -74,21 +135,85 @@ export class SlackSessionCommands {
     return this.harnesses().map(harness => `\`${harness.id}\``).join(", ")
   }
 
-  async run(request: SlackRequest, sender: SenderProfile): Promise<string> {
-    const { installation, channel, threadTs, command } = request
-    if (!command || (command.action !== "model" && command.action !== "agent") || !threadTs) return slackCommandHelp
-    const session = await this.messages.conversationSession(
-      installation, sender.senderId, sender.account.userId, `${channel}:${threadTs}`,
-    )
-    if (!session) return "Start a session in this thread first."
+  private findHarness(wanted: string) {
+    return this.harnesses().find(harness =>
+      [harness.id, harness.slug, harness.name].some(name => name.toLowerCase() === wanted.toLowerCase()))
+  }
+
+  isChatCommand(text: string) {
+    const chat = chatSwitch(text)
+    return Boolean(chat && (chat.kind || this.findHarness(chat.target)
+      || (chat.model === undefined && claudeTier.test(chat.target.toLowerCase()))))
+  }
+
+  prepare(request: SlackRequest, sender: SenderProfile, isCurrent?: Admission["current"]) {
+    const chat = !request.command ? chatSwitch(request.message.text) : undefined
+    if (!request.command && !chat) return
+    return {
+      configure: (session?: Session) => this.run(request, sender, session, chat, isCurrent),
+      openingSettings: chat && request.isMention ? async (defaultModel: string) => {
+        const command = await this.resolveChatSwitch(chat, sender, defaultModel)
+        if (!command || typeof command === "string") return command
+        return command.action === "agent"
+          ? { harnessId: command.harnessId, modelId: command.modelId ?? defaultModel }
+          : { modelId: command.modelId }
+      } : undefined,
+    }
+  }
+
+  private async resolveChatSwitch(chat: ChatSwitch, sender: SenderProfile, currentModel: string) {
+    const harness = chat.kind !== "model" && this.findHarness(chat.target)
+    if (!harness && (chat.kind === "agent" || chat.kind === "harness")) {
+      return `I don’t know the agent \`${chat.target}\`. Available agents: ${this.available()}.`
+    }
+    if (!harness && chat.model !== undefined) return
+    const wanted = harness ? chat.model : chat.target
+    const explicit = Boolean(chat.kind || harness || claudeTier.test(chat.target.toLowerCase()))
+    let modelId: string | undefined
+    if (wanted) {
+      if (!explicit && /\s/.test(wanted)) return
+      let models
+      try {
+        models = await this.listModels?.(sender.account.userId, sender.account.revision)
+      } catch {
+        return explicit ? "I couldn’t load your model catalog. Try again in a moment." : undefined
+      }
+      const matches = matchingModels([...new Set(models?.map(model => model.id))], wanted, currentModel)
+      if (matches.length > 1) {
+        if (chat.kind !== "model" && !harness) return
+        return `Several models match \`${wanted}\`: ${matches.slice(0, 8).map(id => `\`${id}\``).join(", ")}. Use the exact model ID.`
+      }
+      if (!matches.length) return explicit ? `I couldn’t find model \`${wanted}\` in your catalog.` : undefined
+      modelId = matches[0]
+      if (modelId.length > modelIdMax) return "That model id is too long."
+    }
+    return harness ? { action: "agent", harnessId: harness.id, modelId } as const : { action: "model", modelId } as const
+  }
+
+  private async run(
+    request: SlackRequest, sender: SenderProfile, session?: Session, chat?: ChatSwitch, isCurrent?: Admission["current"],
+  ): Promise<string | undefined> {
+    const { installation, channel, threadTs } = request
+    let { command } = request
+    if (command && (command.action !== "model" && command.action !== "agent")) return slackCommandHelp
+    if (!threadTs) return
+    if (!session) {
+      return command ? "Start a session in this thread first." : undefined
+    }
+    if (chat) {
+      const resolved = await this.resolveChatSwitch(chat, sender, session.modelId)
+      if (!resolved || typeof resolved === "string") return resolved
+      if (await isCurrent?.() === false ||
+        (await this.messages.profile(installation, sender.senderId))?.linkId !== sender.linkId) return
+      command = resolved
+    }
+    if (!command) return
     const current = `This session runs ${this.harnessName(session.harnessId)} with model \`${session.modelId}\`.`
     if (command.action === "model") {
       return command.modelId ? this.setModel(session.id, session.modelId, command.modelId) : current
     }
     if (!command.harnessId) return `${current} Available agents: ${this.available()}.`
-    const wanted = command.harnessId.toLowerCase()
-    const target = this.harnesses().find(harness =>
-      harness.id.toLowerCase() === wanted || harness.slug.toLowerCase() === wanted || harness.name.toLowerCase() === wanted)
+    const target = this.findHarness(command.harnessId)
     if (!target) return `I don’t know the agent \`${command.harnessId}\`. Available agents: ${this.available()}.`
     if (target.id === session.harnessId) {
       if (command.modelId) return this.setModel(session.id, session.modelId, command.modelId)
