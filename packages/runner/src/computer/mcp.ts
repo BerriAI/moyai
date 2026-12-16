@@ -93,7 +93,7 @@ export function computerMcp(computer: Computer, signal: AbortSignal) {
       "in Moyai’s Computer panel. Recordings made with shell commands stay in the workspace.",
   })
   server.registerTool("browser", {
-    description: "Use Playwright in the shared visible Chromium. Returns tabs and a fresh snapshot with refs. Use request_handoff for sign-in or human input.",
+    description: "Use Playwright in the shared visible Chromium. Returns tabs and a fresh snapshot with refs. Work directly in the browser; use request_handoff only for private sign-in or a step that requires the user.",
     inputSchema: browserInput.shape,
   }, input => computer.agent(input.action === "snapshot", signal, display => browser(display, input)))
 
@@ -123,10 +123,10 @@ export function computerMcp(computer: Computer, signal: AbortSignal) {
   }))
 
   server.registerTool("request_handoff", {
-    description: "Pause for the user to take control. Explain what they should do in reason. For login, set signIn to true. " +
+    description: "Pause for private sign-in or another necessary step that only the user can perform. Explain what they should do in reason. For login, set signIn to true. " +
       "Waits for confirmation or cancellation. Inspect the screen again before continuing.",
     inputSchema: {
-      reason: z.string().min(1).max(300).default("Review the desktop before continuing.").describe("Short instructions, no sensitive data"),
+      reason: z.string().min(1).max(300).default("Complete the step that requires your input.").describe("Short instructions, no sensitive data"),
       signIn: z.boolean().default(false),
     },
   }, async ({ reason, signIn }) => {
