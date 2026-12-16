@@ -74,3 +74,16 @@ export interface SlackStatus {
   state: "disconnected" | "pending" | "running" | "error"
   error?: string
 }
+
+export function slackCredentialFormState(status: Pick<SlackStatus, "clientId" | "clientSecretSet" | "signingSecretSet" | "deploymentCredentials">) {
+  const secretField = (saved: boolean) => ({
+    required: !saved,
+    placeholder: saved ? "Saved, leave blank to keep" : undefined,
+  })
+  return {
+    editing: Boolean(status.clientId),
+    clientId: { defaultValue: status.clientId ?? "", readOnly: status.deploymentCredentials },
+    clientSecret: secretField(status.clientSecretSet),
+    signingSecret: secretField(status.signingSecretSet),
+  }
+}

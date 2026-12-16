@@ -1,6 +1,6 @@
 import React from "react"
 import { ExternalLink, Hash, RefreshCw } from "lucide-react"
-import { reviewSlackManifest, type SlackStatus } from "@moyai/shared"
+import { reviewSlackManifest, slackCredentialFormState, type SlackStatus } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { ErrorNotice, Field, ManagementDialog, PanelHeader, errorMessage } from "./ManagementUI"
@@ -96,7 +96,8 @@ function SlackDialog({ status, disconnect, onSaved, onClose, onInstall, installi
 }) {
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
-  const editing = Boolean(status.clientId)
+  const fields = slackCredentialFormState(status)
+  const { editing } = fields
   const urls = { eventsUrl: status.eventsUrl, redirectUrl: status.redirectUrl }
   const template = reviewSlackManifest({ display_information: { name: "Moyai" } }, urls).updated
   const createUrl = `https://api.slack.com/apps?new_app=1&manifest_json=${encodeURIComponent(JSON.stringify(template))}`
@@ -145,15 +146,13 @@ function SlackDialog({ status, disconnect, onSaved, onClose, onInstall, installi
             <p>To override a secret for this app, enter its replacement below. Saved credentials take precedence over deployment defaults.</p>
           </div></div>}
           <Field label="Client ID">
-            <input type="text" name="clientId" defaultValue={status.clientId ?? ""} autoComplete="off" required readOnly={status.deploymentCredentials} maxLength={256} />
+            <input type="text" name="clientId" autoComplete="off" required maxLength={256} {...fields.clientId} />
           </Field>
           <Field label="Client Secret">
-            <input type="password" name="clientSecret" autoComplete="off" required={!status.clientSecretSet}
-              placeholder={status.clientSecretSet ? "Saved, leave blank to keep" : undefined} maxLength={4096} />
+            <input type="password" name="clientSecret" autoComplete="off" maxLength={4096} {...fields.clientSecret} />
           </Field>
           <Field label="Signing Secret">
-            <input type="password" name="signingSecret" autoComplete="off" required={!status.signingSecretSet}
-              placeholder={status.signingSecretSet ? "Saved, leave blank to keep" : undefined} maxLength={4096} />
+            <input type="password" name="signingSecret" autoComplete="off" maxLength={4096} {...fields.signingSecret} />
           </Field>
         </>}
       </form>
