@@ -149,7 +149,7 @@ resources:
 
 Keep one Moyai replica on this release. Each replica runs a Temporal worker and a command relay, and the relay does not claim pending commands exclusively. The chart creates a PodDisruptionBudget with `minAvailable: 1` at one replica, but does not ship an HPA. Use a bucket via `storage.s3Bucket` and `storage.s3Region` for durable checkpoints; the fallback uses pod-local files. Configure your ingress to stream SSE without buffering and to support WebSocket upgrades if you use computer sessions.
 
-**Multi-replica handoff: verified on a development deployment, coming in the next release.** Keep one replica on `2026.1216.14`. Multi-replica operation requires S3-compatible checkpoint storage and upgrading the server and runner images together. With three replicas and four concurrent sessions, requests reached all three pods and 12/12 turns completed with one Temporal signal per turn. After a pod was killed, its admitted turn resumed on another pod and completed exactly once. The test used MinIO for checkpoints; AWS S3 itself was not tested.
+**Multi-replica handoff: verified on a development deployment, coming in the next release.** Keep one replica on `2026.1216.14`. Worker pods can share one Temporal task queue. Multi-replica operation requires S3-compatible checkpoint storage. Upgrade the server and runner images together because the turn admission protocol changes and the database adds `session_commands.turn_admission_scope`. With three replicas and four concurrent sessions, requests reached all three pods and 12/12 turns completed with one Temporal signal per turn. After a pod was killed, its admitted turn resumed on another pod and completed exactly once. The test used MinIO for checkpoints; AWS S3 itself was not tested.
 
 **Pending verification:** Moyai horizontal pod autoscaling (HPA).
 
@@ -163,30 +163,37 @@ On the development deployment, sandbox provisioning at 12 concurrent sessions hi
 
 Use the built-in warm pool for quick binds. For predictable startup, pre-pull the exact runner image onto sandbox nodes before they receive work, including new autoscaled nodes. Use node bootstrap or an image-cache DaemonSet. The published chart has no warm-pool sizing or image pre-pull setting. The default portable workspace becomes eligible for checkpoint and release after 15 minutes of inactivity; use Pause to release it sooner.
 
-**Benchmark reference.** On a development build, 50/50 new-session attempts completed across serial runs and two 5-session bursts. Both bursts used cached images but cold sandboxes: p95 bind was about 7 seconds and p95 completion was 13–15 seconds on tool-free prompts. Warm binds typically took about 0.1 seconds. Observed pulls of the 1.38 GB runner image took 46–131 seconds before bind finished. In a separate one-session cold run on a development build, 3/3 turns completed. Server peak usage was 76m CPU and 266 MiB, the sandbox peaked at 275m CPU and 308 MiB, and the server pod held 2–4 PostgreSQL connections. Those samples are not sizing ceilings for real repositories or larger cohorts.
+**Benchmark reference.** On a development build, 50/50 new-session attempts completed across serial runs and two 5-session bursts. Both bursts used cached images but cold sandboxes: p95 bind was about 7 seconds and p95 completion was 13–15 seconds on tool-free prompts. Warm binds typically took about 0.1 seconds. Observed pulls of the 1.38 GB runner image took 46–131 seconds before bind finished.
 
-**Six-session cold ramp (development stack).** With one server replica, the warm pool disabled, and checkpoints in PostgreSQL, 6/6 sessions and 18/18 turns passed with no errors, HTTP 429s, HTTP 5xx responses, or stuck turns. These results include rate-limit and Temporal reconciliation fixes and do not validate the pinned release.
+**Cold load ramp (development stack).** One server replica, warm pool disabled, checkpoints in PostgreSQL. The 10- and 16-session runs used image `moyai-load-d676fb61` and the same settings as the six-session run. These runs include fixes not in the pinned release and do not establish capacity beyond the tested load.
 
-**Ten-session cold ramp (development stack).** Using image `moyai-load-d676fb61` and the same settings as the six-session run, 9/10 sessions and 29/30 turns completed within 240 seconds, with no HTTP 429s or 5xx responses. One Codex turn finished about 1.5 seconds after the deadline; it did not get stuck.
+| Concurrent sessions | Sessions completed | Turns completed | Turn terminal p95 | Server peak | Per-sandbox peak |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1/1 | 3/3 | 196 s | 76m CPU / 266 MiB | 275m CPU / 308 MiB |
+| 6 | 6/6 | 18/18 | 110.6 s | 141m CPU / 290 MiB | 421m CPU / 380 MiB |
+| 10 | 9/10 | 29/30 | 86.06 s | 244m CPU / 342 MiB | 429m CPU / 399 MiB |
+| 16 | 15/16 | 47/48 | 126.20 s | 330m CPU / 362 MiB | 415m CPU / 403 MiB |
 
-| Client-observed latency (p50 / p95) | 6 sessions | 10 sessions |
-| --- | ---: | ---: |
-| All turns: first SSE event | 27 / 217 ms | 26.2 / 189.9 ms |
-| All turns: first assistant delta | 20.8 / 79.1 s | 18.26 / 44.56 s |
-| All turns: terminal event | 33.6 / 110.6 s | 38.34 / 86.06 s |
-| New sessions: create acknowledgment | 100 / 159 ms | 102.6 / 177.8 ms |
-| New sessions: first SSE event | 188 / 217 ms | 140.9 / 191.5 ms |
-| New sessions: sandbox ready | 56.9 / 70.9 s | 7.91 / 9.04 s |
-| New sessions: first assistant delta | 65.3 / 79.1 s | 15.49 / 18.26 s |
-| New sessions: first turn complete | 84.9 / 110.6 s | 43.89 / 53.23 s |
+No HTTP 429s or 5xx responses were observed, and the one- and six-session runs had no errors or stuck turns. The 10- and 16-session counts use a 240-second deadline. One Codex turn in each run finished after the deadline: about 1.5 seconds late at ten sessions and about 277 seconds total at sixteen, on its first Temporal attempt. Neither turn got stuck.
 
-Server peaks were 141m CPU / 290 MiB at six sessions and 244m / 342 MiB at ten. Both fit the published chart's default requests of 250m / 512 MiB, but ten sessions left little CPU headroom. Sandbox peaks were 421m / 380 MiB and 429m / 399 MiB, respectively, against 500m / 1 GiB requests. Moyai held 2–10 established PostgreSQL connections at six sessions and 3–10 at ten, reaching the fixed pool ceiling of 10 in both runs. Pool acquisition waits were not measured; a configurable pool maximum is planned for a later release.
+| Client-observed latency (p50 / p95) | 6 sessions | 10 sessions | 16 sessions |
+| --- | ---: | ---: | ---: |
+| All turns: first SSE event | 27 / 217 ms | 26.2 / 189.9 ms | 24.5 / 310.3 ms |
+| All turns: first assistant delta | 20.8 / 79.1 s | 18.26 / 44.56 s | 16.57 / 47.94 s |
+| All turns: terminal event | 33.6 / 110.6 s | 38.34 / 86.06 s | 36.66 / 126.20 s |
+| New sessions: create acknowledgment | 100 / 159 ms | 102.6 / 177.8 ms | 240.3 / 279.7 ms |
+| New sessions: first SSE event | 188 / 217 ms | 140.9 / 191.5 ms | 297.7 / 311.8 ms |
+| New sessions: sandbox ready | 56.9 / 70.9 s | 7.91 / 9.04 s | 7.87 / 56.74 s |
+| New sessions: first assistant delta | 65.3 / 79.1 s | 15.49 / 18.26 s | 15.40 / 66.33 s |
+| New sessions: first turn complete | 84.9 / 110.6 s | 43.89 / 53.23 s | 40.73 / 97.96 s |
 
-A 47-second pull of the 1.38 GB runner image on an uncached node accounted for part of the 57–71 second readiness at six sessions. With the image cached, cold readiness returned to about 8 seconds at ten sessions. Three Temporal activity retries at six sessions are still under investigation.
+Peak server CPU rose roughly linearly from 76m to 330m across these four runs. The ten-session peak still fit the published chart's default requests of 250m CPU and 512 MiB, with little CPU headroom; the sixteen-session CPU peak exceeded the default request. Sandbox peaks stayed below 500m CPU and 1 GiB. At sixteen sessions, free cluster CPU did not drop below 39.4 cores. Established PostgreSQL connections ranged from 2–4, 2–10, 3–10, and 2–10 at 1, 6, 10, and 16 sessions, respectively. The latter three runs hit the fixed pool ceiling of 10, but acquisition waits were not measured. A configurable pool maximum and metrics for in-use, idle, and waiting connections are planned for a later release.
+
+With the image cached, cold sandboxes were typically ready in about 8 seconds. A 47-second pull of the 1.38 GB runner image accounted for part of the 57–71 second readiness at six sessions. At sixteen sessions a roughly 48-second pull of the same image onto an uncached node drove the p95 outlier, despite the `IfNotPresent` pull policy. Pre-pull the image on sandbox nodes or keep a warm pool to avoid the pull on the startup path. Three Temporal activity retries at six sessions are still under investigation.
 
 **Before onboarding.** Ramp real sessions and viewers together through the production ingress. A live run at 20 sessions with viewers hit the fixed **600 requests/minute per IP** limit and returned HTTP 429; this release has no Helm or environment knob for it. Each SSE subscriber also polls PostgreSQL every 500 ms. Watch 429s, turn queue time, sandbox startup and pending Pods, server CPU and memory, and PostgreSQL reads and connections. Do not onboard hundreds until the target load through your ingress passes with headroom.
 
-**Pending verification:** live load-ramp results at 16 concurrent sessions.
+**Pending verification:** warm-pool and two-replica load-ramp results.
 
 ## 2. Connect Okta
 
