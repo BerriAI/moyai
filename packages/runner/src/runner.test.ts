@@ -13,6 +13,7 @@ import {
   RunnerTurnRequestSchema, type RunnerStreamEvent,
 } from "@moyai/shared"
 import { AcpBridge, gatewayMcpServers, turnMcpServers } from "./acp-bridge.js"
+import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
 import { CheckpointObjectMissing, checkpointOrigins, checkpointUploadDispatcher, createWorkspaceBundle, downloadBundle, extractWorkspaceBundle, uploadBundle } from "./workspace.js"
 import { createRunnerApp } from "./index.js"
@@ -671,6 +672,47 @@ createInterface({ input: process.stdin }).on("line", line => {
       },
     })
     assert.equal(response.statusCode, 409)
+  })
+
+  it("sends the product context as the gateway-direct system message with preserved handoff context", async t => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-gateway-direct-"))
+    t.after(() => rm(workspaceDir, { recursive: true, force: true }))
+    let body: { messages?: Array<{ role: string; content: string }> } | undefined
+    const gateway = createServer(async (req, res) => {
+      const chunks: Buffer[] = []
+      for await (const chunk of req) chunks.push(chunk)
+      body = JSON.parse(Buffer.concat(chunks).toString())
+      res.writeHead(200, { "content-type": "text/event-stream" })
+      res.end('data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n')
+    })
+    await new Promise<void>(resolve => gateway.listen(0, "127.0.0.1", resolve))
+    t.after(() => { gateway.closeAllConnections(); gateway.close() })
+    const { port } = gateway.address() as { port: number }
+    const request = RunnerTurnRequestSchema.parse({
+      sessionId: "session", runId: "run", writerEpoch: 1, prompt: "current request", modelId: "model",
+      harness: { ...DEFAULT_HARNESSES[0], command: "moyai-test-nonexistent-adapter" },
+      gatewayBaseUrl: `http://127.0.0.1:${port}/v1`, gatewayApiKey: "",
+      attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session", "x-moyai-run-id": "run", "x-moyai-harness-id": "claude-code" },
+      history: [
+        { role: "user", content: "earlier question" },
+        { role: "assistant", content: "earlier answer" },
+      ],
+      workspaceFiles: { ".moyai/handoff-context.md": "Earlier harness summary" },
+    })
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const events: RunnerStreamEvent[] = []
+    await bridge.runTurn(request, workspaceDir, new AbortController().signal, event => events.push(event))
+    assert.deepEqual(body?.messages, [
+      {
+        role: "system",
+        content: `${MOYAI_PRODUCT_PROMPT}\n\nPrior session handoff context:\nEarlier harness summary`,
+      },
+      { role: "user", content: "earlier question" },
+      { role: "assistant", content: "earlier answer" },
+      { role: "user", content: "current request" },
+    ])
+    assert.deepEqual(events.at(-1), { type: "complete", text: "ok" })
   })
 
   it("serves health and activity endpoints", async () => {
