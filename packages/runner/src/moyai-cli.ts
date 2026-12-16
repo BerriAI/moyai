@@ -74,7 +74,7 @@ const slackBase = () => {
   const base = process.env.MOYAI_CONTROL_URL
   const token = process.env.MOYAI_CONTROL_TOKEN
   if (!base || !token) fail("session control API is not configured in this sandbox")
-  return { url: base.replace(/\/session-control\/?$/, "/slack"), token }
+  return { url: base.replace(/\\/session-control\\/?$/, "/slack"), token }
 }
 
 const slackCall = async (method, route, body) => {
@@ -100,7 +100,7 @@ const parseSlackTargets = (items) => {
   let dms = false
   for (const item of items) {
     if (item === "dms") dms = true
-    else if (/^https?:\/\//i.test(item) || /^[CGD][A-Z0-9]{8,}:\d+\.\d+$/i.test(item)) threads.push(item)
+    else if (/^https?:\\/\\//i.test(item) || /^[CGD][A-Z0-9]{8,}:\\d+\\.\\d+$/i.test(item)) threads.push(item)
     else channels.push(item)
   }
   return { channels, threads, dms }
@@ -150,7 +150,7 @@ const main = async () => {
     if (!prompt.trim()) fail('usage: moyai spawn [--name <name>] [--model <id>] "<prompt>"')
     const out = await serverCall("POST", "/spawn", { prompt, title: name, modelId: model })
     console.log(out.session.id)
-    console.error(\`Started child session \${out.session.id} ("\${out.session.title}") on \${out.session.modelId}. End your turn to be woken when it completes, or run \`moyai wait \${out.session.id}\`.\`)
+    console.error(\`Started child session \${out.session.id} ("\${out.session.title}") on \${out.session.modelId}. End your turn to be woken when it completes, or run 'moyai wait \${out.session.id}'.\`)
     return
   }
 
