@@ -72,6 +72,7 @@ function App({ account, onAccountChange, initialDraft }: {
   }, [])
   const [harnesses, setHarnesses] = React.useState<HarnessEntry[]>([])
   const [models, setModels] = React.useState<ModelItem[]>([])
+  const [gatewayRevision, setGatewayRevision] = React.useState<string | null>(null)
 
   const [selectedHarness, setSelectedHarnessState] = React.useState("claude-code")
   const [selectedModel, setSelectedModel] = React.useState(account ? "" : "claude-opus-4-6")
@@ -123,9 +124,15 @@ function App({ account, onAccountChange, initialDraft }: {
   }, [])
 
   React.useEffect(() => {
+    let cancelled = false
+    setModelError("")
+    const failed = (error: unknown) => {
+      if (!cancelled) setModelError(error instanceof Error ? error.message : String(error))
+    }
     void Promise.all([
-      api.harnesses().then((r) => setHarnesses(r.harnesses)),
+      api.harnesses().then((r) => setHarnesses(r.harnesses)).catch(failed),
       api.models().then((r) => {
+        if (cancelled) return
         const rankModel = (id: string): number => {
           const lower = id.toLowerCase()
           if (lower.includes("healthcare")) return 50
@@ -145,16 +152,25 @@ function App({ account, onAccountChange, initialDraft }: {
           return b.id.localeCompare(a.id)
         })
         setModels(sorted)
-        if (accountId && !sorted.length) setModelError("Your team has no available models in LiteLLM Gateway.")
+        if (accountId && !sorted.length) {
+          setSelectedModel("")
+          setModelError("No models are available. Ask an admin to check the AI Gateway settings.")
+        }
         const preferred = sorted[0]
         if (preferred) {
           setSelectedModel(preferred.id)
           setSelectedHarnessState(preferredHarness(preferred.id))
         }
+      }).catch((error) => {
+        if (cancelled) return
+        setModels([])
+        setSelectedModel("")
+        failed(error)
       }),
-      refreshSessions(),
-    ]).catch((error) => setModelError(error.message))
-  }, [refreshSessions, accountId])
+      refreshSessions().catch(failed),
+    ])
+    return () => { cancelled = true }
+  }, [refreshSessions, accountId, gatewayRevision])
 
   React.useEffect(() => {
     decidedApprovals.current.clear()
@@ -373,6 +389,13 @@ function App({ account, onAccountChange, initialDraft }: {
         {activeTab === "settings" && account && (
           <React.Suspense fallback={<p role="status">Loading settings…</p>}>
             <Settings account={account} onAccountChange={onAccountChange} section={settingsSection} onSelectSection={setSettingsSection}
+              onGatewayChange={settings => {
+                setGatewayRevision(settings.updatedAt)
+                onAccountChange({
+                  skillsEnabled: settings.supportsPasswordSkills || account?.signIn === "sso",
+                  skillsHubUrl: settings.url + "/ui/skills",
+                })
+              }}
               githubReturn={githubReturn} onGitHubReturnHandled={() => setGitHubReturn(current => current.error ? { ...current, error: null } : current)}
               collapsed={settingsCollapsed} onCollapse={() => setSettingsCollapsed(true)} />
           </React.Suspense>

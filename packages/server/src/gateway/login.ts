@@ -6,7 +6,7 @@ import { z } from "zod"
 import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
-import { loopback, signInEndpoint } from "./url.js"
+import { gatewayRoot, loopback, signInEndpoint } from "./url.js"
 
 const FLOW_SECONDS = 600
 export const SESSION_SECONDS = 7 * 86400
@@ -102,7 +102,7 @@ export class GatewayLogin implements DelegatedGatewayLogin {
     this.publicUrl = signInEndpoint(config.publicUrl, "MOYAI_PUBLIC_URL")
     this.sessionCookie = this.publicUrl.startsWith("https:") ? "__Host-moyai_session" : "moyai_session"
     this.callback = `${this.publicUrl}/auth/litellm/callback`
-    this.root = signInEndpoint(config.litellmApiBase, "LITELLM_API_URL").replace(/\/v1$/, "")
+    this.root = gatewayRoot(config.litellmApiBase, "LITELLM_API_URL")
     let issuer = this.root
     if (config.gatewayLoginRegistration) {
       const registration = Registration.parse(JSON.parse(config.gatewayLoginRegistration))

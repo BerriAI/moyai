@@ -45,7 +45,6 @@ export function selectedSkills(mentions: Mention[]) {
   return [...skills.values()]
 }
 
-// Unlike the model catalog, skills must never fall back to a shared key.
 export class SkillsHub {
   constructor(private readonly login?: DelegatedGatewayLogin) {}
 

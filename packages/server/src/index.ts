@@ -16,12 +16,13 @@ import { createCheckpointStorage, type CheckpointStorage } from "./runtime/stora
 import { checkpointSecret, verifyCheckpointSignature } from "./runtime/checkpoint-auth.js"
 import { createSandboxProvider, type SandboxProvider } from "./runtime/opensandbox.js"
 import { SessionOrchestrator } from "./runtime/lifecycle.js"
-import { GatewayLogin, type DelegatedGatewayLogin, type SessionLogin } from "./gateway/login.js"
+import { GatewayLogin, type SessionLogin } from "./gateway/login.js"
 import { Accounts } from "./auth/accounts.js"
 import { AccountLogin } from "./auth/account-login.js"
 import { SsoConfiguration } from "./auth/sso.js"
 import { extractGatewayRelayTraceparent, registerGatewayRelay } from "./routes/gateway-relay.js"
 import { LiteLLMGateway } from "./gateway/litellm.js"
+import { GatewaySettings } from "./gateway/settings.js"
 import { registerAuthRoutes } from "./routes/auth.js"
 import { registerSettingsRoutes } from "./routes/settings.js"
 import { registerComputerRoutes } from "./routes/computer.js"
@@ -67,10 +68,11 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   }
   const store =
     deps.store ?? (config.databaseUrl ? new PostgresStore(config.databaseUrl) : new MemoryStore())
-  const sso = config.authMode === "accounts" ? new SsoConfiguration(config, store) : undefined
+  const gatewaySettings = config.authMode === "accounts" ? new GatewaySettings(config, store) : undefined
+  const sso = gatewaySettings ? new SsoConfiguration(config, store, gatewaySettings) : undefined
   const accounts = usesDirectory(config) ? new Accounts(config, store, sso) : undefined
   let sessionLogin: SessionLogin | undefined
-  let gatewayLogin: DelegatedGatewayLogin | undefined
+  let gatewayLogin: AccountLogin | undefined
   let slackLogin: AccountLogin | undefined
   if (config.authMode === "litellm") {
     const login = new GatewayLogin(config, store)
@@ -81,12 +83,13 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     const settings = sso
     const login = new AccountLogin(config, store, {
       startPath: "/api/auth/oidc/start", callbackPath: "/auth/oidc/callback", current: () => settings.login(),
-    })
+    }, gatewaySettings)
     sessionLogin = slackLogin = login
-    if (config.litellmApiUrl) gatewayLogin = login
+    gatewayLogin = login
   }
   const authenticate = createAuthenticator(config, accounts, sessionLogin)
   await store.init()
+  await gatewaySettings?.seed()
   const seeded = sso && config.ssoSeed ? await sso.seed(config.ssoSeed) : undefined
   if (seeded === "unreachable") {
     console.warn("Single sign-on from MOYAI_SSO_ISSUER was not saved: the issuer's OpenID Connect discovery could not be read.")
@@ -102,7 +105,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     ? store.warmSlots(config.internalUrl)
     : undefined
   const sandboxes = deps.sandboxes ?? createSandboxProvider(config, countBound, warmSlots)
-  const gateway = new LiteLLMGateway(config, gatewayLogin)
+  const gateway = new LiteLLMGateway(config, gatewayLogin, gatewaySettings)
   const github = deps.github ?? new GitHubAccess(config, fetch, Date.now, store)
   const orchestrator = new SessionOrchestrator(config, store, sandboxes, storage, gateway, github)
   const scheduler = new AutomationScheduler(store, orchestrator, config.temporalEnabled)
@@ -139,8 +142,8 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     return reply.status(status).send({ error: message })
   })
 
-  registerAuthRoutes(app, config, { login: sessionLogin, accounts, sso, skillsEnabled: Boolean(gatewayLogin) })
-  if (accounts) registerSettingsRoutes(app, config, accounts, sso)
+  registerAuthRoutes(app, config, { login: sessionLogin, accounts, sso, skillsEnabled: Boolean(gatewayLogin), gatewaySettings })
+  if (accounts) registerSettingsRoutes(app, config, accounts, sso, gatewaySettings, gatewayLogin)
   if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
   registerSessionRoutes(app, config, store, orchestrator, gateway.skills)
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
@@ -151,7 +154,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerIntegrationRoutes(app, config, store, scheduler, gateway)
   const slack = config.databaseUrl
     ? new SlackWorkspace(
-      store, config, orchestrator, slackLogin,
+      store, config, orchestrator, slackLogin?.senderLogin,
       undefined, undefined, undefined, undefined, undefined, undefined,
       accounts && (id => accounts.isActive(id)),
     )

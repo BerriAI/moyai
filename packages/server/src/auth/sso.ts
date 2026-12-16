@@ -6,6 +6,7 @@ import type { Store } from "../db/store.js"
 import { signInEndpoint } from "../gateway/url.js"
 import { DEFAULT_SCOPES, DEFAULT_TEAM_CLAIM, OidcLogin } from "./oidc.js"
 import { AccountError, SSO_SETTING_KEY } from "./accounts.js"
+import type { GatewaySettings } from "../gateway/settings.js"
 
 const SETTING_KEY = SSO_SETTING_KEY
 const SEED_KEY = "sso_seed"
@@ -66,9 +67,9 @@ export type SsoInput = z.infer<typeof SsoInput>
 /** OIDC sign-in configured by an admin in Settings. The client secret is encrypted at rest. */
 export class SsoConfiguration {
   private readonly key: Buffer
-  private cached?: { login: OidcLogin | null; revision: string | null; until: number }
+  private cached?: { login: OidcLogin | null; revision: string | null; gatewayRevision?: string; until: number }
 
-  constructor(private readonly config: AppConfig, private readonly store: Store) {
+  constructor(private readonly config: AppConfig, private readonly store: Store, private readonly gateway?: GatewaySettings) {
     this.key = Buffer.from(hkdfSync("sha256", config.sessionSecret, "moyai-settings-v1", SETTING_KEY, 32))
   }
 
@@ -78,15 +79,17 @@ export class SsoConfiguration {
 
   /** The active client. Replicas pick up saved changes within a few seconds. */
   async login(): Promise<OidcLogin | null> {
-    if (this.cached && this.cached.until > Date.now()) return this.cached.login
+    const connection = await this.gateway?.current()
+    const gatewayRevision = connection?.revision
+    if (this.cached && this.cached.gatewayRevision === gatewayRevision && this.cached.until > Date.now()) return this.cached.login
     const stored = await this.store.getSetting(SETTING_KEY)
     const revision = stored?.updatedAt ?? null
-    if (this.cached && this.cached.revision === revision) {
+    if (this.cached && this.cached.revision === revision && this.cached.gatewayRevision === gatewayRevision) {
       this.cached.until = Date.now() + CACHE_MS
       return this.cached.login
     }
-    const login = stored ? this.restore(stored.value) : null
-    this.cached = { login, revision, until: Date.now() + CACHE_MS }
+    const login = stored ? this.restore(stored.value, connection) : null
+    this.cached = { login, revision, gatewayRevision, until: Date.now() + CACHE_MS }
     return login
   }
 
@@ -206,10 +209,10 @@ export class SsoConfiguration {
   }
 
   /** Unreadable settings (for example after the session secret changes) turn SSO off until an admin saves them again. */
-  private restore(value: unknown): OidcLogin | null {
+  private restore(value: unknown, connection?: Awaited<ReturnType<GatewaySettings["current"]>>): OidcLogin | null {
     const settings = parseStored(value)
     try {
-      return settings ? this.build({ ...settings, clientSecret: this.decrypt(settings.clientSecret) }) : null
+      return settings ? this.build({ ...settings, clientSecret: this.decrypt(settings.clientSecret) }, connection) : null
     } catch {
       return null
     }
@@ -223,12 +226,16 @@ export class SsoConfiguration {
     }
   }
 
-  private build(settings: Omit<StoredSso, "clientSecret"> & { clientSecret: string | null }): OidcLogin {
+  private build(
+    settings: Omit<StoredSso, "clientSecret"> & { clientSecret: string | null },
+    connection?: Awaited<ReturnType<GatewaySettings["current"]>>,
+  ): OidcLogin {
     return new OidcLogin({
       ...settings,
       publicUrl: this.config.publicUrl,
       sessionSecret: this.config.sessionSecret,
-      litellmApiUrl: this.config.litellmApiUrl,
+      litellmApiUrl: this.gateway ? (connection?.method === "token-exchange" ? connection.url : undefined) : this.config.litellmApiUrl,
+      gatewayRevision: connection?.revision,
     }, this.store)
   }
 

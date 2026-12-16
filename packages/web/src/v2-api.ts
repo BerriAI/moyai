@@ -7,6 +7,8 @@ import type {
   ComputerAction,
   ComputerState,
   GatewayMcpServer,
+  GatewaySettingsInput,
+  GatewaySettingsView,
   GitHubRepository,
   GitHubStatus,
   HarnessEntry,
@@ -96,6 +98,10 @@ export const api = {
   saveSso: (body: { issuer: string; clientId: string; clientSecret?: string; removeClientSecret?: boolean; scopes?: string; teamClaim?: string; audience?: string }) =>
     req<SsoSettingsView>("/api/admin/sso", { method: "PUT", body: JSON.stringify(body) }),
   clearSso: () => req<SsoSettingsView>("/api/admin/sso", { method: "DELETE" }),
+  gatewaySettings: () => req<GatewaySettingsView>("/api/admin/integrations/gateway"),
+  saveGateway: (body: GatewaySettingsInput) =>
+    req<GatewaySettingsView>("/api/admin/integrations/gateway", { method: "PUT", body: JSON.stringify(body) }),
+  testGateway: () => req<{ modelCount: number }>("/api/admin/integrations/gateway/test", { method: "POST" }),
   startGatewayLogin: () => req<{ url: string }>("/api/auth/litellm/start", { method: "POST" }),
   startOidcLogin: () => req<{ url: string }>("/api/auth/oidc/start", { method: "POST" }),
   logout: async () => {

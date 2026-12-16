@@ -96,8 +96,16 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
       () => loadConfig({ MOYAI_AUTH_MODE: "oidc", MOYAI_OIDC_ISSUER: idpIssuer, MOYAI_OIDC_CLIENT_ID: clientId }),
       /MOYAI_AUTH_MODE=accounts/,
     )
+    assert.equal(
+      loadConfig({ MOYAI_AUTH_MODE: "accounts", MOYAI_SESSION_SECRET: testSecret, LITELLM_API_URL: "http://gateway.example.test" }).litellmApiUrl,
+      "http://gateway.example.test",
+    )
     assert.throws(
-      () => loadConfig({ MOYAI_AUTH_MODE: "accounts", LITELLM_API_URL: "http://gateway.example.test" }),
+      () => loadConfig({ MOYAI_AUTH_MODE: "accounts", LITELLM_API_URL: "http://gateway.example.test?team=a" }),
+      /LITELLM_API_URL/,
+    )
+    assert.throws(
+      () => loadConfig({ MOYAI_AUTH_MODE: "litellm", MOYAI_SESSION_SECRET: testSecret, LITELLM_API_URL: "http://gateway.example.test" }),
       /LITELLM_API_URL/,
     )
     const standalone = loadConfig({ MOYAI_AUTH_MODE: "accounts", MOYAI_SESSION_SECRET: testSecret })
