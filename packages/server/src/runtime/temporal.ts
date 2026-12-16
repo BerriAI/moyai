@@ -12,11 +12,23 @@ import { startOutbox, startTurnReconciliation } from "./outbox.js"
 import { startWorkflowReconciliation } from "./workflow-reconciliation.js"
 import { sessionCommand, sessionWorkflow } from "./session-workflow.js"
 
+async function disposeUnstartedWorker(worker: Worker) {
+  // Temporal only releases the native worker and workflow isolates through run().
+  const running = worker.run()
+  if (worker.getState() === "RUNNING") worker.shutdown()
+  await running
+}
+
 export async function startSessionWorker(
   config: AppConfig, store: PostgresStore, sessions: SessionOrchestrator, scheduler: AutomationScheduler,
-  sandboxes?: SandboxProvider,
+  sandboxes: SandboxProvider, signal: AbortSignal,
 ) {
+  if (signal.aborted) return
   const connection = await NativeConnection.connect({ address: config.temporalAddress })
+  if (signal.aborted) {
+    await connection.close()
+    return
+  }
   const namespace = config.temporalNamespace
   const taskQueue = config.temporalTaskQueue
   const client = new Client({ connection, namespace })
@@ -79,17 +91,29 @@ export async function startSessionWorker(
         }
       },
     },
+  }).catch(async error => {
+    await connection.close()
+    throw error
   })
+  if (signal.aborted) {
+    try {
+      await disposeUnstartedWorker(worker)
+    } finally {
+      await connection.close()
+    }
+    return
+  }
   // Gate turn consumption on this generation's verified ready reserve so a
   // new deployment never picks up turns it could only serve by waiting or
   // creating per turn. Enqueueing (outbox, schedules) starts right away; the
   // previous generation's workers keep executing until this gate opens.
   const gate = new AbortController()
-  const gated = sandboxes ? waitForReadyReserve(sandboxes, gate.signal) : Promise.resolve(true)
+  const gated = waitForReadyReserve(sandboxes, gate.signal)
   const running = gated.then(ready => (ready && !gate.signal.aborted ? worker.run() : undefined))
   const stopSchedules = startScheduleRelay(client, taskQueue, store)
   // Let the pod supervisor replace a dead poller instead of accepting stranded turns.
   running.catch(() => {
+    if (gate.signal.aborted) return
     console.error("Temporal session worker stopped unexpectedly")
     process.exitCode = 1
     process.kill(process.pid, "SIGTERM")
@@ -141,8 +165,10 @@ export async function startSessionWorker(
     // The run() continuation is attached to the gate first, so after this await
     // the worker has either started (and reports RUNNING) or never will.
     await gated.catch(() => {})
-    if (worker.getState() === "RUNNING") worker.shutdown()
-    await Promise.allSettled([pending, running, stopSchedules(), stopReconciliation(), stopTurnReconciliation()])
+    const state = worker.getState()
+    if (state === "RUNNING") worker.shutdown()
+    const stopping = state === "INITIALIZED" ? disposeUnstartedWorker(worker) : running
+    await Promise.allSettled([pending, stopping, stopSchedules(), stopReconciliation(), stopTurnReconciliation()])
     await connection.close()
   }
 }
