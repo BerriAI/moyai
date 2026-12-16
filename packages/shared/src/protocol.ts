@@ -6,6 +6,7 @@ export const RUNNER_RESET_TTL_MS = 15_000
 // File transfers run in parallel before prompt delivery. The steering RPC
 // must allow this time in addition to its normal round-trip deadline.
 export const INPUT_TRANSFER_TIMEOUT_MS = 45_000
+export const GATEWAY_REQUEST_BYTES = 16 * 1024 * 1024
 export const RunnerResetSchema = z.object({
   challenge: z.string().uuid(),
   nonce: z.string().uuid(),

@@ -47,6 +47,24 @@ for (const backend of ["memory", "postgres"] as const) {
     const next = await store.attachments.open(source)
     assert.deepEqual(await buffer(next.body), expected)
     assert.equal(imports, 2)
+    const first = new AbortController()
+    const shared = { ...source, reference: "cancelled" }
+    let started!: () => void
+    const ready = new Promise<void>(resolve => { started = resolve })
+    const preview = store.attachments.open({
+      ...shared, signal: first.signal,
+      read: () => new Promise<Readable>((_, reject) => {
+        first.signal.addEventListener("abort", () => reject(first.signal.reason), { once: true })
+        started()
+      }),
+    })
+    await ready
+    const runner = replica.open(shared)
+    first.abort()
+    await assert.rejects(preview, { name: "AbortError" })
+    assert.deepEqual(await buffer((await runner).body), expected)
+    assert.equal(imports, 3)
+
     if (pool) {
       // A slow source may go longer than a heartbeat without producing a chunk.
       t.mock.timers.enable({ apis: ["setInterval"] })

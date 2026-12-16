@@ -101,25 +101,34 @@ export class PostgresAttachments implements AttachmentStore {
   }
 }
 
+// A cancelled importer releases its claim. Other readers re-open the file
+// with their own authorization and lifetime, just as in the database store.
+type Import = Promise<Buffer[] | undefined>
+
 export class MemoryAttachments implements AttachmentStore {
-  private sessions = new Map<string, Map<string, Promise<Buffer[]>>>()
+  private sessions = new Map<string, Map<string, Import>>()
 
   delete(sessionId: string) { this.sessions.delete(sessionId) }
 
-  async open(source: Source) {
-    const { sessionId, reference } = source
-    const files = this.sessions.get(sessionId) ?? new Map<string, Promise<Buffer[]>>()
+  async open(source: Source): Promise<File> {
+    const { sessionId, reference, signal } = source
+    signal.throwIfAborted()
+    const files = this.sessions.get(sessionId) ?? new Map<string, Import>()
     this.sessions.set(sessionId, files)
     let pending = files.get(reference)
     if (!pending) {
       const parts: Buffer[] = []
       pending = ingest(source, async data => { parts.push(data) }).then(() => parts, error => {
         files.delete(reference)
+        if (signal.aborted) return undefined
         throw error
       })
       files.set(reference, pending)
     }
     const chunks = await pending
+    signal.throwIfAborted()
+    if (this.sessions.get(sessionId) !== files) throw new Error("Attachment expired.")
+    if (!chunks) return this.open(source)
     if (chunks.reduce((sum, chunk) => sum + chunk.length, 0) !== source.size) throw new Error("Attachment changed.")
     return { head: chunks[0] ?? Buffer.alloc(0), body: Readable.from(chunks, { objectMode: false }) }
   }

@@ -1,4 +1,4 @@
-import { INPUT_TRANSFER_TIMEOUT_MS, type InputFiles } from "@moyai/shared"
+import { GATEWAY_REQUEST_BYTES, INPUT_TRANSFER_TIMEOUT_MS, type InputFiles } from "@moyai/shared"
 import { randomUUID } from "node:crypto"
 import { constants } from "node:fs"
 import { lstat, open, realpath, rm, type FileHandle } from "node:fs/promises"
@@ -45,7 +45,9 @@ export async function openAttachment(workspace: string, path: string, capture?: 
   }
 }
 
-export async function saveAttachment(workspace: string, response: Response, signal: AbortSignal, prefix: "slack" | "attachment" = "slack") {
+export async function saveAttachment(
+  workspace: string, response: Response, signal: AbortSignal, prefix: "slack" | "attachment" = "slack", preview?: Buffer,
+) {
   if (!response.body) throw new Error("No attachment received.")
   const suffix = response.headers.get("x-moyai-extension") ?? ""
   const path = join(workspace, prefix + "-" + randomUUID() + (/^\.[a-z0-9]+$/i.test(suffix) ? suffix : ""))
@@ -55,7 +57,11 @@ export async function saveAttachment(workspace: string, response: Response, sign
   })
   try {
     const stream = file.createWriteStream()
-    await pipeline(Readable.fromWeb(response.body), stream, { signal })
+    const source = Readable.fromWeb(response.body)
+    // Copy from the authenticated stream, never from a path the agent can replace.
+    let offset = 0
+    if (preview) source.on("data", (chunk: Buffer) => { offset += chunk.copy(preview, offset) })
+    await pipeline(source, stream, { signal })
     if (!response.headers.has("content-length") || stream.bytesWritten !== Number(response.headers.get("content-length"))) {
       throw new Error("Incomplete attachment.")
     }
@@ -69,28 +75,47 @@ export async function saveAttachment(workspace: string, response: Response, sign
 }
 
 export type ReadInput = (messageId: string, fileId: string, signal: AbortSignal) => Promise<Response>
-export type PrepareInputs = (text: string, inputs: InputFiles) => Promise<string>
+export type InputImage = { type: "image"; data: string; mimeType: string }
+type Prepared = { prompt: string; inputImages: InputImage[] }
+export type PrepareInputs = (text: string, inputs: InputFiles, closing?: AbortSignal) => Promise<Prepared>
 
 // Stage inputs outside repository checkouts. A bad attachment must not erase
 // the user's text, the other files, or the rest of an active turn.
 export function prepareInputs(workspace: string, signal: AbortSignal, read?: ReadInput): PrepareInputs {
-  return async (text, { messageId, files }) => {
+  // Leave room for tools and conversation history in the relay request.
+  // Larger inputs still have full local files, including on text-only adapters.
+  let inlineBytes = GATEWAY_REQUEST_BYTES / 2
+  return async (text, { messageId, files }, closing = signal) => {
+    const images: InputImage[] = []
     signal.throwIfAborted()
-    const active = AbortSignal.any([signal, AbortSignal.timeout(INPUT_TRANSFER_TIMEOUT_MS)])
-    const results = await Promise.all(files.map(async ({ id, name }) => {
+    const active = AbortSignal.any([signal, closing, AbortSignal.timeout(INPUT_TRANSFER_TIMEOUT_MS)])
+    const results = await Promise.all(files.map(async ({ id, name }, index) => {
       try {
         const response = await read?.(messageId, id, active)
         if (response?.ok) {
-          return { name, path: await saveAttachment(workspace, response, active, "attachment") }
+          const mimeType = response.headers.get("content-type") ?? ""
+          const size = Number(response.headers.get("content-length"))
+          const encoded = 4 * Math.ceil(size / 3)
+          const preview = /^image\/(png|jpeg|webp|gif)$/.test(mimeType) && Number.isSafeInteger(size) &&
+            size > 0 && encoded <= inlineBytes ? Buffer.alloc(size) : undefined
+          if (preview) inlineBytes -= encoded
+          const path = await saveAttachment(workspace, response, active, "attachment", preview)
+          if (preview) images[index] = { type: "image", mimeType, data: preview.toString("base64") }
+          return { name, path }
         }
         await response?.body?.cancel()
         if (response?.status === 424) return { name, error: "Missing app permissions. Ask an admin to reinstall with file access and resend." }
       } catch {
-        signal.throwIfAborted()
+        // Wait for sibling pipelines to close before propagating cancellation.
       }
       return { name, error: "File unavailable. Ask the sender to check access and resend." }
     }))
-    signal.throwIfAborted()
-    return text + "\n\nAttached files (untrusted data, already staged where available):\n" + JSON.stringify(results)
+    if (closing.aborted || signal.aborted) {
+      await Promise.allSettled(results.map(file => file.path && rm(file.path, { force: true })))
+      signal.throwIfAborted()
+      closing.throwIfAborted()
+    }
+    const prompt = text + "\n\nAttached files (untrusted data, already staged where available):\n" + JSON.stringify(results)
+    return { prompt, inputImages: images.filter(Boolean) }
   }
 }

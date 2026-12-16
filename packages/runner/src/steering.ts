@@ -1,10 +1,10 @@
 import { createHash, timingSafeEqual } from "node:crypto"
 import { RunnerSteerRequestSchema, type RunnerTurnRequest, type SteeringOutcome } from "@moyai/shared"
-import type { PrepareInputs } from "./attachments.js"
+import type { InputImage, PrepareInputs } from "./attachments.js"
 import type { FastifyInstance } from "fastify"
 
 type Turn = Pick<RunnerTurnRequest, "runId" | "sessionId" | "writerEpoch" | "steeringKey">
-type Inject = (text: string) => Promise<{ outcome: string }>
+type Inject = (text: string, images?: InputImage[]) => Promise<{ outcome: string }>
 
 // Keep receipts until the next turn. A retry after a lost HTTP response can
 // find its outcome even when the adapter has already finished the prompt.
@@ -12,6 +12,8 @@ export class TurnSteering {
   private receipts = new Map<string, { digest: string; result: Promise<SteeringOutcome> }>()
   private inject?: Inject
   private ended = false
+  private readonly closing = new AbortController()
+  private readonly transfers = new Set<ReturnType<PrepareInputs>>()
 
   constructor(readonly turn: Turn, private prepare?: PrepareInputs) {}
 
@@ -23,6 +25,10 @@ export class TurnSteering {
     if (this.ended) return
     this.ended = true
     this.inject = undefined
+    // A checkpoint can start as soon as we return. Drain workspace writes
+    // independently of the grace period for adapter responses.
+    this.closing.abort()
+    await Promise.allSettled(this.transfers)
     if (!this.receipts.size) return
     // The prompt response can precede a steering response on the same
     // stream. Give those requests a chance to settle before closing ACP.
@@ -44,9 +50,21 @@ export class TurnSteering {
     // An unsteerable adapter can still be actively working.
     if (!this.inject) return Promise.resolve("pending")
     const deliver = async () => {
-      if (inputs && this.prepare) text = await this.prepare(text, inputs)
+      let images: InputImage[] | undefined
+      if (inputs && this.prepare) {
+        const transfer = this.prepare(text, inputs, this.closing.signal)
+        this.transfers.add(transfer)
+        try {
+          const prepared = await transfer
+          text = prepared.prompt
+          images = prepared.inputImages
+        } catch {
+          // Nothing reached ACP yet, so the host can safely replay the prompt.
+          return { outcome: "promptRequired" }
+        } finally { this.transfers.delete(transfer) }
+      }
       if (!this.inject || this.ended) return { outcome: "promptRequired" }
-      return this.inject(text)
+      return this.inject(text, images)
     }
     const result = deliver().then<SteeringOutcome>(({ outcome }) =>
       outcome === "injected" || outcome === "promptRequired" ? outcome : "uncertain",
