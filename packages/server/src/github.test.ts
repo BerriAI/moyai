@@ -928,38 +928,50 @@ describe("organization GitHub App access", () => {
     })
   }
 
-  for (const revoked of ["linked account", "installation", "contents permission", "repository"] as const) {
-    it(`does not submit credentials when GitHub revokes the ${revoked} during allocation`, async t => {
+  for (const change of ["linked account", "installation", "contents permission", "repository",
+    "same-account refresh", "replacement account", "refreshed repository removed"] as const) {
+    const rotates = change === "same-account refresh" || change === "refreshed repository removed"
+    const replaced = change === "replacement account"
+    it(rotates || replaced ? `revalidates after ${change} during allocation` :
+      `does not submit credentials when GitHub revokes the ${change} during allocation`, async t => {
       const store = new MemoryStore()
-      const linked = revoked === "linked account"
+      const linked = change === "linked account" || rotates || replaced
       const configForTurn = linked ? { ...config, githubUserAppClientId: "fixture-client",
         githubUserAppClientSecret: randomBytes(32).toString("base64url") } : config
       const token = randomBytes(32).toString("base64url")
+      const freshToken = randomBytes(32).toString("base64url")
       let removed = false
       let clock = now
-      const github = new GitHubAccess(configForTurn, async input => {
+      const catalogTokens: string[] = []
+      const github = new GitHubAccess(configForTurn, async (input, init) => {
         const url = new URL(String(input))
-        if (url.pathname === "/login/oauth/access_token") return json({ access_token: token })
-        if (url.pathname === "/user") return json({ id: 7, login: "member" })
-        if (url.pathname === "/user/repos") return json([repository(1)])
+        if (url.pathname === "/login/oauth/access_token") return json(removed
+          ? { access_token: freshToken, expires_in: 3600 }
+          : { access_token: token, expires_in: 31, refresh_token: randomBytes(32).toString("base64url") })
+        if (url.pathname === "/user") return json(removed && replaced ? { id: 8, login: "replacement" } : { id: 7, login: "member" })
+        if (url.pathname === "/user/repos") {
+          catalogTokens.push(new Headers(init?.headers).get("authorization") ?? "")
+          return json(removed && change === "refreshed repository removed" ? [] : [repository(1)])
+        }
         if (url.pathname === "/orgs/Example/installation") return json({
           ...installation,
-          suspended_at: removed && revoked === "installation" ? new Date(clock).toISOString() : null,
-          permissions: removed && revoked === "contents permission" ? { contents: "read", pull_requests: "write" } : installation.permissions,
+          suspended_at: removed && change === "installation" ? new Date(clock).toISOString() : null,
+          permissions: removed && change === "contents permission" ? { contents: "read", pull_requests: "write" } : installation.permissions,
         })
         if (url.pathname === "/app/installations/17/access_tokens") return json({ token, expires_at: new Date(clock + 3_600_000).toISOString() }, 201)
         if (url.pathname === "/installation/repositories") return json({
-          repositories: url.searchParams.get("page") !== "1" || (removed && revoked === "repository") ? [] : [repository(1)],
+          repositories: url.searchParams.get("page") !== "1" || (removed && change === "repository") ? [] : [repository(1)],
         })
         if (url.pathname === "/users/moyai-test%5Bbot%5D") return json({ id: 42, login: "moyai-test[bot]", type: "Bot" })
         throw new Error("Unexpected GitHub fixture request")
       }, () => clock, store)
       const user = { id: "member", name: "Member", email: "member@example.com", role: "member" as const, teamId: null }
-      if (linked) {
+      const linkAccount = async () => {
         const origin = "https://moyai.example.com"
         const link = new URL(await github.connections.authorizeUrl(user, origin))
         await github.completeOAuth("fixture-code", link.searchParams.get("state")!, user, origin)
       }
+      if (linked) await linkAccount()
       let contextReady!: () => void
       const ready = new Promise<void>(resolve => { contextReady = resolve })
       const workspaceContext = github.workspaceContext.bind(github)
@@ -973,9 +985,11 @@ describe("organization GitHub App access", () => {
         }
       })
       let submissions = 0
-      t.mock.method(globalThis, "fetch", async (input: unknown) => {
+      let runnerEnv: Record<string, string> | undefined
+      t.mock.method(globalThis, "fetch", async (input: unknown, init?: RequestInit) => {
         assert.equal(String(input), "http://fixture-runner/turns")
         submissions++
+        runnerEnv = JSON.parse(String(init?.body)).env
         return new Response('{"type":"complete","text":"ok"}\n')
       })
       const gateway = new LiteLLMGateway(configForTurn)
@@ -984,7 +998,11 @@ describe("organization GitHub App access", () => {
         async allocate() {
           await ready
           removed = true
-          if (linked) await github.connections.disconnect(user.id)
+          if (rotates) {
+            clock += 2_000
+            await github.repositoryCatalog(user.id)
+          } else if (replaced) await linkAccount()
+          else if (linked) await github.connections.disconnect(user.id)
           else clock += 180_000
           return { sandboxId: "sandbox-test", endpoint: "http://fixture-runner", fromWarmPool: false, profile: "portable" }
         },
@@ -997,8 +1015,16 @@ describe("organization GitHub App access", () => {
       for (let retry = 0; retry < 1000 && !(await store.getRun(run.id))?.finishedAt; retry++) {
         await new Promise(resolve => setTimeout(resolve, 1))
       }
-      assert.equal(submissions, 0)
       const result = await store.getRun(run.id)
+      if (change === "same-account refresh") {
+        assert.equal(result?.status, "completed", result?.error ?? undefined)
+        assert.equal(submissions, 1)
+        assert.ok(runnerEnv?.GH_TOKEN === freshToken && runnerEnv.GITHUB_TOKEN === freshToken)
+        assert.equal(catalogTokens.filter(value => value === `Bearer ${freshToken}`).length, 2,
+          "refreshing the catalog elsewhere must not replace submission-time revalidation")
+        return
+      }
+      assert.equal(submissions, 0)
       assert.equal(result?.status, "failed")
       assert.match(result?.error ?? "", /GitHub repository authorization changed/)
     })

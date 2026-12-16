@@ -428,29 +428,32 @@ export class GitHubAccess {
     credentialsForRunner?: RepositoryWorkspaceContext["credentialsForRunner"]
     authorization?: string
     linkedExpires?: number
-    validateLocal?: () => Promise<void>
+    validateLocal?: () => Promise<boolean>
   }> {
     const settings = await this.connections.settings()
     const client = this.connections.client(settings)
     const link = await this.connections.token(userId, client)
     const app = this.connections.app(settings)
     const validateLocal = async (installationIds: number[] = []) => {
-      if (this.connections.legacyApp && !client) return
+      if (this.connections.legacyApp && !client) return false
       const current = await this.connections.settings()
       const currentApp = this.connections.app(current)
       const currentClient = this.connections.client(current)
+      const currentLink = await this.connections.link(userId, currentClient)
       if (currentApp?.id !== app?.id || currentApp?.pem !== app?.pem ||
         currentClient?.id !== client?.id || (link && currentClient?.secret !== client?.secret) ||
         installationIds.some(id => !current?.installations.some(item => item.id === id)) ||
-        (await this.connections.link(userId, currentClient))?.token !== link?.token) {
+        currentLink?.login !== link?.login || currentLink?.linkId !== link?.linkId) {
         throw this.changedRunnerAuthorization()
       }
+      return currentLink?.token !== link?.token
     }
     if (link) {
       const linkedAccess = async (repositories: GitHubRepository[], token: string, installations: Installation[] = []) => ({
         token, scopeLabel: link.login, repositories,
         identity: token && includeIdentity ? await this.linkedGitIdentity(token) : undefined,
-        authorization: token ? JSON.stringify(["linked", client?.id, link.login, installations.map(installationAuthorization).sort()]) : undefined,
+        authorization: token ? JSON.stringify(["linked", client?.id, link.login, link.linkId,
+          installations.map(installationAuthorization).sort()]) : undefined,
         linkedExpires: link.expires,
         validateLocal: token ? () => validateLocal(installations.map(item => item.id)) : undefined,
       })
@@ -619,17 +622,17 @@ export class GitHubAccess {
       env: { ...githubEnv(token, scoped), ...identityEnv },
       ...(access.authorization ? {
         credentialsForRunner: async () => {
-          await access.validateLocal?.()
+          const linkedTokenChanged = await access.validateLocal?.()
           let current = access
           if (this.now() - authorizationStartedAt >= runnerGitHubAuthorizationMaxAgeMs ||
-            needsTokenRefresh(access.linkedExpires, this.now())) {
+            linkedTokenChanged || needsTokenRefresh(access.linkedExpires, this.now())) {
             current = await this.repositoryAccess(userId, true, false)
             if (current.authorization !== access.authorization ||
               repositoryAuthorization(current.repositories) !== repositoryAuthorization(repositories) ||
               needsTokenRefresh(current.linkedExpires, this.now())) {
               throw this.changedRunnerAuthorization()
             }
-            await current.validateLocal?.()
+            if (await current.validateLocal?.()) throw this.changedRunnerAuthorization()
           }
           const credentials = current.credentialsForRunner ? await current.credentialsForRunner() : {
             env: githubEnv(current.token, current.scoped),
