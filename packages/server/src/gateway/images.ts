@@ -19,7 +19,7 @@ type Request = (path: string, init: RequestInit) => Promise<Response>
 
 // Look up capabilities only when the tool is called. Some gateways expose
 // Responses tools on the chat deployment without a separate image model.
-async function imageModel(request: Request, chat: string, requested?: string) {
+async function imageModel(request: Request, chat: string, requested: string | undefined, edit: boolean) {
   const lookup = (path: string) => request(path, { signal: AbortSignal.timeout(4000) })
   const deployments = await lookup("/model/info").then(async response => {
     if (!response.ok) {
@@ -36,8 +36,13 @@ async function imageModel(request: Request, chat: string, requested?: string) {
     !info?.blocked && (info?.mode === "responses" ||
       info?.supported_endpoints?.some(path => path === "/v1/responses" || path === "/responses")))
   if (!requested && (!active.length || hosted)) return
-  const candidates = new Set(deployments.filter(({ model_info: info }) =>
-    info?.mode === "image_generation" && !info.blocked).map(d => d.model_name))
+  const endpoint = edit ? "/images/edits" : "/images/generations"
+  const candidates = new Set(deployments.filter(({ model_info: info }) => {
+    if (info?.mode !== "image_generation" || info.blocked) return false
+    // Older catalogs only declare the mode. Do not assume they support edits.
+    if (!info.supported_endpoints?.length) return !edit
+    return info.supported_endpoints.some(path => path === endpoint || path === "/v1" + endpoint)
+  }).map(d => d.model_name))
   if (!candidates.size) throw denied()
 
   // /model/info can contain deployments invisible to this identity. Intersect
@@ -75,12 +80,17 @@ async function readImage(response: Response, direct: boolean) {
     output?: Array<{ type: string; result?: string }>
   }
   const encoded = direct ? data.data?.[0]?.b64_json : data.output?.find(item => item.type === "image_generation_call")?.result
-  if (typeof encoded !== "string") throw unavailable()
+  const image = decodeRaster(encoded)
+  if (!image) throw unavailable()
+  return { name: `image-${randomUUID()}.${image.format}`, bytes: image.bytes, type: `image/${image.format}` }
+}
+
+function decodeRaster(encoded?: string) {
+  if (typeof encoded !== "string") return
   const bytes = Buffer.from(encoded, "base64")
-  if (bytes.toString("base64") !== encoded) throw unavailable()
+  if (bytes.toString("base64") !== encoded) return
   const format = rasterFormat(bytes)
-  if (!format) throw unavailable()
-  return { name: `image-${randomUUID()}.${format}`, bytes, type: `image/${format}` }
+  if (format) return { bytes, format }
 }
 
 function rasterFormat(bytes: Buffer) {
@@ -100,15 +110,30 @@ export async function generateImage(
     ...init, headers, signal: init.signal ? AbortSignal.any([signal, init.signal]) : signal,
   }, access.revision)
   try {
-    const { prompt, quality, image_model } = input
-    const direct = await imageModel(request, chat, image_model)
+    const { prompt, quality, image_model, referenceBase64 } = input
+    const reference = decodeRaster(referenceBase64)
+    if (referenceBase64 !== undefined && !reference) throw new ImageError(400, "Invalid reference image.")
+    const direct = await imageModel(request, chat, image_model, Boolean(reference))
     // Exactly one generation request. A refusal or timeout must not trigger
     // a second charge, a model switch, or a retry under a different account.
+    if (direct && reference) {
+      const form = new FormData()
+      form.set("model", direct)
+      form.set("prompt", prompt)
+      if (quality) form.set("quality", quality)
+      const file = new Blob([reference.bytes], { type: "image/" + reference.format })
+      form.set("image", file, "reference." + reference.format)
+      return await readImage(await request("/v1/images/edits", { method: "POST", body: form }), true)
+    }
     // Some providers default to temporary URLs, while GPT Image always
     // returns bytes and rejects response_format. LiteLLM's image adapter
     // drops unsupported optional parameters before calling that provider.
     const body = direct ? { model: direct, prompt, quality, response_format: "b64_json", drop_params: true } : {
-      model: chat, input: prompt, store: false,
+      model: chat, store: false,
+      input: reference ? [{ role: "user", content: [
+        { type: "input_text", text: prompt },
+        { type: "input_image", image_url: `data:image/${reference.format};base64,${referenceBase64}` },
+      ] }] : prompt,
       tools: [{ type: "image_generation", quality }],
       tool_choice: { type: "image_generation" }, max_tool_calls: 1,
     }
