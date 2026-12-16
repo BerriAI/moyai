@@ -35,3 +35,18 @@ export interface AuthOptions {
   passwordSignIn: boolean
   ssoSignIn: boolean
 }
+
+export type GatewayAuthMethod = "service-account" | "token-exchange"
+
+export interface GatewaySettingsInput {
+  url: string
+  method: GatewayAuthMethod
+  token?: string
+}
+
+export interface GatewaySettingsView {
+  url: string
+  method: GatewayAuthMethod
+  hasToken: boolean
+  updatedAt: string | null
+}

@@ -165,6 +165,7 @@ export interface OidcOptions {
   teamClaim?: string | null
   audience?: string | null
   litellmApiUrl?: string
+  gatewayRevision?: string
   /** Changes whenever the connection is replaced, so sessions from an earlier connection stop opening. */
   connectionId?: string
 }
@@ -215,7 +216,10 @@ export class OidcLogin implements DelegatedGatewayLogin {
       "sha256",
       options.sessionSecret,
       "moyai-oidc-v2",
-      JSON.stringify([this.issuer, this.clientId, this.callback, this.gatewayRoot ?? "", options.connectionId ?? ""]),
+      JSON.stringify([
+        this.issuer, this.clientId, this.callback, this.gatewayRoot ?? "", options.connectionId ?? "",
+        ...(options.gatewayRevision ? [options.gatewayRevision] : []),
+      ]),
       32,
     ))
   }

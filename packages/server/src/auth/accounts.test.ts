@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { generateKeyPairSync, sign } from "node:crypto"
+import { generateKeyPairSync, randomUUID, sign } from "node:crypto"
 import { describe, it, type TestContext } from "node:test"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
@@ -10,6 +10,7 @@ import { createServer } from "../index.js"
 const publicUrl = "https://moyai.example.test"
 const idpIssuer = "https://idp.example.test"
 const gatewayUrl = "https://gateway.example.test"
+const nextGatewayUrl = "https://next-gateway.example.test"
 const sessionSecret = ["accounts", "test", "session", "secret", "with", "32", "chars"].join("-")
 const deploymentKey = ["deployment", "gateway", "credential"].join("-")
 const adminPassword = "correct horse battery"
@@ -46,7 +47,7 @@ function identityProvider(t: TestContext) {
     }
     if (url === `${idpIssuer}/jwks`) return Response.json({ keys: [jwk] })
     if (url === `${idpIssuer}/token`) return Response.json({ id_token: idToken(), access_token: "opaque", refresh_token: `refresh-${idp.sub}` })
-    if (url === `${gatewayUrl}/v1/models`) {
+    if (url === `${gatewayUrl}/v1/models` || url === `${nextGatewayUrl}/v1/models`) {
       idp.gatewayAuth.push(new Headers(init?.headers).get("authorization") ?? "")
       return Response.json({ data: [{ id: "claude-opus-4-6", owned_by: "anthropic" }] })
     }
@@ -238,6 +239,71 @@ describe("accounts, roles and settings", () => {
 
     const renamed = await call("PATCH", "/api/settings/profile", cookieFrom(changed, "__Host-moyai_account"), { name: "Ada Lovelace" })
     assert.equal(renamed.json().user.name, "Ada Lovelace")
+  })
+
+  it("configures a service account gateway without deployment values and never exposes the token", async (t) => {
+    const idp = identityProvider(t)
+    const standalone = { ...config, litellmApiKey: "", litellmApiUrl: undefined }
+    const { call, cookieFrom, store } = await moyai(t, standalone)
+    const path = "/api/admin/integrations/gateway"
+    assert.equal((await call("GET", path)).statusCode, 401)
+    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
+    assert.equal((await call("GET", path, admin)).json().url, "")
+    assert.deepEqual((await call("GET", "/api/models", admin)).json(), { models: [] })
+
+    const token = randomUUID()
+    const input = { url: gatewayUrl + "/v1/", method: "service-account", token }
+    assert.deepEqual((await call("POST", path + "/test", admin, input)).json(), { modelCount: 1 })
+    assert.equal((await call("GET", path, admin)).json().url, "")
+    const saved = await call("PUT", path, admin, input)
+    assert.equal(saved.statusCode, 200)
+    assert.deepEqual(saved.json(), { url: gatewayUrl, method: "service-account", hasToken: true, updatedAt: saved.json().updatedAt })
+    assert.ok(!saved.body.includes(token))
+    const row = await store.getSetting("ai_gateway")
+    assert.ok(row?.value.token)
+    assert.ok(!JSON.stringify(row).includes(token))
+    assert.equal((await call("GET", "/api/models", admin)).json().models[0].id, "claude-opus-4-6")
+    assert.equal((await call("POST", path + "/test", admin, { url: gatewayUrl, method: input.method })).json().modelCount, 1)
+    assert.equal((await call("POST", path + "/test", admin, { url: nextGatewayUrl, method: input.method })).statusCode, 400)
+    assert.equal((await call("PUT", path, admin, { url: nextGatewayUrl, method: input.method })).statusCode, 400)
+
+    const created = await call("POST", "/api/admin/users", admin, { name: "Bob", email: "bob@example.test", password: memberPassword, role: "member" })
+    assert.equal(created.statusCode, 201)
+    const member = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "bob@example.test", password: memberPassword }), "__Host-moyai_account")
+    assert.equal((await call("GET", path, member)).statusCode, 403)
+    assert.equal((await call("PUT", path, member, input)).statusCode, 403)
+    assert.equal((await call("POST", path + "/test", member, input)).statusCode, 403)
+    assert.equal((await call("GET", "/api/models", member)).statusCode, 200)
+    assert.deepEqual(idp.gatewayAuth, Array(4).fill(`Bearer ${token}`))
+
+    assert.equal((await call("PUT", "/api/admin/sso", admin, { issuer: idpIssuer, clientId: "moyai-web" })).statusCode, 200)
+    const sso = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-moyai_session")
+    assert.equal((await call("GET", "/api/models", sso)).statusCode, 200)
+    assert.equal(idp.gatewayAuth.at(-1), `Bearer ${token}`)
+  })
+
+  it("tests token exchange with the signed-in admin's IdP JWT and invalidates grants when the URL changes", async (t) => {
+    const idp = identityProvider(t)
+    idp.email = "ada@example.test"
+    const standalone = { ...config, litellmApiKey: "", litellmApiUrl: undefined }
+    const { call, cookieFrom } = await moyai(t, standalone)
+    const path = "/api/admin/integrations/gateway"
+    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: idp.email, password: adminPassword }), "__Host-moyai_account")
+    assert.equal((await call("PUT", "/api/admin/sso", admin, { issuer: idpIssuer, clientId: "moyai-web" })).statusCode, 200)
+    const before = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-moyai_session")
+    const exchange = { url: gatewayUrl, method: "token-exchange" }
+    assert.equal((await call("POST", path + "/test", before, exchange)).statusCode, 400)
+    assert.equal((await call("PUT", path, admin, exchange)).statusCode, 200)
+    assert.equal((await call("GET", "/api/me", before)).statusCode, 401)
+    const alice = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-moyai_session")
+    assert.deepEqual((await call("POST", path + "/test", alice, exchange)).json(), { modelCount: 1 })
+    assert.match(idp.gatewayAuth.at(-1) ?? "", /^Bearer [^.]+\.[^.]+\.[^.]+$/)
+    assert.equal((await call("GET", "/api/me", alice)).json().user.teamId, "team-alpha")
+    assert.equal((await call("PUT", path, admin, { ...exchange, url: nextGatewayUrl })).statusCode, 200)
+    assert.equal((await call("GET", "/api/me", alice)).statusCode, 401)
+    assert.equal((await call("GET", "/api/me", admin)).statusCode, 200)
+    assert.equal((await call("PUT", path, admin, exchange)).statusCode, 200)
+    assert.equal((await call("GET", "/api/me", alice)).statusCode, 401)
   })
 
   it("configures SSO in Settings and adds identity provider users as members of their LiteLLM team", async (t) => {
