@@ -10,6 +10,7 @@ import type {
   Automation,
   Bot,
   Connection,
+  HarnessEntry,
   UserRole,
   Run,
   Session,
@@ -22,6 +23,7 @@ import {
   BOOTSTRAP_STATEMENTS,
   botsTable,
   connectionsTable,
+  harnessesTable,
   runsTable,
   sessionEventsTable,
   sessionPullRequestsTable,
@@ -239,6 +241,10 @@ export interface Store {
 
   getSetting(key: string): Promise<StoredSetting | null>
   putSetting(key: string, value: Record<string, unknown> | null): Promise<void>
+  listHarnesses(): Promise<HarnessEntry[]>
+  getHarness(id: string): Promise<HarnessEntry | null>
+  upsertHarness(harness: HarnessEntry): Promise<HarnessEntry>
+  deleteHarness(id: string): Promise<boolean>
   /** Runs `fn` while admin changes to the directory wait, so its checks stay true until it returns. */
   withDirectoryLock<T>(fn: (store: Store) => Promise<T>): Promise<T>
 }
@@ -1710,6 +1716,70 @@ export class PostgresStore implements Store {
     await this.db.insert(appSettingsTable).values({ key, value })
       .onConflictDoUpdate({ target: appSettingsTable.key, set: { value, updatedAt: new Date() } })
   }
+
+  async listHarnesses(): Promise<HarnessEntry[]> {
+    const rows = await this.db.select().from(harnessesTable).orderBy(asc(harnessesTable.name))
+    return rows.map(mapHarness)
+  }
+
+  async getHarness(id: string): Promise<HarnessEntry | null> {
+    const [row] = await this.db.select().from(harnessesTable).where(eq(harnessesTable.id, id))
+    return row ? mapHarness(row) : null
+  }
+
+  async upsertHarness(h: HarnessEntry): Promise<HarnessEntry> {
+    const now = new Date()
+    await this.db
+      .insert(harnessesTable)
+      .values({
+        id: h.id,
+        slug: h.slug,
+        name: h.name,
+        version: h.version,
+        scope: h.scope,
+        ownerId: h.ownerId,
+        flavor: h.flavor,
+        adapterType: h.adapterType,
+        command: h.command,
+        args: h.args,
+        installScript: h.installScript,
+        env: h.env,
+        disableNativeSubagents: h.disableNativeSubagents,
+        nativeStatePaths: h.nativeStatePaths,
+        capabilities: h.capabilities as Record<string, unknown>,
+        certified: h.certified,
+        description: h.description,
+        updatedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: harnessesTable.id,
+        set: {
+          slug: h.slug,
+          name: h.name,
+          version: h.version,
+          scope: h.scope,
+          ownerId: h.ownerId,
+          flavor: h.flavor,
+          adapterType: h.adapterType,
+          command: h.command,
+          args: h.args,
+          installScript: h.installScript,
+          env: h.env,
+          disableNativeSubagents: h.disableNativeSubagents,
+          nativeStatePaths: h.nativeStatePaths,
+          capabilities: h.capabilities as Record<string, unknown>,
+          certified: h.certified,
+          description: h.description,
+          updatedAt: now,
+        },
+      })
+    return { ...h, updatedAt: now.toISOString() }
+  }
+
+  async deleteHarness(id: string): Promise<boolean> {
+    const res = await this.db.delete(harnessesTable).where(eq(harnessesTable.id, id)).returning()
+    return res.length > 0
+  }
 }
 
 export class MemoryStore implements Store {
@@ -2330,11 +2400,64 @@ export class MemoryStore implements Store {
     if (value) this.settings.set(key, { value: structuredClone(value), updatedAt: new Date().toISOString() })
     else this.settings.delete(key)
   }
+
+  private harnesses = new Map<string, HarnessEntry>()
+
+  async listHarnesses(): Promise<HarnessEntry[]> {
+    return [...this.harnesses.values()].sort((a, b) => a.name.localeCompare(b.name))
+  }
+
+  async getHarness(id: string): Promise<HarnessEntry | null> {
+    return this.harnesses.get(id) ?? null
+  }
+
+  async upsertHarness(h: HarnessEntry): Promise<HarnessEntry> {
+    const saved = { ...h, updatedAt: new Date().toISOString() }
+    this.harnesses.set(h.id, saved)
+    return saved
+  }
+
+  async deleteHarness(id: string): Promise<boolean> {
+    return this.harnesses.delete(id)
+  }
+}
+
+function mapHarness(r: typeof harnessesTable.$inferSelect): HarnessEntry {
+  return {
+    id: r.id,
+    slug: r.slug,
+    name: r.name,
+    version: r.version,
+    scope: r.scope as HarnessEntry["scope"],
+    ownerId: r.ownerId,
+    flavor: r.flavor as HarnessEntry["flavor"],
+    adapterType: r.adapterType as HarnessEntry["adapterType"],
+    command: r.command,
+    args: r.args ?? [],
+    installScript: r.installScript ?? "",
+    env: r.env ?? {},
+    disableNativeSubagents: r.disableNativeSubagents,
+    nativeStatePaths: r.nativeStatePaths ?? [],
+    capabilities: {
+      acpVersion: "1",
+      supportsLoadSession: true,
+      supportsResume: true,
+      supportsInterrupt: true,
+      supportsPermissions: true,
+      supportsStreaming: true,
+      supportsComputerUse: false,
+      ...(r.capabilities as Record<string, unknown>),
+    },
+    certified: r.certified,
+    description: r.description ?? "",
+    updatedAt: toIso(r.updatedAt),
+  }
 }
 
 function mapSession(r: typeof sessionsTable.$inferSelect): Session {
   return {
     ...r,
+    createdBy: (r.createdBy as Session["createdBy"]) ?? "user",
     runtimeProfile: r.runtimeProfile as Session["runtimeProfile"],
     status: r.status as Session["status"],
     lastActiveAt: toIso(r.lastActiveAt),

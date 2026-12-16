@@ -11,6 +11,7 @@ import { Sidebar, type NavTab } from "./components/Sidebar"
 import type { SettingsSection } from "./components/Settings"
 import { MoyaiBrand, SidebarToggle } from "./brand"
 import { SkillsPanel } from "./components/Skills"
+import { HarnessesPanel } from "./components/HarnessesPanel"
 import { SessionView } from "./components/SessionView"
 import { createSessionTimeline } from "./components/sessionTimeline"
 import {
@@ -618,6 +619,7 @@ function App({ account, onAccountChange }: {
           />
         </React.Activity>}
         {activeTab === "skills" && account?.skillsEnabled && <SkillsPanel onUse={addSkill} hubUrl={account.skillsHubUrl} />}
+        {activeTab === "harnesses" && <HarnessesPanel />}
         {activeTab === "bots" && (
           <BotsPanel
             onOpenSession={(id) => {

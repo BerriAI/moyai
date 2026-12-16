@@ -416,13 +416,18 @@ type AcpTurn = RunnerTurnRequest & {
   additionalServers?: Record<string, LocalServer>
 }
 
-function harnessInvocation(command: string): { executable: string; args: string[] } | undefined {
+function harnessInvocation(command: string, args: string[] = [], scope?: string): { executable: string; args: string[] } | undefined {
   switch (command) {
     case "claude-agent-acp": return { executable: "claude-agent-acp", args: [] }
     case "claude-code-acp": return { executable: "claude-code-acp", args: [] }
     case "codex-acp": return { executable: "codex-acp", args: [] }
     case "hermes": return { executable: "hermes", args: ["acp"] }
     case "moyai-custom-acp": return { executable: "moyai-custom-acp", args: [] }
+    default:
+      if ((scope === "organization" || scope === "personal") && command.trim().length > 0 && !/[\s;&|`$()]/.test(command)) {
+        return { executable: command.trim(), args }
+      }
+      return undefined
   }
 }
 
@@ -434,7 +439,7 @@ function spawnEnvironment(
   // where it changes build and dependency behavior; only an explicit override sets it.
   const inherited = { ...process.env }
   delete inherited.NODE_ENV
-  const env = { ...inherited, ...overrides }
+  const env = { ...inherited, ...(harness.env ?? {}), ...overrides }
   return {
     ...env,
     OPENAI_BASE_URL: gateway, ANTHROPIC_BASE_URL: anthropicBase,
@@ -1044,7 +1049,7 @@ export class AcpBridge {
     fingerprint: string, directGatewayKey: string | undefined, sessionId: string | null,
     relayBase?: string, gitWorkspaceRoot?: string,
   ): LiveProcess {
-    const invocation = harnessInvocation(harness.command)
+    const invocation = harnessInvocation(harness.command, harness.args, harness.scope)
     if (!invocation || !isDeepStrictEqual(harness.args, invocation.args)) {
       throw new Error("Harness launch configuration is not in the allowlist")
     }
@@ -1488,6 +1493,9 @@ export class AcpBridge {
               emit({ type: "tool_result", callId, output: "", details: tool?.details, isError })
             }),
             permission: AsyncLocalStorage.bind(async (params: RequestPermissionRequest): Promise<RequestPermissionResponse> => {
+              if (req.sessionControl?.turnSource === "delegated") {
+                return { outcome: { outcome: "cancelled" } }
+              }
               const once = params.options.find(option => option.kind === "allow_once")
               if (!once || signal.aborted || !streamingPrompt || params.sessionId !== sessionId) {
                 return { outcome: { outcome: "cancelled" } }

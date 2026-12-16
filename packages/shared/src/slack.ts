@@ -2,7 +2,7 @@ import { z } from "zod"
 
 export const slackBotScopes = ["app_mentions:read", "chat:write", "im:history", "channels:history", "groups:history", "users:read"]
 // Existing installations can still handle mentions without membership or file access.
-export const slackInstallScopes = [...slackBotScopes, "channels:read", "groups:read", "files:read", "files:write"]
+export const slackInstallScopes = [...slackBotScopes, "chat:write.customize", "channels:read", "channels:join", "groups:read", "files:read", "files:write"]
 export const slackBotEvents = ["app_mention", "message.im", "message.channels", "message.groups"]
 const strings = z.array(z.string()).default([])
 

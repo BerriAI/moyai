@@ -88,7 +88,8 @@ const skillRequest = z.discriminatedUnion("action", [
 function relayPurpose(path: string) {
   if (path === skillsPath) return "run-skills"
   if (path === imagesPath) return "run-images"
-  return path === "/mcp" ? "run-mcp" : "run"
+  if (path === "/mcp" || path.startsWith("/mcp-rest/")) return "run-mcp"
+  return "run"
 }
 
 export function extractGatewayRelayTraceparent(
@@ -113,11 +114,12 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
   app.get("/api/internal/gateway/mcp", async (_request, reply) =>
     reply.code(405).header("allow", "POST, DELETE").send())
 
-  for (const path of ["/v1/models", "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens", "/mcp", skillsPath, imagesPath]) {
+  for (const path of ["/v1/models", "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens", "/mcp", "/mcp-rest/tools/list", "/mcp-rest/tools/call", skillsPath, imagesPath]) {
     const catalog = path === "/v1/models"
-    const mcp = path === "/mcp"
+    const mcpRestList = path === "/mcp-rest/tools/list"
+    const mcp = path === "/mcp" || path.startsWith("/mcp-rest/")
     app.route({
-      method: mcp ? ["POST", "DELETE"] : catalog ? "GET" : "POST",
+      method: path === "/mcp" ? ["POST", "DELETE"] : (catalog || mcpRestList) ? "GET" : "POST",
       url: `/api/internal/gateway${path}`,
       bodyLimit: GATEWAY_REQUEST_BYTES,
       async handler(request, reply) {
@@ -280,7 +282,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
             if (reply.raw.destroyed) abort.abort()
           }
           let body: string | undefined
-          if (!closing) {
+          if (!closing && !mcpRestList) {
             if (!request.body || typeof request.body !== "object" || Array.isArray(request.body)) {
               relaySpan.setAttribute("http.response.status_code", 400)
               endSpan()

@@ -43,6 +43,8 @@ import { GitHubAccess, GitHubAccessError } from "../github.js"
 import { SecretBox, WorkspaceAccessRevoked, workspaceDirection, workspaceInputs } from "../workspace/messages.js"
 import { workspaceReply } from "../workspace/reply.js"
 import { PullRequestReviewLoop } from "./pr-review-loop.js"
+import { resolveHarnessProfile, resolveSetupScripts } from "../routes/harnesses.js"
+import { issueSessionControlToken } from "../routes/session-control.js"
 import { admitTask, chatSettings, reportTask, taskError, taskKey, type TaskRequest } from "./tasks.js"
 import { delegationAccess } from "./delegation-access.js"
 import { steer, type Direction } from "./steering.js"
@@ -62,6 +64,7 @@ interface NewSession {
   linkedFromSessionId?: string | null
   botId?: string | null
   isBotChat?: boolean
+  createdBy?: "user" | "agent"
   conversation?: { key: string; loginRevision?: string; openingMessageId?: string }
 }
 
@@ -732,7 +735,7 @@ export class SessionOrchestrator {
   async createSession(params: NewSession): Promise<Session> {
     const { conversation } = params
     const resolved = await this.resolveNewSession(params)
-    const harness = this.getHarness(resolved.harnessId)
+    const harness = (await resolveHarnessProfile(this.store, params.userId, resolved.harnessId)) ?? this.getHarness(resolved.harnessId)
     const blueprint = this.getBlueprint(params.blueprintId)
     return withSpan(
       "moyai.session.create",
@@ -745,7 +748,7 @@ export class SessionOrchestrator {
       },
       async (span) => {
         const account = await this.gateway.login?.account(params.userId, conversation?.loginRevision)
-        let session = this.newSession({ ...resolved, teamId: account ? account.user.teamId : params.teamId })
+        let session = this.newSession({ ...resolved, teamId: account ? account.user.teamId : params.teamId }, harness)
         if (!conversation) {
           span.setAttribute("moyai.session_id", session.id)
           return this.store.createSession(session)
@@ -776,8 +779,8 @@ export class SessionOrchestrator {
     return { ...params, harnessId: harnessId ?? defaults.harnessId, modelId: modelId ?? defaults.modelId }
   }
 
-  private newSession(params: NewSession & { harnessId: string; modelId: string }): Session {
-    const harness = this.getHarness(params.harnessId)
+  private newSession(params: NewSession & { harnessId: string; modelId: string }, resolvedHarness?: HarnessEntry): Session {
+    const harness = resolvedHarness ?? this.harnesses.get(params.harnessId) ?? this.getHarness(params.harnessId)
     const blueprint = this.getBlueprint(params.blueprintId)
     const now = new Date().toISOString()
     return {
@@ -786,6 +789,8 @@ export class SessionOrchestrator {
       userId: params.userId,
       teamId: params.teamId ?? null,
       isBotChat: params.isBotChat ?? false,
+      createdBy: params.createdBy ?? "user",
+      parentContextRead: false,
       folderId: params.folderId ?? null,
       parentSessionId: params.parentSessionId ?? null,
       linkedFromSessionId: params.linkedFromSessionId ?? null,
@@ -1372,7 +1377,7 @@ export class SessionOrchestrator {
     }
     const repositories = await withPreSubmitSpan("build_request.github_context", () => githubContext)
     const gatewayModelMetadata = await this.gateway.directModelMetadata(run.modelId)
-    const harness = this.getHarness(run.harnessId)
+    const harness = (await resolveHarnessProfile(this.store, session.userId, run.harnessId)) ?? this.getHarness(run.harnessId)
     const attribution = this.gateway.buildAttributionHeaders({
       userId, teamId: this.gateway.login ? access.teamId : teamId,
       sessionId, runId: run.id, harnessId: harness.id, traceparent, tracestate: currentTracestate(),
@@ -1422,10 +1427,21 @@ export class SessionOrchestrator {
     if (testServices?.MOYAI_TEST_DATABASE_URL) secrets.push(testServices.MOYAI_TEST_DATABASE_URL)
     const { env: githubEnv, scopedSecrets } = repositories.credentialsForRunner ? await repositories.credentialsForRunner() : repositories
     secrets.push(githubEnv.GH_TOKEN ?? "", ...(scopedSecrets ?? []))
+    const setupScripts = await resolveSetupScripts(this.store, session.userId)
+    const controlBase = (this.config.internalUrl || this.config.publicUrl).replace(/\/+$/, "")
+    const sessionControlToken = issueSessionControlToken(this.config.sessionSecret, session)
+    secrets.push(sessionControlToken)
+    const sessionControl = {
+      url: controlBase,
+      token: sessionControlToken,
+      turnSource: (session.createdBy === "agent" ? "delegated" : "developer") as "developer" | "delegated",
+    }
     const body = JSON.stringify({
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
+      parentSessionId: session.parentSessionId,
       workspacePreparation,
       delegation, hindsight,
+      sessionControl, setupScripts,
       computerKey: allowTools && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
       workspaceInstructions,
       prompt: [repositories.promptPrefix, bot?.systemPrompt, connectorHint, handoff.prompt].filter(Boolean).join("\n\n"),
@@ -1573,6 +1589,9 @@ export class SessionOrchestrator {
         if (finished && released) this.releaseStaleSandbox(released)
         if (finished && status === "failed") {
           span.setStatus({ code: SpanStatusCode.ERROR, message: text })
+        }
+        if (finished && (status === "completed" || status === "failed")) {
+          void this.notifyParentChildFinished(sessionId, run.id, status, text).catch(() => {})
         }
         return Boolean(finished)
       }
@@ -2597,6 +2616,32 @@ export class SessionOrchestrator {
       }
     }
     return released
+  }
+
+  private async notifyParentChildFinished(
+    childId: string,
+    runId: string,
+    status: "completed" | "failed",
+    text: string,
+  ): Promise<void> {
+    const child = await this.store.getSession(childId)
+    if (!child || child.createdBy !== "agent" || !child.parentSessionId) return
+    const parent = await this.store.getSession(child.parentSessionId)
+    if (!parent || parent.status === "archived" || parent.userId !== child.userId) return
+    const excerpt = text.trim().slice(-1200)
+    const prompt = [
+      `[moyai child_done] Child session "${child.title}" (${child.id}) finished with status=${status}.`,
+      excerpt ? `Last message:\n${excerpt}` : "(no output)",
+      `Inspect with \`moyai snapshot ${child.id}\` or send follow-up with \`moyai send ${child.id} "..."\`.`,
+    ].join("\n\n")
+    await this.startTurn({
+      sessionId: parent.id,
+      prompt,
+      userId: parent.userId,
+      teamId: parent.teamId,
+      operationKey: `child-done:${child.id}:${runId}`,
+      interactive: false,
+    }).catch(() => {})
   }
 }
 

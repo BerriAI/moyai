@@ -58,6 +58,8 @@ opensandbox:
   apiKeyExistingSecret: ""
   # Optional sandbox image ref override; empty uses image.repository:image.tag.
   sandboxImage: ""
+  # Optional Docker-in-sandbox image ref for fast-sandbox-kvm blueprints.
+  fastSandboxImage: ""
   # Seconds to wait for a new OpenSandbox workspace to become ready.
   readyTimeoutSeconds: 180
   # Shared idle capacity for the default blueprint (defaults to 2–10).

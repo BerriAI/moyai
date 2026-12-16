@@ -11,6 +11,8 @@ export const sessionsTable = pgTable("sessions", {
   linkedFromSessionId: text("linked_from_session_id"),
   botId: text("bot_id"),
   isBotChat: boolean("is_bot_chat").notNull().default(false),
+  createdBy: text("created_by").notNull().default("user"),
+  parentContextRead: boolean("parent_context_read").notNull().default(false),
   automationId: text("automation_id"),
   taskKey: text("task_key"),
   harnessId: text("harness_id").notNull(),
@@ -167,6 +169,27 @@ export const usersTable = pgTable("users", {
 export const appSettingsTable = pgTable("app_settings", {
   key: text("key").primaryKey(),
   value: jsonb("value").notNull().$type<Record<string, unknown>>(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+})
+
+export const harnessesTable = pgTable("harnesses", {
+  id: text("id").primaryKey(),
+  slug: text("slug").notNull(),
+  name: text("name").notNull(),
+  version: text("version").notNull().default("1.0.0"),
+  scope: text("scope").notNull().default("organization"),
+  ownerId: text("owner_id"),
+  flavor: text("flavor").notNull().default("custom"),
+  adapterType: text("adapter_type").notNull().default("acp"),
+  command: text("command").notNull(),
+  args: jsonb("args").notNull().$type<string[]>().default([]),
+  installScript: text("install_script").notNull().default(""),
+  env: jsonb("env").notNull().$type<Record<string, string>>().default({}),
+  disableNativeSubagents: boolean("disable_native_subagents").notNull().default(true),
+  nativeStatePaths: jsonb("native_state_paths").notNull().$type<string[]>().default([]),
+  capabilities: jsonb("capabilities").notNull().$type<Record<string, unknown>>().default({}),
+  certified: boolean("certified").notNull().default(false),
+  description: text("description").notNull().default(""),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 })
 
@@ -459,4 +482,26 @@ CREATE TABLE IF NOT EXISTS schedule_changes (
   PRIMARY KEY (repository, pr_number)
 )`,
 `CREATE INDEX IF NOT EXISTS session_pull_requests_session ON session_pull_requests (session_id)`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS created_by TEXT NOT NULL DEFAULT 'user'`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS parent_context_read BOOLEAN NOT NULL DEFAULT FALSE`,
+`CREATE TABLE IF NOT EXISTS harnesses (
+  id TEXT PRIMARY KEY,
+  slug TEXT NOT NULL,
+  name TEXT NOT NULL,
+  version TEXT NOT NULL DEFAULT '1.0.0',
+  scope TEXT NOT NULL DEFAULT 'organization',
+  owner_id TEXT,
+  flavor TEXT NOT NULL DEFAULT 'custom',
+  adapter_type TEXT NOT NULL DEFAULT 'acp',
+  command TEXT NOT NULL,
+  args JSONB NOT NULL DEFAULT '[]'::jsonb,
+  install_script TEXT NOT NULL DEFAULT '',
+  env JSONB NOT NULL DEFAULT '{}'::jsonb,
+  disable_native_subagents BOOLEAN NOT NULL DEFAULT TRUE,
+  native_state_paths JSONB NOT NULL DEFAULT '[]'::jsonb,
+  capabilities JSONB NOT NULL DEFAULT '{}'::jsonb,
+  certified BOOLEAN NOT NULL DEFAULT FALSE,
+  description TEXT NOT NULL DEFAULT '',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+)`,
 ]
