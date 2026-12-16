@@ -1547,6 +1547,46 @@ test("an ordinary Slack mention does not block an earlier plain reply on another
   assert.deepEqual(starts.map(turn => turn.message?.text), ["start", "earlier", "later"])
 })
 
+test("an explicit Slack command waits for an earlier mention to bind the session", { timeout: 5000 }, async t => {
+  const { send, link, starts, signIn, store, turns, workspace, makeWorkspace, delivered } = await setup()
+  const replica = makeWorkspace()
+  const app = Fastify()
+  const secondApp = Fastify()
+  registerSlackRoutes(app, config, workspace)
+  registerSlackRoutes(secondApp, config, replica)
+  t.after(async () => {
+    await Promise.all([workspace.close(), replica.close(), app.close(), secondApp.close()])
+  })
+  await signIn("first")
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  let entered!: () => void
+  let resume!: () => void
+  const creating = new Promise<void>(resolve => { entered = resolve })
+  const gate = new Promise<void>(resolve => { resume = resolve })
+  const createSession = turns.createSession
+  t.mock.method(turns, "createSession", async (params: Parameters<typeof createSession>[0]) => {
+    entered()
+    await gate
+    return createSession(params)
+  })
+  const root = "1700.100"
+  try {
+    await signedEvent(app, slackEvent("start", "channel", "U2", { ts: root }))
+    await creating
+    delivered.length = 0
+    await signedEvent(secondApp, slackEvent("/model", "channel", "U2", { threadTs: root, ts: "1700.101" }))
+    assert.equal(delivered.length, 0)
+  } finally {
+    resume()
+  }
+  for (let attempt = 0; attempt < 40 && !delivered.length; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 50))
+  }
+  assert.equal(starts.length, 1)
+  assert.equal((await store.listSessions()).length, 1)
+  assert.match(delivered.at(-1)!.text, /This session runs .* with model/)
+})
+
 test("Slack replicas admit registered replies in timestamp order and discard expired waiters", async () => {
   let sawBusy!: () => void
   const busy = new Promise<void>(resolve => { sawBusy = resolve })

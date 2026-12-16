@@ -453,24 +453,26 @@ export class WorkspaceMessages {
     return false
   }
 
-  private async updateThreadStarts(key: string, id: string, starting: boolean) {
+  private async updateThreadStarts(key: string, id: string, action: "start" | "renew" | "remove") {
     await this.store.updateGatewayGrant(key, async raw => {
       const starts = this.box.open<Record<string, number>>(key, raw) ?? {}
       const now = Date.now()
       const active = Object.fromEntries(Object.entries(starts).filter(([entry, expires]) => entry !== id && expires > now))
-      if (starting) active[id] = now + threadStartLeaseMs
+      if (action === "start" || (action === "renew" && starts[id] > now)) active[id] = now + threadStartLeaseMs
       return Object.keys(active).length ? this.box.seal(key, active) : null
     })
   }
 
   private async waitForThreadStart(
     key: string, signal: AbortSignal, progress: WorkspaceContext["progress"], renew: () => Promise<boolean>,
+    before?: number,
   ) {
     const deadline = Date.now() + turnWaitMs
     let renewAt = Date.now() + threadStartLeaseMs / 3
     while (!signal.aborted && Date.now() < deadline) {
       const starts = this.box.open<Record<string, number>>(key, await this.store.getGatewayGrant(key))
-      if (!starts || Object.values(starts).every(expires => expires <= Date.now())) return true
+      if (!starts || !Object.entries(starts).some(([id, expires]) =>
+        expires > Date.now() && (before === undefined || Number(id.split(":")[0]) < before))) return true
       if (Date.now() >= renewAt) {
         if (!await renew()) return false
         renewAt = Date.now() + threadStartLeaseMs / 3
@@ -479,6 +481,8 @@ export class WorkspaceMessages {
       progress = undefined
       await delay(100, undefined, { signal }).catch(() => {})
     }
+    if (!signal.aborted) throw new SessionBusy()
+    return false
   }
 
   private async updateFollowUp(
@@ -570,7 +574,7 @@ export class WorkspaceMessages {
       clearInterval(startHeartbeat)
       const id = claim
       claim = undefined
-      await this.updateThreadStarts(threadStartKey, id, false).catch(() => {})
+      await this.updateThreadStarts(threadStartKey, id, "remove").catch(() => {})
     }
     const registerFollowUp = async () => {
       if (waiter || typeof message.metadata.ts !== "string") return
@@ -593,12 +597,12 @@ export class WorkspaceMessages {
         if (signal.aborted || await context.isCurrentInstallation?.() === false) return
       } else if (!direct && prompt) {
         // Publish before reading the sender link so a reply on another replica can wait for admission.
-        claim = randomBytes(16).toString("hex")
-        await this.updateThreadStarts(threadStartKey, claim, true)
+        claim = `${message.metadata.ts ?? ""}:${randomBytes(16).toString("hex")}`
+        await this.updateThreadStarts(threadStartKey, claim, "start")
         const starting = claim
         startHeartbeat = setInterval(async () => {
           if (signal.aborted || await context.isCurrentInstallation?.().catch(() => false) === false || claim !== starting) return
-          await this.updateThreadStarts(threadStartKey, starting, true).catch(() => {})
+          await this.updateThreadStarts(threadStartKey, starting, "renew").catch(() => {})
         }, threadStartLeaseMs / 3).unref()
       }
       if (!context.followUpOnly) context.progress?.("queued")
@@ -617,7 +621,15 @@ export class WorkspaceMessages {
       const { owner } = route
       const { userId, teamId, revision } = owner.account
       const conversationKey = `${this.channel.id}:conversation:${installation}:${owner.senderId}:${userId}:${context.conversation.id}`
-      const binding = this.box.open<{ id: string; openingMessageId?: string }>(conversationKey, await this.store.getGatewayGrant(conversationKey))
+      const readBinding = async () =>
+        this.box.open<{ id: string; openingMessageId?: string }>(conversationKey, await this.store.getGatewayGrant(conversationKey))
+      let binding = await readBinding()
+      if (!binding && claim && route.configure) {
+        const ready = await this.waitForThreadStart(threadStartKey, signal, context.progress,
+          async () => await context.isCurrentInstallation?.() !== false, Number(message.metadata.ts))
+        if (!ready) return
+        binding = await readBinding()
+      }
       const { onQueued } = context
       const existing = binding && await this.store.getSession(binding.id)
       if (existing && (existing.userId !== userId || existing.teamId !== teamId)) return
