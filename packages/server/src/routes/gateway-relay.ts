@@ -2,7 +2,7 @@ import { Readable } from "node:stream"
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace } from "@opentelemetry/api"
 import { z } from "zod"
-import { ImageRequestSchema, SkillName, SkillRefSchema } from "@moyai/shared"
+import { GATEWAY_REQUEST_BYTES, ImageRequestSchema, SkillName, SkillRefSchema } from "@moyai/shared"
 import { generateImage } from "../gateway/images.js"
 import type { Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
@@ -118,7 +118,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
     app.route({
       method: mcp ? ["POST", "DELETE"] : catalog ? "GET" : "POST",
       url: `/api/internal/gateway${path}`,
-      bodyLimit: 16 * 1024 * 1024,
+      bodyLimit: GATEWAY_REQUEST_BYTES,
       async handler(request, reply) {
         const authorization = request.headers.authorization
         const token = authorization?.startsWith("Bearer ") ? authorization.slice(7) : request.headers["x-api-key"]

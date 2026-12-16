@@ -478,6 +478,17 @@ describe("organization GitHub App access", () => {
     assert.equal((await githubFixture({ suspended: true }).github.status()).suspended, true)
   })
 
+  it("gives authorized repository turns the pull request delivery workflow and its limits", async () => {
+    const { promptPrefix } = await githubFixture().github.workspaceContext()
+    assert.match(promptPrefix, /changing an authorized repository.*without waiting for a separate request/)
+    assert.match(promptPrefix, /commit on the task branch, push it to origin, and open a PR with gh pr create/)
+    assert.match(promptPrefix, /Do not push without GitHub authorization for the repository/)
+    assert.match(promptPrefix, /if asked not to open a PR, also leave the branch local/)
+    assert.match(promptPrefix, /Do not push for read-only work/)
+    assert.match(promptPrefix, /git credential fill with the catalog HTTPS clone URL/)
+    assert.match(promptPrefix, /final reply, include the PR URL and any rendered preview URL/)
+  })
+
   it("returns actionable errors without echoing response bodies or credentials", async () => {
     const denied = new GitHubAccess(config, async () => new Response("private-token-must-not-leak", { status: 403 }), () => now)
     await assert.rejects(denied.status(), error => {
@@ -552,11 +563,17 @@ describe("organization GitHub App access", () => {
       assert.equal(JSON.parse(request.workspaceFiles[".moyai/repositories.json"]!).repositories.length, 2)
       assert.equal(request.env.GH_TOKEN, `fixture-installation-token-${index + 1}`)
       assert.match(request.prompt, /\.moyai\/repositories\.json/)
+      assert.match(request.prompt, /deliver the changes as a pull request/)
       assert.ok(!request.prompt.includes(request.env.GH_TOKEN!))
+      assert.match(request.workspaceInstructions ?? "", /AGENTS\.md, CLAUDE\.md/)
+      assert.match(request.workspaceInstructions ?? "", /run the relevant repository-native checks/)
+      assert.match(request.workspaceInstructions ?? "", /links to any relevant pull requests, previews, or artifacts/)
+      assert.match(request.prompt, /Review checkout behavior$/)
     }
     const persisted = JSON.stringify({ sessions: await store.listSessions(), runs: await store.listRuns(session.id), events: await store.listEvents(session.id) })
     assert.ok(!persisted.includes("fixture-installation-token"))
     assert.ok(persisted.includes("[REDACTED]"))
+    assert.ok(!persisted.includes("Moyai workspace instructions"))
     assert.equal((await store.listRuns(session.id))[0]?.prompt, "Review checkout behavior")
   })
 })
