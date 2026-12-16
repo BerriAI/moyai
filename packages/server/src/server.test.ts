@@ -353,6 +353,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
       return Response.json({ code: "INVALID_PARAMETER", message: "test sandbox unavailable" }, { status: 400 })
     })
     const config = loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
       MOYAI_TEMPORAL_ENABLED: "false",
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
       MOYAI_OPENSANDBOX_WARM_POOL_MIN: "0",
