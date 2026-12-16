@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto"
 import { SpanKind } from "@opentelemetry/api"
+import { AUTO_ROUTER_MODEL_PREFIX, looksLikeAutoRouterModel } from "@moyai/shared"
 import type { AttributionHeaders, GatewayMcpServer, ModelPolicy, SkillRef } from "@moyai/shared"
 import { AccountError } from "../auth/accounts.js"
 import { SignInRequired, type DelegatedGatewayLogin } from "./login.js"
@@ -14,6 +15,8 @@ export interface ModelEntry {
   id: string
   provider: string
   ownedBy?: string
+  /** True for LiteLLM auto routers, which pick the underlying model per request. */
+  isAutoRouter?: boolean
 }
 
 interface ModelCapabilities extends ModelPolicy {
@@ -193,7 +196,7 @@ export class LiteLLMGateway {
     }
   }
 
-  async listModels(userId?: string, revision?: string): Promise<ModelEntry[]> {
+  async listModels(userId?: string, revision?: string, scope?: "sender"): Promise<ModelEntry[]> {
     if (this.settings && !(await this.settings.current())) return []
     return withSpan(
       "moyai.gateway.list_models",
@@ -202,20 +205,28 @@ export class LiteLLMGateway {
         let upstream = false
         let responseStatus: number | undefined
         try {
-          const res = await this.catalog(userId, "/v1/models", revision, () => { upstream = true })
+          let requestRevision = revision
+          if (scope === "sender" && this.login) {
+            if (!userId || !revision) throw new SignInRequired()
+            requestRevision = (await this.login.account(userId, revision)).revision
+          }
+          const res = await this.catalog(userId, "/v1/models", requestRevision, () => { upstream = true })
           upstream = true
           responseStatus = res.status
           if (!res.ok) throw new Error("Unable to load models")
           const data = (await res.json()) as { data?: Array<{ id: string; owned_by?: string }> }
-          const models: ModelEntry[] = (data.data ?? []).map((m) => ({
+          const entries = data.data ?? []
+          const known = entries.length > 0 ? await this.autoRouterModelNames(userId, requestRevision) : null
+          const models: ModelEntry[] = entries.map((m) => ({
             id: m.id,
             provider: m.owned_by ?? "litellm",
             ownedBy: m.owned_by,
+            ...(known?.has(m.id) || looksLikeAutoRouterModel(m.id) ? { isAutoRouter: true } : {}),
           }))
           if (this.login) {
             const visible = models.filter(({ id }) => id && id !== "default" && !id.includes("*"))
             if (!visible.length) return []
-            const grantRevision = revision ?? (userId ? await this.login.account(userId).then(grant => grant.revision).catch(() => undefined) : undefined)
+            const grantRevision = requestRevision ?? (userId ? await this.login.account(userId).then(grant => grant.revision).catch(() => undefined) : undefined)
             const metadata = await this.modelMetadata(userId, grantRevision)
             return visible.filter(({ id }) => metadata.get(id)?.chat !== false)
           }
@@ -261,6 +272,29 @@ export class LiteLLMGateway {
       },
       { kind: SpanKind.CLIENT },
     )
+  }
+
+  /**
+   * Names of model groups whose deployments are LiteLLM auto routers
+   * (litellm_params.model under "auto_router/"). The public alias is free-form,
+   * so /v1/models alone cannot identify them. Best effort: null when the
+   * gateway does not expose /v1/model/info to this caller.
+   */
+  private async autoRouterModelNames(userId?: string, revision?: string): Promise<Set<string> | null> {
+    try {
+      const res = await this.catalog(userId, "/v1/model/info", revision)
+      if (!res.ok) return null
+      const data = (await res.json()) as { data?: Array<{ model_name?: string; litellm_params?: { model?: string } }> }
+      if (!Array.isArray(data.data)) return null
+      const names = new Set<string>()
+      for (const entry of data.data) {
+        if (typeof entry?.model_name !== "string" || !entry.model_name) continue
+        if (entry.litellm_params?.model?.startsWith(AUTO_ROUTER_MODEL_PREFIX)) names.add(entry.model_name)
+      }
+      return names
+    } catch {
+      return null
+    }
   }
 
   /**
