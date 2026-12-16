@@ -166,6 +166,19 @@ export const DEFAULT_BLUEPRINTS: Blueprint[] = [
   },
 ]
 
+/** LiteLLM registers every auto-router strategy under this litellm_params.model prefix. */
+export const AUTO_ROUTER_MODEL_PREFIX = "auto_router/"
+
+/**
+ * Name-based fallback for spotting a LiteLLM auto router when deployment
+ * metadata (/v1/model/info) is unavailable. The public alias is free-form, so
+ * this only catches conventional names like "auto_router/dev" or "auto-router".
+ */
+export function looksLikeAutoRouterModel(modelId: string) {
+  return modelId.startsWith(AUTO_ROUTER_MODEL_PREFIX) || /(?:^|[/_.-])auto[-_]?router(?:$|[/_.-])/i.test(modelId)
+}
+
 export function preferredHarness(modelId: string) {
+  if (looksLikeAutoRouterModel(modelId)) return "claude-code"
   return /claude|fable|opus|sonnet/i.test(modelId) ? "claude-code" : "codex"
 }

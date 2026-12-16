@@ -245,6 +245,10 @@ describe("self-service GitHub access", () => {
         assert.ok(appTokens.some(token => auth === `Bearer ${token}`))
         return json({ repositories: [{ ...repository(1), owner: { login: organization } }] })
       }
+      if (url.pathname === "/users/moyai-test%5Bbot%5D") {
+        assert.ok(appTokens.some(token => auth === `Bearer ${token}`) || [userToken, refreshedToken].some(token => auth === `Bearer ${token}`))
+        return json({ id: 9000123, login: "moyai-test[bot]" })
+      }
       throw new Error(`Unexpected GitHub path ${url.pathname}`)
     }
     function server() {
@@ -316,6 +320,7 @@ describe("self-service GitHub access", () => {
     assert.deepEqual(botTurn.scopedSecrets, [botToken])
     assert.ok(!JSON.stringify(botTurn.workspaceFiles).includes(botToken))
     assert.ok(!botTurn.promptPrefix.includes(botToken))
+    assert.match(botTurn.promptPrefix, /Co-Authored-By: moyai-test\[bot\] <9000123\+moyai-test\[bot\]@users\.noreply\.github\.com>/)
     const nextBotTurn = await restarted.github.workspaceContext(memberId)
     assert.notEqual(appTokens.at(-1), botToken)
     assert.deepEqual(nextBotTurn.scopedSecrets, [appTokens.at(-1)])
@@ -408,6 +413,7 @@ function githubFixture(options: { missing?: boolean; suspended?: boolean; wrongO
       const count = options.count ?? 2
       return json({ total_count: count, repositories: Array.from({ length: count }, (_, index) => repository(index + 1)).slice((page - 1) * 100, page * 100) })
     }
+    if (url.endsWith("/users/moyai-test%5Bbot%5D")) return json({ id: 9000123, login: "moyai-test[bot]" })
     throw new Error(`Unexpected GitHub path ${url}`)
   }, () => now)
   return { github, calls }
@@ -460,6 +466,8 @@ describe("organization GitHub App access", () => {
     assert.ok(!JSON.stringify(first.workspaceFiles).includes(first.env.GH_TOKEN!))
     assert.ok(!first.promptPrefix.includes(first.env.GH_TOKEN!))
     assert.match(first.promptPrefix, /find authorized repos/)
+    assert.match(first.promptPrefix, /Co-Authored-By: moyai-test\[bot\] <9000123\+moyai-test\[bot\]@users\.noreply\.github\.com>/)
+    assert.match(first.promptPrefix, /Generated with \[Moyai\]\(https:\/\/github\.com\/BerriAI\/moyai\)/)
     assert.equal(calls.filter(call => call.url.includes("/installation/repositories?")).length, 2)
     assert.equal(calls.find(call => call.url.endsWith("/access_tokens"))?.body, "{}", "token scope comes from the organization grant, never a browser repo selector")
     const second = await github.workspaceContext()
