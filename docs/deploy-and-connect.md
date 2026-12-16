@@ -147,7 +147,9 @@ resources:
     memory: 2Gi
 ```
 
-Keep one Moyai replica on this release. Each replica runs a Temporal worker and a command relay, and the relay does not claim pending commands exclusively. Multi-replica support is planned for a later release. The chart creates a PodDisruptionBudget with `minAvailable: 1` at one replica, but does not ship an HPA. Use a bucket via `storage.s3Bucket` and `storage.s3Region` for durable checkpoints; the fallback uses pod-local files. Configure your ingress to stream SSE without buffering and to support WebSocket upgrades if you use computer sessions.
+Keep one Moyai replica on this release. Each replica runs a Temporal worker and a command relay, and the relay does not claim pending commands exclusively. The chart creates a PodDisruptionBudget with `minAvailable: 1` at one replica, but does not ship an HPA. Use a bucket via `storage.s3Bucket` and `storage.s3Region` for durable checkpoints; the fallback uses pod-local files. Configure your ingress to stream SSE without buffering and to support WebSocket upgrades if you use computer sessions.
+
+**Pending verification on the deployed development stack:** multiple Moyai server replicas, Moyai horizontal pod autoscaling (HPA), and checkpoint recovery across replicas using shared storage. The bucket configuration above does not establish multi-replica readiness.
 
 **Temporal and PostgreSQL.** Use the external PostgreSQL databases above. Set `server.config.persistence.numHistoryShards` at first install (the example uses the chart default of 512); it cannot be changed in place. For Temporal availability, set `server.frontend.replicaCount`, `server.history.replicaCount`, and `server.matching.replicaCount` to 2 and spread their pods across nodes. That is an availability starting point, not a throughput estimate. Moyai does not expose Temporal SDK worker concurrency in this release. When setting PostgreSQL `max_connections`, budget 10 connections per Moyai process (its fixed pool maximum), plus Temporal's persistence pools for every service replica, and room for migrations, monitoring, and administration.
 
@@ -160,6 +162,8 @@ Use the built-in warm pool for quick binds, and pre-pull the exact runner image 
 **Benchmark reference.** On a development build, 50/50 new-session attempts completed across serial runs and two 5-session bursts. Both bursts used cached images but cold sandboxes: p95 bind was about 7 seconds and p95 completion was 13–15 seconds on tool-free prompts. Warm binds typically took about 0.1 seconds. Observed pulls of the 1.38 GB runner image took 46–131 seconds before bind finished. In a separate one-session cold run on a development build, 3/3 turns completed. Server peak usage was 76m CPU and 266 MiB, the sandbox peaked at 275m CPU and 308 MiB, and the server pod held 2–4 PostgreSQL connections. Those samples are not sizing ceilings for real repositories or larger cohorts.
 
 **Before onboarding.** Ramp real sessions and viewers together through the production ingress. A live run at 20 sessions with viewers hit the fixed **600 requests/minute per IP** limit and returned HTTP 429; this release has no Helm or environment knob for it. Each SSE subscriber also polls PostgreSQL every 500 ms. Watch 429s, turn queue time, sandbox startup and pending Pods, server CPU and memory, and PostgreSQL reads and connections. Do not onboard hundreds until the target load through your ingress passes with headroom.
+
+**Pending verification:** live load-ramp results at 6, 10, and 16 concurrent sessions.
 
 ## 2. Connect Okta
 
