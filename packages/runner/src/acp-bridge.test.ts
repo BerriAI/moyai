@@ -657,12 +657,25 @@ describe("ACP process reuse", () => {
     const bridge = new AcpBridge({ idleMs: 60_000 })
     try {
       const events: RunnerStreamEvent[] = []
-      const req = { ...request(), nativeSessionId: "missing-native", prompt: "recovered" }
+      const req = {
+        ...request(),
+        nativeSessionId: "missing-native",
+        history: [
+          { role: "user" as const, content: "earlier question" },
+          { role: "assistant" as const, content: "earlier answer" },
+        ],
+        prompt: "recovered",
+      }
       await bridge.runTurn(req, root, new AbortController().signal, event => events.push(event))
       const nativeEvent = events.find(event => event.type === "native_session")
       assert.ok(nativeEvent && nativeEvent.type === "native_session")
       assert.notEqual(nativeEvent.nativeSessionId, "missing-native")
-      assert.deepEqual(events.at(-1), { type: "complete", text: "recovered", usage: undefined })
+      const complete = events.at(-1)
+      assert.ok(complete && complete.type === "complete")
+      assert.match(complete.text, /Prior conversation history:/)
+      assert.match(complete.text, /earlier question/)
+      assert.match(complete.text, /earlier answer/)
+      assert.match(complete.text, /recovered/)
     } finally {
       await bridge.close()
     }

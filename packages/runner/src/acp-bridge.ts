@@ -251,6 +251,17 @@ function isNativeSessionNotFound(error: unknown): boolean {
   return /resource not found|session not found/i.test(message)
 }
 
+function formatRecoveryHistory(history: RunnerTurnRequest["history"]): string | null {
+  if (!history.length) return null
+  const turns = history.map(message => `${message.role === "user" ? "User" : "Assistant"}:\n${message.content}`)
+  return [
+    "Previous native session state was unavailable, so this conversation was recovered in a new session.",
+    "Prior conversation history:",
+    turns.join("\n\n"),
+    "Current request:",
+  ].join("\n\n")
+}
+
 function extractRpcDetail(error: unknown): string {
   if (!error || typeof error !== "object") return ""
   const data = (error as { data?: unknown }).data
@@ -901,6 +912,7 @@ export class AcpBridge {
                   requestTimer = timeout("setup", this.setupTimeoutMs)
                 }
               }
+              let recoveredFromMissingNativeSession = false
               if (!sessionId || !entry.capabilities) {
                 const init = entry.initialized ?? await this.initialize(entry, req.harness.id)
                 const caps = init.agentCapabilities ?? {}
@@ -966,6 +978,7 @@ export class AcpBridge {
                   } catch (resumeError) {
                     if (!isNativeSessionNotFound(resumeError)) throw resumeError
                     await createNewSession()
+                    recoveredFromMissingNativeSession = true
                   }
                 } else {
                   await createNewSession()
@@ -1025,6 +1038,7 @@ export class AcpBridge {
                   const prompt = [
                     req.skillServer && entry.capabilities?.mcpCapabilities?.http ? req.skillServer.instructions : null,
                     cwd !== workspaceRoot ? `Moyai workspace root: ${workspaceRoot} (separate from the repository working directory).` : null,
+                    recoveredFromMissingNativeSession ? formatRecoveryHistory(req.history) : null,
                     req.prompt,
                   ].filter(Boolean).join("\n\n")
                   return agent.request<PromptResponse>(methods.agent.session.prompt, {
