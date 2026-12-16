@@ -33,6 +33,12 @@
 .settings-menu { min-width: 170px; }
 .settings-actions-cell { text-align: right; }
 .settings-allowed { color: var(--ui-success); }
+.settings-feedback-cell { max-width: 340px; }
+/* The clamp lives on an inner span: a table cell cannot change display. */
+.settings-feedback-expectations {
+  white-space: normal; overflow: hidden;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+}
 .settings-permissions :is(th, td):not(:first-child) { width: 14%; text-align: center; }
 @media (max-width: 720px) {
   .settings-layout { flex-direction: column; }

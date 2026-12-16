@@ -21,7 +21,9 @@ import type {
   SlackThreadPage,
   SlackStatus,
   AuthOptions,
+  FeedbackStatus,
   MoyaiUser,
+  SessionFeedbackSummary,
   SsoSettingsView,
   TeamView,
   UserRole,
@@ -191,6 +193,17 @@ export const api = {
     req<{ run: Run; deduplicated: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
       method: "POST",
       body: JSON.stringify({ content, modelId, mentions, operationKey: `op-${crypto.randomUUID()}` }),
+    }),
+  sendSessionFeedback: (sessionId: string, expectations: string) =>
+    req<{ feedback: SessionFeedbackSummary }>(`/api/sessions/${encodeURIComponent(sessionId)}/feedback`, {
+      method: "POST",
+      body: JSON.stringify({ expectations }),
+    }),
+  listFeedback: () => req<{ feedback: SessionFeedbackSummary[] }>("/api/admin/feedback"),
+  updateFeedback: (id: string, status: FeedbackStatus) =>
+    req<{ feedback: SessionFeedbackSummary }>(`/api/admin/feedback/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ status }),
     }),
   interruptSession: (sessionId: string) =>
     req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/interrupt`, { method: "POST" }),

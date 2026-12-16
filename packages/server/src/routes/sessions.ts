@@ -6,7 +6,9 @@ import {
   GeneratedImageName,
   OpenSessionPullRequest,
   SendMessageInputSchema,
+  SessionFeedbackInputSchema,
   SwitchHarnessInputSchema,
+  summarizeFeedback,
   type Run,
   type Session,
   type SessionEvent,
@@ -17,6 +19,7 @@ import type { Store } from "../db/store.js"
 import type { SkillsHub } from "../gateway/skills.js"
 import { isEventCursor, type SessionOrchestrator } from "../runtime/lifecycle.js"
 import { getRequestUser, type Authenticator } from "../auth/auth.js"
+import { captureSessionFeedback } from "../session-feedback.js"
 
 // A web retry can replay a workspace run. Both responses must show only the
 // authored text, keeping any additional execution context inside the runner.
@@ -306,6 +309,20 @@ export function registerSessionRoutes(
       return reply.status(202).send({ run, deduplicated: true })
     }
     return reply.status(202).send({ run: result.run, deduplicated: result.deduplicated })
+  })
+
+  // The /feedback command: freezes the session so far and files it for admin review.
+  app.post("/api/sessions/:id/feedback", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const { id } = request.params as { id: string }
+    const input = SessionFeedbackInputSchema.parse(request.body)
+    const session = await store.getSession(id)
+    if (!session) return reply.status(404).send({ error: "Session not found" })
+    const feedback = await captureSessionFeedback(store, session, {
+      expectations: input.expectations, reporter: user.email || user.id, surface: "web",
+    })
+    return reply.status(201).send({ feedback: summarizeFeedback(feedback) })
   })
 
   app.post("/api/sessions/:id/interrupt", async (request, reply) => {

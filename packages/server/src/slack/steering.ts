@@ -156,6 +156,16 @@ export class SlackSteering {
       if (steers) return this.change(request, workspaceId, sender, current)
       return { owner: sender, ...this.sessionCommands.prepare(request, sender, current) }
     }
+    if (command?.action === "feedback") {
+      // Anyone linked in the thread can report; the session itself is untouched.
+      const owner = await this.otherProfile(installation, thread.owner.senderId)
+      if (!owner || !isOwner(thread.owner, owner)) return "The owner needs to reconnect this session."
+      const session = await this.messages.conversationSession(
+        installation, owner.senderId, owner.account.userId, `${channel}:${threadTs}`,
+      )
+      if (!session) return "Start a session in this thread first."
+      return this.sessionCommands.recordFeedback(session, command.expectations, request)
+    }
     if (command || chatCommand) {
       return steers ? "Only the session owner can change who can steer."
         : "Only the session owner can change the agent or model."

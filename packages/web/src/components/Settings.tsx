@@ -1,7 +1,7 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { Check, Github, Slack, KeyRound, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
-import type { GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SsoSettingsView, TeamView, UserRole } from "@moyai/shared"
+import { Check, Download, Github, Slack, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
+import type { FeedbackStatus, GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SsoSettingsView, TeamView, UserRole } from "@moyai/shared"
 import { preferredHarness } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type ModelItem, type SessionDefaults, type SessionDefaultsView } from "../v2-api"
@@ -16,7 +16,7 @@ import "./settings.css"
 
 const WorkspaceIntegrations = React.lazy(() => import("./WorkspaceIntegrations"))
 
-export type SettingsSection = "profile" | "team" | "roles" | "members" | "sso" | "slack" | "github" | "gateway" | "session-defaults"
+export type SettingsSection = "profile" | "team" | "roles" | "members" | "sso" | "slack" | "github" | "gateway" | "session-defaults" | "feedback"
 
 const ROLE_LABEL: Record<UserRole, string> = { admin: "Admin", member: "Member" }
 const roles = (["member", "admin"] as const).map(value => ({ value, label: ROLE_LABEL[value] }))
@@ -44,6 +44,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     ...(account?.mode === "accounts" ? [["sso", "Single sign-on", KeyRound] as [SettingsSection, string, LucideIcon]] : []),
     ...(account?.mode === "accounts" ? [["gateway", "AI Gateway", Server] as [SettingsSection, string, LucideIcon]] : []),
     ...(directory ? [["session-defaults", "Session defaults", SlidersHorizontal] as [SettingsSection, string, LucideIcon]] : []),
+    ["feedback", "Feedback", MessageSquareWarning],
     ["slack", "Slack", Slack],
     ["github", "GitHub", Github],
   ]
@@ -76,6 +77,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
           <GatewaySettings onSave={onGatewayChange} signedInWithSso={account.signIn === "sso"} />}
         {active === "session-defaults" && admin && <SessionDefaultsSettings harnesses={harnesses} models={models}
           modelsError={modelsError} onSave={onSessionDefaultsChange} />}
+        {active === "feedback" && admin && <FeedbackSettings />}
         {active === "slack" && (admin
           ? <React.Suspense fallback={<p role="status">Loading Slack settings…</p>}>
               <WorkspaceIntegrations allowToolChoice={account?.gatewaySignIn} />
@@ -431,6 +433,62 @@ function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {
           onClick={() => void save({ harnessId: null, modelId: null })}>Reset to deployment defaults</Button>
       </footer>
     </form>}
+  </section>
+}
+
+const FEEDBACK_STATUS_LABEL: Record<FeedbackStatus, string> = { new: "New", triaged: "Triaged", exported: "Exported", resolved: "Resolved" }
+const feedbackStatuses = (["new", "triaged", "exported", "resolved"] as const).map(value => ({ value, label: FEEDBACK_STATUS_LABEL[value] }))
+
+function reportedAt(createdAt: string) {
+  return new Date(createdAt).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })
+}
+
+function FeedbackSettings() {
+  const { data, setData, error } = useLoad(api.listFeedback)
+  const [actionError, setActionError] = React.useState("")
+  const rows = data?.feedback ?? []
+
+  async function change(id: string, status: FeedbackStatus) {
+    setActionError("")
+    try {
+      const { feedback } = await api.updateFeedback(id, status)
+      setData(current => current && {
+        feedback: current.feedback.map(row => row.id === feedback.id ? feedback : row),
+      })
+    } catch (err) { setActionError(errorMessage(err)) }
+  }
+
+  return <section className="settings-section">
+    <PanelHeader title="Feedback"
+      description="Sessions people flagged with /feedback, each frozen with what the reporter expected. Download a report as a Harbor bundle to rerun it as an eval." />
+    {(error || actionError) && <ErrorNotice>{error || actionError}</ErrorNotice>}
+    {data && !rows.length && <EmptyState icon={MessageSquareWarning} title="No feedback yet"
+      description="When a session goes wrong, send /feedback <what you expected> in the session or in its Slack thread." />}
+    {rows.length > 0 && <div className="settings-card">
+      <table className="settings-table">
+        <thead><tr><th>Session</th><th>What was expected</th><th>Reported by</th><th>When</th><th>Status</th><th><span className="sr-only">Export</span></th></tr></thead>
+        <tbody>{rows.map(row => <tr key={row.id}>
+          <td><div className="settings-person"><span>
+            <strong>{row.sessionTitle || row.sessionId}</strong>
+            <small>via {row.surface === "slack" ? "Slack" : "web"} · {row.snapshotSeq} events</small>
+          </span></div></td>
+          <td className="settings-feedback-cell" title={row.expectations}>
+            <span className="settings-feedback-expectations">{row.expectations}</span>
+          </td>
+          <td className="settings-mono-cell">{row.reporter}</td>
+          <td className="settings-muted-cell">{reportedAt(row.createdAt)}</td>
+          <td>
+            <SearchSelect<FeedbackStatus> compact label={`Status for ${row.sessionTitle || row.id}`} value={row.status}
+              options={feedbackStatuses} onChange={status => void change(row.id, status)} />
+          </td>
+          <td className="settings-actions-cell">
+            <Button asChild variant="outline" size="sm">
+              <a href={`/api/admin/feedback/${encodeURIComponent(row.id)}/bundle`} download><Download size={14} /> Harbor bundle</a>
+            </Button>
+          </td>
+        </tr>)}</tbody>
+      </table>
+    </div>}
   </section>
 }
 

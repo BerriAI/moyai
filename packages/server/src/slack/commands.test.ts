@@ -23,6 +23,28 @@ test("thread mentions parse into session commands", () => {
   )
 })
 
+test("/feedback keeps the raw expectation text, minus one layer of quotes", () => {
+  assert.deepEqual(
+    parseSlackCommand("<@U1> /feedback it should have opened a PR, not pushed to main", bot),
+    { action: "feedback", expectations: "it should have opened a PR, not pushed to main" },
+  )
+  assert.deepEqual(
+    parseSlackCommand('<@U1> /feedback "it should have opened a PR"', bot),
+    { action: "feedback", expectations: "it should have opened a PR" },
+  )
+  assert.deepEqual(
+    parseSlackCommand("<@U1> /feedback expected <https://x|the deploy> to pass", bot),
+    { action: "feedback", expectations: "expected <https://x|the deploy> to pass" },
+  )
+  // Empty expectations become a usage reply downstream instead of a turn.
+  assert.deepEqual(parseSlackCommand("<@U1> /feedback", bot), { action: "feedback", expectations: "" })
+  assert.deepEqual(parseSlackCommand("/feedback keep the description short", bot), {
+    action: "feedback", expectations: "keep the description short",
+  })
+  // Without the slash this is a prompt, matching the other keywords.
+  assert.equal(parseSlackCommand("<@U1> feedback the run looks wrong", bot), undefined)
+})
+
 test("a malformed known command asks for usage instead of starting a turn", () => {
   assert.deepEqual(parseSlackCommand("<@U1> /model one two", bot), { action: "help" })
   assert.deepEqual(parseSlackCommand("<@U1> /agent a b c", bot), { action: "help" })

@@ -5,20 +5,25 @@ import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
 import { and, asc, desc, eq, getTableColumns, gt, isNotNull, isNull, lte, ne, sql } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
 import { taskFollowupPrefix } from "../runtime/tasks.js"
+import { summarizeFeedback } from "@moyai/shared"
 import type {
   Approval,
   Automation,
   Bot,
   Connection,
+  FeedbackStatus,
   UserRole,
   Run,
   Session,
   SessionEvent,
   SessionEventKind,
+  SessionFeedback,
+  SessionFeedbackSummary,
 } from "@moyai/shared"
 import {
   approvalsTable,
   automationsTable,
+  sessionFeedbackTable,
   BOOTSTRAP_STATEMENTS,
   botsTable,
   connectionsTable,
@@ -210,6 +215,12 @@ export interface Store {
   listApprovals(sessionId?: string): Promise<Approval[]>
   changeApproval(expected: Approval, session: Session, decision: ApprovalDecision): Promise<Approval | null>
   expirePendingApprovals(runId: string): Promise<void>
+
+  // Session feedback (/feedback reports; rows outlive their session)
+  recordSessionFeedback(feedback: SessionFeedback): Promise<SessionFeedback>
+  listSessionFeedback(): Promise<SessionFeedbackSummary[]>
+  getSessionFeedback(id: string): Promise<SessionFeedback | null>
+  updateSessionFeedback(id: string, patch: { status: FeedbackStatus }): Promise<SessionFeedbackSummary | null>
 
   // Bots
   upsertBot(bot: Bot): Promise<Bot>
@@ -1365,6 +1376,35 @@ export class PostgresStore implements Store {
       .where(and(eq(approvalsTable.runId, runId), eq(approvalsTable.status, "pending")))
   }
 
+  async recordSessionFeedback(feedback: SessionFeedback): Promise<SessionFeedback> {
+    const [inserted] = await this.db.insert(sessionFeedbackTable)
+      .values({ ...feedback, createdAt: new Date(feedback.createdAt) })
+      .onConflictDoNothing({ target: sessionFeedbackTable.id })
+      .returning({ id: sessionFeedbackTable.id })
+    if (inserted) return feedback
+    const existing = await this.getSessionFeedback(feedback.id)
+    if (!existing) throw new Error("Feedback record disappeared after insert")
+    return existing
+  }
+
+  async listSessionFeedback(): Promise<SessionFeedbackSummary[]> {
+    const { trajectory: _trajectory, ...columns } = getTableColumns(sessionFeedbackTable)
+    const rows = await this.db.select(columns).from(sessionFeedbackTable).orderBy(desc(sessionFeedbackTable.createdAt))
+    return rows.map(row => mapFeedback(row))
+  }
+
+  async getSessionFeedback(id: string): Promise<SessionFeedback | null> {
+    const [row] = await this.db.select().from(sessionFeedbackTable).where(eq(sessionFeedbackTable.id, id))
+    return row ? { ...mapFeedback(row), trajectory: row.trajectory } : null
+  }
+
+  async updateSessionFeedback(id: string, patch: { status: FeedbackStatus }): Promise<SessionFeedbackSummary | null> {
+    const [row] = await this.db.update(sessionFeedbackTable).set({ status: patch.status })
+      .where(eq(sessionFeedbackTable.id, id))
+      .returning()
+    return row ? mapFeedback(row) : null
+  }
+
   async changeApproval(expected: Approval, session: Session, decision: ApprovalDecision): Promise<Approval | null> {
     return this.db.transaction(async (tx) => {
       const [row] = await tx.select().from(sessionsTable)
@@ -2177,6 +2217,33 @@ export class MemoryStore implements Store {
         return a
       })
   }
+  private feedback = new Map<string, SessionFeedback>()
+
+  async recordSessionFeedback(feedback: SessionFeedback): Promise<SessionFeedback> {
+    const existing = this.feedback.get(feedback.id)
+    if (existing) return { ...existing }
+    this.feedback.set(feedback.id, { ...feedback })
+    return { ...feedback }
+  }
+
+  async listSessionFeedback(): Promise<SessionFeedbackSummary[]> {
+    return [...this.feedback.values()]
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .map(summarizeFeedback)
+  }
+
+  async getSessionFeedback(id: string): Promise<SessionFeedback | null> {
+    const found = this.feedback.get(id)
+    return found ? { ...found } : null
+  }
+
+  async updateSessionFeedback(id: string, patch: { status: FeedbackStatus }): Promise<SessionFeedbackSummary | null> {
+    const found = this.feedback.get(id)
+    if (!found) return null
+    found.status = patch.status
+    return summarizeFeedback(found)
+  }
+
   async expirePendingApprovals(runId: string): Promise<void> {
     for (const a of this.approvals.values()) {
       if (a.runId === runId && a.status === "pending") {
@@ -2444,6 +2511,18 @@ function mapRun(r: typeof runsTable.$inferSelect): Run {
     status: r.status as Run["status"],
     startedAt: toIso(r.startedAt),
     finishedAt: r.finishedAt ? toIso(r.finishedAt) : null,
+  }
+}
+
+function mapFeedback(
+  r: Omit<typeof sessionFeedbackTable.$inferSelect, "trajectory"> & { trajectory?: Record<string, unknown> },
+): SessionFeedbackSummary {
+  const { trajectory: _trajectory, surface, status, createdAt, ...rest } = r
+  return {
+    ...rest,
+    surface: surface as SessionFeedbackSummary["surface"],
+    status: status as SessionFeedbackSummary["status"],
+    createdAt: toIso(createdAt),
   }
 }
 

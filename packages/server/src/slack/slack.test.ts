@@ -2231,13 +2231,24 @@ async function sharedThread(t: import("node:test").TestContext, listModels?: Sla
   return { ...ctx, installation, root, reply, controls, teammate }
 }
 
+test("a top-level feedback mention still reaches the linked sender's agent", async t => {
+  const { starts, send, teammate } = await sharedThread(t)
+  await send(slackEvent("/feedback keep the description short", "channel", "U3", { ts: "1701.100" }))
+  assert.equal(starts.length, 2)
+  assert.equal(starts[1].userId, teammate.id)
+  assert.match(starts[1].prompt, /keep the description short/)
+})
+
 test("feedback and allow still work when both people have signed out of the browser", async t => {
-  const { starts, send, reply, teammate, login, workspace, installation } = await sharedThread(t)
+  const { starts, store, send, reply, teammate, login, workspace, installation } = await sharedThread(t)
   await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
   await login.logout(login.seal("session", { userId: user.id, revision: "first" }))
   await login.logout(login.seal("session", { userId: teammate.id, revision: "second" }))
-  await send(slackEvent("/feedback keep the description short", "channel", "U3", { ts: "1701.100" }))
-  assert.equal(starts.at(-1)?.userId, teammate.id)
+  await send(reply("1701.100", "/feedback keep the description short", "U3"))
+  assert.equal(starts.length, 1)
+  const [report] = await store.listSessionFeedback()
+  assert.equal(report?.reporter, "U3")
+  assert.equal(report.sessionId, starts[0].sessionId)
   assert.match((await send(reply("1701.101", "allow <@U3>", "U2")))!, /can now steer/)
   await send(reply("1701.102", "continue", "U3", "message"))
   assert.equal(starts.at(-1)?.userId, user.id)
@@ -2245,7 +2256,7 @@ test("feedback and allow still work when both people have signed out of the brow
 })
 
 test("a stale link blocks feedback and steering until the teammate reconnects", async t => {
-  const { starts, store, send, reply, controls, teammate, turns, login, workspace, installation } = await sharedThread(t)
+  const { starts, store, send, reply, controls, teammate, turns, login, workspace, installation, root } = await sharedThread(t)
   await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
   // A sign-in on the old server replaced the linked revision without retaining it.
   await store.updateGatewayGrant(teammate.id, async () => login.seal(`grant:${teammate.id}`, {
@@ -2259,10 +2270,11 @@ test("a stale link blocks feedback and steering until the teammate reconnects", 
   registerSlackRoutes(app, config, replica)
   t.after(async () => { await app.close(); await replica.close() })
   const feedback = (ts: string) => {
-    const event = slackEvent("/feedback change the description", "channel", "U3", { ts, subtype: "file_share" })
+    const event = slackEvent("/feedback change the description", "channel", "U3", { ts, threadTs: root, subtype: "file_share" })
     return { ...event, event: { ...event.event, files: [{ id: "F12345", name: "image.png" }] } }
   }
   await signedEvent(app, feedback("1701.100"))
+  assert.deepEqual(await store.listSessionFeedback(), [])
   assert.equal(notices.length, 1)
   assert.equal(notices[0].target.senderId, "U3")
   const link = notices[0].text.match(/<([^>]+)>/)?.[1]
@@ -2281,9 +2293,15 @@ test("a stale link blocks feedback and steering until the teammate reconnects", 
   assert.match((await allow("1701.104"))!, /can now steer/)
   await send(reply("1701.105", "continue", "U3", "message"))
   assert.equal(starts.at(-1)?.message?.source.senderId, "U3")
+  assert.equal(starts.at(-1)?.userId, user.id)
+  const runCount = starts.length
   await signedEvent(app, feedback("1702.100"))
-  assert.equal(starts.at(-1)?.userId, teammate.id)
-  assert.equal(starts.at(-1)?.loginRevision, "replacement")
+  assert.equal(starts.length, runCount)
+  const reports = await store.listSessionFeedback()
+  assert.equal(reports.length, 1)
+  assert.equal(reports[0].sessionId, starts[0].sessionId)
+  assert.equal(reports[0].reporter, "U3")
+  assert.equal(reports[0].expectations, "change the description")
 })
 
 test("a teammate’s failed sign-in renewal does not prompt the owner to link", async t => {
@@ -3060,4 +3078,28 @@ test("a restart after binding but before the first run recovers the thread once"
   assert.match(starts[0].prompt, /first line\\nU2/)
   assert.doesNotMatch(starts[0].prompt, /resolve what|request refers to|\nU2/)
   assert.equal(starts[1].prompt, "continue")
+})
+
+test("feedback reports identify a thread owner's expired sign-in to a linked teammate", async t => {
+  const { login, send, reply, store } = await sharedThread(t)
+  const account = login.account.bind(login)
+  t.mock.method(login, "account", async (...args: Parameters<typeof account>) => {
+    if (args[0] === user.id) throw new SignInRequired()
+    return account(...args)
+  })
+  assert.match((await send(reply("1701.101", "/feedback expected a fix", "U3")))!, /owner needs to reconnect/)
+  assert.deepEqual(await store.listSessionFeedback(), [])
+})
+
+test("retrying a Slack feedback delivery preserves the original snapshot and status", async t => {
+  const { send, reply, store } = await sharedThread(t)
+  const report = reply("1701.101", "/feedback expected a fix", "U3")
+  await send(report)
+  const [first] = await store.listSessionFeedback()
+  await store.updateSessionFeedback(first.id, { status: "triaged" })
+  await store.appendEvent(first.sessionId, null, "user_message", { text: "later" })
+  await send(report)
+  assert.deepEqual(await store.listSessionFeedback(), [{ ...first, status: "triaged" }])
+  await send(reply("1701.102", "/feedback expected a fix", "U3"))
+  assert.equal((await store.listSessionFeedback()).length, 2)
 })

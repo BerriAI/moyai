@@ -1,6 +1,7 @@
-import { DEFAULT_HARNESSES, SLACK_COMMAND_KEYWORDS } from "@moyai/shared"
+import { DEFAULT_HARNESSES, FEEDBACK_EXPECTATIONS_MAX, SLACK_COMMAND_KEYWORDS, stripFeedbackQuotes } from "@moyai/shared"
 import type { HarnessEntry, Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
+import { captureSessionFeedback, FEEDBACK_ACK, FEEDBACK_USAGE } from "../session-feedback.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { SessionBusy, type SessionOrchestrator } from "../runtime/lifecycle.js"
 import type { SenderProfile, WorkspaceMessages, WorkspaceReply, WorkspaceSessions } from "../workspace/messages.js"
@@ -21,6 +22,7 @@ export const slackCommandHelp = [
   "• `/profile` — your saved agent × model profiles, with a dropdown and a Save button to apply one",
   "• `/profile save <name>`, `/profile <name>`, `/profile delete <name>` — save, apply, or delete a profile",
   "• `/allow @teammate` and `/revoke @teammate` — change who can steer",
+  "• `/feedback <what you expected>` — flag this session for admin review",
   "• `/help` — show this list",
 ].join("\n")
 
@@ -40,7 +42,8 @@ export function parseSlackCommand(rawText: string, botUserId: string): SlackComm
   const trimmed = rawText.trim()
   const mention = /^<@([A-Z0-9]+)>\s+(\S[\s\S]*)$/.exec(trimmed)
   if (mention && mention[1] !== botUserId) return
-  const [keyword, ...rest] = (mention ? mention[2].trim() : trimmed).split(/\s+/)
+  const commandText = mention ? mention[2].trim() : trimmed
+  const [keyword, ...rest] = commandText.split(/\s+/)
   const slash = keyword.startsWith("/")
   // Without the mention, only an explicit slash form is a command.
   if (!mention && !slash) return
@@ -50,6 +53,11 @@ export function parseSlackCommand(rawText: string, botUserId: string): SlackComm
     const target = rest.length === 1 ? /^<@([A-Z0-9]+)>$/i.exec(rest[0]) : null
     if (target) return { action, target: target[1] }
     return slash ? { action: "help" } : undefined
+  }
+  if (action === "feedback") {
+    // Free text: keep the raw remainder (an empty one gets a usage reply).
+    if (!slash) return
+    return { action: "feedback", expectations: stripFeedbackQuotes(commandText.slice(keyword.length)) }
   }
   if (!slash) return
   // Slack may wrap a pasted identifier in code formatting.
@@ -214,6 +222,10 @@ export class SlackSessionCommands {
   ): Promise<string | WorkspaceReply | null | undefined> {
     const { installation, threadTs } = request
     let { command } = request
+    if (command?.action === "feedback") {
+      return session ? this.recordFeedback(session, command.expectations, request)
+        : "Start a session in this thread first."
+    }
     if (command && command.action !== "model" && command.action !== "agent" && command.action !== "profile") {
       return slackCommandHelp
     }
@@ -273,6 +285,16 @@ export class SlackSessionCommands {
     if (rebound) await this.threads.watch(installation, channel, threadTs, linked.id, senderId)
     const suffix = rebound ? " This thread now continues there." : ` Follow it in Moyai; this thread stays on the previous session.`
     return `Switched to ${target.name} with model \`${linked.modelId}\` in a linked session${withLink(this.sessionLink(linked.id))}.${suffix}`
+  }
+
+  /** Files a /feedback report for this thread's session. Any linked sender in the thread may report. */
+  async recordFeedback(session: Session, expectations: string, request: SlackRequest) {
+    const trimmed = expectations.trim().slice(0, FEEDBACK_EXPECTATIONS_MAX)
+    if (!trimmed) return FEEDBACK_USAGE
+    await captureSessionFeedback(this.store, session, {
+      expectations: trimmed, reporter: request.userId, surface: "slack",
+    }, `${request.installation}:${request.message.id}`)
+    return FEEDBACK_ACK
   }
 
   /** The model control: a dropdown of the owner's catalog, falling back to text without one. */
@@ -341,7 +363,6 @@ export class SlackSessionCommands {
     const profiles = await this.profiles.all(installation, userId)
     return profileListReply(threadTs, { harnessId: session.harnessId, modelId: session.modelId }, profiles, name, this.logo)
   }
-
   private async setModel(sessionId: string, currentModelId: string, modelId: string) {
     if (modelId.length > modelIdMax) return "That model id is too long."
     if (modelId === currentModelId) return `Already using \`${modelId}\`.`

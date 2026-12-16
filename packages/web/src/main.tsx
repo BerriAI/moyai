@@ -1,5 +1,6 @@
 import React from "react"
 import { createRoot } from "react-dom/client"
+import { FEEDBACK_EXPECTATIONS_MAX, feedbackCommand } from "@moyai/shared"
 import type { Approval, HarnessEntry, Run, Session, SessionEvent, Mention, SkillRef } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
@@ -137,6 +138,7 @@ function App({ account, onAccountChange }: {
   const accountId = account?.id
   const transcriptCache = React.useMemo(() => new SessionTranscriptCache(), [accountId])
   const [sessionError, setSessionError] = React.useState("")
+  const [feedbackNotice, setFeedbackNotice] = React.useState("")
   const [sessionLoadError, setSessionLoadError] = React.useState("")
   const [sessionLoadAttempt, setSessionLoadAttempt] = React.useState(0)
   const [recentSessionsError, setRecentSessionsError] = React.useState("")
@@ -474,6 +476,19 @@ function App({ account, onAccountChange }: {
   }, [activeSessionId, sessionLoadAttempt, transcriptCache, project])
 
   const handleSubmitPrompt = async (prompt: string, mentions?: Mention[]) => {
+    // /feedback files a report about this session instead of starting a turn.
+    const expectations = feedbackCommand(prompt)
+    if (expectations !== undefined) {
+      setFeedbackNotice("")
+      if (!activeSessionId) throw new Error("Open the session that went wrong, then send /feedback there.")
+      if (!expectations) throw new Error("Tell us what you expected after /feedback.")
+      if (expectations.length > FEEDBACK_EXPECTATIONS_MAX) {
+        throw new Error(`Keep feedback to ${FEEDBACK_EXPECTATIONS_MAX} characters or fewer.`)
+      }
+      await api.sendSessionFeedback(activeSessionId, expectations)
+      setFeedbackNotice("Thanks — this session is flagged for admin review.")
+      return
+    }
     if (!activeSessionId) {
       const options = draftSessionOptions(models, selectedModel, draftChoice, defaults, Boolean(account), modelError)
       await openCreatedSession(() => api.createSession({
@@ -547,9 +562,10 @@ function App({ account, onAccountChange }: {
           <SidebarToggle collapsed={!mobileOpen} onToggle={() => setMobileOpen(open => !open)} />
           <MoyaiBrand onClick={() => { selectTab("sessions"); selectSession(null) }} />
         </div>
-        {(modelError || sessionAlert || (activeTab === "sessions" && threadFailed)) && (
+        {(modelError || sessionAlert || feedbackNotice || (activeTab === "sessions" && threadFailed)) && (
           <div className="app-alerts">
             {modelError && <div className="action-toast" role="alert">{modelError}<button onClick={() => location.reload()}>Retry</button></div>}
+            {feedbackNotice && <div className="action-toast" role="status">{feedbackNotice}<button onClick={() => setFeedbackNotice("")}>Dismiss</button></div>}
             {activeTab === "sessions" && threadFailed && <div className="action-toast" role="alert">
               Couldn’t load the Slack thread. <button onClick={retryThread}>Retry</button>
             </div>}
