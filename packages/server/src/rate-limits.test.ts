@@ -28,18 +28,23 @@ it("isolates same-IP user budgets for metadata, SSE, and turns while limiting an
   })
   const a = user("a")
   const b = user("b")
-  for (const [url, max] of [["/api/me", 2_400], ["/api/sessions/test/events", 1_200]] as const) {
-    for (let i = 0; i < max; i++) assert.equal((await app.inject({ url, headers: a })).statusCode, 200)
+  const create = { method: "POST", url: "/api/sessions", headers: a } as const
+  const turn = { method: "POST", url: "/api/sessions/test/messages", headers: a } as const
+  const malformed = { ...create, headers: { ...a, "content-type": "application/json" }, payload: "{" }
+  assert.equal((await app.inject({ ...create, payload: { prompt: "Start a turn" } })).statusCode, 200)
+  assert.equal((await app.inject({ ...create, payload: { title: "No prompt" } })).statusCode, 200)
+  for (const [url, remaining] of [["/api/me", 2_397], ["/api/sessions/test/events", 1_200]] as const) {
+    for (let i = 0; i < remaining; i++) assert.equal((await app.inject({ url, headers: a })).statusCode, 200)
+    if (url === "/api/me") assert.equal((await app.inject(malformed)).statusCode, 400)
     const rejected = await app.inject({ url, headers: a })
     assert.equal(rejected.statusCode, 429)
     assert.equal(rejected.headers["retry-after"], "60")
     assert.equal((await app.inject({ url, headers: b })).statusCode, 200)
   }
 
-  const create = { method: "POST", url: "/api/sessions", headers: a } as const
-  const turn = { method: "POST", url: "/api/sessions/test/messages", headers: a } as const
+  assert.equal((await app.inject(malformed)).statusCode, 429)
   assert.equal((await app.inject({ ...create, payload: { title: "No prompt" } })).statusCode, 429)
-  assert.equal((await app.inject({ ...create, payload: { prompt: "Start a turn" } })).statusCode, 200)
+  assert.equal((await app.inject({ ...create, payload: { prompt: "Start a turn" } })).statusCode, 429)
   for (let i = 0; i < 119; i++) assert.equal((await app.inject(turn)).statusCode, 200)
   assert.equal((await app.inject(turn)).statusCode, 429)
   assert.equal((await app.inject({ ...turn, headers: b })).statusCode, 200)

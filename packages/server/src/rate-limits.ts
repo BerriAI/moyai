@@ -9,13 +9,7 @@ type Bucket = keyof typeof limits
 
 function bucketFor(request: FastifyRequest): Bucket {
   const path = request.routeOptions.url
-  if (request.method === "POST") {
-    if (path === "/api/sessions/:id/messages") return "turn"
-    if (path === "/api/sessions") {
-      const prompt = (request.body as { prompt?: unknown } | null)?.prompt
-      if (typeof prompt === "string" && prompt.trim()) return "turn"
-    }
-  }
+  if (request.method === "POST" && path === "/api/sessions/:id/messages") return "turn"
   if (request.method === "GET" && path === "/api/sessions/:id/events") return "stream"
   return "metadata"
 }
@@ -70,12 +64,13 @@ export function registerAuthenticatedRateLimits(
       if (request.routeOptions.config.rateLimit === undefined) await limitAnonymous(request, reply)
       return
     }
-    if (request.method === "POST" && path === "/api/sessions") return
     return limitUser(user.subject ?? user.id, bucketFor(request), reply)
   })
   app.addHook("preValidation", async (request, reply) => {
     if (request.method !== "POST" || request.routeOptions.url !== "/api/sessions") return
+    const prompt = (request.body as { prompt?: unknown } | null)?.prompt
+    if (typeof prompt !== "string" || !prompt.trim()) return
     const user = getRequestUser(request, config)
-    if (user) return limitUser(user.subject ?? user.id, bucketFor(request), reply)
+    if (user) return limitUser(user.subject ?? user.id, "turn", reply)
   })
 }
