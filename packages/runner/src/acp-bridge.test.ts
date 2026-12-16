@@ -173,6 +173,25 @@ createInterface({ input: process.stdin }).on("line", async line => {
     active = id
     const update = update => send({ method: "session/update", params: { sessionId: params.sessionId, update } })
     const chunk = (text, messageId) => update({ sessionUpdate: "agent_message_chunk", messageId, content: { type: "text", text } })
+    const thought = text => update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text } })
+    if (text.startsWith("thought-timer:")) {
+      const secret = text.slice("thought-timer:".length)
+      const split = Math.floor(secret.length / 2)
+      for (let i = 0; i < 50; i++) thought("think ")
+      thought(secret.slice(0, split))
+      await new Promise(resolve => setTimeout(resolve, 600))
+      thought(secret.slice(split) + " before answering")
+      chunk("Answer")
+      reply({ stopReason: "end_turn" })
+      return
+    }
+    if (text.startsWith("thought-exit:")) {
+      thought("Buffered thought")
+      if (text.endsWith("error")) send({ id, error: { code: -32603, message: "fixture failed" } })
+      else if (text.endsWith("complete")) reply({ stopReason: "end_turn" })
+      else update({ sessionUpdate: "plan", entries: [{ content: "Cancel now", status: "in_progress", priority: "medium" }] })
+      return
+    }
     if (text === "segmented" || text === "tool only") {
       if (text === "segmented") chunk("Running tests.")
       else chunk("  ")
@@ -663,6 +682,39 @@ describe("ACP process reuse", () => {
       { content: "Apply fix", status: "in_progress", priority: "medium" },
     ])
   })
+
+  it("batches thought chunks without newlines while the prompt is still running and holds split secrets", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const secret = randomUUID()
+    const events: RunnerStreamEvent[] = []
+    await withRedactedSecrets([secret], () => bridge.runTurn(
+      { ...request(), prompt: "thought-timer:" + secret }, root, new AbortController().signal, event => events.push(event),
+    ))
+    const output = events.filter(e => e.type === "thought_delta" || e.type === "delta")
+    assert.deepEqual(output, [
+      { type: "thought_delta", text: "think ".repeat(50) },
+      { type: "thought_delta", text: "[REDACTED] before answering" },
+      { type: "delta", text: "Answer" },
+    ])
+  })
+
+  for (const exit of ["complete", "error", "cancel"]) {
+    it(`flushes buffered thought on prompt ${exit}`, async t => {
+      const bridge = new AcpBridge()
+      t.after(() => bridge.close())
+      const controller = new AbortController()
+      const events: RunnerStreamEvent[] = []
+      const turn = bridge.runTurn({ ...request(), prompt: "thought-exit:" + exit }, root, controller.signal, event => {
+        events.push(event)
+        if (event.type === "plan") controller.abort()
+      })
+      if (exit === "complete") await turn
+      else await assert.rejects(turn, exit === "cancel" ? { name: "AbortError" } : /fixture failed/)
+      assert.deepEqual(events.filter(e => e.type === "thought_delta"), [{ type: "thought_delta", text: "Buffered thought" }])
+      if (exit === "complete") assert.equal(events.at(-2)?.type, "thought_delta")
+    })
+  }
 
   it("cancels a prompt, keeps a responsive process, and never replays a dispatched prompt", async t => {
     const bridge = new AcpBridge({ promptTimeoutMs: 500 })

@@ -19,7 +19,7 @@ import {
 import { computerToolName } from "./computer/events.js"
 import { AcpRelay, type AcpRelaySession } from "./acp-relay.js"
 import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, withGitHubCredentials, withoutGitHubCredentials } from "./github-credentials.js"
-import { getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
+import { getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
 import type { TurnSteering } from "./steering.js"
 
 const REUSABLE_HARNESS_COMMANDS = new Set(["claude-agent-acp", "claude-code-acp", "codex-acp"])
@@ -29,12 +29,17 @@ const TRUNCATED = "\n[… truncated]"
 const MAX_ACTIVE_TOOLS = 128
 const MAX_TOOL_CONTENT_BLOCKS = 64
 const DEFAULT_TOOL_UPDATE_INTERVAL_MS = 250
+const THOUGHT_FLUSH_INTERVAL_MS = 250
 const MAX_RAW_THOUGHT_BYTES = THOUGHT_STREAM_LIMITS.maxBytes * 2
 
-function plainActivityText(value: string, truncated = false) {
-  return redactRunnerText(stripVTControlCharacters(value)
+function stripActivityControls(value: string) {
+  return stripVTControlCharacters(value)
     .replace(/\r\n?/g, "\n")
-    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, ""), undefined, truncated)
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, "")
+}
+
+function plainActivityText(value: string, truncated = false) {
+  return redactRunnerText(stripActivityControls(value), undefined, truncated)
 }
 
 function truncateActivity(text: string, limit: number, truncated = false) {
@@ -144,15 +149,15 @@ function appendBoundedText(stream: { output: string; truncated: boolean }, chunk
   return stream.output + chunk.slice(0, end)
 }
 
-function lastCompleteLineEnd(text: string): number {
-  const nl = text.lastIndexOf("\n")
-  const cr = text.length >= 2 ? text.lastIndexOf("\r", text.length - 2) : -1
-  return Math.max(nl, cr)
-}
-
-function formatBoundedStream(rawText: string, truncated: boolean, limit: number, complete = true): string {
-  const safe = plainActivityText(rawText, truncated || !complete)
-  return truncateActivity(safe, limit, truncated)
+function formatThought(rawText: string, truncated: boolean, terminal: boolean): string {
+  const stable = rawText.replace(/(?:\x1b(?:\[[0-?]*[ -/]*|\][^\x07\x1b]*(?:\x1b)?|[ -/]*)|\x9b[0-?]*[ -/]*|\x9d[^\x07\x1b\x9c]*(?:\x1b)?|[\ud800-\udbff])$/, "")
+  const plain = stripActivityControls(stable)
+  const cleaned = redactRunnerTextPrefix(plain)
+  const limit = THOUGHT_STREAM_LIMITS.maxBytes
+  if (truncated) return truncateActivity(cleaned + TRUNCATED, limit)
+  if (Buffer.byteLength(cleaned) <= limit - Buffer.byteLength(TRUNCATED)) return cleaned
+  if (terminal && Buffer.byteLength(cleaned) <= limit) return cleaned
+  return truncateActivity(cleaned + TRUNCATED, limit)
 }
 
 export function normalizePlanEntries(entries: unknown): PlanEntry[] {
@@ -1038,45 +1043,19 @@ export class AcpBridge {
           const pending = new Set<string>()
           const thoughtStream = { output: "", truncated: false }
           let thoughtEmitted = ""
-          let lastThoughtFlushAt = 0
-          let thoughtFlushTimer: NodeJS.Timeout | null = null
+          let thoughtTimer: NodeJS.Timeout | undefined
           let lastPlanSerialized = ""
-          const clearThoughtFlushTimer = () => {
-            if (!thoughtFlushTimer) return
-            clearTimeout(thoughtFlushTimer)
-            thoughtFlushTimer = null
-          }
-          const flushThought = (force: boolean, final = false) => {
-            if (!thoughtStream.output || thoughtEmitted.endsWith(TRUNCATED)) {
-              clearThoughtFlushTimer()
-              return
-            }
-            const now = Date.now()
-            const remaining = this.toolUpdateIntervalMs - (now - lastThoughtFlushAt)
-            if (!force && remaining > 0) {
-              if (!thoughtFlushTimer) {
-                thoughtFlushTimer = setTimeout(() => {
-                  thoughtFlushTimer = null
-                  if (streamingPrompt) flushThought(false)
-                }, remaining)
-              }
-              return
-            }
-            clearThoughtFlushTimer()
-            let rawSlice = thoughtStream.output
-            if (!final) {
-              const lineEnd = lastCompleteLineEnd(thoughtStream.output)
-              if (lineEnd < 0) return
-              rawSlice = thoughtStream.output.slice(0, lineEnd + 1)
-            }
-            const cleaned = formatBoundedStream(rawSlice, thoughtStream.truncated, THOUGHT_STREAM_LIMITS.maxBytes, final)
+          const flushThought = withRedactedSecrets([relaySecret], () => AsyncLocalStorage.bind((terminal = false) => {
+            clearTimeout(thoughtTimer)
+            thoughtTimer = undefined
+            if (!thoughtStream.output || thoughtEmitted.endsWith(TRUNCATED)) return
+            const cleaned = formatThought(thoughtStream.output, thoughtStream.truncated, terminal)
             if (cleaned.length > thoughtEmitted.length && cleaned.startsWith(thoughtEmitted)) {
               const delta = cleaned.slice(thoughtEmitted.length)
               thoughtEmitted = cleaned
-              lastThoughtFlushAt = now
               emit({ type: "thought_delta", text: delta })
             }
-          }
+          }))
           const cancelPermissions = () => {
             for (const id of pending) this.resolveApproval(id, false)
           }
@@ -1087,7 +1066,9 @@ export class AcpBridge {
               const { update } = params
               if (update.sessionUpdate === "agent_thought_chunk" && update.content?.type === "text" && typeof update.content.text === "string") {
                 thoughtStream.output = appendBoundedText(thoughtStream, update.content.text, MAX_RAW_THOUGHT_BYTES)
-                flushThought(false)
+                if (!thoughtTimer && !thoughtEmitted.endsWith(TRUNCATED)) {
+                  thoughtTimer = setTimeout(flushThought, THOUGHT_FLUSH_INTERVAL_MS).unref()
+                }
                 return
               }
               if (update.sessionUpdate === "plan" && "entries" in update && Array.isArray(update.entries)) {
@@ -1100,7 +1081,7 @@ export class AcpBridge {
                 return
               }
               if (update.sessionUpdate === "agent_message_chunk" && update.content?.type === "text" && typeof update.content.text === "string") {
-                flushThought(true)
+                flushThought()
                 if (!firstTokenRecorded) {
                   firstTokenRecorded = true
                   promptSpan?.addEvent("first_token")
@@ -1113,7 +1094,7 @@ export class AcpBridge {
                 return
               }
               if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") return
-              if (update.sessionUpdate === "tool_call") flushThought(true)
+              if (update.sessionUpdate === "tool_call") flushThought()
               const callId = update.toolCallId
               if (typeof callId !== "string" || !callId || callId.length > 256) return
               const computerName = computerToolName(
@@ -1263,6 +1244,8 @@ export class AcpBridge {
           let requestTimer = timeout("setup", entry.capabilities || entry.initialized
             ? Math.min(this.setupTimeoutMs, ACP_HEALTH_TIMEOUT_MS) : this.setupTimeoutMs)
           const onAbort = () => {
+            streamingPrompt = false
+            flushThought(true)
             cancelPermissions()
             if (!promptSent || !sessionId) {
               expire()
@@ -1462,13 +1445,14 @@ export class AcpBridge {
               const thoughtTokens = result.usage?.thoughtTokens
               const usage = typeof thoughtTokens === "number" && Number.isSafeInteger(thoughtTokens) && thoughtTokens > 0
                 ? { thoughtTokens } : undefined
-              flushThought(true, true)
+              flushThought(true)
               const hasFinalSegment = Boolean(currentSegment.trim())
               finishSegment()
               const text = isCodex ? segments.at(-1) ?? "" : joinTextSegments(segments)
               emit({ type: "complete", text, ...((hasFinalSegment || isCodex) && segments.length > 1 ? { segments } : {}), usage })
               return true
             } catch (error) {
+              flushThought(true)
               signal.throwIfAborted()
               const gatewayError = entry.relay?.lastGatewayError()
               const stderrTail = entry.stderrTail.trim()
@@ -1488,8 +1472,8 @@ export class AcpBridge {
               }
               throw formatAcpError(error, req.modelId, gatewayError)
             } finally {
-              if (streamingPrompt) flushThought(true, true)
-              clearThoughtFlushTimer()
+              if (streamingPrompt) flushThought(true)
+              clearTimeout(thoughtTimer)
               let cleaned = false
               try {
                 const relayClosed = (async () => entry.relay?.end())()
