@@ -136,16 +136,16 @@ createInterface({ input: process.stdin }).on("line", async line => {
         credential,
         childEnv: process.env.GH_TOKEN ?? null })
     }
-    if (text === "progress") {
+    if (text === "progress" || text === "unfinished progress") {
       send({ method: "session/update", params: { sessionId: params.sessionId, update: {
         sessionUpdate: "tool_call", toolCallId: "prog-1", title: "Bash", kind: "execute", status: "in_progress",
         rawInput: { command: "npm test" },
       } } })
       send({ method: "session/update", params: { sessionId: params.sessionId, update: {
         sessionUpdate: "tool_call_update", toolCallId: "prog-1", status: "in_progress",
-        rawOutput: { stdout: "running suite 1\\n" },
+        rawOutput: text === "progress" ? { stdout: "running suite 1\\n" } : { stdout: "partial output", stderr: "diagnostic tail" },
       } } })
-      send({ method: "session/update", params: { sessionId: params.sessionId, update: {
+      if (text === "progress") send({ method: "session/update", params: { sessionId: params.sessionId, update: {
         sessionUpdate: "tool_call_update", toolCallId: "prog-1", status: "completed",
         rawOutput: { stdout: "running suite 1\\nall passed\\n" },
       } } })
@@ -939,6 +939,19 @@ describe("ACP process reuse", () => {
     }
   })
 
+  it("flushes buffered diagnostics before completing a turn with unfinished tools", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const events: RunnerStreamEvent[] = []
+    await bridge.runTurn({ ...request(), prompt: "unfinished progress" }, root, new AbortController().signal,
+      event => events.push(event))
+    const updates = events.filter(event => event.type === "tool_call" && event.callId === "prog-1")
+    assert.deepEqual(updates.at(-1)?.details, {
+      kind: "execute", command: "npm test", output: "partial output", stderr: "diagnostic tail",
+    })
+    assert.equal(events.at(-1)?.type, "complete")
+  })
+
   it("keeps the missing native ID until a recovery prompt succeeds with history", async t => {
     const bridge = new AcpBridge({ idleMs: 60_000 })
     t.after(() => bridge.close())
@@ -1092,6 +1105,25 @@ test("flushes a non-terminal output tail and redacts stderr across ACP updates",
       toolCallId: "shell", status: "failed", rawOutput: { stderr: secret.slice(8) + "\n" },
     }, progress, undefined, stderrBuffer)
     assert.equal(result.stderr, "[REDACTED]\n")
+  })
+})
+
+test("redacts a split stderr credential even when the second chunk repeats the prefix", () => {
+  const prefix = "example-"
+  const tail = prefix + randomUUID()
+  withRedactedSecrets([prefix + tail], () => {
+    const buffer = new ToolActivityOutput()
+    const progress = normalizeToolActivity({
+      toolCallId: "shell", kind: "execute", status: "in_progress", rawOutput: { stderr: prefix },
+    }, undefined, undefined, buffer)
+    const next = normalizeToolActivity({
+      toolCallId: "shell", status: "in_progress", rawOutput: { stderr: tail + "\n" },
+    }, progress, undefined, buffer)
+    assert.equal(next.stderr, "[REDACTED]\n")
+    const final = normalizeToolActivity({
+      toolCallId: "shell", status: "failed", rawOutput: { stderr: prefix + tail + "\nfinished" },
+    }, next, undefined, buffer)
+    assert.equal(final.stderr, "[REDACTED]\nfinished")
   })
 })
 

@@ -105,17 +105,33 @@ export class ToolActivityOutput {
   }
 
   appendSnapshot(data: string, final: boolean) {
-    if (final || (this.buffer && data.startsWith(this.buffer.toString("utf8", 0, this.length)))) {
+    const previous = this.buffer?.toString("utf8", 0, this.length) ?? ""
+    const completedLines = previous.slice(0, previous.lastIndexOf("\n") + 1)
+    if (final || (previous && data.startsWith(previous)) || (completedLines && data.startsWith(completedLines))) {
       this.length = 0
       this.truncated = false
     }
     this.append(data)
   }
 
-  preview(complete = true) {
+  appendStderr(data: string, final: boolean) {
+    if (final && this.buffer && !this.truncated) {
+      const previous = this.buffer.toString("utf8", 0, this.length)
+      const next = data.slice(0, TOOL_ACTIVITY_LIMITS.output)
+      // ACP leaves raw stderr untyped. Prefer the final snapshot unless
+      // joining the chunks is needed to redact a credential at the boundary.
+      if (redactRunnerText(previous + next) === redactRunnerText(previous) + redactRunnerText(next)) {
+        this.appendSnapshot(data, true)
+        return
+      }
+    }
+    this.append(data)
+  }
+
+  preview(complete = true, unfinished = false) {
     if (!this.buffer) return
     const raw = this.buffer.toString("utf8", 0, this.length)
-    const safe = plainActivityText(raw, this.truncated || !complete)
+    const safe = plainActivityText(raw, this.truncated || !complete || unfinished)
     if (complete) return truncateActivity(safe, TOOL_ACTIVITY_LIMITS.output, this.truncated)
     const end = raw.endsWith("\r") && safe.endsWith("\n")
       ? safe.slice(0, -1).lastIndexOf("\n")
@@ -265,7 +281,7 @@ export function normalizeToolActivity(
     if (error) {
       if (!final) {
         if (stderrBuffer) {
-          stderrBuffer.appendSnapshot(error, false)
+          stderrBuffer.appendStderr(error, false)
           const safeErr = stderrBuffer.preview(false)
           if (safeErr) details.stderr = safeErr
         } else {
@@ -276,7 +292,7 @@ export function normalizeToolActivity(
         }
       } else {
         if (stderrBuffer) {
-          stderrBuffer.appendSnapshot(error, false)
+          stderrBuffer.appendStderr(error, true)
           const finalErr = stderrBuffer.preview()
           if (finalErr) details.stderr = finalErr
         } else {
@@ -1034,6 +1050,18 @@ export class AcpBridge {
             progressTimer?: NodeJS.Timeout
             computer: boolean
           }>()
+          const flushUnfinishedTools = () => {
+            for (const [callId, tool] of activeTools) {
+              if (tool.progressTimer) clearTimeout(tool.progressTimer)
+              const output = tool.terminal?.preview(true, true) || tool.inlineOutput?.preview(true, true)
+              const stderr = tool.stderrBuffer?.preview(true, true)
+              const details = { ...tool.details, ...(output && { output }), ...(stderr && { stderr }) }
+              if ((output || stderr) && JSON.stringify(details) !== tool.lastEmittedDetails) {
+                tool.lastEmittedDetails = JSON.stringify(details)
+                emit({ type: "tool_call", callId, name: tool.name, input: {}, details })
+              }
+            }
+          }
           const activeApprovalSpans = new Map<string, Span>()
           const pending = new Set<string>()
           const thoughtStream = { output: "", truncated: false }
@@ -1463,6 +1491,7 @@ export class AcpBridge {
               const usage = typeof thoughtTokens === "number" && Number.isSafeInteger(thoughtTokens) && thoughtTokens > 0
                 ? { thoughtTokens } : undefined
               flushThought(true, true)
+              flushUnfinishedTools()
               const hasFinalSegment = Boolean(currentSegment.trim())
               finishSegment()
               const text = isCodex ? segments.at(-1) ?? "" : joinTextSegments(segments)
@@ -1488,7 +1517,10 @@ export class AcpBridge {
               }
               throw formatAcpError(error, req.modelId, gatewayError)
             } finally {
-              if (streamingPrompt) flushThought(true, true)
+              if (streamingPrompt) {
+                flushThought(true, true)
+                flushUnfinishedTools()
+              }
               clearThoughtFlushTimer()
               let cleaned = false
               try {
