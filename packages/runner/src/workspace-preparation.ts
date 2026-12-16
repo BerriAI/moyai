@@ -7,10 +7,30 @@ import { join } from "node:path"
 import { stripVTControlCharacters } from "node:util"
 import type { RunnerStreamEvent, RunnerTurnRequest } from "@moyai/shared"
 import { withGitHubCredentialFile, withGitHubCredentials } from "./github-credentials.js"
-import { redactRunnerText } from "./telemetry.js"
+import { redactRunnerText, withRedactedSecrets } from "./telemetry.js"
 
 export const workspacePreparationState = ".moyai-preparation.json"
 const logLimit = 4096
+const inheritedEnvironment = /^(?:PATH|HOME|USER|LOGNAME|SHELL|LANG|LANGUAGE|LC_\w+|TZ|TMP|TEMP|TMPDIR|XDG_\w+|(?:HTTP|HTTPS|ALL|NO)_PROXY|NODE_EXTRA_CA_CERTS|SSL_CERT_(?:FILE|DIR)|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE|GIT_SSL_CAINFO|NPM_CONFIG_CAFILE)$/i
+const turnSecretEnvironment = /(?:^|_)(?:API_KEY|PRIVATE_KEY|ACCESS_KEY|TOKEN|TOKENS|SECRET|SECRETS|PASSWORD|PASSWD|CREDENTIAL|CREDENTIALS|AUTHORIZATION|COOKIE|DATABASE_URL)(?:_|$)/i
+
+function preparationEnvironment(overrides: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const inherited = Object.entries(process.env).filter(([name]) => inheritedEnvironment.test(name))
+  const configured = Object.entries(overrides).filter(([name]) => !turnSecretEnvironment.test(name))
+  return { ...Object.fromEntries(inherited), ...Object.fromEntries(configured), GIT_TERMINAL_PROMPT: "0" }
+}
+
+function proxyCredentials(env: NodeJS.ProcessEnv) {
+  return Object.entries(env).flatMap(([name, value]) => {
+    if (!value || !/^(?:HTTP|HTTPS|ALL)_PROXY$/i.test(name)) return []
+    try {
+      const { username, password } = new URL(value)
+      return username || password ? [value, username, password, decodeURIComponent(username), decodeURIComponent(password)] : []
+    } catch {
+      return [value]
+    }
+  })
+}
 
 async function preparationState(path: string, sessionId: string, hash: string) {
   try {
@@ -20,8 +40,7 @@ async function preparationState(path: string, sessionId: string, hash: string) {
       const buffer = Buffer.alloc(1024)
       const { bytesRead } = await file.read(buffer)
       const state = JSON.parse(buffer.toString("utf8", 0, bytesRead))
-      if (state?.sessionId === sessionId && state.hash === hash &&
-          (state.result === "success" || state.result === "failure")) return state.result as "success" | "failure"
+      return state?.sessionId === sessionId && state.hash === hash && state.result === "success"
     } finally {
       await file.close()
     }
@@ -87,9 +106,7 @@ export async function prepareWorkspace(
   if (!commands) return
   const hash = createHash("sha256").update(JSON.stringify(commands)).digest("hex")
   const path = join(directory, workspacePreparationState)
-  const previous = await preparationState(path, turn.sessionId, hash)
-  if (previous === "success") return
-  if (previous === "failure") return "Workspace preparation previously failed for the current commands. Verify any prerequisites you need before relying on them."
+  if (await preparationState(path, turn.sessionId, hash)) return
 
   signal.throwIfAborted()
   emit({ type: "status", message: "Running workspace preparation." })
@@ -100,11 +117,9 @@ export async function prepareWorkspace(
     try {
       const script = join(scratch, "prepare.sh")
       await writeFile(script, commands.join("\n") + "\n", { mode: 0o600 })
-      outcome = await withGitHubCredentialFile(turn.env, file =>
-        runScript(script, directory, withGitHubCredentials({
-          PATH: process.env.PATH, HOME: turn.env.HOME ?? process.env.HOME,
-          LANG: process.env.LANG, GIT_TERMINAL_PROMPT: "0",
-        }, turn.env, file), signal, timeoutMs))
+      const env = preparationEnvironment(turn.env)
+      outcome = await withRedactedSecrets(proxyCredentials(env), () => withGitHubCredentialFile(turn.env, file =>
+        runScript(script, directory, withGitHubCredentials(env, turn.env, file), signal, timeoutMs)))
     } finally {
       await rm(scratch, { recursive: true, force: true })
     }
@@ -113,13 +128,15 @@ export async function prepareWorkspace(
   }
   signal.throwIfAborted()
   let stateWarning = ""
-  const stage = join(directory, `${workspacePreparationState}.${randomUUID()}`)
-  try {
-    await writeFile(stage, JSON.stringify({ sessionId: turn.sessionId, hash, result: outcome.failure ? "failure" : "success" }), { flag: "wx", mode: 0o600 })
-    await rename(stage, path)
-  } catch {
-    await rm(stage, { force: true }).catch(() => {})
-    stateWarning = " Workspace preparation state could not be saved."
+  if (!outcome.failure) {
+    const stage = join(directory, `${workspacePreparationState}.${randomUUID()}`)
+    try {
+      await writeFile(stage, JSON.stringify({ sessionId: turn.sessionId, hash, result: "success" }), { flag: "wx", mode: 0o600 })
+      await rename(stage, path)
+    } catch {
+      await rm(stage, { force: true }).catch(() => {})
+      stateWarning = " Workspace preparation state could not be saved."
+    }
   }
   const summary = (outcome.failure ? `Workspace preparation failed (${outcome.failure}).` : "Workspace preparation completed.") + stateWarning
   emit({ type: "status", message: [summary, outcome.output].filter(Boolean).join("\n") })
