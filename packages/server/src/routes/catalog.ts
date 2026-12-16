@@ -20,6 +20,7 @@ export function registerCatalogRoutes(
   app.get("/api/harnesses", async () => ({
     harnesses: orchestrator.listHarnesses(),
     defaults: await resolveSessionDefaults(store, config),
+    queuesFollowUps: orchestrator.queuesFollowUps,
   }))
 
   app.get("/api/blueprints", async () => ({

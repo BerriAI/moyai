@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { draftSessionOptions, modelForHarness, selectDraftDefaults, selectDraftHarness, sortModels } from "../src/modelSelection.js"
+import { draftAwaitingModels, draftSessionOptions, modelForHarness, selectDraftDefaults, selectDraftHarness, sortModels } from "../src/modelSelection.js"
 
 test("submits a selected model without a harness when the harness request is unavailable", () => {
   const modelId = "openai/gpt-5.5"
@@ -28,6 +28,22 @@ test("does not submit the implicit catalog model before server defaults load", (
   assert.deepEqual(draftSessionOptions([{ id: selectedModel }], selectedModel, undefined, undefined, true, ""), {
     harnessId: undefined, modelId: undefined,
   })
+})
+
+test("holds the first prompt while models load instead of rejecting it", () => {
+  const defaults = { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" }
+  // Before /api/models resolves, submitting the draft would throw and reject
+  // the user's first prompt, so the composer must keep the submit path closed.
+  assert.throws(() => draftSessionOptions([], defaults.modelId, undefined, defaults, true, ""), /Waiting for your LiteLLM models/)
+  assert.equal(draftAwaitingModels(false, true), true)
+  // Once the catalog resolves, the gate opens and the same draft submits.
+  assert.equal(draftAwaitingModels(false, false), false)
+  assert.deepEqual(draftSessionOptions([{ id: defaults.modelId }], defaults.modelId, undefined, defaults, true, ""), defaults)
+  // If the catalog fails, loading ends and the existing error handling takes
+  // over: the submit attempt surfaces the fetch error and keeps the draft.
+  assert.throws(() => draftSessionOptions([], defaults.modelId, undefined, defaults, true, "Gateway unreachable"), /Gateway unreachable/)
+  // An open session's composer never waits on the catalog.
+  assert.equal(draftAwaitingModels(true, true), false)
 })
 
 test("keeps the picked model on a harness switch without a compatible model", () => {
