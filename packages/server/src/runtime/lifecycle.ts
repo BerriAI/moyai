@@ -783,10 +783,10 @@ export class SessionOrchestrator {
       if (!await tx.hasCommand(command)) return
       const run = await tx.getRun(command.runId)
       if (!run || run.finishedAt || run.sessionId !== session.id) return
-      const preserveSessionStatus = await tx.hasOtherUnfinishedOrNewerRun(session.id, run.id)
       await this.finishRun(tx, run, "failed", `The session workflow ended (${status}) before the turn finished.`, {
-        preserveSessionStatus,
+        preserveSessionStatus: true,
       })
+      await tx.reconcileSessionStatusFromNewestRun(session.id)
       if (run.status !== "queued") return session
     })
     if (running) await this.interruptRunner(running, command.runId)

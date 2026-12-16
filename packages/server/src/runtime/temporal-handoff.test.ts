@@ -13,7 +13,9 @@ import { createRunnerApp } from "@moyai/runner"
 import type { Run, RunnerTurnRequest, Session, SessionEvent } from "@moyai/shared"
 import { Client, Connection, defaultPayloadConverter } from "@temporalio/client"
 import pg from "pg"
+import { loadConfig } from "../config.js"
 import { PostgresStore, type SessionCommand } from "../db/store.js"
+import { SessionOrchestrator } from "./lifecycle.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 const temporalAddress = process.env.MOYAI_TEST_TEMPORAL_ADDRESS
@@ -157,6 +159,75 @@ async function until<T>(fn: () => Promise<T | undefined>, timeout = 30_000): Pro
     await delay(50)
   } while (Date.now() < end)
   return assert.fail("Timed out waiting for Temporal turn")
+}
+
+async function strandedTurnFixture(t: TestContext) {
+  const store = new PostgresStore(databaseUrl!)
+  t.after(() => store.close())
+  await store.init()
+  const sessions = new SessionOrchestrator(
+    loadConfig({ DATABASE_URL: databaseUrl, MOYAI_TEMPORAL_ENABLED: "true" }),
+    store,
+    {} as never,
+    {} as never,
+    {} as never,
+  )
+  const session = await sessions.createSession({ userId: `handoff-${randomUUID()}`, title: "Temporal handoff" })
+  t.after(async () => {
+    const cleanup = new PostgresStore(databaseUrl!)
+    try { await cleanup.deleteSession(session.id) } finally { await cleanup.close() }
+  })
+
+  const olderRun: Run = {
+    id: `run-${randomUUID()}`,
+    sessionId: session.id,
+    operationKey: `op-${randomUUID()}`,
+    status: "queued",
+    prompt: "Older turn",
+    harnessId: session.harnessId,
+    modelId: session.modelId,
+    sandboxId: session.sandboxId,
+    writerEpoch: session.writerEpoch,
+    traceId: null,
+    error: null,
+    startedAt: new Date(Date.now() - 1_000).toISOString(),
+    finishedAt: null,
+  }
+  const newerRun: Run = {
+    ...olderRun,
+    id: `run-${randomUUID()}`,
+    operationKey: `op-${randomUUID()}`,
+    prompt: "Newer turn",
+    startedAt: new Date().toISOString(),
+  }
+  const olderCommand: SessionCommand = { id: olderRun.id, sessionId: session.id, runId: olderRun.id, kind: "turn" }
+  const newerCommand: SessionCommand = { id: newerRun.id, sessionId: session.id, runId: newerRun.id, kind: "turn" }
+  await store.withSession(session.id, async tx => {
+    await tx.createRun(olderRun)
+    await tx.createRun(newerRun)
+    await tx.enqueue(olderCommand, session.userId, session.teamId)
+    await tx.enqueue(newerCommand, session.userId, session.teamId)
+    await tx.updateRun(olderRun.id, { status: "running" })
+    await tx.updateSession(session.id, { status: "running" })
+  })
+
+  return { store, sessions, session, olderRun, newerRun, olderCommand, newerCommand }
+}
+
+for (const newerFirst of [true, false]) {
+  it(`reflects the newest outcome after reconciling both stranded runs (${newerFirst ? "newer" : "older"} first)`,
+    { skip: !databaseUrl }, async t => {
+      const { store, sessions, session, olderRun, newerRun, olderCommand, newerCommand } = await strandedTurnFixture(t)
+      const [first, last] = newerFirst ? [newerCommand, olderCommand] : [olderCommand, newerCommand]
+      await sessions.failClosedWorkflowTurn(first, "TERMINATED")
+      assert.equal((await store.getRun(first.runId))?.status, "failed")
+      assert.equal((await store.getRun(last.runId))?.finishedAt, null)
+      assert.equal((await store.getSession(session.id))?.status, "running")
+      await sessions.failClosedWorkflowTurn(last, "TERMINATED")
+      assert.equal((await store.getRun(olderRun.id))?.status, "failed")
+      assert.equal((await store.getRun(newerRun.id))?.status, "failed")
+      assert.equal((await store.getSession(session.id))?.status, "failed")
+    })
 }
 
 it("fails a running turn when its Temporal workflow is terminated without a terminal event", { skip: !enabled, timeout: 65_000 }, async t => {

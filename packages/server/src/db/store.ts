@@ -379,11 +379,26 @@ export class PostgresStore implements Store {
     return rows.length > 0
   }
 
-  async hasOtherUnfinishedOrNewerRun(sessionId: string, runId: string) {
-    const { rows } = await this.db.execute(sql`SELECT 1 FROM runs candidate JOIN runs stranded ON stranded.id = ${runId}
-      WHERE candidate.session_id = ${sessionId} AND candidate.id <> stranded.id
-        AND (candidate.finished_at IS NULL OR candidate.started_at > stranded.started_at) LIMIT 1`)
-    return rows.length > 0
+  async reconcileSessionStatusFromNewestRun(sessionId: string) {
+    await this.db.execute(sql`
+      WITH latest AS (
+        SELECT r.status FROM runs r
+        WHERE r.session_id = ${sessionId}
+        ORDER BY r.started_at DESC, (
+          SELECT min(e.seq) FROM session_events e
+          WHERE e.session_id = r.session_id AND e.run_id = r.id AND e.kind = 'user_message'
+        ) DESC NULLS LAST, r.id DESC
+        LIMIT 1
+      )
+      UPDATE sessions
+      SET status = CASE WHEN latest.status = 'failed' THEN 'failed' ELSE 'idle' END,
+      updated_at = now()
+      FROM latest
+      WHERE sessions.id = ${sessionId}
+        AND NOT EXISTS (
+          SELECT 1 FROM runs WHERE session_id = ${sessionId} AND finished_at IS NULL
+        )
+    `)
   }
 
   async hasUnfinishedRun(sessionId: string) {
