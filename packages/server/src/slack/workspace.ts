@@ -880,10 +880,11 @@ export class SlackWorkspace {
     const eventThreadTs = typeof event.thread_ts === "string" ? event.thread_ts : undefined
     const threadTs = eventThreadTs ?? (!direct ? ts : undefined)
     const text = stripBotMention(rawText, settings.botUserId) || (files.length ? "Shared a file" : "")
+    const command = direct ? undefined : parseSlackCommand(rawText, settings.botUserId)
     const request: SlackRequest = {
       installation: settings.installation, channel, ts, threadTs, userId, isMention, direct, isChannelReply,
-      // A linked thread accepts commands bare ("/model") or tagged ("@Moyai /model").
-      command: !direct ? parseSlackCommand(rawText, settings.botUserId) : undefined,
+      // Top-level feedback has no session to flag. Keep routing it to the sender's agent.
+      command: command?.action === "feedback" && threadTs === ts ? undefined : command,
       message: {
         id: `${channel}:${ts}`,
         text,

@@ -479,21 +479,15 @@ function App({ account, onAccountChange }: {
     // /feedback files a report about this session instead of starting a turn.
     const feedback = /^\/feedback(?:\s+([\s\S]+))?$/.exec(prompt.trim())
     if (feedback) {
-      if (!activeSessionId) {
-        setSessionError("Open the session that went wrong, then send /feedback there.")
-        return
-      }
+      setFeedbackNotice("")
+      if (!activeSessionId) throw new Error("Open the session that went wrong, then send /feedback there.")
       const expectations = stripFeedbackQuotes(feedback[1] ?? "")
-      if (!expectations) {
-        setSessionError("Add what you expected: /feedback <what should have happened>.")
-        return
+      if (!expectations) throw new Error("Tell us what you expected after /feedback.")
+      if (expectations.length > FEEDBACK_EXPECTATIONS_MAX) {
+        throw new Error(`Keep feedback to ${FEEDBACK_EXPECTATIONS_MAX} characters or fewer.`)
       }
-      try {
-        await api.sendSessionFeedback(activeSessionId, expectations.slice(0, FEEDBACK_EXPECTATIONS_MAX))
-        setFeedbackNotice("Thanks — this session is flagged for review under Settings → Feedback.")
-      } catch (error) {
-        setSessionError(error instanceof Error ? error.message : "Couldn’t send the feedback.")
-      }
+      await api.sendSessionFeedback(activeSessionId, expectations)
+      setFeedbackNotice("Thanks — this session is flagged for admin review.")
       return
     }
     if (!activeSessionId) {

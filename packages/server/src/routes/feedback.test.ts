@@ -61,10 +61,22 @@ describe("session feedback", () => {
     assert.equal((kept?.trajectory as unknown as AtifTrajectory).steps.length, 2)
   })
 
+  it("keeps automatic follow-ups in the trace but out of the task instructions", async () => {
+    const store = new MemoryStore()
+    const original = await seed(store)
+    await store.appendEvent(original.id, "run-2", "user_message", { text: "Continue after delegation.", automatic: true })
+    const filed = await captureSessionFeedback(store, (await store.getSession(original.id))!, {
+      expectations: "Fix the test", reporter: "U7", surface: "slack",
+    })
+    const files = harborBundle(filed)
+    assert.equal(files["task/instruction.md"], "Fix the flaky test\n")
+    assert.match(files["trajectory.json"], /Continue after delegation/)
+  })
+
   it("serves admin list, status changes and the Harbor bundle", async t => {
     const store = new MemoryStore()
     const filed = await captureSessionFeedback(store, await seed(store), {
-      expectations: "It should have fixed the test", reporter: "moe@berri.ai", surface: "web",
+      expectations: "It should have fixed the test", reporter: "reporter@example.com", surface: "web",
     })
     const app = adminApp(store)
     t.after(() => app.close())
@@ -89,6 +101,9 @@ describe("session feedback", () => {
     assert.equal(files["task/tests/expectations.md"], "It should have fixed the test\n")
     assert.match(files["task/task.toml"], /moyai_session_id = "sess-1"/)
     assert.match(files["task/tests/test.sh"], /reward\.txt/)
+    assert.match(files["task/task.toml"], /LITELLM_PROXY_API_BASE/)
+    assert.match(files["task/task.toml"], /LITELLM_PROXY_API_KEY/)
+    assert.match(files["task/tests/judge.py"], /chat\/completions/)
     assert.equal(JSON.parse(files["trajectory.json"]).schema_version, "ATIF-v1.8")
   })
 

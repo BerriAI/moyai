@@ -45,7 +45,7 @@ export async function captureSessionFeedback(
  * Written to disk it runs with `harbor run --path <dir>/task`; trajectory.json
  * is the recorded ground truth for trace-only judging. The verifier is a
  * template: it judges the trial against expectations.md with an LLM and
- * expects ANTHROPIC_API_KEY via [verifier.env].
+ * uses the configured LiteLLM gateway via [verifier.env].
  */
 export function harborBundle(feedback: SessionFeedback): Record<string, string> {
   const trajectory = feedback.trajectory as unknown as Partial<AtifTrajectory>
@@ -70,15 +70,16 @@ timeout_sec = 3600
 timeout_sec = 900
 
 [verifier.env]
-ANTHROPIC_API_KEY = "\${ANTHROPIC_API_KEY}"
+LITELLM_PROXY_API_BASE = "\${LITELLM_PROXY_API_BASE}"
+LITELLM_PROXY_API_KEY = "\${LITELLM_PROXY_API_KEY}"
 `
   const test = `#!/bin/bash
 # Judges the trial against expectations.md. Template: swap in your own
 # verifier (tests, harbor-rewardkit judge, ...) for task-specific grading.
 set -euo pipefail
 mkdir -p /logs/verifier
-if [ -z "\${ANTHROPIC_API_KEY:-}" ]; then
-  echo "ANTHROPIC_API_KEY is required for the LLM judge" >&2
+if [ -z "\${LITELLM_PROXY_API_BASE:-}" ] || [ -z "\${LITELLM_PROXY_API_KEY:-}" ]; then
+  echo "Configure the LiteLLM gateway for the judge" >&2
   exit 1
 fi
 python3 /tests/judge.py /tests/expectations.md > /logs/verifier/reward.txt
@@ -102,21 +103,20 @@ if not outcome.strip():
     outcome = open(reference, encoding="utf-8").read() if os.path.exists(reference) else "(no outcome captured)"
 
 request = urllib.request.Request(
-    "https://api.anthropic.com/v1/messages",
+    os.environ["LITELLM_PROXY_API_BASE"].rstrip("/") + "/chat/completions",
     data=json.dumps({
         "model": "claude-sonnet-5-5",
-        "max_tokens": 16,
-        "system": "You grade agent work. Reply with exactly PASS or FAIL.",
-        "messages": [{"role": "user", "content": "Expectations:\\n" + expectations
+        "messages": [{"role": "system", "content": "You grade agent work. Reply with exactly PASS or FAIL."},
+                     {"role": "user", "content": "Expectations:\\n" + expectations
                       + "\\n\\nAgent outcome:\\n" + outcome[:100000]
                       + "\\n\\nDid the outcome meet the expectations? Reply PASS or FAIL."}],
     }).encode(),
-    headers={"x-api-key": os.environ["ANTHROPIC_API_KEY"],
-             "anthropic-version": "2023-06-01", "content-type": "application/json"},
+    headers={"Authorization": "Bearer " + os.environ["LITELLM_PROXY_API_KEY"],
+             "content-type": "application/json"},
 )
 with urllib.request.urlopen(request) as response:
-    verdict = json.load(response)["content"][0]["text"].strip().upper()
-print(1 if verdict.startswith("PASS") else 0)
+    verdict = json.load(response)["choices"][0]["message"]["content"].strip().upper()
+print(1 if verdict == "PASS" else 0)
 `
   return {
     "manifest.json": JSON.stringify({

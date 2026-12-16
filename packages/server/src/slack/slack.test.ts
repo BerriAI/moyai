@@ -2231,6 +2231,14 @@ async function sharedThread(t: import("node:test").TestContext, listModels?: Sla
   return { ...ctx, installation, root, reply, controls, teammate }
 }
 
+test("a top-level feedback mention still reaches the linked sender's agent", async t => {
+  const { starts, send, teammate } = await sharedThread(t)
+  await send(slackEvent("/feedback keep the description short", "channel", "U3", { ts: "1701.100" }))
+  assert.equal(starts.length, 2)
+  assert.equal(starts[1].userId, teammate.id)
+  assert.match(starts[1].prompt, /keep the description short/)
+})
+
 test("feedback and allow still work when both people have signed out of the browser", async t => {
   const { starts, store, send, reply, teammate, login, workspace, installation } = await sharedThread(t)
   await workspace.messages.setPreferences(installation, user, { allowOrganization: false })

@@ -452,7 +452,9 @@ function FeedbackSettings() {
     setActionError("")
     try {
       const { feedback } = await api.updateFeedback(id, status)
-      setData({ feedback: rows.map(row => row.id === feedback.id ? feedback : row) })
+      setData(current => current && {
+        feedback: current.feedback.map(row => row.id === feedback.id ? feedback : row),
+      })
     } catch (err) { setActionError(errorMessage(err)) }
   }
 

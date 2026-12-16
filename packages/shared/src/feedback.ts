@@ -140,7 +140,10 @@ export function renderAtifTrajectory(
     switch (event.kind) {
       case "user_message":
         flush()
-        steps.push({ step_id: 0, source: "user", message: text(payload.text), timestamp: event.createdAt })
+        steps.push({
+          step_id: 0, source: payload.automatic === true ? "system" : "user",
+          message: text(payload.text), timestamp: event.createdAt,
+        })
         break
       case "thought_delta":
         open(event.createdAt)
