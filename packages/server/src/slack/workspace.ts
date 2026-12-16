@@ -466,6 +466,10 @@ export class SlackWorkspace {
       signal: this.abort.signal,
       followUpOnly: isChannelReply,
       reportProgress: !direct,
+      isCurrentInstallation: async () => {
+        const current = await this.current()
+        return Boolean(current?.botToken && current.installation === settings.installation)
+      },
       offerProfileLink: isMention && !direct
         ? () => this.offerProfileLink(settings.installation, settings.workspaceId!, {
           ...target, threadTs: eventThreadTs !== ts ? eventThreadTs : undefined,
