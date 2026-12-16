@@ -395,7 +395,7 @@ test("a completed question reaches the thread with a session link and no progres
   assert.equal(events.find(e => e.kind === "assistant_message")?.payload.text, "Checking. Running tests. Which branch should I use?")
 })
 
-test("a turn ending on a tool posts the joined terminal answer instead of the last progress message", async t => {
+test("a turn ending on a tool keeps the joined transcript in Moyai", async t => {
   const { controls, start, complete, workspace, notices } = await fixture(t)
   controls.stream = [
     { type: "message", text: "Checking." },
@@ -405,9 +405,26 @@ test("a turn ending on a tool posts the joined terminal answer instead of the la
     { type: "complete", text: "Checking. Running tests." },
   ]
   await start()
+  const events = await complete()
+  await workspace.recover()
+  assert.deepEqual(notices, ["Checking."])
+  assert.equal(events.find(e => e.kind === "assistant_message")?.payload.text, "Checking. Running tests.")
+})
+
+test("a blank reply after a tool does not replay earlier narration after recovery", async t => {
+  const { controls, start, complete, workspace, notices } = await fixture(t)
+  controls.stream = [
+    { type: "tool_call", callId: "1", name: "history", input: {} },
+    { type: "message", text: "Checking the thread." },
+    { type: "tool_call", callId: "2", name: "read", input: {} },
+    { type: "delta", text: " \n" },
+    { type: "complete", text: "Checking the thread." },
+  ]
+  await start()
   await complete()
   await workspace.recover()
-  assert.deepEqual(notices, ["Checking.", "Checking. Running tests."])
+  await workspace.recover()
+  assert.deepEqual(notices, [])
 })
 
 test("queued turns keep their original delivery contract", () => {
