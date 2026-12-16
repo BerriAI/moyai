@@ -4,7 +4,7 @@ import type { GitHubRepository, GitHubStatus, OpenSessionPullRequest } from "@mo
 import type { AppConfig } from "./config.js"
 import { MemoryStore, type Store } from "./db/store.js"
 import { GitHubAccessError, GitHubConnections, githubDeploymentSecret, needsTokenRefresh, type AppKey, type Install } from "./github-connections.js"
-import type { AuthUser } from "./auth/auth.js"
+import { usesDirectory, type AuthUser } from "./auth/auth.js"
 import { isActiveDirectoryUser } from "./auth/accounts.js"
 import { withSpan } from "./telemetry.js"
 import { SecretBox } from "./workspace/messages.js"
@@ -755,7 +755,7 @@ export class GitHubAccess {
       return run?.status === "running" && !run.finishedAt && run.sessionId === access.sessionId &&
         run.writerEpoch === access.writerEpoch && run.sandboxId === access.sandboxId &&
         session?.writerEpoch === access.writerEpoch && session.sandboxId === access.sandboxId && session.userId === access.userId &&
-        await isActiveDirectoryUser(this.store, access.userId) && access.expires > this.now()
+        (!usesDirectory(this.config) || await isActiveDirectoryUser(this.store, access.userId)) && access.expires > this.now()
     }
     if (!await active()) return null
     const currentApp = async () => {

@@ -501,7 +501,7 @@ function githubFixture(options: { missing?: boolean; suspended?: boolean; wrongO
 }
 
 describe("GitHub App turn credential refresh", () => {
-  for (const authMode of ["proxy", "litellm"] as const) it(`refreshes an active ${authMode} turn across replicas and rejects revoked access`, async t => {
+  for (const authMode of ["proxy", "litellm", "dev"] as const) it(`refreshes an active ${authMode} turn across replicas and rejects revoked access`, async t => {
     const store = new MemoryStore()
     const options = { count: 1, suspended: false }
     const secretKey = authMode === "proxy" ? "authProxySecret" : "sessionSecret"
@@ -522,8 +522,8 @@ describe("GitHub App turn credential refresh", () => {
     }
     const storage = { async getUploadUrl() { return "file:///unused" }, async getDownloadUrl() { return "file:///unused" } }
     const orchestrator = new SessionOrchestrator(authConfig, store, sandboxes, storage, new LiteLLMGateway(config), github)
-    const userId = authMode === "litellm" ? "test-team-grant" : "user-test"
-    const user = await store.createUser({
+    const userId = authMode === "litellm" ? "test-team-grant" : authMode === "dev" ? "user-dev" : "user-test"
+    const user = authMode === "dev" ? undefined : await store.createUser({
       id: "user-test", email: "user@example.com", name: "Test User", role: "member", teamId: null,
       passwordHash: null, disabled: false, sessionEpoch: 0, grantIds: authMode === "litellm" ? [userId] : [],
       createdAt: new Date(now).toISOString(), lastSignInAt: null,
@@ -532,7 +532,10 @@ describe("GitHub App turn credential refresh", () => {
     let report!: () => void
     let reject!: (reason: unknown) => void
     const exercised = new Promise<void>((resolve, fail) => { report = resolve; reject = fail })
-    let result: { active: number; denied: number; foreignDenied: boolean; minted: number; scope: unknown; deleted: number; mintedAfterDeletion: number } | undefined
+    let result: {
+      active: number; denied: number; foreignDenied: boolean; minted: number; scope: unknown
+      directory?: { disabled: number; deleted: number; minted: number }
+    } | undefined
     t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
       if (!String(_url).startsWith("http://fixture-runner/")) return json({ data: [] })
       try {
@@ -548,11 +551,16 @@ describe("GitHub App turn credential refresh", () => {
           minted: calls.filter(call => call.url.endsWith("/access_tokens")).length - count,
           scope: JSON.parse(calls.findLast(call => call.url.endsWith("/access_tokens"))?.body ?? "null") }
         options.suspended = false
-        assert.equal(await store.deleteUser(user.id), true)
-        const beforeDeletionRefresh = calls.length
-        const deleted = await refresh()
-        result = { ...revocation, deleted: deleted.statusCode,
-          mintedAfterDeletion: calls.slice(beforeDeletionRefresh).filter(call => call.url.endsWith("/access_tokens")).length }
+        result = revocation
+        if (user) {
+          const beforeDirectoryDenials = calls.length
+          await store.updateUser(user.id, { disabled: true })
+          const disabled = await refresh()
+          assert.equal(await store.deleteUser(user.id), true)
+          const deleted = await refresh()
+          result.directory = { disabled: disabled.statusCode, deleted: deleted.statusCode,
+            minted: calls.slice(beforeDirectoryDenials).filter(call => call.url.endsWith("/access_tokens")).length }
+        }
       } catch (error) {
         reject(error)
       } finally {
@@ -568,8 +576,11 @@ describe("GitHub App turn credential refresh", () => {
     assert.deepEqual(result.scope, { repository_ids: [1], permissions: { contents: "write", pull_requests: "write" } })
     assert.equal(result.foreignDenied, true, "a replica with a different deployment secret must reject the capability")
     assert.equal(otherCalls.length, 0)
-    assert.equal(result.deleted, 403, "a deleted user must not be able to refresh")
-    assert.equal(result.mintedAfterDeletion, 0)
+    if (user) {
+      assert.equal(result.directory?.disabled, 403, "a disabled user must not be able to refresh")
+      assert.equal(result.directory?.deleted, 403, "a deleted user must not be able to refresh")
+      assert.equal(result.directory?.minted, 0)
+    }
   })
 })
 
