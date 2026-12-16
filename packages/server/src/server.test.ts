@@ -13,12 +13,13 @@ import pg from "pg"
 import { createRunnerApp } from "@moyai/runner"
 import type { RunnerTurnRequest } from "@moyai/shared"
 import { Sandbox, SandboxApiException } from "@alibaba-group/opensandbox"
+import Fastify from "fastify"
+import * as stores from "./db/store.js"
 import { loadConfig } from "./config.js"
-import { MemoryStore, PostgresStore } from "./db/store.js"
+import { PostgresStore } from "./db/store.js"
 import { LiteLLMGateway } from "./gateway/litellm.js"
 import { createServer, type MoyaiServer } from "./index.js"
 import { registerSessionRoutes } from "./routes/sessions.js"
-import Fastify from "fastify"
 import {
   SessionOrchestrator,
   checkpointDispatcher,
@@ -2281,7 +2282,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
       MOYAI_CHECKPOINT_STORAGE: "local",
       MOYAI_TEMPORAL_ENABLED: "false",
     })
-    const store = new MemoryStore()
+    const store = new stores.MemoryStore()
     await store.init()
     const orchestrator = new SessionOrchestrator(config, store, {} as never, {} as never, {} as never)
     let revoked = false
