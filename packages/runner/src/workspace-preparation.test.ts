@@ -116,7 +116,7 @@ it("reports failure and timeout without blocking the agent or leaking turn crede
   })
   const scope = (await app.inject("/activity")).json().turnAdmissionScope as string
   const token = randomUUID()
-  const submit = async (commands: string[]) => {
+  const submit = async (commands: string[], credential = token) => {
     const turn = { sessionId: "failure-session", runId: randomUUID(), writerEpoch: 1 }
     const expiresAt = Date.now() + 10_000
     const signature = sign(null, workspacePreparationPayload(turn, scope, commands, expiresAt), privateKey).toString("base64url")
@@ -125,7 +125,7 @@ it("reports failure and timeout without blocking the agent or leaking turn crede
       headers: { [RUNNER_TURN_SCOPE_HEADER]: scope, "content-type": RUNNER_SCOPED_TURN_CONTENT_TYPE },
       payload: JSON.stringify({
         ...turn, prompt: "Continue my work.", harness: DEFAULT_HARNESSES[0], modelId: "model",
-        gatewayBaseUrl: "https://gateway.example", gatewayApiKey: "", env: { GH_TOKEN: token },
+        gatewayBaseUrl: "https://gateway.example", gatewayApiKey: "", env: { GH_TOKEN: credential },
         attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": turn.sessionId, "x-moyai-run-id": turn.runId, "x-moyai-harness-id": "claude-code" },
         workspacePreparation: { commands, expiresAt, signature },
       }),
@@ -147,4 +147,14 @@ it("reports failure and timeout without blocking the agent or leaking turn crede
   assert.match(await submit(["echo waiting; sleep 30", "touch unexpected"]), /timed out after 0\.5s.*waiting/)
   assert.match(prompts.at(-1)!, /timed out/)
   await assert.rejects(stat(join(root, "unexpected")), { code: "ENOENT" })
+  const prefix = randomUUID()
+  const label = "setup message: "
+  const padding = 4096 - Buffer.byteLength(label + prefix) - 1
+  const truncated = await submit([`printf '%${padding}s${label}%s' '' "$GH_TOKEN"; exit 7`], `${prefix}é-suffix`)
+  for (const output of [truncated, prompts.at(-1)!]) {
+    assert.ok(!output.includes(prefix))
+    assert.match(output, /setup message: \[REDACTED\]/)
+    assert.match(output, /\[output truncated\]/)
+    assert.doesNotMatch(output, /\uFFFD/)
+  }
 })
