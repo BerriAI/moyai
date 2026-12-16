@@ -9,7 +9,10 @@ import { OpenSandboxProvider } from "./opensandbox.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
-it("clears the native session when an interrupted turn loses its sandbox even with a checkpoint", { skip: !databaseUrl }, async t => {
+for (const [description, checkpointNativeSessionId] of [
+  ["clears the native session when an interrupted turn loses its sandbox even with a checkpoint", null],
+  ["restores the checkpoint's native session when an interrupted turn loses its sandbox", "captured-native-session"],
+] as const) it(description, { skip: !databaseUrl }, async t => {
   const store = new PostgresStore(databaseUrl!)
   t.after(() => store.close())
   await store.init()
@@ -33,6 +36,7 @@ it("clears the native session when an interrupted turn loses its sandbox even wi
     sandboxEndpoint: "http://runner.test",
     nativeSessionId: "created-after-checkpoint",
     latestCheckpointKey: "previous-checkpoint",
+    checkpointNativeSessionId,
   })
   const { run } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Run a turn" })
   await store.updateRun(run.id, binding)
@@ -46,7 +50,7 @@ it("clears the native session when an interrupted turn loses its sandbox even wi
   const current = await store.getSession(session.id)
   assert.equal(current?.sandboxId, null)
   assert.equal(current.sandboxEndpoint, null)
-  assert.equal(current.nativeSessionId, null)
+  assert.equal(current.nativeSessionId, checkpointNativeSessionId)
   assert.equal(current.latestCheckpointKey, "previous-checkpoint")
   assert.equal((await store.getRun(run.id))?.status, "failed")
 })
