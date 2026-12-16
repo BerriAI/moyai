@@ -1180,8 +1180,8 @@ export class SessionOrchestrator {
     if (hindsight) secrets.push(hindsight.token)
     const testServices = this.testServiceEnv(blueprint.id, bot, session.userId)
     if (testServices?.MOYAI_TEST_DATABASE_URL) secrets.push(testServices.MOYAI_TEST_DATABASE_URL)
-    const githubEnv = repositories.credentialsForRunner ? await repositories.credentialsForRunner() : repositories.env
-    secrets.push(githubEnv.GH_TOKEN ?? "", ...(repositories.scopedSecrets ?? []))
+    const { env: githubEnv, scopedSecrets } = repositories.credentialsForRunner ? await repositories.credentialsForRunner() : repositories
+    secrets.push(githubEnv.GH_TOKEN ?? "", ...(scopedSecrets ?? []))
     return JSON.stringify({
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
       workspacePreparation,
