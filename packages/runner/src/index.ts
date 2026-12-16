@@ -65,7 +65,7 @@ export interface RunnerOptions {
   preparationTimeoutMs?: number
 }
 
-const SECRET_ENV_KEY_RE = /(?:TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL|AUTH)/i
+const SECRET_ENV_KEY_RE = /(?:TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL|AUTH|DATABASE_URL|DB_URL)/i
 
 function isEnvironmentSecret(key: string, value: string | undefined): value is string {
   return SECRET_ENV_KEY_RE.test(key) && typeof value === "string"

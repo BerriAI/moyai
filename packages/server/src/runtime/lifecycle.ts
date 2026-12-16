@@ -9,6 +9,7 @@ import {
   joinTextSegments,
   RunnerStreamEventSchema,
   type Blueprint,
+  type Bot,
   type HarnessEntry,
   type RunnerActivity,
   type RunnerStreamEvent,
@@ -1380,6 +1381,8 @@ export class SessionOrchestrator {
     if (delegation) secrets.push(delegation.token)
     const hindsight = botId ? this.config.hindsightMcp?.[session.userId]?.[botId] : undefined
     if (hindsight) secrets.push(hindsight.token)
+    const testServices = this.testServiceEnv(blueprint.id, bot, session.userId)
+    if (testServices?.MOYAI_TEST_DATABASE_URL) secrets.push(testServices.MOYAI_TEST_DATABASE_URL)
     const body = JSON.stringify({
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
       workspacePreparation,
@@ -1398,9 +1401,27 @@ export class SessionOrchestrator {
       env: {
         ...blueprint.env, ...repositories.env,
         ...(!this.gateway.login && this.config.anthropicApiKey ? { ANTHROPIC_API_KEY: this.config.anthropicApiKey } : {}),
+        ...testServices,
       },
     })
     return { body, admissionScope, restoreUrl }
+  }
+
+  // Secret-backed QA test services reach only turn requests of enabled,
+  // explicitly configured QA bots on opted-in blueprints, and only in the bot
+  // owner's own sessions: any authenticated user can chat with or delegate to
+  // a bot, so the allowlist alone would not confine them to the QA operator.
+  // The bot comes from the persisted session's server-resolved bot path,
+  // never from request input, and the values stay out of the blueprint
+  // catalog, ordinary chat sessions and the sandbox creation spec.
+  private testServiceEnv(blueprintId: string, bot: Bot | null, sessionUserId: string): Record<string, string> | undefined {
+    const services = this.config.sandboxTestServices
+    if (!services || !bot?.enabled || bot.ownerId !== sessionUserId
+      || !services.bots.includes(bot.id) || !services.blueprints.includes(blueprintId)) return undefined
+    return {
+      ...(services.databaseUrl ? { MOYAI_TEST_DATABASE_URL: services.databaseUrl } : {}),
+      ...(services.temporalAddress ? { MOYAI_TEST_TEMPORAL_ADDRESS: services.temporalAddress } : {}),
+    }
   }
 
   private async finishRun(

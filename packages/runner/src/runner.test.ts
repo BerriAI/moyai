@@ -590,6 +590,47 @@ createInterface({ input: process.stdin }).on("line", line => {
     assert.equal((await app.inject({ url: replay + "0", headers })).statusCode, 409)
   })
 
+  it("redacts database URL environment values echoed by the harness", async t => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-dburl-"))
+    const originalPath = process.env.PATH
+    t.after(async () => {
+      if (originalPath === undefined) delete process.env.PATH
+      else process.env.PATH = originalPath
+      await rm(workspaceDir, { recursive: true, force: true })
+    })
+    await writeFile(join(workspaceDir, "moyai-custom-acp"), `#!${process.execPath}
+const { createInterface } = require("node:readline")
+createInterface({ input: process.stdin }).on("line", line => {
+  const { id } = JSON.parse(line)
+  process.stdout.write(JSON.stringify({
+    jsonrpc: "2.0", id,
+    error: { code: -32603, message: "Adapter failed: " + process.env.MOYAI_TEST_DATABASE_URL },
+  }) + "\\n")
+})
+`, { mode: 0o700 })
+    process.env.PATH = [workspaceDir, originalPath].filter(Boolean).join(delimiter)
+    const app = createRunnerApp({ workspaceDir })
+    t.after(() => app.close())
+    // Composed at runtime so the fixture never commits a credential-shaped literal.
+    const databasePassword = `redact-${randomUUID()}`
+    const databaseUrl = `postgres://moyai:${databasePassword}@qa-db.example.test:5432/moyai_test`
+    const response = await app.inject({
+      method: "POST",
+      url: "/turns",
+      payload: {
+        sessionId: "session", runId: "run", writerEpoch: 1, prompt: "test", modelId: "model",
+        harness: DEFAULT_HARNESSES.find(h => h.id === "custom"),
+        gatewayBaseUrl: "https://gateway.example", gatewayApiKey: "",
+        env: { MOYAI_TEST_DATABASE_URL: databaseUrl },
+        attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session", "x-moyai-run-id": "run", "x-moyai-harness-id": "custom" },
+      },
+    })
+    const events = response.body.trim().split("\n").map(line => JSON.parse(line) as RunnerStreamEvent)
+    assert.equal(events.at(-1)?.type, "error")
+    assert.ok(!response.body.includes(databasePassword), "database URL leaked into turn events")
+    assert.match(JSON.stringify(events.at(-1)), /\[REDACTED\]/)
+  })
+
   it("restores tracked env examples from nested repositories without restoring local env files", async t => {
     const source = await mkdtemp(join(tmpdir(), "moyai-env-src-"))
     const restored = await mkdtemp(join(tmpdir(), "moyai-env-dst-"))

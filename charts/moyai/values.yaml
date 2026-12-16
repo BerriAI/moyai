@@ -136,6 +136,22 @@ gateway:
 hindsight:
   existingSecret: ""
 
+# Opt-in QA test services forwarded to sandbox turns on the listed blueprint IDs.
+# Both values always come from an existing Secret (never plaintext values) and stay
+# out of the blueprint catalog. Point MOYAI_TEST_DATABASE_URL at a dedicated test
+# database; the control-plane DATABASE_URL is rejected and is never forwarded.
+testServices:
+  # Existing Kubernetes Secret with keys MOYAI_TEST_DATABASE_URL and/or MOYAI_TEST_TEMPORAL_ADDRESS.
+  existingSecret: ""
+  databaseUrlSecretKey: "MOYAI_TEST_DATABASE_URL"
+  temporalAddressSecretKey: "MOYAI_TEST_TEMPORAL_ADDRESS"
+  # Blueprint IDs whose turns may receive the test services, e.g. [fast-sandbox-kvm].
+  # Required with existingSecret; other blueprints never see the values.
+  blueprints: []
+  # Server-created QA bot IDs whose turns receive the test services, e.g. [bot-1a2b3c].
+  # Required with existingSecret; ordinary chat sessions and other bots never see the values.
+  bots: []
+
 # Optional legacy GitHub overrides. Leave blank to connect GitHub in Moyai.
 github:
   organization: ""
