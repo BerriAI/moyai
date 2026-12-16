@@ -30,8 +30,9 @@ export class LiteLLMGateway {
     if (!login) return { gatewayBaseUrl: this.baseUrl, gatewayApiKey: this.config.litellmApiKey }
     const { revision, user } = await login.account(userId, loginRevision)
     const access = { userId, revision, runId, traceparent, expires: Date.now() + 3600000 }
+    const relayBase = stripTrailingSlashes(this.config.internalUrl || login.publicUrl)
     return {
-      gatewayBaseUrl: `${login.publicUrl}/api/internal/gateway/v1`,
+      gatewayBaseUrl: `${relayBase}/api/internal/gateway/v1`,
       gatewayApiKey: login.seal("run", access),
       gatewayMcpToken: allowMcp ? login.seal("run-mcp", access) : undefined,
       skills: skills && { selected: skills, token: login.seal("run-skills", access) },

@@ -324,7 +324,7 @@ function App({ account, onAccountChange }: { account?: GatewayAccount; onAccount
             }}
           />
         )}
-        {activeTab === "integrations" && <IntegrationsPanel githubReturn={githubReturn} onGitHubReturnHandled={() => setGitHubReturn(current => current.error ? { ...current, error: null } : current)} gatewaySignIn={Boolean(account?.gatewaySignIn)} onCreateAutomation={(provider) => { setAutomationTrigger(provider); setActiveTab("automations") }} />}
+        {activeTab === "integrations" && <IntegrationsPanel githubReturn={githubReturn} onGitHubReturnHandled={() => setGitHubReturn(current => current.error ? { ...current, error: null } : current)} gatewaySignIn={Boolean(account?.gatewaySignIn)} onCreateAutomation={(provider) => { setAutomationTrigger(provider); setActiveTab("automations") }} onOpenSlackSettings={account?.role === "admin" ? () => { setSettingsSection("slack"); selectTab("settings") } : undefined} />}
         {activeTab === "settings" && account && (
           <React.Suspense fallback={<p role="status">Loading settings…</p>}>
             <Settings account={account} onAccountChange={onAccountChange} section={settingsSection} onSelectSection={setSettingsSection} />

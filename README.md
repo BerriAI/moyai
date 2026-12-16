@@ -92,6 +92,10 @@ An ACP adapter with HTTP MCP support exposes these tools to the agent. Memory is
 
 Follow the [Helm deployment guide](docs/deploy-and-connect.md#1-deploy-moyai-with-helm) for installation. For single-process development installs without Temporal, leave `temporal.address` empty.
 
+The chart defaults to one server replica. Its PodDisruptionBudget blocks voluntary eviction of that replica, so a node drain must wait rather than take Moyai offline. The budget does not protect against a node failure or forced termination.
+
+For a drainable installation, set `replicaCount: 2` with shared PostgreSQL, external Temporal, shared S3 checkpoint storage and the same session signing secret across replicas. Use OpenSandbox rather than the process-local static endpoint pool. The scheduler requires space on two eligible nodes and prefers separate zones; check that both replicas are Ready on different nodes before draining either node.
+
 The chart uses one Moyai image for the server and for OpenSandbox runners. The Deployment starts `node /app/packages/server/dist/index.js`; OpenSandbox starts `node /app/packages/runner/dist/index.js`. By default, the runner follows the server's `image.repository` and `image.tag`. Set `opensandbox.sandboxImage` only if you need a custom sandbox image. If you manage static runner Pods yourself, use the same image with the runner command and set `HOME=/workspace`.
 
 ### Size OpenSandbox workspaces

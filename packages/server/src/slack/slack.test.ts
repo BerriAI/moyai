@@ -301,6 +301,15 @@ test("encrypted OAuth settings survive restart, validate state, and reject stale
   }
 })
 
+test("Slack discovery reports workspace support unavailable when no Slack workspace is registered", async t => {
+  const app = Fastify({ logger: false })
+  t.after(() => app.close())
+  registerSlackRoutes(app, loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }))
+  const response = await app.inject({ url: "/api/integrations/slack" })
+  assert.equal(response.statusCode, 200)
+  assert.deepEqual(response.json(), { available: false, bot: null, workspace: null })
+})
+
 test("operator-provided credentials start Slack OAuth directly and the callback stores the installation", async () => {
   const devConfig = loadConfig({
     MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false",
@@ -329,6 +338,12 @@ test("operator-provided credentials start Slack OAuth directly and the callback 
     const status = await app.inject({ url: "/api/admin/integrations/slack" })
     assert.equal(status.json().state, "pending")
     assert.equal(status.json().revision, null)
+    assert.deepEqual((await app.inject({ url: "/api/integrations/slack" })).json(), { available: true, bot: null, workspace: null })
+    assert.equal(status.json().clientId, appCreds.clientId)
+    assert.equal(status.json().clientSecretSet, true)
+    assert.equal(status.json().signingSecretSet, true)
+    assert.equal(status.json().deploymentCredentials, true)
+    assert.ok(!status.body.includes(appCreds.clientSecret) && !status.body.includes(appCreds.signingSecret))
     assert.equal(await store.getGatewayGrant("slack:workspace"), null)
     const challenge = JSON.stringify({ type: "url_verification", challenge: "challenge" })
     const challengeResponse = await app.inject({
@@ -349,13 +364,49 @@ test("operator-provided credentials start Slack OAuth directly and the callback 
     const installed = await app.inject({ url: `${callback}?code=install-code&state=${state}`, headers: { cookie } })
     assert.equal(installed.statusCode, 302)
     assert.equal(installed.headers.location, `${config.publicUrl}/?slack=connected`)
-    assert.deepEqual((await app.inject({ url: "/api/integrations/slack" })).json(), { bot: "Moyai", workspace: "Workspace" })
+    assert.deepEqual((await app.inject({ url: "/api/integrations/slack" })).json(), { available: true, bot: "Moyai", workspace: "Workspace" })
     assert.equal((await workspace.current())?.workspaceId, "T1")
     assert.ok(!(await store.getGatewayGrant("slack:workspace"))!.includes("bot-token-from-oauth"))
+    const connected = (await app.inject({ url: "/api/admin/integrations/slack" })).json()
+    assert.equal(connected.deploymentCredentials, true)
+    const signingSecret = randomUUID()
+    const updated = await app.inject({ method: "PUT", url: "/api/admin/integrations/slack", payload: {
+      revision: connected.revision, clientId: connected.clientId, clientSecret: "  ", signingSecret,
+    } })
+    assert.equal(updated.statusCode, 200)
+    assert.equal(updated.json().state, "running")
+    assert.equal(updated.json().deploymentCredentials, false)
+    assert.equal(updated.json().clientSecretSet, true)
+    assert.equal(updated.json().signingSecretSet, true)
+    assert.ok(!updated.body.includes(appCreds.clientSecret) && !updated.body.includes(signingSecret))
+    assert.equal((await workspace.current())?.clientSecret, appCreds.clientSecret)
+    assert.equal((await workspace.current())?.signingSecret, signingSecret)
+    const saved = await app.inject({ method: "PUT", url: "/api/admin/integrations/slack", payload: {
+      revision: updated.json().revision, clientId: connected.clientId, clientSecret: "",
+    } })
+    assert.equal(saved.statusCode, 200)
+    assert.equal((await workspace.current())?.signingSecret, signingSecret)
   } finally {
     await app.close()
     await workspace.close()
   }
+})
+
+test("saving a new Slack app requires both secrets and cannot reuse deployment secrets for a different client ID", async t => {
+  const { workspace, turns } = await setup()
+  t.after(() => workspace.close())
+  await workspace.saveApp((await workspace.status()).revision, null)
+  await assert.rejects(workspace.saveApp(null, { clientId: appCreds.clientId }), /Enter the Client Secret and Signing Secret/)
+  const store = new MemoryStore()
+  const deployment = new SlackWorkspace(store, { ...config, slackApp: appCreds }, turns)
+  t.after(() => deployment.close())
+  await assert.rejects(deployment.saveApp(null, { clientId: "different-app" }), /Enter the Client Secret and Signing Secret/)
+  const signingSecret = randomUUID()
+  const saved = await deployment.saveApp(null, { clientId: appCreds.clientId, signingSecret })
+  assert.equal(saved.state, "pending")
+  assert.equal(saved.deploymentCredentials, false)
+  assert.equal((await deployment.current())?.clientSecret, appCreds.clientSecret)
+  assert.equal((await deployment.current())?.signingSecret, signingSecret)
 })
 
 test("automatically rotates expiring OAuth bot tokens using refresh_token", async () => {
@@ -524,9 +575,10 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
     const mention = slackEvent("first prompt", "channel", sender, { threadTs, ts })
     const previousCalls = calls.mock.callCount()
     await workspace.handleEvent(mention)
-    await workspace.handleEvent(mention)
     const newCalls = calls.mock.calls.slice(previousCalls).map(call => call.arguments)
     assert.deepEqual(newCalls.map(([method]) => method), ["assistant.threads.setStatus", "chat.postEphemeral", "assistant.threads.setStatus"])
+    await workspace.handleEvent(mention)
+    assert.equal(calls.mock.calls.slice(previousCalls).filter(call => call.arguments[0] === "chat.postEphemeral").length, 1)
     for (const index of [0, 2]) {
       const [, status] = newCalls[index]
       assert.equal(status?.channel_id, "C1")
@@ -956,6 +1008,128 @@ test("Slack updates thread status from run events and a duplicate does not clear
     assert.equal(await handling, "answer")
     assert.equal(statuses.at(-1), "")
   } finally {
+    await Promise.all([workspace.close(), replica.close()])
+  }
+})
+
+test("a Slack delivery that sets status first cannot clear the duplicate that watches the run", { timeout: 5000 }, async t => {
+  const statuses: string[] = []
+  const { store, turns, send, link, signIn, starts, workspace, makeWorkspace } = await setup(undefined, undefined,
+    async (_token, _channel, _threadTs, status) => { statuses.push(status) },
+  )
+  const replica = makeWorkspace()
+  let readSender!: () => void
+  let releaseSender!: () => void
+  const senderRead = new Promise<void>(resolve => { readSender = resolve })
+  const senderPaused = new Promise<void>(resolve => { releaseSender = resolve })
+  let receive!: Parameters<WorkspaceSessions["watchEvents"]>[2]
+  t.mock.method(turns, "watchEvents", (_sessionId: string, _after: number, listener: typeof receive) => {
+    receive = listener
+    return () => {}
+  })
+  try {
+    await signIn("first")
+    await link((await send(slackEvent("link")))!.split("`")[1], false)
+    const readGrant = store.getGatewayGrant.bind(store)
+    let pause = true
+    t.mock.method(store, "getGatewayGrant", async (key: string) => {
+      if (pause && key.startsWith("slack:sender:")) {
+        pause = false
+        readSender()
+        await senderPaused
+      }
+      return readGrant(key)
+    })
+    const event = slackEvent("status-progress", "channel", "U2", { ts: "1700.330" })
+    const first = workspace.handleEvent(event)
+    await senderRead
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.deepEqual(statuses, ["is getting ready…"])
+    const watching = replica.handleEvent(event)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    const { sessionId } = starts[0]
+    const runId = (await store.listEvents(sessionId, 0)).find(event => event.kind === "status")!.runId!
+    releaseSender()
+    await first
+    assert.equal(starts.length, 1)
+    assert.ok(!statuses.includes(""))
+    receive(await store.appendEvent(sessionId, runId, "tool_call", {}))
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.equal(statuses.at(-1), "is using tools…")
+    receive(await store.appendEvent(sessionId, runId, "assistant_message", { text: "answer" }))
+    await watching
+    assert.equal(statuses.at(-1), "")
+  } finally {
+    releaseSender()
+    await Promise.all([workspace.close(), replica.close()])
+  }
+})
+
+test("a queued Slack follow-up registered first does not mask the active run's progress", { timeout: 5000 }, async t => {
+  const statuses: string[] = []
+  const { store, turns, send, link, signIn, starts, workspace, makeWorkspace } = await setup(undefined, undefined,
+    async (_token, _channel, _threadTs, status) => { statuses.push(status) },
+  )
+  const replica = makeWorkspace()
+  let releaseStatus!: () => void
+  let releaseSender!: () => void
+  let readSender!: () => void
+  const statusPaused = new Promise<void>(resolve => { releaseStatus = resolve })
+  const senderPaused = new Promise<void>(resolve => { releaseSender = resolve })
+  const senderRead = new Promise<void>(resolve => { readSender = resolve })
+  let receive!: Parameters<WorkspaceSessions["watchEvents"]>[2]
+  const watchEvents = turns.watchEvents.bind(turns)
+  let watchInitial = true
+  t.mock.method(turns, "watchEvents", (sessionId: string, after: number, listener: typeof receive, onError: Parameters<WorkspaceSessions["watchEvents"]>[3]) => {
+    if (!watchInitial) return watchEvents(sessionId, after, listener, onError)
+    watchInitial = false
+    receive = listener
+    return () => {}
+  })
+  try {
+    await signIn("first")
+    await link((await send(slackEvent("link")))!.split("`")[1], false)
+    const updateGrant = store.updateGatewayGrant.bind(store)
+    let pauseStatus = true
+    t.mock.method(store, "updateGatewayGrant", async (...args: Parameters<typeof updateGrant>) => {
+      if (pauseStatus && args[0].startsWith("slack:thread-status:")) {
+        pauseStatus = false
+        await statusPaused
+      }
+      return updateGrant(...args)
+    })
+    const readGrant = store.getGatewayGrant.bind(store)
+    let pauseSender = true
+    t.mock.method(store, "getGatewayGrant", async (key: string) => {
+      if (pauseSender && key.startsWith("slack:sender:")) {
+        pauseSender = false
+        readSender()
+        await senderPaused
+      }
+      return readGrant(key)
+    })
+    const root = "1700.340"
+    const initial = workspace.handleEvent(slackEvent("status-progress", "channel", "U2", { ts: root }))
+    await senderRead
+    const followUp = replica.handleEvent(slackEvent("continue", "channel", "U2", {
+      type: "message", threadTs: root, ts: "1700.341",
+    }))
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.deepEqual(statuses, ["is getting ready…"])
+    releaseStatus()
+    releaseSender()
+    await new Promise<void>(resolve => setImmediate(resolve))
+    const { sessionId } = starts[0]
+    const runId = (await store.listEvents(sessionId, 0)).find(event => event.kind === "status")!.runId!
+    receive(await store.appendEvent(sessionId, runId, "tool_call", {}))
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.equal(statuses.at(-1), "is using tools…")
+    receive(await store.appendEvent(sessionId, runId, "assistant_message", { text: "answer" }))
+    await Promise.all([initial, followUp])
+    assert.equal(statuses.at(-1), "")
+  } finally {
+    releaseStatus()
+    releaseSender()
     await Promise.all([workspace.close(), replica.close()])
   }
 })

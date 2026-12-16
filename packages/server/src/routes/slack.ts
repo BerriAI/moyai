@@ -11,8 +11,8 @@ const revision = z.string().uuid()
 const appCredentials = z.object({
   revision: revision.nullable(),
   clientId: z.string().trim().min(1).max(256),
-  clientSecret: z.string().trim().min(1).max(4096),
-  signingSecret: z.string().trim().min(1).max(4096),
+  clientSecret: z.string().trim().max(4096).optional(),
+  signingSecret: z.string().trim().max(4096).optional(),
 }).strict()
 const link = z.object({ code: z.string().trim().regex(/^[A-Z0-9]{2,32}\.[a-f0-9]{32}$/), allowTools: z.boolean() }).strict()
 const profileLink = z.object({ token: z.string().max(1024).regex(/^[\w-]+\.[\w-]+$/) }).strict()
@@ -76,7 +76,7 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
       }
     })
     if (!slack) {
-      routes.get("/api/integrations/slack", async () => ({ bot: null, workspace: null }))
+      routes.get("/api/integrations/slack", async () => ({ available: false, bot: null, workspace: null }))
       routes.get("/api/admin/integrations/slack", async () => {
         throw new WorkspaceError("Configure PostgreSQL to save workspace integrations.", 503)
       })
@@ -129,8 +129,8 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
     })
     routes.get("/api/integrations/slack", async () => {
       const settings = await slack.current()
-      if (!settings?.botToken) return { bot: null, workspace: null }
-      return { bot: settings.bot ?? null, workspace: settings.workspace ?? null }
+      if (!settings?.botToken) return { available: true, bot: null, workspace: null }
+      return { available: true, bot: settings.bot ?? null, workspace: settings.workspace ?? null }
     })
     routes.post("/api/integrations/slack/link", { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } }, async request => {
       const settings = await slack.current()
