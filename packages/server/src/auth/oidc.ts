@@ -9,7 +9,7 @@ import {
   SESSION_SECONDS, SignInRequired,
   type DelegatedGatewayLogin, type LoginRef,
 } from "../gateway/login.js"
-import { signInEndpoint, stripTrailingSlashes } from "../gateway/url.js"
+import { gatewayRoot, signInEndpoint, stripTrailingSlashes } from "../gateway/url.js"
 
 const FLOW_SECONDS = 600
 const CLOCK_SKEW_SECONDS = 60
@@ -165,6 +165,7 @@ export interface OidcOptions {
   teamClaim?: string | null
   audience?: string | null
   litellmApiUrl?: string
+  gatewayRevision?: string
   /** Changes whenever the connection is replaced, so sessions from an earlier connection stop opening. */
   connectionId?: string
 }
@@ -205,7 +206,7 @@ export class OidcLogin implements DelegatedGatewayLogin {
     this.audience = options.audience?.trim() || undefined
 
     if (options.litellmApiUrl?.trim()) {
-      this.gatewayRoot = signInEndpoint(options.litellmApiUrl.trim(), "LITELLM_API_URL").replace(/\/v1$/, "")
+      this.gatewayRoot = gatewayRoot(options.litellmApiUrl, "LITELLM_API_URL")
       this.hasGatewayExchange = true
     } else {
       this.hasGatewayExchange = false
@@ -215,7 +216,10 @@ export class OidcLogin implements DelegatedGatewayLogin {
       "sha256",
       options.sessionSecret,
       "moyai-oidc-v2",
-      JSON.stringify([this.issuer, this.clientId, this.callback, this.gatewayRoot ?? "", options.connectionId ?? ""]),
+      JSON.stringify([
+        this.issuer, this.clientId, this.callback, this.gatewayRoot ?? "", options.connectionId ?? "",
+        ...(options.gatewayRevision ? [options.gatewayRevision] : []),
+      ]),
       32,
     ))
   }

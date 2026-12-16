@@ -62,6 +62,8 @@ const ConfigSchema = z.object({
   // AI Gateway (LiteLLM default)
   litellmApiBase: z.string().default("http://litellm-gateway.litellm.svc.cluster.local:4000/v1"),
   litellmApiUrl: z.string().optional(),
+  /** LITELLM_API_BASE when set explicitly for an accounts deployment without LITELLM_API_URL. */
+  litellmSeedBase: z.string().optional(),
   gatewayLoginRegistration: z.string().optional(),
   litellmApiKey: z.string().default(""),
   anthropicApiKey: z.string().optional(),
@@ -134,6 +136,7 @@ function ssoSeed(env: NodeJS.ProcessEnv): SsoSeed | undefined {
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   let litellmApiBase = env.LITELLM_API_BASE
   let litellmApiUrl: string | undefined
+  let litellmSeedBase: string | undefined
   if (env.MOYAI_AUTH_MODE === "litellm") {
     const url = env.LITELLM_API_URL?.trim()
     if (!url) throw new Error("MOYAI_AUTH_MODE=litellm requires LITELLM_API_URL, e.g. https://gateway.example.com.")
@@ -148,6 +151,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       const gateway = signInEndpoint(url, "LITELLM_API_URL")
       litellmApiUrl = gateway
       litellmApiBase = gateway.endsWith("/v1") ? gateway : `${gateway}/v1`
+    } else {
+      litellmSeedBase = env.LITELLM_API_BASE?.trim() || undefined
     }
   } else if (env.MOYAI_GATEWAY_LOGIN?.trim().toLowerCase() === "true") {
     // A stale v1 deployment must not fall through to unauthenticated dev mode.
@@ -177,6 +182,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     sandboxIdleTimeoutSeconds: env.MOYAI_SANDBOX_IDLE_TIMEOUT_SECONDS,
     litellmApiBase,
     litellmApiUrl,
+    litellmSeedBase,
     gatewayLoginRegistration: env.MOYAI_GATEWAY_LOGIN_REGISTRATION || undefined,
     litellmApiKey: env.LITELLM_API_KEY,
     anthropicApiKey: env.ANTHROPIC_API_KEY,
