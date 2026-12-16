@@ -371,7 +371,7 @@ createInterface({ input: process.stdin }).on("line", line => {
   // writes garbage to the requested archive on failing create attempts so any code path
   // that consumes a failed attempt's output breaks extraction, and it localizes the
   // warning unless the invocation pinned LC_ALL=C.
-  const changedWhileReadTar = (failedAttempts: number | "every") => [
+  const changedWhileReadTar = (failedAttempts: number | "every", exitCode = 1) => [
     "#!/bin/sh",
     'bin=$(dirname "$0")',
     'if [ "$1" = -czf ]; then',
@@ -384,7 +384,7 @@ createInterface({ input: process.stdin }).on("line", line => {
     "    else",
     '      echo "tar: ./qa-archive-probe/volatile: Datei hat sich beim Lesen geändert." >&2',
     "    fi",
-    "    exit 1",
+    `    exit ${exitCode}`,
     "  fi",
     "fi",
     'PATH=${PATH#*:} exec tar "$@"',
@@ -492,6 +492,20 @@ createInterface({ input: process.stdin }).on("line", line => {
       assert.rejects(
         createWorkspaceBundle(src, [], async () => assert.fail("unexpected archive")),
         { code: 1, message: /socket ignored/ },
+      ))
+    assert.equal(attempts, 1)
+  })
+
+  it("does not retry exit status 2 with the changed-while-read diagnostic", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-tar-diagnostic-only-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    await mkdir(src)
+    await writeFile(join(src, "volatile"), "contents")
+    const { attempts } = await withStubTar(t, changedWhileReadTar("every", 2), () =>
+      assert.rejects(
+        createWorkspaceBundle(src, [], async () => assert.fail("unexpected archive")),
+        { code: 2, message: /file changed as we read it/ },
       ))
     assert.equal(attempts, 1)
   })
