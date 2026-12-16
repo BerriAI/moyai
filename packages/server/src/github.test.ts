@@ -522,6 +522,11 @@ describe("organization GitHub App access", () => {
     const fallback = await githubFixture({ missingIdentity: true }).github.workspaceContext()
     assert.equal(fallback.env.MOYAI_GIT_COMMITTER, undefined)
     assert.match(fallback.promptPrefix, /Keep any configured Git author identity\. If none is configured, use Moyai <moyai@users\.noreply\.github\.com>/)
+    const fallbackLines = fallback.promptPrefix.split("\n")
+    const identityLine = fallbackLines.findIndex(line => line.startsWith("Keep any configured Git author identity."))
+    const grantedLines = granted.promptPrefix.split("\n")
+    assert.deepEqual(grantedLines.filter((_, index) => index !== identityLine),
+      fallbackLines.filter((_, index) => index !== identityLine))
   })
 
   it("returns actionable errors without echoing response bodies or credentials", async () => {
