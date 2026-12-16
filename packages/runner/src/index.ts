@@ -19,6 +19,7 @@ import {
 import { ActivityTracker, StaleWriterError } from "./activity.js"
 import { TurnStream } from "./turn-stream.js"
 import { computerEvents } from "./computer/events.js"
+import { slackServer } from "./slack.js"
 import { registerSkills } from "./skills.js"
 import { registerImages } from "./images.js"
 import { registerComputer } from "./computer/routes.js"
@@ -75,6 +76,7 @@ function collectTurnSecrets(req: {
   gatewayImageToken?: string
   skills?: { token: string }
   computerKey?: string
+  slackToken?: string
   delegation?: { token?: string }
   hindsight?: { token?: string }
   env?: Record<string, string>
@@ -85,6 +87,7 @@ function collectTurnSecrets(req: {
   if (req.gatewayImageToken) secrets.push(req.gatewayImageToken)
   if (req.skills) secrets.push(req.skills.token)
   if (req.computerKey) secrets.push(req.computerKey)
+  if (req.slackToken) secrets.push(req.slackToken)
   if (req.delegation?.token) secrets.push(req.delegation.token)
   if (req.hindsight?.token) secrets.push(req.hindsight.token)
   for (const [key, value] of Object.entries(process.env)) {
@@ -462,6 +465,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           controller.signal.throwIfAborted()
           const additionalServers: Record<string, { url: string; token: string }> = {}
           const prepared = await skills.begin(parsed, controller.signal)
+          const slack = slackServer(parsed.slackToken)
+          if (slack) additionalServers.slack = slack
           controller.signal.throwIfAborted()
           const imageServer = images.begin(parsed, controller.signal, emit)
           if (imageServer) additionalServers.images = imageServer

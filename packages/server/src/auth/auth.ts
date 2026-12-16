@@ -95,6 +95,7 @@ export function registerProxyApiAuthentication(
     if (["GET", "HEAD"].includes(request.method) && ["/api/health", "/api/auth/config"].includes(path)) return
     // These relay handlers authenticate a signature bound to the key, method, and expiry.
     if (path.startsWith("/api/internal/checkpoints/")) return
+    if (request.method === "POST" && path === "/api/internal/slack") return
     // The delegation MCP server authenticates a single active bot turn.
     if (path === "/api/internal/delegation/:runId") return
     // Model and MCP relays authenticate a run capability separately from browser sessions.

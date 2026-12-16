@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import pg from "pg"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
-import { and, asc, desc, eq, gt, isNotNull, isNull, lte, sql } from "drizzle-orm"
+import { and, asc, desc, eq, getTableColumns, gt, isNotNull, isNull, lte, sql } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
 import type {
   Approval,
@@ -124,7 +124,7 @@ export interface Store {
   createRun(run: Run): Promise<Run>
   getRun(id: string): Promise<Run | null>
   findRunByOperationKey(sessionId: string, operationKey: string): Promise<Run | null>
-  listRuns(sessionId: string, options?: { unfinishedOnly?: boolean }): Promise<Run[]>
+  listRuns(sessionId: string, options?: { unfinishedOnly?: boolean; authored?: boolean }): Promise<Run[]>
   hasCompletedRun(sessionId: string): Promise<boolean>
   updateRun(id: string, patch: Partial<Run>): Promise<Run | null>
 
@@ -142,7 +142,7 @@ export interface Store {
   isEventPushConnected?(): boolean
   copyTranscript(source: Session, targetId: string, kinds: readonly SessionEventKind[], harnessName: string): Promise<void>
   latestSwitch(sessionId: string): Promise<SessionEvent["payload"] | undefined>
-  turnStart(sessionId: string, runId: string): Promise<{ seq: number; mentions: unknown } | undefined>
+  turnStart(sessionId: string, runId: string): Promise<{ seq: number; mentions: unknown; source?: unknown } | undefined>
   recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff"): Promise<TranscriptContext>
 
   // Approvals
@@ -726,9 +726,14 @@ export class PostgresStore implements Store {
     return row ? mapRun(row) : null
   }
 
-  async listRuns(sessionId: string, { unfinishedOnly = false } = {}): Promise<Run[]> {
+  async listRuns(sessionId: string, { unfinishedOnly = false, authored = false } = {}): Promise<Run[]> {
+    const prompt = authored ? sql<string>`COALESCE((
+      SELECT payload->>'text' FROM session_events WHERE session_id = runs.session_id
+        AND run_id = runs.id AND kind = 'user_message' AND payload ? 'source'
+      ORDER BY seq LIMIT 1
+    ), runs.prompt)` : runsTable.prompt
     const rows = await this.db
-      .select()
+      .select({ ...getTableColumns(runsTable), prompt })
       .from(runsTable)
       .where(and(eq(runsTable.sessionId, sessionId), unfinishedOnly ? isNull(runsTable.finishedAt) : undefined))
       .orderBy(desc(runsTable.startedAt))
@@ -805,7 +810,9 @@ export class PostgresStore implements Store {
     const copied = await this.db.execute(sql`
       INSERT INTO session_events (id, session_id, seq, kind, payload, created_at)
       SELECT ${targetId} || ':' || seq, ${targetId}, row_number() OVER (ORDER BY seq),
-        kind, CASE WHEN kind IN ('assistant_message', 'assistant_delta') THEN payload || jsonb_build_object(
+        kind, CASE WHEN kind = 'generated_image' THEN payload || jsonb_build_object(
+          'sourceSession', COALESCE(payload->>'sourceSession', ${source.id}::text))
+        WHEN kind IN ('assistant_message', 'assistant_delta') THEN payload || jsonb_build_object(
           'harnessId', COALESCE(payload->>'harnessId', ${source.harnessId}::text),
           'harnessName', COALESCE(payload->>'harnessName', CASE
             WHEN COALESCE(payload->>'harnessId', ${source.harnessId}::text) = ${source.harnessId}
@@ -833,20 +840,25 @@ export class PostgresStore implements Store {
   }
 
   async turnStart(sessionId: string, runId: string) {
-    const result = await this.db.execute<{ seq: number; mentions: unknown }>(sql`
-      SELECT seq, payload->'mentions' AS mentions FROM session_events
+    const result = await this.db.execute<{ seq: number; mentions: unknown; source?: unknown }>(sql`
+      SELECT seq, payload->'mentions' AS mentions, payload->'source' AS source FROM session_events
       WHERE session_id = ${sessionId} AND run_id = ${runId} AND kind = 'user_message'
-      ORDER BY seq DESC LIMIT 1
+      ORDER BY seq ASC LIMIT 1
     `)
     return result.rows[0]
   }
 
   async recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff") {
+    // Only model history and handoff follow the server-authored context reference.
+    // Include the expanded prompt in the budget, without exposing it in copied events.
     const fields = mode === "history" ? ["text"] : transcriptFields
     const result = await this.db.execute<TranscriptEntry & { truncated: boolean }>(sql`
       WITH projected AS (
         SELECT kind, seq, payload->'isError' AS is_error, jsonb_strip_nulls(jsonb_build_object(
-          ${sql.join(fields.map(field => sql`${field}::text, payload->>${field}::text`), sql`, `)}
+          ${sql.join(fields.map(field => field === "text"
+            ? sql`'text', CASE WHEN kind = 'user_message' AND payload ? 'contextRunId' THEN
+                COALESCE((SELECT prompt FROM runs WHERE id = event.payload->>'contextRunId'), payload->>'text')
+              ELSE payload->>'text' END` : sql`${field}::text, payload->>${field}::text`), sql`, `)}
         )) AS fields
         FROM session_events event
         WHERE session_id = ${sessionId}
@@ -1347,10 +1359,14 @@ export class MemoryStore implements Store {
     }
     return null
   }
-  async listRuns(sessionId: string, { unfinishedOnly = false } = {}): Promise<Run[]> {
-    return [...this.runs.values()]
+  async listRuns(sessionId: string, { unfinishedOnly = false, authored = false } = {}): Promise<Run[]> {
+    const runs = [...this.runs.values()]
       .filter((r) => r.sessionId === sessionId && (!unfinishedOnly || r.finishedAt === null))
       .sort((a, b) => b.startedAt.localeCompare(a.startedAt))
+    if (!authored || !runs.length) return runs
+    const messages = new Map(this.events.get(sessionId)?.filter(e => e.kind === "user_message" && e.payload.source)
+      .map(e => [e.runId, String(e.payload.text)]))
+    return runs.map(run => ({ ...run, prompt: messages.get(run.id) ?? run.prompt }))
   }
   async hasCompletedRun(sessionId: string) {
     for (const run of this.runs.values()) {
@@ -1413,6 +1429,7 @@ export class MemoryStore implements Store {
       if (!visible.has(event.kind)) continue
       const seq = ++target.latestEventSeq
       let payload = event.runId === null ? event.payload : { ...event.payload, sourceRunId: event.runId }
+      if (event.kind === "generated_image") payload = { ...payload, sourceSession: payload.sourceSession ?? source.id }
       if (event.kind === "assistant_delta" || event.kind === "assistant_message") {
         const harnessId = String(payload.harnessId ?? source.harnessId)
         payload = { ...payload, harnessId, harnessName: payload.harnessName ?? (harnessId === source.harnessId ? harnessName : harnessId) }
@@ -1430,8 +1447,8 @@ export class MemoryStore implements Store {
   }
 
   async turnStart(sessionId: string, runId: string) {
-    const event = this.events.get(sessionId)?.findLast(e => e.runId === runId && e.kind === "user_message")
-    if (event) return { seq: event.seq, mentions: event.payload.mentions }
+    const event = this.events.get(sessionId)?.find(e => e.runId === runId && e.kind === "user_message")
+    if (event) return { seq: event.seq, mentions: event.payload.mentions, source: event.payload.source }
   }
 
   async recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff") {
@@ -1444,6 +1461,8 @@ export class MemoryStore implements Store {
         if (event.kind === "user_message" && event.runId) priorRuns.add(event.runId)
       }
     }
+    // Only model history and handoff follow the server-authored context reference.
+    // Include the expanded prompt in the budget, without exposing it in copied events.
     const fields = mode === "history" ? ["text"] : transcriptFields
     const result: TranscriptEntry[] = []
     let truncated = false
@@ -1457,7 +1476,8 @@ export class MemoryStore implements Store {
       let chars = 0
       for (const field of fields) {
         if (payload[field] == null) continue
-        const value = String(payload[field])
+        const value = field === "text" && kind === "user_message" && typeof payload.contextRunId === "string"
+          ? this.runs.get(payload.contextRunId)?.prompt ?? String(payload.text) : String(payload[field])
         const remaining = budget - chars
         if (remaining > 0) projected[field] = value.length > remaining ? value.slice(-remaining) : value
         chars += value.length

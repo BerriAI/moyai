@@ -718,7 +718,7 @@ export class AcpBridge {
             entry.child.signalCode === null && useGatewayRelay && !req.nativeSessionId &&
             prepared.workspace === resolve(cwd) && JSON.stringify(prepared.harness) === JSON.stringify(req.harness) &&
             isDeepStrictEqual(prepared.env, withoutGitHubCredentials(relaySpawnEnvironment(
-              req.harness, Boolean(req.computer), req.env, entry.prewarmModel!, entry.relay!.gatewayUrl,
+              req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, entry.prewarmModel!, entry.relay!.gatewayUrl,
             )))) {
           this.prepared.delete(req.harness.id)
           clearTimeout(entry.idleTimer)
@@ -823,6 +823,7 @@ export class AcpBridge {
     await Promise.all([...this.prepared.values()].map(({ entry }) => this.dispose(entry)))
     emit({
       type: "status",
+      code: req.replyServer ? "reply_unavailable" : undefined,
       message: `Adapter '${req.harness.command}' not installed in sandbox; routing via LiteLLM gateway`,
     })
     const base = assertHttpUrl(stripTrailingSlashes(req.gatewayBaseUrl))
@@ -1306,6 +1307,9 @@ export class AcpBridge {
                 entry.initialized = undefined
                 entry.prewarmModel = undefined
                 entry.sessionId = sessionId
+              }
+              if (req.replyServer && (!entry.capabilities?.mcpCapabilities?.http || !upstreamMcp.some(server => server.name === req.replyServer))) {
+                emit({ type: "status", code: "reply_unavailable", message: "Reply tools are unavailable for this turn." })
               }
               clearTimeout(requestTimer)
               requestTimer = timeout("prompt", this.promptTimeoutMs)

@@ -158,6 +158,36 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(session.modelId, "anthropic/claude-fable-5")
   })
 
+  const database = process.env.MOYAI_TEST_DATABASE_URL
+  for (const databaseUrl of database ? [undefined, database] : [undefined]) {
+    it(`hides execution context on session reads (${databaseUrl ? "postgres" : "memory"})`, async t => {
+      const server = await createServer({
+        config: loadConfig({ DATABASE_URL: databaseUrl, MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
+      })
+      t.after(() => server.close())
+      const { session } = (await server.app.inject({ method: "POST", url: "/api/sessions" })).json()
+      const queued = await server.store.createRun({
+        id: `${session.id}-queued`, sessionId: session.id, operationKey: "queued", status: "queued",
+        prompt: "Authored message\n\nOTHER_THREAD_CONTEXT", harnessId: session.harnessId, modelId: session.modelId,
+        sandboxId: null, writerEpoch: session.writerEpoch, traceId: null, error: null,
+        startedAt: new Date(1).toISOString(), finishedAt: null,
+      })
+      await server.store.appendEvent(session.id, queued.id, "user_message", {
+        text: "Authored message", source: { kind: "slack" }, contextRunId: queued.id,
+      })
+      for (const suffix of ["", "?metadataOnly=true"]) {
+        const state = await server.app.inject({ method: "GET", url: `/api/sessions/${session.id}${suffix}` })
+        assert.equal(state.statusCode, 200)
+        assert.equal(state.json().runs.length, 1)
+        assert.equal(state.body.includes("OTHER_THREAD_CONTEXT"), false, suffix)
+        assert.equal(state.json().runs[0].prompt, "Authored message")
+      }
+      assert.equal((await server.store.getRun(queued.id))?.prompt, queued.prompt)
+      const { events } = await server.store.recentTranscript(session.id, 2, ["user_message"], 1024, "history")
+      assert.equal(events[0].payload.text, queued.prompt)
+    })
+  }
+
   it("refreshes session state without reloading the transcript or run history", async t => {
     const server = await createServer({
       config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
@@ -504,7 +534,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
         payload: { content: "Pause during handoff" },
       })
       assert.equal(stopped.statusCode, 202)
-      for (let i = 0; i < 40 && capturedPrompts.length < 2; i++) {
+      for (let i = 0; i < 40 && !capturedPrompts.at(-1)?.user.endsWith("Pause during handoff"); i++) {
         await new Promise((r) => setTimeout(r, 50))
       }
       assert.match(capturedPrompts.at(-1)!.user, /\[Moyai Harness Handoff\][\s\S]+Pause during handoff/)
@@ -555,7 +585,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
       assert.equal(linkedTurn2.statusCode, 202)
       for (let i = 0; i < 40; i++) {
         const cur = await server.store.getSession(linked.id)
-        if (cur?.status === "idle" && capturedPrompts.length >= 4) break
+        if (cur?.status === "idle" && capturedPrompts.at(-1)?.user === "Second turn without handoff") break
         await new Promise((r) => setTimeout(r, 50))
       }
       assert.equal(capturedPrompts.at(-1)!.user, "Second turn without handoff")
@@ -627,7 +657,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
       const history = await server.store.listEvents(resumed.id)
       assert.deepEqual(
         history.filter(e => e.kind === "assistant_message").map(e => e.payload.harnessId),
-        ["claude-code", "codex", "codex"],
+        ["claude-code", "claude-code", "codex", "codex"],
       )
       assert.ok(history.some(e => e.kind === "assistant_delta" && e.payload.text === "I started checking." && e.payload.harnessId === "codex"))
       assert.ok(history.some(e => e.kind === "status" && e.payload.message === "A visible run notice"))
@@ -799,7 +829,9 @@ describe("@moyai/server end-to-end lifecycle", () => {
   it("hands off unfinished streamed replies before subsequent background tasks", async t => {
     const { server, createSource, switchToCodex, send, workspaceFor } = await harnessSwitchFixture(t)
     const sourceId = await createSource("Start the conversation")
-    await server.store.appendEvent(sourceId, "unfinished-run", "assistant_delta", { text: "Partial progress" })
+    await server.store.appendEvent(sourceId, "unfinished-run", "assistant_delta", { text: "Partial " })
+    await server.store.appendEvent(sourceId, "unfinished-run", "generated_image", { name: `image-${crypto.randomUUID()}.png` })
+    await server.store.appendEvent(sourceId, "unfinished-run", "assistant_delta", { text: "progress" })
     await server.store.appendEvent(sourceId, "unfinished-run", "task_started", { taskId: "review", title: "Review changes" })
     const linkedId = await switchToCodex(sourceId)
     await send(linkedId, "Continue from the switch")
@@ -831,17 +863,21 @@ describe("@moyai/server end-to-end lifecycle", () => {
     }
   })
 
-  it("keeps copied run identity across queued prompts and subsequent switches", async t => {
+  it("keeps copied run identity and image access across queued prompts and subsequent switches", async t => {
     for (const databaseUrl of [undefined, process.env.MOYAI_TEST_DATABASE_URL].filter((url, i) => i === 0 || url)) {
       await t.test(databaseUrl ? "Postgres" : "memory", async t => {
         const { server, switchToCodex } = await harnessSwitchFixture(t, undefined, databaseUrl)
         const { session } = (await server.app.inject({
           method: "POST", url: "/api/sessions", payload: { harnessId: "claude-code" },
         })).json()
+        const name = `image-${crypto.randomUUID()}.png`
+        const bytes = Buffer.from("test image")
+        await server.store.saveImage(session.id, name, bytes)
         const events = [
           ["first", "user_message", { text: "First prompt" }],
           ["first", "tool_call", { callId: "read", name: "Read" }],
           ["first", "assistant_delta", { text: "First reply" }],
+          ["first", "generated_image", { name }],
           ["second", "user_message", { text: "Queued prompt" }],
           ["first", "tool_result", { callId: "read" }],
           ["first", "assistant_message", { text: "First reply" }],
@@ -855,6 +891,11 @@ describe("@moyai/server end-to-end lifecycle", () => {
         assert.equal(switchedBack.statusCode, 201, switchedBack.body)
         for (const id of [linkedId, switchedBack.json().session.id]) {
           const copied = (await server.store.listEvents(id)).filter(event => events.some(([, kind]) => kind === event.kind))
+          const image = copied.find(event => event.kind === "generated_image")!.payload
+          assert.equal(image.sourceSession, session.id)
+          const preview = await server.app.inject({ url: `/api/sessions/${image.sourceSession}/images/${image.name}` })
+          assert.equal(preview.statusCode, 200)
+          assert.deepEqual(preview.rawPayload, bytes)
           assert.deepEqual(copied.map(event => [event.runId, event.kind, event.payload.sourceRunId]),
             events.map(([sourceRunId, kind]) => [null, kind, sourceRunId]))
         }

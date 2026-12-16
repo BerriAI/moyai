@@ -1,4 +1,4 @@
-import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:crypto"
+import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, randomUUID } from "node:crypto"
 import { setTimeout as delay } from "node:timers/promises"
 import { preferredHarness, type SessionEvent } from "@moyai/shared"
 import type { AuthUser } from "../auth/auth.js"
@@ -60,6 +60,7 @@ export class SecretBox {
 }
 
 export type WorkspaceProgress = "queued" | "starting" | "running" | "tool"
+export type TurnNotice = "completed" | "failed" | "interrupted" | "timeout" | "reply_unavailable" | { approvalId: string }
 
 // Normalized workspace message context passed to Moyai.
 export interface WorkspaceContext {
@@ -74,7 +75,8 @@ export interface WorkspaceContext {
   isCurrentInstallation?(): Promise<boolean>
   offerProfileLink?(): Promise<void>
   loadThreadContext?(): Promise<string | undefined>
-  reply(text: string, mirrored?: boolean): Promise<unknown>
+  onQueued?(store: Store, runId: string, cursor: number, ownerId: string, linkId: string): Promise<void>
+  notifyTurn?(runId: string, notice: TurnNotice): Promise<void>
 }
 
 export type WorkspaceSessions = Pick<SessionOrchestrator, "createSession" | "startTurn" | "watchEvents">
@@ -86,6 +88,7 @@ interface LinkedAccount {
   directoryId?: string
 }
 interface SenderLink {
+  linkId?: string
   code?: string
   expires?: number
   account?: LinkedAccount
@@ -98,31 +101,16 @@ interface FollowUpQueue {
   admitting?: string
 }
 
-export interface PendingReply {
-  runId: string
-  sessionId: string
-  cursor: number
-  channel: string
-  threadTs?: string
-  senderId: string
-  userId: string
-  revision?: string
-  createdAt: number
-  claimedUntil?: number
-}
-
-const pendingReplyTtlMs = 2 * 60 * 60 * 1000
-const pendingClaimLeaseMs = 60_000
+const seenTtlMs = 2 * 60 * 60 * 1000
 const threadStartLeaseMs = 30_000
 const followUpLeaseMs = 60_000
-const turnWaitMs = 60 * 60_000
+export const turnWaitMs = 60 * 60_000
 
 export class WorkspaceMessages {
   private readonly box: SecretBox
   private readonly sessionSecret: string
   private readonly publicUrl: string
   private readonly defaultModel: string
-  private readonly watching = new Set<string>()
 
   constructor(
     private readonly channel: { id: string; name: string },
@@ -150,8 +138,36 @@ export class WorkspaceMessages {
       if (pending?.code !== code || !pending.expires || pending.expires <= Date.now()) {
         throw new WorkspaceError("Invalid or expired code. Send link to the bot in a new DM.")
       }
-      return this.box.seal(key, { account, allowTools: Boolean(this.login && allowTools) })
+      return this.box.seal(key, { account, linkId: randomUUID(), allowTools: Boolean(this.login && allowTools) })
     })
+  }
+
+  private sender(key: string, raw: string | null) {
+    const link = this.box.open<SenderLink>(key, raw)
+    // Old profile links predate link IDs. Preserve their ID while a new code is pending.
+    if (link?.account && !link.linkId && raw) link.linkId = createHash("sha256").update(raw).digest("hex")
+    return link
+  }
+
+  async linkedSender(installation: string, owner: { userId: string; teamId: string | null }, senderId?: string) {
+    const prefix = `${this.channel.id}:sender:${installation}:`
+    const rows = senderId
+      ? [{ key: prefix + senderId, encrypted: await this.store.getGatewayGrant(prefix + senderId) }]
+      : await this.store.listGatewayGrants(prefix)
+    let match
+    for (const { key, encrypted } of rows) {
+      const link = this.sender(key, encrypted)
+      const account = link?.account
+      if (!account || !link?.linkId || account.userId !== owner.userId || account.teamId !== owner.teamId) continue
+      if (this.login && !account.revision || !await this.accountActive(account)) continue
+      if (match) return // A web request must never guess between two Slack identities.
+      match = { senderId: key.slice(prefix.length), linkId: link.linkId, loginRevision: account.revision }
+    }
+    if (match && this.login) {
+      const { user } = await this.login.account(owner.userId, match.loginRevision)
+      if (user.id !== owner.userId || user.teamId !== owner.teamId) return
+    }
+    return match
   }
 
   async isLinked(installation: string, userId: string): Promise<boolean> {
@@ -209,7 +225,7 @@ export class WorkspaceMessages {
     const key = `${this.channel.id}:sender:${installation}:${sender}`
     let pending: NonNullable<SenderLink["profileLink"]> | undefined
     await this.store.updateGatewayGrant(key, async raw => {
-      const current = this.box.open<SenderLink>(key, raw)
+      const current = this.sender(key, raw)
       if (current?.account && (!this.login || current.account.revision) && await this.accountActive(current.account)) return raw
       if (current?.profileLink && current.profileLink.expiresAt > Date.now()) {
         pending = current.profileLink
@@ -239,7 +255,7 @@ export class WorkspaceMessages {
     const account = await this.resolveAccount(user)
     await this.store.updateGatewayGrant(key, async raw => {
       check(raw)
-      return this.box.seal(key, { account, allowTools: false })
+      return this.box.seal(key, { account, linkId: randomUUID(), allowTools: false })
     })
   }
 
@@ -249,7 +265,7 @@ export class WorkspaceMessages {
 
   private async hasSeen(installation: string, messageId: string): Promise<boolean> {
     const key = this.seenKey(installation)
-    const cutoff = Date.now() - pendingReplyTtlMs
+    const cutoff = Date.now() - seenTtlMs
     const seen = this.box.open<Record<string, number>>(key, await this.store.getGatewayGrant(key)) ?? {}
     return (seen[messageId] ?? 0) > cutoff
   }
@@ -257,7 +273,7 @@ export class WorkspaceMessages {
   private async markSeen(installation: string, messageId: string) {
     const key = this.seenKey(installation)
     const now = Date.now()
-    const cutoff = now - pendingReplyTtlMs
+    const cutoff = now - seenTtlMs
     await this.store.updateGatewayGrant(key, async raw => {
       const prev = this.box.open<Record<string, number>>(key, raw) ?? {}
       const next: Record<string, number> = {}
@@ -326,61 +342,6 @@ export class WorkspaceMessages {
     return admission
   }
 
-  private pendingKey(installation: string) {
-    return `${this.channel.id}:pending:${installation}`
-  }
-
-  private async savePending(installation: string, entry: PendingReply) {
-    const key = this.pendingKey(installation)
-    const cutoff = Date.now() - pendingReplyTtlMs
-    await this.store.updateGatewayGrant(key, async raw => {
-      const list = (this.box.open<PendingReply[]>(key, raw) ?? [])
-        .filter(item => item.createdAt > cutoff && item.runId !== entry.runId)
-      list.push(entry)
-      return this.box.seal(key, list)
-    })
-  }
-
-  private async clearPending(installation: string, runId: string) {
-    const key = this.pendingKey(installation)
-    const cutoff = Date.now() - pendingReplyTtlMs
-    await this.store.updateGatewayGrant(key, async raw => {
-      const list = (this.box.open<PendingReply[]>(key, raw) ?? [])
-        .filter(item => item.createdAt > cutoff && item.runId !== runId)
-      return list.length ? this.box.seal(key, list) : null
-    })
-  }
-
-  private async claimPending(installation: string, runId: string): Promise<boolean> {
-    const key = this.pendingKey(installation)
-    const now = Date.now()
-    const cutoff = now - pendingReplyTtlMs
-    let claimed = false
-    await this.store.updateGatewayGrant(key, async raw => {
-      const list = (this.box.open<PendingReply[]>(key, raw) ?? [])
-        .filter(item => item.createdAt > cutoff)
-      const entry = list.find(item => item.runId === runId)
-      if (!entry || (entry.claimedUntil && entry.claimedUntil > now)) return raw
-      entry.claimedUntil = now + pendingClaimLeaseMs
-      claimed = true
-      return this.box.seal(key, list)
-    })
-    return claimed
-  }
-
-  private async releasePending(installation: string, runId: string) {
-    const key = this.pendingKey(installation)
-    const cutoff = Date.now() - pendingReplyTtlMs
-    await this.store.updateGatewayGrant(key, async raw => {
-      const list = (this.box.open<PendingReply[]>(key, raw) ?? [])
-        .filter(item => item.createdAt > cutoff)
-      const entry = list.find(item => item.runId === runId)
-      if (!entry) return list.length ? this.box.seal(key, list) : null
-      delete entry.claimedUntil
-      return this.box.seal(key, list)
-    })
-  }
-
   private async canDeliver(installation: string, senderId: string, userId: string, revision?: string) {
     const key = `${this.channel.id}:sender:${installation}:${senderId}`
     const current = this.box.open<SenderLink>(key, await this.store.getGatewayGrant(key))
@@ -388,47 +349,6 @@ export class WorkspaceMessages {
     if (!(await this.accountActive(current.account))) throw new SignInRequired("This Moyai account is disabled or was removed.")
     if (this.login && !(await this.login.hasActiveGrant(userId, revision))) throw new SignInRequired()
     return true
-  }
-
-  async resumePending(
-    installation: string,
-    deliver: (target: PendingReply, text: string, mirrored?: boolean) => Promise<void>,
-    signal: AbortSignal,
-  ) {
-    const key = this.pendingKey(installation)
-    const cutoff = Date.now() - pendingReplyTtlMs
-    const entries = (this.box.open<PendingReply[]>(key, await this.store.getGatewayGrant(key)) ?? [])
-      .filter(item => item.createdAt > cutoff)
-    for (const entry of entries) {
-      if (signal.aborted || this.watching.has(entry.runId)) continue
-      this.watching.add(entry.runId)
-      void (async () => {
-        try {
-          const answer = await this.waitForReply(
-            installation,
-            { signal, reply: text => deliver(entry, text) },
-            entry.sessionId, entry.runId, entry.cursor,
-          )
-          if (signal.aborted) return
-          if (answer && await this.canDeliver(installation, entry.senderId, entry.userId, entry.revision)) {
-            if (!await this.claimPending(installation, entry.runId)) return
-            try {
-              await deliver(entry, answer.text, answer.mirrored)
-            } catch (error) {
-              await this.releasePending(installation, entry.runId).catch(() => {})
-              throw error
-            }
-          }
-          await this.clearPending(installation, entry.runId)
-        } catch (error) {
-          if (error instanceof SignInRequired) {
-            await this.clearPending(installation, entry.runId).catch(() => {})
-          }
-        } finally {
-          this.watching.delete(entry.runId)
-        }
-      })()
-    }
   }
 
   async handle(installation: string, context: WorkspaceContext, direct: boolean): Promise<string | undefined> {
@@ -446,7 +366,7 @@ export class WorkspaceMessages {
       if (!await dedupe()) return
       const code = `${sender.id}.${randomBytes(16).toString("hex")}`
       await this.store.updateGatewayGrant(key, async raw => {
-        const current = this.box.open<SenderLink>(key, raw)
+        const current = this.sender(key, raw)
         return this.box.seal(key, { ...current, code, expires: Date.now() + 300_000 })
       })
       return `Open ${this.publicUrl} → Integrations → Link ${this.channel.name}. Paste this private code within five minutes: \`${code}\``
@@ -482,13 +402,15 @@ export class WorkspaceMessages {
         await this.updateThreadStarts(threadStartKey, claim, true)
       }
       if (!context.followUpOnly) context.progress?.("queued")
-      const link = this.box.open<SenderLink>(key, await this.store.getGatewayGrant(key))
+      const link = this.sender(key, await this.store.getGatewayGrant(key))
       if (!link?.account || (this.login && !link.account.revision) || !(await this.accountActive(link.account))) {
         if (context.followUpOnly || !await dedupe()) return
         if (context.offerProfileLink && await context.offerProfileLink().then(() => true, () => false)) return
         return instruction
       }
       const { userId, teamId, revision } = link.account
+      const { linkId } = link
+      const { onQueued } = context
       const conversationKey = `${this.channel.id}:conversation:${installation}:${sender.id}:${userId}:${context.conversation.id}`
       const binding = context.followUpOnly
         ? this.box.open<{ id: string }>(conversationKey, await this.store.getGatewayGrant(conversationKey))
@@ -536,7 +458,10 @@ export class WorkspaceMessages {
             if (session.status === "checkpointing" || session.status === "waiting_approval") throw new SessionBusy()
             started = await this.sessions.startTurn({
               userId, sessionId: session.id, teamId: session.teamId,
-              message: context.source && { text: prompt, source: context.source },
+              message: context.source && linkId ? {
+                text: prompt, source: { ...context.source, linkId },
+              } : undefined,
+              onQueued: onQueued && linkId ? (tx, id, cursor) => onQueued(tx, id, cursor, sender.id, linkId) : undefined,
               prompt: threadContext ? `${prompt}\n\n${threadContext}` : prompt, operationKey: message.id,
               interactive: Boolean(this.login && direct && link.allowTools === true), loginRevision: revision,
             })
@@ -560,45 +485,8 @@ export class WorkspaceMessages {
       const { run, deduplicated } = started
       if (deduplicated) return
       await this.markSeen(installation, message.id).catch(() => {})
-      const channel = typeof message.metadata.channel === "string"
-        ? message.metadata.channel
-        : context.conversation.id
-      const threadTs = typeof message.metadata.thread_ts === "string"
-        ? message.metadata.thread_ts
-        : (typeof message.metadata.ts === "string" && !direct ? message.metadata.ts : undefined)
-      const pendingSaved = await this.savePending(installation, {
-        runId: run.id, sessionId: session.id, cursor: session.latestEventSeq,
-        channel, threadTs, senderId: sender.id, userId, revision, createdAt: Date.now(),
-      }).then(() => true, () => false)
-      this.watching.add(run.id)
-      let answer: { text: string; mirrored: boolean } | undefined
-      try {
-        answer = await this.waitForReply(installation, context, session.id, run.id, session.latestEventSeq)
-      } finally {
-        this.watching.delete(run.id)
-      }
-      if (signal.aborted) return
-      const allowed = await this.canDeliver(installation, sender.id, userId, revision)
-      if (allowed && answer) {
-        if (pendingSaved) {
-          try {
-            if (!await this.claimPending(installation, run.id)) return
-          } catch {
-            return
-          }
-          try {
-            await context.reply(answer.text, answer.mirrored)
-          } catch {
-            await this.releasePending(installation, run.id).catch(() => {})
-            return
-          }
-          await this.clearPending(installation, run.id).catch(() => {})
-          return
-        }
-        await context.reply(answer.text, answer.mirrored)
-        return
-      }
-      if (pendingSaved) await this.clearPending(installation, run.id).catch(() => {})
+      const notice = await this.watchRun(context, session.id, run.id, session.latestEventSeq)
+      if (notice && !signal.aborted) await context.notifyTurn?.(run.id, notice).catch(() => {})
     } catch (error) {
       if (error instanceof WatchError) return
       if (error instanceof SignInRequired) return context.followUpOnly ? undefined : instruction
@@ -610,34 +498,32 @@ export class WorkspaceMessages {
     }
   }
 
-  private async waitForReply(
-    installation: string,
-    context: Pick<WorkspaceContext, "signal" | "reply" | "progress">,
+  private async watchRun(
+    context: Pick<WorkspaceContext, "signal" | "notifyTurn" | "progress">,
     sessionId: string,
     runId: string,
     cursor: number,
   ) {
     const signal = AbortSignal.any([context.signal, AbortSignal.timeout(turnWaitMs)])
-    let finish: (text: string | undefined, mirrored?: boolean) => void
+    let finish: (notice: TurnNotice | undefined) => void
     let fail: (error: Error) => void
-    const result = new Promise<{ text: string; mirrored: boolean } | undefined>((resolve, reject) => {
-      finish = (text, mirrored = false) => resolve(text ? { text, mirrored } : undefined)
+    const result = new Promise<TurnNotice | undefined>((resolve, reject) => {
+      finish = resolve
       fail = reject
     })
-    const abort = () => finish(context.signal.aborted ? undefined : "This task is taking longer than expected. Check its progress in Moyai.")
+    const abort = () => finish(context.signal.aborted ? undefined : "timeout")
+    let replyUnavailable = false
     const receive = (event: SessionEvent) => {
       if (event.runId !== runId || signal.aborted) return
       if (event.kind === "tool_call") context.progress?.("tool")
       if (event.kind === "sandbox_allocated" || event.kind === "sandbox_resumed" ||
         event.kind === "tool_result" || event.kind === "assistant_delta") context.progress?.("running")
-      if (event.kind === "assistant_message") finish(String(event.payload.text || "Task completed."), Boolean(event.payload.text))
-      if (event.kind === "error") finish("The task failed. Open the session in Moyai for details.")
-      if (event.kind === "status" && event.payload.status === "interrupted") finish("The task was interrupted in Moyai.")
-      if (event.kind === "approval_request") {
-        const approvalId = typeof event.payload.approvalId === "string" ? event.payload.approvalId : String(event.seq)
-        void this.notifyApproval(installation, runId, approvalId, () =>
-          context.reply(`Review the pending approval in your session at ${this.publicUrl}.`),
-        ).catch(() => {})
+      if (event.kind === "status" && event.payload.code === "reply_unavailable") replyUnavailable = true
+      if (event.kind === "assistant_message") finish(replyUnavailable ? "reply_unavailable" : "completed")
+      if (event.kind === "error") finish("failed")
+      if (event.kind === "status" && event.payload.status === "interrupted") finish("interrupted")
+      if (event.kind === "approval_request" && typeof event.payload.approvalId === "string") {
+        void context.notifyTurn?.(runId, { approvalId: event.payload.approvalId }).catch(() => {})
       }
     }
     const unsubscribe = this.sessions.watchEvents(sessionId, cursor, receive, error => {
@@ -650,29 +536,6 @@ export class WorkspaceMessages {
     } finally {
       unsubscribe()
       signal.removeEventListener("abort", abort)
-    }
-  }
-
-  private async notifyApproval(installation: string, runId: string, approvalId: string, send: () => Promise<unknown>) {
-    const key = `${this.channel.id}:approval:${installation}:${runId}:${approvalId}`
-    const now = Date.now()
-    let claimed = false
-    await this.store.updateGatewayGrant(key, async raw => {
-      const state = this.box.open<{ sent?: boolean; claimedUntil?: number }>(key, raw)
-      if (state?.sent || (state?.claimedUntil && state.claimedUntil > now)) return raw
-      claimed = true
-      return this.box.seal(key, { claimedUntil: now + pendingClaimLeaseMs })
-    })
-    if (!claimed) return
-    try {
-      await send()
-      await this.store.updateGatewayGrant(key, async () => this.box.seal(key, { sent: true }))
-    } catch (error) {
-      await this.store.updateGatewayGrant(key, async raw => {
-        const state = this.box.open<{ sent?: boolean }>(key, raw)
-        return state?.sent ? raw : null
-      }).catch(() => {})
-      throw error
     }
   }
 }

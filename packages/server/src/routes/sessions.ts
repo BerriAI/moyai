@@ -117,10 +117,11 @@ export function registerSessionRoutes(
     const metadataOnly = (request.query as { metadataOnly?: string }).metadataOnly === "true"
     const [events, runs, approvals] = await Promise.all([
       metadataOnly ? [] : store.listEvents(id, 0),
-      store.listRuns(id, { unfinishedOnly: metadataOnly }),
+      // The event snapshot may predate a just-queued run or be omitted entirely.
+      store.listRuns(id, { unfinishedOnly: metadataOnly, authored: true }),
       store.listApprovals(id),
     ])
-    return { session: { ...session, sandboxEndpoint: null }, events, approvals, runs: visibleRuns(runs, events) }
+    return { session: { ...session, sandboxEndpoint: null }, events, approvals, runs }
   })
 
   app.get<{ Params: { id: string; name: string } }>("/api/sessions/:id/images/:name", async (request, reply) => {

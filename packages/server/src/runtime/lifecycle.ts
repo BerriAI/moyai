@@ -52,6 +52,8 @@ interface NewSession {
 interface TurnInput {
   /** The authored message can differ from the execution prompt on a workspace turn. */
   message?: { text: string; source: Record<string, string> }
+  /** Persist local delivery state in the same transaction as a newly admitted turn. */
+  onQueued?(store: Store, runId: string, cursor: number): Promise<void>
   mentions?: Mention[]
   interactive?: boolean
   loginRevision?: string
@@ -103,7 +105,12 @@ function isDeletedSandbox(error: unknown): boolean {
 }
 
 const transcriptKinds: readonly SessionEventKind[] = [
+  "generated_image",
   "user_message", "assistant_delta", "thought_delta", "plan", "assistant_message", "tool_call", "tool_result",
+  "task_started", "task_result", "status", "error", "harness_switched",
+]
+const handoffKinds: readonly SessionEventKind[] = [
+  "user_message", "assistant_delta", "assistant_message", "tool_call", "tool_result",
   "task_started", "task_result", "status", "error", "harness_switched",
 ]
 const conversationKinds: readonly SessionEventKind[] = ["user_message", "assistant_message"]
@@ -168,6 +175,10 @@ export class SessionBusy extends Error {
   constructor() { super("This session is busy. Check its progress or pending approvals in Moyai.") }
 }
 
+export type WorkspaceTools = (
+  session: Session, run: Run, actor: TurnActor, source: unknown,
+) => Promise<{ slackToken: string; instructions: string } | undefined>
+
 const WATCH_EVENTS_PAGE_SIZE = 100
 
 export function isEventCursor(value: number): boolean {
@@ -215,6 +226,7 @@ export class SessionOrchestrator {
     private readonly storage: CheckpointStorage,
     private readonly gateway: LiteLLMGateway,
     private readonly github: GitHubAccess = new GitHubAccess(config, fetch, Date.now, store),
+    private readonly workspaceTools?: WorkspaceTools,
   ) {
     this.box = new SecretBox(config.sessionSecret)
     if (config.temporalEnabled) {
@@ -634,6 +646,7 @@ export class SessionOrchestrator {
       ...(params.message ?? { text: params.prompt }), userId: params.userId, ...(params.mentions && { mentions: params.mentions }),
       ...(params.message && params.message.text !== params.prompt && { contextRunId: run.id }),
     })
+    await params.onQueued?.(store, run.id, event.seq)
     const actor: TurnActor = {
       userId: params.userId, teamId: params.teamId ?? session.teamId,
       interactive: params.interactive === true, loginRevision: params.loginRevision,
@@ -888,7 +901,7 @@ export class SessionOrchestrator {
   ) {
     const { sessionId } = run
     const { userId, teamId, interactive } = actor
-    const { history, mentions, before } = await this.turnContext(run)
+    const { history, mentions, before, source } = await this.turnContext(run)
     const allowTools = interactive && !session.botId
     const access = await this.gateway.runnerAccess(
       userId, run.id, traceparent, allowTools, actor.loginRevision ?? undefined,
@@ -899,12 +912,17 @@ export class SessionOrchestrator {
       userId, teamId: this.gateway.login ? access.teamId : teamId,
       sessionId, runId: run.id, harnessId: harness.id, traceparent, tracestate: currentTracestate(),
     })
+    const workspace = await this.workspaceTools?.(session, run, actor, source).catch(() => undefined)
+    const replyServer = source && typeof source === "object" && "kind" in source && typeof source.kind === "string"
+      ? source.kind : undefined
+    if (workspace) secrets.push(workspace.slackToken)
     const handoff = await this.buildHarnessHandoff(session, run, before)
     const connectors = new Set(mentions?.flatMap(item => item.kind === "connector" ? [item.name] : []))
-    const connectorHint = access.gatewayMcpToken && connectors.size
+    const selection = access.gatewayMcpToken && connectors.size
       ? "The user selected these LiteLLM connectors for this request: " + JSON.stringify([...connectors])
         + ". Use their MCP tools for the requested data. If unavailable, say so."
       : undefined
+    const connectorHint = [selection, workspace?.instructions].filter(Boolean).join("\n\n")
     const repositories = await this.github.workspaceContext(session.userId)
     secrets.push(repositories.env.GH_TOKEN ?? "", ...(repositories.scopedSecrets ?? []), access.gatewayApiKey)
     if (access.gatewayMcpToken) secrets.push(access.gatewayMcpToken)
@@ -923,6 +941,7 @@ export class SessionOrchestrator {
       computerKey: allowTools && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
       prompt: [repositories.promptPrefix, bot?.systemPrompt, connectorHint, handoff.prompt].filter(Boolean).join("\n\n"),
       history, harness, modelId: run.modelId, nativeSessionId: session.nativeSessionId,
+      slackToken: workspace?.slackToken, replyServer,
       gatewayBaseUrl: access.gatewayBaseUrl, gatewayApiKey: access.gatewayApiKey,
       gatewayImageToken: access.gatewayImageToken,
       gatewayMcpToken: access.gatewayMcpToken, skills: access.skills, attribution, restoreUrl,
@@ -1226,18 +1245,6 @@ export class SessionOrchestrator {
     }, { parentContext })
   }
 
-  // A harness switch copies events without their original run IDs. Keep the
-  // execution prompt in its run and follow this server-authored reference for
-  // model history only. The browser always receives the authored text.
-  private async executionText(event: SessionEvent) {
-    const id = event.payload.contextRunId
-    if (typeof id === "string") {
-      const run = await this.store.getRun(id)
-      if (run) return run.prompt
-    }
-    return String(event.payload.text ?? "")
-  }
-
   private async turnContext(run: Run) {
     const prompt = await this.store.turnStart(run.sessionId, run.id)
     const before = prompt?.seq ?? 0
@@ -1253,7 +1260,7 @@ export class SessionOrchestrator {
       remaining -= content.length
       history.push({ role: kind === "user_message" ? "user" : "assistant", content })
     }
-    return { history: history.reverse(), mentions, before }
+    return { history: history.reverse(), mentions, before, source: prompt?.source ?? undefined }
   }
 
   async deleteSession(sessionId: string) {
@@ -1622,7 +1629,7 @@ export class SessionOrchestrator {
     const sourceHarness = this.harnesses.get(source.harnessId)
     const sourceHarnessName = sourceHarness?.name ?? source.harnessId
     const statePaths = sourceHarness?.nativeStatePaths ?? []
-    const { events, truncated } = await this.store.recentTranscript(session.id, before, transcriptKinds, contextCharLimit, "handoff")
+    const { events, truncated } = await this.store.recentTranscript(session.id, before, handoffKinds, contextCharLimit, "handoff")
     const transcriptLines: string[] = [
       `# Prior Session Handoff`,
       ``,

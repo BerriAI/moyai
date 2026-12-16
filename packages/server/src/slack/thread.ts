@@ -1,5 +1,5 @@
 import type { SlackThreadMessage } from "@moyai/shared"
-import type { WebClient } from "@slack/web-api"
+import type { ConversationsHistoryResponse, ConversationsRepliesResponse, WebClient } from "@slack/web-api"
 import type { Store } from "../db/store.js"
 import { type SecretBox, WorkspaceError, type WorkspaceMessages } from "../workspace/messages.js"
 
@@ -82,6 +82,29 @@ export async function checkMembership(client: WebClient, channel: string, sender
   throw new WorkspaceError("Slack channel access is unavailable.", 403)
 }
 
+type SlackMessage = NonNullable<(ConversationsHistoryResponse | ConversationsRepliesResponse)["messages"]>[number]
+
+// Slack may return has_more without a cursor. Keep the raw page boundary
+// even when tombstones or asides leave no visible messages.
+export function pageInfo(page: ConversationsHistoryResponse | ConversationsRepliesResponse) {
+  return {
+    nextCursor: page.response_metadata?.next_cursor || undefined,
+    partial: page.has_more === true,
+    lastTs: page.messages?.at(-1)?.ts,
+  }
+}
+
+export function threadMessage(message: SlackMessage, botUserId: string): SlackThreadMessage | undefined {
+  if (!message.ts || !/^\d{1,11}(?:\.\d+)?$/.test(message.ts) || ("hidden" in message && message.hidden)) return
+  if ("subtype" in message && (message.subtype === "message_deleted" || message.subtype === "tombstone")) return
+  const text = message.text?.trim() || message.files?.map(f => f.name).filter(Boolean).join(", ")
+  if (!text || /^(?:!aside|\(aside\))/i.test(text)) return
+  const senderId = message.user ?? message.bot_id ?? ""
+  const username = "username" in message && typeof message.username === "string" ? message.username : undefined
+  const author = message.bot_profile?.name ?? username ?? (senderId === botUserId ? "Moyai" : senderId || "Unknown")
+  return { ts: message.ts, senderId, author, text, ...(message.edited && { edited: true }), ...(message.bot_id && { bot: true }) }
+}
+
 export async function replyPage(
   client: WebClient, channel: string, threadTs: string, botUserId: string,
   cursor?: string, latest?: string, oldest?: string,
@@ -92,18 +115,12 @@ export async function replyPage(
   if (!result.ok) throw new WorkspaceError("Couldn’t load the Slack thread.", 502)
   const messages: SlackThreadMessage[] = []
   for (const message of result.messages ?? []) {
-    if (!message.ts || !/^\d{1,11}(?:\.\d+)?$/.test(message.ts) || (message.thread_ts && message.thread_ts !== threadTs)) continue
-    if ((latest && Number(message.ts) >= Number(latest)) || (oldest && Number(message.ts) < Number(oldest))) continue
-    const text = message.text?.trim() || message.files?.map(f => f.name).filter(Boolean).join(", ")
-    if (!text || /^(?:!aside|\(aside\))/i.test(text)) continue
-    const senderId = message.user ?? message.bot_id ?? ""
-    const username = "username" in message && typeof message.username === "string" ? message.username : undefined
-    const author = message.bot_profile?.name ?? username ?? (senderId === botUserId ? "Moyai" : senderId || "Unknown")
-    messages.push({ ts: message.ts, senderId, author, text,
-      ...(message.edited && { edited: true }), ...(message.bot_id && { bot: true }) })
+    if (message.thread_ts && message.thread_ts !== threadTs) continue
+    const item = threadMessage(message, botUserId)
+    if (!item || (latest && Number(item.ts) >= Number(latest)) || (oldest && Number(item.ts) < Number(oldest))) continue
+    messages.push(item)
   }
-  const nextCursor = result.response_metadata?.next_cursor || undefined
-  return { messages, nextCursor, partial: result.has_more === true }
+  return { messages, ...pageInfo(result) }
 }
 
 const historyMaxChars = 12_000
