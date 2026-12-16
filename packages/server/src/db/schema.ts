@@ -150,8 +150,12 @@ export const appSettingsTable = pgTable("app_settings", {
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 })
 
-export const CHECKPOINT_SCHEMA_SQL = `
--- Checkpoint relay archives: one manifest per key, bytes in ordered ~1 MiB chunks. A replacement
+// Each statement runs in its own implicit transaction. A single multi-statement
+// batch would hold every acquired lock until the whole batch commits; its
+// ALTER/CREATE INDEX statements then deadlock against application transactions
+// that already hold a lock on a later table and next read an earlier one.
+export const CHECKPOINT_SCHEMA_STATEMENTS: readonly string[] = [
+`-- Checkpoint relay archives: one manifest per key, bytes in ordered ~1 MiB chunks. A replacement
 -- writes a new generation and swaps the manifest in the same transaction that removes the old one.
 CREATE TABLE IF NOT EXISTS checkpoint_archives (
   key TEXT PRIMARY KEY,
@@ -159,24 +163,24 @@ CREATE TABLE IF NOT EXISTS checkpoint_archives (
   bytes BIGINT NOT NULL,
   chunks INTEGER NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
-);
-CREATE TABLE IF NOT EXISTS checkpoint_chunks (
+)`,
+`CREATE TABLE IF NOT EXISTS checkpoint_chunks (
   key TEXT NOT NULL,
   generation TEXT NOT NULL,
   seq INTEGER NOT NULL,
   data BYTEA NOT NULL,
   PRIMARY KEY (key, generation, seq)
-);
-CREATE INDEX IF NOT EXISTS checkpoint_archives_created ON checkpoint_archives (created_at);
-`
+)`,
+`CREATE INDEX IF NOT EXISTS checkpoint_archives_created ON checkpoint_archives (created_at)`,
+]
 
-export const BOOTSTRAP_SQL = `
-CREATE TABLE IF NOT EXISTS sandbox_warm_demand (
+export const BOOTSTRAP_STATEMENTS: readonly string[] = [
+`CREATE TABLE IF NOT EXISTS sandbox_warm_demand (
   pool TEXT PRIMARY KEY,
   allocations TIMESTAMPTZ[] NOT NULL
-);
-${CHECKPOINT_SCHEMA_SQL}
-CREATE TABLE IF NOT EXISTS sandbox_warm_slots (
+)`,
+...CHECKPOINT_SCHEMA_STATEMENTS,
+`CREATE TABLE IF NOT EXISTS sandbox_warm_slots (
   pool TEXT NOT NULL,
   slot INTEGER NOT NULL,
   owner TEXT NOT NULL,
@@ -186,15 +190,15 @@ CREATE TABLE IF NOT EXISTS sandbox_warm_slots (
   available_until TIMESTAMPTZ,
   sandbox_id TEXT,
   PRIMARY KEY (pool, slot)
-);
-CREATE TABLE IF NOT EXISTS sandbox_warm_generations (
+)`,
+`CREATE TABLE IF NOT EXISTS sandbox_warm_generations (
   pool TEXT NOT NULL,
   compatibility TEXT NOT NULL,
   generation BIGINT GENERATED ALWAYS AS IDENTITY,
   last_seen_at TIMESTAMPTZ NOT NULL,
   PRIMARY KEY (pool, compatibility)
-);
-CREATE TABLE IF NOT EXISTS sandbox_warm_cleanup (
+)`,
+`CREATE TABLE IF NOT EXISTS sandbox_warm_cleanup (
   pool TEXT NOT NULL,
   owner TEXT NOT NULL,
   slot INTEGER NOT NULL,
@@ -202,12 +206,12 @@ CREATE TABLE IF NOT EXISTS sandbox_warm_cleanup (
   expires_at TIMESTAMPTZ NOT NULL,
   retry_at TIMESTAMPTZ NOT NULL DEFAULT '-infinity',
   PRIMARY KEY (pool, owner)
-);
-CREATE TABLE IF NOT EXISTS gateway_grants (
+)`,
+`CREATE TABLE IF NOT EXISTS gateway_grants (
   user_id TEXT PRIMARY KEY,
   encrypted TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS sessions (
+)`,
+`CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY,
   title TEXT NOT NULL,
   user_id TEXT NOT NULL,
@@ -230,16 +234,16 @@ CREATE TABLE IF NOT EXISTS sessions (
   last_active_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-ALTER TABLE sessions ADD COLUMN IF NOT EXISTS is_bot_chat BOOLEAN NOT NULL DEFAULT FALSE;
-ALTER TABLE sessions ADD COLUMN IF NOT EXISTS automation_id TEXT;
-ALTER TABLE sessions ADD COLUMN IF NOT EXISTS task_key TEXT;
-ALTER TABLE sessions ADD COLUMN IF NOT EXISTS checkpoint_native_session_id TEXT;
-CREATE UNIQUE INDEX IF NOT EXISTS sessions_bot_chat ON sessions(user_id, bot_id) WHERE is_bot_chat;
-CREATE UNIQUE INDEX IF NOT EXISTS sessions_task_key ON sessions(task_key) WHERE task_key IS NOT NULL;
-CREATE INDEX IF NOT EXISTS sessions_bot_tasks ON sessions(bot_id) WHERE task_key IS NOT NULL;
-CREATE INDEX IF NOT EXISTS sessions_automation ON sessions(automation_id) WHERE automation_id IS NOT NULL;
-CREATE TABLE IF NOT EXISTS session_attachments (
+)`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS is_bot_chat BOOLEAN NOT NULL DEFAULT FALSE`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS automation_id TEXT`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS task_key TEXT`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS checkpoint_native_session_id TEXT`,
+`CREATE UNIQUE INDEX IF NOT EXISTS sessions_bot_chat ON sessions(user_id, bot_id) WHERE is_bot_chat`,
+`CREATE UNIQUE INDEX IF NOT EXISTS sessions_task_key ON sessions(task_key) WHERE task_key IS NOT NULL`,
+`CREATE INDEX IF NOT EXISTS sessions_bot_tasks ON sessions(bot_id) WHERE task_key IS NOT NULL`,
+`CREATE INDEX IF NOT EXISTS sessions_automation ON sessions(automation_id) WHERE automation_id IS NOT NULL`,
+`CREATE TABLE IF NOT EXISTS session_attachments (
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   reference TEXT NOT NULL,
   id UUID NOT NULL UNIQUE,
@@ -247,21 +251,21 @@ CREATE TABLE IF NOT EXISTS session_attachments (
   chunks INTEGER,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   PRIMARY KEY (session_id, reference)
-);
-CREATE TABLE IF NOT EXISTS session_attachment_chunks (
+)`,
+`CREATE TABLE IF NOT EXISTS session_attachment_chunks (
   attachment_id UUID NOT NULL REFERENCES session_attachments(id) ON DELETE CASCADE,
   seq INTEGER NOT NULL,
   data BYTEA NOT NULL,
   PRIMARY KEY (attachment_id, seq)
-);
-CREATE TABLE IF NOT EXISTS session_images (
+)`,
+`CREATE TABLE IF NOT EXISTS session_images (
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   name TEXT NOT NULL,
   bytes BYTEA NOT NULL,
   PRIMARY KEY (session_id, name)
-);
-CREATE INDEX IF NOT EXISTS sessions_latest_checkpoint ON sessions (latest_checkpoint_key) WHERE latest_checkpoint_key IS NOT NULL;
-CREATE TABLE IF NOT EXISTS runs (
+)`,
+`CREATE INDEX IF NOT EXISTS sessions_latest_checkpoint ON sessions (latest_checkpoint_key) WHERE latest_checkpoint_key IS NOT NULL`,
+`CREATE TABLE IF NOT EXISTS runs (
   id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL,
   operation_key TEXT NOT NULL,
@@ -276,8 +280,8 @@ CREATE TABLE IF NOT EXISTS runs (
   started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   finished_at TIMESTAMPTZ,
   UNIQUE(session_id, operation_key)
-);
--- Rows are committed with the user action. Only the IDs cross the Temporal boundary.
+)`,
+`-- Rows are committed with the user action. Only the IDs cross the Temporal boundary.
 CREATE TABLE IF NOT EXISTS session_commands (
   id TEXT PRIMARY KEY,
   seq BIGSERIAL UNIQUE,
@@ -291,23 +295,23 @@ CREATE TABLE IF NOT EXISTS session_commands (
   restore BOOLEAN NOT NULL DEFAULT FALSE,
   submitted BOOLEAN NOT NULL DEFAULT FALSE,
   runner_cursor INTEGER NOT NULL DEFAULT 0
-);
-ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS interactive BOOLEAN NOT NULL DEFAULT FALSE;
-ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS login_revision TEXT;
-ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS traceparent TEXT;
-ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS tracestate TEXT;
-ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS turn_admission_scope TEXT;
-ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS workflow_run_id TEXT;
-ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS reconcile_after TIMESTAMPTZ;
-CREATE INDEX IF NOT EXISTS session_commands_reconcile ON session_commands (reconcile_after NULLS FIRST, seq)
-  WHERE delivered AND kind = 'turn';
-ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS delivered_at TIMESTAMPTZ;
-CREATE INDEX IF NOT EXISTS session_commands_pending ON session_commands (session_id, seq) WHERE NOT delivered;
-CREATE INDEX IF NOT EXISTS session_commands_run ON session_commands (run_id);
-CREATE INDEX IF NOT EXISTS session_commands_turn_order ON session_commands (session_id, seq) WHERE kind = 'turn';
-CREATE INDEX IF NOT EXISTS session_commands_turn_recovery ON session_commands (seq)
-  WHERE kind = 'turn' AND delivered AND NOT submitted;
-CREATE TABLE IF NOT EXISTS session_events (
+)`,
+`ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS interactive BOOLEAN NOT NULL DEFAULT FALSE`,
+`ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS login_revision TEXT`,
+`ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS traceparent TEXT`,
+`ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS tracestate TEXT`,
+`ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS turn_admission_scope TEXT`,
+`ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS workflow_run_id TEXT`,
+`ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS reconcile_after TIMESTAMPTZ`,
+`CREATE INDEX IF NOT EXISTS session_commands_reconcile ON session_commands (reconcile_after NULLS FIRST, seq)
+  WHERE delivered AND kind = 'turn'`,
+`ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS delivered_at TIMESTAMPTZ`,
+`CREATE INDEX IF NOT EXISTS session_commands_pending ON session_commands (session_id, seq) WHERE NOT delivered`,
+`CREATE INDEX IF NOT EXISTS session_commands_run ON session_commands (run_id)`,
+`CREATE INDEX IF NOT EXISTS session_commands_turn_order ON session_commands (session_id, seq) WHERE kind = 'turn'`,
+`CREATE INDEX IF NOT EXISTS session_commands_turn_recovery ON session_commands (seq)
+  WHERE kind = 'turn' AND delivered AND NOT submitted`,
+`CREATE TABLE IF NOT EXISTS session_events (
   id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL,
   run_id TEXT,
@@ -316,18 +320,18 @@ CREATE TABLE IF NOT EXISTS session_events (
   payload JSONB NOT NULL DEFAULT '{}'::jsonb,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   UNIQUE(session_id, seq)
-);
-CREATE INDEX IF NOT EXISTS session_events_transcript_run ON session_events (session_id, run_id, kind, seq)
-  WHERE run_id IS NOT NULL AND kind IN ('user_message', 'assistant_message');
-CREATE TABLE IF NOT EXISTS request_budgets (
+)`,
+`CREATE INDEX IF NOT EXISTS session_events_transcript_run ON session_events (session_id, run_id, kind, seq)
+  WHERE run_id IS NOT NULL AND kind IN ('user_message', 'assistant_message')`,
+`CREATE TABLE IF NOT EXISTS request_budgets (
   subject TEXT NOT NULL,
   bucket TEXT NOT NULL,
   window_start TIMESTAMPTZ NOT NULL,
   used INTEGER NOT NULL,
   PRIMARY KEY (subject, bucket)
-);
-CREATE INDEX IF NOT EXISTS request_budgets_window ON request_budgets (window_start);
-CREATE TABLE IF NOT EXISTS approvals (
+)`,
+`CREATE INDEX IF NOT EXISTS request_budgets_window ON request_budgets (window_start)`,
+`CREATE TABLE IF NOT EXISTS approvals (
   id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL,
   run_id TEXT NOT NULL,
@@ -338,8 +342,8 @@ CREATE TABLE IF NOT EXISTS approvals (
   decided_by TEXT,
   decided_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-CREATE TABLE IF NOT EXISTS bots (
+)`,
+`CREATE TABLE IF NOT EXISTS bots (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
   description TEXT NOT NULL DEFAULT '',
@@ -354,12 +358,12 @@ CREATE TABLE IF NOT EXISTS bots (
   enabled BOOLEAN NOT NULL DEFAULT TRUE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-ALTER TABLE bots ADD COLUMN IF NOT EXISTS avatar_icon TEXT NOT NULL DEFAULT 'moyai';
-ALTER TABLE bots ADD COLUMN IF NOT EXISTS avatar_color TEXT NOT NULL DEFAULT 'original';
-ALTER TABLE bots ALTER COLUMN avatar_icon SET DEFAULT 'moyai', ALTER COLUMN avatar_color SET DEFAULT 'original';
-ALTER TABLE bots ALTER COLUMN model_id SET DEFAULT 'anthropic/claude-fable-5';
-CREATE TABLE IF NOT EXISTS automations (
+)`,
+`ALTER TABLE bots ADD COLUMN IF NOT EXISTS avatar_icon TEXT NOT NULL DEFAULT 'moyai'`,
+`ALTER TABLE bots ADD COLUMN IF NOT EXISTS avatar_color TEXT NOT NULL DEFAULT 'original'`,
+`ALTER TABLE bots ALTER COLUMN avatar_icon SET DEFAULT 'moyai', ALTER COLUMN avatar_color SET DEFAULT 'original'`,
+`ALTER TABLE bots ALTER COLUMN model_id SET DEFAULT 'anthropic/claude-fable-5'`,
+`CREATE TABLE IF NOT EXISTS automations (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
   owner_id TEXT NOT NULL,
@@ -375,13 +379,13 @@ CREATE TABLE IF NOT EXISTS automations (
   last_run_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
--- Deletion also needs a durable signal to remove the schedule in Temporal.
+)`,
+`-- Deletion also needs a durable signal to remove the schedule in Temporal.
 CREATE TABLE IF NOT EXISTS schedule_changes (
   automation_id TEXT PRIMARY KEY,
   changed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-CREATE TABLE IF NOT EXISTS connections (
+)`,
+`CREATE TABLE IF NOT EXISTS connections (
   id TEXT PRIMARY KEY,
   provider TEXT NOT NULL,
   scope TEXT NOT NULL,
@@ -391,8 +395,8 @@ CREATE TABLE IF NOT EXISTS connections (
   metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-CREATE TABLE IF NOT EXISTS users (
+)`,
+`CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY,
   email TEXT NOT NULL,
   name TEXT NOT NULL,
@@ -404,16 +408,16 @@ CREATE TABLE IF NOT EXISTS users (
   grant_ids TEXT[] NOT NULL DEFAULT '{}',
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   last_sign_in_at TIMESTAMPTZ
-);
-CREATE UNIQUE INDEX IF NOT EXISTS users_password_email ON users (lower(email)) WHERE password_hash IS NOT NULL;
-CREATE TABLE IF NOT EXISTS app_settings (
+)`,
+`CREATE UNIQUE INDEX IF NOT EXISTS users_password_email ON users (lower(email)) WHERE password_hash IS NOT NULL`,
+`CREATE TABLE IF NOT EXISTS app_settings (
   key TEXT PRIMARY KEY,
   value JSONB NOT NULL,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-CREATE TABLE IF NOT EXISTS webhook_deliveries (
+)`,
+`CREATE TABLE IF NOT EXISTS webhook_deliveries (
   delivery_id TEXT PRIMARY KEY,
   provider TEXT NOT NULL,
   received_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-`
+)`,
+]

@@ -1,6 +1,5 @@
 import assert from "node:assert/strict"
 import { createHmac } from "node:crypto"
-import { buffer } from "node:stream/consumers"
 import { Readable } from "node:stream"
 import { test, type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
@@ -111,7 +110,7 @@ async function fixture(
     assert.ok(route && typeof route !== "string" && route.beforeSubmit)
     await route.beforeSubmit(runId)
   }
-  const files = { thread: "1700.123", ts: "1700.123", size: 4, posts: [] as Record<string, unknown>[] }
+  const files = { uploadThread: "1700.123", thread: "1700.123", ts: "1700.123", size: 4, posts: [] as Record<string, unknown>[] }
   t.mock.method(WebClient.prototype, "apiCall", async (method: string, args: Record<string, unknown>) => {
     if (controls.unavailable) throw new Error("private Slack diagnostic")
     switch (method) {
@@ -142,6 +141,11 @@ async function fixture(
         return { ok: true, messages: [{ ts: args.ts, user: "U3", text: "Thread context", files: attachment ? [attachment] : [] }] }
       case "files.info":
         if (controls.missingScope) throw new WebAPIPlatformError({ ok: false, error: "missing_scope" })
+        if (args.file === "F2") {
+          return { ok: true, file: { id: "F2", shares: { public: {
+            C1: [{ ts: "1700.999", thread_ts: files.uploadThread }],
+          } } } }
+        }
         return { ok: true, file: { ...attachment, size: files.size, shares: { private: {
           [origin === "dm" ? "D1" : "C1"]: [{ ts: files.ts, thread_ts: files.thread }],
         } } } }
@@ -247,13 +251,15 @@ test("older runners replay only the opening and result after a worker restart", 
   assert.deepEqual(events.filter(e => e.payload.mirrored).map(e => e.payload.ts), Array(2).fill("1800.100"))
 })
 
-test("only the opening goes out live, then the result, even across recovery", async t => {
+test("tool discovery preserves the live opening and final answer across recovery", async t => {
   const { store, controls, start, complete, workspace, notices } = await fixture(t)
   let stream!: ReadableStreamDefaultController<Uint8Array>
   controls.body = new ReadableStream({ start(controller) { stream = controller } })
   const emit = (event: RunnerStreamEvent) => stream.enqueue(Buffer.from(JSON.stringify(event) + "\n"))
   const { runId, sessionId } = await start()
   await start() // Redelivery of the same signed Slack event.
+  emit({ type: "tool_call", callId: "search", name: "ToolSearch", input: {} })
+  emit({ type: "tool_result", callId: "search", output: "private tools", isError: false })
   emit({ type: "delta", text: "Looking" })
   emit({ type: "delta", text: " now." })
   emit({ type: "message", text: "Looking now." })
@@ -347,6 +353,7 @@ test("a silent start posts nothing until the result, including after recovery", 
   await workspace.close()
   const worker = new SlackWorkspace(store, config, sessions)
   t.after(() => worker.close())
+  await store.appendEvent(sessionId, runId, "tool_call", { callId: "search", name: "ToolSearch" })
   await store.appendEvent(sessionId, runId, "tool_call", { callId: "1", name: "Read" })
   await worker.recover()
   const link = `<${new URL(config.publicUrl).origin}/sessions/${sessionId}|[↗︎]>`
@@ -366,7 +373,7 @@ test("a signed greeting gets just the model’s answer, including after recovery
   controls.stream = [{ type: "message", text: "Hey!" }, { type: "complete", text: "Hey!" }]
   const turn = await start()
   assert.match(turn.prompt, /Answer greetings and quick questions in a single message/)
-  assert.match(turn.prompt, /For longer work, briefly say what you’ll do before using tools/)
+  assert.match(turn.prompt, /When a task will take time,.*before the first tool call/)
   await workspace.recover()
   assert.deepEqual(notices, [])
   await complete()
@@ -396,7 +403,23 @@ test("a completed question reaches the thread with a session link and no progres
   assert.equal(events.find(e => e.kind === "assistant_message")?.payload.text, "Checking. Running tests. Which branch should I use?")
 })
 
-test("a turn ending on a tool posts the joined terminal answer instead of the last progress message", async t => {
+test("a cleanup tool after a distinct final answer still delivers the answer once", async t => {
+  const { controls, start, complete, workspace, notices } = await fixture(t)
+  const segments = ["Checking.", "Found it."]
+  controls.stream = [
+    { type: "message", text: "Checking." },
+    { type: "message", text: "Found it." },
+    { type: "tool_call", callId: "cleanup", name: "cleanup", input: {} },
+    { type: "complete", text: "Found it.", segments },
+  ]
+  await start()
+  await complete()
+  await workspace.recover()
+  await workspace.recover()
+  assert.deepEqual(notices, segments)
+})
+
+test("a turn ending on a tool keeps the joined transcript in Moyai", async t => {
   const { controls, start, complete, workspace, notices } = await fixture(t)
   controls.stream = [
     { type: "message", text: "Checking." },
@@ -406,9 +429,27 @@ test("a turn ending on a tool posts the joined terminal answer instead of the la
     { type: "complete", text: "Checking. Running tests." },
   ]
   await start()
+  const events = await complete()
+  await workspace.recover()
+  assert.deepEqual(notices, ["Checking."])
+  assert.equal(events.find(e => e.kind === "assistant_message")?.payload.text, "Checking. Running tests.")
+})
+
+test("a blank reply after a tool does not replay earlier narration after recovery", async t => {
+  const { controls, start, complete, workspace, notices } = await fixture(t)
+  controls.stream = [
+    { type: "tool_call", callId: "1", name: "history", input: {} },
+    { type: "message", text: "Reading." },
+    { type: "message", text: "Checking the thread." },
+    { type: "tool_call", callId: "2", name: "read", input: {} },
+    { type: "delta", text: " \n" },
+    { type: "complete", text: "Checking the thread.", segments: ["Reading.", "Checking the thread."] },
+  ]
+  await start()
   await complete()
   await workspace.recover()
-  assert.deepEqual(notices, ["Checking.", "Checking. Running tests."])
+  await workspace.recover()
+  assert.deepEqual(notices, [])
 })
 
 test("queued turns keep their original delivery contract", () => {
@@ -597,6 +638,9 @@ for (const origin of ["channel", "dm"] as const) {
     assert.equal(turn.slackToken, undefined)
     assert.equal(turn.streamMessages, true)
     assert.match(turn.prompt, /Skip progress updates/)
+    assert.match(turn.workspaceInstructions ?? "", /Answer like a teammate/)
+    assert.match(turn.prompt, /leave the reply blank/)
+    assert.match(turn.workspaceInstructions ?? "", /Link long work instead of pasting it unless asked/)
     assert.match(turn.prompt, origin === "dm" ? /direct message/ : /shared thread/)
     await complete()
     await workspace.recover()
@@ -754,7 +798,8 @@ test("signed file-only mentions and thread history expose references and support
     }
     assert.equal(url.href, "https://files.slack.com/upload/example")
     assert.equal(new Headers(init.headers).has("authorization"), false)
-    assert.equal((await buffer(init.body as Readable)).toString(), "demo")
+    // Exercise the same body checks as Node fetch, including partially consumed streams.
+    assert.equal(await new Request(url, init).text(), "demo")
     if (revoke) controls.member = false
     return new Response("ok")
   })
@@ -789,21 +834,31 @@ test("signed file-only mentions and thread history expose references and support
   }
   const caption = { text: "工具".repeat(4_000) }
   const sent = await upload(1, caption)
+  assert.equal(sent.statusCode, 200)
   assert.deepEqual(sent.json(), { channel: "C1", fileId: "F2" })
   assert.deepEqual((await upload(1, caption)).json(), sent.json())
   assert.equal(files.posts.length, 1)
   assert.equal(files.posts[0].channel_id, "C1")
   assert.equal(files.posts[0].thread_ts, "1700.123")
   assert.equal(files.posts[0].initial_comment, `${caption.text} <${new URL(config.publicUrl).origin}/sessions/${turn.sessionId}|[↗︎]>`)
-  controls.timeout = true
-  assert.equal((await upload(2)).statusCode, 409)
+  files.uploadThread = "1700.456"
+  assert.equal((await upload(2)).statusCode, 409, "a file ID alone does not prove a thread share")
   assert.equal((await upload(2)).statusCode, 409)
   assert.equal(files.posts.length, 2)
+  files.uploadThread = "1700.123"
+  assert.equal((await upload(2)).statusCode, 200, "recheck a late share without publishing again")
+  assert.equal(files.posts.length, 2)
+  controls.timeout = true
+  assert.equal((await upload(3)).statusCode, 200, "Slack shared the file before the response was lost")
+  files.uploadThread = "1700.456"
+  assert.equal((await upload(4)).statusCode, 409)
+  assert.equal((await upload(4)).statusCode, 409)
+  assert.equal(files.posts.length, 4)
   controls.timeout = false
   revoke = true
-  assert.equal((await upload(3)).statusCode, 403)
-  assert.equal(files.posts.length, 2)
-  assert.equal(transferred.length, 5)
+  assert.equal((await upload(5)).statusCode, 403)
+  assert.equal(files.posts.length, 4)
+  assert.equal(transferred.length, 7)
   const authored = (await complete()).find(event => event.kind === "user_message")!
   assert.equal(authored.payload.files, undefined)
   assert.equal((await download()).statusCode, 403)
@@ -1015,6 +1070,8 @@ test("web turns require explicit, shared channels even with a Slack-like session
   const turn = await start(false)
   assert.equal(turn.replyServer, undefined)
   assert.match(turn.prompt, /private Moyai chat/)
+  assert.match(turn.workspaceInstructions ?? "", /Answer like a teammate/)
+  assert.doesNotMatch(turn.prompt, /leave the reply blank/)
   assert.deepEqual(JSON.parse((await call(1, "list_channels", {})).content[0].text).channels, [{ id: "C1", name: "dev" }])
   for (const channel of [undefined, "D1", "G1", "C2", "C3"]) {
     assert.ok((await call(2, "send_message", { channel, text: "wrong" })).isError)

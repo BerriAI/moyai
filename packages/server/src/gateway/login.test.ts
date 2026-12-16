@@ -377,6 +377,11 @@ describe("delegated LiteLLM sign-in", () => {
     let team = token.team_id
     let hosted = true
     let direct = false
+    let catalogFailure: "timeout" | "malformed" | undefined
+    let missingInfo = false
+    let noImage = false
+    let listOnly = false
+    let editKey = "example/legacy"
     let refused = false
     let invalid = false
     let late = false
@@ -385,25 +390,38 @@ describe("delegated LiteLLM sign-in", () => {
       if (url === issuer + "/token") return Response.json({ ...token, team_id: team })
       if (url === issuer + "/revoke") return new Response()
       checkProof(init, url, token.access_token)
-      if (url === issuer + "/model/info") return Response.json({ data: [
+      if (catalogFailure && url === issuer + "/v1/model/info") {
+        if (catalogFailure === "timeout") throw new DOMException("deadline", "TimeoutError")
+        return new Response("private details")
+      }
+      if (missingInfo && url === issuer + "/model/info") return new Response(null, { status: 404 })
+      if (listOnly && url === issuer + "/v1/model/info") return new Response(null, { status: 404 })
+      if (url === issuer + "/model/info" || url === issuer + "/v1/model/info") return Response.json({ data: [
         { model_name: "chat", model_info: { supported_endpoints: hosted ? ["/v1/responses"] : [] } },
-        { model_name: "art", model_info: { mode: "image_generation" } },
+        { model_name: "high/1024-x-1536/art", model_info: { mode: "image_generation" } },
+        { model_name: "art", model_info: { mode: "image_generation", supported_endpoints: ["/v1/images/generations"] } },
+        { model_name: "edit", model_info: { key: editKey, mode: "image_generation", supported_endpoints: ["/v1/images/edits"] } },
         { model_name: "blocked", model_info: { mode: "image_generation", blocked: true } },
         { model_name: "hidden", model_info: { mode: "image_generation" } },
       ] })
       if (url === issuer + "/v1/models") {
         infoDeadline?.abort()
         init.signal?.throwIfAborted()
-        return Response.json({ data: [{ id: "chat" }, { id: "blocked" }, ...(direct ? [{ id: "art" }] : [])] })
+        return Response.json({ data: [
+          { id: "chat" }, { id: "blocked" },
+          { id: "high/1024-x-1536/art", mode: "image_generation" },
+          ...(direct ? [{ id: "art", mode: "image_generation" }, { id: "edit" }] : []),
+        ] })
       }
-      const body = JSON.parse(String(init.body))
+      const body = init.body instanceof FormData ? init.body : JSON.parse(String(init.body))
       calls.push({ path: url.slice(issuer.length), body, headers: new Headers(init.headers) })
+      if (noImage) return Response.json({ output: [{ type: "message", text: "private text" }] })
       if (refused) return new Response("private details", { status: 403 })
       if (invalid || (url.endsWith("/images/generations") && body.response_format !== "b64_json")) {
         return Response.json({ data: [{ url: "https://example.test/image.png" }] })
       }
       if (late) await store.updateRun("one", { status: "interrupted" })
-      return Response.json(url.endsWith("/images/generations")
+      return Response.json(url.includes("/images/")
         ? { data: [{ b64_json: png }] }
         : { output: [{ type: "reasoning" }, { type: "image_generation_call", result: png }] })
     })
@@ -483,14 +501,89 @@ describe("delegated LiteLLM sign-in", () => {
     assert.doesNotMatch(denied.body, /private details/)
     assert.equal(calls.length, 4)
     refused = false
+    for (const input of [{ reference_image: "file.png" }, { referenceBase64: "https://example.org/a.png" },
+      { referenceBase64: Buffer.from("not a picture").toString("base64") }, { referenceBase64: png + "\n" }]) {
+      assert.equal((await relay(input)).statusCode, 400)
+    }
+    const reference = { prompt: "Fold this boat", quality: "medium", referenceBase64: png }
+    assert.equal((await relay({ ...reference, image_model: "art" })).statusCode, 403)
+    assert.equal(calls.length, 4)
+    assert.equal((await relay(reference)).statusCode, 200)
+    assert.equal(calls[4].path, "/v1/responses")
+    assert.deepEqual(calls[4].body, {
+      model: "chat", input: [{ role: "user", content: [
+        { type: "input_text", text: reference.prompt }, { type: "input_image", image_url: "data:image/png;base64," + png },
+      ] }], store: false, tools: [{ type: "image_generation", quality: "medium" }],
+      tool_choice: { type: "image_generation" }, max_tool_calls: 1,
+    })
+    hosted = false
+    const edited = await relay(reference)
+    assert.equal(edited.statusCode, 200)
+    assert.equal(edited.rawPayload.toString("base64"), png)
+    assert.equal(calls[5].path, "/v1/images/edits")
+    assert.equal(calls[5].headers.get("content-type"), null, "fetch sets the multipart boundary")
+    assert.equal(calls[5].headers.get("x-moyai-user-id"), userId)
+    const form = calls[5].body
+    assert.ok(form instanceof FormData)
+    assert.equal(form.get("model"), "edit")
+    assert.equal(form.get("prompt"), reference.prompt)
+    assert.equal(form.get("quality"), "medium")
+    assert.equal(form.get("response_format"), "b64_json")
+    assert.equal(form.get("drop_params"), "true")
+    const file = form.get("image")
+    assert.ok(file instanceof File)
+    assert.equal(file.type, "image/png")
+    assert.equal(Buffer.from(await file.arrayBuffer()).toString("base64"), png)
+    assert.equal((await store.getSession(session.id))!.modelId, "chat")
+    editKey = "openai/gpt-image-1"
+    assert.equal((await relay({ ...reference, image_model: "edit" })).statusCode, 200)
+    const gptForm = calls.at(-1)!.body
+    assert.ok(gptForm instanceof FormData)
+    assert.equal(gptForm.has("response_format"), false, "GPT Image rejects this field even behind an alias")
+    refused = true
+    assert.equal((await relay(reference)).statusCode, 403)
+    assert.equal(calls.length, 8, "no retry or fallback on a refused edit")
+    refused = false
     late = true
+    assert.equal((await relay(reference)).statusCode, 403)
     assert.equal((await relay()).statusCode, 403)
-    assert.equal((await relay()).statusCode, 403)
-    assert.equal(calls.length, 5)
+    assert.equal(calls.length, 9)
     await store.updateRun("one", { status: "running" })
+    late = false
+    missingInfo = true
+    assert.equal((await relay(reference)).statusCode, 200)
+    assert.equal(calls.at(-1)?.path, "/v1/images/edits")
+    listOnly = true
+    assert.equal((await relay()).statusCode, 200)
+    assert.equal(calls.at(-1)?.path, "/v1/images/generations")
+    assert.equal((calls.at(-1)?.body as { model: string }).model, "art")
+    assert.equal((await relay(reference)).statusCode, 403, "mode alone cannot authorize edits")
+    assert.equal((await relay({ image_model: "hidden" })).statusCode, 403)
+    direct = false
+    const unavailable = await relay()
+    assert.equal(unavailable.statusCode, 403)
+    assert.equal(unavailable.headers["x-moyai-image-error"], "no_model")
+    assert.equal(calls.length, 11, "never send image requests to chat without capability evidence")
+    listOnly = false
+    hosted = true
+    noImage = true
+    const empty = await relay()
+    assert.equal(empty.statusCode, 502)
+    assert.equal(empty.headers["x-moyai-image-error"], "no_image")
+    assert.doesNotMatch(empty.body, /private text/)
+    catalogFailure = "timeout"
+    const timedOut = await relay()
+    assert.equal(timedOut.statusCode, 504)
+    assert.equal(timedOut.headers["x-moyai-image-error"], "catalog_timeout")
+    catalogFailure = "malformed"
+    const malformed = await relay()
+    assert.equal(malformed.statusCode, 502)
+    assert.equal(malformed.headers["x-moyai-image-error"], "catalog")
+    assert.doesNotMatch(malformed.body, /private details/)
+    assert.equal(calls.length, 12, "catalog failures never start generation")
     await login.logout(cookie)
     assert.equal((await relay()).statusCode, 401)
-    assert.equal(calls.length, 5)
+    assert.equal(calls.length, 12)
     await store.deleteSession(session.id)
     assert.equal(await store.getImage(session.id, name), undefined)
   })
@@ -709,6 +802,7 @@ describe("delegated LiteLLM Skills Hub", () => {
     const get = (path: string) => server.app.inject({ url: "/api/skills" + path, cookies: { [login.sessionCookie]: session } })
     const me = await server.app.inject({ url: "/api/me", cookies: { [login.sessionCookie]: session } })
     assert.equal(me.json().skillsEnabled, true)
+    assert.equal(me.json().gatewaySignIn, true)
     assert.equal(me.json().skillsHubUrl, issuer + "/ui/skills")
     assert.equal((await server.app.inject({ url: "/api/skills" })).statusCode, 401)
     const list = await get("?query=team+%26+ops&offset=2")
