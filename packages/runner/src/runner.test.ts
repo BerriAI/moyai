@@ -617,6 +617,65 @@ createInterface({ input: process.stdin }).on("line", line => {
     }
   })
 
+  it("acknowledges an interrupt only after the turn releases the workspace", async t => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-interrupt-release-"))
+    const binDir = await mkdtemp(join(tmpdir(), "moyai-interrupt-bin-"))
+    const originalPath = process.env.PATH
+    t.after(async () => {
+      if (originalPath === undefined) delete process.env.PATH
+      else process.env.PATH = originalPath
+      await rm(workspaceDir, { recursive: true, force: true })
+      await rm(binDir, { recursive: true, force: true })
+    })
+    // An adapter that ignores SIGTERM keeps the workspace occupied until the
+    // bridge escalates to SIGKILL, so the turn demonstrably outlives the abort.
+    await writeFile(join(binDir, "moyai-custom-acp"), `#!${process.execPath}
+process.on("SIGTERM", () => {})
+require("node:fs").writeFileSync("adapter-started", "1")
+setInterval(() => {}, 1000)
+`, { mode: 0o700 })
+    process.env.PATH = [binDir, originalPath].filter(Boolean).join(delimiter)
+    const gateway = createServer((req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" })
+      res.end('data: {"choices":[{"delta":{"content":"retry result"}}]}\n\ndata: [DONE]\n\n')
+    })
+    await new Promise<void>(resolve => gateway.listen(0, "127.0.0.1", resolve))
+    t.after(async () => {
+      gateway.closeAllConnections()
+      await new Promise<void>(resolve => gateway.close(() => resolve()))
+    })
+    const address = gateway.address()
+    assert.ok(address && typeof address !== "string")
+    const payload = {
+      sessionId: "session", runId: "run", writerEpoch: 1, prompt: "test", modelId: "model",
+      harness: DEFAULT_HARNESSES.find(h => h.id === "custom"),
+      gatewayBaseUrl: `http://127.0.0.1:${address.port}/v1`, gatewayApiKey: "",
+      attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session", "x-moyai-run-id": "run", "x-moyai-harness-id": "custom" },
+    }
+    const app = createRunnerApp({ workspaceDir })
+    t.after(() => app.close())
+    const first = app.inject({ method: "POST", url: "/turns", payload })
+    const deadline = Date.now() + 5_000
+    while (Date.now() < deadline) {
+      try {
+        await access(join(workspaceDir, "adapter-started"))
+        break
+      } catch {
+        await new Promise(resolve => setTimeout(resolve, 10))
+      }
+    }
+    const stop = await app.inject({ method: "POST", url: "/turns/run/interrupt" })
+    assert.deepEqual(stop.json(), { ok: true })
+    const retry = await app.inject({
+      method: "POST", url: "/turns",
+      payload: { ...payload, runId: "retry", harness: { ...DEFAULT_HARNESSES[0], command: "moyai-test-nonexistent-adapter" } },
+    })
+    assert.equal(retry.statusCode, 200, "a retry turn admitted right after an acknowledged interrupt must start")
+    const terminal = (body: string) => JSON.parse(body.trim().split("\n").at(-1)!)
+    assert.equal(terminal(retry.body).type, "complete")
+    assert.equal(terminal((await first).body).type, "interrupted")
+  })
+
   it("distinguishes sandbox shutdown from an explicit turn interrupt", async t => {
     const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-shutdown-"))
     let started!: () => void

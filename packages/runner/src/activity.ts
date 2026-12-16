@@ -3,7 +3,7 @@ import type { RunnerActivity } from "@moyai/shared"
 export class ActivityTracker {
   private sessionId: string | null = null
   private writerEpoch = 0
-  private activeRuns = new Map<string, AbortController>()
+  private activeRuns = new Map<string, { controller: AbortController; released: Promise<void>; release: () => void }>()
   private backgroundProcesses = new Set<number>()
 
   bind(sessionId: string, writerEpoch: number): void {
@@ -34,19 +34,27 @@ export class ActivityTracker {
 
   startRun(runId: string): AbortController {
     const controller = new AbortController()
-    this.activeRuns.set(runId, controller)
+    let release!: () => void
+    const released = new Promise<void>(resolve => { release = resolve })
+    this.activeRuns.set(runId, { controller, released, release })
     return controller
   }
 
   finishRun(runId: string): void {
+    const run = this.activeRuns.get(runId)
     this.activeRuns.delete(runId)
+    run?.release()
   }
 
   interruptRun(runId: string, reason?: unknown): boolean {
-    const controller = this.activeRuns.get(runId)
-    if (!controller) return false
-    controller.abort(reason)
+    const run = this.activeRuns.get(runId)
+    if (!run) return false
+    run.controller.abort(reason)
     return true
+  }
+
+  whenReleased(runId: string): Promise<void> {
+    return this.activeRuns.get(runId)?.released ?? Promise.resolve()
   }
 
   trackBackgroundPid(pid: number): void {
