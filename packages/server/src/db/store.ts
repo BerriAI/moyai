@@ -178,6 +178,7 @@ export type SessionCommand = {
 }
 
 const SESSION_EVENTS_CHANNEL = "moyai_session_events"
+const SESSION_COMMANDS_CHANNEL = "moyai_session_commands"
 const LISTENER_MIN_BACKOFF_MS = 500
 const LISTENER_MAX_BACKOFF_MS = 10_000
 
@@ -185,6 +186,7 @@ export class PostgresStore implements Store {
   private pool: pg.Pool
   private db: NodePgDatabase<Record<string, unknown>>
   private readonly eventListeners = new Map<string, Set<() => void>>()
+  private readonly commandListeners = new Set<() => void>()
   private listenerClient: pg.PoolClient | null = null
   private listenerReady = false
   private listenerStarting: Promise<void> | null = null
@@ -247,15 +249,15 @@ export class PostgresStore implements Store {
   ) {
     await this.db.execute(sql`INSERT INTO session_commands (id, session_id, run_id, kind, user_id, team_id, interactive, traceparent, tracestate, login_revision)
       VALUES (${command.id}, ${command.sessionId}, ${command.runId}, ${command.kind}, ${userId}, ${teamId}, ${interactive}, ${traceparent}, ${tracestate}, ${loginRevision ?? null})
-      ON CONFLICT (id) DO NOTHING`)
+      ON CONFLICT (id) DO NOTHING RETURNING pg_notify(${SESSION_COMMANDS_CHANNEL}, '')`)
   }
 
-  async pendingCommands(): Promise<SessionCommand[]> {
+  async pendingCommands(limit = 50): Promise<SessionCommand[]> {
     // Never let a second relay deliver a later command before the first is acknowledged.
     const result = await this.db.execute(sql`SELECT id, "sessionId", "runId", kind FROM (
       SELECT DISTINCT ON (session_id) id, session_id AS "sessionId", run_id AS "runId", kind, seq
       FROM session_commands WHERE NOT delivered ORDER BY session_id, seq
-    ) pending ORDER BY seq LIMIT 50`)
+    ) pending ORDER BY seq LIMIT ${limit}`)
     return result.rows as SessionCommand[]
   }
 
@@ -277,8 +279,18 @@ export class PostgresStore implements Store {
     return Number(result.rows[0].count)
   }
 
-  async markDelivered(id: string) {
-    await this.db.execute(sql`UPDATE session_commands SET delivered = true WHERE id = ${id}`)
+  async dispatchCommand(command: SessionCommand, send: (command: SessionCommand) => Promise<void>) {
+    return this.db.transaction(async tx => {
+      const result = await tx.execute(sql`SELECT c.id FROM session_commands c
+        WHERE c.id = ${command.id} AND NOT c.delivered AND NOT EXISTS (
+          SELECT 1 FROM session_commands earlier
+          WHERE earlier.session_id = c.session_id AND NOT earlier.delivered AND earlier.seq < c.seq
+        ) FOR UPDATE OF c SKIP LOCKED`)
+      if (!result.rows.length) return false
+      await send(command)
+      await tx.execute(sql`UPDATE session_commands SET delivered = true WHERE id = ${command.id}`)
+      return true
+    })
   }
 
   async hasUnfinishedRun(sessionId: string) {
@@ -415,11 +427,18 @@ export class PostgresStore implements Store {
       await this.listenerStarting.catch(() => {})
     }
     this.eventListeners.clear()
+    this.commandListeners.clear()
     await this.pool.end()
   }
 
   isEventPushConnected(): boolean {
     return this.listenerReady
+  }
+
+  subscribeCommands(onNotify: () => void): () => void {
+    this.commandListeners.add(onNotify)
+    this.ensureEventListener()
+    return () => { this.commandListeners.delete(onNotify) }
   }
 
   subscribeEvents(sessionId: string, onNotify: () => void): () => void {
@@ -439,6 +458,7 @@ export class PostgresStore implements Store {
   }
 
   private notifyAllListeners(): void {
+    for (const fn of this.commandListeners) fn()
     for (const listeners of this.eventListeners.values()) {
       for (const fn of [...listeners]) fn()
     }
@@ -466,6 +486,10 @@ export class PostgresStore implements Store {
           this.scheduleListenerReconnect()
         }
         activeClient.on("notification", (msg) => {
+          if (msg.channel === SESSION_COMMANDS_CHANNEL) {
+            for (const fn of this.commandListeners) fn()
+            return
+          }
           if (msg.channel !== SESSION_EVENTS_CHANNEL || !msg.payload) return
           const listeners = this.eventListeners.get(msg.payload)
           if (!listeners) return
@@ -473,7 +497,7 @@ export class PostgresStore implements Store {
         })
         activeClient.on("error", handleDisconnect)
         activeClient.on("end", handleDisconnect)
-        await activeClient.query(`LISTEN ${SESSION_EVENTS_CHANNEL}`)
+        await activeClient.query(`LISTEN ${SESSION_EVENTS_CHANNEL}; LISTEN ${SESSION_COMMANDS_CHANNEL}`)
         if (this.closed) {
           activeClient.removeAllListeners("notification")
           activeClient.removeAllListeners("error")
@@ -502,12 +526,12 @@ export class PostgresStore implements Store {
   }
 
   private scheduleListenerReconnect(): void {
-    if (this.closed || this.listenerReconnectTimer || this.eventListeners.size === 0) return
+    if (this.closed || this.listenerReconnectTimer || (!this.eventListeners.size && !this.commandListeners.size)) return
     const delay = this.listenerBackoffMs
     this.listenerBackoffMs = Math.min(LISTENER_MAX_BACKOFF_MS, this.listenerBackoffMs * 2)
     this.listenerReconnectTimer = setTimeout(() => {
       this.listenerReconnectTimer = null
-      if (!this.closed && this.eventListeners.size > 0) this.ensureEventListener()
+      if (!this.closed && (this.eventListeners.size || this.commandListeners.size)) this.ensureEventListener()
     }, delay)
     this.listenerReconnectTimer.unref()
   }
