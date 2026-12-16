@@ -205,18 +205,41 @@ export const api = {
   deleteConnection: (id: string) => req<{ ok: boolean }>(`/api/connections/${id}`, { method: "DELETE" }),
 }
 
+export type StreamState = "connecting" | "open" | "reconnecting" | "closed"
+
 export function subscribeSessionEvents(
   sessionId: string,
   afterSeq: number,
   onEvent: (evt: SessionEvent) => void,
+  onStateChange?: (state: StreamState) => void,
 ): () => void {
+  let closedByCaller = false
+  let openedOnce = false
+  onStateChange?.("connecting")
   const es = new EventSource(`/api/sessions/${sessionId}/events?afterSeq=${afterSeq}`)
+  es.onopen = () => {
+    if (closedByCaller) return
+    openedOnce = true
+    onStateChange?.("open")
+  }
+  es.onerror = () => {
+    if (closedByCaller) return
+    if (es.readyState === EventSource.CLOSED) {
+      onStateChange?.("closed")
+    } else if (openedOnce || es.readyState === EventSource.CONNECTING) {
+      onStateChange?.("reconnecting")
+    }
+  }
   es.onmessage = (msg) => {
+    if (closedByCaller) return
     try {
       onEvent(JSON.parse(msg.data) as SessionEvent)
     } catch {
       // ignore
     }
   }
-  return () => es.close()
+  return () => {
+    closedByCaller = true
+    es.close()
+  }
 }

@@ -1,8 +1,11 @@
 import { CircleAlert, CirclePause, LoaderCircle, TriangleAlert } from "lucide-react"
 import type { Session } from "@moyai/shared"
 
+export type DisplaySessionStatus = Session["status"] | "queued"
+
 export const sessionStatus = {
   idle: "Ready",
+  queued: "Queued",
   allocating: "Starting",
   running: "Running",
   waiting_approval: "Needs approval",
@@ -10,14 +13,14 @@ export const sessionStatus = {
   paused: "Paused",
   failed: "Failed",
   archived: "Archived",
-} satisfies Record<Session["status"], string>
+} satisfies Record<DisplaySessionStatus, string>
 
-export function SessionStatus({ status, compact }: { status: Session["status"]; compact?: boolean }) {
+export function SessionStatus({ status, compact }: { status: DisplaySessionStatus; compact?: boolean }) {
   const label = sessionStatus[status]
   const Icon = status === "waiting_approval" ? CircleAlert
     : status === "failed" ? TriangleAlert
     : status === "paused" ? CirclePause
-    : ["running", "allocating", "checkpointing"].includes(status) ? LoaderCircle : null
+    : ["queued", "running", "allocating", "checkpointing"].includes(status) ? LoaderCircle : null
   return <span className="session-status" data-status={status} title={label}>
     {Icon && <Icon size={14} aria-hidden />}
     <span className={compact ? "sr-only" : undefined}>{label}</span>
