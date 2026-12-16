@@ -141,7 +141,7 @@ export const DEFAULT_BLUEPRINTS: Blueprint[] = [
     imageRef: "moyai-sandbox:v2",
     runtimeProfile: "portable",
     cpuLimit: "500m",
-    memoryLimit: "1Gi",
+    memoryLimit: "4Gi",
     warmPoolMin: 1,
     warmPoolMax: 3,
     idleTimeoutSeconds: 900,
