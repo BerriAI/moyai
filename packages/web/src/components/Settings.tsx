@@ -398,7 +398,7 @@ function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {
     } catch (err) { setSaveError(errorMessage(err)) } finally { setBusy(false) }
   }
 
-  const modelOptions = models.map(({ id }) => ({ value: id, label: id }))
+  const modelOptions = models.map(({ id, isAutoRouter }) => ({ value: id, label: isAutoRouter ? `${id} (auto router)` : id }))
   if (data?.modelId && !models.some(model => model.id === data.modelId)) {
     modelOptions.push({ value: data.modelId, label: data.modelId + " (unavailable)" })
   }
