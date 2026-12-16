@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { describe, it } from "node:test"
 import { execFileSync } from "node:child_process"
-import { access, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
+import { access, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import { DEFAULT_HARNESSES, RunnerTurnRequestSchema, type RunnerStreamEvent } from "@moyai/shared"
@@ -253,6 +253,54 @@ describe("Sandbox Git identity", () => {
       execFileSync("git", ["config", "--unset", "user.email"], { cwd: repo, env })
       assert.equal(commit(repo, env, "image"), "Image Default <image@example.test>|Image Default <image@example.test>",
         "a turn without an identity grant does not keep the previous turn's identity")
+    } finally {
+      lease.close()
+      if (repo) await rm(repo, { recursive: true, force: true })
+      await rm(home, { recursive: true, force: true })
+    }
+  })
+
+  it("restores the inherited configuration when the lease turn ends or a grant fails", async () => {
+    const { home, env: base } = await identityFreeHome()
+    await writeFile(join(home, ".gitconfig"), imageConfig)
+    const imageIdent = "Image Default <image@example.test>|Image Default <image@example.test>"
+    const lease = new GitHubCredentialLease()
+    let repo: string | undefined
+    try {
+      const env = lease.environment(base)
+      repo = await initRepo(env)
+      lease.begin({ GITHUB_TOKEN: token, MOYAI_GIT_COMMITTER: JSON.stringify(identity) })
+      assert.equal(commit(repo, env, "granted"), `${grantedIdent}|${grantedIdent}`)
+      lease.end()
+      assert.equal(commit(repo, env, "idle"), imageIdent, "an expired lease does not keep the previous grant's identity")
+      lease.begin({ GITHUB_TOKEN: token, MOYAI_GIT_COMMITTER: JSON.stringify(identity) })
+      assert.throws(() => lease.begin({ MOYAI_GITHUB_REPO_TOKENS: "{}", MOYAI_GIT_COMMITTER: JSON.stringify(identity) }))
+      assert.equal(commit(repo, env, "failed"), imageIdent, "a failed grant applies neither its own nor the previous identity")
+      lease.close()
+      lease.end()
+    } finally {
+      lease.close()
+      if (repo) await rm(repo, { recursive: true, force: true })
+      await rm(home, { recursive: true, force: true })
+    }
+  })
+
+  it("keeps explicit XDG Git configuration in the inherited chain", async () => {
+    const { home, env: base } = await identityFreeHome()
+    const xdg = join(home, "xdg")
+    await mkdir(join(xdg, "git"), { recursive: true })
+    await writeFile(join(xdg, "git", "config"), "[user]\n\tname = Xdg Default\n\temail = xdg@example.test\n")
+    base.XDG_CONFIG_HOME = xdg
+    const lease = new GitHubCredentialLease()
+    let repo: string | undefined
+    try {
+      const env = lease.environment(base)
+      lease.begin({ GITHUB_TOKEN: token })
+      repo = await initRepo(env)
+      assert.equal(commit(repo, env, "xdg"), "Xdg Default <xdg@example.test>|Xdg Default <xdg@example.test>")
+      lease.begin({ GITHUB_TOKEN: token, MOYAI_GIT_COMMITTER: JSON.stringify(identity) })
+      assert.equal(commit(repo, env, "granted"), `${grantedIdent}|${grantedIdent}`,
+        "the granted identity replaces a baked-in default identity")
     } finally {
       lease.close()
       if (repo) await rm(repo, { recursive: true, force: true })
