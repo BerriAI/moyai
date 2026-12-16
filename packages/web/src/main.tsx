@@ -18,7 +18,7 @@ import {
   BotsPanel,
   IntegrationsPanel,
 } from "./components/Panels"
-import { ApiError, api, subscribeSessionEvents, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
+import { ApiError, api, subscribeSessionEvents, subscribeSessions, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
 import { applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, openCreatedSession, openSessionTranscript, SessionTranscriptCache } from "./sessionTranscript"
 import { buildSessionUrl, parseSessionId } from "./sessionRoute"
 import { draftSessionOptions, modelForHarness, selectDraftDefaults, selectDraftHarness, sortModels } from "./modelSelection"
@@ -193,9 +193,22 @@ function App({ account, onAccountChange }: {
   const openSlackSettings = account?.role === "admin" ? () => openSettings("slack") : undefined
   const openGitHubSettings = () => openSettings("github")
 
+  const lastAppliedSessionsGeneration = React.useRef(0)
+  const onSessionsAppliedRef = React.useRef<(() => void) | null>(null)
+
   const refreshSessions = React.useCallback(
     (accept: () => boolean = () => true) =>
-      refreshRecentSessions(() => api.listSessions(), recentSessionsGeneration, accept, setSessions, setRecentSessionsError),
+      refreshRecentSessions(
+        () => api.listSessions(),
+        recentSessionsGeneration,
+        accept,
+        (nextSessions) => {
+          lastAppliedSessionsGeneration.current = recentSessionsGeneration.current
+          setSessions(nextSessions)
+          onSessionsAppliedRef.current?.()
+        },
+        setRecentSessionsError,
+      ),
     [],
   )
 
@@ -230,7 +243,50 @@ function App({ account, onAccountChange }: {
       },
       () => {},
     )
-    return () => { cancelled = true }
+    let retryTimer: number | undefined
+    let retryDelayMs = 1_000
+    const clearRetry = () => {
+      if (retryTimer !== undefined) {
+        window.clearTimeout(retryTimer)
+        retryTimer = undefined
+      }
+    }
+    onSessionsAppliedRef.current = () => {
+      clearRetry()
+      retryDelayMs = 1_000
+    }
+    const scheduleRetry = (requiredGeneration: number) => {
+      if (cancelled || lastAppliedSessionsGeneration.current >= requiredGeneration) return
+      clearRetry()
+      const delay = retryDelayMs
+      retryDelayMs = Math.min(retryDelayMs * 2, 10_000)
+      retryTimer = window.setTimeout(syncSessionsFromStream, delay)
+    }
+    const syncSessionsFromStream = () => {
+      if (cancelled) return
+      clearRetry()
+      const requiredGeneration = recentSessionsGeneration.current + 1
+      void refreshSessions(() => !cancelled).then(
+        () => {
+          if (lastAppliedSessionsGeneration.current < requiredGeneration) {
+            scheduleRetry(requiredGeneration)
+          }
+        },
+        (error) => {
+          if (error instanceof ApiError && (error.status === 401 || error.status === 403)) return
+          scheduleRetry(requiredGeneration)
+        },
+      )
+    }
+    const unsubscribeSessions = typeof EventSource === "undefined"
+      ? undefined
+      : subscribeSessions(syncSessionsFromStream)
+    return () => {
+      cancelled = true
+      onSessionsAppliedRef.current = null
+      clearRetry()
+      unsubscribeSessions?.()
+    }
   }, [refreshSessions, accountId, gatewayRevision])
 
   React.useEffect(() => {
