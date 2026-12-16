@@ -29,7 +29,7 @@ function BotEditor({ open, onClose, bot, onSaved }: { open: boolean; onClose: ()
   const templates = TEMPLATES.filter(t => `${t.name || "Start from scratch"} ${t.description}`.toLowerCase().includes(search.trim().toLowerCase()))
   const save = async (event: React.FormEvent) => {
     event.preventDefault()
-    if (!draft.name.trim() || busy) return
+    if (!draft.name.trim() || !limit.trim() || busy) return
     setBusy(true); setError("")
     try {
       const body = { name: draft.name.trim(), description: draft.description.trim(), systemPrompt: draft.systemPrompt, avatarIcon: draft.avatarIcon, avatarColor: draft.avatarColor, enabled, maxChildSessions: Number(limit) }
@@ -67,7 +67,7 @@ function BotEditor({ open, onClose, bot, onSaved }: { open: boolean; onClose: ()
         <BotAvatarPicker bot={draft} onChange={appearance => setDraft({ ...draft, ...appearance })} />
         <Field label="Description"><input maxLength={240} value={draft.description} onChange={e => setDraft({ ...draft, description: e.target.value })} /></Field>
         <Field label="Instructions"><textarea rows={4} value={draft.systemPrompt} onChange={e => setDraft({ ...draft, systemPrompt: e.target.value })} /></Field>
-        <details className="management-details">
+        <details className="management-details" onInvalid={event => { event.currentTarget.open = true }}>
           <summary>Background tasks</summary>
           <Field label="Concurrent tasks" hint="Includes automations. Set to 0 for chat only.">
             <input type="number" min={0} required value={limit} onChange={event => setLimit(event.target.value)} />

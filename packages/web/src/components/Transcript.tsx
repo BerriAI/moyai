@@ -51,6 +51,7 @@ export function Transcript({ session, sessions, events, approvals, harnesses, me
   const timeline = React.useMemo(() => sessionTimeline(events), [events])
   const viewport = React.useRef<HTMLDivElement>(null)
   const follow = React.useRef(true)
+  const lastEventId = React.useRef<string | undefined>(undefined)
   const [showJump, setShowJump] = React.useState(false)
   const pending = approvals.filter(a => a.status === "pending")
   const usingTool = timeline.some(item => item.kind === "activity" && !item.finished && item.tools.some(t => t.state === "pending"))
@@ -64,7 +65,10 @@ export function Transcript({ session, sessions, events, approvals, harnesses, me
   }
 
   React.useLayoutEffect(() => {
-    if (follow.current || events.at(-1)?.kind === "user_message") jump()
+    const latest = events.at(-1)
+    const sent = latest?.kind === "user_message" && latest.id !== lastEventId.current
+    lastEventId.current = latest?.id
+    if (follow.current || sent) jump()
   }, [events, approvals, running])
 
   return <div className="transcript-wrap">

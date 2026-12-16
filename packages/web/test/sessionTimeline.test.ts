@@ -26,7 +26,7 @@ test("a long run stays in one row, including concurrent, repeated and failed too
   assert.doesNotMatch(JSON.stringify(activity), /private input|large result/)
 })
 
-test("progress folds on each tool boundary while streaming and the final answer appears once", () => {
+test("progress folds when a new tool starts and the final answer appears once", () => {
   const events = [
     event("assistant_delta", { text: "Checking." }),
     event("tool_call", { name: "Read", callId: "a" }),
@@ -48,6 +48,32 @@ test("progress folds on each tool boundary while streaming and the final answer 
   assert.ok(complete[0].kind === "activity" && complete[0].finished)
   assert.equal(complete[0].reasoningTokens, 516)
   assert.ok(complete[1].kind === "message" && complete[1].text === "All clear.")
+})
+
+test("late results and duplicate calls leave the streamed answer visible", () => {
+  const events = [
+    event("assistant_delta", { text: "Checking." }),
+    event("tool_call", { name: "Read", callId: "a" }),
+    event("tool_call", { name: "Search", callId: "b" }),
+    event("tool_result", { callId: "b" }),
+    event("assistant_delta", { text: "The answer" }),
+    event("tool_result", { callId: "a" }),
+    event("tool_call", { name: "Read", callId: "a" }),
+    event("assistant_delta", { text: " is ready." }),
+  ]
+  for (const end of [6, 7, 8]) {
+    const live = sessionTimeline(events.slice(0, end))
+    assert.equal(live.length, 2)
+    assert.ok(live[0].kind === "activity" && live[0].tools.length === 2)
+    assert.deepEqual(live[0].notes, ["Checking."])
+    assert.ok(live[1].kind === "message")
+    assert.equal(live[1].text, end < 8 ? "The answer" : "The answer is ready.")
+  }
+  const complete = sessionTimeline([...events, event("assistant_message", { text: "Checking.The answer is ready." })])
+  assert.equal(complete.length, 2)
+  assert.ok(complete[0].kind === "activity" && complete[0].finished)
+  assert.deepEqual(complete[0].notes, ["Checking."])
+  assert.ok(complete[1].kind === "message" && complete[1].text === "The answer is ready.")
 })
 
 test("an independently composed final answer wins, even with incomplete deltas", () => {

@@ -75,17 +75,16 @@ export function sessionTimeline(events: SessionEvent[]) {
       if (kind === "tool_result") {
         if (step) step.state = payload.isError ? "failed" : "done"
       } else if (!step) {
+        const entry = activity(turn, event)
         const next: ToolStep = { name: toolLabel(payload.name), state: "pending" }
-        activity(turn, event).tools.push(next)
+        entry.tools.push(next)
         turn.tools.set(key, next)
-      }
-      // Fold progress into the same disclosure while the run is still streaming.
-      const progress = turn.streaming
-      const entry = turn.activity
-      if (entry && progress) {
-        entry.notes.push(progress.text)
-        replaced.add(progress)
-        turn.streaming = undefined
+        // Only a new call starts another step. Results can arrive mid-answer.
+        if (turn.streaming) {
+          entry.notes.push(turn.streaming.text)
+          replaced.add(turn.streaming)
+          turn.streaming = undefined
+        }
       }
       continue
     }
