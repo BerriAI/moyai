@@ -380,10 +380,11 @@ function App({ account, onAccountChange, initialDraft }: {
         {modelError && <div className="action-toast" role="alert">{modelError}<button onClick={() => location.reload()}>Retry</button></div>}
         {sessionError && <div className="action-toast" role="alert">{sessionError}<button onClick={() => setSessionError("")}>Dismiss</button></div>}
         {/* Opening settings or connecting a tool must not discard the draft or its undo history. */}
-        {activeTab === "sessions" && activeSessionId && activeSession?.id !== activeSessionId && (
-          sessionLoadError
-            ? <div className="loading-session" role="alert">{sessionLoadError} <button onClick={() => location.reload()}>Retry</button></div>
-            : <div className="loading-session" role="status">Opening session…</div>
+        {activeTab === "sessions" && activeSessionId && sessionLoadError && (
+          <div className="loading-session" role="alert">{sessionLoadError} <button onClick={() => location.reload()}>Retry</button></div>
+        )}
+        {activeTab === "sessions" && activeSessionId && !sessionLoadError && activeSession?.id !== activeSessionId && (
+          <div className="loading-session" role="status">Opening session…</div>
         )}
         {(activeSession?.id ?? null) === activeSessionId &&
         <React.Activity mode={activeTab === "sessions" ? "visible" : "hidden"}>
