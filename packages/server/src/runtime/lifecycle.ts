@@ -38,7 +38,7 @@ import { PostgresStore, type DeliveredTurn, type SessionCommand, type Store } fr
 import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { currentTracestate, extractTraceContext, getTracer, injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
-import { bindSigningKey, leaseSeconds, SandboxNotReady, StaleSandboxError, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
+import { bindSigningKey, leaseSeconds, SandboxNotReady, StaleSandboxError, WarmPoolExhausted, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
 import type { CheckpointStorage } from "./storage.js"
 import {
   CHECKPOINT_LEASE_RENEWAL_WINDOW_MS, checkpointAbandonedAfterMs, checkpointRunnerBudgetMs,
@@ -132,6 +132,16 @@ function withPreSubmitSpan<T>(stage: string, run: () => Promise<T>): Promise<T> 
 class SandboxAllocationFailed extends Error {
   constructor(cause: unknown) {
     super(cause instanceof Error ? cause.message : String(cause), { cause })
+  }
+}
+/**
+ * The warm pool overflowed while this turn holds the session workflow's head
+ * position. The turn is parked as queued; the durable activity retry brings it
+ * back until a compatible ready runner appears. Never cold-create here.
+ */
+export class WarmCapacityWait extends Error {
+  constructor(readonly reason: string) {
+    super("Waiting for a compatible ready warm runner")
   }
 }
 export class RunnerDisconnected extends Error {
@@ -1312,8 +1322,17 @@ export class SessionOrchestrator {
         await this.writeRun(run, recovery, store => store.updateSession(sessionId, { status: "allocating" }))
         let allocated: Awaited<ReturnType<SandboxProvider["allocate"]>>
         try {
-          allocated = await this.sandboxes.allocate(sessionId, blueprint, recovery?.signal)
+          // Only the durable path can park the turn and retry; without it a
+          // turn has no recovery machinery to wait on, so overflow falls back
+          // to the provider's in-process wait or per-turn create.
+          allocated = await this.sandboxes.allocate(sessionId, blueprint, recovery?.signal, { queueOnOverflow: Boolean(recovery) })
         } catch (error) {
+          if (error instanceof WarmPoolExhausted && recovery) {
+            // Park the accepted turn as queued again so interruption works
+            // immediately, then let the durable retry pick it back up.
+            await this.writeRun(run, recovery, store => store.updateRun(run.id, { status: "queued" }))
+            throw new WarmCapacityWait(error.reason)
+          }
           throw new SandboxAllocationFailed(error)
         }
         target = allocated
@@ -1959,17 +1978,19 @@ export class SessionOrchestrator {
         )
       } catch (error) {
         if (cancelPreparedMcp) {
-          if (submitted && !recovery?.signal.aborted && !(error instanceof LostOwnership)) {
+          const finishOom = async () => {
+            if (!submitted || recovery?.signal.aborted || error instanceof LostOwnership) return false
             const failure = await this.diagnoseRunnerLoss(boundSession, recovery?.signal)
-            if (failure) {
-              await finish("failed", failure, undefined, boundSession).catch(cause => {
-                if (!(cause instanceof LostOwnership)) throw cause
-              })
-              return
-            }
+            if (!failure) return false
+            await finish("failed", failure, undefined, boundSession).catch(cause => {
+              if (!(cause instanceof LostOwnership)) throw cause
+            })
+            return true
           }
+          if (await finishOom()) return
           const disposed = await cancelPreparedMcp()
           if (!disposed) {
+            if (await finishOom()) return
             await finish("failed", "Could not discard prepared MCP session.", undefined, boundSession, true)
             return
           }
@@ -1992,6 +2013,7 @@ export class SessionOrchestrator {
           await finish("failed", admissionUnavailable)
           return
         }
+        if (error instanceof WarmCapacityWait) throw error
         if (error instanceof SandboxAllocationFailed) {
           await finish("failed", redactTokens(error.message, ...secrets), undefined, undefined, true).catch(cause => {
             if (!(cause instanceof LostOwnership)) throw cause
@@ -2073,16 +2095,15 @@ export class SessionOrchestrator {
   async interruptSession(sessionId: string): Promise<boolean> {
     const session = await this.store.getSession(sessionId)
     if (!session) return false
-    const runs = await this.store.listRuns(sessionId)
-    const active = runs.find((r) => r.status === "running" || r.status === "waiting_approval")
-      ?? runs.find((r) => r.status === "queued")
-    if (!active) return false
     if (this.durable) {
-      return this.durable.withSession(sessionId, async tx => {
-        const run = await tx.getRun(active.id)
-        if (!run || run.finishedAt) return false
+      return this.durable.withSession(sessionId, async (tx, current) => {
+        const run = (await tx.openTurn(sessionId))?.run
+        if (!run) return false
         if (run.status === "queued") {
-          await this.finishRun(tx, run, "interrupted", "Run interrupted by user", { preserveSessionStatus: true })
+          // A turn parked while waiting for warm capacity left the session
+          // allocating with no runner bound; release that status with the run.
+          const parkedAllocating = current.status === "allocating" && !current.sandboxId
+          await this.finishRun(tx, run, "interrupted", "Run interrupted by user", { preserveSessionStatus: !parkedAllocating })
           return true
         }
         const traceHeaders = injectTraceHeaders()
@@ -2098,6 +2119,10 @@ export class SessionOrchestrator {
       })
     }
     if (!session.sandboxEndpoint) return false
+    const runs = await this.store.listRuns(sessionId)
+    const active = runs.find((r) => r.status === "running" || r.status === "waiting_approval")
+      ?? runs.find((r) => r.status === "queued")
+    if (!active) return false
     const { endpoint, headers } = await this.runner(session)
     const res = await fetch(`${endpoint}/turns/${active.id}/interrupt`, {
       method: "POST",

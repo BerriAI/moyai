@@ -24,10 +24,12 @@ function isOwner(owner: Owner, sender: SenderProfile) {
 }
 
 function permission(thread: Thread, owner: SenderProfile, participant: SenderProfile, ts: string) {
-  if (owner.allowOrganization) return owner.policyId
+  // Keep the ID used by turns admitted under a per-thread grant before
+  // organization steering became the default. Explicit policy changes rotate it.
   const entry = thread.access[participant.senderId]
-  if (entry?.ownerLinkId === owner.linkId && entry.policyId === owner.policyId
+  if (entry?.id && entry.ownerLinkId === owner.linkId && entry.policyId === owner.policyId
     && entry.linkId === participant.linkId && Number(entry.ts) < Number(ts)) return entry.id
+  if (owner.allowOrganization) return owner.policyId
 }
 
 // A grant authorizes input to one thread. It never creates a conversation

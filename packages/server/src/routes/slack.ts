@@ -210,8 +210,8 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
       const parsed = link.safeParse(request.body)
       if (!parsed.success) throw new WorkspaceError("Paste the private code from your Slack DM.")
       const { code, allowTools, allowChannelTools } = parsed.data
-      await slack.messages.link(settings.installation, code, getRequestUser(request, config)!, allowTools, allowChannelTools)
-      return { ok: true }
+      const { allowOrganization } = await slack.messages.link(settings.installation, code, getRequestUser(request, config)!, allowTools, allowChannelTools)
+      return { ok: true, allowOrganization }
     })
     routes.post("/api/integrations/slack/profile-link/preview", { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } }, async request => {
       return slack.confirmProfileLink(readProfileLink(request.body).token)
