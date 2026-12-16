@@ -21,6 +21,9 @@ import {
   formatSwitchedSessionTitle,
 } from "./runtime/lifecycle.js"
 import { createSandboxProvider, type SandboxProvider } from "./runtime/opensandbox.js"
+import { CHECKPOINT_TRANSFER_TIMEOUT_MS } from "./runtime/checkpoint-postgres.js"
+import { checkpointRunnerBudgetMs } from "./runtime/checkpoint-policy.js"
+import type { CheckpointStorage } from "./runtime/storage.js"
 import { runnerBindKeys } from "./runtime/runner-bind.fixture.js"
 
 it("distinguishes a workspace finishing a turn from an available workspace with no repositories", async t => {
@@ -1273,6 +1276,23 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.ok(!(await server.store.listEvents(sourceId)).some(event => event.kind === "harness_switched"))
     await send(sourceId, "Continue on Claude Code")
     assert.equal(await readFile(join(await workspaceFor(sourceId), "uncommitted.txt"), "utf8"), "Keep this edit")
+  })
+
+  it("waits for a relay-bounded checkpoint transfer longer than the default runner budget", async t => {
+    const { server, createSource } = await harnessSwitchFixture(t)
+    const sourceId = await createSource("Start on Claude Code")
+    const orchestrator = server.orchestrator as unknown as { storage: CheckpointStorage }
+    const relay: CheckpointStorage = { ...orchestrator.storage, checkpointTransferTimeoutMs: CHECKPOINT_TRANSFER_TIMEOUT_MS }
+    orchestrator.storage = relay
+    const deadlines: number[] = []
+    const timeout = AbortSignal.timeout.bind(AbortSignal)
+    t.mock.method(AbortSignal, "timeout", (ms: number) => { deadlines.push(ms); return timeout(ms) })
+
+    await server.orchestrator.checkpointAndRelease(sourceId)
+
+    const budget = checkpointRunnerBudgetMs(relay)
+    assert.ok(budget > CHECKPOINT_TRANSFER_TIMEOUT_MS, "the caller outlasts the relay's own transfer deadline")
+    assert.ok(deadlines.includes(budget), `runner request used ${deadlines.join(", ")} instead of ${budget}`)
   })
 
   it("publishes a checkpointed workspace exactly once when the switch client disconnects", async t => {

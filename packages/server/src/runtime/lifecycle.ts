@@ -31,6 +31,7 @@ import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { currentTracestate, extractTraceContext, injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
 import { leaseSeconds, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
 import type { CheckpointStorage } from "./storage.js"
+import { checkpointAbandonedAfterMs, checkpointRunnerBudgetMs } from "./checkpoint-policy.js"
 import { GitHubAccess, GitHubAccessError } from "../github.js"
 import { SecretBox, WorkspaceAccessRevoked, workspaceDirection } from "../workspace/messages.js"
 import { workspaceReply } from "../workspace/reply.js"
@@ -731,9 +732,9 @@ export class SessionOrchestrator {
     const claim = await this.durable!.withSession(command.sessionId, async (tx, session) => {
       const run = await tx.getRun(command.runId)
       if (!run || run.finishedAt || run.sessionId !== session.id) return
-      // A worker may disappear during the upload. The runner request has a
-      // 90-second deadline, after which an abandoned checkpoint can be superseded.
-      if (session.status === "checkpointing" && Date.now() - Date.parse(session.updatedAt) < 120_000) {
+      // A worker may disappear during the upload. The runner request has a storage-derived
+      // deadline, after which an abandoned checkpoint can be superseded.
+      if (session.status === "checkpointing" && Date.now() - Date.parse(session.updatedAt) < checkpointAbandonedAfterMs(this.storage)) {
         throw new Error("Checkpoint in progress")
       }
       const state = await tx.claimTurn(run.id, workerId)
@@ -1642,7 +1643,7 @@ export class SessionOrchestrator {
       })
       try {
         const res = await fetch(`${endpoint}/checkpoint`, {
-          method: "POST", signal: AbortSignal.timeout(90_000),
+          method: "POST", signal: AbortSignal.timeout(checkpointRunnerBudgetMs(this.storage)),
           headers: injectTraceHeaders({ ...headers, "content-type": "application/json" }), redirect: "error",
           body: JSON.stringify({
             sessionId: session.id,

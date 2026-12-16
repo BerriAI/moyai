@@ -10,7 +10,11 @@ import { loadConfig } from "../config.js"
 import { createServer } from "../index.js"
 import { CheckpointArchiveGone, PostgresStore } from "../db/store.js"
 import { checkpointBackend, createCheckpointStorage } from "./storage.js"
-import { PostgresCheckpointStore, validCheckpointKey } from "./checkpoint-postgres.js"
+import { PostgresCheckpointStore, validCheckpointKey, CHECKPOINT_TRANSFER_TIMEOUT_MS } from "./checkpoint-postgres.js"
+import { CHECKPOINT_URL_TTL_MS } from "./checkpoint-auth.js"
+import {
+  CHECKPOINT_RECOVERY_MARGIN_MS, CHECKPOINT_RUNNER_BUDGET_MS, checkpointAbandonedAfterMs, checkpointRunnerBudgetMs,
+} from "./checkpoint-policy.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 const baseUrl = "https://moyai.example.test"
@@ -38,6 +42,30 @@ describe("checkpoint backend selection", () => {
     await assert.rejects(createServer({ config: dev }), /signed transfers/)
     const storage = createCheckpointStorage(loadConfig({ ...proxy, DATABASE_URL: "postgres://unused.invalid/db" }))
     assert.match(await storage.getUploadUrl("checkpoints/a/b.tar.gz"), /^https:\/\/moyai\.example\.test\/api\/internal\/checkpoints\/.+\?expires=\d+&signature=[a-f0-9]{64}$/)
+  })
+
+  it("budgets the runner and abandonment window for every transfer the relay accepts, and only for it", () => {
+    const secret = randomBytes(32).toString("hex")
+    const proxy = { MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: secret, MOYAI_PUBLIC_URL: baseUrl, MOYAI_TEMPORAL_ENABLED: "false" }
+    const relay = createCheckpointStorage(loadConfig({ ...proxy, DATABASE_URL: "postgres://unused.invalid/db" }))
+    assert.equal(relay.checkpointTransferTimeoutMs, CHECKPOINT_TRANSFER_TIMEOUT_MS)
+    // 512 MiB at 5 MiB/s is under the relay deadline (and under the 1 GiB cap) but beyond the old 90s budget.
+    const MiB = 1024 ** 2
+    const transferMs = (512 * MiB) / (5 * MiB) * 1000
+    assert.ok(transferMs <= CHECKPOINT_TRANSFER_TIMEOUT_MS && transferMs > CHECKPOINT_RUNNER_BUDGET_MS)
+    // The caller outlasts bundling plus the full relay transfer, so the relay always finishes or times out first.
+    assert.ok(checkpointRunnerBudgetMs(relay) >= CHECKPOINT_RUNNER_BUDGET_MS + transferMs)
+    assert.equal(checkpointRunnerBudgetMs(relay), CHECKPOINT_RUNNER_BUDGET_MS + CHECKPOINT_TRANSFER_TIMEOUT_MS)
+    // Another worker may supersede the checkpoint only after the caller's deadline plus its margin...
+    assert.equal(checkpointAbandonedAfterMs(relay), checkpointRunnerBudgetMs(relay) + CHECKPOINT_RECOVERY_MARGIN_MS)
+    assert.ok(checkpointAbandonedAfterMs(relay) > CHECKPOINT_RUNNER_BUDGET_MS + transferMs, "a live transfer is not superseded")
+    // ...and the signed upload URL stays valid for the whole window the caller waits.
+    assert.ok(checkpointRunnerBudgetMs(relay) < CHECKPOINT_URL_TTL_MS)
+    // Backends without a relay deadline keep the original budget.
+    assert.equal(checkpointRunnerBudgetMs({}), CHECKPOINT_RUNNER_BUDGET_MS)
+    const local = createCheckpointStorage(loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local" }))
+    assert.equal(local.checkpointTransferTimeoutMs, undefined)
+    assert.equal(checkpointRunnerBudgetMs(local), CHECKPOINT_RUNNER_BUDGET_MS)
   })
 
   it("accepts only relative checkpoint keys made of safe segments", () => {
