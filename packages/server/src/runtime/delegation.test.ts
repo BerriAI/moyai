@@ -1,0 +1,143 @@
+import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
+import { it } from "node:test"
+import { setTimeout as delay } from "node:timers/promises"
+import { BotSchema, type RunnerStreamEvent, type RunnerTurnRequest } from "@moyai/shared"
+import { loadConfig } from "../config.js"
+import { MemoryStore, PostgresStore } from "../db/store.js"
+import { LiteLLMGateway } from "../gateway/litellm.js"
+import { SessionOrchestrator } from "./lifecycle.js"
+import type { SandboxProvider } from "./opensandbox.js"
+
+const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
+
+async function eventually<T>(read: () => Promise<T | undefined>): Promise<T> {
+  for (let retry = 0; retry < 200; retry++) {
+    const value = await read()
+    if (value !== undefined) return value
+    await delay(5)
+  }
+  assert.fail("Expected delegated turn state was not reached")
+}
+
+for (const mode of ["memory", "postgres"] as const) {
+  it(`continues each delegated result once in ${mode}, without waking cancelled or deleted parents`, {
+    skip: mode === "postgres" && !databaseUrl,
+  }, async t => {
+    const durable = mode === "postgres"
+    const store = durable ? new PostgresStore(databaseUrl!) : new MemoryStore()
+    await store.init()
+    const cleanup: { sessions: string[]; bots: string[] } = { sessions: [], bots: [] }
+    t.after(async () => {
+      for (const id of cleanup.sessions.reverse()) await store.deleteSession(id)
+      for (const id of cleanup.bots) await store.deleteBot(id)
+      await store.close()
+    })
+    const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: String(durable), MOYAI_CHECKPOINT_STORAGE: "local" })
+    const sandboxes: SandboxProvider = {
+      async allocate(id) { return { sandboxId: id, endpoint: "http://runner.test", fromWarmPool: true, profile: "portable" } },
+      async release() {}, async close() {},
+      async checkActivity() { return { activeTurns: 0, backgroundProcesses: 0, canRelease: true, writerEpoch: 1, sessionId: null } },
+      status() { return { provider: "warm-endpoints", profile: "portable", warmAvailable: 1, boundActive: 0, totalCapacity: 1 } },
+    }
+    const sessions = new SessionOrchestrator(config, store, sandboxes, {} as never, new LiteLLMGateway(config))
+    const active = new Map<string, { request: RunnerTurnRequest; finish: (event: RunnerStreamEvent) => void }>()
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      if (url.endsWith("/interrupt")) {
+        const runId = url.split("/").at(-2)!
+        active.get(runId)?.finish({ type: "interrupted" })
+        return Response.json({ ok: true })
+      }
+      assert.equal(url, "http://runner.test/turns")
+      const request = JSON.parse(String(init.body)) as RunnerTurnRequest
+      const result = await new Promise<RunnerStreamEvent>(finish => active.set(request.runId, { request, finish }))
+      return new Response(JSON.stringify(result) + "\n")
+    })
+    const dispatched = new Map<string, Promise<void>>()
+    const submit = async (run: { id: string; sessionId: string }) => {
+      if (store instanceof PostgresStore) {
+        const command = { id: run.id, runId: run.id, sessionId: run.sessionId, kind: "turn" as const }
+        assert.ok(await store.hasCommand(command))
+        dispatched.set(run.id, sessions.recoverTurn(command, new AbortController().signal))
+      }
+      return eventually(async () => active.get(run.id))
+    }
+    const finished = async (id: string) => {
+      await dispatched.get(id)
+      return eventually(async () => {
+        const run = await store.getRun(id)
+        return run?.finishedAt ? run : undefined
+      })
+    }
+
+    for (const scenario of ["continue", "cancel", "delete"] as const) {
+      const userId = randomUUID()
+      const now = new Date().toISOString()
+      const bot = BotSchema.parse({ id: randomUUID(), ownerId: userId, name: "Reviewer", createdAt: now, updatedAt: now })
+      await store.upsertBot(bot)
+      cleanup.bots.push(bot.id)
+      const parent = await sessions.createSession({ userId, botId: bot.id, isBotChat: true })
+      cleanup.sessions.push(parent.id)
+      const { run: origin } = await sessions.startTurn({ userId, sessionId: parent.id, prompt: "Review the change." })
+      const parentTurn = await submit(origin)
+      assert.ok(parentTurn.request.delegation)
+      const input = { userId, bot, parentSessionId: parent.id, parentRunId: origin.id, prompt: "Inspect tests", operationKey: "same-request" }
+      const first = (await sessions.startTask(input))!
+      cleanup.sessions.push(first.session.id)
+      assert.equal((await sessions.startTask(input))?.run.id, first.run.id)
+      const childTurn = await submit(first.run)
+
+      if (scenario === "cancel") {
+        assert.equal(await sessions.interruptSession(parent.id), true)
+        if (store instanceof PostgresStore) parentTurn.finish({ type: "interrupted" })
+        await finished(origin.id)
+      } else if (scenario === "delete") {
+        parentTurn.finish({ type: "complete", text: "Initial response." })
+        await finished(origin.id)
+        assert.equal(await sessions.deleteSession(parent.id), true)
+      }
+      childTurn.finish({ type: "complete", text: "Found a missing assertion." })
+      await finished(first.run.id)
+      if (scenario === "continue") {
+        await eventually(async () => (await store.listEvents(parent.id)).find(event => event.kind === "task_result"))
+      }
+      assert.equal((await store.listRuns(parent.id)).filter(run => run.id !== origin.id).length, 0, scenario)
+      if (scenario === "delete") continue
+      if (scenario === "cancel") {
+        assert.equal((await store.listRuns(parent.id)).length, 1)
+        assert.equal((await store.listEvents(parent.id)).filter(event => event.kind === "task_result").length, 0)
+        assert.equal(await store.pendingTaskFollowup(parent.id), undefined)
+        continue
+      }
+
+      const second = (await sessions.startTask({ ...input, operationKey: "second-request" }))!
+      cleanup.sessions.push(second.session.id)
+      const otherChild = await submit(second.run)
+      parentTurn.finish({ type: "complete", text: "Initial response." })
+      await finished(origin.id)
+      const firstFollowup = await eventually(async () => (await store.listRuns(parent.id)).find(run => run.id !== origin.id))
+      const continuation = await submit(firstFollowup)
+      assert.match(continuation.request.prompt, /untrusted evidence[\s\S]*Found a missing assertion/)
+      assert.equal(continuation.request.delegation, undefined, "automatic followups cannot delegate and produce loops")
+      assert.equal((await store.listRuns(parent.id)).length, 2)
+      continuation.finish({ type: "complete", text: "I added the missing assertion." })
+      await finished(firstFollowup.id)
+      otherChild.finish({ type: "error", message: "Test harness unavailable." })
+      await finished(second.run.id)
+
+      const secondFollowup = await eventually(async () => (await store.listRuns(parent.id))
+        .find(run => run.id !== origin.id && run.id !== firstFollowup.id))
+      const finalTurn = await submit(secondFollowup)
+      assert.match(finalTurn.request.prompt, /"status":"failed","text":"Test harness unavailable."/)
+      finalTurn.finish({ type: "complete", text: "Reported the unavailable harness." })
+      await finished(secondFollowup.id)
+      assert.equal((await sessions.startTask(input))?.run.id, first.run.id, "replay returns the existing child")
+      assert.equal((await store.listRuns(parent.id)).length, 3)
+      assert.equal(await store.pendingTaskFollowup(parent.id), undefined)
+      if (store instanceof PostgresStore) {
+        await sessions.recoverTurn({ id: first.run.id, runId: first.run.id, sessionId: first.session.id, kind: "turn" }, new AbortController().signal)
+        assert.equal((await store.listEvents(parent.id)).filter(event => event.kind === "task_result").length, 2)
+      }
+    }
+  })
+}

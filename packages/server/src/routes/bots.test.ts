@@ -178,9 +178,11 @@ describe("bot customization and delegation", () => {
     // The intentionally empty pool fails the child. Failures must return to chat too.
     await new Promise(resolve => setImmediate(resolve))
     const events = await store.listEvents(parent.id)
-    assert.deepEqual(events.map(e => e.kind), ["task_started", "task_result"])
+    assert.deepEqual(events.slice(0, 2).map(e => e.kind), ["task_started", "task_result"])
     assert.equal(events[1].payload.status, "failed")
     assert.equal(events[1].payload.taskId, session.id)
+    const [followup] = await store.listRuns(parent.id)
+    assert.match(followup.prompt, /"status":"failed"/)
     await app.inject({ method: "PATCH", url: `/api/bots/${bot.id}`, payload: { enabled: false } })
     const disabled = await delegate(parent.id)
     assert.equal(disabled.statusCode, 400)

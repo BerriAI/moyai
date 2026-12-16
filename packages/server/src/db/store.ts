@@ -145,7 +145,8 @@ export interface Store {
   isEventPushConnected?(): boolean
   copyTranscript(source: Session, targetId: string, kinds: readonly SessionEventKind[], harnessName: string): Promise<void>
   latestSwitch(sessionId: string): Promise<SessionEvent["payload"] | undefined>
-  turnStart(sessionId: string, runId: string): Promise<{ seq: number; mentions: unknown; source?: unknown } | undefined>
+  turnStart(sessionId: string, runId: string): Promise<{ seq: number; mentions: unknown; source?: unknown; taskOrigin?: unknown } | undefined>
+  pendingTaskFollowup(sessionId: string): Promise<SessionEvent["payload"] | undefined>
   latestUserMessage(sessionId: string, runId: string): Promise<{ text: string; source?: unknown } | undefined>
   recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff"): Promise<TranscriptContext>
 
@@ -1022,12 +1023,32 @@ export class PostgresStore implements Store {
   }
 
   async turnStart(sessionId: string, runId: string) {
-    const result = await this.db.execute<{ seq: number; mentions: unknown; source?: unknown }>(sql`
-      SELECT seq, payload->'mentions' AS mentions, payload->'source' AS source FROM session_events
+    const result = await this.db.execute<{ seq: number; mentions: unknown; source?: unknown; taskOrigin?: unknown }>(sql`
+      SELECT seq, payload->'mentions' AS mentions, payload->'source' AS source,
+        payload->'taskOrigin' AS "taskOrigin" FROM session_events
       WHERE session_id = ${sessionId} AND run_id = ${runId} AND kind = 'user_message'
       ORDER BY seq ASC LIMIT 1
     `)
     return result.rows[0]
+  }
+
+  async pendingTaskFollowup(sessionId: string) {
+    const result = await this.db.execute<{ payload: SessionEvent["payload"] }>(sql`
+      SELECT event.payload FROM session_events event
+      WHERE event.session_id = ${sessionId} AND event.kind = 'task_result'
+        AND event.payload->'followup'->>'sessionId' = ${sessionId}
+        AND NOT EXISTS (
+          SELECT 1 FROM runs WHERE session_id = event.session_id
+            AND operation_key = event.payload->'followup'->>'operationKey'
+        )
+        AND (event.payload->'followup'->>'parentRunId' IS NULL OR EXISTS (
+          SELECT 1 FROM runs WHERE session_id = event.session_id
+            AND id = event.payload->'followup'->>'parentRunId'
+            AND status IN ('completed', 'failed') AND finished_at IS NOT NULL
+        ))
+      ORDER BY event.seq ASC LIMIT 1
+    `)
+    return result.rows[0]?.payload
   }
 
   async latestUserMessage(sessionId: string, runId: string) {
@@ -1678,7 +1699,19 @@ export class MemoryStore implements Store {
 
   async turnStart(sessionId: string, runId: string) {
     const event = this.events.get(sessionId)?.find(e => e.runId === runId && e.kind === "user_message")
-    if (event) return { seq: event.seq, mentions: event.payload.mentions, source: event.payload.source }
+    if (event) return { seq: event.seq, mentions: event.payload.mentions, source: event.payload.source, taskOrigin: event.payload.taskOrigin }
+  }
+
+  async pendingTaskFollowup(sessionId: string) {
+    const runs = await this.listRuns(sessionId)
+    for (const event of this.events.get(sessionId) ?? []) {
+      const followup = event.payload.followup as { sessionId: string; operationKey: string; parentRunId: string | null } | undefined
+      if (event.kind !== "task_result" || followup?.sessionId !== sessionId ||
+          runs.some(run => run.operationKey === followup.operationKey)) continue
+      if (followup.parentRunId && !runs.some(run => run.id === followup.parentRunId && run.finishedAt &&
+          (run.status === "completed" || run.status === "failed"))) continue
+      return event.payload
+    }
   }
 
   async latestUserMessage(sessionId: string, runId: string) {
