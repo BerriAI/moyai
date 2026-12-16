@@ -40,11 +40,12 @@ Moyai runs turns through Temporal by default. For local development, start a Tem
 
 ```bash
 export DATABASE_URL=postgresql://localhost:5432/moyai
+export MOYAI_CHECKPOINT_STORAGE=local
 npm run dev       # Control plane + built UI on http://127.0.0.1:8787
 npm run dev:web   # Vite dev server with /api proxy on http://127.0.0.1:5173
 ```
 
-For single-process development, `MOYAI_TEMPORAL_ENABLED=false npm run dev` runs turns in process and uses memory when `DATABASE_URL` is unset. In this mode a server restart can strand a turn.
+For single-process development, `MOYAI_CHECKPOINT_STORAGE=local MOYAI_TEMPORAL_ENABLED=false npm run dev` runs turns in process and uses memory when `DATABASE_URL` is unset. In this mode a server restart can strand a turn.
 
 ### Computer
 
@@ -107,7 +108,7 @@ When `temporal.address` is set, Moyai starts its Temporal worker alongside the A
 
 The chart defaults to one server replica. Its PodDisruptionBudget blocks voluntary eviction of that replica, so a node drain must wait rather than take Moyai offline. The budget does not protect against a node failure or forced termination.
 
-For a drainable installation, set `replicaCount: 2` with shared PostgreSQL, external Temporal, shared S3 checkpoint storage and the same session signing secret across replicas. Use OpenSandbox rather than the process-local static endpoint pool. The scheduler requires space on two eligible nodes and prefers separate zones; check that both replicas are Ready on different nodes before draining either node.
+For a drainable installation, set `replicaCount: 2` with shared PostgreSQL, external Temporal, shared checkpoint storage (PostgreSQL or S3) and the same session signing secret across replicas. Use OpenSandbox rather than the process-local static endpoint pool. The scheduler requires space on two eligible nodes and prefers separate zones; check that both replicas are Ready on different nodes before draining either node.
 
 With those same requirements, set `autoscaling.enabled: true` to let the HorizontalPodAutoscaler use CPU and memory metrics. The default range is 2–5 pods; adjust `autoscaling.minReplicas` and `autoscaling.maxReplicas` for your cluster. The cluster must provide `metrics.k8s.io`, and both CPU and memory resource requests must be set. The disruption budget and placement rules follow the minimum replica count. Leave capacity for one extra pod during upgrades.
 
@@ -155,7 +156,23 @@ Outside Helm, `MOYAI_TEMPORAL_ADDRESS` defaults to `127.0.0.1:7233` and `MOYAI_T
 
 Moyai commits each run, user message and pending command together. The relay signals one workflow per session. Turns execute in order and approval and interrupt signals can reach the current turn. Temporal receives command identifiers and the action kind. The worker loads credentials at dispatch and reads output from the runner. API replicas serve the committed Postgres event log over SSE. Use shared checkpoint storage and the same session secret across replicas.
 
-After a worker exits, a replacement reconnects to the same sandbox and reads from the last committed event. If admission never reached the runner, the replacement can submit the same turn against the same runner reservation. An already admitted turn is not started again. The runner retains up to 8 MiB of the current or most recent turn. If the runner or cursor is gone, Moyai reports an uncertain outcome. Check the workspace and external actions before submitting a new turn. A portable checkpoint restores files and native conversation state on a later allocation. It cannot restore an interrupted process. The local checkpoint relay accepts archives up to 64 MiB. Use S3 for larger workspaces.
+After a worker exits, a replacement reconnects to the same sandbox and reads from the last committed event. If admission never reached the runner, the replacement can submit the same turn against the same runner reservation. An already admitted turn is not started again. The runner retains up to 8 MiB of the current or most recent turn. If the runner or cursor is gone, Moyai reports an uncertain outcome. Check the workspace and external actions before submitting a new turn. A portable checkpoint restores files and native conversation state on a later allocation. It cannot restore an interrupted process. The checkpoint relay accepts archives up to 64 MiB. Use S3 for larger workspaces.
+
+### Checkpoint storage
+
+Runners upload and download workspace checkpoints with short-lived signed URLs. Choose the backend with `MOYAI_CHECKPOINT_STORAGE` (Helm: `storage.backend`):
+
+| Backend | When | Notes |
+| --- | --- | --- |
+| `s3` | Default when `MOYAI_S3_BUCKET` is set | Direct presigned S3 URLs. Bring your own bucket, region (`MOYAI_S3_REGION`) and optional endpoint (`MOYAI_S3_ENDPOINT`). No size limit from Moyai. |
+| `postgres` | Default when no bucket is set | Moyai relays signed transfers into your PostgreSQL database (`DATABASE_URL`). Needs `MOYAI_AUTH_MODE` proxy, litellm or accounts so transfers can be signed; startup fails with the missing setting instead of falling back. |
+| `local` | Only when set explicitly | Files under `MOYAI_LOCAL_CHECKPOINT_DIR` on one machine, for single-process development. Never a fallback. The chart rejects it with `replicaCount > 1`. |
+
+The PostgreSQL relay stores each archive as a manifest plus ordered 1 MiB `bytea` chunks (`checkpoint_archives`, `checkpoint_chunks`, created at startup). Uploads stream into one transaction and become visible only when every byte is committed; a failed, oversize, mismatched or disconnected upload publishes nothing, and replacing an archive swaps it atomically. Downloads stream from a single consistent snapshot, return `404` when the archive does not exist, and release their connection when the caller disconnects. Archives are capped at 64 MiB, a transfer lasts at most 5 minutes, and each server runs at most 4 transfers at a time on a separate small connection pool (`503` with retry when busy), so slow clients cannot starve queries and turns. Plan for roughly 5 extra database connections per server replica and for the archive size in database storage. Transfer URLs are bearer credentials, so keep them out of logs.
+
+Retention: every 10 minutes each server removes up to 250 archives that no session references (`sessions.latest_checkpoint_key`, including sessions that share a key after a harness switch) and that were uploaded more than 24 hours ago. Archives are never removed because a session is old or deleted, only because nothing references them.
+
+**Migrating.** Checkpoints are not copied between backends, and Moyai never reads a pod-local directory as a fallback. After switching, a session whose archive lives in the old backend cannot restore it. Before the upgrade, either keep `storage.backend=local` on a single replica, or copy existing archives to the new backend with a signed or presigned upload using the same key.
 
 To run the two-replica handoff tests locally, start `temporal server start-dev` and use a dedicated PostgreSQL test database:
 

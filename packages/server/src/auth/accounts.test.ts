@@ -17,6 +17,7 @@ const adminPassword = "correct horse battery"
 const memberPassword = "member password 42"
 
 const config = loadConfig({
+  MOYAI_CHECKPOINT_STORAGE: "local",
   MOYAI_AUTH_MODE: "accounts",
   MOYAI_PUBLIC_URL: publicUrl,
   MOYAI_SESSION_SECRET: sessionSecret,
@@ -134,6 +135,7 @@ describe("accounts, roles and settings", () => {
   it("keeps password sign-in working when saved SSO settings cannot be read or the gateway has no key", async (t) => {
     identityProvider(t)
     const { call, cookieFrom, store } = await moyai(t, loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
       MOYAI_AUTH_MODE: "accounts", MOYAI_PUBLIC_URL: publicUrl, MOYAI_SESSION_SECRET: sessionSecret,
       LITELLM_API_URL: gatewayUrl, MOYAI_TEMPORAL_ENABLED: "false",
     }))
@@ -382,6 +384,7 @@ describe("accounts, roles and settings", () => {
   it("starts a deployment with SSO from Helm values, no setup screen, and the first sign-in as admin", async (t) => {
     const idp = identityProvider(t)
     const seeded = loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
       MOYAI_AUTH_MODE: "accounts", MOYAI_PUBLIC_URL: publicUrl, MOYAI_SESSION_SECRET: sessionSecret, MOYAI_TEMPORAL_ENABLED: "false",
       MOYAI_SSO_ISSUER: `${idpIssuer}/`, MOYAI_SSO_CLIENT_ID: "moyai-web", MOYAI_SSO_CLIENT_SECRET: "idp-client-value",
     })
@@ -438,7 +441,7 @@ describe("accounts, roles and settings", () => {
 
     assert.equal(await sso.seed(seed), "applied")
     assert.equal((await sso.view()).issuer, idpIssuer)
-    const rotated = loadConfig({ MOYAI_AUTH_MODE: "accounts", MOYAI_PUBLIC_URL: publicUrl, MOYAI_SESSION_SECRET: `${sessionSecret}-rotated` })
+    const rotated = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "accounts", MOYAI_PUBLIC_URL: publicUrl, MOYAI_SESSION_SECRET: `${sessionSecret}-rotated` })
     assert.equal(await new SsoConfiguration(rotated, store).seed(seed), "applied")
     assert.equal(await sso.seed(seed), "applied")
     await store.putSetting(SSO_SETTING_KEY, null)

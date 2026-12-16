@@ -214,3 +214,22 @@ describe("Moyai Helm chart single sign-on", () => {
     assert.throws(() => renderDeployment(["auth.mode=accounts", "auth.sso.issuer=https://example.okta.com"]), /requires auth\.sso\.clientId/)
   })
 })
+
+describe("Moyai Helm chart checkpoint storage", () => {
+  const backend = (sets = []) => renderDeployment(sets).match(/name: MOYAI_CHECKPOINT_STORAGE\n\s+value: "([^"]+)"/)?.[1]
+
+  it("defaults to PostgreSQL, keeps S3 when a bucket is set and honours an explicit backend", () => {
+    assert.equal(backend(), "postgres")
+    assert.doesNotMatch(renderDeployment([]), /MOYAI_S3_BUCKET/)
+    assert.equal(backend(["storage.s3Bucket=moyai-checkpoints"]), "s3")
+    assert.match(renderDeployment(["storage.s3Bucket=moyai-checkpoints"]), /name: MOYAI_S3_BUCKET\n\s+value: "moyai-checkpoints"/)
+    assert.equal(backend(["storage.backend=postgres", "replicaCount=2"]), "postgres")
+    assert.equal(backend(["storage.backend=local"]), "local")
+  })
+
+  it("rejects pod-local checkpoints with several replicas and invalid backends", () => {
+    assert.throws(() => renderDeployment(["storage.backend=local", "replicaCount=2"]), /cannot be used with replicaCount > 1/)
+    assert.throws(() => renderDeployment(["storage.backend=s3"]), /requires storage\.s3Bucket/)
+    assert.throws(() => renderDeployment(["storage.backend=disk"]), /(must be postgres, s3 or local|backend)/)
+  })
+})

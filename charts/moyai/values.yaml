@@ -140,6 +140,11 @@ hooks:
 
 # Customer-owned object storage for workspace bundles & checkpoints
 storage:
+  # Where runner checkpoints are kept: postgres, s3 or local.
+  # Empty selects s3 when s3Bucket is set and otherwise postgres, which reuses database.* and needs
+  # no other service. local keeps archives in one pod's filesystem for development; it is rejected
+  # when replicaCount > 1 and is never a fallback.
+  backend: ""
   s3Bucket: ""
   s3Region: "us-west-1"
   s3Endpoint: ""

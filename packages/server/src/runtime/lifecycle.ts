@@ -1488,7 +1488,7 @@ export class SessionOrchestrator {
       if (current.status !== "checkpointing" || current.writerEpoch !== session.writerEpoch ||
           current.sandboxId !== session.sandboxId) throw new LostOwnership()
       if (publish) await publish(store, current)
-      await store.updateSession(session.id, patch)
+      await store.updateSession(session.id, patch, this.storage.requiresArchive)
     }
     return this.store.withSession(session.id, finish)
   }
@@ -1525,7 +1525,10 @@ export class SessionOrchestrator {
     const sourceHarnessName = this.harnesses.get(source.harnessId)?.name ?? source.harnessId
     const targetHarnessName = this.harnesses.get(params.harnessId)?.name ?? params.harnessId
     const publish = async (store: Store, current: Session, checkpointKey: string | null) => {
-      await store.createSession({ ...linked, latestCheckpointKey: checkpointKey })
+      await store.createSession(linked)
+      if (checkpointKey) {
+        await store.updateSession(linked.id, { latestCheckpointKey: checkpointKey }, this.storage.requiresArchive)
+      }
       await store.copyTranscript(current, linked.id, transcriptKinds, sourceHarnessName)
       await store.appendEvent(linked.id, null, "status", {
         message: `Switched agent from ${sourceHarnessName} to ${targetHarnessName}`,

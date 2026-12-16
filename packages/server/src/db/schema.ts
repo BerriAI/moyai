@@ -150,6 +150,23 @@ export const appSettingsTable = pgTable("app_settings", {
 })
 
 export const BOOTSTRAP_SQL = `
+-- Checkpoint relay archives: one manifest per key, bytes in ordered ~1 MiB chunks. A replacement
+-- writes a new generation and swaps the manifest in the same transaction that removes the old one.
+CREATE TABLE IF NOT EXISTS checkpoint_archives (
+  key TEXT PRIMARY KEY,
+  generation TEXT NOT NULL,
+  bytes BIGINT NOT NULL,
+  chunks INTEGER NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE IF NOT EXISTS checkpoint_chunks (
+  key TEXT NOT NULL,
+  generation TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  data BYTEA NOT NULL,
+  PRIMARY KEY (key, generation, seq)
+);
+CREATE INDEX IF NOT EXISTS checkpoint_archives_created ON checkpoint_archives (created_at);
 CREATE TABLE IF NOT EXISTS sandbox_warm_slots (
   pool TEXT NOT NULL,
   slot INTEGER NOT NULL,
@@ -196,6 +213,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS sessions_bot_chat ON sessions(user_id, bot_id)
 CREATE UNIQUE INDEX IF NOT EXISTS sessions_task_key ON sessions(task_key) WHERE task_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS sessions_bot_tasks ON sessions(bot_id) WHERE task_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS sessions_automation ON sessions(automation_id) WHERE automation_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS sessions_latest_checkpoint ON sessions (latest_checkpoint_key) WHERE latest_checkpoint_key IS NOT NULL;
 CREATE TABLE IF NOT EXISTS runs (
   id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL,

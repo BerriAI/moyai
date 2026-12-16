@@ -17,6 +17,7 @@ import { SecretBox, WorkspaceError, type PendingReply, type WorkspaceSessions } 
 import { deliverSlackReply, SlackWorkspace, type SlackOAuthToken } from "./workspace.js"
 
 const config = loadConfig({
+  MOYAI_CHECKPOINT_STORAGE: "local",
   MOYAI_TEMPORAL_ENABLED: "false",
   MOYAI_AUTH_MODE: "litellm", LITELLM_API_URL: "https://gateway.example.test",
   MOYAI_SESSION_SECRET: "test-only-session-secret-32-characters", MOYAI_PUBLIC_URL: "https://moyai.example.test",
@@ -304,7 +305,7 @@ test("encrypted OAuth settings survive restart, validate state, and reject stale
 test("Slack discovery reports workspace support unavailable when no Slack workspace is registered", async t => {
   const app = Fastify({ logger: false })
   t.after(() => app.close())
-  registerSlackRoutes(app, loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }))
+  registerSlackRoutes(app, loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }))
   const response = await app.inject({ url: "/api/integrations/slack" })
   assert.equal(response.statusCode, 200)
   assert.deepEqual(response.json(), { available: false, bot: null, workspace: null })
@@ -312,6 +313,7 @@ test("Slack discovery reports workspace support unavailable when no Slack worksp
 
 test("operator-provided credentials start Slack OAuth directly and the callback stores the installation", async () => {
   const devConfig = loadConfig({
+    MOYAI_CHECKPOINT_STORAGE: "local",
     MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false",
     MOYAI_PUBLIC_URL: config.publicUrl, MOYAI_SESSION_SECRET: config.sessionSecret,
     SLACK_CLIENT_ID: appCreds.clientId, SLACK_CLIENT_SECRET: appCreds.clientSecret, SLACK_SIGNING_SECRET: appCreds.signingSecret,
@@ -432,6 +434,7 @@ test("automatically rotates expiring OAuth bot tokens using refresh_token", asyn
 
 test("signed HTTP Events API verifies signatures, answers url_verification, and deduplicates dual DM events", async () => {
   const devConfig = loadConfig({
+    MOYAI_CHECKPOINT_STORAGE: "local",
     MOYAI_TEMPORAL_ENABLED: "false",
     MOYAI_AUTH_MODE: "dev",
     MOYAI_SESSION_SECRET: "test-only-session-secret-32-characters",
@@ -711,6 +714,7 @@ test("completed Slack replies are delivered even if LiteLLM token renewal is due
 test("refuses to save Slack credentials when MOYAI_SESSION_SECRET uses the public default", async () => {
   const store = new MemoryStore()
   const weakConfig = loadConfig({
+    MOYAI_CHECKPOINT_STORAGE: "local",
     MOYAI_TEMPORAL_ENABLED: "false",
     MOYAI_AUTH_MODE: "proxy",
     MOYAI_AUTH_PROXY_SECRET: "proxy-secret-that-is-at-least-32-characters",
@@ -730,6 +734,7 @@ test("refuses to save Slack credentials when MOYAI_SESSION_SECRET uses the publi
 test("resumes and delivers pending Slack replies after a server restart without starting the task twice", async () => {
   const store = new MemoryStore()
   const devConfig = loadConfig({
+    MOYAI_CHECKPOINT_STORAGE: "local",
     MOYAI_TEMPORAL_ENABLED: "false",
     MOYAI_AUTH_MODE: "dev",
     MOYAI_SESSION_SECRET: "test-only-session-secret-32-characters",
@@ -1381,6 +1386,7 @@ test("a Slack follow-up keeps waiting through approval and checkpointing after a
 test("rotating Slack app credentials during an in-flight turn still delivers the reply", async () => {
   const store = new MemoryStore()
   const devConfig = loadConfig({
+    MOYAI_CHECKPOINT_STORAGE: "local",
     MOYAI_TEMPORAL_ENABLED: "false",
     MOYAI_AUTH_MODE: "dev",
     MOYAI_SESSION_SECRET: "test-only-session-secret-32-characters",
@@ -1456,7 +1462,7 @@ test("rotating Slack app credentials during an in-flight turn still delivers the
 test("failed reply delivery keeps the pending entry so recovery retries it", async () => {
   const store = new MemoryStore()
   await store.init()
-  const devConfig = loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SESSION_SECRET: "a".repeat(32) })
+  const devConfig = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SESSION_SECRET: "a".repeat(32) })
   const sessions = new SessionOrchestrator(
     devConfig, store, {} as never, {} as never, { login: undefined } as never, {} as never,
   )
@@ -1521,7 +1527,7 @@ test("failed reply delivery keeps the pending entry so recovery retries it", asy
 test("switching teams creates a fresh session for an existing Slack conversation", async () => {
   const store = new MemoryStore()
   await store.init()
-  const config = loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SESSION_SECRET: "a".repeat(32) })
+  const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SESSION_SECRET: "a".repeat(32) })
   const orchestrator = new SessionOrchestrator(
     config, store, {} as never, {} as never, { login: undefined } as never, {} as never,
   )

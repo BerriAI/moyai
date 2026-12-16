@@ -4,6 +4,17 @@
 {{- if le (int .Values.rollout.terminationGracePeriodSeconds) (int .Values.rollout.preStopSeconds) -}}
 {{- fail "rollout.terminationGracePeriodSeconds must exceed rollout.preStopSeconds" -}}
 {{- end -}}
+{{- $storage := .Values.storage | default dict -}}
+{{- $backend := $storage.backend | default (ternary "s3" "postgres" (ne ($storage.s3Bucket | default "") "")) -}}
+{{- if not (has $backend (list "postgres" "s3" "local")) }}
+{{- fail "storage.backend must be postgres, s3 or local" }}
+{{- end }}
+{{- if and (eq $backend "s3") (not $storage.s3Bucket) }}
+{{- fail "storage.backend=s3 requires storage.s3Bucket" }}
+{{- end }}
+{{- if and (eq $backend "local") (gt (int .Values.replicaCount) 1) }}
+{{- fail "storage.backend=local keeps checkpoints in one pod's filesystem and cannot be used with replicaCount > 1; use postgres or s3" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -226,6 +237,8 @@ spec:
                   name: {{ .Values.hooks.webhookSecretExistingSecret | quote }}
                   key: MOYAI_WEBHOOK_SECRET
             {{- end }}
+            - name: MOYAI_CHECKPOINT_STORAGE
+              value: {{ $backend | quote }}
             {{- if .Values.storage.s3Bucket }}
             - name: MOYAI_S3_BUCKET
               value: {{ .Values.storage.s3Bucket | quote }}

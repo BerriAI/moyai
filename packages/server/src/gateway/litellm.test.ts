@@ -10,7 +10,7 @@ import { createCheckpointStorage } from "../runtime/storage.js"
 import { LiteLLMGateway } from "./litellm.js"
 import type { DelegatedGatewayLogin } from "./login.js"
 
-const config = loadConfig({ MOYAI_AUTH_MODE: "dev", LITELLM_API_BASE: "https://gateway.example/v1", LITELLM_API_KEY: "private-test-key" })
+const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", LITELLM_API_BASE: "https://gateway.example/v1", LITELLM_API_KEY: "private-test-key" })
 
 describe("gateway MCP registry", () => {
   it("distinguishes an empty registry from a failed request", async (t) => {
@@ -61,6 +61,7 @@ describe("internal sandbox callback URL", () => {
 
   it("uses MOYAI_INTERNAL_URL for sandbox relay, delegation, and checkpoint callbacks when set", async () => {
     const internalConfig = loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
       MOYAI_AUTH_MODE: "accounts",
       MOYAI_PUBLIC_URL: "https://moyai.example.test",
       MOYAI_INTERNAL_URL: "http://moyai-v2.moyai.svc.cluster.local:8787/",
@@ -76,6 +77,7 @@ describe("internal sandbox callback URL", () => {
 
   it("falls back to MOYAI_PUBLIC_URL when MOYAI_INTERNAL_URL is unset", async () => {
     const fallbackConfig = loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
       MOYAI_AUTH_MODE: "accounts",
       MOYAI_PUBLIC_URL: "https://moyai.example.test/",
       MOYAI_SESSION_SECRET: "a".repeat(32),

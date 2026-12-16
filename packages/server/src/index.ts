@@ -12,7 +12,8 @@ import { ZodError } from "zod"
 import { loadConfig, type AppConfig } from "./config.js"
 import { initTelemetry, registerHttpTelemetry, shutdownTelemetry } from "./telemetry.js"
 import { MemoryStore, PostgresStore, type Store } from "./db/store.js"
-import { createCheckpointStorage, type CheckpointStorage } from "./runtime/storage.js"
+import { assertCheckpointStorage, createCheckpointStorage, type CheckpointStorage } from "./runtime/storage.js"
+import { createCheckpointPool, PostgresCheckpointStore, registerPostgresCheckpointRelay } from "./runtime/checkpoint-postgres.js"
 import { checkpointSecret, verifyCheckpointSignature } from "./runtime/checkpoint-auth.js"
 import { createSandboxProvider, type SandboxProvider } from "./runtime/opensandbox.js"
 import { SessionOrchestrator } from "./runtime/lifecycle.js"
@@ -61,6 +62,7 @@ export interface MoyaiServer {
 export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> {
   const config = deps.config ?? loadConfig()
   validateDeploymentAuth(config)
+  const checkpointBackend = deps.storage ? undefined : assertCheckpointStorage(config)
   initTelemetry(config)
 
   if (config.authMode === "accounts" && !deps.store && !config.databaseUrl) {
@@ -109,6 +111,9 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const github = deps.github ?? new GitHubAccess(config, fetch, Date.now, store)
   const orchestrator = new SessionOrchestrator(config, store, sandboxes, storage, gateway, github)
   const scheduler = new AutomationScheduler(store, orchestrator, config.temporalEnabled)
+  const checkpoints = checkpointBackend === "postgres"
+    ? new PostgresCheckpointStore(createCheckpointPool(config.databaseUrl!))
+    : undefined
   let abandonedTimer: ReturnType<typeof setInterval> | undefined
   if (!config.temporalEnabled && store instanceof PostgresStore) {
     await store.recoverAbandonedRuns()
@@ -125,6 +130,10 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     if (drainingHttp) reply.header("connection", "close")
     return payload
   })
+  if (checkpoints) {
+    app.addHook("onReady", async () => checkpoints.startCleanup())
+    app.addHook("onClose", async () => checkpoints.close())
+  }
   app.addHook("onListen", async () => {
     sandboxes.warmup?.(orchestrator.getBlueprint())
   })
@@ -173,41 +182,44 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   }
   registerGitHubRoutes(app, config, github)
 
-  // Internal checkpoint blob relay for remote sandbox Pods when S3 is not configured
+  // Internal checkpoint blob relay for remote sandbox Pods. Direct S3 needs no relay.
   const secret = checkpointSecret(config)
-  const checkpointRoot = resolve(config.localCheckpointDir)
-  const safeCheckpointPath = (rawKey: string): string => {
-    // Fastify has already decoded the route parameter once.
-    const full = resolve(checkpointRoot, rawKey)
-    if (!full.startsWith(checkpointRoot + sep)) {
-      throw Object.assign(new Error("Invalid checkpoint key"), { statusCode: 400 })
+  if (checkpoints) registerPostgresCheckpointRelay(app, checkpoints, secret!)
+  if (checkpointBackend === "local") {
+    const checkpointRoot = resolve(config.localCheckpointDir)
+    const safeCheckpointPath = (rawKey: string): string => {
+      // Fastify has already decoded the route parameter once.
+      const full = resolve(checkpointRoot, rawKey)
+      if (!full.startsWith(checkpointRoot + sep)) {
+        throw Object.assign(new Error("Invalid checkpoint key"), { statusCode: 400 })
+      }
+      return full
     }
-    return full
+    app.addContentTypeParser(
+      ["application/gzip", "application/octet-stream"],
+      { parseAs: "buffer" },
+      (_req, body, done) => done(null, body),
+    )
+    app.put<{ Params: { key: string } }>("/api/internal/checkpoints/:key", { bodyLimit: 64 * 1024 * 1024 }, async (req, reply) => {
+      if (secret && !verifyCheckpointSignature(req.params.key, req.method, req.query, secret)) {
+        return reply.status(401).send({ error: "A valid, unexpired checkpoint transfer signature is required." })
+      }
+      const full = safeCheckpointPath(req.params.key)
+      await mkdir(dirname(full), { recursive: true })
+      const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.from(String(req.body ?? ""))
+      await writeFile(full, buf)
+      return reply.status(200).send({ ok: true, bytes: buf.length })
+    })
+    app.get<{ Params: { key: string } }>("/api/internal/checkpoints/:key", async (req, reply) => {
+      if (secret && !verifyCheckpointSignature(req.params.key, req.method, req.query, secret)) {
+        return reply.status(401).send({ error: "A valid, unexpired checkpoint transfer signature is required." })
+      }
+      const full = safeCheckpointPath(req.params.key)
+      if (!existsSync(full)) return reply.status(404).send({ error: "Checkpoint not found" })
+      const buf = await readFile(full)
+      return reply.type("application/gzip").send(buf)
+    })
   }
-  app.addContentTypeParser(
-    ["application/gzip", "application/octet-stream"],
-    { parseAs: "buffer" },
-    (_req, body, done) => done(null, body),
-  )
-  app.put<{ Params: { key: string } }>("/api/internal/checkpoints/:key", { bodyLimit: 64 * 1024 * 1024 }, async (req, reply) => {
-    if (secret && !verifyCheckpointSignature(req.params.key, req.method, req.query, secret)) {
-      return reply.status(401).send({ error: "A valid, unexpired checkpoint transfer signature is required." })
-    }
-    const full = safeCheckpointPath(req.params.key)
-    await mkdir(dirname(full), { recursive: true })
-    const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.from(String(req.body ?? ""))
-    await writeFile(full, buf)
-    return reply.status(200).send({ ok: true, bytes: buf.length })
-  })
-  app.get<{ Params: { key: string } }>("/api/internal/checkpoints/:key", async (req, reply) => {
-    if (secret && !verifyCheckpointSignature(req.params.key, req.method, req.query, secret)) {
-      return reply.status(401).send({ error: "A valid, unexpired checkpoint transfer signature is required." })
-    }
-    const full = safeCheckpointPath(req.params.key)
-    if (!existsSync(full)) return reply.status(404).send({ error: "Checkpoint not found" })
-    const buf = await readFile(full)
-    return reply.type("application/gzip").send(buf)
-  })
 
   // Serve built React UI if present
   const __dirname = dirname(fileURLToPath(import.meta.url))
