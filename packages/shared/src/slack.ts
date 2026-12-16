@@ -1,6 +1,6 @@
 import { z } from "zod"
 
-export const slackBotScopes = ["app_mentions:read", "chat:write", "im:history", "channels:history", "groups:history"]
+export const slackBotScopes = ["app_mentions:read", "chat:write", "im:history", "channels:history", "groups:history", "users:read"]
 export const slackBotEvents = ["app_mention", "message.im", "message.channels", "message.groups"]
 const strings = z.array(z.string()).default([])
 
@@ -70,4 +70,12 @@ export interface SlackStatus {
   redirectUrl: string
   state: "disconnected" | "pending" | "running" | "error"
   error?: string
+}
+
+export interface SlackProfileLinkPreview {
+  slackUserId: string
+  workspace: string
+  displayName?: string
+  handle?: string
+  avatarUrl?: string
 }

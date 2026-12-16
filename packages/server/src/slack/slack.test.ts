@@ -341,6 +341,7 @@ test("operator-provided credentials start Slack OAuth directly and the callback 
     assert.equal(authorize.origin + authorize.pathname, "https://slack.com/oauth/v2/authorize")
     assert.equal(authorize.searchParams.get("client_id"), appCreds.clientId)
     assert.ok(authorize.searchParams.get("scope")!.split(",").includes("channels:history"))
+    assert.ok(authorize.searchParams.get("scope")!.split(",").includes("users:read"))
     const state = authorize.searchParams.get("state")!
     const cookie = String(start.headers["set-cookie"]).split(";")[0]
     const callback = new URL(workspace.redirectUrl).pathname
@@ -511,7 +512,23 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
   )
   let active = true
   let revision = "password:0:team-default"
-  const calls = t.mock.method(WebClient.prototype, "apiCall", async (_method: string, _body?: Record<string, unknown>) => ({ ok: true }))
+  let usersInfoHandler: (body?: Record<string, unknown>) => Promise<Record<string, unknown>> = async () => ({
+    ok: true,
+    user: {
+      id: "U2",
+      name: "ishaan",
+      real_name: "Ishaan Jaffer",
+      profile: {
+        real_name_normalized: "Ishaan Jaffer",
+        display_name_normalized: "ishaan",
+        image_192: "https://avatars.slack-edge.com/ishaan-192.png",
+      },
+    },
+  })
+  const calls = t.mock.method(WebClient.prototype, "apiCall", async (method: string, body?: Record<string, unknown>) => {
+    if (method === "users.info") return usersInfoHandler(body)
+    return { ok: true }
+  })
   const app = Fastify()
   const unauthenticated = Fastify()
   registerSlackRoutes(app, devConfig, workspace)
@@ -564,10 +581,30 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
       assert.deepEqual(malformed.json(), invalidLink)
     }
     assert.equal((await post(app, preview, token + "a")).statusCode, 400)
+    assert.deepEqual((await post(app, preview, token)).json(), {
+      slackUserId: "U2",
+      workspace: "Workspace",
+      displayName: "Ishaan Jaffer",
+      handle: "ishaan",
+      avatarUrl: "https://avatars.slack-edge.com/ishaan-192.png",
+    })
+    usersInfoHandler = async () => ({
+      ok: true,
+      user: { id: "U2", name: "ishaan", profile: { image_192: "javascript:alert(1)" } },
+    })
+    assert.deepEqual((await post(app, preview, token)).json(), {
+      slackUserId: "U2",
+      workspace: "Workspace",
+      displayName: "ishaan",
+      handle: "ishaan",
+    })
+    usersInfoHandler = async () => { throw new Error("missing_scope") }
     assert.deepEqual((await post(app, preview, token)).json(), { slackUserId: "U2", workspace: "Workspace" })
+    const usersInfoCountBeforeRedeem = calls.mock.calls.filter(call => call.arguments[0] === "users.info").length
     assert.equal(starts.length, 0)
     const redemption = await Promise.all([post(app, redeem, token), post(app, redeem, token)])
     assert.deepEqual(redemption.map(result => result.statusCode).sort(), [200, 400])
+    assert.equal(calls.mock.calls.filter(call => call.arguments[0] === "users.info").length, usersInfoCountBeforeRedeem)
     const used = await post(app, preview, token)
     assert.equal(used.statusCode, 400)
     assert.deepEqual(used.json(), invalidLink)

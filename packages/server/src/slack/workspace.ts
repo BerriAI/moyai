@@ -1,6 +1,6 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
 import { WebClient } from "@slack/web-api"
-import { slackBotScopes, type SlackStatus } from "@moyai/shared"
+import { slackBotScopes, type SlackProfileLinkPreview, type SlackStatus } from "@moyai/shared"
 import { slackifyMarkdown } from "slackify-markdown"
 import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
@@ -94,6 +94,51 @@ function equalSecret(actual: string, expected: string): boolean {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value)
+}
+
+function firstNonEmpty(...values: Array<string | undefined>): string | undefined {
+  for (const value of values) {
+    const trimmed = value?.trim()
+    if (trimmed) return trimmed
+  }
+  return undefined
+}
+
+function safeHttpsUrl(value: unknown): string | undefined {
+  if (typeof value !== "string" || !value.trim()) return undefined
+  try {
+    const url = new URL(value)
+    return url.protocol === "https:" ? url.toString() : undefined
+  } catch {
+    return undefined
+  }
+}
+
+async function lookupSlackUser(
+  botToken: string,
+  slackUserId: string,
+): Promise<Pick<SlackProfileLinkPreview, "displayName" | "handle" | "avatarUrl">> {
+  const response = await new WebClient(botToken, { ...slackClientOptions, timeout: 5_000 })
+    .users.info({ user: slackUserId })
+    .catch(() => null)
+  const user = response?.ok ? response.user : undefined
+  if (!user) return {}
+  const profile = user.profile
+  const displayName = firstNonEmpty(
+    profile?.real_name_normalized,
+    profile?.real_name,
+    user.real_name,
+    profile?.display_name_normalized,
+    profile?.display_name,
+    user.name,
+  )
+  const handle = firstNonEmpty(user.name, profile?.display_name_normalized, profile?.display_name)
+  const avatarUrl = safeHttpsUrl(profile?.image_192 ?? profile?.image_72 ?? profile?.image_512 ?? profile?.image_48)
+  return {
+    ...(displayName ? { displayName } : {}),
+    ...(handle ? { handle } : {}),
+    ...(avatarUrl ? { avatarUrl } : {}),
+  }
 }
 
 const slackClientOptions = { timeout: 10_000, retryConfig: { retries: 0 }, rejectRateLimitedCalls: true }
@@ -481,7 +526,7 @@ export class SlackWorkspace {
       `[Link your Slack profile to Moyai](<${url}>). Sign in if prompted, confirm the link, then mention me again. This link expires shortly.`)
   }
 
-  async confirmProfileLink(token: string, user?: Pick<AuthUser, "id" | "teamId">) {
+  async confirmProfileLink(token: string, user?: Pick<AuthUser, "id" | "teamId">): Promise<SlackProfileLinkPreview> {
     const [payload, signature, extra] = token.split(".")
     if (!payload || !signature || extra !== undefined || !equalSecret(signature, this.profileLinkSignature(payload))) throw invalidProfileLink()
     const data = JSON.parse(Buffer.from(payload, "base64url").toString()) as SlackProfileLink
@@ -489,7 +534,14 @@ export class SlackWorkspace {
     if (!settings?.botToken || data.installation !== settings.installation
       || data.workspaceId !== settings.workspaceId || data.expiresAt <= Date.now()) throw invalidProfileLink()
     await this.messages.confirmProfileLink(data.installation, data.slackUserId, data.nonce, user)
-    return { slackUserId: data.slackUserId, workspace: settings.workspace || data.workspaceId }
+    const base: SlackProfileLinkPreview = {
+      slackUserId: data.slackUserId,
+      workspace: settings.workspace || data.workspaceId,
+    }
+    if (user) return base
+    const botToken = await this.activeBotToken(data.installation).catch(() => null)
+    if (!botToken) return base
+    return { ...base, ...(await lookupSlackUser(botToken, data.slackUserId)) }
   }
 
   async handleEvent(payload: unknown, verified?: SlackSettings): Promise<void> {
