@@ -1,6 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, randomUUID } from "node:crypto"
 import { setTimeout as delay } from "node:timers/promises"
-import type { InputFiles, SessionEvent } from "@moyai/shared"
+import type { InputFiles, Session, SessionEvent } from "@moyai/shared"
 import type { AuthUser } from "../auth/auth.js"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
@@ -441,6 +441,17 @@ export class WorkspaceMessages {
     })
   }
 
+  private async hasConversationRun(session: Session, operationKey: string) {
+    const visited = new Set<string>()
+    let current: Session | null = session
+    while (current && current.userId === session.userId && current.teamId === session.teamId && !visited.has(current.id)) {
+      if (await this.store.findRunByOperationKey(current.id, operationKey)) return true
+      visited.add(current.id)
+      current = current.linkedFromSessionId ? await this.store.getSession(current.linkedFromSessionId) : null
+    }
+    return false
+  }
+
   private async updateThreadStarts(key: string, id: string, starting: boolean) {
     await this.store.updateGatewayGrant(key, async raw => {
       const starts = this.box.open<Record<string, number>>(key, raw) ?? {}
@@ -674,7 +685,8 @@ export class WorkspaceMessages {
             await context.onSession?.(current.id, owner.senderId)
           }
           session = current
-          if (await this.store.findRunByOperationKey(session.id, message.id)) return
+          if (await this.hasSeen(installation, message.id)) return
+          if (await this.hasConversationRun(session, message.id)) return
           if (session.status === "archived") throw new SessionBusy()
           try {
             if (session.status === "checkpointing" || session.status === "waiting_approval") throw new SessionBusy()

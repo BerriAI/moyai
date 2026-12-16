@@ -2055,6 +2055,30 @@ test("a slow Slack harness switch keeps admission until the conversation is rebo
   assert.equal((await store.getSession(starts[1].sessionId))?.linkedFromSessionId, starts[0].sessionId)
 })
 
+test("a Slack inbox replay does not repeat a turn committed before a harness switch", async t => {
+  const { reply, starts, store, turns, workspace } = await sharedThread(t)
+  const app = Fastify()
+  registerSlackRoutes(app, config, workspace)
+  t.after(() => app.close())
+  const sourceId = starts[0].sessionId
+  const replay = reply("1700.201", "continue the task", "U2", "message")
+  await turns.startTurn({
+    ...starts[0], prompt: "continue the task", operationKey: `${replay.event.channel}:${replay.event.ts}`, onQueued: undefined,
+  })
+  turns.switchHarness = async params => {
+    const source = (await store.getSession(params.sessionId))!
+    return store.createSession({
+      ...source, id: `sess-${randomUUID()}`, harnessId: params.harnessId, linkedFromSessionId: source.id,
+    })
+  }
+  await signedEvent(app, reply("1700.202", "switch to codex", "U2", "message"))
+  await signedEvent(app, replay)
+  assert.equal(starts.length, 2)
+  await signedEvent(app, reply("1700.203", "a new instruction", "U2", "message"))
+  assert.equal(starts.length, 3)
+  assert.equal((await store.getSession(starts[2].sessionId))?.linkedFromSessionId, sourceId)
+})
+
 test("ordinary switch instructions still reach the harness when model discovery fails", async t => {
   const { delivered, reply, send, starts } = await sharedThread(t, async () => { throw new Error("Catalog unavailable") })
   await send(reply("1700.201", "switch to release", "U2", "message"))
