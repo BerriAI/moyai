@@ -34,21 +34,27 @@ async function fixture(env: NodeJS.ProcessEnv = {}) {
   const turns: { sessionId: string; prompt: string; operationKey: string; userId: string }[] = []
   const state = {
     failTurns: 0, hardFailTurns: 0, failDetails: 0, failComment: null as string | null,
-    detailsCalls: 0, detailsGate: null as Promise<void> | null,
+    detailsCalls: 0, detailsGate: null as Promise<PullRequestDetails> | null,
+    loseCommentResponse: false,
   }
   let details: PullRequestDetails = { state: "open", mergeable: true, mergeableState: "clean", headSha }
   const loop = new PullRequestReviewLoop(store, {
     appSlug: async () => "moyai-app",
     sessionPullRequestDetails: async () => {
       state.detailsCalls++
-      if (state.detailsGate) await state.detailsGate
+      if (state.detailsGate) return state.detailsGate
       if (state.failDetails > 0) { state.failDetails--; throw new Error("GitHub unavailable") }
       return details
     },
     commentOnSessionPullRequest: async (_user, _repo, _pr, body) => {
-      if (state.failComment === body) throw new Error("GitHub unavailable")
+      if (state.failComment === body) throw Object.assign(new Error("GitHub unavailable"), { commentRejected: true })
       comments.push(body)
+      if (state.loseCommentResponse) {
+        state.loseCommentResponse = false
+        throw new Error("GitHub committed the comment but lost the response")
+      }
     },
+    latestSessionPullRequestTrigger: async (_user, _repo, _pr, body) => comments.lastIndexOf(body) + 1,
   }, {
     startTurn: async (params) => {
       if (state.failTurns > 0) {
@@ -62,7 +68,7 @@ async function fixture(env: NodeJS.ProcessEnv = {}) {
       turns.push(params)
       return {}
     },
-  }, { retryDelaysMs: [1, 1], idlePollMs: 5, conflictPollMs: 5 })
+  }, { retryDelaysMs: [1, 1], idlePollMs: 5, conflictPollMs: 5, triggerLeaseMs: 20 })
   const app = Fastify()
   registerGitHubHook(app, loadConfig({ MOYAI_AUTH_MODE: "local", GITHUB_WEBHOOK_SECRET: webhookSecret, ...env }), store, loop)
   return {
@@ -149,7 +155,7 @@ describe("pull request review loop", () => {
   })
 
   it("tracks an opened pull request and triggers both reviewers once per commit", async () => {
-    const { app, store, session, loop, comments } = await fixture()
+    const { app, store, session, loop, comments, setDetails } = await fixture()
     try {
       await loop.trackPullRequest(session, input, prUrl)
       const row = await store.getSessionPullRequest(repository, prNumber)
@@ -161,6 +167,7 @@ describe("pull request review loop", () => {
       // The same commit never re-triggers, a new commit triggers once more.
       await loop.trackPullRequest(session, input, prUrl)
       assert.deepEqual(comments, [GREPTILE_TRIGGER, BUGBOT_TRIGGER])
+      setDetails({ headSha: nextSha })
       await loop.trackPullRequest(session, { ...input, commit: nextSha }, prUrl)
       assert.deepEqual(comments, [GREPTILE_TRIGGER, BUGBOT_TRIGGER, GREPTILE_TRIGGER, BUGBOT_TRIGGER])
       assert.equal((await store.getSessionPullRequest(repository, prNumber))?.greptileTriggeredSha, nextSha)
@@ -194,7 +201,7 @@ describe("pull request review loop", () => {
         status: "open" as const,
       }
       await store.upsertSessionPullRequest(base)
-      assert.equal(await store.claimPullRequestTrigger(repository, prNumber, headSha, "greptile"), true)
+      assert.equal(await store.compareAndSetPullRequestTrigger(repository, prNumber, headSha, "greptile", null, headSha), true)
       assert.ok(await store.markPullRequestReviewerClean(repository, prNumber, headSha, "bugbot"))
       // A stale re-upsert for the same head keeps the concurrent claim and verdict.
       const preserved = await store.upsertSessionPullRequest(base)
@@ -207,11 +214,58 @@ describe("pull request review loop", () => {
     } finally { await app.close() }
   })
 
-  it("re-triggers both reviewers when a push synchronizes a non-conflicted pull request", async () => {
+  it("reconciles a posted trigger after GitHub loses the POST response", async () => {
+    const { app, store, session, loop, comments, state } = await fixture()
+    try {
+      state.loseCommentResponse = true
+      await assert.rejects(loop.trackPullRequest(session, input, prUrl), /lost the response/)
+      await loop.resumePendingWakes()
+      await until(() => comments.includes(BUGBOT_TRIGGER))
+      assert.deepEqual(comments, [GREPTILE_TRIGGER, BUGBOT_TRIGGER])
+      assert.equal((await store.getSessionPullRequest(repository, prNumber))?.greptileTriggeredSha, headSha)
+    } finally { await app.close() }
+  })
+
+  it("recovers an expired claim when the worker died before posting", async () => {
     const { app, store, session, loop, comments } = await fixture()
+    try {
+      await store.upsertSessionPullRequest({
+        repository, prNumber, sessionId: session.id, branch: input.branch, headSha,
+        status: "open", greptileCleanSha: null, bugbotCleanSha: null,
+        greptileTriggeredSha: null, bugbotTriggeredSha: headSha,
+        pendingPrompt: null, pendingOperationKey: null,
+      })
+      await store.updateSessionPullRequest(repository, prNumber, { greptileTriggeredSha: "0::abandoned" })
+      await loop.resumePendingWakes()
+      await until(() => comments.includes(GREPTILE_TRIGGER))
+      assert.deepEqual(comments, [GREPTILE_TRIGGER])
+      assert.equal((await store.getSessionPullRequest(repository, prNumber))?.greptileTriggeredSha, headSha)
+    } finally { await app.close() }
+  })
+
+  it("does not reclose a CI-reopened loop on a late clean verdict or same-head tracking", async () => {
+    const { app, store, session, loop, turns } = await fixture()
+    try {
+      await loop.trackPullRequest(session, input, prUrl)
+      const clean = (author: string) => issueComment(author, `No issues found for commit ${headSha}.`)
+      await deliver(app, "issue_comment", clean("greptile-apps[bot]"))
+      await deliver(app, "issue_comment", clean("cursor[bot]"))
+      assert.equal((await store.getSessionPullRequest(repository, prNumber))?.status, "clean")
+      await deliver(app, "check_run", checkRun("failure"))
+      assert.equal(turns.length, 1)
+      await deliver(app, "issue_comment", clean("greptile-apps[bot]"))
+      assert.equal((await store.getSessionPullRequest(repository, prNumber))?.status, "open")
+      await loop.trackPullRequest(session, input, prUrl)
+      assert.equal((await store.getSessionPullRequest(repository, prNumber))?.status, "open")
+    } finally { await app.close() }
+  })
+
+  it("re-triggers both reviewers when a push synchronizes a non-conflicted pull request", async () => {
+    const { app, store, session, loop, comments, setDetails } = await fixture()
     try {
       await loop.trackPullRequest(session, input, prUrl)
       assert.equal(comments.length, 2)
+      setDetails({ headSha: nextSha })
       await deliver(app, "pull_request", prEvent("synchronize", nextSha))
       assert.deepEqual(comments, [GREPTILE_TRIGGER, BUGBOT_TRIGGER, GREPTILE_TRIGGER, BUGBOT_TRIGGER])
       assert.equal((await store.getSessionPullRequest(repository, prNumber))?.greptileTriggeredSha, nextSha)
@@ -242,6 +296,126 @@ describe("pull request review loop", () => {
       assert.equal(response.json().woke, false)
       assert.deepEqual(turns, [])
     } finally { await app.close() }
+  })
+
+  it("does not replace the current head or discard its verdict on a stale push", async () => {
+    const { app, store, session, loop, comments, setDetails } = await fixture()
+    try {
+      setDetails({ headSha: nextSha })
+      await loop.trackPullRequest(session, { ...input, commit: nextSha }, prUrl)
+      await store.markPullRequestReviewerClean(repository, prNumber, nextSha, "greptile")
+      await deliver(app, "pull_request", prEvent("synchronize", headSha))
+      const row = await store.getSessionPullRequest(repository, prNumber)
+      assert.equal(row?.headSha, nextSha)
+      assert.equal(row?.greptileCleanSha, nextSha)
+      assert.deepEqual(comments, [GREPTILE_TRIGGER, BUGBOT_TRIGGER])
+    } finally { await app.close() }
+  })
+
+  it("does not start a fix turn after GitHub closes the PR or changes its head", async () => {
+    const { app, session, loop, turns, setDetails } = await fixture()
+    try {
+      await loop.trackPullRequest(session, input, prUrl)
+      setDetails({ state: "closed" })
+      await deliver(app, "issue_comment", issueComment("cursor[bot]", "Bug on a closed PR"))
+      setDetails({ state: "open", headSha: nextSha })
+      await deliver(app, "check_run", checkRun("failure"))
+      assert.equal(turns.length, 0)
+    } finally { await app.close() }
+  })
+
+  it("accepts a finding that references an old commit before its reviewed commit", async () => {
+    const { app, session, loop, turns } = await fixture()
+    try {
+      await loop.trackPullRequest(session, input, prUrl)
+      await deliver(app, "issue_comment", issueComment("greptile-apps[bot]",
+        `Introduced in commit ${nextSha}; 1 issue found. Last reviewed commit: ${headSha}.`))
+      assert.equal(turns.length, 1)
+    } finally { await app.close() }
+  })
+
+  it("uses the reviewed commit link in an edited Greptile summary", async () => {
+    const { app, session, loop, store, turns } = await fixture()
+    try {
+      await loop.trackPullRequest(session, input, prUrl)
+      const summary = (sha: string) => ({
+        ...issueComment("greptile-apps[bot]",
+          `<!-- greptile_summary -->\nA reference to commit ${headSha}\n<h2>Confidence Score: 5/5</h2>\n<sub>Last reviewed commit: ["Update"](https://github.com/${repository}/commit/${sha})</sub>`),
+        action: "edited",
+      })
+      await deliver(app, "issue_comment", summary(nextSha))
+      assert.equal((await store.getSessionPullRequest(repository, prNumber))?.greptileCleanSha, null)
+      await deliver(app, "issue_comment", summary(headSha))
+      assert.equal((await store.getSessionPullRequest(repository, prNumber))?.greptileCleanSha, headSha)
+      assert.equal(turns.length, 0)
+    } finally { await app.close() }
+  })
+
+  it("retries pending triggers after the initial GitHub lookup fails", async () => {
+    const { app, session, loop, comments, state } = await fixture()
+    try {
+      state.failDetails = 3
+      await assert.rejects(loop.trackPullRequest(session, input, prUrl), /GitHub unavailable/)
+      await until(() => comments.length === 2)
+      assert.deepEqual(comments, [GREPTILE_TRIGGER, BUGBOT_TRIGGER])
+    } finally { await app.close() }
+  })
+
+  it("keeps a released trigger claim released across a stale upsert", async () => {
+    const { app, store, session, loop } = await fixture()
+    try {
+      await loop.trackPullRequest(session, input, prUrl)
+      const stale = await store.getSessionPullRequest(repository, prNumber)
+      assert.ok(stale)
+      await store.compareAndSetPullRequestTrigger(repository, prNumber, headSha, "greptile", headSha, null)
+      assert.equal((await store.upsertSessionPullRequest(stale)).greptileTriggeredSha, null)
+    } finally { await app.close() }
+  })
+
+  it("does not abandon a queued wake when its watcher cannot read the store", async t => {
+    const { app, store, session, loop, turns, state } = await fixture()
+    try {
+      await loop.trackPullRequest(session, input, prUrl)
+      state.failTurns = Number.MAX_SAFE_INTEGER
+      await deliver(app, "issue_comment", issueComment("cursor[bot]", "Bug: queued while store goes offline"))
+      const read = store.getSessionPullRequest.bind(store)
+      t.mock.method(store, "getSessionPullRequest", async (...args: Parameters<typeof read>) => {
+        if (store.getSessionPullRequest === watched && watched.mock.callCount() <= 4) throw new Error("Store unavailable")
+        return read(...args)
+      })
+      const watched = store.getSessionPullRequest as typeof read & { mock: { callCount(): number } }
+      state.failTurns = 0
+      await until(() => turns.length === 1)
+    } finally { await app.close() }
+  })
+
+  it("queues a wake when the owning session already has an unfinished run", async t => {
+    const { app, store, session, loop, turns } = await fixture()
+    try {
+      await loop.trackPullRequest(session, input, prUrl)
+      const busy = t.mock.method(store, "hasUnfinishedRun", async () => true)
+      await deliver(app, "issue_comment", issueComment("cursor[bot]", "Bug: defer until the owner is idle"))
+      assert.equal(turns.length, 0)
+      assert.match((await store.getSessionPullRequest(repository, prNumber))?.pendingPrompt ?? "", /defer until/)
+      busy.mock.mockImplementation(async () => false)
+      await until(() => turns.length === 1)
+    } finally { await app.close() }
+  })
+
+  it("does not trigger reviewers until GitHub resolves unknown mergeability", async () => {
+    const { app, session, loop, comments, setDetails } = await fixture()
+    try {
+      setDetails({ mergeable: null, mergeableState: "unknown" })
+      await loop.trackPullRequest(session, input, prUrl)
+      assert.equal(comments.length, 0)
+      setDetails({ mergeable: true, mergeableState: "clean" })
+      await until(() => comments.length === 2)
+    } finally { await app.close() }
+  })
+
+  it("does not classify a review as clean when it reports findings after a pass phrase", () => {
+    assert.equal(isCleanReview("No issues found in the previous run. 1 issue found."), false)
+    assert.equal(isCleanReview("No issues found in the previous run. Cursor Bugbot found 7 potential issues."), false)
   })
 
   it("posts previously skipped reviewer triggers after mergeability clears without a push", async () => {
@@ -396,12 +570,13 @@ describe("pull request review loop", () => {
   })
 
   it("drops a queued wake when a push replaces the head commit", async () => {
-    const { app, store, session, loop, turns, state } = await fixture()
+    const { app, store, session, loop, turns, state, setDetails } = await fixture()
     try {
       await loop.trackPullRequest(session, input, prUrl)
       state.failTurns = Number.MAX_SAFE_INTEGER
       await deliver(app, "issue_comment", issueComment("cursor[bot]", "Bug: superseded by push"), { id: "d-stale-wake" })
       assert.ok((await store.getSessionPullRequest(repository, prNumber))?.pendingPrompt)
+      setDetails({ headSha: nextSha })
       await deliver(app, "pull_request", prEvent("synchronize", nextSha))
       assert.equal((await store.getSessionPullRequest(repository, prNumber))?.pendingPrompt, null)
       state.failTurns = 0
@@ -498,24 +673,26 @@ describe("pull request review loop", () => {
       state.failTurns = Number.MAX_SAFE_INTEGER
       await deliver(app, "issue_comment", issueComment("cursor[bot]", "Bug: races the reopen"), { id: "d-race-reopen" })
       // Park the watcher inside a lookup that will come back stale-closed.
-      let releaseStale!: () => void
-      let releaseNext!: () => void
-      state.detailsGate = new Promise<void>(resolve => { releaseStale = resolve })
+      let releaseStale!: (details: PullRequestDetails) => void
+      let releaseNext!: (details: PullRequestDetails) => void
+      const open = { state: "open", mergeable: true, mergeableState: "clean", headSha } as const
+      state.detailsGate = new Promise(resolve => { releaseStale = resolve })
       const callsBefore = state.detailsCalls
       await until(() => state.detailsCalls > callsBefore)
-      setDetails({ state: "closed" })
+      state.detailsGate = null
       state.failTurns = 0
       // The reopen's re-arm hits the still-running watcher; it must be recorded, not dropped.
       await deliver(app, "pull_request", prEvent("reopened"))
-      state.detailsGate = new Promise<void>(resolve => { releaseNext = resolve })
-      releaseStale()
+      const callsAfterReopen = state.detailsCalls
+      state.detailsGate = new Promise(resolve => { releaseNext = resolve })
+      releaseStale({ ...open, state: "closed" })
       // The parked lookup returns closed and the watcher exits, but the recorded recheck
       // respawns one: a second lookup proves the saved wake was not stranded.
-      await until(() => state.detailsCalls > callsBefore + 1)
+      await until(() => state.detailsCalls > callsAfterReopen)
       assert.deepEqual<typeof turns>(turns, [])
       setDetails({ state: "open" })
       state.detailsGate = null
-      releaseNext()
+      releaseNext(open)
       await until(() => turns.length === 1)
       assert.match(turns[0].prompt, /races the reopen/)
       assert.equal((await store.getSessionPullRequest(repository, prNumber))?.pendingPrompt, null)
@@ -532,14 +709,14 @@ describe("pull request review loop", () => {
         pendingOperationKey: `pr-review:${prNumber}:${headSha}:d-single`, status: "open",
       })
       // Park the only allowed lookup on a gate: a duplicate watcher would start a second one.
-      let release!: () => void
-      state.detailsGate = new Promise<void>(resolve => { release = resolve })
+      let release!: (details: PullRequestDetails) => void
+      state.detailsGate = new Promise(resolve => { release = resolve })
       await loop.resumePendingWakes()
       await loop.resumePendingWakes()
       await new Promise(resolve => setTimeout(resolve, 80))
       assert.equal(state.detailsCalls, 1)
       state.detailsGate = null
-      release()
+      release({ state: "open", mergeable: true, mergeableState: "clean", headSha })
       await until(() => turns.length === 1)
       assert.equal(turns[0].operationKey, `pr-review:${prNumber}:${headSha}:d-single`)
     } finally { await app.close() }
@@ -607,7 +784,7 @@ describe("pull request review loop", () => {
   })
 
   it("stops the loop once Greptile and Bugbot are both clean on the same commit", async () => {
-    const { app, store, session, loop, turns } = await fixture()
+    const { app, store, session, loop, turns, setDetails } = await fixture()
     try {
       await loop.trackPullRequest(session, input, prUrl)
       // Stale verdicts for an earlier commit, and verdicts that name no commit at all,
@@ -630,6 +807,7 @@ describe("pull request review loop", () => {
       await deliver(app, "issue_comment", issueComment("reviewer-human", "One more thought"))
       assert.deepEqual(turns, [])
       // A new push reopens the loop and clears the stale verdicts.
+      setDetails({ headSha: nextSha })
       await deliver(app, "pull_request", prEvent("synchronize", nextSha))
       const reopened = await store.getSessionPullRequest(repository, prNumber)
       assert.deepEqual(
