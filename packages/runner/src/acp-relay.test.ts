@@ -3,6 +3,37 @@ import { createServer, type ServerResponse } from "node:http"
 import { it } from "node:test"
 import { AcpRelay } from "./acp-relay.js"
 
+it("gives relayed background tool calls time to receive the wait result", async t => {
+  const upstream = createServer((_request, reply) => { reply.end("{}") })
+  await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+  t.after(() => { upstream.closeAllConnections(); upstream.close() })
+  const port = (upstream.address() as { port: number }).port
+  const relay = new AcpRelay()
+  t.after(() => relay.close())
+  const session = relay.open(await relay.listen())
+  const tools = ["wait", "other"].map(name => ({
+    type: "http" as const, name, url: `http://127.0.0.1:${port}/${name}`, headers: [],
+  }))
+  session.begin(undefined, tools, {}, AbortSignal.timeout(3000))
+  const originalFetch = globalThis.fetch
+  const timeouts: Array<number | undefined> = []
+  t.mock.method(globalThis, "fetch", (input: string | URL | Request, init?: RequestInit & { dispatcher?: object }) => {
+    if (String(input).startsWith(`http://127.0.0.1:${port}/`)) {
+      const options = init?.dispatcher as Record<symbol, { headersTimeout?: number }> | undefined
+      const key = options && Object.getOwnPropertySymbols(options).find(symbol => symbol.description === "options")
+      timeouts.push(key && options?.[key]?.headersTimeout)
+    }
+    return originalFetch(input, init)
+  })
+  const [wait, other] = session.localMcp(tools)
+  assert.ok("url" in wait && "url" in other)
+  for (const [url, method] of [[wait.url, "tools/call"], [wait.url, "tools/list"], [other.url, "tools/call"]]) {
+    const result = await originalFetch(url, { method: "POST", body: JSON.stringify({ method }) })
+    assert.equal(await result.text(), "{}")
+  }
+  assert.deepEqual(timeouts, [660_000, undefined, undefined])
+})
+
 it("isolates relay capabilities and streams SSE without buffering across turns", async t => {
   let response!: ServerResponse
   let closed!: Promise<void>
@@ -46,6 +77,37 @@ it("isolates relay capabilities and streams SSE without buffering across turns",
   assert.equal((await post(first.gatewayUrl)).status, 403)
   first.close()
   assert.equal((await post(first.gatewayUrl)).status, 404)
+})
+
+it("applies direct gateway metadata only to the selected model and filters the gateway catalog", async t => {
+  const upstream = createServer(async (request, reply) => {
+    reply.setHeader("content-type", "application/json")
+    if (request.method === "GET") {
+      reply.end(JSON.stringify({ data: [{ id: "chat" }, { id: "embed" }, { id: "unknown" }] }))
+      return
+    }
+    const chunks = []
+    for await (const chunk of request) chunks.push(chunk)
+    reply.end(Buffer.concat(chunks))
+  })
+  await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+  t.after(() => { upstream.closeAllConnections(); upstream.close() })
+  const relay = new AcpRelay()
+  t.after(() => relay.close())
+  const session = relay.open(await relay.listen())
+  session.begin({
+    url: `http://127.0.0.1:${(upstream.address() as { port: number }).port}/v1`, headers: {},
+    modelMetadata: { selected: "chat", nonChat: ["embed"], policy: { reasoningEffort: "medium", maxOutputTokens: 1024 } },
+  }, [], {}, AbortSignal.timeout(3000))
+  const models = await fetch(session.gatewayUrl + "/models")
+  assert.deepEqual(await models.json(), { data: [{ id: "chat" }, { id: "unknown" }] })
+  const post = async (path: string, body: object) => (await fetch(session.gatewayUrl + "/" + path, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  })).json()
+  assert.deepEqual(await post("chat/completions", { model: "chat", stream: true }),
+    { model: "chat", stream: true, reasoning_effort: "medium", max_completion_tokens: 1024 })
+  assert.deepEqual(await post("messages", { model: "chat", max_tokens: 8000 }), { model: "chat", max_tokens: 1024 })
+  assert.deepEqual(await post("responses", { model: "unknown" }), { model: "unknown" })
 })
 
 it("reconnects a stateful MCP stream when GET is the first request of a new turn", async t => {
