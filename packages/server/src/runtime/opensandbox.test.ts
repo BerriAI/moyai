@@ -303,6 +303,15 @@ describe("OpenSandbox warm capacity", () => {
     assert.equal((await overflow).fromWarmPool, true)
   })
 
+  it("handles a failed warmup spec without an unhandled generation rejection", async t => {
+    const config = loadConfig({ OPENSANDBOX_DOMAIN: "opensandbox.example.internal", MOYAI_OPENSANDBOX_READY_RESERVE: "17" })
+    const provider = new OpenSandboxProvider({ ...config, internalUrl: "invalid URL" })
+    t.after(() => provider.close())
+    provider.warmup(DEFAULT_BLUEPRINTS[0])
+    await delay(0)
+    await assert.rejects(provider.ready(), { code: "ERR_INVALID_URL" })
+  })
+
   it("reports quota rejection while keeping the new generation unready", async t => {
     const provider = new OpenSandboxProvider(loadConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",

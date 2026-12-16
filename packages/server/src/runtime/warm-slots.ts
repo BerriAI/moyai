@@ -38,8 +38,10 @@ export class PostgresWarmSlots implements WarmSlots {
   // instance reserves in its own partition, so the next runner generation can
   // warm its minimum while the previous generation still holds every slot.
   private readonly slotPool: string
+  private readonly legacyCleanupPartitions: string | null
   constructor(private readonly db: pg.Pool, private readonly pool: string, private readonly generation = "") {
     this.slotPool = generation ? `${pool}/warm/${generation}` : pool
+    this.legacyCleanupPartitions = generation ? `${escapeLike(pool)}/warm/%` : null
   }
 
   forGeneration(generation: string): WarmSlots {
@@ -118,8 +120,8 @@ export class PostgresWarmSlots implements WarmSlots {
       WITH removed AS (
         DELETE FROM sandbox_warm_slots WHERE pool = $1 AND slot = $3 AND owner = $4
       )
-      DELETE FROM sandbox_warm_cleanup WHERE pool = $2 AND slot = $3 AND owner = $4`,
-    [this.slotPool, this.pool, entry.slot, entry.owner])
+      DELETE FROM sandbox_warm_cleanup WHERE (pool = $2 OR pool LIKE $5) AND slot = $3 AND owner = $4`,
+    [this.slotPool, this.pool, entry.slot, entry.owner, this.legacyCleanupPartitions])
   }
 
   async retire(all: boolean, entry?: WarmSlot, preparingOwners: readonly string[] = []) {
@@ -207,11 +209,13 @@ export class PostgresWarmSlots implements WarmSlots {
 
   private async drainCleanup(tx: pg.PoolClient) {
     await tx.query(`
-      DELETE FROM sandbox_warm_cleanup WHERE pool = $1 AND expires_at <= statement_timestamp()`, [this.pool])
+      DELETE FROM sandbox_warm_cleanup
+      WHERE (pool = $1 OR pool LIKE $2) AND expires_at <= statement_timestamp()`,
+    [this.pool, this.legacyCleanupPartitions])
     const { rows } = await tx.query<WarmSlot>(`
       UPDATE sandbox_warm_cleanup SET retry_at = statement_timestamp() + interval '10 seconds'
-      WHERE pool = $1 AND retry_at <= statement_timestamp()
-      RETURNING slot, owner, sandbox_id AS "sandboxId"`, [this.pool])
+      WHERE (pool = $1 OR pool LIKE $2) AND retry_at <= statement_timestamp()
+      RETURNING slot, owner, sandbox_id AS "sandboxId"`, [this.pool, this.legacyCleanupPartitions])
     return rows
   }
 
