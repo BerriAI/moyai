@@ -36,6 +36,7 @@ describe("self-service GitHub access", () => {
       MOYAI_SESSION_SECRET: randomBytes(32).toString("base64url"),
       GITHUB_APP_ID: "42", GITHUB_APP_SLUG: "moyai-test", GITHUB_APP_PRIVATE_KEY: privateKey,
     }), async input => {
+      if (new URL(String(input)).pathname === "/applications/client-id/token") return json({}, 404)
       assert.equal(new URL(String(input)).pathname, "/app")
       return json({ id: 42, slug: "moyai-test" })
     })
@@ -63,6 +64,7 @@ describe("self-service GitHub access", () => {
         case "/app":
           verifications++
           return json({ id: 42, slug: "moyai-test" })
+        case "/applications/client-id/token": return json({}, 404)
         case "/login/oauth/access_token": return json({ access_token: randomBytes(32).toString("base64url") })
         case "/user/installations": return json({ installations: [installation] })
         case "/app/installations/17": return json(installation)
@@ -125,6 +127,12 @@ describe("self-service GitHub access", () => {
         assert.equal(JSON.parse(Buffer.from(payload!, "base64url").toString()).iss, "client-id")
         assert.ok(verify("RSA-SHA256", Buffer.from(`${header}.${payload}`), keys.publicKey, Buffer.from(signature!, "base64url")))
         return json({ id: 42, slug: "moyai-test" })
+      }
+      if (url.pathname === "/applications/client-id/token") {
+        assert.equal(init?.method, "POST")
+        assert.match(JSON.parse(String(init?.body)).access_token, /^[0-9a-f]{40}$/)
+        const expected = Buffer.from(`client-id:${clientSecret}`).toString("base64")
+        return json({}, auth === `Basic ${expected}` ? 404 : 401)
       }
       if (url.pathname === "/login/oauth/access_token") {
         assert.equal(init?.method, "POST")
@@ -192,6 +200,12 @@ describe("self-service GitHub access", () => {
     const encrypted = await store.getGatewayGrant("workspace:github:app")
     assert.ok(encrypted)
     for (const secret of [clientSecret, privateKey]) assert.ok(!encrypted!.includes(secret))
+    const invalidSecret = randomBytes(32).toString("base64url")
+    const rejected = await configure(admin, { ...credentials, clientSecret: invalidSecret })
+    assert.equal(rejected.statusCode, 400)
+    assert.match(rejected.json().message, /check the client secret/i)
+    assert.ok(!rejected.body.includes(invalidSecret))
+    assert.equal(await store.getGatewayGrant("workspace:github:app"), encrypted)
     const setup = `/api/github/install/callback?installation_id=17&setup_action=install&state=${install.searchParams.get("state")}`
     assert.match((await app.inject({ url: setup, headers: member })).headers.location!, /^\/\?github_error=/)
     const authorize = new URL((await app.inject({ url: setup, headers: admin })).headers.location!)
