@@ -4,39 +4,47 @@ import type { SessionOrchestrator } from "./lifecycle.js"
 
 const terminal = new Set(["COMPLETED", "FAILED", "CANCELLED", "TERMINATED", "TIMED_OUT"])
 
+type ExecutionState = { successor?: string; closedStatus?: string }
+
 export function startWorkflowReconciliation(
-  store: PostgresStore,
-  sessions: SessionOrchestrator,
+  store: Pick<PostgresStore, "leaseDeliveredTurns" | "advanceDeliveredTurnWorkflow">,
+  sessions: Pick<SessionOrchestrator, "failClosedWorkflowTurn">,
   client: Client,
   withDeadline: <T>(fn: () => Promise<T>) => Promise<T>,
 ) {
   let pending: Promise<void> | undefined
   let stopped = false
 
-  async function closedStatus(command: DeliveredTurn): Promise<string | undefined> {
+  async function executionState(command: DeliveredTurn): Promise<ExecutionState> {
+    const state: ExecutionState = {}
     let runId = command.workflowRunId ?? undefined
     for (let i = 0; i < 16; i++) {
       const handle = client.workflow.getHandle(command.sessionId, runId, { followRuns: false })
       try {
         const { status } = await withDeadline(() => handle.describe())
-        if (terminal.has(status.name)) return status.name
-        if (status.name !== "CONTINUED_AS_NEW") return
+        if (terminal.has(status.name)) state.closedStatus = status.name
+        if (status.name !== "CONTINUED_AS_NEW") return state
         await withDeadline(() => handle.result())
-        return
+        return state
       } catch (error) {
         if (error instanceof WorkflowContinuedAsNewError) {
           runId = error.newExecutionRunId
+          state.successor = runId
           continue
         }
-        if (error instanceof WorkflowNotFoundError && runId) return "no longer available"
-        throw error
+        if (!(error instanceof WorkflowNotFoundError)) {
+          if (!state.successor) throw error
+          console.warn("Moyai could not reconcile a Temporal session turn")
+        }
+        return state
       }
     }
+    return state
   }
 
   async function reconcile() {
     const commands = await store.leaseDeliveredTurns(50)
-    const executions = new Map<string, Promise<string | undefined>>()
+    const executions = new Map<string, Promise<ExecutionState>>()
     let next = 0
     await Promise.all(Array.from({ length: Math.min(commands.length, 5) }, async () => {
       while (!stopped && next < commands.length) {
@@ -45,11 +53,12 @@ export function startWorkflowReconciliation(
         try {
           let execution = executions.get(key)
           if (!execution) {
-            execution = closedStatus(command)
+            execution = executionState(command)
             executions.set(key, execution)
           }
-          const status = await execution
-          if (status) await sessions.failClosedWorkflowTurn(command, status)
+          const { successor, closedStatus } = await execution
+          if (successor && !await store.advanceDeliveredTurnWorkflow(command, successor)) continue
+          if (closedStatus) await sessions.failClosedWorkflowTurn(command, closedStatus)
         } catch {
           console.warn("Moyai could not reconcile a Temporal session turn")
         }

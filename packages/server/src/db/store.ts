@@ -369,6 +369,16 @@ export class PostgresStore implements Store {
     return rows as DeliveredTurn[]
   }
 
+  async advanceDeliveredTurnWorkflow(command: DeliveredTurn, successorRunId: string): Promise<boolean> {
+    const { rows } = await this.db.execute(sql`
+      UPDATE session_commands SET workflow_run_id = ${successorRunId}
+      WHERE id = ${command.id} AND delivered AND kind = 'turn'
+        AND workflow_run_id IS NOT DISTINCT FROM ${command.workflowRunId}
+      RETURNING id
+    `)
+    return rows.length > 0
+  }
+
   async hasOtherUnfinishedRun(sessionId: string, runId: string) {
     const { rows } = await this.db.execute(sql`SELECT 1 FROM runs
       WHERE session_id = ${sessionId} AND id <> ${runId} AND finished_at IS NULL LIMIT 1`)
