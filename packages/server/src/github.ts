@@ -46,6 +46,7 @@ const RepositoryPageSchema = z.object({
 const maxRepositoryPages = 10_000
 const repositoryPageConcurrency = 8
 const installationTokenCacheLimit = 128
+const runnerGitHubAuthorizationMaxAgeMs = 5_000
 
 function lastRepositoryPage(link: string | null, path: string): number | undefined {
   for (const part of link?.split(",") ?? []) {
@@ -80,6 +81,15 @@ function installationScope(installation: Installation): InstallationScope {
 
 function permissionKey(permissions: Record<string, string>): string {
   return JSON.stringify(Object.entries(permissions).sort())
+}
+
+function installationAuthorization(installation: Installation): string {
+  return JSON.stringify([installation.id, installation.account.login.toLowerCase(),
+    installation.repository_selection, permissionKey(installation.permissions)])
+}
+
+function repositoryAuthorization(repositories: GitHubRepository[]): string {
+  return JSON.stringify(repositories.map(repo => [repo.id, repo.fullName.toLowerCase()]).sort())
 }
 
 function githubEnv(token: string, scoped?: Map<string, string>): Record<string, string> {
@@ -373,37 +383,46 @@ export class GitHubAccess {
     return prUrl(result.data.number)
   }
 
-  private async repositoryAccess(userId?: string, requireContents = false): Promise<{
+  private async repositoryAccess(userId?: string, requireContents = false, includeIdentity = requireContents): Promise<{
     token: string
     scopeLabel: string | null
     repositories: GitHubRepository[]
     scoped?: Map<string, string>
     identity?: GitIdentity
     credentialsForRunner?: RepositoryWorkspaceContext["credentialsForRunner"]
+    authorization?: string
+    linkedExpires?: number
+    validateLocal?: () => Promise<void>
   }> {
     const settings = await this.connections.settings()
     const client = this.connections.client(settings)
     const link = await this.connections.token(userId, client)
     const app = this.connections.app(settings)
+    const validateLocal = async (installationIds: number[] = []) => {
+      if (this.connections.legacyApp && !client) return
+      const current = await this.connections.settings()
+      const currentApp = this.connections.app(current)
+      const currentClient = this.connections.client(current)
+      if (currentApp?.id !== app?.id || currentApp?.pem !== app?.pem ||
+        currentClient?.id !== client?.id || (link && currentClient?.secret !== client?.secret) ||
+        installationIds.some(id => !current?.installations.some(item => item.id === id)) ||
+        (await this.connections.link(userId, currentClient))?.token !== link?.token) {
+        throw this.changedRunnerAuthorization()
+      }
+    }
     if (link) {
-      const linkedAccess = async (repositories: GitHubRepository[], token: string) => ({
+      const linkedAccess = async (repositories: GitHubRepository[], token: string, installations: Installation[] = []) => ({
         token, scopeLabel: link.login, repositories,
-        identity: token && requireContents ? await this.linkedGitIdentity(token) : undefined,
-        credentialsForRunner: token && link.expires !== undefined ? async () => {
-          if (!needsTokenRefresh(link.expires, this.now())) return { env: githubEnv(token) }
-          const currentClient = this.connections.client(await this.connections.settings())
-          const fresh = currentClient?.id === client?.id ? await this.connections.token(userId, currentClient) : null
-          if (!fresh || fresh.login !== link.login || needsTokenRefresh(fresh.expires, this.now())) {
-            throw new GitHubAccessError("Your GitHub account authorization changed. Try the turn again.", 403)
-          }
-          return { env: githubEnv(fresh.token) }
-        } : undefined,
+        identity: token && includeIdentity ? await this.linkedGitIdentity(token) : undefined,
+        authorization: token ? JSON.stringify(["linked", client?.id, link.login, installations.map(installationAuthorization).sort()]) : undefined,
+        linkedExpires: link.expires,
+        validateLocal: token ? () => validateLocal(installations.map(item => item.id)) : undefined,
       })
       if (!settings || !app || this.connections.legacyClient) {
         return linkedAccess(await this.repositoriesForUserToken(link.token), link.token)
       }
       const accessible = this.userInstallations(link.token).then(items => new Set(items.map(item => item.id)))
-      const repositories = await Promise.all(settings.installations.map(async item => {
+      const grants = await Promise.all(settings.installations.map(async item => {
         const path = `/user/installations/${item.id}/repositories`
         const hint = requireContents && userId ? JSON.stringify([userId, item.id]) : undefined
         const permission = requireContents ? this.findInstallationById(app, item.id) : undefined
@@ -413,18 +432,19 @@ export class GitHubAccess {
         void firstPage?.catch(() => {})
         void secondPage?.catch(() => {})
         if (hint) this.multiPageCatalogs.delete(hint)
-        if (!(await accessible).has(item.id)) return []
+        if (!(await accessible).has(item.id)) return null
         const installation = permission ? await permission : await this.findInstallationById(app, item.id)
         if (installation) await this.connections.refreshOrganization(app.id, item, installation.account.login)
-        if (!installation || installation.suspended_at || !hasContentsAccess(installation)) return []
-        return this.repositoriesForToken(link.token, path, installation.account.login, firstPage, secondPage, hint)
+        if (!installation || installation.suspended_at || !hasContentsAccess(installation)) return null
+        return { installation, repositories: await this.repositoriesForToken(link.token, path, installation.account.login, firstPage, secondPage, hint) }
       }))
       if (!settings.installations.length) await accessible
-      const accessibleRepositories = repositories.flat()
-      return linkedAccess(accessibleRepositories, accessibleRepositories.length ? link.token : "")
+      const active = grants.flatMap(grant => grant?.repositories.length ? [grant] : [])
+      const accessibleRepositories = active.flatMap(grant => grant.repositories)
+      return linkedAccess(accessibleRepositories, accessibleRepositories.length ? link.token : "", active.map(grant => grant.installation))
     }
     if (app && this.appConfigured) {
-      const speculativeBot = requireContents ? this.botGitIdentity(app) : undefined
+      const speculativeBot = includeIdentity ? this.botGitIdentity(app) : undefined
       const installation = await this.findInstallation()
       if (this.legacyInstallationId !== undefined &&
         (this.legacyInstallationId !== installation?.id || installation.suspended_at || !hasContentsAccess(installation))) {
@@ -440,7 +460,9 @@ export class GitHubAccess {
         return {
           token, scopeLabel: this.organization,
           repositories: await this.installationRepositories(token, installation, requireContents),
-          identity: requireContents ? ((await speculativeBot) ?? await this.botGitIdentity(app, token)) : undefined,
+          identity: includeIdentity ? ((await speculativeBot) ?? await this.botGitIdentity(app, token)) : undefined,
+          authorization: JSON.stringify(["legacy", app.id, installationAuthorization(installation)]),
+          validateLocal: () => validateLocal(),
           credentialsForRunner: issued ? async () => {
             const fresh = await this.refreshWorkspaceInstallationToken(app, installation, issued)
             return { env: githubEnv(fresh.token) }
@@ -455,7 +477,7 @@ export class GitHubAccess {
       const [appId, id] = key.split(":")
       if (appId === app.id && !configured.has(`${appId}:${id}:`)) this.installationTokens.delete(key)
     }
-    const speculativeBot = requireContents && settings.installations.length > 0 ? this.botGitIdentity(app) : undefined
+    const speculativeBot = includeIdentity && settings.installations.length > 0 ? this.botGitIdentity(app) : undefined
     const grants = await Promise.all(settings.installations.map(async item => {
       const installation = await this.refreshInstallation(app, item)
       if (!installation || installation.suspended_at || !hasContentsAccess(installation)) {
@@ -481,7 +503,10 @@ export class GitHubAccess {
       token: "", scoped,
       scopeLabel: [...new Set(active.map(grant => grant.installation.account.login))].join(", ") || null,
       repositories: active.flatMap(grant => grant.repositories),
-      identity: scoped.size ? ((await speculativeBot) ?? await this.botGitIdentity(app, active[0]!.token)) : undefined,
+      identity: includeIdentity && scoped.size ? ((await speculativeBot) ?? await this.botGitIdentity(app, active[0]!.token)) : undefined,
+      authorization: workspaceGrants.length ? JSON.stringify(["installation", app.id,
+        workspaceGrants.map(grant => installationAuthorization(grant.installation)).sort()]) : undefined,
+      validateLocal: workspaceGrants.length ? () => validateLocal(workspaceGrants.map(grant => grant.installation.id)) : undefined,
       credentialsForRunner: workspaceGrants.length ? async () => {
         const fresh = await Promise.all(workspaceGrants.map(grant =>
           this.refreshWorkspaceInstallationToken(app, grant.installation, grant.issued, grant.scope)))
@@ -533,7 +558,9 @@ export class GitHubAccess {
 
   /** Check current permissions and credentials for each turn, including warm resumes. */
   async workspaceContext(userId?: string): Promise<RepositoryWorkspaceContext> {
-    const { repositories, token, scopeLabel, scoped, identity, credentialsForRunner } = await this.repositoryAccess(userId, true)
+    const authorizationStartedAt = this.now()
+    const access = await this.repositoryAccess(userId, true)
+    const { repositories, token, scopeLabel, scoped, identity } = access
     const identityEnv: Record<string, string> = identity ? { [gitIdentityKey]: JSON.stringify(identity) } : {}
     const scopedSecrets = scoped ? [...new Set(scoped.values())] : []
     return {
@@ -553,14 +580,33 @@ export class GitHubAccess {
       // Overwrite a restored catalog even after access is removed, without persisting credentials.
       workspaceFiles: { ".moyai/repositories.json": JSON.stringify({ organization: scopeLabel, repositories }, null, 2) + "\n" },
       env: { ...githubEnv(token, scoped), ...identityEnv },
-      ...(credentialsForRunner ? {
+      ...(access.authorization ? {
         credentialsForRunner: async () => {
-          const { env, scopedSecrets } = await credentialsForRunner()
-          return { env: { ...env, ...identityEnv }, scopedSecrets }
+          await access.validateLocal?.()
+          let current = access
+          if (this.now() - authorizationStartedAt >= runnerGitHubAuthorizationMaxAgeMs ||
+            needsTokenRefresh(access.linkedExpires, this.now())) {
+            current = await this.repositoryAccess(userId, true, false)
+            if (current.authorization !== access.authorization ||
+              repositoryAuthorization(current.repositories) !== repositoryAuthorization(repositories) ||
+              needsTokenRefresh(current.linkedExpires, this.now())) {
+              throw this.changedRunnerAuthorization()
+            }
+            await current.validateLocal?.()
+          }
+          const credentials = current.credentialsForRunner ? await current.credentialsForRunner() : {
+            env: githubEnv(current.token, current.scoped),
+            scopedSecrets: current.scoped ? [...new Set(current.scoped.values())] : undefined,
+          }
+          return { env: { ...credentials.env, ...identityEnv }, scopedSecrets: credentials.scopedSecrets }
         },
       } : {}),
       ...(scopedSecrets.length ? { scopedSecrets } : {}),
     }
+  }
+
+  private changedRunnerAuthorization(): GitHubAccessError {
+    return new GitHubAccessError("Your GitHub repository authorization changed. Try the turn again.", 403)
   }
 
   private async repositoriesForUserToken(token: string): Promise<GitHubRepository[]> {

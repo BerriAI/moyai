@@ -1457,9 +1457,13 @@ export class SessionOrchestrator {
         const payload = workspacePreparationPayload({ sessionId, runId: run.id, writerEpoch: session.writerEpoch }, admissionScope, commands, expiresAt)
         workspacePreparation = { commands, expiresAt, signature: sign(null, payload, this.preparationKey).toString("base64url") }
       } else {
-        await this.writeRun(run, recovery, store => this.record(store, sessionId, run.id, "status", {
-          message: "Setup skipped: runner does not support workspace setup.",
-        }))
+        const message = "Setup skipped: runner does not support workspace setup."
+        await this.writeRun(run, recovery, async store => {
+          const events = await store.listEvents(sessionId)
+          if (!events.some(event => event.runId === run.id && event.kind === "status" && event.payload.message === message)) {
+            await this.record(store, sessionId, run.id, "status", { message })
+          }
+        })
       }
     }
     secrets.push(access.gatewayApiKey)
