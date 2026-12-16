@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { randomBytes } from "node:crypto"
+import { randomBytes, randomUUID } from "node:crypto"
 import { it } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import { Sandbox, SandboxApiException, SandboxManager, type SandboxInfo } from "@alibaba-group/opensandbox"
@@ -9,9 +9,9 @@ import { DEFAULT_BLUEPRINTS } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { PostgresStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
-import { GitHubAccess } from "../github.js"
+import { GitHubAccess, GitHubAccessError } from "../github.js"
 import { SecretBox } from "../workspace/messages.js"
-import { SessionOrchestrator } from "./lifecycle.js"
+import { SessionOrchestrator, type WorkspaceTools } from "./lifecycle.js"
 import { OpenSandboxProvider, type SandboxProvider } from "./opensandbox.js"
 import { LocalWarmSlots } from "./warm-slots.js"
 
@@ -480,4 +480,116 @@ for (const failure of ["create timeout", "endpoint failure"] as const) {
     assert.equal(create.mock.callCount(), 2)
     assert.equal(await store.hasCommand(retry), false)
   })
+}
+
+for (const failure of ["github", "github-rejection", "turn-rejection", "turn-disconnect", "pre-prompt-error", "cancel", "delete-rejection"] as const) {
+it(`tears down prepared MCP on ${failure} after attaching before GitHub resolves`, { skip: !databaseUrl }, async t => {
+  const store = new PostgresStore(databaseUrl!)
+  t.after(() => store.close())
+  await store.init()
+  const config = loadConfig({ DATABASE_URL: databaseUrl, MOYAI_TEMPORAL_ENABLED: "true" })
+  const endpoint = "http://runner.early-attach-test"
+  let released = false
+  const sandboxes: SandboxProvider = {
+    allocate: async () => ({
+      sandboxId: "early-attach-sandbox", endpoint, fromWarmPool: false, profile: "portable",
+    }),
+    release: async () => { released = true },
+    checkActivity: async () => ({
+      activeTurns: 0, backgroundProcesses: 0, canRelease: true,
+      writerEpoch: 0, sessionId: null, turnAdmissionScope: "test-attach-scope",
+      supportsPreparedMcpAttach: true,
+    }),
+    status: () => ({ provider: "opensandbox", profile: "portable", warmAvailable: 0, boundActive: 0, totalCapacity: 1 }),
+    close: async () => {},
+  }
+  const github = new GitHubAccess(config)
+  const githubGate = deferred<void>()
+  const githubStarted = deferred<void>()
+  t.mock.method(github, "workspaceContext", async () => {
+    githubStarted.resolve()
+    await githubGate.promise
+    if (failure === "github") throw new Error("GitHub unavailable")
+    if (failure === "github-rejection") throw new GitHubAccessError("Repository access revoked", 403)
+    return { promptPrefix: "", workspaceFiles: {}, env: {} }
+  })
+  const gateway = new LiteLLMGateway(config)
+  t.mock.method(gateway, "directModelMetadata", async () => undefined)
+  const slackToken = randomUUID()
+  const workspaceTools: WorkspaceTools = async () => ({ slackToken, instructions: "" })
+  const sessions = new SessionOrchestrator(config, store, sandboxes, {} as never, gateway, github, workspaceTools)
+  const session = await sessions.createSession({ userId: `early-attach-${failure}` })
+  t.after(async () => {
+    const cleanup = new PostgresStore(databaseUrl!)
+    try { await cleanup.deleteSession(session.id) } finally { await cleanup.close() }
+  })
+  let earlyAttachCalled = false
+  let earlyAttachCancelCalled = false
+  let turnSubmitted = false
+  const earlyAttachGate = deferred<void>()
+  const deleteStarted = deferred<void>()
+  const allowDelete = deferred<void>()
+  t.mock.method(globalThis, "fetch", async (url: string, options?: RequestInit) => {
+    const u = new URL(url)
+    if (u.host === new URL(endpoint).host) {
+      if (u.pathname === "/acp/prepared-mcp-attach") {
+        const method = (options?.method ?? "POST").toUpperCase()
+        if (method === "POST") {
+          const body = JSON.parse(String(options?.body))
+          assert.equal(body.slackToken, slackToken)
+          assert.equal(body.admissionScope, "test-attach-scope", "POST must carry the admissionScope from checkActivity")
+          earlyAttachCalled = true
+          earlyAttachGate.resolve()
+          return Response.json({ attached: true, servers: ["gateway-mcp", "slack-mcp"] })
+        }
+        if (method === "DELETE") {
+          earlyAttachCancelCalled = true
+          deleteStarted.resolve()
+          await allowDelete.promise
+          if (failure === "delete-rejection") return new Response(null, { status: 503 })
+          return Response.json({ disposed: true })
+        }
+      }
+      if (u.pathname === "/turns") {
+        turnSubmitted = true
+        if (failure === "turn-disconnect") throw new TypeError("Disconnected")
+        if (failure === "pre-prompt-error") return new Response(JSON.stringify({ type: "error", message: "ACP setup failed" }) + "\n")
+        return new Response(null, { status: 403 })
+      }
+    }
+    return Response.json({})
+  })
+  const { run } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Test" })
+  const cancelled = new AbortController()
+  const executing = sessions.recoverTurn(
+    { id: run.id, runId: run.id, sessionId: session.id, kind: "turn" },
+    cancelled.signal,
+  )
+  void executing.catch(() => {})
+  const bounded = (gate: Promise<void>, name: string) => Promise.race([
+    gate,
+    delay(3_000, undefined, { ref: false }).then(() => { throw new Error(`${name} did not arrive`) }),
+  ])
+  t.after(() => { githubGate.resolve(); allowDelete.resolve() })
+  await githubStarted.promise
+  await bounded(earlyAttachGate.promise, "early attach POST")
+  assert.ok(earlyAttachCalled, "POST /acp/prepared-mcp-attach must fire before GitHub unblocks")
+  if (failure === "cancel") cancelled.abort(new Error("cancelled"))
+  else githubGate.resolve()
+  await bounded(deleteStarted.promise, "cleanup DELETE")
+  assert.equal((await store.getRun(run.id))?.status, "running", "turn must not finish before DELETE acknowledges")
+  if (failure === "cancel") githubGate.resolve()
+  allowDelete.resolve()
+  if (failure === "cancel") await assert.rejects(executing, /cancelled/)
+  else await executing
+  assert.ok(earlyAttachCancelCalled)
+  assert.equal(turnSubmitted, !["github", "github-rejection", "cancel"].includes(failure))
+  const completed = await store.getRun(run.id)
+  if (failure !== "cancel") assert.equal(completed?.status, "failed")
+  if (failure === "delete-rejection") {
+    assert.match(completed?.error ?? "", /Could not discard prepared MCP session/)
+    assert.equal((await store.getSession(session.id))?.sandboxId, null)
+  }
+  if (failure !== "delete-rejection") assert.equal(released, false)
+})
 }
