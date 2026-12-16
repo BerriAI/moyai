@@ -508,6 +508,14 @@ export function turnMcpServers(
   return mcpServers
 }
 
+function routeAdditions(early: McpServer[], admitted: McpServer[]) {
+  const routes = new Map(admitted.map(route => [route.name, route]))
+  const names = new Set(early.map(route => route.name))
+  if (routes.size !== admitted.length || names.size !== early.length ||
+      !early.every(route => isDeepStrictEqual(route, routes.get(route.name)))) return
+  return admitted.filter(route => !names.has(route.name))
+}
+
 export type ApprovalResolver = (decision: { approved: boolean; reason?: string }) => void
 
 type TurnHandlers = {
@@ -518,7 +526,7 @@ type TurnHandlers = {
 type CacheOutcome = "miss" | "hit" | "prewarmed" | "config_changed" | "credential_changed" | "session_changed" | "disconnected" | "health_failed" | "turn_scoped"
 type PrewarmRejection = "absent" | "not_ready" | "dead" | "relay_ineligible" | "resume_ineligible"
   | "workspace_mismatch" | "harness_mismatch" | "mcp_timeout_mismatch" | "spawn_env_mismatch"
-  | "early_attach_mismatch"
+  | "early_attach_mismatch" | "early_attach_finalize_failed"
 
 function prewarmEnvironmentMismatch(prepared: NodeJS.ProcessEnv, expected: NodeJS.ProcessEnv): PrewarmRejection | undefined {
   if (isDeepStrictEqual(prepared, expected)) return
@@ -772,28 +780,31 @@ export class AcpBridge {
     const upstreamMcp = routes.filter((s): s is Extract<McpServer, { type: "http" }> => "type" in s && s.type === "http")
     if (!upstreamMcp.length) return none
     entry.relay.begin(undefined, upstreamMcp, traceHeaders, entry.connection.signal, undefined, true)
-    const mcpServers = entry.relay.localMcp(upstreamMcp)
-    const servers = mcpServers.map(server => server.name)
-    const settled = (async () => {
-      const deadline = setTimeout(() => { void this.dispose(entry) }, 5_000).unref()
-      try {
-        const result = await withRunnerSpan("moyai.runner.acp.attach_prepared_mcp_early", {},
-          () => entry.connection.agent.request<{ attached: boolean; servers?: string[] }>(
-            "_moyai/attach_prepared_mcp", { sessionId: entry.preparedSession!.sessionId, mcpServers },
-          ))
-        if (!entry.disposal && !this.cancelledAttaches.has(key) && result?.attached === true &&
-            isDeepStrictEqual(Array.isArray(result.servers) && [...result.servers].sort(), [...servers].sort())) return true
-      } catch {
-        // A lost reply does not prove the adapter left the prepared session untouched.
-      } finally {
-        clearTimeout(deadline)
-      }
-      await this.dispose(entry)
-      return false
-    })()
+    const servers = upstreamMcp.map(server => server.name)
+    const settled = this.attachPreparedRoutes(entry, upstreamMcp, key, "moyai.runner.acp.attach_prepared_mcp_early")
     entry.earlyAttach = { key, routes, settled }
     this.earlyAttaches.set(key, entry)
     return await settled ? { attached: true, servers } : none
+  }
+
+  private async attachPreparedRoutes(entry: LiveProcess, routes: Extract<McpServer, { type: "http" }>[], key: string, span: string) {
+    const mcpServers = entry.relay!.localMcp(routes)
+    const names = mcpServers.map(server => server.name).sort()
+    const deadline = setTimeout(() => { void this.dispose(entry) }, 5_000).unref()
+    try {
+      const result = await withRunnerSpan(span, {},
+        () => entry.connection.agent.request<{ attached: boolean; servers?: string[] }>(
+          "_moyai/attach_prepared_mcp", { sessionId: entry.preparedSession!.sessionId, mcpServers, exact: true },
+        ))
+      if (!entry.disposal && !this.cancelledAttaches.has(key) && result?.attached === true &&
+          isDeepStrictEqual(Array.isArray(result.servers) && [...result.servers].sort(), names)) return true
+    } catch {
+      // A lost reply does not prove the adapter left the prepared session untouched.
+    } finally {
+      clearTimeout(deadline)
+    }
+    await this.dispose(entry)
+    return false
   }
 
   async cancelEarlyAttach(params: { runId: string; sessionId: string; writerEpoch: number }): Promise<{ disposed: boolean }> {
@@ -991,13 +1002,37 @@ export class AcpBridge {
         const rejection = entry.disposal || entry.connection.signal.aborted || entry.child.exitCode !== null || entry.child.signalCode !== null
           ? "dead"
           : !canClaimPrewarm ? "relay_ineligible" : nativeSessionId ? "resume_ineligible"
-          : early && (req.history.length || early.key !== this.cancelKey(req) || this.cancelledAttaches.has(early.key) ||
-            !isDeepStrictEqual(early.routes, turnMcpServers(req, entry.initialized?.agentCapabilities, {}))) ? "early_attach_mismatch"
           : prepared.workspace !== resolve(cwd) ? "workspace_mismatch"
           : JSON.stringify(prepared.harness) !== JSON.stringify(req.harness) ? "harness_mismatch"
           : prewarmEnvironmentMismatch(prepared.env, withoutGitHubCredentials(relaySpawnEnvironment(
             req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, entry.prewarmModel!, entry.relay!.gatewayUrl,
           )))
+        if (!rejection && early) {
+          let finalizeRejection: PrewarmRejection | undefined
+          const routes = turnMcpServers(req, entry.initialized?.agentCapabilities, {})
+          const additions = routeAdditions(early.routes, routes)
+          if (req.history.length || early.key !== this.cancelKey(req) || this.cancelledAttaches.has(early.key) || !additions) {
+            finalizeRejection = "early_attach_mismatch"
+          } else if (additions.length) {
+            if (!routes.every((route): route is Extract<McpServer, { type: "http" }> => "type" in route && route.type === "http") ||
+                !additions.every((route): route is Extract<McpServer, { type: "http" }> => "type" in route && route.type === "http") ||
+                !entry.relay?.extendDiscovery(additions)) {
+              finalizeRejection = "early_attach_mismatch"
+            } else {
+              early.settled = this.attachPreparedRoutes(entry, routes, early.key, "moyai.runner.acp.attach_prepared_mcp_finalize")
+              const attached = await early.settled
+              if (signal.aborted) await this.dispose(entry)
+              signal.throwIfAborted()
+              if (!attached || entry.disposal || this.cancelledAttaches.has(early.key)) finalizeRejection = "early_attach_finalize_failed"
+              else early.routes = routes
+            }
+          }
+          if (finalizeRejection) {
+            reportPrewarmRejection(finalizeRejection)
+            await this.dispose(entry)
+            continue
+          }
+        }
         if (!rejection) {
           if (entry.busy) {
             const abort = () => this.dispose(entry)
