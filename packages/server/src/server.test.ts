@@ -145,7 +145,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
 
   it("rejects invalid afterSeq and Last-Event-ID cursors before opening SSE", async t => {
     const server = await createServer({
-      config: loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
+      config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
     })
     t.after(() => server.close())
     const { session } = (await server.app.inject({ method: "POST", url: "/api/sessions" })).json()
