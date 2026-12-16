@@ -183,14 +183,15 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   }
 
   app.get("/git", async (request, reply) => {
-    const query = request.query as { sessionId?: string; writerEpoch?: string }
+    const query = request.query as { sessionId?: string; writerEpoch?: string; path?: unknown }
     const parsed = SessionGitBinding.safeParse({ ...query, writerEpoch: Number(query.writerEpoch) })
     if (!parsed.success) return reply.status(400).send({ error: "Invalid workspace binding." })
+    if (query.path !== undefined && typeof query.path !== "string") return reply.status(400).send({ error: "Invalid checkout path." })
     const { sessionId, writerEpoch } = parsed.data
     if (!ownsGitWorkspace(sessionId, writerEpoch)) throw new StaleWriterError("The workspace changed. Try again.")
-    const repositories = await workspaceRepositories(resolve(workspaceDir))
+    const status = await workspaceRepositories(resolve(workspaceDir), query.path)
     if (!ownsGitWorkspace(sessionId, writerEpoch)) throw new StaleWriterError("The workspace changed. Try again.")
-    return { repositories }
+    return status
   })
 
   app.post("/git/push", async (request, reply) => {

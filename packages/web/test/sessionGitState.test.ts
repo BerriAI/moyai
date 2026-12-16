@@ -1,7 +1,25 @@
 import assert from "node:assert/strict"
 import { it } from "node:test"
 import type { SessionGitRepository } from "@moyai/shared"
-import { matchesPullRequest, pullRequestAction } from "../src/components/sessionGitState"
+import { matchesPullRequest, pullRequestAction, updateGitStatus, upstreamSummary } from "../src/components/sessionGitState"
+
+it("preserves the last successful status when a refresh fails and clears failure on retry", () => {
+  const initial = { repositories: [], truncated: false, failed: false }
+  const repo: SessionGitRepository = {
+    path: ".", repository: "example/project", branch: "main", dirty: false, ahead: null, upstream: null, lastCommit: null,
+  }
+  assert.deepEqual(updateGitStatus(initial, null), { ...initial, failed: true })
+  const status = updateGitStatus(initial, { repositories: [repo], truncated: true })
+  const failed = updateGitStatus(status, null)
+  assert.deepEqual(failed, { repositories: [repo], truncated: true, failed: true })
+  assert.deepEqual(updateGitStatus(failed, { repositories: [], truncated: false }), initial)
+})
+
+it("distinguishes a missing upstream from a known ahead count", () => {
+  assert.equal(upstreamSummary({ upstream: "origin/main", ahead: null } as SessionGitRepository), "Upstream gone: origin/main")
+  assert.equal(upstreamSummary({ upstream: "origin/main", ahead: 0 } as SessionGitRepository), "0 commits ahead of origin/main")
+  assert.equal(upstreamSummary({ upstream: null, ahead: null } as SessionGitRepository), undefined)
+})
 
 it("keeps the PR link and offers an update only when the same checkout has a different commit", () => {
   const repo: SessionGitRepository = {

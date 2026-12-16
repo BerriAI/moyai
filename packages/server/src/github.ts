@@ -219,7 +219,7 @@ export class GitHubAccess {
       const installation = InstallationSchema.safeParse(await this.readJson(installed))
       if (!installation.success || installation.data.suspended_at ||
           String(installation.data.app_id) !== app.id ||
-          (settings && !settings.installations.some(item => item.id === installation.data.id))) {
+          (!this.connections.legacyApp && settings && !settings.installations.some(item => item.id === installation.data.id))) {
         throw pullRequestError(404)
       }
       if (permission(installation.data.permissions.contents) !== "write" ||

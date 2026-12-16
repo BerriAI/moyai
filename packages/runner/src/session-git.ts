@@ -1,9 +1,9 @@
 import { execFile } from "node:child_process"
-import { copyFile, lstat, mkdtemp, opendir, rm } from "node:fs/promises"
+import { copyFile, lstat, mkdtemp, opendir, realpath, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join, relative } from "node:path"
 import { promisify } from "node:util"
-import { GitHubRepoName, type RunnerGitPush, type SessionGitRepository } from "@moyai/shared"
+import { GitHubRepoName, SESSION_GIT_TIMEOUTS, type RunnerGitPush, type SessionGitRepository, type SessionGitStatus } from "@moyai/shared"
 import type { z } from "zod"
 import { withGitHubCredentials } from "./github-credentials.js"
 
@@ -17,7 +17,7 @@ const gitEnv = {
   GIT_TERMINAL_PROMPT: "0",
 }
 
-async function git(cwd: string, args: string[], env: NodeJS.ProcessEnv = gitEnv, timeout = 5_000, signal?: AbortSignal) {
+async function git(cwd: string, args: string[], env: NodeJS.ProcessEnv = gitEnv, timeout = SESSION_GIT_TIMEOUTS.commandMs, signal?: AbortSignal) {
   const { stdout } = await exec("git", ["-c", "core.fsmonitor=false", "--no-optional-locks", ...args], {
     cwd, env, timeout, signal, maxBuffer: 2 * 1024 * 1024,
   })
@@ -53,23 +53,26 @@ export function parseGitStatus(output: string) {
 
 async function directories(path: string) {
   const dir = await opendir(path).catch(() => null)
-  if (!dir) return []
+  if (!dir) return { paths: [], truncated: true }
   const paths: string[] = []
   let seen = 0
   for await (const entry of dir) {
+    if (++seen > 256) break
     if (entry.isDirectory() && !entry.name.startsWith(".")) paths.push(join(path, entry.name))
-    if (++seen >= 256) break
   }
-  return paths.sort((a, b) => a.localeCompare(b))
+  return { paths: paths.sort((a, b) => a.localeCompare(b)), truncated: seen > 256 }
+}
+
+async function repositoryIdentity(cwd: string, signal: AbortSignal) {
+  const dotGit = await lstat(join(cwd, ".git")).catch(() => null)
+  if (!dotGit || (!dotGit.isDirectory() && !dotGit.isFile())) return
+  return githubRepo(await git(cwd, ["config", "--local", "--get", "remote.origin.url"], gitEnv, undefined, signal).catch(() => ""))
 }
 
 async function inspectRepo(root: string, cwd: string, signal: AbortSignal): Promise<SessionGitRepository | null> {
   if (signal.aborted) return null
-  const readGit = (args: string[]) => git(cwd, args, gitEnv, 5_000, signal)
-  const dotGit = await lstat(join(cwd, ".git")).catch(() => null)
-  if (!dotGit || (!dotGit.isDirectory() && !dotGit.isFile())) return null
-  const remote = await readGit(["config", "--local", "--get", "remote.origin.url"]).catch(() => "")
-  const repository = githubRepo(remote)
+  const readGit = (args: string[]) => git(cwd, args, gitEnv, undefined, signal)
+  const repository = await repositoryIdentity(cwd, signal)
   if (!repository) return null
   const [output, commit] = await Promise.all([
     readGit(["status", "--porcelain=v2", "--branch", "-z", "--ignore-submodules=dirty"]),
@@ -93,25 +96,55 @@ async function inspectRepo(root: string, cwd: string, signal: AbortSignal): Prom
   }
 }
 
-export async function workspaceRepositories(root: string) {
-  const signal = AbortSignal.timeout(7_000)
+async function checkoutPath(root: string, path: string) {
+  if (path === ".") return root
+  if (path.split("/").some(part => !part || part === "." || part === "..")) return
+  const cwd = join(root, path)
+  const [actualRoot, actualCwd] = await Promise.all([realpath(root), realpath(cwd)]).catch(() => [])
+  if (actualRoot && actualCwd === join(actualRoot, path)) return cwd
+}
+
+export async function workspaceRepositories(root: string, path?: string): Promise<SessionGitStatus> {
+  const signal = AbortSignal.timeout(SESSION_GIT_TIMEOUTS.scanMs)
+  if (path !== undefined) {
+    const cwd = await checkoutPath(root, path)
+    const repo = cwd ? await inspectRepo(root, cwd, signal) : null
+    return { repositories: repo ? [repo] : [], truncated: signal.aborted }
+  }
   const children = await directories(root)
+  let truncated = children.truncated
   const catalog = join(root, "repositories")
   const catalogDir = await lstat(catalog).catch(() => null)
   const candidates = [root]
   if (catalogDir?.isDirectory()) {
-    for (const owner of (await directories(catalog)).slice(0, 40)) {
-      candidates.push(...await directories(owner))
-      if (signal.aborted || candidates.length >= 120) break
+    const owners = await directories(catalog)
+    truncated ||= owners.truncated || owners.paths.length > 40
+    for (const owner of owners.paths.slice(0, 40)) {
+      if (signal.aborted || candidates.length >= 120) {
+        truncated = true
+        break
+      }
+      const projects = await directories(owner)
+      truncated ||= projects.truncated
+      candidates.push(...projects.paths)
     }
   }
-  candidates.push(...children)
+  candidates.push(...children.paths)
   const repositories: SessionGitRepository[] = []
-  for (let i = 0; i < Math.min(candidates.length, 160) && repositories.length < 20 && !signal.aborted; i += 8) {
-    const batch = await Promise.all(candidates.slice(i, i + 8).map(cwd => inspectRepo(root, cwd, signal).catch(() => null)))
+  const limit = Math.min(candidates.length, 160)
+  truncated ||= limit < candidates.length
+  for (let i = 0; i < limit; i += 8) {
+    if (repositories.length >= 20 || signal.aborted) {
+      truncated = true
+      break
+    }
+    const batch = await Promise.all(candidates.slice(i, Math.min(i + 8, limit)).map(cwd => inspectRepo(root, cwd, signal).catch(() => {
+      truncated = true
+      return null
+    })))
     repositories.push(...batch.filter(repo => repo !== null))
   }
-  return repositories.slice(0, 20)
+  return { repositories: repositories.slice(0, 20), truncated: truncated || signal.aborted || repositories.length > 20 }
 }
 
 export class GitPushError extends Error {
@@ -137,18 +170,25 @@ export async function withIsolatedGitObjects(cwd: string, push: (bare: string, e
 }
 
 export async function pushWorkspaceBranch(root: string, input: z.infer<typeof RunnerGitPush>) {
-  const repo = (await workspaceRepositories(root)).find(item => item.path === input.path)
-  if (!repo || repo.repository.toLowerCase() !== input.repository.toLowerCase() ||
-      repo.branch !== input.branch || repo.lastCommit?.id !== input.commit) {
+  const cwd = await checkoutPath(root, input.path)
+  const signal = AbortSignal.timeout(SESSION_GIT_TIMEOUTS.scanMs)
+  const repository = cwd && await repositoryIdentity(cwd, signal)
+  const [branch, commit] = cwd && repository?.toLowerCase() === input.repository.toLowerCase()
+    ? await Promise.all([
+      git(cwd, ["symbolic-ref", "--quiet", "HEAD"], gitEnv, undefined, signal),
+      git(cwd, ["rev-parse", "--verify", "HEAD^{commit}"], gitEnv, undefined, signal),
+    ]).catch(() => [])
+    : []
+  if (!cwd || branch?.trimEnd() !== `refs/heads/${input.branch}` || commit?.trimEnd() !== input.commit) {
     throw new GitPushError("The checkout changed. Refresh the Git status and try again.", 409)
   }
   // Keep credentials away from workspace Git config, remotes, helpers and hooks.
-  await withIsolatedGitObjects(join(root, repo.path), async (bare, isolatedEnv) => {
+  await withIsolatedGitObjects(cwd, async (bare, isolatedEnv) => {
     const env = withGitHubCredentials({ ...isolatedEnv, GIT_ALLOW_PROTOCOL: "https" }, { GITHUB_TOKEN: input.token })
     await git(bare, [
       "-c", "http.followRedirects=false", "-c", "core.hooksPath=/dev/null", "push", "--porcelain", "--",
       `https://github.com/${input.repository}.git`, `${input.commit}:refs/heads/${input.branch}`,
-    ], env, 45_000).catch((error: { stderr?: string; stdout?: string }) => {
+    ], env, SESSION_GIT_TIMEOUTS.pushMs).catch((error: { stderr?: string; stdout?: string }) => {
       const output = `${error.stdout ?? ""}\n${error.stderr ?? ""}`
       if (/non-fast-forward|fetch first/i.test(output)) {
         throw new GitPushError("The remote branch has newer commits. Update your branch before opening a pull request.", 409)

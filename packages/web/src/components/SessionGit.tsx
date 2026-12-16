@@ -5,12 +5,13 @@ import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { ErrorNotice, errorMessage, Field, ManagementDialog } from "./ManagementUI"
 import { SearchSelect } from "./SearchSelect"
-import { matchesPullRequest, pullRequestAction, type OpenedPullRequest } from "./sessionGitState"
+import { matchesPullRequest, pullRequestAction, updateGitStatus, upstreamSummary, type OpenedPullRequest } from "./sessionGitState"
 
 export function SessionGit({ session, busy }: { session: Session; busy: boolean }) {
   const { id, sandboxId, status, writerEpoch } = session
   const ready = Boolean(sandboxId) && (status === "idle" || status === "failed")
-  const [repositories, setRepositories] = React.useState<SessionGitRepository[]>([])
+  const [{ repositories, truncated, failed }, setGitStatus] = React.useReducer(updateGitStatus,
+    { repositories: [], truncated: false, failed: false })
   const [path, setPath] = React.useState("")
   const [draft, setDraft] = React.useState<SessionGitRepository | null>(null)
   const [opened, setOpened] = React.useState<OpenedPullRequest>()
@@ -21,10 +22,14 @@ export function SessionGit({ session, busy }: { session: Session; busy: boolean 
     const controller = new AbortController()
     void api.sessionGit(id, controller.signal).then(result => {
       if (controller.signal.aborted) return
-      setRepositories(result.repositories)
-      setOpened(current => current && result.repositories.some(repo => matchesPullRequest(repo, current)) ? current : undefined)
+      setGitStatus(result)
+      setOpened(current => {
+        if (!current) return
+        const repo = result.repositories.find(repo => repo.path === current.path)
+        return (repo ? matchesPullRequest(repo, current) : result.truncated) ? current : undefined
+      })
     }).catch(() => {
-      if (!controller.signal.aborted) setRepositories([])
+      if (!controller.signal.aborted) setGitStatus(null)
     })
     return () => controller.abort()
   }, [id, sandboxId, writerEpoch, ready, refresh])
@@ -32,36 +37,44 @@ export function SessionGit({ session, busy }: { session: Session; busy: boolean 
   const repo = repositories.find(item => item.path === path) ?? repositories[0]
   const matchingPR = opened && repo && matchesPullRequest(repo, opened) ? opened : undefined
   const action = repo && pullRequestAction(repo, matchingPR)
-  const canOpen = ready && !busy && Boolean(repo?.branch && repo.lastCommit)
+  const canOpen = ready && !busy && !failed && Boolean(repo?.branch && repo.lastCommit)
   const ahead = repo?.ahead == null ? "" : ` · ↑${repo.ahead}`
   const branch = repo?.branch ?? "Detached HEAD"
   const worktree = repo && `${repo.dirty ? "Dirty" : "Clean"} · ${repo.lastCommit?.id.slice(0, 7) ?? "No commits"}${ahead}`
   const summary = repo && `${repo.repository} · ${branch} · ${worktree}`
-  const fullSummary = [summary, repo?.upstream && `${repo.ahead} commits ahead of ${repo.upstream}`, repo?.lastCommit?.subject].filter(Boolean).join("\n")
+  const fullSummary = [summary, repo && upstreamSummary(repo), repo?.lastCommit?.subject,
+    failed ? "Git status could not be refreshed" : truncated && "Git status is incomplete"].filter(Boolean).join("\n")
+  const refreshStatus = () => setRefresh(value => value + 1)
 
   return <>
+    {!repo && ready && (failed || truncated) && <Button variant="ghost" size="sm" onClick={refreshStatus}
+      title={failed ? "Git status could not be loaded" : "Git status is incomplete"}>
+      <GitBranch size={15} />Retry Git status
+    </Button>}
     {repo && sandboxId && (
       <>
         {repositories.length > 1 && <SearchSelect compact label="Repository" value={repo.path}
           options={repositories.map(item => ({ value: item.path, label: `${item.repository} (${item.path})` }))}
           onChange={setPath} />}
         <Button variant="ghost" size="sm" title={`${fullSummary}\nClick to refresh Git status`}
-          disabled={!ready} onClick={() => setRefresh(value => value + 1)}>
+          disabled={!ready} onClick={refreshStatus}>
           <GitBranch size={15} /><span className="max-w-32 truncate">{repo.repository}</span>
           <span aria-hidden>·</span><span className="max-w-32 truncate">{branch}</span>
           <span aria-hidden>·</span><span>{worktree}</span>
+          {(failed || truncated) && <span>· {failed ? "Stale" : "Partial"}</span>}
         </Button>
         {matchingPR && <Button asChild variant="ghost" size="sm">
           <a href={matchingPR.url} target="_blank" rel="noreferrer"><ExternalLink size={15} />View PR</a>
         </Button>}
         {action && <Button variant="ghost" size="sm" disabled={!canOpen}
-          title={!canOpen && ready && !busy ? "Check out a branch with at least one commit" : undefined}
+          title={!canOpen && ready && !busy ? failed ? "Refresh Git status before opening a pull request"
+            : "Check out a branch with at least one commit" : undefined}
           onClick={() => setDraft(repo)}>
           <GitPullRequest size={15} />{action}
         </Button>}
       </>
     )}
-    {draft && <DraftPullRequest id={id} repo={draft} disabled={!ready || busy}
+    {draft && <DraftPullRequest id={id} repo={draft} disabled={!ready || busy || failed}
       updating={pullRequestAction(draft, opened) === "Update PR"}
       onClose={() => setDraft(null)}
       onOpened={url => {

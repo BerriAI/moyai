@@ -1,4 +1,15 @@
-import type { SessionGitRepository } from "@moyai/shared"
+import type { SessionGitRepository, SessionGitStatus } from "@moyai/shared"
+
+export type GitStatusView = SessionGitStatus & { failed: boolean }
+
+export function updateGitStatus(previous: GitStatusView, result: SessionGitStatus | null): GitStatusView {
+  return result ? { ...result, failed: false } : { ...previous, failed: true }
+}
+
+export function upstreamSummary(repo: SessionGitRepository) {
+  if (!repo.upstream) return
+  return repo.ahead === null ? `Upstream gone: ${repo.upstream}` : `${repo.ahead} commits ahead of ${repo.upstream}`
+}
 
 export type OpenedPullRequest = Pick<SessionGitRepository, "path" | "repository" | "branch"> & {
   commit: string

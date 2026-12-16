@@ -15,7 +15,7 @@ import type {
   Run,
   Session,
   OpenSessionPullRequest,
-  SessionGitRepository,
+  SessionGitStatus,
   SessionEvent,
   SlackProfileLinkPreview,
   SlackStatus,
@@ -133,7 +133,7 @@ export const api = {
       `/api/sessions/${encodeURIComponent(id)}${metadataOnly ? "?metadataOnly=true" : ""}`,
     ),
   sessionGit: (id: string, signal?: AbortSignal) =>
-    req<{ repositories: SessionGitRepository[] }>(`/api/sessions/${id}/git`, { signal }),
+    req<SessionGitStatus>(`/api/sessions/${id}/git`, { signal }),
   openPullRequest: (id: string, input: OpenSessionPullRequest) =>
     req<{ url: string }>(`/api/sessions/${id}/pull-requests`, { method: "POST", body: JSON.stringify(input) }),
   createSession: (body: {

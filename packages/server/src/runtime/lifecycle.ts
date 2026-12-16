@@ -12,7 +12,8 @@ import {
   type Run,
   type Session,
   type OpenSessionPullRequest,
-  SessionGitRepository,
+  SESSION_GIT_TIMEOUTS,
+  SessionGitStatus,
   type SessionEvent,
   type SessionEventKind,
   Mentions,
@@ -746,12 +747,12 @@ export class SessionOrchestrator {
         ...init,
         headers: injectTraceHeaders({ ...headers, ...(init?.body ? { "content-type": "application/json" } : {}) }),
         redirect: "error",
-        signal: AbortSignal.timeout(init?.body ? 60_000 : 10_000),
+        signal: AbortSignal.timeout(init?.body ? SESSION_GIT_TIMEOUTS.pushRequestMs : SESSION_GIT_TIMEOUTS.statusRequestMs),
       })
     } catch {
       throw new GitHubAccessError("Could not reach the session workspace. Try again shortly.")
     }
-    const body = await response.json().catch(() => null) as { error?: unknown; repositories?: unknown } | null
+    const body = await response.json().catch(() => null) as { error?: unknown } | null
     if (response.ok) return body
     throw new GitHubAccessError(
       typeof body?.error === "string" ? body.error : "Could not read the session workspace.",
@@ -759,19 +760,20 @@ export class SessionOrchestrator {
     )
   }
 
-  async gitStatus(session: Session) {
+  async gitStatus(session: Session, path?: string): Promise<SessionGitStatus> {
     if (!session.sandboxId || !session.sandboxEndpoint || !["idle", "failed"].includes(session.status)) {
-      return { repositories: [] }
+      return { repositories: [], truncated: false }
     }
     const query = new URLSearchParams({ sessionId: session.id, writerEpoch: String(session.writerEpoch) })
+    if (path !== undefined) query.set("path", path)
     const body = await this.gitRequest(session, `/git?${query}`)
-    const parsed = SessionGitRepository.array().safeParse(body?.repositories)
+    const parsed = SessionGitStatus.safeParse(body)
     if (!parsed.success) throw new GitHubAccessError("The session workspace returned invalid Git status.")
-    return { repositories: parsed.data }
+    return parsed.data
   }
 
   async openPullRequest(session: Session, input: OpenSessionPullRequest) {
-    const { repositories } = await this.gitStatus(session)
+    const { repositories } = await this.gitStatus(session, input.path)
     const repo = repositories.find(item => item.path === input.path)
     if (!repo || repo.repository !== input.repository || repo.branch !== input.branch || repo.lastCommit?.id !== input.commit) {
       throw new GitHubAccessError("The checkout changed or is not active. Refresh its Git status and try again.", 409)

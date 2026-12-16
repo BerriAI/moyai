@@ -4,6 +4,7 @@ import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { it } from "node:test"
+import { SESSION_GIT_TIMEOUTS } from "@moyai/shared"
 import { parseGitStatus, pushWorkspaceBranch, withIsolatedGitObjects, workspaceRepositories } from "./session-git.js"
 
 it("reads porcelain branch and worktree status, including detached HEAD", () => {
@@ -55,14 +56,30 @@ it("reads an actual checkout and rejects a stale push before contacting GitHub",
   git("switch", "-c", "feature/docs", "--track", "origin/main")
   git("-c", "user.name=Moyai Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "Improve docs", "-m", "Describe the workflow.")
   await writeFile(join(cwd, "notes.txt"), "Not committed\n")
-  assert.deepEqual(await workspaceRepositories(root), [{
+  const expected = {
     path, repository: "example/project", branch: "feature/docs", upstream: "origin/main", ahead: 1, dirty: true,
     lastCommit: { id: git("rev-parse", "HEAD"), subject: "Improve docs", body: "Describe the workflow." },
-  }])
+  }
+  assert.deepEqual(await workspaceRepositories(root), { repositories: [expected], truncated: false })
   await assert.rejects(pushWorkspaceBranch(root, {
     sessionId: "session", writerEpoch: 1, path, repository: "example/project", branch: "feature/docs",
     commit: git("rev-parse", "HEAD~"), token: "unused",
   }), /The checkout changed/)
+  const checkout = { sessionId: "session", writerEpoch: 1, repository: expected.repository, branch: expected.branch,
+    commit: expected.lastCommit.id, token: "unused" }
+  for (const invalidPath of ["../project", "/repositories/example/project", "repositories/link/project"]) {
+    assert.deepEqual(await workspaceRepositories(root, invalidPath), { repositories: [], truncated: false })
+    await assert.rejects(pushWorkspaceBranch(root, { ...checkout, path: invalidPath }), /The checkout changed/)
+  }
+  await mkdir(join(root, "repositories/aaa"), { recursive: true })
+  await Promise.all(Array.from({ length: 160 }, (_, i) => mkdir(join(root, "repositories/aaa", String(i)))))
+  assert.deepEqual(await workspaceRepositories(root), { repositories: [], truncated: true })
+  assert.deepEqual(await workspaceRepositories(root, path), { repositories: [expected], truncated: false })
   git("remote", "set-url", "origin", "https://example.com/example/project.git")
-  assert.deepEqual(await workspaceRepositories(root), [])
+  assert.deepEqual(await workspaceRepositories(root, path), { repositories: [], truncated: false })
+})
+
+it("allows both checkout inspection and isolated Git setup before the runner push deadline", () => {
+  const { scanMs, commandMs, pushMs, pushRequestMs } = SESSION_GIT_TIMEOUTS
+  assert.ok(pushRequestMs > scanMs + 2 * commandMs + pushMs)
 })

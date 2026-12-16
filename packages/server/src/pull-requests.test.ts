@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { generateKeyPairSync, randomBytes } from "node:crypto"
 import { it } from "node:test"
 import { loadConfig } from "./config.js"
+import { MemoryStore } from "./db/store.js"
 import { GitHubAccess } from "./github.js"
 
 const origin = "https://moyai.example.com"
@@ -49,16 +50,36 @@ it("returns the existing PR on a retry without opening another", async () => {
   assert.deepEqual(result, { url: "https://github.com/Example/project/pull/19" })
 })
 
-async function setup(status = 200, validation = "") {
+it("accepts the active environment App installation even with an older stored App", async () => {
+  const { github, scoped } = await setup(200, "", { storedApp: true })
+  assert.equal((await github.connections.settings())?.app.id, 23)
+  await github.openSessionPullRequest(user.id, input, async value => { assert.equal(value, scoped) })
+  const wrongApp = await setup(200, "", { storedApp: true, installationAppId: 23 })
+  await assert.rejects(wrongApp.github.openSessionPullRequest(user.id, input, async () => assert.fail()), /GitHub App is installed/)
+})
+
+async function setup(status = 200, validation = "", { storedApp = false, installationAppId = installation.app_id } = {}) {
   const token = randomBytes(32).toString("base64url")
   const scoped = randomBytes(32).toString("base64url")
   const calls: string[] = []
-  const github = new GitHubAccess(loadConfig({
+  const store = new MemoryStore()
+  const config = {
     MOYAI_AUTH_MODE: "accounts", MOYAI_PUBLIC_URL: origin,
     MOYAI_SESSION_SECRET: randomBytes(32).toString("base64url"),
+    GITHUB_ORGANIZATION: "Example",
+  }
+  const pem = privateKey.export({ type: "pkcs8", format: "pem" }).toString()
+  if (storedApp) {
+    const legacy = new GitHubAccess(loadConfig(config), fetch, undefined, store)
+    await legacy.connections.saveApp({ ...user, role: "admin" }, async () => ({
+      app: { id: 23, slug: "previous-app", client_id: "previous-client", client_secret: randomBytes(32).toString("base64url"), pem },
+      installations: [{ id: 16, organization: "Example" }],
+    }))
+  }
+  const github = new GitHubAccess(loadConfig({
+    ...config,
     GITHUB_USER_APP_CLIENT_ID: "client-id", GITHUB_USER_APP_CLIENT_SECRET: randomBytes(32).toString("base64url"),
-    GITHUB_APP_ID: "42", GITHUB_APP_SLUG: "moyai-test", GITHUB_ORGANIZATION: "Example",
-    GITHUB_APP_PRIVATE_KEY: privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
+    GITHUB_APP_ID: "42", GITHUB_APP_SLUG: "moyai-test", GITHUB_APP_PRIVATE_KEY: pem,
   }), async (resource, init) => {
     switch (new URL(String(resource)).pathname) {
       case "/login/oauth/access_token": return Response.json({ access_token: token })
@@ -72,7 +93,7 @@ async function setup(status = 200, validation = "") {
         }) : Response.json({}, { status })
       case "/repos/Example/project/installation":
         calls.push("installation")
-        return Response.json(installation)
+        return Response.json({ ...installation, app_id: installationAppId })
       case "/app/installations/17/access_tokens":
         calls.push("grant")
         assert.deepEqual(JSON.parse(String(init?.body)), { repository_ids: [7], permissions: { contents: "write" } })
@@ -96,7 +117,7 @@ async function setup(status = 200, validation = "") {
         return status === 422 ? Response.json({ errors: [{ message: validation }] }, { status }) : Response.json({ number: 19 }, { status: 201 })
       default: throw new Error("Unexpected GitHub path")
     }
-  })
+  }, undefined, store)
   const url = new URL(await github.connections.authorizeUrl(user, origin))
   await github.completeOAuth("link-code", url.searchParams.get("state")!, user, origin)
   return { github, scoped, calls }
