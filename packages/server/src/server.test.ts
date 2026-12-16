@@ -14,6 +14,7 @@ import pg from "pg"
 import { createRunnerApp } from "@moyai/runner"
 import type { RunnerTurnRequest } from "@moyai/shared"
 import { Sandbox, SandboxApiException } from "@alibaba-group/opensandbox"
+import { NativeConnection, Worker } from "@temporalio/worker"
 import { loadConfig } from "./config.js"
 import { MemoryStore, PostgresStore } from "./db/store.js"
 import { GitHubAccess } from "./github.js"
@@ -33,6 +34,93 @@ import {
 } from "./runtime/checkpoint-policy.js"
 import type { CheckpointStorage } from "./runtime/storage.js"
 import { runnerBindKeys } from "./runtime/runner-bind.fixture.js"
+
+it("serves readiness without connecting the Temporal worker until the reserve is ready", async t => {
+  const config = loadConfig({
+    MOYAI_CHECKPOINT_STORAGE: "local",
+    MOYAI_AUTH_MODE: "dev",
+    OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+    MOYAI_OPENSANDBOX_READY_RESERVE: "17",
+  })
+  const store = new PostgresStore("postgresql://localhost/postgres")
+  t.mock.method(store, "init", async () => {})
+  const connect = t.mock.method(NativeConnection, "connect", async () => assert.fail("worker started before the reserve"))
+  const sandboxes: SandboxProvider = {
+    connect: async () => assert.fail("unexpected sandbox connection"),
+    allocate: async () => assert.fail("unexpected allocation"),
+    checkActivity: async () => assert.fail("unexpected activity probe"),
+    release: async () => assert.fail("unexpected release"),
+    status: () => assert.fail("unexpected pool status"),
+    close: async () => {},
+    ready: async () => false,
+  }
+  const server = await createServer({ config, store, sandboxes })
+  try {
+    const response = await server.app.inject({ url: "/readyz" })
+    assert.equal(response.statusCode, 503)
+    assert.deepEqual(response.json(), { ready: false })
+  } finally {
+    await server.close()
+  }
+  assert.equal(connect.mock.callCount(), 0)
+})
+
+it("does not report readiness until the Temporal worker starts after the reserve is ready", { timeout: 5000 }, async t => {
+  const config = loadConfig({
+    MOYAI_CHECKPOINT_STORAGE: "local",
+    MOYAI_AUTH_MODE: "dev",
+    OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+    MOYAI_OPENSANDBOX_READY_RESERVE: "17",
+  })
+  const store = new PostgresStore("postgresql://localhost/postgres")
+  t.mock.method(store, "init", async () => {})
+  t.mock.method(store, "pendingCommands", async () => [])
+  t.mock.method(store, "turnRecoveryCandidates", async () => [])
+  t.mock.method(store, "leaseDeliveredTurns", async () => [])
+  t.mock.method(store, "pendingSchedules", async () => [])
+  t.mock.method(NativeConnection, "connect", async () => ({ close: async () => {} }) as NativeConnection)
+  let workerCreating!: () => void
+  const creating = new Promise<void>(resolve => { workerCreating = resolve })
+  let workerCreated!: () => void
+  const finishCreating = new Promise<void>(resolve => { workerCreated = resolve })
+  t.mock.method(Worker, "create", async () => {
+    workerCreating()
+    await finishCreating
+    return { run: async () => {}, getState: () => "STOPPED" } as Worker
+  })
+  let ready = false
+  const sandboxes: SandboxProvider = {
+    connect: async () => assert.fail("unexpected sandbox connection"),
+    allocate: async () => assert.fail("unexpected allocation"),
+    checkActivity: async () => assert.fail("unexpected activity probe"),
+    release: async () => assert.fail("unexpected release"),
+    status: () => assert.fail("unexpected pool status"),
+    close: async () => {},
+    ready: async () => ready,
+  }
+  const server = await createServer({ config, store, sandboxes })
+  try {
+    assert.equal((await server.app.inject("/readyz")).statusCode, 503)
+    ready = true
+    const timeout = new AbortController()
+    try {
+      await Promise.race([
+        creating,
+        delay(2000, undefined, { signal: timeout.signal }).then(() => assert.fail("worker did not start")),
+      ])
+    } finally {
+      timeout.abort()
+    }
+    assert.equal((await server.app.inject("/readyz")).statusCode, 503)
+    workerCreated()
+    const response = await server.app.inject("/readyz")
+    assert.equal(response.statusCode, 200)
+    assert.deepEqual(response.json(), { ready: true })
+  } finally {
+    workerCreated()
+    await server.close()
+  }
+})
 
 describe("built web delivery", () => {
   async function fixture(t: TestContext) {

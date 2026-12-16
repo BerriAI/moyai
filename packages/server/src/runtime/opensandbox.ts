@@ -297,8 +297,8 @@ export class OpenSandboxProvider implements SandboxProvider {
 
   private backoffRefill(error: unknown) {
     this.lastRefillError = refillError(error)
-    if (this.closed || Date.now() < this.retryAt) return
     this.failureGeneration++
+    if (this.closed || Date.now() < this.retryAt) return
     this.retryAt = Date.now() + Math.min(60_000, 1000 * 2 ** Math.min(6, this.failures++))
     console.warn(`OpenSandbox warm pool refill failed (${this.lastRefillError}); retrying with backoff.`)
   }
@@ -308,6 +308,7 @@ export class OpenSandboxProvider implements SandboxProvider {
   }
 
   private async fill(blueprint: Blueprint) {
+    const fillGeneration = this.failureGeneration
     const compatibility = await this.compatibility!
     const slots = await this.warmSlots()
     const reserve = this.config.openSandboxReadyReserve
@@ -344,6 +345,11 @@ export class OpenSandboxProvider implements SandboxProvider {
         this.requestRefill()
       })
       this.preparing.set(reserved.owner, preparation)
+    }
+    if (this.lastRefillError && !this.preparing.size && await this.slots.count(target, compatibility) >= target &&
+      fillGeneration === this.failureGeneration) {
+      this.failures = 0
+      this.lastRefillError = undefined
     }
   }
 
@@ -509,8 +515,8 @@ export class OpenSandboxProvider implements SandboxProvider {
     try {
       for (let attempt = 0; !(await this.probeRunner(runner, budget)); attempt++) await backoff(attempt, budget)
     } catch (error) {
-      if (!timeout.aborted) throw error
-      throw new Error(`Sandbox runner did not become healthy within ${seconds}s`)
+      if (!budget.aborted || budget.reason?.name !== "TimeoutError") throw error
+      throw new DOMException(`Sandbox runner did not become healthy within ${seconds}s`, "TimeoutError")
     }
   }
 
