@@ -481,7 +481,7 @@ function configureCodexProvider(
 }
 
 export function turnMcpServers(
-  req: Pick<AcpTurn, "gatewayMcpToken" | "gatewayBaseUrl" | "delegation" | "hindsight" | "computer" | "skillServer" | "additionalServers">,
+  req: Pick<AcpTurn, "gatewayMcpToken" | "gatewayBaseUrl" | "delegation" | "sessionLookup" | "hindsight" | "computer" | "skillServer" | "additionalServers">,
   capabilities?: AgentCapabilities,
   traceHeaders: Record<string, string> = injectRunnerTraceHeaders(),
 ): McpServer[] {
@@ -508,6 +508,16 @@ export function turnMcpServers(
     mcpServers.push({
       name: "moyai", type: "http", url: parsed.href,
       headers: [{ name: "Authorization", value: `Bearer ${req.delegation.token}` }, ...extraTraceHeaders],
+    })
+  }
+  if (req.sessionLookup) {
+    const parsed = assertHttpUrl(req.sessionLookup.url, { allowlist: false })
+    if (!/^\/api\/internal\/session-lookup\/[^/]+$/.test(parsed.pathname) || parsed.search || parsed.hash) {
+      throw new Error("Invalid session lookup MCP path")
+    }
+    mcpServers.push({
+      name: "sessions", type: "http", url: parsed.href,
+      headers: [{ name: "Authorization", value: `Bearer ${req.sessionLookup.token}` }, ...extraTraceHeaders],
     })
   }
   if (req.hindsight) {

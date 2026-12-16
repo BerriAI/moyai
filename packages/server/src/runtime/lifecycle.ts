@@ -44,7 +44,7 @@ import { SecretBox, WorkspaceAccessRevoked, workspaceDirection, workspaceInputs 
 import { workspaceReply } from "../workspace/reply.js"
 import { PullRequestReviewLoop } from "./pr-review-loop.js"
 import { admitTask, chatSettings, reportTask, taskError, taskKey, type TaskRequest } from "./tasks.js"
-import { delegationAccess } from "./delegation-access.js"
+import { delegationAccess, sessionLookupAccess } from "./delegation-access.js"
 import { steer, type Direction } from "./steering.js"
 import { taskFollowupPrefix } from "./tasks.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
@@ -1416,6 +1416,9 @@ export class SessionOrchestrator {
     const delegation = session.isBotChat && bot?.maxChildSessions && !run.operationKey.startsWith(taskFollowupPrefix)
       ? delegationAccess(this.config, run.id) : undefined
     if (delegation) secrets.push(delegation.token)
+    // Interactive turns can look up the owner's other sessions: the same scope the owner already sees.
+    const sessionLookup = allowTools ? sessionLookupAccess(this.config, run.id) : undefined
+    if (sessionLookup) secrets.push(sessionLookup.token)
     const hindsight = botId ? this.config.hindsightMcp?.[session.userId]?.[botId] : undefined
     if (hindsight) secrets.push(hindsight.token)
     const testServices = this.testServiceEnv(blueprint.id, bot, session.userId)
@@ -1425,7 +1428,7 @@ export class SessionOrchestrator {
     const body = JSON.stringify({
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
       workspacePreparation,
-      delegation, hindsight,
+      delegation, sessionLookup, hindsight,
       computerKey: allowTools && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
       workspaceInstructions,
       prompt: [repositories.promptPrefix, bot?.systemPrompt, connectorHint, handoff.prompt].filter(Boolean).join("\n\n"),

@@ -105,6 +105,18 @@ const DUPLICATE_EMAIL = "A password account with this email already exists."
 
 type ApprovalDecision = Pick<Approval, "status" | "decidedBy" | "decidedAt">
 
+export interface SessionTextMatch {
+  session: Session
+  /** The most recent matching conversation message, or null when only the title matched. */
+  match: string | null
+}
+
+const sessionSearchKinds = ["user_message", "assistant_message"] as const satisfies readonly SessionEventKind[]
+
+function likePattern(query: string): string {
+  return "%" + query.replace(/[\\%_]/g, c => "\\" + c) + "%"
+}
+
 // Compare the decision and sandbox binding again under the lock. A delayed
 // response must never reopen a finished run or affect a replacement sandbox.
 function canChangeApproval(
@@ -137,6 +149,8 @@ export interface Store {
   createSession(session: Session): Promise<Session>
   getSession(id: string, lock?: "update"): Promise<Session | null>
   listSessions(userId?: string): Promise<Session[]>
+  /** Sessions `userId` owns whose title or conversation text contains `query` (case-insensitive), most recently active first. */
+  searchSessions(userId: string, query: string, limit: number): Promise<SessionTextMatch[]>
   updateSession(id: string, patch: Partial<Session>, requireCheckpointArchive?: boolean): Promise<Session | null>
   deleteSession(id: string): Promise<boolean>
   incrementWriterEpoch(id: string): Promise<number>
@@ -961,6 +975,23 @@ export class PostgresStore implements Store {
           .orderBy(desc(sessionsTable.updatedAt))
       : await this.db.select().from(sessionsTable).orderBy(desc(sessionsTable.updatedAt))
     return rows.map(mapSession)
+  }
+
+  async searchSessions(userId: string, query: string, limit: number): Promise<SessionTextMatch[]> {
+    const pattern = likePattern(query)
+    const match = sql<string | null>`(
+      SELECT payload->>'text' FROM session_events
+      WHERE session_id = ${sessionsTable.id}
+        AND kind IN ('user_message', 'assistant_message')
+        AND payload->>'text' ILIKE ${pattern}
+      ORDER BY seq DESC LIMIT 1)`
+    const rows = await this.db
+      .select({ ...getTableColumns(sessionsTable), match })
+      .from(sessionsTable)
+      .where(and(eq(sessionsTable.userId, userId), sql`(${sessionsTable.title} ILIKE ${pattern} OR ${match} IS NOT NULL)`))
+      .orderBy(desc(sessionsTable.updatedAt))
+      .limit(limit)
+    return rows.map(({ match, ...row }) => ({ session: mapSession(row), match }))
   }
 
   async updateSession(id: string, patch: Partial<Session>, requireCheckpointArchive = false): Promise<Session | null> {
@@ -1841,6 +1872,19 @@ export class MemoryStore implements Store {
     return [...this.sessions.values()]
       .filter((s) => !userId || s.userId === userId)
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+  }
+  async searchSessions(userId: string, query: string, limit: number): Promise<SessionTextMatch[]> {
+    const needle = query.toLowerCase()
+    const results: SessionTextMatch[] = []
+    for (const session of await this.listSessions(userId)) {
+      if (results.length >= limit) break
+      const match = (this.events.get(session.id) ?? []).findLast(e =>
+        (sessionSearchKinds as readonly string[]).includes(e.kind) &&
+        typeof e.payload.text === "string" && e.payload.text.toLowerCase().includes(needle))
+      if (match) results.push({ session: { ...session }, match: String(match.payload.text) })
+      else if (session.title.toLowerCase().includes(needle)) results.push({ session: { ...session }, match: null })
+    }
+    return results
   }
   async updateSession(id: string, patch: Partial<Session>): Promise<Session | null> {
     const existing = this.sessions.get(id)
