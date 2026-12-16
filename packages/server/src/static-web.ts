@@ -41,7 +41,9 @@ export async function registerStaticWeb(app: FastifyInstance, dir: string) {
     async onSend(_req, reply, payload) {
       if (reply.statusCode >= 400) {
         reply.removeHeader("content-encoding")
-        reply.removeHeader("cache-control")
+        // A 404 for a chunk of an in-flight deploy is transient; without an
+        // explicit no-store, CDNs apply a default edge TTL to the error.
+        reply.header("cache-control", "no-store")
       }
       return payload
     },
@@ -66,5 +68,6 @@ export async function registerStaticWeb(app: FastifyInstance, dir: string) {
     }
     return reply.sendFile(file + encoding.suffix, { contentType: !encoding.suffix })
   })
-  app.setNotFoundHandler((_req, reply) => reply.code(404).send({ error: "Not found" }))
+  app.setNotFoundHandler((_req, reply) =>
+    reply.code(404).header("cache-control", "no-store").send({ error: "Not found" }))
 }
