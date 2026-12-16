@@ -498,4 +498,132 @@ describe("SessionOrchestrator.watchEvents push catch-up", () => {
     await notified
     assert.deepEqual((await reader.listEvents(session.id)).map(event => event.kind), ["error"])
   })
+
+  it("streams user session list updates on create, update, and delete with user isolation", async () => {
+    const store = new MemoryStore()
+    const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "false" })
+    const orchestrator = new SessionOrchestrator(config, store, {} as never, {} as never, {} as never)
+
+    const aliceSnapshots: Array<Array<{ id: string; title: string; status: string; sandboxEndpoint: string | null }>> = []
+    const bobSnapshots: Array<Array<{ id: string }>> = []
+    const unsubAlice = orchestrator.watchSessions(
+      "alice",
+      sessions => aliceSnapshots.push(sessions.map(s => ({ id: s.id, title: s.title, status: s.status, sandboxEndpoint: s.sandboxEndpoint }))),
+      err => { throw err },
+    )
+    const unsubBob = orchestrator.watchSessions(
+      "bob",
+      sessions => bobSnapshots.push(sessions.map(s => ({ id: s.id }))),
+      err => { throw err },
+    )
+    try {
+      for (let i = 0; i < 50 && (aliceSnapshots.length < 1 || bobSnapshots.length < 1); i++) await delay(5)
+      assert.deepEqual(aliceSnapshots[0], [])
+      assert.deepEqual(bobSnapshots[0], [])
+
+      const created = await orchestrator.createSession({ userId: "alice", title: "Slack · deploy" })
+      for (let i = 0; i < 50 && aliceSnapshots.length < 2; i++) await delay(5)
+      assert.equal(aliceSnapshots.length, 2)
+      assert.equal(aliceSnapshots[1][0].id, created.id)
+      assert.equal(aliceSnapshots[1][0].title, "Slack · deploy")
+      assert.equal(aliceSnapshots[1][0].sandboxEndpoint, null)
+      assert.equal(bobSnapshots.length, 1)
+
+      await store.updateSession(created.id, { status: "running", sandboxEndpoint: "http://internal.invalid" })
+      for (let i = 0; i < 50 && aliceSnapshots.length < 3; i++) await delay(5)
+      assert.equal(aliceSnapshots[2][0].status, "running")
+      assert.equal(aliceSnapshots[2][0].sandboxEndpoint, null)
+      assert.equal(bobSnapshots.length, 1)
+
+      await store.deleteSession(created.id)
+      for (let i = 0; i < 50 && aliceSnapshots.length < 4; i++) await delay(5)
+      assert.deepEqual(aliceSnapshots[3], [])
+    } finally {
+      unsubAlice()
+      unsubBob()
+    }
+  })
+
+  it("streams session list changes across Postgres replicas via LISTEN/NOTIFY", { skip: !process.env.MOYAI_TEST_DATABASE_URL, timeout: 3000 }, async t => {
+    const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL!
+    const writer = new PostgresStore(databaseUrl)
+    const reader = new PostgresStore(databaseUrl)
+    let createdId: string | null = null
+    t.after(async () => {
+      try {
+        if (createdId) await writer.deleteSession(createdId)
+      } finally {
+        await Promise.all([writer.close(), reader.close()])
+      }
+    })
+    await writer.init()
+    const config = loadConfig({ DATABASE_URL: databaseUrl, MOYAI_TEMPORAL_ENABLED: "false" })
+    const writerOrch = new SessionOrchestrator(config, writer, {} as never, {} as never, {} as never)
+    const readerOrch = new SessionOrchestrator(config, reader, {} as never, {} as never, {} as never)
+
+    const userId = `pg-list-${Date.now()}`
+    const snapshots: Array<string[]> = []
+    let resolveCreated!: () => void
+    let resolveRunning!: () => void
+    let resolveFailed!: () => void
+    const createdSeen = new Promise<void>(resolve => { resolveCreated = resolve })
+    const runningSeen = new Promise<void>(resolve => { resolveRunning = resolve })
+    const failedSeen = new Promise<void>(resolve => { resolveFailed = resolve })
+    const unsub = readerOrch.watchSessions(
+      userId,
+      sessions => {
+        snapshots.push(sessions.map(s => s.id))
+        if (sessions.length === 1) resolveCreated()
+        if (sessions[0]?.status === "running") resolveRunning()
+        if (sessions[0]?.status === "failed") resolveFailed()
+      },
+      err => { throw err },
+    )
+    t.after(unsub)
+
+    for (let i = 0; i < 50 && !reader.isEventPushConnected(); i++) await delay(10)
+    assert.equal(reader.isEventPushConnected(), true)
+
+    const t0 = performance.now()
+    const created = await writerOrch.createSession({ userId, title: "Slack · cross-replica" })
+    createdId = created.id
+    await createdSeen
+    const elapsedMs = performance.now() - t0
+    assert.equal(snapshots.at(-1)?.[0], created.id)
+    assert.ok(elapsedMs < 250, `expected LISTEN/NOTIFY session list push under 250ms, got ${elapsedMs.toFixed(2)}ms`)
+
+    const now = new Date().toISOString()
+    await writer.createRun({
+      id: `${created.id}-run`, sessionId: created.id, operationKey: created.id, status: "failed", prompt: "",
+      harnessId: created.harnessId, modelId: created.modelId, sandboxId: null, writerEpoch: 0,
+      traceId: null, error: null, startedAt: now, finishedAt: now,
+    })
+    await writer.updateSession(created.id, { status: "running" })
+    await runningSeen
+    await writer.reconcileSessionStatusFromNewestRun(created.id)
+    await failedSeen
+  })
+
+  it("retries Postgres listener reconnect when only session list subscribers are active", async () => {
+    let connectAttempts = 0
+    const fakePool = {
+      options: { max: 4 },
+      connect: async () => {
+        connectAttempts += 1
+        throw new Error("transient connect error")
+      },
+      query: async () => ({ rows: [], rowCount: 0 }),
+      end: async () => {},
+    } as unknown as pg.Pool
+
+    const store = new PostgresStore(fakePool)
+    const unsub = store.subscribeSessions("alice", () => {})
+    try {
+      for (let i = 0; i < 60 && connectAttempts < 2; i++) await delay(20)
+      assert.ok(connectAttempts >= 2, `expected listener reconnect retry for session list subscriber, got ${connectAttempts} attempts`)
+    } finally {
+      unsub()
+      await store.close()
+    }
+  })
 })
