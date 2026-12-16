@@ -243,3 +243,18 @@ test("image blocks preserve input order and keep binary data out of the text pro
   for (const { data } of inputImages) assert.ok(!prompt.includes(data))
   assert.equal((await readdir(root)).length, 3)
 })
+
+test("only successfully staged images count against one prompt's inline allowance", async t => {
+  const root = await mkdtemp(join(tmpdir(), "moyai-preview-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const image = Buffer.alloc(4 * 1024 * 1024, 7)
+  const prepare = prepareInputs(root, new AbortController().signal, async (_messageId, id) =>
+    new Response(id === "partial" ? image.subarray(0, 1) : image, {
+      headers: { "content-length": String(image.length), "content-type": "image/png" },
+    }))
+  const result = await prepare("compare", { messageId: "msg", files: [{ id: "partial" }, { id: "complete" }] })
+  const followUp = await prepare("and this", { messageId: "next", files: [{ id: "another" }] })
+  assert.match(result.prompt, /File unavailable/)
+  assert.deepEqual([result.inputImages.length, followUp.inputImages.length], [1, 1])
+  assert.equal((await readdir(root)).length, 2)
+})

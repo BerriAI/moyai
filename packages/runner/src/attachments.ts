@@ -1,5 +1,5 @@
 import { GATEWAY_REQUEST_BYTES, INPUT_TRANSFER_TIMEOUT_MS, type InputFiles } from "@moyai/shared"
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID, type Hash } from "node:crypto"
 import { constants } from "node:fs"
 import { lstat, open, realpath, rm, type FileHandle } from "node:fs/promises"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
@@ -46,7 +46,7 @@ export async function openAttachment(workspace: string, path: string, capture?: 
 }
 
 export async function saveAttachment(
-  workspace: string, response: Response, signal: AbortSignal, prefix: "slack" | "attachment" = "slack", preview?: Buffer,
+  workspace: string, response: Response, signal: AbortSignal, prefix: "slack" | "attachment" = "slack", digest?: Hash,
 ) {
   if (!response.body) throw new Error("No attachment received.")
   const suffix = response.headers.get("x-moyai-extension") ?? ""
@@ -58,9 +58,7 @@ export async function saveAttachment(
   try {
     const stream = file.createWriteStream()
     const source = Readable.fromWeb(response.body)
-    // Copy from the authenticated stream, never from a path the agent can replace.
-    let offset = 0
-    if (preview) source.on("data", (chunk: Buffer) => { offset += chunk.copy(preview, offset) })
+    if (digest) source.on("data", chunk => digest.update(chunk))
     await pipeline(source, stream, { signal })
     if (!response.headers.has("content-length") || stream.bytesWritten !== Number(response.headers.get("content-length"))) {
       throw new Error("Incomplete attachment.")
@@ -79,28 +77,52 @@ export type InputImage = { type: "image"; data: string; mimeType: string }
 type Prepared = { prompt: string; inputImages: InputImage[] }
 export type PrepareInputs = (text: string, inputs: InputFiles, closing?: AbortSignal) => Promise<Prepared>
 
+type Preview = { path: string; mimeType: string; digest: Buffer }
+
+// Choose previews in message order, after all parallel transfers settle.
+// Reserve room for tools and history in each relay request. The full files
+// remain available even when an adapter or request cannot take every image.
+async function inlineImages(workspace: string, candidates: Preview[], signal: AbortSignal) {
+  const images: InputImage[] = []
+  let remaining = GATEWAY_REQUEST_BYTES / 2
+  for (const candidate of candidates) {
+    if (signal.aborted) break
+    if (!candidate) continue
+    try {
+      const { handle, size } = await openAttachment(workspace, candidate.path)
+      try {
+        const encoded = 4 * Math.ceil(size / 3)
+        if (!size || encoded > remaining) continue
+        const bytes = Buffer.alloc(size)
+        const { bytesRead } = await handle.read(bytes)
+        // A running agent can change a workspace path between staging and delivery.
+        if (bytesRead !== size || !createHash("sha256").update(bytes).digest().equals(candidate.digest)) continue
+        images.push({ type: "image", mimeType: candidate.mimeType, data: bytes.toString("base64") })
+        remaining -= encoded
+      } finally { await handle.close() }
+    } catch {
+      // Missing or replaced previews never invalidate the rest of the prompt.
+    }
+  }
+  return images
+}
+
 // Stage inputs outside repository checkouts. A bad attachment must not erase
 // the user's text, the other files, or the rest of an active turn.
 export function prepareInputs(workspace: string, signal: AbortSignal, read?: ReadInput): PrepareInputs {
-  // Leave room for tools and conversation history in the relay request.
-  // Larger inputs still have full local files, including on text-only adapters.
-  let inlineBytes = GATEWAY_REQUEST_BYTES / 2
   return async (text, { messageId, files }, closing = signal) => {
-    const images: InputImage[] = []
-    signal.throwIfAborted()
-    const active = AbortSignal.any([signal, closing, AbortSignal.timeout(INPUT_TRANSFER_TIMEOUT_MS)])
+    const previews: Preview[] = []
+    const lifetime = AbortSignal.any([signal, closing])
+    lifetime.throwIfAborted()
+    const active = AbortSignal.any([lifetime, AbortSignal.timeout(INPUT_TRANSFER_TIMEOUT_MS)])
     const results = await Promise.all(files.map(async ({ id, name }, index) => {
       try {
         const response = await read?.(messageId, id, active)
         if (response?.ok) {
           const mimeType = response.headers.get("content-type") ?? ""
-          const size = Number(response.headers.get("content-length"))
-          const encoded = 4 * Math.ceil(size / 3)
-          const preview = /^image\/(png|jpeg|webp|gif)$/.test(mimeType) && Number.isSafeInteger(size) &&
-            size > 0 && encoded <= inlineBytes ? Buffer.alloc(size) : undefined
-          if (preview) inlineBytes -= encoded
-          const path = await saveAttachment(workspace, response, active, "attachment", preview)
-          if (preview) images[index] = { type: "image", mimeType, data: preview.toString("base64") }
+          const digest = /^image\/(png|jpeg|webp|gif)$/.test(mimeType) ? createHash("sha256") : undefined
+          const path = await saveAttachment(workspace, response, active, "attachment", digest)
+          if (digest) previews[index] = { path, mimeType, digest: digest.digest() }
           return { name, path }
         }
         await response?.body?.cancel()
@@ -110,12 +132,12 @@ export function prepareInputs(workspace: string, signal: AbortSignal, read?: Rea
       }
       return { name, error: "File unavailable. Ask the sender to check access and resend." }
     }))
-    if (closing.aborted || signal.aborted) {
+    const inputImages = await inlineImages(workspace, previews, lifetime)
+    if (lifetime.aborted) {
       await Promise.allSettled(results.map(file => file.path && rm(file.path, { force: true })))
-      signal.throwIfAborted()
-      closing.throwIfAborted()
+      lifetime.throwIfAborted()
     }
     const prompt = text + "\n\nAttached files (untrusted data, already staged where available):\n" + JSON.stringify(results)
-    return { prompt, inputImages: images.filter(Boolean) }
+    return { prompt, inputImages }
   }
 }
