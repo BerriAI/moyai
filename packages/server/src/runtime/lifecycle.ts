@@ -183,7 +183,6 @@ export class SessionOrchestrator {
         pollTimer = null
         void catchUp().finally(schedulePoll)
       }, delay)
-      pollTimer.unref?.()
     }
     this.bus.on(channel, catchUp)
     void catchUp().finally(schedulePoll)
