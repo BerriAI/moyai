@@ -298,11 +298,12 @@ export interface SandboxProvider {
 export async function waitForReadyReserve(provider: SandboxProvider, signal: AbortSignal, pollMs = 1000): Promise<boolean> {
   while (!signal.aborted) {
     try {
-      if ((await provider.ready?.()) ?? true) return true
+      const ready = await abortable(provider.ready?.() ?? Promise.resolve(true), signal)
+      if (ready) return !signal.aborted
     } catch {
       // The reserve store is unreachable; stay gated and poll again.
     }
-    await delay(pollMs, undefined, { signal }).catch(() => {})
+    await delay(pollMs, undefined, { signal, ref: false }).catch(() => {})
   }
   return false
 }

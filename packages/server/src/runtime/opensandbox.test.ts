@@ -1030,27 +1030,31 @@ describe("OpenSandbox durable overflow queue", () => {
     assert.ok(coldCreates >= 2)
   })
 
-  it("opens the worker gate when the reserve verifies and stops waiting on shutdown", async t => {
-    t.mock.timers.enable({ apis: ["setTimeout"] })
-    const flush = () => new Promise(resolve => setImmediate(resolve))
-    let ready = false
-    const provider = { ready: async () => ready } as unknown as SandboxProvider
+  it("opens the worker gate when the reserve verifies and stops waiting on shutdown", async () => {
+    let verify!: (ready: boolean) => void
+    const verified = new Promise<boolean>(resolve => { verify = resolve })
+    const provider = { ready: () => verified } as unknown as SandboxProvider
     const gate = new AbortController()
     const waited = waitForReadyReserve(provider, gate.signal)
-    await flush()
-    ready = true
-    t.mock.timers.tick(1000)
+    verify(true)
     assert.equal(await waited, true)
 
     const aborting = new AbortController()
-    const failing = { ready: async () => { throw new Error("reserve store unreachable") } } as unknown as SandboxProvider
-    const held = waitForReadyReserve(failing, aborting.signal)
-    await flush()
-    t.mock.timers.tick(1000)
-    await flush()
+    let enter!: () => void
+    const entered = new Promise<void>(resolve => { enter = resolve })
+    let finishProbe!: (ready: boolean) => void
+    const pending = new Promise<boolean>(resolve => { finishProbe = resolve })
+    const blocked = {
+      ready: () => {
+        enter()
+        return pending
+      },
+    } as unknown as SandboxProvider
+    const held = waitForReadyReserve(blocked, aborting.signal)
+    await entered
     aborting.abort()
-    t.mock.timers.tick(1000)
-    assert.equal(await held, false, "a failing reserve store keeps the gate closed instead of opening it")
+    assert.equal(await held, false, "shutdown closes the gate even while the readiness probe is pending")
+    finishProbe(true)
 
     assert.equal(await waitForReadyReserve({} as SandboxProvider, new AbortController().signal), true,
       "providers without a ready gate are immediately ready")

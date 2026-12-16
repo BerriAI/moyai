@@ -25,11 +25,15 @@ const manifest = z.object({
     event_subscriptions: z.object({
       request_url: z.string().optional(), bot_events: strings,
     }).passthrough().default({}),
+    interactivity: z.object({
+      is_enabled: z.boolean().optional(), request_url: z.string().optional(),
+    }).passthrough().default({}),
   }).passthrough().default({}),
 }).passthrough()
 
 export interface SlackManifestUrls {
   eventsUrl?: string
+  interactiveUrl?: string
   redirectUrl?: string
 }
 
@@ -48,6 +52,9 @@ export function reviewSlackManifest(input: unknown, urls: SlackManifestUrls = {}
     ...slackInstallScopes.map(scope => ({ label: scope, ok: scopes.includes(scope) })),
     ...slackBotEvents.map(event => ({ label: event, ok: events.bot_events.includes(event) })),
     { label: "Events API URL", ok: urls.eventsUrl ? events.request_url === urls.eventsUrl : Boolean(events.request_url) },
+    { label: "Interactivity URL", ok: urls.interactiveUrl
+      ? settings.interactivity.is_enabled === true && settings.interactivity.request_url === urls.interactiveUrl
+      : settings.interactivity.is_enabled === true },
     { label: "OAuth redirect URL", ok: urls.redirectUrl ? redirectUrls.includes(urls.redirectUrl) : redirectUrls.length > 0 },
     { label: "HTTP Events API", ok: settings.socket_mode_enabled !== true },
   ]
@@ -57,6 +64,10 @@ export function reviewSlackManifest(input: unknown, urls: SlackManifestUrls = {}
   home.messages_tab_read_only_enabled = false
   settings.socket_mode_enabled = false
   if (urls.eventsUrl) events.request_url = urls.eventsUrl
+  if (urls.interactiveUrl) {
+    settings.interactivity.is_enabled = true
+    settings.interactivity.request_url = urls.interactiveUrl
+  }
   if (urls.redirectUrl && !redirectUrls.includes(urls.redirectUrl)) redirectUrls.push(urls.redirectUrl)
   scopes.push(...slackInstallScopes.filter(scope => !scopes.includes(scope)))
   events.bot_events.push(...slackBotEvents.filter(event => !events.bot_events.includes(event)))
@@ -72,6 +83,8 @@ export interface SlackStatus {
   signingSecretSet: boolean
   deploymentCredentials: boolean
   eventsUrl: string
+  /** Absent from servers predating the Slack picker controls. */
+  interactiveUrl?: string
   redirectUrl: string
   state: "disconnected" | "pending" | "running" | "error"
   error?: string
@@ -139,16 +152,19 @@ export function slackVisibleText(text: string, botUserId?: string) {
     .replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&")
 }
 
-export const SLACK_COMMAND_KEYWORDS = ["model", "agent", "harness", "help", "commands", "allow", "revoke"] as const
+export const SLACK_COMMAND_KEYWORDS = ["model", "agent", "harness", "profile", "profiles", "help", "commands", "allow", "revoke", "feedback"] as const
 
 export const SLACK_COMMANDS_SUMMARY =
-  "Slack thread commands require tagging @Moyai first: " +
-  "`@Moyai /model` (show current agent and model), " +
-  "`@Moyai /model <model-id>` (switch model from the next turn), " +
-  "`@Moyai /agent` (show current and available agents; alias `/harness`), " +
-  "`@Moyai /agent <agent> [model-id]` (switch coding agent into a linked session; alias `/harness`), " +
-  "`@Moyai /allow @teammate` and `@Moyai /revoke @teammate` (change who can steer), and " +
-  "`@Moyai /help` (list commands; alias `/commands`). " +
+  "Slack thread commands work as a thread reply, sent bare (`/model`) or tagged (`@Moyai /model`): " +
+  "`/model` (show current agent and model, with a dropdown plus Save button), " +
+  "`/model <model-id>` (switch model from the next turn), " +
+  "`/agent` (pick an agent from a dropdown and tap Save to switch; alias `/harness`), " +
+  "`/agent <agent> [model-id]` (switch coding agent into a linked session; alias `/harness`), " +
+  "`/profile` (saved agent × model profiles, applied with a dropdown plus Save button; alias `/profiles`), " +
+  "`/profile save <name>`, `/profile <name>`, and `/profile delete <name>` (save, apply, or delete a profile), " +
+  "`/allow @teammate` and `/revoke @teammate` (change who can steer), " +
+  "`/feedback <what you expected>` (flag this session for admin review), and " +
+  "`/help` (list commands; alias `/commands`). " +
   "Only the session owner can change the model, agent, or steering access; the owner can also switch models or agents in plain English (for example, `@Moyai switch model to <model>` or `@Moyai use <agent>`), and send `link` or `unlink` in a DM to manage Slack profile linking."
 
 export function slackMessageUrl(channel: string, ts: string, threadTs?: string) {

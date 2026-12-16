@@ -1,5 +1,6 @@
 import React from "react"
 import { ArrowUp, AtSign, BookOpen, FileCode, Layers, LoaderCircle, PauseCircle, Square, WifiOff } from "lucide-react"
+import { feedbackCommand } from "@moyai/shared"
 import type { Approval, HarnessEntry, Mention, Session, SkillRef } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { ComputerButton, ComputerPanel } from "./ComputerPanel"
@@ -147,7 +148,7 @@ export function SessionView({
     setSubmissionError("")
     setRefusal(null)
     try {
-      if (background && session?.isBotChat && session.botId) {
+      if (background && session?.isBotChat && session.botId && feedbackCommand(trimmed) === undefined) {
         await delegate(session.botId, trimmed, session.id)
       } else {
         const leading = prompt.length - prompt.trimStart().length

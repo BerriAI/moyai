@@ -139,7 +139,10 @@ export class SlackSteering {
 
   async route(request: SlackRequest, workspaceId: string, sender: SenderProfile, current?: Admission["current"]): Promise<ConversationRoute | string | undefined> {
     const { installation, isMention, command, threadTs, ts, channel } = request
-    if (command?.action === "help") return await this.sessionCommands.prepare(request, sender)?.configure() ?? undefined
+    if (command?.action === "help") {
+      const usage = await this.sessionCommands.prepare(request, sender)?.configure()
+      return typeof usage === "string" ? usage : undefined
+    }
     const chatCommand = !command && this.sessionCommands.isChatCommand(request.message.text)
     const steers = command?.action === "allow" || command?.action === "revoke"
     const thread = await this.thread(request, sender)
@@ -152,6 +155,16 @@ export class SlackSteering {
     if (isOwner(thread.owner, sender)) {
       if (steers) return this.change(request, workspaceId, sender, current)
       return { owner: sender, ...this.sessionCommands.prepare(request, sender, current) }
+    }
+    if (command?.action === "feedback") {
+      // Anyone linked in the thread can report; the session itself is untouched.
+      const owner = await this.otherProfile(installation, thread.owner.senderId)
+      if (!owner || !isOwner(thread.owner, owner)) return "The owner needs to reconnect this session."
+      const session = await this.messages.conversationSession(
+        installation, owner.senderId, owner.account.userId, `${channel}:${threadTs}`,
+      )
+      if (!session) return "Start a session in this thread first."
+      return this.sessionCommands.recordFeedback(session, command.expectations, request)
     }
     if (command || chatCommand) {
       return steers ? "Only the session owner can change who can steer."

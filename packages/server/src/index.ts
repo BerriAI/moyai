@@ -4,7 +4,6 @@ import { resolve, dirname, sep } from "node:path"
 import type { IncomingMessage } from "node:http"
 import type { Duplex } from "node:stream"
 import { fileURLToPath } from "node:url"
-import { setTimeout as delay } from "node:timers/promises"
 import Fastify, { type FastifyInstance } from "fastify"
 import fastifyCookie from "@fastify/cookie"
 import fastifyCors from "@fastify/cors"
@@ -18,7 +17,7 @@ import { MemoryStore, PostgresStore, type Store } from "./db/store.js"
 import { assertCheckpointStorage, createCheckpointStorage, type CheckpointStorage } from "./runtime/storage.js"
 import { createCheckpointPool, PostgresCheckpointStore, registerPostgresCheckpointRelay } from "./runtime/checkpoint-postgres.js"
 import { checkpointSecret, verifyCheckpointSignature } from "./runtime/checkpoint-auth.js"
-import { createSandboxProvider, type SandboxProvider } from "./runtime/opensandbox.js"
+import { createSandboxProvider, waitForReadyReserve, type SandboxProvider } from "./runtime/opensandbox.js"
 import { SandboxRegistry } from "./runtime/sandbox-registry.js"
 import { SessionOrchestrator } from "./runtime/lifecycle.js"
 import { GatewayLogin, type SessionLogin } from "./gateway/login.js"
@@ -32,6 +31,7 @@ import { registerAuthRoutes } from "./routes/auth.js"
 import { registerSettingsRoutes } from "./routes/settings.js"
 import { registerComputerRoutes } from "./routes/computer.js"
 import { registerSessionRoutes } from "./routes/sessions.js"
+import { registerFeedbackRoutes } from "./routes/feedback.js"
 import { registerAuthenticatedRateLimits } from "./rate-limits.js"
 import { registerCatalogRoutes } from "./routes/catalog.js"
 import { registerSandboxRoutes } from "./routes/sandboxes.js"
@@ -122,7 +122,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     : undefined
   const sandboxes = deps.sandboxes ?? createSandboxProvider(config, countBound, warmSlots)
   const sandboxRegistry = new SandboxRegistry(store)
-  await sandboxRegistry.load()
+  await sandboxRegistry.load().catch(() => {})
   const gateway = new LiteLLMGateway(config, gatewayLogin, gatewaySettings)
   const github = deps.github ?? new GitHubAccess(config, fetch, Date.now, store)
   let tools: SlackTools | undefined
@@ -155,18 +155,21 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const isReady = async () => await sandboxes.ready?.().catch(() => false) ?? true
   const workerStartup = new AbortController()
   let stopWorker: (() => Promise<void>) | undefined
-  let pendingWorker: Promise<void> | undefined
+  const deferWorkerStart = config.temporalEnabled && store instanceof PostgresStore && Boolean(config.openSandboxReadyReserve)
   if (config.temporalEnabled && store instanceof PostgresStore) {
     const { startSessionWorker } = await import("./runtime/temporal.js")
-    const start = () => startSessionWorker(config, store, orchestrator, scheduler, sandboxes)
-    if (config.openSandboxReadyReserve) {
-      pendingWorker = (async () => {
-        while (!workerStartup.signal.aborted && !await isReady()) {
-          await delay(200, undefined, { signal: workerStartup.signal, ref: false }).catch(() => {})
-        }
-        if (!workerStartup.signal.aborted) stopWorker = await start()
+    const start = () => startSessionWorker(config, store, orchestrator, scheduler, sandboxes, workerStartup.signal)
+    if (deferWorkerStart) {
+      void (async () => {
+        if (!await waitForReadyReserve(sandboxes, workerStartup.signal, 200)) return
+        const stop = await start()
+        if (workerStartup.signal.aborted) await stop?.()
+        else stopWorker = stop
       })().catch(error => {
-        if (workerStartup.signal.aborted) return
+        if (workerStartup.signal.aborted) {
+          console.error("Temporal session worker failed to clean up after shutdown", error)
+          return
+        }
         console.error("Temporal session worker failed to start", error)
         process.exitCode = 1
         process.kill(process.pid, "SIGTERM")
@@ -178,7 +181,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
 
   const app = Fastify({ logger: false, return503OnClosing: false })
   app.get("/readyz", async (_request, reply) => {
-    const ready = await isReady() && (!pendingWorker || Boolean(stopWorker))
+    const ready = await isReady() && (!deferWorkerStart || Boolean(stopWorker))
     return reply.code(ready ? 200 : 503).send({ ready })
   })
   if (config.otelEndpoint) {
@@ -234,6 +237,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   if (accounts) registerSettingsRoutes(app, config, accounts, store, sso, gatewaySettings, gatewayLogin)
   if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
   registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate)
+  registerFeedbackRoutes(app, config, store)
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
   registerSandboxRoutes(app, config, sandboxRegistry, sandboxes)
@@ -328,7 +332,6 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     } finally {
       clearTimeout(timeout)
     }
-    await pendingWorker
     await stopWorker?.()
     await sandboxes.close()
     await store.close()
