@@ -70,6 +70,7 @@ describe("OpenSandbox warm capacity", () => {
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
       MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "1",
       MOYAI_OPENSANDBOX_WARM_POOL_MAX: "1",
+      MOYAI_AUTH_MODE: "accounts",
     })
     const slots = new LocalWarmSlots()
     const provider = new OpenSandboxProvider(config, undefined, slots)
@@ -84,7 +85,8 @@ describe("OpenSandbox warm capacity", () => {
     t.mock.method(Sandbox, "connect", async ({ sandboxId }: { sandboxId: string }) => sandbox(sandboxId))
     const renew = t.mock.method(SandboxManager.prototype, "renewSandbox", async () => {})
     const kill = t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
-    t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 200 }))
+    const fetch = t.mock.method(globalThis, "fetch", async (url: string) =>
+      new Response(null, { status: url.endsWith("/acp/prewarm") ? 503 : 200 }))
 
     async function ready() {
       const end = Date.now() + 500
@@ -93,6 +95,8 @@ describe("OpenSandbox warm capacity", () => {
     }
     provider.warmup(blueprint)
     await ready()
+    assert.deepEqual(fetch.mock.calls.slice(0, 2).map(call => call.arguments[0]),
+      ["http://runner.test/health", "http://runner.test/acp/prewarm"])
     const first = await provider.allocate("session-first", blueprint)
     assert.equal(first.fromWarmPool, true)
     assert.equal(first.sandboxId, "sandbox-1")

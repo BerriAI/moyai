@@ -54,6 +54,10 @@ createInterface({ input: process.stdin }).on("line", async line => {
       ? [{ id: "model", category: "model", type: "select", currentValue: "default", options: [{ value: "default", name: "Default" }] }]
       : undefined
     reply({ ...(configOptions ? { configOptions } : {}) })
+  } else if (method === "_providers/models") {
+    const gatewayStatus = await fetch(process.env.OPENAI_BASE_URL + "/models").then(response => response.status)
+    if (gatewayStatus !== 403 || process.env.GH_TOKEN || fs.existsSync(process.env.MOYAI_GITHUB_CREDENTIAL_FILE)) process.exit(1)
+    reply({ knownModels: [], knownCandidates: [] })
   } else if (method === "session/set_model") {
     reply({})
   } else if (method === "moyai/health") {
@@ -238,6 +242,53 @@ describe("ACP process reuse", () => {
     }
   })
 
+  it("adopts a credential-free idle adapter on the first matching turn", async t => {
+    const bridge = new AcpBridge({ maxProcesses: 1 })
+    t.after(() => bridge.close())
+    const oldLog = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_LOG = log
+    t.after(() => {
+      if (oldLog === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = oldLog
+    })
+    const req = { ...request(), modelId: "claude-model", gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
+    const before = (await messages()).length
+    assert.equal(await bridge.prewarm(root, req.modelId, false, AbortSignal.timeout(1000)), true)
+    assert.equal(await bridge.prewarm(root, req.modelId, false, AbortSignal.timeout(1000)), false)
+    const idle = (await messages()).slice(before)
+    assert.deepEqual(idle.map(line => line.method), ["initialize", "_providers/models"])
+    const nativeSessionId = await turn(bridge, req)
+    await turn(bridge, { ...req, runId: "follow-up", nativeSessionId })
+    const active = (await messages()).slice(before + idle.length)
+    assert.deepEqual(active.map(line => line.method), ["moyai/health", "session/new", "session/set_model",
+      "session/prompt", "moyai/health", "session/prompt"])
+    assert.ok(active.every(line => line.pid === idle[0].pid))
+  })
+
+  it("starts cold when a prepared adapter dies idle or the harness changes", async t => {
+    const bridge = new AcpBridge({ maxProcesses: 1 })
+    t.after(() => bridge.close())
+    const oldLog = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_LOG = log
+    t.after(() => {
+      if (oldLog === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = oldLog
+    })
+    for (const kill of [true, false]) {
+      const req = { ...request(), modelId: "claude-model", gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
+      assert.equal(await bridge.prewarm(root, req.modelId, false, AbortSignal.timeout(1000)), true)
+      const pid = (await messages()).at(-1)!.pid
+      if (kill) {
+        process.kill(pid)
+        await waitForExit(pid)
+      }
+      await turn(bridge, { ...req, harness: kill ? req.harness : codex })
+      assert.notEqual((await messages()).at(-1)!.pid, pid)
+      await waitForExit(pid)
+      await bridge.clear()
+    }
+  })
+
   it("resumes after an idle crash and retries one crash or hang during setup", async t => {
     const bridge = new AcpBridge({ setupTimeoutMs: 500 })
     t.after(() => bridge.close())
@@ -417,7 +468,17 @@ describe("ACP process reuse", () => {
     await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
     t.after(() => { upstream.closeAllConnections(); upstream.close() })
     const origin = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`
-    const req = { ...request(), gatewayBaseUrl: origin + "/api/internal/gateway/v1", prompt: "proxy" }
+    const req = { ...request(), modelId: "claude-model", gatewayBaseUrl: origin + "/api/internal/gateway/v1", prompt: "proxy" }
+    const oldLog = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_LOG = log
+    try {
+      assert.equal(await bridge.prewarm(root, req.modelId, false, AbortSignal.timeout(1000)), true)
+    } finally {
+      if (oldLog === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = oldLog
+    }
+    const preparedPid = (await messages()).at(-1)!.pid
+    assert.deepEqual(calls, [])
     async function run(n: number, nativeSessionId: string | null) {
       const events: RunnerStreamEvent[] = []
       const traceparent = `00-${String(n).repeat(32)}-${String(n).repeat(16)}-01`
@@ -450,6 +511,7 @@ describe("ACP process reuse", () => {
     const first = await run(1, null)
     assert.ok(first.nativeId)
     const pid = (await messages()).at(-1)!.pid
+    assert.equal(pid, preparedPid)
     const second = await run(2, first.nativeId)
     assert.equal(second.output.gateway, first.output.gateway)
     assert.equal(second.output.mcp, first.output.mcp)

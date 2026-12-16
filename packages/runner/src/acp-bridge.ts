@@ -9,10 +9,10 @@ import { context, SpanKind, SpanStatusCode, type Context, type Span } from "@ope
 import {
   client, methods, ndJsonStream, PROTOCOL_VERSION,
   type AgentCapabilities, type ClientConnection, type McpServer, type SessionConfigOption,
-  type NewSessionResponse, type PromptResponse, type RequestPermissionRequest, type RequestPermissionResponse,
+  type InitializeResponse, type NewSessionResponse, type PromptResponse, type RequestPermissionRequest, type RequestPermissionResponse,
   type SessionNotification, type ToolCall, type ToolCallUpdate,
 } from "@agentclientprotocol/sdk/unstable"
-import { joinTextSegments, TOOL_ACTIVITY_LIMITS, type RunnerStreamEvent, type RunnerTurnRequest, type ToolActivityDetails } from "@moyai/shared"
+import { DEFAULT_HARNESSES, joinTextSegments, preferredHarness, TOOL_ACTIVITY_LIMITS, type RunnerStreamEvent, type RunnerTurnRequest, type ToolActivityDetails } from "@moyai/shared"
 import { computerToolName } from "./computer/events.js"
 import { AcpRelay, type AcpRelaySession } from "./acp-relay.js"
 import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, withGitHubCredentials, withoutGitHubCredentials } from "./github-credentials.js"
@@ -213,7 +213,7 @@ type TurnHandlers = {
   permission: (params: RequestPermissionRequest) => Promise<RequestPermissionResponse>
 }
 
-type CacheOutcome = "miss" | "hit" | "config_changed" | "credential_changed" | "session_changed" | "disconnected" | "health_failed" | "turn_scoped"
+type CacheOutcome = "miss" | "hit" | "prewarmed" | "config_changed" | "credential_changed" | "session_changed" | "disconnected" | "health_failed" | "turn_scoped"
 
 type LiveProcess = {
   command: string
@@ -226,6 +226,7 @@ type LiveProcess = {
   idleTimer?: NodeJS.Timeout
   busy: boolean
   sessionId: string | null
+  initialized?: InitializeResponse
   capabilities?: AgentCapabilities
   handlers?: TurnHandlers
   relay?: AcpRelaySession
@@ -294,6 +295,7 @@ function signalHarness(child: ChildProcessWithoutNullStreams, signal: NodeJS.Sig
 export class AcpBridge {
   private pendingApprovals = new Map<string, ApprovalResolver>()
   private readonly processes = new Map<string, LiveProcess>()
+  private prepared?: { entry: LiveProcess; harness: AcpTurn["harness"]; workspace: string; model: string; computer: boolean; env: NodeJS.ProcessEnv }
   private readonly fingerprintKey = randomBytes(32)
   private readonly relay = new AcpRelay()
   private readonly maxProcesses: number
@@ -312,6 +314,7 @@ export class AcpBridge {
   }
 
   async clear(): Promise<void> {
+    if (this.prepared) await this.dispose(this.prepared.entry)
     await Promise.all([...this.processes.values()].map(process => this.dispose(process)))
   }
 
@@ -333,8 +336,68 @@ export class AcpBridge {
       clearTimeout(force)
       if (process.platform !== "win32") signalHarness(entry.child, "SIGKILL")
     })
-    entry.disposal = Promise.all([exited, relayClosed]).then(() => {})
+    entry.disposal = Promise.all([exited, relayClosed]).then(() => {
+      if (this.prepared?.entry === entry) this.prepared = undefined
+    })
     return entry.disposal
+  }
+
+  private async initialize(entry: LiveProcess, harnessId: string): Promise<InitializeResponse> {
+    const init = await withRunnerSpan("moyai.runner.acp.initialize", { "moyai.harness_id": harnessId },
+      () => entry.connection.agent.request(methods.agent.initialize, {
+        protocolVersion: PROTOCOL_VERSION,
+        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+        clientInfo: { name: "moyai-runner", version: "2.0.0" },
+      }))
+    if (init.protocolVersion != null && init.protocolVersion !== PROTOCOL_VERSION) {
+      throw new Error(`Unsupported ACP version ${init.protocolVersion}`)
+    }
+    return init
+  }
+
+  async prewarm(workspaceDir: string, model: string, computer: boolean, signal: AbortSignal): Promise<boolean> {
+    const harness = DEFAULT_HARNESSES.find(harness => harness.id === preferredHarness(model))
+    if (!harness || this.closed || this.processes.size || this.prepared || !await isCommandAvailable(harness.command)) return false
+    const relayBase = await this.relay.listen()
+    signal.throwIfAborted()
+    if (this.closed || this.processes.size || this.prepared) return false
+    const env = { ...process.env }
+    const entry = this.spawnProcess(harness, workspaceDir, (relay, git) => {
+      const gateway = relay!.gatewayUrl
+      return git!.environment({
+        ...env,
+        OPENAI_BASE_URL: gateway, ANTHROPIC_BASE_URL: gateway.slice(0, -3),
+        OPENAI_API_KEY: "<RUNNER_RELAY>", CODEX_API_KEY: "<RUNNER_RELAY>", ANTHROPIC_API_KEY: "<RUNNER_RELAY>",
+        OPENAI_MODEL: model, ANTHROPIC_MODEL: model, MOYAI_MODEL_ID: model,
+        ...(computer && harness.id === "claude-code" && !env.MCP_TOOL_TIMEOUT ? { MCP_TOOL_TIMEOUT: "900000" } : {}),
+      })
+    }, "", undefined, null, relayBase, true)
+    const prepared = { entry, harness, workspace: resolve(workspaceDir), model, computer, env }
+    this.prepared = prepared
+    const expire = () => {
+      if (this.prepared === prepared) return this.dispose(entry)
+    }
+    const setup = AbortSignal.any([signal, AbortSignal.timeout(this.setupTimeoutMs)])
+    const dispose = () => void expire()
+    setup.addEventListener("abort", dispose, { once: true })
+    try {
+      setup.throwIfAborted()
+      entry.initialized = await this.initialize(entry, harness.id)
+      // Codex discovers the gateway catalog in providers/set, which needs the turn's grant.
+      if (harness.id === "claude-code") {
+        await entry.connection.agent.request("_providers/models", { candidateModels: [model] }).catch(() => {})
+      }
+      setup.throwIfAborted()
+      entry.connection.signal.throwIfAborted()
+      entry.busy = false
+      entry.idleTimer = setTimeout(dispose, this.idleMs).unref()
+      return true
+    } catch {
+      await expire()
+      return false
+    } finally {
+      setup.removeEventListener("abort", dispose)
+    }
   }
 
   private async acquire(
@@ -346,6 +409,7 @@ export class AcpBridge {
     environment: (relay: AcpRelaySession | undefined, git: GitHubCredentialLease | undefined) => NodeJS.ProcessEnv,
     signal: AbortSignal,
     reportCache: (outcome: CacheOutcome) => void,
+    useGatewayRelay: boolean,
     relayBase?: string,
     leaseGit = false,
   ): Promise<LiveProcess> {
@@ -376,46 +440,75 @@ export class AcpBridge {
         reportCache("hit")
         return current
       }
+      const prepared = this.prepared
+      if (prepared) {
+        const { entry } = prepared
+        if (!entry.busy && !entry.disposal && !entry.connection.signal.aborted && entry.child.exitCode === null &&
+            entry.child.signalCode === null && useGatewayRelay && !req.nativeSessionId &&
+            prepared.workspace === resolve(workspaceDir) && prepared.model === req.modelId &&
+            prepared.computer === Boolean(req.computer) && JSON.stringify(prepared.harness) === JSON.stringify(req.harness) &&
+            Object.entries(withoutGitHubCredentials(req.env)).every(([key, value]) => prepared.env[key] === value)) {
+          this.prepared = undefined
+          clearTimeout(entry.idleTimer)
+          entry.fingerprint = fingerprint
+          entry.busy = true
+          this.processes.set(key, entry)
+          void entry.exited.then(() => { if (this.processes.get(key) === entry) this.processes.delete(key) })
+          reportCache("prewarmed")
+          return entry
+        }
+        await this.dispose(entry)
+        continue
+      }
       if (this.processes.size >= this.maxProcesses) {
         const oldestIdle = [...this.processes.values()].find(entry => !entry.busy || entry.disposal)
         if (!oldestIdle) throw new Error("ACP process capacity reached")
         await this.dispose(oldestIdle)
         continue
       }
-      const relay = relayBase ? this.relay.open(relayBase) : undefined
-      let git: GitHubCredentialLease | undefined
-      let child: ChildProcessWithoutNullStreams
-      try {
-        git = leaseGit ? new GitHubCredentialLease() : undefined
-        child = spawn(req.harness.command, req.harness.args, {
-          cwd: workspaceDir, env: environment(relay, git), stdio: ["pipe", "pipe", "pipe"],
-          detached: process.platform !== "win32",
-        })
-      } catch (error) {
-        relay?.close()
-        git?.close()
-        throw error
-      }
-      // Adapter diagnostics may contain credentials.
-      child.stderr.resume()
-      const exited = new Promise<void>(resolve => child.once("close", () => resolve()))
-      let entry: LiveProcess
-      const connection = client({ name: "moyai-runner" })
-        .onNotification(methods.client.session.update, ({ params }) => entry.handlers?.update(params))
-        .onRequest(methods.client.session.requestPermission, async ({ params }) =>
-          entry.handlers?.permission(params) ?? { outcome: { outcome: "cancelled" } })
-        .connect(ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout)))
-      entry = { command: req.harness.command, fingerprint, directGatewayKey, child, exited, connection, busy: true, sessionId: req.nativeSessionId, relay, git }
+      const entry = this.spawnProcess(req.harness, workspaceDir, environment, fingerprint, directGatewayKey,
+        req.nativeSessionId, relayBase, leaseGit)
       this.processes.set(key, entry)
       reportCache("miss")
-      child.once("error", () => void this.dispose(entry))
-      void exited.then(() => {
-        if (this.processes.get(key) === entry) this.processes.delete(key)
-        void this.dispose(entry)
-      })
-      void connection.closed.then(() => this.dispose(entry))
+      void entry.exited.then(() => { if (this.processes.get(key) === entry) this.processes.delete(key) })
       return entry
     }
+  }
+
+  private spawnProcess(
+    harness: AcpTurn["harness"], workspaceDir: string,
+    environment: (relay: AcpRelaySession | undefined, git: GitHubCredentialLease | undefined) => NodeJS.ProcessEnv,
+    fingerprint: string, directGatewayKey: string | undefined, sessionId: string | null,
+    relayBase?: string, leaseGit = false,
+  ): LiveProcess {
+    const relay = relayBase ? this.relay.open(relayBase) : undefined
+    let git: GitHubCredentialLease | undefined
+    let child: ChildProcessWithoutNullStreams
+    try {
+      git = leaseGit ? new GitHubCredentialLease() : undefined
+      child = spawn(harness.command, harness.args, {
+        cwd: workspaceDir, env: environment(relay, git), stdio: ["pipe", "pipe", "pipe"],
+        detached: process.platform !== "win32",
+      })
+    } catch (error) {
+      relay?.close()
+      git?.close()
+      throw error
+    }
+    // Adapter diagnostics may contain credentials.
+    child.stderr.resume()
+    const exited = new Promise<void>(resolve => child.once("close", () => resolve()))
+    let entry: LiveProcess
+    const connection = client({ name: "moyai-runner" })
+      .onNotification(methods.client.session.update, ({ params }) => entry.handlers?.update(params))
+      .onRequest(methods.client.session.requestPermission, async ({ params }) =>
+        entry.handlers?.permission(params) ?? { outcome: { outcome: "cancelled" } })
+      .connect(ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout)))
+    entry = { command: harness.command, fingerprint, directGatewayKey, child, exited, connection, busy: true, sessionId, relay, git }
+    child.once("error", () => void this.dispose(entry))
+    void exited.then(() => this.dispose(entry))
+    void connection.closed.then(() => this.dispose(entry))
+    return entry
   }
 
   resolveApproval(approvalId: string, approved: boolean, reason?: string): boolean {
@@ -566,7 +659,7 @@ export class AcpBridge {
         let nativeSessionId = req.nativeSessionId
         for (let attempt = 0; ; attempt++) {
           const entry = await this.acquire(key, fingerprint, directGatewayKey, { ...req, nativeSessionId }, cwd,
-            environment, signal, reportCache, relayBase, leaseGit)
+            environment, signal, reportCache, useGatewayRelay, relayBase, leaseGit)
           const relaySecret = entry.relay && new URL(entry.relay.url).pathname.slice(1)
           if (relaySecret) addSecret?.(relaySecret)
           const modelBaseUrl = useGatewayRelay ? entry.relay!.gatewayUrl : req.gatewayBaseUrl
@@ -723,7 +816,7 @@ export class AcpBridge {
             timedOut = phase
             expire()
           }, ms)
-          let requestTimer = timeout("setup", entry.capabilities
+          let requestTimer = timeout("setup", entry.capabilities || entry.initialized
             ? Math.min(this.setupTimeoutMs, ACP_HEALTH_TIMEOUT_MS) : this.setupTimeoutMs)
           const onAbort = () => {
             cancelPermissions()
@@ -741,7 +834,7 @@ export class AcpBridge {
               entry.relay?.begin(useGatewayRelay ? { url: gatewayBase,
                 headers: { Authorization: `Bearer ${req.gatewayApiKey}` } } : undefined, upstreamMcp, acpTraceHeaders, signal)
               entry.git?.begin(req.env)
-              if (sessionId && entry.capabilities) {
+              if (entry.capabilities || entry.initialized) {
                 // A JSON-RPC method-not-found response also proves the transport is responsive.
                 await agent.request("moyai/health", {}).catch((error: unknown) => {
                   if ((error as { code?: number } | null)?.code !== -32601) {
@@ -749,19 +842,13 @@ export class AcpBridge {
                     throw error
                   }
                 })
-              } else {
-                const init = await withRunnerSpan(
-                  "moyai.runner.acp.initialize",
-                  { "moyai.harness_id": req.harness.id },
-                  () => agent.request(methods.agent.initialize, {
-                    protocolVersion: PROTOCOL_VERSION,
-                    clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-                    clientInfo: { name: "moyai-runner", version: "2.0.0" },
-                  }),
-                )
-                if (init.protocolVersion != null && init.protocolVersion !== PROTOCOL_VERSION) {
-                  throw new Error(`Unsupported ACP version ${init.protocolVersion}`)
+                if (entry.initialized && !entry.capabilities) {
+                  clearTimeout(requestTimer)
+                  requestTimer = timeout("setup", this.setupTimeoutMs)
                 }
+              }
+              if (!sessionId || !entry.capabilities) {
+                const init = entry.initialized ?? await this.initialize(entry, req.harness.id)
                 const caps = init.agentCapabilities ?? {}
                 if (req.harness.command === "codex-acp" && caps?.providers && !isOpenAiDirect) {
                   const providerHeaders: Record<string, string> = {
@@ -847,6 +934,7 @@ export class AcpBridge {
                   )
                 }
                 entry.capabilities = caps
+                entry.initialized = undefined
                 entry.sessionId = sessionId
               }
               clearTimeout(requestTimer)

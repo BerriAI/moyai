@@ -191,7 +191,8 @@ export class OpenSandboxProvider implements SandboxProvider {
     let publishing = false
     try {
       if (!(await this.slots.record(entry))) throw new Error("Warm sandbox reservation expired")
-      await this.readyRunner(sandbox, this.shutdown.signal)
+      const runner = await this.readyRunner(sandbox, this.shutdown.signal)
+      if (this.prewarmsAcp) await this.prewarmRunner(runner)
       // Do not hand out an idle sandbox about to reach its initial lease expiry.
       const remainingMs = (blueprint.idleTimeoutSeconds - 60) * 1000 - (performance.now() - started)
       const availableMs = entry.slot > this.config.openSandboxWarmPoolMin
@@ -239,6 +240,7 @@ export class OpenSandboxProvider implements SandboxProvider {
           : {}),
         ...blueprint.env,
         MOYAI_PUBLIC_URL: this.config.publicUrl,
+        ...(this.prewarmsAcp ? { MOYAI_ACP_PREWARM_MODEL: this.config.defaultModel } : {}),
       },
     }
   }
@@ -286,6 +288,27 @@ export class OpenSandboxProvider implements SandboxProvider {
       signal?.throwIfAborted()
       return false
     }
+  }
+
+  private get prewarmsAcp(): boolean {
+    return this.config.authMode === "litellm" || this.config.authMode === "accounts"
+  }
+
+  private async prewarmRunner({ endpoint, headers }: RunnerEndpoint): Promise<void> {
+    const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(5000)])
+    await withSpan("moyai.sandbox.acp_prewarm", {}, async span => {
+      try {
+        const response = await fetch(`${endpoint}/acp/prewarm`, {
+          method: "POST", headers: injectTraceHeaders(headers), signal, redirect: "error",
+        })
+        const result = response.ok ? await response.json() as { prewarmed?: boolean } : undefined
+        if (!response.ok) await response.body?.cancel()
+        span.setAttribute("moyai.acp.prewarmed", result?.prewarmed === true)
+      } catch {
+        this.shutdown.signal.throwIfAborted()
+        span.setAttribute("moyai.acp.prewarmed", false)
+      }
+    })
   }
 
   private async waitForRunnerReady(runner: RunnerEndpoint, signal?: AbortSignal) {
