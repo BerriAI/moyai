@@ -101,6 +101,7 @@ export interface ConversationRoute {
   owner: SenderProfile
   source?: Record<string, string>
   configure?(session?: Session): Promise<string | undefined>
+  openingSettings?(defaultModel: string): Promise<Partial<Pick<Session, "harnessId" | "modelId">> | string | undefined>
   allowed?(): Promise<boolean>
   beforeSubmit?(runId: string): Promise<() => Promise<void>>
 }
@@ -657,9 +658,15 @@ export class WorkspaceMessages {
       if (!session) {
         context.progress?.("starting")
         const defaults = await resolveSessionDefaults(this.store, { defaultModel: this.defaultModel })
+        const selection = await route.openingSettings?.(defaults.modelId)
+        if (route.openingSettings && (signal.aborted || !await this.canDeliver(installation, owner.senderId, userId, revision)
+          || await this.profileId(installation, owner.senderId) !== owner.linkId
+          || await context.isCurrentInstallation?.() === false)) return
+        if (typeof selection === "string") return selection
         session = await this.sessions.createSession({
           userId, teamId: teamId ?? undefined, title: `${this.channel.name} · ${prompt.slice(0, 48)}`,
           ...defaults,
+          ...selection,
           conversation: {
             key: conversationKey,
             loginRevision: revision,
