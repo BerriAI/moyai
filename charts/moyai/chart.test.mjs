@@ -116,6 +116,49 @@ describe("Moyai Helm chart sandbox image pre-pull", () => {
   })
 })
 
+describe("Moyai Helm chart rolling availability", () => {
+  it("keeps the old replica serving while its replacement starts and allows time to drain", () => {
+    const deployment = renderDeployment([])
+    assert.match(deployment, /type: RollingUpdate\s+rollingUpdate:\s+maxSurge: 1\s+maxUnavailable: 0/)
+    assert.match(deployment, /minReadySeconds: 10/)
+    assert.match(deployment, /terminationGracePeriodSeconds: 100/)
+    assert.match(deployment, /preStop:\s+sleep:\s+seconds: 35/)
+    assert.match(deployment, /startupProbe:\s+httpGet:\s+path: \/api\/health/)
+  })
+
+  it("routes an opt-in IP ALB to the service with a consistent drain budget", () => {
+    assert.doesNotMatch(renderTemplate(undefined), /kind: Ingress/)
+    const sets = ["ingress.enabled=true", "ingress.host=moyai.example.test"]
+    const ingress = renderTemplate("ingress", sets)
+    assert.match(ingress, /target-type: ip/)
+    assert.match(ingress, /healthcheck-path: \/api\/health/)
+    assert.match(ingress, /healthcheck-interval-seconds: "10"/)
+    assert.match(ingress, /target-group-attributes: deregistration_delay.timeout_seconds=30/)
+    assert.match(ingress, /service:\s+name: moyai\s+port:\s+name: http/)
+    assert.throws(() => renderTemplate("ingress", [...sets, "rollout.preStopSeconds=30"]), /preStopSeconds must exceed/)
+  })
+})
+
+describe("Moyai Helm chart autoscaling", () => {
+  it("lets the HPA manage replicas and uses its minimum for placement and eviction protection", () => {
+    assert.doesNotMatch(renderTemplate(undefined), /kind: HorizontalPodAutoscaler/)
+    const sets = ["autoscaling.enabled=true", "autoscaling.minReplicas=3", "replicaCount=0"]
+    const hpa = renderTemplate("hpa", sets)
+    assert.match(hpa, /apiVersion: autoscaling\/v2/)
+    assert.match(hpa, /minReplicas: 3\s+maxReplicas: 5/)
+    assert.match(hpa, /name: cpu\s+target:\s+type: Utilization\s+averageUtilization: 70/)
+    assert.match(hpa, /name: memory\s+target:\s+type: Utilization\s+averageUtilization: 80/)
+    assert.match(hpa, /scaleDown:\s+stabilizationWindowSeconds: 300/)
+    const deployment = renderDeployment(sets)
+    assert.doesNotMatch(deployment, /\breplicas:/)
+    assert.match(deployment, /topologySpreadConstraints:/)
+    assert.match(renderTemplate("poddisruptionbudget", sets), /minAvailable: 2/)
+  })
+
+  it("rejects missing resource requests", () => {
+    assert.throws(() => renderTemplate("hpa", ["autoscaling.enabled=true", "resources.requests.cpu=null"]), /requires resources.requests.cpu and resources.requests.memory/)
+  })
+})
 describe("Moyai Helm chart gateway env wiring", () => {
   it("forwards SSO users to LITELLM_API_URL in accounts mode and keeps the key for password accounts", () => {
     const accountsWithGatewayAndSecret = renderDeployment([
