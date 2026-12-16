@@ -1444,6 +1444,7 @@ test("an earlier Slack follow-up waiting for the first turn is admitted before a
 })
 
 test("Slack follow-ups wait for session creation when the first mention looks like a switch command", { timeout: 5000 }, async t => {
+  t.mock.method(WebClient.prototype, "apiCall", async () => ({ ok: true, messages: [] }))
   const { store, send, link, starts, signIn, turns, workspace, makeWorkspace } = await setup()
   const replica = makeWorkspace()
   const app = Fastify()
