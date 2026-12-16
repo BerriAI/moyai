@@ -214,6 +214,25 @@ function terminalText(update: ToolCall | ToolCallUpdate, key: "terminal_output" 
   if (textField(value, "terminal_id") === update.toolCallId) return textField(value, "data")
 }
 
+function claudePermissionDenial(update: ToolCall | ToolCallUpdate) {
+  if (update.status !== "failed") return
+  const meta = update._meta?.claudeCode
+  const response = field(meta, "toolResponse")
+  const kind = textField(meta, "nonExecutionKind")
+  if (!textField(response, "decisionReasonType") && !textField(response, "decisionReason")
+      && kind !== "permission-rule" && kind !== "user-rejected" && !kind?.startsWith("automode-")) return
+  const blocks = Array.isArray(update.content) ? update.content : []
+  for (const block of blocks.slice(0, MAX_TOOL_CONTENT_BLOCKS)) {
+    if (block?.type !== "content" || block.content?.type !== "text") continue
+    const text = block.content.text
+    if (typeof text === "string" && text.trim()) {
+      return activityText(text, TOOL_ACTIVITY_LIMITS.output)
+    }
+  }
+  const reason = textField(response, "decisionReason") ?? textField(response, "message") ?? textField(meta, "userFeedback")
+  if (reason) return activityText(reason, TOOL_ACTIVITY_LIMITS.output)
+}
+
 const provisionalEdits = new WeakSet<ToolActivityDetails>()
 
 export function normalizeToolActivity(
@@ -1407,7 +1426,10 @@ export class AcpBridge {
                 tool.span.setStatus({ code: isError ? SpanStatusCode.ERROR : SpanStatusCode.OK })
                 tool.span.end()
               }
-              emit({ type: "tool_result", callId, output: "", details: tool?.details, isError })
+              const denial = req.harness.id === "claude-code" && tool && !tool.computer && !tool.details?.output
+                ? claudePermissionDenial(update) : undefined
+              const details = denial ? { ...tool?.details, output: denial } : tool?.details
+              emit({ type: "tool_result", callId, output: "", details, isError })
             }),
             permission: AsyncLocalStorage.bind(async (params: RequestPermissionRequest): Promise<RequestPermissionResponse> => {
               const once = params.options.find(option => option.kind === "allow_once")
