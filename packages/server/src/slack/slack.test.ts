@@ -127,9 +127,14 @@ async function setup(
       return { run, deduplicated: false }
     },
   }
-  const signIn = (revision: string) => store.updateGatewayGrant(user.id, async () => login.seal(`grant:${user.id}`, {
-    user, revision, expires: Date.now() + 60_000, renewAt: Date.now() + 60_000,
-  }))
+  const signIn = (revision: string) => store.updateGatewayGrant(user.id, async current => {
+    const purpose = `grant:${user.id}`
+    const previous = login.open<{ revision: string; senderRevision?: string }>(purpose, current)
+    return login.seal(purpose, {
+      user, revision, senderRevision: previous?.senderRevision ?? previous?.revision,
+      expires: Date.now() + 60_000, renewAt: Date.now() + 60_000,
+    })
+  })
   const delivered: Array<{ botToken: string; target: SlackTarget; text: string }> = []
   let refreshes = 0
   const makeWorkspace = () => new SlackWorkspace(
@@ -241,10 +246,11 @@ test("only a linked sender's opted-in DM can request interactive Gateway tools",
   assert.equal(starts[0].sessionId, starts[1].sessionId)
   assert.notEqual(starts[0].sessionId, starts[2].sessionId)
   await signIn("replacement")
-  assert.equal(await workspace.messages.isLinked(installation, user.id), false)
+  assert.equal(await workspace.messages.isLinked(installation, user.id), true)
   const gateway = new LiteLLMGateway(config, login)
   await assert.rejects(gateway.runnerAccess(user.id, "run", "trace", true, starts[0].loginRevision), SignInRequired)
-  assert.match((await send(slackEvent("stale")))!, /direct message/)
+  assert.equal(await send(slackEvent("after replacement sign-in")), undefined)
+  assert.equal(starts.at(-1)?.loginRevision, "replacement")
   const nextCode = (await send(slackEvent("link")))!.split("`")[1]
   await link(nextCode, false)
   assert.equal(await workspace.messages.isLinked(installation, user.id), true)
@@ -253,7 +259,7 @@ test("only a linked sender's opted-in DM can request interactive Gateway tools",
   await send(slackEvent("unlink"))
   assert.equal(await workspace.messages.isLinked(installation, user.id), false)
   assert.match((await send(slackEvent("after unlink")))!, /direct message/)
-  assert.equal(starts.length, 4)
+  assert.equal(starts.length, 5)
 })
 
 test("concurrent first messages create one session and use distinct operation keys", async t => {
