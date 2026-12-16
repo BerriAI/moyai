@@ -12,7 +12,7 @@ import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { RunnerStreamEventSchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, DEFAULT_HARNESSES, RunnerTurnRequestSchema, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER, type RunnerStreamEvent } from "@moyai/shared"
 import { AcpBridge, normalizePlanEntries, normalizeToolActivity, ToolActivityOutput } from "./acp-bridge.js"
-import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
+import { MOYAI_DOCS_URL, MOYAI_PRODUCT_PROMPT, moyaiDeploymentBlurb } from "./product-prompt.js"
 import { GitHubCredentialLease } from "./github-credentials.js"
 import { createRunnerApp } from "./index.js"
 import { withRedactedSecrets } from "./telemetry.js"
@@ -2673,9 +2673,20 @@ describe("ACP process reuse", () => {
       "/revoke",
       "/help",
       "/commands",
+      MOYAI_DOCS_URL,
     ]) {
       assert.ok(MOYAI_PRODUCT_PROMPT.includes(token), `MOYAI_PRODUCT_PROMPT missing ${token}`)
     }
+  })
+
+  it("includes the deployment web UI URL in the setup blurb only when MOYAI_PUBLIC_URL is a usable http(s) URL", () => {
+    assert.equal(
+      moyaiDeploymentBlurb("https://moyai.example.com/"),
+      `This deployment's Moyai web UI is at https://moyai.example.com. Moyai setup and admin docs: ${MOYAI_DOCS_URL}`,
+    )
+    assert.equal(moyaiDeploymentBlurb(""), `Moyai setup and admin docs: ${MOYAI_DOCS_URL}`)
+    assert.equal(moyaiDeploymentBlurb("  "), `Moyai setup and admin docs: ${MOYAI_DOCS_URL}`)
+    assert.equal(moyaiDeploymentBlurb("ftp://nope"), `Moyai setup and admin docs: ${MOYAI_DOCS_URL}`)
   })
 
   it("surfaces actionable gateway error and logs bounded redacted stderr on opaque Internal error", async (t) => {

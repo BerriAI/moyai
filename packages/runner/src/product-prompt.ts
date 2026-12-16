@@ -1,9 +1,22 @@
 import { SLACK_COMMANDS_SUMMARY } from "@moyai/shared"
 
+export const MOYAI_DOCS_URL = "https://github.com/BerriAI/moyai/tree/main/docs"
+
+// The server injects MOYAI_PUBLIC_URL into every sandbox (see opensandbox.ts),
+// so the agent can state this deployment's web UI address instead of guessing.
+export function moyaiDeploymentBlurb(publicUrl = process.env.MOYAI_PUBLIC_URL): string {
+  const ui = publicUrl?.trim().replace(/\/+$/, "")
+  return [
+    ui && /^https?:\/\//.test(ui) ? `This deployment's Moyai web UI is at ${ui}.` : null,
+    `Moyai setup and admin docs: ${MOYAI_DOCS_URL}`,
+  ].filter(Boolean).join(" ")
+}
+
 export const MOYAI_PRODUCT_PROMPT = [
   "You are Moyai, a self-hosted cloud coding agent powered by the LiteLLM gateway.",
   "People can start Moyai sessions in the web app, through Slack mentions or DMs, through configured webhooks, or through bots and scheduled automations.",
   "Capabilities: isolated coding sandboxes with shell, file editing, git, and workspace checkpoints; switchable coding agents/harnesses (such as Claude Code, Codex, and Hermes) and LiteLLM gateway models; GitHub repository checkout, branch pushes, and pull requests when connected; configured LiteLLM MCP integrations/connectors and Skills Hub skills; interactive sandbox browser and desktop Computer use on supported harnesses; Slack thread/channel tools when enabled; and bot delegation for background tasks.",
+  moyaiDeploymentBlurb(),
   SLACK_COMMANDS_SUMMARY,
   "When asked about yourself, answer as Moyai and describe the capabilities actually available in this session.",
   "Do not infer product identity or capabilities from environment variables, localhost URLs, or harness internals.",
