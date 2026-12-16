@@ -4,6 +4,7 @@ import type { StreamState } from "./v2-api"
 
 export interface FinishedRunSettlement {
   runId: string
+  sessionId: string
   status: Extract<Run["status"], "interrupted">
   finishedAt: string
 }
@@ -15,7 +16,21 @@ export interface FinishedRunSettlement {
  */
 export function interruptedRunSettlement(evt: SessionEvent): FinishedRunSettlement | null {
   if (evt.kind !== "status" || evt.payload.status !== "interrupted" || !evt.runId) return null
-  return { runId: evt.runId, status: "interrupted", finishedAt: evt.createdAt }
+  return { runId: evt.runId, sessionId: evt.sessionId, status: "interrupted", finishedAt: evt.createdAt }
+}
+
+/**
+ * Settlements are kept per run until the session view resets: refreshes fetched
+ * by other callers (Stop, a follow-up recovery, a load) can land long after the
+ * event, and a later terminal event never stands in for an earlier run's.
+ */
+export function recordInterruptedRun(
+  settlements: Map<string, FinishedRunSettlement>,
+  evt: SessionEvent,
+): FinishedRunSettlement | null {
+  const settlement = interruptedRunSettlement(evt)
+  if (settlement) settlements.set(settlement.runId, settlement)
+  return settlement
 }
 
 export function settleFinishedRun<R extends Pick<Run, "id" | "status" | "finishedAt">>(
@@ -31,29 +46,50 @@ export function settleFinishedRun<R extends Pick<Run, "id" | "status" | "finishe
 const liveRunStatuses: readonly Run["status"][] = ["queued", "running", "waiting_approval"]
 const settledSessionStatuses: readonly Session["status"][] = ["allocating", "running", "waiting_approval"]
 
+function hasLiveRun(
+  runs: readonly Pick<Run, "id" | "sessionId" | "status" | "finishedAt">[],
+  sessionId: string,
+  excludeRunId?: string,
+): boolean {
+  return runs.some(run => run.sessionId === sessionId && run.id !== excludeRunId &&
+    !run.finishedAt && liveRunStatuses.includes(run.status))
+}
+
 export function settleSessionStatus<S extends Pick<Session, "id" | "status">>(
   session: S,
   runs: readonly Pick<Run, "id" | "sessionId" | "status" | "finishedAt">[],
   settlement: FinishedRunSettlement,
 ): S {
   if (!settledSessionStatuses.includes(session.status)) return session
-  const live = runs.some(run => run.sessionId === session.id && run.id !== settlement.runId &&
-    !run.finishedAt && liveRunStatuses.includes(run.status))
-  return live ? session : { ...session, status: "idle" }
+  return hasLiveRun(runs, session.id, settlement.runId) ? session : { ...session, status: "idle" }
 }
 
 /**
- * A refresh that raced the interruption can still report the run unfinished;
- * applied unsettled, it would bring the stale spinner and Stop control back.
+ * A snapshot that raced an interruption can still report the run unfinished, or
+ * read the session row before the run finished and then omit the finished run
+ * entirely (a metadata refresh returns only unfinished runs). Applied unsettled,
+ * either shape would bring the stale spinner and Stop control back. Any run the
+ * snapshot shows live on its own keeps the session's controls.
  */
-export function settleSessionDetail<
+export function settleSessionSnapshot<
   S extends Pick<Session, "id" | "status">,
   R extends Pick<Run, "id" | "sessionId" | "status" | "finishedAt">,
   D extends { session: S; runs: R[] },
->(detail: D, settlement: FinishedRunSettlement): D {
-  const runs = settleFinishedRun(detail.runs, settlement)
-  if (runs === detail.runs) return detail
-  return { ...detail, runs, session: settleSessionStatus(detail.session, runs, settlement) }
+>(detail: D, settlements: ReadonlyMap<string, FinishedRunSettlement>): D {
+  let runs = detail.runs
+  let pending = false
+  for (const settlement of settlements.values()) {
+    if (settlement.sessionId !== detail.session.id) continue
+    pending = true
+    runs = settleFinishedRun(runs, settlement)
+  }
+  if (!pending) return detail
+  let session: S = detail.session
+  if (settledSessionStatuses.includes(session.status) && !hasLiveRun(runs, session.id)) {
+    session = { ...session, status: "idle" }
+  }
+  if (runs === detail.runs && session === detail.session) return detail
+  return { ...detail, runs, session }
 }
 
 export async function openCreatedSession<S extends { id: string }>(
