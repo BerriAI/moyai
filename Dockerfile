@@ -68,7 +68,7 @@ RUN mkdir -p /etc/chromium/policies/managed && printf '%s\n' \
 
 WORKDIR /app
 RUN mkdir -p /workspace && chown 1000:1000 /workspace
-ENV NODE_ENV=production MOYAI_STATIC_DIR=/app/packages/web/dist MOYAI_COMPUTER_ENABLED=true
+ENV MOYAI_STATIC_DIR=/app/packages/web/dist MOYAI_COMPUTER_ENABLED=true
 COPY --from=prod-deps /app/package.json /app/package-lock.json ./
 COPY --from=prod-deps /app/packages/shared/package.json ./packages/shared/
 COPY --from=prod-deps /app/packages/runner/package.json ./packages/runner/
@@ -81,4 +81,4 @@ COPY --from=builder /app/packages/server/dist ./packages/server/dist
 COPY --from=builder /app/packages/web/dist ./packages/web/dist
 USER 1000:1000
 EXPOSE 8787 8788
-CMD ["node", "/app/packages/server/dist/index.js"]
+CMD ["env", "NODE_ENV=production", "node", "/app/packages/server/dist/index.js"]

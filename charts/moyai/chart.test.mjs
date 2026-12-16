@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import { execFile, execFileSync } from "node:child_process"
+import { readFileSync } from "node:fs"
 import { createServer } from "node:http"
 import { describe, it } from "node:test"
 import { fileURLToPath } from "node:url"
@@ -59,6 +60,13 @@ describe("Moyai Helm chart node drain protection", () => {
 })
 
 describe("Moyai Helm chart image wiring", () => {
+  it("keeps production mode on the server instead of inheriting it in sandbox shells", () => {
+    const dockerfile = readFileSync(new URL("../../Dockerfile", import.meta.url), "utf8")
+    assert.doesNotMatch(dockerfile, /^ENV\b[^\n]*\bNODE_ENV(?:=|\s)/m)
+    assert.match(dockerfile, /^CMD \["env", "NODE_ENV=production", "node", "\/app\/packages\/server\/dist\/index\.js"\]$/m)
+    assert.match(renderDeployment([]), /name: NODE_ENV\n\s+value: "production"/)
+  })
+
   it("selects the server command and passes the same image to OpenSandbox by default", () => {
     const defaults = renderDeployment([])
     const image = defaults.match(/image: "(ghcr\.io\/berriai\/moyai:[^"]+)"/)?.[1]
