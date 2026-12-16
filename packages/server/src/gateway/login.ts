@@ -59,6 +59,8 @@ export interface DelegatedGatewayLogin extends SessionLogin {
   seal(purpose: string, value: object): string
   open<T>(purpose: string, sealed?: string | null): T | null
   account(userId: string, expectedRevision?: string): Promise<{ user: AuthUser; revision: string }>
+  /** Whether a saved sign-in is still valid, without renewing it. */
+  hasActiveGrant(userId: string, expectedRevision?: string): Promise<boolean>
   request(userId: string, path: string, init?: RequestInit, revision?: string): Promise<Response>
 }
 
@@ -275,7 +277,7 @@ export class GatewayLogin implements DelegatedGatewayLogin {
 
   async hasActiveGrant(userId: string, expectedRevision?: string): Promise<boolean> {
     const current = this.open<Grant>(`grant:${userId}`, await this.store.getGatewayGrant(userId))
-    return Boolean(current && current.expires > Date.now() && (!expectedRevision || current.revision === expectedRevision))
+    return Boolean(current?.user.subject && current.expires > Date.now() && (!expectedRevision || current.revision === expectedRevision))
   }
 
   async request(userId: string, path: string, init: RequestInit = {}, revision?: string) {

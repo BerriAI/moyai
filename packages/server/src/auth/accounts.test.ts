@@ -70,6 +70,10 @@ async function moyai(t: TestContext, options = config) {
 }
 
 describe("accounts, roles and settings", () => {
+  it("refuses to start without a database, so a restart cannot reopen first-run setup", async () => {
+    await assert.rejects(createServer({ config }), /requires DATABASE_URL/)
+  })
+
   it("finds a person for background work by directory ID or by a team-scoped sign-in ID", async () => {
     const accounts = new Accounts(config, new MemoryStore())
     const identity = { id: "oidc-team-scoped", subject: "oidc-person", email: "bo@example.test", name: "Bo", role: "member" as const, teamId: "team-alpha" }

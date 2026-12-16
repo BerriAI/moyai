@@ -638,6 +638,11 @@ export class OidcLogin implements DelegatedGatewayLogin {
     return (await this.grant(ref.userId, ref.revision)).user
   }
 
+  async hasActiveGrant(userId: string, expectedRevision?: string): Promise<boolean> {
+    const current = this.open<OidcGrant>(`oidc-grant:${userId}`, await this.store.getGatewayGrant(userId))
+    return Boolean(current?.user.subject && current.expires > Date.now() && (!expectedRevision || current.revision === expectedRevision))
+  }
+
   async account(userId: string, expectedRevision?: string) {
     const { user, revision } = await this.grant(userId, expectedRevision)
     return { user, revision }

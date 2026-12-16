@@ -83,12 +83,13 @@ export class AccountLogin implements DelegatedGatewayLogin {
 
   async hasActiveGrant(userId: string, expectedRevision?: string): Promise<boolean> {
     try {
-      await this.account(userId, expectedRevision)
-      return true
+      if (await this.passwordAccount(userId, expectedRevision)) return true
     } catch (error) {
-      if (error instanceof SignInRequired || (error as { statusCode?: number }).statusCode === 403) return false
+      if (error instanceof SignInRequired) return false
       throw error
     }
+    const login = await this.provider.current()
+    return Boolean(login && await login.hasActiveGrant(userId, expectedRevision))
   }
 
   async request(userId: string, path: string, init: RequestInit = {}, revision?: string): Promise<Response> {
@@ -112,7 +113,7 @@ export class AccountLogin implements DelegatedGatewayLogin {
   private async passwordAccount(userId: string, expectedRevision?: string) {
     const user = await this.store.getUser(userId)
     if (!user?.passwordHash) return null
-    const revision = `password:${user.sessionEpoch}`
+    const revision = `password:${user.sessionEpoch}:${user.teamId ?? ""}`
     if (user.disabled || (expectedRevision && expectedRevision !== revision)) throw new SignInRequired("Sign in to Moyai again.")
     return { user: { id: user.id, email: user.email, name: user.name, role: user.role, teamId: user.teamId }, revision }
   }

@@ -177,9 +177,31 @@ describe("delegated LiteLLM sign-in", () => {
     const { revision, user } = await sessions.account("user-pat")
     assert.equal(user.teamId, "team-a")
     assert.deepEqual([await sessions.hasActiveGrant("user-pat", revision), await sessions.hasActiveGrant("user-pat", "stale")], [true, false])
-    await store.updateUser("user-pat", { disabled: true })
+    await store.updateUser("user-pat", { teamId: "team-b" })
     assert.equal(await sessions.hasActiveGrant("user-pat", revision), false)
+    const moved = (await sessions.account("user-pat")).revision
+    await store.updateUser("user-pat", { disabled: true })
+    assert.equal(await sessions.hasActiveGrant("user-pat", moved), false)
     assert.equal(await sessions.hasActiveGrant("user-unknown"), false)
+  })
+
+  it("checks a LiteLLM sign-in for background work without renewing it", async (t) => {
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const login = new GatewayLogin(config, server.store)
+    const sessions = delegated(login, server.store)
+    t.mock.method(globalThis, "fetch", async () => Response.json(token))
+    const { url, flow } = await login.begin()
+    const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
+    const { id } = await login.identify(cookie)
+    const { revision } = await sessions.account(id)
+    await server.store.updateGatewayGrant(id, async (sealed) => {
+      const grant = login.open<{ renewAt: number }>(`grant:${id}`, sealed)!
+      return login.seal(`grant:${id}`, { ...grant, renewAt: Date.now() - 1000 })
+    })
+    t.mock.method(globalThis, "fetch", async () => { throw new Error("gateway unavailable") })
+    assert.equal(await sessions.hasActiveGrant(id, revision), true)
+    assert.equal(await sessions.hasActiveGrant(id, "stale"), false)
   })
 
   it("asks people to sign in again when a saved grant predates per-person directory keys", async (t) => {

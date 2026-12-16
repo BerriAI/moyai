@@ -62,6 +62,9 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   validateDeploymentAuth(config)
   initTelemetry(config)
 
+  if (config.authMode === "accounts" && !deps.store && !config.databaseUrl) {
+    throw new Error("MOYAI_AUTH_MODE=accounts requires DATABASE_URL so accounts and settings survive restarts.")
+  }
   const store =
     deps.store ?? (config.databaseUrl ? new PostgresStore(config.databaseUrl) : new MemoryStore())
   const sso = config.authMode === "accounts" ? new SsoConfiguration(config, store) : undefined
@@ -79,7 +82,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     const login = new AccountLogin(config, store, {
       startPath: "/api/auth/oidc/start", callbackPath: "/auth/oidc/callback", current: () => settings.login(),
     })
-    sessionLogin = login
+    sessionLogin = slackLogin = login
     if (config.litellmApiUrl) gatewayLogin = login
   }
   const authenticate = createAuthenticator(config, accounts, sessionLogin)
