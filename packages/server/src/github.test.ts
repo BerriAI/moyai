@@ -727,7 +727,10 @@ describe("organization GitHub App access", () => {
     assert.match(fallback.promptPrefix, /Keep any configured Git author identity\. If none is configured, use Moyai <moyai@users\.noreply\.github\.com>/)
     const fallbackLines = fallback.promptPrefix.split("\n")
     const identityLine = fallbackLines.findIndex(line => line.startsWith("Keep any configured Git author identity."))
-    const grantedLines = granted.promptPrefix.split("\n")
+    const coAuthor = ' End commit messages with "Co-Authored-By: moyai-test[bot] <424242+moyai-test[bot]@users.noreply.github.com>".'
+    assert.ok(granted.promptPrefix.includes(coAuthor))
+    assert.doesNotMatch(fallback.promptPrefix, /Co-Authored-By:/)
+    const grantedLines = granted.promptPrefix.replace(coAuthor, "").split("\n")
     assert.deepEqual(grantedLines.filter((_, index) => index !== identityLine),
       fallbackLines.filter((_, index) => index !== identityLine))
   })

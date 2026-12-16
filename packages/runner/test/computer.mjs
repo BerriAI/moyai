@@ -302,7 +302,7 @@ it("operates a shared browser and editor, pauses for handoff and discards a recy
     await once(owner, "message")
     const handoff = call("request_handoff", {})
     const { request } = await eventually(state, s => s.request)
-    assert.equal(request.reason, "Review the desktop before continuing.")
+    assert.equal(request.reason, "Complete the step that requires your input.")
     assert.equal((await command({ action: "release", clientId })).statusCode, 200)
     assert.equal((await state()).request.id, request.id)
     assert.equal((await call("browser", { action: "snapshot" })).isError, true)
