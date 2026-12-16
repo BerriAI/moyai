@@ -502,7 +502,7 @@ export class WorkspaceMessages {
 
   private async canDeliver(installation: string, senderId: string, linkId: string, userId: string, revision?: string) {
     const key = `${this.channel.id}:sender:${installation}:${senderId}`
-    const current = this.box.open<SenderLink>(key, await this.store.getGatewayGrant(key))
+    const current = this.sender(key, await this.store.getGatewayGrant(key))
     if (current?.account?.userId !== userId || current.linkId !== linkId) return false
     if (!(await this.accountActive(current.account))) throw new SignInRequired("This Moyai account is disabled or was removed.")
     if (this.login && !(await this.login.hasActiveGrant(userId, revision))) throw new SignInRequired()

@@ -262,6 +262,22 @@ test("only a linked sender's opted-in DM can request interactive Gateway tools",
   assert.equal(starts.length, 5)
 })
 
+test("admits a turn from a legacy Slack profile without a stored link ID", async () => {
+  const { workspace, store, send, signIn, starts } = await setup()
+  await signIn("first")
+  const { installation } = (await workspace.current())!
+  const key = `slack:sender:${installation}:U2`
+  const box = new SecretBox(config.sessionSecret)
+  await store.updateGatewayGrant(key, async () => box.seal(key, {
+    account: { userId: user.id, teamId: user.teamId, revision: "first" },
+  }))
+  await signIn("replacement")
+
+  assert.equal(await send(slackEvent("legacy profile")), undefined)
+  assert.equal(starts.length, 1)
+  assert.equal(starts[0].loginRevision, "replacement")
+})
+
 test("concurrent first messages create one session and use distinct operation keys", async t => {
   const { send, link, starts, signIn, store } = await setup()
   const create = t.mock.method(store, "createSession")
