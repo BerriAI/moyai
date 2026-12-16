@@ -94,6 +94,49 @@ test("idle-mode successful poll stops scheduling", async () => {
   dispose()
 })
 
+test("skip (null) is rescheduled at the current cadence — not treated as a failure", async () => {
+  const delays: number[] = []
+  const queued: Array<() => void> = []
+  let result: boolean | null = null
+
+  const schedule = (fn: () => void, ms: number) => { delays.push(ms); queued.push(fn) }
+  const sync = async (): Promise<boolean | null> => result
+
+  const dispose = createComputerPoller(sync, true, schedule)
+
+  // Poll 1: skip at the 1500ms baseline.
+  // If the null branch applied backoff (delay = Math.min(delay*2,30000)) instead
+  // of scheduling at the current delay, delays[0] would be 3000 — assertion fails,
+  // proving this test guards the poller's null branch.
+  await settle()
+  assert.equal(delays[0], 1500, "skip must reschedule at current cadence (1500ms), not treat as failure")
+
+  // Poll 2: consecutive skips leave delay unchanged
+  queued[0]()
+  await settle()
+  assert.equal(delays[1], 1500, "consecutive skips must not accumulate backoff")
+
+  // Poll 3: first real failure after skips — backoff starts from the current 1500ms baseline
+  result = false
+  queued[1]()
+  await settle()
+  assert.equal(delays[2], 3000, "failure after skips must start backoff from the current delay")
+
+  // Poll 4: skip while already backed off — must neither reset nor further increase delay
+  result = null
+  queued[2]()
+  await settle()
+  assert.equal(delays[3], 3000, "skip during backoff must leave the delay unchanged")
+
+  // Poll 5: recovery after a skip-during-backoff sequence resets to 1500ms
+  result = true
+  queued[3]()
+  await settle()
+  assert.equal(delays[4], 1500, "recovery after skip-during-backoff must reset delay to 1500ms")
+
+  dispose()
+})
+
 // --- createPollSync: production skip-classification logic ---
 // Each test targets one specific path.  Proof that the test fails when the
 // corresponding check is removed is noted inline.
