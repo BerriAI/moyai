@@ -152,6 +152,7 @@ export const RunnerCheckpointRequestSchema = z.object({
   writerEpoch: z.number().int().min(1),
   uploadUrl: z.string(),
   nativeStatePaths: z.array(z.string()).default([]),
+  archiveBudgetMs: z.number().int().nonnegative().optional(),
 })
 export type RunnerCheckpointRequest = z.infer<typeof RunnerCheckpointRequestSchema>
 

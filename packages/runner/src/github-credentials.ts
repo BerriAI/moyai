@@ -262,6 +262,7 @@ export class GitHubCredentialLease {
   private readonly hosts = join(this.dir, "hosts.yml")
   private readonly socket = join(this.dir, "git.sock")
   private server?: Server
+  private readonly config = join(this.dir, "config.yml")
   private readonly defaults: SessionGitDefaults
 
   constructor(workspaceRoot: string) {
@@ -315,7 +316,12 @@ export class GitHubCredentialLease {
     const repositories = scoped ? JSON.parse(scoped) : {}
     const cli = token || (tokens.length === 1 ? tokens[0] : undefined)
     if (cli) {
-      writeFileSync(this.hosts, JSON.stringify({ "github.com": { user: "x-access-token", oauth_token: cli, git_protocol: "https" } }),
+      const user = "x-access-token"
+      // Mark the config as migrated so gh doesn't try to resolve the installation token as a user.
+      writeFileSync(this.config, "version: 1\n", { mode: 0o600, flag: "wx" })
+      writeFileSync(this.hosts, JSON.stringify({
+        "github.com": { user, oauth_token: cli, git_protocol: "https", users: { [user]: { oauth_token: cli } } },
+      }),
         { mode: 0o600, flag: "wx" })
     }
     if (refresh) {
@@ -367,6 +373,7 @@ export class GitHubCredentialLease {
     server?.closeAllConnections()
     rmSync(this.file, { force: true })
     rmSync(this.hosts, { force: true })
+    rmSync(this.config, { force: true })
     this.defaults.end()
   }
 
