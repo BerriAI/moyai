@@ -1,5 +1,16 @@
 # syntax=docker/dockerfile:1
 FROM mirror.gcr.io/library/node:22-slim AS node
+FROM ghcr.io/astral-sh/uv:0.13.15 AS uv
+
+FROM node AS hermes
+COPY --from=uv /uv /usr/local/bin/uv
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git
+ENV UV_PYTHON_INSTALL_DIR=/opt/hermes-python UV_PROJECT_ENVIRONMENT=/opt/hermes
+RUN curl -fsSL --retry 3 https://codeload.github.com/NousResearch/hermes-agent/tar.gz/refs/tags/v1.0.4 -o /tmp/hermes.tar.gz && \
+    echo '58ea134a2a8805555c71f23abbcd95693c4d84e007138a14f2894c5c24d64b5a  /tmp/hermes.tar.gz' | sha256sum -c - && \
+    mkdir /opt/hermes-src && tar -xz --strip-components=1 -C /opt/hermes-src -f /tmp/hermes.tar.gz && \
+    uv sync --directory /opt/hermes-src --python 3.14 --locked --no-dev --extra acp && \
+    rm /tmp/hermes.tar.gz
 
 FROM node AS prod-deps
 WORKDIR /app
@@ -25,6 +36,10 @@ COPY packages ./packages
 RUN npm run build
 
 FROM node AS moyai
+COPY --from=hermes /opt/hermes-python /opt/hermes-python
+COPY --from=hermes /opt/hermes /opt/hermes
+COPY --from=hermes /opt/hermes-src /opt/hermes-src
+ENV PATH="/opt/hermes/bin:${PATH}"
 # The agent and browser share one headful X display. Start it on demand, never at image build time.
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
