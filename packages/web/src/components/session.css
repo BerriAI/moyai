@@ -140,6 +140,7 @@
 
 .chat .composer-wrap { width: calc(100% - 2 * var(--ui-gutter)); padding: 8px 0 24px; }
 :is(.composer-wrap, .home-prompt) > .management-error { margin-bottom: 12px; }
+.composer-hint { margin: 0 0 12px; color: var(--ui-muted); font-size: 13px; }
 .composer {
   --input-min: 46px; --input-size: 16px; --inset: 12px;
   position: relative; container: composer / inline-size; background: var(--ui-secondary);
