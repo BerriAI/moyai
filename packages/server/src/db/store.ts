@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import pg from "pg"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
-import { and, asc, desc, eq, gt, isNotNull, sql } from "drizzle-orm"
+import { and, asc, desc, eq, gt, isNotNull, isNull, sql } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
 import type {
   Approval,
@@ -107,7 +107,7 @@ export interface Store {
   createRun(run: Run): Promise<Run>
   getRun(id: string): Promise<Run | null>
   findRunByOperationKey(sessionId: string, operationKey: string): Promise<Run | null>
-  listRuns(sessionId: string): Promise<Run[]>
+  listRuns(sessionId: string, options?: { unfinishedOnly?: boolean }): Promise<Run[]>
   updateRun(id: string, patch: Partial<Run>): Promise<Run | null>
 
   // Persisted monotonic session events (for disconnect/reconnect cursors)
@@ -676,11 +676,11 @@ export class PostgresStore implements Store {
     return row ? mapRun(row) : null
   }
 
-  async listRuns(sessionId: string): Promise<Run[]> {
+  async listRuns(sessionId: string, { unfinishedOnly = false } = {}): Promise<Run[]> {
     const rows = await this.db
       .select()
       .from(runsTable)
-      .where(eq(runsTable.sessionId, sessionId))
+      .where(and(eq(runsTable.sessionId, sessionId), unfinishedOnly ? isNull(runsTable.finishedAt) : undefined))
       .orderBy(desc(runsTable.startedAt))
     return rows.map(mapRun)
   }
@@ -1178,9 +1178,9 @@ export class MemoryStore implements Store {
     }
     return null
   }
-  async listRuns(sessionId: string): Promise<Run[]> {
+  async listRuns(sessionId: string, { unfinishedOnly = false } = {}): Promise<Run[]> {
     return [...this.runs.values()]
-      .filter((r) => r.sessionId === sessionId)
+      .filter((r) => r.sessionId === sessionId && (!unfinishedOnly || r.finishedAt === null))
       .sort((a, b) => b.startedAt.localeCompare(a.startedAt))
   }
   async updateRun(id: string, patch: Partial<Run>): Promise<Run | null> {

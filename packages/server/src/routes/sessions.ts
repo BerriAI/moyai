@@ -100,7 +100,7 @@ export function registerSessionRoutes(
     const metadataOnly = (request.query as { metadataOnly?: string }).metadataOnly === "true"
     const [events, runs, approvals] = await Promise.all([
       metadataOnly ? [] : store.listEvents(id, 0),
-      store.listRuns(id),
+      store.listRuns(id, { unfinishedOnly: metadataOnly }),
       store.listApprovals(id),
     ])
     return { session: { ...session, sandboxEndpoint: null }, events, runs, approvals }

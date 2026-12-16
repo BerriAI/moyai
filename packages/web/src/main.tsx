@@ -18,6 +18,7 @@ import {
   IntegrationsPanel,
 } from "./components/Panels"
 import { api, subscribeSessionEvents, type ModelItem, type StreamState } from "./v2-api"
+import { openSessionTranscript, SessionTranscriptCache } from "./sessionTranscript"
 
 const Settings = React.lazy(() => import("./components/Settings"))
 const emptyTimeline = createSessionTimeline().snapshot()
@@ -79,6 +80,7 @@ function App({ account, onAccountChange, initialDraft }: {
   const [selectedHarness, setSelectedHarnessState] = React.useState("claude-code")
   const [selectedModel, setSelectedModel] = React.useState(account ? "" : "claude-opus-4-6")
   const accountId = account?.id
+  const transcriptCache = React.useMemo(() => new SessionTranscriptCache(), [accountId])
   const [sessionError, setSessionError] = React.useState("")
   const [modelError, setModelError] = React.useState("")
   const modelFor = (harness: string) => {
@@ -192,107 +194,90 @@ function App({ account, onAccountChange, initialDraft }: {
     setSignInDraft("")
     setSessionError("")
     setStreamState("connecting")
-    let unsub: (() => void) | null = null
     let cancelled = false
-    let frame: number | undefined
+    let lastActiveRun: string | null = null
+    let wasReconnecting = false
+    const syncSession = () => {
+      const revision = ++sessionRefreshRef.current
+      void api.getSession(activeSessionId, true).then((fresh) => {
+        if (cancelled || revision !== sessionRefreshRef.current) return
+        setActiveSession(fresh.session)
+        setRuns(fresh.runs)
+        setApprovals(fresh.approvals.filter(a => !decidedApprovals.current.has(a.id)))
+      }).catch(() => {
+        if (!cancelled && revision === sessionRefreshRef.current) setSessionError("Couldn’t refresh this session.")
+      })
+      void refreshSessions().catch(() => {
+        if (!cancelled && revision === sessionRefreshRef.current) setSessionError("Couldn’t update recent sessions.")
+      })
+    }
 
-    void api.getSession(activeSessionId).then((detail) => {
-      if (cancelled) return
-      setActiveSession(detail.session)
-      if (!detail.session.isBotChat) {
-        setSelectedHarnessState(detail.session.harnessId)
-        setSelectedModel(detail.session.modelId)
-      }
-      const current = createSessionTimeline(detail.events)
-      setTimeline(current.snapshot())
-      setRuns(detail.runs)
-      setApprovals(detail.approvals.filter(a => !decidedApprovals.current.has(a.id)))
-      let lastActiveRun: string | null = null
-      let cursor = detail.events.at(-1)?.seq ?? 0
-      let wasReconnecting = false
-      const syncSession = () => {
-        const revision = ++sessionRefreshRef.current
-        void api.getSession(activeSessionId, true).then((fresh) => {
-          if (cancelled || revision !== sessionRefreshRef.current) return
-          setActiveSession(fresh.session)
-          setRuns(fresh.runs)
-          setApprovals(fresh.approvals.filter(a => !decidedApprovals.current.has(a.id)))
-        }).catch(() => {
-          if (!cancelled && revision === sessionRefreshRef.current) setSessionError("Couldn’t refresh this session.")
-        })
-        void refreshSessions().catch(() => {
-          if (!cancelled && revision === sessionRefreshRef.current) setSessionError("Couldn’t update recent sessions.")
-        })
-      }
-      const openStream = (isManualReconnect: boolean) => {
-        unsub?.()
-        if (isManualReconnect) wasReconnecting = true
-        unsub = subscribeSessionEvents(
-          activeSessionId,
-          cursor,
-          (evt) => {
-            if (cancelled || evt.seq <= cursor) return
-            cursor = evt.seq
-            if (current.append(evt) && frame === undefined) {
-              frame = requestAnimationFrame(() => {
-                frame = undefined
-                setTimeline(current.snapshot())
-              })
-            }
-            if (evt.kind === "approval_decision" && typeof evt.payload.approvalId === "string") {
-              dismissApproval(evt.payload.approvalId)
-            }
-            // A queued turn can still look idle when the user message arrives.
-            // Refresh once the worker starts streaming deltas or using tools.
-            const firstActivity = (evt.kind === "tool_call" || evt.kind === "assistant_delta") && evt.runId !== lastActiveRun
-            if (firstActivity) lastActiveRun = evt.runId
-            if (
-              firstActivity ||
-              evt.kind === "user_message" ||
-              evt.kind === "status" ||
-              evt.kind === "sandbox_resumed" ||
-              evt.kind === "assistant_message" ||
-              evt.kind === "task_started" ||
-              evt.kind === "task_result" ||
-              evt.kind === "sandbox_allocated" ||
-              evt.kind === "sandbox_checkpointed" ||
-              evt.kind === "sandbox_released" ||
-              evt.kind === "approval_request" ||
-              evt.kind === "error"
-            ) {
-              syncSession()
-            }
-          },
-          (nextState) => {
-            if (cancelled) return
-            setStreamState(nextState)
-            if (nextState === "reconnecting" || nextState === "closed") {
-              wasReconnecting = true
-            } else if (nextState === "open" && wasReconnecting) {
-              wasReconnecting = false
-              syncSession()
-            }
-          },
-        )
-      }
-      reconnectStreamRef.current = () => {
-        if (!cancelled) openStream(true)
-      }
-      openStream(false)
-    }).catch(error => {
-      if (cancelled) return
-      setSessionError(error.message)
-      setChat({ id: null })
-      void refreshSessions()
+    const transcript = openSessionTranscript({
+      id: activeSessionId,
+      cache: transcriptCache,
+      getSession: api.getSession,
+      subscribe: subscribeSessionEvents,
+      requestFrame: (callback) => requestAnimationFrame(callback),
+      cancelFrame: (handle) => cancelAnimationFrame(handle),
+      onLoaded: (detail) => {
+        setActiveSession(detail.session)
+        if (!detail.session.isBotChat) {
+          setSelectedHarnessState(detail.session.harnessId)
+          setSelectedModel(detail.session.modelId)
+        }
+        setRuns(detail.runs)
+        setApprovals(detail.approvals.filter(a => !decidedApprovals.current.has(a.id)))
+      },
+      onTimeline: setTimeline,
+      onEvent: (evt) => {
+        if (evt.kind === "approval_decision" && typeof evt.payload.approvalId === "string") {
+          dismissApproval(evt.payload.approvalId)
+        }
+        // A queued turn can still look idle when the user message arrives.
+        // Refresh once the worker starts streaming deltas or using tools.
+        const firstActivity = (evt.kind === "tool_call" || evt.kind === "assistant_delta") && evt.runId !== lastActiveRun
+        if (firstActivity) lastActiveRun = evt.runId
+        if (
+          firstActivity ||
+          evt.kind === "user_message" ||
+          evt.kind === "status" ||
+          evt.kind === "sandbox_resumed" ||
+          evt.kind === "assistant_message" ||
+          evt.kind === "task_started" ||
+          evt.kind === "task_result" ||
+          evt.kind === "sandbox_allocated" ||
+          evt.kind === "sandbox_checkpointed" ||
+          evt.kind === "sandbox_released" ||
+          evt.kind === "approval_request" ||
+          evt.kind === "error"
+        ) {
+          syncSession()
+        }
+      },
+      onStreamState: (nextState) => {
+        setStreamState(nextState)
+        if (nextState === "reconnecting" || nextState === "closed") {
+          wasReconnecting = true
+        } else if (nextState === "open" && wasReconnecting) {
+          wasReconnecting = false
+          syncSession()
+        }
+      },
+      onReconnect: () => { wasReconnecting = true },
+      onError: (error) => {
+        setSessionError(error.message)
+        setChat({ id: null })
+        void refreshSessions()
+      },
     })
+    reconnectStreamRef.current = transcript.reconnect
 
     return () => {
       cancelled = true
       reconnectStreamRef.current = null
-      if (frame !== undefined) cancelAnimationFrame(frame)
-      unsub?.()
+      transcript.close()
     }
-  }, [activeSessionId, dismissApproval, refreshSessions])
+  }, [activeSessionId, dismissApproval, refreshSessions, transcriptCache])
 
   const handleSubmitPrompt = async (prompt: string, mentions?: Mention[]) => {
     if (account && !selectedModel) throw new Error(modelError || "Waiting for your LiteLLM models.")
@@ -400,7 +385,7 @@ function App({ account, onAccountChange, initialDraft }: {
                 return
               }
               const fresh = await api.getSession(activeSessionId, true)
-              setActiveSession(fresh.session)
+              setActiveSession(current => current?.id === fresh.session.id ? fresh.session : current)
               await refreshSessions()
             }}
             onSwitchHarness={async (harnessId) => {

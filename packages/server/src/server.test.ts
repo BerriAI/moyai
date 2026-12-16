@@ -103,6 +103,41 @@ async function harnessSwitchFixture(t: TestContext) {
 }
 
 describe("@moyai/server end-to-end lifecycle", () => {
+  it("refreshes session state without reloading the transcript or run history", async t => {
+    const server = await createServer({
+      config: loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
+    })
+    t.after(() => server.close())
+    const { session } = (await server.app.inject({ method: "POST", url: "/api/sessions" })).json()
+    const queued = await server.store.createRun({
+      id: "queued-run", sessionId: session.id, operationKey: "queued", status: "queued",
+      prompt: "Queued turn", harnessId: session.harnessId, modelId: session.modelId,
+      sandboxId: null, writerEpoch: session.writerEpoch, traceId: null, error: null,
+      startedAt: new Date(1).toISOString(), finishedAt: null,
+    })
+    const finished = await server.store.createRun({
+      ...queued, id: "finished-run", operationKey: "finished", status: "completed",
+      startedAt: new Date(0).toISOString(), finishedAt: new Date(1).toISOString(),
+    })
+    for (let i = 0; i < 808; i++) {
+      const kind = i % 8 === 0 ? "tool_result" : "assistant_delta"
+      const payload = kind === "tool_result"
+        ? { callId: String(i), output: "A line of command output\n".repeat(40), isError: false }
+        : { text: "Checking the workspace and running tests." }
+      await server.store.appendEvent(session.id, null, kind, payload)
+    }
+    const url = `/api/sessions/${session.id}`
+    const detail = await server.app.inject({ method: "GET", url })
+    assert.equal(detail.statusCode, 200)
+    assert.equal(detail.json().events.length, 808)
+    assert.deepEqual(detail.json().runs, [queued, finished])
+    const state = await server.app.inject({ method: "GET", url: `${url}?metadataOnly=true` })
+    assert.equal(state.statusCode, 200)
+    assert.equal(state.json().session.status, "idle")
+    assert.deepEqual(state.json(), { ...detail.json(), events: [], runs: [queued] })
+    t.diagnostic(`Session refresh: 808 events / ${Buffer.byteLength(detail.body)} bytes before; 0 events / ${Buffer.byteLength(state.body)} bytes after`)
+  })
+
   it("starts prewarming the default blueprint on listen without waiting for the runner", async t => {
     let start!: (image: unknown) => void
     const started = new Promise(resolve => { start = resolve })
@@ -256,7 +291,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
       const metadata = (
         await server.app.inject({ method: "GET", url: `/api/sessions/${session.id}?metadataOnly=true` })
       ).json()
-      assert.deepEqual(metadata, { session: detail.session, approvals: detail.approvals, events: [], runs: detail.runs })
+      assert.deepEqual(metadata, { session: detail.session, approvals: detail.approvals, events: [], runs: [] })
 
       const repoDir = join(wsDir, "repo")
       await mkdir(repoDir)
