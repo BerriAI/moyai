@@ -61,7 +61,7 @@ export function CopyValue({ value, label, multiline = false }: { value: string; 
   )
 }
 
-export function IntegrationsPanel({ gatewaySignIn = false, onCreateAutomation }: { gatewaySignIn?: boolean; onCreateAutomation: (provider: IntegrationProvider) => void }) {
+export function IntegrationsPanel({ gatewaySignIn = false, onCreateAutomation, onOpenSlackSettings }: { gatewaySignIn?: boolean; onCreateAutomation: (provider: IntegrationProvider) => void; onOpenSlackSettings?: () => void }) {
   const [mcps, setMcps] = React.useState<GatewayMcpServer[]>([])
   const [slack, setSlack] = React.useState<Awaited<ReturnType<typeof api.slackBot>> | "error">()
   const [gatewayBaseUrl, setGatewayBaseUrl] = React.useState("")
@@ -140,7 +140,17 @@ export function IntegrationsPanel({ gatewaySignIn = false, onCreateAutomation }:
 
         {category !== "triggers" && (slack === "error"
           ? <ErrorNotice>Could not load the Slack workspace. Use Refresh to try again.</ErrorNotice>
-          : slack?.bot && slack.workspace && <SlackAccount key={`${slack.workspace}:${slack.bot}`} bot={slack.bot} workspace={slack.workspace} allowToolChoice={gatewaySignIn} />)}
+          : slack?.bot && slack.workspace
+            ? <SlackAccount key={`${slack.workspace}:${slack.bot}`} bot={slack.bot} workspace={slack.workspace} allowToolChoice={gatewaySignIn} />
+            : slack?.available && <section className="integration-card" aria-label="Slack">
+              <div className="integration-section-header">
+                <div className="flex items-center gap-3">
+                  <span className="integration-icon integration-icon-slack"><Hash size={19} /></span>
+                  <div><h2>Slack</h2><p>{onOpenSlackSettings ? "Connect Slack from workspace settings." : "A workspace admin needs to connect Slack first."}</p></div>
+                </div>
+                {onOpenSlackSettings && <Button variant="outline" onClick={onOpenSlackSettings}>Open Slack settings <ArrowUpRight size={13} /></Button>}
+              </div>
+            </section>)}
 
         <div className="integration-toolbar">
           <div className="integration-filters" aria-label="Integration category">
