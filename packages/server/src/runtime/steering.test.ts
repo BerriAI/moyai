@@ -14,7 +14,7 @@ import { SecretBox, WorkspaceAccessRevoked, workspaceDirection } from "../worksp
 import { SessionOrchestrator } from "./lifecycle.js"
 import { createSandboxProvider } from "./opensandbox.js"
 import { createCheckpointStorage } from "./storage.js"
-import { steer, type Direction } from "./steering.js"
+import { steer, steeringPending, type Direction } from "./steering.js"
 
 async function historyFixture(t: TestContext) {
   const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SESSION_SECRET: randomUUID() })
@@ -250,6 +250,20 @@ test("interactive steer falls back to pending when adapter returns pending (no s
   const { send } = await webFixture()
   t.mock.method(globalThis, "fetch", async () => Response.json({ outcome: "pending" }))
   assert.equal(await send(), "pending")
+})
+
+test("a pending web retry preserves an earlier settled uncertain steering claim", async t => {
+  const { store, run, send, box } = await webFixture()
+  let outcome: "uncertain" | "pending" | "injected" = "uncertain"
+  t.mock.method(globalThis, "fetch", async () => Response.json({ outcome }))
+  assert.equal(await send(), "uncertain")
+  assert.equal(await steeringPending(store, box, run.sessionId, run.id), true)
+  outcome = "pending"
+  assert.equal(await send(), "pending")
+  assert.equal(await steeringPending(store, box, run.sessionId, run.id), true)
+  outcome = "injected"
+  assert.equal(await send(), "injected")
+  assert.equal(await steeringPending(store, box, run.sessionId, run.id), false)
 })
 
 test("interactive steer is a no-op when the turn has already ended", async t => {

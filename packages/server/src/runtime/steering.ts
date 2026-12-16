@@ -88,7 +88,7 @@ export async function steer(
     admitted = true
     if (input.webFollowup) {
       const inFlight = prior?.inFlight ?? 0
-      return box.seal(id, { ...attempt, inFlight: inFlight + 1, uncertain: inFlight > 0 && prior?.uncertain })
+      return box.seal(id, { ...attempt, inFlight: inFlight + 1, uncertain: prior?.uncertain })
     }
     return raw ?? box.seal(id, attempt)
   })
