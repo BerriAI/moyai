@@ -1,11 +1,44 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { reviewSlackManifest } from "./slack.js"
+import { reviewSlackManifest, slackCredentialFormState } from "./slack.js"
 
 const urls = {
   eventsUrl: "https://moyai.example.test/hooks/slack/events",
   redirectUrl: "https://moyai.example.test/api/admin/integrations/slack/oauth/callback",
 }
+
+test("the Slack credential form requires both secrets for a new app", () => {
+  assert.deepEqual(slackCredentialFormState({ clientSecretSet: false, signingSecretSet: false, deploymentCredentials: false }), {
+    editing: false,
+    clientId: { defaultValue: "", readOnly: false },
+    clientSecret: { required: true, placeholder: undefined },
+    signingSecret: { required: true, placeholder: undefined },
+  })
+})
+
+test("the Slack credential form prefills a read-only deployment client ID without populating secrets", () => {
+  const saved = { required: false, placeholder: "Saved, leave blank to keep" }
+  assert.deepEqual(slackCredentialFormState({
+    clientId: "deployment-app", clientSecretSet: true, signingSecretSet: true, deploymentCredentials: true,
+  }), {
+    editing: true,
+    clientId: { defaultValue: "deployment-app", readOnly: true },
+    clientSecret: saved,
+    signingSecret: saved,
+  })
+})
+
+test("the Slack credential form leaves each already-saved secret optional independently", () => {
+  const fields = slackCredentialFormState({
+    clientId: "saved-app", clientSecretSet: true, signingSecretSet: false, deploymentCredentials: false,
+  })
+  assert.deepEqual(fields, {
+    editing: true,
+    clientId: { defaultValue: "saved-app", readOnly: false },
+    clientSecret: { required: false, placeholder: "Saved, leave blank to keep" },
+    signingSecret: { required: true, placeholder: undefined },
+  })
+})
 
 test("manifest review keeps app-specific features, scopes, events and configures OAuth + Events API", () => {
   const existing = {

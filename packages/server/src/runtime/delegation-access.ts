@@ -9,7 +9,7 @@ const localSecret = randomBytes(32)
 export function delegationAccess(config: AppConfig, runId: string) {
   const secret = checkpointSecret(config) ?? (config.sessionSecret.length >= 32 ? config.sessionSecret : localSecret)
   const token = createHmac("sha256", secret).update(`moyai-delegation-v1:${runId}`).digest("base64url")
-  const url = new URL(`/api/internal/delegation/${encodeURIComponent(runId)}`, config.publicUrl).toString()
+  const url = new URL(`/api/internal/delegation/${encodeURIComponent(runId)}`, config.internalUrl).toString()
   return { url, token }
 }
 

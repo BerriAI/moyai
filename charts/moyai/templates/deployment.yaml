@@ -25,6 +25,25 @@ spec:
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- if gt (int .Values.replicaCount) 1 }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          minDomains: 2
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          nodeTaintsPolicy: Honor
+          labelSelector:
+            matchLabels:
+              {{- include "moyai.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: server
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "moyai.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: server
+      {{- end }}
       serviceAccountName: {{ default (include "moyai.fullname" .) .Values.serviceAccount.name }}
       securityContext:
         runAsNonRoot: true
@@ -53,6 +72,8 @@ spec:
               {{- else }}
               value: "http://{{ include "moyai.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}"
               {{- end }}
+            - name: MOYAI_INTERNAL_URL
+              value: "http://{{ include "moyai.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}"
             - name: MOYAI_RUNTIME_PROFILE
               value: {{ .Values.runtimeProfile | quote }}
             {{- if eq .Values.auth.mode "litellm" }}
