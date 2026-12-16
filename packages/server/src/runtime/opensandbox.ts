@@ -18,8 +18,19 @@ import { allowedCheckpointOrigins } from "./storage.js"
 const CREATE_ID_LABEL = "moyai.create-id"
 const MAX_WARM_ATTACH_ATTEMPTS = 3
 const WARM_ATTACH_TIMEOUT_MS = 10_000
+const TRANSITIONAL_SANDBOX_STATES = new Set(["Creating", "Pending", "Resuming", "Pausing", "Stopping"])
+const UNUSABLE_SANDBOX_STATES = new Set(["Failed", "Error", "Deleting", "Deleted", "Terminated", "Paused"])
 
-function bindSigningKey(pem?: string) {
+export class StaleSandboxError extends Error {
+  constructor(readonly sandboxId: string, detail: string) {
+    super(`Sandbox ${sandboxId} is no longer usable: ${detail}`)
+    this.name = "StaleSandboxError"
+  }
+}
+
+export class SandboxNotReady extends Error {}
+
+export function bindSigningKey(pem?: string) {
   if (!pem) return
   const key = createPrivateKey(pem)
   if (key.asymmetricKeyType !== "ed25519") throw new Error("Runner bind key must be Ed25519")
@@ -594,6 +605,26 @@ export class OpenSandboxProvider implements SandboxProvider {
   async connect(sandboxId: string, signal?: AbortSignal): Promise<RunnerEndpoint> {
     const budget = this.sandboxBudget(signal)
     return this.adapterFactory.budget.run(budget, async () => {
+      let state: string | undefined
+      try {
+        for (let attempt = 0; ; attempt++) {
+          const info = await retryTransient(() => this.manager.getSandboxInfo(sandboxId), budget)
+          state = info.status?.state ?? "unknown"
+          if (info.id !== sandboxId || UNUSABLE_SANDBOX_STATES.has(state)) {
+            throw new StaleSandboxError(sandboxId, info.id !== sandboxId
+              ? `the control plane resolved sandbox ${info.id}`
+              : `the control plane reports state ${state}`)
+          }
+          if (state === "Running") break
+          if (!TRANSITIONAL_SANDBOX_STATES.has(state)) throw new SandboxNotReady(`Sandbox is not ready (state: ${state})`)
+          await backoff(attempt, budget)
+        }
+      } catch (error) {
+        if (budget.aborted && state && TRANSITIONAL_SANDBOX_STATES.has(state) && !(error instanceof StaleSandboxError)) {
+          throw new SandboxNotReady(`Sandbox is not ready (state: ${state})`, { cause: error })
+        }
+        throw error
+      }
       const sandbox = await Sandbox.connect({
         sandboxId, connectionConfig: this.connectionConfig, adapterFactory: this.adapterFactory,
         skipHealthCheck: true, signal: budget,
