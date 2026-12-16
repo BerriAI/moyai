@@ -159,3 +159,14 @@ test("uses an auto router for a harness switch only when no family model exists"
   assert.equal(modelForHarness([router], "claude-code"), "smart-router")
   assert.equal(modelForHarness([router], "hermes"), undefined)
 })
+
+test("prefers direct family models over auto routers with family tokens in their aliases", () => {
+  const models = sortModels([
+    { id: "auto-router-gpt-5" },
+    { id: "claude-smart", isAutoRouter: true },
+    { id: "openai/gpt-5.5" },
+    { id: "anthropic/claude-sonnet" },
+  ])
+  assert.equal(modelForHarness(models, "codex"), "openai/gpt-5.5")
+  assert.equal(modelForHarness(models, "claude-code"), "anthropic/claude-sonnet")
+})

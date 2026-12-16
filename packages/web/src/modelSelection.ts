@@ -52,9 +52,11 @@ export function modelForHarness<T extends { id: string; isAutoRouter?: boolean }
   models: readonly T[], harness: string,
 ): string | undefined {
   // An auto router serves either harness, so it backstops a catalog without a family match.
-  const autoRouter = () => models.find(m => m.isAutoRouter || looksLikeAutoRouterModel(m.id))?.id
-  if (harness === "claude-code") return models.find(m => /claude|fable|opus|sonnet/i.test(m.id))?.id ?? autoRouter()
-  if (harness === "codex") return models.find(m => /sol|astra|gpt-|codex/i.test(m.id))?.id ?? autoRouter()
+  const isAutoRouter = (model: T) => model.isAutoRouter || looksLikeAutoRouterModel(model.id)
+  const directModel = (family: RegExp) => models.find(m => !isAutoRouter(m) && family.test(m.id))?.id
+  const autoRouter = () => models.find(isAutoRouter)?.id
+  if (harness === "claude-code") return directModel(/claude|fable|opus|sonnet/i) ?? autoRouter()
+  if (harness === "codex") return directModel(/sol|astra|gpt-|codex/i) ?? autoRouter()
   return undefined
 }
 
