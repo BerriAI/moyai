@@ -2154,7 +2154,7 @@ export class SessionOrchestrator {
       } catch (error) {
         if (isUnusableSandbox(error)) {
           if (await this.forgetDeletedSandbox(s).catch(() => false)) {
-            this.releaseStaleSandbox(s)
+            if (!isDeletedSandbox(error)) this.releaseStaleSandbox(s)
             await this.emitEvent(s.id, null, "sandbox_released", { sandboxId: s.sandboxId }).catch(() => {
               console.warn(`Could not publish sandbox release for session ${s.id}.`)
             })
