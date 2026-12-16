@@ -36,8 +36,8 @@ function normalizeSecrets(secrets: Iterable<string | undefined>): string[] {
 
 export function withRedactedSecrets<T>(
   secrets: Iterable<string | undefined>,
-  fn: () => Promise<T>,
-): Promise<T> {
+  fn: () => T,
+): T {
   const inherited = secretStore.getStore() ?? []
   const merged = normalizeSecrets([...inherited, ...secrets])
   return secretStore.run(merged, fn)

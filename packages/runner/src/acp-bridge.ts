@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks"
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
 import { access, constants } from "node:fs/promises"
 import { delimiter, join, resolve } from "node:path"
@@ -523,7 +524,7 @@ export class AcpBridge {
             for (const id of pending) this.resolveApproval(id, false)
           }
           entry.handlers = {
-            update: params => withRedactedSecrets([relaySecret], () => {
+            update: withRedactedSecrets([relaySecret], () => AsyncLocalStorage.bind((params: SessionNotification) => {
               // session/load may replay history before the current prompt starts.
               if (!streamingPrompt || params?.sessionId !== sessionId || !params?.update) return
               const { update } = params
@@ -581,7 +582,7 @@ export class AcpBridge {
                 tool.span.end()
               }
               emit({ type: "tool_result", callId, output: "", details: tool?.details, isError })
-            }),
+            })),
             permission: async params => {
               const once = params.options.find(option => option.kind === "allow_once")
               if (!once || signal.aborted || !streamingPrompt || params.sessionId !== sessionId) {
