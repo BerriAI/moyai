@@ -4,6 +4,8 @@ import type { AppConfig } from "../config.js"
 import { getRequestUser } from "../auth/auth.js"
 import type { Accounts } from "../auth/accounts.js"
 import { SsoInput, type SsoConfiguration } from "../auth/sso.js"
+import { GatewayInput, type GatewaySettings } from "../gateway/settings.js"
+import type { AccountLogin } from "../auth/account-login.js"
 import { DisplayName, Email, Password } from "./auth.js"
 
 const Role = z.enum(["admin", "member"])
@@ -19,7 +21,10 @@ const UserChange = z.object({
 const Profile = z.object({ name: DisplayName })
 const PasswordChange = z.object({ currentPassword: z.string().max(256), password: Password })
 
-export function registerSettingsRoutes(app: FastifyInstance, config: AppConfig, accounts: Accounts, sso?: SsoConfiguration): void {
+export function registerSettingsRoutes(
+  app: FastifyInstance, config: AppConfig, accounts: Accounts, sso?: SsoConfiguration,
+  gateway?: GatewaySettings, gatewayLogin?: Pick<AccountLogin, "exchange">,
+): void {
   app.register(async routes => {
     routes.addHook("onRequest", async (request, reply) => {
       const user = getRequestUser(request, config)
@@ -63,6 +68,14 @@ export function registerSettingsRoutes(app: FastifyInstance, config: AppConfig, 
       routes.get("/api/admin/sso", async () => sso.view())
       routes.put("/api/admin/sso", async request => sso.save(SsoInput.parse(request.body)))
       routes.delete("/api/admin/sso", async () => sso.clear())
+    }
+    if (gateway && gatewayLogin) {
+      routes.get("/api/admin/integrations/gateway", async () => gateway.view())
+      routes.put("/api/admin/integrations/gateway", async request => gateway.save(GatewayInput.parse(request.body)))
+      routes.post("/api/admin/integrations/gateway/test", async request => {
+        const user = getRequestUser(request, config)!
+        return gateway.test((path, init) => gatewayLogin.exchange(user.id, path, init))
+      })
     }
   })
 }

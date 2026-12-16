@@ -166,7 +166,7 @@ describe("self-service GitHub access", () => {
     const userToken = randomBytes(32).toString("base64url")
     const refreshToken = randomBytes(32).toString("base64url")
     const refreshedToken = randomBytes(32).toString("base64url")
-    const scopedToken = randomBytes(32).toString("base64url")
+    const appTokens: string[] = []
     const config = loadConfig({
       MOYAI_AUTH_MODE: "proxy", MOYAI_PUBLIC_URL: origin, MOYAI_AUTH_PROXY_SECRET: proxySecret,
     })
@@ -175,6 +175,10 @@ describe("self-service GitHub access", () => {
     let refreshes = 0
     let apiCalls = 0
     let accessibleInstall = false
+    let installationSuspended = false
+    let installationRemoved = false
+    let userInstallationsUnavailable = false
+    let rejectRefresh = false
     let organization = "Example"
     let installationPermissions: Record<string, string> = installation.permissions
     const stub: typeof fetch = async (input, init) => {
@@ -204,22 +208,26 @@ describe("self-service GitHub access", () => {
         if (body.grant_type === "refresh_token") {
           refreshes++
           assert.equal(body.refresh_token, refreshToken)
-          return json({ access_token: refreshedToken, expires_in: 3600 })
+          if (rejectRefresh) return json({ error: "invalid_grant" })
+          return json({ access_token: refreshedToken, expires_in: 3600, refresh_token: refreshToken })
         }
         assert.equal(body.redirect_uri, `${origin}/api/github/oauth/callback`)
         return json({ access_token: userToken, expires_in: 3600, refresh_token: refreshToken, refresh_token_expires_in: 7200 })
       }
       if (url.pathname === "/user/installations") {
         assert.ok([userToken, refreshedToken].some(token => auth === `Bearer ${token}`))
+        if (userInstallationsUnavailable) return json({}, 503)
         return json({ installations: accessibleInstall ? [installation, { ...installation, id: 18, account: { login: "Unapproved", type: "Organization" } }] : [] })
       }
       if (url.pathname === "/app/installations") {
         return json([{ ...installation, account: { ...installation.account, login: organization }, permissions: installationPermissions }])
       }
       if (url.pathname === "/app/installations/17") {
+        if (installationRemoved) return json({}, 404)
         assert.equal(typeof auth, "string")
         assert.equal(JSON.parse(Buffer.from(auth!.split(".")[1]!, "base64url").toString()).iss, "42")
-        return json({ ...installation, account: { ...installation.account, login: organization }, permissions: installationPermissions })
+        return json({ ...installation, account: { ...installation.account, login: organization }, permissions: installationPermissions,
+          suspended_at: installationSuspended ? new Date(clock).toISOString() : null })
       }
       if (url.pathname === "/user") return json({ login: "octocat" })
       if (url.pathname === "/user/installations/17/repositories") {
@@ -228,8 +236,14 @@ describe("self-service GitHub access", () => {
       }
       if (url.pathname === "/app/installations/17/access_tokens") {
         assert.equal(init?.method, "POST")
-        assert.deepEqual(JSON.parse(String(init?.body)), { repository_ids: [1], permissions: { contents: "read", pull_requests: "read" } })
-        return json({ token: scopedToken, expires_at: new Date(clock + 3600_000).toISOString() })
+        assert.deepEqual(JSON.parse(String(init?.body)), { permissions: installationPermissions })
+        const token = randomBytes(32).toString("base64url")
+        appTokens.push(token)
+        return json({ token, expires_at: new Date(clock + 3600_000).toISOString() })
+      }
+      if (url.pathname === "/installation/repositories") {
+        assert.ok(appTokens.some(token => auth === `Bearer ${token}`))
+        return json({ repositories: [{ ...repository(1), owner: { login: organization } }] })
       }
       throw new Error(`Unexpected GitHub path ${url.pathname}`)
     }
@@ -291,7 +305,20 @@ describe("self-service GitHub access", () => {
     const status = (await restarted.app.inject({ url: "/api/github/status", headers: member })).json()
     assert.deepEqual(status.organizations, ["Example"])
     assert.equal(status.linkedAccount, null)
-    assert.deepEqual((await restarted.app.inject({ url: "/api/github/repositories", headers: member })).json().repositories, [])
+    assert.deepEqual((await restarted.app.inject({ url: "/api/github/repositories", headers: member })).json().repositories.map((repo: { fullName: string }) => repo.fullName), ["Example/repo-1"])
+
+    const memberId = `user-${createHash("sha256").update("member@example.com").digest("hex").slice(0, 32)}`
+    const botTurn = await restarted.github.workspaceContext(memberId)
+    const botToken = appTokens.at(-1)!
+    assert.equal(botTurn.env.GH_TOKEN, "")
+    assert.equal(botTurn.env.GITHUB_TOKEN, "")
+    assert.deepEqual(JSON.parse(botTurn.env.MOYAI_GITHUB_REPO_TOKENS!), { "example/repo-1": botToken })
+    assert.deepEqual(botTurn.scopedSecrets, [botToken])
+    assert.ok(!JSON.stringify(botTurn.workspaceFiles).includes(botToken))
+    assert.ok(!botTurn.promptPrefix.includes(botToken))
+    const nextBotTurn = await restarted.github.workspaceContext(memberId)
+    assert.notEqual(appTokens.at(-1), botToken)
+    assert.deepEqual(nextBotTurn.scopedSecrets, [appTokens.at(-1)])
 
     const link = new URL((await restarted.app.inject({ url: "/api/github/oauth/start", headers: member })).headers.location!)
     const callback = `/api/github/oauth/callback?code=link-code&state=${link.searchParams.get("state")}`
@@ -304,19 +331,24 @@ describe("self-service GitHub access", () => {
       instance.inject({ url: "/api/github/repositories", headers: member })))
     for (const response of afterRefresh) assert.deepEqual(response.json().repositories.map((repo: { fullName: string }) => repo.fullName), ["Example/repo-1"])
     assert.equal(refreshes, 1)
-    const memberId = `user-${createHash("sha256").update("member@example.com").digest("hex").slice(0, 32)}`
+    const appTokenCount = appTokens.length
     const { env, scopedSecrets, workspaceFiles } = await restarted.github.workspaceContext(memberId)
-    assert.equal(env.GH_TOKEN, "")
-    assert.equal(env.GITHUB_TOKEN, "")
-    assert.deepEqual(JSON.parse(env.MOYAI_GITHUB_REPO_TOKENS!), { "example/repo-1": scopedToken })
-    assert.deepEqual(scopedSecrets, [scopedToken])
-    assert.ok(!JSON.stringify(env).includes(refreshedToken))
-    assert.ok(!JSON.stringify(workspaceFiles).includes(scopedToken))
+    assert.deepEqual(env, { GH_TOKEN: refreshedToken, GITHUB_TOKEN: refreshedToken })
+    assert.equal(scopedSecrets, undefined)
+    assert.ok(!JSON.stringify(workspaceFiles).includes(refreshedToken))
+    assert.equal(appTokens.length, appTokenCount)
+    accessibleInstall = false
+    assert.deepEqual((await restarted.github.workspaceContext(memberId)).env, { GH_TOKEN: "", GITHUB_TOKEN: "" })
+    accessibleInstall = true
+    userInstallationsUnavailable = true
+    await assert.rejects(() => restarted.github.workspaceContext(memberId), /GitHub App installations could not be loaded/)
+    userInstallationsUnavailable = false
+    assert.equal(appTokens.length, appTokenCount)
     organization = "Renamed"
     assert.deepEqual((await restarted.github.repositoryCatalog(memberId)).repositories.map(repo => repo.fullName), ["Renamed/repo-1"])
     assert.deepEqual((await app.inject({ url: "/api/github/status", headers: member })).json().organizations, ["Renamed"])
     assert.deepEqual((await restarted.github.connections.settings())?.installations, [{ id: 17, organization: "Renamed" }])
-    assert.deepEqual(JSON.parse((await restarted.github.workspaceContext(memberId)).env.MOYAI_GITHUB_REPO_TOKENS!), { "renamed/repo-1": scopedToken })
+    assert.equal((await restarted.github.workspaceContext(memberId)).env.GH_TOKEN, refreshedToken)
     installationPermissions = { pull_requests: "write" }
     const statusWithoutContents = (await app.inject({ url: "/api/github/status", headers: member })).json()
     assert.equal(statusWithoutContents.linkedAccount, "octocat")
@@ -327,8 +359,31 @@ describe("self-service GitHub access", () => {
     const turnWithoutContents = await restarted.github.workspaceContext(memberId)
     assert.deepEqual(JSON.parse(turnWithoutContents.workspaceFiles[".moyai/repositories.json"]!).repositories, [])
     assert.deepEqual(turnWithoutContents.env, { GH_TOKEN: "", GITHUB_TOKEN: "" })
+    installationPermissions = installation.permissions
+    clock += 3600_000
+    rejectRefresh = true
+    const expiredCatalog = await restarted.app.inject({ url: "/api/github/repositories", headers: member })
+    assert.equal(expiredCatalog.statusCode, 403)
+    assert.match(expiredCatalog.json().message, /authorization expired.*Connect it again/)
+    await assert.rejects(() => restarted.github.workspaceContext(memberId), /authorization expired.*Connect it again/)
+    await assert.rejects(() => restarted.github.workspaceContext(memberId), /authorization expired.*Connect it again/)
+    assert.equal((await app.inject({ url: "/api/github/status", headers: member })).json().linkedAccount, "octocat")
+    assert.equal(refreshes, 2)
+    assert.equal(appTokens.length, appTokenCount)
     assert.equal((await restarted.app.inject({ method: "POST", url: "/api/github/disconnect", headers: member })).statusCode, 200)
     assert.equal((await app.inject({ url: "/api/github/status", headers: member })).json().linkedAccount, null)
+    installationPermissions = { pull_requests: "write" }
+    const emptyCredentials = { GH_TOKEN: "", GITHUB_TOKEN: "" }
+    assert.deepEqual((await restarted.github.workspaceContext(memberId)).env, emptyCredentials)
+    installationPermissions = installation.permissions
+    installationSuspended = true
+    assert.deepEqual((await restarted.github.workspaceContext(memberId)).env, emptyCredentials)
+    installationSuspended = false
+    installationRemoved = true
+    assert.deepEqual((await restarted.github.workspaceContext(memberId)).env, emptyCredentials)
+    assert.equal(appTokens.length, appTokenCount)
+    installationRemoved = false
+    assert.deepEqual(JSON.parse((await restarted.github.workspaceContext(memberId)).env.MOYAI_GITHUB_REPO_TOKENS!), { "renamed/repo-1": appTokens.at(-1) })
   })
 })
 
@@ -359,6 +414,25 @@ function githubFixture(options: { missing?: boolean; suspended?: boolean; wrongO
 }
 
 describe("organization GitHub App access", () => {
+  it("prefers a linked legacy OAuth client over the legacy installation", async () => {
+    const origin = "https://moyai.example.com"
+    const user = { id: "member", email: "member@example.com", name: "Member", role: "member" as const, teamId: null }
+    const oauthToken = randomBytes(32).toString("base64url")
+    const github = new GitHubAccess({
+      ...config, githubUserAppClientId: "client-id", githubUserAppClientSecret: randomBytes(32).toString("base64url"),
+    }, async (input, init) => {
+      const path = new URL(String(input)).pathname
+      if (path === "/login/oauth/access_token") return json({ access_token: oauthToken })
+      assert.equal(new Headers(init?.headers).get("authorization"), `Bearer ${oauthToken}`)
+      if (path === "/user") return json({ login: "member" })
+      if (path === "/user/repos") return json([repository(1)])
+      throw new Error("Unexpected GitHub path")
+    })
+    const link = new URL(await github.connections.authorizeUrl(user, origin))
+    await github.completeOAuth("link-code", link.searchParams.get("state")!, user, origin)
+    assert.deepEqual((await github.workspaceContext(user.id)).env, { GH_TOKEN: oauthToken, GITHUB_TOKEN: oauthToken })
+  })
+
   it("creates signed, short-lived app JWTs and binds discovery to the configured organization", async () => {
     const { github, calls } = githubFixture()
     const status = await github.status()

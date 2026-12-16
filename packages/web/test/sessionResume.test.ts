@@ -1,0 +1,256 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+import type { Run, SessionEvent } from "@moyai/shared"
+import { coalesceSessionRefresh, openCreatedSession, openSessionTranscript, SessionTranscriptCache } from "../src/sessionTranscript"
+import type { SessionTimeline } from "../src/components/sessionTimeline"
+
+interface Detail { session: { id: string }; events: SessionEvent[]; runs: Run[]; approvals: never[] }
+interface Subscription {
+  id: string
+  afterSeq: number
+  closed: boolean
+  emit: (evt: SessionEvent) => void
+}
+
+function message(sessionId: string, seq: number, text = `${sessionId}-${seq}`): SessionEvent {
+  return {
+    id: `${sessionId}-event-${seq}`, seq, sessionId, runId: null, kind: "user_message",
+    payload: { text }, createdAt: new Date(0).toISOString(),
+  }
+}
+
+const texts = (timeline: SessionTimeline) =>
+  timeline.items.map(item => item.kind === "message" ? item.text : item.id)
+const settle = () => new Promise<void>(resolve => setImmediate(resolve))
+
+// A stand-in for the API and SSE endpoint, with App's real timeline model on top.
+function harness(server: Record<string, SessionEvent[]>, onEvent?: (event: SessionEvent) => void) {
+  const requests: { id: string; metadataOnly: boolean }[] = []
+  const subscriptions: Subscription[] = []
+  const log: string[] = []
+  const timelines: SessionTimeline[] = []
+  const loaded: Detail[] = []
+  const accepted: number[] = []
+  const frames = new Map<number, () => void>()
+  const runs: Record<string, Run[]> = {}
+  let nextFrame = 1
+  let gate: Promise<void> | undefined
+
+  const open = (id: string, cache: SessionTranscriptCache, initial?: Detail) => openSessionTranscript<Detail>({
+    id, cache, initial,
+    getSession: async (sessionId, metadataOnly) => {
+      requests.push({ id: sessionId, metadataOnly })
+      await gate
+      const sessionRuns = runs[sessionId] ?? []
+      return {
+        session: { id: sessionId }, events: metadataOnly ? [] : [...server[sessionId]],
+        runs: metadataOnly ? sessionRuns.filter(run => !run.finishedAt) : sessionRuns, approvals: [],
+      }
+    },
+    subscribe: (sessionId, afterSeq, onEvent) => {
+      log.push(`subscribe:${sessionId}:${afterSeq}`)
+      const sub: Subscription = { id: sessionId, afterSeq, closed: false, emit: onEvent }
+      subscriptions.push(sub)
+      return () => { sub.closed = true }
+    },
+    requestFrame: callback => { frames.set(nextFrame, callback); return nextFrame++ },
+    cancelFrame: handle => { frames.delete(handle) },
+    onLoaded: detail => { loaded.push(detail); log.push(`loaded:${detail.session.id}`) },
+    onTimeline: timeline => { timelines.push(timeline); log.push(`timeline:${texts(timeline).length}`) },
+    onEvent: evt => { accepted.push(evt.seq); onEvent?.(evt) },
+    onReconnect: () => { log.push("reconnect") },
+    onError: error => { throw error },
+  })
+  // The server replays everything after the cursor, as GET /events?afterSeq= does.
+  const replay = (sub: Subscription, ...extra: SessionEvent[]) => {
+    for (const evt of [...extra, ...server[sub.id].filter(e => e.seq > sub.afterSeq)]) sub.emit(evt)
+  }
+  const flushFrames = () => {
+    for (const [handle, callback] of [...frames]) { frames.delete(handle); callback() }
+  }
+  return {
+    open, replay, flushFrames, requests, subscriptions, log, timelines, loaded, accepted, frames, runs,
+    hold() { let release!: () => void; gate = new Promise(resolve => { release = resolve }); return () => { gate = undefined; release() } },
+  }
+}
+
+test("a replay burst triggers one immediate and at most one trailing refresh", async () => {
+  const server = { A: [message("A", 1)] }
+  const refreshes: (() => void)[] = []
+  let closed = false
+  const refresh = coalesceSessionRefresh(() => new Promise<void>(resolve => refreshes.push(resolve)), () => closed)
+  const h = harness(server, () => { void refresh() })
+  const cache = new SessionTranscriptCache()
+  const first = h.open("A", cache)
+  await settle()
+  first.close()
+  server.A.push(...Array.from({ length: 100 }, (_, i) => message("A", i + 2)))
+  const reopened = h.open("A", cache)
+  await settle()
+  h.replay(h.subscriptions.at(-1)!)
+  assert.equal(h.accepted.length, 100)
+  assert.equal(refreshes.length, 1)
+  refreshes[0]()
+  await settle()
+  assert.equal(refreshes.length, 2)
+  refreshes[1]()
+  await settle()
+  assert.equal(refreshes.length, 2)
+
+  void refresh()
+  void refresh()
+  assert.equal(refreshes.length, 3)
+  closed = true
+  reopened.close()
+  refreshes[2]()
+  await settle()
+  assert.equal(refreshes.length, 3, "closing the session drops its queued refresh")
+})
+
+test("opens from the creation response without a GET and subscribes after the first message", async () => {
+  const first = message("A", 1)
+  const h = harness({ A: [first, message("A", 2)] })
+  const opened = h.open("A", new SessionTranscriptCache(), {
+    session: { id: "A" }, events: [first], runs: [], approvals: [],
+  })
+  await settle()
+  assert.deepEqual(h.requests, [])
+  assert.equal(h.subscriptions[0].afterSeq, 1)
+  assert.deepEqual(texts(h.timelines[0]), ["A-1"])
+  h.replay(h.subscriptions[0], first)
+  h.flushFrames()
+  assert.deepEqual(texts(h.timelines.at(-1)!), ["A-1", "A-2"])
+  opened.close()
+})
+
+for (const selected of ["A", "B"]) {
+  test(`a delayed creation response leaves the already-open transcript and stream for ${selected} intact`, async () => {
+    const first = message(selected, 1)
+    const h = harness({ [selected]: [first, { ...message(selected, 2, "Finished"), kind: "assistant_message" }] })
+    const cache = new SessionTranscriptCache()
+    let resolveCreation!: (response: { session: { id: string }; event: SessionEvent }) => void
+    const response = new Promise<{ session: { id: string }; event: SessionEvent }>(resolve => { resolveCreation = resolve })
+    let activeId: string | null = null
+    const opening = openCreatedSession(() => response, () => activeId, () => {
+      assert.fail("the creation response must not replace an already-open session")
+    })
+    activeId = selected
+    const opened = h.open(activeId, cache)
+    await settle()
+    resolveCreation({ session: { id: "A" }, event: message("A", 1) })
+    try {
+      await opening
+      assert.deepEqual(texts(h.timelines.at(-1)!), [`${selected}-1`, "Finished"])
+      assert.equal(h.subscriptions.length, 1)
+      assert.equal(h.subscriptions[0].afterSeq, 2)
+      assert.equal(h.subscriptions[0].closed, false)
+    } finally {
+      opened.close()
+    }
+  })
+}
+
+test("reopening A after B resumes from A's last sequence without reloading its transcript", async () => {
+  const server = { A: [message("A", 1)], B: [message("B", 1)] }
+  const h = harness(server)
+  const cache = new SessionTranscriptCache()
+
+  const first = h.open("A", cache)
+  await settle()
+  assert.deepEqual(h.requests, [{ id: "A", metadataOnly: false }])
+  assert.equal(h.subscriptions[0].afterSeq, 1)
+  server.A.push(message("A", 2), message("A", 3))
+  h.replay(h.subscriptions[0])
+  assert.deepEqual(h.accepted, [2, 3])
+  h.flushFrames()
+  assert.deepEqual(texts(h.timelines.at(-1)!), ["A-1", "A-2", "A-3"])
+
+  first.close()
+  assert.equal(h.subscriptions[0].closed, true)
+  const second = h.open("B", cache)
+  await settle()
+  const bSub = h.subscriptions.at(-1)!
+  assert.deepEqual(h.requests.at(-1), { id: "B", metadataOnly: false })
+  assert.equal(bSub.id, "B")
+  assert.equal(bSub.afterSeq, 1)
+  assert.deepEqual(texts(h.timelines.at(-1)!), ["B-1"])
+
+  // A moves on while the user is looking at B.
+  server.A.push(message("A", 4), message("A", 5))
+  const queued: Run = {
+    id: "A-queued", sessionId: "A", operationKey: "queued", status: "queued", prompt: "A-5",
+    harnessId: "claude-code", modelId: "model", sandboxId: null, writerEpoch: 0, traceId: null,
+    error: null, startedAt: new Date(0).toISOString(), finishedAt: null,
+  }
+  h.runs.A = [queued]
+  second.close()
+  assert.equal(bSub.closed, true)
+  h.requests.length = 0
+  h.log.length = 0
+  h.timelines.length = 0
+  h.accepted.length = 0
+
+  const reopened = h.open("A", cache)
+  await settle()
+  // Only the metadata refresh went out; the 3 cached events are on screen before any replay.
+  assert.deepEqual(h.requests, [{ id: "A", metadataOnly: true }])
+  assert.deepEqual(h.log, ["loaded:A", "timeline:3", "subscribe:A:3"])
+  assert.deepEqual(texts(h.timelines[0]), ["A-1", "A-2", "A-3"])
+  assert.deepEqual(h.loaded.at(-1)?.runs, [queued])
+  const sub = h.subscriptions.at(-1)!
+  assert.equal(sub.afterSeq, 3)
+
+  // Overlap with what is already shown must not duplicate it.
+  h.replay(sub, message("A", 3), message("A", 2))
+  assert.deepEqual(h.accepted, [4, 5])
+  assert.equal(h.timelines.length, 1)
+  h.flushFrames()
+  assert.equal(h.timelines.length, 2, "both replayed events share one frame")
+  assert.deepEqual(texts(h.timelines.at(-1)!), ["A-1", "A-2", "A-3", "A-4", "A-5"])
+
+  // A manual reconnect picks up at the last accepted sequence, not at the cached one.
+  server.A.push(message("A", 6))
+  reopened.reconnect()
+  const resumed = h.subscriptions.at(-1)!
+  assert.equal(sub.closed, true)
+  assert.equal(resumed.afterSeq, 5)
+  assert.equal(h.log.at(-2), "reconnect")
+  h.replay(resumed, message("A", 5))
+  assert.deepEqual(h.accepted, [4, 5, 6])
+  assert.deepEqual(h.requests, [{ id: "A", metadataOnly: true }])
+  reopened.close()
+  assert.equal(resumed.closed, true)
+})
+
+test("closing before the load finishes keeps the cached transcript and never subscribes", async () => {
+  const h = harness({ A: [message("A", 1), message("A", 2)] })
+  const cache = new SessionTranscriptCache()
+  cache.remember("A", [message("A", 1), message("A", 2)])
+  const release = h.hold()
+  const view = h.open("A", cache)
+  view.close()
+  release()
+  await settle()
+  assert.deepEqual(h.requests, [{ id: "A", metadataOnly: true }])
+  assert.deepEqual(h.log, [])
+  assert.deepEqual(cache.take("A")?.map(e => e.seq), [1, 2])
+})
+
+test("closing cancels a pending frame, and a closed view ignores late events", async () => {
+  const h = harness({ A: [message("A", 1)] })
+  const cache = new SessionTranscriptCache()
+  const view = h.open("A", cache)
+  await settle()
+  const sub = h.subscriptions[0]
+  sub.emit(message("A", 2))
+  assert.equal(h.frames.size, 1)
+  const shown = h.timelines.length
+  view.close()
+  assert.equal(h.frames.size, 0)
+  sub.emit(message("A", 3))
+  assert.deepEqual(h.accepted, [2])
+  assert.equal(h.timelines.length, shown)
+  assert.deepEqual(cache.take("A")?.map(e => e.seq), [1, 2])
+  view.reconnect()
+  assert.equal(h.subscriptions.length, 1)
+})

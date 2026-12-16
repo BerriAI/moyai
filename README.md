@@ -40,11 +40,12 @@ Moyai runs turns through Temporal by default. For local development, start a Tem
 
 ```bash
 export DATABASE_URL=postgresql://localhost:5432/moyai
+export MOYAI_CHECKPOINT_STORAGE=local
 npm run dev       # Control plane + built UI on http://127.0.0.1:8787
 npm run dev:web   # Vite dev server with /api proxy on http://127.0.0.1:5173
 ```
 
-For single-process development, `MOYAI_TEMPORAL_ENABLED=false npm run dev` runs turns in process and uses memory when `DATABASE_URL` is unset. In this mode a server restart can strand a turn.
+For single-process development, `MOYAI_CHECKPOINT_STORAGE=local MOYAI_TEMPORAL_ENABLED=false npm run dev` runs turns in process and uses memory when `DATABASE_URL` is unset. In this mode a server restart can strand a turn.
 
 ### Computer
 
@@ -107,9 +108,27 @@ When `temporal.address` is set, Moyai starts its Temporal worker alongside the A
 
 The chart defaults to one server replica. Its PodDisruptionBudget blocks voluntary eviction of that replica, so a node drain must wait rather than take Moyai offline. The budget does not protect against a node failure or forced termination.
 
-For a drainable installation, set `replicaCount: 2` with shared PostgreSQL, external Temporal, shared S3 checkpoint storage and the same session signing secret across replicas. Use OpenSandbox rather than the process-local static endpoint pool. The scheduler requires space on two eligible nodes and prefers separate zones; check that both replicas are Ready on different nodes before draining either node.
+The chart requires Kubernetes 1.30 or later for the `preStop.sleep` lifecycle hook. On Kubernetes 1.30 through 1.33, the `PodLifecycleSleepAction` feature gate must remain enabled (the default).
+
+For a drainable installation, set `replicaCount: 2` with shared PostgreSQL, external Temporal, shared checkpoint storage (PostgreSQL or S3) and the same session signing secret across replicas. Use OpenSandbox rather than the process-local static endpoint pool. The scheduler requires space on two eligible nodes and prefers separate zones; check that both replicas are Ready on different nodes before draining either node.
+
+With those same requirements, set `autoscaling.enabled: true` to let the HorizontalPodAutoscaler use CPU and memory metrics. The default range is 2–5 pods; adjust `autoscaling.minReplicas` and `autoscaling.maxReplicas` for your cluster. The cluster must provide `metrics.k8s.io`, and both CPU and memory resource requests must be set. The disruption budget and placement rules follow the minimum replica count. Leave capacity for one extra pod during upgrades.
+
+Use Helm with cluster access for autoscaling upgrades. Helm keeps the live Deployment replica count within the HPA bounds. On a fresh install or an offline render, Helm uses `replicaCount` within those same bounds.
+
+For an ALB that registers pod IPs, have the cluster operator label the namespace **before creating pods**. Use `eks.amazonaws.com/pod-readiness-gate-inject=enabled` for EKS Auto Mode or `elbv2.k8s.aws/pod-readiness-gate-inject=enabled` for the self-managed AWS Load Balancer Controller. The namespace is not managed by the chart.
+
+Set `ingress.enabled: true` with `ingress.host` for a chart-managed ALB. If the target group binding does not exist yet, first install with `replicaCount: 0` and autoscaling disabled. Wait for the controller to create the IP target group binding for the Service, then upgrade with the intended replica settings. On existing installs with an externally managed ALB, keep it external and configure the same IP target type, `/api/health` health check and deregistration delay there. Verify that new pods have a target health readiness gate before retiring existing pods.
+
+Keep `rollout.preStopSeconds` longer than the target group's deregistration delay. `rollout.drainSeconds` sets the maximum wait for active HTTP requests (45 seconds by default) via `MOYAI_HTTP_DRAIN_SECONDS`. The chart requires `rollout.terminationGracePeriodSeconds` to cover both delays plus at least 10 seconds for worker and resource cleanup. Increase the grace period if cleanup takes longer. Session event streams reconnect using their last received cursor.
+
+For a chart-managed ALB, extra target group attributes in `ingress.annotations` are preserved, but `ingress.alb.deregistrationDelaySeconds` always sets the deregistration delay.
 
 The chart uses one Moyai image for the server and for OpenSandbox runners. The Deployment starts `node /app/packages/server/dist/index.js`; OpenSandbox starts `node /app/packages/runner/dist/index.js`. By default, the runner follows the server's `image.repository` and `image.tag`. Set `opensandbox.sandboxImage` only if you need a custom sandbox image. If you manage static runner Pods yourself, use the same image with the runner command and set `HOME=/workspace`.
+
+To cache the runner image on Kubernetes sandbox nodes before sessions start, set `sandboxImagePrepull.enabled: true`. Set its `nodeSelector`, `affinity`, and `tolerations` to match where sandbox Pods can run, and optionally set `priorityClassName` and `resources`. The DaemonSet uses the same runner image as the server's OpenSandbox configuration and rolls out when that reference changes. Prefer an immutable tag or a digest-pinned `opensandbox.sandboxImage`: republishing a mutable tag does not trigger a rollout. A custom image must provide `/bin/true` for the init container.
+
+If the runner registry requires credentials, set `sandboxImagePrepull.imagePullSecrets` to a list of `{name: <secret-name>}` entries for registry Secrets in the Helm release namespace.
 
 ### Size OpenSandbox workspaces
 
@@ -145,9 +164,37 @@ Outside Helm, `MOYAI_TEMPORAL_ADDRESS` defaults to `127.0.0.1:7233` and `MOYAI_T
 
 Moyai commits each run, user message and pending command together. The relay signals one workflow per session. Turns execute in order and approval and interrupt signals can reach the current turn. Temporal receives command identifiers and the action kind. The worker loads credentials at dispatch and reads output from the runner. API replicas serve the committed Postgres event log over SSE. Use shared checkpoint storage and the same session secret across replicas.
 
-After a worker exits, a replacement reconnects to the same sandbox and reads from the last committed event. The runner retains up to 8 MiB of the current or most recent turn. If the runner or cursor is gone, Moyai reports an uncertain outcome. Check the workspace and external actions before submitting a new turn. A portable checkpoint restores files and native conversation state on a later allocation. It cannot restore an interrupted process. The local checkpoint relay accepts archives up to 64 MiB. Use S3 for larger workspaces.
+After a worker exits, a replacement reconnects to the same sandbox and reads from the last committed event. If admission never reached the runner, the replacement can submit the same turn against the same runner reservation. An already admitted turn is not started again. The runner retains up to 8 MiB of the current or most recent turn. If the runner or cursor is gone, Moyai reports an uncertain outcome. Check the workspace and external actions before submitting a new turn. A portable checkpoint restores files and native conversation state on a later allocation. It cannot restore an interrupted process. The checkpoint relay accepts archives up to 64 MiB. Use S3 for larger workspaces.
 
-OpenSandbox renews active leases every minute, including during permission waits. The idle reaper uses the blueprint timeout after activity stops. Warm pool counts reflect the local SDK pool on the responding replica. Each replica manages its own warm pool.
+### Checkpoint storage
+
+Runners upload and download workspace checkpoints with short-lived signed URLs. Choose the backend with `MOYAI_CHECKPOINT_STORAGE` (Helm: `storage.backend`):
+
+| Backend | When | Notes |
+| --- | --- | --- |
+| `s3` | Default when `MOYAI_S3_BUCKET` is set | Direct presigned S3 URLs. Bring your own bucket, region (`MOYAI_S3_REGION`) and optional endpoint (`MOYAI_S3_ENDPOINT`). No size limit from Moyai. |
+| `postgres` | Server default without a bucket; Helm default with a database and no bucket | Moyai relays signed transfers into PostgreSQL (`DATABASE_URL`). The server fails at startup if a prerequisite is missing; Helm requires `database.existingSecret` or `database.url` and `auth.mode` set to `proxy`, `litellm`, or `accounts`. |
+| `local` | Explicit server setting; Helm default with neither a bucket nor a database | Files under `MOYAI_LOCAL_CHECKPOINT_DIR` on one machine, for single-process development. The server never falls back to it. The chart rejects it with `replicaCount > 1` or when autoscaling can create more than one replica. |
+
+Helm uses `Recreate` for local storage: updates cause downtime rather than letting two pods serve different local checkpoint sets. Local checkpoints do not survive pod replacement. PostgreSQL and S3 keep `RollingUpdate`.
+
+The PostgreSQL relay stores each archive as a manifest plus ordered 1 MiB `bytea` chunks (`checkpoint_archives`, `checkpoint_chunks`, created at startup). Uploads stream into one transaction and become visible only when every byte is committed; a failed, oversize, mismatched or disconnected upload publishes nothing, and replacing an archive swaps it atomically. Downloads stream from a single consistent snapshot, return `404` when the archive does not exist, and release their connection when the caller disconnects. Archives are capped at 64 MiB, a transfer lasts at most 5 minutes, and each server runs at most 4 transfers at a time on a separate small connection pool (`503` with retry when busy), so slow clients cannot starve queries and turns. Plan for roughly 5 extra database connections per server replica and for the archive size in database storage. Transfer URLs are bearer credentials, so keep them out of logs.
+
+Retention: every 10 minutes each server removes up to 250 archives that no session references (`sessions.latest_checkpoint_key`, including sessions that share a key after a harness switch) and that were uploaded more than 24 hours ago. Archives are never removed because a session is old or deleted, only because nothing references them.
+
+**Migrating.** Checkpoints are not copied between backends, and Moyai never reads a pod-local directory as a fallback. After switching, a session whose archive lives in the old backend cannot restore it. Before the upgrade, either keep `storage.backend=local` on a single replica, or copy existing archives to the new backend with a signed or presigned upload using the same key.
+
+To run the two-replica handoff tests locally, start `temporal server start-dev` and use a dedicated PostgreSQL test database. The test role needs `CREATEDB`: each handoff fixture creates and drops its own database to isolate both rows and Postgres notifications.
+
+```bash
+npm run build
+MOYAI_TEST_DATABASE_URL=postgresql://localhost:5432/moyai_test \
+  MOYAI_TEST_TEMPORAL_ADDRESS=127.0.0.1:7233 npm test -w @moyai/server
+```
+
+OpenSandbox renews active leases every minute, including during permission waits. The idle reaper uses the blueprint timeout after activity stops. The server prewarms the default blueprint; other blueprints start on demand. Set `opensandbox.warmPoolMin` and `opensandbox.warmPoolMax` in Helm (`MOYAI_OPENSANDBOX_WARM_POOL_MIN` and `MOYAI_OPENSANDBOX_WARM_POOL_MAX` in the environment). They default to 2 and 10, must be between 0 and 10, and can both be set to 0 to disable prewarming. The legacy `warmPoolSize` / `MOYAI_OPENSANDBOX_WARM_POOL_SIZE` still sets the minimum if no explicit minimum is set; legacy 0 alone still disables the pool.
+
+The pool's refill target rises by one per default-blueprint allocation in the last minute, up to the maximum. As demand falls, refills retire ready idle sandboxes above the target without counting in-progress reservations as ready. The `opensandbox.warmPoolMaxConcurrentCreates` / `MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES` setting caps background creates per replica (default 3, range 1–10). Replicas using the same PostgreSQL database and `MOYAI_INTERNAL_URL` share the pool's demand and capacity, including in-progress reservations. Without PostgreSQL, the pool is local to the server process.
 
 Moyai's approval button selects an offered one-time permission. The runner cancels requests that offer only persistent access.
 
@@ -192,14 +239,15 @@ Set `MOYAI_AUTH_MODE=accounts`, `MOYAI_PUBLIC_URL`, a random `MOYAI_SESSION_SECR
 
 ```sh
 MOYAI_AUTH_MODE=accounts
-LITELLM_API_URL=https://gateway.example.com   # Optional: forward each SSO user's JWT to LiteLLM
 ```
 
 On a new install, the first visitor sees **Set up Moyai** and creates the platform admin with an email and password. The setup screen closes once an admin exists. The admin then opens **Settings**.
 
-**Settings → Single sign-on** connects an OIDC identity provider such as Okta. Create an OIDC app with the redirect URI shown on the page (`/auth/oidc/callback`), then enter the issuer URL, client ID, and client secret. Moyai checks the issuer's discovery document before saving and stores the client secret encrypted in PostgreSQL. From then on, anyone who opens Moyai goes straight to the identity provider. The password form stays at `/?local` for admins. Moyai uses Authorization Code with S256 PKCE and `nonce`, and verifies ID tokens against `jwks_uri`. The team claim (default `groups`) holds the LiteLLM team ID. When `LITELLM_API_URL` is set, Moyai forwards the user's IdP-issued JWT directly to LiteLLM through `/api/internal/gateway/*` and renews it with the OIDC `refresh_token`.
+**Settings → AI Gateway** connects LiteLLM. With **Service account token**, everyone uses the gateway permissions of the token, which Moyai stores encrypted in PostgreSQL. With **Token exchange**, Moyai forwards each SSO user's IdP-issued JWT directly to LiteLLM and renews it with the IdP's refresh token. Configure single sign-on before using this method. **Test connection** lists models with the selected credential; for token exchange, save the settings and sign in with SSO before testing. Changing the gateway URL or authentication method requires SSO users to sign in again. Existing `LITELLM_API_URL` and `LITELLM_API_KEY` values seed legacy connections; they do not override settings saved in the UI.
 
-**Settings → Users** lists everyone who can sign in. People who sign in with SSO for the first time join as members of the team in their claim. Admins can add password accounts, change roles, reset passwords, and disable or remove people. Moyai always keeps at least one active admin. Every user can see their team and its members under **Settings → Members**, and **Settings → Roles & permissions** lists what admins and members can do. Password accounts have no IdP token, so their model and MCP calls use `LITELLM_API_KEY` when it is set.
+**Settings → Single sign-on** connects an OIDC identity provider such as Okta. Create an OIDC app with the redirect URI shown on the page (`/auth/oidc/callback`), then enter the issuer URL, client ID, and client secret. Moyai checks the issuer's discovery document before saving and stores the client secret encrypted in PostgreSQL. From then on, anyone who opens Moyai goes straight to the identity provider. The password form stays at `/?local` for admins. Moyai uses Authorization Code with S256 PKCE and `nonce`, and verifies ID tokens against `jwks_uri`. The team claim (default `groups`) holds the LiteLLM team ID.
+
+**Settings → Users** lists everyone who can sign in. People who sign in with SSO for the first time join as members of the team in their claim. Admins can add password accounts, change roles, reset passwords, and disable or remove people. Moyai always keeps at least one active admin. Every user can see their team and its members under **Settings → Members**, and **Settings → Roles & permissions** lists what admins and members can do.
 
 Roles come only from Moyai's user directory, in every sign-in mode. In `litellm` and `proxy` modes, new people also join as members, and the first person to complete setup becomes the admin.
 

@@ -150,6 +150,38 @@ export const appSettingsTable = pgTable("app_settings", {
 })
 
 export const BOOTSTRAP_SQL = `
+CREATE TABLE IF NOT EXISTS sandbox_warm_demand (
+  pool TEXT PRIMARY KEY,
+  allocations TIMESTAMPTZ[] NOT NULL
+);
+-- Checkpoint relay archives: one manifest per key, bytes in ordered ~1 MiB chunks. A replacement
+-- writes a new generation and swaps the manifest in the same transaction that removes the old one.
+CREATE TABLE IF NOT EXISTS checkpoint_archives (
+  key TEXT PRIMARY KEY,
+  generation TEXT NOT NULL,
+  bytes BIGINT NOT NULL,
+  chunks INTEGER NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE IF NOT EXISTS checkpoint_chunks (
+  key TEXT NOT NULL,
+  generation TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  data BYTEA NOT NULL,
+  PRIMARY KEY (key, generation, seq)
+);
+CREATE INDEX IF NOT EXISTS checkpoint_archives_created ON checkpoint_archives (created_at);
+CREATE TABLE IF NOT EXISTS sandbox_warm_slots (
+  pool TEXT NOT NULL,
+  slot INTEGER NOT NULL,
+  owner TEXT NOT NULL,
+  replica TEXT NOT NULL,
+  compatibility TEXT NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  available_until TIMESTAMPTZ,
+  sandbox_id TEXT,
+  PRIMARY KEY (pool, slot)
+);
 CREATE TABLE IF NOT EXISTS gateway_grants (
   user_id TEXT PRIMARY KEY,
   encrypted TEXT NOT NULL
@@ -191,6 +223,7 @@ CREATE TABLE IF NOT EXISTS session_images (
   bytes BYTEA NOT NULL,
   PRIMARY KEY (session_id, name)
 );
+CREATE INDEX IF NOT EXISTS sessions_latest_checkpoint ON sessions (latest_checkpoint_key) WHERE latest_checkpoint_key IS NOT NULL;
 CREATE TABLE IF NOT EXISTS runs (
   id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL,
@@ -226,6 +259,7 @@ ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS interactive BOOLEAN NOT NU
 ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS login_revision TEXT;
 ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS traceparent TEXT;
 ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS tracestate TEXT;
+ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS turn_admission_scope TEXT;
 CREATE INDEX IF NOT EXISTS session_commands_pending ON session_commands (session_id, seq) WHERE NOT delivered;
 CREATE INDEX IF NOT EXISTS session_commands_run ON session_commands (run_id);
 CREATE TABLE IF NOT EXISTS session_events (
@@ -238,6 +272,8 @@ CREATE TABLE IF NOT EXISTS session_events (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   UNIQUE(session_id, seq)
 );
+CREATE INDEX IF NOT EXISTS session_events_transcript_run ON session_events (session_id, run_id, kind, seq)
+  WHERE run_id IS NOT NULL AND kind IN ('user_message', 'assistant_message');
 CREATE TABLE IF NOT EXISTS approvals (
   id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL,

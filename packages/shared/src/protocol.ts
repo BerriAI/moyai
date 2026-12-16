@@ -54,6 +54,9 @@ export const RunnerTurnRequestSchema = z.object({
 })
 export type RunnerTurnRequest = z.infer<typeof RunnerTurnRequestSchema>
 
+export const RUNNER_TURN_SCOPE_HEADER = "x-moyai-runner-turn-scope"
+export const RUNNER_SCOPED_TURN_CONTENT_TYPE = "application/vnd.moyai.scoped-turn+json"
+
 export const RunnerCheckpointRequestSchema = z.object({
   sessionId: z.string(),
   writerEpoch: z.number().int().min(1),
@@ -78,6 +81,7 @@ export const RunnerActivitySchema = z.object({
   reason: z.string().optional(),
   needsRestore: z.boolean().optional(),
   canStartTurn: z.boolean().optional(),
+  turnAdmissionScope: z.string().uuid().optional(),
 })
 export type RunnerActivity = z.infer<typeof RunnerActivitySchema>
 
@@ -88,17 +92,62 @@ export const RunnerApprovalDecisionSchema = z.object({
 })
 export type RunnerApprovalDecision = z.infer<typeof RunnerApprovalDecisionSchema>
 
+export const TOOL_ACTIVITY_LIMITS = { command: 2048, output: 8192, path: 512, editText: 4096, edits: 8 } as const
+export const THOUGHT_STREAM_LIMITS = { maxBytes: 8192 } as const
+export const PLAN_LIMITS = { entries: 32, content: 256 } as const
+
+export const PlanEntrySchema = z.object({
+  content: z.string().min(1).max(PLAN_LIMITS.content),
+  status: z.enum(["pending", "in_progress", "completed"]),
+  priority: z.enum(["high", "medium", "low"]).optional(),
+})
+export type PlanEntry = z.infer<typeof PlanEntrySchema>
+
+export const ToolActivityDetailsSchema = z.object({
+  kind: z.enum(["execute", "edit"]).optional(),
+  command: z.string().max(TOOL_ACTIVITY_LIMITS.command).optional(),
+  path: z.string().min(1).max(TOOL_ACTIVITY_LIMITS.path).optional(),
+  output: z.string().max(TOOL_ACTIVITY_LIMITS.output).optional(),
+  stderr: z.string().max(TOOL_ACTIVITY_LIMITS.output).optional(),
+  exitCode: z.number().int().safe().optional(),
+  edits: z.array(z.object({
+    path: z.string().min(1).max(TOOL_ACTIVITY_LIMITS.path),
+    oldText: z.string().max(TOOL_ACTIVITY_LIMITS.editText).nullable(),
+    newText: z.string().max(TOOL_ACTIVITY_LIMITS.editText),
+  })).max(TOOL_ACTIVITY_LIMITS.edits).optional(),
+  editsTruncated: z.boolean().optional(),
+})
+export type ToolActivityDetails = z.infer<typeof ToolActivityDetailsSchema>
+
 export const RunnerStreamEventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("native_session"), nativeSessionId: z.string() }),
   z.object({ type: z.literal("delta"), text: z.string() }),
   z.object({ type: z.literal("generated_image"), name: GeneratedImageName }),
+  z.object({ type: z.literal("thought_delta"), text: z.string().max(THOUGHT_STREAM_LIMITS.maxBytes) }),
+  z.object({ type: z.literal("plan"), entries: z.array(PlanEntrySchema).max(PLAN_LIMITS.entries) }),
   z.object({ type: z.literal("message"), text: z.string() }),
-  z.object({ type: z.literal("tool_call"), callId: z.string(), name: z.string(), input: z.record(z.unknown()) }),
-  z.object({ type: z.literal("tool_result"), callId: z.string(), output: z.string(), isError: z.boolean().default(false) }),
+  z.object({ type: z.literal("tool_call"), callId: z.string(), name: z.string(), input: z.record(z.unknown()), details: ToolActivityDetailsSchema.optional() }),
+  z.object({ type: z.literal("tool_result"), callId: z.string(), output: z.string(), isError: z.boolean().default(false), details: ToolActivityDetailsSchema.optional() }),
   z.object({ type: z.literal("approval_request"), approvalId: z.string(), toolName: z.string(), summary: z.string(), input: z.record(z.unknown()) }),
   z.object({ type: z.literal("status"), message: z.string() }),
-  z.object({ type: z.literal("interrupted") }),
-  z.object({ type: z.literal("complete"), text: z.string(), usage: z.record(z.number()).optional() }),
+  z.object({ type: z.literal("interrupted"), reason: z.literal("sandbox_shutdown").optional() }),
+  z.object({ type: z.literal("complete"), text: z.string(), segments: z.array(z.string()).optional(), usage: z.record(z.number()).optional() }),
   z.object({ type: z.literal("error"), message: z.string() }),
 ])
 export type RunnerStreamEvent = z.infer<typeof RunnerStreamEventSchema>
+
+export function joinTextSegments(segments: readonly string[]): string {
+  if (segments.length <= 1) return segments[0] ?? ""
+  const nonempty = segments.filter(segment => segment.trim())
+  return nonempty.map((segment, i) => {
+    let start = 0
+    let end = segment.length
+    if (i > 0) {
+      while (start < end && (segment[start] === "\n" || segment[start] === "\r")) start++
+    }
+    if (i < nonempty.length - 1) {
+      while (end > start && (segment[end - 1] === "\n" || segment[end - 1] === "\r")) end--
+    }
+    return segment.slice(start, end)
+  }).join("\n\n")
+}

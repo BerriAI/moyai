@@ -36,8 +36,8 @@ function normalizeSecrets(secrets: Iterable<string | undefined>): string[] {
 
 export function withRedactedSecrets<T>(
   secrets: Iterable<string | undefined>,
-  fn: () => Promise<T>,
-): Promise<T> {
+  fn: () => T,
+): T {
   const inherited = secretStore.getStore() ?? []
   const merged = normalizeSecrets([...inherited, ...secrets])
   return secretStore.run(merged, fn)
@@ -46,11 +46,26 @@ export function withRedactedSecrets<T>(
 export function redactRunnerText(
   value: string,
   extraSecrets?: Iterable<string | undefined>,
+  truncated = false,
 ): string {
   const active = secretStore.getStore() ?? []
   const secrets = extraSecrets ? normalizeSecrets([...active, ...extraSecrets]) : active
   if (secrets.length === 0 || !value) return value
   let redacted = value
+  if (truncated) {
+    let end = value.length
+    for (const secret of secrets) {
+      for (let start = value.indexOf(secret[0], Math.max(0, value.length - secret.length + 1));
+        start !== -1 && start < end;
+        start = value.indexOf(secret[0], start + 1)) {
+        if (secret.startsWith(value.slice(start))) {
+          end = start
+          break
+        }
+      }
+    }
+    if (end < value.length) redacted = value.slice(0, end) + "[REDACTED]"
+  }
   for (const secret of secrets) {
     redacted = redacted.replaceAll(secret, "[REDACTED]")
   }

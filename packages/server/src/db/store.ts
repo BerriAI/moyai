@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto"
 import pg from "pg"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
-import { and, asc, desc, eq, gt, isNotNull, sql } from "drizzle-orm"
+import { and, asc, desc, eq, gt, isNotNull, isNull, lte, sql } from "drizzle-orm"
+import { PostgresWarmSlots } from "../runtime/warm-slots.js"
 import type {
   Approval,
   Automation,
@@ -30,6 +31,10 @@ import {
 // Refresh tokens rotate. Serialize refresh, replacement and logout for the same account.
 type GrantUpdate = (encrypted: string | null, sessions: Pick<Store, "getSession" | "createSession" | "appendEvent" | "recordWebhookDelivery">) => Promise<string | null>
 
+const transcriptFields = ["harnessName", "title", "status", "taskId", "name", "callId", "sourceRunId", "text", "message"]
+type TranscriptEntry = Pick<SessionEvent, "kind" | "payload">
+type TranscriptContext = { events: TranscriptEntry[]; truncated: boolean }
+
 export interface DirectoryUser {
   id: string
   email: string
@@ -51,6 +56,13 @@ export type UserPatch = Partial<Pick<DirectoryUser, "email" | "name" | "role" | 
 export interface StoredSetting {
   value: Record<string, unknown>
   updatedAt: string
+}
+
+export class CheckpointArchiveGone extends Error {
+  statusCode = 409
+  constructor(key: string) {
+    super(`Checkpoint archive ${key} is no longer available. Retry with a current checkpoint.`)
+  }
 }
 
 export class DirectoryConflict extends Error {
@@ -82,6 +94,8 @@ function canChangeApproval(
 }
 
 export interface Store {
+  withSession<T>(id: string, fn: (store: Store, session: Session) => Promise<T>): Promise<T>
+  hasUnfinishedRun(sessionId: string): Promise<boolean>
   getGatewayGrant(userId: string): Promise<string | null>
   updateGatewayGrant(userId: string, update: GrantUpdate): Promise<void>
   listGatewayGrants(prefix: string): Promise<{ key: string; encrypted: string }[]>
@@ -92,7 +106,7 @@ export interface Store {
   createSession(session: Session): Promise<Session>
   getSession(id: string, lock?: "update"): Promise<Session | null>
   listSessions(userId?: string): Promise<Session[]>
-  updateSession(id: string, patch: Partial<Session>): Promise<Session | null>
+  updateSession(id: string, patch: Partial<Session>, requireCheckpointArchive?: boolean): Promise<Session | null>
   deleteSession(id: string): Promise<boolean>
   incrementWriterEpoch(id: string): Promise<number>
 
@@ -110,7 +124,8 @@ export interface Store {
   createRun(run: Run): Promise<Run>
   getRun(id: string): Promise<Run | null>
   findRunByOperationKey(sessionId: string, operationKey: string): Promise<Run | null>
-  listRuns(sessionId: string): Promise<Run[]>
+  listRuns(sessionId: string, options?: { unfinishedOnly?: boolean }): Promise<Run[]>
+  hasCompletedRun(sessionId: string): Promise<boolean>
   updateRun(id: string, patch: Partial<Run>): Promise<Run | null>
 
   // Persisted monotonic session events (for disconnect/reconnect cursors)
@@ -120,7 +135,15 @@ export interface Store {
     kind: SessionEventKind,
     payload: Record<string, unknown>,
   ): Promise<SessionEvent>
-  listEvents(sessionId: string, afterSeq?: number): Promise<SessionEvent[]>
+  listEvents(sessionId: string, afterSeq?: number, limit?: number, throughSeq?: number): Promise<SessionEvent[]>
+  /** Optional cross-process push notification when a session appends an event. */
+  subscribeEvents?(sessionId: string, onNotify: () => void, onDisconnect?: () => void): () => void
+  /** Whether the cross-process event push channel is currently connected. */
+  isEventPushConnected?(): boolean
+  copyTranscript(source: Session, targetId: string, kinds: readonly SessionEventKind[], harnessName: string): Promise<void>
+  latestSwitch(sessionId: string): Promise<SessionEvent["payload"] | undefined>
+  turnStart(sessionId: string, runId: string): Promise<{ seq: number; mentions: unknown } | undefined>
+  recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff"): Promise<TranscriptContext>
 
   // Approvals
   createApproval(approval: Approval): Promise<Approval>
@@ -177,13 +200,32 @@ export type SessionCommand = {
   kind: "turn" | "approval" | "interrupt"
 }
 
+const SESSION_EVENTS_CHANNEL = "moyai_session_events"
+const SESSION_COMMANDS_CHANNEL = "moyai_session_commands"
+const LISTENER_MIN_BACKOFF_MS = 500
+const LISTENER_MAX_BACKOFF_MS = 10_000
+const LISTENER_PROBE_TIMEOUT_MS = 2_000
+
 export class PostgresStore implements Store {
   private pool: pg.Pool
   private db: NodePgDatabase<Record<string, unknown>>
+  private readonly eventListeners = new Map<string, Set<() => void>>()
+  private readonly eventDisconnectListeners = new Set<() => void>()
+  private readonly commandListeners = new Set<() => void>()
+  private listenerClient: pg.PoolClient | null = null
+  private listenerReady = false
+  private listenerStarting: Promise<void> | null = null
+  private listenerReconnectTimer: NodeJS.Timeout | null = null
+  private listenerBackoffMs = LISTENER_MIN_BACKOFF_MS
+  private closed = false
 
   constructor(connection: string | pg.Pool, db?: NodePgDatabase<Record<string, unknown>>) {
     this.pool = typeof connection === "string" ? new pg.Pool({ connectionString: connection, max: 10 }) : connection
     this.db = db ?? drizzle(this.pool)
+  }
+
+  warmSlots(pool: string) {
+    return new PostgresWarmSlots(this.pool, pool)
   }
 
   // Use the same lock order as changeApproval. Network operations stay outside
@@ -232,15 +274,15 @@ export class PostgresStore implements Store {
   ) {
     await this.db.execute(sql`INSERT INTO session_commands (id, session_id, run_id, kind, user_id, team_id, interactive, traceparent, tracestate, login_revision)
       VALUES (${command.id}, ${command.sessionId}, ${command.runId}, ${command.kind}, ${userId}, ${teamId}, ${interactive}, ${traceparent}, ${tracestate}, ${loginRevision ?? null})
-      ON CONFLICT (id) DO NOTHING`)
+      ON CONFLICT (id) DO NOTHING RETURNING pg_notify(${SESSION_COMMANDS_CHANNEL}, '')`)
   }
 
-  async pendingCommands(): Promise<SessionCommand[]> {
+  async pendingCommands(limit = 50): Promise<SessionCommand[]> {
     // Never let a second relay deliver a later command before the first is acknowledged.
     const result = await this.db.execute(sql`SELECT id, "sessionId", "runId", kind FROM (
       SELECT DISTINCT ON (session_id) id, session_id AS "sessionId", run_id AS "runId", kind, seq
       FROM session_commands WHERE NOT delivered ORDER BY session_id, seq
-    ) pending ORDER BY seq LIMIT 50`)
+    ) pending ORDER BY seq LIMIT ${limit}`)
     return result.rows as SessionCommand[]
   }
 
@@ -262,12 +304,21 @@ export class PostgresStore implements Store {
     return Number(result.rows[0].count)
   }
 
-  async markDelivered(id: string) {
-    await this.db.execute(sql`UPDATE session_commands SET delivered = true WHERE id = ${id}`)
+  async dispatchCommand(command: SessionCommand, send: (command: SessionCommand) => Promise<void>) {
+    return this.db.transaction(async tx => {
+      const result = await tx.execute(sql`SELECT c.id FROM session_commands c
+        WHERE c.id = ${command.id} AND NOT c.delivered AND NOT EXISTS (
+          SELECT 1 FROM session_commands earlier
+          WHERE earlier.session_id = c.session_id AND NOT earlier.delivered AND earlier.seq < c.seq
+        ) FOR UPDATE OF c SKIP LOCKED`)
+      if (!result.rows.length) return false
+      await send(command)
+      await tx.execute(sql`UPDATE session_commands SET delivered = true WHERE id = ${command.id}`)
+      return true
+    })
   }
 
   async hasUnfinishedRun(sessionId: string) {
-    await this.recoverAbandonedRuns(sessionId)
     const result = await this.db.execute(sql`SELECT 1 FROM runs WHERE session_id = ${sessionId} AND finished_at IS NULL LIMIT 1`)
     return result.rows.length > 0
   }
@@ -324,6 +375,7 @@ export class PostgresStore implements Store {
           SET status = 'failed', updated_at = now()
           WHERE id = ${id} AND status IN ('queued', 'starting', 'running', 'waiting_approval')
         `)
+        await tx.execute(sql`SELECT pg_notify(${SESSION_EVENTS_CHANNEL}, ${id})`)
       }
     })
   }
@@ -332,7 +384,7 @@ export class PostgresStore implements Store {
     const result = await this.db.execute(sql`UPDATE session_commands SET worker_id = ${workerId}
       WHERE id = ${runId} AND kind = 'turn'
       RETURNING user_id AS "userId", team_id AS "teamId", interactive, login_revision AS "loginRevision",
-        submitted, restore, runner_cursor AS cursor, traceparent, tracestate`)
+        submitted, restore, turn_admission_scope AS "turnAdmissionScope", runner_cursor AS cursor, traceparent, tracestate`)
     return result.rows[0] as {
       userId: string
       teamId: string | null
@@ -340,6 +392,7 @@ export class PostgresStore implements Store {
       loginRevision: string | null
       submitted: boolean
       restore: boolean
+      turnAdmissionScope: string | null
       cursor: number
       traceparent: string | null
       tracestate: string | null
@@ -355,8 +408,10 @@ export class PostgresStore implements Store {
     await this.db.execute(sql`UPDATE session_commands SET restore = true WHERE id = ${runId}`)
   }
 
-  async markSubmitted(runId: string) {
-    await this.db.execute(sql`UPDATE session_commands SET submitted = true WHERE id = ${runId}`)
+  async markSubmitted(runId: string, turnAdmissionScope: string | null, restore: boolean) {
+    await this.db.execute(sql`UPDATE session_commands
+      SET submitted = true, turn_admission_scope = ${turnAdmissionScope}, restore = ${restore}
+      WHERE id = ${runId}`)
   }
 
   async advanceCursor(runId: string) {
@@ -382,7 +437,159 @@ export class PostgresStore implements Store {
   }
 
   async close(): Promise<void> {
+    this.closed = true
+    if (this.listenerReconnectTimer) {
+      clearTimeout(this.listenerReconnectTimer)
+      this.listenerReconnectTimer = null
+    }
+    this.listenerReady = false
+    const client = this.listenerClient
+    this.listenerClient = null
+    if (client) {
+      client.removeAllListeners("notification")
+      client.removeAllListeners("error")
+      client.removeAllListeners("end")
+      client.release(true)
+    }
+    if (this.listenerStarting) {
+      await this.listenerStarting.catch(() => {})
+    }
+    this.eventListeners.clear()
+    this.eventDisconnectListeners.clear()
+    this.commandListeners.clear()
     await this.pool.end()
+  }
+
+  isEventPushConnected(): boolean {
+    return this.listenerReady
+  }
+
+  subscribeCommands(onNotify: () => void): () => void {
+    this.commandListeners.add(onNotify)
+    this.ensureEventListener()
+    return () => { this.commandListeners.delete(onNotify) }
+  }
+
+  subscribeEvents(sessionId: string, onNotify: () => void, onDisconnect?: () => void): () => void {
+    let listeners = this.eventListeners.get(sessionId)
+    if (!listeners) {
+      listeners = new Set()
+      this.eventListeners.set(sessionId, listeners)
+    }
+    listeners.add(onNotify)
+    if (onDisconnect) this.eventDisconnectListeners.add(onDisconnect)
+    this.ensureEventListener()
+    return () => {
+      if (onDisconnect) this.eventDisconnectListeners.delete(onDisconnect)
+      const current = this.eventListeners.get(sessionId)
+      if (!current) return
+      current.delete(onNotify)
+      if (current.size === 0) this.eventListeners.delete(sessionId)
+    }
+  }
+
+  private notifyAllListeners(): void {
+    for (const fn of this.commandListeners) fn()
+    for (const listeners of this.eventListeners.values()) {
+      for (const fn of [...listeners]) fn()
+    }
+  }
+
+  private ensureEventListener(): void {
+    if (this.pool.options.max === 1 || this.closed || this.listenerClient || this.listenerStarting || this.listenerReconnectTimer) return
+    this.listenerStarting = (async () => {
+      let client: pg.PoolClient | null = null
+      try {
+        client = await this.pool.connect()
+        if (this.closed) {
+          client.release(true)
+          return
+        }
+        const activeClient = client
+        const handleDisconnect = () => {
+          if (this.listenerClient !== activeClient) return
+          this.listenerClient = null
+          this.listenerReady = false
+          activeClient.removeAllListeners("notification")
+          activeClient.removeAllListeners("error")
+          activeClient.removeAllListeners("end")
+          activeClient.release(true)
+          this.scheduleListenerReconnect()
+          for (const onDisconnect of [...this.eventDisconnectListeners]) onDisconnect()
+        }
+        activeClient.on("notification", (msg) => {
+          if (msg.channel === SESSION_COMMANDS_CHANNEL) {
+            for (const fn of this.commandListeners) fn()
+            return
+          }
+          if (msg.channel !== SESSION_EVENTS_CHANNEL || !msg.payload) return
+          const listeners = this.eventListeners.get(msg.payload)
+          if (!listeners) return
+          for (const fn of [...listeners]) fn()
+        })
+        activeClient.on("error", handleDisconnect)
+        activeClient.on("end", handleDisconnect)
+        await activeClient.query(`LISTEN ${SESSION_EVENTS_CHANNEL}; LISTEN ${SESSION_COMMANDS_CHANNEL}`)
+        // Verify persistent notification delivery across a pooled connection.
+        // Behind a transaction-mode pooler, LISTEN can succeed without retaining
+        // a session subscription; fail the probe so watchEvents keeps 500ms polling.
+        const probe = `__probe__:${randomUUID()}`
+        const probeArrived = await new Promise<boolean>((resolve) => {
+          const finish = (ok: boolean) => {
+            clearTimeout(timer)
+            activeClient.off("notification", onProbe)
+            resolve(ok)
+          }
+          const timer = setTimeout(() => finish(false), LISTENER_PROBE_TIMEOUT_MS)
+          const onProbe = (msg: pg.Notification) => {
+            if (msg.channel === SESSION_EVENTS_CHANNEL && msg.payload === probe) finish(true)
+          }
+          activeClient.on("notification", onProbe)
+          void this.pool.query(`
+            SELECT pg_notify($1, $2)
+            WHERE $1 NOT IN (SELECT pg_listening_channels())
+          `, [SESSION_EVENTS_CHANNEL, probe]).then(result => {
+            if (result.rowCount === 0) finish(false)
+          }).catch(() => finish(false))
+        })
+        if (this.closed || !probeArrived) {
+          activeClient.removeAllListeners("notification")
+          activeClient.removeAllListeners("error")
+          activeClient.removeAllListeners("end")
+          activeClient.release(true)
+          this.listenerReady = false
+          if (!this.closed) this.scheduleListenerReconnect()
+          return
+        }
+        this.listenerClient = activeClient
+        this.listenerReady = true
+        this.listenerBackoffMs = LISTENER_MIN_BACKOFF_MS
+        // Catch up any events committed while the listener was connecting or reconnecting.
+        this.notifyAllListeners()
+      } catch {
+        if (client && this.listenerClient !== client) {
+          client.removeAllListeners("notification")
+          client.removeAllListeners("error")
+          client.removeAllListeners("end")
+          client.release(true)
+        }
+        this.listenerReady = false
+        this.scheduleListenerReconnect()
+      } finally {
+        this.listenerStarting = null
+      }
+    })()
+  }
+
+  private scheduleListenerReconnect(): void {
+    if (this.closed || this.listenerReconnectTimer || (!this.eventListeners.size && !this.commandListeners.size)) return
+    const delay = this.listenerBackoffMs
+    this.listenerBackoffMs = Math.min(LISTENER_MAX_BACKOFF_MS, this.listenerBackoffMs * 2)
+    this.listenerReconnectTimer = setTimeout(() => {
+      this.listenerReconnectTimer = null
+      if (!this.closed && (this.eventListeners.size || this.commandListeners.size)) this.ensureEventListener()
+    }, delay)
+    this.listenerReconnectTimer.unref()
   }
 
   async getGatewayGrant(userId: string): Promise<string | null> {
@@ -449,16 +656,23 @@ export class PostgresStore implements Store {
     return rows.map(mapSession)
   }
 
-  async updateSession(id: string, patch: Partial<Session>): Promise<Session | null> {
+  async updateSession(id: string, patch: Partial<Session>, requireCheckpointArchive = false): Promise<Session | null> {
     const values: Record<string, unknown> = { ...patch, updatedAt: new Date() }
     if (patch.lastActiveAt) values.lastActiveAt = new Date(patch.lastActiveAt)
     if (patch.createdAt) delete values.createdAt
-    const [row] = await this.db
-      .update(sessionsTable)
-      .set(values)
-      .where(eq(sessionsTable.id, id))
-      .returning()
-    return row ? mapSession(row) : null
+    const update = async (db: typeof this.db) => {
+      const [row] = await db.update(sessionsTable).set(values).where(eq(sessionsTable.id, id)).returning()
+      return row ? mapSession(row) : null
+    }
+    const key = patch.latestCheckpointKey
+    if (!requireCheckpointArchive || !key) return update(this.db)
+    // The reference and archive lock commit together. Cleanup skips locked rows and a
+    // publisher that loses to cleanup cannot point at a missing archive.
+    return this.db.transaction(async tx => {
+      const archive = await tx.execute(sql`SELECT 1 FROM checkpoint_archives WHERE key = ${key} FOR SHARE`)
+      if (!archive.rows.length) throw new CheckpointArchiveGone(key)
+      return update(tx)
+    })
   }
 
   async deleteSession(id: string): Promise<boolean> {
@@ -512,13 +726,20 @@ export class PostgresStore implements Store {
     return row ? mapRun(row) : null
   }
 
-  async listRuns(sessionId: string): Promise<Run[]> {
+  async listRuns(sessionId: string, { unfinishedOnly = false } = {}): Promise<Run[]> {
     const rows = await this.db
       .select()
       .from(runsTable)
-      .where(eq(runsTable.sessionId, sessionId))
+      .where(and(eq(runsTable.sessionId, sessionId), unfinishedOnly ? isNull(runsTable.finishedAt) : undefined))
       .orderBy(desc(runsTable.startedAt))
     return rows.map(mapRun)
+  }
+
+  async hasCompletedRun(sessionId: string) {
+    const result = await this.db.execute(sql`
+      SELECT 1 FROM runs WHERE session_id = ${sessionId} AND status = 'completed' LIMIT 1
+    `)
+    return result.rows.length > 0
   }
 
   async updateRun(id: string, patch: Partial<Run>): Promise<Run | null> {
@@ -541,26 +762,34 @@ export class PostgresStore implements Store {
   ): Promise<SessionEvent> {
     const id = `evt-${randomUUID()}`
     // A replica must never see sequence N+1 before N has committed.
+    // pg_notify executes in the same transaction and delivers only after commit.
     const result = await this.db.execute(sql`
       WITH next AS (
         UPDATE sessions SET latest_event_seq = latest_event_seq + 1,
           last_active_at = now(), updated_at = now() WHERE id = ${sessionId}
         RETURNING latest_event_seq
+      ),
+      inserted AS (
+        INSERT INTO session_events (id, session_id, run_id, seq, kind, payload)
+        SELECT ${id}, ${sessionId}, ${runId}, latest_event_seq, ${kind}, ${JSON.stringify(payload)}::jsonb FROM next
+        RETURNING seq, created_at
       )
-      INSERT INTO session_events (id, session_id, run_id, seq, kind, payload)
-      SELECT ${id}, ${sessionId}, ${runId}, latest_event_seq, ${kind}, ${JSON.stringify(payload)}::jsonb FROM next
-      RETURNING seq, created_at`)
+      SELECT seq, created_at, pg_notify(${SESSION_EVENTS_CHANNEL}, ${sessionId}) FROM inserted`)
     const row = result.rows[0]
     if (!row) throw new Error(`Session ${sessionId} not found`)
     return { id, sessionId, runId, seq: Number(row.seq), kind, payload, createdAt: toIso(row.created_at as Date) }
   }
 
-  async listEvents(sessionId: string, afterSeq = 0): Promise<SessionEvent[]> {
-    const rows = await this.db
+  async listEvents(sessionId: string, afterSeq = 0, limit?: number, throughSeq?: number): Promise<SessionEvent[]> {
+    const filter = throughSeq === undefined
+      ? and(eq(sessionEventsTable.sessionId, sessionId), gt(sessionEventsTable.seq, afterSeq))
+      : and(eq(sessionEventsTable.sessionId, sessionId), gt(sessionEventsTable.seq, afterSeq), lte(sessionEventsTable.seq, throughSeq))
+    const query = this.db
       .select()
       .from(sessionEventsTable)
-      .where(and(eq(sessionEventsTable.sessionId, sessionId), gt(sessionEventsTable.seq, afterSeq)))
+      .where(filter)
       .orderBy(asc(sessionEventsTable.seq))
+    const rows = limit === undefined ? await query : await query.limit(limit)
     return rows.map((r) => ({
       id: r.id,
       sessionId: r.sessionId,
@@ -570,6 +799,87 @@ export class PostgresStore implements Store {
       payload: r.payload,
       createdAt: toIso(r.createdAt),
     }))
+  }
+
+  async copyTranscript(source: Session, targetId: string, kinds: readonly SessionEventKind[], harnessName: string) {
+    const copied = await this.db.execute(sql`
+      INSERT INTO session_events (id, session_id, seq, kind, payload, created_at)
+      SELECT ${targetId} || ':' || seq, ${targetId}, row_number() OVER (ORDER BY seq),
+        kind, CASE WHEN kind IN ('assistant_message', 'assistant_delta') THEN payload || jsonb_build_object(
+          'harnessId', COALESCE(payload->>'harnessId', ${source.harnessId}::text),
+          'harnessName', COALESCE(payload->>'harnessName', CASE
+            WHEN COALESCE(payload->>'harnessId', ${source.harnessId}::text) = ${source.harnessId}
+            THEN ${harnessName}::text ELSE payload->>'harnessId' END)
+        ) || CASE WHEN kind = 'assistant_delta' AND run_id IS NOT NULL AND EXISTS (
+          SELECT 1 FROM session_events completed
+          WHERE completed.session_id = original.session_id AND completed.run_id = original.run_id
+            AND completed.kind = 'assistant_message' AND completed.seq <= ${source.latestEventSeq}
+        ) THEN '{"handoffCompleted":true}'::jsonb ELSE '{}'::jsonb END ELSE payload END
+        || CASE WHEN run_id IS NOT NULL THEN jsonb_build_object('sourceRunId', run_id) ELSE '{}'::jsonb END,
+        created_at
+      FROM session_events original
+      WHERE session_id = ${source.id} AND seq <= ${source.latestEventSeq}
+        AND kind IN (${sql.join(kinds.map(kind => sql`${kind}`), sql`, `)})
+    `)
+    if (copied.rowCount) await this.updateSession(targetId, { latestEventSeq: copied.rowCount })
+  }
+
+  async latestSwitch(sessionId: string) {
+    const [event] = await this.db.select({ kind: sessionEventsTable.kind, payload: sessionEventsTable.payload })
+      .from(sessionEventsTable)
+      .where(sql`session_id = ${sessionId} AND kind IN ('user_message', 'harness_switched')`)
+      .orderBy(desc(sessionEventsTable.seq)).limit(1)
+    if (event?.kind === "harness_switched") return event.payload
+  }
+
+  async turnStart(sessionId: string, runId: string) {
+    const result = await this.db.execute<{ seq: number; mentions: unknown }>(sql`
+      SELECT seq, payload->'mentions' AS mentions FROM session_events
+      WHERE session_id = ${sessionId} AND run_id = ${runId} AND kind = 'user_message'
+      ORDER BY seq DESC LIMIT 1
+    `)
+    return result.rows[0]
+  }
+
+  async recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff") {
+    const fields = mode === "history" ? ["text"] : transcriptFields
+    const result = await this.db.execute<TranscriptEntry & { truncated: boolean }>(sql`
+      WITH projected AS (
+        SELECT kind, seq, payload->'isError' AS is_error, jsonb_strip_nulls(jsonb_build_object(
+          ${sql.join(fields.map(field => sql`${field}::text, payload->>${field}::text`), sql`, `)}
+        )) AS fields
+        FROM session_events event
+        WHERE session_id = ${sessionId}
+          AND kind IN (${sql.join(kinds.map(kind => sql`${kind}`), sql`, `)})
+          ${mode === "handoff" ? sql`AND seq < ${before} AND run_id IS NULL
+            AND NOT (kind = 'assistant_delta' AND payload @> '{"handoffCompleted":true}')` : sql`
+            AND payload->>'text' <> ''
+            AND ((run_id IS NULL AND seq < ${before}) OR EXISTS (
+              SELECT 1 FROM session_events prompt
+              WHERE prompt.session_id = event.session_id AND prompt.run_id = event.run_id
+                AND prompt.kind = 'user_message' AND prompt.seq < ${before}
+            ))`}
+      ), measured AS (
+        SELECT *, greatest(1, (SELECT sum(length(value)) FROM jsonb_each_text(fields))) AS chars
+        FROM projected
+      ), recent AS (
+        SELECT *, sum(chars) OVER (ORDER BY seq DESC) AS used, sum(chars) OVER () AS total
+        FROM measured
+      )
+      SELECT kind, (CASE WHEN used <= ${budget} THEN fields ELSE COALESCE((
+        SELECT jsonb_object_agg(key, right(value, least(length(value), available)::int))
+        FROM (
+          SELECT *, ${budget} - (used - chars) - coalesce(sum(length(value)) OVER (
+            ORDER BY (key IN ('text', 'message')), key ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+          ), 0) AS available
+          FROM jsonb_each_text(fields)
+        ) boundary WHERE available > 0
+      ), '{}'::jsonb) END) || jsonb_strip_nulls(jsonb_build_object('isError', is_error)) AS payload,
+      total > ${budget} AS truncated
+      FROM recent WHERE used - chars < ${budget}
+      ORDER BY seq
+    `)
+    return { events: result.rows, truncated: result.rows[0]?.truncated ?? false }
   }
 
   async createApproval(a: Approval): Promise<Approval> {
@@ -945,6 +1255,7 @@ export class MemoryStore implements Store {
   }
 
   private sessions = new Map<string, Session>()
+  private sessionUpdates = new Map<string, Promise<unknown>>()
   private runs = new Map<string, Run>()
   private events = new Map<string, SessionEvent[]>()
   private images = new Map<string, Map<string, Buffer>>()
@@ -956,6 +1267,21 @@ export class MemoryStore implements Store {
 
   async init(): Promise<void> {}
   async close(): Promise<void> {}
+
+  async withSession<T>(id: string, fn: (store: MemoryStore, session: Session) => Promise<T>): Promise<T> {
+    const previous = this.sessionUpdates.get(id) ?? Promise.resolve()
+    const pending = previous.catch(() => {}).then(async () => {
+      const session = await this.getSession(id)
+      if (!session) throw new Error(`Session ${id} not found`)
+      return fn(this, session)
+    })
+    this.sessionUpdates.set(id, pending)
+    try {
+      return await pending
+    } finally {
+      if (this.sessionUpdates.get(id) === pending) this.sessionUpdates.delete(id)
+    }
+  }
 
   async createSession(s: Session): Promise<Session> {
     if (s.isBotChat) {
@@ -1021,10 +1347,22 @@ export class MemoryStore implements Store {
     }
     return null
   }
-  async listRuns(sessionId: string): Promise<Run[]> {
+  async listRuns(sessionId: string, { unfinishedOnly = false } = {}): Promise<Run[]> {
     return [...this.runs.values()]
-      .filter((r) => r.sessionId === sessionId)
+      .filter((r) => r.sessionId === sessionId && (!unfinishedOnly || r.finishedAt === null))
       .sort((a, b) => b.startedAt.localeCompare(a.startedAt))
+  }
+  async hasCompletedRun(sessionId: string) {
+    for (const run of this.runs.values()) {
+      if (run.sessionId === sessionId && run.status === "completed") return true
+    }
+    return false
+  }
+  async hasUnfinishedRun(sessionId: string) {
+    for (const run of this.runs.values()) {
+      if (run.sessionId === sessionId && !run.finishedAt) return true
+    }
+    return false
   }
   async updateRun(id: string, patch: Partial<Run>): Promise<Run | null> {
     const existing = this.runs.get(id)
@@ -1059,8 +1397,76 @@ export class MemoryStore implements Store {
     this.events.set(sessionId, list)
     return evt
   }
-  async listEvents(sessionId: string, afterSeq = 0): Promise<SessionEvent[]> {
-    return (this.events.get(sessionId) ?? []).filter((e) => e.seq > afterSeq)
+  async listEvents(sessionId: string, afterSeq = 0, limit?: number, throughSeq?: number): Promise<SessionEvent[]> {
+    const events = (this.events.get(sessionId) ?? []).filter((e) => e.seq > afterSeq && (throughSeq === undefined || e.seq <= throughSeq))
+    return limit === undefined ? events : events.slice(0, limit)
+  }
+
+  async copyTranscript(source: Session, targetId: string, kinds: readonly SessionEventKind[], harnessName: string) {
+    const target = this.sessions.get(targetId)!
+    const transcript = this.events.get(targetId)!
+    const visible = new Set(kinds)
+    const events = this.events.get(source.id) ?? []
+    const completed = new Set(events.filter(event => event.seq <= source.latestEventSeq && event.kind === "assistant_message").map(event => event.runId))
+    for (const event of events) {
+      if (event.seq > source.latestEventSeq) break
+      if (!visible.has(event.kind)) continue
+      const seq = ++target.latestEventSeq
+      let payload = event.runId === null ? event.payload : { ...event.payload, sourceRunId: event.runId }
+      if (event.kind === "assistant_delta" || event.kind === "assistant_message") {
+        const harnessId = String(payload.harnessId ?? source.harnessId)
+        payload = { ...payload, harnessId, harnessName: payload.harnessName ?? (harnessId === source.harnessId ? harnessName : harnessId) }
+      }
+      if (event.kind === "assistant_delta" && event.runId && completed.has(event.runId)) {
+        payload = { ...payload, handoffCompleted: true }
+      }
+      transcript.push({ ...event, id: `${targetId}:${event.seq}`, sessionId: targetId, runId: null, seq, payload })
+    }
+  }
+
+  async latestSwitch(sessionId: string) {
+    const event = this.events.get(sessionId)?.findLast(e => e.kind === "user_message" || e.kind === "harness_switched")
+    if (event?.kind === "harness_switched") return event.payload
+  }
+
+  async turnStart(sessionId: string, runId: string) {
+    const event = this.events.get(sessionId)?.findLast(e => e.runId === runId && e.kind === "user_message")
+    if (event) return { seq: event.seq, mentions: event.payload.mentions }
+  }
+
+  async recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff") {
+    const events = this.events.get(sessionId) ?? []
+    const visible = new Set(kinds)
+    const priorRuns = new Set<string>()
+    if (mode === "history") {
+      for (const event of events) {
+        if (event.seq >= before) break
+        if (event.kind === "user_message" && event.runId) priorRuns.add(event.runId)
+      }
+    }
+    const fields = mode === "history" ? ["text"] : transcriptFields
+    const result: TranscriptEntry[] = []
+    let truncated = false
+    for (let i = (mode === "handoff" ? Math.min(before - 1, events.length) : events.length) - 1; i >= 0; i--) {
+      const { kind, payload, runId, seq } = events[i]
+      if (!visible.has(kind)) continue
+      if (mode === "history" ? (runId ? !priorRuns.has(runId) : seq >= before) || !payload.text
+        : runId !== null || (kind === "assistant_delta" && payload.handoffCompleted === true)) continue
+      if (budget <= 0) { truncated = true; break }
+      const projected: SessionEvent["payload"] = { isError: payload.isError }
+      let chars = 0
+      for (const field of fields) {
+        if (payload[field] == null) continue
+        const value = String(payload[field])
+        const remaining = budget - chars
+        if (remaining > 0) projected[field] = value.length > remaining ? value.slice(-remaining) : value
+        chars += value.length
+      }
+      truncated ||= chars > budget
+      budget -= Math.max(1, chars)
+      result.push({ kind, payload: projected })
+    }
+    return { events: result.reverse(), truncated }
   }
 
   async createApproval(a: Approval): Promise<Approval> {

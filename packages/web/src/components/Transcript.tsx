@@ -2,14 +2,14 @@ import React from "react"
 import ReactMarkdown from "react-markdown"
 import remarkGfm from "remark-gfm"
 import { ArrowDown, ArrowUpRight, Check, Copy, Download, LoaderCircle } from "lucide-react"
-import type { Approval, ComputerMedia, HarnessEntry, Session, SessionEvent } from "@moyai/shared"
+import type { Approval, ComputerMedia, HarnessEntry, Session } from "@moyai/shared"
 import { captureLinks } from "./computerMedia"
 import { MessageText } from "./Mention"
 import { ApprovalRequest } from "./ApprovalRequest"
 import { SessionActivity } from "./SessionActivity"
-import { SlackMessage, useSlackThread } from "./SlackThread"
+import { SlackMessage } from "./SlackThread"
 import type { SlackMessageView } from "./slackTimeline"
-import { sessionTimeline } from "./sessionTimeline"
+import type { SessionTimeline } from "./sessionTimeline"
 import { ErrorNotice } from "./ManagementUI"
 
 function CopyResponse({ text }: { text: string }) {
@@ -52,25 +52,26 @@ function GeneratedImage({ sessionId, name }: { sessionId: string; name: string }
 interface TranscriptProps {
   session: Session
   sessions: Session[]
-  events: SessionEvent[]
+  timeline: SessionTimeline
   approvals: Approval[]
   harnesses: HarnessEntry[]
   media?: ComputerMedia[]
   running: boolean
+  queued?: boolean
   onSelectSession: (id: string) => void
   onDecideApproval: (approvalId: string, approved: boolean) => Promise<void>
 }
 
-export function Transcript({ session, sessions, events, approvals, harnesses, media, running, onSelectSession, onDecideApproval }: TranscriptProps) {
-  const { merged, failed, retry } = useSlackThread(session.id, events)
-  const timeline = React.useMemo(() => sessionTimeline(merged), [merged])
+export function Transcript({ session, sessions, timeline, approvals, harnesses, media, running, queued = false, onSelectSession, onDecideApproval }: TranscriptProps) {
+  const { items, lastUserMessageId } = timeline
+  const harnessNames = React.useMemo(() => new Map(harnesses.map(h => [h.id, h.name])), [harnesses])
   const viewport = React.useRef<HTMLDivElement>(null)
   const follow = React.useRef(true)
-  const lastEventId = React.useRef<string | undefined>(undefined)
+  const previousUserMessageId = React.useRef<string | undefined>(undefined)
   const [showJump, setShowJump] = React.useState(false)
   const pending = approvals.filter(a => a.status === "pending")
-  const usingTool = timeline.some(item => item.kind === "activity" && !item.finished && item.tools.some(t => t.state === "pending"))
-  const last = timeline.at(-1)
+  const usingTool = running && items.some(item => item.kind === "activity" && !item.finished && item.tools.some(t => t.state === "pending"))
+  const last = items.at(-1)
 
   function jump() {
     const node = viewport.current
@@ -80,11 +81,10 @@ export function Transcript({ session, sessions, events, approvals, harnesses, me
   }
 
   React.useLayoutEffect(() => {
-    const latest = events.at(-1)
-    const sent = latest?.kind === "user_message" && !latest.payload.source && latest.id !== lastEventId.current
-    lastEventId.current = latest?.id
+    const sent = lastUserMessageId !== previousUserMessageId.current
+    previousUserMessageId.current = lastUserMessageId
     if (follow.current || sent) jump()
-  }, [events, merged, approvals, running])
+  }, [items, lastUserMessageId, approvals, running])
 
   return <div className="transcript-wrap">
     <div className="transcript" role="region" aria-label="Conversation" tabIndex={0} ref={viewport}
@@ -96,10 +96,10 @@ export function Transcript({ session, sessions, events, approvals, harnesses, me
       <div className="transcript-body" onLoadCapture={event => {
         if (follow.current && event.target instanceof HTMLImageElement) jump()
       }}>
-        {failed && <p role="status" className="management-muted">Slack history unavailable. <button onClick={retry}>Retry</button></p>}
-        {timeline.map(item => {
+        {items.map(item => {
           if (item.kind === "activity") return <SessionActivity key={`activity-${item.id}`}
-            notes={item.notes} tools={item.tools} reasoningTokens={item.reasoningTokens} running={running && !item.finished} />
+            notes={item.notes} tools={item.tools} omitted={item.omitted} thought={item.thought} plan={item.plan}
+            reasoningTokens={item.reasoningTokens} running={running && !item.finished} />
           if (item.kind === "image") return <GeneratedImage key={item.id} sessionId={item.sessionId} name={item.name} />
           const { event: { id, kind, payload }, text } = item
           if (kind === "task_started" || kind === "task_result") {
@@ -118,9 +118,9 @@ export function Transcript({ session, sessions, events, approvals, harnesses, me
           </article>
           if (kind === "assistant_message" || kind === "assistant_delta") {
             const agentId = String(payload.harnessId ?? session.harnessId)
-            const name = String(payload.harnessName ?? harnesses.find(h => h.id === agentId)?.name ?? agentId)
+            const name = String(payload.harnessName ?? harnessNames.get(agentId) ?? agentId)
             return <article key={id} className="message assistant-message" aria-label={name}>
-              {agentId !== session.harnessId && <small>{name}</small>}
+              <small>{name}</small>
               <ResponseText sessionId={session.id} media={media} text={text} />
               {kind === "assistant_message" && text && <CopyResponse text={text} />}
             </article>
@@ -131,7 +131,7 @@ export function Transcript({ session, sessions, events, approvals, harnesses, me
         })}
         {running && !usingTool && !pending.length && !(last?.kind === "message" && last.event.kind === "assistant_delta") &&
           <div className="working" role="status"><LoaderCircle size={15} className="spinning" />
-            {session.status === "allocating" ? "Starting session…" : "Working…"}</div>}
+            {queued ? "Queued…" : session.status === "allocating" ? "Starting session…" : "Working…"}</div>}
         {pending.map(a => <ApprovalRequest key={a.id} approval={a} onDecide={onDecideApproval} />)}
       </div>
     </div>

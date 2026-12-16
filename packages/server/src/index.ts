@@ -12,16 +12,18 @@ import { ZodError } from "zod"
 import { loadConfig, type AppConfig } from "./config.js"
 import { initTelemetry, registerHttpTelemetry, shutdownTelemetry } from "./telemetry.js"
 import { MemoryStore, PostgresStore, type Store } from "./db/store.js"
-import { createCheckpointStorage, type CheckpointStorage } from "./runtime/storage.js"
+import { assertCheckpointStorage, createCheckpointStorage, type CheckpointStorage } from "./runtime/storage.js"
+import { createCheckpointPool, PostgresCheckpointStore, registerPostgresCheckpointRelay } from "./runtime/checkpoint-postgres.js"
 import { checkpointSecret, verifyCheckpointSignature } from "./runtime/checkpoint-auth.js"
 import { createSandboxProvider, type SandboxProvider } from "./runtime/opensandbox.js"
 import { SessionOrchestrator } from "./runtime/lifecycle.js"
-import { GatewayLogin, type DelegatedGatewayLogin, type SessionLogin } from "./gateway/login.js"
+import { GatewayLogin, type SessionLogin } from "./gateway/login.js"
 import { Accounts } from "./auth/accounts.js"
 import { AccountLogin } from "./auth/account-login.js"
 import { SsoConfiguration } from "./auth/sso.js"
 import { extractGatewayRelayTraceparent, registerGatewayRelay } from "./routes/gateway-relay.js"
 import { LiteLLMGateway } from "./gateway/litellm.js"
+import { GatewaySettings } from "./gateway/settings.js"
 import { registerAuthRoutes } from "./routes/auth.js"
 import { registerSettingsRoutes } from "./routes/settings.js"
 import { registerComputerRoutes } from "./routes/computer.js"
@@ -60,6 +62,7 @@ export interface MoyaiServer {
 export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> {
   const config = deps.config ?? loadConfig()
   validateDeploymentAuth(config)
+  const checkpointBackend = deps.storage ? undefined : assertCheckpointStorage(config)
   initTelemetry(config)
 
   if (config.authMode === "accounts" && !deps.store && !config.databaseUrl) {
@@ -67,10 +70,11 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   }
   const store =
     deps.store ?? (config.databaseUrl ? new PostgresStore(config.databaseUrl) : new MemoryStore())
-  const sso = config.authMode === "accounts" ? new SsoConfiguration(config, store) : undefined
+  const gatewaySettings = config.authMode === "accounts" ? new GatewaySettings(config, store) : undefined
+  const sso = gatewaySettings ? new SsoConfiguration(config, store, gatewaySettings) : undefined
   const accounts = usesDirectory(config) ? new Accounts(config, store, sso) : undefined
   let sessionLogin: SessionLogin | undefined
-  let gatewayLogin: DelegatedGatewayLogin | undefined
+  let gatewayLogin: AccountLogin | undefined
   let slackLogin: AccountLogin | undefined
   if (config.authMode === "litellm") {
     const login = new GatewayLogin(config, store)
@@ -81,12 +85,13 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     const settings = sso
     const login = new AccountLogin(config, store, {
       startPath: "/api/auth/oidc/start", callbackPath: "/auth/oidc/callback", current: () => settings.login(),
-    })
+    }, gatewaySettings)
     sessionLogin = slackLogin = login
-    if (config.litellmApiUrl) gatewayLogin = login
+    gatewayLogin = login
   }
   const authenticate = createAuthenticator(config, accounts, sessionLogin)
   await store.init()
+  await gatewaySettings?.seed()
   const seeded = sso && config.ssoSeed ? await sso.seed(config.ssoSeed) : undefined
   if (seeded === "unreachable") {
     console.warn("Single sign-on from MOYAI_SSO_ISSUER was not saved: the issuer's OpenID Connect discovery could not be read.")
@@ -98,22 +103,38 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const countBound = async () => store instanceof PostgresStore
     ? store.countBoundSandboxes()
     : (await store.listSessions()).filter(session => session.sandboxId).length
-  const sandboxes = deps.sandboxes ?? createSandboxProvider(config, countBound)
-  const gateway = new LiteLLMGateway(config, gatewayLogin)
+  const warmSlots = config.openSandboxDomain && store instanceof PostgresStore
+    ? store.warmSlots(config.internalUrl)
+    : undefined
+  const sandboxes = deps.sandboxes ?? createSandboxProvider(config, countBound, warmSlots)
+  const gateway = new LiteLLMGateway(config, gatewayLogin, gatewaySettings)
   const github = deps.github ?? new GitHubAccess(config, fetch, Date.now, store)
   const orchestrator = new SessionOrchestrator(config, store, sandboxes, storage, gateway, github)
   const scheduler = new AutomationScheduler(store, orchestrator, config.temporalEnabled)
+  const checkpoints = checkpointBackend === "postgres"
+    ? new PostgresCheckpointStore(createCheckpointPool(config.databaseUrl!))
+    : undefined
   let abandonedTimer: ReturnType<typeof setInterval> | undefined
   if (!config.temporalEnabled && store instanceof PostgresStore) {
     await store.recoverAbandonedRuns()
     abandonedTimer = setInterval(() => void store.recoverAbandonedRuns().catch(() => {}), 60_000)
     abandonedTimer.unref()
   }
+  sandboxes.warmup?.(orchestrator.getBlueprint())
   const stopWorker = config.temporalEnabled && store instanceof PostgresStore
     ? await (await import("./runtime/temporal.js")).startSessionWorker(config, store, orchestrator, scheduler)
     : undefined
 
-  const app = Fastify({ logger: false })
+  const app = Fastify({ logger: false, return503OnClosing: false })
+  let drainingHttp = false
+  app.addHook("onSend", async (_request, reply, payload) => {
+    if (drainingHttp) reply.header("connection", "close")
+    return payload
+  })
+  if (checkpoints) {
+    app.addHook("onReady", async () => checkpoints.startCleanup())
+    app.addHook("onClose", async () => checkpoints.close())
+  }
   registerHttpTelemetry(app, {
     resolveFallbackTraceparent: gatewayLogin
       ? (request) => extractGatewayRelayTraceparent(request, gatewayLogin)
@@ -135,8 +156,8 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     return reply.status(status).send({ error: message })
   })
 
-  registerAuthRoutes(app, config, { login: sessionLogin, accounts, sso, skillsEnabled: Boolean(gatewayLogin) })
-  if (accounts) registerSettingsRoutes(app, config, accounts, sso)
+  registerAuthRoutes(app, config, { login: sessionLogin, accounts, sso, skillsEnabled: Boolean(gatewayLogin), gatewaySettings })
+  if (accounts) registerSettingsRoutes(app, config, accounts, sso, gatewaySettings, gatewayLogin)
   if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
   registerSessionRoutes(app, config, store, orchestrator, gateway.skills)
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
@@ -147,7 +168,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerIntegrationRoutes(app, config, store, scheduler, gateway)
   const slack = config.databaseUrl
     ? new SlackWorkspace(
-      store, config, orchestrator, slackLogin,
+      store, config, orchestrator, slackLogin?.senderLogin,
       undefined, undefined, undefined, undefined, undefined, undefined,
       accounts && (id => accounts.isActive(id)),
     )
@@ -159,41 +180,44 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   }
   registerGitHubRoutes(app, config, github)
 
-  // Internal checkpoint blob relay for remote sandbox Pods when S3 is not configured
+  // Internal checkpoint blob relay for remote sandbox Pods. Direct S3 needs no relay.
   const secret = checkpointSecret(config)
-  const checkpointRoot = resolve(config.localCheckpointDir)
-  const safeCheckpointPath = (rawKey: string): string => {
-    // Fastify has already decoded the route parameter once.
-    const full = resolve(checkpointRoot, rawKey)
-    if (!full.startsWith(checkpointRoot + sep)) {
-      throw Object.assign(new Error("Invalid checkpoint key"), { statusCode: 400 })
+  if (checkpoints) registerPostgresCheckpointRelay(app, checkpoints, secret!)
+  if (checkpointBackend === "local") {
+    const checkpointRoot = resolve(config.localCheckpointDir)
+    const safeCheckpointPath = (rawKey: string): string => {
+      // Fastify has already decoded the route parameter once.
+      const full = resolve(checkpointRoot, rawKey)
+      if (!full.startsWith(checkpointRoot + sep)) {
+        throw Object.assign(new Error("Invalid checkpoint key"), { statusCode: 400 })
+      }
+      return full
     }
-    return full
+    app.addContentTypeParser(
+      ["application/gzip", "application/octet-stream"],
+      { parseAs: "buffer" },
+      (_req, body, done) => done(null, body),
+    )
+    app.put<{ Params: { key: string } }>("/api/internal/checkpoints/:key", { bodyLimit: 64 * 1024 * 1024 }, async (req, reply) => {
+      if (secret && !verifyCheckpointSignature(req.params.key, req.method, req.query, secret)) {
+        return reply.status(401).send({ error: "A valid, unexpired checkpoint transfer signature is required." })
+      }
+      const full = safeCheckpointPath(req.params.key)
+      await mkdir(dirname(full), { recursive: true })
+      const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.from(String(req.body ?? ""))
+      await writeFile(full, buf)
+      return reply.status(200).send({ ok: true, bytes: buf.length })
+    })
+    app.get<{ Params: { key: string } }>("/api/internal/checkpoints/:key", async (req, reply) => {
+      if (secret && !verifyCheckpointSignature(req.params.key, req.method, req.query, secret)) {
+        return reply.status(401).send({ error: "A valid, unexpired checkpoint transfer signature is required." })
+      }
+      const full = safeCheckpointPath(req.params.key)
+      if (!existsSync(full)) return reply.status(404).send({ error: "Checkpoint not found" })
+      const buf = await readFile(full)
+      return reply.type("application/gzip").send(buf)
+    })
   }
-  app.addContentTypeParser(
-    ["application/gzip", "application/octet-stream"],
-    { parseAs: "buffer" },
-    (_req, body, done) => done(null, body),
-  )
-  app.put<{ Params: { key: string } }>("/api/internal/checkpoints/:key", { bodyLimit: 64 * 1024 * 1024 }, async (req, reply) => {
-    if (secret && !verifyCheckpointSignature(req.params.key, req.method, req.query, secret)) {
-      return reply.status(401).send({ error: "A valid, unexpired checkpoint transfer signature is required." })
-    }
-    const full = safeCheckpointPath(req.params.key)
-    await mkdir(dirname(full), { recursive: true })
-    const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.from(String(req.body ?? ""))
-    await writeFile(full, buf)
-    return reply.status(200).send({ ok: true, bytes: buf.length })
-  })
-  app.get<{ Params: { key: string } }>("/api/internal/checkpoints/:key", async (req, reply) => {
-    if (secret && !verifyCheckpointSignature(req.params.key, req.method, req.query, secret)) {
-      return reply.status(401).send({ error: "A valid, unexpired checkpoint transfer signature is required." })
-    }
-    const full = safeCheckpointPath(req.params.key)
-    if (!existsSync(full)) return reply.status(404).send({ error: "Checkpoint not found" })
-    const buf = await readFile(full)
-    return reply.type("application/gzip").send(buf)
-  })
 
   // Serve built React UI if present
   const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -208,6 +232,25 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     })
   }
 
+  let closing: Promise<void> | undefined
+  async function close() {
+    drainingHttp = true
+    clearInterval(abandonedTimer)
+    orchestrator.stopIdleReaper()
+    scheduler.stopAll()
+    const timeout = setTimeout(() => app.server.closeAllConnections(), config.httpDrainSeconds * 1000)
+    timeout.unref()
+    try {
+      await app.close()
+    } finally {
+      clearTimeout(timeout)
+    }
+    await stopWorker?.()
+    await sandboxes.close()
+    await store.close()
+    await shutdownTelemetry()
+  }
+
   return {
     app,
     config,
@@ -215,15 +258,8 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     sandboxes,
     orchestrator,
     scheduler,
-    async close() {
-      clearInterval(abandonedTimer)
-      orchestrator.stopIdleReaper()
-      scheduler.stopAll()
-      await app.close()
-      await stopWorker?.()
-      await sandboxes.close()
-      await store.close()
-      await shutdownTelemetry()
+    close() {
+      return closing ??= close()
     },
   }
 }
@@ -238,8 +274,13 @@ if (isMain) {
       `[moyai-server] v2 listening on http://${server.config.host}:${server.config.port} (profile=${server.config.runtimeProfile})`,
     )
     const stop = async () => {
-      await server.close()
-      process.exit(0)
+      try {
+        await server.close()
+        process.exit(process.exitCode ?? 0)
+      } catch (error) {
+        console.error("Moyai shutdown failed", error)
+        process.exit(1)
+      }
     }
     process.on("SIGINT", stop)
     process.on("SIGTERM", stop)

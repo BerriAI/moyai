@@ -1,7 +1,36 @@
 {{- $temporal := .Values.temporal | default dict -}}
 {{- $address := $temporal.address | default "" | trim -}}
 {{- $namespace := $temporal.namespace | default "default" -}}
-{{- $image := printf "%s:%s" .Values.image.repository (.Values.image.tag | toString) -}}
+{{- $drain := int .Values.rollout.drainSeconds -}}
+{{- if or (lt $drain 1) (gt $drain 2147483) (ne (toString $drain) (toString .Values.rollout.drainSeconds)) -}}
+{{- fail "rollout.drainSeconds must be a whole number between 1 and 2147483" -}}
+{{- end -}}
+{{- if lt (int .Values.rollout.terminationGracePeriodSeconds) (add (int .Values.rollout.preStopSeconds) $drain 10) -}}
+{{- fail "rollout.terminationGracePeriodSeconds must cover rollout.preStopSeconds, rollout.drainSeconds, and 10 seconds for cleanup" -}}
+{{- end -}}
+{{- $storage := .Values.storage | default dict -}}
+{{- $hasDatabase := or .Values.database.existingSecret .Values.database.url -}}
+{{- $backend := $storage.backend | default (ternary "s3" (ternary "postgres" "local" (not (empty $hasDatabase))) (not (empty $storage.s3Bucket))) -}}
+{{- if not (has $backend (list "postgres" "s3" "local")) }}
+{{- fail "storage.backend must be postgres, s3 or local" }}
+{{- end }}
+{{- if and (eq $backend "s3") (not $storage.s3Bucket) }}
+{{- fail "storage.backend=s3 requires storage.s3Bucket" }}
+{{- end }}
+{{- if eq $backend "postgres" }}
+{{- if not $hasDatabase }}
+{{- fail "storage.backend=postgres requires database.existingSecret or database.url" }}
+{{- end }}
+{{- if not (has .Values.auth.mode (list "proxy" "litellm" "accounts")) }}
+{{- fail (printf "storage.backend=postgres requires auth.mode=proxy, litellm, or accounts to sign checkpoint transfers; auth.mode=%v is not supported" .Values.auth.mode) }}
+{{- end }}
+{{- end }}
+{{- if and (eq $backend "local") (gt (int .Values.replicaCount) 1) }}
+{{- fail "storage.backend=local keeps checkpoints in one pod's filesystem and cannot be used with replicaCount > 1; use postgres or s3" }}
+{{- end }}
+{{- if and (eq $backend "local") .Values.autoscaling.enabled (gt (int .Values.autoscaling.maxReplicas) 1) }}
+{{- fail "storage.backend=local cannot be used with autoscaling.maxReplicas > 1; use postgres or s3" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -9,7 +38,25 @@ metadata:
   labels:
     {{- include "moyai.labels" . | nindent 4 }}
 spec:
+  {{- if not .Values.autoscaling.enabled }}
   replicas: {{ .Values.replicaCount }}
+  {{- else }}
+  {{- $replicas := int .Values.replicaCount }}
+  {{- with lookup "apps/v1" "Deployment" .Release.Namespace (include "moyai.fullname" .) }}
+    {{- $replicas = int .spec.replicas }}
+  {{- end }}
+  replicas: {{ min (int .Values.autoscaling.maxReplicas) (max (int .Values.autoscaling.minReplicas) $replicas) }}
+  {{- end }}
+  minReadySeconds: {{ .Values.rollout.minReadySeconds }}
+  strategy:
+    {{- if eq $backend "local" }}
+    type: Recreate
+    {{- else }}
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+    {{- end }}
   selector:
     matchLabels:
       {{- include "moyai.selectorLabels" . | nindent 6 }}
@@ -21,11 +68,12 @@ spec:
         {{- $_ := set $labels "app.kubernetes.io/component" "server" }}
         {{- merge $labels .Values.podLabels | toYaml | nindent 8 }}
     spec:
+      terminationGracePeriodSeconds: {{ .Values.rollout.terminationGracePeriodSeconds }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- if gt (int .Values.replicaCount) 1 }}
+      {{- if gt (int (include "moyai.minReplicas" .)) 1 }}
       topologySpreadConstraints:
         - maxSkew: 1
           minDomains: 2
@@ -53,7 +101,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: moyai
-          image: {{ $image | quote }}
+          image: {{ include "moyai.image" . | quote }}
           command: ["node", "/app/packages/server/dist/index.js"]
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           securityContext:
@@ -76,6 +124,8 @@ spec:
               value: "http://{{ include "moyai.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}"
             - name: MOYAI_RUNTIME_PROFILE
               value: {{ .Values.runtimeProfile | quote }}
+            - name: MOYAI_HTTP_DRAIN_SECONDS
+              value: {{ $drain | quote }}
             {{- if eq .Values.auth.mode "litellm" }}
             - name: LITELLM_API_URL
               value: {{ required "auth.mode=litellm requires gateway.apiBase" (.Values.gateway.apiBase | default "" | trim) | quote }}
@@ -112,11 +162,25 @@ spec:
               value: {{ .Values.opensandbox.protocol | quote }}
             {{- end }}
             - name: MOYAI_SANDBOX_IMAGE
-              value: {{ .Values.opensandbox.sandboxImage | default $image | quote }}
+              value: {{ include "moyai.sandboxImage" . | quote }}
             {{- if .Values.opensandbox.readyTimeoutSeconds }}
             - name: MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS
               value: {{ .Values.opensandbox.readyTimeoutSeconds | quote }}
             {{- end }}
+            {{- if ne .Values.opensandbox.warmPoolSize nil }}
+            - name: MOYAI_OPENSANDBOX_WARM_POOL_SIZE
+              value: {{ .Values.opensandbox.warmPoolSize | quote }}
+            {{- end }}
+            {{- if ne .Values.opensandbox.warmPoolMin nil }}
+            - name: MOYAI_OPENSANDBOX_WARM_POOL_MIN
+              value: {{ .Values.opensandbox.warmPoolMin | quote }}
+            {{- end }}
+            {{- if ne .Values.opensandbox.warmPoolMax nil }}
+            - name: MOYAI_OPENSANDBOX_WARM_POOL_MAX
+              value: {{ .Values.opensandbox.warmPoolMax | quote }}
+            {{- end }}
+            - name: MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES
+              value: {{ .Values.opensandbox.warmPoolMaxConcurrentCreates | quote }}
             {{- with .Values.opensandbox.blueprintResources }}
             - name: MOYAI_BLUEPRINT_RESOURCES
               value: {{ . | mustToJson | quote }}
@@ -201,6 +265,8 @@ spec:
                   name: {{ .Values.hooks.webhookSecretExistingSecret | quote }}
                   key: MOYAI_WEBHOOK_SECRET
             {{- end }}
+            - name: MOYAI_CHECKPOINT_STORAGE
+              value: {{ $backend | quote }}
             {{- if .Values.storage.s3Bucket }}
             - name: MOYAI_S3_BUCKET
               value: {{ .Values.storage.s3Bucket | quote }}
@@ -252,6 +318,18 @@ spec:
                   name: {{ .Values.auth.sessionSecretExistingSecret }}
                   key: MOYAI_SESSION_SECRET
             {{- end }}
+          {{- if gt (int .Values.rollout.preStopSeconds) 0 }}
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: {{ .Values.rollout.preStopSeconds }}
+          {{- end }}
+          startupProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            periodSeconds: 2
+            failureThreshold: 60
           readinessProbe:
             httpGet:
               path: /api/health

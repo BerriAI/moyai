@@ -1,5 +1,19 @@
 replicaCount: 1
 
+rollout:
+  minReadySeconds: 10
+  preStopSeconds: 35
+  terminationGracePeriodSeconds: 100
+  drainSeconds: 45
+
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 5
+  targetCPUUtilizationPercentage: 70
+  targetMemoryUtilizationPercentage: 80
+  scaleDownStabilizationSeconds: 300
+
 # Moyai server pod placement and extra labels.
 nodeSelector: {}
 podLabels: {}
@@ -15,6 +29,17 @@ image:
 service:
   type: ClusterIP
   port: 8787
+
+ingress:
+  enabled: false
+  className: alb
+  host: ""
+  annotations: {}
+  alb:
+    healthcheckIntervalSeconds: 10
+    healthyThresholdCount: 2
+    unhealthyThresholdCount: 2
+    deregistrationDelaySeconds: 30
 
 serviceAccount:
   create: true
@@ -35,6 +60,13 @@ opensandbox:
   sandboxImage: ""
   # Seconds to wait for a new OpenSandbox workspace to become ready.
   readyTimeoutSeconds: 180
+  # Shared idle capacity for the default blueprint (defaults to 2–10).
+  # Set both to 0 to disable prewarming. The legacy warmPoolSize can set the minimum.
+  warmPoolMin: null
+  warmPoolMax: null
+  warmPoolSize: null
+  # Concurrent prewarm creates per server replica; the pool maximum is shared.
+  warmPoolMaxConcurrentCreates: 3
   # Override CPU and/or memory for new OpenSandbox workspaces by blueprint ID.
   # Omitted fields inherit the built-in defaults. Static runner Pods are sized separately.
   blueprintResources: {}
@@ -45,6 +77,21 @@ opensandbox:
   #     memory: 16Gi
   # Optional comma-separated runner endpoints for static/local dev pools when OpenSandbox is not used
   staticEndpoints: ""
+
+# Cache the OpenSandbox runner image on nodes that run Kubernetes sandboxes.
+sandboxImagePrepull:
+  enabled: false
+  # Existing registry Secrets in the release namespace, as a list of name mappings.
+  imagePullSecrets: []
+  # Set placement to match sandbox Pods, not the Moyai server.
+  nodeSelector: {}
+  affinity: {}
+  tolerations: []
+  priorityClassName: ""
+  resources:
+    requests:
+      cpu: 5m
+      memory: 8Mi
 
 # External PostgreSQL / Aurora database (users bring their own DB)
 database:
@@ -96,6 +143,12 @@ hooks:
 
 # Customer-owned object storage for workspace bundles & checkpoints
 storage:
+  # Where runner checkpoints are kept: postgres, s3 or local.
+  # Empty selects s3 with s3Bucket, postgres with a database, or local with neither.
+  # postgres needs proxy, litellm, or accounts auth. local is for single-pod development;
+  # it is rejected with replicaCount > 1 or autoscaling above one replica.
+  # local uses Recreate (downtime during updates); postgres and s3 use RollingUpdate.
+  backend: ""
   s3Bucket: ""
   s3Region: "us-west-1"
   s3Endpoint: ""
