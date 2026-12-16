@@ -8,6 +8,7 @@ import { RunnerDisconnected, type SessionOrchestrator } from "./lifecycle.js"
 import type { AutomationScheduler } from "../routes/automations.js"
 import { startScheduleRelay } from "./schedules.js"
 import { startOutbox } from "./outbox.js"
+import { startWorkflowReconciliation } from "./workflow-reconciliation.js"
 import { sessionCommand, sessionWorkflow } from "./session-workflow.js"
 
 export async function startSessionWorker(config: AppConfig, store: PostgresStore, sessions: SessionOrchestrator, scheduler: AutomationScheduler) {
@@ -76,7 +77,7 @@ export async function startSessionWorker(config: AppConfig, store: PostgresStore
   const stopOutbox = startOutbox(store, async command => {
     // The high-level client generates a fresh request ID on every call.
     // Keep it stable across a lost response or crash before DB acknowledgement.
-    await connection.withDeadline(Date.now() + 3000, () => client.workflowService.signalWithStartWorkflowExecution({
+    const response = await connection.withDeadline(Date.now() + 3000, () => client.workflowService.signalWithStartWorkflowExecution({
       namespace, identity: client.workflow.options.identity,
       requestId: command.id,
       workflowId: command.sessionId,
@@ -85,11 +86,15 @@ export async function startSessionWorker(config: AppConfig, store: PostgresStore
       signalName: sessionCommand.name,
       signalInput: { payloads: [defaultPayloadConverter.toPayload(command)] },
     }))
+    return response.runId ?? undefined
   })
+  const stopReconciliation = startWorkflowReconciliation(
+    store, sessions, client, fn => connection.withDeadline(Date.now() + 3_000, fn),
+  )
   return async () => {
     const pending = stopOutbox()
     if (worker.getState() === "RUNNING") worker.shutdown()
-    await Promise.allSettled([pending, running, stopSchedules()])
+    await Promise.allSettled([pending, running, stopSchedules(), stopReconciliation()])
     await connection.close()
   }
 }

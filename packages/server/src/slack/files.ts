@@ -2,7 +2,10 @@ import { extname } from "node:path"
 import { Readable } from "node:stream"
 import { WebAPIPlatformError, WebAPIRateLimitedError } from "@slack/web-api"
 import type { FastifyInstance, FastifyReply } from "fastify"
+import { z } from "zod"
 import { SlackDownload, SlackUpload } from "@moyai/shared"
+import type { AttachmentStore } from "../db/attachments.js"
+import { digestOf } from "./delivery.js"
 import { WorkspaceError } from "../workspace/messages.js"
 import type { SlackToolAccess, SlackTools } from "./access.js"
 
@@ -52,31 +55,92 @@ function cancellation(reply: FastifyReply) {
   return controller.signal
 }
 
+type Conversation = Pick<Awaited<ReturnType<SlackToolAccess["resolve"]>>, "bot" | "channel" | "threadTs">
+type Source = {
+  sessionId: string
+  installation: string
+  attachments: AttachmentStore
+  resolve(): Promise<Conversation>
+}
+
+const attachment = z.object({
+  fileId: SlackDownload.shape.fileId,
+  messageId: z.string().regex(/^\d{1,11}\.\d+$/),
+}).strict()
+
 async function download(access: SlackToolAccess, input: unknown, reply: FastifyReply) {
   const request = SlackDownload.safeParse(input)
   if (!request.success) return reply.code(400).send()
   const { fileId, ...target } = request.data
-  const { bot, channel, threadTs } = await access.resolve(target, "read")
+  return serveFile(reply, fileId, () => access.resolve(target, "read"))
+}
+
+// The automatic path and the explicit history tool share the same checks on
+// the file, its Slack share and every redirect. Only session inputs persist.
+async function serveFile(
+  reply: FastifyReply, fileId: string, resolve: Source["resolve"], input?: Source & { messageId: string },
+) {
+  const { bot, channel, threadTs } = await resolve()
   const result = await bot.files.info({ file: fileId })
   const file = result.file
   if (!result.ok || file?.id !== fileId || file.is_external || file.mode === "external" || file.filetype === "remote" ||
       !bot.token || typeof file.size !== "number" || file.size < 0) throw denied()
   const shares = [...(file.shares?.public?.[channel] ?? []), ...(file.shares?.private?.[channel] ?? [])]
-  if (!shares.some(share => !threadTs || (share.thread_ts ?? share.ts) === threadTs)) throw denied()
+  if (!shares.some(share => (!input || share.ts === input.messageId) &&
+      (!threadTs || (share.thread_ts ?? share.ts) === threadTs))) throw denied()
   const url = slackUrl(file.url_private_download ?? file.url_private, "/files-pri/")
-  const response = await fetchDownload(url, bot.token, cancellation(reply))
-  try {
+  const signal = cancellation(reply)
+  const token = bot.token
+  const size = file.size
+  const read = async () => {
+    const response = await fetchDownload(url, token, signal)
     if (!response.ok || !response.body ||
-        (response.headers.has("content-length") && Number(response.headers.get("content-length")) !== file.size) ||
-        (response.headers.get("content-type")?.startsWith("text/html") && file.mimetype !== "text/html")) throw denied()
-    await access.resolve(target, "read")
+        (response.headers.has("content-length") && Number(response.headers.get("content-length")) !== size) ||
+        (response.headers.get("content-type")?.startsWith("text/html") && file.mimetype !== "text/html")) {
+      await response.body?.cancel()
+      throw denied()
+    }
+    return Readable.fromWeb(response.body)
+  }
+  const saved = input && await input.attachments.open({
+    sessionId: input.sessionId, size, signal, read,
+    reference: digestOf(["slack", input.installation, channel, threadTs, input.messageId, fileId]),
+  })
+  const body = saved?.body ?? await read()
+  try {
+    const current = await resolve()
+    if (current.channel !== channel || current.threadTs !== threadTs) throw denied()
+    signal.throwIfAborted()
     const extension = extname(file.name ?? "")
     if (/^\.[a-z0-9]+$/i.test(extension)) reply.header("x-moyai-extension", extension)
-    return reply.type("application/octet-stream").header("content-length", file.size).send(Readable.fromWeb(response.body))
+    const image = saved && imageType(saved.head)
+    return reply.type(image ?? "application/octet-stream")
+      .header("content-disposition", image ? "inline" : "attachment")
+      .header("content-length", size).send(body)
   } catch (error) {
-    await response.body?.cancel()
+    body.destroy()
     throw error
   }
+}
+
+// Preview raster formats only. Never let Slack names or MIME hints select
+// active content on the application's origin.
+function imageType(head: Buffer) {
+  if (head.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))) return "image/png"
+  if (head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) return "image/jpeg"
+  if (/^GIF8[79]a$/.test(head.toString("latin1", 0, 6))) return "image/gif"
+  if (head.toString("latin1", 0, 4) === "RIFF" && head.toString("latin1", 8, 12) === "WEBP") return "image/webp"
+}
+
+export async function serveAttachment(reply: FastifyReply, input: unknown, authorize: () => Promise<Source>) {
+  reply.header("cache-control", "private, no-store").header("x-content-type-options", "nosniff")
+    .header("cross-origin-resource-policy", "same-origin").header("content-security-policy", "default-src 'none'; sandbox")
+  const request = attachment.safeParse(input)
+  if (!request.success) return reply.code(400).send()
+  try {
+    const source = await authorize()
+    return await serveFile(reply, request.data.fileId, source.resolve, { ...source, messageId: request.data.messageId })
+  } catch (error) { return fail(reply, error) }
 }
 
 // Read only the JSON prefix. Leave the file, including the remainder of a
@@ -120,7 +184,8 @@ async function upload(
     signal.throwIfAborted()
     const completed = await current.bot.files.completeUploadExternal({
       files: [{ id: ticket.file_id, title: filename }], channel_id: channel,
-      ...(threadTs && { thread_ts: threadTs }), initial_comment: text,
+      ...(threadTs && { thread_ts: threadTs }),
+      initial_comment: current.sessionLink ? [text, current.sessionLink].filter(Boolean).join(" ") : text,
     })
     if (!completed.ok || !completed.files?.some(file => file.id === ticket.file_id)) {
       throw new Error("Slack did not confirm delivery.")
@@ -132,6 +197,15 @@ async function upload(
 export function registerSlackFiles(app: FastifyInstance, tools: Pick<SlackTools, "access">) {
   void app.register(async routes => {
     routes.addContentTypeParser("application/vnd.moyai.slack-file", (_, stream, done) => done(null, stream))
+    routes.post("/api/internal/slack/attachments", (request, reply) =>
+      serveAttachment(reply, request.body, async () => {
+        const access = await tools.access(request.headers.authorization)
+        if (!access?.fromSlack || !access.origin) throw denied()
+        return {
+          sessionId: access.sessionId, installation: access.binding.installation, attachments: access.attachments,
+          resolve: () => access.resolve({}, "read"),
+        }
+      }))
     routes.post("/api/internal/slack/download", async (request, reply) => {
       reply.header("cache-control", "private, no-store")
       try {

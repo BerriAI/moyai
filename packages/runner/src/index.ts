@@ -27,7 +27,8 @@ import { slackServer } from "./slack.js"
 import { registerSkills } from "./skills.js"
 import { registerImages } from "./images.js"
 import { registerComputer } from "./computer/routes.js"
-import { registerSlackFiles } from "./slack-files.js"
+import { prepareInputs } from "./attachments.js"
+import { registerSlackFiles, slackInputs } from "./slack-files.js"
 import { AcpBridge } from "./acp-bridge.js"
 import { scopedGitHubTokens } from "./github-credentials.js"
 import { GitPushError, pushWorkspaceBranch, workspaceRepositories } from "./session-git.js"
@@ -49,18 +50,6 @@ import {
 } from "./workspace.js"
 
 export { initRunnerTelemetry, shutdownRunnerTelemetry } from "./telemetry.js"
-
-function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) return Promise.reject(signal.reason)
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(signal.reason)
-    signal.addEventListener("abort", onAbort, { once: true })
-    promise.then(
-      (value) => { signal.removeEventListener("abort", onAbort); resolve(value) },
-      (error) => { signal.removeEventListener("abort", onAbort); reject(error) },
-    )
-  })
-}
 
 export interface RunnerOptions {
   workspaceDir?: string
@@ -314,25 +303,22 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     resetting = true
     try {
       await bridge.clear()
-      const bundle = await withRunnerSpan(
+      const bytes = await withRunnerSpan(
         "moyai.runner.restore",
         { "moyai.session_id": parsed.sessionId, "moyai.writer_epoch": parsed.writerEpoch },
         async (span) => {
-          const data = await withRunnerSpan(
-            "moyai.runner.bundle_download",
-            { "moyai.session_id": parsed.sessionId },
-            () => downloadBundle(parsed.downloadUrl, allowedOrigins),
-          )
-          span.setAttribute("moyai.checkpoint.bytes", data.length)
-          await withRunnerSpan(
-            "moyai.runner.bundle_extract",
-            { "moyai.session_id": parsed.sessionId, "moyai.checkpoint.bytes": data.length },
-            () => extractWorkspaceBundle(workspaceDir, data),
-          )
-          return data
+          return downloadBundle(parsed.downloadUrl, allowedOrigins, async bundle => {
+            span.setAttribute("moyai.checkpoint.bytes", bundle.bytes)
+            await withRunnerSpan(
+              "moyai.runner.bundle_extract",
+              { "moyai.session_id": parsed.sessionId, "moyai.checkpoint.bytes": bundle.bytes },
+              () => extractWorkspaceBundle(workspaceDir, bundle),
+            )
+            return bundle.bytes
+          })
         },
       )
-      return reply.send({ ok: true, bytes: bundle.length })
+      return reply.send({ ok: true, bytes })
     } finally {
       resetting = false
     }
@@ -350,25 +336,22 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     resetting = true
     try {
       await bridge.clear()
-      const bundle = await withRunnerSpan(
+      const bytes = await withRunnerSpan(
         "moyai.runner.checkpoint",
         { "moyai.session_id": parsed.sessionId, "moyai.writer_epoch": parsed.writerEpoch },
         async (span) => {
-          const data = await withRunnerSpan(
-            "moyai.runner.bundle_create",
-            { "moyai.session_id": parsed.sessionId },
-            () => createWorkspaceBundle(workspaceDir, parsed.nativeStatePaths),
-          )
-          span.setAttribute("moyai.checkpoint.bytes", data.length)
-          await withRunnerSpan(
-            "moyai.runner.bundle_upload",
-            { "moyai.session_id": parsed.sessionId, "moyai.checkpoint.bytes": data.length },
-            () => uploadBundle(parsed.uploadUrl, data, allowedOrigins),
-          )
-          return data
+          return createWorkspaceBundle(workspaceDir, parsed.nativeStatePaths, async bundle => {
+            span.setAttribute("moyai.checkpoint.bytes", bundle.bytes)
+            await withRunnerSpan(
+              "moyai.runner.bundle_upload",
+              { "moyai.session_id": parsed.sessionId, "moyai.checkpoint.bytes": bundle.bytes },
+              () => uploadBundle(parsed.uploadUrl, bundle, allowedOrigins),
+            )
+            return bundle.bytes
+          })
         },
       )
-      return reply.send({ ok: true, bytes: bundle.length })
+      return reply.send({ ok: true, bytes })
     } finally {
       resetting = false
     }
@@ -453,9 +436,11 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     admissions.set(parsed.runId, "started")
     decisions.clear()
     const stream = new TurnStream(parsed.runId, parsed.sessionId, parsed.writerEpoch)
+    const slack = slackServer(parsed.slackToken)
+    const prepare = prepareInputs(wsRoot, controller.signal, slack && slackInputs(slack))
     const input = new TurnSteering({
       runId: parsed.runId, sessionId: parsed.sessionId, writerEpoch: parsed.writerEpoch, steeringKey: parsed.steeringKey,
-    })
+    }, prepare)
     steering = input
     turn = stream
     reply.hijack()
@@ -490,20 +475,21 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
                   restorePending = true
                   await writeFile(restoreMarker, "1", "utf8")
                 }
-                const bundle = await abortable(downloadBundle(parsed.restoreUrl!, allowedOrigins), controller.signal)
-                controller.signal.throwIfAborted()
-                span.setAttribute("moyai.checkpoint.bytes", bundle.length)
-                if (!restorePending) {
-                  restorePending = true
-                  await writeFile(restoreMarker, "1", "utf8")
-                }
-                const entries = await readdir(workspaceDir)
-                await Promise.all(
-                  entries.map((entry) => rm(join(workspaceDir, entry), { recursive: true, force: true })),
-                )
-                await extractWorkspaceBundle(workspaceDir, bundle)
-                await rm(restoreMarker, { force: true })
-                restorePending = false
+                await downloadBundle(parsed.restoreUrl!, allowedOrigins, async bundle => {
+                  controller.signal.throwIfAborted()
+                  span.setAttribute("moyai.checkpoint.bytes", bundle.bytes)
+                  if (!restorePending) {
+                    restorePending = true
+                    await writeFile(restoreMarker, "1", "utf8")
+                  }
+                  const entries = await readdir(workspaceDir)
+                  await Promise.all(
+                    entries.map((entry) => rm(join(workspaceDir, entry), { recursive: true, force: true })),
+                  )
+                  await extractWorkspaceBundle(workspaceDir, bundle)
+                  await rm(restoreMarker, { force: true })
+                  restorePending = false
+                }, controller.signal)
               },
             )
           }
@@ -524,7 +510,6 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           controller.signal.throwIfAborted()
           const additionalServers: Record<string, { url: string; token: string }> = {}
           const prepared = await skills.begin(parsed, controller.signal)
-          const slack = slackServer(parsed.slackToken)
           if (slack) {
             additionalServers.slack = slack
             const files = attachments.begin(slack, controller.signal)
@@ -537,7 +522,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           const local = computer?.begin(parsed, controller.signal)
           const tokens = [local, prepared?.skillServer, ...Object.values(additionalServers)].flatMap(server => server ? [server.token] : [])
           secrets.push(...tokens)
-          const turn = { ...parsed, ...prepared, skills: undefined, computer: local, additionalServers, steering: input }
+          const inputs = parsed.inputFiles ? await prepare(prepared?.prompt ?? parsed.prompt, parsed.inputFiles) : undefined
+          const turn = { ...parsed, ...prepared, ...inputs, skills: undefined, computer: local, additionalServers, steering: input }
           await withRedactedSecrets(tokens, () =>
             bridge.runTurn(turn, workspaceDir, controller.signal, local ? computerEvents(emit) : emit, secret => secrets.push(secret))
               .catch(error => { throw redactRunnerError(error) }),
