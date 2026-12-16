@@ -123,6 +123,86 @@ it("does not report readiness until the Temporal worker starts after the reserve
   }
 })
 
+for (const phase of ["reserve readiness", "Temporal connection", "Temporal worker creation", "worker readiness"] as const) {
+  it(`closes the server without waiting for ${phase}`, { timeout: 5000 }, async t => {
+    const config = loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
+      MOYAI_AUTH_MODE: "dev",
+      OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+      MOYAI_OPENSANDBOX_READY_RESERVE: "17",
+    })
+    const store = new PostgresStore("postgresql://localhost/postgres")
+    t.mock.method(store, "init", async () => {})
+    const cleanup: string[] = []
+    t.mock.method(store, "close", async () => { cleanup.push("store") })
+    t.mock.method(store, "subscribeCommands", () => () => {})
+    t.mock.method(store, "pendingCommands", async () => [])
+    t.mock.method(store, "turnRecoveryCandidates", async () => [])
+    t.mock.method(store, "leaseDeliveredTurns", async () => [])
+    t.mock.method(store, "pendingSchedules", async () => [])
+    let entered!: () => void
+    const entering = new Promise<void>(resolve => { entered = resolve })
+    let release!: () => void
+    const blocked = new Promise<void>(resolve => { release = resolve })
+    t.after(release)
+    let connectionClosed!: () => void
+    const connectionClosing = new Promise<void>(resolve => { connectionClosed = resolve })
+    const connect = t.mock.method(NativeConnection, "connect", async () => {
+      if (phase === "Temporal connection") {
+        entered()
+        await blocked
+      }
+      return { close: async () => { connectionClosed() } } as NativeConnection
+    })
+    let workerStopped!: () => void
+    const running = new Promise<void>(resolve => { workerStopped = resolve })
+    const shutdown = t.mock.fn(workerStopped)
+    const create = t.mock.method(Worker, "create", async () => {
+      if (phase === "Temporal worker creation") {
+        entered()
+        await blocked
+      }
+      let state = "INITIALIZED"
+      return {
+        run: () => { state = "RUNNING"; return running },
+        getState: () => state,
+        shutdown,
+      } as unknown as Worker
+    })
+    let readinessChecks = 0
+    const sandboxes: SandboxProvider = {
+      allocate: async () => assert.fail("unexpected allocation"),
+      checkActivity: async () => assert.fail("unexpected activity probe"),
+      release: async () => assert.fail("unexpected release"),
+      status: () => assert.fail("unexpected pool status"),
+      close: async () => { cleanup.push("sandboxes") },
+      ready: async () => {
+        readinessChecks++
+        if (phase === "reserve readiness" || (phase === "worker readiness" && readinessChecks === 2)) {
+          entered()
+          await blocked
+        }
+        return true
+      },
+    }
+    const server = await createServer({ config, store, sandboxes })
+    await entering
+    await server.close()
+    assert.deepEqual(cleanup, ["sandboxes", "store"])
+    release()
+    if (phase === "Temporal worker creation" || phase === "worker readiness") {
+      await connectionClosing
+      assert.equal(shutdown.mock.callCount(), 1)
+    } else if (phase === "Temporal connection") {
+      await connectionClosing
+      assert.equal(create.mock.callCount(), 0)
+    } else {
+      await blocked
+      assert.equal(connect.mock.callCount(), 0)
+    }
+  })
+}
+
 describe("built web delivery", () => {
   async function fixture(t: TestContext) {
     const dir = await mkdtemp(join(tmpdir(), "moyai-static-"))
