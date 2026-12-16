@@ -151,8 +151,9 @@ createInterface({ input: process.stdin }).on("line", async line => {
     send({ id, error: { code: -32601, message: "Method not found" } })
   } else if (method === "session/prompt") {
     let text = params.prompt[0].text
-    if (text === "list attached Slack file tools" || text === "list attached Slack and delegation tools") {
-      const withDelegation = text === "list attached Slack and delegation tools"
+    const userPrompt = text.split("\\n\\n").at(-1)
+    if (userPrompt === "list attached Slack file tools" || userPrompt === "list attached Slack and delegation tools") {
+      const withDelegation = userPrompt === "list attached Slack and delegation tools"
       if (!slackFiles) process.exit(1)
       const response = await fetch(slackFiles, {
         method: "POST",
@@ -771,10 +772,10 @@ describe("ACP process reuse", () => {
       github ? "download_file,send_file,open_pull_request" : "download_file,send_file")
     const active = (await messages()).slice(start)
     const attached = active.filter(line => line.method === "_moyai/attach_prepared_mcp")
-    assert.equal(attached.length, github ? 2 : 1)
+    assert.equal(attached.length, refuse ? 1 : 2)
     assert.deepEqual(attached[0]?.mcpNames, ["slack", "slack_files"])
-    if (github) {
-      assert.deepEqual(attached[1]?.mcpNames, ["slack", "slack_files", "moyai"])
+    if (!refuse) {
+      assert.deepEqual(attached[1]?.mcpNames, ["slack", "slack_files", "wait", ...(github ? ["moyai"] : [])])
       assert.equal(attached[1]?.pid, attached[0]?.pid)
     }
     const promptPid = active.find(line => line.method === "session/prompt")?.pid
