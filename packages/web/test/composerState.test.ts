@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { acceptsSubmission, activeOrQueuedRunId, composerBlocked, composerControls, queueRefusalHint, submissionRefusal, submissionRefusalStands, submissionRefusalVisible } from "../src/components/composerState"
+import { acceptsSubmission, activeOrQueuedRunId, composerBlocked, composerControls, queueRefusalHint, reconcileQueueRefusal, submissionRefusal, submissionRefusalStands, submissionRefusalVisible } from "../src/components/composerState"
 
 const idle = { running: false, busy: false, submitting: false, checkpointing: false, queuesFollowUps: true }
 const noQueue = { ...idle, queuesFollowUps: false }
@@ -144,6 +144,17 @@ test("a queue refusal with a missing run identity never matches", () => {
   assert.equal(submissionRefusalVisible({ message: "refused", runId: "run-a" }, null, standing), false)
   assert.equal(submissionRefusalVisible({ message: "refused", runId: "run-a" }, undefined, standing), false)
   assert.equal(submissionRefusalVisible(null, "run-a", standing), false)
+})
+
+test("an early refusal pins to the first run that arrives and does not carry over to the next", () => {
+  const standing = { ...noQueue, running: true }
+  const pending = { message: "refused", runId: null }
+  assert.equal(reconcileQueueRefusal(pending, null, standing), pending)
+  const pinned = reconcileQueueRefusal(pending, "run-a", standing)
+  assert.deepEqual(pinned, { message: pending.message, runId: "run-a" })
+  assert.equal(submissionRefusalVisible(pinned, "run-a", standing), true)
+  assert.equal(reconcileQueueRefusal(pinned, "run-b", standing), null)
+  assert.equal(reconcileQueueRefusal(pending, null, { ...standing, running: false }), null)
 })
 
 test("the live hint explains the hold only while the blocking run has no identity yet", () => {

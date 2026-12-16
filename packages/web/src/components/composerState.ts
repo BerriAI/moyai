@@ -62,11 +62,21 @@ export function submissionRefusal(text: string, flags: ComposerFlags, background
 export const submissionRefusalStands = ({ running, queuesFollowUps }: ComposerFlags) =>
   running && queuesFollowUps === false
 
-/** A refusal surfaced by submissionRefusal, pinned to the run it was issued against. */
+/** A refusal surfaced by submissionRefusal, pinned once the blocking run is known. */
 export interface QueueRefusal {
   message: string
-  /** The active or queued run the refusal described, from activeOrQueuedRunId. */
-  runId: string
+  /** The active or queued run the refusal described, or null while its id is pending. */
+  runId: string | null
+}
+
+export function reconcileQueueRefusal(
+  refusal: QueueRefusal | null,
+  activeRunId: string | null | undefined,
+  flags: ComposerFlags,
+): QueueRefusal | null {
+  if (!refusal || !submissionRefusalStands(flags)) return null
+  if (!refusal.runId) return activeRunId ? { ...refusal, runId: activeRunId } : refusal
+  return refusal.runId === activeRunId ? refusal : null
 }
 
 /** The run fields the composer needs to identify the active or queued run. */

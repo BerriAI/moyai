@@ -15,7 +15,7 @@ import { useComputer } from "./useComputer"
 import "./session.css"
 import "../home.css"
 import type { ModelItem, StreamState } from "../v2-api"
-import { acceptsSubmission, composerBlocked, composerControls, queueRefusalHint, submissionRefusal, submissionRefusalVisible, type QueueRefusal } from "./composerState"
+import { acceptsSubmission, composerBlocked, composerControls, queueRefusalHint, reconcileQueueRefusal, submissionRefusal, submissionRefusalVisible, type QueueRefusal } from "./composerState"
 import { draftAwaitingModels } from "../modelSelection"
 import { HomeBots, useDelegateTask } from "./BotsPanel"
 import type { MessageDraft } from "./Mention"
@@ -135,9 +135,7 @@ export function SessionView({
       const reason = submissionRefusal(prompt, flags, background)
       if (reason) {
         setSubmissionError("")
-        // Without a run identity nothing is stored: the live queueRefusalHint
-        // already explains the hold, so no banner can outlive this turn.
-        setRefusal(activeRunId ? { message: reason, runId: activeRunId } : null)
+        setRefusal({ message: reason, runId: activeRunId })
       }
       return
     }
@@ -178,7 +176,9 @@ export function SessionView({
       }} />
   )
 
-  const shownRefusal = refusal && submissionRefusalVisible(refusal, activeRunId, flags) ? refusal.message : ""
+  const currentRefusal = reconcileQueueRefusal(refusal, activeRunId, flags)
+  if (currentRefusal !== refusal) setRefusal(currentRefusal)
+  const shownRefusal = currentRefusal && submissionRefusalVisible(currentRefusal, activeRunId, flags) ? currentRefusal.message : ""
   const hint = submissionError || shownRefusal ? null : queueRefusalHint(prompt, activeRunId, flags)
   const composer = <>
     {(submissionError || shownRefusal) && <ErrorNotice>{submissionError || shownRefusal}</ErrorNotice>}
