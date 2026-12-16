@@ -12,6 +12,7 @@ import {
   trace,
   type Attributes,
   type Context,
+  type Meter,
   type Span,
   type Tracer,
 } from "@opentelemetry/api"
@@ -105,6 +106,27 @@ export function currentTracestate(ctx: Context = context.active()): string | und
 }
 
 const meter = metrics.getMeter("moyai-server", "2.0.0")
+
+export function observePostgresPool(
+  pool: { totalCount: number; idleCount: number; waitingCount: number },
+  name: "main" | "checkpoint",
+  poolMeter: Meter = meter,
+): () => void {
+  const connections = poolMeter.createObservableGauge("moyai.postgres.pool.connections", {
+    description: "PostgreSQL connections currently in the pool",
+  })
+  const waiting = poolMeter.createObservableGauge("moyai.postgres.pool.waiting", {
+    description: "Requests currently queued for a PostgreSQL connection",
+  })
+  const collect: Parameters<Meter["addBatchObservableCallback"]>[0] = result => {
+    result.observe(connections, pool.totalCount - pool.idleCount, { pool: name, state: "in_use" })
+    result.observe(connections, pool.idleCount, { pool: name, state: "idle" })
+    result.observe(waiting, pool.waitingCount, { pool: name })
+  }
+  const instruments = [connections, waiting]
+  poolMeter.addBatchObservableCallback(collect, instruments)
+  return () => poolMeter.removeBatchObservableCallback(collect, instruments)
+}
 
 export const moyaiMetrics = {
   warmPoolHits: meter.createCounter("moyai.sandbox.warm_pool_hits", {
