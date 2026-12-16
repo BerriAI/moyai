@@ -180,7 +180,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     assert.equal(warn.mock.callCount(), 1)
   })
 
-  it("keeps Slack linked across same-account OIDC sign-in but not logout or expiry", async t => {
+  for (const exchange of [false, true]) it(`keeps Slack linked across OIDC sign-in but not logout or grant expiry (exchange=${exchange})`, async t => {
     const key = makeKeyPair("ES256", "slack-test")
     let now = Date.now()
     let nonce: string | null = null
@@ -195,7 +195,9 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
       }) })
     })
     const store = new MemoryStore()
-    const oidc = new OidcLogin({ ...oidcWithGatewayConfig, litellmApiUrl: undefined, teamClaim: "teams" }, store)
+    const oidc = new OidcLogin({
+      ...oidcWithGatewayConfig, litellmApiUrl: exchange ? gatewayUrl : undefined, teamClaim: "teams",
+    }, store)
     const login = new AccountLogin(accountsConfig, store, {
       startPath: oidc.startPath, callbackPath: oidc.callbackPath, current: async () => oidc,
     })
@@ -220,6 +222,14 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     }, login.senderLogin)
     assert.equal((await messages.profile("test", "U1"))?.account.revision, revision)
 
+    // An expired, non-refreshable bearer must fail closed. Looking it up before
+    // signing in again must not destroy the independent Slack link.
+    if (exchange) {
+      now += 3601_000
+      await assert.rejects(oidc.identify(original), SignInRequired)
+      assert.equal(await messages.profile("test", "U1"), undefined)
+      assert.equal(await messages.isLinked("test", user.id), false)
+    }
     const replacement = await signIn()
     const latest = await login.account(user.id)
     assert.notEqual(latest.revision, revision)
