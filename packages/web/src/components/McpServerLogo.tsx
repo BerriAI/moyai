@@ -112,15 +112,15 @@ export function McpServerLogo({
     )
     return compact
       ? <span className="mcp-logo-badge-compact" aria-hidden="true">{img}</span>
-      : <span className="integration-icon integration-icon-logo" aria-hidden="true">{img}</span>
+      : <span className="mcp-logo-badge" aria-hidden="true">{img}</span>
   }
 
   if (brandKey === "slack") {
     return compact
       ? <span className="mcp-logo-badge-compact" aria-hidden="true"><SlackBrandMark size={size} /></span>
-      : <span className="integration-icon integration-icon-logo" aria-hidden="true"><SlackBrandMark size={size} /></span>
+      : <span className="mcp-logo-badge" aria-hidden="true"><SlackBrandMark size={size} /></span>
   }
 
   const icon = fallbackIcon(server.name, compact ? size : 19)
-  return compact ? icon : <span className="integration-icon" aria-hidden="true">{icon}</span>
+  return compact ? icon : <span className="mcp-logo-badge" aria-hidden="true">{icon}</span>
 }

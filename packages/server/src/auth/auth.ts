@@ -13,6 +13,8 @@ export interface AuthUser {
   teamId: string | null
   /** Stable key for the person across teams; the directory stores one row per person. Defaults to `id`. */
   subject?: string
+  /** Whether the identity provider vouches for `email`, from the ID token's `email_verified` claim. */
+  emailVerified?: boolean
 }
 
 const verifiedUsers = new WeakMap<FastifyRequest, AuthUser>()

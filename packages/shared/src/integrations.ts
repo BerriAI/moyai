@@ -62,12 +62,19 @@ export const ConnectionSchema = z.object({
 })
 export type Connection = z.infer<typeof ConnectionSchema>
 
+export const botAvatarPresets = [
+  "moyai", "bot", "fox", "owl", "frog", "rabbit", "penguin", "cat", "bear", "chick", "axolotl", "mushroom",
+] as const
+
+export type BotAvatarPreset = typeof botAvatarPresets[number]
+export const botAvatarColors = ["original", "violet", "blue", "teal", "amber", "rose", "slate"] as const
+
 export const BotSchema = z.object({
   id: z.string(),
   name: z.string().trim().min(1, "Enter a bot name."),
   description: z.string().default(""),
-  avatarIcon: z.enum(["bot", "code", "terminal", "shield", "sparkles", "workflow"]).default("bot"),
-  avatarColor: z.enum(["violet", "blue", "teal", "amber", "rose", "slate"]).default("violet"),
+  avatarIcon: z.enum([...botAvatarPresets, "code", "terminal", "shield", "sparkles", "workflow"]).default("moyai"),
+  avatarColor: z.enum(botAvatarColors).default("original"),
   ownerId: z.string(),
   harnessId: z.string().default("claude-code"),
   blueprintId: z.string().default("portable-default"),

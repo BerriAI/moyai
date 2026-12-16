@@ -29,6 +29,65 @@ const repository = (id: number) => ({ id, name: `repo-${id}`, owner: { login: "E
 const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } })
 
 describe("self-service GitHub access", () => {
+  it("discovers an app installation that already existed before the admin saved credentials", async () => {
+    const origin = "https://moyai.example.com"
+    const admin = { id: "admin", email: "admin@example.com", name: "Admin", role: "admin" as const, teamId: null }
+    const member = { ...admin, id: "member", role: "member" as const }
+    let alreadyInstalled = true
+    let suspended = false
+    const pages: string[] = []
+    const github = new GitHubAccess(loadConfig({
+      MOYAI_AUTH_MODE: "accounts", MOYAI_PUBLIC_URL: origin,
+      MOYAI_SESSION_SECRET: randomBytes(32).toString("base64url"),
+      GITHUB_ORGANIZATION: "example",
+    }), async (input, init) => {
+      const url = new URL(String(input))
+      switch (url.pathname) {
+        case "/app": return json({ id: installation.app_id, slug: "moyai-test", client_id: "client-id" })
+        case "/applications/client-id/token": return json({}, 404)
+        case "/app/installations": {
+          const auth = new Headers(init?.headers).get("authorization")
+          assert.ok(auth && auth.startsWith("Bearer "))
+          assert.equal(JSON.parse(Buffer.from(auth.split(".")[1]!, "base64url").toString()).iss, String(installation.app_id))
+          assert.equal(url.searchParams.get("per_page"), "100")
+          const page = url.searchParams.get("page")!
+          pages.push(page)
+          if (page === "1") return json([
+            { ...installation, id: 18, account: { login: "OtherOrg", type: "Organization" } },
+            { ...installation, id: 19, app_id: 99 },
+            { ...installation, id: 20, account: { slug: "enterprise" } },
+            ...Array.from({ length: 97 }, (_, i) =>
+              ({ ...installation, id: 100 + i, account: { login: "Example", type: "User" } })),
+          ])
+          assert.equal(page, "2")
+          return json(alreadyInstalled ? [{ ...installation, suspended_at: suspended ? new Date(now).toISOString() : null }] : [])
+        }
+        case "/login/oauth/access_token": return json({ access_token: randomBytes(32).toString("base64url") })
+        case "/user": return json({ login: "member" })
+        case "/user/installations": return json({ installations: [] })
+        default: throw new Error("Unexpected GitHub path")
+      }
+    })
+    await github.configureApp(admin, { clientId: "client-id", clientSecret: randomBytes(32).toString("base64url"), privateKey })
+    const status = await github.status(admin.id, true)
+    assert.equal(status.installed, true)
+    assert.deepEqual(status.organizations, ["Example"])
+    assert.deepEqual((await github.connections.settings())?.installations, [{ id: installation.id, organization: "Example" }])
+    assert.deepEqual(pages, ["1", "2", "1", "2"])
+    const link = new URL(await github.connections.authorizeUrl(member, origin))
+    await github.completeOAuth("link-code", link.searchParams.get("state")!, member, origin)
+    assert.deepEqual((await github.repositoryCatalog(member.id)).repositories, [])
+    assert.deepEqual((await github.workspaceContext(member.id)).env, { GH_TOKEN: "", GITHUB_TOKEN: "" })
+    suspended = true
+    assert.equal((await github.status(admin.id, true)).suspended, true)
+    alreadyInstalled = false
+    assert.equal((await github.status(admin.id, true)).installed, false)
+    assert.deepEqual((await github.connections.settings())?.installations, [])
+    alreadyInstalled = true
+    assert.equal((await github.status(admin.id, true)).installed, true)
+    assert.deepEqual((await github.connections.settings())?.installations, [{ id: installation.id, organization: "Example" }])
+  })
+
   it("allows admins to configure an existing app when partial legacy credentials have no configured organization", async () => {
     const origin = "https://moyai.example.com"
     const github = new GitHubAccess(loadConfig({
@@ -37,6 +96,7 @@ describe("self-service GitHub access", () => {
       GITHUB_APP_ID: "42", GITHUB_APP_SLUG: "moyai-test", GITHUB_APP_PRIVATE_KEY: privateKey,
     }), async input => {
       if (new URL(String(input)).pathname === "/applications/client-id/token") return json({}, 404)
+      if (new URL(String(input)).pathname === "/app/installations") return json([])
       assert.equal(new URL(String(input)).pathname, "/app")
       return json({ id: 42, slug: "moyai-test", client_id: "client-id" })
     })
@@ -65,6 +125,7 @@ describe("self-service GitHub access", () => {
           verifications++
           return json({ id: 42, slug: "moyai-test", client_id: "client-id" })
         case "/applications/client-id/token": return json({}, 404)
+        case "/app/installations": return json([installation])
         case "/login/oauth/access_token": return json({ access_token: randomBytes(32).toString("base64url") })
         case "/user/installations": return json({ installations: [installation] })
         case "/app/installations/17": return json(installation)
@@ -151,6 +212,9 @@ describe("self-service GitHub access", () => {
       if (url.pathname === "/user/installations") {
         assert.ok([userToken, refreshedToken].some(token => auth === `Bearer ${token}`))
         return json({ installations: accessibleInstall ? [installation, { ...installation, id: 18, account: { login: "Unapproved", type: "Organization" } }] : [] })
+      }
+      if (url.pathname === "/app/installations") {
+        return json([{ ...installation, account: { ...installation.account, login: organization }, permissions: installationPermissions }])
       }
       if (url.pathname === "/app/installations/17") {
         assert.equal(typeof auth, "string")

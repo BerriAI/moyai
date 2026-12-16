@@ -1,82 +1,26 @@
-.integrations-panel .integration-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
-.integration-filters { display: flex; gap: 3px; padding: 3px; border: 1px solid var(--ui-border); border-radius: 8px; background: var(--ui-subtle); }
-.integration-filters > button { min-height: 32px; padding: 5px 12px; border-radius: 5px; color: var(--ui-muted); font-size: 12px; white-space: nowrap; }
-.integration-filters > button[aria-pressed="true"] { background: var(--ui-secondary); color: var(--ui-foreground); }
-.integration-filters > button:focus-visible, .integration-card:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: 2px; }
-.integration-section { display: grid; gap: 16px; margin-top: 8px; min-width: 0; }
-.integration-section-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
-.integration-section-header h2 { font-size: 15px; font-weight: 550; line-height: 1.5; }
-.integration-section-header h2 > span { display: inline-block; margin-left: 5px; padding: 0 6px; border-radius: 5px; background: var(--ui-secondary); color: var(--ui-muted); font-size: 11px; font-weight: 400; }
-.integration-section-header p { margin-top: 3px; color: var(--ui-muted); font-size: 12px; }
-.integration-gateway-label { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; overflow-wrap: anywhere; color: var(--ui-muted); font: 10px/1.5 var(--ui-font-mono); }
-.integration-gateway-label > svg { flex: none; }
-.integration-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr)); gap: 12px; min-width: 0; }
-.integration-card { display: flex; flex-direction: column; min-width: 0; padding: 20px; border: 1px solid var(--ui-border); border-radius: 10px; background: var(--ui-glass-surface); text-align: left; transition: border-color 150ms, background 150ms; }
-.integration-card:hover { border-color: var(--ui-control-border); background: var(--ui-subtle); }
-.integration-card-top { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; width: 100%; margin-bottom: 16px; }
-.integration-icon { display: grid; place-items: center; width: 38px; height: 38px; flex: none; border: 1px solid var(--ui-border); border-radius: 9px; background: var(--ui-secondary); color: var(--ui-primary); }
-.integration-icon-logo { background: rgba(255, 255, 255, 0.94); border-color: rgba(255, 255, 255, 0.14); padding: 6px; }
-.mcp-logo-img { width: 20px; height: 20px; object-fit: contain; display: block; }
-.mcp-logo-badge-compact { display: inline-grid; place-items: center; width: 18px; height: 18px; flex: none; border-radius: 4px; background: rgba(255, 255, 255, 0.94); padding: 2px; }
-.mcp-logo-img-compact { width: 14px; height: 14px; object-fit: contain; display: block; }
-.integration-icon-slack { color: var(--ui-chart-violet); }
-.integration-icon-webhook { color: var(--ui-chart-teal); }
-.integration-status { border: 1px solid var(--ui-border); border-radius: 5px; padding: 2px 6px; color: var(--ui-muted); font-size: 10px; line-height: 1.5; }
-.integration-card > h3 { margin: 0 0 5px; font-size: 14px; font-weight: 550; overflow-wrap: anywhere; }
-.integration-card > p { flex: 1; margin: 0; color: var(--ui-muted); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
-.integration-card-footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; width: 100%; margin-top: 24px; color: var(--ui-muted); font-size: 10px; }
-.integration-card-footer > span:last-child { display: inline-flex; align-items: center; gap: 4px; color: var(--ui-foreground); }
-.integration-empty { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 36px 20px; border: 1px dashed var(--ui-border); border-radius: 10px; text-align: center; color: var(--ui-muted); }
-.integration-empty > h3 { color: var(--ui-foreground); font-size: 14px; }
-.integration-empty > p { max-width: 400px; font-size: 12px; }
-.integration-empty > button { margin-top: 4px; }
-.integration-server-details, .integration-trigger-guide { display: grid; gap: 16px; min-width: 0; }
-.integration-server-details dl { display: grid; margin: 0; gap: 12px; }
-.integration-server-details dl > div { display: flex; justify-content: space-between; gap: 16px; padding-bottom: 12px; border-bottom: 1px solid var(--ui-border); font-size: 12px; }
-.integration-server-details dt { color: var(--ui-muted); }
-.integration-server-details dd { margin: 0; min-width: 0; overflow-wrap: anywhere; text-align: right; }
-.integration-copy-field { min-width: 0; }
-.integration-copy-label { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; font-size: 12px; font-weight: 500; }
-.integration-copy-label > button { gap: 5px; }
-.integration-copy-field > input, .integration-copy-field > pre { display: block; width: 100%; min-width: 0; padding: 10px 12px; border: 1px solid var(--ui-border); border-radius: 6px; background: var(--ui-subtle); color: var(--ui-foreground); font: 11px/1.7 var(--ui-font-mono); }
-.integration-copy-field > pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-.integration-copy-field :is(input, pre):focus-visible { outline: 2px solid var(--ui-primary); outline-offset: 2px; }
-.integration-copy-feedback { display: block; color: var(--ui-muted); font-size: 11px; margin-top: 4px; }
-.integration-copy-feedback:empty { display: none; }
-.integration-help { font-size: 12px; color: var(--ui-muted); line-height: 1.7; }
-.integration-steps { display: grid; gap: 20px; margin: 0; padding-left: 24px; }
-.integration-steps li { padding-left: 6px; }
-.integration-steps li::marker { color: var(--ui-muted); font-size: 12px; }
-.integration-steps h3 { font-size: 13px; font-weight: 550; margin-bottom: 4px; }
-.integration-steps p { color: var(--ui-muted); font-size: 12px; line-height: 1.7; }
-.integration-steps code { font-size: 11px; color: var(--ui-foreground); overflow-wrap: anywhere; }
-.integration-setup-notice { display: flex; gap: 10px; padding: 12px; border: 1px solid var(--ui-warning-border); border-radius: 8px; background: var(--ui-warning-bg); color: var(--ui-warning); }
-.integration-setup-notice > svg { flex: none; margin-top: 2px; }
-.integration-setup-notice strong { font-size: 12px; font-weight: 550; }
-.integration-setup-notice p { margin-top: 3px; font-size: 12px; line-height: 1.65; }
-.integration-setup-notice a { text-decoration: underline; text-underline-offset: 3px; }
-.integration-setup-notice a > svg { display: inline; vertical-align: middle; }
-.integration-linked-automations { padding: 14px; border: 1px solid var(--ui-border); border-radius: 8px; background: var(--ui-subtle); }
-.integration-linked-automations h3 { font-size: 12px; font-weight: 550; }
-.integration-linked-automations p { margin-top: 6px; color: var(--ui-muted); font-size: 12px; }
-.integration-linked-automations ul { display: grid; gap: 6px; list-style: none; padding: 0; margin: 10px 0 0; }
-.integration-linked-automations li { display: flex; justify-content: space-between; gap: 12px; font-size: 12px; }
-.integration-linked-automations li > span:first-child { min-width: 0; overflow-wrap: anywhere; }
-.integration-linked-automations li > span:last-child { flex: none; color: var(--ui-muted); font-size: 11px; }
-.integration-doc-link { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ui-primary); }
-.integration-spinning { animation: integration-spin 1s linear infinite; }
-@keyframes integration-spin { to { transform: rotate(360deg); } }
-@media (max-width: 600px) {
-  .integration-toolbar { align-items: stretch; }
-  .integration-toolbar > * { width: 100%; min-width: 0; }
-  .integration-filters > button { flex: 1; min-height: 40px; padding-inline: 7px; }
-  .integration-card { padding: 16px; }
-  .integration-copy-label > button { min-height: 40px; }
-  .integration-copy-field > input { font-size: 16px; }
-  .integration-server-details dl > div { flex-direction: column; gap: 4px; }
-  .integration-server-details dd { text-align: left; }
+.integration-access > svg { width: 23px; height: 23px; color: var(--ui-foreground); }
+.integration-link {
+  text-align: left; padding-inline: 12px; margin-inline: -12px;
+  width: calc(100% + 24px); border-radius: 10px;
 }
-@media (prefers-reduced-motion: reduce) { .integration-spinning { animation: none; } }
-
-.integration-setup-notice.is-verified { background: var(--ui-success-bg); color: var(--ui-success); border-color: var(--ui-success-border); }
-.integration-deployment-details { padding-top: 12px; color: var(--ui-muted); font-size: 12px; line-height: 1.7; display: grid; gap: 8px; }
+.integration-link:is(:hover, :focus-visible) { background: var(--ui-secondary); }
+.integration-link > svg:first-child { width: 19px; height: 19px; }
+.integration-link small { margin-top: 3px; font-size: 13.5px; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+.integration-details { display: grid; gap: 18px; overflow-wrap: anywhere; }
+.integration-details :is(dl, dd) { margin: 0; }
+.integration-details dl > div { display: grid; grid-template-columns: minmax(80px, 25%) 1fr; padding: 4px 0; }
+.integration-details dt, .integration-help, .integration-details details p { color: var(--ui-muted); font-size: 13.5px; }
+.integration-details details p { margin-block: 8px; }
+.integration-doc-link { display: inline-flex; align-items: center; gap: 5px; color: var(--ui-accent); font-weight: 500; }
+.integration-doc-link:hover { text-decoration: underline; text-underline-offset: 3px; }
+.mcp-logo-badge { display: inline-grid; place-items: center; width: 32px; height: 32px; flex: none; border-radius: 8px; background: rgba(255, 255, 255, 0.94); border: 1px solid rgba(255, 255, 255, 0.14); padding: 6px; }
+.mcp-logo-img { width: 20px; height: 20px; object-fit: contain; display: block; }
+.mcp-logo-badge-compact { display: inline-grid; place-items: center; width: 20px; height: 20px; flex: none; border-radius: 5px; background: rgba(255, 255, 255, 0.94); padding: 2px; }
+.mcp-logo-img-compact { width: 15px; height: 15px; object-fit: contain; display: block; }
+@container management-panel (max-width: 620px) {
+  .integration-access { align-items: start; }
+  .integration-access .management-actions, .integration-access > [data-slot=button] { margin-inline-start: 35px; }
+  .integration-link { flex-wrap: nowrap; }
+  .integration-link .management-row-copy { flex-basis: 0; }
+  .integration-link small { white-space: normal; overflow-wrap: anywhere; }
+}

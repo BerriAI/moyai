@@ -1,5 +1,5 @@
 import React from "react"
-import { ArrowLeft, ChevronRight, ExternalLink, File, LockKeyhole, Plus, RefreshCw } from "lucide-react"
+import { ArrowLeft, BookOpen, ExternalLink, File, LockKeyhole, Plus, RefreshCw } from "lucide-react"
 import { SkillRefSchema, type Skill, type SkillDetail, type SkillRef } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
@@ -20,40 +20,41 @@ export function SkillsPanel({ onUse, hubUrl }: SkillsProps) {
   const loading = !page || page.loading
   const attach = (skill: Skill) => onUse(SkillRefSchema.parse(skill))
 
-  return <div className="management-panel skills-panel">
+  return <div key={preview?.name} className="management-panel skills-panel">
     <div className="panel-content">
       {preview ? <SkillPreview skill={preview} onBack={() => setPreview(undefined)} onUse={attach} /> : <>
-        <PanelHeader title="Skills" description="From LiteLLM Skills Hub. Type / in chat to use a skill.">
-          <Button variant="outline" onClick={refresh} disabled={loading}><RefreshCw /> Refresh</Button>
+        <PanelHeader title="Skills">
+          <Button variant="ghost" size="icon" aria-label="Refresh skills" title="Refresh skills"
+            onClick={refresh} disabled={loading}><RefreshCw className={loading ? "spinning" : undefined} /></Button>
           <Button aria-expanded={adding} aria-controls={adding ? "add-skill" : undefined} onClick={() => setAdding(!adding)}>
-            <Plus /> Add skill
+            <Plus />Add skill
           </Button>
         </PanelHeader>
         {adding && <section id="add-skill" className="skill-setup">
           <div>
-            <h2>Add a skill in LiteLLM</h2>
-            <p>In Skills Hub, choose <strong>Register your skill</strong> and upload a ZIP with <code>SKILL.md</code> at the root or import a source URL.</p>
-            <p>A LiteLLM proxy admin reviews submissions from internal users. After publication, select Refresh.</p>
+            <p>Register a ZIP with <code>SKILL.md</code> at the root or import a URL in LiteLLM Skills Hub.</p>
+            <small>Internal users need admin approval. Refresh after publication.</small>
           </div>
           {hubUrl && <Button asChild variant="outline">
             <a href={hubUrl} target="_blank" rel="noreferrer">Open Skills Hub <ExternalLink /></a>
           </Button>}
         </section>}
-        <SearchField placeholder="Search skills" value={query} onChange={setQuery} />
+        <div className="management-toolbar">
+          <SearchField placeholder="Search skills" value={query} onChange={setQuery} />
+          <span className="management-muted">Type / in chat</span>
+        </div>
         <div className="skill-library">
-          {page?.skills.map(skill => <div className="skill-row" key={skill.name}>
-            <button type="button" disabled={!skill.portable} onClick={() => setPreview(skill)}>
-              <span>
-                <strong>{skill.name}</strong>
+          {page?.skills.map(skill => <div className="management-row skill-row" key={skill.name}>
+            <BookOpen size={19} aria-hidden />
+            <div className="management-row-copy">
+              <button type="button" disabled={!skill.portable} onClick={() => setPreview(skill)}>
+                {skill.name}
                 {skill.visibility === "private" && <LockKeyhole size={13} aria-label="Private" />}
-                {skill.version && <small>{skill.version}</small>}
-                {skill.portable && <ChevronRight size={14} aria-hidden />}
-              </span>
+              </button>
               <p>{skill.portable ? skill.description : "No downloadable SKILL.md"}</p>
-            </button>
-            {skill.portable && <Button variant="ghost" aria-label={`Use ${skill.name} in chat`} onClick={() => attach(skill)}>
-              Use in chat
-            </Button>}
+            </div>
+            {skill.portable && <Button variant="ghost" size="sm" aria-label={`Use ${skill.name} in chat`}
+              onClick={() => attach(skill)}>Use in chat</Button>}
           </div>)}
           {loading ? <p role="status">Loading skills…</p>
             : page.error ? <ErrorNotice>{page.error} <Button variant="ghost" onClick={refresh}>Retry</Button></ErrorNotice>
@@ -87,6 +88,7 @@ function SkillPreview({ skill, onBack, onUse }: { skill: Skill; onBack: () => vo
     </PanelHeader>
     {detail ? <div className="skill-preview">
       <div className="skill-files">
+        {skill.version && <span>v{skill.version.replace(/^v/, "")}</span>}
         {detail.files.map(file => <span key={file}><File size={13} />{file}</span>)}
       </div>
       <pre tabIndex={0} aria-label="SKILL.md">{detail.instructions}</pre>

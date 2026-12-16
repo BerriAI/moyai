@@ -453,7 +453,11 @@ export class AcpBridge {
                 },
               )
               if (result.stopReason !== "end_turn") throw new Error(`ACP stopped with ${result.stopReason}`)
-              emit({ type: "complete", text: accumulatedText })
+              // The remaining ACP usage metadata is opaque to Moyai.
+              const thoughtTokens = result.usage?.thoughtTokens
+              const usage = typeof thoughtTokens === "number" && Number.isSafeInteger(thoughtTokens) && thoughtTokens > 0
+                ? { thoughtTokens } : undefined
+              emit({ type: "complete", text: accumulatedText, usage })
             } finally {
               signal.removeEventListener("abort", onAbort)
             }

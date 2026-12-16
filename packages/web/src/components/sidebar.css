@@ -1,58 +1,74 @@
-/* A persistent icon rail and a compact, independently scrolling session pane. */
-.app > .sidebar { display: flex; flex-direction: row; gap: 0; padding: 0; min-width: 0; background: var(--ui-canvas); background-image: none; backdrop-filter: none; -webkit-backdrop-filter: none; border-right: 1px solid var(--ui-border); }
-.sidebar-rail { flex: 0 0 52px; width: 52px; display: flex; flex-direction: column; align-items: center; padding: 12px 6px 8px; gap: 14px; background: var(--ui-subtle); border-right: 1px solid var(--ui-border); }
-.sidebar .sidebar-brand-row { display: flex; align-items: center; justify-content: center; padding: 0; margin: 0; width: 40px; min-height: 32px; }
-.sidebar .moyai-brand-compact { width: 36px; height: 36px; justify-content: center; padding: 0; }
-.sidebar .moyai-brand-compact .moyai-brand-name { display: none; }
-.sidebar .rail-destinations { display: flex; flex-direction: column; gap: 6px; margin: 0; }
-.sidebar .rail-destinations .rail-button, .sidebar-rail-footer > button, .rail-expand .sidebar-toggle { display: flex; align-items: center; justify-content: center; width: 40px; height: 40px; min-height: 40px; padding: 0; border: 0; border-radius: 9px; color: var(--ui-muted); background: transparent; }
-.sidebar .rail-destinations .rail-button svg { width: 18px; height: 18px; }
-.sidebar .rail-button:hover, .sidebar-rail-footer > button:hover { color: var(--ui-foreground); background: var(--ui-secondary); }
-.sidebar .rail-button[aria-current="page"] { color: var(--ui-foreground); background: var(--ui-secondary); }
-.sidebar-rail-footer { margin-top: auto; display: grid; gap: 6px; }
-.rail-expand { display: none; }
-.sidebar-pane { display: flex; flex-direction: column; min-width: 0; flex: 1; padding: 12px 6px 8px; }
-.sidebar-pane-header { display: flex; justify-content: space-between; align-items: center; padding: 0 6px 10px 8px; gap: 8px; }
-.sidebar-pane-header h2 { font-size: 15px; font-weight: 500; margin: 0; }
-.sidebar-pane-header .sidebar-toggle { width: 28px; height: 28px; min-height: 28px; }
-.sidebar .sidebar-new-session { justify-content: flex-start; gap: 8px; margin: 0 2px 12px; min-height: 34px; padding: 7px 8px; font-size: 13px; background: var(--ui-secondary); border: 1px solid var(--ui-border); border-radius: 7px; }
-.sidebar .session-list { flex: 1; min-height: 0; margin: 0; padding: 0 0 8px; overflow-x: hidden; overflow-y: auto; scrollbar-gutter: auto; scrollbar-width: thin; scrollbar-color: var(--ui-control-border) transparent; }
-.sidebar .session-list::-webkit-scrollbar { width: 6px; }
-.sidebar .session-list::-webkit-scrollbar-thumb { background: var(--ui-control-border); background-clip: padding-box; border: 2px solid transparent; border-radius: 8px; }
-.sidebar-session { position: relative; display: flex; align-items: center; min-width: 0; min-height: 48px; margin-block: 2px; padding: 2px 4px; border-radius: 6px; }
-.sidebar-session:is(:hover, :focus-within) { background: var(--ui-secondary); }
-.sidebar-session.selected { background: var(--ui-selection); }
-.sidebar-session-link { display: flex; flex: 1; align-items: center; gap: 8px; min-width: 0; padding: 0 6px; text-align: left; border-radius: 4px; }
-.sidebar-session-link::after { content: ""; position: absolute; inset: 0; border-radius: 6px; }
-.sidebar-session-link > svg { flex: none; color: var(--ui-muted); }
-.sidebar-status-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; }
-.sidebar-session-copy { flex: 1; min-width: 0; }
-.sidebar-session .session-title { font-size: 13px; line-height: 20px; }
-.sidebar-session-status { display: block; color: var(--ui-muted); font-size: 12px; line-height: 18px; }
-.sidebar-session-delete { position: relative; z-index: 1; width: 0; height: 26px; flex: none; display: grid; place-items: center; padding: 0; border-radius: 4px; color: var(--ui-muted); opacity: 0; overflow: hidden; }
-.sidebar-session:is(:hover, :focus-within) .sidebar-session-delete { width: 26px; opacity: 1; overflow: visible; }
-.sidebar-session-delete:hover { color: var(--ui-danger); background: var(--ui-danger-bg); }
-
-.sidebar :is(a, button):focus-visible { outline: 2px solid var(--ui-primary); outline-offset: -2px; }
-.sidebar-scrim, .mobile-sidebar-close { display: none; }
-@media (min-width: 601px) {
-  .app:not(.sidebar-collapsed) { grid-template-columns: 284px minmax(0, 1fr); }
-  .app.sidebar-collapsed { grid-template-columns: 52px minmax(0, 1fr); }
-  .app.sidebar-collapsed .sidebar-pane { display: none; }
-  .app.sidebar-collapsed .rail-expand { display: block; }
+.sidebar { display: flex; min-height: 0; }
+.sidebar-rail, .sidebar-rail :is(nav, footer), .sidebar-pane { display: flex; flex-direction: column; }
+.sidebar-rail {
+  width: 56px; flex-shrink: 0; gap: 17px; padding: 14px 0; align-items: center;
+  overflow-y: auto; scrollbar-width: none; color: var(--ui-muted);
 }
-@media (max-width: 600px) {
-  .app > .sidebar { display: none; width: min(340px, calc(100vw - 32px)); max-width: none; }
-  .app > .sidebar.open { display: flex; position: fixed; inset: 0 auto 0 0; height: 100dvh; z-index: 50; }
-  .sidebar-rail { flex-basis: 52px; padding-inline: 4px; }
-  .sidebar .rail-destinations .rail-button, .sidebar-rail-footer > button { width: 44px; height: 44px; min-height: 44px; }
-  .sidebar-pane-header { padding: 0 0 8px 8px; }
-  .sidebar-pane-header .sidebar-toggle, .mobile-menu .sidebar-toggle { width: 44px; height: 44px; }
-  .sidebar .sidebar-new-session { min-height: 44px; }
+.sidebar-rail :is(nav, footer) { align-items: center; gap: 6px; }
+.sidebar-rail footer { margin-top: auto; }
+.sidebar-brand-row { display: flex; align-items: center; justify-content: space-between; color: var(--ui-foreground); }
+.rail-button, .account-menu, .sidebar-rail nav .sidebar-toggle, .sidebar-rail .moyai-brand {
+  display: inline-flex; justify-content: center; align-items: center; gap: 10px;
+  width: 38px; height: 38px; border-radius: 10px;
+}
+.rail-button span, .mobile-menu { display: none; }
+.rail-button:hover, .account-menu:hover, .sidebar-rail .moyai-brand:hover { background: var(--ui-secondary); color: var(--ui-foreground); }
+.rail-button[aria-current] { color: var(--ui-accent); background: var(--ui-selection); }
+.rail-tooltip { z-index: 1020; color: var(--ui-primary-foreground); background: var(--ui-primary); border-radius: 7px; padding: 5px 9px; font-size: 12px; font-weight: 500; }
+.account-menu .initials { background: var(--ui-selection); color: var(--ui-foreground); }
+.account-actions { min-width: 184px; max-width: min(280px, calc(100vw - 24px)); }
+.account-name { padding: 10px; font-weight: 540; overflow-wrap: anywhere; }
+.sidebar-pane {
+  flex: none; min-width: 0; width: clamp(218px, 18vw, 272px);
+  padding: 14px 11px; gap: 5px; background: var(--ui-subtle);
+}
+.sidebar-pane header { display: flex; align-items: center; justify-content: space-between; padding: 0 0 0 10px; min-height: var(--ui-control-height); margin-bottom: 10px; }
+.sidebar-pane h2 { font-size: 15px; font-weight: 570; }
+.sidebar-link, .sidebar-session-link, .sidebar-session { display: flex; align-items: center; min-width: 0; border-radius: var(--ui-radius); }
+.sidebar-link, .sidebar-session-link {
+  width: 100%; gap: 10px; min-height: var(--ui-control-height); padding: 0 10px;
+  text-align: left; font-weight: 450; flex-shrink: 0;
+}
+.sidebar-link:hover, .sidebar-session:hover { background: var(--ui-hover); }
+.sidebar-link[aria-current], .sidebar-session:has([aria-current]) { background: var(--ui-selection); font-weight: 510; }
+.sidebar-link[aria-current] svg { color: var(--ui-accent); }
+.sidebar :is(button, input):focus-visible { outline-offset: -2px; }
+.sidebar-search { cursor: text; color: var(--ui-muted); }
+.sidebar-search input { width: 100%; min-width: 0; height: var(--ui-control-height); padding: 0; background: none; outline: 0; }
+.sidebar-search input::placeholder { color: inherit; }
+.sidebar-search:focus-within { background: var(--ui-canvas); color: var(--ui-foreground); outline: 2px solid var(--ui-accent); outline-offset: -2px; }
+.session-list { min-height: 0; overflow-y: auto; scrollbar-width: thin; margin-top: 10px; }
+.session-list p { padding: 8px 10px; color: var(--ui-muted); font-size: 13px; }
+.sidebar-session-link { gap: 5px; min-height: 37px; font-size: 13.5px; font-weight: 420; flex: 1; }
+.session-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sidebar-session-delete { display: grid; place-items: center; width: 0; height: 30px; flex: none; color: var(--ui-muted); overflow: hidden; border-radius: var(--ui-radius); }
+.sidebar-session:is(:hover, :focus-within) .sidebar-session-delete { width: 30px; }
+.sidebar-session-delete:hover { color: var(--ui-danger); }
+@media (max-width: 720px) {
+  .app > .sidebar, .rail-tooltip { display: none; }
+  .sidebar-scrim { position: fixed; z-index: 50; inset: 0; background: var(--ui-overlay); }
+  .mobile-sidebar {
+    display: block; overflow: auto; position: fixed; z-index: 51; inset: 0 auto 0 0; width: min(328px, calc(100vw - 32px));
+    padding: 12px; background: var(--ui-background); height: 100dvh;
+  }
+  .mobile-sidebar :is(.sidebar-rail, .recent-sessions) { width: 100%; align-items: stretch; padding: 0; overflow: visible; background: none; }
+  .mobile-sidebar .sidebar-rail { gap: 8px; }
+  .mobile-sidebar .sidebar-brand-row { padding-left: 10px; }
+  .mobile-sidebar .sidebar-brand-row .moyai-brand { width: auto; }
+  .mobile-sidebar .sidebar-rail nav { gap: 0; }
+  .mobile-sidebar .sidebar-rail footer { display: grid; grid-template-columns: 1fr auto; gap: 0; margin-bottom: 8px; }
+  .mobile-sidebar .sidebar-rail footer .rail-button { grid-column: 1; }
+  .mobile-sidebar .account-menu { grid-column: 2; grid-row: 1; }
+  .mobile-sidebar .rail-button { width: 100%; min-height: 44px; justify-content: flex-start; padding-inline: 10px; font-weight: 460; font-size: 14px; color: var(--ui-foreground); }
+  .mobile-sidebar .rail-button span { display: block; }
+  .mobile-sidebar .account-menu { flex-shrink: 0; width: 44px; height: 44px; }
+  .mobile-sidebar .session-list { overflow: visible; }
+  .mobile-menu { display: flex; flex: none; align-items: center; gap: 8px; padding: 8px 12px; }
+  .mobile-menu .moyai-brand { font-size: 18px; }
+  .mobile-menu .moyai-brand img { width: 20px; height: 20px; }
+}
+@media (pointer: coarse), (max-width: 720px) {
   .sidebar-session-link { min-height: 44px; }
-  .sidebar-session .sidebar-session-delete { width: 44px; height: 44px; opacity: 1; }
-  .mobile-sidebar-close { display: block; }
-  .desktop-sidebar-close { display: none; }
-  .sidebar.open + .main .mobile-menu { visibility: hidden; }
-  .sidebar-scrim { display: block; position: fixed; inset: 0; z-index: 45; background: var(--ui-overlay); }
+  .sidebar-session .sidebar-session-delete { width: 44px; height: 44px; }
+  .sidebar-search input { font-size: 16px; }
 }

@@ -3,13 +3,12 @@ import { createRoot } from "react-dom/client"
 import { preferredHarness, type Approval, type HarnessEntry, type Session, type SessionEvent, type Mention, type SkillRef } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
-import "./product-shell.css"
 import { initializeAppearance } from "./appearance"
 import { GatewaySignIn, type AccountUpdate, type GatewayAccount } from "./components/GatewaySignIn"
 import { readSlackProfileLink, SlackProfileLink } from "./components/SlackProfileLink"
 import { Sidebar, type NavTab } from "./components/Sidebar"
 import type { SettingsSection } from "./components/Settings"
-import { SidebarToggle } from "./brand"
+import { MoyaiBrand, SidebarToggle } from "./brand"
 import { SkillsPanel } from "./components/Skills"
 import { SessionView } from "./components/SessionView"
 import {
@@ -21,15 +20,17 @@ import { api, subscribeSessionEvents, type ModelItem } from "./v2-api"
 
 const Settings = React.lazy(() => import("./components/Settings"))
 
-initializeAppearance()
-
-function App({ account, onAccountChange }: { account?: GatewayAccount; onAccountChange: AccountUpdate }) {
+function App({ account, onAccountChange, initialDraft }: {
+  account?: GatewayAccount; onAccountChange: AccountUpdate; initialDraft: string
+}) {
+  const [signInDraft, setSignInDraft] = React.useState(initialDraft)
   const [githubReturn, setGitHubReturn] = React.useState(() => {
     const params = new URLSearchParams(window.location.search)
     return { result: params.get("github"), error: params.get("github_error") }
   })
   const [automationTrigger, setAutomationTrigger] = React.useState<"slack" | "webhook" | undefined>()
-  const [collapsed, setCollapsed] = React.useState(false)
+  const [sessionsCollapsed, setSessionsCollapsed] = React.useState(false)
+  const [settingsCollapsed, setSettingsCollapsed] = React.useState(false)
   const [mobileOpen, setMobileOpen] = React.useState(false)
   const slackReturn = React.useMemo(() => {
     const params = new URLSearchParams(window.location.search)
@@ -60,6 +61,12 @@ function App({ account, onAccountChange }: { account?: GatewayAccount; onAccount
   }
   const [events, setEvents] = React.useState<SessionEvent[]>([])
   const [approvals, setApprovals] = React.useState<Approval[]>([])
+  // A session refresh started before a decision may still list it as pending.
+  const decidedApprovals = React.useRef(new Set<string>())
+  const dismissApproval = React.useCallback((id: string) => {
+    decidedApprovals.current.add(id)
+    setApprovals(current => current.filter(a => a.id !== id))
+  }, [])
   const [harnesses, setHarnesses] = React.useState<HarnessEntry[]>([])
   const [models, setModels] = React.useState<ModelItem[]>([])
 
@@ -80,7 +87,7 @@ function App({ account, onAccountChange }: { account?: GatewayAccount; onAccount
   const closeMobileSidebar = React.useCallback(() => setMobileOpen(false), [])
 
   React.useEffect(() => {
-    const desktop = window.matchMedia("(min-width: 601px)")
+    const desktop = window.matchMedia("(min-width: 721px)")
     const handleResize = () => { if (desktop.matches) setMobileOpen(false) }
     desktop.addEventListener("change", handleResize)
     return () => desktop.removeEventListener("change", handleResize)
@@ -99,6 +106,13 @@ function App({ account, onAccountChange }: { account?: GatewayAccount; onAccount
     setChat({ id })
     setMobileOpen(false)
   }
+
+  function openSettings(section: SettingsSection) {
+    setSettingsSection(section)
+    selectTab("settings")
+  }
+  const openSlackSettings = account?.role === "admin" ? () => openSettings("slack") : undefined
+  const openGitHubSettings = () => openSettings("github")
 
   const refreshSessions = React.useCallback(async () => {
     const res = await api.listSessions()
@@ -140,12 +154,14 @@ function App({ account, onAccountChange }: { account?: GatewayAccount; onAccount
   }, [refreshSessions, accountId])
 
   React.useEffect(() => {
+    decidedApprovals.current.clear()
     if (!activeSessionId) {
       setActiveSession(null)
       setEvents([])
       setApprovals([])
       return
     }
+    setSignInDraft("")
     setSessionError("")
     let unsub: (() => void) | null = null
     let cancelled = false
@@ -158,12 +174,15 @@ function App({ account, onAccountChange }: { account?: GatewayAccount; onAccount
         setSelectedModel(detail.session.modelId)
       }
       setEvents(detail.events)
-      setApprovals(detail.approvals)
+      setApprovals(detail.approvals.filter(a => !decidedApprovals.current.has(a.id)))
       let lastToolRun: string | null = null
       let refresh = 0
       const cursor = detail.events.at(-1)?.seq ?? 0
       unsub = subscribeSessionEvents(activeSessionId, cursor, (evt) => {
         setEvents((prev) => (prev.some((p) => p.seq === evt.seq) ? prev : [...prev, evt]))
+        if (evt.kind === "approval_decision" && typeof evt.payload.approvalId === "string") {
+          dismissApproval(evt.payload.approvalId)
+        }
         // A queued turn can still look idle when the user message arrives.
         // Refresh once the worker actually starts using tools.
         const firstTool = evt.kind === "tool_call" && evt.runId !== lastToolRun
@@ -186,9 +205,13 @@ function App({ account, onAccountChange }: { account?: GatewayAccount; onAccount
           void api.getSession(activeSessionId).then((fresh) => {
             if (cancelled || revision !== refresh) return
             setActiveSession(fresh.session)
-            setApprovals(fresh.approvals)
+            setApprovals(fresh.approvals.filter(a => !decidedApprovals.current.has(a.id)))
+          }).catch(() => {
+            if (!cancelled && revision === refresh) setSessionError("Couldn’t refresh this session.")
           })
-          void refreshSessions()
+          void refreshSessions().catch(() => {
+            if (!cancelled && revision === refresh) setSessionError("Couldn’t update recent sessions.")
+          })
         }
       })
     }).catch(error => {
@@ -202,7 +225,7 @@ function App({ account, onAccountChange }: { account?: GatewayAccount; onAccount
       cancelled = true
       unsub?.()
     }
-  }, [activeSessionId, refreshSessions])
+  }, [activeSessionId, dismissApproval, refreshSessions])
 
   const handleSubmitPrompt = async (prompt: string, mentions?: Mention[]) => {
     if (account && !selectedModel) throw new Error(modelError || "Waiting for your LiteLLM models.")
@@ -213,19 +236,19 @@ function App({ account, onAccountChange }: { account?: GatewayAccount; onAccount
         modelId: selectedModel,
         operationKey: `op-${crypto.randomUUID()}`,
       })
-      await refreshSessions()
       setChat({ id: res.session.id })
+      void refreshSessions().catch(() => setSessionError("Couldn’t update recent sessions."))
     } else {
       await api.sendMessage(activeSessionId, prompt, activeSession?.isBotChat ? undefined : selectedModel, mentions)
     }
   }
 
   return (
-    <div className={`app ${collapsed || activeTab !== "sessions" ? "sidebar-collapsed" : ""}`}>
+    <div className="app">
       <Sidebar
         account={account}
-        collapsed={collapsed}
-        onToggle={() => setCollapsed((c) => !c)}
+        collapsed={activeTab === "settings" ? settingsCollapsed : sessionsCollapsed}
+        onToggle={() => (activeTab === "settings" ? setSettingsCollapsed : setSessionsCollapsed)(value => !value)}
         mobileOpen={mobileOpen}
         onCloseMobile={closeMobileSidebar}
         activeTab={activeTab}
@@ -245,15 +268,19 @@ function App({ account, onAccountChange }: { account?: GatewayAccount; onAccount
       />
       <main className="main" inert={mobileOpen}>
         <div className="mobile-menu">
-          <SidebarToggle collapsed={!mobileOpen} onToggle={() => setMobileOpen((open) => !open)} />
+          <SidebarToggle collapsed={!mobileOpen} onToggle={() => setMobileOpen(open => !open)} />
+          <MoyaiBrand onClick={() => { selectTab("sessions"); selectSession(null) }} />
         </div>
         {modelError && <div className="action-toast" role="alert">{modelError}<button onClick={() => location.reload()}>Retry</button></div>}
         {sessionError && <div className="action-toast" role="alert">{sessionError}<button onClick={() => setSessionError("")}>Dismiss</button></div>}
-        {/* Keep the draft and undo history when browsing the skill library. */}
-        {(activeTab === "sessions" || activeTab === "skills") && (activeSession?.id ?? null) === activeSessionId &&
+        {/* Opening settings or connecting a tool must not discard the draft or its undo history. */}
+        {activeTab === "sessions" && activeSessionId && activeSession?.id !== activeSessionId &&
+          <div className="loading-session" role="status">Opening session…</div>}
+        {(activeSession?.id ?? null) === activeSessionId &&
         <React.Activity mode={activeTab === "sessions" ? "visible" : "hidden"}>
           <SessionView
             key={activeSessionId}
+            initialDraft={activeSessionId ? "" : signInDraft}
             session={activeSession}
             sessions={sessions}
             events={events}
@@ -266,8 +293,10 @@ function App({ account, onAccountChange }: { account?: GatewayAccount; onAccount
             onViewBots={() => setActiveTab("bots")}
             pendingSkill={pendingSkill}
             onSkillInserted={() => setChat({ id: activeSessionId })}
-            onViewSkills={account?.skillsEnabled && !activeSession?.botId ? () => selectTab("skills") : undefined}
-            onManageRepositories={() => { setSettingsSection("github"); setActiveTab("settings") }}
+            mentionsEnabled={Boolean(account?.skillsEnabled && !activeSession?.botId)}
+            onOpenSlackSettings={openSlackSettings}
+            allowToolChoice={account?.gatewaySignIn}
+            onManageRepositories={openGitHubSettings}
             onChangeHarness={setSelectedHarness}
             onChangeModel={setSelectedModel}
             onSubmitPrompt={handleSubmitPrompt}
@@ -294,10 +323,7 @@ function App({ account, onAccountChange }: { account?: GatewayAccount; onAccount
             }}
             onDecideApproval={async (approvalId, approved) => {
               await api.decideApproval(approvalId, approved)
-              if (activeSessionId) {
-                const fresh = await api.getSession(activeSessionId)
-                setApprovals(fresh.approvals)
-              }
+              dismissApproval(approvalId)
             }}
           />
         </React.Activity>}
@@ -323,11 +349,19 @@ function App({ account, onAccountChange }: { account?: GatewayAccount; onAccount
             }}
           />
         )}
-        {activeTab === "integrations" && <IntegrationsPanel gatewaySignIn={Boolean(account?.gatewaySignIn)} onCreateAutomation={(provider) => { setAutomationTrigger(provider); setActiveTab("automations") }} onOpenSlackSettings={account?.role === "admin" ? () => { setSettingsSection("slack"); selectTab("settings") } : undefined} />}
+        {activeTab === "integrations" && (
+          <IntegrationsPanel
+            onOpenSlackSettings={openSlackSettings}
+            onOpenGitHubSettings={openGitHubSettings}
+            gatewaySignIn={Boolean(account?.gatewaySignIn)}
+            onCreateAutomation={(provider) => { setAutomationTrigger(provider); setActiveTab("automations") }}
+          />
+        )}
         {activeTab === "settings" && account && (
           <React.Suspense fallback={<p role="status">Loading settings…</p>}>
             <Settings account={account} onAccountChange={onAccountChange} section={settingsSection} onSelectSection={setSettingsSection}
-              githubReturn={githubReturn} onGitHubReturnHandled={() => setGitHubReturn(current => current.error ? { ...current, error: null } : current)} />
+              githubReturn={githubReturn} onGitHubReturnHandled={() => setGitHubReturn(current => current.error ? { ...current, error: null } : current)}
+              collapsed={settingsCollapsed} onCollapse={() => setSettingsCollapsed(true)} />
           </React.Suspense>
         )}
       </main>
@@ -336,10 +370,11 @@ function App({ account, onAccountChange }: { account?: GatewayAccount; onAccount
 }
 
 function Root({ initialSlackToken }: { initialSlackToken: string | null }) {
+  React.useLayoutEffect(initializeAppearance, [])
   const [slackToken, setSlackToken] = React.useState(initialSlackToken)
-  return <GatewaySignIn>{(account, update) => slackToken
-    ? <SlackProfileLink token={slackToken} onDone={() => setSlackToken(null)} />
-    : <App account={account} onAccountChange={update} />}</GatewaySignIn>
+  return <GatewaySignIn>{(account, update, draft) => slackToken
+    ? <SlackProfileLink token={slackToken} account={account?.email || account?.name} onDone={() => setSlackToken(null)} />
+    : <App account={account} onAccountChange={update} initialDraft={draft} />}</GatewaySignIn>
 }
 
 createRoot(document.getElementById("root")!).render(<Root initialSlackToken={readSlackProfileLink()} />)

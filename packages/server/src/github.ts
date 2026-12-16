@@ -27,6 +27,13 @@ const InstallationSchema = z.object({
   permissions: z.record(z.string()).default({}),
 })
 type Installation = z.infer<typeof InstallationSchema>
+const AppInstallationsSchema = z.array(InstallationSchema.extend({
+  account: z.object({ login: z.string().optional(), type: z.string().optional() }).nullable(),
+}))
+
+function installationRefs(installations: Installation[]): Install[] {
+  return installations.map(item => ({ id: item.id, organization: item.account.login }))
+}
 
 const RepositoryPageSchema = z.object({
   repositories: z.array(UserRepoSchema.extend({ permissions: z.object({ push: z.boolean() }).optional() })),
@@ -85,7 +92,9 @@ export class GitHubAccess {
         throw new GitHubAccessError("Enter the Client ID from your GitHub App settings, not the App ID.", 400)
       }
       await this.verifyClientSecret(app.data.client_id, clientSecret)
-      return { ...app.data, client_secret: clientSecret, pem: privateKey }
+      const appKey = { id: String(app.data.id), slug: app.data.slug, pem: privateKey }
+      const installations = installationRefs(await this.appInstallations(appKey))
+      return { app: { ...app.data, client_secret: clientSecret, pem: privateKey }, installations }
     })
   }
 
@@ -98,10 +107,9 @@ export class GitHubAccess {
 
     if (!this.appConfigured) {
       const app = this.connections.app(settings)
-      const managedApp = Boolean(settings && !this.connections.legacyApp)
-      const installations = settings && app && managedApp
-        ? (await Promise.all(settings.installations.map(item => this.refreshInstallation(app, item)))).filter(item => item !== null)
-        : []
+      const managedApp = Boolean(settings)
+      const installations = settings && app ? await this.appInstallations(app) : []
+      if (settings) await this.connections.syncInstallations(settings, installationRefs(installations))
       const active = installations.filter(item => !item.suspended_at)
       const organizations = [...new Set(active.map(item => item.account.login))]
       const installation = active.find(hasContentsAccess) ?? active[0] ?? installations[0]
@@ -343,6 +351,27 @@ export class GitHubAccess {
     return parsed.data
   }
 
+  private matchesOrganization(login: string): boolean {
+    return !this.organization || login.toLowerCase() === this.organization.toLowerCase()
+  }
+
+  private async appInstallations(app: AppKey): Promise<Installation[]> {
+    const jwt = this.appJwt(app)
+    const installations = new Map<number, Installation>()
+    for (let page = 1; ; page++) {
+      const response = await this.request(`/app/installations?per_page=100&page=${page}`, jwt)
+      const parsed = response.ok ? AppInstallationsSchema.safeParse(await this.readJson(response)) : null
+      if (!parsed?.success) throw new GitHubAccessError("GitHub App installations could not be loaded. Try again shortly.")
+      for (const item of parsed.data) {
+        if (item.account?.type !== "Organization" || !item.account.login ||
+          String(item.app_id) !== app.id || !this.matchesOrganization(item.account.login)) continue
+        installations.set(item.id, { ...item, account: { login: item.account.login, type: "Organization" } })
+      }
+      if (parsed.data.length < 100) return [...installations.values()].sort((a, b) => a.id - b.id)
+      if (page >= 10_000) throw new GitHubAccessError("The GitHub App installations could not be loaded completely.")
+    }
+  }
+
   private async refreshInstallation(app: AppKey, stored: Install): Promise<Installation | null> {
     const installation = await this.findInstallationById(app, stored.id)
     if (installation) await this.connections.refreshOrganization(app.id, stored, installation.account.login)
@@ -354,7 +383,8 @@ export class GitHubAccess {
     if (response.status === 404) return null
     if (!response.ok) throw new GitHubAccessError("GitHub repository access could not be checked. Try again shortly.")
     const parsed = InstallationSchema.safeParse(await this.readJson(response))
-    if (!parsed.success || parsed.data.id !== id || String(parsed.data.app_id) !== app.id) return null
+    if (!parsed.success || parsed.data.id !== id || String(parsed.data.app_id) !== app.id ||
+      !this.matchesOrganization(parsed.data.account.login)) return null
     return parsed.data
   }
 
