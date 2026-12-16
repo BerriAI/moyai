@@ -760,6 +760,27 @@ test("an owner can select a new thread in the current channel and redirect it wi
   assert.deepEqual(sends.map(m => [m.channel, m.thread_ts]), [["C1", undefined], ["C5", undefined]])
 })
 
+for (const change of ["owner correction", "teammate steering"] as const) {
+  test(`a confirmed delivery survives ${change} without authorizing a new post`, async t => {
+    const { start, controls, call, join, sends, store } = await fixture(t)
+    controls.question = "Post in <#C5>."
+    const { sessionId, runId } = await start()
+    const message = { channel: "C5", text: "Ready." }
+    const sent = await call(1, "send_message", message)
+    assert.equal(sent.isError, undefined)
+    if (change === "owner correction") {
+      const { source } = (await store.turnStart(sessionId, runId))!
+      await store.appendEvent(sessionId, runId, "user_message", { source, text: "Stop posting." })
+    } else {
+      await join(runId)
+    }
+    assert.deepEqual(await call(1, "send_message", message), sent)
+    assert.ok((await call(1, "send_message", { ...message, text: "Changed." })).isError)
+    assert.ok((await call(2, "send_message", message)).isError)
+    assert.equal(sends.length, 1)
+  })
+}
+
 for (const outcome of ["injected", "uncertain", "pending"] as const) {
   test(`a live correction blocks new posts until the runner settles it (${outcome})`, async t => {
     const { start, call, controls, sends, sessions, store } = await fixture(t)

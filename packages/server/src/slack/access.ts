@@ -223,8 +223,7 @@ export class SlackToolAccess {
 
   // Only the latest authenticated input can select a destination. The run
   // prompt may also contain other people's messages and attachment metadata.
-  async requireDestination(channel: string) {
-    if (!this.nativeReply) return
+  private async requireDestination(channel: string) {
     const { sessionId, runId } = this.grant
     if (await steeringPending(this.store, this.box, sessionId, runId)) {
       throw new WorkspaceError("A correction is pending. Confirm the destination before posting.", 403)
@@ -244,14 +243,21 @@ export class SlackToolAccess {
     if (!this.nativeReply) return this.resolve(target)
     const { channel, threadTs } = target
     if (!channel || threadTs) throw new WorkspaceError("Use plain text to reply here.", 403)
-    await this.requireDestination(channel)
     const { bot } = await this.clients()
+    return { bot, channel, threadTs: undefined }
+  }
+
+  // Replaying a receipt does not send anything. Only fresh deliveries need
+  // the current destination, checked on both sides of Slack membership I/O.
+  async checkPost(bot: WebClient, channel: string) {
+    if (!this.nativeReply) return
+    await this.requireDestination(channel)
     const source = await this.sourceRoom(bot, channel)
     if (source && !localRoom(source, this.binding.workspaceId)) throw denied()
     const room = await this.memberRoom(bot, channel)
     if (!localRoom(room, this.binding.workspaceId)) throw denied()
     await this.validate()
-    return { bot, channel, threadTs: undefined }
+    await this.requireDestination(channel)
   }
 
   // Files and explicit replies on older turns stay in the original Slack conversation.

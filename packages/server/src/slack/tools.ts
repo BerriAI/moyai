@@ -39,7 +39,7 @@ function slackServer(access: SlackToolAccess) {
       })
       if (!sent.ok || !sent.ts) throw new WorkspaceError("Slack did not confirm delivery.")
       return { channel, ts: sent.ts }
-    }, () => access.requireDestination(channel))
+    }, () => access.checkPost(bot, channel))
   })
   if (access.nativeReply) {
     const channel = z.string().regex(/^[CG][A-Z0-9]+$/).describe("Channel ID tagged by the session owner")
