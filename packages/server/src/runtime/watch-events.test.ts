@@ -100,6 +100,17 @@ async function waitUntil(predicate: () => boolean, message: string): Promise<voi
 }
 
 describe("SessionOrchestrator.watchEvents push catch-up", () => {
+  it("rejects invalid cursors before creating a watcher or reading events", async () => {
+    const store = new InspectablePushMemoryStore()
+    const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "false" })
+    const orchestrator = new SessionOrchestrator(config, store, {} as never, {} as never, {} as never)
+    const session = await orchestrator.createSession({ userId: "u1", title: "invalid cursor" })
+    for (const cursor of [0.5, -1, NaN, Infinity, 2_147_483_648]) {
+      assert.throws(() => orchestrator.watchEvents(session.id, cursor, () => {}, () => {}), RangeError)
+    }
+    assert.deepEqual(store.reads, [])
+  })
+
   it("delivers cross-process events immediately via store push notifications and cleans up on unsubscribe", async () => {
     const store = new PushMemoryStore()
     const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "false" })
@@ -289,6 +300,23 @@ describe("SessionOrchestrator.watchEvents push catch-up", () => {
     assert.deepEqual(live, [1, 2, 3])
     assert.deepEqual(expected, [3])
     assert.ok(store.reads.every(read => read.throughSeq === undefined))
+  })
+
+  it("uses the committed tail when the first viewer requests a future cursor", async t => {
+    const store = new InspectablePushMemoryStore()
+    const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "false" })
+    const orchestrator = new SessionOrchestrator(config, store, {} as never, {} as never, {} as never)
+    const session = await orchestrator.createSession({ userId: "u1", title: "future cursor first" })
+    for (let seq = 1; seq <= 150; seq++) await store.appendEvent(session.id, "run-1", "assistant_delta", { seq })
+    const live: number[] = []
+    const onError = (error: unknown) => assert.fail(String(error))
+    t.after(orchestrator.watchEvents(session.id, 200, () => assert.fail("future viewer received an early event"), onError))
+    await waitUntil(() => store.reads.length > 0, "expected the initial live read")
+    t.after(orchestrator.watchEvents(session.id, 150, event => live.push(event.seq), onError))
+    await store.appendEvent(session.id, "run-1", "assistant_delta", { seq: 151 })
+    await waitUntil(() => live.length === 1, "expected the tail viewer to receive the live event")
+    assert.deepEqual(live, [151])
+    assert.ok(store.reads.every(read => read.afterSeq >= 150 && read.throughSeq === undefined))
   })
 
   it("falls back to 500ms polling when push notifications are disconnected", async () => {

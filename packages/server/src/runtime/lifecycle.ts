@@ -99,6 +99,10 @@ export class SessionBusy extends Error {
 
 const WATCH_EVENTS_PAGE_SIZE = 100
 
+export function isEventCursor(value: number): boolean {
+  return Number.isInteger(value) && value >= 0 && value <= 2_147_483_647
+}
+
 interface EventWatcher {
   cursor: number
   closed: boolean
@@ -110,6 +114,7 @@ interface EventWatchState {
   sessionId: string
   viewers: Set<EventWatcher>
   frontier: number
+  initialCursor: number
   dirty: boolean
   reading: boolean
   replaying: boolean
@@ -186,6 +191,7 @@ export class SessionOrchestrator {
     receive: (event: SessionEvent) => void,
     onError: (error: unknown) => void,
   ): () => void {
+    if (!isEventCursor(afterSeq)) throw new RangeError("Event cursor must be a non-negative 32-bit integer")
     const state = this.getEventWatch(sessionId, afterSeq)
     const watcher: EventWatcher = { cursor: afterSeq, closed: false, receive, onError }
     state.viewers.add(watcher)
@@ -210,7 +216,8 @@ export class SessionOrchestrator {
     state = {
       sessionId,
       viewers: new Set(),
-      frontier: afterSeq,
+      frontier: 0,
+      initialCursor: afterSeq,
       dirty: false,
       reading: false,
       replaying: false,
@@ -296,6 +303,11 @@ export class SessionOrchestrator {
 
   private async drainEventWatch(state: EventWatchState): Promise<void> {
     try {
+      if (state.initialCursor > 0) {
+        const session = await this.store.getSession(state.sessionId)
+        state.frontier = Math.min(state.initialCursor, session?.latestEventSeq ?? 0)
+        state.initialCursor = 0
+      }
       while (state.dirty && !state.closed && state.viewers.size) {
         state.dirty = false
         const events = await this.store.listEvents(state.sessionId, state.frontier, WATCH_EVENTS_PAGE_SIZE)
