@@ -6,6 +6,7 @@ import "./style.css"
 import "./product-shell.css"
 import { initializeAppearance } from "./appearance"
 import { GatewaySignIn, type GatewayAccount } from "./components/GatewaySignIn"
+import { readSlackProfileLink, SlackProfileLink } from "./components/SlackProfileLink"
 import { Sidebar, type NavTab } from "./components/Sidebar"
 import { SidebarToggle } from "./brand"
 import { SkillsDialog } from "./components/Skills"
@@ -317,6 +318,11 @@ function App({ account }: { account?: GatewayAccount }) {
   )
 }
 
-createRoot(document.getElementById("root")!).render(
-  <GatewaySignIn>{(account) => <App account={account} />}</GatewaySignIn>,
-)
+function Root({ initialSlackToken }: { initialSlackToken: string | null }) {
+  const [slackToken, setSlackToken] = React.useState(initialSlackToken)
+  return <GatewaySignIn>{account => slackToken
+    ? <SlackProfileLink token={slackToken} onDone={() => setSlackToken(null)} />
+    : <App account={account} />}</GatewaySignIn>
+}
+
+createRoot(document.getElementById("root")!).render(<Root initialSlackToken={readSlackProfileLink()} />)

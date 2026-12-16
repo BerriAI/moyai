@@ -11,6 +11,10 @@ export class WorkspaceError extends Error {
   constructor(message: string, readonly statusCode = 400) { super(message) }
 }
 
+export function invalidProfileLink() {
+  return new WorkspaceError("This Slack link is invalid or expired. Mention Moyai again for a new one.")
+}
+
 class WatchError extends Error {}
 
 export function assertWorkspaceEncryptionSecret(secret: string) {
@@ -60,6 +64,7 @@ export interface WorkspaceContext {
   signal: AbortSignal
   followUpOnly?: boolean
   reportProgress?: boolean
+  offerProfileLink?(): Promise<void>
   reply(text: string): Promise<unknown>
 }
 
@@ -74,6 +79,7 @@ interface SenderLink {
   expires?: number
   account?: LinkedAccount
   allowTools?: boolean
+  profileLink?: { nonce: string; expiresAt: number }
 }
 
 export interface PendingReply {
@@ -119,15 +125,57 @@ export class WorkspaceMessages {
     assertWorkspaceEncryptionSecret(this.sessionSecret)
     const [sender] = code.split(".")
     const key = `${this.channel.id}:sender:${installation}:${sender}`
-    const account: LinkedAccount = this.login
-      ? { userId: user.id, teamId: user.teamId, revision: (await this.login.account(user.id)).revision }
-      : { userId: user.id, teamId: user.teamId }
+    const account = await this.resolveAccount(user)
     await this.store.updateGatewayGrant(key, async raw => {
       const pending = this.box.open<SenderLink>(key, raw)
       if (pending?.code !== code || !pending.expires || pending.expires <= Date.now()) {
         throw new WorkspaceError("Invalid or expired code. Send link to the bot in a new DM.")
       }
       return this.box.seal(key, { account, allowTools: Boolean(this.login && allowTools) })
+    })
+  }
+
+  private async resolveAccount(user: Pick<AuthUser, "id" | "teamId">): Promise<LinkedAccount> {
+    const revision = this.login ? (await this.login.account(user.id)).revision : undefined
+    return { userId: user.id, teamId: user.teamId, revision }
+  }
+
+  async issueProfileLink(installation: string, sender: string, expiresAt: number) {
+    assertWorkspaceEncryptionSecret(this.sessionSecret)
+    const key = `${this.channel.id}:sender:${installation}:${sender}`
+    let pending: NonNullable<SenderLink["profileLink"]> | undefined
+    await this.store.updateGatewayGrant(key, async raw => {
+      const current = this.box.open<SenderLink>(key, raw)
+      if (current?.account && (!this.login || current.account.revision)) return raw
+      if (current?.profileLink && current.profileLink.expiresAt > Date.now()) {
+        pending = current.profileLink
+        return raw
+      }
+      pending = { nonce: randomBytes(24).toString("base64url"), expiresAt }
+      return this.box.seal(key, { ...current, profileLink: pending })
+    })
+    return pending
+  }
+
+  async confirmProfileLink(
+    installation: string, sender: string, nonce: string,
+    user?: Pick<AuthUser, "id" | "teamId">,
+  ) {
+    const key = `${this.channel.id}:sender:${installation}:${sender}`
+    const check = (raw: string | null) => {
+      const pending = this.box.open<SenderLink>(key, raw)?.profileLink
+      if (!pending || pending.nonce !== nonce || pending.expiresAt <= Date.now()) {
+        throw invalidProfileLink()
+      }
+    }
+    if (!user) {
+      check(await this.store.getGatewayGrant(key))
+      return
+    }
+    const account = await this.resolveAccount(user)
+    await this.store.updateGatewayGrant(key, async raw => {
+      check(raw)
+      return this.box.seal(key, { account, allowTools: false })
     })
   }
 
@@ -321,6 +369,7 @@ export class WorkspaceMessages {
       const link = this.box.open<SenderLink>(key, await this.store.getGatewayGrant(key))
       if (!link?.account || (this.login && !link.account.revision)) {
         if (context.followUpOnly || !await dedupe()) return
+        if (context.offerProfileLink && await context.offerProfileLink().then(() => true, () => false)) return
         return instruction
       }
       const { userId, teamId, revision } = link.account
