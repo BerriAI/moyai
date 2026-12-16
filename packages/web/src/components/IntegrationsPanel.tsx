@@ -1,6 +1,6 @@
 import React from "react"
 import { Check, ChevronRight, ExternalLink, Github, Hash, Plus, RefreshCw, Webhook } from "lucide-react"
-import { connectorLabel, personalConnector, ConnectorCatalogSchema, type ConnectorCatalog } from "@moyai/shared"
+import { connectorLabel, connectorDetails, ConnectorCatalogSchema, type ConnectorCatalog } from "@moyai/shared"
 import { ConnectorSetupDialog, authorizationUrl } from "./ConnectorSetupDialog"
 import type { Automation, GatewayMcpServer, IntegrationProvider } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -163,14 +163,13 @@ export function IntegrationsPanel({
         <section aria-label="Connectors">
           {catalog?.pending.filter(key => connectorLabel(key).toLowerCase().includes(search)).map(key =>
             <div key={key} className="management-row"><ConnectorIcon name={key} />
-              <span className="management-row-copy"><strong>{connectorLabel(key)}</strong></span>
+              <span className="management-row-copy"><strong>{connectorLabel(key)}</strong><small>{connectorDetails(key)}</small></span>
               <span className="management-status">Pending approval</span></div>)}
           {visibleServers.map(server => <button type="button" key={server.id} className="management-row integration-link"
             onClick={() => setSelectedServer(server)}>
             <ConnectorIcon name={server.name} />
             <span className="management-row-copy"><strong>{connectorLabel(server.name)}</strong>
-              {server.name.endsWith("_shared") && <small>Shared account</small>}
-              {personalConnector(server.name) && <small>Personal sign-in</small>}
+              {connectorDetails(server.name) && <small>{connectorDetails(server.name)}</small>}
               {server.description && <small>{server.description}</small>}
             </span>
             {server.state && <span className="management-status">{server.state === "connected" ? "Connected"
@@ -211,7 +210,7 @@ export function IntegrationsPanel({
       </ManagementDialog>
 
       <ManagementDialog open={Boolean(selectedServer)} onOpenChange={open => { if (!open) setSelectedServer(null) }}
-        title={connectorLabel(selectedServer?.name || "Connector")} description={selectedServer?.description || undefined}
+        title={connectorLabel(selectedServer?.name || "Connector")} description={selectedServer && connectorDetails(selectedServer.name) || selectedServer?.description || undefined}
         footer={selectedServer?.state === "connect" && dashboardUrl
           ? <Button asChild><a href={authorizationUrl(dashboardUrl, selectedServer.id)} target="_blank" rel="noreferrer">Connect {connectorLabel(selectedServer.name)}<ExternalLink /></a></Button>
           : <Button variant="outline" asChild><a href={dashboardUrl || MCP_DOCS} target="_blank" rel="noreferrer">

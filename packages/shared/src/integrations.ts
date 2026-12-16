@@ -108,6 +108,7 @@ export type Automation = z.infer<typeof AutomationSchema>
 
 export const ConnectorSetupSchema = z.object({
   provider: z.enum(["pylon", "linear"]),
+  request_id: z.string().uuid().optional(),
   action: z.enum(["configure", "request"]),
   region: z.enum(["us", "eu"]).default("us"),
   audience: z.enum(["personal", "teams", "organization"]).default("personal"),
@@ -135,10 +136,22 @@ export function connectorTarget(value: string | null) {
   return value && /^[a-zA-Z0-9_-]{1,128}$/.test(value) ? value : undefined
 }
 
-export function personalConnector(name: string) {
-  return /_personal(?:_[a-f0-9]{12})?$/.test(name)
+// Generated aliases also identify a specific region and set of tool permissions.
+export function connectorVariant(name: string) {
+  const match = /^(pylon|linear)_(us|eu)_(ro|rw)_(personal|shared)_([a-f0-9]{12})$/.exec(name)
+  if (!match) return
+  return { provider: match[1], region: match[2], readOnly: match[3] === "ro", shared: match[4] === "shared", id: match[5] }
 }
 
 export function connectorLabel(name: string) {
-  return name.replace(/_(shared|personal(?:_[a-f0-9]{12})?)$/, "").replace(/^pylon$/i, "Pylon").replace(/^linear$/i, "Linear")
+  const provider = connectorVariant(name)?.provider ?? name.replace(/_(shared|personal(?:_[a-f0-9]{12})?)$/, "")
+  return provider.replace(/^pylon$/i, "Pylon").replace(/^linear$/i, "Linear")
+}
+
+export function connectorDetails(name: string) {
+  const variant = connectorVariant(name)
+  if (!variant) return
+  const kind = variant.shared ? "Shared account " + variant.id.slice(0, 4) : "Personal sign-in"
+  return [kind, ...(variant.provider === "pylon" ? [variant.region.toUpperCase()] : []),
+    variant.readOnly ? "Read only" : "Read and write"].join(" · ")
 }

@@ -1,5 +1,5 @@
 import React from "react"
-import { connectorLabel, personalConnector, type ConnectorCatalog, type ConnectorSetup, type GatewayMcpServer } from "@moyai/shared"
+import { connectorLabel, connectorVariant, type ConnectorCatalog, type ConnectorSetup, type GatewayMcpServer } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { ErrorNotice, Field, ManagementDialog, errorMessage } from "./ManagementUI"
@@ -26,6 +26,9 @@ export function ConnectorSetupDialog({ catalog, initial, close, refresh, select,
   const [audience, setAudience] = React.useState<ConnectorSetup["audience"]>(
     initial?.startsWith("share-") && catalog.teams.length && catalog.action === "configure" ? "teams" : "personal")
   const [selected, setSelected] = React.useState<string[]>(catalog.teams.length === 1 ? [catalog.teams[0].id] : [])
+  const [requestId] = React.useState(() => crypto.randomUUID())
+  const [region, setRegion] = React.useState<"us" | "eu">("us")
+  const [writes, setWrites] = React.useState(false)
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
   const [result, setResult] = React.useState<{ id: string; status: string }>()
@@ -46,9 +49,9 @@ export function ConnectorSetupDialog({ catalog, initial, close, refresh, select,
     try {
       const receipt = await api.setupConnector({
         provider, action: catalog.action, audience, teams: data.getAll("team").map(String),
-        region: data.get("region") === "eu" ? "eu" : "us",
-        read_only: !data.has("writes"),
-        ...(shared ? { token: String(data.get("token") || "").trim() } : {}),
+        region,
+        read_only: !writes,
+        ...(shared ? { request_id: requestId, token: String(data.get("token") || "").trim() } : {}),
       })
       form.reset()
       setResult(receipt)
@@ -60,10 +63,14 @@ export function ConnectorSetupDialog({ catalog, initial, close, refresh, select,
 
   const action = request ? "Request connector" : "Add connector"
   const submitLabel = request ? "Send request" : shared ? "Connect and share" : "Continue to sign in"
-  const existing = (key: string) => catalog.mcps.find(s => connectorLabel(s.name) === connectorLabel(key) &&
-    s.state !== "external" && (request || (shared ? s.name.endsWith("_shared") : personalConnector(s.name))))
-  const duplicate = provider && existing(provider)
-  const pending = provider && catalog.pending.some(key => connectorLabel(key) === name)
+  const duplicate = provider && !shared && catalog.mcps.find(server => {
+    if (connectorLabel(server.name) !== name || server.state === "external") return false
+    const variant = connectorVariant(server.name)
+    if (request) return !variant || variant.region === region
+    return variant && !variant.shared && variant.region === region && variant.readOnly === !writes
+  })
+  const pending = provider && catalog.pending.some(key => connectorLabel(key) === name &&
+    (connectorVariant(key)?.region ?? region) === region)
   return <ManagementDialog open onOpenChange={open => { if (!open && !busy) close() }}
     title={name ? (request ? "Request " : "Connect ") + name : action}
     description={!provider ? "Choose a connector for this workspace." : undefined}
@@ -74,7 +81,7 @@ export function ConnectorSetupDialog({ catalog, initial, close, refresh, select,
       {result.status === "sharing_failed" && dashboard &&
         <Button asChild><a href={dashboard} target="_blank" rel="noreferrer">Check access in LiteLLM</a></Button>}
     </> : provider ? <>
-      <Button variant="ghost" disabled={busy} onClick={() => { setProvider(undefined); setAudience("personal"); setError("") }}>Back</Button>
+      <Button variant="ghost" disabled={busy} onClick={() => { setProvider(undefined); setAudience("personal"); setRegion("us"); setWrites(false); setError("") }}>Back</Button>
       {duplicate ? <Button onClick={() => { close(); select(duplicate) }}>View connector</Button>
         : !(pending && request) && <Button form={formId} disabled={busy || (audience === "teams" && !selected.some(id => catalog.teams.some(t => t.id === id)))}>{busy ? "Saving…" : submitLabel}</Button>}
     </> : dashboard && <Button variant="ghost" asChild><a href={dashboard} target="_blank" rel="noreferrer">More connectors in LiteLLM</a></Button>}>
@@ -98,11 +105,16 @@ export function ConnectorSetupDialog({ catalog, initial, close, refresh, select,
           {organization.length > 0 && <option value="organization">All current teams in my organization</option>}
         </select>
       </Field>}
-      {duplicate ? <p>{name} is already configured. Open the existing connector to check its status.</p>
-        : pending && request ? <p role="status">Pending admin approval</p> : <>
-        {provider === "pylon" && <Field label="Pylon region"><select className="management-input" name="region">
+        {provider === "pylon" && <Field label="Pylon region"><select className="management-input" value={region} disabled={busy} onChange={event => setRegion(event.target.value === "eu" ? "eu" : "us")}>
           <option value="us">United States</option><option value="eu">Europe</option>
         </select></Field>}
+        {!request && <div><strong>Tool access</strong>
+          <p className="management-muted">{provider === "pylon" ? "Read tickets, messages, threads and accounts." : "Read issues and team details."}</p>
+          <label className="management-check"><input type="checkbox" checked={writes} disabled={busy} onChange={event => setWrites(event.target.checked)} />
+            {provider === "pylon" ? "Also create threads, add notes and link issues" : "Also create and update issues"}</label>
+        </div>}
+      {duplicate ? <p>{name} is already configured. Open the existing connector to check its status.</p>
+        : pending && request ? <p role="status">Pending admin approval</p> : <>
         {audience === "teams" && <fieldset className="connector-teams"><legend>Teams with access</legend>
           {catalog.teams.map(team => <label className="management-check" key={team.id}>
             <input type="checkbox" name="team" value={team.id} checked={selected.includes(team.id)}
@@ -116,11 +128,6 @@ export function ConnectorSetupDialog({ catalog, initial, close, refresh, select,
         </Field> : <p className="management-muted">{request
           ? "An admin will review your request. If approved, sign in with your own account."
           : "Only your account will be connected. You’ll sign in through LiteLLM."}</p>}
-        {!request && <div><strong>Tool access</strong>
-          <p className="management-muted">{provider === "pylon" ? "Read tickets, messages, threads and accounts." : "Read issues and team details."}</p>
-          <label className="management-check"><input type="checkbox" name="writes" />
-            {provider === "pylon" ? "Also create threads, add notes and link issues" : "Also create and update issues"}</label>
-        </div>}
         {error && <ErrorNotice>{error}</ErrorNotice>}
       </>}
     </form>}

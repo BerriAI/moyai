@@ -4,7 +4,7 @@ import { request as httpRequest } from "node:http"
 import { describe, it } from "node:test"
 import { setImmediate } from "node:timers/promises"
 import { zipSync, strToU8 } from "fflate"
-import type { RunnerTurnRequest } from "@moyai/shared"
+import { connectorDetails, connectorLabel, ConnectorSetupSchema, type RunnerTurnRequest } from "@moyai/shared"
 import { connectorAction } from "./connector-action.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore, PostgresStore } from "../db/store.js"
@@ -823,6 +823,17 @@ describe("delegated LiteLLM sign-in", () => {
     await login.logout(cookie)
     assert.equal((await relay("initialize", undefined, other.gatewayMcpToken)).statusCode, 401)
     assert.equal(proofs.size, 5)
+  })
+
+  it("recognizes scoped connector names and retains a shared setup ID across retries", () => {
+    const shared = "pylon_eu_ro_shared_abcdef012345"
+    assert.equal(connectorLabel(shared), "Pylon")
+    assert.equal(connectorDetails(shared), "Shared account abcd · EU · Read only")
+    assert.equal(connectorDetails("linear_us_rw_personal_abcdef012345"), "Personal sign-in · Read and write")
+    const request_id = crypto.randomUUID()
+    const input = { action: "configure", provider: "pylon", request_id, audience: "organization", token: "test" }
+    assert.equal(ConnectorSetupSchema.parse(input).request_id, request_id)
+    assert.equal(connectorAction({ action: "request", mcps: [{ name: shared, id: "one", state: "connected" }] }, "Pylon").target, undefined)
   })
 
   it("uses listed tools on older gateways and sends setup to the dashboard", () => {
