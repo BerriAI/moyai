@@ -49,6 +49,7 @@ const ConfigSchema = z.object({
   // OpenSandbox control plane
   openSandboxDomain: z.string().optional(),
   openSandboxApiKey: z.string().optional(),
+  runnerBindPrivateKey: z.string().optional(),
   openSandboxProtocol: z.enum(["http", "https"]).default("http"),
   openSandboxReadyTimeoutSeconds: z.coerce.number().int().positive().default(180),
   openSandboxWarmPoolMin: z.coerce.number().int().min(0).max(10).default(2),
@@ -182,6 +183,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     runtimeProfile: env.MOYAI_RUNTIME_PROFILE,
     openSandboxDomain: env.OPENSANDBOX_DOMAIN,
     openSandboxApiKey: env.OPENSANDBOX_API_KEY,
+    runnerBindPrivateKey: env.MOYAI_RUNNER_BIND_PRIVATE_KEY,
     openSandboxProtocol: env.OPENSANDBOX_PROTOCOL,
     openSandboxReadyTimeoutSeconds: env.MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS || undefined,
     openSandboxWarmPoolMin: warmPoolMin || legacyWarmPoolSize || undefined,

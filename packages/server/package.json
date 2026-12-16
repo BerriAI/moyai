@@ -31,6 +31,7 @@
     "@opentelemetry/sdk-node": "^0.57.2",
     "@opentelemetry/semantic-conventions": "^1.30.0",
     "@slack/web-api": "^8.8.0",
+    "@smithy/core": "^3.43.0",
     "@temporalio/activity": "1.28.0",
     "@temporalio/client": "1.28.0",
     "@temporalio/worker": "1.28.0",

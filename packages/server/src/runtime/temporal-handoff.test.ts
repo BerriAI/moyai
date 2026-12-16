@@ -10,6 +10,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
 import { it, type TestContext } from "node:test"
 import { createRunnerApp } from "@moyai/runner"
+import { runnerBindKeys } from "./runner-bind.fixture.js"
 import type { Run, RunnerTurnRequest, Session, SessionEvent } from "@moyai/shared"
 import { Client, Connection, defaultPayloadConverter } from "@temporalio/client"
 import pg from "pg"
@@ -79,7 +80,8 @@ async function fixture(t: TestContext, holdFirstExecution = false, loseFirstResu
   t.after(() => { gateway.closeAllConnections(); gateway.close() })
   const gatewayPort = (gateway.address() as { port: number }).port
   const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-temporal-test-"))
-  const runner = createRunnerApp({ workspaceDir, computer: false })
+  const { privateKey, publicKey } = runnerBindKeys()
+  const runner = createRunnerApp({ workspaceDir, computer: false, bindPublicKey: publicKey })
   const admissions: string[] = []
   const reattachments: string[] = []
   let closeStalledStream: (() => void) | undefined
@@ -120,6 +122,7 @@ async function fixture(t: TestContext, holdFirstExecution = false, loseFirstResu
         MOYAI_TEST_DATABASE_URL: connectionString,
         MOYAI_TEST_TASK_QUEUE: queue,
         MOYAI_TEST_RUNNER_URL: runnerUrl,
+        MOYAI_RUNNER_BIND_PRIVATE_KEY: privateKey,
         MOYAI_TEST_GATEWAY_URL: `http://127.0.0.1:${gatewayPort}/v1`,
         MOYAI_TEST_CRASH_BEFORE_ADMISSION: String(crashBeforeAdmission),
       },

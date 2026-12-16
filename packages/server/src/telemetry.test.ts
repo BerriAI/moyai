@@ -8,6 +8,7 @@ import Fastify from "fastify"
 import { context, SpanStatusCode, trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { createRunnerApp } from "@moyai/runner"
+import { runnerBindKeys } from "./runtime/runner-bind.fixture.js"
 import { createServer as createMoyaiServer } from "./index.js"
 import { loadConfig } from "./config.js"
 import { registerHttpTelemetry, withSpan } from "./telemetry.js"
@@ -73,7 +74,8 @@ describe("@moyai/server end-to-end OTel traces", () => {
     const gwPort = typeof gwAddr === "object" && gwAddr ? gwAddr.port : 0
 
     // Real runner server
-    const runner = createRunnerApp({ workspaceDir })
+    const { privateKey, publicKey } = runnerBindKeys()
+    const runner = createRunnerApp({ workspaceDir, bindPublicKey: publicKey })
     const runnerUrl = await runner.listen({ host: "127.0.0.1", port: 0 })
 
     // Real control-plane server pointed at the real runner + fake gateway
@@ -83,6 +85,7 @@ describe("@moyai/server end-to-end OTel traces", () => {
       MOYAI_AUTH_MODE: "dev",
       MOYAI_TEMPORAL_ENABLED: "false",
       MOYAI_SANDBOX_ENDPOINTS: runnerUrl,
+      MOYAI_RUNNER_BIND_PRIVATE_KEY: privateKey,
       LITELLM_API_BASE: `http://127.0.0.1:${gwPort}/v1`,
       LITELLM_API_KEY: "test-local-key",
       MOYAI_LOCAL_CHECKPOINT_DIR: cpDir,
@@ -295,7 +298,8 @@ describe("@moyai/server end-to-end OTel traces", () => {
     const gwAddr = fakeGateway.address()
     const gwPort = typeof gwAddr === "object" && gwAddr ? gwAddr.port : 0
 
-    const runner = createRunnerApp({ workspaceDir })
+    const { privateKey, publicKey } = runnerBindKeys()
+    const runner = createRunnerApp({ workspaceDir, bindPublicKey: publicKey })
     const runnerUrl = await runner.listen({ host: "127.0.0.1", port: 0 })
 
     const config = loadConfig({
@@ -304,6 +308,7 @@ describe("@moyai/server end-to-end OTel traces", () => {
       MOYAI_AUTH_MODE: "dev",
       MOYAI_TEMPORAL_ENABLED: "false",
       MOYAI_SANDBOX_ENDPOINTS: runnerUrl,
+      MOYAI_RUNNER_BIND_PRIVATE_KEY: privateKey,
       LITELLM_API_BASE: `http://127.0.0.1:${gwPort}/v1`,
       LITELLM_API_KEY: "test-local-key",
     })
