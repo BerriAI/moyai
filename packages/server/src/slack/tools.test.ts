@@ -48,6 +48,7 @@ async function fixture(
     stream: [] as RunnerStreamEvent[], question: "check", offlineTools: false,
     body: undefined as ReadableStream<Uint8Array> | undefined,
     teammate: false, lookup: async () => {}, missingMembershipScope: false,
+    beforeMembers: async (_channel: string) => {},
   }
   const notices: string[] = []
   const turns: RunnerTurnRequest[] = []
@@ -125,6 +126,7 @@ async function fixture(
         ...controls.channels.get(String(args.channel)),
       } }
       case "conversations.members":
+        await controls.beforeMembers(String(args.channel))
         if (controls.missingMembershipScope) throw new WebAPIPlatformError({ ok: false, error: "missing_scope" })
         return args.cursor
           ? { ok: true, members: controls.member && args.channel !== "C2" ? ["U2"] : [] }
@@ -463,13 +465,14 @@ for (const reason of ["silence", "left", "relinked", "web", "unconfirmed", "reje
   test(`native delivery handles ${reason} without duplicate or misplaced replies`, async t => {
     const { start, complete, controls, workspace, link, call, sends, notices } = await fixture(t)
     controls.stream = [{ type: "complete", text: reason === "silence" ? "  " : "Result" }]
+    controls.question = "Post an update to <#C5>."
     await start(reason !== "web")
     if (reason === "left") controls.member = false
     if (reason === "relinked") await link()
     if (reason === "unconfirmed" || reason === "rejected") {
       controls.timeout = reason === "unconfirmed"
       controls.reject = reason === "rejected"
-      assert.ok((await call(1, "send_message", { text: "sent" })).isError)
+      assert.ok((await call(1, "send_message", { channel: "C5", text: "sent" })).isError)
     }
     await complete()
     await workspace.recover()
@@ -667,6 +670,7 @@ test("signed file-only mentions and thread history expose references and support
 
 test("explicit sends replay once and never suppress a later assistant message", async t => {
   const { store, start, complete, workspace, call, rpc, sends, notices, controls } = await fixture(t)
+  controls.question = "Start a new thread in <#C5|release>."
   const turn = await start()
   assert.ok(turn.slackToken)
   assert.equal(turn.replyServer, undefined)
@@ -678,7 +682,7 @@ test("explicit sends replay once and never suppress a later assistant message", 
   assert.ok((await call(9, "read_thread", { channel: "C4", threadTs: "1700.999" })).isError)
   assert.ok((await call(2, "send_message", { channel: "C4", text: "wrong" })).isError)
   assert.ok((await call(3, "send_message", { threadTs: "1700.999", text: "wrong" })).isError)
-  const message = { text: "**ready**" }
+  const message = { channel: "C5", text: "**ready**" }
   const replica = Fastify()
   t.after(() => replica.close())
   registerSlackTools(replica, new SlackTools(store, config.sessionSecret, workspace))
@@ -686,10 +690,10 @@ test("explicit sends replay once and never suppress a later assistant message", 
   assert.equal(first.isError, undefined)
   assert.deepEqual((await rpc(4, "send_message", message, turn.slackToken, replica)).json().result, first)
   assert.equal(sends.length, 1)
-  assert.equal(sends[0].channel, "C1")
-  assert.equal(sends[0].thread_ts, "1700.123")
+  assert.equal(sends[0].channel, "C5")
+  assert.equal(sends[0].thread_ts, undefined)
   assert.equal(sends[0].text, "\u200b*ready*\u200b")
-  assert.ok((await call(4, "send_message", { text: "changed" })).isError)
+  assert.ok((await call(4, "send_message", { ...message, text: "changed" })).isError)
   await call(5, "send_message", message)
   const events = await complete()
   assert.equal(JSON.stringify(events).includes(turn.slackToken), false)
@@ -698,6 +702,101 @@ test("explicit sends replay once and never suppress a later assistant message", 
   assert.deepEqual(notices, ["Results [REDACTED]"])
   assert.equal((await rpc(6, "send_message", message)).statusCode, 403)
 })
+
+for (const origin of ["channel", "dm"] as const) {
+  test(`plain text is the only reply path in a native Slack ${origin}`, async t => {
+    const { start, call, controls, sends, complete, workspace, notices } = await fixture(t, undefined, origin)
+    controls.stream = [{ type: "complete", text: "Done." }]
+    await start()
+    for (const target of [{}, { channel: "C1" }, { channel: "D1" }, { channel: "C5" }, { threadTs: "1700.123" }]) {
+      assert.ok((await call(1, "send_message", { ...target, text: "Done." })).isError)
+    }
+    await complete()
+    await workspace.recover()
+    assert.deepEqual(sends, [])
+    assert.deepEqual(notices, ["Done."])
+  })
+}
+
+test("older grants still use send_message for their original thread only", async t => {
+  const { start, rpc, sends } = await fixture(t)
+  const turn = await start()
+  const box = new SecretBox(config.sessionSecret)
+  const grant = box.open<{ nativeReply?: boolean }>("slack:run", turn.slackToken)
+  assert.ok(grant?.nativeReply)
+  delete grant.nativeReply
+  const legacy = box.seal("slack:run", grant)
+  assert.ok((await rpc(1, "send_message", { channel: "C5", text: "No" }, legacy)).json().result.isError)
+  assert.equal((await rpc(2, "send_message", { text: "Yes" }, legacy)).json().result.isError, undefined)
+  assert.deepEqual(sends.map(m => [m.channel, m.thread_ts]), [["C1", "1700.123"]])
+})
+
+test("missing membership scope permits a native owner reply but never a new post", async t => {
+  const { start, call, controls, sends, complete, workspace, notices } = await fixture(t)
+  controls.question = "Start a new thread in <#C5>."
+  controls.stream = [{ type: "complete", text: "I need channel access to start that thread." }]
+  await start()
+  controls.missingMembershipScope = true
+  assert.ok((await call(1, "send_message", { channel: "C5", text: "Update" })).isError)
+  await complete()
+  await workspace.recover()
+  assert.deepEqual(sends, [])
+  assert.deepEqual(notices, ["I need channel access to start that thread."])
+})
+
+test("an owner can select a new thread in the current channel and redirect it with a live correction", async t => {
+  const { store, start, call, controls, sends } = await fixture(t)
+  controls.question = "Post in <#C1> as a new thread."
+  const { sessionId, runId } = await start()
+  const post = (channel: string, threadTs?: string) => call(1, "send_message", { channel, text: "Update", threadTs })
+  assert.ok((await post("C1", "1700.123")).isError)
+  assert.ok((await post("C1", "1700.999")).isError)
+  assert.ok((await post("C5")).isError)
+  assert.equal((await post("C1")).isError, undefined)
+  const { source } = (await store.turnStart(sessionId, runId))!
+  await store.appendEvent(sessionId, runId, "user_message", { source, text: "Use <#C5> instead." })
+  assert.ok((await call(2, "send_message", { channel: "C1", text: "Update" })).isError)
+  assert.equal((await call(3, "send_message", { channel: "C5", text: "Update" })).isError, undefined)
+  assert.deepEqual(sends.map(m => [m.channel, m.thread_ts]), [["C1", undefined], ["C5", undefined]])
+})
+
+test("new conversations require owner and app membership in local channels", async t => {
+  const { start, call, controls, sends } = await fixture(t)
+  controls.question = "Post in <#C2> <#C3> <#C5> <#G1>."
+  await start()
+  const post = (channel: string) => call(1, "send_message", { channel, text: "Update" })
+  for (const channel of ["C2", "C3", "G1"]) assert.ok((await post(channel)).isError)
+  for (const channel of ["C1", "C5"]) {
+    controls.channels.set(channel, { is_ext_shared: true })
+    assert.ok((await post("C5")).isError)
+    controls.channels.clear()
+  }
+  assert.deepEqual(sends, [])
+})
+
+for (const when of ["before send", "during lookup", "while claiming delivery"]) {
+  test(`a teammate joining ${when} cannot redirect the owner's turn`, async t => {
+    const { start, call, join, controls, sends, store } = await fixture(t)
+    controls.question = "Post in <#C5>."
+    const { runId } = await start()
+    if (when === "before send") {
+      await join(runId)
+    } else if (when === "during lookup") {
+      controls.beforeMembers = async channel => {
+        if (channel === "C5" && !controls.teammate) await join(runId)
+      }
+    } else {
+      const update = store.updateGatewayGrant.bind(store)
+      t.mock.method(store, "updateGatewayGrant", async (...args: Parameters<typeof update>) => {
+        if (!controls.teammate && args[0].includes(":delivery:")) await join(runId)
+        return update(...args)
+      })
+    }
+    assert.ok((await call(1, "send_message", { channel: "C5", text: "Update" })).isError)
+    assert.equal(controls.teammate, true)
+    assert.deepEqual(sends, [])
+  })
+}
 
 test("web turns require explicit, shared channels even with a Slack-like session title and operation key", async t => {
   const { start, call, controls, sends, complete } = await fixture(t)
@@ -723,8 +822,9 @@ test("web turns require explicit, shared channels even with a Slack-like session
 
 test("a definitive rate limit allows retry but a lost response cannot duplicate an accepted post", async t => {
   const { start, call, controls, sends } = await fixture(t)
+  controls.question = "Post an update to <#C5>."
   await start()
-  const post = (id: number) => call(id, "send_message", { text: "update" })
+  const post = (id: number) => call(id, "send_message", { channel: "C5", text: "update" })
   controls.reject = true
   assert.match((await post(1)).content[0].text, /15 seconds/)
   controls.reject = false
@@ -799,7 +899,7 @@ test("an unavailable Slack integration cannot prevent a private turn", async t =
   assert.deepEqual(sends, [])
 })
 
-test("a signed channel turn can discover and read shared public channels but can only post to its origin", async t => {
+test("discovering another channel does not authorize a post", async t => {
   const { start, call, controls, sends, complete } = await fixture(t)
   controls.channels.set("C4", { id: "C4", name: "private", is_private: true })
   controls.channels.set("C5", { id: "C5", name: "release" })
@@ -902,7 +1002,8 @@ function recovery(t: TestContext, store: MemoryStore, sessions: SessionOrchestra
 }
 
 test("after restart, approval notices remain private, deduplicated and independent of posting", async t => {
-  const { store, start, workspace, sessions, call, sends, complete } = await fixture(t)
+  const { store, start, workspace, sessions, call, sends, complete, controls } = await fixture(t)
+  controls.question = "Post progress in <#C1> as a new thread."
   const { runId, sessionId } = await start()
   await workspace.close()
   const { worker, other, privateNotices } = recovery(t, store, sessions)
@@ -916,7 +1017,7 @@ test("after restart, approval notices remain private, deduplicated and independe
   assert.doesNotMatch(privateNotices[0], /private tool|private details/)
   assert.deepEqual(sends, [])
   assert.match((await call(1, "read_thread", {})).content[0].text, /Thread context/)
-  const message = { text: "still working" }
+  const message = { channel: "C1", text: "still working" }
   await call(2, "send_message", message)
   await worker.recover()
   await call(2, "send_message", message)

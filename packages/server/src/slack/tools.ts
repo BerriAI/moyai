@@ -1,4 +1,4 @@
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
+import { McpServer, type ToolCallback } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js"
 import type { FastifyInstance } from "fastify"
 import { SlackDestination as target } from "@moyai/shared"
@@ -29,19 +29,28 @@ function slackServer(access: SlackToolAccess) {
     await access.channel(dest.channel)
     return { messages, nextCursor, partial }
   }))
-  server.registerTool("send_message", {
-    description: "Post explicitly as Moyai. Plain text already reaches the current Slack conversation. Avoid posting the same message twice.",
-    inputSchema: { ...target, text: z.string().trim().min(1) },
-  }, async ({ text, ...target }, extra) => result(async () => {
-    const { bot, channel, threadTs } = await access.resolve(target)
+  const text = z.string().trim().min(1)
+  const message = z.object({ ...target, text })
+  const send: ToolCallback<typeof message> = ({ text, ...target }, extra) => result(async () => {
+    const { bot, channel, threadTs } = await access.postTarget(target)
     return access.once(extra.requestId, { channel, threadTs, text }, async () => {
+      await access.requireDestination(channel)
       const sent = await bot.chat.postMessage({
-        channel, thread_ts: threadTs, text: formatSlackReply(text), unfurl_links: false, unfurl_media: false,
+        channel, ...(threadTs && { thread_ts: threadTs }), text: formatSlackReply(text), unfurl_links: false, unfurl_media: false,
       })
       if (!sent.ok || !sent.ts) throw new WorkspaceError("Slack did not confirm delivery.")
       return { channel, ts: sent.ts }
     })
-  }))
+  })
+  if (access.nativeReply) {
+    const channel = z.string().regex(/^[CG][A-Z0-9]+$/).describe("Channel ID tagged by the session owner")
+    server.registerTool("send_message", {
+      description: "Start a new Slack thread only when the session owner explicitly asks. Plain text already replies here.",
+      inputSchema: z.object({ channel, text }).strict(),
+    }, send)
+  } else {
+    server.registerTool("send_message", { description: "Send a Slack message as Moyai when asked.", inputSchema: message }, send)
+  }
   registerSearch(server, access)
   return server
 }
