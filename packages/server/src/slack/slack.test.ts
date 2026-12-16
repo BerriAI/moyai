@@ -1976,6 +1976,9 @@ test("an owner can switch model and harness from plain Slack replies", async t =
   await change("1700.205", "switch to the bugfix branch")
   assert.equal(starts.at(-1)?.sessionId, linked.id)
   assert.equal(starts.at(-1)?.message?.text, "switch to the bugfix branch")
+  await change("1700.206", "switch to the release branch with the latest fixes")
+  assert.equal(starts.at(-1)?.sessionId, linked.id)
+  assert.equal(starts.at(-1)?.message?.text, "switch to the release branch with the latest fixes")
 })
 
 test("Slack Haiku shorthand selects the newest concrete model on the current provider", async t => {

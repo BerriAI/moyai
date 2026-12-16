@@ -139,8 +139,8 @@ export class SlackSessionCommands {
 
   isChatCommand(text: string) {
     const chat = chatSwitch(text)
-    return Boolean(chat && (chat.kind || chat.model !== undefined
-      || this.findHarness(chat.target) || claudeTier.test(chat.target.toLowerCase())))
+    return Boolean(chat && (chat.kind || this.findHarness(chat.target)
+      || (chat.model === undefined && claudeTier.test(chat.target.toLowerCase()))))
   }
 
   prepare(request: SlackRequest, sender: SenderProfile, isCurrent?: Admission["current"]) {
@@ -164,12 +164,10 @@ export class SlackSessionCommands {
     if (chat) {
       const explicit = this.isChatCommand(request.message.text)
       const harness = chat.kind !== "model" && this.findHarness(chat.target)
-      if (!harness && (chat.kind === "agent" || chat.kind === "harness")) {
+      if (!harness && (chat.kind === "agent" || chat.kind === "harness" || (chat.kind && chat.model !== undefined))) {
         return `I don’t know the agent \`${chat.target}\`. Available agents: ${this.available()}.`
       }
-      if (!harness && chat.model !== undefined) {
-        return `I don’t know the agent \`${chat.target}\`. Available agents: ${this.available()}.`
-      }
+      if (!harness && chat.model !== undefined) return
       const wanted = harness ? chat.model : chat.target
       let modelId: string | undefined
       if (wanted) {
