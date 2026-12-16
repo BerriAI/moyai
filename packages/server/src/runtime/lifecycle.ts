@@ -49,7 +49,6 @@ import { PullRequestReviewLoop } from "./pr-review-loop.js"
 import { admitTask, chatSettings, reportTask, taskError, taskKey, type TaskRequest } from "./tasks.js"
 import { delegationAccess, sessionLookupAccess } from "./delegation-access.js"
 import { steer, type Direction } from "./steering.js"
-import { taskFollowupPrefix } from "./tasks.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 import { RUN_CREDENTIAL_TTL_MS } from "./turn-limits.js"
 
@@ -1250,7 +1249,7 @@ export class SessionOrchestrator {
     if (!run.sandboxId || run.sandboxId !== session.sandboxId || run.writerEpoch !== session.writerEpoch) {
       throw new GitHubAccessError("Session workspace has changed. Commit on the current branch and try again.", 409)
     }
-    return this.github.openSessionPullRequest(session.userId, { ...input, updateExisting: true }, async token => {
+    const opened = await this.github.openSessionPullRequest(session.userId, { ...input, updateExisting: true }, async token => {
       const current = await this.store.getSession(session.id)
       if (!current || current.sandboxId !== session.sandboxId || current.writerEpoch !== session.writerEpoch) {
         throw new GitHubAccessError("Session workspace changed before push. Try again.", 409)
@@ -1264,6 +1263,8 @@ export class SessionOrchestrator {
         }),
       })
     })
+    await this.pullRequestReviews.trackPullRequest(session, input, opened.url).catch(() => {})
+    return opened
   }
 
   private async assertTurnOwnership(
@@ -1482,8 +1483,7 @@ export class SessionOrchestrator {
     // The endpoint still gates delegate_task behind the bot-chat check.
     const delegation = delegationAccess(this.config, run.id)
     secrets.push(delegation.token)
-    const delegationPayload = !run.operationKey.startsWith(taskFollowupPrefix)
-      && ((session.isBotChat && bot?.maxChildSessions) || repositories.promptPrefix) ? delegation : undefined
+    const delegationPayload = (session.isBotChat && bot?.maxChildSessions) || repositories.promptPrefix ? delegation : undefined
     // Interactive turns can look up the owner's other sessions: the same scope the owner already sees.
     const sessionLookup = allowTools ? sessionLookupAccess(this.config, run.id) : undefined
     if (sessionLookup) secrets.push(sessionLookup.token)
