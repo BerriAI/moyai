@@ -714,7 +714,7 @@ export class GitHubAccess {
       return run?.status === "running" && !run.finishedAt && run.sessionId === access.sessionId &&
         run.writerEpoch === access.writerEpoch && run.sandboxId === access.sandboxId &&
         session?.writerEpoch === access.writerEpoch && session.sandboxId === access.sandboxId && session.userId === access.userId &&
-        !user?.disabled && access.expires > this.now()
+        !!user && !user.disabled && access.expires > this.now()
     }
     if (!await active()) return null
     const currentApp = async () => {

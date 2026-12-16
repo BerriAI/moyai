@@ -521,11 +521,15 @@ describe("organization GitHub App access", () => {
     }
     const storage = { async getUploadUrl() { return "file:///unused" }, async getDownloadUrl() { return "file:///unused" } }
     const orchestrator = new SessionOrchestrator(proxyConfig, store, sandboxes, storage, new LiteLLMGateway(proxyConfig), github)
-    const session = await orchestrator.createSession({ userId: "user-test" })
+    const user = await store.createUser({
+      id: "user-test", email: "user@example.com", name: "Test User", role: "member", teamId: null,
+      passwordHash: null, disabled: false, sessionEpoch: 0, grantIds: [], createdAt: new Date(now).toISOString(), lastSignInAt: null,
+    })
+    const session = await orchestrator.createSession({ userId: user.id })
     let report!: () => void
     let reject!: (reason: unknown) => void
     const exercised = new Promise<void>((resolve, fail) => { report = resolve; reject = fail })
-    let result: { active: number; denied: number; foreignDenied: boolean; minted: number; scope: unknown } | undefined
+    let result: { active: number; denied: number; foreignDenied: boolean; minted: number; scope: unknown; deleted: number; mintedAfterDeletion: number } | undefined
     t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
       if (!String(_url).startsWith("http://fixture-runner/")) return json({ data: [] })
       try {
@@ -537,9 +541,15 @@ describe("organization GitHub App access", () => {
         const count = calls.filter(call => call.url.endsWith("/access_tokens")).length
         options.suspended = true
         const denied = await refresh()
-        result = { active: active.statusCode, denied: denied.statusCode, foreignDenied,
+        const revocation = { active: active.statusCode, denied: denied.statusCode, foreignDenied,
           minted: calls.filter(call => call.url.endsWith("/access_tokens")).length - count,
           scope: JSON.parse(calls.findLast(call => call.url.endsWith("/access_tokens"))?.body ?? "null") }
+        options.suspended = false
+        assert.equal(await store.deleteUser(user.id), true)
+        const beforeDeletionRefresh = calls.length
+        const deleted = await refresh()
+        result = { ...revocation, deleted: deleted.statusCode,
+          mintedAfterDeletion: calls.slice(beforeDeletionRefresh).filter(call => call.url.endsWith("/access_tokens")).length }
       } catch (error) {
         reject(error)
       } finally {
@@ -547,7 +557,7 @@ describe("organization GitHub App access", () => {
       }
       return new Response(JSON.stringify({ type: "complete", text: "Done." }) + "\n")
     })
-    await orchestrator.startTurn({ sessionId: session.id, userId: "user-test", prompt: "Work here" })
+    await orchestrator.startTurn({ sessionId: session.id, userId: user.id, prompt: "Work here" })
     await exercised
     assert.equal(result?.denied, 403, "a revoked grant must deny refresh")
     assert.equal(result.active, 200, "an active grant must allow refresh")
@@ -555,6 +565,8 @@ describe("organization GitHub App access", () => {
     assert.deepEqual(result.scope, { repository_ids: [1], permissions: { contents: "write", pull_requests: "write" } })
     assert.equal(result.foreignDenied, true, "a replica with a different proxy secret must reject the capability")
     assert.equal(otherCalls.length, 0)
+    assert.equal(result.deleted, 403, "a deleted user must not be able to refresh")
+    assert.equal(result.mintedAfterDeletion, 0)
   })
 
   it("posts the exact review command and finds only matching comments from the configured actor", async () => {
