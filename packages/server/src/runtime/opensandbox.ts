@@ -199,16 +199,52 @@ export interface PoolStatus {
   warmRefillError?: ReturnType<typeof refillError>
 }
 
+export interface AllocateOptions {
+  /**
+   * The caller keeps the turn queued on a durable path and retries. On warm
+   * pool overflow the provider then throws WarmPoolExhausted instead of
+   * waiting in process or creating a sandbox on the turn's execution path.
+   * Explicitly disabled pools, pools that have not started, and blueprints
+   * the pool does not warm still fall back to a per-turn create.
+   */
+  queueOnOverflow?: boolean
+}
+
+/** Thrown on warm pool overflow when the caller asked to queue instead of waiting or creating. */
+export class WarmPoolExhausted extends Error {
+  constructor(readonly reason: string) {
+    super("No compatible ready warm sandbox is available. The turn stays queued until the reserve refills.")
+  }
+}
+
 export interface SandboxProvider {
   warmup?(blueprint: Blueprint): void
   ready?(): Promise<boolean>
-  allocate(sessionId: string, blueprint: Blueprint, signal?: AbortSignal): Promise<AllocatedSandbox>
+  allocate(sessionId: string, blueprint: Blueprint, signal?: AbortSignal, options?: AllocateOptions): Promise<AllocatedSandbox>
   release(sandboxId: string, endpoint?: string, sessionId?: string): Promise<void>
   connect?(sandboxId: string): Promise<RunnerEndpoint>
   renew?(sandboxId: string, seconds: number, signal?: AbortSignal): Promise<void>
   checkActivity(endpoint: string, headers?: Record<string, string>): Promise<RunnerActivity>
   status(): PoolStatus | Promise<PoolStatus>
   close(): Promise<void>
+}
+
+/**
+ * Polls the provider's ready reserve until it is verified or the signal
+ * aborts. Returns true when the gate opened, false when aborted. Providers
+ * without a ready gate are immediately ready, and ready() latches, so a
+ * later burst never takes a serving replica out of rotation.
+ */
+export async function waitForReadyReserve(provider: SandboxProvider, signal: AbortSignal, pollMs = 1000): Promise<boolean> {
+  while (!signal.aborted) {
+    try {
+      if ((await provider.ready?.()) ?? true) return true
+    } catch {
+      // The reserve store is unreachable; stay gated and poll again.
+    }
+    await delay(pollMs, undefined, { signal }).catch(() => {})
+  }
+  return false
 }
 
 /**
@@ -498,7 +534,7 @@ export class OpenSandboxProvider implements SandboxProvider {
     }
   }
 
-  async allocate(sessionId: string, blueprint: Blueprint, signal?: AbortSignal): Promise<AllocatedSandbox> {
+  async allocate(sessionId: string, blueprint: Blueprint, signal?: AbortSignal, options?: AllocateOptions): Promise<AllocatedSandbox> {
     return withSpan(
       "moyai.sandbox.allocate",
       {
@@ -512,7 +548,11 @@ export class OpenSandboxProvider implements SandboxProvider {
         const metric = { blueprint: blueprint.id, profile: blueprint.runtimeProfile }
         const reserve = this.config.openSandboxReadyReserve
         const max = reserve ?? this.config.openSandboxWarmPoolMax
-        const waitForWarm = Boolean(reserve && this.blueprint?.id === blueprint.id)
+        // A durable caller parks the turn as queued and retries through its
+        // own machinery, so it takes one pass at the pool instead of holding
+        // an in-process wait, and overflow throws instead of creating.
+        const queueOverflow = Boolean(options?.queueOnOverflow) && this.config.openSandboxWarmPoolOverflow === "queue"
+        const waitForWarm = Boolean(reserve && this.blueprint?.id === blueprint.id) && !queueOverflow
         const waitSignal = signal ? AbortSignal.any([signal, this.shutdown.signal]) : this.shutdown.signal
         let reason = !max ? "disabled" : !this.blueprint ? "not_started"
           : this.blueprint.id !== blueprint.id ? "blueprint_mismatch" : "empty"
@@ -571,6 +611,12 @@ export class OpenSandboxProvider implements SandboxProvider {
         span.setAttribute("moyai.sandbox.from_warm_pool", false)
         span.setAttribute("moyai.sandbox.warm_pool_miss_reason", reason)
         moyaiMetrics.warmPoolMisses.add(1, metric)
+        // An enabled, started pool that warms this blueprint keeps overflow off
+        // the cold-create path when the caller can queue the turn durably.
+        if (queueOverflow && ["empty", "unhealthy_idle", "pool_unavailable"].includes(reason)) {
+          span.setAttribute("moyai.sandbox.overflow_queued", true)
+          throw new WarmPoolExhausted(reason)
+        }
         const { sandbox, runner } = await this.createReady(blueprint, leaseSeconds(blueprint))
         await sandbox.close()
         span.setAttribute("moyai.sandbox.id", sandbox.id)

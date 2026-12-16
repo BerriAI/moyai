@@ -145,7 +145,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   }
   sandboxes.warmup?.(orchestrator.getBlueprint())
   const stopWorker = config.temporalEnabled && store instanceof PostgresStore
-    ? await (await import("./runtime/temporal.js")).startSessionWorker(config, store, orchestrator, scheduler)
+    ? await (await import("./runtime/temporal.js")).startSessionWorker(config, store, orchestrator, scheduler, sandboxes)
     : undefined
 
   const app = Fastify({ logger: false, return503OnClosing: false })
