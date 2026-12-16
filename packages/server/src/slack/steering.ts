@@ -118,14 +118,14 @@ export class SlackSteering {
 
   async route(request: SlackRequest, workspaceId: string, sender: SenderProfile, current?: Admission["current"]): Promise<ConversationRoute | string | undefined> {
     const { installation, isMention, command, threadTs, ts, channel } = request
-    if (command?.action === "help") return this.sessionCommands.prepare(request, sender)?.()
+    if (command?.action === "help") return this.sessionCommands.prepare(request, sender)?.configure()
     const chatCommand = !command && this.sessionCommands.isChatCommand(request.message.text)
     const steers = command?.action === "allow" || command?.action === "revoke"
     const thread = await this.thread(request, sender)
     if (!thread || !threadTs) return command ? "Start a session in this thread first." : undefined
     if (isOwner(thread.owner, sender)) {
       if (steers) return this.change(request, workspaceId, sender, current)
-      return { owner: sender, configure: this.sessionCommands.prepare(request, sender, current) }
+      return { owner: sender, ...this.sessionCommands.prepare(request, sender, current) }
     }
     if (command || chatCommand) {
       return steers ? "Only the session owner can change who can steer."

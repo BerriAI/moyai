@@ -54,7 +54,7 @@ export function parseSlackCommand(rawText: string, botUserId: string): SlackComm
 }
 
 function chatSwitch(text: string) {
-  const match = /^(?:please\s+)?(?:switch|change)(?:\s+(?:(?:my|the|this)\s+)?(model|agent|harness))?\s+to\s+([^\n]+?)[.!]?$/i.exec(text)
+  const match = /^(?:please\s+)?(?:(?:switch|change)(?:\s+(?:(?:my|the|this)\s+)?(model|agent|harness))?\s+to|use)\s+([^\n]+?)[.!]?$/i.exec(text)
   if (!match) return
   const [, noun, selection] = match
   const kind = noun?.toLowerCase()
@@ -148,7 +148,43 @@ export class SlackSessionCommands {
 
   prepare(request: SlackRequest, sender: SenderProfile, isCurrent?: Admission["current"]) {
     const chat = !request.command ? chatSwitch(request.message.text) : undefined
-    if (request.command || chat) return (session?: Session) => this.run(request, sender, session, chat, isCurrent)
+    if (!request.command && !chat) return
+    return {
+      configure: (session?: Session) => this.run(request, sender, session, chat, isCurrent),
+      openingSettings: chat && request.isMention ? async (defaultModel: string) => {
+        const command = await this.resolveChatSwitch(chat, sender, defaultModel)
+        if (!command || typeof command === "string") return command
+        return command.action === "agent"
+          ? { harnessId: command.harnessId, modelId: command.modelId ?? defaultModel }
+          : { modelId: command.modelId }
+      } : undefined,
+    }
+  }
+
+  private async resolveChatSwitch(chat: ChatSwitch, sender: SenderProfile, currentModel: string) {
+    const harness = chat.kind !== "model" && this.findHarness(chat.target)
+    if (!harness && (chat.kind === "agent" || chat.kind === "harness")) {
+      return `I don’t know the agent \`${chat.target}\`. Available agents: ${this.available()}.`
+    }
+    if (!harness && chat.model !== undefined) return
+    const wanted = harness ? chat.model : chat.target
+    const explicit = Boolean(chat.kind || harness || claudeTier.test(chat.target.toLowerCase()))
+    let modelId: string | undefined
+    if (wanted) {
+      if (!explicit && /\s/.test(wanted)) return
+      let models
+      try {
+        models = await this.listModels?.(sender.account.userId, sender.account.revision)
+      } catch {
+        return explicit ? "I couldn’t load your model catalog. Try again in a moment." : undefined
+      }
+      const matches = matchingModels([...new Set(models?.map(model => model.id))], wanted, currentModel)
+      if (matches.length > 1) return `Several models match \`${wanted}\`: ${matches.slice(0, 8).map(id => `\`${id}\``).join(", ")}. Use the exact model ID.`
+      if (!matches.length) return explicit ? `I couldn’t find model \`${wanted}\` in your catalog.` : undefined
+      modelId = matches[0]
+      if (modelId.length > modelIdMax) return "That model id is too long."
+    }
+    return harness ? { action: "agent", harnessId: harness.id, modelId } as const : { action: "model", modelId } as const
   }
 
   private async run(
@@ -162,30 +198,11 @@ export class SlackSessionCommands {
       return command ? "Start a session in this thread first." : undefined
     }
     if (chat) {
-      const explicit = this.isChatCommand(request.message.text)
-      const harness = chat.kind !== "model" && this.findHarness(chat.target)
-      if (!harness && (chat.kind === "agent" || chat.kind === "harness")) {
-        return `I don’t know the agent \`${chat.target}\`. Available agents: ${this.available()}.`
-      }
-      if (!harness && chat.model !== undefined) return
-      const wanted = harness ? chat.model : chat.target
-      let modelId: string | undefined
-      if (wanted) {
-        if (!explicit && /\s/.test(wanted)) return
-        let models
-        try {
-          models = await this.listModels?.(sender.account.userId, sender.account.revision)
-        } catch {
-          return explicit ? "I couldn’t load your model catalog. Try again in a moment." : undefined
-        }
-        const matches = matchingModels([...new Set(models?.map(model => model.id))], wanted, session.modelId)
-        if (matches.length > 1) return `Several models match \`${wanted}\`: ${matches.slice(0, 8).map(id => `\`${id}\``).join(", ")}. Use the exact model ID.`
-        if (!matches.length) return explicit ? `I couldn’t find model \`${wanted}\` in your catalog.` : undefined
-        modelId = matches[0]
-      }
+      const resolved = await this.resolveChatSwitch(chat, sender, session.modelId)
+      if (!resolved || typeof resolved === "string") return resolved
       if (await isCurrent?.() === false ||
         (await this.messages.profile(installation, sender.senderId))?.linkId !== sender.linkId) return
-      command = harness ? { action: "agent", harnessId: harness.id, modelId } : { action: "model", modelId }
+      command = resolved
     }
     if (!command) return
     const current = `This session runs ${this.harnessName(session.harnessId)} with model \`${session.modelId}\`.`
