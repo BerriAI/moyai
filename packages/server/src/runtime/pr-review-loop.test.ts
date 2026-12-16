@@ -14,6 +14,7 @@ const storedRepository = repository.toLowerCase()
 const prNumber = 19
 const headSha = "a".repeat(40)
 const nextSha = "b".repeat(40)
+const sha256Head = "c".repeat(64)
 const prUrl = `https://github.com/Example/project/pull/${prNumber}`
 const timestamp = "2026-01-01T00:00:00.000Z"
 
@@ -31,19 +32,28 @@ async function fixture(env: NodeJS.ProcessEnv = {}) {
   }))
   const comments: string[] = []
   const turns: { sessionId: string; prompt: string; operationKey: string; userId: string }[] = []
-  const state = { failTurn: false }
+  const state = { failTurns: 0, failDetails: 0, failComment: null as string | null }
   let details: PullRequestDetails = { state: "open", mergeable: true, mergeableState: "clean", headSha }
   const loop = new PullRequestReviewLoop(store, {
     appSlug: async () => "moyai-app",
-    sessionPullRequestDetails: async () => details,
-    commentOnSessionPullRequest: async (_user, _repo, _pr, body) => { comments.push(body) },
+    sessionPullRequestDetails: async () => {
+      if (state.failDetails > 0) { state.failDetails--; throw new Error("GitHub unavailable") }
+      return details
+    },
+    commentOnSessionPullRequest: async (_user, _repo, _pr, body) => {
+      if (state.failComment === body) throw new Error("GitHub unavailable")
+      comments.push(body)
+    },
   }, {
     startTurn: async (params) => {
-      if (state.failTurn) throw Object.assign(new Error("This session is busy."), { statusCode: 409 })
+      if (state.failTurns > 0) {
+        state.failTurns--
+        throw Object.assign(new Error("This session is busy."), { statusCode: 409 })
+      }
       turns.push(params)
       return {}
     },
-  })
+  }, { retryDelaysMs: [1, 1] })
   const app = Fastify()
   registerGitHubHook(app, loadConfig({ MOYAI_AUTH_MODE: "local", GITHUB_WEBHOOK_SECRET: webhookSecret, ...env }), store, loop)
   return {
@@ -129,8 +139,8 @@ describe("pull request review loop", () => {
       await loop.trackPullRequest(session, input, prUrl)
       const row = await store.getSessionPullRequest(repository, prNumber)
       assert.deepEqual(
-        { repository: row?.repository, sessionId: row?.sessionId, branch: row?.branch, headSha: row?.headSha, status: row?.status, lastTriggeredSha: row?.lastTriggeredSha },
-        { repository: storedRepository, sessionId: session.id, branch: input.branch, headSha, status: "open", lastTriggeredSha: headSha },
+        { repository: row?.repository, sessionId: row?.sessionId, branch: row?.branch, headSha: row?.headSha, status: row?.status, greptileTriggeredSha: row?.greptileTriggeredSha, bugbotTriggeredSha: row?.bugbotTriggeredSha },
+        { repository: storedRepository, sessionId: session.id, branch: input.branch, headSha, status: "open", greptileTriggeredSha: headSha, bugbotTriggeredSha: headSha },
       )
       assert.deepEqual(comments, [GREPTILE_TRIGGER, BUGBOT_TRIGGER])
       // The same commit never re-triggers, a new commit triggers once more.
@@ -138,7 +148,46 @@ describe("pull request review loop", () => {
       assert.deepEqual(comments, [GREPTILE_TRIGGER, BUGBOT_TRIGGER])
       await loop.trackPullRequest(session, { ...input, commit: nextSha }, prUrl)
       assert.deepEqual(comments, [GREPTILE_TRIGGER, BUGBOT_TRIGGER, GREPTILE_TRIGGER, BUGBOT_TRIGGER])
-      assert.equal((await store.getSessionPullRequest(repository, prNumber))?.lastTriggeredSha, nextSha)
+      assert.equal((await store.getSessionPullRequest(repository, prNumber))?.greptileTriggeredSha, nextSha)
+      assert.equal((await store.getSessionPullRequest(repository, prNumber))?.bugbotTriggeredSha, nextSha)
+    } finally { await app.close() }
+  })
+
+  it("releases a failed reviewer trigger so a retry posts only the missing comment", async () => {
+    const { app, store, session, loop, comments, state } = await fixture()
+    try {
+      state.failComment = BUGBOT_TRIGGER
+      await assert.rejects(loop.trackPullRequest(session, input, prUrl), /GitHub unavailable/)
+      assert.deepEqual(comments, [GREPTILE_TRIGGER])
+      const row = await store.getSessionPullRequest(repository, prNumber)
+      assert.equal(row?.greptileTriggeredSha, headSha)
+      assert.equal(row?.bugbotTriggeredSha, null)
+      state.failComment = null
+      await loop.trackPullRequest(session, input, prUrl)
+      assert.deepEqual(comments, [GREPTILE_TRIGGER, BUGBOT_TRIGGER])
+      assert.equal((await store.getSessionPullRequest(repository, prNumber))?.bugbotTriggeredSha, headSha)
+    } finally { await app.close() }
+  })
+
+  it("preserves claims and verdicts that land between a caller's read and its upsert", async () => {
+    const { app, store } = await fixture()
+    try {
+      const base = {
+        repository, prNumber, sessionId: "sess-pr", branch: input.branch, headSha,
+        greptileCleanSha: null, bugbotCleanSha: null, greptileTriggeredSha: null, bugbotTriggeredSha: null,
+        status: "open" as const,
+      }
+      await store.upsertSessionPullRequest(base)
+      assert.equal(await store.claimPullRequestTrigger(repository, prNumber, headSha, "greptile"), true)
+      assert.ok(await store.markPullRequestReviewerClean(repository, prNumber, headSha, "bugbot"))
+      // A stale re-upsert for the same head keeps the concurrent claim and verdict.
+      const preserved = await store.upsertSessionPullRequest(base)
+      assert.equal(preserved.greptileTriggeredSha, headSha)
+      assert.equal(preserved.bugbotCleanSha, headSha)
+      // A new head commit replaces them.
+      const replaced = await store.upsertSessionPullRequest({ ...base, headSha: nextSha })
+      assert.equal(replaced.greptileTriggeredSha, null)
+      assert.equal(replaced.bugbotCleanSha, null)
     } finally { await app.close() }
   })
 
@@ -149,7 +198,7 @@ describe("pull request review loop", () => {
       assert.equal(comments.length, 2)
       await deliver(app, "pull_request", prEvent("synchronize", nextSha))
       assert.deepEqual(comments, [GREPTILE_TRIGGER, BUGBOT_TRIGGER, GREPTILE_TRIGGER, BUGBOT_TRIGGER])
-      assert.equal((await store.getSessionPullRequest(repository, prNumber))?.lastTriggeredSha, nextSha)
+      assert.equal((await store.getSessionPullRequest(repository, prNumber))?.greptileTriggeredSha, nextSha)
       // A replayed synchronize for the same commit never double-posts.
       await deliver(app, "pull_request", prEvent("synchronize", nextSha))
       assert.equal(comments.length, 4)
@@ -161,7 +210,7 @@ describe("pull request review loop", () => {
       conflicted.conflict()
       await deliver(conflicted.app, "pull_request", prEvent("synchronize", nextSha))
       assert.equal(conflicted.comments.length, 2)
-      assert.equal((await conflicted.store.getSessionPullRequest(repository, prNumber))?.lastTriggeredSha, headSha)
+      assert.equal((await conflicted.store.getSessionPullRequest(repository, prNumber))?.greptileTriggeredSha, headSha)
     } finally { await conflicted.app.close() }
   })
 
@@ -171,7 +220,7 @@ describe("pull request review loop", () => {
       conflict()
       await loop.trackPullRequest(session, input, prUrl)
       assert.deepEqual(comments, [])
-      assert.equal((await store.getSessionPullRequest(repository, prNumber))?.lastTriggeredSha, null)
+      assert.equal((await store.getSessionPullRequest(repository, prNumber))?.greptileTriggeredSha, null)
       const response = await deliver(app, "issue_comment", issueComment("cursor[bot]", "Bug: broken rebase"))
       assert.equal(response.statusCode, 200)
       assert.equal(response.json().woke, false)
@@ -215,15 +264,30 @@ describe("pull request review loop", () => {
     } finally { await app.close() }
   })
 
-  it("returns a retryable failure and releases the delivery when waking the session fails", async () => {
+  it("retries transient wake and lookup failures before failing the delivery", async () => {
     const { app, session, loop, turns, state } = await fixture()
     try {
       await loop.trackPullRequest(session, input, prUrl)
-      state.failTurn = true
+      state.failTurns = 1
+      const busyOnce = await deliver(app, "issue_comment", issueComment("cursor[bot]", "Bug: transient busy session"))
+      assert.equal(busyOnce.statusCode, 200)
+      assert.equal(turns.length, 1)
+      state.failDetails = 1
+      const flakyLookup = await deliver(app, "issue_comment", issueComment("cursor[bot]", "Bug: flaky details lookup"))
+      assert.equal(flakyLookup.statusCode, 200)
+      assert.equal(turns.length, 2)
+    } finally { await app.close() }
+  })
+
+  it("returns a retryable failure and releases the delivery when waking the session keeps failing", async () => {
+    const { app, session, loop, turns, state } = await fixture()
+    try {
+      await loop.trackPullRequest(session, input, prUrl)
+      state.failTurns = 3
       const failed = await deliver(app, "issue_comment", issueComment("cursor[bot]", "Bug: flaky wake"), { id: "d-retry" })
       assert.equal(failed.statusCode, 503)
       assert.deepEqual(turns, [])
-      state.failTurn = false
+      state.failTurns = 0
       const retried = await deliver(app, "issue_comment", issueComment("cursor[bot]", "Bug: flaky wake"), { id: "d-retry" })
       assert.equal(retried.statusCode, 200)
       assert.equal(retried.json().deduplicated, false)
@@ -262,6 +326,18 @@ describe("pull request review loop", () => {
     } finally { await app.close() }
   })
 
+  it("credits verdicts that reference full 64-character commit hashes", async () => {
+    const { app, store, session, loop } = await fixture()
+    try {
+      await loop.trackPullRequest(session, { ...input, commit: sha256Head }, prUrl)
+      // A verdict for a different SHA-256 hash stays stale even when it shares a 40-char prefix.
+      await deliver(app, "issue_comment", issueComment("cursor[bot]", `No bugs found for commit ${"c".repeat(40)}${"d".repeat(24)}`))
+      assert.equal((await store.getSessionPullRequest(repository, prNumber))?.bugbotCleanSha, null)
+      await deliver(app, "issue_comment", issueComment("cursor[bot]", `No bugs found for commit ${sha256Head}.`))
+      assert.equal((await store.getSessionPullRequest(repository, prNumber))?.bugbotCleanSha, sha256Head)
+    } finally { await app.close() }
+  })
+
   it("marks the loop closed when the pull request closes and ignores later events", async () => {
     const { app, store, session, loop, turns } = await fixture()
     try {
@@ -289,6 +365,7 @@ describe("pull request review loop", () => {
       [`confidence${" ".repeat(100_000)}score 5/5`, true],
       [`${"issues ".repeat(50_000)}!`, false],
       [" :".repeat(100_000), false],
+      [`for commit ${"a".repeat(100_000)}`, false],
     ] as const) {
       assert.equal(isCleanReview(body), expected, body.slice(0, 80))
     }

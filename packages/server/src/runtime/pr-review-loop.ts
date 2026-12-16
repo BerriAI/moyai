@@ -1,6 +1,7 @@
+import { setTimeout as sleep } from "node:timers/promises"
 import { z } from "zod"
 import type { OpenSessionPullRequest, Session } from "@moyai/shared"
-import type { SessionPullRequest, Store } from "../db/store.js"
+import type { PullRequestReviewer, SessionPullRequest, Store } from "../db/store.js"
 
 export const GREPTILE_TRIGGER = "@greptileai"
 export const BUGBOT_TRIGGER = "bugbot run"
@@ -10,6 +11,8 @@ const BUGBOT_AUTHOR = "cursor[bot]"
 const TRUSTED_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"])
 const FAILING_CONCLUSIONS = new Set(["failure", "timed_out", "startup_failure"])
 const DETAIL_CHAR_LIMIT = 4_000
+// GitHub only redelivers webhooks on request, so transient failures retry in-process first.
+const RETRY_DELAYS_MS = [250, 1_000]
 
 export interface PullRequestDetails {
   state: "open" | "closed"
@@ -104,9 +107,21 @@ export function isCleanReview(body: string): boolean {
   return confident
 }
 
+const isHex = (code: number) => (code >= 48 && code <= 57) || (code >= 97 && code <= 102)
+
 // Reviewer summaries link the commit they reviewed, e.g. …/commit/<sha> or "for commit <sha>".
+// A single character scan accepts 40-to-64 hex digit hashes without regex backtracking.
 function reviewedSha(body: string): string | null {
-  return /commit[/ ]([0-9a-f]{40})/i.exec(body)?.[1]?.toLowerCase() ?? null
+  const text = body.toLowerCase()
+  for (let at = text.indexOf("commit"); at !== -1; at = text.indexOf("commit", at + 6)) {
+    const separator = at + 6
+    if (text[separator] !== "/" && text[separator] !== " ") continue
+    let end = separator + 1
+    while (end < text.length && isHex(text.charCodeAt(end))) end++
+    const length = end - separator - 1
+    if (length >= 40 && length <= 64) return text.slice(separator + 1, end)
+  }
+  return null
 }
 
 function excerpt(text: string): string {
@@ -125,7 +140,21 @@ export class PullRequestReviewLoop {
     private readonly store: Store,
     private readonly github: PullRequestGateway,
     private readonly sessions: SessionWaker,
+    private readonly options: { retryDelaysMs?: readonly number[] } = {},
   ) {}
+
+  // Bounded retries for transient failures (busy sessions, flaky GitHub reads). The last
+  // error still propagates, failing the delivery so its claim is released for a redelivery.
+  private async withRetries<T>(operation: () => Promise<T>): Promise<T> {
+    for (const delay of this.options.retryDelaysMs ?? RETRY_DELAYS_MS) {
+      try {
+        return await operation()
+      } catch {
+        await sleep(delay)
+      }
+    }
+    return operation()
+  }
 
   /** Record a pull request a session opened or updated, then trigger both reviewers once per commit. */
   async trackPullRequest(session: Session, input: OpenSessionPullRequest, url: string): Promise<void> {
@@ -141,7 +170,8 @@ export class PullRequestReviewLoop {
       headSha,
       greptileCleanSha: existing?.greptileCleanSha === headSha ? headSha : null,
       bugbotCleanSha: existing?.bugbotCleanSha === headSha ? headSha : null,
-      lastTriggeredSha: existing?.lastTriggeredSha ?? null,
+      greptileTriggeredSha: existing && existing.headSha === headSha ? existing.greptileTriggeredSha : null,
+      bugbotTriggeredSha: existing && existing.headSha === headSha ? existing.bugbotTriggeredSha : null,
       status: existing?.greptileCleanSha === headSha && existing?.bugbotCleanSha === headSha ? "clean" : "open",
     })
     await this.triggerReviews(session.userId, row)
@@ -164,17 +194,29 @@ export class PullRequestReviewLoop {
   }
 
   private async triggerReviews(userId: string, row: SessionPullRequest): Promise<void> {
-    if (row.status !== "open" || row.lastTriggeredSha === row.headSha) return
+    if (row.status !== "open") return
+    const pending: PullRequestReviewer[] = (["greptile", "bugbot"] as const)
+      .filter(reviewer => (reviewer === "greptile" ? row.greptileTriggeredSha : row.bugbotTriggeredSha) !== row.headSha)
+    if (!pending.length) return
     if (await this.conflicted(userId, row)) return
-    // Claim the commit before posting so a concurrent or retried delivery never double-posts.
-    if (!await this.store.claimPullRequestTrigger(row.repository, row.prNumber, row.headSha)) return
-    await this.github.commentOnSessionPullRequest(userId, row.repository, row.prNumber, GREPTILE_TRIGGER)
-    await this.github.commentOnSessionPullRequest(userId, row.repository, row.prNumber, BUGBOT_TRIGGER)
+    for (const reviewer of pending) {
+      // Claim each reviewer before posting so a concurrent or retried delivery never
+      // double-posts, and release the claim when the post fails so a retry posts it.
+      if (!await this.store.claimPullRequestTrigger(row.repository, row.prNumber, row.headSha, reviewer)) continue
+      try {
+        await this.github.commentOnSessionPullRequest(userId, row.repository, row.prNumber,
+          reviewer === "greptile" ? GREPTILE_TRIGGER : BUGBOT_TRIGGER)
+      } catch (error) {
+        await this.store.releasePullRequestTrigger(row.repository, row.prNumber, row.headSha, reviewer).catch(() => {})
+        throw error
+      }
+    }
   }
 
-  // Errors propagate so a transient GitHub failure fails the delivery and is retried.
+  // Errors propagate so a persistent GitHub failure fails the delivery and is retried.
   private async conflicted(userId: string, row: SessionPullRequest): Promise<boolean> {
-    const details = await this.github.sessionPullRequestDetails(userId, row.repository, row.prNumber)
+    const details = await this.withRetries(() =>
+      this.github.sessionPullRequestDetails(userId, row.repository, row.prNumber))
     return details.mergeable === false || details.mergeableState === "dirty"
   }
 
@@ -272,13 +314,13 @@ export class PullRequestReviewLoop {
       "Address what is actionable in the existing checkout: fix the findings, commit, and push the update through the Moyai pull request flow for this branch.",
       `Do not post pull request comments from this session and never write ${GREPTILE_TRIGGER} or "${BUGBOT_TRIGGER}": Moyai re-requests both reviewers automatically on your next push, and your own replies would wake this session again. When a finding needs no change, explain that in your turn summary instead.`,
     ].join("\n\n")
-    await this.sessions.startTurn({
+    await this.withRetries(() => this.sessions.startTurn({
       sessionId: session.id,
       userId: session.userId,
       teamId: session.teamId,
       prompt,
       operationKey: `pr-review:${row.prNumber}:${row.headSha}:${eventId}`,
-    })
+    }))
     return true
   }
 }
