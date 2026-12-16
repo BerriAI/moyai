@@ -953,33 +953,36 @@ export class AcpBridge {
           signal.throwIfAborted()
           if (this.prepared.get(req.harness.id) !== prepared) continue
         }
-        const routes = early && turnMcpServers(req, entry.initialized?.agentCapabilities, {})
-        const additions = early && routes && routeAdditions(early.routes, routes)
-        let rejection = entry.disposal || entry.connection.signal.aborted || entry.child.exitCode !== null || entry.child.signalCode !== null
+        const rejection = entry.disposal || entry.connection.signal.aborted || entry.child.exitCode !== null || entry.child.signalCode !== null
           ? "dead" : entry.busy ? "not_ready"
           : !canClaimPrewarm ? "relay_ineligible" : req.nativeSessionId ? "resume_ineligible"
-          : early && (req.history.length || early.key !== this.cancelKey(req) || this.cancelledAttaches.has(early.key) ||
-            !additions) ? "early_attach_mismatch"
           : prepared.workspace !== resolve(cwd) ? "workspace_mismatch"
           : JSON.stringify(prepared.harness) !== JSON.stringify(req.harness) ? "harness_mismatch"
           : prewarmEnvironmentMismatch(prepared.env, withoutGitHubCredentials(relaySpawnEnvironment(
             req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, entry.prewarmModel!, entry.relay!.gatewayUrl,
           )))
-        if (!rejection && early && routes && additions?.length) {
-          if (!routes.every((route): route is Extract<McpServer, { type: "http" }> => "type" in route && route.type === "http") ||
-              !additions.every((route): route is Extract<McpServer, { type: "http" }> => "type" in route && route.type === "http") ||
-              !entry.relay?.extendDiscovery(additions)) {
-            rejection = "early_attach_mismatch"
-          } else {
-            early.settled = this.attachPreparedRoutes(entry, routes, early.key, "moyai.runner.acp.attach_prepared_mcp_finalize")
-            const attached = await early.settled
-            if (signal.aborted) await this.dispose(entry)
-            signal.throwIfAborted()
-            if (!attached || entry.disposal || this.cancelledAttaches.has(early.key)) rejection = "early_attach_finalize_failed"
-            else early.routes = routes
+        let finalizeRejection: PrewarmRejection | undefined
+        if (!rejection && early) {
+          const routes = turnMcpServers(req, entry.initialized?.agentCapabilities, {})
+          const additions = routeAdditions(early.routes, routes)
+          if (req.history.length || early.key !== this.cancelKey(req) || this.cancelledAttaches.has(early.key) || !additions) {
+            finalizeRejection = "early_attach_mismatch"
+          } else if (additions.length) {
+            if (!routes.every((route): route is Extract<McpServer, { type: "http" }> => "type" in route && route.type === "http") ||
+                !additions.every((route): route is Extract<McpServer, { type: "http" }> => "type" in route && route.type === "http") ||
+                !entry.relay?.extendDiscovery(additions)) {
+              finalizeRejection = "early_attach_mismatch"
+            } else {
+              early.settled = this.attachPreparedRoutes(entry, routes, early.key, "moyai.runner.acp.attach_prepared_mcp_finalize")
+              const attached = await early.settled
+              if (signal.aborted) await this.dispose(entry)
+              signal.throwIfAborted()
+              if (!attached || entry.disposal || this.cancelledAttaches.has(early.key)) finalizeRejection = "early_attach_finalize_failed"
+              else early.routes = routes
+            }
           }
         }
-        if (!rejection) {
+        if (!rejection && !finalizeRejection) {
           this.prepared.delete(req.harness.id)
           clearTimeout(entry.idleTimer)
           entry.fingerprint = fingerprint
@@ -991,7 +994,7 @@ export class AcpBridge {
           reportCache("prewarmed")
           return entry
         }
-        reportPrewarmRejection(rejection)
+        reportPrewarmRejection(rejection ?? finalizeRejection!)
         await this.dispose(entry)
         continue
       }
