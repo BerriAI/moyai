@@ -151,10 +151,11 @@ export function formatInlineHandoffTranscript(
     remaining -= cost
     start--
   }
-  if (start === entries.length) {
-    return `${omission}${sliceTailSafe(entries[entries.length - 1], budget)}`.trim()
-  }
-  return `${omission}${entries.slice(start).join("\n")}`.trim()
+  const tail = entries.slice(start).join("\n")
+  const clippedBudget = remaining - (start < entries.length ? 1 : 0)
+  const clipped = start > 0 && clippedBudget > 0 ? sliceTailSafe(entries[start - 1], clippedBudget) : ""
+  const body = clipped && tail ? `${clipped}\n${tail}` : clipped || tail
+  return `${omission}${body}`.trim()
 }
 
 export class SessionBusy extends Error {

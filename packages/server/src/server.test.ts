@@ -1128,6 +1128,18 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.match(bounded, /recent answer/)
     assert.doesNotMatch(bounded, /a{50}/)
 
+    const withTrailingNotice = formatInlineHandoffTranscript(
+      [
+        `### Assistant\n\n${"x".repeat(400)}important-ending\n`,
+        "### Status\n\nSwitched agent from Claude Code to Codex\n",
+      ],
+      path,
+      200,
+    )
+    assert.match(withTrailingNotice, /important-ending/)
+    assert.match(withTrailingNotice, /Switched agent from Claude Code to Codex/)
+    assert.ok(withTrailingNotice.length <= 200)
+
     const emojiEntry = `${"x".repeat(50)}\u{1F600}tail`
     const tailBounded = formatInlineHandoffTranscript([emojiEntry], path, 95)
     assert.match(tailBounded, /tail$/)
