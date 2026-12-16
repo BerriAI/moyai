@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import { SpanKind } from "@opentelemetry/api"
 import type { AttributionHeaders, GatewayMcpServer, ModelPolicy, SkillRef } from "@moyai/shared"
 import { AccountError } from "../auth/accounts.js"
@@ -116,10 +117,11 @@ export class LiteLLMGateway {
   }
 
   private async catalog(userId: string | undefined, path: string, revision?: string, onUpstreamRequest?: () => void) {
-    const signal = AbortSignal.timeout(path === "/model/info" ? 1000 : 4000)
+    const metadata = path === "/model/info"
+    const signal = metadata ? undefined : AbortSignal.timeout(4000)
     const headers = new Headers(injectTraceHeaders())
-    const beforeRequest = onUpstreamRequest && (() => {
-      signal.throwIfAborted()
+    const beforeRequest = metadata ? () => AbortSignal.timeout(1000) : onUpstreamRequest && (() => {
+      signal?.throwIfAborted()
       onUpstreamRequest()
     })
     if (this.login) {
@@ -129,15 +131,17 @@ export class LiteLLMGateway {
     const base = stripTrailingSlashes(this.baseUrl.trim())
     const url = path === "/v1/models" ? `${base}/models` : base.replace(/\/v1$/, "") + path
     if (this.config.litellmApiKey) headers.set("authorization", `Bearer ${this.config.litellmApiKey}`)
-    beforeRequest?.()
-    return fetch(url, { headers, signal, ...(path === "/model/info" && { redirect: "error" }) })
+    const requestSignal = beforeRequest?.() ?? signal
+    return fetch(url, { headers, signal: requestSignal, ...(metadata && { redirect: "error" }) })
   }
 
   private async modelMetadata(userId?: string, revision?: string) {
     if (this.login && (!userId || !revision)) return new Map<string, ModelCapabilities>()
     const connection = await this.settings?.current().catch(() => null)
     if (this.settings && !connection) return new Map<string, ModelCapabilities>()
-    const key = JSON.stringify([connection?.url, connection?.revision, userId, revision])
+    const credential = connection?.token ?? this.config.litellmApiKey
+    const fingerprint = credential ? createHash("sha256").update(credential).digest("hex") : undefined
+    const key = JSON.stringify([connection?.url, connection?.revision, fingerprint, userId, revision])
     const now = Date.now()
     const cached = this.metadata.get(key)
     if (cached && cached.until > now) return cached.result

@@ -107,7 +107,7 @@ export class AccountLogin implements DelegatedGatewayLogin {
     return Boolean(login && await login.hasActiveGrant(userId, expectedRevision))
   }
 
-  async request(userId: string, path: string, init: RequestInit = {}, revision?: string, onUpstreamRequest?: () => void): Promise<Response> {
+  async request(userId: string, path: string, init: RequestInit = {}, revision?: string, onUpstreamRequest?: () => AbortSignal | void): Promise<Response> {
     const password = await this.passwordAccount(userId, revision)
     if (this.gateway) {
       const connection = await this.gateway.current()
@@ -134,8 +134,8 @@ export class AccountLogin implements DelegatedGatewayLogin {
     }
     const headers = new Headers(init.headers)
     headers.set("authorization", `Bearer ${this.config.litellmApiKey}`)
-    onUpstreamRequest?.()
-    return fetch(this.gatewayRoot + path, { ...init, headers, redirect: "error" })
+    const signal = onUpstreamRequest?.() ?? init.signal
+    return fetch(this.gatewayRoot + path, { ...init, headers, signal, redirect: "error" })
   }
 
   /** Sends a request with the signed-in user's own identity provider credential. Never uses a stored gateway credential. */

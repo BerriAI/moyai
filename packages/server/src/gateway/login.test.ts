@@ -13,6 +13,7 @@ import { createCheckpointStorage } from "../runtime/storage.js"
 import { createServer } from "../index.js"
 import { LiteLLMGateway } from "./litellm.js"
 import { GatewayLogin, SignInRequired } from "./login.js"
+import { GatewaySettings } from "./settings.js"
 import { AccountLogin } from "../auth/account-login.js"
 import type { Store } from "../db/store.js"
 
@@ -189,6 +190,77 @@ describe("delegated LiteLLM sign-in", () => {
     await store.updateUser("user-pat", { disabled: true })
     assert.equal(await sessions.hasActiveGrant("user-pat", moved), false)
     assert.equal(await sessions.hasActiveGrant("user-unknown"), false)
+  })
+
+  it("starts the model metadata deadline after renewing the delegated grant", async (t) => {
+    const store = new MemoryStore()
+    const login = new GatewayLogin(config, store)
+    let metadataDeadline: AbortController | undefined
+    const timeout = AbortSignal.timeout
+    t.mock.method(AbortSignal, "timeout", (ms: number) => {
+      if (ms !== 1000) return timeout(ms)
+      metadataDeadline = new AbortController()
+      return metadataDeadline.signal
+    })
+    const fetch = t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input) === issuer + "/token") {
+        if ((init?.body as URLSearchParams).get("grant_type") === "refresh_token") {
+          metadataDeadline?.abort()
+          return Response.json({ ...token, access_token: "renewed" })
+        }
+        return Response.json(token)
+      }
+      assert.equal(String(input), issuer + "/model/info")
+      assert.ok(metadataDeadline)
+      assert.equal(init?.signal, metadataDeadline.signal)
+      init?.signal?.throwIfAborted()
+      assert.equal(new Headers(init?.headers).get("authorization"), "DPoP renewed")
+      return Response.json({ data: [{ model_name: "chat", model_info: { mode: "chat", max_output_tokens: 4096 } }] })
+    })
+    const { url, flow } = await login.begin()
+    const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
+    const { id } = await login.identify(cookie)
+    const { revision } = await login.account(id)
+    await store.updateGatewayGrant(id, async (sealed) => {
+      const grant = login.open<{ renewAt: number }>(`grant:${id}`, sealed)!
+      return login.seal(`grant:${id}`, { ...grant, renewAt: Date.now() - 1000 })
+    })
+
+    const gateway = new LiteLLMGateway(config, login)
+    assert.equal((await gateway.modelPolicy("chat", id, revision))?.maxOutputTokens, 4096)
+    assert.equal((await gateway.modelPolicy("chat", id, revision))?.maxOutputTokens, 4096)
+    assert.equal(fetch.mock.callCount(), 3)
+  })
+
+  it("reloads model metadata when the service account token rotates without a revision change", async (t) => {
+    const store = new MemoryStore()
+    const settings = new GatewaySettings(config, store)
+    const login = new AccountLogin(config, store, { startPath: "/login", callbackPath: "/callback", current: async () => null }, settings)
+    const id = "password-user"
+    await store.createUser({
+      id, email: "pat@example.test", name: "Pat", role: "member", teamId: null, passwordHash: "hash",
+      disabled: false, sessionEpoch: 0, grantIds: [], createdAt: new Date().toISOString(), lastSignInAt: null,
+    })
+    const connection = { url: issuer, method: "service-account" } as const
+    await settings.save({ ...connection, token: "first" })
+    const { revision } = await login.account(id)
+    const fetch = t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+      assert.equal(String(input), issuer + "/model/info")
+      const credential = new Headers(init?.headers).get("authorization")?.split(" ")[1]
+      assert.ok(credential === "first" || credential === "second")
+      return Response.json({ data: [{ model_name: "chat", model_info: {
+        mode: "chat", max_output_tokens: credential === "first" ? 4096 : 8192,
+      } }] })
+    })
+    const gateway = new LiteLLMGateway(config, login, settings)
+    assert.equal((await gateway.modelPolicy("chat", id, revision))?.maxOutputTokens, 4096)
+    assert.equal((await gateway.modelPolicy("chat", id, revision))?.maxOutputTokens, 4096)
+    assert.equal(fetch.mock.callCount(), 1)
+
+    await settings.save({ ...connection, token: "second" })
+    assert.equal((await login.account(id)).revision, revision)
+    assert.equal((await gateway.modelPolicy("chat", id, revision))?.maxOutputTokens, 8192)
+    assert.equal(fetch.mock.callCount(), 2)
   })
 
   it("checks a LiteLLM sign-in for background work without renewing it", async (t) => {
