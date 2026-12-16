@@ -1,13 +1,13 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
-import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises"
+import { mkdtemp, readFile, rm, symlink, truncate, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { it } from "node:test"
 import Fastify from "fastify"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
-import { DEFAULT_HARNESSES, RunnerTurnRequestSchema, type RunnerStreamEvent } from "@moyai/shared"
+import { DEFAULT_HARNESSES, GATEWAY_REQUEST_BYTES, RunnerTurnRequestSchema, type RunnerStreamEvent } from "@moyai/shared"
 import { turnMcpServers } from "./acp-bridge.js"
 import { registerImages } from "./images.js"
 
@@ -19,10 +19,11 @@ it("gives HTTP adapters a turn-local image tool, a file path and no image bytes"
   let name = `image-${randomUUID()}.png`
   let status = 200
   let calls = 0
+  let referenceBase64: string | undefined
   app.post("/api/internal/gateway/v1/images/generations", async (request, reply) => {
     calls++
     assert.equal(request.headers.authorization, "Bearer example-image")
-    assert.deepEqual(request.body, { prompt: "A paper boat", quality: "low" })
+    assert.deepEqual(request.body, { prompt: "A paper boat", quality: "low", ...(referenceBase64 && { referenceBase64 }) })
     if (status !== 200) return reply.code(status).send("upstream detail")
     return reply.type("image/png").header("x-moyai-image", name).send(bytes)
   })
@@ -82,6 +83,37 @@ it("gives HTTP adapters a turn-local image tool, a file path and no image bytes"
   assert.equal(denied.isError, true)
   assert.doesNotMatch(JSON.stringify(denied), /upstream detail|example-image/)
   assert.equal(calls, 4)
+  status = 200
+  name = `image-${randomUUID()}.png`
+  const edit = (reference_image: string) => client.callTool({
+    name: "generate_image", arguments: { prompt: "A paper boat", quality: "low", reference_image },
+  })
+  const schema = (await client.listTools()).tools[0].inputSchema.properties!
+  assert.ok(schema.reference_image)
+  assert.ok(!schema.referenceBase64)
+  const source = join(workspace, "source.png")
+  const buffer = Buffer.from("sample reference bytes")
+  await writeFile(source, buffer)
+  referenceBase64 = buffer.toString("base64")
+  const edited = await edit(source)
+  assert.ok(!edited.isError)
+  assert.equal(calls, 5)
+  assert.deepEqual(await readFile(join(workspace, name)), bytes)
+  assert.ok(!JSON.stringify([edited, events]).includes(referenceBase64))
+  await symlink(source, join(workspace, "linked.png"))
+  await writeFile(join(workspace, ".private.png"), buffer)
+  for (const path of ["missing.png", "../source.png", ".private.png", "linked.png", "https://example.org/image.png"]) {
+    assert.equal((await edit(path)).isError, true)
+  }
+  await truncate(source, GATEWAY_REQUEST_BYTES)
+  assert.equal((await edit(source)).isError, true)
+  assert.equal(calls, 5)
+  referenceBase64 = undefined
+  status = 502
+  const failed = await generate()
+  assert.equal(failed.isError, true)
+  assert.match(JSON.stringify(failed), /resolve the failure without creating a duplicate/)
+  assert.equal(calls, 6)
   const probe = () => runner.inject({ method: "POST", url: "/images/mcp", headers, payload: {} })
   controller.abort()
   assert.equal((await probe()).statusCode, 403)
