@@ -53,7 +53,7 @@ describe("OpenSandbox ready timeout configuration", () => {
 })
 
 describe("OpenSandbox rollout recovery", () => {
-  for (const failure of ["refused", "reset", "unavailable", "invalid"] as const) {
+  for (const failure of ["refused", "reset", "unavailable", "unavailable-without-match", "invalid"] as const) {
     it(`handles ${failure} on create without posting twice`, { timeout: 8000 }, async t => {
       let sandbox: Record<string, unknown> | undefined
       let creates = 0
@@ -76,14 +76,16 @@ describe("OpenSandbox rollout recovery", () => {
             createdAt: new Date().toISOString(), expiresAt: null, status: { state: "Running" },
           }
           if (failure === "reset") return req.socket.destroy()
-          if (failure === "unavailable") return json(503, { code: "UNAVAILABLE" })
+          if (failure === "unavailable" || failure === "unavailable-without-match") {
+            return json(503, { code: "UNAVAILABLE" })
+          }
           return json(202, sandbox)
         }
         if (req.method === "GET" && url.pathname === "/v1/sandboxes") {
           lists++
           assert.equal(new URLSearchParams(url.searchParams.get("metadata")!).get("moyai.create-id"),
             (sandbox?.metadata as Record<string, string>)["moyai.create-id"])
-          return json(200, { items: [sandbox] })
+          return json(200, { items: failure === "unavailable-without-match" ? [] : [sandbox] })
         }
         if (url.pathname.startsWith("/v1/sandboxes/sandbox-created/endpoints/")) {
           if (!endpointFailures++) return json(502, { code: "BAD_GATEWAY" })
@@ -120,18 +122,26 @@ describe("OpenSandbox rollout recovery", () => {
         OPENSANDBOX_DOMAIN: host,
         OPENSANDBOX_PROTOCOL: "http",
         MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "0",
-        MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: "5",
+        MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: failure === "unavailable-without-match" ? "1" : "5",
       }))
       t.after(() => provider.close())
+      const started = performance.now()
       const allocation = provider.allocate("session", DEFAULT_BLUEPRINTS[0])
       if (failure === "invalid") {
         await assert.rejects(allocation, /invalid sandbox/)
+      } else if (failure === "unavailable-without-match") {
+        await assert.rejects(allocation, { name: "AbortError" })
+        const elapsed = performance.now() - started
+        assert.ok(elapsed < 2500, `1s deadline took ${elapsed}ms`)
+        assert.ok(lists > 1, "expected repeated reconciliation lookups before the deadline")
       } else {
         assert.equal((await allocation).sandboxId, "sandbox-created")
         assert.ok(endpointFailures > 1)
       }
       assert.equal(creates, 1)
-      assert.equal(lists, Number(failure === "reset" || failure === "unavailable"))
+      if (failure !== "unavailable-without-match") {
+        assert.equal(lists, Number(failure === "reset" || failure === "unavailable"))
+      }
       assert.equal(refused, Number(failure === "refused"))
     })
   }
