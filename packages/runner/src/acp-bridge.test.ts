@@ -10,7 +10,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import type { ToolCallUpdate } from "@agentclientprotocol/sdk/unstable"
 import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
-import { RunnerStreamEventSchema, TOOL_ACTIVITY_LIMITS, DEFAULT_HARNESSES, RunnerTurnRequestSchema, type RunnerStreamEvent } from "@moyai/shared"
+import { RunnerStreamEventSchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, DEFAULT_HARNESSES, RunnerTurnRequestSchema, type RunnerStreamEvent } from "@moyai/shared"
 import { AcpBridge, normalizePlanEntries, normalizeToolActivity, ToolActivityOutput } from "./acp-bridge.js"
 import { GitHubCredentialLease } from "./github-credentials.js"
 import { createRunnerApp } from "./index.js"
@@ -190,6 +190,18 @@ createInterface({ input: process.stdin }).on("line", async line => {
       if (text.endsWith("error")) send({ id, error: { code: -32603, message: "fixture failed" } })
       else if (text.endsWith("complete")) reply({ stopReason: "end_turn" })
       else update({ sessionUpdate: "plan", entries: [{ content: "Cancel now", status: "in_progress", priority: "medium" }] })
+      return
+    }
+    if (text.startsWith("thought-prefix:")) {
+      const secret = text.slice("thought-prefix:".length)
+      thought("key " + secret + " tail " + secret.slice(0, Math.floor(secret.length / 2)))
+      reply({ stopReason: "end_turn" })
+      return
+    }
+    if (text.startsWith("thought-limit:")) {
+      thought(text.slice("thought-limit:".length))
+      await new Promise(resolve => setTimeout(resolve, 400))
+      reply({ stopReason: "end_turn" })
       return
     }
     if (text === "segmented" || text === "tool only") {
@@ -715,6 +727,29 @@ describe("ACP process reuse", () => {
       if (exit === "complete") assert.equal(events.at(-2)?.type, "thought_delta")
     })
   }
+
+  it("emits an uncompleted secret prefix on the terminal flush while still redacting full secrets", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const secret = randomUUID()
+    const events: RunnerStreamEvent[] = []
+    await withRedactedSecrets([secret], () => bridge.runTurn(
+      { ...request(), prompt: "thought-prefix:" + secret }, root, new AbortController().signal, event => events.push(event),
+    ))
+    assert.deepEqual(events.filter(e => e.type === "thought_delta"), [
+      { type: "thought_delta", text: `key [REDACTED] tail ${secret.slice(0, Math.floor(secret.length / 2))}` },
+    ])
+  })
+
+  it("keeps a thought that fits the stream limit untruncated across the terminal flush", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const text = "x".repeat(THOUGHT_STREAM_LIMITS.maxBytes)
+    const events: RunnerStreamEvent[] = []
+    await bridge.runTurn({ ...request(), prompt: "thought-limit:" + text }, root, new AbortController().signal, event => events.push(event))
+    const thoughtText = events.flatMap(e => e.type === "thought_delta" ? [e.text] : []).join("")
+    assert.equal(thoughtText, text)
+  })
 
   it("cancels a prompt, keeps a responsive process, and never replays a dispatched prompt", async t => {
     const bridge = new AcpBridge({ promptTimeoutMs: 500 })

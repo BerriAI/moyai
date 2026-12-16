@@ -152,12 +152,11 @@ function appendBoundedText(stream: { output: string; truncated: boolean }, chunk
 function formatThought(rawText: string, truncated: boolean, terminal: boolean): string {
   const stable = rawText.replace(/(?:\x1b(?:\[[0-?]*[ -/]*|\][^\x07\x1b]*(?:\x1b)?|[ -/]*)|\x9b[0-?]*[ -/]*|\x9d[^\x07\x1b\x9c]*(?:\x1b)?|[\ud800-\udbff])$/, "")
   const plain = stripActivityControls(stable)
-  const cleaned = redactRunnerTextPrefix(plain)
+  // A terminal flush gets no further chunks, so a trailing secret prefix is plain text, not a secret.
+  const cleaned = terminal ? redactRunnerText(plain) : redactRunnerTextPrefix(plain)
   const limit = THOUGHT_STREAM_LIMITS.maxBytes
-  if (truncated) return truncateActivity(cleaned + TRUNCATED, limit)
-  if (Buffer.byteLength(cleaned) <= limit - Buffer.byteLength(TRUNCATED)) return cleaned
-  if (terminal && Buffer.byteLength(cleaned) <= limit) return cleaned
-  return truncateActivity(cleaned + TRUNCATED, limit)
+  if (truncated || Buffer.byteLength(cleaned) > limit) return truncateActivity(cleaned + TRUNCATED, limit)
+  return cleaned
 }
 
 export function normalizePlanEntries(entries: unknown): PlanEntry[] {
