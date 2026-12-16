@@ -9,6 +9,7 @@ import {
   SESSION_SECONDS, SignInRequired,
   type DelegatedGatewayLogin, type LoginRef,
 } from "../gateway/login.js"
+import { timeMcpGrant } from "../gateway/mcp-timing.js"
 import { gatewayRoot, signInEndpoint, stripTrailingSlashes } from "../gateway/url.js"
 
 const FLOW_SECONDS = 600
@@ -587,7 +588,11 @@ export class OidcLogin implements DelegatedGatewayLogin {
     return this.seal("session", { userId: user.id, revision } satisfies LoginRef)
   }
 
-  private async grant(userId: string, revision?: string, scope?: "sender"): Promise<OidcGrant> {
+  private grant(userId: string, revision?: string, scope?: "sender"): Promise<OidcGrant> {
+    return timeMcpGrant(() => this.lookupGrant(userId, revision, scope))
+  }
+
+  private async lookupGrant(userId: string, revision?: string, scope?: "sender"): Promise<OidcGrant> {
     const purpose = `oidc-grant:${userId}`
     const current = this.open<OidcGrant>(purpose, await this.store.getGatewayGrant(userId))
     if (!current?.user.subject || current.expires <= Date.now() ||
