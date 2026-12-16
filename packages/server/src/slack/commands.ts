@@ -1,4 +1,4 @@
-import { DEFAULT_HARNESSES } from "@moyai/shared"
+import { DEFAULT_HARNESSES, SLACK_COMMAND_KEYWORDS } from "@moyai/shared"
 import type { Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
@@ -21,7 +21,7 @@ export const slackCommandHelp = [
   "• `@Moyai /help` — show this list",
 ].join("\n")
 
-const commandKeywords = new Set(["model", "agent", "harness", "help", "commands", "allow", "revoke"])
+const commandKeywords = new Set<string>(SLACK_COMMAND_KEYWORDS)
 const modelIdMax = 512
 
 /**
