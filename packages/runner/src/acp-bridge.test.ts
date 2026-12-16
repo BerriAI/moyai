@@ -42,6 +42,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
   fs.appendFileSync(process.env.ACP_TEST_LOG, JSON.stringify({
     pid: process.pid, command: basename(process.argv[1]), method, nativeId: params?.sessionId, processCwd: process.cwd(), setupCwd: params?.cwd,
     model: params?.value ?? params?.modelId, customBase: process.env.CUSTOM_BASE_URL, openAiBase: process.env.OPENAI_BASE_URL,
+    managedDir: process.env.HERMES_MANAGED_DIR,
     systemPrompt: params?.systemPrompt, mcpNames: params?.mcpServers?.map(server => server.name), mcpToolTimeout: process.env.MCP_TOOL_TIMEOUT,
     mcpStartupWait: process.env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS, turnContext: params?._meta?.moyai, nodeEnv: process.env.NODE_ENV,
     envSession: process.env.MOYAI_SESSION_ID, envRun: process.env.MOYAI_RUN_ID, envTrace: process.env.TRACEPARENT,
@@ -94,9 +95,18 @@ createInterface({ input: process.stdin }).on("line", async line => {
       return
     }
     mcp = params.mcpServers.find(server => server.name === "litellm")?.url
-    const configOptions = process.env.MOCK_CONFIG_OPTIONS === "1"
+    const report = basename(process.argv[1]) === "hermes" && process.env.ACP_TEST_HERMES_MODEL
+    let configOptions = process.env.MOCK_CONFIG_OPTIONS === "1"
       ? [{ id: "model", category: "model", type: "select", currentValue: "default", options: [{ value: "default", name: "Default" }] }]
       : undefined
+    if (report) {
+      const file = join(process.env.HERMES_MANAGED_DIR || process.cwd(), "config.yaml")
+      const seed = fs.existsSync(file) && JSON.parse(fs.readFileSync(file, "utf8")).model
+      const provider = report === "route mismatch" ? "custom:stale" : seed?.provider || "custom"
+      const model = report === "model mismatch" ? "anthropic/claude-sonnet-4-6" : "anthropic/claude-fable-5"
+      const currentValue = provider + ":" + model
+      configOptions = [{ id: "model", category: "model", type: "select", currentValue, options: [{ value: currentValue, name: currentValue }] }]
+    }
     reply({ sessionId: "native-" + process.pid, ...(configOptions ? { configOptions } : {}) })
   } else if (method === "_moyai/attach_prepared_mcp") {
     const mode = fs.readFileSync(join(process.cwd(), "attach-mcp"), "utf8")
@@ -397,7 +407,7 @@ describe("ACP process reuse", () => {
       if (error.code !== "ENOENT") throw error
       return ""
     })).trim().split("\n").filter(Boolean)
-      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; customBase?: string; openAiBase?: string; systemPrompt?: { mode: string; content: Array<{ type: string; text: string }> }; mcpNames?: string[]; mcpToolTimeout?: string; mcpStartupWait?: string; nodeEnv?: string; turnContext?: Record<string, string>; envSession?: string; envRun?: string; envTrace?: string })
+      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; customBase?: string; openAiBase?: string; managedDir?: string; systemPrompt?: { mode: string; content: Array<{ type: string; text: string }> }; mcpNames?: string[]; mcpToolTimeout?: string; mcpStartupWait?: string; nodeEnv?: string; turnContext?: Record<string, string>; envSession?: string; envRun?: string; envTrace?: string })
   }
 
   function request() {
@@ -565,6 +575,62 @@ describe("ACP process reuse", () => {
     }
   })
 
+  for (const mode of ["match", "model mismatch", "route mismatch", "unowned route", "new MCP session"] as const) {
+    it(`skips the Hermes model switch only for an adopted session on the exact seeded route (${mode})`, async t => {
+      const bridge = new AcpBridge()
+      t.after(() => bridge.close())
+      const hermes = DEFAULT_HARNESSES.find(harness => harness.id === "hermes")!
+      const executable = join(root, hermes.command)
+      await writeFile(executable, adapter, { mode: 0o700 })
+      t.after(() => rm(executable))
+      const modelId = "anthropic/claude-fable-5"
+      const operatorDir = mode === "unowned route" ? await mkdtemp(join(root, "operator-")) : undefined
+      const env = { ACP_TEST_LOG: log, ACP_TEST_HERMES_MODEL: mode, HERMES_MANAGED_DIR: operatorDir }
+      const previousEnv = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]))
+      const setEnv = (values: NodeJS.ProcessEnv) => {
+        for (const [key, value] of Object.entries(values)) {
+          if (value === undefined) delete process.env[key]
+          else process.env[key] = value
+        }
+      }
+      setEnv(env)
+      t.after(() => setEnv(previousEnv))
+      const before = (await messages()).length
+      assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(3000)), true)
+      const idle = (await messages()).slice(before)
+      const prepared = idle.find(line => line.command === hermes.command && line.method === "session/new")!
+      assert.ok(prepared)
+      if (operatorDir) {
+        assert.equal(prepared.managedDir, operatorDir)
+      } else {
+        assert.ok(prepared.managedDir)
+        const seed = JSON.parse(await readFile(join(prepared.managedDir, "config.yaml"), "utf8"))
+        const provider = seed.model.provider
+        assert.match(provider, /^custom:moyai-[0-9a-f-]+$/)
+        const route = { base_url: prepared.openAiBase, api_mode: "chat_completions" }
+        assert.deepEqual(seed, {
+          providers: { [provider.slice("custom:".length)]: route },
+          model: { provider, default: modelId, ...route },
+        })
+      }
+      await turn(bridge, {
+        ...request(), harness: hermes, modelId,
+        gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1",
+        ...(mode === "new MCP session" && { gatewayMcpToken: "<MCP_TOKEN>" }),
+      })
+      const active = (await messages()).slice(before + idle.length)
+      assert.ok(active.every(line => line.pid === prepared.pid))
+      assert.deepEqual(active.map(line => line.method), [
+        "moyai/health",
+        ...(mode === "new MCP session" ? ["session/new"] : []),
+        ...(mode === "match" ? [] : ["session/set_model"]),
+        "session/prompt",
+      ])
+      if (mode !== "match") assert.equal(active.find(line => line.method === "session/set_model")?.model, `custom:${modelId}`)
+      await bridge.close()
+      if (!operatorDir) await assert.rejects(readFile(join(prepared.managedDir!, "config.yaml")), { code: "ENOENT" })
+    })
+  }
 
   for (const mode of ["attach", "refuse", "partial"] as const) it(`configures authorized Slack tools on prepared Claude (${mode})`, async t => {
     const bridge = new AcpBridge()
