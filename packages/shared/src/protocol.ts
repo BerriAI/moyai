@@ -109,6 +109,7 @@ export const RunnerTurnRequestSchema = z.object({
   // A workspace request names its reply transport. This never grants access.
   replyServer: z.string().min(1).optional(),
   delegation: McpEndpointSchema.optional(),
+  sessionLookup: McpEndpointSchema.optional(),
   hindsight: McpEndpointSchema.optional(),
   attribution: AttributionHeadersSchema,
   restoreUrl: z.string().nullable().default(null),
@@ -151,6 +152,7 @@ export const RunnerCheckpointRequestSchema = z.object({
   writerEpoch: z.number().int().min(1),
   uploadUrl: z.string(),
   nativeStatePaths: z.array(z.string()).default([]),
+  archiveBudgetMs: z.number().int().nonnegative().optional(),
 })
 export type RunnerCheckpointRequest = z.infer<typeof RunnerCheckpointRequestSchema>
 

@@ -115,6 +115,7 @@ export class ToolActivityOutput {
   private buffer?: Buffer
   private length = 0
   private truncated = false
+  private streamedDelta = false
 
   append(data: string) {
     if (this.truncated || !data) return
@@ -125,10 +126,20 @@ export class ToolActivityOutput {
     this.truncated = data.length > written || Buffer.byteLength(data) > written
   }
 
+  appendDelta(data: string) {
+    this.streamedDelta = true
+    this.append(data)
+  }
+
   appendSnapshot(data: string, final: boolean) {
     const previous = this.buffer?.toString("utf8", 0, this.length) ?? ""
     const completedLines = previous.slice(0, previous.lastIndexOf("\n") + 1)
-    if (final || (previous && data.startsWith(previous)) || (completedLines && data.startsWith(completedLines))) {
+    // A producer that distinguishes the keys (it streamed terminal_output_delta
+    // before) sends terminal_output only as a whole-output replacement, which
+    // may not extend the streamed bytes: claude-agent-acp re-sends a foreground
+    // command's result as a snapshot of the trimmed structured stdout. Only a
+    // producer that uses terminal_output alone may mean it as a chunk.
+    if (final || this.streamedDelta || (previous && data.startsWith(previous)) || (completedLines && data.startsWith(completedLines))) {
       this.length = 0
       this.truncated = false
     }
@@ -215,6 +226,25 @@ export function normalizePlanEntries(entries: unknown): PlanEntry[] {
 function terminalText(update: ToolCall | ToolCallUpdate, key: "terminal_output" | "terminal_output_delta") {
   const value = update._meta?.[key]
   if (textField(value, "terminal_id") === update.toolCallId) return textField(value, "data")
+}
+
+function claudePermissionDenial(update: ToolCall | ToolCallUpdate) {
+  if (update.status !== "failed") return
+  const meta = update._meta?.claudeCode
+  const response = field(meta, "toolResponse")
+  const kind = textField(meta, "nonExecutionKind")
+  if (!textField(response, "decisionReasonType") && !textField(response, "decisionReason")
+      && kind !== "permission-rule" && kind !== "user-rejected" && !kind?.startsWith("automode-")) return
+  const blocks = Array.isArray(update.content) ? update.content : []
+  for (const block of blocks.slice(0, MAX_TOOL_CONTENT_BLOCKS)) {
+    if (block?.type !== "content" || block.content?.type !== "text") continue
+    const text = block.content.text
+    if (typeof text === "string" && text.trim()) {
+      return activityText(text, TOOL_ACTIVITY_LIMITS.output)
+    }
+  }
+  const reason = textField(response, "decisionReason") ?? textField(response, "message") ?? textField(meta, "userFeedback")
+  if (reason) return activityText(reason, TOOL_ACTIVITY_LIMITS.output)
 }
 
 const provisionalEdits = new WeakSet<ToolActivityDetails>()
@@ -327,7 +357,7 @@ export function normalizeToolActivity(
     if (execute) {
       if (command?.trim()) details.command = activityText(command, limits.command)
       if (exitCode !== undefined) details.exitCode = exitCode
-      if (delta) terminal?.append(delta)
+      if (delta) terminal?.appendDelta(delta)
       else if (snapshot) terminal?.appendSnapshot(snapshot, final)
       const bufferedInline = contentChunks.join("") || result
       if (inlineOutput && bufferedInline) inlineOutput.appendSnapshot(bufferedInline, final)
@@ -440,6 +470,10 @@ function spawnEnvironment(
   const env = { ...inherited, ...overrides }
   return {
     ...env,
+    // OpenSandbox still constrains egress; the adapter keeps its approval,
+    // reviewer and filesystem policies when applying this workspace-write default.
+    ...(harness.command === "codex-acp" && !overrides.CODEX_CONFIG && !process.env.CODEX_CONFIG
+      ? { CODEX_CONFIG: JSON.stringify({ sandbox_workspace_write: { network_access: true } }) } : {}),
     OPENAI_BASE_URL: gateway, ANTHROPIC_BASE_URL: anthropicBase,
     OPENAI_API_KEY: gatewayKey, CODEX_API_KEY: gatewayKey, ANTHROPIC_API_KEY: anthropicKey,
     OPENAI_MODEL: model, ANTHROPIC_MODEL: model, MOYAI_MODEL_ID: model,
@@ -485,7 +519,7 @@ function configureCodexProvider(
 }
 
 export function turnMcpServers(
-  req: Pick<AcpTurn, "gatewayMcpToken" | "gatewayBaseUrl" | "delegation" | "hindsight" | "computer" | "skillServer" | "additionalServers">,
+  req: Pick<AcpTurn, "gatewayMcpToken" | "gatewayBaseUrl" | "delegation" | "sessionLookup" | "hindsight" | "computer" | "skillServer" | "additionalServers">,
   capabilities?: AgentCapabilities,
   traceHeaders: Record<string, string> = injectRunnerTraceHeaders(),
 ): McpServer[] {
@@ -512,6 +546,16 @@ export function turnMcpServers(
     mcpServers.push({
       name: "moyai", type: "http", url: parsed.href,
       headers: [{ name: "Authorization", value: `Bearer ${req.delegation.token}` }, ...extraTraceHeaders],
+    })
+  }
+  if (req.sessionLookup) {
+    const parsed = assertHttpUrl(req.sessionLookup.url, { allowlist: false })
+    if (!/^\/api\/internal\/session-lookup\/[^/]+$/.test(parsed.pathname) || parsed.search || parsed.hash) {
+      throw new Error("Invalid session lookup MCP path")
+    }
+    mcpServers.push({
+      name: "sessions", type: "http", url: parsed.href,
+      headers: [{ name: "Authorization", value: `Bearer ${req.sessionLookup.token}` }, ...extraTraceHeaders],
     })
   }
   if (req.hindsight) {
@@ -1643,7 +1687,10 @@ export class AcpBridge {
                 tool.span.setStatus({ code: isError ? SpanStatusCode.ERROR : SpanStatusCode.OK })
                 tool.span.end()
               }
-              emit({ type: "tool_result", callId, output: "", details: tool?.details, isError })
+              const denial = req.harness.id === "claude-code" && tool && !tool.computer && !tool.details?.output
+                ? claudePermissionDenial(update) : undefined
+              const details = denial ? { ...tool?.details, output: denial } : tool?.details
+              emit({ type: "tool_result", callId, output: "", details, isError })
             }),
             permission: AsyncLocalStorage.bind(async (params: RequestPermissionRequest): Promise<RequestPermissionResponse> => {
               const once = params.options.find(option => option.kind === "allow_once")

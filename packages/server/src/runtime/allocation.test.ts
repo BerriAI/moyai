@@ -20,6 +20,7 @@ const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 for (const [scenario, expected] of [
   ["confirmed on disconnect", /sandbox ran out of memory \(1Gi limit\)/i],
   ["confirmed after reattachment retries", /sandbox ran out of memory \(configured limit: 4Gi\)/i],
+  ["confirmed when reattachment finds a failed sandbox", /sandbox ran out of memory \(configured limit: 4Gi\)/i],
   ["unconfirmed exit 137", /runner result unavailable/i],
 ] as const) it(`reports a submitted turn's runner loss: ${scenario}`, { skip: !databaseUrl }, async t => {
   const store = new PostgresStore(databaseUrl!)
@@ -40,8 +41,10 @@ for (const [scenario, expected] of [
   })
   const sandboxId = "oom-sandbox"
   const endpoint = "http://runner.test"
-  t.mock.method(provider, "allocate", async () => ({ sandboxId, endpoint, fromWarmPool: false, profile: "portable" }))
-  t.mock.method(provider, "connect", async () => ({ endpoint }))
+  const staleOnReattach = scenario === "confirmed when reattachment finds a failed sandbox"
+  const allocate = t.mock.method(provider, "allocate", async () => ({ sandboxId, endpoint, fromWarmPool: false, profile: "portable" }))
+  if (!staleOnReattach) t.mock.method(provider, "connect", async () => ({ endpoint }))
+  const kill = t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
   t.mock.method(provider, "renew", async () => {})
   t.mock.method(provider, "checkActivity", async () => ({
     activeTurns: 0, backgroundProcesses: 0, canRelease: true, writerEpoch: 0, sessionId: null,
@@ -49,7 +52,7 @@ for (const [scenario, expected] of [
   }))
   const status = t.mock.method(SandboxManager.prototype, "getSandboxInfo", async (id: string) => {
     assert.equal(id, sandboxId)
-    if (scenario === "confirmed after reattachment retries" && status.mock.callCount() === 0) {
+    if ((staleOnReattach || scenario === "confirmed after reattachment retries") && status.mock.callCount() === 0) {
       return { id, status: { state: "Running" } }
     }
     return { id, metadata: scenario === "confirmed on disconnect" ? { "moyai.memory-limit": "1Gi" } : {},
@@ -74,7 +77,8 @@ for (const [scenario, expected] of [
       workerId = error.workerId
       return true
     })
-    await sessions.failDisconnectedTurn(command, workerId!)
+    if (staleOnReattach) await sessions.recoverTurn(command, new AbortController().signal)
+    else await sessions.failDisconnectedTurn(command, workerId!)
   }
   const failed = await store.getRun(run.id)
   assert.equal(failed?.status, "failed")
@@ -83,8 +87,15 @@ for (const [scenario, expected] of [
     scenario === "unconfirmed exit 137" ? 1 : 0)
   const errors = (await store.listEvents(session.id)).filter(event => event.runId === run.id && event.kind === "error")
   assert.deepEqual(errors.map(event => event.payload.message), [failed?.error])
-  assert.equal(status.mock.callCount(), scenario === "confirmed on disconnect" ? 1 : 2)
+  assert.equal(status.mock.callCount(), staleOnReattach ? 3 : scenario === "confirmed on disconnect" ? 1 : 2)
   assert.equal(requests.filter(url => url === endpoint + "/turns").length, 1)
+  if (staleOnReattach) {
+    const current = await store.getSession(session.id)
+    assert.equal(current?.sandboxId, null)
+    assert.equal(current?.sandboxEndpoint, null)
+    assert.equal(allocate.mock.callCount(), 1)
+    assert.deepEqual(kill.mock.calls.map(call => call.arguments), [[sandboxId]])
+  }
 })
 
 function deferred<T>() {
@@ -552,9 +563,10 @@ for (const failure of ["create timeout", "endpoint failure"] as const) {
   })
 }
 
-for (const failure of ["github", "github-rejection", "turn-rejection", "turn-disconnect", "pre-prompt-error", "cancel", "delete-rejection", "fresh-prompt-disconnect"] as const) {
+for (const failure of ["github", "github-rejection", "turn-rejection", "turn-disconnect", "pre-prompt-error", "cancel", "delete-rejection", "fresh-prompt-disconnect", "setup-oom"] as const) {
 it(failure === "fresh-prompt-disconnect"
   ? "reattaches a fresh ACP fallback after prompt dispatch without deleting the turn"
+  : failure === "setup-oom" ? "reports OOM when the submitted turn disconnects during prepared MCP setup"
   : `tears down prepared MCP on ${failure} after attaching before GitHub resolves`, { skip: !databaseUrl }, async t => {
   const store = new PostgresStore(databaseUrl!)
   t.after(() => store.close())
@@ -562,11 +574,16 @@ it(failure === "fresh-prompt-disconnect"
   const config = loadConfig({ DATABASE_URL: databaseUrl, MOYAI_TEMPORAL_ENABLED: "true" })
   const endpoint = "http://runner.early-attach-test"
   let released = false
+  let diagnosedSandbox: string | undefined
   const sandboxes: SandboxProvider = {
     allocate: async () => ({
       sandboxId: "early-attach-sandbox", endpoint, fromWarmPool: false, profile: "portable",
     }),
     release: async () => { released = true },
+    diagnoseFailure: async sandboxId => {
+      diagnosedSandbox = sandboxId
+      return failure === "setup-oom" ? { kind: "oom", memoryLimit: "1Gi" } : undefined
+    },
     checkActivity: async () => ({
       activeTurns: 0, backgroundProcesses: 0, canRelease: true,
       writerEpoch: 0, sessionId: null, turnAdmissionScope: "test-attach-scope",
@@ -621,12 +638,13 @@ it(failure === "fresh-prompt-disconnect"
           deleteStarted.resolve()
           await allowDelete.promise
           if (failure === "delete-rejection") return new Response(null, { status: 503 })
+          if (failure === "setup-oom") throw new TypeError("Disconnected")
           return Response.json({ disposed: true })
         }
       }
       if (u.pathname === "/turns") {
         turnSubmitted = true
-        if (failure === "turn-disconnect") throw new TypeError("Disconnected")
+        if (failure === "turn-disconnect" || failure === "setup-oom") throw new TypeError("Disconnected")
         if (failure === "pre-prompt-error") return new Response(JSON.stringify({ type: "error", message: "ACP setup failed" }) + "\n")
         if (failure === "fresh-prompt-disconnect") return new Response(JSON.stringify({ type: "prepared_mcp_prompt" }) + "\n")
         return new Response(null, { status: 403 })
@@ -653,6 +671,19 @@ it(failure === "fresh-prompt-disconnect"
   assert.ok(earlyAttachCalled, "POST /acp/prepared-mcp-attach must fire before GitHub unblocks")
   if (failure === "cancel") cancelled.abort(new Error("cancelled"))
   else githubGate.resolve()
+  if (failure === "setup-oom") {
+    allowDelete.resolve()
+    await executing
+    const completed = await store.getRun(run.id)
+    assert.equal(completed?.status, "failed")
+    assert.match(completed?.error ?? "", /sandbox ran out of memory \(1Gi limit\)/i)
+    assert.equal(diagnosedSandbox, "early-attach-sandbox")
+    assert.ok(turnSubmitted)
+    assert.equal(earlyAttachCancelCalled, false)
+    assert.equal((await store.getSession(session.id))?.sandboxId, null)
+    assert.ok(released)
+    return
+  }
   if (failure === "fresh-prompt-disconnect") {
     await assert.rejects(executing, RunnerDisconnected)
     assert.ok(turnSubmitted)
