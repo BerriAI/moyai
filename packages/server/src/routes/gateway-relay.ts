@@ -16,8 +16,8 @@ interface RunAccess extends LoginRef {
   expires: number
 }
 
-const skillsPath = "/v1/skills"
 const imagesPath = "/v1/images/generations"
+const skillsPath = "/v1/skills"
 const skillRequest = z.discriminatedUnion("action", [
   z.object({ action: z.literal("search"), query: z.string(), offset: z.number().int().nonnegative() }),
   z.object({ action: z.literal("load"), skill: z.union([SkillName, SkillRefSchema]) }),

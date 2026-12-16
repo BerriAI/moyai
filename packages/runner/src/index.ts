@@ -367,8 +367,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           message: redactRunnerText(err instanceof Error ? err.message : String(err), secrets),
         }
       })
+      .finally(() => images.end())
       .finally(async () => {
-        images.end()
         await skills.end().catch(() => {
           stream.emit({ type: "status", message: "Could not remove temporary skill files." }, secrets)
         })
