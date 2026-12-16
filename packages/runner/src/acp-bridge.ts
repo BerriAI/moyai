@@ -1509,6 +1509,7 @@ export class AcpBridge {
                   signal.throwIfAborted()
                   promptSent = streamingPrompt = true
                   const prompt = [
+                    req.workspaceInstructions,
                     req.skillServer && entry.capabilities?.mcpCapabilities?.http ? req.skillServer.instructions : null,
                     cwd !== workspaceRoot ? [
                       `Moyai workspace root: ${workspaceRoot} (separate from the repository working directory).`,
@@ -1653,9 +1654,11 @@ export class AcpBridge {
     })
 
     const handoffContext = req.workspaceFiles?.[".moyai/handoff-context.md"]
-    const systemPrompt = handoffContext
-      ? `You are running inside a Moyai sandbox using the ${req.harness.name} harness.\n\nPrior session handoff context:\n${handoffContext}`
-      : `You are running inside a Moyai sandbox using the ${req.harness.name} harness.`
+    const systemPrompt = [
+      `You are running inside a Moyai sandbox using the ${req.harness.name} harness.`,
+      req.workspaceInstructions,
+      handoffContext ? `Prior session handoff context:\n${handoffContext}` : null,
+    ].filter(Boolean).join("\n\n")
 
     const res = await fetch(url, {
       method: "POST",

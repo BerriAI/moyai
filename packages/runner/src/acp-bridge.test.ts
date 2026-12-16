@@ -326,6 +326,47 @@ describe("ACP process reuse", () => {
     assert.fail(`ACP process ${pid} did not exit`)
   }
 
+  it("includes workspace instructions alongside the existing prompt on fresh and resumed ACP turns", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    for (const harness of [claude, codex]) {
+      const req = {
+        ...request(), harness, workspaceInstructions: "Discover and follow repository conventions.",
+        prompt: "Repository context.\n\nBot prompt.\n\nConnector instructions.\n\nUser request.",
+        env: { ACP_TEST_LOG: join(root, "workspace-instructions.log") },
+      }
+      const nativeSessionId = await turn(bridge, req, root, `${req.workspaceInstructions}\n\n${req.prompt}`)
+      assert.ok(nativeSessionId)
+      const resumed = { ...req, nativeSessionId, runId: "follow-up", prompt: "Follow-up request." }
+      await turn(bridge, resumed, root, `${resumed.workspaceInstructions}\n\n${resumed.prompt}`)
+    }
+  })
+
+  it("sends workspace instructions in the system message when falling back to the gateway", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const workspaceInstructions = "Discover and follow repository conventions."
+    const req = {
+      ...request(), workspaceInstructions,
+      harness: { ...claude, command: "moyai-test-missing-adapter" },
+      workspaceFiles: { ".moyai/handoff-context.md": "Previous work." },
+    }
+    const gateway = t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+      assert.deepEqual(JSON.parse(init.body as string).messages, [
+        {
+          role: "system",
+          content: `You are running inside a Moyai sandbox using the ${req.harness.name} harness.\n\n${workspaceInstructions}\n\nPrior session handoff context:\nPrevious work.`,
+        },
+        { role: "user", content: req.prompt },
+      ])
+      return new Response('data: {"choices":[{"delta":{"content":"Result"}}]}\n\ndata: [DONE]\n\n')
+    })
+    const events: RunnerStreamEvent[] = []
+    await bridge.runTurn(req, root, new AbortController().signal, event => events.push(event))
+    assert.equal(gateway.mock.callCount(), 1)
+    assert.equal(events.find(event => event.type === "complete")?.text, "Result")
+  })
+
   it("rejects adapter arguments outside the runner allowlist", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
