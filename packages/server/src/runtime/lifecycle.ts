@@ -18,6 +18,7 @@ import {
   type Session,
   type OpenSessionPullRequest,
   SESSION_GIT_PATCH_LIMITS,
+  canUseSessionGit,
   SESSION_GIT_TIMEOUTS,
   SessionGitFilePatch,
   SessionGitStatus,
@@ -1179,7 +1180,7 @@ export class SessionOrchestrator {
   }
 
   async gitStatus(session: Session, path?: string): Promise<SessionGitStatus> {
-    if (!session.sandboxId || !session.sandboxEndpoint || !["idle", "failed"].includes(session.status)) {
+    if (!session.sandboxId || !session.sandboxEndpoint || !canUseSessionGit(session.status)) {
       throw new GitHubAccessError("The session workspace is not ready. Try again shortly.", 409)
     }
     const query = new URLSearchParams({ sessionId: session.id, writerEpoch: String(session.writerEpoch) })
@@ -1189,10 +1190,10 @@ export class SessionOrchestrator {
     if (!parsed.success) throw new GitHubAccessError("The session workspace returned invalid Git status.")
     if (path !== undefined) return parsed.data
     const repositories = await Promise.all(parsed.data.repositories.map(async repo => {
-      const openPullRequest = repo.branch && repo.lastCommit
-        ? await this.github.sessionPullRequest(session.userId, repo.repository, repo.branch).catch(() => undefined)
+      const status = repo.branch && repo.lastCommit
+        ? await this.github.sessionPullRequestStatus(session.userId, repo.repository, repo.branch).catch(() => undefined)
         : undefined
-      return { ...repo, openPullRequest }
+      return { ...repo, defaultBranch: status?.defaultBranch, openPullRequest: status?.openPullRequest }
     }))
     return { ...parsed.data, repositories }
   }
@@ -1220,7 +1221,7 @@ export class SessionOrchestrator {
     const opened = await this.github.openSessionPullRequest(session.userId, input, async token => {
       const current = await this.store.getSession(session.id)
       if (!current || current.sandboxId !== session.sandboxId || current.writerEpoch !== session.writerEpoch ||
-          !["idle", "failed"].includes(current.status)) {
+          !canUseSessionGit(current.status)) {
         throw new SessionBusy()
       }
       await this.gitRequest(session, "/git/push", {
