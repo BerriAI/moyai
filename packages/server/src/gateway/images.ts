@@ -61,6 +61,8 @@ async function imageModel(request: Request, chat: string, requested: string | un
   const known = new Set(deployments.map(d => d.model_name))
   const selected = models.find(({ id, mode }) => {
     if (!id || id === "default" || id.includes("*") || (requested && id !== requested)) return false
+    // LiteLLM includes per-size price keys alongside callable models.
+    if (/(?:^|\/)\d+-x-\d+\//.test(id)) return false
     // A model list alone proves generation support, never edits. Respect
     // explicit blocks and endpoint restrictions when metadata exists.
     if (!known.has(id)) return !edit && mode === "image_generation"

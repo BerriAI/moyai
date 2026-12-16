@@ -393,6 +393,7 @@ describe("delegated LiteLLM sign-in", () => {
       if (listOnly && url === issuer + "/v1/model/info") return new Response(null, { status: 404 })
       if (url === issuer + "/model/info" || url === issuer + "/v1/model/info") return Response.json({ data: [
         { model_name: "chat", model_info: { supported_endpoints: hosted ? ["/v1/responses"] : [] } },
+        { model_name: "high/1024-x-1536/art", model_info: { mode: "image_generation" } },
         { model_name: "art", model_info: { mode: "image_generation", supported_endpoints: ["/v1/images/generations"] } },
         { model_name: "edit", model_info: { key: editKey, mode: "image_generation", supported_endpoints: ["/v1/images/edits"] } },
         { model_name: "blocked", model_info: { mode: "image_generation", blocked: true } },
@@ -401,7 +402,11 @@ describe("delegated LiteLLM sign-in", () => {
       if (url === issuer + "/v1/models") {
         infoDeadline?.abort()
         init.signal?.throwIfAborted()
-        return Response.json({ data: [{ id: "chat" }, { id: "blocked" }, ...(direct ? [{ id: "art", mode: "image_generation" }, { id: "edit" }] : [])] })
+        return Response.json({ data: [
+          { id: "chat" }, { id: "blocked" },
+          { id: "high/1024-x-1536/art", mode: "image_generation" },
+          ...(direct ? [{ id: "art", mode: "image_generation" }, { id: "edit" }] : []),
+        ] })
       }
       const body = init.body instanceof FormData ? init.body : JSON.parse(String(init.body))
       calls.push({ path: url.slice(issuer.length), body, headers: new Headers(init.headers) })
@@ -546,6 +551,7 @@ describe("delegated LiteLLM sign-in", () => {
     listOnly = true
     assert.equal((await relay()).statusCode, 200)
     assert.equal(calls.at(-1)?.path, "/v1/images/generations")
+    assert.equal((calls.at(-1)?.body as { model: string }).model, "art")
     assert.equal((await relay(reference)).statusCode, 403, "mode alone cannot authorize edits")
     assert.equal((await relay({ image_model: "hidden" })).statusCode, 403)
     direct = false
