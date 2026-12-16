@@ -47,6 +47,9 @@ export const RunnerTurnRequestSchema = z.object({
   writerEpoch: z.number().int().min(1),
   prompt: z.string().min(1),
   history: z.array(ConversationMessageSchema).default([]),
+  // "handoff": the prompt already embeds the prior conversation, so a new native session
+  // must not also be given the history.
+  priorContext: z.literal("handoff").optional(),
   harness: HarnessEntrySchema,
   modelId: z.string(),
   nativeSessionId: z.string().nullable().default(null),
