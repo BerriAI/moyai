@@ -323,6 +323,66 @@ export class GitHubAccess {
     if (pr) return { ...prUrl(pr.number), baseBranch: pr.base.ref, commit: pr.head.sha }
   }
 
+  /** The connected GitHub App's slug, whether configured by environment or in Admin Settings. */
+  async appSlug(): Promise<string | null> {
+    const configured = this.config.githubAppSlug?.trim()
+    if (configured) return configured
+    const app = this.connections.app(await this.connections.settings())
+    return app?.slug ?? null
+  }
+
+  async sessionPullRequestDetails(userId: string, repository: string, prNumber: number) {
+    const { repoPath, token } = await this.sessionPullRequestAccess(userId, repository, false)
+    const response = await this.request(`${repoPath}/pulls/${prNumber}`, token)
+    if (!response.ok) throw pullRequestError(response.status)
+    const parsed = z.object({
+      number: z.number().int().positive(),
+      state: z.enum(["open", "closed"]),
+      mergeable: z.boolean().nullable(),
+      mergeable_state: z.string().default("unknown"),
+      head: z.object({ sha: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/) }),
+    }).safeParse(await this.readJson(response))
+    if (!parsed.success || parsed.data.number !== prNumber) {
+      throw new GitHubAccessError("GitHub returned invalid pull request details.")
+    }
+    return {
+      state: parsed.data.state,
+      mergeable: parsed.data.mergeable,
+      mergeableState: parsed.data.mergeable_state,
+      headSha: parsed.data.head.sha,
+    }
+  }
+
+  async commentOnSessionPullRequest(userId: string, repository: string, prNumber: number, body: string): Promise<void> {
+    const { repoPath, token } = await this.sessionPullRequestAccess(userId, repository, true)
+    const response = await this.request(`${repoPath}/issues/${prNumber}/comments`, token, "POST",
+      JSON.stringify({ body }))
+    if (!response.ok) throw Object.assign(pullRequestError(response.status), {
+      commentRejected: [400, 401, 403, 404, 422, 429].includes(response.status),
+    })
+  }
+
+  async latestSessionPullRequestTrigger(userId: string, repository: string, prNumber: number, body: string): Promise<number> {
+    const { repoPath, token, link } = await this.sessionPullRequestAccess(userId, repository, false)
+    const appSlug = link ? null : await this.appSlug()
+    const actor = link?.login ?? (appSlug && `${appSlug}[bot]`)
+    if (!actor) throw new GitHubAccessError("GitHub review trigger actor is unavailable.")
+    const schema = z.array(z.object({ id: z.number().int().positive(), body: z.string().nullable(), user: z.object({ login: z.string() }).nullable() }))
+    let latest = 0
+    for (let page = 1; ; page++) {
+      const response = await this.request(`${repoPath}/issues/${prNumber}/comments?per_page=100&page=${page}`, token)
+      if (!response.ok) throw pullRequestError(response.status)
+      const parsed = schema.safeParse(await this.readJson(response))
+      if (!parsed.success) throw new GitHubAccessError("GitHub returned an invalid pull request comment list.")
+      for (const comment of parsed.data) {
+        if (comment.body === body && comment.user?.login.toLowerCase() === actor.toLowerCase()) {
+          latest = Math.max(latest, comment.id)
+        }
+      }
+      if (parsed.data.length < 100) return latest
+    }
+  }
+
   async openSessionPullRequest(userId: string, input: OpenSessionPullRequest, push: (token: string) => Promise<void>) {
     const { link, repoPath, token, prUrl } = await this.sessionPullRequestAccess(userId, input.repository, true)
     const response = await this.request(repoPath, token)
