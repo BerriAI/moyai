@@ -20,9 +20,9 @@ import {
 } from "./components/Panels"
 import { ApiError, api, subscribeSessionEvents, subscribeSessions, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
 import {
-  applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice,
-  openCreatedSession, openSessionTranscript, recordInterruptedRun, SessionTranscriptCache, settleFinishedRun,
-  settleSessionSnapshot, settleSessionStatus, type FinishedRunSettlement,
+  applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, isTerminalRunEvent,
+  openCreatedSession, openSessionTranscript, recordInterruptedRun, SessionTranscriptCache, sessionStatusSettled,
+  settleFinishedRun, settleSessionSnapshot, settleSessionStatus, type FinishedRunSettlement,
 } from "./sessionTranscript"
 import { buildSessionUrl, parseSessionId } from "./sessionRoute"
 import { draftSessionOptions, modelForHarness, selectDraftDefaults, selectDraftHarness, sortModels } from "./modelSelection"
@@ -159,15 +159,17 @@ function App({ account, onAccountChange }: {
   const sessionRefreshRef = React.useRef(0)
   const appliedSessionRevision = React.useRef(0)
   const initializedSessionSelection = React.useRef<string | null>(null)
-  // Runs the stream reported interrupted, until the session view resets. Every
-  // snapshot funnels through here so no fetch path can apply one unsettled.
+  // Runs the stream reported finished, kept until a later-issued refresh
+  // acknowledges them or the session view resets. Every snapshot funnels
+  // through here so no fetch path can apply one unsettled.
   const settledRuns = React.useRef(new Map<string, FinishedRunSettlement>())
-  const applySessionState = React.useCallback((fresh: { session: Session; runs: Run[]; approvals: Approval[] }) => {
-    const detail = settleSessionSnapshot(fresh, settledRuns.current)
+  const applySessionState = React.useCallback((fresh: { session: Session; runs: Run[]; approvals: Approval[] }, revision = 0) => {
+    const detail = settleSessionSnapshot(fresh, settledRuns.current, revision)
     setActiveSession(detail.session)
     initializeSessionChoice(initializedSessionSelection, detail.session, setSessionChoice)
     setRuns(detail.runs)
     setApprovals(detail.approvals.filter(a => !decidedApprovals.current.has(a.id)))
+    return detail
   }, [])
 
   React.useEffect(() => {
@@ -342,11 +344,15 @@ function App({ account, onAccountChange }: {
         await api.getSession(activeSessionId, true).then((fresh) => {
           if (cancelled) return
           applySessionRevision(revision, appliedSessionRevision, () => {
-            applySessionState(fresh)
+            const detail = applySessionState(fresh, revision)
+            // An omitted run is finished, but a session row read before the
+            // finish can still pair it with a stale live status; keep retrying
+            // until the snapshot also explains the session's status.
             if (
               expectFinishedRunId &&
               revision > expectFinishedRevision &&
-              !fresh.runs.some(r => r.id === expectFinishedRunId && !r.finishedAt)
+              !detail.runs.some(r => r.id === expectFinishedRunId && !r.finishedAt) &&
+              sessionStatusSettled(detail.session, detail.runs)
             ) {
               expectFinishedRunId = null
               terminalRetriesLeft = 0
@@ -403,17 +409,13 @@ function App({ account, onAccountChange }: {
           evt.kind === "approval_request" ||
           evt.kind === "error"
         ) {
-          const isTerminal =
-            evt.kind === "assistant_message" ||
-            evt.kind === "error" ||
-            (evt.kind === "status" && (evt.payload.status === "idle" || evt.payload.status === "error" || evt.payload.status === "interrupted"))
-          if (isTerminal && evt.runId) {
+          if (isTerminalRunEvent(evt) && evt.runId) {
             expectFinishedRunId = evt.runId
             expectFinishedRevision = sessionRefreshRef.current
             terminalRetriesLeft = 2
             clearTimeout(terminalRetryTimer)
             terminalRetryTimer = undefined
-            const settlement = recordInterruptedRun(settledRuns.current, evt)
+            const settlement = recordInterruptedRun(settledRuns.current, evt, sessionRefreshRef.current)
             if (settlement) {
               setRuns(current => settleFinishedRun(current, settlement))
               setActiveSession(current => current?.id === evt.sessionId
@@ -495,7 +497,7 @@ function App({ account, onAccountChange }: {
             if (revision === sessionRefreshRef.current) setSessionError("Couldn’t refresh this session.")
             return
           }
-          applySessionRevision(revision, appliedSessionRevision, () => applySessionState(fresh))
+          applySessionRevision(revision, appliedSessionRevision, () => applySessionState(fresh, revision))
         },
       )
     }
@@ -582,7 +584,7 @@ function App({ account, onAccountChange }: {
                 const revision = ++sessionRefreshRef.current
                 const fresh = await api.getSession(sessionId, true).catch(() => null)
                 if (fresh && activeSessionIdRef.current === sessionId) {
-                  applySessionRevision(revision, appliedSessionRevision, () => applySessionState(fresh))
+                  applySessionRevision(revision, appliedSessionRevision, () => applySessionState(fresh, revision))
                 }
               }
               if (!res.ok) {
