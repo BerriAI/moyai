@@ -19,20 +19,20 @@ interface Activity {
   runId: string | null
   tools: ToolStep[]
   omitted: number
-  notes: string[]
   thought?: string
-  thinking?: boolean
   plan?: PlanEntry[]
   reasoningTokens?: number
+  thinking?: boolean
   finished: boolean
 }
 
-type Message = { kind: "message"; event: SessionEvent; text: string }
+type Message = { kind: "message"; event: SessionEvent; text: string; reasoningTokens?: number }
 type Entry = Activity | Message | { kind: "image"; id: string; sessionId: string; name: string }
 interface Turn {
-  activityId?: string
-  streaming?: Message
-  tools: Map<string, ToolStep>
+  activities: string[]
+  messages: Message[]
+  segmentStart: number
+  tools: Map<string, { step: ToolStep; activityId: string }>
   evictedTools?: Set<string>
 }
 
@@ -41,7 +41,7 @@ export function toolLabel(title: unknown, details?: ToolActivityDetails): string
   if (details?.command || (details?.kind === "execute" && !details.path)) return "Run command"
   const fallback = details?.kind === "edit" ? "Edit file" : "Tool"
   if (typeof title !== "string") return fallback
-  const name = title.replace(/^(?:mcp__)?(?:litellm|skills|images|moyai)(?::\s*|__|\.|\s+)/i, "")
+  const name = title.replace(/^mcp__(?:slack|slack_files)__(?=[a-z_]+$)/i, "Slack ").replace(/^(?:mcp__)?(?:litellm|skills|images|moyai)(?::\s*|__|\.|\s+)/i, "")
   if (/^Computer · (browser|desktop|capture|request_handoff)$/.test(name)) return name.replace("_", " ")
   if (/^(run|exec|bash|shell|terminal)(?=$|[\s_:(-])/i.test(name)) return "Run command"
   if (/^[a-z][a-z0-9]*(?:[_ -]{1,2}[a-z][a-z0-9]*){0,6}$/i.test(name) && name.length <= 52 && !/[a-z0-9]{20}/i.test(name)) {
@@ -89,8 +89,77 @@ function appendBoundedThought(current: string, delta: string): string {
   return combined.slice(0, THOUGHT_STREAM_LIMITS.maxBytes - 15) + "\n[… truncated]"
 }
 
+// Older adapters return the concatenated transcript, newer ones return
+// individual phases or just the final answer. Only strip a confirmed prefix.
+function finalParts(event: SessionEvent, messages: Message[], atTail: boolean, streamed: string[]) {
+  const { text, segments } = event.payload
+  const existing = messages.map(message => message.text)
+  const parts = Array.isArray(segments)
+    ? segments.filter((part): part is string => typeof part === "string" && Boolean(part.trim()))
+    : []
+  // A terminal correction can only replace the text at the insertion point.
+  // Prior rows might have a tool or a user direction between them and it.
+  const prefix = atTail ? existing.slice(0, -1) : existing
+  if (parts.length && (parts.join("") === existing.join("") ||
+    (parts.length > prefix.length && prefix.every((part, i) => parts[i] === part)))) return parts
+  const answer = parts.at(-1) ?? text
+  if (typeof answer !== "string" || !answer.trim() || answer === existing.at(-1) ||
+    answer === existing.join("") || answer === joinTextSegments(existing)) return existing
+
+  // A final answer can intentionally repeat an earlier sentence. The live
+  // continuation is stronger evidence than a match against a previous row.
+  const tail = atTail ? existing.at(-1) : undefined
+  if (tail && answer.startsWith(tail)) return [...prefix, answer]
+
+  // A direction can split a phase. Strip only complete rows when the final
+  // text continues the stream through the current insertion point.
+  if (tail) {
+    const joined = streamed.join("")
+    let offset = 0
+    for (const row of streamed) {
+      if (joined.length - offset <= answer.length && answer.startsWith(joined.slice(offset))) {
+        return [...prefix, answer.slice(joined.length - offset - tail.length)]
+      }
+      offset += row.length
+    }
+  }
+  // Legacy completions can concatenate all progress with a corrected answer.
+  if (!parts.length) {
+    for (const prior of [joinTextSegments(prefix), prefix.join("")]) {
+      if (prior && answer.startsWith(prior) && /^\s/.test(answer.slice(prior.length))) {
+        return [...prefix, answer.slice(prior.length).trimStart()]
+      }
+    }
+  }
+  return [...prefix, answer]
+}
+
+// A single delta stream can span ACP phases. Conversely, a steer can split a
+// phase. Intersect their boundaries when both describe exactly the same text.
+function messageSlots(parts: string[], messages: Message[]) {
+  const text = parts.join("")
+  if (!messages.length || !text || text !== messages.map(message => message.text).join("")) {
+    return parts.map(part => [part])
+  }
+  let end = 0
+  const stops = parts.map(part => end += part.length)
+  let start = 0
+  let part = 0
+  return messages.map(message => {
+    const pieces = []
+    const until = start + message.text.length
+    while (start < until) {
+      const next = Math.min(until, stops[part])
+      pieces.push(text.slice(start, next))
+      if (next === stops[part]) part++
+      start = next
+    }
+    return pieces
+  })
+}
+
 export function createSessionTimeline(events: SessionEvent[] = []) {
-  const items = new Map<string, Entry>()
+  const items = new Map<string, Entry | Message[]>()
   const turns = new Map<string | null, Turn>()
   const cards = new Map<string, { turn: Turn; callId: string }>()
   const paths = new Set<string>()
@@ -99,15 +168,70 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
   const finishedTasks = new Set<unknown>()
   let lastUserMessageId: string | undefined
   let completedTurn: string | undefined
+  let tail: string | undefined
 
-  function activity(turn: Turn, event: SessionEvent): Activity {
-    const current = turn.activityId ? items.get(activityKey(turn.activityId)) as Activity : undefined
-    return current ?? { kind: "activity", id: event.id, runId: event.runId, tools: [], notes: [], omitted: 0, finished: event.runId === null }
+  function insert(key: string, entry: Entry) {
+    const prior = tail && items.get(tail)
+    if (tail && tail !== key && prior && !Array.isArray(prior) && prior.kind === "activity" && prior.thinking) {
+      items.set(tail, { ...prior, thinking: false })
+    }
+    tail = key
+    items.set(key, entry)
   }
 
-  function setActivity(turn: Turn, entry: Activity) {
-    turn.activityId = entry.id
-    items.set(activityKey(entry.id), entry)
+  function block(id: string) {
+    return items.get(activityKey(id)) as Activity
+  }
+
+  function activity(turn: Turn, event: SessionEvent): Activity {
+    const id = turn.activities.at(-1)
+    if (id && tail === activityKey(id)) return block(id)
+    turn.activities.push(event.id)
+    return { kind: "activity", id: event.id, runId: event.runId, tools: [], omitted: 0, finished: event.runId === null }
+  }
+
+  function setActivity(entry: Activity) {
+    insert(activityKey(entry.id), entry)
+  }
+
+  function replaceStep(turn: Turn, key: string, step: ToolStep) {
+    const { activityId } = turn.tools.get(key)!
+    const entry = block(activityId)
+    turn.tools.set(key, { step, activityId })
+    // A result or output update can arrive after a reply (or a steer).
+    // Update its original row without moving the current insertion point.
+    items.set(activityKey(activityId), { ...entry, tools: entry.tools.map(old => old.id === step.id ? step : old) })
+  }
+
+  function finishMessages(turn: Turn, event: SessionEvent, reasoningTokens?: number) {
+    const messages = turn.messages.filter(message => {
+      if (message.text.trim()) return true
+      items.delete(messageKey(message.event.id))
+      return false
+    })
+    if (tail && !items.has(tail)) tail = [...items.keys()].at(-1)
+    const atTail = messages.length > 0 && tail === messageKey(messages.at(-1)!.event.id)
+    const streamed = turn.messages.map(message => message.text)
+    while (streamed.length && !streamed.at(-1)!.trim()) streamed.pop()
+    const slots = messageSlots(finalParts(event, messages, atTail, streamed), messages)
+    const { segments } = event.payload
+    const hasAnswer = Boolean(event.payload.text) || (Array.isArray(segments) && Boolean(segments.at(-1)))
+    for (const [index, parts] of slots.entries()) {
+      const previous = messages[index]
+      const last = hasAnswer && index === slots.length - 1
+      if (!last && parts.length === 1 && previous?.text === parts[0] && previous.event.kind === "assistant_segment") continue
+      const id = previous?.event.id ?? (last ? event.id : `${event.id}-part-${index}`)
+      const pieces = parts.map((text, part): Message => {
+        const final = last && part === parts.length - 1
+        return { kind: "message", text,
+          event: { ...(final ? event : previous?.event ?? event), id: part ? `${id}-${part}` : id,
+            kind: final ? "assistant_message" : "assistant_segment" },
+          reasoningTokens: final ? reasoningTokens : undefined }
+      })
+      if (previous) items.set(messageKey(id), pieces)
+      else insert(messageKey(id), pieces[0])
+    }
+    turn.messages = []
   }
 
   function append(event: SessionEvent) {
@@ -120,27 +244,27 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     } else if (kind === "task_started") {
       if (finishedTasks.has(payload.taskId)) return false
       pendingTasks.set(payload.taskId, event.id)
-    } else if (!["user_message", "generated_image", "tool_call", "tool_result", "thought_delta", "plan", "assistant_delta", "assistant_message", "error", "status", "harness_switched"].includes(kind)) {
+    } else if (!["user_message", "generated_image", "tool_call", "tool_result", "thought_delta", "plan", "assistant_delta", "assistant_segment", "assistant_message", "error", "status", "harness_switched"].includes(kind)) {
       return false
     }
     const turnId = runId ?? (typeof payload.sourceRunId === "string" ? payload.sourceRunId : null)
     // Older copied transcripts only have prompt boundaries.
     let turn = turns.get(turnId)
     if (!turn || (turnId === null && kind === "user_message")) {
-      turn = { tools: new Map() }
+      turn = { activities: [], messages: [], segmentStart: 0, tools: new Map() }
       turns.set(turnId, turn)
     }
     if (kind === "generated_image") {
       const name = GeneratedImageName.safeParse(payload.name)
       const sessionId = typeof payload.sourceSession === "string" ? payload.sourceSession : event.sessionId
       if (!name.success) return false
-      items.set(messageKey(event.id), { kind: "image", id: event.id, sessionId, name: name.data })
+      insert(messageKey(event.id), { kind: "image", id: event.id, sessionId, name: name.data })
       return true
     }
     if (kind === "tool_call" || kind === "tool_result") {
       if (typeof payload.callId !== "string" || !payload.callId) return false
       const key = payload.callId
-      const step = turn.tools.get(key)
+      const step = turn.tools.get(key)?.step
       if (kind === "tool_result") {
         const details = toolDetails(payload.details)
         let filesChanged = false
@@ -161,47 +285,38 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
           }
         }
         if (step) {
-          const entry = activity(turn, event)
           const combined = details ? { ...step.details, ...details } : step.details
           const name = combined?.command || step.name === "Tool"
             ? toolLabel(undefined, combined) : step.name
           const next: ToolStep = { ...step, name, state: payload.isError ? "failed" : "done",
             details: combined }
-          turn.tools.set(key, next)
-          setActivity(turn, { ...entry, tools: entry.tools.map(tool => tool === step ? next : tool) })
+          replaceStep(turn, key, next)
           return true
         }
         return filesChanged
       } else if (step && step.state === "pending") {
         const details = toolDetails(payload.details)
         if (!details) return false
-        const entry = activity(turn, event)
-        const next: ToolStep = { ...step, details: { ...step.details, ...details } }
-        turn.tools.set(key, next)
-        setActivity(turn, { ...entry, tools: entry.tools.map(tool => tool === step ? next : tool) })
+        replaceStep(turn, key, { ...step, details: { ...step.details, ...details } })
         return true
       } else if (!step && !cards.has(event.id) && !turn.evictedTools?.has(key)) {
         if (cards.size >= MAX_TOOL_CARDS) {
           const oldestId = cards.keys().next().value!
           const oldest = cards.get(oldestId)!
           cards.delete(oldestId)
+          const entry = block(oldest.turn.tools.get(oldest.callId)!.activityId)
           oldest.turn.tools.delete(oldest.callId)
           ;(oldest.turn.evictedTools ??= new Set()).add(oldest.callId)
-          const entry = activity(oldest.turn, event)
-          setActivity(oldest.turn, { ...entry, omitted: entry.omitted + 1,
+          items.set(activityKey(entry.id), { ...entry, omitted: entry.omitted + 1,
             tools: entry.tools.filter(tool => tool.id !== oldestId) })
         }
         const entry = activity(turn, event)
         const details = toolDetails(payload.details)
         const next: ToolStep = { id: event.id, name: toolLabel(payload.name, details), state: "pending", details }
         cards.set(next.id, { turn, callId: key })
-        turn.tools.set(key, next)
-        // Only a new call starts another step. Results can arrive mid-answer.
-        const streaming = turn.streaming
-        if (streaming) items.delete(messageKey(streaming.event.id))
-        turn.streaming = undefined
-        setActivity(turn, { ...entry, thinking: false, tools: [...entry.tools, next],
-          notes: streaming ? [...entry.notes, streaming.text] : entry.notes })
+        turn.tools.set(key, { step: next, activityId: entry.id })
+        turn.segmentStart = turn.messages.length
+        setActivity({ ...entry, thinking: false, tools: [...entry.tools, next] })
         return true
       }
       return false
@@ -211,65 +326,76 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       const entry = activity(turn, event)
       const nextThought = appendBoundedThought(entry.thought ?? "", payload.text)
       if (nextThought === entry.thought && entry.thinking) return false
-      setActivity(turn, { ...entry, thought: nextThought, thinking: !entry.finished })
+      setActivity({ ...entry, thinking: !entry.finished, thought: nextThought })
       return true
     }
     if (kind === "plan") {
       const entries = planEntries(payload.entries)
       if (!entries) return false
+      const previous = turn.activities.at(-1)
+      if (!entries.length && (!previous || tail !== activityKey(previous) || !block(previous).plan)) return false
       const entry = activity(turn, event)
-      setActivity(turn, { ...entry, plan: entries.length > 0 ? entries : undefined })
+      setActivity({ ...entry, thinking: false, plan: entries.length > 0 ? entries : undefined })
       return true
     }
-    let text = String(payload.text ?? payload.message ?? "")
-    if (kind === "assistant_delta") {
-      if (turn.activityId) {
-        const entry = activity(turn, event)
-        if (entry.thinking) setActivity(turn, { ...entry, thinking: false })
+    const text = String(payload.text ?? payload.message ?? "")
+    if (kind === "assistant_delta" || kind === "assistant_segment") {
+      if (!text) return false
+      const previous = turn.messages.at(-1)
+      const open = turn.messages.length > turn.segmentStart
+      if (kind === "assistant_segment") {
+        // Slack emits an explicit end-of-message in addition to deltas.
+        if (open && previous) {
+          turn.segmentStart = turn.messages.length
+          const completed = { ...previous, event: { ...event, id: previous.event.id } }
+          turn.messages[turn.messages.length - 1] = completed
+          items.set(messageKey(completed.event.id), completed)
+          return true
+        }
+        if (previous?.text === text) return false
+      } else if (open && previous && tail === messageKey(previous.event.id)) {
+        const next = { ...previous, text: previous.text + text }
+        turn.messages[turn.messages.length - 1] = next
+        items.set(tail, next)
+        return true
       }
-      const current = turn.streaming
-      const message: Message = current ? { ...current, text: current.text + text } : { kind: "message", event, text }
-      turn.streaming = message
-      items.set(messageKey(message.event.id), message)
+      const message: Message = { kind: "message", event, text }
+      turn.messages.push(message)
+      if (kind === "assistant_segment") turn.segmentStart = turn.messages.length
+      insert(messageKey(event.id), message)
       return true
     } else if (kind === "assistant_message" || kind === "error" || (kind === "status" && payload.status === "interrupted")) {
       if (runId !== null) completedTurn = event.id
       const count = reasoningTokens(payload.usage)
-      const segments = kind === "assistant_message" && Array.isArray(payload.segments)
-        ? payload.segments.filter((segment): segment is string => typeof segment === "string" && Boolean(segment.trim()))
-        : []
-      const noFinalSegment = text === "" && segments.length > 0 && Array.isArray(payload.segments) && payload.segments.at(-1) === ""
-      const entry = count || turn.activityId || segments.length > 1 || noFinalSegment ? activity(turn, event) : undefined
-      let notes = entry?.notes ?? []
-      const delta = turn.streaming
-      if (kind === "assistant_message") {
-        if (delta) items.delete(messageKey(delta.event.id))
-        if (entry && noFinalSegment) {
-          notes = segments
-        } else if (entry && segments.length > 1) {
-          notes = segments.slice(0, -1)
-          text = segments[segments.length - 1]
-        } else if (entry && entry.notes.length) {
-          // Some adapters concatenate progress with the answer. Only separate
-          // them when we can reconstruct the final message character for character.
-          const progress = entry.notes.join("")
-          if (delta?.text.trim() && progress + delta.text === text) text = delta.text
-          else if (text.startsWith(progress) || text.startsWith(joinTextSegments(entry.notes))) notes = []
-        }
+      for (const id of turn.activities) {
+        items.set(activityKey(id), { ...block(id), finished: true, thinking: false, reasoningTokens: id === turn.activities.at(-1) ? count : undefined })
       }
-      if (entry) setActivity(turn, { ...entry, notes, reasoningTokens: count, thinking: false, finished: true })
       turns.delete(turnId)
+      if (kind === "assistant_message") {
+        finishMessages(turn, event, turn.activities.length ? undefined : count)
+        return true
+      }
     } else if (kind === "status") {
       // Runner notices such as an unavailable adapter don't end the turn.
       if (!text.trim()) return false
     }
-    if (kind === "user_message") lastUserMessageId = event.id
-    items.set(messageKey(event.id), { kind: "message", event, text })
+    if (kind === "user_message" && !payload.source && !payload.slack) lastUserMessageId = event.id
+    insert(messageKey(event.id), { kind: "message", event, text })
     return true
   }
 
   for (const event of events) append(event)
-  return { append, snapshot: () => ({ items: [...items.values()], files: [...paths], filesTruncated, lastUserMessageId, completedTurn }) }
+  // Retain whitespace for subsequent deltas and phase reconciliation. Only
+  // visible rows should determine which tool or response is live.
+  function snapshot() {
+    const visible = [...items.values()].flat().filter(item => {
+      if (item.kind !== "message") return true
+      const { kind } = item.event
+      return !(kind === "assistant_delta" || kind === "assistant_segment" || kind === "assistant_message") || /\S/.test(item.text)
+    })
+    return { items: visible, files: [...paths], filesTruncated, lastUserMessageId, completedTurn }
+  }
+  return { append, snapshot }
 }
 
 export type SessionTimeline = ReturnType<ReturnType<typeof createSessionTimeline>["snapshot"]>

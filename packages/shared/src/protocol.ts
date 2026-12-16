@@ -9,6 +9,10 @@ export const CHECKPOINT_TRANSFER_TIMEOUT_MS = 5 * 60_000
 export const CHECKPOINT_UPLOAD_MARGIN_MS = 15_000
 /** Runner-side budget for the checkpoint PUT: slightly longer than the relay's own transfer deadline. */
 export const CHECKPOINT_UPLOAD_TIMEOUT_MS = CHECKPOINT_TRANSFER_TIMEOUT_MS + CHECKPOINT_UPLOAD_MARGIN_MS
+// File transfers run in parallel before prompt delivery. The steering RPC
+// must allow this time in addition to its normal round-trip deadline.
+export const INPUT_TRANSFER_TIMEOUT_MS = 45_000
+export const GATEWAY_REQUEST_BYTES = 16 * 1024 * 1024
 export const RunnerResetSchema = z.object({
   challenge: z.string().uuid(),
   nonce: z.string().uuid(),
@@ -47,11 +51,20 @@ export const ImageRequestSchema = z.object({
 
 export const GeneratedImageName = z.string().regex(/^image-[a-f0-9-]{36}\.(png|jpeg|webp)$/)
 
+// Only trusted ingress adapters supply attachment references. The provider
+// reads the bytes separately so event replay never carries binary content.
+export const InputFiles = z.object({
+  messageId: z.string().min(1),
+  files: z.array(z.object({ id: z.string().min(1), name: z.string().optional() })),
+})
+export type InputFiles = z.infer<typeof InputFiles>
+
 export const RunnerTurnRequestSchema = z.object({
   sessionId: z.string(),
   runId: z.string(),
   writerEpoch: z.number().int().min(1),
   prompt: z.string().min(1),
+  inputFiles: InputFiles.optional(),
   history: z.array(ConversationMessageSchema).default([]),
   // "handoff": the prompt already embeds the prior conversation, so a new native session
   // must not also be given the history.
@@ -90,6 +103,7 @@ export const RunnerSteerRequestSchema = z.object({
   writerEpoch: z.number().int().positive(),
   operationKey: z.string().min(1),
   text: z.string().min(1),
+  inputFiles: InputFiles.optional(),
 }).strict()
 export type RunnerSteerRequest = z.infer<typeof RunnerSteerRequestSchema>
 export const SteeringOutcome = z.enum(["injected", "promptRequired", "pending", "uncertain"])

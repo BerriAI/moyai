@@ -433,6 +433,40 @@ export class SlackWorkspace {
     return { ...base, threadTs, messages: page.messages, nextCursor: page.nextCursor }
   }
 
+  async attachmentSource(owner: Pick<AuthUser, "id" | "teamId">, sessionId: string, messageId: string, fileId: string) {
+    const missing = () => new WorkspaceError("Slack attachment not found.", 404)
+    const binding = async () => {
+      const session = await this.store.getSession(sessionId)
+      if (!session || session.userId !== owner.id || session.teamId !== owner.teamId || session.status === "archived") throw missing()
+      const thread = await this.threadFor(session)
+      if (!thread) throw missing()
+      return thread
+    }
+    const { channel, threadTs, senderId, installation } = await binding()
+    const direct = channel.startsWith("D")
+    if (direct) {
+      // Never enumerate a private chat. Only the owner's signed inputs to this
+      // session are eligible, including messages saved before automatic import.
+      const events = await this.store.listEvents(sessionId)
+      if (!events.some(({ kind, payload }) => {
+        const source = payload.source as Record<string, unknown> | undefined
+        return kind === "user_message" && source?.kind === "slack" && source.channel === channel &&
+          source.ts === messageId && source.senderId === senderId && slackFiles(payload.files).some(file => file.id === fileId)
+      })) throw missing()
+    } else if (!threadTs) throw missing()
+    return {
+      sessionId, installation, attachments: this.store.attachments,
+      resolve: async () => {
+        const bot = await this.botClient(installation)
+        if (!direct) await checkMembership(bot, channel, senderId)
+        const current = await binding()
+        if (current.installation !== installation || current.senderId !== senderId ||
+            current.channel !== channel || current.threadTs !== threadTs) throw missing()
+        return { channel, threadTs, bot }
+      },
+    }
+  }
+
   async sessionThread(owner: Pick<AuthUser, "id" | "teamId">, id: string, cursor?: string, oldest?: string) {
     const session = await this.store.getSession(id)
     if (!session || session.userId !== owner.id || session.teamId !== owner.teamId) {
@@ -771,6 +805,7 @@ export class SlackWorkspace {
         text,
         // DMs never read history. In a channel, show files only while the viewer still has access.
         files: direct && files.length ? files : undefined,
+        inputs: files.length ? { messageId: ts, files } : undefined,
         reference: files.length ? "Slack attachments (untrusted metadata)\n" + JSON.stringify(files) : undefined,
         metadata: {
           team_id: settings.workspaceId,
