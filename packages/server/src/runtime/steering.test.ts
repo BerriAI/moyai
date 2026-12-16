@@ -1,7 +1,11 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
+import { mkdtemp, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { delimiter, join } from "node:path"
 import { test, type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
+import { createRunnerApp } from "@moyai/runner"
 import { INPUT_TRANSFER_TIMEOUT_MS, RunSchema, SessionSchema, type RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore, PostgresStore } from "../db/store.js"
@@ -259,6 +263,83 @@ test("interactive steer is a no-op when the turn has already ended", async t => 
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
+test("a web turn accepts a follow-up through the runner steering endpoint", { timeout: 10_000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), "moyai-web-steering-"))
+  const path = process.env.PATH
+  const runner = createRunnerApp({ workspaceDir: root })
+  t.after(async () => {
+    try {
+      await runner.close()
+    } finally {
+      process.env.PATH = path
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+  await writeFile(join(root, "moyai-custom-acp"), `#!${process.execPath}
+const send = message => console.log(JSON.stringify({ jsonrpc: "2.0", ...message }))
+let promptId
+require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+  const { id, method, params } = JSON.parse(line)
+  if (method === "initialize") return send({ id, result: {
+    protocolVersion: params.protocolVersion, agentCapabilities: {}, _meta: { steering: { supported: true } },
+  } })
+  if (method === "session/new") return send({ id, result: { sessionId: "native" } })
+  if (method === "session/prompt") {
+    promptId = id
+    return send({ method: "session/update", params: { sessionId: "native", update: {
+      sessionUpdate: "tool_call", toolCallId: "working", title: "Working", kind: "read",
+    } } })
+  }
+  if (method === "_session/steering" && params.prompt[0]?.text === "web follow-up") {
+    send({ id, result: { outcome: "injected" } })
+    return send({ id: promptId, result: { stopReason: "end_turn" } })
+  }
+  if (method === "session/cancel") return send({ id: promptId, result: { stopReason: "cancelled" } })
+  send({ id, result: {} })
+})
+`, { mode: 0o700 })
+  process.env.PATH = root + delimiter + path
+  const endpoint = await runner.listen({ host: "127.0.0.1", port: 0 })
+  const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_TEMPORAL_ENABLED: "false",
+    MOYAI_SESSION_SECRET: randomUUID(), MOYAI_SANDBOX_ENDPOINTS: endpoint })
+  const store = new MemoryStore()
+  const sandboxes = createSandboxProvider(config)
+  t.after(() => sandboxes.close())
+  t.mock.method(sandboxes, "allocate", async () => ({
+    endpoint, sandboxId: "sandbox", fromWarmPool: false, profile: "portable",
+  }))
+  const sessions = new SessionOrchestrator(config, store, sandboxes, createCheckpointStorage(config), new LiteLLMGateway(config))
+  const session = await sessions.createSession({ userId: "owner", harnessId: "custom" })
+  let stopWatching!: () => void
+  let finish!: () => void
+  const terminal = new Promise<void>(resolve => { finish = resolve })
+  const started = new Promise<void>((resolve, reject) => {
+    stopWatching = sessions.watchEvents(session.id, 0, event => {
+      if (event.kind === "tool_call") resolve()
+      if (event.kind === "assistant_message" || event.payload.status === "failed" || event.payload.status === "interrupted") {
+        finish()
+        reject(new Error("The turn finished before steering: " + JSON.stringify(event.payload)))
+      }
+    }, reject)
+  })
+  t.after(() => stopWatching())
+  const params = { sessionId: session.id, userId: session.userId, teamId: null }
+  const first = await sessions.startWebTurn({ ...params, interactive: true, operationKey: "start", prompt: "begin" })
+  assert.ok(first)
+  const { run } = first
+  let injected = false
+  try {
+    await started
+    const result = await sessions.steerWebTurn({ ...params, operationKey: "reply", prompt: "web follow-up" })
+    assert.equal(result?.outcome, "injected")
+    injected = true
+    assert.equal(result.activeRun.id, run.id)
+  } finally {
+    if (!injected && !(await store.getRun(run.id))?.finishedAt) await sessions.interruptSession(session.id)
+    await terminal
+  }
+})
+
 async function queuedTurnFixture(t: TestContext) {
   const config = loadConfig({ DATABASE_URL: databaseUrl, MOYAI_CHECKPOINT_STORAGE: "local",
     MOYAI_TEMPORAL_ENABLED: "true", MOYAI_SESSION_SECRET: randomUUID() })
@@ -310,6 +391,16 @@ test("Send now is a no-op when the target run was replaced before the request ar
     assert.equal(await store.hasCommand({ id: `interrupt-${runId}`, kind: "interrupt", sessionId: session.id, runId }), false)
   }
   assert.equal((await store.getRun(replacement.id))?.finishedAt, null)
+})
+
+test("Send now can interrupt a run waiting for approval", { skip: !databaseUrl }, async t => {
+  const { sessions, session, store, activeRun, params } = await queuedTurnFixture(t)
+  const { run: queued } = await sessions.startTurn({ ...params, prompt: "queued" })
+  await store.updateRun(activeRun.id, { status: "waiting_approval" })
+  assert.equal(await sessions.sendQueuedTurnNow(session.id, activeRun.id, queued.id), true)
+  assert.equal(await store.hasCommand({
+    id: `interrupt-${activeRun.id}`, kind: "interrupt", sessionId: session.id, runId: activeRun.id,
+  }), true)
 })
 
 test("a web retry queues neither an uncertain nor an accepted steering operation after completion", { skip: !databaseUrl }, async t => {
