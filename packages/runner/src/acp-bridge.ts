@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks"
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
-import { access, constants } from "node:fs/promises"
+import { access, constants, lstat, readdir } from "node:fs/promises"
 import { delimiter, join, resolve } from "node:path"
 import { Readable, Writable } from "node:stream"
 import { createHmac, randomBytes, randomUUID } from "node:crypto"
@@ -303,6 +303,7 @@ type CacheOutcome = "miss" | "hit" | "config_changed" | "credential_changed" | "
 
 type LiveProcess = {
   command: string
+  cwd: string
   fingerprint: string
   directGatewayKey?: string
   connection: ClientConnection
@@ -321,6 +322,31 @@ type LiveProcess = {
 function positiveInteger(value: number | string | undefined, fallback: number): number {
   const number = Number(value)
   return Number.isInteger(number) && number > 0 && number <= 2_147_483_647 ? number : fallback
+}
+
+async function repositoryCwd(workspace: string): Promise<string> {
+  const repositories = join(workspace, "repositories")
+  try {
+    if (!(await lstat(repositories)).isDirectory()) return workspace
+    let checkout: string | undefined
+    for (const owner of await readdir(repositories, { withFileTypes: true })) {
+      if (!owner.isDirectory()) continue
+      const directory = join(repositories, owner.name)
+      for (const repo of await readdir(directory, { withFileTypes: true })) {
+        if (!repo.isDirectory()) continue
+        const path = join(directory, repo.name)
+        const git = await lstat(join(path, ".git")).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") throw error
+        })
+        if (!git?.isDirectory() && !git?.isFile()) continue
+        if (checkout) return workspace
+        checkout = path
+      }
+    }
+    return checkout ?? workspace
+  } catch {
+    return workspace
+  }
 }
 
 function signalHarness(child: ChildProcessWithoutNullStreams, signal: NodeJS.Signals): void {
@@ -394,7 +420,7 @@ export class AcpBridge {
     fingerprint: string,
     directGatewayKey: string | undefined,
     req: AcpTurn,
-    workspaceDir: string,
+    cwd: string,
     environment: (relay: AcpRelaySession | undefined, git: GitHubCredentialLease | undefined) => NodeJS.ProcessEnv,
     signal: AbortSignal,
     reportCache: (outcome: CacheOutcome) => void,
@@ -413,7 +439,7 @@ export class AcpBridge {
           continue
         }
         if (current.busy) throw new Error("ACP session already has an active turn")
-        const invalidation = current.fingerprint !== fingerprint ? "config_changed"
+        const invalidation = current.cwd !== cwd || current.fingerprint !== fingerprint ? "config_changed"
           : current.directGatewayKey !== directGatewayKey ? "credential_changed"
           : current.sessionId !== req.nativeSessionId ? "session_changed"
           : current.connection.signal.aborted || current.child.exitCode !== null || current.child.signalCode !== null
@@ -442,7 +468,7 @@ export class AcpBridge {
       try {
         git = leaseGit ? new GitHubCredentialLease() : undefined
         child = spawn(command, req.harness.args, {
-          cwd: workspaceDir, env: environment(relay, git), stdio: ["pipe", "pipe", "pipe"],
+          cwd, env: environment(relay, git), stdio: ["pipe", "pipe", "pipe"],
           detached: process.platform !== "win32",
         })
       } catch (error) {
@@ -459,7 +485,7 @@ export class AcpBridge {
         .onRequest(methods.client.session.requestPermission, async ({ params }) =>
           entry.handlers?.permission(params) ?? { outcome: { outcome: "cancelled" } })
         .connect(ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout)))
-      entry = { command, fingerprint, directGatewayKey, child, exited, connection, busy: true, sessionId: req.nativeSessionId, relay, git }
+      entry = { command, cwd, fingerprint, directGatewayKey, child, exited, connection, busy: true, sessionId: req.nativeSessionId, relay, git }
       this.processes.set(key, entry)
       reportCache("miss")
       child.once("error", () => void this.dispose(entry))
@@ -488,14 +514,16 @@ export class AcpBridge {
     addSecret?: (secret: string) => void,
   ): Promise<void> {
     if (this.closed) throw new Error("ACP bridge is closed")
-    const key = JSON.stringify([resolve(workspaceDir), req.sessionId, req.writerEpoch,
+    const workspaceRoot = resolve(workspaceDir)
+    const key = JSON.stringify([workspaceRoot, req.sessionId, req.writerEpoch,
       req.attribution["x-moyai-user-id"], req.attribution["x-moyai-team-id"]])
     const cached = this.processes.get(key)
     if (cached?.command === req.harness.command || await isCommandAvailable(req.harness.command)) {
+      const cwd = await repositoryCwd(workspaceRoot)
       if (REUSABLE_HARNESS_COMMANDS.has(req.harness.command)) {
-        await this.runAcpStdio(req, workspaceDir, key, signal, emit, addSecret)
+        await this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, addSecret)
       } else {
-        await withGitHubCredentialFile(req.env, file => this.runAcpStdio(req, workspaceDir, key, signal, emit, addSecret, file))
+        await withGitHubCredentialFile(req.env, file => this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, addSecret, file))
       }
       return
     }
@@ -523,7 +551,8 @@ export class AcpBridge {
 
   private async runAcpStdio(
     req: AcpTurn,
-    workspaceDir: string,
+    cwd: string,
+    workspaceRoot: string,
     key: string,
     signal: AbortSignal,
     emit: (event: RunnerStreamEvent) => void,
@@ -612,7 +641,7 @@ export class AcpBridge {
         ])).digest("hex")
         let nativeSessionId = req.nativeSessionId
         for (let attempt = 0; ; attempt++) {
-          const entry = await this.acquire(key, fingerprint, directGatewayKey, { ...req, nativeSessionId }, workspaceDir,
+          const entry = await this.acquire(key, fingerprint, directGatewayKey, { ...req, nativeSessionId }, cwd,
             environment, signal, reportCache, relayBase, leaseGit)
           const relaySecret = entry.relay && new URL(entry.relay.url).pathname.slice(1)
           if (relaySecret) addSecret?.(relaySecret)
@@ -869,7 +898,7 @@ export class AcpBridge {
                   }
                 }
                 const mcpServers = !caps.mcpCapabilities?.http ? [] : entry.relay?.localMcp(upstreamMcp) ?? upstreamMcp
-                const setup = { cwd: workspaceDir, mcpServers }
+                const setup = { cwd, mcpServers }
                 let options: SessionConfigOption[] | null | undefined
                 const resumedSession = Boolean(sessionId)
                 if (sessionId) {
@@ -950,10 +979,18 @@ export class AcpBridge {
                   entry.relay?.setTraceHeaders(traceHeaders())
                   signal.throwIfAborted()
                   promptSent = streamingPrompt = true
+                  const prompt = [
+                    req.skillServer && entry.capabilities?.mcpCapabilities?.http ? req.skillServer.instructions : null,
+                    cwd !== workspaceRoot ? [
+                      `Moyai workspace root: ${workspaceRoot} (separate from the repository working directory).`,
+                      `Resolve Moyai workspace-relative paths against this root, not the current repository. Use absolute paths for workspace metadata, prior harness state, and checkout destinations (for example, ${join(workspaceRoot, ".moyai/handoff-context.md")}, ${join(workspaceRoot, ".moyai/repositories.json")}, and ${join(workspaceRoot, "repositories/<owner>/<name>")}).`,
+                      "Keep the current working directory for commands within the checked-out repository.",
+                    ].join("\n") : null,
+                    req.prompt,
+                  ].filter(Boolean).join("\n\n")
                   return agent.request<PromptResponse>(methods.agent.session.prompt, {
                     sessionId: sessionId!,
-                    prompt: [{ type: "text", text: req.skillServer && entry.capabilities?.mcpCapabilities?.http
-                      ? `${req.skillServer.instructions}\n\n${req.prompt}` : req.prompt }],
+                    prompt: [{ type: "text", text: prompt }],
                   })
                 },
               )
