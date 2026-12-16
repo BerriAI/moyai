@@ -757,7 +757,7 @@ export class AcpBridge {
     return init
   }
 
-  async prewarm(workspaceDir: string, computer: boolean, signal: AbortSignal, backgroundIds?: ReadonlySet<string>): Promise<boolean> {
+  async prewarm(workspaceDir: string, computer: boolean, signal: AbortSignal, waitFor?: readonly string[]): Promise<boolean> {
     if (this.closed || this.processes.size || this.prepared.size) return false
     const candidates = DEFAULT_HARNESSES.filter(harness => PREWARM_MODELS.has(harness.id))
     const available = await Promise.all(candidates.map(harness => isCommandAvailable(harness.command)))
@@ -765,17 +765,26 @@ export class AcpBridge {
     const relayBase = await this.relay.listen()
     signal.throwIfAborted()
     if (this.closed || this.processes.size || this.prepared.size) return false
-    const harnesses = candidates.filter((_, index) => available[index]).slice(0, this.maxProcesses)
-    // Start all adapters concurrently; await only foreground ones when backgroundIds is set.
-    // backgroundIds adapters prepare in the background and their timer starts at their own completion.
-    const all = harnesses.map(h => ({ id: h.id, done: this.prepare(h, PREWARM_MODELS.get(h.id)!, cwd, resolve(workspaceDir), computer, signal, relayBase) }))
-    if (backgroundIds?.size) {
-      void Promise.allSettled(all.filter(({ id }) => backgroundIds.has(id)).map(({ done }) => done))
-      const results = await Promise.allSettled(all.filter(({ id }) => !backgroundIds.has(id)).map(({ done }) => done))
-      return results.some(r => r.status === "fulfilled" && r.value)
+    const preparation = new AbortController()
+    const onAbort = () => preparation.abort(signal.reason)
+    signal.addEventListener("abort", onAbort, { once: true })
+    try {
+      const preparations = candidates
+        .filter((_, index) => available[index])
+        .slice(0, this.maxProcesses)
+        .map(harness => ({
+          id: harness.id,
+          ready: this.prepare(harness, PREWARM_MODELS.get(harness.id)!, cwd, resolve(workspaceDir), computer, preparation.signal, relayBase)
+            .catch(() => false),
+        }))
+      if (waitFor) {
+        const preferred = await Promise.all(preparations.filter(({ id }) => waitFor.includes(id)).map(({ ready }) => ready))
+        if (preferred.some(Boolean)) return true
+      }
+      return (await Promise.all(preparations.map(({ ready }) => ready))).some(Boolean)
+    } finally {
+      signal.removeEventListener("abort", onAbort)
     }
-    const results = await Promise.allSettled(all.map(({ done }) => done))
-    return results.some(result => result.status === "fulfilled" && result.value)
   }
 
   private async prepare(harness: AcpTurn["harness"], model: string, cwd: string, workspaceRoot: string, computer: boolean,

@@ -47,6 +47,9 @@ createInterface({ input: process.stdin }).on("line", async line => {
   }) + "\\n")
   const reply = result => send({ id, result })
   if (method === "initialize") {
+    if (basename(process.argv[1]) === "hermes" && process.env.ACP_TEST_SLOW_HERMES === "1") {
+      await new Promise(resolve => setTimeout(resolve, 1200))
+    }
     const flag = join(process.cwd(), "fault")
     const fault = fs.existsSync(flag) && fs.readFileSync(flag, "utf8")
     if (fault) {
@@ -1508,13 +1511,15 @@ describe("ACP process reuse", () => {
   })
 
   it("Hermes retention timer anchors to Hermes prepare() completion not to prewarm() return time", async t => {
-    // #1152 scenario: prewarm() returns early (backgroundIds) while Hermes is still at initialize.
-    // The preparedIdleMs timer must start when Hermes prepare() completes, not when prewarm() returns.
+    // Uses #1152's real early-return path: prewarm(waitFor=["claude-code","codex"]) returns as soon
+    // as either preferred adapter succeeds; Hermes continues in background with a 1200 ms initialize
+    // delay (ACP_TEST_SLOW_HERMES). preparedIdleMs=400 ms is shorter than the delay, so a timer
+    // anchored to prewarm() return would already have fired before Hermes even finishes.
     //
-    // RED (early timer): if timer started at prewarm() return, it fires at T_return+preparedIdleMs.
-    //   We wait preparedIdleMs+50ms after prewarm returns, then release Hermes. The claim at
-    //   T_return+preparedIdleMs+70ms > T_return+preparedIdleMs → "absent".
-    // GREEN (completion timer): timer fires at T_completion+preparedIdleMs, well after the claim.
+    // RED (early timer): timer anchored at T_return fires at T_return+400 ms. We wait 450 ms,
+    //   then Hermes completes. By then the timer would be gone → "absent".
+    // GREEN (completion timer): anchored at T_completion (~1200 ms after start), fires at ~1600 ms.
+    //   Claim at ~1250 ms is well inside that window.
     const PREWARM_IDLE_MS = 400
     const bridge = new AcpBridge({ idleMs: 50, preparedIdleMs: PREWARM_IDLE_MS })
     const exporter = new InMemorySpanExporter()
@@ -1522,78 +1527,41 @@ describe("ACP process reuse", () => {
     provider.register()
     const hermes = DEFAULT_HARNESSES.find(h => h.id === "hermes")!
     const hermesExe = join(root, hermes.command)
-    const gateFile = join(root, "hermes-gate")
-    const prevLog = process.env.ACP_TEST_LOG
-    const prevGate = process.env.ACP_TEST_GATE_FILE
-    process.env.ACP_TEST_LOG = log
-    process.env.ACP_TEST_GATE_FILE = gateFile
-    // Hermes stub: blocks at initialize until gateFile is removed, then handles all turn methods.
-    await writeFile(hermesExe, `#!${process.execPath}
-const fs = require("node:fs")
-const { createInterface } = require("node:readline")
-const send = v => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...v }) + "\\n")
-const gate = process.env.ACP_TEST_GATE_FILE
-createInterface({ input: process.stdin }).on("line", async line => {
-  const { id, method, params } = JSON.parse(line)
-  if (process.env.ACP_TEST_LOG) fs.appendFileSync(process.env.ACP_TEST_LOG, JSON.stringify({ pid: process.pid, command: "hermes", method, mcpToolTimeout: process.env.MCP_TOOL_TIMEOUT }) + "\\n")
-  const r = result => send({ id, result })
-  if (method === "initialize") {
-    if (gate) while (fs.existsSync(gate)) await new Promise(re => setTimeout(re, 10))
-    r({ protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {}, systemPrompt: {} } } })
-  } else if (method === "session/new") {
-    r({ sessionId: "native-" + process.pid })
-  } else if (method === "moyai/health") {
-    send({ id, error: { code: -32601, message: "Method not found" } })
-  } else if (method === "session/resume") {
-    r({})
-  } else if (method === "session/set_model") {
-    r({})
-  } else if (method === "session/prompt") {
-    const text = (params.prompt ?? [{ text: "" }])[0].text
-    send({ method: "session/update", params: { sessionId: params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } })
-    r({ stopReason: "end_turn" })
-  }
-})
-`, { mode: 0o700 })
+    for (const [key, value] of Object.entries({ ACP_TEST_LOG: log, ACP_TEST_SLOW_HERMES: "1" })) {
+      const previous = process.env[key]
+      process.env[key] = value
+      t.after(() => {
+        if (previous === undefined) delete process.env[key]
+        else process.env[key] = previous
+      })
+    }
+    await writeFile(hermesExe, adapter, { mode: 0o700 })
     t.after(async () => {
-      if (prevLog === undefined) delete process.env.ACP_TEST_LOG
-      else process.env.ACP_TEST_LOG = prevLog
-      if (prevGate === undefined) delete process.env.ACP_TEST_GATE_FILE
-      else process.env.ACP_TEST_GATE_FILE = prevGate
       await rm(hermesExe, { force: true })
-      await rm(gateFile, { force: true })
       await bridge.close()
       await provider.shutdown()
       trace.disable()
     })
-    // Create gate — Hermes initialize will block until we remove it.
-    await writeFile(gateFile, "")
     const logOffset = (await messages()).length
-    // prewarm() with Hermes in backgroundIds: returns as soon as claude-code and codex are ready,
-    // leaving Hermes still blocked at initialize. This is the production #1152 path.
-    const prewarmed = await bridge.prewarm(root, false, AbortSignal.timeout(10_000), new Set(["hermes"]))
+    // prewarm() returns once claude-code (or codex) succeeds; Hermes is still in its 1200 ms delay.
+    const prewarmed = await bridge.prewarm(root, false, AbortSignal.timeout(10_000), ["claude-code", "codex"])
     const prewarmReturn = Date.now()
-    assert.equal(prewarmed, true, "prewarm must succeed even when Hermes is deferred")
-    // Confirm prewarm returned before Hermes finished — hermes session/new is not in the log yet.
+    assert.equal(prewarmed, true, "prewarm must succeed even when Hermes is still preparing")
     const afterPrewarm = (await messages()).slice(logOffset)
     assert.ok(!afterPrewarm.some(m => m.command === "hermes" && m.method === "session/new"),
       "prewarm() returned before Hermes completed initialize/session/new")
-    // Wait until the response-anchored TTL would have expired.
-    // RED demonstration: if the timer had started at prewarm() return, it would fire here.
+    // Wait past the response-anchored TTL — a timer anchored at prewarm() return would fire here.
     await delay(PREWARM_IDLE_MS + 50)
     t.diagnostic(`${Date.now() - prewarmReturn}ms elapsed since prewarm() returned (preparedIdleMs=${PREWARM_IDLE_MS}ms): response-anchored timer would have evicted Hermes by now`)
-    // Release Hermes gate — initialize proceeds and prepare() completes, starting the timer.
-    await rm(gateFile)
-    // Poll until Hermes session/new appears (prepare() done, completion-anchored timer started).
+    // Poll until Hermes session/new appears — prepare() completed, completion-anchored timer started.
     for (let i = 0; i < 100; i++) {
       const msgs = (await messages()).slice(logOffset)
       if (msgs.some(m => m.command === "hermes" && m.method === "session/new")) break
       await delay(20)
     }
-    const hermesReady = (await messages()).slice(logOffset)
-    assert.ok(hermesReady.some(m => m.command === "hermes" && m.method === "session/new"),
-      "Hermes must complete session/new after gate release")
-    // Claim Hermes immediately — the completion-anchored timer won't fire for another 400ms.
+    assert.ok((await messages()).slice(logOffset).some(m => m.command === "hermes" && m.method === "session/new"),
+      "Hermes must complete session/new after the 1200 ms slow delay")
+    // Claim immediately — completion-anchored timer still has ~400 ms remaining.
     const req = { ...request(), harness: hermes, modelId: "gpt-5.4",
       gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
     const events: RunnerStreamEvent[] = []
