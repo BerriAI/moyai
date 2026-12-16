@@ -99,6 +99,8 @@
 .plan-list li { display: flex; align-items: flex-start; gap: 8px; font-size: 12.5px; line-height: 1.45; color: var(--ui-foreground); }
 .plan-list li[data-status="completed"] { color: var(--ui-muted); text-decoration: line-through; }
 .plan-list li svg { flex: none; margin-top: 2px; }
+.live-tool-preview { margin: -8px 0 14px; }
+.live-tool-preview .tool-caption { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
 .changed-files { position: relative; }
 .changed-files[open] > summary > svg:last-child { transform: none; }
 .changed-files ul {

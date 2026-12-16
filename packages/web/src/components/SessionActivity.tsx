@@ -1,9 +1,28 @@
-import { memo } from "react"
+import { memo, useLayoutEffect, useRef } from "react"
 import { Check, ChevronRight, Circle, CircleAlert, FileCode, LoaderCircle, Minus, Terminal } from "lucide-react"
 import type { PlanEntry } from "@moyai/shared"
 import type { ToolStep } from "./sessionTimeline"
 
 const number = new Intl.NumberFormat()
+
+function LiveOutputPre({ output, live }: { output: string; live: boolean }) {
+  const ref = useRef<HTMLPreElement>(null)
+  const follow = useRef(true)
+  useLayoutEffect(() => {
+    const el = ref.current
+    if (!el || !live || !follow.current) return
+    el.scrollTop = el.scrollHeight
+  }, [output, live])
+  return <pre
+    ref={ref}
+    tabIndex={0}
+    aria-label="Output"
+    onScroll={event => {
+      const el = event.currentTarget
+      follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24
+    }}
+  >{output}</pre>
+}
 
 function EditPreview({ path, oldText, newText }: NonNullable<NonNullable<ToolStep["details"]>["edits"]>[number]) {
   const before = oldText ? oldText.split("\n") : []
@@ -47,7 +66,7 @@ const ToolCard = memo(function ToolCard({ step, running }: { step: ToolStep; run
     </div>}
     {details.output && <div className="tool-preview">
       <div className="tool-caption">Output</div>
-      <pre tabIndex={0} aria-label="Output">{details.output}</pre>
+      <LiveOutputPre output={details.output} live={running && step.state === "pending"} />
     </div>}
     {details.edits?.map(edit => <EditPreview key={edit.path} {...edit} />)}
     {details.editsTruncated && <p>Additional edits truncated.</p>}
@@ -95,6 +114,9 @@ export const SessionActivity = memo(function SessionActivity({ tools, omitted, n
     if (thoughtNode) return thoughtNode
     return tokens ? <p className="session-activity">{tokens}</p> : null
   }
+  const liveDetails = pending && pending.details && (pending.details.command || pending.details.output || pending.details.edits?.length)
+    ? pending.details
+    : undefined
   return <>
     {thoughtNode}
     <details className="session-activity">
@@ -112,5 +134,16 @@ export const SessionActivity = memo(function SessionActivity({ tools, omitted, n
         {notes.map((note, index) => <p key={index}>{note}</p>)}
       </div>
     </details>
+    {liveDetails && <div className="live-tool-preview" aria-live="polite">
+      {liveDetails.command && <div className="tool-preview">
+        <div className="tool-caption"><Terminal size={14} aria-hidden />{liveDetails.command}</div>
+        {liveDetails.output && <LiveOutputPre output={liveDetails.output} live />}
+      </div>}
+      {!liveDetails.command && liveDetails.output && <div className="tool-preview">
+        <div className="tool-caption">Output</div>
+        <LiveOutputPre output={liveDetails.output} live />
+      </div>}
+      {liveDetails.edits?.map(edit => <EditPreview key={edit.path} {...edit} />)}
+    </div>}
   </>
 })

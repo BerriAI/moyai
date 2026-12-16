@@ -156,6 +156,21 @@ export function normalizeToolActivity(update: ToolCall | ToolCallUpdate, previou
     }
   }
   if (details.kind === "edit" && blocks.length > MAX_TOOL_CONTENT_BLOCKS) details.editsTruncated = true
+  if (details.kind === "edit" && edits.size === 0) {
+    const rawPath = textField(update.rawInput, "file_path") ?? textField(update.rawInput, "path")
+    const rawNew = textField(update.rawInput, "new_string") ?? textField(update.rawInput, "content")
+    const rawOld = textField(update.rawInput, "old_string")
+    if (rawPath && rawNew !== undefined) {
+      const path = activityText(rawPath, limits.path)
+      if (path) {
+        edits.set(path, {
+          path,
+          oldText: rawOld !== undefined ? activityText(rawOld, limits.editText) : null,
+          newText: activityText(rawNew, limits.editText),
+        })
+      }
+    }
+  }
   if (edits.size) details.edits = [...edits.values()]
   if (details.kind === "execute") {
     const raw = update.rawOutput
