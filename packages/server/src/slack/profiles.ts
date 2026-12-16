@@ -229,7 +229,7 @@ interface ClickBase {
   deliveryKey: string
 }
 
-/** A Save tap; the value is absent when nothing is picked in the dropdown yet. */
+/** A picker click; the value is absent when nothing is picked in the dropdown yet. */
 export type SlackClick = ClickBase & (
   | { kind: "profile"; name?: string }
   | { kind: "agent"; harnessId?: string }
@@ -246,11 +246,25 @@ const pickers = {
   [pickModelBlock]: { kind: "model", select: "pick_model" },
 } as const
 
-/**
- * Accepts only a signed block_actions Save tap on a picker this server
- * rendered, reading the staged dropdown pick from the message state.
- * Everything else, including the dropdown's own events, is ignored.
- */
+function legacyPick(payload: Record<string, unknown>, action: Record<string, unknown>, kind: SlackClick["kind"]) {
+  const id = action.action_id
+  if (typeof id !== "string") return
+  if (kind === "profile" && /^apply_profile_\d{1,2}$/.test(id)) return action.value
+  if (kind === "agent" && /^pick_agent_\d{1,2}$/.test(id)) return action.value
+  if (kind !== "model" || id !== "pick_model") return
+
+  // Both generations emit pick_model. Only the original standalone select
+  // applies immediately. If Slack omitted the message, wait for Save.
+  const blocks = isRecord(payload.message) ? payload.message.blocks : undefined
+  if (!Array.isArray(blocks)) return
+  const source = blocks.find(block => isRecord(block) && block.block_id === action.block_id)
+  if (!Array.isArray(source?.elements) || source.elements.length !== 1) return
+  const [select] = source.elements
+  if (isRecord(select) && select.type === "static_select" && select.action_id === id
+    && isRecord(action.selected_option)) return action.selected_option.value
+}
+
+/** Reads a signed Save tap or a one-tap control posted before Save was introduced. */
 export function parseSlackClick(payload: unknown): SlackClick | undefined {
   if (!isRecord(payload) || payload.type !== "block_actions") return
   const teamId = isRecord(payload.team) ? payload.team.id : undefined
@@ -267,7 +281,7 @@ export function parseSlackClick(payload: unknown): SlackClick | undefined {
   const control = block === profileActionBlock || block === pickAgentBlock || block === pickModelBlock
     ? pickers[block]
     : undefined
-  if (!control || action.action_id !== "save") return
+  if (!control) return
   if (typeof action.action_ts !== "string" || !slackTs.test(action.action_ts)) return
   let responseUrl: string | undefined
   if (typeof payload.response_url === "string") {
@@ -282,11 +296,18 @@ export function parseSlackClick(payload: unknown): SlackClick | undefined {
     teamId, userId, channel, threadTs, responseUrl,
     deliveryKey: `slack:interactive:${channel}:${userId}:${action.action_ts}`,
   }
-  const values = isRecord(payload.state) && isRecord(payload.state.values) ? payload.state.values : undefined
-  const rawBlockState = values?.[action.block_id as string]
-  const rawElement = isRecord(rawBlockState) ? rawBlockState[control.select] : undefined
-  const selection = isRecord(rawElement) ? rawElement.selected_option : undefined
-  const picked = isRecord(selection) && typeof selection.value === "string" ? selection.value : undefined
+  let picked: string | undefined
+  if (action.action_id === "save") {
+    const values = isRecord(payload.state) && isRecord(payload.state.values) ? payload.state.values : undefined
+    const rawBlockState = values?.[action.block_id as string]
+    const rawElement = isRecord(rawBlockState) ? rawBlockState[control.select] : undefined
+    const selection = isRecord(rawElement) ? rawElement.selected_option : undefined
+    if (isRecord(selection) && typeof selection.value === "string") picked = selection.value
+  } else {
+    const value = legacyPick(payload, action, control.kind)
+    if (typeof value !== "string") return
+    picked = value
+  }
   if (control.kind === "profile") {
     if (picked === undefined) return { ...base, kind: "profile" }
     const name = picked.toLowerCase()

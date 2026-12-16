@@ -801,7 +801,7 @@ export class SlackWorkspace {
   }
 
   /**
-   * Applies a signed block_actions Save tap on the profile, agent or model
+   * Applies a signed Save tap or legacy click on the profile, agent or model
    * picker. The clicker must be a linked sender whose own conversation
    * binding covers this thread, so a teammate's tap can never change
    * someone else's session.

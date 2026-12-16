@@ -157,3 +157,27 @@ test("only a well-formed Save tap on this server's pickers is accepted", () => {
   assert.equal(parseSlackClick({ ...payload, response_url: "https://evil.example/x" })?.responseUrl, undefined)
   assert.equal(parseSlackClick({ ...payload, response_url: "http://hooks.slack.com/x" })?.responseUrl, undefined)
 })
+
+test("messages posted before Save still apply their one-tap controls", () => {
+  function click(block: string, action: Record<string, unknown>, elements?: unknown[]) {
+    const block_id = `${block}:1700.100`
+    return parseSlackClick({
+      type: "block_actions", team: { id: "T1" }, user: { id: "U2" }, channel: { id: "C1" },
+      actions: [{ block_id, action_ts: "1701.001", ...action }],
+      message: { blocks: [{ type: "actions", block_id, elements }] },
+    })
+  }
+
+  const profile = click("moyai_profile", { action_id: "apply_profile_0", value: "fast" })
+  assert.ok(profile?.kind === "profile" && profile.name === "fast")
+  const agent = click("moyai_pick", { action_id: "pick_agent_2", value: "codex" })
+  assert.ok(agent?.kind === "agent" && agent.harnessId === "codex")
+  const select = { type: "static_select", action_id: "pick_model" }
+  const pick = { ...select, selected_option: { value: "test/model" } }
+  const model = click("moyai_pick_model", pick, [select])
+  assert.ok(model?.kind === "model" && model.modelId === "test/model")
+  assert.equal(click("moyai_pick_model", pick, [select, { type: "button", action_id: "save" }]), undefined)
+  assert.equal(click("moyai_pick_model", pick), undefined)
+  assert.equal(click("moyai_pick", { action_id: "pick_agent_2", value: "bad id" }), undefined)
+  assert.equal(click("moyai_profile", { action_id: "pick_agent_2", value: "codex" }), undefined)
+})
