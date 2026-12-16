@@ -1,6 +1,5 @@
 import assert from "node:assert/strict"
 import { createHmac } from "node:crypto"
-import { buffer } from "node:stream/consumers"
 import { Readable } from "node:stream"
 import { test, type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
@@ -755,7 +754,8 @@ test("signed file-only mentions and thread history expose references and support
     }
     assert.equal(url.href, "https://files.slack.com/upload/example")
     assert.equal(new Headers(init.headers).has("authorization"), false)
-    assert.equal((await buffer(init.body as Readable)).toString(), "demo")
+    // Exercise the same body checks as Node fetch, including partially consumed streams.
+    assert.equal(await new Request(url, init).text(), "demo")
     if (revoke) controls.member = false
     return new Response("ok")
   })
@@ -790,6 +790,7 @@ test("signed file-only mentions and thread history expose references and support
   }
   const caption = { text: "工具".repeat(4_000) }
   const sent = await upload(1, caption)
+  assert.equal(sent.statusCode, 200)
   assert.deepEqual(sent.json(), { channel: "C1", fileId: "F2" })
   assert.deepEqual((await upload(1, caption)).json(), sent.json())
   assert.equal(files.posts.length, 1)
