@@ -1265,7 +1265,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const response = await server.app.inject({
       method: "POST", url: `/api/sessions/${sourceId}/switch-harness`, payload: { harnessId: "codex" },
     })
-    assert.equal(response.statusCode, 502, response.body)
+    assert.equal(response.statusCode, 500, response.body)
     assert.match(response.json().error, /Could not switch agents:.*checkpoint.*413/i)
     assert.equal((await server.store.listSessions()).length, 1)
     assert.equal((await server.store.getSession(sourceId))?.status, "idle")

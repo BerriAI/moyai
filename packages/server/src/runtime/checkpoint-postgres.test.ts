@@ -161,7 +161,7 @@ describe("PostgreSQL checkpoint relay", { skip: !databaseUrl }, () => {
         controller.enqueue(chunk)
       },
     })
-    const options = { method: "PUT", headers: { "content-length": String(bytes) }, body, duplex: "half" }
+    const options = { method: "PUT", headers: { "content-length": String(bytes) }, body, duplex: "half" as const }
     const response = await fetch(upload, options)
     assert.equal(response.status, 200, await response.text())
     assert.equal((await rows(key)).chunks, 65)
