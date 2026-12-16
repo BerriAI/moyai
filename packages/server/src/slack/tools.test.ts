@@ -395,6 +395,22 @@ test("a completed question reaches the thread with a session link and no progres
   assert.equal(events.find(e => e.kind === "assistant_message")?.payload.text, "Checking. Running tests. Which branch should I use?")
 })
 
+test("a cleanup tool after a distinct final answer still delivers the answer once", async t => {
+  const { controls, start, complete, workspace, notices } = await fixture(t)
+  const segments = ["Checking.", "Found it."]
+  controls.stream = [
+    { type: "message", text: "Checking." },
+    { type: "message", text: "Found it." },
+    { type: "tool_call", callId: "cleanup", name: "cleanup", input: {} },
+    { type: "complete", text: "Found it.", segments },
+  ]
+  await start()
+  await complete()
+  await workspace.recover()
+  await workspace.recover()
+  assert.deepEqual(notices, segments)
+})
+
 test("a turn ending on a tool keeps the joined transcript in Moyai", async t => {
   const { controls, start, complete, workspace, notices } = await fixture(t)
   controls.stream = [
@@ -415,10 +431,11 @@ test("a blank reply after a tool does not replay earlier narration after recover
   const { controls, start, complete, workspace, notices } = await fixture(t)
   controls.stream = [
     { type: "tool_call", callId: "1", name: "history", input: {} },
+    { type: "message", text: "Reading." },
     { type: "message", text: "Checking the thread." },
     { type: "tool_call", callId: "2", name: "read", input: {} },
     { type: "delta", text: " \n" },
-    { type: "complete", text: "Checking the thread." },
+    { type: "complete", text: "Checking the thread.", segments: ["Reading.", "Checking the thread."] },
   ]
   await start()
   await complete()
