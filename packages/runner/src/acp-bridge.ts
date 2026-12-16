@@ -153,7 +153,7 @@ function formatThought(rawText: string, truncated: boolean, terminal: boolean): 
   const stable = rawText.replace(/(?:\x1b(?:\[[0-?]*[ -/]*|\][^\x07\x1b]*(?:\x1b)?|[ -/]*)|\x9b[0-?]*[ -/]*|\x9d[^\x07\x1b\x9c]*(?:\x1b)?|[\ud800-\udbff])$/, "")
   const plain = stripActivityControls(stable)
   // A terminal flush gets no further chunks, so a trailing secret prefix is plain text, not a secret.
-  const cleaned = terminal ? redactRunnerText(plain) : redactRunnerTextPrefix(plain)
+  const cleaned = terminal ? redactRunnerText(plain, undefined, truncated) : redactRunnerTextPrefix(plain)
   const limit = THOUGHT_STREAM_LIMITS.maxBytes
   if (truncated || Buffer.byteLength(cleaned) > limit) return truncateActivity(cleaned + TRUNCATED, limit)
   return cleaned

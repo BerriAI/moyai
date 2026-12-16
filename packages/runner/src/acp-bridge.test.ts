@@ -751,6 +751,23 @@ describe("ACP process reuse", () => {
     assert.equal(thoughtText, text)
   })
 
+  it("redacts a secret cut short by the thought capture limit", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const secret = randomUUID().repeat(4)
+    const prefix = secret.slice(0, secret.length / 2)
+    const captureLimit = 2 * THOUGHT_STREAM_LIMITS.maxBytes
+    const repeated = `${secret} `.repeat(Math.floor((captureLimit - prefix.length) / (secret.length + 1)))
+    const text = repeated.padEnd(captureLimit - prefix.length) + secret
+    const events: RunnerStreamEvent[] = []
+    await withRedactedSecrets([secret], () => bridge.runTurn(
+      { ...request(), prompt: "thought-limit:" + text }, root, new AbortController().signal, event => events.push(event),
+    ))
+    const thoughtText = events.flatMap(e => e.type === "thought_delta" ? [e.text] : []).join("")
+    assert.ok(!thoughtText.includes(prefix))
+    assert.ok(thoughtText.endsWith("[REDACTED]\n[… truncated]"))
+  })
+
   it("cancels a prompt, keeps a responsive process, and never replays a dispatched prompt", async t => {
     const bridge = new AcpBridge({ promptTimeoutMs: 500 })
     t.after(() => bridge.close())
