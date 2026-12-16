@@ -125,9 +125,10 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
         const token = authorization?.startsWith("Bearer ") ? authorization.slice(7) : request.headers["x-api-key"]
         const access = typeof token === "string" && login.open<RunAccess>(relayPurpose(path), token)
         if (!access) return reply.code(401).send({ error: "Invalid run credential" })
-        const now = Date.now()
-        if (access.expires <= now && !(typeof access.runId === "string" && store instanceof PostgresStore
-          && await store.hasTurnRelayAccess(access.runId, now))) {
+        const activityExpiry = typeof access.runId === "string" && store instanceof PostgresStore
+          ? await store.getTurnRelayExpiry(access.runId) : 0
+        const expires = Math.max(access.expires, activityExpiry)
+        if (expires <= Date.now()) {
           // The run id comes from the authenticated credential and names no secret.
           console.warn(`[moyai-gateway] expired run credential refused run=${access.runId} path=${path}`)
           return reply.code(401).send({ error: "Run credential expired" })
@@ -241,7 +242,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
             // again before a late result can enter the session or workspace.
             const live = await store.getRun(run.id)
             const owner = await store.getSession(session.id)
-            if (abort.signal.aborted || access.expires <= Date.now() || live?.status !== "running" ||
+            if (abort.signal.aborted || expires <= Date.now() || live?.status !== "running" ||
                 owner?.writerEpoch !== run.writerEpoch || owner.sandboxId !== run.sandboxId ||
                 owner.userId !== access.userId || owner.teamId !== access.teamId ||
                 !(await login.hasActiveGrant(access.userId, access.revision))) {

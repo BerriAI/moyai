@@ -133,7 +133,9 @@ for (const rejectCatalog of [false, true]) {
     const githubFetch = t.mock.fn(async (url: string | URL | Request, init?: RequestInit) => {
       const path = new URL(String(url)).pathname
       if (path === "/user/repos") {
-        assert.equal(new Headers(init?.headers).get("authorization"), `Bearer ${oldToken}`)
+        const auth = new Headers(init?.headers).get("authorization")
+        if (auth === `Bearer ${newToken}`) return Response.json([])
+        assert.equal(auth, `Bearer ${oldToken}`)
         catalogStarted.resolve()
         return catalog.promise
       }
@@ -192,7 +194,7 @@ for (const rejectCatalog of [false, true]) {
       assert.deepEqual(JSON.parse(runnerEnv.MOYAI_GIT_COMMITTER!),
         { name: "test-account", email: "42+test-account@users.noreply.github.com" })
     }
-    assert.equal(githubFetch.mock.callCount(), rejectCatalog ? 1 : 3)
+    assert.equal(githubFetch.mock.callCount(), rejectCatalog ? 1 : 4)
   })
 }
 

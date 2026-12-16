@@ -11,7 +11,7 @@
   },
   "scripts": {
     "build": "npm run build -w @moyai/shared && sh -c 'tsc -b & p1=$!; npm run build -w @moyai/web & p2=$!; wait $p1 && wait $p2'",
-    "typecheck": "npm run build -w @moyai/shared && sh -c 'tsc -b & p1=$!; npm run typecheck -w @moyai/web & p2=$!; wait $p1 && wait $p2'",
+    "typecheck": "tsc -b && npm run typecheck -w @moyai/web",
     "test": "tsc -b packages/shared packages/runner && npm run test -w @moyai/shared && npm run test -w @moyai/runner && npm run test -w @moyai/server && npm run test -w @moyai/web",
     "test:computer": "sh packages/runner/test/computer.sh",
     "dev": "npm run dev -w @moyai/server",
