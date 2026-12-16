@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process"
 import { createHash, randomUUID } from "node:crypto"
 import { constants } from "node:fs"
-import { mkdir, mkdtemp, open, rename, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, open, rename, rm, unlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { stripVTControlCharacters } from "node:util"
@@ -113,6 +113,9 @@ export async function prepareWorkspace(
   let outcome: Awaited<ReturnType<typeof runScript>>
   try {
     await mkdir(directory, { recursive: true })
+    await unlink(path).catch(error => {
+      if (error.code !== "ENOENT") throw error
+    })
     const scratch = await mkdtemp(join(tmpdir(), "moyai-prepare-"))
     try {
       const script = join(scratch, "prepare.sh")

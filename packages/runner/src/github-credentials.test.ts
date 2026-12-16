@@ -232,7 +232,7 @@ describe("Sandbox Git identity", () => {
   it("commits in a leased ACP session as the granted identity without mutating global configuration", async () => {
     const { home, env: base } = await identityFreeHome()
     await writeFile(join(home, ".gitconfig"), imageConfig)
-    const lease = new GitHubCredentialLease()
+    const lease = new GitHubCredentialLease(home)
     let repo: string | undefined
     try {
       const env = lease.environment(base)
@@ -263,7 +263,7 @@ describe("Sandbox Git identity", () => {
     const { home, env: base } = await identityFreeHome()
     await writeFile(join(home, ".gitconfig"), imageConfig)
     const imageIdent = "Image Default <image@example.test>|Image Default <image@example.test>"
-    const lease = new GitHubCredentialLease()
+    const lease = new GitHubCredentialLease(home)
     let repo: string | undefined
     try {
       const env = lease.environment(base)
@@ -287,7 +287,7 @@ describe("Sandbox Git identity", () => {
   it("preserves Git settings saved during a warm ACP session across turn boundaries", async () => {
     const { home, env: base } = await identityFreeHome()
     await writeFile(join(home, ".gitconfig"), imageConfig)
-    const lease = new GitHubCredentialLease()
+    const lease = new GitHubCredentialLease(home)
     let repo: string | undefined
     try {
       const env = lease.environment(base)
@@ -315,13 +315,54 @@ describe("Sandbox Git identity", () => {
     }
   })
 
+  it("preserves workspace Git settings across lease replacement and checkpoint restore without saving the grant", async t => {
+    const { home, env: base } = await identityFreeHome()
+    const workspace = await mkdtemp(join(tmpdir(), "moyai-git-workspace-"))
+    const restored = await mkdtemp(join(tmpdir(), "moyai-git-restored-"))
+    const repo = await initRepo(base)
+    t.after(async () => {
+      await Promise.all([home, workspace, restored, repo].map(path => rm(path, { recursive: true, force: true })))
+    })
+    await writeFile(join(home, ".gitconfig"), imageConfig)
+    const lease = new GitHubCredentialLease(workspace)
+    let configPath: string
+    try {
+      const env = lease.environment(base)
+      configPath = env.GIT_CONFIG_GLOBAL!
+      lease.begin({ GITHUB_TOKEN: token, MOYAI_GIT_COMMITTER: JSON.stringify(identity) })
+      execFileSync("git", ["config", "--global", "core.editor", "restored-editor"], { cwd: repo, env })
+      const config = await readFile(configPath, "utf8")
+      assert.match(config, /restored-editor/)
+      assert.ok(!config.includes(token) && !config.includes(identity.email))
+      await createWorkspaceBundle(workspace, [], bundle => extractWorkspaceBundle(restored, bundle))
+    } finally {
+      lease.close()
+    }
+    await access(configPath)
+    for (const root of [workspace, restored]) {
+      const replacement = new GitHubCredentialLease(root)
+      try {
+        const env = replacement.environment(base)
+        assert.equal(execFileSync("git", ["config", "--global", "--get", "core.editor"], {
+          cwd: repo, env, encoding: "utf8",
+        }).trim(), "restored-editor")
+        assert.equal(commit(repo, env, "without previous grant"), "Image Default <image@example.test>|Image Default <image@example.test>")
+        assert.throws(() => execFileSync("git", ["credential", "fill"], {
+          env, input: "protocol=https\nhost=github.com\npath=example/repo.git\n\n", stdio: ["pipe", "pipe", "pipe"],
+        }))
+      } finally {
+        replacement.close()
+      }
+    }
+  })
+
   it("keeps explicit XDG Git configuration in the inherited chain", async () => {
     const { home, env: base } = await identityFreeHome()
     const xdg = join(home, "xdg")
     await mkdir(join(xdg, "git"), { recursive: true })
     await writeFile(join(xdg, "git", "config"), "[user]\n\tname = Xdg Default\n\temail = xdg@example.test\n")
     base.XDG_CONFIG_HOME = xdg
-    const lease = new GitHubCredentialLease()
+    const lease = new GitHubCredentialLease(home)
     let repo: string | undefined
     try {
       const env = lease.environment(base)
@@ -363,7 +404,6 @@ describe("Sandbox Git identity", () => {
     const { home, env: base } = await identityFreeHome()
     await writeFile(join(home, ".gitconfig"), imageConfig)
     const turnEnv = { GITHUB_TOKEN: token, MOYAI_GIT_COMMITTER: JSON.stringify(identity) }
-    const sessionKey = `turn-scoped-session-${Date.now()}`
     let repo: string | undefined
     try {
       await withGitHubCredentialFile(turnEnv, async files => {
@@ -371,14 +411,14 @@ describe("Sandbox Git identity", () => {
         repo = await initRepo(env)
         execFileSync("git", ["config", "--global", "core.editor", "turn-editor"], { cwd: repo, env })
         assert.equal(commit(repo, env, "granted"), `${grantedIdent}|${grantedIdent}`)
-      }, sessionKey)
+      }, home)
       await withGitHubCredentialFile(turnEnv, async files => {
         const env = withGitHubCredentials({ ...base, ...turnEnv }, turnEnv, files)
         assert.equal(execFileSync("git", ["config", "--get", "core.editor"], { cwd: repo!, env, encoding: "utf8" }).trim(),
           "turn-editor", "a setting saved in one turn-scoped turn is still saved in the next turn")
         assert.equal(commit(repo!, env, "next"), `${grantedIdent}|${grantedIdent}`,
           "the granted identity still applies in the next turn")
-      }, sessionKey)
+      }, home)
       assert.equal(await readFile(join(home, ".gitconfig"), "utf8"), imageConfig,
         "settings saved in the session never mutate the inherited global file")
     } finally {
@@ -389,7 +429,7 @@ describe("Sandbox Git identity", () => {
 
   it("ignores a malformed identity grant instead of configuring Git", async () => {
     const { home, env: base } = await identityFreeHome()
-    const lease = new GitHubCredentialLease()
+    const lease = new GitHubCredentialLease(home)
     let repo: string | undefined
     try {
       const env = lease.environment(base)
