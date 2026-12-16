@@ -3,7 +3,7 @@ import test from "node:test"
 import type { Run, SessionEvent } from "@moyai/shared"
 import { applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, openCreatedSession, openSessionTranscript, SessionTranscriptCache } from "../src/sessionTranscript"
 import { slackTimeline } from "../src/components/slackTimeline"
-import type { SessionTimeline } from "../src/components/sessionTimeline"
+import { selectCompactionStartedAt, type SessionTimeline } from "../src/components/sessionTimeline"
 import { computeFollowUpRuns } from "../src/sessionQueue"
 
 interface Detail { session: { id: string }; events: SessionEvent[]; runs: Run[]; approvals: never[] }
@@ -120,6 +120,42 @@ test("ordered stream events settle queue badges across stale metadata, reconnect
   await settle()
   assert.deepEqual(badges(), [], "reopening a cached transcript preserves terminal evidence")
   reopened.close()
+})
+
+test("a streamed compaction shows while the run metadata is still queued", async () => {
+  const start: SessionEvent = {
+    ...message("A", 2), runId: "run", kind: "tool_call", payload: { callId: "compact", name: "Compact conversation" },
+  }
+  const h = harness({ A: [{ ...message("A", 1), runId: "run" }] })
+  h.runs.A = [{ id: "run", sessionId: "A", status: "queued", startedAt: start.createdAt } as Run]
+  const transcript = h.open("A", new SessionTranscriptCache())
+  await settle()
+  const stream = h.subscriptions.at(-1)!
+  const compaction = (sessionId = "A") => selectCompactionStartedAt(h.timelines.at(-1)!, sessionId)
+  assert.equal(compaction(), undefined)
+
+  stream.emit(start)
+  h.flushFrames()
+  assert.equal(h.loaded.at(-1)!.runs[0]?.status, "queued")
+  assert.equal(compaction(), start.createdAt, "the compaction event does not wait for running metadata or a running event")
+  assert.equal(compaction("B"), undefined)
+
+  stream.emit({ ...start, id: "different-run-result", seq: 3, runId: "other", kind: "tool_result", payload: { callId: "compact" } })
+  h.flushFrames()
+  assert.equal(compaction(), start.createdAt)
+
+  stream.emit({ ...start, id: "matching-result", seq: 4, kind: "tool_result", payload: { callId: "compact" } })
+  h.flushFrames()
+  assert.equal(compaction(), undefined)
+
+  stream.emit({ ...start, id: "second-compaction", seq: 5 })
+  h.flushFrames()
+  assert.equal(compaction(), start.createdAt)
+
+  stream.emit({ ...start, id: "terminal", seq: 6, kind: "status", payload: { status: "idle" } })
+  h.flushFrames()
+  assert.equal(compaction(), undefined)
+  transcript.close()
 })
 
 test("Slack history updates in place without replacing the private event cache or cursor", async () => {
