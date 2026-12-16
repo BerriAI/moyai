@@ -46,7 +46,7 @@ export function ConnectorSetupDialog({ catalog, initial, close, refresh, select,
 
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!provider || busy || catalog.action === "none") return
+    if (!provider || busy || catalog.action === "none" || duplicate || (request && pending)) return
     const form = event.currentTarget
     const data = new FormData(form)
     if (shared) requestId.current ??= crypto.randomUUID()
@@ -73,9 +73,13 @@ export function ConnectorSetupDialog({ catalog, initial, close, refresh, select,
     if (connectorLabel(server.name) !== name || server.state === "external") return false
     const variant = connectorVariant(server.name)
     if (request) return !variant || variant.region === region
-    if (!variant) return /_personal(?:_[a-f0-9]{12})?$/.test(server.name)
-    return !variant.shared && variant.region === region && variant.readOnly === !writes
+    return variant && !variant.shared && variant.region === region && variant.readOnly === !writes
   })
+  // Older personal names don't encode region or tool access. Offer the existing
+  // connection without assuming that it matches the selected settings.
+  const legacy = !request && !shared && !duplicate && catalog.mcps.find(server =>
+    server.state !== "external" && connectorLabel(server.name) === name &&
+    !connectorVariant(server.name) && /_personal(?:_[a-f0-9]{12})?$/.test(server.name))
   const pending = provider && catalog.pending.some(key => connectorLabel(key) === name &&
     (connectorVariant(key)?.region ?? region) === region)
   return <ManagementDialog open onOpenChange={open => { if (!open && !busy) close() }}
@@ -90,7 +94,7 @@ export function ConnectorSetupDialog({ catalog, initial, close, refresh, select,
     </> : provider ? <>
       <Button variant="ghost" disabled={busy} onClick={() => { setProvider(undefined); setAudience("personal"); setRegion("us"); setWrites(false); resetAttempt() }}>Back</Button>
       {duplicate ? <Button onClick={() => { close(); select(duplicate) }}>View connector</Button>
-        : !(pending && request) && <Button form={formId} disabled={busy || (audience === "teams" && !selected.some(id => catalog.teams.some(t => t.id === id)))}>{busy ? "Saving…" : submitLabel}</Button>}
+        : !(pending && request) && <Button form={formId} disabled={busy || (audience === "teams" && !selected.some(id => catalog.teams.some(t => t.id === id)))}>{busy ? "Saving…" : legacy ? "Add separate connection" : submitLabel}</Button>}
     </> : dashboard && <Button variant="ghost" asChild><a href={dashboard} target="_blank" rel="noreferrer">More connectors in LiteLLM</a></Button>}>
     {!provider ? (["pylon", "linear"] as const).map(key =>
       <button className="management-row integration-link" key={key} onClick={() => setProvider(key)}>
@@ -122,6 +126,10 @@ export function ConnectorSetupDialog({ catalog, initial, close, refresh, select,
         </div>}
       {duplicate ? <p>{name} is already configured. Open the existing connector to check its status.</p>
         : pending && request ? <p role="status">Pending admin approval</p> : <>
+        {legacy && <div>
+          <p>An older {name} connection exists. Check its settings before adding another.</p>
+          <Button type="button" variant="outline" disabled={busy} onClick={() => { close(); select(legacy) }}>View connector</Button>
+        </div>}
         {audience === "teams" && <fieldset className="connector-teams" disabled={busy}><legend>Teams with access</legend>
           {catalog.teams.map(team => <label className="management-check" key={team.id}>
             <input type="checkbox" name="team" value={team.id} checked={selected.includes(team.id)}
