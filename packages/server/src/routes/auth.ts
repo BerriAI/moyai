@@ -1,25 +1,45 @@
-import type { FastifyInstance } from "fastify"
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
+import { z } from "zod"
+import type { AuthOptions } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import { SESSION_SECONDS, type SessionLogin } from "../gateway/login.js"
 import { clearSessionCookie, getRequestUser, setSessionCookie } from "../auth/auth.js"
+import { AccountError, MIN_PASSWORD_LENGTH, publicUser, type Accounts } from "../auth/accounts.js"
+import type { SsoConfiguration } from "../auth/sso.js"
 
-export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, login?: SessionLogin, skillsEnabled = false): void {
+export const Password = z.string().min(MIN_PASSWORD_LENGTH, `Use at least ${MIN_PASSWORD_LENGTH} characters.`).max(256)
+export const Email = z.string().trim().toLowerCase().email().max(254)
+export const DisplayName = z.string().trim().min(1).max(160)
+
+const Setup = z.object({ name: DisplayName, email: Email, password: Password })
+const SignIn = z.object({ email: z.string().max(254), password: z.string().max(256) })
+
+export interface AuthRouteOptions {
+  login?: SessionLogin
+  accounts?: Accounts
+  sso?: SsoConfiguration
+  skillsEnabled?: boolean
+}
+
+export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { login, accounts, sso, skillsEnabled = false }: AuthRouteOptions = {}): void {
   app.get("/api/health", async () => ({
     status: "ok",
     version: "2.0.0",
     runtimeProfile: config.runtimeProfile,
   }))
 
-  app.get("/api/auth/config", async () => ({
+  app.get("/api/auth/config", async (): Promise<AuthOptions> => ({
     mode: config.authMode,
-    oidcEnabled: Boolean(config.oidcIssuer && config.oidcClientId),
-    oidcIssuer: config.oidcIssuer ?? null,
+    setupRequired: accounts ? await accounts.setupRequired() : false,
+    passwordSignIn: Boolean(accounts && config.authMode !== "proxy"),
+    ssoSignIn: config.authMode === "litellm" || Boolean(await sso?.login()),
   }))
 
   app.get("/api/me", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    return { user, skillsEnabled, skillsHubUrl: login?.skillsHubUrl }
+    const account = await accounts?.me(user)
+    return { user, signIn: account?.signIn ?? null, skillsEnabled, skillsHubUrl: login?.skillsHubUrl }
   })
 
   app.post("/api/auth/login", async (request, reply) => {
@@ -39,44 +59,82 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, logi
     return { user, csrf }
   })
 
-  if (login) {
-    const options = { path: "/", httpOnly: true, sameSite: "lax" as const, secure: login.publicUrl.startsWith("https:") }
-    const flowBase = config.authMode === "oidc" ? "moyai_oidc_login" : "moyai_gateway_login"
-    const cookie = options.secure ? `__Host-${flowBase}` : flowBase
-    const unavailableError = config.authMode === "oidc"
-      ? "OIDC sign-in is temporarily unavailable."
-      : "LiteLLM Gateway sign-in is temporarily unavailable."
+  const ssoOptions = login && { path: "/", httpOnly: true, sameSite: "lax" as const, secure: login.publicUrl.startsWith("https:") }
+  const endSsoSession = async (request: FastifyRequest, reply: FastifyReply) => {
+    if (!login || !ssoOptions) return
+    await login.logout(request.cookies[login.sessionCookie])
+    reply.clearCookie(login.sessionCookie, { path: "/", secure: ssoOptions.secure })
+  }
+
+  if (accounts) {
+    const rateLimit = { rateLimit: { max: 10, timeWindow: "1 minute" } }
+    app.post("/api/auth/setup", { config: rateLimit }, async (request, reply) => {
+      if (config.authMode === "proxy" || config.authMode === "litellm") {
+        const user = config.authMode === "proxy"
+          ? getRequestUser(request, config)
+          : await login?.identify(request.cookies[login.sessionCookie]).catch(() => null)
+        if (!user) return reply.status(401).send({ error: "Not authenticated" })
+        return { user: publicUser(await accounts.claimAdmin(user)) }
+      }
+      const admin = await accounts.setup(Setup.parse(request.body))
+      await endSsoSession(request, reply)
+      reply.setCookie(accounts.cookie, accounts.issue(admin.id, admin.sessionEpoch), accounts.cookieOptions)
+      return { user: publicUser(admin) }
+    })
+
+    if (config.authMode !== "proxy") {
+      app.post("/api/auth/password", { config: rateLimit }, async (request, reply) => {
+        const { email, password } = SignIn.parse(request.body)
+        const user = await accounts.signIn(email, password)
+        await endSsoSession(request, reply)
+        reply.header("cache-control", "no-store").setCookie(accounts.cookie, accounts.issue(user.id, user.sessionEpoch), accounts.cookieOptions)
+        return { user: publicUser(user) }
+      })
+    }
+  }
+
+  if (login && ssoOptions) {
+    const flowBase = config.authMode === "litellm" ? "moyai_gateway_login" : "moyai_oidc_login"
+    const cookie = ssoOptions.secure ? `__Host-${flowBase}` : flowBase
+    const unavailableError = config.authMode === "litellm"
+      ? "LiteLLM Gateway sign-in is temporarily unavailable."
+      : "Single sign-on is unavailable. Ask an admin to check the SSO settings."
     app.post(login.startPath, { config: { rateLimit: { max: 20, timeWindow: "1 minute" } } }, async (_request, reply) => {
       try {
         const { url, flow, maxAge } = await login.begin()
-        reply.header("cache-control", "no-store").setCookie(cookie, flow, { ...options, maxAge })
+        reply.header("cache-control", "no-store").setCookie(cookie, flow, { ...ssoOptions, maxAge })
         return { url }
       } catch {
         return reply.status(503).send({ error: unavailableError })
       }
     })
     app.get(login.callbackPath, async (request, reply) => {
-      reply.header("cache-control", "no-store").header("referrer-policy", "no-referrer").clearCookie(cookie, options)
+      reply.header("cache-control", "no-store").header("referrer-policy", "no-referrer").clearCookie(cookie, ssoOptions)
       const { code, state, error } = request.query as Record<string, unknown>
       if (error) return reply.redirect("/?signin=cancelled", 303)
+      let session: string
       try {
-        const session = await login.finish(request.cookies[cookie], state, code)
-        await login.logout(request.cookies[login.sessionCookie])
-        reply.setCookie(login.sessionCookie, session, { ...options, maxAge: SESSION_SECONDS })
-        return reply.redirect("/", 303)
+        session = await login.finish(request.cookies[cookie], state, code)
       } catch {
         return reply.redirect("/?signin=failed", 303)
       }
+      try {
+        await accounts?.recordSignIn(await login.identify(session))
+      } catch (error) {
+        await login.logout(session)
+        return reply.redirect(error instanceof AccountError && error.statusCode === 403 ? "/?signin=disabled" : "/?signin=failed", 303)
+      }
+      await login.logout(request.cookies[login.sessionCookie])
+      if (accounts) reply.clearCookie(accounts.cookie, { path: "/", secure: ssoOptions.secure })
+      reply.setCookie(login.sessionCookie, session, { ...ssoOptions, maxAge: SESSION_SECONDS })
+      return reply.redirect("/", 303)
     })
   }
 
   app.post("/api/auth/logout", async (request, reply) => {
-    if (login) {
-      await login.logout(request.cookies[login.sessionCookie])
-      reply.clearCookie(login.sessionCookie, { path: "/", secure: login.publicUrl.startsWith("https:") })
-    } else {
-      clearSessionCookie(reply)
-    }
+    if (accounts) reply.clearCookie(accounts.cookie, { path: "/", secure: accounts.cookieOptions.secure })
+    if (login) await endSsoSession(request, reply)
+    else if (!accounts) clearSessionCookie(reply)
     return { ok: true }
   })
 }

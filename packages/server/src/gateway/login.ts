@@ -59,6 +59,8 @@ export interface DelegatedGatewayLogin extends SessionLogin {
   seal(purpose: string, value: object): string
   open<T>(purpose: string, sealed?: string | null): T | null
   account(userId: string, expectedRevision?: string): Promise<{ user: AuthUser; revision: string }>
+  /** Whether a saved sign-in is still valid, without renewing it. */
+  hasActiveGrant(userId: string, expectedRevision?: string): Promise<boolean>
   request(userId: string, path: string, init?: RequestInit, revision?: string): Promise<Response>
 }
 
@@ -201,6 +203,7 @@ export class GatewayLogin implements DelegatedGatewayLogin {
       id: `litellm-${digest(JSON.stringify([this.issuer, token.user_id, teamId]))}`,
       email: token.user_email ?? "", name: (token.user_alias?.trim() || token.user_email || token.user_id).slice(0, 160),
       teamId, role: token.user_role === "proxy_admin" ? "admin" : "member",
+      subject: `litellm-${digest(JSON.stringify([this.issuer, token.user_id]))}`,
     }
     const bound = token.token_type === "DPoP"
     if (!bound && !loopback(new URL(this.callback))) throw new SignInRequired()
@@ -235,7 +238,7 @@ export class GatewayLogin implements DelegatedGatewayLogin {
   private async grant(userId: string, revision?: string): Promise<Grant> {
     const purpose = `grant:${userId}`
     const current = this.open<Grant>(purpose, await this.store.getGatewayGrant(userId))
-    if (!current || current.expires <= Date.now() || (revision && current.revision !== revision)) throw new SignInRequired()
+    if (!current?.user.subject || current.expires <= Date.now() || (revision && current.revision !== revision)) throw new SignInRequired()
     if (current.renewAt > Date.now()) return current
     let refreshed: Grant | null = null
     await this.store.updateGatewayGrant(userId, async (encrypted) => {
@@ -274,7 +277,7 @@ export class GatewayLogin implements DelegatedGatewayLogin {
 
   async hasActiveGrant(userId: string, expectedRevision?: string): Promise<boolean> {
     const current = this.open<Grant>(`grant:${userId}`, await this.store.getGatewayGrant(userId))
-    return Boolean(current && current.expires > Date.now() && (!expectedRevision || current.revision === expectedRevision))
+    return Boolean(current?.user.subject && current.expires > Date.now() && (!expectedRevision || current.revision === expectedRevision))
   }
 
   async request(userId: string, path: string, init: RequestInit = {}, revision?: string) {

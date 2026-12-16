@@ -2,7 +2,7 @@
 
 ## Connect your organization
 
-1. As a Moyai administrator, open **Integrations → GitHub → Connect GitHub**. In OIDC mode, any signed-in user can connect the first app and becomes its owner. Only that owner or a Moyai administrator can manage the connection afterward.
+1. As a Moyai administrator, open **Integrations → GitHub → Connect GitHub**. In accounts mode, with no GitHub deployment overrides, any signed-in user can connect the first app and becomes its owner. Only that owner or a Moyai administrator can manage the connection afterward.
 2. Optionally enter the GitHub organization that should own the app. Leave it blank to register the app under your GitHub account. Click **Continue to GitHub** and approve app creation.
 3. On GitHub, select the organization and choose **All repositories** or **Only select repositories**. Review the permissions and install. If prompted, authorize the app so Moyai can verify the installation. If GitHub offers **Request** instead of **Install**, an organization owner must approve; return to Moyai and choose **Connect GitHub** to complete setup.
 4. Moyai returns you to **Integrations** and shows the connected organization. Choose **Connect another organization** to repeat just the installation step for another organization.
@@ -34,5 +34,5 @@ Legacy shared organization access still requires `MOYAI_AUTH_MODE=proxy` and an 
 
 Event providers do not have a browser identity. Expose only the hook paths you use outside interactive proxy authentication, and leave Moyai's request verification enabled.
 
-- The [Slack workspace bot](../README.md#slack-workspace-bot) uses `/hooks/slack/events` and verifies Slack's signature with the signing secret saved in **Admin → Workspace Integrations**. The separate `/hooks/slack` automation trigger uses `SLACK_SIGNING_SECRET` if enabled. Both check the original body, request timestamp, and signed URL-verification challenges.
+- The [Slack workspace bot](../README.md#slack-workspace-bot) uses `/hooks/slack/events` and verifies Slack's signature with the signing secret saved in **Settings → Slack**. The separate `/hooks/slack` automation trigger uses `SLACK_SIGNING_SECRET` if enabled. Both check the original body, request timestamp, and signed URL-verification challenges.
 - The generic `/hooks/webhook` automation trigger uses `MOYAI_WEBHOOK_SECRET`. Pass the secret as a bearer credential, not in a URL or browser code.

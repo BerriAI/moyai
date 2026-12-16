@@ -37,7 +37,7 @@
 .management-dialog textarea { resize: vertical; min-height: 100px; }
 .management-dialog select { appearance: auto; }
 .management-dialog .management-search input[type="search"] { border: 0; background: transparent; padding: 0; }
-.management-dialog :is(input, textarea, select):focus-visible { outline: 2px solid var(--ui-primary); outline-offset: 2px; }
+.management-dialog :is(input, textarea, select):focus-visible, .management-input:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: 2px; }
 .management-dialog :is(button, summary):focus-visible, .management-panel :is(button, summary):focus-visible { outline: 2px solid var(--ui-primary); outline-offset: 3px; }
 .management-details { border-top: 1px solid var(--ui-border); padding-top: 16px; }
 .management-details summary { cursor: pointer; color: var(--ui-muted); font-size: 13px; }
