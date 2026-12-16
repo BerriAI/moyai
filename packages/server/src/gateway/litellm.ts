@@ -1,5 +1,6 @@
+import { createHash } from "node:crypto"
 import { SpanKind } from "@opentelemetry/api"
-import type { AttributionHeaders, GatewayMcpServer, SkillRef } from "@moyai/shared"
+import type { AttributionHeaders, GatewayMcpServer, ModelPolicy, SkillRef } from "@moyai/shared"
 import { AccountError } from "../auth/accounts.js"
 import { SignInRequired, type DelegatedGatewayLogin } from "./login.js"
 import { SkillsHub } from "./skills.js"
@@ -14,8 +15,68 @@ export interface ModelEntry {
   ownedBy?: string
 }
 
+interface ModelCapabilities extends ModelPolicy {
+  chat: boolean | undefined
+}
+
+const chatModes = new Set(["chat", "responses"])
+const chatEndpoints = new Set(["chat/completions", "responses", "messages"])
+const nonChatModes = new Set([
+  "completion", "text_completion", "embedding", "image_generation", "image_edit", "audio_transcription",
+  "audio_speech", "moderation", "rerank", "realtime", "search", "video_generation",
+])
+
+function record(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {}
+}
+
+function modelCapabilities(body: unknown) {
+  const rows = record(body).data
+  const deployments = new Map<string, ModelCapabilities[]>()
+  if (Array.isArray(rows)) for (const row of rows) {
+    const { model_name: id, model_info } = record(row)
+    const {
+      mode, supported_endpoints: endpoints, blocked, supports_reasoning: reasoning,
+      supports_adaptive_thinking: adaptive, max_output_tokens: max,
+    } = record(model_info)
+    if (typeof id !== "string" || !id || blocked === true) continue
+    const chat = (typeof mode === "string" && chatModes.has(mode)) ||
+      (Array.isArray(endpoints) && endpoints.some(endpoint => typeof endpoint === "string" &&
+        chatEndpoints.has(endpoint.replace(/^\/?(?:v1\/)?/, "")))) ? true
+      : typeof mode === "string" && nonChatModes.has(mode) ? false : undefined
+    const entry: ModelCapabilities = {
+      chat,
+      reasoningEffort: reasoning === true ? "medium" : undefined,
+      ...(adaptive === true && { adaptiveThinking: true }),
+      maxOutputTokens: typeof max === "number" && Number.isSafeInteger(max) && max > 0 ? max : undefined,
+    }
+    const existing = deployments.get(id)
+    if (existing) existing.push(entry)
+    else deployments.set(id, [entry])
+  }
+  const models = new Map<string, ModelCapabilities>()
+  for (const [id, entries] of deployments) {
+    const eligible = entries.filter(entry => entry.chat !== false)
+    const limits = eligible.flatMap(entry => entry.maxOutputTokens ?? [])
+    models.set(id, {
+      chat: eligible.some(entry => entry.chat) ? true : eligible.length ? undefined : false,
+      reasoningEffort: eligible.length && eligible.every(entry => entry.reasoningEffort) ? "medium" : undefined,
+      ...(eligible.length > 0 && eligible.every(entry => entry.adaptiveThinking) && { adaptiveThinking: true }),
+      maxOutputTokens: limits.length ? Math.min(...limits) : undefined,
+    })
+  }
+  return models
+}
+
+function policyFor(model?: ModelCapabilities): ModelPolicy | undefined {
+  if (!model || model.chat === false || (!model.maxOutputTokens && !model.reasoningEffort)) return
+  const { chat: _, ...policy } = model
+  return policy
+}
+
 export class LiteLLMGateway {
   readonly skills: SkillsHub
+  private readonly metadata = new Map<string, { until: number; result: Promise<Map<string, ModelCapabilities>> }>()
 
   constructor(private readonly config: AppConfig, readonly login?: DelegatedGatewayLogin, private readonly settings?: GatewaySettings) {
     if (config.authMode === "litellm" && !login) throw new SignInRequired()
@@ -39,7 +100,9 @@ export class LiteLLMGateway {
     const login = this.login
     if (!login && skills) throw new SignInRequired()
     if (!login) return { gatewayBaseUrl: this.baseUrl, gatewayApiKey: this.config.litellmApiKey }
-    const { revision, user } = await login.account(userId, loginRevision)
+    const { revision, user } = await withSpan("moyai.gateway.login_account",
+      { "moyai.user_id": userId },
+      () => login.account(userId, loginRevision))
     const access = { userId, revision, runId, traceparent, expires: Date.now() + 3600000 }
     const relayBase = stripTrailingSlashes(this.config.internalUrl || login.publicUrl)
     return {
@@ -54,10 +117,11 @@ export class LiteLLMGateway {
   }
 
   private async catalog(userId: string | undefined, path: string, revision?: string, onUpstreamRequest?: () => void) {
-    const signal = AbortSignal.timeout(4000)
+    const metadata = path === "/model/info"
+    const signal = metadata ? undefined : AbortSignal.timeout(4000)
     const headers = new Headers(injectTraceHeaders())
-    const beforeRequest = onUpstreamRequest && (() => {
-      signal.throwIfAborted()
+    const beforeRequest = metadata ? () => AbortSignal.timeout(1000) : onUpstreamRequest && (() => {
+      signal?.throwIfAborted()
       onUpstreamRequest()
     })
     if (this.login) {
@@ -67,8 +131,45 @@ export class LiteLLMGateway {
     const base = stripTrailingSlashes(this.baseUrl.trim())
     const url = path === "/v1/models" ? `${base}/models` : base.replace(/\/v1$/, "") + path
     if (this.config.litellmApiKey) headers.set("authorization", `Bearer ${this.config.litellmApiKey}`)
-    beforeRequest?.()
-    return fetch(url, { headers, signal })
+    const requestSignal = beforeRequest?.() ?? signal
+    return fetch(url, { headers, signal: requestSignal, ...(metadata && { redirect: "error" }) })
+  }
+
+  private async modelMetadata(userId?: string, revision?: string) {
+    if (this.login && (!userId || !revision)) return new Map<string, ModelCapabilities>()
+    const connection = await this.settings?.current().catch(() => null)
+    if (this.settings && !connection) return new Map<string, ModelCapabilities>()
+    const credential = connection?.token ?? this.config.litellmApiKey
+    const fingerprint = credential ? createHash("sha256").update(credential).digest("hex") : undefined
+    const key = JSON.stringify([connection?.url, connection?.revision, fingerprint, userId, revision])
+    const now = Date.now()
+    const cached = this.metadata.get(key)
+    if (cached && cached.until > now) return cached.result
+    if (cached) this.metadata.delete(key)
+    if (this.metadata.size >= 256) this.metadata.delete(this.metadata.keys().next().value!)
+    const result = this.catalog(userId, "/model/info", revision).then(async response => {
+      if (!response.ok) {
+        await response.body?.cancel()
+        return new Map<string, ModelCapabilities>()
+      }
+      return modelCapabilities(await response.json())
+    }).catch(() => new Map<string, ModelCapabilities>())
+    const entry = { until: now + 5 * 60_000, result }
+    this.metadata.set(key, entry)
+    void result.then(models => { if (!models.size) entry.until = now + 30_000 })
+    return result
+  }
+
+  async modelPolicy(modelId: string, userId?: string, revision?: string): Promise<ModelPolicy | undefined> {
+    return policyFor((await this.modelMetadata(userId, revision)).get(modelId))
+  }
+
+  async directModelMetadata(modelId: string) {
+    if (this.login) return
+    const models = await this.modelMetadata()
+    const nonChat = [...models].filter(([, model]) => model.chat === false).map(([id]) => id)
+    const policy = policyFor(models.get(modelId))
+    if (nonChat.length || policy) return { nonChat, policy }
   }
 
   buildAttributionHeaders(params: {
@@ -110,7 +211,13 @@ export class LiteLLMGateway {
             provider: m.owned_by ?? "litellm",
             ownedBy: m.owned_by,
           }))
-          if (this.login) return models.filter(({ id }) => id && id !== "default" && !id.includes("*"))
+          if (this.login) {
+            const visible = models.filter(({ id }) => id && id !== "default" && !id.includes("*"))
+            if (!visible.length) return []
+            const grantRevision = revision ?? (userId ? await this.login.account(userId).then(grant => grant.revision).catch(() => undefined) : undefined)
+            const metadata = await this.modelMetadata(userId, grantRevision)
+            return visible.filter(({ id }) => metadata.get(id)?.chat !== false)
+          }
           let isOpenAiDirect = false
           try {
             isOpenAiDirect = new URL(this.config.litellmApiBase).hostname === "api.openai.com"
@@ -126,7 +233,9 @@ export class LiteLLMGateway {
               if (!models.some((m) => m.id === extra.id)) models.unshift(extra)
             }
           }
-          return models.length > 0 ? models : this.fallbackModels()
+          if (!models.length) return this.fallbackModels()
+          const metadata = await this.modelMetadata()
+          return models.filter(({ id }) => metadata.get(id)?.chat !== false)
         } catch (error) {
           if (error instanceof SignInRequired || (error instanceof AccountError && error.statusCode === 403)) throw error
           if (this.login) {

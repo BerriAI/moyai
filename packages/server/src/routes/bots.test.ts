@@ -129,10 +129,21 @@ describe("bot customization and delegation", () => {
     const bot = created.json().bot
     await store.upsertBot({ ...bot, id: "reviewer" })
     const turns: RunnerTurnRequest[] = []
+    let listedDelegation = false
     t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
       assert.equal(url, "https://runner.example.test/turns")
       const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
       turns.push(turn)
+      if (turn.delegation) {
+        const listed = await app.inject({
+          method: "POST", url: new URL(turn.delegation.url).pathname,
+          headers: { authorization: "Bearer " + turn.delegation.token, accept: "application/json, text/event-stream" },
+          payload: { id: 1, jsonrpc: "2.0", method: "tools/list", params: {} },
+        })
+        assert.equal(listed.statusCode, 200)
+        assert.match(listed.body, /Delegate independent work or verification that advances the current task/)
+        listedDelegation = true
+      }
       return new Response(JSON.stringify({ type: "complete", text: turn.hindsight?.token ?? "done" }) + "\n")
     })
     for (const options of [
@@ -144,12 +155,16 @@ describe("bot customization and delegation", () => {
       const session = await orchestrator.createSession(options)
       await store.updateSession(session.id, { sandboxId: "sandbox", sandboxEndpoint: "https://runner.example.test" })
       await store.appendEvent(session.id, null, "task_result", { text: "prior report" })
-      await orchestrator.startTurn({ userId: session.userId, sessionId: session.id, prompt: "Review" })
+      const { run } = await orchestrator.startTurn({ userId: session.userId, sessionId: session.id, prompt: "Review" })
       await new Promise(resolve => setImmediate(resolve))
+      for (let attempt = 0; attempt < 100 && !(await store.getRun(run.id))?.finishedAt; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 2))
+      }
       const events = await store.listEvents(session.id)
       assert.equal(events.at(-1)?.payload.text, turns.at(-1)?.hindsight ? "[REDACTED]" : "done")
     }
     assert.deepEqual(turns.map(turn => turn.hindsight), [endpoint, undefined, undefined, undefined])
+    assert.equal(listedDelegation, true)
     for (const turn of turns) assert.doesNotMatch(JSON.stringify([turn.prompt, turn.history]), /prior report/)
   })
 
@@ -178,9 +193,11 @@ describe("bot customization and delegation", () => {
     // The intentionally empty pool fails the child. Failures must return to chat too.
     await new Promise(resolve => setImmediate(resolve))
     const events = await store.listEvents(parent.id)
-    assert.deepEqual(events.map(e => e.kind), ["task_started", "task_result"])
+    assert.deepEqual(events.slice(0, 2).map(e => e.kind), ["task_started", "task_result"])
     assert.equal(events[1].payload.status, "failed")
     assert.equal(events[1].payload.taskId, session.id)
+    const [followup] = await store.listRuns(parent.id)
+    assert.match(followup.prompt, /"status":"failed"/)
     await app.inject({ method: "PATCH", url: `/api/bots/${bot.id}`, payload: { enabled: false } })
     const disabled = await delegate(parent.id)
     assert.equal(disabled.statusCode, 400)
