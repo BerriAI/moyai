@@ -106,6 +106,8 @@ helm upgrade --install moyai charts/moyai --namespace moyai --create-namespace -
 
 When `temporal.address` is set, Moyai starts its Temporal worker alongside the API against that service and pre-existing namespace. Leave `temporal.address` empty for single-process development installs without Temporal.
 
+Roll out the version that adds `temporal.commandSequenceEnabled` with the setting left at its default, `false`. After all workers on the task queue have upgraded to that version or later, set `temporal.commandSequenceEnabled: true` (or `MOYAI_TEMPORAL_COMMAND_SEQUENCE_ENABLED=true` outside Helm) to deduplicate retried signals across continue-as-new. After enabling it, do not roll back to workers that predate the setting: turning it back off does not remove deduplication decisions recorded in workflow history.
+
 The chart defaults to one server replica. Its PodDisruptionBudget blocks voluntary eviction of that replica, so a node drain must wait rather than take Moyai offline. The budget does not protect against a node failure or forced termination.
 
 The chart requires Kubernetes 1.30 or later for the `preStop.sleep` lifecycle hook. On Kubernetes 1.30 through 1.33, the `PodLifecycleSleepAction` feature gate must remain enabled (the default).
@@ -125,6 +127,10 @@ Keep `rollout.preStopSeconds` longer than the target group's deregistration dela
 For a chart-managed ALB, extra target group attributes in `ingress.annotations` are preserved, but `ingress.alb.deregistrationDelaySeconds` always sets the deregistration delay.
 
 The chart uses one Moyai image for the server and for OpenSandbox runners. The Deployment starts `node /app/packages/server/dist/index.js`; OpenSandbox starts `node /app/packages/runner/dist/index.js`. By default, the runner follows the server's `image.repository` and `image.tag`. Set `opensandbox.sandboxImage` only if you need a custom sandbox image. If you manage static runner Pods yourself, use the same image with the runner command and set `HOME=/workspace`.
+
+To supply the Custom ACP harness, extend the runner image with an ACP v1 stdio executable named `moyai-custom-acp` on `PATH` and point `opensandbox.sandboxImage` at that image. Selecting Custom ACP in the UI does not install a package or configure a command. Moyai launches the executable with no arguments per turn because a custom adapter may rely on turn IDs and trace context in its process environment.
+
+Set `opensandbox.readyReserve` to keep a fixed reserve of ready runners for the default blueprint (17–100). The deployment waits for the new image's reserve before routing traffic to it; budget for two reserves during a rolling upgrade. Turns over reserve capacity queue until a warm runner is available instead of cold-creating. For a 20-runner reserve and a 16-turn burst, budget for 56 sandboxes during an image rollout: 224 GiB of sandbox requests at 4 GiB each, plus existing sessions and cluster headroom. Check CPU quota and schedulable node capacity separately before enabling it.
 
 To cache the runner image on Kubernetes sandbox nodes before sessions start, set `sandboxImagePrepull.enabled: true`. Set its `nodeSelector`, `affinity`, and `tolerations` to match where sandbox Pods can run, and optionally set `priorityClassName` and `resources`. Enabling it without any of those three placement values defaults the DaemonSet to the reference sandbox NodePool — `nodeSelector: {karpenter.sh/nodepool: opensandbox-sandboxes}` plus a toleration for the `workload.litellm.ai/opensandbox` taint; setting any placement value replaces that default entirely, so non-Karpenter clusters can point it anywhere. The DaemonSet uses the same runner image as the server's OpenSandbox configuration and rolls out when that reference changes. Prefer an immutable tag or a digest-pinned `opensandbox.sandboxImage`: republishing a mutable tag does not trigger a rollout. A custom image must provide `/bin/true` for the init container.
 
@@ -196,7 +202,15 @@ The PostgreSQL relay stores each archive as a manifest plus ordered 1 MiB `bytea
 
 Retention: every 10 minutes each server removes up to 250 archives that no session references (`sessions.latest_checkpoint_key`, including sessions that share a key after a harness switch) and that were uploaded more than 24 hours ago. Archives are never removed because a session is old or deleted, only because nothing references them.
 
-**Migrating.** Checkpoints are not copied between backends, and Moyai never reads a pod-local directory as a fallback. After switching, a session whose archive lives in the old backend cannot restore it. Before the upgrade, either keep `storage.backend=local` on a single replica, or copy existing archives to the new backend with a signed or presigned upload using the same key.
+**Migrating.** Checkpoints are not copied automatically between backends, and Moyai never reads a pod-local directory as a fallback. Before switching backends, copy existing archives to the destination under the same keys.
+
+For a local-to-PostgreSQL cutover, drain active turns and stop all session, checkpoint and destination archive writers. Before Helm replaces the source pod, stage a read-only copy of its `MOYAI_LOCAL_CHECKPOINT_DIR`, preserving the full relative key of each archive. From a built Moyai checkout, set `DATABASE_URL` for the session database and set `MOYAI_CHECKPOINT_MAX_BYTES` if the destination uses a smaller cap, then run:
+
+```sh
+node packages/server/dist/runtime/checkpoint-migrate-local.js /path/to/staged-checkpoints
+```
+
+Only change `storage.backend` after the command succeeds. It copies referenced archives under their existing keys and verifies the stored length and SHA-256. It leaves the source and session pointers unchanged and refuses missing, oversized, or mismatched archives. On failure, keep the source and do not cut over. After correcting the issue, rerun the command; matching destination copies are verified rather than overwritten. Keep writers stopped until the cutover completes.
 
 To run the two-replica handoff tests locally, start `temporal server start-dev` and use a dedicated PostgreSQL test database. The test role needs `CREATEDB`: each handoff fixture creates and drops its own database to isolate both rows and Postgres notifications.
 
@@ -239,13 +253,15 @@ Open **Settings → Slack → Connect Slack**. If your deployment already has a 
 
 Moyai verifies incoming Slack events and stores the app credentials and OAuth tokens encrypted in PostgreSQL. If Slack asks you to verify the request URL, retry under **Event Subscriptions** after saving the credentials in Moyai. **Disconnect** removes the stored installation and stops delivery.
 
-Mention Moyai or send a DM. For longer tasks, Moyai acknowledges the request and replies when it needs your input or has a result. Click `[↗]` on a reply to follow the work in Moyai. You can ask follow-ups without another mention.
+Mention Moyai or send a DM. For longer tasks, Moyai acknowledges the request and replies when it needs your input or has a result. Click `[↗︎]` on a reply to follow the work in Moyai. You can ask follow-ups without another mention.
 
 To share files, attach a screenshot and ask Moyai to review it or ask for a demo recording in the thread. For an existing Slack app, an admin can add the `files:read` and `files:write` bot scopes under **OAuth & Permissions** and reinstall the app. Text still works without these scopes.
 
 Invite Moyai to a channel and @mention it. Follow the private link to sign in and confirm your Slack profile, then mention Moyai again to start a session. You can also send `link` in a DM and paste the five-minute code into **Integrations → Link Slack**. Send `unlink` in a DM to disconnect.
 
 Only you can direct your session by default. Reply `@Moyai allow @teammate` or `@Moyai revoke @teammate` to change access in one thread. To let linked teammates in your channel steer by default, choose **Anyone in my organization** under **Who can steer my Slack threads**. They work in your session with your enabled tools. You keep control of approvals.
+
+A thread's session also takes slash commands in a mention. `@Moyai /model` shows the session's agent and model, `@Moyai /model <model-id>` uses another model from the next turn, and `@Moyai /agent <agent> [model-id]` switches the coding agent — the thread continues in a linked session. `@Moyai /help` lists the commands. Only the session owner can change the agent or model; other slash text still reaches the coding agent as a prompt.
 
 Moyai replies in the same thread or DM. To start a separate thread, tag a channel you and Moyai both belong to, for example `@Moyai post the summary in #releases`. Only the session owner can do this, and only in a workspace channel. If a teammate has steered the current turn, wait for it to finish first.
 

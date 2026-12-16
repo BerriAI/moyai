@@ -43,6 +43,31 @@ export function withRedactedSecrets<T>(
   return secretStore.run(merged, fn)
 }
 
+function partialSecretStart(value: string, secrets: readonly string[]): number {
+  let end = value.length
+  for (const secret of secrets) {
+    for (let start = value.indexOf(secret[0], Math.max(0, value.length - secret.length + 1));
+      start !== -1 && start < end;
+      start = value.indexOf(secret[0], start + 1)) {
+      if (secret.startsWith(value.slice(start))) {
+        end = start
+        break
+      }
+    }
+  }
+  if (end === value.length) return end
+  let previousEnd: number
+  do {
+    previousEnd = end
+    for (const secret of secrets) {
+      if (end === 0) return end
+      const start = value.lastIndexOf(secret, end - 1)
+      if (start !== -1 && start + secret.length > end) end = start
+    }
+  } while (end < previousEnd)
+  return end
+}
+
 export function redactRunnerText(
   value: string,
   extraSecrets?: Iterable<string | undefined>,
@@ -51,25 +76,17 @@ export function redactRunnerText(
   const active = secretStore.getStore() ?? []
   const secrets = extraSecrets ? normalizeSecrets([...active, ...extraSecrets]) : active
   if (secrets.length === 0 || !value) return value
-  let redacted = value
-  if (truncated) {
-    let end = value.length
-    for (const secret of secrets) {
-      for (let start = value.indexOf(secret[0], Math.max(0, value.length - secret.length + 1));
-        start !== -1 && start < end;
-        start = value.indexOf(secret[0], start + 1)) {
-        if (secret.startsWith(value.slice(start))) {
-          end = start
-          break
-        }
-      }
-    }
-    if (end < value.length) redacted = value.slice(0, end) + "[REDACTED]"
-  }
+  const end = truncated ? partialSecretStart(value, secrets) : value.length
+  let redacted = value.slice(0, end)
   for (const secret of secrets) {
     redacted = redacted.replaceAll(secret, "[REDACTED]")
   }
-  return redacted
+  return end < value.length ? redacted + "[REDACTED]" : redacted
+}
+
+export function redactRunnerTextPrefix(value: string): string {
+  const end = partialSecretStart(value, secretStore.getStore() ?? [])
+  return redactRunnerText(value.slice(0, end))
 }
 
 export function redactRunnerError(err: unknown): Error {

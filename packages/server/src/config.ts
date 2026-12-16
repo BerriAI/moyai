@@ -16,6 +16,37 @@ const BlueprintResourcesSchema = z.record(
   z.object({ cpu: CpuLimit.optional(), memory: MemoryLimit.optional() }).strict(),
 )
 
+// QA test services forwarded to sandbox turns of explicitly configured QA bots
+// on explicitly opted-in blueprints. They are kept out of the blueprint catalog
+// and the sandbox creation spec.
+const SandboxTestServicesSchema = z.object({
+  blueprints: z.array(
+    z.string().refine(id => DEFAULT_BLUEPRINTS.some(b => b.id === id), "Unknown blueprint ID"),
+  ).min(1),
+  bots: z.array(z.string().trim().min(1)).min(1),
+  databaseUrl: z.string().trim().min(1).optional(),
+  temporalAddress: z.string().trim().min(1).optional(),
+})
+
+function parseIdList(raw: string | undefined) {
+  return raw?.split(",").map(id => id.trim()).filter(Boolean) ?? []
+}
+
+function sandboxTestServices(env: NodeJS.ProcessEnv) {
+  const databaseUrl = env.MOYAI_SANDBOX_TEST_DATABASE_URL?.trim() || undefined
+  const temporalAddress = env.MOYAI_SANDBOX_TEST_TEMPORAL_ADDRESS?.trim() || undefined
+  if (!databaseUrl && !temporalAddress) return undefined
+  const blueprints = parseIdList(env.MOYAI_SANDBOX_TEST_SERVICES_BLUEPRINTS)
+  const bots = parseIdList(env.MOYAI_SANDBOX_TEST_SERVICES_BOTS)
+  if (!blueprints.length || !bots.length) {
+    throw new Error("Sandbox test services require MOYAI_SANDBOX_TEST_SERVICES_BLUEPRINTS and MOYAI_SANDBOX_TEST_SERVICES_BOTS to opt in blueprint and QA bot IDs.")
+  }
+  if (databaseUrl && databaseUrl === env.DATABASE_URL?.trim()) {
+    throw new Error("MOYAI_SANDBOX_TEST_DATABASE_URL must point at a dedicated test database, never the control-plane DATABASE_URL.")
+  }
+  return { blueprints, bots, databaseUrl, temporalAddress }
+}
+
 const HindsightEndpoint = McpEndpointSchema.extend({
   url: z.string().transform(value => signInEndpoint(value, "MOYAI_HINDSIGHT_MCP"))
     .refine(url => /\/mcp\/[a-zA-Z0-9_.:-]+$/.test(new URL(url).pathname), "Expected a single Hindsight bank endpoint")
@@ -42,6 +73,7 @@ const ConfigSchema = z.object({
   databaseUrl: z.string().trim().optional(),
   databasePoolMax: z.coerce.number().int().min(2).default(10),
   temporalEnabled: z.enum(["true", "false"]).default("true").transform(value => value === "true"),
+  temporalCommandSequenceEnabled: z.enum(["true", "false"]).default("false").transform(value => value === "true"),
   temporalAddress: z.string().trim().min(1).default("127.0.0.1:7233"),
   temporalNamespace: z.string().trim().min(1).default("default"),
   temporalTaskQueue: z.string().trim().min(1).default("moyai-sessions"),
@@ -56,8 +88,10 @@ const ConfigSchema = z.object({
   openSandboxWarmPoolMin: z.coerce.number().int().min(0).max(10).default(2),
   openSandboxWarmPoolMax: z.coerce.number().int().min(0).max(10).default(10),
   openSandboxWarmPoolMaxConcurrentCreates: z.coerce.number().int().min(1).max(10).default(3),
+  openSandboxReadyReserve: z.coerce.number().int().min(17).max(100).optional(),
   sandboxImage: z.string().optional(),
   blueprintResources: BlueprintResourcesSchema.optional(),
+  sandboxTestServices: SandboxTestServicesSchema.optional(),
   hindsightMcp: z.record(z.record(HindsightEndpoint)).optional(),
   // Optional comma-separated runner endpoints for warm K8s Pod pool without CRDs
   sandboxEndpoints: z.string().optional(),
@@ -180,6 +214,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     databaseUrl: env.DATABASE_URL,
     databasePoolMax: env.MOYAI_DATABASE_POOL_MAX?.trim() || undefined,
     temporalEnabled: env.MOYAI_TEMPORAL_ENABLED?.trim().toLowerCase(),
+    temporalCommandSequenceEnabled: env.MOYAI_TEMPORAL_COMMAND_SEQUENCE_ENABLED?.trim().toLowerCase(),
     temporalAddress: env.MOYAI_TEMPORAL_ADDRESS,
     temporalNamespace: env.MOYAI_TEMPORAL_NAMESPACE,
     temporalTaskQueue: env.MOYAI_TEMPORAL_TASK_QUEUE,
@@ -193,8 +228,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     openSandboxWarmPoolMax: env.MOYAI_OPENSANDBOX_WARM_POOL_MAX?.trim()
       || (!warmPoolMin && legacyWarmPoolSize === "0" ? "0" : undefined),
     openSandboxWarmPoolMaxConcurrentCreates: env.MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES?.trim() || undefined,
+    openSandboxReadyReserve: env.MOYAI_OPENSANDBOX_READY_RESERVE?.trim() || undefined,
     sandboxImage: env.MOYAI_SANDBOX_IMAGE,
     blueprintResources: parseJsonSetting(env.MOYAI_BLUEPRINT_RESOURCES, "MOYAI_BLUEPRINT_RESOURCES"),
+    sandboxTestServices: sandboxTestServices(env),
     hindsightMcp: parseJsonSetting(env.MOYAI_HINDSIGHT_MCP, "MOYAI_HINDSIGHT_MCP"),
     sandboxEndpoints: env.MOYAI_SANDBOX_ENDPOINTS,
     sandboxRunnerPort: env.MOYAI_SANDBOX_RUNNER_PORT,

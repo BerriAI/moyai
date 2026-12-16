@@ -27,7 +27,8 @@ import { slackServer } from "./slack.js"
 import { registerSkills } from "./skills.js"
 import { registerImages } from "./images.js"
 import { registerComputer } from "./computer/routes.js"
-import { registerSlackFiles } from "./slack-files.js"
+import { prepareInputs } from "./attachments.js"
+import { registerSlackFiles, slackInputs } from "./slack-files.js"
 import { AcpBridge } from "./acp-bridge.js"
 import { scopedGitHubTokens } from "./github-credentials.js"
 import { GitPushError, pushWorkspaceBranch, workspaceRepositories } from "./session-git.js"
@@ -41,6 +42,7 @@ import {
   withRunnerSpan,
 } from "./telemetry.js"
 import {
+  CheckpointObjectMissing,
   createWorkspaceBundle,
   downloadBundle,
   extractWorkspaceBundle,
@@ -59,7 +61,7 @@ export interface RunnerOptions {
   allowedCheckpointOrigins?: string[]
 }
 
-const SECRET_ENV_KEY_RE = /(?:TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL|AUTH)/i
+const SECRET_ENV_KEY_RE = /(?:TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL|AUTH|DATABASE_URL|DB_URL)/i
 
 function isEnvironmentSecret(key: string, value: string | undefined): value is string {
   return SECRET_ENV_KEY_RE.test(key) && typeof value === "string"
@@ -189,7 +191,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     }
     resetting = true
     try {
-      const prewarmed = await bridge.prewarm(workspaceDir, Boolean(computer), AbortSignal.timeout(3500))
+      // An idle sandbox has no turn grants yet. Keep the default spawn environment.
+      const prewarmed = await bridge.prewarm(workspaceDir, false, AbortSignal.timeout(18_000))
       return { prewarmed }
     } finally {
       resetting = false
@@ -435,9 +438,11 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     admissions.set(parsed.runId, "started")
     decisions.clear()
     const stream = new TurnStream(parsed.runId, parsed.sessionId, parsed.writerEpoch)
+    const slack = slackServer(parsed.slackToken)
+    const prepare = prepareInputs(wsRoot, controller.signal, slack && slackInputs(slack))
     const input = new TurnSteering({
       runId: parsed.runId, sessionId: parsed.sessionId, writerEpoch: parsed.writerEpoch, steeringKey: parsed.steeringKey,
-    })
+    }, prepare)
     steering = input
     turn = stream
     reply.hijack()
@@ -460,6 +465,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           "moyai.writer_epoch": parsed.writerEpoch,
         },
         async () => {
+          let workspaceLost = false
           if (parsed.restoreUrl) {
             await bridge.clear()
             await withRunnerSpan(
@@ -472,9 +478,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
                   restorePending = true
                   await writeFile(restoreMarker, "1", "utf8")
                 }
-                await downloadBundle(parsed.restoreUrl!, allowedOrigins, async bundle => {
+                const restore = async (extract?: () => Promise<void>) => {
                   controller.signal.throwIfAborted()
-                  span.setAttribute("moyai.checkpoint.bytes", bundle.bytes)
                   if (!restorePending) {
                     restorePending = true
                     await writeFile(restoreMarker, "1", "utf8")
@@ -483,10 +488,25 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
                   await Promise.all(
                     entries.map((entry) => rm(join(workspaceDir, entry), { recursive: true, force: true })),
                   )
-                  await extractWorkspaceBundle(workspaceDir, bundle)
+                  await extract?.()
                   await rm(restoreMarker, { force: true })
                   restorePending = false
-                }, controller.signal)
+                }
+                try {
+                  await downloadBundle(parsed.restoreUrl!, allowedOrigins, async bundle => {
+                    span.setAttribute("moyai.checkpoint.bytes", bundle.bytes)
+                    await restore(() => extractWorkspaceBundle(workspaceDir, bundle))
+                  }, controller.signal)
+                } catch (error) {
+                  if (!(error instanceof CheckpointObjectMissing)) throw error
+                  await restore()
+                  workspaceLost = true
+                  emit({
+                    type: "status",
+                    code: "checkpoint_missing",
+                    message: "Workspace lost: the saved checkpoint could not be found. This turn is continuing in a fresh workspace.",
+                  })
+                }
               },
             )
           }
@@ -507,7 +527,6 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           controller.signal.throwIfAborted()
           const additionalServers: Record<string, { url: string; token: string }> = {}
           const prepared = await skills.begin(parsed, controller.signal)
-          const slack = slackServer(parsed.slackToken)
           if (slack) {
             additionalServers.slack = slack
             const files = attachments.begin(slack, controller.signal)
@@ -520,7 +539,9 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           const local = computer?.begin(parsed, controller.signal)
           const tokens = [local, prepared?.skillServer, ...Object.values(additionalServers)].flatMap(server => server ? [server.token] : [])
           secrets.push(...tokens)
-          const turn = { ...parsed, ...prepared, skills: undefined, computer: local, additionalServers, steering: input }
+          const inputs = parsed.inputFiles ? await prepare(prepared?.prompt ?? parsed.prompt, parsed.inputFiles) : undefined
+          const turn = { ...parsed, ...prepared, ...inputs, skills: undefined, computer: local, additionalServers, steering: input,
+            ...(workspaceLost ? { nativeSessionId: null } : {}) }
           await withRedactedSecrets(tokens, () =>
             bridge.runTurn(turn, workspaceDir, controller.signal, local ? computerEvents(emit) : emit, secret => secrets.push(secret))
               .catch(error => { throw redactRunnerError(error) }),

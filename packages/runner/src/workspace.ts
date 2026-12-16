@@ -6,6 +6,8 @@ import { tmpdir } from "node:os"
 import { dirname, join, relative } from "node:path"
 import { pipeline } from "node:stream/promises"
 import { fileURLToPath } from "node:url"
+import { Agent } from "undici"
+import { CHECKPOINT_UPLOAD_TIMEOUT_MS } from "@moyai/shared"
 import { injectRunnerTraceHeaders } from "./telemetry.js"
 
 const execFileAsync = promisify(execFile)
@@ -210,6 +212,12 @@ function trustedCheckpointUrl(parsed: URL, allowed: ReadonlySet<string>): URL {
   throw new Error("Checkpoint origin is not allowed")
 }
 
+/**
+ * A streamed PUT to the relay gets no response until the relay finishes storing it, which can exceed undici's
+ * default 300s headers/body timeouts. The upload's AbortSignal is the only deadline.
+ */
+export const checkpointUploadDispatcher = new Agent({ headersTimeout: 0, bodyTimeout: 0 })
+
 export async function uploadBundle(url: string, bundle: WorkspaceBundle, allowed: ReadonlySet<string>): Promise<void> {
   const parsed = new URL(url)
   assertBundleUrl(parsed)
@@ -223,6 +231,8 @@ export async function uploadBundle(url: string, bundle: WorkspaceBundle, allowed
   const body = createReadStream(bundle.path)
   const options = {
     method: "PUT", redirect: "error" as const, duplex: "half" as const,
+    signal: AbortSignal.timeout(CHECKPOINT_UPLOAD_TIMEOUT_MS),
+    dispatcher: checkpointUploadDispatcher,
     headers: injectRunnerTraceHeaders({ "content-type": "application/gzip", "content-length": String(bundle.bytes) }),
     body,
   }
@@ -237,6 +247,12 @@ export async function uploadBundle(url: string, bundle: WorkspaceBundle, allowed
   }
 }
 
+export class CheckpointObjectMissing extends Error {
+  constructor() {
+    super("Checkpoint not found")
+  }
+}
+
 export async function downloadBundle<T>(
   url: string,
   allowed: ReadonlySet<string>,
@@ -248,7 +264,11 @@ export async function downloadBundle<T>(
   if (parsed.protocol === "file:") {
     signal?.throwIfAborted()
     const path = fileURLToPath(parsed)
-    return use({ path, bytes: (await stat(path)).size })
+    const info = await stat(path).catch(error => {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new CheckpointObjectMissing()
+      throw error
+    })
+    return use({ path, bytes: info.size })
   }
   const target = trustedCheckpointUrl(parsed, allowed)
   const scratch = await mkdtemp(join(tmpdir(), "moyai-restore-"))
@@ -256,7 +276,11 @@ export async function downloadBundle<T>(
   try {
     const res = await fetch(target, { redirect: "error", signal })
     if (!res.ok || !res.body) {
-      throw new Error(`Checkpoint download failed (${res.status}): ${await res.text()}`)
+      const body = await res.text()
+      if (res.status === 404 && (
+        body === '{"error":"Checkpoint not found"}' || /<Error>\s*<Code>NoSuchKey<\/Code>/.test(body)
+      )) throw new CheckpointObjectMissing()
+      throw new Error(`Checkpoint download failed (${res.status}): ${body}`)
     }
     await pipeline(res.body, createWriteStream(path), { signal })
     return await use({ path, bytes: (await stat(path)).size })

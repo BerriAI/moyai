@@ -94,7 +94,8 @@ export async function replyInPlace(
   // must not promote the next progress note to an opening.
   const first = events.find(event => event.kind === "tool_call" || event.kind === "assistant_segment"
     || (event.kind === "assistant_delta" && typeof event.payload.text === "string" && event.payload.text.trim()))
-  const opening = watch.through === undefined && first?.kind !== "tool_call" ? messages[0] : undefined
+  const opening = watch.through === undefined && watch.legacyOffset === undefined && first?.kind !== "tool_call"
+    ? messages[0] : undefined
   for (const message of messages) {
     if (!message.final && replies.get(message.seq) !== "answered" && message !== opening) continue
     const { seq, index, text } = message
