@@ -60,6 +60,7 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
   const bytes = Buffer.alloc(2 * 1024 * 1024, 19)
   const calls: unknown[] = []
   let status = 200
+  let uploadError: string | undefined
   api.addContentTypeParser("application/vnd.moyai.slack-file", (_, stream, done) => done(null, stream))
   api.post("/download", async (request, reply) => {
     assert.equal(request.headers.authorization, "Bearer example-turn")
@@ -75,6 +76,7 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
     assert.equal(request.headers["content-length"], String(length + bytes.length))
     assert.deepEqual(body.subarray(length), bytes)
     calls.push(meta)
+    if (uploadError) reply.header("x-moyai-slack-upload-error", uploadError)
     if (status !== 200) return reply.code(status).send("private details")
     return { channel: "C1", fileId: "F2" }
   })
@@ -116,6 +118,18 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
   assert.equal(denied.isError, true)
   assert.match(JSON.stringify(denied), /files:write/)
   assert.doesNotMatch(JSON.stringify(denied), /private details/)
+  status = 504
+  uploadError = "transfer_timeout"
+  const timedOut = await send()
+  assert.equal(timedOut.isError, true)
+  assert.match(JSON.stringify(timedOut), /Slack’s file upload server timed out\. No file was shared\./)
+  assert.doesNotMatch(JSON.stringify(timedOut), /private details/)
+  status = 502
+  uploadError = "permission_check_failed"
+  const recheck = await send()
+  assert.equal(recheck.isError, true)
+  assert.match(JSON.stringify(recheck), /Could not recheck Slack channel permissions\. No file was shared\./)
+  uploadError = undefined
   const before = calls.length
   const invalid = await call("send_file", { path, text: "   " })
   assert.equal(invalid.isError, true)
