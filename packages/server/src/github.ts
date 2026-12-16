@@ -40,6 +40,15 @@ const RepositoryPageSchema = z.object({
   repositories: z.array(UserRepoSchema),
 })
 const scopedCredentialsKey = "MOYAI_GITHUB_REPO_TOKENS"
+const gitIdentityKey = "MOYAI_GIT_COMMITTER"
+
+type GitIdentity = { name: string; email: string }
+const GitHubAccountSchema = z.object({ id: z.number().int().positive(), login: z.string().min(1) })
+const BotAccountSchema = GitHubAccountSchema.extend({ type: z.string() })
+
+function noreplyIdentity(account: z.infer<typeof GitHubAccountSchema>): GitIdentity {
+  return { name: account.login, email: `${account.id}+${account.login}@users.noreply.github.com` }
+}
 
 const UserInstallationsSchema = z.object({
   installations: z.array(z.object({
@@ -344,7 +353,8 @@ export class GitHubAccess {
     const app = this.connections.app(settings)
     if (link) {
       if (!settings || !app || this.connections.legacyClient) {
-        return { token: link.token, scopeLabel: link.login, repositories: await this.repositoriesForUserToken(link.token) }
+        return { token: link.token, scopeLabel: link.login, repositories: await this.repositoriesForUserToken(link.token),
+          identity: requireContents ? await this.linkedGitIdentity(link.token) : undefined }
       }
       const accessible = new Set((await this.userInstallations(link.token)).map(item => item.id))
       const repositories = await Promise.all(settings.installations.filter(item => accessible.has(item.id)).map(async item => {
@@ -353,20 +363,28 @@ export class GitHubAccess {
         return this.repositoriesForToken(link.token, `/user/installations/${installation.id}/repositories`, installation.account.login)
       }))
       const accessibleRepositories = repositories.flat()
-      return { token: accessibleRepositories.length ? link.token : "", scopeLabel: link.login, repositories: accessibleRepositories }
+      const token = accessibleRepositories.length ? link.token : ""
+      return { token, scopeLabel: link.login, repositories: accessibleRepositories,
+        identity: token && requireContents ? await this.linkedGitIdentity(token) : undefined }
     }
     if (app && this.appConfigured) {
+      const speculativeBot = requireContents ? this.botGitIdentity(app) : undefined
       const installation = await this.findInstallation()
       if (installation && !installation.suspended_at) {
         if (requireContents && !hasContentsAccess(installation)) {
           throw new GitHubAccessError("The GitHub App needs repository Contents permission. Ask your organization administrator to approve code access.")
         }
         const token = await this.createInstallationToken(app, installation.id)
-        return { token, scopeLabel: this.organization, repositories: await this.repositoriesForToken(token, "/installation/repositories", this.organization!) }
+        const repositories = await this.repositoriesForToken(token, "/installation/repositories", this.organization!)
+        const identity = requireContents
+          ? ((await speculativeBot) ?? await this.botGitIdentity(app, token))
+          : undefined
+        return { token, scopeLabel: this.organization, repositories, identity }
       }
       return { token: "", scopeLabel: this.organization, repositories: [] }
     }
     if (!settings || !app) return { token: "", scopeLabel: null, repositories: [] }
+    const speculativeBot = requireContents && settings.installations.length > 0 ? this.botGitIdentity(app) : undefined
     const grants = await Promise.all(settings.installations.map(async item => {
       const installation = await this.refreshInstallation(app, item)
       if (!installation || installation.suspended_at) return null
@@ -390,12 +408,48 @@ export class GitHubAccess {
       token: "", scoped,
       scopeLabel: [...new Set(active.map(grant => grant.organization))].join(", ") || null,
       repositories: active.flatMap(grant => grant.repositories),
+      identity: scoped.size ? ((await speculativeBot) ?? await this.botGitIdentity(app, active[0]!.token)) : undefined,
+    }
+  }
+
+  private readonly botIdentities = new Map<string, GitIdentity>()
+
+  /** The commit identity for a linked user grant: their id-based noreply address. Best-effort. */
+  private async linkedGitIdentity(token: string): Promise<GitIdentity | undefined> {
+    try {
+      const response = await this.request("/user", token)
+      if (!response.ok) return
+      const account = GitHubAccountSchema.safeParse(await this.readJson(response))
+      return account.success ? noreplyIdentity(account.data) : undefined
+    } catch {
+      return
+    }
+  }
+
+  /** The commit identity for an app grant: the app's bot user, whose id differs from the App id and the installation id.
+   *  Called without a token for a speculative unauthenticated lookup; called with a token for the authenticated fallback.
+   *  Both paths share the same validation and per-app cache. Best-effort. */
+  private async botGitIdentity(app: AppKey, token?: string): Promise<GitIdentity | undefined> {
+    const key = `${app.id}:${app.slug}`
+    const cached = this.botIdentities.get(key)
+    if (cached) return cached
+    const login = `${app.slug}[bot]`
+    try {
+      const response = await this.request(`/users/${encodeURIComponent(login)}`, token)
+      if (!response.ok) return
+      const account = BotAccountSchema.safeParse(await this.readJson(response))
+      if (!account.success || account.data.type !== "Bot" || account.data.login.toLowerCase() !== login.toLowerCase()) return
+      const identity = noreplyIdentity(account.data)
+      this.botIdentities.set(key, identity)
+      return identity
+    } catch {
+      return
     }
   }
 
   /** Refresh both permissions and credentials for each turn, including warm resumes. */
   async workspaceContext(userId?: string): Promise<RepositoryWorkspaceContext> {
-    const { repositories, token, scopeLabel, scoped } = await this.repositoryAccess(userId, true)
+    const { repositories, token, scopeLabel, scoped, identity } = await this.repositoryAccess(userId, true)
     const scopedSecrets = scoped ? [...new Set(scoped.values())] : []
     return {
       promptPrefix: repositories.length ? [
@@ -408,10 +462,16 @@ export class GitHubAccess {
         "Use Moyai's Git credential helper. If gh has no suitable token, use git credential fill with the catalog HTTPS clone URL and pass the returned password as GH_TOKEN only to the gh command for that repository. Do not log in interactively, print credentials, or put them in command arguments, remote URLs, or files.",
         "Link the PR and any verified preview from CI or deployments. If blocked, say why and what remains local.",
         "[/Moyai organization repositories]",
-      ].join("\n") : "",
+      ].map(line => identity && line.startsWith("Keep any configured Git author identity.")
+        ? `Use the granted Git author and committer identity, ${identity.name} <${identity.email}>, for commits. It takes precedence over saved Git identity settings for this turn; do not set a competing identity or change persistent Git settings.`
+        : line).join("\n") : "",
       // Overwrite a restored catalog even after access is removed, without persisting credentials.
       workspaceFiles: { ".moyai/repositories.json": JSON.stringify({ organization: scopeLabel, repositories }, null, 2) + "\n" },
-      env: { GH_TOKEN: token, GITHUB_TOKEN: token, ...(scoped?.size ? { [scopedCredentialsKey]: JSON.stringify(Object.fromEntries(scoped)) } : {}) },
+      env: {
+        GH_TOKEN: token, GITHUB_TOKEN: token,
+        ...(scoped?.size ? { [scopedCredentialsKey]: JSON.stringify(Object.fromEntries(scoped)) } : {}),
+        ...(identity ? { [gitIdentityKey]: JSON.stringify(identity) } : {}),
+      },
       ...(scopedSecrets.length ? { scopedSecrets } : {}),
     }
   }
@@ -476,14 +536,14 @@ export class GitHubAccess {
     }
   }
 
-  private async request(path: string, token: string, method = "GET", body = "{}", authScheme = "Bearer"): Promise<Response> {
+  private async request(path: string, token?: string, method = "GET", body = "{}", authScheme = "Bearer"): Promise<Response> {
     try {
       const response = await this.fetcher(`https://api.github.com${path}`, {
         method,
         redirect: "error",
         headers: {
           accept: "application/vnd.github+json",
-          authorization: `${authScheme} ${token}`,
+          ...(token !== undefined ? { authorization: `${authScheme} ${token}` } : {}),
           "x-github-api-version": "2026-03-10",
           "user-agent": "Moyai",
           ...(method === "POST" ? { "content-type": "application/json" } : {}),

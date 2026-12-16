@@ -229,7 +229,11 @@ describe("self-service GitHub access", () => {
         return json({ ...installation, account: { ...installation.account, login: organization }, permissions: installationPermissions,
           suspended_at: installationSuspended ? new Date(clock).toISOString() : null })
       }
-      if (url.pathname === "/user") return json({ login: "octocat" })
+      if (url.pathname === "/user") return json({ login: "octocat", id: 583231 })
+      if (url.pathname === "/users/moyai-test%5Bbot%5D") {
+        if (auth) assert.ok(appTokens.some(token => auth === `Bearer ${token}`), "authenticated bot lookup uses the app grant")
+        return json({ id: 424242, login: "moyai-test[bot]", type: "Bot" })
+      }
       if (url.pathname === "/user/installations/17/repositories") {
         assert.ok(installationPermissions.contents, "should not request repositories without Contents permission")
         return json({ repositories: [{ ...repository(1), owner: { login: organization }, permissions: { push: false } }] })
@@ -313,6 +317,9 @@ describe("self-service GitHub access", () => {
     assert.equal(botTurn.env.GH_TOKEN, "")
     assert.equal(botTurn.env.GITHUB_TOKEN, "")
     assert.deepEqual(JSON.parse(botTurn.env.MOYAI_GITHUB_REPO_TOKENS!), { "example/repo-1": botToken })
+    assert.deepEqual(JSON.parse(botTurn.env.MOYAI_GIT_COMMITTER!),
+      { name: "moyai-test[bot]", email: "424242+moyai-test[bot]@users.noreply.github.com" },
+      "an unlinked session commits as the app's bot user, not the App id or installation id")
     assert.deepEqual(botTurn.scopedSecrets, [botToken])
     assert.ok(!JSON.stringify(botTurn.workspaceFiles).includes(botToken))
     assert.ok(!botTurn.promptPrefix.includes(botToken))
@@ -332,8 +339,12 @@ describe("self-service GitHub access", () => {
     for (const response of afterRefresh) assert.deepEqual(response.json().repositories.map((repo: { fullName: string }) => repo.fullName), ["Example/repo-1"])
     assert.equal(refreshes, 1)
     const appTokenCount = appTokens.length
-    const { env, scopedSecrets, workspaceFiles } = await restarted.github.workspaceContext(memberId)
-    assert.deepEqual(env, { GH_TOKEN: refreshedToken, GITHUB_TOKEN: refreshedToken })
+    const { env, scopedSecrets, workspaceFiles, promptPrefix } = await restarted.github.workspaceContext(memberId)
+    const { MOYAI_GIT_COMMITTER: linkedIdentity, ...linkedCredentials } = env
+    assert.deepEqual(linkedCredentials, { GH_TOKEN: refreshedToken, GITHUB_TOKEN: refreshedToken })
+    assert.deepEqual(JSON.parse(linkedIdentity!), { name: "octocat", email: "583231+octocat@users.noreply.github.com" },
+      "a linked session commits as the linked GitHub user")
+    assert.match(promptPrefix, /granted Git author and committer identity, octocat <583231\+octocat@users\.noreply\.github\.com>/)
     assert.equal(scopedSecrets, undefined)
     assert.ok(!JSON.stringify(workspaceFiles).includes(refreshedToken))
     assert.equal(appTokens.length, appTokenCount)
@@ -387,7 +398,7 @@ describe("self-service GitHub access", () => {
   })
 })
 
-function githubFixture(options: { missing?: boolean; suspended?: boolean; wrongOrg?: boolean; count?: number } = {}) {
+function githubFixture(options: { missing?: boolean; suspended?: boolean; wrongOrg?: boolean; count?: number; missingIdentity?: boolean } = {}) {
   const calls: Array<{ url: string; authorization: string; body?: string }> = []
   let tokens = 0
   const github = new GitHubAccess(config, async (input, init) => {
@@ -408,6 +419,9 @@ function githubFixture(options: { missing?: boolean; suspended?: boolean; wrongO
       const count = options.count ?? 2
       return json({ total_count: count, repositories: Array.from({ length: count }, (_, index) => repository(index + 1)).slice((page - 1) * 100, page * 100) })
     }
+    if (url.endsWith("/users/moyai-test%5Bbot%5D")) return options.missingIdentity
+      ? new Response(null, { status: 404 })
+      : json({ id: 424242, login: "moyai-test[bot]", type: "Bot" })
     throw new Error(`Unexpected GitHub path ${url}`)
   }, () => now)
   return { github, calls }
@@ -424,13 +438,16 @@ describe("organization GitHub App access", () => {
       const path = new URL(String(input)).pathname
       if (path === "/login/oauth/access_token") return json({ access_token: oauthToken })
       assert.equal(new Headers(init?.headers).get("authorization"), `Bearer ${oauthToken}`)
-      if (path === "/user") return json({ login: "member" })
+      if (path === "/user") return json({ login: "member", id: 31337 })
       if (path === "/user/repos") return json([repository(1)])
       throw new Error("Unexpected GitHub path")
     })
     const link = new URL(await github.connections.authorizeUrl(user, origin))
     await github.completeOAuth("link-code", link.searchParams.get("state")!, user, origin)
-    assert.deepEqual((await github.workspaceContext(user.id)).env, { GH_TOKEN: oauthToken, GITHUB_TOKEN: oauthToken })
+    const { env } = await github.workspaceContext(user.id)
+    assert.equal(env.GH_TOKEN, oauthToken)
+    assert.equal(env.GITHUB_TOKEN, oauthToken)
+    assert.deepEqual(JSON.parse(env.MOYAI_GIT_COMMITTER!), { name: "member", email: "31337+member@users.noreply.github.com" })
   })
 
   it("creates signed, short-lived app JWTs and binds discovery to the configured organization", async () => {
@@ -457,6 +474,12 @@ describe("organization GitHub App access", () => {
     assert.equal(catalog.repositories[0].cloneUrl, "https://github.com/Example/repo-1.git")
     assert.equal(first.env.GH_TOKEN, "fixture-installation-token-1")
     assert.equal(first.env.GITHUB_TOKEN, first.env.GH_TOKEN)
+    const identity = JSON.parse(first.env.MOYAI_GIT_COMMITTER!)
+    assert.deepEqual(identity, { name: "moyai-test[bot]", email: "424242+moyai-test[bot]@users.noreply.github.com" })
+    for (const wrongId of [String(installation.app_id), String(installation.id)]) {
+      assert.ok(!identity.email.startsWith(`${wrongId}+`), "the noreply address uses the bot user id, not the App id or installation id")
+    }
+    assert.equal(calls.find(call => call.url.endsWith("/users/moyai-test%5Bbot%5D"))?.authorization, "", "bot identity is fetched unauthenticated concurrently with installation discovery")
     assert.ok(!JSON.stringify(first.workspaceFiles).includes(first.env.GH_TOKEN!))
     assert.ok(!first.promptPrefix.includes(first.env.GH_TOKEN!))
     assert.match(first.promptPrefix, /find authorized repos/)
@@ -464,6 +487,7 @@ describe("organization GitHub App access", () => {
     assert.equal(calls.find(call => call.url.endsWith("/access_tokens"))?.body, "{}", "token scope comes from the organization grant, never a browser repo selector")
     const second = await github.workspaceContext()
     assert.equal(second.env.GH_TOKEN, "fixture-installation-token-2")
+    assert.equal(calls.filter(call => call.url.endsWith("/users/moyai-test%5Bbot%5D")).length, 1, "the bot identity is cached across turns")
   })
 
   it("keeps normal sessions usable before installation and clears repository credentials after removal or suspension", async () => {
@@ -488,6 +512,22 @@ describe("organization GitHub App access", () => {
     assert.match(promptPrefix, /local-only changes local.*no PR, push only if explicitly requested/)
     assert.match(promptPrefix, /git credential fill with the catalog HTTPS clone URL/)
     assert.match(promptPrefix, /Link the PR and any verified preview/)
+  })
+
+  it("instructs the agent to use the granted commit identity and only falls back when no identity was granted", async () => {
+    const granted = await githubFixture().github.workspaceContext()
+    assert.match(granted.promptPrefix, /granted Git author and committer identity, moyai-test\[bot\] <424242\+moyai-test\[bot\]@users\.noreply\.github\.com>/)
+    assert.match(granted.promptPrefix, /takes precedence over saved Git identity settings for this turn/)
+    assert.doesNotMatch(granted.promptPrefix, /Keep any configured Git author identity|Moyai <moyai@/)
+
+    const fallback = await githubFixture({ missingIdentity: true }).github.workspaceContext()
+    assert.equal(fallback.env.MOYAI_GIT_COMMITTER, undefined)
+    assert.match(fallback.promptPrefix, /Keep any configured Git author identity\. If none is configured, use Moyai <moyai@users\.noreply\.github\.com>/)
+    const fallbackLines = fallback.promptPrefix.split("\n")
+    const identityLine = fallbackLines.findIndex(line => line.startsWith("Keep any configured Git author identity."))
+    const grantedLines = granted.promptPrefix.split("\n")
+    assert.deepEqual(grantedLines.filter((_, index) => index !== identityLine),
+      fallbackLines.filter((_, index) => index !== identityLine))
   })
 
   it("returns actionable errors without echoing response bodies or credentials", async () => {
@@ -584,6 +624,100 @@ describe("organization GitHub App access", () => {
       runnerKeys.publicKey, Buffer.from(preparation.signature, "base64url")))
     assert.equal(unauthorized.workspacePreparation, undefined)
     assert.equal(probes, 1)
+  })
+
+  it("starts the unauthenticated bot identity GET before installation discovery returns", async () => {
+    const order: string[] = []
+    let releaseInstallation!: () => void
+    const installationGate = new Promise<void>(r => { releaseInstallation = r })
+    const github = new GitHubAccess(config, async input => {
+      const url = String(input)
+      if (url.endsWith("/orgs/Example/installation")) {
+        order.push("installation:request")
+        await installationGate
+        order.push("installation:response")
+        return json(installation)
+      }
+      if (url.endsWith("/users/moyai-test%5Bbot%5D")) {
+        order.push("bot:request")
+        return json({ id: 424242, login: "moyai-test[bot]", type: "Bot" })
+      }
+      if (url.endsWith("/app/installations/17/access_tokens")) {
+        return json({ token: "t", expires_at: new Date(now + 3_600_000).toISOString() })
+      }
+      if (url.includes("/installation/repositories?")) return json({ repositories: [] })
+      throw new Error(`Unexpected GitHub path ${url}`)
+    }, () => now)
+    const contextPromise = github.workspaceContext()
+    try {
+      await new Promise<void>(resolve => setImmediate(resolve))
+      assert.ok(order.includes("bot:request"), "bot GET must start while installation is still pending")
+      assert.ok(!order.includes("installation:response"), "installation must not have responded yet")
+    } finally {
+      releaseInstallation()
+    }
+    await contextPromise
+    assert.ok(order.indexOf("bot:request") < order.indexOf("installation:response"),
+      "bot GET was initiated before installation discovery returned")
+  })
+
+  it("omits identity but keeps repo authorization when the public request throws and the authenticated fallback fails", async () => {
+    const authsSeen: string[] = []
+    const github = new GitHubAccess(config, async (input, init) => {
+      const url = String(input)
+      const auth = new Headers(init?.headers).get("authorization") ?? ""
+      if (url.endsWith("/orgs/Example/installation")) return json(installation)
+      if (url.endsWith("/app/installations/17/access_tokens")) {
+        return json({ token: "fixture-repo-token", expires_at: new Date(now + 3_600_000).toISOString() })
+      }
+      if (url.includes("/installation/repositories?")) return json({ repositories: [repository(1)] })
+      if (url.endsWith("/users/moyai-test%5Bbot%5D")) {
+        authsSeen.push(auth)
+        if (!auth) throw new Error("simulated network error on unauthenticated request")
+        return new Response(null, { status: 500 })
+      }
+      throw new Error(`Unexpected GitHub path ${url}`)
+    }, () => now)
+    const context = await github.workspaceContext()
+    assert.equal(context.env.MOYAI_GIT_COMMITTER, undefined, "identity omitted when both lookups fail")
+    assert.ok(context.env.GH_TOKEN, "repo authorization is retained")
+    assert.equal(context.env.GITHUB_TOKEN, context.env.GH_TOKEN)
+    assert.equal(JSON.parse(context.workspaceFiles[".moyai/repositories.json"]!).repositories.length, 1)
+    assert.ok(!context.promptPrefix.includes("fixture-repo-token"), "repo token not exposed in prompt")
+    assert.equal(authsSeen.length, 2, "both speculative and fallback were attempted")
+    assert.equal(authsSeen[0], "", "speculative was unauthenticated")
+    assert.ok(authsSeen[1]?.startsWith("Bearer "), "fallback was authenticated")
+  })
+
+  it("falls back to authenticated bot lookup when the unauthenticated attempt is rate-limited", async () => {
+    const authHeaders: string[] = []
+    let tokenCount = 0
+    const github = new GitHubAccess(config, async (input, init) => {
+      const url = String(input)
+      const auth = new Headers(init?.headers).get("authorization") ?? ""
+      if (url.endsWith("/orgs/Example/installation")) return json(installation)
+      if (url.endsWith("/app/installations/17/access_tokens")) {
+        tokenCount++
+        return json({ token: `token-${tokenCount}`, expires_at: new Date(now + 3_600_000).toISOString() })
+      }
+      if (url.includes("/installation/repositories?")) return json({ repositories: [repository(1)] })
+      if (url.endsWith("/users/moyai-test%5Bbot%5D")) {
+        authHeaders.push(auth)
+        return auth ? json({ id: 424242, login: "moyai-test[bot]", type: "Bot" }) : new Response(null, { status: 429 })
+      }
+      throw new Error(`Unexpected GitHub path ${url}`)
+    }, () => now)
+    const context = await github.workspaceContext()
+    assert.deepEqual(JSON.parse(context.env.MOYAI_GIT_COMMITTER!),
+      { name: "moyai-test[bot]", email: "424242+moyai-test[bot]@users.noreply.github.com" })
+    assert.equal(authHeaders.length, 2, "unauthenticated attempt then authenticated fallback")
+    assert.equal(authHeaders[0], "", "first attempt has no credentials")
+    assert.equal(authHeaders[1], "Bearer token-1", "fallback uses the installation token")
+    // Second call hits the cache; no additional bot requests
+    const context2 = await github.workspaceContext()
+    assert.deepEqual(JSON.parse(context2.env.MOYAI_GIT_COMMITTER!),
+      { name: "moyai-test[bot]", email: "424242+moyai-test[bot]@users.noreply.github.com" })
+    assert.equal(authHeaders.length, 2, "identity is cached after the fallback succeeds")
   })
 
   it("passes the full catalog and refreshed credentials to warm turns without persisting tokens", async t => {
