@@ -307,7 +307,8 @@ describe("pull request review loop", () => {
       state.failTurns = Number.MAX_SAFE_INTEGER
       const busy = await deliver(app, "issue_comment", issueComment("cursor[bot]", "Bug: lost while busy"), { id: "d-busy" })
       assert.equal(busy.statusCode, 200)
-      assert.deepEqual(turns, [])
+      // Annotated so the empty-array assertion does not narrow `turns` to never[].
+      assert.deepEqual<typeof turns>(turns, [])
       const queued = await store.getSessionPullRequest(repository, prNumber)
       assert.match(queued?.pendingPrompt ?? "", /lost while busy/)
       assert.equal(queued?.pendingOperationKey, `pr-review:${prNumber}:${headSha}:d-busy`)
