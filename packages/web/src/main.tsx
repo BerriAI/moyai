@@ -20,9 +20,9 @@ import {
 } from "./components/Panels"
 import { ApiError, api, subscribeSessionEvents, subscribeSessions, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
 import {
-  applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, interruptedRunSettlement,
-  openCreatedSession, openSessionTranscript, SessionTranscriptCache, settleFinishedRun, settleSessionDetail,
-  settleSessionStatus, type FinishedRunSettlement,
+  applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice,
+  openCreatedSession, openSessionTranscript, recordInterruptedRun, SessionTranscriptCache, settleFinishedRun,
+  settleSessionSnapshot, settleSessionStatus, type FinishedRunSettlement,
 } from "./sessionTranscript"
 import { buildSessionUrl, parseSessionId } from "./sessionRoute"
 import { draftSessionOptions, modelForHarness, selectDraftDefaults, selectDraftHarness, sortModels } from "./modelSelection"
@@ -161,7 +161,11 @@ function App({ account, onAccountChange }: {
   const sessionRefreshRef = React.useRef(0)
   const appliedSessionRevision = React.useRef(0)
   const initializedSessionSelection = React.useRef<string | null>(null)
-  const applySessionState = React.useCallback((detail: { session: Session; runs: Run[]; approvals: Approval[] }) => {
+  // Runs the stream reported interrupted, until the session view resets. Every
+  // snapshot funnels through here so no fetch path can apply one unsettled.
+  const settledRuns = React.useRef(new Map<string, FinishedRunSettlement>())
+  const applySessionState = React.useCallback((fresh: { session: Session; runs: Run[]; approvals: Approval[] }) => {
+    const detail = settleSessionSnapshot(fresh, settledRuns.current)
     setActiveSession(detail.session)
     initializeSessionChoice(initializedSessionSelection, detail.session, setSessionChoice)
     setRuns(detail.runs)
@@ -300,6 +304,7 @@ function App({ account, onAccountChange }: {
   React.useEffect(() => {
     appliedSessionRevision.current = ++sessionRefreshRef.current
     decidedApprovals.current.clear()
+    settledRuns.current.clear()
     transcriptRef.current = null
     setSessionLoadError("")
     if (!activeSessionId) {
@@ -318,14 +323,12 @@ function App({ account, onAccountChange }: {
     let wasReconnecting = false
     let expectFinishedRunId: string | null = null
     let expectFinishedRevision = 0
-    let settledRun: FinishedRunSettlement | null = null
     let terminalRetriesLeft = 0
     let terminalRetryTimer: ReturnType<typeof setTimeout> | undefined
     const scheduleTerminalRetry = () => {
       if (cancelled || !expectFinishedRunId || terminalRetryTimer) return
       if (terminalRetriesLeft <= 0) {
         expectFinishedRunId = null
-        settledRun = null
         return
       }
       terminalRetriesLeft -= 1
@@ -341,14 +344,13 @@ function App({ account, onAccountChange }: {
         await api.getSession(activeSessionId, true).then((fresh) => {
           if (cancelled) return
           applySessionRevision(revision, appliedSessionRevision, () => {
-            applySessionState(settledRun ? settleSessionDetail(fresh, settledRun) : fresh)
+            applySessionState(fresh)
             if (
               expectFinishedRunId &&
               revision > expectFinishedRevision &&
               !fresh.runs.some(r => r.id === expectFinishedRunId && !r.finishedAt)
             ) {
               expectFinishedRunId = null
-              settledRun = null
               terminalRetriesLeft = 0
               clearTimeout(terminalRetryTimer)
               terminalRetryTimer = undefined
@@ -413,9 +415,8 @@ function App({ account, onAccountChange }: {
             terminalRetriesLeft = 2
             clearTimeout(terminalRetryTimer)
             terminalRetryTimer = undefined
-            settledRun = interruptedRunSettlement(evt)
-            if (settledRun) {
-              const settlement = settledRun
+            const settlement = recordInterruptedRun(settledRuns.current, evt)
+            if (settlement) {
               setRuns(current => settleFinishedRun(current, settlement))
               setActiveSession(current => current?.id === evt.sessionId
                 ? settleSessionStatus(current, runsRef.current, settlement)

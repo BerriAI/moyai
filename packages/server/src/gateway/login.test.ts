@@ -898,9 +898,16 @@ describe("delegated LiteLLM sign-in", () => {
     const login = new GatewayLogin(config, store)
     const gateway = new LiteLLMGateway(config, delegated(login, store))
     let now = Date.now()
+    let imageRequests = 0
+    const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIW2P4//8/AwAI/AL+KDvutwAAAABJRU5ErkJggg=="
     t.mock.method(Date, "now", () => now)
     t.mock.method(globalThis, "fetch", async (url: string) => {
       if (url === `${issuer}/token`) return Response.json(token)
+      if (url === `${issuer}/model/info`) return Response.json({ data: [] })
+      if (url === `${issuer}/v1/responses`) {
+        imageRequests++
+        return Response.json({ output: [{ type: "image_generation_call", result: png }] })
+      }
       assert.equal(url, `${issuer}/v1/messages`)
       return Response.json({})
     })
@@ -917,22 +924,33 @@ describe("delegated LiteLLM sign-in", () => {
     const claim = (worker: string) => store.withSession(session.id, tx =>
       tx.claimTurn(run.id, worker, now + RUN_CREDENTIAL_TTL_MS))
     assert.equal((await claim("first-worker"))?.submitted, false)
-    const access = await gateway.runnerAccess(user.id, run.id, "trace")
+    const access = await gateway.runnerAccess(user.id, run.id, "trace", true)
+    assert.ok(access.gatewayImageToken)
     await store.markSubmitted(run.id, null, false)
     const relay = () => server.app.inject({
       method: "POST", url: "/api/internal/gateway/v1/messages", payload: {},
       headers: { authorization: `Bearer ${access.gatewayApiKey}` },
     })
+    const image = () => server.app.inject({
+      method: "POST", url: "/api/internal/gateway/v1/images/generations", payload: { prompt: "A paper boat" },
+      headers: { authorization: `Bearer ${access.gatewayImageToken}` },
+    })
     now += RUN_CREDENTIAL_TTL_MS
     assert.equal((await relay()).statusCode, 401)
+    assert.equal((await image()).statusCode, 401)
     assert.equal((await claim("reattached-worker"))?.submitted, true)
     assert.equal((await relay()).statusCode, 200)
     now += RUN_CREDENTIAL_TTL_MS - 1
     assert.equal((await relay()).statusCode, 200)
+    const generated = await image()
+    assert.equal(generated.statusCode, 200)
+    assert.equal(generated.rawPayload.toString("base64"), png)
     await store.updateRun(run.id, { status: "completed", finishedAt: new Date(now).toISOString() })
     assert.equal((await relay()).statusCode, 403)
     now++
     assert.equal((await relay()).statusCode, 401)
+    assert.equal((await image()).statusCode, 401)
+    assert.equal(imageRequests, 1)
   })
 
   it("rejects unauthenticated access, foreign origins, unbound hosted grants and expired run access", async (t) => {
