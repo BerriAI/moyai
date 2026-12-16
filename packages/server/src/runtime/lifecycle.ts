@@ -349,6 +349,8 @@ export class SessionOrchestrator {
       this.blueprints.set(blueprint.id, {
         ...blueprint,
         cpuLimit: resources?.cpu ?? blueprint.cpuLimit,
+        // A cpu override without cpuRequest keeps requesting its explicit limit.
+        cpuRequest: resources?.cpuRequest ?? (resources?.cpu === undefined ? blueprint.cpuRequest : undefined),
         memoryLimit: resources?.memory ?? blueprint.memoryLimit,
       })
     }
