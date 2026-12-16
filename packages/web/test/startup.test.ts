@@ -1,0 +1,81 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+import { runStartupFetches } from "../src/startup"
+import { RECENT_SESSIONS_ERROR, refreshRecentSessions, sessionAlertMessage } from "../src/sessionAlerts"
+
+test("sessions failure preserves models and selection", async () => {
+  let onModelErrorCalled = false
+  let onSessionErrorCalled = false
+
+  await runStartupFetches(
+    Promise.resolve(),
+    Promise.reject(new Error("network error")),
+    () => { onModelErrorCalled = true },
+    () => { onSessionErrorCalled = true },
+  )
+
+  assert.equal(onModelErrorCalled, false, "model state must not be cleared on sessions failure")
+  assert.equal(onSessionErrorCalled, true, "session error must be surfaced")
+})
+
+test("model failure clears picker state", async () => {
+  let onModelErrorCalled = false
+  let onSessionErrorCalled = false
+
+  await runStartupFetches(
+    Promise.reject(new Error("gateway error")),
+    Promise.resolve(),
+    () => { onModelErrorCalled = true },
+    () => { onSessionErrorCalled = true },
+  )
+
+  assert.equal(onModelErrorCalled, true, "model error handler must fire on model failure")
+  assert.equal(onSessionErrorCalled, false, "session error must not fire when sessions succeed")
+})
+
+test("a late recent sessions warning does not replace a specific session error", () => {
+  const sessionError = "Couldn’t refresh this session."
+  assert.equal(sessionAlertMessage(sessionError, ""), sessionError)
+  assert.equal(sessionAlertMessage(sessionError, RECENT_SESSIONS_ERROR), sessionError)
+  assert.equal(sessionAlertMessage("", RECENT_SESSIONS_ERROR), RECENT_SESSIONS_ERROR)
+})
+
+test("simultaneous startup failures report the model error and recent sessions warning", async () => {
+  let modelError = ""
+  let recentSessionsError = ""
+  await runStartupFetches(
+    Promise.reject(new Error("gateway error")),
+    Promise.reject(new Error("network error")),
+    (error) => { modelError = error.message },
+    () => { recentSessionsError = RECENT_SESSIONS_ERROR },
+  )
+  assert.equal(modelError, "gateway error")
+  assert.equal(sessionAlertMessage("", recentSessionsError), RECENT_SESSIONS_ERROR)
+})
+
+test("an accepted recent sessions refresh clears only the list warning", async () => {
+  const sessionError = "Couldn’t refresh this session."
+  let recentSessionsError = RECENT_SESSIONS_ERROR
+  let sessions = ["old"]
+  await refreshRecentSessions(
+    async () => ({ sessions: ["new"] }),
+    () => true,
+    (fresh) => { sessions = fresh },
+    (message) => { recentSessionsError = message },
+  )
+  assert.deepEqual(sessions, ["new"])
+  assert.equal(recentSessionsError, "")
+  assert.equal(sessionAlertMessage(sessionError, recentSessionsError), sessionError)
+})
+
+test("a cancelled recent sessions refresh preserves the existing warning and list", async () => {
+  let accept = true
+  const pending = refreshRecentSessions(
+    async () => ({ sessions: ["new"] }),
+    () => accept,
+    () => assert.fail("cancelled refresh applied its list"),
+    () => assert.fail("cancelled refresh cleared the warning"),
+  )
+  accept = false
+  await pending
+})
