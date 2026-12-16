@@ -102,7 +102,8 @@ export async function prepareWorkspace(
       await writeFile(script, commands.join("\n") + "\n", { mode: 0o600 })
       outcome = await withGitHubCredentialFile(turn.env, file =>
         runScript(script, directory, withGitHubCredentials({
-          PATH: process.env.PATH, HOME: directory, LANG: process.env.LANG, GIT_TERMINAL_PROMPT: "0",
+          PATH: process.env.PATH, HOME: turn.env.HOME ?? process.env.HOME,
+          LANG: process.env.LANG, GIT_TERMINAL_PROMPT: "0",
         }, turn.env, file), signal, timeoutMs))
     } finally {
       await rm(scratch, { recursive: true, force: true })

@@ -37,8 +37,8 @@ it("runs signed preparation before the agent and versions the result in the boun
 
   const scope = activity.turnAdmissionScope as string
   const sessionId = "bound-session"
-  const commands = ["test -f .moyai/repositories.json", "printf a >> prepared", "printf 'first log\n'"]
-  const submit = (version: string[], tamper = false) => {
+  const commands = ["test -f .moyai/repositories.json", "printf a >> prepared", "printf 'first log\n'", 'printf "%s" "$HOME" > setup-home']
+  const submit = (version: string[], tamper = false, env?: Record<string, string>) => {
     const turn = { sessionId, runId: randomUUID(), writerEpoch: 1 }
     const expiresAt = Date.now() + 10_000
     const signature = sign(null, workspacePreparationPayload(turn, scope, version, expiresAt), privateKey).toString("base64url")
@@ -47,7 +47,7 @@ it("runs signed preparation before the agent and versions the result in the boun
       headers: { [RUNNER_TURN_SCOPE_HEADER]: scope, "content-type": RUNNER_SCOPED_TURN_CONTENT_TYPE },
       payload: JSON.stringify({
         ...turn, prompt: "Work on this task.", harness: DEFAULT_HARNESSES[0], modelId: "model",
-        gatewayBaseUrl: "https://gateway.example", gatewayApiKey: "",
+        gatewayBaseUrl: "https://gateway.example", gatewayApiKey: "", env,
         workspaceFiles: { ".moyai/repositories.json": "{}" },
         attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": sessionId, "x-moyai-run-id": turn.runId, "x-moyai-harness-id": "claude-code" },
         workspacePreparation: { commands: tamper ? ["printf bad >> prepared"] : version, expiresAt, signature },
@@ -62,9 +62,12 @@ it("runs signed preparation before the agent and versions the result in the boun
     { type: "status", message: "Workspace preparation completed.\nfirst log" },
     { type: "complete", text: "a" },
   ])
+  assert.equal(await readFile(join(root, "setup-home"), "utf8"), process.env.HOME ?? "")
   assert.deepEqual(events((await submit(commands)).body), [{ type: "complete", text: "a" }])
-  const changed = ["printf b >> prepared"]
-  assert.deepEqual(events((await submit(changed)).body).at(-1), { type: "complete", text: "ab" })
+  const changed = ["printf b >> prepared", 'printf "%s" "$HOME" > setup-home']
+  const harnessHome = join(root, "harness-home")
+  assert.deepEqual(events((await submit(changed, false, { HOME: harnessHome })).body).at(-1), { type: "complete", text: "ab" })
+  assert.equal(await readFile(join(root, "setup-home"), "utf8"), harnessHome)
   assert.deepEqual(JSON.parse(await readFile(join(root, workspacePreparationState), "utf8")), {
     sessionId, hash: createHash("sha256").update(JSON.stringify(changed)).digest("hex"), result: "success",
   })
