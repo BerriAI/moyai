@@ -6,6 +6,7 @@ import {
   DEFAULT_BLUEPRINTS,
   DEFAULT_HARNESSES,
   joinTextSegments,
+  RunnerStreamEventSchema,
   type Blueprint,
   type HarnessEntry,
   type RunnerStreamEvent,
@@ -18,6 +19,7 @@ import {
   type SessionEventKind,
   Mentions,
   RUNNER_SCOPED_TURN_CONTENT_TYPE,
+  RUNNER_TURN_INTERRUPTED_HEADER,
   RUNNER_TURN_SCOPE_HEADER,
   type Mention,
 } from "@moyai/shared"
@@ -769,18 +771,26 @@ export class SessionOrchestrator {
     const workerId = randomUUID()
     const binding = await durable.withSession(command.sessionId, async (tx, session) => {
       const run = await tx.getRun(command.runId)
-      if (!run || run.finishedAt || run.sessionId !== session.id || !await tx.claimTurn(run.id, workerId)) return
-      return { session, run }
+      if (!run || run.finishedAt || run.sessionId !== session.id) return
+      const claim = await tx.claimTurn(run.id, workerId)
+      if (claim) return { session, run, submitted: claim.submitted }
     })
     if (!binding) return
-    const { session, run } = binding
-    if (run.sandboxId === session.sandboxId && run.writerEpoch === session.writerEpoch) {
-      await this.interruptRunner(session, run.id)
-    }
-    await durable.withSession(command.sessionId, async tx => {
+    const { session, run, submitted } = binding
+    const reclaimed = submitted && run.sandboxId === session.sandboxId && run.writerEpoch === session.writerEpoch
+      && await this.fenceRunner(session, run.id)
+    await durable.withSession(command.sessionId, async (tx, currentSession) => {
       if (!await tx.ownsTurn(run.id, workerId)) return
       const current = await tx.getRun(run.id)
       if (!current || current.finishedAt) return
+      if (reclaimed && currentSession.sandboxId === session.sandboxId && currentSession.writerEpoch === session.writerEpoch) {
+        await tx.updateSession(session.id, {
+          sandboxId: null,
+          sandboxEndpoint: null,
+          ...(!currentSession.latestCheckpointKey ? { nativeSessionId: null } : {}),
+        })
+        await this.record(tx, session.id, run.id, "sandbox_released", { sandboxId: session.sandboxId })
+      }
       const reason = timedOut ? "The turn activity timed out" : "The turn activity was cancelled"
       await this.finishRun(tx, current, "failed", `${reason}. Review the workspace and any external actions before retrying.`)
     })
@@ -789,15 +799,32 @@ export class SessionOrchestrator {
   private async interruptRunner(session: Session, runId: string): Promise<void> {
     if (!session.sandboxId || !session.sandboxEndpoint) return
     try {
+      await this.fenceRunner(session, runId)
+    } catch {
+      // Best-effort cleanup when abandoning a turn; runner may be unreachable.
+    }
+  }
+
+  private async fenceRunner(session: Session, runId: string): Promise<boolean> {
+    try {
       const { endpoint, headers } = await this.runner(session)
-      await fetch(`${endpoint}/turns/${runId}/interrupt`, {
+      const response = await fetch(`${endpoint}/turns/${runId}/interrupt`, {
         method: "POST",
         headers: injectTraceHeaders(headers),
         redirect: "error",
         signal: AbortSignal.timeout(5_000),
       })
-    } catch {
-      // Best-effort cleanup when abandoning a turn; runner may be unreachable.
+      if (!response.ok) {
+        await response.body?.cancel()
+        throw new Error("Runner did not acknowledge the fence")
+      }
+      if (typeof (await response.json() as { ok?: unknown } | null)?.ok !== "boolean") {
+        throw new Error("Runner did not acknowledge the fence")
+      }
+      return false
+    } catch (error) {
+      if (isDeletedSandbox(error)) return true
+      throw error
     }
   }
 
@@ -1142,7 +1169,13 @@ export class SessionOrchestrator {
         const sandboxId = session.sandboxId!
         span.setAttribute("moyai.sandbox.id", sandboxId)
         if (this.sandboxes.renew) {
-          const renew = () => this.sandboxes.renew!(sandboxId, leaseSeconds(blueprint))
+          const renew = async () => {
+            if (recovery && !await this.durable!.ownsTurn(run.id, recovery.workerId)) {
+              clearInterval(renewal)
+              return
+            }
+            await this.sandboxes.renew!(sandboxId, leaseSeconds(blueprint))
+          }
           await renew().catch(() => console.warn(`Could not renew sandbox ${sandboxId}. Retrying on next interval.`))
           renewal = setInterval(() => {
             void renew().catch(() => console.warn(`Could not renew sandbox ${sandboxId}. Retrying on next interval.`))
@@ -1221,6 +1254,15 @@ export class SessionOrchestrator {
                 await this.durable!.withSession(sessionId, tx => this.assertTurnOwnership(tx, run.id, recovery))
                 response = await postTurn(body)
               }
+            } else {
+              response = await postTurn(turnBody)
+            }
+            turnSpan.setAttribute("http.response.status_code", response.status)
+            if (response.status === 409 && response.headers.get(RUNNER_TURN_INTERRUPTED_HEADER) === "true") {
+              await finish("interrupted", "Run interrupted by user")
+              return
+            }
+            if (recovery?.submitted) {
               if (response.status === 409 || response.status === 404) {
                 const activity = await this.sandboxes.checkActivity(endpoint, headers).catch(() => null)
                 signal?.throwIfAborted()
@@ -1237,10 +1279,7 @@ export class SessionOrchestrator {
                 if (await finish("failed", unavailable)) await this.interruptRunner(session, run.id)
                 return
               }
-            } else {
-              response = await postTurn(turnBody)
             }
-            turnSpan.setAttribute("http.response.status_code", response.status)
             if (!response.ok || !response.body) {
               throw new Error(
                 `Runner error (${response.status}): ${redactTokens(await response.text().catch(() => ""), ...secrets)}`,
@@ -1488,7 +1527,7 @@ export class SessionOrchestrator {
     if (!durable) return
     const run = await this.store.getRun(command.runId)
     if (!run || run.sessionId !== command.sessionId) return
-    if (run.finishedAt) return command.kind === "interrupt" && run.status === "interrupted"
+    if (run.finishedAt) return command.kind === "interrupt"
     const cmdTrace = await durable.getCommandTrace(command)
     if (!cmdTrace) return
     const session = await this.store.getSession(run.sessionId)
@@ -1517,16 +1556,26 @@ export class SessionOrchestrator {
         if (command.kind === "interrupt") {
           const res = await fetch(`${endpoint}/turns/${run.id}/interrupt`, options)
           if (!res.ok) throw new Error("Interrupt delivery failed")
-          const { ok } = await res.json() as { ok?: boolean }
-          if (ok === true) return
-          if (ok !== false) throw new Error("Unexpected interrupt response")
+          const { ok, result, nativeSessionId } = await res.json() as
+            { ok?: boolean; result?: unknown; nativeSessionId?: unknown }
+          if (typeof ok !== "boolean") throw new Error("Unexpected interrupt response")
+          const completion = result === undefined ? undefined : RunnerStreamEventSchema.parse(result)
+          if (completion && completion.type !== "complete") throw new Error("Unexpected interrupt result")
           return durable.withSession(session.id, async (tx, current) => {
             const active = await tx.getRun(run.id)
             if (!active || active.sessionId !== current.id) return
-            if (active.finishedAt) return active.status === "interrupted"
+            if (active.finishedAt) return true
             if (active.sandboxId !== run.sandboxId || active.writerEpoch !== run.writerEpoch ||
-                current.sandboxId !== run.sandboxId || current.writerEpoch !== run.writerEpoch) return
-            await this.finishRun(tx, active, "interrupted", "Run interrupted by user")
+                current.sandboxId !== run.sandboxId || current.writerEpoch !== run.writerEpoch) {
+              throw new Error("Runner binding changed during interrupt")
+            }
+            if (ok) return
+            if (completion) {
+              if (typeof nativeSessionId === "string" && nativeSessionId !== current.nativeSessionId) {
+                await tx.updateSession(session.id, { nativeSessionId })
+              }
+              await this.finishRun(tx, active, "completed", completion.text, completion)
+            } else await this.finishRun(tx, active, "interrupted", "Run interrupted by user")
             return true
           })
         } else if (command.kind === "approval") {
