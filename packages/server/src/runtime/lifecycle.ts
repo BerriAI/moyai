@@ -44,6 +44,7 @@ import {
 import { GitHubAccess, GitHubAccessError } from "../github.js"
 import { SecretBox, WorkspaceAccessRevoked, workspaceDirection, workspaceInputs } from "../workspace/messages.js"
 import { workspaceReply } from "../workspace/reply.js"
+import { PullRequestReviewLoop } from "./pr-review-loop.js"
 import { admitTask, chatSettings, reportTask, taskError, taskKey, type TaskRequest } from "./tasks.js"
 import { delegationAccess } from "./delegation-access.js"
 import { steer, type Direction } from "./steering.js"
@@ -316,6 +317,7 @@ export class SessionOrchestrator {
   private readonly sessionWatches = new Map<string, SessionListWatchState>()
   private reaperTimer: NodeJS.Timeout | null = null
   private readonly eventWatches = new Map<string, EventWatchState>()
+  readonly pullRequestReviews: PullRequestReviewLoop
 
   constructor(
     private readonly config: AppConfig,
@@ -331,6 +333,7 @@ export class SessionOrchestrator {
       if (!this.preparationKey) throw new Error("Workspace preparation requires MOYAI_RUNNER_BIND_PRIVATE_KEY.")
     }
     this.box = new SecretBox(config.sessionSecret)
+    this.pullRequestReviews = new PullRequestReviewLoop(store, this.github, this)
     if (config.temporalEnabled) {
       if (!(store instanceof PostgresStore)) {
         throw new Error("Temporal session execution requires DATABASE_URL. For single-process development, set MOYAI_TEMPORAL_ENABLED=false.")
@@ -1195,7 +1198,7 @@ export class SessionOrchestrator {
     if (!repo || repo.repository !== input.repository || repo.branch !== input.branch || repo.lastCommit?.id !== input.commit) {
       throw new GitHubAccessError("The checkout changed or is not active. Refresh its Git status and try again.", 409)
     }
-    return this.github.openSessionPullRequest(session.userId, input, async token => {
+    const opened = await this.github.openSessionPullRequest(session.userId, input, async token => {
       const current = await this.store.getSession(session.id)
       if (!current || current.sandboxId !== session.sandboxId || current.writerEpoch !== session.writerEpoch ||
           !["idle", "failed"].includes(current.status)) {
@@ -1209,6 +1212,9 @@ export class SessionOrchestrator {
         }),
       })
     })
+    // Review tracking must not undo an opened pull request; the next push retries the triggers.
+    await this.pullRequestReviews.trackPullRequest(session, input, opened.url).catch(() => {})
+    return opened
   }
 
   /**
