@@ -163,18 +163,20 @@ Use the built-in warm pool for quick binds. For predictable startup, pre-pull th
 
 **Six-session cold ramp (development stack).** With one server replica, the warm pool disabled, and checkpoints in PostgreSQL, 6/6 sessions and 18/18 turns passed with no errors, HTTP 429s, HTTP 5xx responses, or stuck turns. These results include rate-limit and Temporal reconciliation fixes and do not validate the pinned release.
 
-**Ten-session cold ramp (development stack).** With one server replica and the warm pool disabled, 9/10 sessions and 29/30 turns completed within 240 seconds, with no HTTP 429s or 5xx responses. One Codex turn finished about 1.5 seconds after the deadline; it did not get stuck.
+**Ten-session cold ramp (development stack).** Using image `moyai-load-d676fb61` and the same settings as the six-session run, 9/10 sessions and 29/30 turns completed within 240 seconds, with no HTTP 429s or 5xx responses. One Codex turn finished about 1.5 seconds after the deadline; it did not get stuck.
 
 | Client-observed latency (p50 / p95) | 6 sessions | 10 sessions |
 | --- | ---: | ---: |
-| All turns: first SSE event | 27 / 217 ms | 26 / 190 ms |
-| All turns: first assistant delta | 20.8 / 79.1 s | 18.3 / 44.6 s |
-| All turns: terminal event | 33.6 / 110.6 s | 38.3 / 86.1 s |
-| New sessions: create acknowledgment | 100 / 159 ms | 103 / 178 ms |
-| New sessions: sandbox ready | 56.9 / 70.9 s | 7.9 / 9.0 s |
-| New sessions: first turn complete | 84.9 / 110.6 s | 43.9 / 53.2 s |
+| All turns: first SSE event | 27 / 217 ms | 26.2 / 189.9 ms |
+| All turns: first assistant delta | 20.8 / 79.1 s | 18.26 / 44.56 s |
+| All turns: terminal event | 33.6 / 110.6 s | 38.34 / 86.06 s |
+| New sessions: create acknowledgment | 100 / 159 ms | 102.6 / 177.8 ms |
+| New sessions: first SSE event | 188 / 217 ms | 140.9 / 191.5 ms |
+| New sessions: sandbox ready | 56.9 / 70.9 s | 7.91 / 9.04 s |
+| New sessions: first assistant delta | 65.3 / 79.1 s | 15.49 / 18.26 s |
+| New sessions: first turn complete | 84.9 / 110.6 s | 43.89 / 53.23 s |
 
-Server peaks were 141m CPU / 290 MiB at six sessions and 244m / 342 MiB at ten. Both fit the published chart's default requests of 250m / 512 MiB, but ten sessions left little CPU headroom. Sandbox peaks were 421m / 380 MiB and 429m / 399 MiB, respectively, against 500m / 1 GiB requests. Moyai held 2–10 PostgreSQL connections at six sessions and 3–10 at ten, reaching its pool ceiling in both runs. Pool wait times were not measured; a configurable pool maximum is planned for a later release.
+Server peaks were 141m CPU / 290 MiB at six sessions and 244m / 342 MiB at ten. Both fit the published chart's default requests of 250m / 512 MiB, but ten sessions left little CPU headroom. Sandbox peaks were 421m / 380 MiB and 429m / 399 MiB, respectively, against 500m / 1 GiB requests. Moyai held 2–10 established PostgreSQL connections at six sessions and 3–10 at ten, reaching the fixed pool ceiling of 10 in both runs. Pool acquisition waits were not measured; a configurable pool maximum is planned for a later release.
 
 A 47-second pull of the 1.38 GB runner image on an uncached node accounted for part of the 57–71 second readiness at six sessions. With the image cached, cold readiness returned to about 8 seconds at ten sessions. Three Temporal activity retries at six sessions are still under investigation.
 
