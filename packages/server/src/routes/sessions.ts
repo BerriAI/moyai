@@ -108,9 +108,10 @@ export function registerSessionRoutes(
     const { id } = request.params as { id: string }
     const session = await store.getSession(id)
     if (!session) return reply.status(404).send({ error: "Session not found" })
+    const metadataOnly = (request.query as { metadataOnly?: string }).metadataOnly === "true"
     const [events, runs, approvals] = await Promise.all([
-      store.listEvents(id, 0),
-      store.listRuns(id),
+      metadataOnly ? [] : store.listEvents(id, 0),
+      metadataOnly ? [] : store.listRuns(id),
       store.listApprovals(id),
     ])
     return { session: { ...session, sandboxEndpoint: null }, events, approvals, runs: visibleRuns(runs, events) }

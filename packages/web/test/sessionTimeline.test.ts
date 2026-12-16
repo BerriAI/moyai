@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { SessionEvent } from "@moyai/shared"
-import { sessionTimeline, toolLabel } from "../src/components/sessionTimeline"
+import { createSessionTimeline, MAX_TOOL_CARDS, sessionTimeline, toolLabel } from "../src/components/sessionTimeline"
 
 function event(kind: SessionEvent["kind"], payload: SessionEvent["payload"], runId: string | null = "run"): SessionEvent {
   return { id: crypto.randomUUID(), kind, payload, runId, sessionId: "sample", seq: 1, createdAt: new Date().toISOString() }
@@ -23,6 +23,45 @@ test("a generated image appears once between activity and the final response", (
   assert.ok(linked[0].kind === "image" && linked[0].sessionId === "original")
 })
 
+test("incrementally pairs normalized details without leaking legacy payloads", () => {
+  const call = event("tool_call", { callId: "shell", name: "Bash", details: { kind: "execute", command: "cat greeting.js" } })
+  const timeline = createSessionTimeline([call, event("tool_call", { callId: "edit", name: "Edit" })])
+  const pending = timeline.snapshot()
+  const edit = { path: "greeting.js", oldText: "Hello, world!", newText: "Hello, Moyai!" }
+  timeline.append(event("tool_result", { callId: "edit", details: { kind: "edit", edits: [edit] }, isError: false }))
+  timeline.append(event("tool_result", { callId: "shell", details: { output: "Hello, Moyai!" }, output: "legacy payload", isError: false }))
+  const final = timeline.snapshot()
+  const [activity] = final.items
+  assert.ok(activity.kind === "activity")
+  assert.deepEqual(activity.tools[0].details, { kind: "execute", command: "cat greeting.js", output: "Hello, Moyai!" })
+  assert.deepEqual(activity.tools[1].details?.edits, [edit])
+  assert.deepEqual(final.files, ["greeting.js"])
+  assert.doesNotMatch(JSON.stringify(final), /legacy payload/)
+  assert.ok(pending.items[0].kind === "activity")
+  assert.equal(pending.items[0].tools[0].state, "pending")
+})
+
+test("caps recent cards and changed-file paths across turns, skipping failed and malformed edits", () => {
+  const timeline = createSessionTimeline()
+  for (let i = 0; i < MAX_TOOL_CARDS + 2; i++) {
+    const run = String(i)
+    timeline.append(event("tool_call", { callId: "edit", name: "Edit" }, run))
+    const path = i === 1 ? "duplicate.js" : i === 2 ? "duplicate.js" : `file-${i}.js`
+    timeline.append(event("tool_result", { callId: "edit", isError: i === 0,
+      details: { kind: "edit", edits: [{ path, oldText: null, newText: i === 3 ? 123 : "new" }] } }, run))
+    timeline.append(event("assistant_message", { text: "Done." }, run))
+  }
+  const final = timeline.snapshot()
+  const activities = final.items.filter(item => item.kind === "activity")
+  assert.equal(activities[0].omitted, 1)
+  assert.equal(activities[1].tools.length, 0)
+  assert.equal(activities.at(-1)?.tools[0].state, "done")
+  assert.equal(activities.reduce((sum, item) => sum + item.tools.length, 0), MAX_TOOL_CARDS)
+  assert.equal(final.files.length, 100)
+  assert.equal(final.filesTruncated, true)
+  assert.deepEqual(final.files.slice(0, 2), ["duplicate.js", "file-4.js"])
+})
+
 test("a long run stays in one row, including concurrent, repeated and failed tool calls", () => {
   const events: SessionEvent[] = []
   for (let i = 0; i < 100; i++) {
@@ -40,6 +79,30 @@ test("a long run stays in one row, including concurrent, repeated and failed too
   assert.equal(activity.tools[34].state, "failed")
   assert.equal(activity.tools.filter(call => call.state === "done").length, 99)
   assert.doesNotMatch(JSON.stringify(activity), /private input|large result/)
+})
+
+test("a failed shell result upgrades an opaque title and keeps only structured diagnostics", () => {
+  const details = { kind: "execute", command: "cat missing.txt", exitCode: 1, stderr: "No such file or directory" }
+  const [activity] = sessionTimeline([
+    event("tool_call", { callId: "shell", name: '{"title":"internal details"}' }),
+    event("tool_result", { callId: "shell", isError: true, details, output: '{"private":"raw payload"}' }),
+  ])
+  assert.ok(activity.kind === "activity")
+  assert.equal(activity.tools[0].name, "Run command")
+  assert.equal(activity.tools[0].state, "failed")
+  assert.deepEqual(activity.tools[0].details, details)
+  assert.doesNotMatch(JSON.stringify(activity), /internal details|raw payload/)
+})
+
+test("preserves a failed read path without marking the file as changed", () => {
+  const timeline = createSessionTimeline([
+    event("tool_call", { callId: "read", name: "Read", details: { path: "missing.txt" } }),
+    event("tool_result", { callId: "read", isError: true, details: { exitCode: 1, output: "No such file" } }),
+  ]).snapshot()
+  const [activity] = timeline.items
+  assert.ok(activity.kind === "activity")
+  assert.deepEqual(activity.tools[0].details, { path: "missing.txt", exitCode: 1, output: "No such file" })
+  assert.deepEqual(timeline.files, [])
 })
 
 test("progress folds when a new tool starts and the final answer appears once", () => {
@@ -151,11 +214,24 @@ test("switched agent history separates copied turns with null run IDs and reused
     event("tool_call", { callId: "a", name: "Test" }),
   ])
   const activities = result.filter(item => item.kind === "activity")
-  assert.deepEqual(activities.map(a => [a.tools, a.reasoningTokens, a.finished]), [
+  assert.deepEqual(activities.map(a => [a.tools.map(({ name, state }) => ({ name, state })), a.reasoningTokens, a.finished]), [
     [[{ name: "Read", state: "done" }], 15, true],
     [[{ name: "Search", state: "failed" }], 32, true],
     [[{ name: "Test", state: "pending" }], undefined, false],
   ])
+})
+
+test("keeps reasoning counts alongside the answer when there are no tool calls", () => {
+  const answer = event("assistant_message", { text: "Hello", usage: { thoughtTokens: 15 } })
+  const result = sessionTimeline([event("assistant_delta", { text: "Hello" }), answer])
+  assert.deepEqual(result.map(item => item.kind), ["activity", "message"])
+  const [activity, message] = result
+  assert.ok(activity.kind === "activity" && message.kind === "message")
+  assert.equal(activity.reasoningTokens, 15)
+  assert.equal(activity.finished, true)
+  assert.deepEqual(activity.tools, [])
+  assert.equal(message.event.id, answer.id)
+  assert.equal(message.text, "Hello")
 })
 
 test("missing or invalid reasoning counts create no disclosure", () => {
@@ -170,6 +246,8 @@ test("use short tool names and keep arguments out of the title", () => {
   assert.equal(toolLabel("mcp__litellm__list_issues"), "List issues")
   assert.equal(toolLabel("Read /tmp/example.txt"), "Read file")
   assert.equal(toolLabel("Run echo example"), "Run command")
+  assert.equal(toolLabel("exec_command({\"cmd\":\"cat /tmp/missing.txt\"})"), "Run command")
+  assert.equal(toolLabel("cat /tmp/missing.txt"), "Read file")
   assert.equal(toolLabel("Computer · browser"), "Computer · browser")
   assert.equal(toolLabel('{"title":"internal details"}'), "Tool")
 })

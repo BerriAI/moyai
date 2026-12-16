@@ -125,9 +125,9 @@ export const api = {
     req<SkillDetail>(`/api/skills/${encodeURIComponent(name)}`, { signal }),
 
   listSessions: () => req<{ sessions: Session[] }>("/api/sessions"),
-  getSession: (id: string) =>
+  getSession: (id: string, metadataOnly = false) =>
     req<{ session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] }>(
-      `/api/sessions/${id}`,
+      `/api/sessions/${id}${metadataOnly ? "?metadataOnly=true" : ""}`,
     ),
   createSession: (body: {
     title?: string

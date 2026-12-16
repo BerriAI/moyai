@@ -3,12 +3,15 @@ import { access, constants } from "node:fs/promises"
 import { delimiter, join } from "node:path"
 import { Readable, Writable } from "node:stream"
 import { randomUUID } from "node:crypto"
+import { stripVTControlCharacters } from "node:util"
 import { context, SpanKind, SpanStatusCode, type Context, type Span } from "@opentelemetry/api"
 import {
   client, methods, ndJsonStream, PROTOCOL_VERSION,
   type AgentCapabilities, type McpServer, type SessionConfigOption, type NewSessionResponse, type PromptResponse,
+  type ToolCall, type ToolCallUpdate,
 } from "@agentclientprotocol/sdk/unstable"
-import type { RunnerStreamEvent, RunnerTurnRequest } from "@moyai/shared"
+import { TOOL_ACTIVITY_LIMITS, type RunnerStreamEvent, type RunnerTurnRequest, type ToolActivityDetails } from "@moyai/shared"
+import { computerToolName } from "./computer/events.js"
 import { withGitHubCredentialFile, withGitHubCredentials } from "./github-credentials.js"
 import { getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, withRunnerSpan } from "./telemetry.js"
 
@@ -19,6 +22,139 @@ const ALLOWED_HARNESS_COMMANDS = new Set([
   "hermes",
   "moyai-custom-acp",
 ])
+
+const TRUNCATED = "\n[… truncated]"
+const MAX_ACTIVE_TOOLS = 128
+const MAX_TOOL_CONTENT_BLOCKS = 64
+
+function plainActivityText(value: string, truncated = false) {
+  return redactRunnerText(stripVTControlCharacters(value)
+    .replace(/\r\n?/g, "\n")
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, ""), undefined, truncated)
+}
+
+function truncateActivity(text: string, limit: number, truncated = false) {
+  if (!truncated && Buffer.byteLength(text) <= limit) return text
+  let end = 0
+  let remaining = limit - Buffer.byteLength(TRUNCATED)
+  for (const char of text) {
+    remaining -= Buffer.byteLength(char)
+    if (remaining < 0) break
+    end += char.length
+  }
+  return text.slice(0, end) + TRUNCATED
+}
+
+function activityText(value: string, limit: number) {
+  return truncateActivity(plainActivityText(value), limit)
+}
+
+function field(value: unknown, key: string): unknown {
+  if (value && typeof value === "object" && key in value) return (value as Record<string, unknown>)[key]
+}
+
+function textField(value: unknown, key: string) {
+  const candidate = field(value, key)
+  if (typeof candidate === "string") return candidate
+}
+
+function integerField(value: unknown, key: string) {
+  const candidate = field(value, key)
+  if (typeof candidate === "number" && Number.isSafeInteger(candidate)) return candidate
+}
+
+export class ToolActivityOutput {
+  private buffer?: Buffer
+  private length = 0
+  private truncated = false
+
+  append(data: string) {
+    if (this.truncated || !data) return
+    const limit = TOOL_ACTIVITY_LIMITS.output
+    this.buffer ??= Buffer.alloc(limit)
+    const written = this.buffer.write(data, this.length, limit - this.length)
+    this.length += written
+    this.truncated = data.length > written || Buffer.byteLength(data) > written
+  }
+
+  preview() {
+    if (!this.buffer) return
+    const text = plainActivityText(this.buffer.toString("utf8", 0, this.length), this.truncated)
+    return truncateActivity(text, TOOL_ACTIVITY_LIMITS.output, this.truncated)
+  }
+}
+
+function terminalOutputDelta(update: ToolCall | ToolCallUpdate) {
+  const delta = update._meta?.terminal_output_delta
+  if (textField(delta, "terminal_id") === update.toolCallId) return textField(delta, "data")
+}
+
+export function normalizeToolActivity(
+  update: ToolCall | ToolCallUpdate,
+  previous: ToolActivityDetails = {},
+  terminal?: ToolActivityOutput,
+): ToolActivityDetails {
+  const details = { ...previous }
+  if (update.kind === "execute" || (update.kind === "edit" && details.kind !== "execute")) details.kind = update.kind
+  const limits = TOOL_ACTIVITY_LIMITS
+  const command = textField(update.rawInput, "command") ?? textField(update.rawInput, "cmd")
+  if (!details.command && !command?.trim() && (update.kind == null || update.kind === "read" || update.kind === "search")) {
+    const locations = Array.isArray(update.locations) ? update.locations : []
+    const location = locations.slice(0, MAX_TOOL_CONTENT_BLOCKS).find(value => textField(value, "path")?.trim())
+    const path = textField(location, "path") ?? textField(update.rawInput, "path")
+    if (path?.trim()) details.path = activityText(path, limits.path) || details.path
+  }
+  const raw = update.rawOutput
+  const stdout = textField(raw, "stdout")
+  const stderr = textField(raw, "stderr")
+  const delta = terminalOutputDelta(update)
+  const exit = update._meta?.terminal_exit
+  const terminalExitCode = textField(exit, "terminal_id") === update.toolCallId ? integerField(exit, "exit_code") : undefined
+  const canInferExecute = update.kind == null && !details.kind
+  if (canInferExecute && (command?.trim() || stdout || stderr || delta || terminalExitCode !== undefined)) details.kind = "execute"
+  const blocks = Array.isArray(update.content) ? update.content : []
+  const edits = new Map(details.edits?.map(edit => [edit.path, edit]))
+  const output = new ToolActivityOutput()
+  for (const block of blocks.slice(0, MAX_TOOL_CONTENT_BLOCKS)) {
+    if (!block || typeof block !== "object") continue
+    if (block.type === "diff" && typeof block.path === "string" && block.path && typeof block.newText === "string") {
+      details.kind ??= "edit"
+      const path = activityText(block.path, limits.path)
+      if (!path) continue
+      if (!edits.has(path) && edits.size === limits.edits) {
+        details.editsTruncated = true
+        continue
+      }
+      edits.set(path, {
+        path,
+        oldText: typeof block.oldText === "string" ? activityText(block.oldText, limits.editText) : null,
+        newText: activityText(block.newText, limits.editText),
+      })
+    } else if ((details.kind === "execute" || canInferExecute) && block.type === "content" && block.content?.type === "text"
+      && typeof block.content.text === "string") {
+      const text = block.content.text
+      const consoleBody = /^(`{3,})console\r?\n([\s\S]*?)\r?\n\1\s*$/.exec(text)?.[2]
+      if (canInferExecute && consoleBody !== undefined) details.kind ??= "execute"
+      output.append(consoleBody ?? text)
+    }
+  }
+  if (details.kind === "edit" && blocks.length > MAX_TOOL_CONTENT_BLOCKS) details.editsTruncated = true
+  if (edits.size) details.edits = [...edits.values()]
+  if (details.kind === "execute") {
+    if (command?.trim()) details.command = activityText(command, limits.command)
+    if (delta) terminal?.append(delta)
+    const result = typeof raw === "string" ? raw : textField(raw, "output") || stdout
+    const error = stderr || (update.status === "failed" ? textField(raw, "error") : undefined)
+    if (error) details.stderr = activityText(error, limits.output)
+    const exitCode = terminalExitCode ?? integerField(raw, "exit_code") ?? integerField(raw, "exitCode")
+    if (exitCode !== undefined) details.exitCode = exitCode
+    const terminalOutput = update.status === "completed" || update.status === "failed" ? terminal?.preview() : undefined
+    const preview = terminalOutput || output.preview()
+    if (preview) details.output = preview
+    else if (result) details.output = activityText(result, limits.output)
+  }
+  return details
+}
 
 function stripTrailingSlashes(value: string): string {
   let out = value.trim()
@@ -257,7 +393,7 @@ export class AcpBridge {
         let cancelTimer: NodeJS.Timeout | undefined
         let promptContext: Context = context.active()
         let promptSpan: Span | null = null
-        const activeToolSpans = new Map<string, Span>()
+        const activeTools = new Map<string, { span: Span; details?: ToolActivityDetails; terminal?: ToolActivityOutput; computer: boolean }>()
         const activeApprovalSpans = new Map<string, Span>()
         const pending = new Set<string>()
         const cancelPermissions = () => {
@@ -266,43 +402,64 @@ export class AcpBridge {
         const acp = client({ name: "moyai-runner" })
           .onNotification(methods.client.session.update, ({ params }) => {
             // session/load may replay history before the current prompt starts.
-            if (!streamingPrompt || params.sessionId !== sessionId) return
+            if (!streamingPrompt || params?.sessionId !== sessionId || !params?.update) return
             const { update } = params
-            if (update.sessionUpdate === "agent_message_chunk" && update.content.type === "text") {
+            if (update.sessionUpdate === "agent_message_chunk" && update.content?.type === "text" && typeof update.content.text === "string") {
               if (!firstTokenRecorded) {
                 firstTokenRecorded = true
                 promptSpan?.addEvent("first_token")
               }
               accumulatedText += update.content.text
               emit({ type: "delta", text: update.content.text })
-            } else if (update.sessionUpdate === "tool_call") {
+              return
+            }
+            if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") return
+            const callId = update.toolCallId
+            if (typeof callId !== "string" || !callId || callId.length > 256) return
+            const computerName = computerToolName(
+              typeof update.name === "string" ? update.name : typeof update.title === "string" ? update.title : "",
+              { rawInput: update.rawInput },
+            )
+            let tool = activeTools.get(callId)
+            if (update.sessionUpdate === "tool_call" && !tool) {
+              if (activeTools.size === MAX_ACTIVE_TOOLS) {
+                const oldest = activeTools.keys().next().value!
+                activeTools.get(oldest)?.span.end()
+                activeTools.delete(oldest)
+              }
+              const terminal = computerName ? undefined : new ToolActivityOutput()
+              const details = computerName ? undefined : normalizeToolActivity(update, undefined, terminal)
+              const name = computerName ?? activityText(
+                typeof update.name === "string" ? update.name : typeof update.title === "string" ? update.title : "Tool", 256,
+              )
               const toolSpan = getRunnerTracer().startSpan(
                 "moyai.runner.tool_call",
                 {
                   attributes: {
                     "moyai.session_id": req.sessionId,
                     "moyai.run_id": req.runId,
-                    "moyai.tool.call_id": update.toolCallId,
-                    "moyai.tool.name": redactRunnerText(update.title),
+                    "moyai.tool.call_id": callId,
+                    "moyai.tool.name": name,
                   },
                 },
                 promptContext,
               )
-              activeToolSpans.set(update.toolCallId, toolSpan)
-              emit({ type: "tool_call", callId: update.toolCallId, name: update.title,
-                input: (update.rawInput as Record<string, unknown>) ?? {} })
-            } else if (update.sessionUpdate === "tool_call_update" &&
-                       (update.status === "completed" || update.status === "failed")) {
-              const isError = update.status === "failed"
-              const toolSpan = activeToolSpans.get(update.toolCallId)
-              if (toolSpan) {
-                activeToolSpans.delete(update.toolCallId)
-                toolSpan.setStatus({ code: isError ? SpanStatusCode.ERROR : SpanStatusCode.OK })
-                toolSpan.end()
-              }
-              emit({ type: "tool_result", callId: update.toolCallId,
-                output: JSON.stringify(update.rawOutput ?? update.content ?? ""), isError })
+              tool = { span: toolSpan, details, terminal, computer: !!computerName }
+              activeTools.set(callId, tool)
+              emit({ type: "tool_call", callId, name, input: {}, details })
+            } else if (tool && update.sessionUpdate === "tool_call_update") {
+              tool.computer ||= !!computerName
+              if (tool.computer) tool.terminal = undefined
+              tool.details = tool.computer ? undefined : normalizeToolActivity(update, tool.details, tool.terminal)
             }
+            if (update.status !== "completed" && update.status !== "failed") return
+            const isError = update.status === "failed"
+            if (tool) {
+              activeTools.delete(callId)
+              tool.span.setStatus({ code: isError ? SpanStatusCode.ERROR : SpanStatusCode.OK })
+              tool.span.end()
+            }
+            emit({ type: "tool_result", callId, output: "", details: tool?.details, isError })
           })
           .onRequest(methods.client.session.requestPermission, async ({ params }) => {
             const once = params.options.find(option => option.kind === "allow_once")
@@ -473,10 +630,10 @@ export class AcpBridge {
           }
           throw error
         } finally {
-          for (const [, toolSpan] of activeToolSpans) {
+          for (const { span: toolSpan } of activeTools.values()) {
             toolSpan.end()
           }
-          activeToolSpans.clear()
+          activeTools.clear()
           for (const [approvalId, approvalSpan] of activeApprovalSpans) {
             this.pendingApprovals.delete(approvalId)
             approvalSpan.setStatus({ code: SpanStatusCode.ERROR, message: "Turn ended while approval pending" })
