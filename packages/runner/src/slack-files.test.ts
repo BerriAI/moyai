@@ -8,7 +8,8 @@ import { test } from "node:test"
 import Fastify from "fastify"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
-import { openAttachment, saveAttachment } from "./attachments.js"
+import { TurnSteering } from "./steering.js"
+import { openAttachment, prepareInputs, saveAttachment } from "./attachments.js"
 import { CaptureFiles } from "./computer/files.js"
 import { registerSlackFiles } from "./slack-files.js"
 
@@ -136,4 +137,124 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
   files.end()
   files.begin({ url, token: "next" }, new AbortController().signal)
   assert.equal((await probe()).statusCode, 403)
+})
+
+test("a live direction stages its inputs once and keeps text when one file fails", async t => {
+  const root = await mkdtemp(join(tmpdir(), "moyai-inputs-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const read = t.mock.fn(async (_messageId: string, id: string) => id === "F1"
+    ? new Response("plot", { headers: { "content-length": "4", "x-moyai-extension": ".png" } })
+    : new Response(null, { status: 424 }))
+  const prepare = prepareInputs(root, new AbortController().signal, read)
+  const steering = new TurnSteering({ runId: "run", sessionId: "session", writerEpoch: 1 }, prepare)
+  const received: string[] = []
+  steering.connect(async text => { received.push(text); return { outcome: "injected" } })
+  const files = { messageId: "msg", files: [{ id: "F1", name: "../plot.png" }, { id: "F2" }] }
+  const submit = () => steering.submit("update", "review", files)
+  assert.deepEqual(await Promise.all([submit(), submit()]), ["injected", "injected"])
+  assert.equal(await steering.submit("update", "review", { ...files, files: [] }), "uncertain")
+  assert.equal(read.mock.callCount(), 2)
+  const paths = await readdir(root)
+  assert.equal(paths.length, 1)
+  assert.match(paths[0], /^attachment-[-a-f0-9]+\.png$/)
+  const path = join(root, paths[0])
+  assert.equal(await readFile(path, "utf8"), "plot")
+  assert.equal(received.length, 1)
+  assert.ok(received[0].startsWith("review") && received[0].includes(path))
+  assert.match(received[0], /Missing app permissions/)
+})
+
+test("a stalled attachment cannot block a prompt, while cancelling the turn still wins", async t => {
+  const controller = new AbortController()
+  const stalled = new AbortController()
+  const timeout = t.mock.method(AbortSignal, "timeout", () => stalled.signal)
+  const prepare = prepareInputs(tmpdir(), controller.signal, (_messageId, _id, signal) => {
+    return new Promise<Response>((_, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true })
+    })
+  })
+  const inputs = { messageId: "message", files: [{ id: "F1" }] }
+  const prompt = prepare("still here", inputs)
+  assert.equal(timeout.mock.callCount(), 1)
+  stalled.abort()
+  assert.match((await prompt).prompt, /still here[\s\S]*File unavailable/)
+  controller.abort()
+  await assert.rejects(prepare("cancelled", inputs), { name: "AbortError" })
+})
+
+test("closing a turn cancels all input writes before checkpoint and preserves the direction", async t => {
+  const root = await mkdtemp(join(tmpdir(), "moyai-closing-"))
+  const run = new AbortController()
+  t.after(async () => {
+    run.abort()
+    await rm(root, { recursive: true, force: true })
+  })
+  const signals: AbortSignal[] = []
+  const prepare = prepareInputs(root, run.signal, async (_messageId, _id, signal) => {
+    signals.push(signal)
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) { controller.enqueue(new Uint8Array([1])) },
+    })
+    return new Response(body, { headers: { "content-length": "2" } })
+  })
+  const steering = new TurnSteering({ runId: "run", sessionId: "session", writerEpoch: 1 }, prepare)
+  steering.connect(async () => assert.fail("a partial upload reached the harness"))
+  const files = { messageId: "msg", files: [{ id: "F1" }, { id: "F2" }] }
+  const submit = () => steering.submit("update", "review", files)
+  const pending = submit()
+  for (let n = 0; n < 100 && (await readdir(root)).length < 2; n++) {
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+  assert.equal((await readdir(root)).length, 2)
+  await steering.disconnect()
+  assert.equal(run.signal.aborted, false)
+  assert.ok(signals.every(signal => signal.aborted))
+  assert.deepEqual(await readdir(root), [])
+  assert.equal(await pending, "promptRequired")
+  assert.equal(await submit(), "promptRequired")
+})
+
+test("an interrupted transfer is safe to retry until injection begins", async () => {
+  const run = new AbortController()
+  const prepare = prepareInputs(tmpdir(), run.signal, async () => {
+    run.abort()
+    throw run.signal.reason
+  })
+  const steering = new TurnSteering({ runId: "run", sessionId: "session", writerEpoch: 1 }, prepare)
+  steering.connect(async () => assert.fail("an interrupted transfer reached the harness"))
+  const submit = () => steering.submit("update", "review", { messageId: "msg", files: [{ id: "F" }] })
+  assert.equal(await submit(), "promptRequired")
+  assert.equal(await submit(), "promptRequired")
+  await steering.disconnect()
+})
+
+test("image blocks preserve input order and keep binary data out of the text prompt", async t => {
+  const root = await mkdtemp(join(tmpdir(), "moyai-images-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const prepare = prepareInputs(root, new AbortController().signal, async (_messageId, id) => {
+    if (id === "first") await new Promise(resolve => setImmediate(resolve))
+    const type = id === "document" ? "application/octet-stream" : "image/png"
+    return new Response(id, { headers: { "content-length": String(id.length), "content-type": type } })
+  })
+  const { prompt, inputImages } = await prepare("compare", {
+    messageId: "msg", files: [{ id: "first" }, { id: "document", name: "looks-like.png" }, { id: "last" }],
+  })
+  assert.deepEqual(inputImages.map(image => Buffer.from(image.data, "base64").toString()), ["first", "last"])
+  for (const { data } of inputImages) assert.ok(!prompt.includes(data))
+  assert.equal((await readdir(root)).length, 3)
+})
+
+test("only successfully staged images count against one prompt's inline allowance", async t => {
+  const root = await mkdtemp(join(tmpdir(), "moyai-preview-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const image = Buffer.alloc(4 * 1024 * 1024, 7)
+  const prepare = prepareInputs(root, new AbortController().signal, async (_messageId, id) =>
+    new Response(id === "partial" ? image.subarray(0, 1) : image, {
+      headers: { "content-length": String(image.length), "content-type": "image/png" },
+    }))
+  const result = await prepare("compare", { messageId: "msg", files: [{ id: "partial" }, { id: "complete" }] })
+  const followUp = await prepare("and this", { messageId: "next", files: [{ id: "another" }] })
+  assert.match(result.prompt, /File unavailable/)
+  assert.deepEqual([result.inputImages.length, followUp.inputImages.length], [1, 1])
+  assert.equal((await readdir(root)).length, 2)
 })

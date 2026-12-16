@@ -1,6 +1,6 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
-import { mkdtemp, readFile, rm } from "node:fs/promises"
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { loadConfig } from "../config.js"
@@ -88,5 +88,28 @@ describe("checkpoint transfer signatures", () => {
     const download = await server.app.inject({ method: "GET", url: requestUrl(await storage.getDownloadUrl(literalKey)) })
     assert.equal(download.statusCode, 200)
     assert.equal(download.body, "dev checkpoint")
+  })
+
+  it("returns not found only when the local checkpoint path is missing", async t => {
+    const directory = await mkdtemp(join(tmpdir(), "moyai-checkpoint-read-"))
+    t.after(() => rm(directory, { recursive: true, force: true }))
+    const config = loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_TEMPORAL_ENABLED: "false",
+      MOYAI_AUTH_MODE: "dev", MOYAI_PUBLIC_URL: baseUrl, MOYAI_SANDBOX_ENDPOINTS: "http://unused-runner.invalid",
+      MOYAI_LOCAL_CHECKPOINT_DIR: directory, MOYAI_STATIC_DIR: join(directory, "no-static-files"),
+    })
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const download = (key: string) =>
+      server.app.inject({ method: "GET", url: `/api/internal/checkpoints/${encodeURIComponent(key)}` })
+
+    const missing = await download(key)
+    assert.equal(missing.statusCode, 404)
+    assert.deepEqual(missing.json(), { error: "Checkpoint not found" })
+
+    await writeFile(join(directory, "checkpoints"), "not a directory")
+    const inaccessible = await download(key)
+    assert.equal(inaccessible.statusCode, 500)
+    assert.deepEqual(inaccessible.json(), { error: "Could not read checkpoint" })
   })
 })

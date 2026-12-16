@@ -9,7 +9,6 @@ import fastifyCookie from "@fastify/cookie"
 import fastifyCors from "@fastify/cors"
 import fastifyRateLimit from "@fastify/rate-limit"
 import websocket from "@fastify/websocket"
-import fastifyStatic from "@fastify/static"
 import pg from "pg"
 import { ZodError } from "zod"
 import { loadConfig, type AppConfig } from "./config.js"
@@ -31,6 +30,7 @@ import { registerAuthRoutes } from "./routes/auth.js"
 import { registerSettingsRoutes } from "./routes/settings.js"
 import { registerComputerRoutes } from "./routes/computer.js"
 import { registerSessionRoutes } from "./routes/sessions.js"
+import { registerAuthenticatedRateLimits } from "./rate-limits.js"
 import { registerCatalogRoutes } from "./routes/catalog.js"
 import { registerDelegation } from "./routes/delegation.js"
 import { registerBotRoutes } from "./routes/bots.js"
@@ -43,6 +43,7 @@ import { registerSlackTools } from "./slack/tools.js"
 import { SlackWorkspace } from "./slack/workspace.js"
 import { GitHubAccess } from "./github.js"
 import { registerGitHubRoutes } from "./routes/github.js"
+import { registerStaticWeb } from "./static-web.js"
 import {
   applicationOrigin, createAuthenticator, registerProxyApiAuthentication, registerProxyOriginProtection, usesDirectory, validateDeploymentAuth,
 } from "./auth/auth.js"
@@ -134,7 +135,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const scheduler = new AutomationScheduler(store, orchestrator, config.temporalEnabled)
   const checkpointPool = checkpointBackend === "postgres" ? createCheckpointPool(config.databaseUrl!) : undefined
   const checkpoints = checkpointPool
-    ? new PostgresCheckpointStore(checkpointPool)
+    ? new PostgresCheckpointStore(checkpointPool, { maxBytes: config.checkpointMaxBytes })
     : undefined
   let abandonedTimer: ReturnType<typeof setInterval> | undefined
   if (!config.temporalEnabled && store instanceof PostgresStore) {
@@ -148,6 +149,10 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     : undefined
 
   const app = Fastify({ logger: false, return503OnClosing: false })
+  app.get("/readyz", async (_request, reply) => {
+    const ready = await sandboxes.ready?.().catch(() => false) ?? true
+    return reply.code(ready ? 200 : 503).send({ ready })
+  })
   if (config.otelEndpoint) {
     const stopMain = mainPool && observePostgresPool(mainPool, "main")
     const stopCheckpoint = checkpointPool && observePostgresPool(checkpointPool, "checkpoint")
@@ -170,7 +175,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
       ? (request) => extractGatewayRelayTraceparent(request, gatewayLogin)
       : undefined,
   })
-  await app.register(fastifyRateLimit, { max: 600, timeWindow: "1 minute" })
+  await app.register(fastifyRateLimit, { global: false, max: 600, timeWindow: "1 minute" })
   await app.register(fastifyCookie)
   await app.register(websocket, { options: { maxPayload: 1024 * 1024 } })
   const upgradeSockets = new Set<Duplex>()
@@ -184,7 +189,9 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   })
   await app.register(fastifyCors, { origin: config.authMode === "proxy" || sessionLogin ? applicationOrigin(config) : true, credentials: true })
   registerProxyOriginProtection(app, config)
-  registerProxyApiAuthentication(app, config, authenticate, sessionLogin)
+  const limitAnonymous = app.rateLimit()
+  registerProxyApiAuthentication(app, config, authenticate, sessionLogin, limitAnonymous)
+  registerAuthenticatedRateLimits(app, config, store, limitAnonymous)
 
   app.setErrorHandler((err, _req, reply) => {
     if (err instanceof ZodError) {
@@ -249,9 +256,16 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
         return reply.status(401).send({ error: "A valid, unexpired checkpoint transfer signature is required." })
       }
       const full = safeCheckpointPath(req.params.key)
-      if (!existsSync(full)) return reply.status(404).send({ error: "Checkpoint not found" })
-      const buf = await readFile(full)
-      return reply.type("application/gzip").send(buf)
+      try {
+        const buf = await readFile(full)
+        return reply.type("application/gzip").send(buf)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+          return reply.status(404).send({ error: "Checkpoint not found" })
+        }
+        req.log.error({ err: error }, "Could not read checkpoint")
+        return reply.status(500).send({ error: "Could not read checkpoint" })
+      }
     })
   }
 
@@ -259,13 +273,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const __dirname = dirname(fileURLToPath(import.meta.url))
   const staticDir = config.staticDir ?? resolve(__dirname, "../../web/dist")
   if (existsSync(staticDir)) {
-    await app.register(fastifyStatic, { root: staticDir, prefix: "/" })
-    app.setNotFoundHandler((req, reply) => {
-      if (req.url.startsWith("/api/") || req.url.startsWith("/hooks/")) {
-        return reply.status(404).send({ error: "Not found" })
-      }
-      return reply.sendFile("index.html")
-    })
+    await registerStaticWeb(app, staticDir)
   }
 
   let closing: Promise<void> | undefined

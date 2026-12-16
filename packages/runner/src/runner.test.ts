@@ -8,15 +8,43 @@ import { tmpdir } from "node:os"
 import { delimiter, dirname, join } from "node:path"
 import { pathToFileURL } from "node:url"
 import {
+  CHECKPOINT_TRANSFER_TIMEOUT_MS, CHECKPOINT_UPLOAD_TIMEOUT_MS,
   DEFAULT_HARNESSES, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER,
   RunnerTurnRequestSchema, type RunnerStreamEvent,
 } from "@moyai/shared"
 import { AcpBridge, gatewayMcpServers, turnMcpServers } from "./acp-bridge.js"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
-import { checkpointOrigins, createWorkspaceBundle, downloadBundle, extractWorkspaceBundle, uploadBundle } from "./workspace.js"
+import { CheckpointObjectMissing, checkpointOrigins, checkpointUploadDispatcher, createWorkspaceBundle, downloadBundle, extractWorkspaceBundle, uploadBundle } from "./workspace.js"
 import { createRunnerApp } from "./index.js"
 
+const bundleAndExtract = (source: string, target: string, extraPaths: string[] = []) =>
+  createWorkspaceBundle(source, extraPaths, bundle => extractWorkspaceBundle(target, bundle))
+
 describe("@moyai/runner", () => {
+  it("distinguishes a missing checkpoint object from other HTTP download failures", async t => {
+    const responses: Record<string, [number, string]> = {
+      "/relay": [404, '{"error":"Checkpoint not found"}'],
+      "/s3": [404, "<Error><Code>NoSuchKey</Code></Error>"],
+      "/unrouted": [404, '{"error":"Not found"}'],
+      "/busy": [503, '{"error":"Checkpoint not found"}'],
+      "/denied": [401, '{"error":"Unauthorized"}'],
+    }
+    const server = createServer((req, res) => {
+      const [status, body] = responses[req.url!]!
+      res.writeHead(status).end(body)
+    })
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+    t.after(() => new Promise<void>(resolve => server.close(() => resolve())))
+    const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+    const allowed = checkpointOrigins([url])
+    const download = (path: string) => downloadBundle(url + path, allowed, async () => {})
+    await assert.rejects(download("/relay"), CheckpointObjectMissing)
+    await assert.rejects(download("/s3"), CheckpointObjectMissing)
+    for (const path of ["/unrouted", "/busy", "/denied"]) {
+      await assert.rejects(download(path), new RegExp(`Checkpoint download failed \\(${responses[path][0]}\\)`))
+    }
+  })
+
   it("does not publish a native session ID before initial model configuration succeeds", async t => {
     const workspace = await mkdtemp(join(tmpdir(), "moyai-acp-setup-"))
     const originalPath = process.env.PATH
@@ -128,8 +156,7 @@ createInterface({ input: process.stdin }).on("line", line => {
       await writeFile(join(srcDir, ".codex/.tmp/cache"), "rebuildable")
       await writeFile(join(srcDir, ".codex/history"), "session")
 
-      const bundle = await createWorkspaceBundle(srcDir, [".codex"])
-      await extractWorkspaceBundle(dstDir, bundle)
+      await bundleAndExtract(srcDir, dstDir, [".codex"])
 
       const content = await readFile(join(dstDir, "index.ts"), "utf8")
       assert.equal(content, "export const ok = true\n")
@@ -162,7 +189,7 @@ createInterface({ input: process.stdin }).on("line", line => {
     await writeFile(join(corrupt, ".git", "index"), "invalid index")
     await writeFile(join(corrupt, "stored-credentials"), "local-only\n")
 
-    await extractWorkspaceBundle(restored, await createWorkspaceBundle(src))
+    await bundleAndExtract(src, restored)
 
     assert.equal(await readFile(join(restored, "repo", "github-credentials.ts"), "utf8"), "export const version = 2\n")
     await assert.rejects(access(join(restored, "fixture", "stored-credentials")), { code: "ENOENT" })
@@ -202,7 +229,7 @@ createInterface({ input: process.stdin }).on("line", line => {
     const path = process.env.PATH
     process.env.PATH = [bin, path].filter(Boolean).join(delimiter)
     try {
-      await extractWorkspaceBundle(restored, await createWorkspaceBundle(src))
+      await bundleAndExtract(src, restored)
     } finally {
       if (path === undefined) delete process.env.PATH
       else process.env.PATH = path
@@ -227,7 +254,7 @@ createInterface({ input: process.stdin }).on("line", line => {
     await writeFile(join(repo, ".env.test"), "excluded")
     execFileSync("git", ["-C", repo, "add", "-f", "--", "github-credentials.ts", ".env.test"])
 
-    await extractWorkspaceBundle(restored, await createWorkspaceBundle(src))
+    await bundleAndExtract(src, restored)
 
     assert.equal(await readFile(join(restored, ".env.local", "repo", "github-credentials.ts"), "utf8"), "tracked")
     await assert.rejects(access(join(restored, ".env.local", "repo", ".env.test")), { code: "ENOENT" })
@@ -249,7 +276,7 @@ createInterface({ input: process.stdin }).on("line", line => {
     await writeFile(join(repo, "github-credentials.ts"), "tracked")
     execFileSync("git", ["-C", repo, "add", "--", "github-credentials.ts"])
 
-    await extractWorkspaceBundle(restored, await createWorkspaceBundle(src))
+    await bundleAndExtract(src, restored)
 
     assert.equal(await readFile(join(restored, "repo", "github-credentials.ts"), "utf8"), "tracked")
   })
@@ -268,7 +295,7 @@ createInterface({ input: process.stdin }).on("line", line => {
     execFileSync("git", ["-C", repo, "add", "--all"])
     await rename(repo, Buffer.concat([Buffer.from(src + "/"), rawRepo]))
 
-    await extractWorkspaceBundle(restored, await createWorkspaceBundle(src))
+    await bundleAndExtract(src, restored)
 
     assert.equal(await readFile(Buffer.concat([Buffer.from(restored + "/"), rawRepo, rawFile]), "utf8"), "tracked")
   })
@@ -286,7 +313,7 @@ createInterface({ input: process.stdin }).on("line", line => {
     const home = process.env.HOME
     process.env.HOME = src
     try {
-      await extractWorkspaceBundle(restored, await createWorkspaceBundle(src))
+      await bundleAndExtract(src, restored)
     } finally {
       if (home === undefined) delete process.env.HOME
       else process.env.HOME = home
@@ -307,7 +334,7 @@ createInterface({ input: process.stdin }).on("line", line => {
     await writeFile(join(src, "stored-credentials"), "local-only")
     execFileSync("git", ["-C", src, "add", "-N", "--", "stored-credentials"])
 
-    await extractWorkspaceBundle(restored, await createWorkspaceBundle(src))
+    await bundleAndExtract(src, restored)
 
     assert.equal(await readFile(join(restored, "tracked-credentials.ts"), "utf8"), "unstaged edit")
     await assert.rejects(access(join(restored, "stored-credentials")), { code: "ENOENT" })
@@ -331,7 +358,7 @@ createInterface({ input: process.stdin }).on("line", line => {
     const path = process.env.PATH
     process.env.PATH = `${bin}:${path ?? ""}`
     try {
-      await assert.rejects(createWorkspaceBundle(src), { code: 129, message: /intent-to-add detection failed/ })
+      await assert.rejects(createWorkspaceBundle(src, [], async () => assert.fail("unexpected archive")), { code: 129, message: /intent-to-add detection failed/ })
     } finally {
       if (path === undefined) delete process.env.PATH
       else process.env.PATH = path
@@ -350,18 +377,71 @@ createInterface({ input: process.stdin }).on("line", line => {
     await rename(join(src, ".git"), join(root, "git-data"))
     await symlink("../git-data", join(src, ".git"))
 
-    await extractWorkspaceBundle(restored, await createWorkspaceBundle(src))
+    await bundleAndExtract(src, restored)
 
     assert.equal(await readFile(join(restored, "github-credentials.ts"), "utf8"), "tracked")
   })
 
+  it("uploads and restores a file-backed checkpoint over HTTP", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-http-checkpoint-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const source = join(root, "source")
+    const target = join(root, "target")
+    await mkdir(source)
+    await writeFile(join(source, "edit.txt"), "Preserve this edit")
+    let stored: Buffer<ArrayBufferLike> | undefined
+    const relay = createServer(async (req, res) => {
+      if (req.method === "PUT") {
+        const parts: Buffer[] = []
+        for await (const part of req) parts.push(part)
+        stored = Buffer.concat(parts)
+        assert.equal(req.headers["content-length"], String(stored.length))
+        res.end()
+      } else {
+        res.end(stored)
+      }
+    })
+    await new Promise<void>(resolve => relay.listen(0, "127.0.0.1", resolve))
+    t.after(() => { relay.closeAllConnections(); relay.close() })
+    const url = `http://127.0.0.1:${(relay.address() as { port: number }).port}/checkpoint`
+    const allowed = checkpointOrigins([new URL(url).origin])
+    await createWorkspaceBundle(source, [], bundle => uploadBundle(url, bundle, allowed))
+    await downloadBundle(url, allowed, bundle => extractWorkspaceBundle(target, bundle))
+    assert.equal(await readFile(join(target, "edit.txt"), "utf8"), "Preserve this edit")
+  })
+
+  it("uploads with a deadline just past the relay's and no undici header/body timeout", async t => {
+    const dir = await mkdtemp(join(tmpdir(), "moyai-upload-"))
+    t.after(() => rm(dir, { recursive: true, force: true }))
+    const path = join(dir, "bundle.tgz")
+    await writeFile(path, "archive")
+    const deadlines: number[] = []
+    const timeout = AbortSignal.timeout.bind(AbortSignal)
+    t.mock.method(AbortSignal, "timeout", (ms: number) => { deadlines.push(ms); return timeout(ms) })
+    let seen: (RequestInit & { dispatcher?: unknown }) | undefined
+    t.mock.method(globalThis, "fetch", async (_url: unknown, init?: RequestInit) => { seen = init; return new Response(null, { status: 200 }) })
+    const origin = "http://127.0.0.1:9"
+    await uploadBundle(`${origin}/checkpoint`, { path, bytes: 7 }, checkpointOrigins([origin]))
+    assert.ok(CHECKPOINT_UPLOAD_TIMEOUT_MS > CHECKPOINT_TRANSFER_TIMEOUT_MS)
+    assert.ok(CHECKPOINT_UPLOAD_TIMEOUT_MS - CHECKPOINT_TRANSFER_TIMEOUT_MS <= 60_000, "only slightly longer")
+    assert.deepEqual(deadlines, [CHECKPOINT_UPLOAD_TIMEOUT_MS])
+    assert.equal(seen?.redirect, "error")
+    assert.ok(seen?.signal instanceof AbortSignal)
+    assert.equal(seen?.dispatcher, checkpointUploadDispatcher)
+    const opts = checkpointUploadDispatcher as unknown as Record<symbol, { headersTimeout?: number, bodyTimeout?: number }>
+    const sym = Object.getOwnPropertySymbols(checkpointUploadDispatcher).find(s => s.description === "options")
+    assert.ok(sym, "undici agent options are inspectable")
+    assert.equal(opts[sym].headersTimeout, 0)
+    assert.equal(opts[sym].bodyTimeout, 0)
+  })
+
   it("rejects cloud metadata and link-local checkpoint URLs", async () => {
     await assert.rejects(
-      () => uploadBundle("http://169.254.169.254/latest/meta-data/", Buffer.from("x"), new Set()),
+      () => uploadBundle("http://169.254.169.254/latest/meta-data/", { path: "unused", bytes: 1 }, new Set()),
       /Disallowed checkpoint host/,
     )
     await assert.rejects(
-      () => downloadBundle("http://metadata.google.internal/computeMetadata/v1/", new Set()),
+      () => downloadBundle("http://metadata.google.internal/computeMetadata/v1/", new Set(), async () => assert.fail("unexpected archive")),
       /Disallowed checkpoint host/,
     )
   })
@@ -390,17 +470,46 @@ createInterface({ input: process.stdin }).on("line", line => {
     const s3 = await listen()
     const unrelated = await listen()
     const allowed = checkpointOrigins([relay, s3])
-    await assert.rejects(uploadBundle(unrelated, body, allowed), /origin is not allowed/)
-    await assert.rejects(downloadBundle(unrelated, allowed), /origin is not allowed/)
-    await assert.rejects(downloadBundle(relay.replace("http:", "https:"), allowed), /origin is not allowed/)
-    await assert.rejects(uploadBundle(relay + "/redirect", body, allowed))
-    await assert.rejects(downloadBundle(relay + "/redirect", allowed))
     const workspace = await mkdtemp(join(tmpdir(), "moyai-checkpoint-test-"))
     t.after(() => rm(workspace, { recursive: true, force: true }))
+    const source = join(workspace, "source")
+    await writeFile(source, body)
+    const archive = { path: source, bytes: body.length }
+    const download = (url: string) => downloadBundle(url, allowed, bundle => readFile(bundle.path))
+    await assert.rejects(uploadBundle(unrelated, archive, allowed), /origin is not allowed/)
+    await assert.rejects(download(unrelated), /origin is not allowed/)
+    await assert.rejects(download(relay.replace("http:", "https:")), /origin is not allowed/)
+    await assert.rejects(uploadBundle(relay + "/redirect", archive, allowed))
+    await assert.rejects(download(relay + "/redirect"))
     for (const url of [relay + "/archive", s3 + "/archive", pathToFileURL(join(workspace, "archive")).href]) {
-      await uploadBundle(url, body, allowed)
-      assert.deepEqual(await downloadBundle(url, allowed), body)
+      await uploadBundle(url, archive, allowed)
+      assert.deepEqual(await download(url), body)
     }
+  })
+
+  it("keeps the approved origin and exact presigned query when rebuilding checkpoint URLs", async t => {
+    const seen: string[] = []
+    const server = createServer((req, res) => {
+      seen.push(`${req.method} ${req.url}`)
+      req.resume()
+      res.end("ok")
+    })
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+    t.after(() => new Promise<void>(resolve => server.close(() => resolve())))
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+    const allowed = checkpointOrigins([origin])
+    const workspace = await mkdtemp(join(tmpdir(), "moyai-checkpoint-url-"))
+    t.after(() => rm(workspace, { recursive: true, force: true }))
+    const source = join(workspace, "source")
+    await writeFile(source, "x")
+    const query = "?X-Amz-Signature=a%2Bb%3D&X-Amz-Credential=k%2F20260101&empty=&x=1&x=2"
+    // A request-controlled path that looks like a network-path reference must stay a path.
+    const path = "//example.test/a%20b/archive"
+    await uploadBundle(origin + path + query, { path: source, bytes: 1 }, allowed)
+    await downloadBundle(origin + path + query, allowed, async () => undefined)
+    assert.deepEqual(seen, [`PUT ${path}${query}`, `GET ${path}${query}`])
+    await assert.rejects(downloadBundle("http://example.test" + path + query, allowed, async () => undefined), /origin is not allowed/)
+    assert.equal(seen.length, 2)
   })
 
   it("requires a fresh signature covering the whole runner bind", async t => {
@@ -499,7 +608,7 @@ createInterface({ input: process.stdin }).on("line", line => {
     await writeFile(join(checkout, ".env.example"), "UNTRACKED_VALUE=not-for-checkpoints\n")
     await writeFile(join(checkout, ".env.local"), "LOCAL_VALUE=not-for-checkpoints\n")
 
-    await extractWorkspaceBundle(restored, await createWorkspaceBundle(source))
+    await bundleAndExtract(source, restored)
 
     assert.equal(await readFile(join(restored, repository, template), "utf8"), "DEMO_VALUE=edited\n")
     for (const file of [".env.example", ".env.local", ".env.production"]) {

@@ -20,7 +20,8 @@
       "properties": {
         "address": { "type": "string" },
         "namespace": { "type": "string", "pattern": "^([A-Za-z0-9][A-Za-z0-9._-]*)?$" },
-        "taskQueue": { "type": "string" }
+        "taskQueue": { "type": "string" },
+        "commandSequenceEnabled": { "type": "boolean" }
       }
     }
   }

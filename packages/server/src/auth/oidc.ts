@@ -26,6 +26,7 @@ const OidcDiscoverySchema = z.object({
   token_endpoint: z.string(),
   jwks_uri: z.string(),
   revocation_endpoint: z.string().optional(),
+  scopes_supported: z.array(z.string()).optional(),
   code_challenge_methods_supported: z.array(z.string()).optional(),
   token_endpoint_auth_methods_supported: z.array(z.string()).optional(),
   revocation_endpoint_auth_methods_supported: z.array(z.string()).optional(),
@@ -49,6 +50,7 @@ interface OidcDiscovery {
   tokenEndpoint: string
   jwksUri: string
   revocationEndpoint?: string
+  scopesSupported?: string[]
   tokenEndpointAuthMethods?: string[]
   revocationEndpointAuthMethods?: string[]
 }
@@ -57,6 +59,7 @@ interface OidcFlow {
   state: string
   nonce: string
   verifier: string
+  scopes?: string
   expires: number
 }
 
@@ -271,6 +274,7 @@ export class OidcLogin implements DelegatedGatewayLogin {
       revocationEndpoint: parsed.revocation_endpoint
         ? signInEndpoint(parsed.revocation_endpoint, "OIDC revocation_endpoint")
         : undefined,
+      scopesSupported: parsed.scopes_supported,
       tokenEndpointAuthMethods: parsed.token_endpoint_auth_methods_supported,
       revocationEndpointAuthMethods: parsed.revocation_endpoint_auth_methods_supported,
     }
@@ -488,6 +492,9 @@ export class OidcLogin implements DelegatedGatewayLogin {
 
   async begin() {
     const metadata = await this.discovery()
+    const scopes = metadata.scopesSupported?.includes(this.teamClaim) && !this.scopes.split(" ").includes(this.teamClaim)
+      ? `${this.scopes} ${this.teamClaim}`
+      : this.scopes
     const state = random()
     const nonce = random()
     const verifier = random()
@@ -495,13 +502,14 @@ export class OidcLogin implements DelegatedGatewayLogin {
       state,
       nonce,
       verifier,
+      scopes,
       expires: Date.now() + FLOW_SECONDS * 1000,
     } satisfies OidcFlow)
     const params = new URLSearchParams({
       response_type: "code",
       client_id: this.clientId,
       redirect_uri: this.callback,
-      scope: this.scopes,
+      scope: scopes,
       state,
       nonce,
       code_challenge: digest(verifier),
@@ -539,6 +547,9 @@ export class OidcLogin implements DelegatedGatewayLogin {
       if (accessHasTeamClaim) accessTeamId = extractTeamClaim(accessClaims, this.teamClaim)
     }
     const teamId = accessHasTeamClaim ? accessTeamId : verified.teamId
+    if (teamId === null) {
+      console.warn(`OIDC sign-in has no usable team claim ${JSON.stringify(this.teamClaim)} in the verified token (requested scopes: ${JSON.stringify(flow.scopes ?? this.scopes)}). Configure the identity provider to emit the team claim.`)
+    }
     const user: AuthUser = {
       id: `oidc-${digest(JSON.stringify([this.issuer, verified.sub, teamId]))}`,
       email: verified.email ?? "",

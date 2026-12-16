@@ -19,7 +19,8 @@ import {
 import { computerToolName } from "./computer/events.js"
 import { AcpRelay, type AcpRelaySession } from "./acp-relay.js"
 import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, withGitHubCredentials, withoutGitHubCredentials } from "./github-credentials.js"
-import { getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
+import { getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
+import type { InputImage } from "./attachments.js"
 import type { TurnSteering } from "./steering.js"
 
 const REUSABLE_HARNESS_COMMANDS = new Set(["claude-agent-acp", "claude-code-acp", "codex-acp"])
@@ -29,12 +30,19 @@ const TRUNCATED = "\n[… truncated]"
 const MAX_ACTIVE_TOOLS = 128
 const MAX_TOOL_CONTENT_BLOCKS = 64
 const DEFAULT_TOOL_UPDATE_INTERVAL_MS = 250
+const DEFAULT_PROMPT_TIMEOUT_MS = 30 * 60_000
+const DEFAULT_MAX_PROMPT_DURATION_MS = 4 * 60 * 60_000
+const THOUGHT_FLUSH_INTERVAL_MS = 250
 const MAX_RAW_THOUGHT_BYTES = THOUGHT_STREAM_LIMITS.maxBytes * 2
 
-function plainActivityText(value: string, truncated = false) {
-  return redactRunnerText(stripVTControlCharacters(value)
+function stripActivityControls(value: string) {
+  return stripVTControlCharacters(value)
     .replace(/\r\n?/g, "\n")
-    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, ""), undefined, truncated)
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, "")
+}
+
+function plainActivityText(value: string, truncated = false) {
+  return redactRunnerText(stripActivityControls(value), undefined, truncated)
 }
 
 function truncateActivity(text: string, limit: number, truncated = false) {
@@ -105,17 +113,33 @@ export class ToolActivityOutput {
   }
 
   appendSnapshot(data: string, final: boolean) {
-    if (final || (this.buffer && data.startsWith(this.buffer.toString("utf8", 0, this.length)))) {
+    const previous = this.buffer?.toString("utf8", 0, this.length) ?? ""
+    const completedLines = previous.slice(0, previous.lastIndexOf("\n") + 1)
+    if (final || (previous && data.startsWith(previous)) || (completedLines && data.startsWith(completedLines))) {
       this.length = 0
       this.truncated = false
     }
     this.append(data)
   }
 
-  preview(complete = true) {
+  appendStderr(data: string, final: boolean) {
+    if (final && this.buffer && !this.truncated) {
+      const previous = this.buffer.toString("utf8", 0, this.length)
+      const next = data.slice(0, TOOL_ACTIVITY_LIMITS.output)
+      // ACP leaves raw stderr untyped. Prefer the final snapshot unless
+      // joining the chunks is needed to redact a credential at the boundary.
+      if (redactRunnerText(previous + next) === redactRunnerText(previous) + redactRunnerText(next)) {
+        this.appendSnapshot(data, true)
+        return
+      }
+    }
+    this.append(data)
+  }
+
+  preview(complete = true, unfinished = false) {
     if (!this.buffer) return
     const raw = this.buffer.toString("utf8", 0, this.length)
-    const safe = plainActivityText(raw, this.truncated || !complete)
+    const safe = plainActivityText(raw, this.truncated || !complete || unfinished)
     if (complete) return truncateActivity(safe, TOOL_ACTIVITY_LIMITS.output, this.truncated)
     const end = raw.endsWith("\r") && safe.endsWith("\n")
       ? safe.slice(0, -1).lastIndexOf("\n")
@@ -144,15 +168,14 @@ function appendBoundedText(stream: { output: string; truncated: boolean }, chunk
   return stream.output + chunk.slice(0, end)
 }
 
-function lastCompleteLineEnd(text: string): number {
-  const nl = text.lastIndexOf("\n")
-  const cr = text.length >= 2 ? text.lastIndexOf("\r", text.length - 2) : -1
-  return Math.max(nl, cr)
-}
-
-function formatBoundedStream(rawText: string, truncated: boolean, limit: number, complete = true): string {
-  const safe = plainActivityText(rawText, truncated || !complete)
-  return truncateActivity(safe, limit, truncated)
+function formatThought(rawText: string, truncated: boolean, terminal: boolean): string {
+  const stable = rawText.replace(/(?:\x1b(?:\[[0-?]*[ -/]*|\][^\x07\x1b]*(?:\x1b)?|[ -/]*)|\x9b[0-?]*[ -/]*|\x9d[^\x07\x1b\x9c]*(?:\x1b)?|[\ud800-\udbff])$/, "")
+  const plain = stripActivityControls(stable)
+  // A terminal flush gets no further chunks, so a trailing secret prefix is plain text, not a secret.
+  const cleaned = terminal || truncated ? redactRunnerText(plain, undefined, truncated) : redactRunnerTextPrefix(plain)
+  const limit = THOUGHT_STREAM_LIMITS.maxBytes
+  if (truncated || Buffer.byteLength(cleaned) > limit) return truncateActivity(cleaned + TRUNCATED, limit)
+  return cleaned
 }
 
 export function normalizePlanEntries(entries: unknown): PlanEntry[] {
@@ -265,7 +288,7 @@ export function normalizeToolActivity(
     if (error) {
       if (!final) {
         if (stderrBuffer) {
-          stderrBuffer.appendSnapshot(error, false)
+          stderrBuffer.appendStderr(error, false)
           const safeErr = stderrBuffer.preview(false)
           if (safeErr) details.stderr = safeErr
         } else {
@@ -276,7 +299,7 @@ export function normalizeToolActivity(
         }
       } else {
         if (stderrBuffer) {
-          stderrBuffer.appendSnapshot(error, true)
+          stderrBuffer.appendStderr(error, true)
           const finalErr = stderrBuffer.preview()
           if (finalErr) details.stderr = finalErr
         } else {
@@ -376,6 +399,7 @@ export function gatewayMcpServers(
 type LocalServer = { url: string; token: string }
 type AcpTurn = RunnerTurnRequest & {
   steering?: TurnSteering
+  inputImages?: InputImage[]
   computer?: LocalServer
   skillServer?: LocalServer & { instructions: string }
   additionalServers?: Record<string, LocalServer>
@@ -420,6 +444,17 @@ function relaySpawnEnvironment(
     env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS = "0"
   }
   return env
+}
+
+function configureCodexProvider(
+  agent: LiveProcess["connection"]["agent"], baseUrl: string, apiKey: string, traceHeaders: Record<string, string> = {},
+) {
+  const headers = { ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}), ...traceHeaders }
+  return withRunnerSpan("moyai.runner.acp.providers_set", { "moyai.harness_id": "codex" }, () =>
+    agent.request(methods.agent.providers.set, {
+      providerId: "openai", apiType: "openai", baseUrl: stripTrailingSlashes(baseUrl),
+      ...(Object.keys(headers).length > 0 ? { headers } : {}),
+    }))
 }
 
 export function turnMcpServers(
@@ -469,10 +504,21 @@ type TurnHandlers = {
 }
 
 type CacheOutcome = "miss" | "hit" | "prewarmed" | "config_changed" | "credential_changed" | "session_changed" | "disconnected" | "health_failed" | "turn_scoped"
+type PrewarmRejection = "absent" | "not_ready" | "dead" | "relay_ineligible" | "resume_ineligible"
+  | "workspace_mismatch" | "harness_mismatch" | "mcp_timeout_mismatch" | "spawn_env_mismatch"
+
+function prewarmEnvironmentMismatch(prepared: NodeJS.ProcessEnv, expected: NodeJS.ProcessEnv): PrewarmRejection | undefined {
+  if (isDeepStrictEqual(prepared, expected)) return
+  const { MCP_TOOL_TIMEOUT: preparedTimeout, ...preparedEnv } = prepared
+  const { MCP_TOOL_TIMEOUT: expectedTimeout, ...expectedEnv } = expected
+  return preparedTimeout !== expectedTimeout && isDeepStrictEqual(preparedEnv, expectedEnv)
+    ? "mcp_timeout_mismatch" : "spawn_env_mismatch"
+}
 
 const PREWARM_MODELS = new Map([
   ["claude-code", "anthropic/claude-sonnet-4-6"],
   ["codex", "gpt-5.4"],
+  ["hermes", "gpt-5.4"],
 ])
 
 type LiveProcess = {
@@ -491,6 +537,7 @@ type LiveProcess = {
   initialized?: InitializeResponse
   supportsSteering?: boolean
   prewarmModel?: string
+  preparedSession?: NewSessionResponse
   capabilities?: AgentCapabilities
   handlers?: TurnHandlers
   relay?: AcpRelaySession
@@ -619,14 +666,27 @@ export class AcpBridge {
   private readonly idleMs: number
   private readonly setupTimeoutMs: number
   private readonly promptTimeoutMs: number
+  private readonly maxPromptDurationMs: number
   private readonly toolUpdateIntervalMs: number
   private closed = false
 
-  constructor(options: { maxProcesses?: number; idleMs?: number; setupTimeoutMs?: number; promptTimeoutMs?: number; toolUpdateIntervalMs?: number } = {}) {
-    this.maxProcesses = positiveInteger(options.maxProcesses ?? process.env.MOYAI_ACP_MAX_PROCESSES, 2)
+  constructor(options: {
+    maxProcesses?: number
+    idleMs?: number
+    setupTimeoutMs?: number
+    promptTimeoutMs?: number
+    maxPromptDurationMs?: number
+    toolUpdateIntervalMs?: number
+  } = {}) {
+    this.maxProcesses = positiveInteger(options.maxProcesses ?? process.env.MOYAI_ACP_MAX_PROCESSES, PREWARM_MODELS.size)
     this.idleMs = positiveInteger(options.idleMs ?? process.env.MOYAI_ACP_IDLE_MS, 5 * 60_000)
     this.setupTimeoutMs = positiveInteger(options.setupTimeoutMs ?? process.env.MOYAI_ACP_SETUP_TIMEOUT_MS, 20_000)
-    this.promptTimeoutMs = positiveInteger(options.promptTimeoutMs ?? process.env.MOYAI_ACP_PROMPT_TIMEOUT_MS, 30 * 60_000)
+    this.promptTimeoutMs = positiveInteger(options.promptTimeoutMs ?? process.env.MOYAI_ACP_PROMPT_TIMEOUT_MS, DEFAULT_PROMPT_TIMEOUT_MS)
+    const defaultMaxDuration = Math.max(DEFAULT_MAX_PROMPT_DURATION_MS, this.promptTimeoutMs)
+    this.maxPromptDurationMs = positiveInteger(
+      options.maxPromptDurationMs ?? process.env.MOYAI_ACP_PROMPT_MAX_DURATION_MS,
+      defaultMaxDuration,
+    )
     this.toolUpdateIntervalMs = options.toolUpdateIntervalMs ?? DEFAULT_TOOL_UPDATE_INTERVAL_MS
   }
 
@@ -681,7 +741,7 @@ export class AcpBridge {
   }
 
   async prewarm(workspaceDir: string, computer: boolean, signal: AbortSignal): Promise<boolean> {
-    if (this.closed || this.processes.size || this.prepared.size || this.maxProcesses < PREWARM_MODELS.size) return false
+    if (this.closed || this.processes.size || this.prepared.size) return false
     const candidates = DEFAULT_HARNESSES.filter(harness => PREWARM_MODELS.has(harness.id))
     const available = await Promise.all(candidates.map(harness => isCommandAvailable(harness.command)))
     const cwd = await repositoryCwd(workspaceDir)
@@ -690,6 +750,7 @@ export class AcpBridge {
     if (this.closed || this.processes.size || this.prepared.size) return false
     const results = await Promise.allSettled(candidates
       .filter((_, index) => available[index])
+      .slice(0, this.maxProcesses)
       .map(harness => this.prepare(harness, PREWARM_MODELS.get(harness.id)!, cwd, computer, signal, relayBase)))
     return results.some(result => result.status === "fulfilled" && result.value)
   }
@@ -712,10 +773,18 @@ export class AcpBridge {
     try {
       setup.throwIfAborted()
       entry.initialized = await this.initialize(entry, harness.id)
-      // Codex discovers the gateway catalog in providers/set, which needs the turn's grant.
       if (harness.id === "claude-code") {
         await entry.connection.agent.request("_providers/models", { candidateModels: [model] }).catch(() => {})
       }
+      const prepareSession = async () => {
+        // An idle relay refuses discovery without a grant. Codex permits a 4xx and keeps
+        // the same app-server when the route and headers are unchanged at claim.
+        if (harness.command === "codex-acp" && entry.initialized?.agentCapabilities?.providers) {
+          await configureCodexProvider(entry.connection.agent, entry.relay!.gatewayUrl, "<RUNNER_RELAY>")
+        }
+        return entry.connection.agent.request<NewSessionResponse>(methods.agent.session.new, { cwd, mcpServers: [] })
+      }
+      entry.preparedSession = await prepareSession().catch(() => undefined)
       setup.throwIfAborted()
       entry.connection.signal.throwIfAborted()
       entry.busy = false
@@ -739,6 +808,7 @@ export class AcpBridge {
     environment: (relay: AcpRelaySession | undefined, git: GitHubCredentialLease | undefined) => NodeJS.ProcessEnv,
     signal: AbortSignal,
     reportCache: (outcome: CacheOutcome) => void,
+    reportPrewarmRejection: (reason: PrewarmRejection) => void,
     useGatewayRelay: boolean,
     relayBase?: string,
     leaseGit = false,
@@ -770,35 +840,36 @@ export class AcpBridge {
         reportCache("hit")
         return current
       }
-      const unused = [...this.prepared].filter(([id]) => id !== req.harness.id)
-      if (unused.length) {
-        await Promise.all(unused.map(([, { entry }]) => this.dispose(entry)))
-        continue
-      }
       const prepared = this.prepared.get(req.harness.id)
       if (prepared) {
         const { entry } = prepared
-        if (!entry.busy && !entry.disposal && !entry.connection.signal.aborted && entry.child.exitCode === null &&
-            entry.child.signalCode === null && useGatewayRelay && !req.nativeSessionId &&
-            prepared.workspace === resolve(cwd) && JSON.stringify(prepared.harness) === JSON.stringify(req.harness) &&
-            isDeepStrictEqual(prepared.env, withoutGitHubCredentials(relaySpawnEnvironment(
-              req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, entry.prewarmModel!, entry.relay!.gatewayUrl,
-            )))) {
+        const rejection = entry.disposal || entry.connection.signal.aborted || entry.child.exitCode !== null || entry.child.signalCode !== null
+          ? "dead" : entry.busy ? "not_ready"
+          : !useGatewayRelay ? "relay_ineligible" : req.nativeSessionId ? "resume_ineligible"
+          : prepared.workspace !== resolve(cwd) ? "workspace_mismatch"
+          : JSON.stringify(prepared.harness) !== JSON.stringify(req.harness) ? "harness_mismatch"
+          : prewarmEnvironmentMismatch(prepared.env, withoutGitHubCredentials(relaySpawnEnvironment(
+            req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, entry.prewarmModel!, entry.relay!.gatewayUrl,
+          )))
+        if (!rejection) {
           this.prepared.delete(req.harness.id)
           clearTimeout(entry.idleTimer)
           entry.fingerprint = fingerprint
           entry.owner = { workspaceRoot, sessionId: req.sessionId, writerEpoch: req.writerEpoch }
           entry.busy = true
           this.processes.set(key, entry)
+          for (const { entry: unused } of this.prepared.values()) void this.dispose(unused)
           void entry.exited.then(() => { if (this.processes.get(key) === entry) this.processes.delete(key) })
           reportCache("prewarmed")
           return entry
         }
+        reportPrewarmRejection(rejection)
         await this.dispose(entry)
         continue
       }
-      if (this.processes.size >= this.maxProcesses) {
-        const oldestIdle = [...this.processes.values()].find(entry => !entry.busy || entry.disposal)
+      if (this.prepared.size + this.processes.size >= this.maxProcesses) {
+        const oldestIdle = this.prepared.values().next().value?.entry ??
+          [...this.processes.values()].find(entry => !entry.busy || entry.disposal)
         if (!oldestIdle) throw new Error("ACP process capacity reached")
         await this.dispose(oldestIdle)
         continue
@@ -807,7 +878,9 @@ export class AcpBridge {
         req.nativeSessionId, relayBase, leaseGit)
       entry.owner = { workspaceRoot, sessionId: req.sessionId, writerEpoch: req.writerEpoch }
       this.processes.set(key, entry)
+      for (const { entry: unused } of this.prepared.values()) void this.dispose(unused)
       reportCache("miss")
+      reportPrewarmRejection("absent")
       void entry.exited.then(() => { if (this.processes.get(key) === entry) this.processes.delete(key) })
       return entry
     }
@@ -942,7 +1015,8 @@ export class AcpBridge {
         }
         if (turnScoped) reportCache("turn_scoped")
         const gatewayBase = stripTrailingSlashes(req.gatewayBaseUrl)
-        const useGatewayRelay = !turnScoped && gatewayBase.endsWith("/api/internal/gateway/v1")
+        const useGatewayRelay = gatewayBase.endsWith("/api/internal/gateway/v1") &&
+          (!turnScoped || (req.harness.command === "hermes" && !hasGitHubCredentials(req.env) && this.prepared.has(req.harness.id)))
         if (useGatewayRelay) assertHttpUrl(gatewayBase)
         const traceHeaders = (): Record<string, string> => {
           const headers = injectRunnerTraceHeaders()
@@ -953,7 +1027,7 @@ export class AcpBridge {
         const acpTraceHeaders = traceHeaders()
         const upstreamMcp = turnMcpServers(req, { mcpCapabilities: { http: true } }, turnScoped ? acpTraceHeaders : {})
           .filter((server): server is Extract<McpServer, { type: "http" }> => "type" in server && server.type === "http")
-        const relayBase = !turnScoped && (useGatewayRelay || upstreamMcp.length) ? await this.relay.listen() : undefined
+        const relayBase = useGatewayRelay || (!turnScoped && upstreamMcp.length) ? await this.relay.listen() : undefined
         const leaseGit = !turnScoped && hasGitHubCredentials(req.env)
 
         let isOpenAiDirect = false
@@ -993,9 +1067,15 @@ export class AcpBridge {
           turnScoped ? req.runId : undefined,
         ])).digest("hex")
         let nativeSessionId = req.nativeSessionId
+        let prewarmRejection: PrewarmRejection | undefined
+        const reportPrewarmRejection = (reason: PrewarmRejection) => {
+          if (prewarmRejection !== undefined) return
+          prewarmRejection = reason
+          span.setAttribute("moyai.acp.prewarm.rejection", reason)
+        }
         for (let attempt = 0; ; attempt++) {
           const entry = await this.acquire(key, fingerprint, directGatewayKey, { ...req, nativeSessionId }, cwd, workspaceRoot,
-            environment, signal, reportCache, useGatewayRelay, relayBase, leaseGit)
+            environment, signal, reportCache, reportPrewarmRejection, useGatewayRelay, relayBase, leaseGit)
           entry.stderrTail = ""
           const relaySecret = entry.relay && new URL(entry.relay.url).pathname.slice(1)
           if (relaySecret) addSecret?.(relaySecret)
@@ -1038,60 +1118,75 @@ export class AcpBridge {
             progressTimer?: NodeJS.Timeout
             computer: boolean
           }>()
+          const flushUnfinishedTools = () => {
+            for (const [callId, tool] of activeTools) {
+              if (tool.progressTimer) clearTimeout(tool.progressTimer)
+              const output = tool.terminal?.preview(true, true) || tool.inlineOutput?.preview(true, true)
+              const stderr = tool.stderrBuffer?.preview(true, true)
+              const details = { ...tool.details, ...(output && { output }), ...(stderr && { stderr }) }
+              if ((output || stderr) && JSON.stringify(details) !== tool.lastEmittedDetails) {
+                tool.lastEmittedDetails = JSON.stringify(details)
+                emit({ type: "tool_call", callId, name: tool.name, input: {}, details })
+              }
+            }
+          }
           const activeApprovalSpans = new Map<string, Span>()
           const pending = new Set<string>()
           const thoughtStream = { output: "", truncated: false }
           let thoughtEmitted = ""
-          let lastThoughtFlushAt = 0
-          let thoughtFlushTimer: NodeJS.Timeout | null = null
+          let thoughtTimer: NodeJS.Timeout | undefined
           let lastPlanSerialized = ""
-          const clearThoughtFlushTimer = () => {
-            if (!thoughtFlushTimer) return
-            clearTimeout(thoughtFlushTimer)
-            thoughtFlushTimer = null
-          }
-          const flushThought = (force: boolean, final = false) => {
-            if (!thoughtStream.output || thoughtEmitted.endsWith(TRUNCATED)) {
-              clearThoughtFlushTimer()
-              return
-            }
-            const now = Date.now()
-            const remaining = this.toolUpdateIntervalMs - (now - lastThoughtFlushAt)
-            if (!force && remaining > 0) {
-              if (!thoughtFlushTimer) {
-                thoughtFlushTimer = setTimeout(() => {
-                  thoughtFlushTimer = null
-                  if (streamingPrompt) flushThought(false)
-                }, remaining)
-              }
-              return
-            }
-            clearThoughtFlushTimer()
-            let rawSlice = thoughtStream.output
-            if (!final) {
-              const lineEnd = lastCompleteLineEnd(thoughtStream.output)
-              if (lineEnd < 0) return
-              rawSlice = thoughtStream.output.slice(0, lineEnd + 1)
-            }
-            const cleaned = formatBoundedStream(rawSlice, thoughtStream.truncated, THOUGHT_STREAM_LIMITS.maxBytes, final)
+          const flushThought = withRedactedSecrets([relaySecret], () => AsyncLocalStorage.bind((terminal = false) => {
+            clearTimeout(thoughtTimer)
+            thoughtTimer = undefined
+            if (!thoughtStream.output || thoughtEmitted.endsWith(TRUNCATED)) return
+            const cleaned = formatThought(thoughtStream.output, thoughtStream.truncated, terminal)
             if (cleaned.length > thoughtEmitted.length && cleaned.startsWith(thoughtEmitted)) {
               const delta = cleaned.slice(thoughtEmitted.length)
               thoughtEmitted = cleaned
-              lastThoughtFlushAt = now
               emit({ type: "thought_delta", text: delta })
             }
-          }
+          }))
           const cancelPermissions = () => {
             for (const id of pending) this.resolveApproval(id, false)
+          }
+          const expire = () => void this.dispose(entry)
+          let timedOut: "setup" | "prompt" | undefined
+          let timedOutReason: "inactivity" | "max_duration" | undefined
+          let promptActive = false
+          const timeout = (
+            phase: "setup" | "prompt",
+            ms: number,
+            reason?: "inactivity" | "max_duration",
+          ) => setTimeout(() => {
+            timedOut = phase
+            timedOutReason = reason
+            expire()
+          }, ms)
+          let requestTimer: NodeJS.Timeout | undefined = timeout("setup", entry.capabilities || entry.initialized
+            ? Math.min(this.setupTimeoutMs, ACP_HEALTH_TIMEOUT_MS) : this.setupTimeoutMs)
+          let promptDurationTimer: NodeJS.Timeout | undefined
+          const pausePromptTimeout = () => {
+            if (!promptActive) return
+            clearTimeout(requestTimer)
+            requestTimer = undefined
+          }
+          const resetPromptTimeout = () => {
+            if (!promptActive || !streamingPrompt || timedOut || signal.aborted || pending.size > 0) return
+            if (requestTimer) requestTimer.refresh()
+            else requestTimer = timeout("prompt", this.promptTimeoutMs, "inactivity")
           }
           entry.handlers = withRedactedSecrets([relaySecret], () => ({
             update: AsyncLocalStorage.bind((params: SessionNotification) => {
               // session/load may replay history before the current prompt starts.
               if (!streamingPrompt || params?.sessionId !== sessionId || !params?.update) return
+              resetPromptTimeout()
               const { update } = params
               if (update.sessionUpdate === "agent_thought_chunk" && update.content?.type === "text" && typeof update.content.text === "string") {
                 thoughtStream.output = appendBoundedText(thoughtStream, update.content.text, MAX_RAW_THOUGHT_BYTES)
-                flushThought(false)
+                if (!thoughtTimer && !thoughtEmitted.endsWith(TRUNCATED)) {
+                  thoughtTimer = setTimeout(flushThought, THOUGHT_FLUSH_INTERVAL_MS).unref()
+                }
                 return
               }
               if (update.sessionUpdate === "plan" && "entries" in update && Array.isArray(update.entries)) {
@@ -1104,7 +1199,7 @@ export class AcpBridge {
                 return
               }
               if (update.sessionUpdate === "agent_message_chunk" && update.content?.type === "text" && typeof update.content.text === "string") {
-                flushThought(true)
+                flushThought()
                 if (!firstTokenRecorded) {
                   firstTokenRecorded = true
                   promptSpan?.addEvent("first_token")
@@ -1117,7 +1212,7 @@ export class AcpBridge {
                 return
               }
               if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") return
-              if (update.sessionUpdate === "tool_call") flushThought(true)
+              if (update.sessionUpdate === "tool_call") flushThought()
               const callId = update.toolCallId
               if (typeof callId !== "string" || !callId || callId.length > 256) return
               const computerName = computerToolName(
@@ -1229,6 +1324,7 @@ export class AcpBridge {
               const approvalId = randomUUID()
               const toolName = params.toolCall.title ?? "permission"
               pending.add(approvalId)
+              pausePromptTimeout()
               const approvalSpan = getRunnerTracer().startSpan(
                 "moyai.runner.approval",
                 {
@@ -1242,31 +1338,34 @@ export class AcpBridge {
                 promptContext,
               )
               activeApprovalSpans.set(approvalId, approvalSpan)
-              const decision = new Promise<{ approved: boolean }>(resolve => this.pendingApprovals.set(approvalId, resolve))
-              emit({ type: "approval_request", approvalId, toolName,
-                summary: params.toolCall.kind ?? "Harness requested tool permission", input: params.toolCall })
-              const { approved } = await decision
-              pending.delete(approvalId)
-              if (activeApprovalSpans.delete(approvalId)) {
-                approvalSpan.setAttribute("moyai.approval.approved", approved)
-                approvalSpan.setStatus({ code: SpanStatusCode.OK })
-                approvalSpan.end()
+              try {
+                const decision = new Promise<{ approved: boolean }>(resolve => this.pendingApprovals.set(approvalId, resolve))
+                emit({ type: "approval_request", approvalId, toolName,
+                  summary: params.toolCall.kind ?? "Harness requested tool permission", input: params.toolCall })
+                const { approved } = await decision
+                if (activeApprovalSpans.delete(approvalId)) {
+                  approvalSpan.setAttribute("moyai.approval.approved", approved)
+                  approvalSpan.setStatus({ code: SpanStatusCode.OK })
+                  approvalSpan.end()
+                }
+                return { outcome: approved && !signal.aborted
+                  ? { outcome: "selected", optionId: once.optionId }
+                  : { outcome: "cancelled" } }
+              } finally {
+                pending.delete(approvalId)
+                if (pending.size === 0) resetPromptTimeout()
               }
-              return { outcome: approved && !signal.aborted
-                ? { outcome: "selected", optionId: once.optionId }
-                : { outcome: "cancelled" } }
             }),
           }))
 
-          const expire = () => void this.dispose(entry)
-          let timedOut: "setup" | "prompt" | undefined
-          const timeout = (phase: "setup" | "prompt", ms: number) => setTimeout(() => {
-            timedOut = phase
-            expire()
-          }, ms)
-          let requestTimer = timeout("setup", entry.capabilities || entry.initialized
-            ? Math.min(this.setupTimeoutMs, ACP_HEALTH_TIMEOUT_MS) : this.setupTimeoutMs)
           const onAbort = () => {
+            promptActive = false
+            streamingPrompt = false
+            clearTimeout(requestTimer)
+            requestTimer = undefined
+            clearTimeout(promptDurationTimer)
+            promptDurationTimer = undefined
+            flushThought(true)
             cancelPermissions()
             if (!promptSent || !sessionId) {
               expire()
@@ -1280,7 +1379,7 @@ export class AcpBridge {
             try {
               signal.throwIfAborted()
               entry.relay?.begin(useGatewayRelay ? { url: gatewayBase,
-                headers: { Authorization: `Bearer ${req.gatewayApiKey}` } } : undefined, upstreamMcp, acpTraceHeaders, signal)
+                headers: { Authorization: `Bearer ${req.gatewayApiKey}` } } : undefined, upstreamMcp, acpTraceHeaders, signal, resetPromptTimeout)
               entry.git?.begin(req.env)
               if (entry.capabilities || entry.initialized) {
                 // A JSON-RPC method-not-found response also proves the transport is responsive.
@@ -1296,22 +1395,14 @@ export class AcpBridge {
                 }
               }
               let recoveringNativeSession = false
+              // A handoff prompt already embeds the prior conversation. It needs no history prefix, and
+              // every retry carries it again, so a new native session can be published before the prompt.
+              const promptHasContext = req.priorContext === "handoff"
               if (!sessionId || !entry.capabilities) {
                 const init = entry.initialized ?? await this.initialize(entry, req.harness.id)
                 const caps = init.agentCapabilities ?? {}
                 if (req.harness.command === "codex-acp" && caps?.providers && !isOpenAiDirect) {
-                  const providerHeaders: Record<string, string> = {
-                    ...(modelApiKey ? { Authorization: `Bearer ${modelApiKey}` } : {}),
-                    ...(turnScoped ? acpTraceHeaders : {}),
-                  }
-                  await withRunnerSpan(
-                    "moyai.runner.acp.providers_set",
-                    { "moyai.harness_id": req.harness.id },
-                    () => agent.request(methods.agent.providers.set, {
-                      providerId: "openai", apiType: "openai", baseUrl: stripTrailingSlashes(modelBaseUrl),
-                      ...(Object.keys(providerHeaders).length > 0 ? { headers: providerHeaders } : {}),
-                    }),
-                  )
+                  await configureCodexProvider(agent, modelBaseUrl, modelApiKey, turnScoped ? acpTraceHeaders : {})
                 } else {
                   const auth = init.authMethods?.find(m => ["api-key", "openai-api-key", "codex-api-key"].includes(m.id))
                   if (auth && modelApiKey) {
@@ -1339,7 +1430,12 @@ export class AcpBridge {
                   options = created.configOptions
                   resumedSession = false
                 }
-                if (sessionId) {
+                const preparedSession = !sessionId && !req.history.length ? entry.preparedSession : undefined
+                const canRestore = caps.sessionCapabilities?.resume || caps.loadSession
+                const reconfigurePrepared = preparedSession && mcpServers.length > 0 && canRestore &&
+                  req.harness.command === "claude-code-acp"
+                if (sessionId || reconfigurePrepared) {
+                  sessionId ??= preparedSession!.sessionId
                   try {
                     if (caps?.sessionCapabilities?.resume) {
                       const resumed = await withRunnerSpan(
@@ -1361,11 +1457,14 @@ export class AcpBridge {
                   } catch (resumeError) {
                     if (!isNativeSessionNotFound(resumeError)) throw resumeError
                     await createNewSession()
-                    recoveringNativeSession = true
+                    recoveringNativeSession = !promptHasContext
                   }
+                } else if (preparedSession && !mcpServers.length) {
+                  sessionId = preparedSession.sessionId
+                  options = preparedSession.configOptions
                 } else {
                   await createNewSession()
-                  recoveringNativeSession = req.history.length > 0
+                  recoveringNativeSession = !promptHasContext && req.history.length > 0
                 }
                 const model = options?.find(option => option.category === "model")
                 const modelChanged = entry.prewarmModel !== undefined && entry.prewarmModel !== req.modelId
@@ -1402,13 +1501,16 @@ export class AcpBridge {
                 entry.supportsSteering = Boolean(steering && typeof steering === "object" && "supported" in steering && steering.supported === true)
                 entry.initialized = undefined
                 entry.prewarmModel = undefined
+                entry.preparedSession = undefined
                 entry.sessionId = sessionId
               }
               if (req.replyServer && (!entry.capabilities?.mcpCapabilities?.http || !upstreamMcp.some(server => server.name === req.replyServer))) {
                 emit({ type: "status", code: "reply_unavailable", message: "Reply tools are unavailable for this turn." })
               }
               clearTimeout(requestTimer)
-              requestTimer = timeout("prompt", this.promptTimeoutMs)
+              promptActive = true
+              requestTimer = timeout("prompt", this.promptTimeoutMs, "inactivity")
+              promptDurationTimer = timeout("prompt", this.maxPromptDurationMs, "max_duration")
               signal.throwIfAborted()
               entry.connection.signal.throwIfAborted()
               if (!recoveringNativeSession && sessionId && nativeSessionId !== sessionId) {
@@ -1430,6 +1532,7 @@ export class AcpBridge {
                   signal.throwIfAborted()
                   promptSent = streamingPrompt = true
                   const prompt = [
+                    req.workspaceInstructions,
                     req.skillServer && entry.capabilities?.mcpCapabilities?.http ? req.skillServer.instructions : null,
                     cwd !== workspaceRoot ? [
                       `Moyai workspace root: ${workspaceRoot} (separate from the repository working directory).`,
@@ -1439,17 +1542,25 @@ export class AcpBridge {
                     recoveringNativeSession ? formatRecoveryHistory(req.history) : null,
                     req.prompt,
                   ].filter(Boolean).join("\n\n")
+                  const blocks = (text: string, images?: InputImage[]) => [
+                    { type: "text" as const, text },
+                    ...(entry.capabilities?.promptCapabilities?.image && images ? images : []),
+                  ]
                   const result = agent.request<PromptResponse>(methods.agent.session.prompt, {
                     sessionId: sessionId!,
-                    prompt: [{ type: "text", text: prompt }],
+                    prompt: blocks(prompt, req.inputImages),
+                    ...(req.harness.command === "hermes" && entry.relay && {
+                      _meta: { moyai: { sessionId: req.sessionId, runId: req.runId, ...traceHeaders() } },
+                    }),
                   })
                   const supported = entry.supportsSteering
                   // Keep the host in charge if the prompt ended during delivery.
                   // An adapter-started background turn would outlive its grants.
-                  if (supported) req.steering?.connect(async text => {
+                  if (supported) req.steering?.connect(async (text, images) => {
                     signal.throwIfAborted()
+                    resetPromptTimeout()
                     return agent.request<{ outcome: string }>("_session/steering", {
-                      sessionId, prompt: [{ type: "text", text }], _meta: { steering: { idleBehavior: "promptRequired" } },
+                      sessionId, prompt: blocks(text, images), _meta: { steering: { idleBehavior: "promptRequired" } },
                     })
                   })
                   try { return await result } finally { await req.steering?.disconnect() }
@@ -1466,13 +1577,15 @@ export class AcpBridge {
               const thoughtTokens = result.usage?.thoughtTokens
               const usage = typeof thoughtTokens === "number" && Number.isSafeInteger(thoughtTokens) && thoughtTokens > 0
                 ? { thoughtTokens } : undefined
-              flushThought(true, true)
+              flushThought(true)
+              flushUnfinishedTools()
               const hasFinalSegment = Boolean(currentSegment.trim())
               finishSegment()
               const text = isCodex ? segments.at(-1) ?? "" : joinTextSegments(segments)
               emit({ type: "complete", text, ...((hasFinalSegment || isCodex) && segments.length > 1 ? { segments } : {}), usage })
               return true
             } catch (error) {
+              flushThought(true)
               signal.throwIfAborted()
               const gatewayError = entry.relay?.lastGatewayError()
               const stderrTail = entry.stderrTail.trim()
@@ -1486,14 +1599,26 @@ export class AcpBridge {
                   entry.child.signalCode !== null || entry.child.stdout.readableEnded) {
                 // A prompt may have already executed tools, so only retry setup.
                 if (!promptSent && attempt === 0 && !this.closed) return false
-                if (timedOut) throw new Error(`ACP adapter '${req.harness.command}' timed out during ${timedOut}`)
+                if (timedOut) {
+                  const detail = timedOutReason === "max_duration"
+                    ? " (exceeded max duration)"
+                    : timedOutReason === "inactivity"
+                      ? " (no activity)"
+                      : ""
+                  throw new Error(`ACP adapter '${req.harness.command}' timed out during ${timedOut}${detail}`)
+                }
                 if (gatewayError) throw formatAcpError(error, req.modelId, gatewayError)
                 throw new Error(`ACP adapter '${req.harness.command}' is not running`)
               }
               throw formatAcpError(error, req.modelId, gatewayError)
             } finally {
-              if (streamingPrompt) flushThought(true, true)
-              clearThoughtFlushTimer()
+              if (streamingPrompt) {
+                flushThought(true)
+                flushUnfinishedTools()
+              }
+              promptActive = false
+              streamingPrompt = false
+              clearTimeout(thoughtTimer)
               let cleaned = false
               try {
                 const relayClosed = (async () => entry.relay?.end())()
@@ -1503,6 +1628,9 @@ export class AcpBridge {
                   try {
                     signal.removeEventListener("abort", onAbort)
                     clearTimeout(requestTimer)
+                    requestTimer = undefined
+                    clearTimeout(promptDurationTimer)
+                    promptDurationTimer = undefined
                     clearTimeout(cancelTimer)
                     entry.handlers = undefined
                     cancelPermissions()
@@ -1552,9 +1680,11 @@ export class AcpBridge {
     })
 
     const handoffContext = req.workspaceFiles?.[".moyai/handoff-context.md"]
-    const systemPrompt = handoffContext
-      ? `You are running inside a Moyai sandbox using the ${req.harness.name} harness.\n\nPrior session handoff context:\n${handoffContext}`
-      : `You are running inside a Moyai sandbox using the ${req.harness.name} harness.`
+    const systemPrompt = [
+      `You are running inside a Moyai sandbox using the ${req.harness.name} harness.`,
+      req.workspaceInstructions,
+      handoffContext ? `Prior session handoff context:\n${handoffContext}` : null,
+    ].filter(Boolean).join("\n\n")
 
     const res = await fetch(url, {
       method: "POST",

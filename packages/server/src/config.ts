@@ -42,6 +42,7 @@ const ConfigSchema = z.object({
   databaseUrl: z.string().trim().optional(),
   databasePoolMax: z.coerce.number().int().min(2).default(10),
   temporalEnabled: z.enum(["true", "false"]).default("true").transform(value => value === "true"),
+  temporalCommandSequenceEnabled: z.enum(["true", "false"]).default("false").transform(value => value === "true"),
   temporalAddress: z.string().trim().min(1).default("127.0.0.1:7233"),
   temporalNamespace: z.string().trim().min(1).default("default"),
   temporalTaskQueue: z.string().trim().min(1).default("moyai-sessions"),
@@ -56,6 +57,7 @@ const ConfigSchema = z.object({
   openSandboxWarmPoolMin: z.coerce.number().int().min(0).max(10).default(2),
   openSandboxWarmPoolMax: z.coerce.number().int().min(0).max(10).default(10),
   openSandboxWarmPoolMaxConcurrentCreates: z.coerce.number().int().min(1).max(10).default(3),
+  openSandboxReadyReserve: z.coerce.number().int().min(17).max(100).optional(),
   sandboxImage: z.string().optional(),
   blueprintResources: BlueprintResourcesSchema.optional(),
   hindsightMcp: z.record(z.record(HindsightEndpoint)).optional(),
@@ -97,6 +99,7 @@ const ConfigSchema = z.object({
   s3Endpoint: z.string().optional(),
   // postgres (default without S3), s3 (default with MOYAI_S3_BUCKET) or local (development only).
   checkpointStorage: z.enum(["postgres", "s3", "local"]).optional(),
+  checkpointMaxBytes: z.coerce.number().int().positive().max(1024 ** 3).optional(),
   localCheckpointDir: z.string().default("/tmp/moyai-checkpoints"),
 
   // Proxy mode verifies a shared secret from the deployment's identity-aware access proxy.
@@ -179,6 +182,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     databaseUrl: env.DATABASE_URL,
     databasePoolMax: env.MOYAI_DATABASE_POOL_MAX?.trim() || undefined,
     temporalEnabled: env.MOYAI_TEMPORAL_ENABLED?.trim().toLowerCase(),
+    temporalCommandSequenceEnabled: env.MOYAI_TEMPORAL_COMMAND_SEQUENCE_ENABLED?.trim().toLowerCase(),
     temporalAddress: env.MOYAI_TEMPORAL_ADDRESS,
     temporalNamespace: env.MOYAI_TEMPORAL_NAMESPACE,
     temporalTaskQueue: env.MOYAI_TEMPORAL_TASK_QUEUE,
@@ -192,6 +196,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     openSandboxWarmPoolMax: env.MOYAI_OPENSANDBOX_WARM_POOL_MAX?.trim()
       || (!warmPoolMin && legacyWarmPoolSize === "0" ? "0" : undefined),
     openSandboxWarmPoolMaxConcurrentCreates: env.MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES?.trim() || undefined,
+    openSandboxReadyReserve: env.MOYAI_OPENSANDBOX_READY_RESERVE?.trim() || undefined,
     sandboxImage: env.MOYAI_SANDBOX_IMAGE,
     blueprintResources: parseJsonSetting(env.MOYAI_BLUEPRINT_RESOURCES, "MOYAI_BLUEPRINT_RESOURCES"),
     hindsightMcp: parseJsonSetting(env.MOYAI_HINDSIGHT_MCP, "MOYAI_HINDSIGHT_MCP"),
@@ -220,6 +225,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     s3Region: env.AWS_REGION ?? env.MOYAI_S3_REGION,
     s3Endpoint: env.MOYAI_S3_ENDPOINT,
     checkpointStorage: env.MOYAI_CHECKPOINT_STORAGE?.trim() || undefined,
+    checkpointMaxBytes: env.MOYAI_CHECKPOINT_MAX_BYTES?.trim() || undefined,
     localCheckpointDir: env.MOYAI_LOCAL_CHECKPOINT_DIR,
     authMode: env.MOYAI_AUTH_MODE,
     authProxySecret: env.MOYAI_AUTH_PROXY_SECRET,

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
-import { SteeringOutcome, type Session } from "@moyai/shared"
+import { INPUT_TRANSFER_TIMEOUT_MS, SteeringOutcome, type Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
-import type { SecretBox } from "../workspace/messages.js"
+import { workspaceInputs, type SecretBox } from "../workspace/messages.js"
 import type { AuthoredMessage } from "./lifecycle.js"
 import type { RunnerEndpoint } from "./opensandbox.js"
 
@@ -17,6 +17,17 @@ export interface Direction {
 }
 
 type Attempt = { runId: string; digest: string }
+const attemptPrefix = (sessionId: string) => `steer:${sessionId}:`
+
+// Submission records an attempt before contacting the runner. Acceptance
+// commits the new user message and clears the attempt in one transaction.
+export async function steeringPending(store: Store, box: SecretBox, sessionId: string, runId: string) {
+  const attempts = await store.listGatewayGrants(attemptPrefix(sessionId))
+  return attempts.some(({ key, encrypted }) => {
+    const attempt = box.open<Attempt>(key, encrypted)
+    return !attempt || attempt.runId === runId
+  })
+}
 
 // A timed-out POST might already have changed the active prompt. Pin any
 // retry to that runner turn until it confirms whether input was accepted.
@@ -30,7 +41,7 @@ export async function steer(
   if (!session || session.userId !== input.userId || session.teamId !== input.teamId || session.status === "archived"
     || session.taskKey || session.automationId || session.parentSessionId || session.botId || session.isBotChat) return "uncertain"
   const hash = (value: string) => createHash("sha256").update(value).digest("hex")
-  const id = `steer:${sessionId}:${hash(operationKey)}`
+  const id = attemptPrefix(sessionId) + hash(operationKey)
   const previous = box.open<Attempt>(id, await store.getGatewayGrant(id))
   if (await store.hasWebhookDelivery(id)) return "injected"
   const turn = await store.openTurn(sessionId)
@@ -46,7 +57,8 @@ export async function steer(
     || session.writerEpoch !== active.writerEpoch) return "pending"
   const target = await connect(session, active.id)
   if (!target) return previous ? "uncertain" : "pending"
-  const attempt = { runId: active.id, digest: hash(prompt) }
+  const inputFiles = workspaceInputs(message.source, box)
+  const attempt = { runId: active.id, digest: hash(inputFiles ? JSON.stringify([prompt, inputFiles]) : prompt) }
   let admitted = false
   let retry = !!previous
   await store.updateGatewayGrant(id, async raw => {
@@ -61,8 +73,8 @@ export async function steer(
   const submit = async (): Promise<SteeringOutcome> => {
     const response = await fetch(`${target.endpoint}/turns/${active.id}/steer`, {
       method: "POST", headers: { ...target.headers, "content-type": "application/json" },
-      body: JSON.stringify({ operationKey, sessionId, writerEpoch: session.writerEpoch, text: prompt }),
-      redirect: "error", signal: AbortSignal.timeout(10_000),
+      body: JSON.stringify({ operationKey, sessionId, writerEpoch: session.writerEpoch, text: prompt, inputFiles }),
+      redirect: "error", signal: AbortSignal.timeout(10_000 + (inputFiles ? INPUT_TRANSFER_TIMEOUT_MS : 0)),
     })
     if (!response.ok) {
       await response.body?.cancel()
