@@ -462,7 +462,7 @@ describe("self-service GitHub access", () => {
 })
 
 function githubFixture(options: { missing?: boolean; suspended?: boolean; wrongOrg?: boolean; count?: number;
-  installationId?: number; rejectCatalog?: number; clock?: number;
+  installationId?: number; rejectCatalog?: number; rejectPage2?: number; clock?: number;
   pageGate?: Promise<void>; pageStarts?: number[]; missingIdentity?: boolean } = {}) {
   const calls: Array<{ url: string; authorization: string; body?: string }> = []
   let tokens = 0
@@ -484,6 +484,7 @@ function githubFixture(options: { missing?: boolean; suspended?: boolean; wrongO
       options.pageStarts?.push(page)
       if (page === 1) await options.pageGate
       if (options.rejectCatalog) return json({}, options.rejectCatalog)
+      if (page === 2 && options.rejectPage2) return json({}, options.rejectPage2)
       const count = options.count ?? 2
       const response = json({ total_count: count, repositories: Array.from({ length: count }, (_, index) => repository(index + 1)).slice((page - 1) * 100, page * 100) })
       if (count > 100) response.headers.set("link", `<https://api.github.com/installation/repositories?per_page=100&page=${Math.ceil(count / 100)}>; rel="last"`)
@@ -576,6 +577,89 @@ describe("organization GitHub App access", () => {
     const result = await lookup
     assert.deepEqual(started, [1, 2])
     assert.equal(JSON.parse(result.workspaceFiles[".moyai/repositories.json"]!).repositories.length, 2)
+  })
+
+  it("starts page 2 concurrently while cold page 1 is blocked", async () => {
+    let release!: () => void
+    const gate = new Promise<void>(r => { release = r })
+    const pageStarts: number[] = []
+    const { github } = githubFixture({ count: 2, pageStarts, pageGate: gate })
+    const lookup = github.workspaceContext()
+    for (let tries = 0; tries < 20 && pageStarts.length < 2; tries++) await new Promise(r => setImmediate(r))
+    assert.deepEqual([...pageStarts].sort(), [1, 2], "page 2 must start while cold page 1 is blocked")
+    release()
+    await lookup
+  })
+
+  it("discards the concurrent page 2 when page 1 returns a single page", async () => {
+    const pageStarts: number[] = []
+    const { github } = githubFixture({ count: 2, pageStarts })
+    const context = await github.workspaceContext()
+    assert.deepEqual([...pageStarts].sort(), [1, 2], "page 2 must have been fetched speculatively then discarded")
+    assert.equal(JSON.parse(context.workspaceFiles[".moyai/repositories.json"]!).repositories.length, 2, "single-page result is unaffected")
+  })
+
+  it("propagates page 1 failure without waiting for a hanging concurrent page 2", async () => {
+    const pageStarts: number[] = []
+    let releasePage2!: () => void
+    const gate2 = new Promise<void>(r => { releasePage2 = r })
+    const github = new GitHubAccess(config, async input => {
+      const url = String(input)
+      if (url.endsWith("/orgs/Example/installation")) return json(installation)
+      if (url.endsWith(`/app/installations/${installation.id}/access_tokens`)) {
+        return json({ token: "t", expires_at: new Date(now + 3_600_000).toISOString() })
+      }
+      if (url.endsWith("/users/moyai-test%5Bbot%5D")) return json({ id: 424242, login: "moyai-test[bot]", type: "Bot" })
+      if (url.includes("/installation/repositories?")) {
+        const page = Number(new URL(url).searchParams.get("page"))
+        pageStarts.push(page)
+        if (page === 2) await gate2
+        return json({}, 503)
+      }
+      throw new Error(`Unexpected GitHub path ${url}`)
+    }, () => now)
+    try {
+      await assert.rejects(() => github.workspaceContext(), /503/)
+      assert.ok(pageStarts.includes(2), "page 2 was started concurrently with the failing page 1")
+    } finally {
+      releasePage2()
+    }
+  })
+
+  it("does not evict the installation token when a 401 speculative page 2 is discarded by a single-page page 1", async () => {
+    const { github } = githubFixture({ rejectPage2: 401 })
+    const first = await github.workspaceContext()
+    assert.equal(JSON.parse(first.workspaceFiles[".moyai/repositories.json"]!).repositories.length, 2)
+    const firstToken = first.env.GH_TOKEN
+    assert.ok(firstToken, "token was issued")
+    const second = await github.workspaceContext()
+    assert.equal(second.env.GH_TOKEN, firstToken, "token must not be evicted by the discarded page 2")
+  })
+
+  it("evicts the installation token when a required page-2 returns 403", async () => {
+    const options: NonNullable<Parameters<typeof githubFixture>[0]> = { count: 2 }
+    const { github } = githubFixture(options)
+    const baseline = (await github.workspaceContext()).env.GH_TOKEN
+    assert.ok(baseline, "token was issued")
+    options.count = 101
+    options.rejectPage2 = 403
+    await assert.rejects(() => github.workspaceContext(), /403/)
+    options.rejectPage2 = undefined
+    const after = (await github.workspaceContext()).env.GH_TOKEN
+    assert.notEqual(after, baseline, "403 on required page 2 must evict the installation token")
+  })
+
+  it("does not evict the installation token when a required page-2 returns 503", async () => {
+    const options: NonNullable<Parameters<typeof githubFixture>[0]> = { count: 2 }
+    const { github } = githubFixture(options)
+    const baseline = (await github.workspaceContext()).env.GH_TOKEN
+    assert.ok(baseline, "token was issued")
+    options.count = 101
+    options.rejectPage2 = 503
+    await assert.rejects(() => github.workspaceContext(), /503/)
+    options.rejectPage2 = undefined
+    const after = (await github.workspaceContext()).env.GH_TOKEN
+    assert.equal(after, baseline, "503 on required page 2 must not evict the installation token")
   })
 
   it("evicts fallback tokens on expiry, 401, 403, and revocation without crossing installations", async () => {
@@ -693,11 +777,12 @@ describe("organization GitHub App access", () => {
     })
     const scope = "fixture-admission-scope"
     const fetched: RunnerTurnRequest[] = []
+    let legacyRunner = false
     t.mock.method(globalThis, "fetch", async (_input: unknown, init: RequestInit) => {
       const body = JSON.parse(init.body as string) as RunnerTurnRequest
       fetched.push(body)
       assert.equal((await store.getSession(body.sessionId))?.sandboxId, "bound-sandbox")
-      if (body.workspacePreparation) {
+      if (body.workspacePreparation || legacyRunner) {
         const headers = new Headers(init.headers)
         assert.equal(headers.get("content-type"), RUNNER_SCOPED_TURN_CONTENT_TYPE)
         assert.equal(headers.get(RUNNER_TURN_SCOPE_HEADER), scope)
@@ -705,7 +790,7 @@ describe("organization GitHub App access", () => {
         assert.equal(new Headers(init.headers).get(RUNNER_TURN_SCOPE_HEADER), null)
       }
       return new Response([
-        JSON.stringify({ type: "status", message: "Workspace preparation completed.\nsetup" }),
+        ...(!legacyRunner ? [JSON.stringify({ type: "status", message: "Workspace preparation completed.\nsetup" })] : []),
         JSON.stringify({ type: "complete", text: "Done." }),
         "",
       ].join("\n"))
@@ -715,8 +800,11 @@ describe("organization GitHub App access", () => {
       async allocate() { return { sandboxId: "bound-sandbox", endpoint: "http://fixture-runner", fromWarmPool: true, profile: "portable" as const } },
       async release() {}, async close() {},
       async checkActivity() {
-        assert.equal(++probes, 1, "An unauthorized static turn must not probe preparation admission")
-        return { activeTurns: 0, backgroundProcesses: 0, canRelease: true, writerEpoch: 0, sessionId: null, turnAdmissionScope: scope }
+        assert.equal(++probes, legacyRunner ? 2 : 1, "An unauthorized static turn must not probe preparation admission")
+        return {
+          activeTurns: 0, backgroundProcesses: 0, canRelease: true, writerEpoch: 0, sessionId: null,
+          turnAdmissionScope: scope, ...(!legacyRunner && { supportsWorkspacePreparation: true }),
+        }
       },
       status() { return { provider: "warm-endpoints" as const, profile: "portable" as const, warmAvailable: 1, boundActive: 0, totalCapacity: 1 } },
     }
@@ -738,6 +826,19 @@ describe("organization GitHub App access", () => {
       runnerKeys.publicKey, Buffer.from(preparation.signature, "base64url")))
     assert.equal(unauthorized.workspacePreparation, undefined)
     assert.equal(probes, 1)
+
+    legacyRunner = true
+    const orchestrator = new SessionOrchestrator(configured, store, sandboxes, storage, new LiteLLMGateway(configured), github)
+    const session = await orchestrator.createSession({ userId: "user-test" })
+    const { run } = await orchestrator.startTurn({ sessionId: session.id, userId: "user-test", prompt: "Work here" })
+    for (let retry = 0; retry < 100 && !(await store.getRun(run.id))?.finishedAt; retry++) {
+      await new Promise(resolve => setTimeout(resolve, 2))
+    }
+    assert.equal((await store.getRun(run.id))?.status, "completed")
+    assert.equal(fetched[2].workspacePreparation, undefined)
+    assert.equal(probes, 2)
+    const statuses = (await store.listEvents(session.id)).filter(event => event.runId === run.id && event.kind === "status")
+    assert.equal(statuses.filter(event => event.payload.message === "Setup skipped: runner does not support workspace setup.").length, 1)
   })
 
   for (const configured of [false, true]) {
@@ -819,7 +920,7 @@ describe("organization GitHub App access", () => {
         assert.equal(request.env.GH_TOKEN, fresh)
         assert.equal(request.env.GITHUB_TOKEN, fresh)
       }
-      assert.equal(catalogReads, installations.length * 2)
+      assert.equal(catalogReads, installations.length * 4)
       const persisted = JSON.stringify({ runs: await store.listRuns(session.id), events: await store.listEvents(session.id) })
       assert.ok(!persisted.includes(fresh))
       assert.ok(persisted.includes("[REDACTED]"))
