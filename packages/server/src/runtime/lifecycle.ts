@@ -1056,10 +1056,11 @@ export class SessionOrchestrator {
     return { session, target, restoreUrl, freshlyBound, leaseRenewed }
   }
 
-  private assertRunnerIdentity(session: Session, activity: RunnerActivity, freshlyBound: boolean) {
+  private assertRunnerIdentity(session: Session, activity: RunnerActivity, freshlyBound: boolean, recoveryScope?: string | null) {
+    const sameReservation = Boolean(recoveryScope && activity.turnAdmissionScope === recoveryScope)
     const matches = activity.sandboxId === undefined
       ? (activity.sessionId === session.id && activity.writerEpoch === session.writerEpoch) ||
-        (freshlyBound && activity.sessionId === null && activity.writerEpoch === 0)
+        ((freshlyBound || sameReservation) && activity.sessionId === null && activity.writerEpoch === 0)
       : activity.sandboxId === session.sandboxId
     if (!matches || (activity.sessionId !== null && activity.sessionId !== session.id) ||
         activity.writerEpoch > session.writerEpoch) {
@@ -1254,7 +1255,10 @@ export class SessionOrchestrator {
                 if (checkAdmission) throw new RunnerBusy()
                 throw error
               })
-              if (openSandbox) this.assertRunnerIdentity(session, activity, freshlyBound)
+              if (openSandbox) {
+                const recoveryScope = recovery?.submitted && recovery.cursor === 0 ? recovery.turnAdmissionScope : undefined
+                this.assertRunnerIdentity(session, activity, freshlyBound, recoveryScope)
+              }
               if (checkAdmission && (!(activity.canStartTurn ?? activity.canRelease) ||
                   (openSandbox && !activity.turnAdmissionScope))) {
                 if (recovery && !(activity.canStartTurn ?? activity.canRelease) && activity.sessionId !== session.id) {
