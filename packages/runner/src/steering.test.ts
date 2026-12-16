@@ -9,7 +9,7 @@ import Fastify from "fastify"
 import { AcpBridge } from "./acp-bridge.js"
 import { registerSteering, TurnSteering } from "./steering.js"
 
-test("ACP negotiates live steering and hands a racing correction back to the host", { timeout: 5000 }, async t => {
+for (const images of [false, true]) test(`ACP negotiates image inputs (${images}) and hands a racing correction back to the host`, { timeout: 5000 }, async t => {
   const root = await mkdtemp(join(tmpdir(), "moyai-steering-"))
   const path = process.env.PATH
   const controller = new AbortController()
@@ -24,9 +24,15 @@ let promptId
 require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
   const { id, method, params } = JSON.parse(line)
   if (method === "initialize") return send({ id, result: {
-    protocolVersion: params.protocolVersion, agentCapabilities: {}, _meta: { steering: { supported: true } },
+    protocolVersion: params.protocolVersion, agentCapabilities: { promptCapabilities: { image: ${images} } }, _meta: { steering: { supported: true } },
   } })
   if (method === "session/new") return send({ id, result: { sessionId: "native" } })
+  if (method === "session/prompt" || method === "_session/steering") {
+    const expected = ${images} && params.prompt[0].text !== "late"
+    if (expected !== (params.prompt[1]?.type === "image" && params.prompt[1]?.mimeType === "image/png")) {
+      return send({ id, error: { code: -32602, message: "Unexpected content" } })
+    }
+  }
   if (method === "session/prompt") {
     promptId = id
     const emit = update => send({ method: "session/update", params: { sessionId: "native", update } })
@@ -55,17 +61,18 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
     gatewayBaseUrl: "https://gateway.example.test", gatewayApiKey: randomUUID(),
     attribution: { "x-moyai-user-id": "owner", "x-moyai-session-id": "session", "x-moyai-run-id": "run", "x-moyai-harness-id": "custom" },
   })
-  const steering = new TurnSteering(req)
+  const inputImages = [{ type: "image" as const, mimeType: "image/png", data: Buffer.from("sample").toString("base64") }]
+  const steering = new TurnSteering(req, async prompt => ({ prompt, inputImages }))
   let ready!: () => void
   const streaming = new Promise<void>(resolve => { ready = resolve })
   const messages: string[] = []
-  const running = new AcpBridge().runTurn({ ...req, steering }, root, controller.signal, event => {
+  const running = new AcpBridge().runTurn({ ...req, steering, inputImages }, root, controller.signal, event => {
     if (event.type === "message") messages.push(event.text)
     if (event.type === "tool_result") ready()
   })
   await Promise.race([streaming, running])
   assert.deepEqual(messages, ["I'm working.", "A separate note."])
-  assert.equal(await steering.submit("1", "update"), "injected")
+  assert.equal(await steering.submit("1", "update", { messageId: "msg", files: [{ id: "F" }] }), "injected")
   assert.equal(await steering.submit("2", "late"), "promptRequired")
   await running
   assert.deepEqual(messages, ["I'm working.", "A separate note.", "Done."])

@@ -33,7 +33,7 @@ import { leaseSeconds, type RunnerEndpoint, type SandboxProvider } from "./opens
 import type { CheckpointStorage } from "./storage.js"
 import { checkpointAbandonedAfterMs, checkpointRunnerBudgetMs } from "./checkpoint-policy.js"
 import { GitHubAccess, GitHubAccessError } from "../github.js"
-import { SecretBox, WorkspaceAccessRevoked, workspaceDirection } from "../workspace/messages.js"
+import { SecretBox, WorkspaceAccessRevoked, workspaceDirection, workspaceInputs } from "../workspace/messages.js"
 import { workspaceReply } from "../workspace/reply.js"
 import { admitTask, chatSettings, reportTask, taskError, taskKey, type TaskRequest } from "./tasks.js"
 import { delegationAccess } from "./delegation-access.js"
@@ -1056,7 +1056,7 @@ export class SessionOrchestrator {
       prompt: [repositories.promptPrefix, bot?.systemPrompt, connectorHint, handoff.prompt].filter(Boolean).join("\n\n"),
       history, priorContext: handoff.priorContext,
       harness, modelId: run.modelId, nativeSessionId: session.nativeSessionId,
-      slackToken: workspace?.slackToken, steeringKey,
+      slackToken: workspace?.slackToken, steeringKey, inputFiles: workspaceInputs(source, this.box),
       streamMessages: reply?.streamMessages, replyServer: reply?.replyServer,
       gatewayBaseUrl: access.gatewayBaseUrl, gatewayApiKey: access.gatewayApiKey,
       gatewayImageToken: access.gatewayImageToken,

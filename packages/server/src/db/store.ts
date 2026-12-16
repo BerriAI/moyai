@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto"
 import pg from "pg"
+import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./attachments.js"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
 import { and, asc, desc, eq, getTableColumns, gt, isNotNull, isNull, lte, sql } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
@@ -94,6 +95,7 @@ function canChangeApproval(
 }
 
 export interface Store {
+  readonly attachments: AttachmentStore
   withSession<T>(id: string, fn: (store: Store, session: Session) => Promise<T>): Promise<T>
   hasUnfinishedRun(sessionId: string): Promise<boolean>
   getGatewayGrant(userId: string): Promise<string | null>
@@ -210,6 +212,7 @@ const LISTENER_MAX_BACKOFF_MS = 10_000
 const LISTENER_PROBE_TIMEOUT_MS = 2_000
 
 export class PostgresStore implements Store {
+  readonly attachments: PostgresAttachments
   private pool: pg.Pool
   private db: NodePgDatabase<Record<string, unknown>>
   private readonly eventListeners = new Map<string, Set<() => void>>()
@@ -225,6 +228,7 @@ export class PostgresStore implements Store {
   constructor(connection: string | pg.Pool, db?: NodePgDatabase<Record<string, unknown>>) {
     this.pool = typeof connection === "string" ? new pg.Pool({ connectionString: connection, max: 10 }) : connection
     this.db = db ?? drizzle(this.pool)
+    this.attachments = new PostgresAttachments(this.pool)
   }
 
   warmSlots(pool: string) {
@@ -1303,6 +1307,7 @@ export class PostgresStore implements Store {
 }
 
 export class MemoryStore implements Store {
+  readonly attachments = new MemoryAttachments()
   private grants = new Map<string, string>()
   private grantUpdates = new Map<string, Promise<void>>()
 
@@ -1415,6 +1420,7 @@ export class MemoryStore implements Store {
   async deleteSession(id: string): Promise<boolean> {
     this.events.delete(id)
     this.images.delete(id)
+    this.attachments.delete(id)
     return this.sessions.delete(id)
   }
   async saveImage(sessionId: string, name: string, bytes: Buffer) {

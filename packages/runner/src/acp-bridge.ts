@@ -20,6 +20,7 @@ import { computerToolName } from "./computer/events.js"
 import { AcpRelay, type AcpRelaySession } from "./acp-relay.js"
 import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, withGitHubCredentials, withoutGitHubCredentials } from "./github-credentials.js"
 import { getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
+import type { InputImage } from "./attachments.js"
 import type { TurnSteering } from "./steering.js"
 
 const REUSABLE_HARNESS_COMMANDS = new Set(["claude-agent-acp", "claude-code-acp", "codex-acp"])
@@ -396,6 +397,7 @@ export function gatewayMcpServers(
 type LocalServer = { url: string; token: string }
 type AcpTurn = RunnerTurnRequest & {
   steering?: TurnSteering
+  inputImages?: InputImage[]
   computer?: LocalServer
   skillServer?: LocalServer & { instructions: string }
   additionalServers?: Record<string, LocalServer>
@@ -1448,17 +1450,21 @@ export class AcpBridge {
                     recoveringNativeSession ? formatRecoveryHistory(req.history) : null,
                     req.prompt,
                   ].filter(Boolean).join("\n\n")
+                  const blocks = (text: string, images?: InputImage[]) => [
+                    { type: "text" as const, text },
+                    ...(entry.capabilities?.promptCapabilities?.image && images ? images : []),
+                  ]
                   const result = agent.request<PromptResponse>(methods.agent.session.prompt, {
                     sessionId: sessionId!,
-                    prompt: [{ type: "text", text: prompt }],
+                    prompt: blocks(prompt, req.inputImages),
                   })
                   const supported = entry.supportsSteering
                   // Keep the host in charge if the prompt ended during delivery.
                   // An adapter-started background turn would outlive its grants.
-                  if (supported) req.steering?.connect(async text => {
+                  if (supported) req.steering?.connect(async (text, images) => {
                     signal.throwIfAborted()
                     return agent.request<{ outcome: string }>("_session/steering", {
-                      sessionId, prompt: [{ type: "text", text }], _meta: { steering: { idleBehavior: "promptRequired" } },
+                      sessionId, prompt: blocks(text, images), _meta: { steering: { idleBehavior: "promptRequired" } },
                     })
                   })
                   try { return await result } finally { await req.steering?.disconnect() }

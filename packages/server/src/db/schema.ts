@@ -235,6 +235,21 @@ CREATE UNIQUE INDEX IF NOT EXISTS sessions_bot_chat ON sessions(user_id, bot_id)
 CREATE UNIQUE INDEX IF NOT EXISTS sessions_task_key ON sessions(task_key) WHERE task_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS sessions_bot_tasks ON sessions(bot_id) WHERE task_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS sessions_automation ON sessions(automation_id) WHERE automation_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS session_attachments (
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  reference TEXT NOT NULL,
+  id UUID NOT NULL UNIQUE,
+  size BIGINT NOT NULL,
+  chunks INTEGER,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (session_id, reference)
+);
+CREATE TABLE IF NOT EXISTS session_attachment_chunks (
+  attachment_id UUID NOT NULL REFERENCES session_attachments(id) ON DELETE CASCADE,
+  seq INTEGER NOT NULL,
+  data BYTEA NOT NULL,
+  PRIMARY KEY (attachment_id, seq)
+);
 CREATE TABLE IF NOT EXISTS session_images (
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   name TEXT NOT NULL,
