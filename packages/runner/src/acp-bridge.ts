@@ -943,6 +943,15 @@ export class AcpBridge {
           const segments: string[] = []
           const seenToolCalls = new Set<string>()
           let currentSegment = ""
+          let messageId: string | undefined
+          const finishSegment = () => {
+            if (currentSegment.trim()) {
+              segments.push(currentSegment)
+              if (req.streamMessages) emit({ type: "message", text: currentSegment })
+            }
+            currentSegment = ""
+            messageId = undefined
+          }
           let streamingPrompt = false
           let firstTokenRecorded = false
           let sessionId = entry.sessionId
@@ -1030,6 +1039,9 @@ export class AcpBridge {
                   firstTokenRecorded = true
                   promptSpan?.addEvent("first_token")
                 }
+                const id = "messageId" in update && typeof update.messageId === "string" ? update.messageId : undefined
+                if (id && messageId && id !== messageId) finishSegment()
+                messageId = id ?? messageId
                 currentSegment += update.content.text
                 emit({ type: "delta", text: update.content.text })
                 return
@@ -1046,8 +1058,7 @@ export class AcpBridge {
               if (update.sessionUpdate === "tool_call" && !tool) {
                 if (!seenToolCalls.has(callId)) {
                   seenToolCalls.add(callId)
-                  if (currentSegment.trim()) segments.push(currentSegment)
-                  currentSegment = ""
+                  finishSegment()
                 }
                 if (activeTools.size === MAX_ACTIVE_TOOLS) {
                   const oldest = activeTools.keys().next().value!
@@ -1136,6 +1147,7 @@ export class AcpBridge {
               if (!once || signal.aborted || !streamingPrompt || params.sessionId !== sessionId) {
                 return { outcome: { outcome: "cancelled" } }
               }
+              finishSegment()
               const approvalId = randomUUID()
               const toolName = params.toolCall.title ?? "permission"
               pending.add(approvalId)
@@ -1377,7 +1389,7 @@ export class AcpBridge {
                 ? { thoughtTokens } : undefined
               flushThought(true, true)
               const hasFinalSegment = Boolean(currentSegment.trim())
-              if (hasFinalSegment) segments.push(currentSegment)
+              finishSegment()
               emit({ type: "complete", text: joinTextSegments(segments), ...(hasFinalSegment && segments.length > 1 ? { segments } : {}), usage })
               return true
             } catch (error) {

@@ -29,8 +29,16 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
   if (method === "session/new") return send({ id, result: { sessionId: "native" } })
   if (method === "session/prompt") {
     promptId = id
-    const update = { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "working" } }
-    return send({ method: "session/update", params: { sessionId: "native", update } })
+    const emit = update => send({ method: "session/update", params: { sessionId: "native", update } })
+    const message = (text, messageId) => emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text }, messageId })
+    message("I'm ", "first")
+    message("working.", "first")
+    message("A separate note.", "second")
+    emit({ sessionUpdate: "tool_call", toolCallId: "lookup", title: "private call", kind: "read" })
+    emit({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "private thoughts" } })
+    emit({ sessionUpdate: "tool_call_update", toolCallId: "lookup", status: "completed", rawOutput: "private result" })
+    message("Done.")
+    return
   }
   if (method !== "_session/steering") return send({ id, result: {} })
   const valid = params.sessionId === "native" && params.prompt[0].type === "text"
@@ -42,7 +50,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
 `, { mode: 0o700 })
   process.env.PATH = root + delimiter + path
   const req = RunnerTurnRequestSchema.parse({
-    sessionId: "session", runId: "run", writerEpoch: 1, prompt: "begin", modelId: "example",
+    sessionId: "session", runId: "run", writerEpoch: 1, prompt: "begin", modelId: "example", streamMessages: true,
     harness: DEFAULT_HARNESSES.find(h => h.id === "custom"),
     gatewayBaseUrl: "https://gateway.example.test", gatewayApiKey: randomUUID(),
     attribution: { "x-moyai-user-id": "owner", "x-moyai-session-id": "session", "x-moyai-run-id": "run", "x-moyai-harness-id": "custom" },
@@ -50,13 +58,17 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
   const steering = new TurnSteering(req)
   let ready!: () => void
   const streaming = new Promise<void>(resolve => { ready = resolve })
+  const messages: string[] = []
   const running = new AcpBridge().runTurn({ ...req, steering }, root, controller.signal, event => {
-    if (event.type === "delta") ready()
+    if (event.type === "message") messages.push(event.text)
+    if (event.type === "tool_result") ready()
   })
   await Promise.race([streaming, running])
+  assert.deepEqual(messages, ["I'm working.", "A separate note."])
   assert.equal(await steering.submit("1", "update"), "injected")
   assert.equal(await steering.submit("2", "late"), "promptRequired")
   await running
+  assert.deepEqual(messages, ["I'm working.", "A separate note.", "Done."])
   assert.equal(await steering.submit("3", "after"), "promptRequired")
 })
 
