@@ -305,7 +305,7 @@ function App({ account }: { account?: GatewayAccount }) {
             }}
           />
         )}
-        {activeTab === "integrations" && <IntegrationsPanel githubReturn={githubReturn} onGitHubReturnHandled={() => setGitHubReturn(current => current.error ? { ...current, error: null } : current)} gatewaySignIn={Boolean(account?.gatewaySignIn)} onCreateAutomation={(provider) => { setAutomationTrigger(provider); setActiveTab("automations") }} />}
+        {activeTab === "integrations" && <IntegrationsPanel githubReturn={githubReturn} onGitHubReturnHandled={() => setGitHubReturn(current => current.error ? { ...current, error: null } : current)} gatewaySignIn={Boolean(account?.gatewaySignIn)} onCreateAutomation={(provider) => { setAutomationTrigger(provider); setActiveTab("automations") }} onOpenAdmin={account?.role === "admin" ? () => selectTab("admin") : undefined} />}
         {activeTab === "admin" && account?.role === "admin" && (
           <React.Suspense fallback={<p role="status">Loading workspace integrations…</p>}>
             <WorkspaceIntegrations />

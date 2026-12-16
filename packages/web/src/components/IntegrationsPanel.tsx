@@ -62,7 +62,7 @@ export function CopyValue({ value, label, multiline = false }: { value: string; 
   )
 }
 
-export function IntegrationsPanel({ githubReturn, onGitHubReturnHandled, gatewaySignIn = false, onCreateAutomation }: { githubReturn?: { result: string | null; error: string | null }; onGitHubReturnHandled?: () => void; gatewaySignIn?: boolean; onCreateAutomation: (provider: IntegrationProvider) => void }) {
+export function IntegrationsPanel({ githubReturn, onGitHubReturnHandled, gatewaySignIn = false, onCreateAutomation, onOpenAdmin }: { githubReturn?: { result: string | null; error: string | null }; onGitHubReturnHandled?: () => void; gatewaySignIn?: boolean; onCreateAutomation: (provider: IntegrationProvider) => void; onOpenAdmin?: () => void }) {
   const [mcps, setMcps] = React.useState<GatewayMcpServer[]>([])
   const [slack, setSlack] = React.useState<Awaited<ReturnType<typeof api.slackBot>> | "error">()
   const [gatewayBaseUrl, setGatewayBaseUrl] = React.useState("")
@@ -142,7 +142,17 @@ export function IntegrationsPanel({ githubReturn, onGitHubReturnHandled, gateway
         <GitHubAccess result={githubReturn?.result} returnError={githubReturn?.error} onReturnHandled={onGitHubReturnHandled} />
         {category !== "triggers" && (slack === "error"
           ? <ErrorNotice>Could not load the Slack workspace. Use Refresh to try again.</ErrorNotice>
-          : slack?.bot && slack.workspace && <SlackAccount key={`${slack.workspace}:${slack.bot}`} bot={slack.bot} workspace={slack.workspace} allowToolChoice={gatewaySignIn} />)}
+          : slack?.bot && slack.workspace
+            ? <SlackAccount key={`${slack.workspace}:${slack.bot}`} bot={slack.bot} workspace={slack.workspace} allowToolChoice={gatewaySignIn} />
+            : slack && <section className="integration-card" aria-label="Slack">
+              <div className="integration-section-header">
+                <div className="flex items-center gap-3">
+                  <span className="integration-icon integration-icon-slack"><Hash size={19} /></span>
+                  <div><h2>Slack</h2><p>{onOpenAdmin ? "Connect Slack from the Admin tab." : "A workspace admin needs to connect Slack first."}</p></div>
+                </div>
+                {onOpenAdmin && <Button variant="outline" onClick={onOpenAdmin}>Open Admin <ArrowUpRight size={13} /></Button>}
+              </div>
+            </section>)}
 
         <div className="integration-toolbar">
           <div className="integration-filters" aria-label="Integration category">
