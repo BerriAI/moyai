@@ -15,7 +15,7 @@ import { LiteLLMGateway } from "./gateway/litellm.js"
 import { SessionOrchestrator } from "./runtime/lifecycle.js"
 import { createSandboxProvider } from "./runtime/opensandbox.js"
 
-async function harnessSwitchFixture(t: TestContext) {
+async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise<void>) {
   const directory = await mkdtemp(join(tmpdir(), "moyai-switch-"))
   const runners = ["source", "target"].map(name => {
     const workspace = join(directory, name)
@@ -51,6 +51,7 @@ async function harnessSwitchFixture(t: TestContext) {
   })
   for (const runner of runners) {
     runner.app.addHook("preHandler", async (request, reply) => {
+      if (request.method === "POST" && request.url === "/checkpoint") await onCheckpoint?.()
       if (request.method !== "POST" || request.url !== "/turns") return
       const { prompt } = request.body as { prompt: string }
       const stream = runnerStreams.get(prompt)
@@ -843,6 +844,75 @@ describe("@moyai/server end-to-end lifecycle", () => {
     await orchestrator.recoverTurn({ id: next.id, sessionId, runId: next.id, kind: "turn" }, signal)
     assert.equal((await store.getRun(next.id))?.status, "completed")
     assert.equal((await store.getSession(sessionId))?.writerEpoch, 2)
+  })
+
+  it("publishes a checkpointed workspace exactly once when the switch client disconnects", async t => {
+    let reach!: () => void
+    let release!: () => void
+    const checkpointReached = new Promise<void>(resolve => { reach = resolve })
+    const releaseCheckpoint = new Promise<void>(resolve => { release = resolve })
+    const { server, createSource, send, switchToCodex, workspaceFor } = await harnessSwitchFixture(t, async () => {
+      reach()
+      await releaseCheckpoint
+    })
+    const sourceId = await createSource("Start on Claude Code")
+    await writeFile(join(await workspaceFor(sourceId), "uncommitted.txt"), "Preserve this edit")
+    const address = await server.app.listen({ port: 0, host: "127.0.0.1" })
+    const signal = new AbortController()
+    const request = fetch(`${address}/api/sessions/${sourceId}/switch-harness`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ harnessId: "codex" }),
+      signal: signal.signal,
+    })
+    try {
+      await Promise.race([checkpointReached, request.then(response => assert.fail(`Unexpected response ${response.status}`))])
+      signal.abort(new DOMException("Client timed out", "TimeoutError"))
+      await assert.rejects(request, { name: "TimeoutError" })
+      assert.equal((await server.store.listSessions()).length, 1)
+    } finally {
+      release()
+    }
+
+    for (let i = 0; i < 150 && (await server.store.listSessions()).length === 1; i++) await delay(20)
+    const linkedId = await switchToCodex(sourceId)
+    assert.equal((await server.store.listSessions()).length, 2)
+    assert.ok((await server.store.getSession(linkedId))?.latestCheckpointKey)
+    await send(linkedId, "Continue on Codex")
+    assert.equal(await readFile(join(await workspaceFor(linkedId), "uncommitted.txt"), "utf8"), "Preserve this edit")
+  })
+
+  it("refuses to switch after the source workspace is lost without a checkpoint", async t => {
+    const { server, createSource } = await harnessSwitchFixture(t)
+    const sourceId = await createSource("Edit files in the source workspace")
+    const original = await server.store.getSession(sourceId)
+    assert.ok(original?.sandboxId)
+    assert.ok(original.writerEpoch > 0)
+    assert.equal(original.latestCheckpointKey, null)
+    await server.store.updateSession(sourceId, { sandboxId: null, sandboxEndpoint: null, status: "failed" })
+
+    const result = await server.app.inject({
+      method: "POST",
+      url: `/api/sessions/${sourceId}/switch-harness`,
+      payload: { harnessId: "codex" },
+    })
+    assert.equal(result.statusCode, 409, result.body)
+    assert.match(result.json().error, /workspace.*no checkpoint/i)
+    assert.equal((await server.store.listSessions()).length, 1)
+    assert.ok(!(await server.store.listEvents(sourceId)).some(event => event.kind === "harness_switched"))
+  })
+
+  it("allows switching a source that has never provisioned a workspace", async t => {
+    const { server } = await harnessSwitchFixture(t)
+    const source = await server.app.inject({ method: "POST", url: "/api/sessions", payload: { harnessId: "claude-code" } })
+    assert.equal(source.statusCode, 201, source.body)
+    const result = await server.app.inject({
+      method: "POST",
+      url: `/api/sessions/${source.json().session.id}/switch-harness`,
+      payload: { harnessId: "codex" },
+    })
+    assert.equal(result.statusCode, 201, result.body)
+    assert.equal(result.json().session.latestCheckpointKey, null)
   })
 
   it("does not retry checkpointing a deleted OpenSandbox on every idle reaper tick", async t => {

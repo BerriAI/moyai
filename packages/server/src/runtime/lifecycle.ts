@@ -1462,6 +1462,9 @@ export class SessionOrchestrator {
         if (source.status !== current.status || source.latestEventSeq !== current.latestEventSeq ||
             current.sandboxId || source.latestCheckpointKey !== current.latestCheckpointKey ||
             (store instanceof PostgresStore && await store.hasUnfinishedRun(source.id, false))) throw new SessionBusy()
+        if (!current.latestCheckpointKey && current.writerEpoch > 0) {
+          throw taskError(409, "Cannot switch agents: the source workspace is unavailable and has no checkpoint.")
+        }
         await publish(store, current, current.latestCheckpointKey)
       }
       const existing = this.store instanceof PostgresStore
