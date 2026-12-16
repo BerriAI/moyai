@@ -204,7 +204,7 @@ createInterface({ input: process.stdin }).on("line", line => {
     const path = process.env.PATH
     process.env.PATH = [bin, path].filter(Boolean).join(delimiter)
     try {
-      await extractWorkspaceBundle(restored, await createWorkspaceBundle(src))
+      await bundleAndExtract(src, restored)
     } finally {
       if (path === undefined) delete process.env.PATH
       else process.env.PATH = path
