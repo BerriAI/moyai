@@ -299,7 +299,7 @@ describe("delegated LiteLLM sign-in", () => {
     await assert.rejects(login.identify(cookie), SignInRequired)
   })
 
-  it("keeps team sessions separate and ends runner access at logout", async (t) => {
+  it("isolates teams and keeps active runs through browser logout until explicit revocation", async (t) => {
     const server = await createServer({ config })
     t.after(() => server.close())
     const { app, store } = server
@@ -362,7 +362,15 @@ describe("delegated LiteLLM sign-in", () => {
     assert.deepEqual(policyFields, { reasoning: { effort: "medium" }, max_output_tokens: 2048 })
     assert.equal((await relay(session.modelId, { reasoning: { effort: "low" }, max_output_tokens: 1024 })).statusCode, 200)
     assert.deepEqual(policyFields, { reasoning: { effort: "low" }, max_output_tokens: 1024 })
-    await login.logout(first)
+    const logout = await app.inject({ method: "POST", url: "/api/auth/logout", cookies: { [login.sessionCookie]: first } })
+    assert.equal(logout.statusCode, 200)
+    assert.equal(revocations, 0)
+    assert.equal((await app.inject({ url, cookies: { [login.sessionCookie]: first } })).statusCode, 401)
+    await assert.rejects(login.account(user.id), SignInRequired)
+    assert.equal((await gateway.runnerAccess(user.id, run.id, "trace")).teamId, "engineering")
+    assert.equal((await relay(session.modelId)).statusCode, 200)
+    await login.revokeGrant(first)
+    await assert.rejects(gateway.runnerAccess(user.id, run.id, "trace"), SignInRequired)
     assert.equal(revocations, 1)
     assert.equal((await relay(session.modelId)).statusCode, 401)
     assert.equal((await app.inject({ url, cookies: { [login.sessionCookie]: first } })).statusCode, 401)
@@ -725,7 +733,7 @@ describe("delegated LiteLLM sign-in", () => {
     assert.equal(malformed.headers["x-moyai-image-error"], "catalog")
     assert.doesNotMatch(malformed.body, /private details/)
     assert.equal(calls.length, 12, "catalog failures never start generation")
-    await login.logout(cookie)
+    await login.revokeGrant(cookie)
     assert.equal((await relay()).statusCode, 401)
     assert.equal(calls.length, 12)
     await store.deleteSession(session.id)
@@ -817,7 +825,7 @@ describe("delegated LiteLLM sign-in", () => {
     assert.equal((await relay("tools/list", handle)).statusCode, 403)
     assert.equal((await relay("DELETE")).statusCode, 404)
     assert.equal((await relay("DELETE", handle)).statusCode, 204)
-    await login.logout(cookie)
+    await login.revokeGrant(cookie)
     assert.equal((await relay("initialize", undefined, other.gatewayMcpToken)).statusCode, 401)
     assert.equal(proofs.size, 5)
   })
@@ -1120,7 +1128,7 @@ describe("delegated LiteLLM Skills Hub", () => {
     for (const path of ["/v1/responses", "/mcp"]) assert.equal((await relay(key, path)).statusCode, 401)
     version = "2"
     assert.equal((await relay(key)).statusCode, 409)
-    await login.logout(cookie)
+    await login.revokeGrant(cookie)
     assert.equal((await relay(key)).statusCode, 401)
     await store.updateRun(run.id, { status: "completed" })
     assert.equal((await relay(key)).statusCode, 403)

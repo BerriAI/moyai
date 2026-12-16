@@ -822,7 +822,7 @@ export class SessionOrchestrator {
   // No sandbox, model or Temporal RPC runs inside the admission transaction.
   async startTask(input: TaskRequest) {
     const { bot, automation, userId } = input
-    const account = await this.gateway.login?.account(userId)
+    const account = await this.gateway.login?.account(userId, undefined, "task")
     const teamId = account ? account.user.teamId : input.teamId ?? null
     const key = taskKey(input)
     let notification: SessionEvent | undefined
@@ -2372,6 +2372,7 @@ export class SessionOrchestrator {
     modelId?: string
     blueprintId?: string
     userId: string
+    loginRevision?: string
   }): Promise<Session> {
     const source = await this.store.getSession(params.sessionId)
     if (!source) throw new Error(`Session ${params.sessionId} not found`)
@@ -2379,7 +2380,7 @@ export class SessionOrchestrator {
     if (["allocating", "running", "waiting_approval", "checkpointing"].includes(source.status)) {
       throw new SessionBusy()
     }
-    const account = await this.gateway.login?.account(params.userId)
+    const account = await this.gateway.login?.account(params.userId, params.loginRevision)
     const linked = this.newSession({
       userId: params.userId,
       teamId: account ? account.user.teamId : source.teamId,

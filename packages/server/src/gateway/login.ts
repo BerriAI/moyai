@@ -30,11 +30,18 @@ const Token = z.object({
   user_id: z.string().min(1).max(255), team_id: z.string().min(1).nullish(),
   user_alias: z.string().nullish(), user_email: z.string().nullish(), user_role: z.string().nullish(),
 })
-interface Grant {
+export interface GrantIdentity {
   user: AuthUser
   revision: string
   senderRevision?: string
+  /** Browser session deadline. Zero means the browser signed out. */
   expires: number
+}
+
+type SavedGrant = Grant | (GrantIdentity & { awaitingSignIn: true })
+
+interface Grant extends GrantIdentity {
+  awaitingSignIn?: false
   privateKey: string
   clientId: string
   accessToken: string
@@ -43,6 +50,34 @@ interface Grant {
   renewAt: number
 }
 export interface LoginRef { userId: string; revision: string }
+
+export type AccountScope = "sender" | "task"
+
+// Browser authentication always checks the session deadline. A linked sender
+// or sealed run carries a revision. Scheduled and delegated tasks have their
+// own server-side admission checks before a runner credential is issued.
+export function matchesGrant(
+  grant: GrantIdentity, userId: string, revision?: string, scope?: AccountScope | "browser" | "binding",
+) {
+  if (!grant.user.subject || grant.user.id !== userId) return false
+  if (scope === "browser") return grant.expires > Date.now() && !!revision && revision === grant.revision
+  if (revision === undefined) return scope === "task" || (scope !== "binding" && grant.expires > Date.now())
+  const expected = scope === "sender" || scope === "binding" ? grant.senderRevision ?? grant.revision : grant.revision
+  return !!revision && revision === expected
+}
+
+export async function endBrowserSession(
+  store: Store, login: Pick<DelegatedGatewayLogin, "open" | "seal">, prefix: "grant" | "oidc-grant", cookie?: string,
+) {
+  const ref = login.open<LoginRef>("session", cookie)
+  if (!ref?.revision) return
+  const purpose = `${prefix}:${ref.userId}`
+  await store.updateGatewayGrant(ref.userId, async encrypted => {
+    const saved = login.open<GrantIdentity>(purpose, encrypted)
+    if (saved?.revision !== ref.revision || !saved.expires) return encrypted
+    return login.seal(purpose, { ...saved, expires: 0 })
+  })
+}
 
 export interface SessionLogin {
   readonly skillsHubUrl?: string
@@ -54,17 +89,18 @@ export interface SessionLogin {
   finish(cookie: string | undefined, state: unknown, code: unknown): Promise<string>
   identify(cookie?: string): Promise<AuthUser>
   logout(cookie?: string): Promise<void>
+  revokeGrant(cookie: string): Promise<void>
 }
 
 export interface DelegatedGatewayLogin extends SessionLogin {
   readonly mcpDashboardUrl?: string
   seal(purpose: string, value: object): string
   open<T>(purpose: string, sealed?: string | null): T | null
-  account(userId: string, expectedRevision?: string, scope?: "sender"): Promise<{ user: AuthUser; revision: string; senderRevision?: string; runRevision?: string }>
+  account(userId: string, expectedRevision?: string, scope?: AccountScope): Promise<{ user: AuthUser; revision: string; senderRevision?: string; runRevision?: string }>
   /** Resolve a sealed, active run's OIDC session. Null means waiting for a fresh sign-in. */
   resolveRunRevision?(userId: string, runRevision: string): Promise<string | null>
-  /** Whether a saved sign-in is still valid, without renewing it. */
-  hasActiveGrant(userId: string, expectedRevision?: string, scope?: "sender"): Promise<boolean>
+  /** Check without renewal. "binding" checks only the sender identity, never permission to work. */
+  hasActiveGrant(userId: string, expectedRevision?: string, scope?: "sender" | "binding"): Promise<boolean>
   request(userId: string, path: string, init?: RequestInit, revision?: string, onUpstreamRequest?: () => AbortSignal | void): Promise<Response>
 }
 
@@ -77,6 +113,8 @@ export class SignInRequired extends Error {
   statusCode = 401
   constructor(message = "Sign in to LiteLLM Gateway again.") { super(message) }
 }
+
+class RefreshRejected extends SignInRequired {}
 
 export function dpopProof(pem: string, method: string, url: string, token?: string): string {
   const key = createPrivateKey(pem)
@@ -200,9 +238,9 @@ export class GatewayLogin implements DelegatedGatewayLogin {
       body: new URLSearchParams({ ...params, client_id: clientId, resource: this.issuer }),
     })
     if (!response.ok) {
-      if (response.status === 400) {
+      if (response.status === 400 || response.status === 401) {
         const { error } = z.object({ error: z.string() }).parse(await response.json())
-        if (error === "invalid_grant") throw new SignInRequired()
+        if (error === "invalid_grant" || error === "invalid_token") throw new RefreshRejected()
       }
       throw new Error("LiteLLM token exchange failed")
     }
@@ -236,28 +274,29 @@ export class GatewayLogin implements DelegatedGatewayLogin {
     const revision = random()
     const userId = token.user.id
     const grant: Grant = { ...token, privateKey, clientId, revision, expires: Date.now() + SESSION_SECONDS * 1000 }
-    let previous: Grant | null = null
+    let previous: SavedGrant | null = null
     await this.store.updateGatewayGrant(userId, async (current) => {
-      previous = this.open<Grant>(`grant:${userId}`, current)
-      if (previous?.user.subject && previous.user.subject === grant.user.subject && previous.expires > Date.now()) {
+      previous = this.open<SavedGrant>(`grant:${userId}`, current)
+      if (previous?.user.subject && previous.user.subject === grant.user.subject
+          && previous.user.id === userId && previous.user.teamId === grant.user.teamId) {
         grant.senderRevision = previous.senderRevision ?? previous.revision
       }
       return this.seal(`grant:${userId}`, grant)
     })
-    if (previous) await this.revoke(previous)
+    const prev = previous as SavedGrant | null
+    if (prev && !prev.awaitingSignIn && prev.refreshToken !== grant.refreshToken) await this.revoke(prev)
     return this.seal("session", { userId, revision })
   }
 
-  private async grant(userId: string, revision?: string, scope?: "sender"): Promise<Grant> {
+  private async grant(userId: string, revision?: string, scope?: AccountScope | "browser"): Promise<Grant> {
     const purpose = `grant:${userId}`
-    const current = this.open<Grant>(purpose, await this.store.getGatewayGrant(userId))
-    if (!current?.user.subject || current.expires <= Date.now() ||
-      (revision && (scope === "sender" ? current.senderRevision ?? current.revision : current.revision) !== revision)) throw new SignInRequired()
+    const current = this.open<SavedGrant>(purpose, await this.store.getGatewayGrant(userId))
+    if (!current || !matchesGrant(current, userId, revision, scope) || current.awaitingSignIn) throw new SignInRequired()
     if (current.renewAt > Date.now()) return current
     let refreshed: Grant | null = null
     await this.store.updateGatewayGrant(userId, async (encrypted) => {
-      const saved = this.open<Grant>(purpose, encrypted)
-      if (!saved || saved.revision !== current.revision || saved.expires <= Date.now()) return encrypted
+      const saved = this.open<SavedGrant>(purpose, encrypted)
+      if (!saved || saved.revision !== current.revision || !matchesGrant(saved, userId, revision, scope) || saved.awaitingSignIn) return encrypted
       if (saved.renewAt > Date.now()) {
         refreshed = saved
         return encrypted
@@ -270,6 +309,11 @@ export class GatewayLogin implements DelegatedGatewayLogin {
         refreshed = { ...saved, ...token }
         return this.seal(purpose, refreshed)
       } catch (error) {
+        if (error instanceof RefreshRejected) {
+          // Retain only the identity needed to resume the sender on the next sign-in.
+          const { user, revision, senderRevision } = saved
+          return this.seal(purpose, { user, revision, senderRevision, expires: 0, awaitingSignIn: true })
+        }
         if (error instanceof SignInRequired) return null
         throw new Error("LiteLLM Gateway renewal is temporarily unavailable.")
       }
@@ -281,18 +325,18 @@ export class GatewayLogin implements DelegatedGatewayLogin {
   async identify(cookie?: string): Promise<AuthUser> {
     const ref = this.open<LoginRef>("session", cookie)
     if (!ref) throw new SignInRequired()
-    return (await this.grant(ref.userId, ref.revision)).user
+    return (await this.grant(ref.userId, ref.revision, "browser")).user
   }
 
-  async account(userId: string, expectedRevision?: string, scope?: "sender") {
+  async account(userId: string, expectedRevision?: string, scope?: AccountScope) {
     const { user, revision, senderRevision } = await this.grant(userId, expectedRevision, scope)
     return { user, revision, ...(scope === "sender" && { senderRevision: senderRevision ?? revision }) }
   }
 
-  async hasActiveGrant(userId: string, expectedRevision?: string, scope?: "sender"): Promise<boolean> {
-    const current = this.open<Grant>(`grant:${userId}`, await this.store.getGatewayGrant(userId))
-    return Boolean(current?.user.subject && current.expires > Date.now() &&
-      (!expectedRevision || (scope === "sender" ? current.senderRevision ?? current.revision : current.revision) === expectedRevision))
+  async hasActiveGrant(userId: string, expectedRevision?: string, scope?: "sender" | "binding"): Promise<boolean> {
+    const current = this.open<SavedGrant>(`grant:${userId}`, await this.store.getGatewayGrant(userId))
+    return Boolean(current && matchesGrant(current, userId, expectedRevision, scope) &&
+      (scope === "binding" || !current.awaitingSignIn))
   }
 
   async request(userId: string, path: string, init: RequestInit = {}, revision?: string, onUpstreamRequest?: () => AbortSignal | void) {
@@ -312,14 +356,18 @@ export class GatewayLogin implements DelegatedGatewayLogin {
     }).catch(() => {})
   }
 
-  async logout(cookie?: string) {
+  logout(cookie?: string) {
+    return endBrowserSession(this.store, this, "grant", cookie)
+  }
+
+  async revokeGrant(cookie: string) {
     const ref = this.open<LoginRef>("session", cookie)
     if (!ref) return
     let removed: Grant | null = null
     await this.store.updateGatewayGrant(ref.userId, async (encrypted) => {
-      const saved = this.open<Grant>(`grant:${ref.userId}`, encrypted)
+      const saved = this.open<SavedGrant>(`grant:${ref.userId}`, encrypted)
       if (saved?.revision !== ref.revision) return encrypted
-      removed = saved
+      if (!saved.awaitingSignIn) removed = saved
       return null
     })
     if (removed) await this.revoke(removed)
