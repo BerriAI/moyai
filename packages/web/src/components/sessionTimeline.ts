@@ -236,6 +236,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
 
   function append(event: SessionEvent) {
     const { kind, payload, runId } = event
+    if (kind === "user_message" && payload.automatic === true) return false
     if (kind === "task_result") {
       finishedTasks.add(payload.taskId)
       const pending = pendingTasks.get(payload.taskId)

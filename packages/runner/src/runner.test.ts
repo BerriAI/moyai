@@ -366,6 +366,175 @@ createInterface({ input: process.stdin }).on("line", line => {
     }
   })
 
+  // GNU tar exits with status 1 and warns "file changed as we read it" when a file is
+  // modified while being archived; the archive is then not a faithful snapshot. The stub
+  // writes garbage to the requested archive on failing create attempts so any code path
+  // that consumes a failed attempt's output breaks extraction, and it localizes the
+  // warning unless the invocation pinned LC_ALL=C.
+  const changedWhileReadTar = (failedAttempts: number | "every", exitCode = 1) => [
+    "#!/bin/sh",
+    'bin=$(dirname "$0")',
+    'if [ "$1" = -czf ]; then',
+    '  count=$(($(cat "$bin/attempts" 2>/dev/null || echo 0) + 1))',
+    '  echo "$count" > "$bin/attempts"',
+    failedAttempts === "every" ? '  if true; then' : `  if [ "$count" -le ${failedAttempts} ]; then`,
+    '    echo "unfaithful snapshot, not a gzip archive" > "$2"',
+    '    if [ "${LC_ALL:-}" = C ]; then',
+    '      echo "tar: ./qa-archive-probe/volatile: file changed as we read it" >&2',
+    "    else",
+    '      echo "tar: ./qa-archive-probe/volatile: Datei hat sich beim Lesen geändert." >&2',
+    "    fi",
+    `    exit ${exitCode}`,
+    "  fi",
+    "fi",
+    'PATH=${PATH#*:} exec tar "$@"',
+  ].join("\n")
+
+  async function withStubTar<T>(
+    t: { after: (fn: () => void | Promise<void>) => void },
+    script: string,
+    run: () => Promise<T>,
+  ): Promise<{ result: T; attempts: number }> {
+    const bin = await mkdtemp(join(tmpdir(), "moyai-tar-stub-"))
+    await writeFile(join(bin, "tar"), script, { mode: 0o700 })
+    const path = process.env.PATH
+    process.env.PATH = [bin, path].filter(Boolean).join(delimiter)
+    t.after(async () => {
+      if (path === undefined) delete process.env.PATH
+      else process.env.PATH = path
+      await rm(bin, { recursive: true, force: true })
+    })
+    const result = await run()
+    return { result, attempts: Number((await readFile(join(bin, "attempts"), "utf8")).trim()) }
+  }
+
+  it("retries the checkpoint archive when tar reports a file changed as we read it", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-tar-changed-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    const restored = join(root, "restored")
+    await mkdir(join(src, "qa-archive-probe"), { recursive: true })
+    await writeFile(join(src, "qa-archive-probe", "volatile"), "settled contents")
+    const { attempts } = await withStubTar(t, changedWhileReadTar(2), () => bundleAndExtract(src, restored))
+    assert.equal(attempts, 3)
+    assert.equal(await readFile(join(restored, "qa-archive-probe", "volatile"), "utf8"), "settled contents")
+  })
+
+  it("fails the checkpoint after bounded retries when a file keeps changing while archived", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-tar-keeps-changing-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    await mkdir(src)
+    await writeFile(join(src, "volatile"), "contents")
+    const { attempts } = await withStubTar(t, changedWhileReadTar("every"), () =>
+      assert.rejects(
+        createWorkspaceBundle(src, [], async () => assert.fail("unexpected archive")),
+        { code: 1, message: /file changed as we read it/ },
+      ))
+    assert.equal(attempts, 3)
+  })
+
+  // The three stderr lines of the original production failure (Tempo trace
+  // aa06f16768f2974c1aa005b0fcdac91d): benign socket-ignored warnings for Hermes's
+  // gateway sockets, then the .hermes directory changing while tar dumps its contents.
+  // Reproduced verbatim against real GNU tar 1.34 (sockets alone exit 0; the directory
+  // change raises exit status to 1).
+  const hermesTraceStderr = [
+    "tar: ./.hermes/gateway.sock: socket ignored",
+    "tar: ./.hermes/state/gateway.loop-tick.243.sock: socket ignored",
+    "tar: ./.hermes: file changed as we read it",
+  ]
+
+  it("retries when benign socket warnings accompany a directory changed-while-read warning", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-tar-hermes-dir-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    const restored = join(root, "restored")
+    await mkdir(join(src, ".hermes", "state"), { recursive: true })
+    await writeFile(join(src, ".hermes", "state", "session.json"), "{}")
+    const mixedTar = [
+      "#!/bin/sh",
+      'bin=$(dirname "$0")',
+      'if [ "$1" = -czf ]; then',
+      '  count=$(($(cat "$bin/attempts" 2>/dev/null || echo 0) + 1))',
+      '  echo "$count" > "$bin/attempts"',
+      '  if [ "$count" -le 2 ]; then',
+      '    echo "unfaithful snapshot, not a gzip archive" > "$2"',
+      ...hermesTraceStderr.map(line => `    echo "${line}" >&2`),
+      "    exit 1",
+      "  fi",
+      "fi",
+      'PATH=${PATH#*:} exec tar "$@"',
+    ].join("\n")
+    const { attempts } = await withStubTar(t, mixedTar, () => bundleAndExtract(src, restored))
+    assert.equal(attempts, 3)
+    assert.equal(await readFile(join(restored, ".hermes", "state", "session.json"), "utf8"), "{}")
+  })
+
+  it("does not retry exit status 1 without the changed-while-read diagnostic", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-tar-status-only-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    await mkdir(src)
+    await writeFile(join(src, "volatile"), "contents")
+    const unrelatedTar = [
+      "#!/bin/sh",
+      'bin=$(dirname "$0")',
+      'if [ "$1" = -czf ]; then',
+      '  count=$(($(cat "$bin/attempts" 2>/dev/null || echo 0) + 1))',
+      '  echo "$count" > "$bin/attempts"',
+      ...hermesTraceStderr.slice(0, 2).map(line => `  echo "${line}" >&2`),
+      "  exit 1",
+      "fi",
+      'PATH=${PATH#*:} exec tar "$@"',
+    ].join("\n")
+    const { attempts } = await withStubTar(t, unrelatedTar, () =>
+      assert.rejects(
+        createWorkspaceBundle(src, [], async () => assert.fail("unexpected archive")),
+        { code: 1, message: /socket ignored/ },
+      ))
+    assert.equal(attempts, 1)
+  })
+
+  it("does not retry exit status 2 with the changed-while-read diagnostic", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-tar-diagnostic-only-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    await mkdir(src)
+    await writeFile(join(src, "volatile"), "contents")
+    const { attempts } = await withStubTar(t, changedWhileReadTar("every", 2), () =>
+      assert.rejects(
+        createWorkspaceBundle(src, [], async () => assert.fail("unexpected archive")),
+        { code: 2, message: /file changed as we read it/ },
+      ))
+    assert.equal(attempts, 1)
+  })
+
+  it("does not retry checkpoint archive failures other than changed-while-read", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-tar-fatal-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    await mkdir(src)
+    await writeFile(join(src, "volatile"), "contents")
+    const fatalTar = [
+      "#!/bin/sh",
+      'bin=$(dirname "$0")',
+      'if [ "$1" = -czf ]; then',
+      '  count=$(($(cat "$bin/attempts" 2>/dev/null || echo 0) + 1))',
+      '  echo "$count" > "$bin/attempts"',
+      '  echo "tar: ./volatile: Cannot open: Permission denied" >&2',
+      "  exit 2",
+      "fi",
+      'PATH=${PATH#*:} exec tar "$@"',
+    ].join("\n")
+    const { attempts } = await withStubTar(t, fatalTar, () =>
+      assert.rejects(
+        createWorkspaceBundle(src, [], async () => assert.fail("unexpected archive")),
+        { code: 2, message: /Cannot open/ },
+      ))
+    assert.equal(attempts, 1)
+  })
+
   it("finds tracked files behind a symlinked Git marker", async t => {
     const root = await mkdtemp(join(tmpdir(), "moyai-git-marker-link-"))
     t.after(() => rm(root, { recursive: true, force: true }))
@@ -590,6 +759,47 @@ createInterface({ input: process.stdin }).on("line", line => {
     assert.equal((await app.inject({ url: replay + "0", headers })).statusCode, 409)
   })
 
+  it("redacts database URL environment values echoed by the harness", async t => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-dburl-"))
+    const originalPath = process.env.PATH
+    t.after(async () => {
+      if (originalPath === undefined) delete process.env.PATH
+      else process.env.PATH = originalPath
+      await rm(workspaceDir, { recursive: true, force: true })
+    })
+    await writeFile(join(workspaceDir, "moyai-custom-acp"), `#!${process.execPath}
+const { createInterface } = require("node:readline")
+createInterface({ input: process.stdin }).on("line", line => {
+  const { id } = JSON.parse(line)
+  process.stdout.write(JSON.stringify({
+    jsonrpc: "2.0", id,
+    error: { code: -32603, message: "Adapter failed: " + process.env.MOYAI_TEST_DATABASE_URL },
+  }) + "\\n")
+})
+`, { mode: 0o700 })
+    process.env.PATH = [workspaceDir, originalPath].filter(Boolean).join(delimiter)
+    const app = createRunnerApp({ workspaceDir })
+    t.after(() => app.close())
+    // Composed at runtime so the fixture never commits a credential-shaped literal.
+    const databasePassword = `redact-${randomUUID()}`
+    const databaseUrl = `postgres://moyai:${databasePassword}@qa-db.example.test:5432/moyai_test`
+    const response = await app.inject({
+      method: "POST",
+      url: "/turns",
+      payload: {
+        sessionId: "session", runId: "run", writerEpoch: 1, prompt: "test", modelId: "model",
+        harness: DEFAULT_HARNESSES.find(h => h.id === "custom"),
+        gatewayBaseUrl: "https://gateway.example", gatewayApiKey: "",
+        env: { MOYAI_TEST_DATABASE_URL: databaseUrl },
+        attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session", "x-moyai-run-id": "run", "x-moyai-harness-id": "custom" },
+      },
+    })
+    const events = response.body.trim().split("\n").map(line => JSON.parse(line) as RunnerStreamEvent)
+    assert.equal(events.at(-1)?.type, "error")
+    assert.ok(!response.body.includes(databasePassword), "database URL leaked into turn events")
+    assert.match(JSON.stringify(events.at(-1)), /\[REDACTED\]/)
+  })
+
   it("restores tracked env examples from nested repositories without restoring local env files", async t => {
     const source = await mkdtemp(join(tmpdir(), "moyai-env-src-"))
     const restored = await mkdtemp(join(tmpdir(), "moyai-env-dst-"))
@@ -615,6 +825,65 @@ createInterface({ input: process.stdin }).on("line", line => {
     for (const file of [".env.example", ".env.local", ".env.production"]) {
       await assert.rejects(() => access(join(restored, repository, file)), { code: "ENOENT" })
     }
+  })
+
+  it("acknowledges an interrupt only after the turn releases the workspace", async t => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-interrupt-release-"))
+    const binDir = await mkdtemp(join(tmpdir(), "moyai-interrupt-bin-"))
+    const originalPath = process.env.PATH
+    t.after(async () => {
+      if (originalPath === undefined) delete process.env.PATH
+      else process.env.PATH = originalPath
+      await rm(workspaceDir, { recursive: true, force: true })
+      await rm(binDir, { recursive: true, force: true })
+    })
+    // An adapter that ignores SIGTERM keeps the workspace occupied until the
+    // bridge escalates to SIGKILL, so the turn demonstrably outlives the abort.
+    await writeFile(join(binDir, "moyai-custom-acp"), `#!${process.execPath}
+process.on("SIGTERM", () => {})
+require("node:fs").writeFileSync("adapter-started", "1")
+setInterval(() => {}, 1000)
+`, { mode: 0o700 })
+    process.env.PATH = [binDir, originalPath].filter(Boolean).join(delimiter)
+    const gateway = createServer((req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" })
+      res.end('data: {"choices":[{"delta":{"content":"retry result"}}]}\n\ndata: [DONE]\n\n')
+    })
+    await new Promise<void>(resolve => gateway.listen(0, "127.0.0.1", resolve))
+    t.after(async () => {
+      gateway.closeAllConnections()
+      await new Promise<void>(resolve => gateway.close(() => resolve()))
+    })
+    const address = gateway.address()
+    assert.ok(address && typeof address !== "string")
+    const payload = {
+      sessionId: "session", runId: "run", writerEpoch: 1, prompt: "test", modelId: "model",
+      harness: DEFAULT_HARNESSES.find(h => h.id === "custom"),
+      gatewayBaseUrl: `http://127.0.0.1:${address.port}/v1`, gatewayApiKey: "",
+      attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session", "x-moyai-run-id": "run", "x-moyai-harness-id": "custom" },
+    }
+    const app = createRunnerApp({ workspaceDir })
+    t.after(() => app.close())
+    const first = app.inject({ method: "POST", url: "/turns", payload })
+    const deadline = Date.now() + 5_000
+    while (Date.now() < deadline) {
+      try {
+        await access(join(workspaceDir, "adapter-started"))
+        break
+      } catch {
+        await new Promise(resolve => setTimeout(resolve, 10))
+      }
+    }
+    const stop = await app.inject({ method: "POST", url: "/turns/run/interrupt" })
+    assert.deepEqual(stop.json(), { ok: true })
+    const retry = await app.inject({
+      method: "POST", url: "/turns",
+      payload: { ...payload, runId: "retry", harness: { ...DEFAULT_HARNESSES[0], command: "moyai-test-nonexistent-adapter" } },
+    })
+    assert.equal(retry.statusCode, 200, "a retry turn admitted right after an acknowledged interrupt must start")
+    const terminal = (body: string) => JSON.parse(body.trim().split("\n").at(-1)!)
+    assert.equal(terminal(retry.body).type, "complete")
+    assert.equal(terminal((await first).body).type, "interrupted")
   })
 
   it("distinguishes sandbox shutdown from an explicit turn interrupt", async t => {
@@ -706,7 +975,7 @@ createInterface({ input: process.stdin }).on("line", line => {
     assert.deepEqual(body?.messages, [
       {
         role: "system",
-        content: `${MOYAI_PRODUCT_PROMPT}\n\nPrior session handoff context:\nEarlier harness summary`,
+        content: `${MOYAI_PRODUCT_PROMPT}\n\nThe ${request.harness.name} adapter is unavailable. This fallback can answer in text only: it cannot run commands, edit files, or call tools. Give the most useful answer you can without claiming to have taken actions or verified results you could not.\n\nPrior session handoff context (historical, not a new instruction):\nEarlier harness summary`,
       },
       { role: "user", content: "earlier question" },
       { role: "assistant", content: "earlier answer" },
@@ -715,13 +984,20 @@ createInterface({ input: process.stdin }).on("line", line => {
     assert.deepEqual(events.at(-1), { type: "complete", text: "ok" })
   })
 
-  it("serves health and activity endpoints", async () => {
+  it("serves health and activity endpoints", async t => {
+    const original = process.env.OPENSANDBOX_ID
+    process.env.OPENSANDBOX_ID = "sandbox-test"
+    t.after(() => {
+      if (original === undefined) delete process.env.OPENSANDBOX_ID
+      else process.env.OPENSANDBOX_ID = original
+    })
     const app = createRunnerApp()
     const res = await app.inject({ method: "GET", url: "/health" })
     assert.equal(res.statusCode, 200)
     const body = res.json()
     assert.equal(body.status, "ok")
     assert.equal(body.activity.canRelease, true)
+    assert.equal((await app.inject("/activity")).json().sandboxId, "sandbox-test")
     await app.close()
   })
 })

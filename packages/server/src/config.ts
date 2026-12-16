@@ -1,5 +1,6 @@
+import pg from "pg"
 import { z } from "zod"
-import { DEFAULT_BLUEPRINTS, McpEndpointSchema, RuntimeProfileSchema } from "@moyai/shared"
+import { DEFAULT_BLUEPRINTS, McpEndpointSchema, PrepareCommands, RuntimeProfileSchema } from "@moyai/shared"
 import { gatewayRoot, signInEndpoint } from "./gateway/url.js"
 
 const CpuLimit = z.union([z.number(), z.string()])
@@ -15,6 +16,54 @@ const BlueprintResourcesSchema = z.record(
   z.string().refine(id => DEFAULT_BLUEPRINTS.some(b => b.id === id), "Unknown blueprint ID"),
   z.object({ cpu: CpuLimit.optional(), memory: MemoryLimit.optional() }).strict(),
 )
+const BlueprintPrepareCommandsSchema = z.record(
+  z.string().refine(id => DEFAULT_BLUEPRINTS.some(b => b.id === id), "Unknown blueprint ID"),
+  PrepareCommands,
+)
+
+// QA test services forwarded to sandbox turns of explicitly configured QA bots
+// on explicitly opted-in blueprints. They are kept out of the blueprint catalog
+// and the sandbox creation spec.
+const SandboxTestServicesSchema = z.object({
+  blueprints: z.array(
+    z.string().refine(id => DEFAULT_BLUEPRINTS.some(b => b.id === id), "Unknown blueprint ID"),
+  ).min(1),
+  bots: z.array(z.string().trim().min(1)).min(1),
+  databaseUrl: z.string().trim().min(1).optional(),
+  temporalAddress: z.string().trim().min(1).optional(),
+})
+
+function parseIdList(raw: string | undefined) {
+  return raw?.split(",").map(id => id.trim()).filter(Boolean) ?? []
+}
+
+function postgresTarget(connectionString: string): string | undefined {
+  try {
+    const { host, port, database } = new pg.Client({ connectionString })
+    return JSON.stringify([host.startsWith("/") ? host : host.toLowerCase(), port, database])
+  } catch {
+    return undefined
+  }
+}
+
+function sandboxTestServices(env: NodeJS.ProcessEnv) {
+  const databaseUrl = env.MOYAI_SANDBOX_TEST_DATABASE_URL?.trim() || undefined
+  const temporalAddress = env.MOYAI_SANDBOX_TEST_TEMPORAL_ADDRESS?.trim() || undefined
+  if (!databaseUrl && !temporalAddress) return undefined
+  const blueprints = parseIdList(env.MOYAI_SANDBOX_TEST_SERVICES_BLUEPRINTS)
+  const bots = parseIdList(env.MOYAI_SANDBOX_TEST_SERVICES_BOTS)
+  if (!blueprints.length || !bots.length) {
+    throw new Error("Sandbox test services require MOYAI_SANDBOX_TEST_SERVICES_BLUEPRINTS and MOYAI_SANDBOX_TEST_SERVICES_BOTS to opt in blueprint and QA bot IDs.")
+  }
+  const controlPlaneUrl = env.DATABASE_URL?.trim()
+  if (databaseUrl && controlPlaneUrl) {
+    const testTarget = postgresTarget(databaseUrl)
+    if (databaseUrl === controlPlaneUrl || (testTarget !== undefined && testTarget === postgresTarget(controlPlaneUrl))) {
+      throw new Error("MOYAI_SANDBOX_TEST_DATABASE_URL must point at a dedicated test database, never the control-plane DATABASE_URL.")
+    }
+  }
+  return { blueprints, bots, databaseUrl, temporalAddress }
+}
 
 const HindsightEndpoint = McpEndpointSchema.extend({
   url: z.string().transform(value => signInEndpoint(value, "MOYAI_HINDSIGHT_MCP"))
@@ -46,6 +95,7 @@ const ConfigSchema = z.object({
   temporalAddress: z.string().trim().min(1).default("127.0.0.1:7233"),
   temporalNamespace: z.string().trim().min(1).default("default"),
   temporalTaskQueue: z.string().trim().min(1).default("moyai-sessions"),
+  temporalWorkflowBundle: z.string().trim().min(1).optional(),
   runtimeProfile: RuntimeProfileSchema.default("portable"),
 
   // OpenSandbox control plane
@@ -60,7 +110,9 @@ const ConfigSchema = z.object({
   openSandboxReadyReserve: z.coerce.number().int().min(17).max(100).optional(),
   sandboxImage: z.string().optional(),
   blueprintResources: BlueprintResourcesSchema.optional(),
+  sandboxTestServices: SandboxTestServicesSchema.optional(),
   hindsightMcp: z.record(z.record(HindsightEndpoint)).optional(),
+  blueprintPrepareCommands: BlueprintPrepareCommandsSchema.optional(),
   // Optional comma-separated runner endpoints for warm K8s Pod pool without CRDs
   sandboxEndpoints: z.string().optional(),
   sandboxRunnerPort: z.coerce.number().int().default(8788),
@@ -83,6 +135,7 @@ const ConfigSchema = z.object({
   githubAppPrivateKey: z.string().optional(),
   githubUserAppClientId: z.string().optional(),
   githubUserAppClientSecret: z.string().optional(),
+  githubWebhookSecret: z.string().min(1).optional(),
 
   // Inbound automation verification (required outside isolated dev deployments).
   slackSigningSecret: z.string().min(1).optional(),
@@ -186,6 +239,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     temporalAddress: env.MOYAI_TEMPORAL_ADDRESS,
     temporalNamespace: env.MOYAI_TEMPORAL_NAMESPACE,
     temporalTaskQueue: env.MOYAI_TEMPORAL_TASK_QUEUE,
+    temporalWorkflowBundle: env.MOYAI_TEMPORAL_WORKFLOW_BUNDLE,
     runtimeProfile: env.MOYAI_RUNTIME_PROFILE,
     openSandboxDomain: env.OPENSANDBOX_DOMAIN,
     openSandboxApiKey: env.OPENSANDBOX_API_KEY,
@@ -199,7 +253,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     openSandboxReadyReserve: env.MOYAI_OPENSANDBOX_READY_RESERVE?.trim() || undefined,
     sandboxImage: env.MOYAI_SANDBOX_IMAGE,
     blueprintResources: parseJsonSetting(env.MOYAI_BLUEPRINT_RESOURCES, "MOYAI_BLUEPRINT_RESOURCES"),
+    sandboxTestServices: sandboxTestServices(env),
     hindsightMcp: parseJsonSetting(env.MOYAI_HINDSIGHT_MCP, "MOYAI_HINDSIGHT_MCP"),
+    blueprintPrepareCommands: parseJsonSetting(env.MOYAI_BLUEPRINT_PREPARE_COMMANDS, "MOYAI_BLUEPRINT_PREPARE_COMMANDS"),
     sandboxEndpoints: env.MOYAI_SANDBOX_ENDPOINTS,
     sandboxRunnerPort: env.MOYAI_SANDBOX_RUNNER_PORT,
     sandboxIdleTimeoutSeconds: env.MOYAI_SANDBOX_IDLE_TIMEOUT_SECONDS,
@@ -216,6 +272,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     githubAppPrivateKey: env.GITHUB_APP_PRIVATE_KEY,
     githubUserAppClientId: env.GITHUB_USER_APP_CLIENT_ID,
     githubUserAppClientSecret: env.GITHUB_USER_APP_CLIENT_SECRET,
+    githubWebhookSecret: env.GITHUB_WEBHOOK_SECRET || undefined,
     slackSigningSecret: env.SLACK_SIGNING_SECRET || undefined,
     slackApp: env.SLACK_CLIENT_ID && env.SLACK_CLIENT_SECRET && env.SLACK_SIGNING_SECRET
       ? { clientId: env.SLACK_CLIENT_ID, clientSecret: env.SLACK_CLIENT_SECRET, signingSecret: env.SLACK_SIGNING_SECRET }

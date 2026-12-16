@@ -42,7 +42,7 @@ import { registerSlackFiles } from "./slack/files.js"
 import { registerSlackTools } from "./slack/tools.js"
 import { SlackWorkspace } from "./slack/workspace.js"
 import { GitHubAccess } from "./github.js"
-import { registerGitHubRoutes } from "./routes/github.js"
+import { registerGitHubHook, registerGitHubRoutes } from "./routes/github.js"
 import { registerStaticWeb } from "./static-web.js"
 import {
   applicationOrigin, createAuthenticator, registerProxyApiAuthentication, registerProxyOriginProtection, usesDirectory, validateDeploymentAuth,
@@ -129,6 +129,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
       store, config, orchestrator, slackLogin?.senderLogin,
       undefined, undefined, undefined, undefined, undefined, undefined,
       accounts && (id => accounts.isActive(id)),
+      (userId, revision) => gateway.listModels(userId, revision, "sender"),
     )
     : undefined
   if (slack) tools = new SlackTools(store, config.sessionSecret, slack)
@@ -139,8 +140,8 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     : undefined
   let abandonedTimer: ReturnType<typeof setInterval> | undefined
   if (!config.temporalEnabled && store instanceof PostgresStore) {
-    await store.recoverAbandonedRuns()
-    abandonedTimer = setInterval(() => void store.recoverAbandonedRuns().catch(() => {}), 60_000)
+    await orchestrator.recoverAbandonedRuns()
+    abandonedTimer = setInterval(() => void orchestrator.recoverAbandonedRuns().catch(() => {}), 60_000)
     abandonedTimer.unref()
   }
   sandboxes.warmup?.(orchestrator.getBlueprint())
@@ -205,7 +206,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerAuthRoutes(app, config, { login: sessionLogin, accounts, sso, skillsEnabled: Boolean(gatewayLogin), gatewaySettings })
   if (accounts) registerSettingsRoutes(app, config, accounts, store, sso, gatewaySettings, gatewayLogin)
   if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
-  registerSessionRoutes(app, config, store, orchestrator, gateway.skills)
+  registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate)
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
   registerBotRoutes(app, config, store, orchestrator)
@@ -222,6 +223,11 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     app.addHook("onClose", async () => slack.close())
   }
   registerGitHubRoutes(app, config, github)
+  registerGitHubHook(app, config, store, orchestrator.pullRequestReviews)
+  // PR wakes queued behind busy sessions survive restarts; re-arm their delivery watchers.
+  app.addHook("onReady", async () => {
+    void orchestrator.pullRequestReviews.resumePendingWakes().catch(() => {})
+  })
 
   // Internal checkpoint blob relay for remote sandbox Pods. Direct S3 needs no relay.
   const secret = checkpointSecret(config)

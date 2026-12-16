@@ -10,11 +10,25 @@ import { openAttachment, saveAttachment, type ReadCapture, type ReadInput } from
 
 const result = (text: string, isError = false) => ({ content: [{ type: "text" as const, text }], isError })
 
-async function failure(response: Response) {
+const unconfirmed = () => result("File delivery is unconfirmed. Check the Slack conversation. Do not resend automatically.", true)
+
+async function failure(response: Response, upload = false) {
   await response.body?.cancel()
+  if (upload) {
+    const reason = response.headers.get("x-moyai-slack-upload-error")
+    if (response.status === 504 && reason === "transfer_timeout") {
+      return result("Slack’s file upload server timed out. No file was shared.", true)
+    }
+    if (response.status === 502 && reason === "transfer_failed") {
+      return result("Could not transfer the file to Slack. No file was shared.", true)
+    }
+    if (response.status === 502 && reason === "permission_check_failed") {
+      return result("Could not recheck Slack channel permissions. No file was shared.", true)
+    }
+  }
   switch (response.status) {
     case 403: return result("Check Slack access, the file’s conversation and your channel membership.", true)
-    case 409: return result("File delivery is unconfirmed. Check Slack before sending again.", true)
+    case 409: return unconfirmed()
     case 424: return result("Ask a workspace admin to add files:read and files:write and reinstall the Slack app.", true)
     case 429: return result("Slack is rate limiting file requests. Try again later.", true)
     default: return result("Slack could not complete the file transfer.", true)
@@ -80,11 +94,11 @@ function fileMcp(
         body,
       } as const
       const response = await fetch(endpoint + "/upload", init)
-      if (!response.ok) return failure(response)
+      if (!response.ok) return failure(response, true)
       const { channel, fileId } = await response.json() as { channel: string; fileId: string }
       return result(JSON.stringify({ channel, fileId }))
     } catch {
-      return result("File delivery is unconfirmed. Check Slack before sending again.", true)
+      return unconfirmed()
     } finally {
       await body.return(undefined).catch(() => {})
       await file.handle.close()
@@ -113,7 +127,11 @@ export function registerSlackFiles(app: FastifyInstance, workspace: string, capt
       const done = new AbortController()
       const signal = AbortSignal.any([abort, done.signal])
       const token = randomBytes(32).toString("hex")
-      current = { done, signal, token, server: () => fileMcp(slack.url, slack.token, workspace, signal, capture) }
+      const registration = { done, signal, token, server: () => fileMcp(slack.url, slack.token, workspace, signal, capture) }
+      current = registration
+      signal.addEventListener("abort", () => {
+        if (current === registration) current = undefined
+      }, { once: true })
       return { url: `http://localhost:${address.port}/slack-files/mcp`, token }
     },
     end() {
