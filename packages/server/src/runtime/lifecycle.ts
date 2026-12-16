@@ -972,6 +972,11 @@ export class SessionOrchestrator {
       const state = await tx.claimTurn(run.id, workerId, this.gateway.login ? Date.now() + RUN_CREDENTIAL_TTL_MS : undefined)
       if (!state) return
       if (!state.submitted) {
+        if (await tx.hasDeliveredInterrupt(run.id)) {
+          signal.throwIfAborted()
+          await this.finishRun(tx, run, "interrupted", "Run interrupted by user")
+          return
+        }
         await tx.updateRun(run.id, { status: "running" })
         await tx.updateSession(session.id, { status: session.sandboxId ? "running" : "allocating" })
       }
@@ -1666,10 +1671,8 @@ export class SessionOrchestrator {
           turnBody = request.body
           admissionScope = request.admissionScope
           if (recovery) {
-            // A Stop already delivered for this turn (for example replayed together with
-            // the turn after its workflow closed) must win before the prompt reaches the
-            // runner. Its deliverControl retries cannot land while the turn is unbound,
-            // so decide here, in the same transaction that would mark the turn submitted.
+            // A Stop can also be delivered after the claim while the request is being built.
+            // Check again in the same transaction that would mark the turn submitted.
             let stopped = false
             await withPreSubmitSpan("submit_write", () => this.writeRun(run, recovery, async store => {
               if (!(store instanceof PostgresStore)) return
