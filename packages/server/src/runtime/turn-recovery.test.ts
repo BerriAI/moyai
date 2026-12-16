@@ -46,6 +46,7 @@ async function fixture(t: TestContext, runner: (req: { method?: string; url?: st
   await once(server, "listening")
   t.after(() => { server.closeAllConnections(); server.close() })
   const endpoint = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+  const runnerAccess = t.mock.fn(async () => ({ gatewayBaseUrl: `${endpoint}/v1`, gatewayApiKey: "test-key", teamId: null }))
 
   const sessions = new SessionOrchestrator(
     loadConfig({ DATABASE_URL: isolatedUrl.toString(), MOYAI_TEMPORAL_ENABLED: "true" }),
@@ -63,7 +64,8 @@ async function fixture(t: TestContext, runner: (req: { method?: string; url?: st
     { getUploadUrl: async () => assert.fail("Unexpected upload"), getDownloadUrl: async () => assert.fail("Unexpected download") } as never,
     {
       login: undefined,
-      runnerAccess: async () => ({ gatewayBaseUrl: `${endpoint}/v1`, gatewayApiKey: "test-key", teamId: null }),
+      runnerAccess,
+      directModelMetadata: async () => undefined,
       buildAttributionHeaders: () => ({}),
     } as never,
     {
@@ -92,11 +94,11 @@ async function fixture(t: TestContext, runner: (req: { method?: string; url?: st
   await store.appendEvent(session.id, run.id, "user_message", { text: run.prompt, userId: session.userId })
   const turn: SessionCommand = { id: run.id, sessionId: session.id, runId: run.id, kind: "turn" }
   await store.enqueue(turn, session.userId, null)
-  return { store, sessions, session, run, turn, requests }
+  return { store, sessions, session, run, turn, requests, runnerAccess }
 }
 
 it("finishes a recovered turn as interrupted when its Stop was already delivered", { skip: !databaseUrl }, async t => {
-  const { store, sessions, session, run, turn, requests } = await fixture(t, (req, respond) => {
+  const { store, sessions, session, run, turn, requests, runnerAccess } = await fixture(t, (req, respond) => {
     assert.fail(`The runner must not receive ${req.method} ${req.url} for a stopped turn`)
   })
   const stop: SessionCommand = { id: `interrupt-${run.id}`, sessionId: session.id, runId: run.id, kind: "interrupt" }
@@ -111,6 +113,7 @@ it("finishes a recovered turn as interrupted when its Stop was already delivered
   assert.equal(finished?.status, "interrupted")
   assert.ok(finished?.finishedAt)
   assert.deepEqual(requests, [], "the prompt was never submitted to the runner")
+  assert.equal(runnerAccess.mock.callCount(), 0, "a stopped turn must not request gateway credentials")
   const events = await store.listEvents(session.id)
   assert.equal(events.filter(event => event.runId === run.id && event.payload.status === "interrupted").length, 1)
 })
