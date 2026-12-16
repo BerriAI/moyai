@@ -524,19 +524,19 @@ export class PostgresStore implements Store {
           SELECT ${evtId}, ${sessId}, ${runId}, latest_event_seq, 'error', ${payload}::jsonb FROM next
         `)
       }
-      const sessionIds = [...new Set(abandoned.rows.map(row => String(row.session_id)))]
       const recoveryStore = onRecovered ? new PostgresStore(this.pool, tx) : undefined
+      const sessionIds = [...new Set(abandoned.rows.map(row => String(row.session_id)))]
       for (const id of sessionIds) {
         await tx.execute(sql`
           UPDATE sessions
           SET status = 'failed', updated_at = now()
           WHERE id = ${id} AND status IN ('queued', 'starting', 'running', 'waiting_approval')
         `)
+        await tx.execute(sql`SELECT pg_notify(${SESSION_EVENTS_CHANNEL}, ${id})`)
         if (onRecovered && recoveryStore) {
           const session = await recoveryStore.getSession(id)
           if (session) await onRecovered(recoveryStore, session)
         }
-        await tx.execute(sql`SELECT pg_notify(${SESSION_EVENTS_CHANNEL}, ${id})`)
       }
     })
   }
