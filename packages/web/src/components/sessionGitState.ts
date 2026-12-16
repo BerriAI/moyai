@@ -42,3 +42,13 @@ export function pullRequestAction(repo: SessionGitRepository, opened?: OpenedPul
 export function pullRequestBase(updating: boolean, existingBase: string | undefined, draftBase: string) {
   return updating ? existingBase : draftBase.trim() || undefined
 }
+
+/** Mirrors the server guard in GitHubAccess.openSessionPullRequest, which rejects a head on the default branch or equal to its base. */
+export function pullRequestBranchGuard(
+  repo: Pick<SessionGitRepository, "branch" | "defaultBranch">, base?: string,
+): string | undefined {
+  if (!repo.branch) return
+  if (repo.branch === (base?.trim() || repo.defaultBranch) || repo.branch === repo.defaultBranch) {
+    return "Create a feature branch and commit your changes before opening a pull request."
+  }
+}
