@@ -2,9 +2,10 @@ import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:cr
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { SignInRequired, type DelegatedGatewayLogin } from "../gateway/login.js"
-import { signInEndpoint } from "../gateway/url.js"
+import { gatewayRoot, signInEndpoint } from "../gateway/url.js"
 import type { AuthUser } from "./auth.js"
-import { directoryId } from "./accounts.js"
+import { AccountError, directoryId } from "./accounts.js"
+import type { GatewaySettings } from "../gateway/settings.js"
 
 export interface LoginProvider {
   startPath: string
@@ -27,14 +28,19 @@ export class AccountLogin implements DelegatedGatewayLogin {
   private readonly key: Buffer
   private readonly gatewayRoot?: string
 
-  constructor(private readonly config: AppConfig, private readonly store: Store, private readonly provider: LoginProvider) {
+  constructor(
+    private readonly config: AppConfig,
+    private readonly store: Store,
+    private readonly provider: LoginProvider,
+    private readonly gateway?: GatewaySettings,
+  ) {
     this.publicUrl = signInEndpoint(config.publicUrl, "MOYAI_PUBLIC_URL")
     this.sessionCookie = this.publicUrl.startsWith("https:") ? "__Host-moyai_session" : "moyai_session"
     this.startPath = provider.startPath
     this.callbackPath = provider.callbackPath
     this.key = Buffer.from(hkdfSync("sha256", config.sessionSecret, "moyai-accounts-v1", "run-capability", 32))
     if (config.litellmApiUrl) {
-      this.gatewayRoot = signInEndpoint(config.litellmApiUrl, "LITELLM_API_URL").replace(/\/v1$/, "")
+      this.gatewayRoot = gatewayRoot(config.litellmApiUrl, "LITELLM_API_URL")
       this.skillsHubUrl = `${this.gatewayRoot}/ui/skills`
       this.mcpDashboardUrl = `${this.gatewayRoot}/ui/mcp-servers`
     }
@@ -95,7 +101,23 @@ export class AccountLogin implements DelegatedGatewayLogin {
   }
 
   async request(userId: string, path: string, init: RequestInit = {}, revision?: string): Promise<Response> {
-    if (!(await this.passwordAccount(userId, revision))) {
+    const password = await this.passwordAccount(userId, revision)
+    if (this.gateway) {
+      const connection = await this.gateway.current()
+      if (!connection) throw Object.assign(new Error("An administrator has not configured the AI gateway."), { statusCode: 503 })
+      if (connection.method === "service-account") {
+        if (!password) {
+          const login = await this.login()
+          await this.assertActive((await login.account(userId, revision)).user)
+        }
+        return this.gateway.request(connection, path, init)
+      }
+      if (password && connection.original && connection.token) return this.gateway.request(connection, path, init)
+      if (password) {
+        throw Object.assign(new Error("Sign in with single sign-on to use your team's models."), { statusCode: 403 })
+      }
+    }
+    if (!password) {
       const login = await this.login()
       await this.assertActive((await login.account(userId, revision)).user)
       return login.request(userId, path, init, revision)
@@ -108,6 +130,16 @@ export class AccountLogin implements DelegatedGatewayLogin {
     return fetch(this.gatewayRoot + path, { ...init, headers, redirect: "error" })
   }
 
+  /** Sends a request with the signed-in user's own identity provider credential. Never uses a stored gateway credential. */
+  async exchange(userId: string, path: string, init: RequestInit = {}): Promise<Response> {
+    if (await this.passwordAccount(userId)) {
+      throw new AccountError("Sign in with single sign-on to test token exchange.", 403)
+    }
+    const login = await this.login()
+    await this.assertActive((await login.account(userId)).user)
+    return login.request(userId, path, init)
+  }
+
   private async assertActive(identity: AuthUser) {
     if ((await this.store.getUser(directoryId(identity)))?.disabled) throw new SignInRequired("Your Moyai account is disabled.")
   }
@@ -115,7 +147,8 @@ export class AccountLogin implements DelegatedGatewayLogin {
   private async passwordAccount(userId: string, expectedRevision?: string) {
     const user = await this.store.getUser(userId)
     if (!user?.passwordHash) return null
-    const revision = `password:${user.sessionEpoch}:${user.teamId ?? ""}`
+    const connection = await this.gateway?.current()
+    const revision = `password:${user.sessionEpoch}:${user.teamId ?? ""}${connection?.revision ? `:${connection.revision}` : ""}`
     if (user.disabled || (expectedRevision && expectedRevision !== revision)) throw new SignInRequired("Sign in to Moyai again.")
     return { user: { id: user.id, email: user.email, name: user.name, role: user.role, teamId: user.teamId }, revision }
   }

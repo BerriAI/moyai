@@ -17,3 +17,8 @@ export function signInEndpoint(value: string, setting: string): string {
   }
   return stripTrailingSlashes(url.href)
 }
+
+/** A validated gateway root without a trailing slash or `/v1` suffix. */
+export function gatewayRoot(value: string, setting: string): string {
+  return signInEndpoint(value.trim(), setting).replace(/\/v1$/, "")
+}
