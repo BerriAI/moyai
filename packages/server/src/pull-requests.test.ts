@@ -4,7 +4,7 @@ import { it } from "node:test"
 import { OpenSessionPullRequest } from "@moyai/shared"
 import { loadConfig } from "./config.js"
 import { MemoryStore } from "./db/store.js"
-import { GitHubAccess } from "./github.js"
+import { GitHubAccess, MOYAI_PR_ATTRIBUTION, withMoyaiPrAttribution } from "./github.js"
 
 const origin = "https://moyai.example.com"
 const user = { id: "member", email: "member@example.com", name: "Member", role: "member" as const, teamId: null }
@@ -131,6 +131,22 @@ it("looks up the existing PR against the explicit base on a retry", async () => 
   assert.deepEqual(result, { url: "https://github.com/Example/project/pull/19" })
 })
 
+it("credits Moyai on published pull requests whichever harness wrote the description", () => {
+  assert.equal(withMoyaiPrAttribution("Fix the bug."), `Fix the bug.\n\n${MOYAI_PR_ATTRIBUTION}`)
+  assert.equal(withMoyaiPrAttribution(""), MOYAI_PR_ATTRIBUTION)
+  assert.equal(
+    withMoyaiPrAttribution("Fix the bug.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)"),
+    `Fix the bug.\n\n${MOYAI_PR_ATTRIBUTION}`,
+  )
+  assert.equal(withMoyaiPrAttribution("Fix the bug.\n\nGenerated with Codex"), `Fix the bug.\n\n${MOYAI_PR_ATTRIBUTION}`)
+  // An existing Moyai footer is kept as-is, and prose mentioning a harness is not a footer.
+  assert.equal(withMoyaiPrAttribution(`Fix the bug.\n\n${MOYAI_PR_ATTRIBUTION}`), `Fix the bug.\n\n${MOYAI_PR_ATTRIBUTION}`)
+  assert.equal(
+    withMoyaiPrAttribution("The docs say this file was generated with Claude Code at build time."),
+    `The docs say this file was generated with Claude Code at build time.\n\n${MOYAI_PR_ATTRIBUTION}`,
+  )
+})
+
 it("accepts the active environment App installation even with an older stored App", async () => {
   const { github, scoped } = await setup(200, "", { storedApp: true, appFallback: true })
   assert.equal((await github.connections.settings())?.app.id, 23)
@@ -202,7 +218,7 @@ async function setup(status = 200, validation = "", {
         assert.equal(new Headers(init?.headers).get("authorization"), `Bearer ${actorToken}`)
         assert.equal(init?.method, "POST")
         assert.deepEqual(JSON.parse(String(init?.body)), {
-          title: input.title, body: input.body, head: input.branch, base, draft,
+          title: input.title, body: `${input.body}\n\n${MOYAI_PR_ATTRIBUTION}`, head: input.branch, base, draft,
         })
         return status === 422 ? Response.json({ errors: [{ message: validation }] }, { status }) : Response.json({ number: 19 }, { status: 201 })
       default: throw new Error("Unexpected GitHub path")
