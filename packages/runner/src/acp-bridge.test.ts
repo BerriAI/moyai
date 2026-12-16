@@ -629,6 +629,77 @@ describe("ACP process reuse", () => {
     await waitForExit(prepared.pid)
   })
 
+  it("adopts a prepared adapter when a computer turn wants the automatic 900 s MCP timeout", async t => {
+    // Before fix: prewarm(computer=false) → prepared env has no MCP_TOOL_TIMEOUT.
+    // A computer turn would add MCP_TOOL_TIMEOUT="900000" → prewarmEnvironmentMismatch
+    // returned "mcp_timeout_mismatch" → cold start (miss). After fix: prewarmed.
+    const bridge = new AcpBridge({ maxProcesses: 2 })
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => { await bridge.close(); await provider.shutdown(); trace.disable() })
+    const oldLog = process.env.ACP_TEST_LOG
+    const oldTimeout = process.env.MCP_TOOL_TIMEOUT
+    process.env.ACP_TEST_LOG = log
+    delete process.env.MCP_TOOL_TIMEOUT
+    t.after(() => {
+      if (oldLog === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = oldLog
+      if (oldTimeout !== undefined) process.env.MCP_TOOL_TIMEOUT = oldTimeout
+    })
+    // Prewarm without computer grant — prepared adapter has no MCP_TOOL_TIMEOUT.
+    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(1000)), true)
+    const idle = await messages()
+    const prepared = idle.filter(line => line.command === claude.command).at(-1)!
+    assert.equal(prepared.mcpToolTimeout, undefined)
+    // Turn with computer — expected env gets MCP_TOOL_TIMEOUT="900000" automatically.
+    const req = { ...request(), modelId: "claude-model", gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
+    const events: RunnerStreamEvent[] = []
+    // additionalServers.images sets Boolean(req.computer || req.additionalServers?.images)=true,
+    // which causes relaySpawnEnvironment to inject MCP_TOOL_TIMEOUT="900000".
+    await bridge.runTurn(
+      { ...req, additionalServers: { images: { url: "http://images.test", token: "img-token" } } },
+      root, new AbortController().signal, event => events.push(event))
+    assert.deepEqual(events.at(-1), { type: "complete", text: req.prompt, usage: undefined })
+    const acp = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.acp")!
+    assert.equal(acp.attributes["moyai.acp.cache.outcome"], "prewarmed",
+      "prepared adapter must be adoptable by computer turns that only add the default 900 s timeout")
+    assert.equal(acp.attributes["moyai.acp.prewarm.rejection"], undefined)
+  })
+
+  it("starts cold when a turn carries an explicit non-default MCP timeout", async t => {
+    // Explicit-override control: when req.env sets a non-default MCP_TOOL_TIMEOUT, the
+    // prepared adapter (which has no timeout) must still be rejected with mcp_timeout_mismatch.
+    const bridge = new AcpBridge({ maxProcesses: 2 })
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => { await bridge.close(); await provider.shutdown(); trace.disable() })
+    const oldLog = process.env.ACP_TEST_LOG
+    const oldTimeout = process.env.MCP_TOOL_TIMEOUT
+    process.env.ACP_TEST_LOG = log
+    delete process.env.MCP_TOOL_TIMEOUT
+    t.after(() => {
+      if (oldLog === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = oldLog
+      if (oldTimeout !== undefined) process.env.MCP_TOOL_TIMEOUT = oldTimeout
+    })
+    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(1000)), true)
+    const idle = await messages()
+    const prepared = idle.filter(line => line.command === claude.command).at(-1)!
+    assert.equal(prepared.mcpToolTimeout, undefined)
+    // Turn with explicit non-default timeout via env override — must not be adopted.
+    const req = { ...request(), modelId: "claude-model", gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1",
+      env: { ACP_TEST_LOG: log, MCP_TOOL_TIMEOUT: "180000" } }
+    const events: RunnerStreamEvent[] = []
+    await bridge.runTurn(
+      { ...req, additionalServers: { images: { url: "http://images.test", token: "img-token" } } },
+      root, new AbortController().signal, event => events.push(event))
+    const acp = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.acp")
+    assert.equal(acp?.attributes["moyai.acp.prewarm.rejection"], "mcp_timeout_mismatch")
+    await waitForExit(prepared.pid)
+  })
+
   it("waits for a prepared child to exit before spawning at process capacity", async t => {
     const bridge = new AcpBridge({ maxProcesses: 1 })
     t.after(() => bridge.close())

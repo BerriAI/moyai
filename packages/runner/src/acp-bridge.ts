@@ -513,12 +513,22 @@ type CacheOutcome = "miss" | "hit" | "prewarmed" | "config_changed" | "credentia
 type PrewarmRejection = "absent" | "not_ready" | "dead" | "relay_ineligible" | "resume_ineligible"
   | "workspace_mismatch" | "harness_mismatch" | "mcp_timeout_mismatch" | "spawn_env_mismatch"
 
+// The default MCP_TOOL_TIMEOUT injected for computer/image turns. Prewarm always runs without
+// computer=true (idle sandbox has no grants yet), so a prepared adapter never carries this
+// value. Allowing adoption when the turn would only add this default avoids a cold start for
+// the common computer-use case; an explicit non-default value still triggers mcp_timeout_mismatch.
+const CLAUDE_COMPUTER_DEFAULT_TOOL_TIMEOUT = "900000"
+
 function prewarmEnvironmentMismatch(prepared: NodeJS.ProcessEnv, expected: NodeJS.ProcessEnv): PrewarmRejection | undefined {
   if (isDeepStrictEqual(prepared, expected)) return
   const { MCP_TOOL_TIMEOUT: preparedTimeout, ...preparedEnv } = prepared
   const { MCP_TOOL_TIMEOUT: expectedTimeout, ...expectedEnv } = expected
-  return preparedTimeout !== expectedTimeout && isDeepStrictEqual(preparedEnv, expectedEnv)
-    ? "mcp_timeout_mismatch" : "spawn_env_mismatch"
+  if (!isDeepStrictEqual(preparedEnv, expectedEnv)) return "spawn_env_mismatch"
+  if (preparedTimeout === expectedTimeout) return
+  // Prepared adapters have no MCP_TOOL_TIMEOUT (idle sandbox has no grants). Allow adoption
+  // when the turn only wants the automatic computer-use default; the relay enforces the limit.
+  if (preparedTimeout === undefined && expectedTimeout === CLAUDE_COMPUTER_DEFAULT_TOOL_TIMEOUT) return
+  return "mcp_timeout_mismatch"
 }
 
 const PREWARM_MODELS = new Map([
