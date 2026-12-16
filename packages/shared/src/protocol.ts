@@ -44,6 +44,8 @@ export const RunnerTurnRequestSchema = z.object({
   gatewayImageToken: z.string().min(1).optional(),
   skills: z.object({ token: z.string().min(1), selected: SkillSelection }).optional(),
   slackToken: z.string().min(1).optional(),
+  // Also emit each completed assistant message, independently of the transcript.
+  streamMessages: z.boolean().optional(),
   // A workspace request names its reply transport. This never grants access.
   replyServer: z.string().min(1).optional(),
   delegation: McpEndpointSchema.optional(),
@@ -54,11 +56,22 @@ export const RunnerTurnRequestSchema = z.object({
   env: z.record(z.string()).default({}),
   callbackUrl: z.string().optional(),
   computerKey: z.string().optional(),
+  steeringKey: z.string().min(1).optional(),
 })
 export type RunnerTurnRequest = z.infer<typeof RunnerTurnRequestSchema>
 
 export const RUNNER_TURN_SCOPE_HEADER = "x-moyai-runner-turn-scope"
 export const RUNNER_SCOPED_TURN_CONTENT_TYPE = "application/vnd.moyai.scoped-turn+json"
+
+export const RunnerSteerRequestSchema = z.object({
+  sessionId: z.string().min(1),
+  writerEpoch: z.number().int().positive(),
+  operationKey: z.string().min(1),
+  text: z.string().min(1),
+}).strict()
+export type RunnerSteerRequest = z.infer<typeof RunnerSteerRequestSchema>
+export const SteeringOutcome = z.enum(["injected", "promptRequired", "pending", "uncertain"])
+export type SteeringOutcome = z.infer<typeof SteeringOutcome>
 
 export const RunnerCheckpointRequestSchema = z.object({
   sessionId: z.string(),

@@ -10,6 +10,7 @@ import { Initials } from "../brand"
 import { SidebarPane } from "./Sidebar"
 import { SearchSelect } from "./SearchSelect"
 import { GitHubAccess } from "./GitHubAccess"
+import { SlackAccess } from "./SlackAccount"
 import "./settings.css"
 
 const WorkspaceIntegrations = React.lazy(() => import("./WorkspaceIntegrations"))
@@ -41,7 +42,9 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     ["github", "GitHub", Github],
   ]
   const groups: Array<{ label: string; items: Array<[SettingsSection, string, LucideIcon]> }> = [
-    { label: "Account", items: admin ? [["profile", "Profile", UserRound]] : [["profile", "Profile", UserRound], ["github", "GitHub", Github]] },
+    { label: "Account", items: admin ? [["profile", "Profile", UserRound]] : [
+      ["profile", "Profile", UserRound], ["slack", "Slack", Slack], ["github", "GitHub", Github],
+    ] },
     ...(directory ? [{ label: "Team", items: [["team", "Team members", Users], ["roles", "Roles & permissions", ShieldCheck]] as Array<[SettingsSection, string, LucideIcon]> }] : []),
     ...(admin ? [{ label: "Organization", items: organization }] : []),
   ]
@@ -65,7 +68,14 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
         {active === "sso" && admin && <SsoSettings />}
         {active === "gateway" && admin && account?.mode === "accounts" &&
           <GatewaySettings onSave={onGatewayChange} signedInWithSso={account.signIn === "sso"} />}
-        {active === "slack" && admin && <React.Suspense fallback={<p role="status">Loading Slack settings…</p>}><WorkspaceIntegrations /></React.Suspense>}
+        {active === "slack" && (admin
+          ? <React.Suspense fallback={<p role="status">Loading Slack settings…</p>}>
+              <WorkspaceIntegrations allowToolChoice={account?.gatewaySignIn} />
+            </React.Suspense>
+          : <section className="settings-section">
+              <PanelHeader title="Slack" />
+              <SlackAccess allowToolChoice={account?.gatewaySignIn} />
+            </section>)}
         {active === "github" && <section className="settings-section">
           <PanelHeader title="GitHub" />
           <GitHubAccess admin={admin} result={githubReturn.result} returnError={githubReturn.error} onReturnHandled={onGitHubReturnHandled} />

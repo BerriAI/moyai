@@ -23,6 +23,17 @@ const page: SlackThreadPage = {
 
 const source = { kind: "slack", ts: "12", channel: "C1", senderId: "U2" }
 
+test("a mid-run teammate keeps their name, including when the session owner authored the original request", () => {
+  const original = event(12, "user_message", { text: "check", source })
+  const reply = { ...event(14, "user_message", { text: "more", steered: "C1:14",
+    source: { ...source, ts: "14", senderId: "U4", ownerId: "U2" } }), runId: original.runId }
+  const author = (data?: SlackThreadPage) => slackTimeline([original, reply], data)
+    .filter(e => e.runId === original.runId).map(e => (e.payload.slack as { author: string }).author)
+  assert.deepEqual(author({ ...page, messages: [{ ts: "14", senderId: "U4", author: "Taylor", text: "more" }] }), ["You", "Taylor"])
+  assert.deepEqual(author(page), ["You", "U4"])
+  assert.deepEqual(author(), ["U2", "U4"])
+})
+
 test("merge historical and live Slack messages by timestamp while keeping web turns and intentional posts", () => {
   const events = [
     event(13, "user_message", { text: "check", source }),
@@ -43,6 +54,34 @@ test("merge historical and live Slack messages by timestamp while keeping web tu
     event(20, "conversation_changed", { ts: "12", deleted: true })]
   const updated = slackTimeline([...events, ...changes], page)
   assert.deepEqual(updated.map(e => e.payload.text).filter(Boolean), ["failed", "Message deleted", "during", "answer", "answer", "web"])
+})
+
+test("Slack files follow message attribution, deletion and loss of channel access", () => {
+  const files = [{ id: "F1", name: "report.png" }]
+  const thread = { ...page, messages: [
+    { ts: "12", senderId: "U2", author: "Sam", text: "<@U1> check", files },
+    { ts: "14", senderId: "U3", author: "Jo", text: "", files },
+  ] }
+  const mine = event(13, "user_message", { text: "check", source })
+  const result = slackTimeline([mine], thread)
+  assert.equal(result.length, 2)
+  assert.deepEqual(result.map(e => (e.payload.slack as { files?: unknown }).files), [files, files])
+  const removed = [mine, ...["12", "14"].map(ts => event(16, "conversation_changed", { ts, deleted: true }))]
+  assert.equal(JSON.stringify(slackTimeline(removed, thread)).includes("report.png"), false)
+  assert.equal(JSON.stringify(slackTimeline([mine])).includes("report.png"), false)
+})
+
+test("DM attachments use the sender’s saved references only for the linked conversation", () => {
+  const files = [{ id: "F2", name: "review.pdf" }, { id: "F3", name: "notes.txt" }]
+  const dm = { ...page, channel: "D1", messages: [] }
+  const mine = event(13, "user_message", { text: "Shared a file", source: { ...source, channel: "D1" }, files })
+  const visible = (thread?: SlackThreadPage, events = [mine]) =>
+    (slackTimeline(events, thread)[0].payload.slack as { files?: unknown }).files
+  assert.deepEqual(visible(dm), files)
+  assert.equal(visible(), undefined)
+  assert.equal(visible({ ...dm, senderId: "U3" }), undefined)
+  assert.equal(visible({ ...dm, channel: "D2" }), undefined)
+  assert.equal(visible(dm, [mine, event(15, "conversation_changed", { ts: "12", deleted: true })]), undefined)
 })
 
 test("legacy attribution requires a bound run and matching Slack sender and text", () => {
@@ -123,4 +162,20 @@ test("a retry failing on page two keeps the complete thread until a successful r
   offline = false
   await refresh()
   assert.deepEqual(snapshots, [2, 6, 6, 6, 6])
+})
+
+test("a delayed Slack direction stays between its grant and revocation across local updates", () => {
+  const events = [
+    event(20, "user_message", { text: "check", source }),
+    event(21, "assistant_delta", { text: "running" }),
+    event(22, "user_message", { text: "during", source: { ...source, senderId: "U4", ts: "14" } }),
+    event(23, "assistant_message", { text: "done" }),
+  ]
+  const thread = { ...page, messages: [
+    { ts: "13", senderId: "U2", author: "Sam", text: "allow" },
+    { ts: "14", senderId: "U4", author: "Jo", text: "during" },
+    { ts: "15", senderId: "U2", author: "Sam", text: "revoke" },
+  ] }
+  assert.deepEqual(slackTimeline(events, thread).map(e => e.payload.text),
+    ["check", "allow", "running", "during", "revoke", "done"])
 })

@@ -18,11 +18,13 @@ import {
 } from "@moyai/shared"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
 import { TurnStream } from "./turn-stream.js"
+import { registerSteering, TurnSteering } from "./steering.js"
 import { computerEvents } from "./computer/events.js"
 import { slackServer } from "./slack.js"
 import { registerSkills } from "./skills.js"
 import { registerImages } from "./images.js"
 import { registerComputer } from "./computer/routes.js"
+import { registerSlackFiles } from "./slack-files.js"
 import { AcpBridge } from "./acp-bridge.js"
 import { scopedGitHubTokens } from "./github-credentials.js"
 import { GitPushError, pushWorkspaceBranch, workspaceRepositories } from "./session-git.js"
@@ -76,6 +78,7 @@ function collectTurnSecrets(req: {
   gatewayImageToken?: string
   skills?: { token: string }
   computerKey?: string
+  steeringKey?: string
   slackToken?: string
   delegation?: { token?: string }
   hindsight?: { token?: string }
@@ -87,6 +90,7 @@ function collectTurnSecrets(req: {
   if (req.gatewayImageToken) secrets.push(req.gatewayImageToken)
   if (req.skills) secrets.push(req.skills.token)
   if (req.computerKey) secrets.push(req.computerKey)
+  if (req.steeringKey) secrets.push(req.steeringKey)
   if (req.slackToken) secrets.push(req.slackToken)
   if (req.delegation?.token) secrets.push(req.delegation.token)
   if (req.hindsight?.token) secrets.push(req.hindsight.token)
@@ -122,7 +126,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const skills = registerSkills(app)
   const images = registerImages(app, workspaceDir)
   const computer = (options.computer ?? process.env.MOYAI_COMPUTER_ENABLED === "true") ? registerComputer(app) : undefined
+  const attachments = registerSlackFiles(app, workspaceDir, computer?.readCapture)
   let turn: TurnStream | undefined
+  let steering: TurnSteering | undefined
+  registerSteering(app, () => steering)
   let turnAdmissionScope = randomUUID()
   let restorePending = false
   const started = new Set<string>()
@@ -244,6 +251,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       await bridge.clear()
       await computer?.reset()
       turn = undefined
+      steering = undefined
       restorePending = false
       await rm(restoreMarker, { force: true })
       started.clear()
@@ -398,6 +406,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     started.add(parsed.runId)
     decisions.clear()
     const stream = new TurnStream(parsed.runId, parsed.sessionId, parsed.writerEpoch)
+    const input = new TurnSteering({
+      runId: parsed.runId, sessionId: parsed.sessionId, writerEpoch: parsed.writerEpoch, steeringKey: parsed.steeringKey,
+    })
+    steering = input
     turn = stream
     reply.hijack()
     stream.attach(reply.raw, 0)
@@ -466,7 +478,11 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           const additionalServers: Record<string, { url: string; token: string }> = {}
           const prepared = await skills.begin(parsed, controller.signal)
           const slack = slackServer(parsed.slackToken)
-          if (slack) additionalServers.slack = slack
+          if (slack) {
+            additionalServers.slack = slack
+            const files = attachments.begin(slack, controller.signal)
+            if (files) additionalServers.slack_files = files
+          }
           controller.signal.throwIfAborted()
           const imageServer = images.begin(parsed, controller.signal, emit)
           if (imageServer) additionalServers.images = imageServer
@@ -474,7 +490,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           const local = computer?.begin(parsed, controller.signal)
           const tokens = [local, prepared?.skillServer, ...Object.values(additionalServers)].flatMap(server => server ? [server.token] : [])
           secrets.push(...tokens)
-          const turn = { ...parsed, ...prepared, skills: undefined, computer: local, additionalServers }
+          const turn = { ...parsed, ...prepared, skills: undefined, computer: local, additionalServers, steering: input }
           await withRedactedSecrets(tokens, () =>
             bridge.runTurn(turn, workspaceDir, controller.signal, local ? computerEvents(emit) : emit, secret => secrets.push(secret))
               .catch(error => { throw redactRunnerError(error) }),
@@ -490,9 +506,11 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       })
       .finally(() => images.end())
       .finally(async () => {
+        await input.disconnect()
         await skills.end().catch(() => {
           stream.emit({ type: "status", message: "Could not remove temporary skill files." }, secrets)
         })
+        attachments.end()
         await computer?.end().catch(() => {
           stream.emit({ type: "status", message: "Could not finish the screen recording." }, secrets)
         })

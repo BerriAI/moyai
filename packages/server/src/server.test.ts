@@ -1,3 +1,5 @@
+import { SecretBox } from "./workspace/messages.js"
+import { WebClient } from "@slack/web-api"
 import { describe, it, type TestContext } from "node:test"
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
@@ -183,7 +185,10 @@ describe("@moyai/server end-to-end lifecycle", () => {
         assert.equal(state.json().runs[0].prompt, "Authored message")
       }
       assert.equal((await server.store.getRun(queued.id))?.prompt, queued.prompt)
-      const { events } = await server.store.recentTranscript(session.id, 2, ["user_message"], 1024, "history")
+      const history = () => server.store.recentTranscript(session.id, 2, ["user_message"], 1024, "history")
+      assert.deepEqual((await history()).events, [])
+      await server.store.appendEvent(session.id, queued.id, "status", { status: "interrupted", submitted: true })
+      const { events } = await history()
       assert.equal(events[0].payload.text, queued.prompt)
     })
   }
@@ -341,7 +346,8 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(kvm.memoryLimit, "16Gi")
   })
 
-  it("runs a turn on a warm sandbox, deduplicates by operationKey, checkpoints/releases, resumes, and switches harness", async () => {
+  it("runs a turn on a warm sandbox, deduplicates by operationKey, checkpoints/releases, resumes, and switches harness", async t => {
+    t.mock.method(WebClient.prototype, "apiCall", async () => assert.fail("No Slack requests expected"))
     const tmpDir = await mkdtemp(join(tmpdir(), "moyai-e2e-"))
     const wsDir = join(tmpDir, "workspace")
     const cpDir = join(tmpDir, "checkpoints")
@@ -470,17 +476,25 @@ describe("@moyai/server end-to-end lifecycle", () => {
       ).json()
       assert.deepEqual(metadata, { session: detail.session, approvals: detail.approvals, events: [], runs: [] })
 
+      const box = new SecretBox(config.sessionSecret)
+      const bindings: Record<string, object> = {
+        "slack:workspace": { installation: "demo", workspaceId: "T1", botUserId: "U9", botToken: "example-bot" },
+        "slack:sender:demo:U1": { account: { userId: session.userId, teamId: session.teamId }, linkId: "link" },
+        [`slack:conversation:demo:U1:${session.userId}:C1:1700.101`]: { id: session.id },
+      }
+      for (const [key, value] of Object.entries(bindings)) await server.store.updateGatewayGrant(key, async () => box.seal(key, value))
       const context = "Earlier thread messages"
       const added = await server.orchestrator.startTurn({
         sessionId: session.id, userId: session.userId, teamId: session.teamId,
         prompt: `Follow up\n\n${context}`,
-        message: { text: "Follow up", source: { kind: "slack", ts: "1700.101", channel: "C1", senderId: "U1" } },
+        message: { text: "Follow up", source: { kind: "slack", ts: "1700.101", channel: "C1", senderId: "U1", linkId: "link" } },
       })
       for (let i = 0; i < 40; i++) {
         if ((await server.store.getRun(added.run.id))?.finishedAt) break
         await new Promise(resolve => setTimeout(resolve, 50))
       }
       assert.equal((await server.store.getRun(added.run.id))?.status, "completed")
+      for (const key of Object.keys(bindings)) await server.store.updateGatewayGrant(key, async () => null)
       const visible = await server.app.inject({ url: `/api/sessions/${session.id}` })
       assert.match(visible.body, /Follow up/)
       assert.ok(!visible.body.includes(context))
