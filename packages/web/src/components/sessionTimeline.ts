@@ -21,6 +21,7 @@ interface Activity {
   omitted: number
   notes: string[]
   thought?: string
+  thinking?: boolean
   plan?: PlanEntry[]
   reasoningTokens?: number
   finished: boolean
@@ -178,7 +179,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
         const streaming = turn.streaming
         if (streaming) items.delete(streaming.event.id)
         turn.streaming = undefined
-        setActivity(turn, { ...entry, tools: [...entry.tools, next],
+        setActivity(turn, { ...entry, thinking: false, tools: [...entry.tools, next],
           notes: streaming ? [...entry.notes, streaming.text] : entry.notes })
         return true
       }
@@ -188,8 +189,8 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       if (typeof payload.text !== "string" || !payload.text) return false
       const entry = activity(turn, event)
       const nextThought = appendBoundedThought(entry.thought ?? "", payload.text)
-      if (nextThought === entry.thought) return false
-      setActivity(turn, { ...entry, thought: nextThought })
+      if (nextThought === entry.thought && entry.thinking) return false
+      setActivity(turn, { ...entry, thought: nextThought, thinking: !entry.finished })
       return true
     }
     if (kind === "plan") {
@@ -201,6 +202,10 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     }
     let text = String(payload.text ?? payload.message ?? "")
     if (kind === "assistant_delta") {
+      if (turn.activityId) {
+        const entry = activity(turn, event)
+        if (entry.thinking) setActivity(turn, { ...entry, thinking: false })
+      }
       const current = turn.streaming
       const message: Message = current ? { ...current, text: current.text + text } : { kind: "message", event, text }
       turn.streaming = message
@@ -227,7 +232,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
           else if (text.startsWith(progress)) notes = []
         }
       }
-      if (entry) setActivity(turn, { ...entry, notes, reasoningTokens: count, finished: true })
+      if (entry) setActivity(turn, { ...entry, notes, reasoningTokens: count, thinking: false, finished: true })
       turns.delete(runId)
     } else if (kind === "status") {
       // Runner notices such as an unavailable adapter don't end the turn.

@@ -57,6 +57,20 @@ export function redactRunnerText(
   return redacted
 }
 
+export function redactRunnerTextPrefix(value: string): string {
+  const redacted = redactRunnerText(value)
+  let partial = 0
+  for (const secret of secretStore.getStore() ?? []) {
+    for (let length = Math.min(secret.length - 1, redacted.length); length > partial; length--) {
+      if (redacted.endsWith(secret.slice(0, length))) {
+        partial = length
+        break
+      }
+    }
+  }
+  return redacted.slice(0, redacted.length - partial)
+}
+
 export function redactRunnerError(err: unknown): Error {
   const rawMessage = err instanceof Error ? err.message : String(err)
   const safe = new Error(redactRunnerText(rawMessage))

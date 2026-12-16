@@ -57,6 +57,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   const [showJump, setShowJump] = React.useState(false)
   const pending = approvals.filter(a => a.status === "pending")
   const usingTool = running && items.some(item => item.kind === "activity" && !item.finished && item.tools.some(t => t.state === "pending"))
+  const thinking = running && items.some(item => item.kind === "activity" && item.thinking)
   const last = items.at(-1)
 
   function jump() {
@@ -84,7 +85,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
       }}>
         {items.map(item => {
           if (item.kind === "activity") return <SessionActivity key={`activity-${item.id}`}
-            notes={item.notes} tools={item.tools} omitted={item.omitted} thought={item.thought} plan={item.plan}
+            notes={item.notes} tools={item.tools} omitted={item.omitted} thought={item.thought} thinking={item.thinking} plan={item.plan}
             reasoningTokens={item.reasoningTokens} running={running && !item.finished} />
           const { event: { id, kind, payload }, text } = item
           if (kind === "task_started" || kind === "task_result") {
@@ -113,7 +114,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
           if (kind === "status") return <p key={id} role="status" className="management-muted">{text || "Run interrupted"}</p>
           return <p key={id} className="management-muted">{text || "Agent switched"}</p>
         })}
-        {running && !usingTool && !pending.length && !(last?.kind === "message" && last.event.kind === "assistant_delta") &&
+        {running && !usingTool && !thinking && !pending.length && !(last?.kind === "message" && last.event.kind === "assistant_delta") &&
           <div className="working" role="status"><LoaderCircle size={15} className="spinning" />
             {queued ? "Queued…" : session.status === "allocating" ? "Starting session…" : "Working…"}</div>}
         {pending.map(a => <ApprovalRequest key={a.id} approval={a} onDecide={onDecideApproval} />)}

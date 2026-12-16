@@ -323,3 +323,22 @@ test("thought_delta accumulates bounded thought text and plan replaces latest st
   assert.ok(act2 && act2.kind === "activity")
   assert.equal(act2.plan?.[1].status, "completed")
 })
+
+test("thinking is live only until the next assistant text, tool start, or terminal event", () => {
+  const timeline = createSessionTimeline()
+  const thinking = () => timeline.snapshot().items.find(item => item.kind === "activity")?.thinking
+  timeline.append(event("thought_delta", { text: "First thought" }))
+  assert.equal(thinking(), true)
+  timeline.append(event("tool_call", { callId: "run", name: "Run tests" }))
+  assert.equal(thinking(), false)
+  timeline.append(event("tool_result", { callId: "run", isError: false }))
+  assert.equal(thinking(), false)
+  timeline.append(event("thought_delta", { text: "Second thought" }))
+  assert.equal(thinking(), true)
+  timeline.append(event("assistant_delta", { text: "Answer" }))
+  assert.equal(thinking(), false)
+  timeline.append(event("thought_delta", { text: "Last thought" }))
+  assert.equal(thinking(), true)
+  timeline.append(event("assistant_message", { text: "Answer" }))
+  assert.equal(thinking(), false)
+})
