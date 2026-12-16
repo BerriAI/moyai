@@ -15,7 +15,7 @@ import { useComputer } from "./useComputer"
 import "./session.css"
 import "../home.css"
 import type { ModelItem, StreamState } from "../v2-api"
-import { acceptsSubmission, composerBlocked, composerControls } from "./composerState"
+import { acceptsSubmission, composerBlocked, composerControls, submissionRefusal } from "./composerState"
 import { draftAwaitingModels } from "../modelSelection"
 import { HomeBots, useDelegateTask } from "./BotsPanel"
 import type { MessageDraft } from "./Mention"
@@ -65,7 +65,7 @@ export function SessionView({
   selectedHarness,
   selectedModel,
   queued = false,
-  queuesFollowUps = false,
+  queuesFollowUps,
   streamState = "open",
   onReconnectStream,
   onSelectSession,
@@ -124,7 +124,12 @@ export function SessionView({
   const submit = async (e?: React.FormEvent, background = false) => {
     e?.preventDefault()
     const trimmed = prompt.trim()
-    if (awaitingModels || !acceptsSubmission(prompt, flags, background)) return
+    if (awaitingModels) return
+    if (!acceptsSubmission(prompt, flags, background)) {
+      const refusal = submissionRefusal(prompt, flags, background)
+      if (refusal) setSubmissionError(refusal)
+      return
+    }
     setSubmitting(true)
     setSubmissionError("")
     try {

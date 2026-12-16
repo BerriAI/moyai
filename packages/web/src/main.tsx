@@ -112,8 +112,10 @@ function App({ account, onAccountChange }: {
     setApprovals(current => current.filter(a => a.id !== id))
   }, [])
   const [harnesses, setHarnesses] = React.useState<HarnessEntry[]>([])
-  // An older server omits the capability; assume turns cannot queue.
-  const [queuesFollowUps, setQueuesFollowUps] = React.useState(false)
+  // Undefined until /api/harnesses reports the capability; stays undefined when
+  // the catalog fails or an older server omits the field, so the composer
+  // submits and lets the server decide instead of silently refusing.
+  const [queuesFollowUps, setQueuesFollowUps] = React.useState<boolean | undefined>(undefined)
   const [models, setModels] = React.useState<ModelItem[]>([])
   const [gatewayRevision, setGatewayRevision] = React.useState<string | null>(null)
 
@@ -213,7 +215,7 @@ function App({ account, onAccountChange }: {
       api.harnesses().then(r => {
         if (cancelled) return
         setHarnesses(r.harnesses)
-        setQueuesFollowUps(r.queuesFollowUps === true)
+        setQueuesFollowUps(typeof r.queuesFollowUps === "boolean" ? r.queuesFollowUps : undefined)
         setDefaults(r.defaults)
       }).catch(failed),
       api.models().then((r) => {
