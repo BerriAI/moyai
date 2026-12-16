@@ -1,7 +1,12 @@
 import React from "react"
+import { ArrowLeft, ArrowRight } from "lucide-react"
+import "./sign-in.css"
 import type { AuthOptions, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { MoyaiBrand } from "../brand"
+import liteLLMBlue from "../assets/litellm-logo-blue.png"
+import liteLLMWhite from "../assets/litellm-logo-white.png"
+import { buildSessionUrl, consumePendingSessionId, savePendingSessionId } from "../sessionRoute"
 import { api } from "../v2-api"
 import { ErrorNotice, Field, errorMessage } from "./ManagementUI"
 
@@ -42,7 +47,10 @@ const SIGNIN_MESSAGES: Record<string, string> = {
 
 export type AccountUpdate = (patch: Partial<GatewayAccount>) => void
 
-export function GatewaySignIn({ children }: { children: (account: GatewayAccount | undefined, update: AccountUpdate) => React.ReactNode }) {
+export function GatewaySignIn({ children }: {
+  children: (account: GatewayAccount | undefined, update: AccountUpdate) => React.ReactNode
+}) {
+  const [emailLogin, setEmailLogin] = React.useState(() => new URLSearchParams(location.search).has("local"))
   const [status, setStatus] = React.useState<"loading" | "ready" | "login" | "setup" | "error">("loading")
   const [options, setOptions] = React.useState<AuthOptions>()
   const [account, setAccount] = React.useState<GatewayAccount>()
@@ -60,6 +68,7 @@ export function GatewaySignIn({ children }: { children: (account: GatewayAccount
       if (config.setupRequired && config.mode === "accounts") return setStatus("setup")
       if (straightToSso(config)) {
         try {
+          savePendingSessionId(location.pathname)
           return location.replace((await api.startOidcLogin()).url)
         } catch (err) {
           setError(errorMessage(err))
@@ -69,18 +78,39 @@ export function GatewaySignIn({ children }: { children: (account: GatewayAccount
     }
     if (signedIn && !response?.ok) throw new Error()
     if (response?.ok) {
-      const { user, signIn, skillsEnabled, skillsHubUrl } = await response.json()
-      setAccount({ ...user, signIn, skillsEnabled, skillsHubUrl, mode: config.mode, gatewaySignIn: config.mode === "litellm", canSignOut: config.mode === "accounts" || config.mode === "litellm" })
+      const { user, signIn, gatewaySignIn, skillsEnabled, skillsHubUrl } = await response.json()
+      setAccount({
+        ...user, signIn, skillsEnabled, skillsHubUrl, mode: config.mode,
+        gatewaySignIn: gatewaySignIn ?? config.mode === "litellm",
+        canSignOut: config.mode === "accounts" || config.mode === "litellm",
+      })
     }
-    setStatus(config.setupRequired && claimsSetup(config.mode) ? "setup" : "ready")
+    if (config.setupRequired && claimsSetup(config.mode)) {
+      setStatus("setup")
+      return
+    }
+    const pendingSession = consumePendingSessionId(location.pathname)
+    if (pendingSession) {
+      const nextUrl = buildSessionUrl(location.href, pendingSession)
+      if (nextUrl) history.replaceState(history.state, "", nextUrl)
+    }
+    setStatus("ready")
   }, [])
 
   React.useEffect(() => {
-    const onSessionEnded = () => setStatus(current => current === "ready" ? "login" : current)
-    window.addEventListener("moyai-session-ended", onSessionEnded)
     void load().catch(() => setStatus("error"))
-    return () => window.removeEventListener("moyai-session-ended", onSessionEnded)
   }, [load])
+
+  React.useEffect(() => {
+    // Login attempts can also return 401. Only an active session can expire.
+    if (status !== "ready") return
+    const onSessionEnded = () => {
+      setAccount(undefined)
+      setStatus("login")
+    }
+    window.addEventListener("moyai-session-ended", onSessionEnded)
+    return () => window.removeEventListener("moyai-session-ended", onSessionEnded)
+  }, [status])
 
   async function run(action: () => Promise<unknown>) {
     setBusy(true)
@@ -101,6 +131,8 @@ export function GatewaySignIn({ children }: { children: (account: GatewayAccount
     setError("")
     try {
       const { url } = options?.mode === "litellm" ? await api.startGatewayLogin() : await api.startOidcLogin()
+      const isRetry = new URLSearchParams(location.search).has("signin")
+      if (!isRetry || location.pathname !== "/") savePendingSessionId(location.pathname)
       location.assign(url)
     } catch (err) {
       setError(errorMessage(err))
@@ -121,8 +153,8 @@ export function GatewaySignIn({ children }: { children: (account: GatewayAccount
     <div className="login-heading">
       <h1>Set up Moyai</h1>
       <p className="muted">{options && claimsSetup(options.mode)
-        ? "Become the first admin of this workspace. You can invite your team and assign roles next."
-        : "Create the admin account for this workspace. Next, you can connect single sign-on and invite your team."}</p>
+        ? "You’ll be the first workspace admin."
+        : "Create the first admin account for this workspace."}</p>
     </div>
     {error && <ErrorNotice>{error}</ErrorNotice>}
     {options && claimsSetup(options.mode)
@@ -144,30 +176,47 @@ export function GatewaySignIn({ children }: { children: (account: GatewayAccount
   </div></main>
 
   const sso = options?.ssoSignIn
-  const signedOut = new URLSearchParams(location.search).get("signin") === "signed_out"
-  const password = options?.passwordSignIn && (!sso || options.mode !== "accounts" || new URLSearchParams(location.search).has("local"))
-  return <main className="center"><div className="login">
-    <MoyaiBrand />
-    <div className="login-heading">
-      <h1>Sign in to Moyai</h1>
-      <p className="muted">{signedOut ? "You’re signed out." : options?.mode === "litellm"
-        ? "Use your team’s models and tools through LiteLLM Gateway."
-        : sso ? "Continue with your organization’s identity provider." : "Sign in with your Moyai account."}</p>
-    </div>
-    {error && <ErrorNotice>{error}</ErrorNotice>}
-    {sso && <Button className="login-submit" variant={password ? "outline" : "default"} onClick={() => void startSso()} disabled={busy}>
-      {options?.mode === "litellm" ? "Sign in with LiteLLM Gateway" : "Sign in with SSO"}
-    </Button>}
-    {sso && password && <div className="login-divider"><span>or</span></div>}
-    {password && <form className="login-form" onSubmit={event => {
-      event.preventDefault()
-      const form = new FormData(event.currentTarget)
-      void run(() => api.passwordSignIn(String(form.get("email")), String(form.get("password"))))
-    }}>
-      <Field label="Email"><input className="management-input" name="email" type="email" autoComplete="username" required maxLength={254} autoFocus={!sso} /></Field>
-      <Field label="Password"><input className="management-input" name="password" type="password" autoComplete="current-password" required maxLength={256} /></Field>
-      <Button className="login-submit" type="submit" disabled={busy}>{busy ? "Signing in…" : "Sign in"}</Button>
-    </form>}
-    {!sso && !password && <p className="muted">Sign in through your organization’s access proxy.</p>}
-  </div></main>
+  const params = new URLSearchParams(location.search)
+  const signedOut = params.get("signin") === "signed_out"
+  const password = options?.passwordSignIn && (!sso || options.mode !== "accounts" || params.has("local"))
+  const showSso = sso && (!emailLogin || !password)
+  const showPassword = password && !showSso
+  return <main className="sign-in">
+    <section className="sign-in-content">
+      <header>
+        <h1><MoyaiBrand /></h1>
+        {signedOut && <p className="muted">You’re signed out.</p>}
+        {!sso && !password
+          ? <p className="muted">Sign in through your organization’s access proxy.</p>
+          : !signedOut && <p className="muted">Sign in to your workspace</p>}
+      </header>
+      {error && <ErrorNotice>{error}</ErrorNotice>}
+      {showSso && <div className="sign-in-actions">
+        <Button size="lg" onClick={() => void startSso()} disabled={busy}>
+          {busy ? "Signing in…" : options.mode === "litellm" ? "Continue with LiteLLM" : "Continue with SSO"}
+          <ArrowRight aria-hidden />
+        </Button>
+        {password && <Button variant="outline" onClick={() => { setError(""); setEmailLogin(true) }} disabled={busy}>Sign in with email</Button>}
+      </div>}
+      {showPassword && <div className="sign-in-actions">
+        <form className="login-form" onSubmit={event => {
+          event.preventDefault()
+          const form = new FormData(event.currentTarget)
+          void run(() => api.passwordSignIn(String(form.get("email")), String(form.get("password"))))
+        }}>
+          <Field label="Email"><input className="management-input" name="email" type="email" autoComplete="username" required maxLength={254} autoFocus /></Field>
+          <Field label="Password"><input className="management-input" name="password" type="password" autoComplete="current-password" required maxLength={256} /></Field>
+          <Button size="lg" type="submit" disabled={busy}>{busy ? "Signing in…" : "Sign in"}</Button>
+        </form>
+        {sso && <Button variant="ghost" disabled={busy} onClick={() => { setError(""); setEmailLogin(false) }}>
+          <ArrowLeft aria-hidden />Back to sign in
+        </Button>}
+      </div>}
+    </section>
+    <footer>
+      Powered by
+      <img className="moyai-brand-mark-dark" src={liteLLMWhite} alt="LiteLLM" />
+      <img className="moyai-brand-mark-light" src={liteLLMBlue} alt="LiteLLM" />
+    </footer>
+  </main>
 }

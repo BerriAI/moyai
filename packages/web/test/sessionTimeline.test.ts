@@ -1,0 +1,723 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+import type { SessionEvent } from "@moyai/shared"
+import { createElement } from "react"
+import { renderToStaticMarkup } from "react-dom/server"
+import { SessionActivity } from "../src/components/SessionActivity"
+import { createSessionTimeline, MAX_TOOL_CARDS, sessionTimeline, toolLabel } from "../src/components/sessionTimeline"
+import { subscribeSessionEvents, subscribeSessions, type StreamState } from "../src/v2-api"
+
+function event(kind: SessionEvent["kind"], payload: SessionEvent["payload"], runId: string | null = "run"): SessionEvent {
+  return { id: crypto.randomUUID(), kind, payload, runId, sessionId: "sample", seq: 1, createdAt: new Date().toISOString() }
+}
+
+test("a generated image appears once between activity and the final response", () => {
+  const name = `image-${crypto.randomUUID()}.png`
+  const image = event("generated_image", { name })
+  const result = sessionTimeline([
+    event("tool_call", { callId: "a", name: "mcp__images__generate_image" }),
+    image, event("generated_image", { name: "../private" }),
+    event("tool_result", { callId: "a", output: "Saved image" }),
+    event("assistant_message", { text: "Done" }),
+  ])
+  assert.deepEqual(result.map(entry => entry.kind), ["activity", "image", "message"])
+  assert.deepEqual(result[1], { kind: "image", id: image.id, name, sessionId: image.sessionId })
+  assert.equal(toolLabel("mcp__images__generate_image"), "Generate image")
+  const linked = sessionTimeline([event("generated_image", { name, sourceSession: "original" }, null)])
+  assert.ok(linked[0].kind === "image" && linked[0].sessionId === "original")
+})
+
+test("shows the result and continuation without an automatic user bubble", () => {
+  const prompt = event("user_message", { text: "Check the tests." }, "original")
+  const result = event("task_result", { taskId: "child", text: "Tests passed." }, null)
+  const automatic = event("user_message", { text: "Continue using the delegated result.", automatic: true }, "continuation")
+  const response = event("assistant_message", { text: "The tests passed." }, "continuation")
+  const timeline = createSessionTimeline([prompt, result])
+  assert.equal(timeline.append(automatic), false)
+  timeline.append(response)
+  const snapshot = timeline.snapshot()
+  assert.equal(snapshot.lastUserMessageId, prompt.id)
+  assert.equal(snapshot.completedTurn, response.id)
+  assert.deepEqual(snapshot.items.map(item => item.kind === "message" && item.event.id), [prompt.id, result.id, response.id])
+})
+
+test("exposes turn completion even without a running status event", () => {
+  const first = event("assistant_message", { text: "Done." }, "first")
+  const timeline = createSessionTimeline([first])
+  assert.equal(timeline.snapshot().completedTurn, first.id)
+  timeline.append(event("assistant_delta", { text: "Working" }, "second"))
+  assert.equal(timeline.snapshot().completedTurn, first.id)
+  const second = event("assistant_message", { text: "Done." }, "second")
+  timeline.append(second)
+  assert.equal(timeline.snapshot().completedTurn, second.id)
+})
+
+test("incrementally pairs normalized details without leaking legacy payloads", () => {
+  const call = event("tool_call", { callId: "shell", name: "Bash", details: { kind: "execute", command: "cat greeting.js" } })
+  const timeline = createSessionTimeline([call, event("tool_call", { callId: "edit", name: "Edit" })])
+  const pending = timeline.snapshot()
+  const edit = { path: "greeting.js", oldText: "Hello, world!", newText: "Hello, Moyai!" }
+  timeline.append(event("tool_result", { callId: "edit", details: { kind: "edit", edits: [edit] }, isError: false }))
+  timeline.append(event("tool_result", { callId: "shell", details: { output: "Hello, Moyai!" }, output: "legacy payload", isError: false }))
+  const final = timeline.snapshot()
+  const [activity] = final.items
+  assert.ok(activity.kind === "activity")
+  assert.deepEqual(activity.tools[0].details, { kind: "execute", command: "cat greeting.js", output: "Hello, Moyai!" })
+  assert.deepEqual(activity.tools[1].details?.edits, [edit])
+  assert.deepEqual(final.files, ["greeting.js"])
+  assert.doesNotMatch(JSON.stringify(final), /legacy payload/)
+  assert.ok(pending.items[0].kind === "activity")
+  assert.equal(pending.items[0].tools[0].state, "pending")
+})
+
+test("renders an edit window for a change after 4 KB and does not claim clipped previews are unchanged", () => {
+  const prefix = "unchanged line\n".repeat(300) + "context before\n"
+  const window = (change: string) => (prefix + change + "\ncontext after").split("\n").slice(-3).join("\n")
+  const [activity] = sessionTimeline([
+    event("tool_call", { callId: "edit", name: "Edit" }),
+    event("tool_result", { callId: "edit", isError: false, details: { kind: "edit", edits: [
+      { path: "changed.txt", oldText: window("old value"), newText: window("new value"), truncated: true },
+      { path: "clipped.txt", oldText: "same fragment", newText: "same fragment", truncated: true },
+    ] } }),
+  ])
+  assert.ok(activity.kind === "activity")
+  const html = renderToStaticMarkup(createElement(SessionActivity, { ...activity, running: false }))
+  assert.match(html, /context before/)
+  assert.match(html, /data-change="-">- old value/)
+  assert.match(html, /data-change="\+">\+ new value/)
+  assert.match(html, /context after/)
+  assert.equal(html.match(/Edit preview truncated\./g)?.length, 2)
+  assert.doesNotMatch(html, /No text changes/)
+})
+
+test("caps recent cards and changed-file paths across turns, skipping failed and malformed edits", () => {
+  const timeline = createSessionTimeline()
+  for (let i = 0; i < MAX_TOOL_CARDS + 2; i++) {
+    const run = String(i)
+    timeline.append(event("tool_call", { callId: "edit", name: "Edit" }, run))
+    const path = i === 1 ? "duplicate.js" : i === 2 ? "duplicate.js" : `file-${i}.js`
+    timeline.append(event("tool_result", { callId: "edit", isError: i === 0,
+      details: { kind: "edit", edits: [{ path, oldText: null, newText: i === 3 ? 123 : "new" }] } }, run))
+    timeline.append(event("assistant_message", { text: "Done." }, run))
+  }
+  const final = timeline.snapshot()
+  const activities = final.items.filter(item => item.kind === "activity")
+  assert.equal(activities[0].omitted, 1)
+  assert.equal(activities[1].tools.length, 0)
+  assert.equal(activities.at(-1)?.tools[0].state, "done")
+  assert.equal(activities.reduce((sum, item) => sum + item.tools.length, 0), MAX_TOOL_CARDS)
+  assert.equal(final.files.length, 100)
+  assert.equal(final.filesTruncated, true)
+  assert.deepEqual(final.files.slice(0, 2), ["duplicate.js", "file-4.js"])
+})
+
+test("a long run stays in one row, including concurrent, repeated and failed tool calls", () => {
+  const events: SessionEvent[] = []
+  for (let i = 0; i < 100; i++) {
+    events.push(event("tool_call", { name: "github_list_checks", callId: String(i), input: { scope: "private input" } }))
+  }
+  events.push(events[0])
+  for (let i = 99; i >= 0; i--) {
+    events.push(event("tool_result", { callId: String(i), isError: i === 34, output: "large result".repeat(2000) }))
+  }
+  const timeline = sessionTimeline(events)
+  assert.equal(timeline.length, 1)
+  const [activity] = timeline
+  assert.ok(activity.kind === "activity")
+  assert.equal(activity.tools.length, 100)
+  assert.equal(activity.tools[34].state, "failed")
+  assert.equal(activity.tools.filter(call => call.state === "done").length, 99)
+  assert.doesNotMatch(JSON.stringify(activity), /private input|large result/)
+})
+
+test("a failed shell result upgrades an opaque title and keeps only structured diagnostics", () => {
+  const details = { kind: "execute", command: "cat missing.txt", exitCode: 1, stderr: "No such file or directory" }
+  const [activity] = sessionTimeline([
+    event("tool_call", { callId: "shell", name: '{"title":"internal details"}' }),
+    event("tool_result", { callId: "shell", isError: true, details, output: '{"private":"raw payload"}' }),
+  ])
+  assert.ok(activity.kind === "activity")
+  assert.equal(activity.tools[0].name, "Run command")
+  assert.equal(activity.tools[0].state, "failed")
+  assert.deepEqual(activity.tools[0].details, details)
+  assert.doesNotMatch(JSON.stringify(activity), /internal details|raw payload/)
+})
+
+test("preserves a failed read path without marking the file as changed", () => {
+  const timeline = createSessionTimeline([
+    event("tool_call", { callId: "read", name: "Read", details: { path: "missing.txt" } }),
+    event("tool_result", { callId: "read", isError: true, details: { exitCode: 1, output: "No such file" } }),
+  ]).snapshot()
+  const [activity] = timeline.items
+  assert.ok(activity.kind === "activity")
+  assert.deepEqual(activity.tools[0].details, { path: "missing.txt", exitCode: 1, output: "No such file" })
+  assert.deepEqual(timeline.files, [])
+})
+
+test("keeps a commandless read label when the result adds execution diagnostics", () => {
+  const details = { kind: "execute", path: "missing.txt", exitCode: 1, output: "No such file" }
+  const [activity] = sessionTimeline([
+    event("tool_call", { callId: "read", name: "Read missing.txt", details: { path: details.path } }),
+    event("tool_result", { callId: "read", isError: true, details }),
+  ])
+  assert.ok(activity.kind === "activity")
+  assert.equal(activity.tools[0].name, "Read file")
+  assert.equal(activity.tools[0].state, "failed")
+  assert.deepEqual(activity.tools[0].details, details)
+  assert.equal(toolLabel("Read missing.txt", activity.tools[0].details), "Read file")
+})
+
+function rows(events: SessionEvent[]) {
+  return sessionTimeline(events).map(item => item.kind === "activity"
+    ? item.tools.map(step => step.name) : item.kind === "message" ? item.text : item.name)
+}
+
+test("progress stays between the tools that prompted it and the answer appears once", () => {
+  const events = [
+    event("assistant_delta", { text: "Checking." }),
+    event("tool_call", { name: "Read", callId: "a" }),
+    event("tool_result", { callId: "a" }),
+    event("assistant_delta", { text: "Testing." }),
+    event("tool_call", { name: "Run", callId: "b" }),
+  ]
+  const progress = ["Checking.", ["Read"], "Testing.", ["Run command"]]
+  assert.deepEqual(rows(events), progress)
+  events.push(event("tool_result", { callId: "b" }), event("assistant_delta", { text: "All " }), event("assistant_delta", { text: "clear." }))
+  const live = sessionTimeline(events)
+  assert.deepEqual(rows(events), [...progress, "All clear."])
+  events.push(event("assistant_message", { text: "Checking.Testing.All clear.", usage: { thoughtTokens: 516, totalTokens: 15540 } }))
+  const complete = sessionTimeline(events)
+  assert.deepEqual(rows(events), [...progress, "All clear."])
+  assert.ok(complete[1].kind === "activity" && complete[1].finished)
+  assert.ok(complete[3].kind === "activity" && complete[3].finished && complete[3].reasoningTokens === 516)
+  const final = complete[4]
+  assert.ok(final.kind === "message" && final.event.kind === "assistant_message")
+  assert.ok(live[4].kind === "message" && final.event.id === live[4].event.id)
+})
+
+test("paragraph-separated progress is not duplicated when a turn ends on a tool", () => {
+  assert.deepEqual(rows([
+    event("assistant_delta", { text: "Step 1." }),
+    event("tool_call", { name: "Read", callId: "a" }),
+    event("assistant_delta", { text: "Step 2." }),
+    event("tool_call", { name: "Run", callId: "b" }),
+    event("assistant_message", { text: "Step 1.\n\nStep 2." }),
+  ]), ["Step 1.", ["Read"], "Step 2.", ["Run command"]])
+})
+
+test("late results and duplicate calls update only their original group during streaming", () => {
+  const events = [
+    event("assistant_delta", { text: "Checking." }),
+    event("tool_call", { name: "Read", callId: "a" }),
+    event("tool_call", { name: "Search", callId: "b" }),
+    event("tool_result", { callId: "b" }),
+    event("assistant_delta", { text: "The answer" }),
+    event("tool_result", { callId: "a" }),
+    event("tool_call", { name: "Read", callId: "a" }),
+    event("assistant_delta", { text: " is ready." }),
+    event("assistant_message", { text: "Checking.The answer is ready." }),
+  ]
+  for (const end of [6, 7, 8, 9]) {
+    assert.deepEqual(rows(events.slice(0, end)), ["Checking.", ["Read", "Search"], end < 8 ? "The answer" : "The answer is ready."])
+  }
+})
+
+test("steers interrupt groups, with live updates and results paired across both boundaries", () => {
+  const timeline = createSessionTimeline()
+  const events = [event("user_message", { text: "Check the layout." })]
+  for (let i = 0; i < 39; i++) {
+    if (i === 15) events.push(event("user_message", { text: "Three screenshots" }))
+    if (i === 23) events.push(event("user_message", { text: "What are you doing?" }))
+    if (i % 5 === 0 || i === 23) {
+      const text = `Update ${i}`
+      events.push(event("assistant_delta", { text }), event("assistant_segment", { text }))
+    }
+    events.push(event("tool_call", { name: "Edit", callId: String(i) }))
+  }
+  events.push(event("tool_call", { name: "Edit", callId: "0", details: { path: "first.ts" } }))
+  for (let i = 38; i >= 0; i--) events.push(event("tool_result", { callId: String(i), isError: i < 5 }))
+  events.push(event("status", { status: "interrupted", message: "Stopped" }))
+  for (const evt of events) timeline.append(evt)
+  const { items } = timeline.snapshot()
+  assert.deepEqual(items, sessionTimeline(events))
+  const groups = items.filter(item => item.kind === "activity")
+  assert.ok(groups.every(group => group.finished))
+  const tools = groups.flatMap(group => group.tools)
+  assert.equal(tools.length, 39)
+  assert.equal(tools.filter(step => step.state === "failed").length, 5)
+  assert.equal(tools[0].details?.path, "first.ts")
+  assert.deepEqual(items.map(item => item.kind === "message" ? item.text : item.kind === "activity" ? item.tools.length : ""), [
+    "Check the layout.", "Update 0", 5, "Update 5", 5, "Update 10", 5, "Three screenshots", "Update 15", 5,
+    "Update 20", 3, "What are you doing?", "Update 23", 2, "Update 25", 5, "Update 30", 5, "Update 35", 4, "Stopped",
+  ])
+})
+
+test("a correction during a delta is not moved or echoed by a late segment or completion", () => {
+  const events = [
+    event("assistant_delta", { text: "Started." }),
+    event("user_message", { text: "Use the other file." }),
+    event("assistant_delta", { text: " Switching now." }),
+    event("assistant_segment", { text: "Started. Switching now." }),
+    event("assistant_delta", { text: "Done." }),
+    event("assistant_segment", { text: "Done." }),
+    event("assistant_message", { text: "Done.", segments: ["Started. Switching now.", "Done."] }),
+  ]
+  assert.deepEqual(rows(events), ["Started.", "Use the other file.", " Switching now.", "Done."])
+})
+
+test("an independently composed final answer replaces incomplete deltas", () => {
+  const result = rows([
+    event("assistant_delta", { text: "Checking." }),
+    event("tool_call", { name: "Test", callId: "a" }),
+    event("assistant_delta", { text: "A partial " }),
+    event("assistant_message", { text: "Checking. A complete answer." }),
+  ])
+  assert.deepEqual(result, ["Checking.", ["Test"], "A complete answer."])
+})
+
+test("runner notices stay visible without ending a turn or exposing result data", () => {
+  const warning = "Adapter unavailable. Routing via LiteLLM gateway."
+  const events = [
+    event("status", { message: warning }),
+    event("tool_call", { name: "Read", callId: "a" }),
+    event("status", { message: "Could not finish the screen recording." }),
+    event("status", { message: " " }),
+  ]
+  const live = sessionTimeline(events)
+  assert.equal(live.length, 3)
+  assert.ok(live[0].kind === "message" && live[0].text === warning)
+  assert.ok(live[1].kind === "activity" && !live[1].finished)
+  assert.ok(live[2].kind === "message" && live[2].text === events[2].payload.message)
+
+  events.push(event("tool_result", { callId: "a", output: "raw" }), event("assistant_message", { text: "Done" }))
+  const complete = sessionTimeline(events)
+  assert.equal(complete.length, 4)
+  assert.ok(complete[0].kind === "message" && complete[0].text === warning)
+  assert.ok(complete[1].kind === "activity" && complete[1].finished)
+  assert.ok(complete[3].kind === "message" && complete[3].text === "Done")
+})
+
+test("reused tool IDs and interruptions stay scoped to the original turn", () => {
+  const result = sessionTimeline([
+    event("tool_call", { name: "Test", callId: "a" }),
+    event("status", { status: "interrupted", message: "Stopped" }),
+    event("tool_call", { name: "Read", callId: "a" }, "next"),
+    event("tool_result", { callId: "a" }, "next"),
+  ])
+  assert.ok(result[0].kind === "activity" && result[0].finished && result[0].tools[0].state === "pending")
+  assert.ok(result[1].kind === "message" && result[1].text === "Stopped")
+  assert.ok(result[2].kind === "activity" && result[2].tools[0].state === "done")
+})
+
+test("switched agent history separates copied turns with null run IDs and reused call IDs", () => {
+  const result = sessionTimeline([
+    event("user_message", { text: "First" }, null),
+    event("tool_call", { callId: "a", name: "Read" }, null),
+    event("tool_result", { callId: "a" }, null),
+    event("assistant_message", { text: "One", usage: { thoughtTokens: 15 } }, null),
+    event("user_message", { text: "Second" }, null),
+    event("tool_call", { callId: "a", name: "Search" }, null),
+    event("tool_result", { callId: "a", isError: true }, null),
+    event("assistant_message", { text: "Two", usage: { thoughtTokens: 32 } }, null),
+    event("status", { message: "Switched agent" }, null),
+    event("tool_call", { callId: "a", name: "Test" }),
+  ])
+  const activities = result.filter(item => item.kind === "activity")
+  assert.deepEqual(activities.map(a => [a.tools.map(({ name, state }) => ({ name, state })), a.reasoningTokens, a.finished]), [
+    [[{ name: "Read", state: "done" }], 15, true],
+    [[{ name: "Search", state: "failed" }], 32, true],
+    [[{ name: "Test", state: "pending" }], undefined, false],
+  ])
+})
+
+test("keeps reasoning counts alongside the answer when there are no tool calls", () => {
+  const answer = event("assistant_message", { text: "Hello", usage: { thoughtTokens: 15 } })
+  const result = sessionTimeline([event("assistant_delta", { text: "Hello" }), answer])
+  assert.equal(result.length, 1)
+  const [message] = result
+  assert.ok(message.kind === "message")
+  assert.equal(message.reasoningTokens, 15)
+  assert.equal(message.text, "Hello")
+})
+
+test("switched history keeps a streamed reply and its tool activity together across a queued prompt", () => {
+  const result = sessionTimeline([
+    event("user_message", { sourceRunId: "first", text: "First prompt" }, null),
+    event("tool_call", { sourceRunId: "first", callId: "read", name: "Read" }, null),
+    event("assistant_delta", { sourceRunId: "first", text: "First reply" }, null),
+    event("user_message", { sourceRunId: "second", text: "Queued prompt" }, null),
+    event("tool_result", { sourceRunId: "first", callId: "read" }, null),
+    event("assistant_message", { sourceRunId: "first", text: "First reply" }, null),
+  ])
+  assert.ok(result[3].kind === "message" && result[3].text === "Queued prompt")
+  const replies = result.flatMap(item =>
+    item.kind === "message" && item.event.kind.startsWith("assistant_") ? [[item.event.kind, item.text]] : [])
+  assert.deepEqual(replies, [["assistant_message", "First reply"]])
+  const activities = result.filter(item => item.kind === "activity")
+  assert.deepEqual(activities.map(item => [item.finished, item.tools[0].state]), [[true, "done"]])
+})
+
+test("missing or invalid reasoning counts create no disclosure", () => {
+  for (const usage of [null, { totalTokens: 19 }, ...[0, -1, 1.5, "99", Infinity].map(thoughtTokens => ({ thoughtTokens }))]) {
+    const result = sessionTimeline([event("assistant_message", { text: "Hello", usage })])
+    assert.equal(result.length, 1)
+    assert.equal(result[0].kind, "message")
+  }
+})
+
+test("copied ACP phases restore standalone progress and the final answer without deltas", () => {
+  const result = sessionTimeline([
+    event("user_message", { text: "Rename the file" }, null),
+    event("tool_call", { callId: "a", name: "Run" }, null),
+    event("tool_result", { callId: "a", isError: false }, null),
+    event("assistant_message", {
+      text: "Running tests.\n\nRenamed the file.",
+      segments: ["Running tests.", "Renamed the file."],
+    }, null),
+  ])
+  assert.equal(result.length, 4)
+  assert.ok(result[1].kind === "activity" && result[1].finished)
+  assert.ok(result[2].kind === "message" && result[2].text === "Running tests.")
+  assert.ok(result[3].kind === "message" && result[3].text === "Renamed the file.")
+})
+
+test("empty or malformed segment metadata leaves a legacy answer intact", () => {
+  for (const segments of [[], ["", null], "Not an array"]) {
+    const [answer] = sessionTimeline([event("assistant_message", { text: "Done.", segments })])
+    assert.ok(answer.kind === "message" && answer.text === "Done.")
+  }
+})
+
+test("keeps Codex commentary visible when no tool call created an activity card", () => {
+  const result = sessionTimeline([
+    event("assistant_delta", { text: "Checking.CLONE_PROBE_OK" }),
+    event("assistant_message", { text: "CLONE_PROBE_OK", segments: ["Checking.", "CLONE_PROBE_OK"] }),
+  ])
+  assert.equal(result.length, 2)
+  assert.ok(result[0].kind === "message" && result[0].text === "Checking.")
+  assert.ok(result[1].kind === "message" && result[1].text === "CLONE_PROBE_OK")
+})
+
+test("does not promote Codex progress to an answer when the final segment is empty", () => {
+  const [message, answer] = sessionTimeline([
+    event("assistant_message", { text: "", segments: ["Checking.", ""] }),
+  ])
+  assert.ok(message.kind === "message" && message.text === "Checking." && message.event.kind !== "assistant_message")
+  assert.equal(answer, undefined)
+})
+
+test("ACP phases stay next to their tools even when a steer splits another phase", () => {
+  assert.deepEqual(rows([
+    event("assistant_delta", { text: "Opening.Progress." }),
+    event("tool_call", { name: "Read", callId: "a" }),
+    event("assistant_delta", { text: "First" }),
+    event("user_message", { text: "Question?" }),
+    event("assistant_delta", { text: " second." }),
+    event("assistant_message", { text: "First second.", segments: ["Opening.", "Progress.", "First second."] }),
+  ]), ["Opening.", "Progress.", ["Read"], "First", "Question?", " second."])
+})
+
+test("use short tool names and keep arguments out of the title", () => {
+  assert.equal(toolLabel("mcp__litellm__list_issues"), "List issues")
+  assert.equal(toolLabel("mcp__slack_files__download_file"), "Slack download file")
+  assert.equal(toolLabel("Read /tmp/example.txt"), "Read file")
+  assert.equal(toolLabel("Run echo example"), "Run command")
+  assert.equal(toolLabel("exec_command({\"cmd\":\"cat /tmp/missing.txt\"})"), "Run command")
+  assert.equal(toolLabel("cat /tmp/missing.txt"), "Read file")
+  assert.equal(toolLabel("Computer · browser"), "Computer · browser")
+  assert.equal(toolLabel('{"title":"internal details"}'), "Tool")
+})
+
+test("subscribeSessionEvents reports connecting, open, reconnecting, and closed states", () => {
+  const originalEventSource = globalThis.EventSource
+  class FakeEventSource {
+    static readonly CONNECTING = 0
+    static readonly OPEN = 1
+    static readonly CLOSED = 2
+    readyState = FakeEventSource.CONNECTING
+    onopen: (() => void) | null = null
+    onerror: (() => void) | null = null
+    onmessage: ((msg: { data: string }) => void) | null = null
+    closed = false
+    constructor(readonly url: string) {
+      FakeEventSource.last = this
+    }
+    close() {
+      this.closed = true
+      this.readyState = FakeEventSource.CLOSED
+    }
+    static last: FakeEventSource | null = null
+  }
+  ;(globalThis as unknown as { EventSource: typeof FakeEventSource }).EventSource = FakeEventSource
+  try {
+    const states: StreamState[] = []
+    const received: SessionEvent[] = []
+    const unsub = subscribeSessionEvents("sess-1", 5, evt => received.push(evt), s => states.push(s))
+    const es = FakeEventSource.last!
+    assert.equal(es.url, "/api/sessions/sess-1/events?afterSeq=5")
+
+    es.readyState = FakeEventSource.OPEN
+    es.onopen?.()
+    es.onmessage?.({ data: JSON.stringify({ ...event("assistant_delta", { text: "hi" }), seq: 6 }) })
+    es.readyState = FakeEventSource.CONNECTING
+    es.onerror?.()
+    es.readyState = FakeEventSource.OPEN
+    es.onopen?.()
+    es.readyState = FakeEventSource.CLOSED
+    es.onerror?.()
+
+    assert.deepEqual(states, ["connecting", "open", "reconnecting", "open", "closed"])
+    assert.equal(received.length, 1)
+    assert.equal(received[0].seq, 6)
+
+    unsub()
+    assert.equal(es.closed, true)
+    es.onopen?.()
+    assert.equal(states.length, 5)
+  } finally {
+    ;(globalThis as unknown as { EventSource: typeof originalEventSource }).EventSource = originalEventSource
+  }
+})
+
+test("subscribeSessions streams session snapshots, ignores malformed frames, and cleans up on unsubscribe", () => {
+  const originalEventSource = globalThis.EventSource
+  class FakeEventSource {
+    static readonly CONNECTING = 0
+    static readonly OPEN = 1
+    static readonly CLOSED = 2
+    readyState = FakeEventSource.CONNECTING
+    onopen: (() => void) | null = null
+    onerror: (() => void) | null = null
+    onmessage: ((msg: { data: string }) => void) | null = null
+    closed = false
+    constructor(readonly url: string) {
+      FakeEventSource.last = this
+    }
+    close() {
+      this.closed = true
+      this.readyState = FakeEventSource.CLOSED
+    }
+    static last: FakeEventSource | null = null
+  }
+  ;(globalThis as unknown as { EventSource: typeof FakeEventSource }).EventSource = FakeEventSource
+  try {
+    const states: StreamState[] = []
+    const snapshots: Array<Array<{ id: string }>> = []
+    const unsub = subscribeSessions(sessions => snapshots.push(sessions), s => states.push(s))
+    const es = FakeEventSource.last!
+    assert.equal(es.url, "/api/sessions/stream")
+
+    es.readyState = FakeEventSource.OPEN
+    es.onopen?.()
+    es.onmessage?.({ data: JSON.stringify({ sessions: [{ id: "sess-1" }, { id: "sess-2" }] }) })
+    es.onmessage?.({ data: "not-json" })
+    es.onmessage?.({ data: JSON.stringify({ other: true }) })
+    es.readyState = FakeEventSource.CONNECTING
+    es.onerror?.()
+    es.readyState = FakeEventSource.CLOSED
+    es.onerror?.()
+
+    assert.deepEqual(states, ["connecting", "open", "reconnecting", "closed"])
+    assert.deepEqual(snapshots, [[{ id: "sess-1" }, { id: "sess-2" }]])
+
+    unsub()
+    assert.equal(es.closed, true)
+    es.onmessage?.({ data: JSON.stringify({ sessions: [{ id: "sess-3" }] }) })
+    assert.equal(snapshots.length, 1)
+  } finally {
+    ;(globalThis as unknown as { EventSource: typeof originalEventSource }).EventSource = originalEventSource
+  }
+})
+
+test("incremental tool_call updates merge live details into the pending card without duplicating it", () => {
+  const timeline = createSessionTimeline()
+  assert.equal(timeline.append(event("tool_call", { callId: "cmd-1", name: "Bash", details: { kind: "execute", command: "npm test" } })), true)
+  assert.equal(timeline.append(event("tool_call", { callId: "cmd-1", name: "Bash", details: { kind: "execute", command: "npm test", output: "step 1\n" } })), true)
+  let snap = timeline.snapshot()
+  const act1 = snap.items.find(i => i.kind === "activity")
+  assert.ok(act1 && act1.kind === "activity")
+  assert.equal(act1.tools.length, 1)
+  assert.equal(act1.tools[0].state, "pending")
+  assert.equal(act1.tools[0].details?.output, "step 1\n")
+
+  assert.equal(timeline.append(event("tool_result", { callId: "cmd-1", isError: false, details: { kind: "execute", command: "npm test", output: "step 1\ndone\n" } })), true)
+  snap = timeline.snapshot()
+  const act2 = snap.items.find(i => i.kind === "activity")
+  assert.ok(act2 && act2.kind === "activity")
+  assert.equal(act2.tools.length, 1)
+  assert.equal(act2.tools[0].state, "done")
+  assert.equal(act2.tools[0].details?.output, "step 1\ndone\n")
+})
+
+test("thought_delta accumulates bounded thought text and plan replaces latest steps", () => {
+  const timeline = createSessionTimeline()
+  assert.equal(timeline.append(event("thought_delta", { text: "Inspecting files.\n" })), true)
+  assert.equal(timeline.append(event("thought_delta", { text: "Running tests.\n" })), true)
+  assert.equal(timeline.append(event("plan", {
+    entries: [
+      { content: "Read code", status: "completed" },
+      { content: "Write fix", status: "in_progress" },
+    ],
+  })), true)
+
+  let snap = timeline.snapshot()
+  const act1 = snap.items.find(i => i.kind === "activity")
+  assert.ok(act1 && act1.kind === "activity")
+  assert.equal(act1.thought, "Inspecting files.\nRunning tests.\n")
+  assert.deepEqual(act1.plan, [
+    { content: "Read code", status: "completed" },
+    { content: "Write fix", status: "in_progress" },
+  ])
+
+  assert.equal(timeline.append(event("plan", {
+    entries: [
+      { content: "Read code", status: "completed" },
+      { content: "Write fix", status: "completed" },
+    ],
+  })), true)
+  snap = timeline.snapshot()
+  const act2 = snap.items.find(i => i.kind === "activity")
+  assert.ok(act2 && act2.kind === "activity")
+  assert.equal(act2.plan?.[1].status, "completed")
+})
+
+test("only the tail can report active thinking across tool, user and answer boundaries", () => {
+  const timeline = createSessionTimeline()
+  const live = () => timeline.snapshot().items.filter(item => item.kind === "activity" && item.thinking).length
+  for (const boundary of [
+    event("tool_call", { callId: "run", name: "Run" }),
+    event("user_message", { text: "What are you checking?" }),
+    event("assistant_delta", { text: "The transcript." }),
+    event("assistant_message", { text: "The transcript." }),
+  ]) {
+    timeline.append(event("thought_delta", { text: "Inspect order." }))
+    assert.equal(live(), 1)
+    timeline.append(boundary)
+    assert.equal(live(), 0)
+  }
+})
+
+test("empty phases do not move the final answer above a tool", () => {
+  const events = [
+    event("assistant_delta", { text: "Checking." }),
+    event("tool_call", { callId: "a", name: "Read" }),
+    event("assistant_delta", { text: "\n" }),
+    event("tool_call", { callId: "b", name: "Run" }),
+    event("assistant_delta", { text: "Done." }),
+    event("assistant_message", { text: "Done.", segments: ["Checking.", "Done."] }),
+  ]
+  assert.deepEqual(rows(events), ["Checking.", ["Read"], ["Run command"], "Done."])
+})
+
+test("a corrected terminal answer never replaces text above a direction", () => {
+  const events = [
+    event("assistant_delta", { text: "Preparing." }),
+    event("user_message", { text: "Use the other view." }),
+  ]
+  for (const partial of [[], [event("assistant_delta", { text: "The other vi" })]]) {
+    for (const segments of [undefined, ["The other view works."], ["Preparing.", "The other view works."]]) {
+      assert.deepEqual(rows([...events, ...partial, event("assistant_message", { text: "The other view works.", segments })]),
+        ["Preparing.", "Use the other view.", "The other view works."])
+    }
+  }
+})
+
+test("an empty final phase marks prior text as complete", () => {
+  const [row] = sessionTimeline([
+    event("assistant_delta", { text: "Reviewing." }),
+    event("assistant_message", { text: "", segments: ["Reviewing.", ""] }),
+  ])
+  assert.ok(row.kind === "message" && row.event.kind === "assistant_segment")
+})
+
+test("split replies retain spaces across two directions without displaying blank rows", () => {
+  assert.deepEqual(rows([
+    event("assistant_delta", { text: "Looking." }),
+    event("tool_call", { name: "Read", callId: "a" }),
+    event("assistant_delta", { text: "Hello" }),
+    event("user_message", { text: "First" }),
+    event("assistant_delta", { text: " " }),
+    event("user_message", { text: "Second" }),
+    event("assistant_delta", { text: "world" }),
+    event("assistant_message", { text: "Hello world", segments: ["Looking.", "Hello world"] }),
+  ]), ["Looking.", ["Read"], "Hello", "First", "Second", "world"])
+})
+
+test("a blank tail cannot hide a corrected final answer or cross a boundary", () => {
+  for (const direction of [false, true]) {
+    const events = [
+      event("assistant_delta", { text: "Partial" }),
+      event("assistant_segment", { text: "Partial" }),
+      ...(direction ? [event("user_message", { text: "Correction" })] : []),
+      event("assistant_delta", { text: " " }),
+      event("assistant_message", { text: "Complete" }),
+    ]
+    assert.deepEqual(rows(events), direction ? ["Partial", "Correction", "Complete"] : ["Complete"])
+  }
+})
+
+test("an incomplete continuation cannot repeat the start of its phase after a direction", () => {
+  for (const segments of [["Checking.", "Hello world!"], ["Hello world!"], undefined]) {
+    const events = [
+      event("assistant_delta", { text: "Checking." }),
+      event("tool_call", { name: "Read", callId: "a" }),
+      event("assistant_delta", { text: "Hello" }),
+      event("user_message", { text: "Finish" }),
+      event("assistant_delta", { text: " wo" }),
+      event("assistant_message", { text: "Hello world!", segments }),
+    ]
+    assert.deepEqual(rows(events), ["Checking.", ["Read"], "Hello", "Finish", " world!"])
+  }
+})
+
+test("a final answer can start with the same sentence as an earlier update", () => {
+  for (const segments of [undefined, ["Checking. All clear."], ["Checking.", "Checking. All clear."]]) {
+    assert.deepEqual(rows([
+      event("assistant_delta", { text: "Checking." }),
+      event("tool_call", { name: "Read", callId: "a" }),
+      event("assistant_delta", { text: "Checking. All" }),
+      event("assistant_message", { text: "Checking. All clear.", segments }),
+    ]), ["Checking.", ["Read"], "Checking. All clear."])
+  }
+})
+
+test("a shared opening alone cannot prove the last phase contains a prior update", () => {
+  assert.deepEqual(rows([
+    event("assistant_delta", { text: "Saved." }),
+    event("user_message", { text: "What changed?" }),
+    event("assistant_delta", { text: "Old draft" }),
+    event("assistant_message", { text: "Saved. Three files changed.", segments: ["Saved. Three files changed."] }),
+  ]), ["Saved.", "What changed?", "Saved. Three files changed."])
+})
+
+test("thinking is live only until the next assistant text, tool start, or terminal event", () => {
+  const timeline = createSessionTimeline()
+  const thinking = () => timeline.snapshot().items.filter(item => item.kind === "activity").at(-1)?.thinking
+  timeline.append(event("thought_delta", { text: "First thought" }))
+  assert.equal(thinking(), true)
+  timeline.append(event("tool_call", { callId: "run", name: "Run tests" }))
+  assert.equal(thinking(), false)
+  timeline.append(event("tool_result", { callId: "run", isError: false }))
+  assert.equal(thinking(), false)
+  timeline.append(event("thought_delta", { text: "Second thought" }))
+  assert.equal(thinking(), true)
+  timeline.append(event("assistant_delta", { text: "Answer" }))
+  assert.equal(thinking(), false)
+  timeline.append(event("thought_delta", { text: "Last thought" }))
+  assert.equal(thinking(), true)
+  timeline.append(event("assistant_message", { text: "Answer" }))
+  assert.equal(thinking(), false)
+})
+
+test("invisible assistant whitespace never replaces the live indicator", () => {
+  const timeline = createSessionTimeline()
+  timeline.append(event("assistant_delta", { text: "\n" }))
+  assert.deepEqual(timeline.snapshot().items, [])
+  timeline.append(event("tool_call", { callId: "run", name: "Run" }))
+  timeline.append(event("assistant_delta", { text: " " }))
+  const last = timeline.snapshot().items.at(-1)
+  assert.ok(last?.kind === "activity" && last.tools[0]?.state === "pending")
+  timeline.append(event("assistant_delta", { text: "Done." }))
+  const answer = timeline.snapshot().items.at(-1)
+  assert.ok(answer?.kind === "message" && answer.text === " Done.")
+})

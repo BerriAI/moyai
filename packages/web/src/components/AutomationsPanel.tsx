@@ -1,9 +1,10 @@
 import React from "react"
 import type { Automation, Bot } from "@moyai/shared"
-import { CalendarClock, Check, Clock3, Loader2, Pause, Pencil, Play, Plus, Search, Slack, Webhook, Zap } from "lucide-react"
+import { CalendarClock, Check, Loader2, Pause, Pencil, Play, Plus, Search, Slack, Webhook } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
-import { ManagementDialog } from "./ManagementUI"
+import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
+import { SearchSelect } from "./SearchSelect"
 import "./automations.css"
 
 type Trigger = "schedule" | "slack" | "webhook"
@@ -16,7 +17,6 @@ const STARTERS = [
   { name: "CI check-in", frequency: "daily" as Frequency, prompt: "Review the latest CI results for the project. Investigate any failures, identify likely causes, and report concrete next steps with links to failing checks." },
 ]
 
-function errorMessage(error: unknown) { return error instanceof Error ? error.message : "Something went wrong. Please try again." }
 function timeLabel(hour: string, minute: string) {
   const h = Number(hour)
   return `${h % 12 || 12}:${minute.padStart(2, "0")} ${h < 12 ? "AM" : "PM"}`
@@ -62,7 +62,7 @@ export function AutomationsPanel({ onOpenSession, initialTrigger, onInitialTrigg
   const [notice, setNotice] = React.useState("")
   const [search, setSearch] = React.useState("")
   const [filter, setFilter] = React.useState<Filter>("all")
-  const [busyId, setBusyId] = React.useState("")
+  const [busy, setBusy] = React.useState<{ id: string; action: "run" | "toggle" }>()
   const [open, setOpen] = React.useState(false)
   const [editing, setEditing] = React.useState<Automation | undefined>()
   const [name, setName] = React.useState("")
@@ -77,9 +77,13 @@ export function AutomationsPanel({ onOpenSession, initialTrigger, onInitialTrigg
   const [formError, setFormError] = React.useState("")
   const [botsError, setBotsError] = React.useState("")
   const errorRef = React.useRef<HTMLDivElement>(null)
-  const nameId = React.useId(), promptId = React.useId(), triggerId = React.useId(), botIdField = React.useId()
-  const frequencyId = React.useId(), timeId = React.useId(), dayId = React.useId(), cronId = React.useId()
   const formId = React.useId()
+
+  React.useEffect(() => {
+    if (!notice) return
+    const timer = setTimeout(() => setNotice(""), 3500)
+    return () => clearTimeout(timer)
+  }, [notice])
 
   const load = React.useCallback(async () => {
     try {
@@ -155,7 +159,7 @@ export function AutomationsPanel({ onOpenSession, initialTrigger, onInitialTrigg
     finally { setSaving(false) }
   }
   async function toggle(item: Automation) {
-    setBusyId(item.id)
+    setBusy({ id: item.id, action: "toggle" })
     setError("")
     setNotice("")
     try {
@@ -164,78 +168,139 @@ export function AutomationsPanel({ onOpenSession, initialTrigger, onInitialTrigg
       setNotice(`${item.name} ${automation.enabled ? "resumed" : "paused"}.`)
       void load()
     } catch (cause) { setError(errorMessage(cause)) }
-    finally { setBusyId("") }
+    finally { setBusy(undefined) }
   }
   async function run(item: Automation) {
-    setBusyId(item.id)
+    setBusy({ id: item.id, action: "run" })
     setError("")
     setNotice("")
     try {
       const result = await api.runAutomation(item.id)
       if (result.sessionId) onOpenSession(result.sessionId)
-      else setNotice("This automation is already starting its maximum number of sessions. Try again shortly.")
+      else setError("Task limit reached. Try again when a session finishes.")
     } catch (cause) { setError(errorMessage(cause)) }
-    finally { setBusyId("") }
+    finally { setBusy(undefined) }
   }
 
-  return (
-    <div className="management-panel automation-panel">
-      <div className="panel-content">
-        <header className="automation-header">
-          <div><span className="automation-eyebrow">WORK ON REPEAT</span><h1>Automations</h1><p>Give recurring work a schedule, or start it when an event arrives.</p></div>
-          <Button onClick={() => openEditor()}><Plus aria-hidden="true" /> New automation</Button>
-        </header>
-        {error && <div className="automation-error" role="alert">{error}<Button variant="ghost" onClick={() => void load()}>Refresh list</Button></div>}
-        {notice && <div className="automation-notice" role="status"><Check size={15} aria-hidden="true" />{notice}</div>}
-        <div className="automation-toolbar">
-          <div className="automation-filters" role="group" aria-label="Filter automations">
-            {(["all", "active", "paused"] as Filter[]).map((value) => <button key={value} aria-pressed={filter === value} onClick={() => setFilter(value)}>{value === "all" ? "All" : value === "active" ? "Active" : "Paused"}<span>{value === "all" ? items.length : value === "active" ? activeCount : items.length - activeCount}</span></button>)}
-          </div>
-          <label className="automation-search"><Search size={15} aria-hidden="true" /><input type="search" aria-label="Search automations" placeholder="Search automations" value={search} onChange={(event) => setSearch(event.target.value)} /></label>
+  const botOptions = bots.filter(bot => bot.enabled || bot.id === botId).map(bot => ({
+    value: bot.id, label: bot.enabled ? bot.name : `${bot.name} (unavailable)`, disabled: !bot.enabled,
+  }))
+  if (botId && !botOptions.some(bot => bot.value === botId)) {
+    botOptions.push({ value: botId, label: "Unavailable bot", disabled: true })
+  }
+
+  return <div className="management-panel">
+    <div className="panel-content">
+      <PanelHeader title="Automations">
+        <Button onClick={() => openEditor()}><Plus />New automation</Button>
+      </PanelHeader>
+      {error && <ErrorNotice>{error}<Button variant="ghost" onClick={() => void load()}>Refresh</Button></ErrorNotice>}
+      {notice && <div className="action-toast" role="status"><Check size={16} />{notice}</div>}
+      {items.length > 0 && <div className="management-toolbar">
+        <SearchField value={search} onChange={setSearch} placeholder="Search automations" />
+        <div className="management-filters" role="group" aria-label="Filter automations">
+          {(["all", "active", "paused"] as const).map(value =>
+            <button key={value} aria-pressed={filter === value} onClick={() => setFilter(value)}>
+              {value === "all" ? "All" : value === "active" ? "Active" : "Paused"}
+              <span>{value === "all" ? items.length : value === "active" ? activeCount : items.length - activeCount}</span>
+            </button>)}
         </div>
-        {loading ? <div className="automation-empty" role="status"><Loader2 className="automation-spinner" />Loading automations…</div> : items.length === 0 && !error ? (
-          <div className="automation-empty"><span className="automation-empty-icon"><CalendarClock size={25} /></span><h2>Make room for the work that matters</h2><p>Schedule a project update, check CI each morning, or respond to a Slack mention. Moyai starts a fresh session for every run.</p><Button onClick={() => openEditor()}><Plus aria-hidden="true" /> Create your first automation</Button></div>
-        ) : shown.length === 0 && !error ? <div className="automation-empty"><Search size={24} /><h2>No matching automations</h2><p>Try a different search or filter.</p><Button variant="outline" onClick={() => { setSearch(""); setFilter("all") }}>Clear filters</Button></div> : (
-          <div className="automation-list">
-            {shown.map((item) => {
-              const Icon = item.triggerType === "cron" ? CalendarClock : item.webhookProvider === "slack" ? Slack : Webhook
-              const selectedBot = bots.find((bot) => bot.id === item.botId)
-              return <article className="automation-record" key={item.id}>
-                <span className="automation-record-icon"><Icon size={19} aria-hidden="true" /></span>
-                <div className="automation-record-copy">
-                  <div className="automation-record-heading"><button className="automation-record-title" onClick={() => openEditor(item)}>{item.name}</button><span className={`automation-status${item.enabled ? " is-active" : ""}`}><span />{item.enabled ? "Active" : "Paused"}</span></div>
-                  <p className="automation-record-prompt">{item.prompt}</p>
-                  <div className="automation-record-meta"><span><Clock3 size={12} aria-hidden="true" />{automationScheduleLabel(item)}{item.triggerType === "cron" && timezone ? ` · ${timezone}` : ""}</span>{selectedBot && <span>Runs with {selectedBot.name}</span>}</div>
-                  <div className="automation-record-history">{item.enabled && nextRuns[item.id] ? <span>Next {dateLabel(nextRuns[item.id]!)}</span> : null}<span>{item.lastRunAt ? `Last run ${dateLabel(item.lastRunAt)}` : "No runs yet"}</span></div>
-                </div>
-                <div className="automation-record-actions"><Button variant="outline" disabled={Boolean(busyId)} onClick={() => void run(item)}>{busyId === item.id ? <Loader2 className="automation-spinner" /> : <Play aria-hidden="true" />} Run now</Button><Button size="icon" variant="ghost" disabled={Boolean(busyId)} title={item.enabled ? "Pause automation" : "Resume automation"} aria-label={`${item.enabled ? "Pause" : "Resume"} ${item.name}`} onClick={() => void toggle(item)}>{item.enabled ? <Pause /> : <Play />}</Button><Button size="icon" variant="ghost" title="Edit automation" aria-label={`Edit ${item.name}`} onClick={() => openEditor(item)}><Pencil /></Button></div>
-              </article>
-            })}
-          </div>
-        )}
-      </div>
-      <ManagementDialog open={open} onOpenChange={(value) => { if (!saving) setOpen(value) }} title={editing ? "Edit automation" : "Create an automation"} description="Choose a trigger and tell Moyai what a successful run should deliver." footer={<><Button type="button" variant="outline" disabled={saving} onClick={() => setOpen(false)}>Cancel</Button><Button type="submit" form={formId} disabled={saving}>{saving && <Loader2 className="automation-spinner" />}{saving ? "Saving…" : editing ? "Save changes" : "Create automation"}</Button></>}>
-        <form id={formId} className="automation-editor" onSubmit={save}>
-          {!editing && <div className="automation-starters"><span>Start with an idea</span><div>{STARTERS.map((starter) => <button type="button" key={starter.name} onClick={() => { setName(starter.name); setPrompt(starter.prompt); setFrequency(starter.frequency); setTrigger("schedule") }}><Zap size={12} aria-hidden="true" />{starter.name}</button>)}</div></div>}
-          <div className="automation-field"><label htmlFor={nameId}>Name</label><input id={nameId} required maxLength={160} autoComplete="off" placeholder="e.g. Daily project update" value={name} onChange={(event) => setName(event.target.value)} /></div>
-          <section className="automation-step"><div className="automation-step-heading"><span>1</span><h3>When should it run?</h3></div>
-            <div className="automation-field"><label htmlFor={triggerId}>Trigger</label><select id={triggerId} value={trigger} onChange={(event) => setTrigger(event.target.value as Trigger)}><option value="schedule">On a schedule</option><option value="slack">When mentioned in Slack</option><option value="webhook">When a webhook arrives</option></select></div>
-            {trigger === "schedule" ? <>
-              <div className="automation-schedule-fields"><div className="automation-field"><label htmlFor={frequencyId}>Repeat</label><select id={frequencyId} value={frequency} onChange={(event) => setFrequency(event.target.value as Frequency)}><option value="daily">Every day</option><option value="weekdays">Weekdays</option><option value="weekly">Every week</option><option value="custom">Custom schedule</option></select></div>
-                {frequency === "weekly" && <div className="automation-field"><label htmlFor={dayId}>Day</label><select id={dayId} value={day} onChange={(event) => setDay(event.target.value)}>{DAYS.map((label, index) => <option key={label} value={index}>{label}</option>)}</select></div>}
-                {frequency !== "custom" && <div className="automation-field"><label htmlFor={timeId}>Time</label><input id={timeId} type="time" required value={time} onChange={(event) => setTime(event.target.value)} /></div>}
-              </div>
-              {frequency === "custom" && <div className="automation-field"><label htmlFor={cronId}>Cron expression</label><input id={cronId} className="automation-cron" required placeholder="0 9 * * 1-5" value={cron} onChange={(event) => setCron(event.target.value)} aria-describedby={`${cronId}-hint`} /><small id={`${cronId}-hint`}>Minute · hour · day of month · month · day of week. For example, 0 9 * * 1-5 runs on weekdays at 9 AM.</small></div>}
-              <div className="automation-schedule-summary"><CalendarClock size={15} aria-hidden="true" /><span>{schedulePreview}<small>Timezone: {timezone || "server time"}. Schedules follow the server’s timezone.</small></span></div>
-            </> : <div className="automation-trigger-help"><p>{trigger === "slack" ? "Starts a new session when the Slack app receives a mention. Each mention runs all active Slack automations." : "Starts a new session for each new event sent to the webhook endpoint. Each event runs all active webhook automations."}</p><p>The event is included with your instructions as context.</p>{onNavigateIntegrations && <button type="button" onClick={() => { setOpen(false); onNavigateIntegrations() }}>View {trigger === "slack" ? "Slack" : "webhook"} setup in Integrations →</button>}</div>}
-          </section>
-          <section className="automation-step"><div className="automation-step-heading"><span>2</span><h3>What should Moyai do?</h3></div><div className="automation-field"><label htmlFor={promptId}>Instructions for each run</label><textarea id={promptId} required rows={4} placeholder="Describe the task, the project or sources to use, and the result you want." value={prompt} onChange={(event) => setPrompt(event.target.value)} /></div>
-            <details className="automation-advanced"><summary>Agent settings <span>Optional</span></summary><div className="automation-field"><label htmlFor={botIdField}>Run with</label><select id={botIdField} value={botId} onChange={(event) => setBotId(event.target.value)}><option value="">Default agent</option>{bots.filter((bot) => bot.enabled || bot.id === botId).map((bot) => <option key={bot.id} value={bot.id} disabled={!bot.enabled}>{bot.name}{!bot.enabled ? " (unavailable)" : ""}</option>)}{botId && !bots.some((bot) => bot.id === botId) && <option value={botId}>Unavailable bot — choose another</option>}</select><small>A bot adds its instructions, model, and environment to every run.</small>{botsError && <small role="status">{botsError}</small>}</div></details>
-          </section>
-          {formError && <div ref={errorRef} className="automation-error" role="alert">{formError}</div>}
-          {editing && !editing.enabled && <p className="automation-form-note">This automation is paused. Saving keeps it paused until you resume it.</p>}
-        </form>
-      </ManagementDialog>
+      </div>}
+      {loading ? <p className="management-muted" role="status">Loading automations…</p>
+        : !items.length && !error ? <EmptyState icon={CalendarClock} title="No automations yet"
+          description="Run a task on a schedule, Slack mention, or webhook." />
+        : !shown.length && !error ? <EmptyState icon={Search} title="No matching automations" description="Try another name or filter.">
+            <Button variant="outline" onClick={() => { setSearch(""); setFilter("all") }}>Clear filters</Button>
+          </EmptyState>
+        : <div>{shown.map(item => {
+          const Icon = item.triggerType === "cron" ? CalendarClock : item.webhookProvider === "slack" ? Slack : Webhook
+          const bot = bots.find(bot => bot.id === item.botId)
+          const action = busy?.id === item.id ? busy.action : undefined
+          const toggleLabel = item.enabled ? "Pause" : "Resume"
+          return <article className="management-row automation-row" key={item.id}>
+            <Icon size={20} aria-hidden />
+            <div className="management-row-copy">
+              <button onClick={() => openEditor(item)}>{item.name}</button>
+              {!item.enabled && <span className="management-status">Paused</span>}
+              <p>{[automationScheduleLabel(item), item.triggerType === "cron" && timezone, bot?.name].filter(Boolean).join(" · ")}</p>
+              <details>
+                <summary>{item.enabled && nextRuns[item.id] ? `Next ${dateLabel(nextRuns[item.id]!)}`
+                  : item.lastRunAt ? `Last run ${dateLabel(item.lastRunAt)}` : "No runs yet"}</summary>
+                {item.enabled && nextRuns[item.id] && item.lastRunAt && <small>Last run {dateLabel(item.lastRunAt)}</small>}
+                <p>{item.prompt}</p>
+              </details>
+            </div>
+            <div className="management-actions">
+              <Button variant="ghost" size="sm" disabled={Boolean(busy)} onClick={() => void run(item)}>
+                {action === "run" ? <Loader2 className="spinning" /> : <Play />}Run now
+              </Button>
+              <Button size="icon" variant="ghost" disabled={Boolean(busy)} title={toggleLabel}
+                aria-label={`${toggleLabel} ${item.name}`} onClick={() => void toggle(item)}>
+                {action === "toggle" ? <Loader2 className="spinning" /> : item.enabled ? <Pause /> : <Play />}
+              </Button>
+              <Button size="icon" variant="ghost" title="Edit automation" aria-label={`Edit ${item.name}`}
+                onClick={() => openEditor(item)}><Pencil /></Button>
+            </div>
+          </article>
+        })}</div>}
     </div>
-  )
+    <ManagementDialog open={open} onOpenChange={value => { if (!saving) setOpen(value) }}
+      title={editing ? "Edit automation" : "New automation"}
+      footer={<>
+        <Button type="button" variant="ghost" disabled={saving} onClick={() => setOpen(false)}>Cancel</Button>
+        <Button type="submit" form={formId} disabled={saving}>
+          {saving ? "Saving…" : editing ? "Save changes" : "Create automation"}
+        </Button>
+      </>}>
+      <form id={formId} className="management-form" onSubmit={save}>
+        {!editing && !name && !prompt && trigger === "schedule" && <details className="management-details">
+          <summary>Use a template</summary>
+          <div className="automation-starters">{STARTERS.map(starter =>
+            <Button variant="ghost" type="button" key={starter.name} onClick={() => {
+              setName(starter.name); setPrompt(starter.prompt); setFrequency(starter.frequency)
+            }}>{starter.name}</Button>)}</div>
+        </details>}
+        <Field label="Name"><input required maxLength={160} autoComplete="off" placeholder="Daily project update"
+          value={name} onChange={event => setName(event.target.value)} /></Field>
+        <Field label="Trigger">
+          <SearchSelect<Trigger> label="Trigger" value={trigger} onChange={setTrigger} options={[
+            { value: "schedule", label: "Schedule" }, { value: "slack", label: "Slack mention" },
+            { value: "webhook", label: "Webhook" },
+          ]} />
+        </Field>
+        {trigger === "schedule" ? <div className="automation-schedule">
+          <div>
+            <Field label="Repeat">
+              <SearchSelect<Frequency> label="Repeat" value={frequency} onChange={setFrequency} options={[
+                { value: "daily", label: "Every day" }, { value: "weekdays", label: "Weekdays" },
+                { value: "weekly", label: "Weekly" }, { value: "custom", label: "Custom cron" },
+              ]} />
+            </Field>
+            {frequency === "weekly" && <Field label="Day">
+              <SearchSelect label="Day" value={day} onChange={setDay}
+                options={DAYS.map((label, index) => ({ value: String(index), label }))} />
+            </Field>}
+            {frequency === "custom"
+              ? <Field label="Cron expression"><input required placeholder="0 9 * * 1-5" value={cron} onChange={e => setCron(e.target.value)} /></Field>
+              : <Field label="Time"><input type="time" required value={time} onChange={e => setTime(e.target.value)} /></Field>}
+          </div>
+          <small role="status">{schedulePreview} · {timezone || "Server time"}</small>
+        </div> : <div className="automation-trigger-help">
+          Each {trigger === "slack" ? "mention" : "event"} runs all active {trigger === "slack" ? "Slack" : "webhook"} automations.
+          {onNavigateIntegrations && <button type="button" onClick={() => { setOpen(false); onNavigateIntegrations() }}>
+            View setup
+          </button>}
+        </div>}
+        <Field label="Instructions"><textarea required rows={4} placeholder="What should run?"
+          value={prompt} onChange={event => setPrompt(event.target.value)} /></Field>
+        <Field label="Run with">
+          <SearchSelect label="Run with" value={botId} onChange={setBotId}
+            options={[{ value: "", label: "Default agent" }, ...botOptions]} />
+        </Field>
+        {botsError && <small role="status">{botsError}</small>}
+        {formError && <div ref={errorRef}><ErrorNotice>{formError}</ErrorNotice></div>}
+        {editing && !editing.enabled && <small>Saving keeps this automation paused.</small>}
+      </form>
+    </ManagementDialog>
+  </div>
 }

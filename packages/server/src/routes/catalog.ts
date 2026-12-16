@@ -6,6 +6,8 @@ import type { FastifyInstance } from "fastify"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import type { SandboxProvider } from "../runtime/opensandbox.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
+import type { Store } from "../db/store.js"
+import { resolveSessionDefaults } from "../session-defaults.js"
 
 export function registerCatalogRoutes(
   app: FastifyInstance,
@@ -13,9 +15,11 @@ export function registerCatalogRoutes(
   sandboxes: SandboxProvider,
   gateway: LiteLLMGateway,
   config: AppConfig,
+  store: Store,
 ): void {
   app.get("/api/harnesses", async () => ({
     harnesses: orchestrator.listHarnesses(),
+    defaults: await resolveSessionDefaults(store, config),
   }))
 
   app.get("/api/blueprints", async () => ({

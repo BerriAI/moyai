@@ -7,6 +7,7 @@ import type { Store } from "../db/store.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { chatSettings } from "../runtime/tasks.js"
 import { getRequestUser } from "../auth/auth.js"
+import { resolveSessionDefaults } from "../session-defaults.js"
 
 const BotUpdateSchema = BotSchema.pick({
   name: true,
@@ -43,6 +44,7 @@ export function registerBotRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const now = new Date().toISOString()
     const body = (request.body ?? {}) as Record<string, unknown>
+    const defaults = body.harnessId == null || body.modelId == null ? await resolveSessionDefaults(store, config) : undefined
     const parsed = BotSchema.safeParse({
       id: `bot-${randomUUID()}`,
       name: body.name,
@@ -50,9 +52,9 @@ export function registerBotRoutes(
       avatarIcon: body.avatarIcon,
       avatarColor: body.avatarColor,
       ownerId: user.id,
-      harnessId: body.harnessId ?? "claude-code",
+      harnessId: body.harnessId ?? defaults?.harnessId,
       blueprintId: body.blueprintId ?? "portable-default",
-      modelId: body.modelId ?? config.defaultModel,
+      modelId: body.modelId ?? defaults?.modelId,
       systemPrompt: body.systemPrompt ?? "",
       maxChildSessions: body.maxChildSessions ?? 5,
       enabled: body.enabled ?? true,

@@ -1,15 +1,21 @@
 import assert from "node:assert/strict"
-import { execFileSync } from "node:child_process"
+import { execFile, execFileSync } from "node:child_process"
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs"
+import { createServer } from "node:http"
+import { createServer as createTlsServer } from "node:https"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { describe, it } from "node:test"
 import { fileURLToPath } from "node:url"
+import { promisify } from "node:util"
 
 const chartDir = fileURLToPath(new URL(".", import.meta.url))
 const gatewayUrl = "https://gateway.example.test"
 
-function renderTemplate(template, sets = []) {
+function renderTemplate(template, sets = [], flags = []) {
   return execFileSync(
     "helm",
-    ["template", "moyai", chartDir, ...(template ? ["--show-only", `templates/${template}.yaml`] : []), ...sets.flatMap((s) => ["--set", s])],
+    ["template", "moyai", chartDir, ...(template ? ["--show-only", `templates/${template}.yaml`] : []), ...sets.flatMap((s) => ["--set", s]), ...flags],
     { encoding: "utf8" },
   )
 }
@@ -17,6 +23,17 @@ function renderTemplate(template, sets = []) {
 function renderDeployment(sets) {
   return renderTemplate("deployment", sets)
 }
+
+it("references an existing runner bind signing Secret only when configured", () => {
+  assert.doesNotMatch(renderDeployment([]), /MOYAI_RUNNER_BIND_PRIVATE_KEY/)
+  assert.match(renderDeployment(["runnerBind.existingSecret=runner-bind", "runnerBind.secretKey=signing.pem"]),
+    /MOYAI_RUNNER_BIND_PRIVATE_KEY\n\s+valueFrom:\n\s+secretKeyRef:\n\s+name: "runner-bind"\n\s+key: "signing.pem"/)
+})
+
+it("renders the database pool environment value only when configured", () => {
+  assert.match(renderDeployment(["database.poolMax=24"]), /name: MOYAI_DATABASE_POOL_MAX\n\s+value: "24"/)
+  assert.doesNotMatch(renderDeployment(["database.poolMax=null"]), /MOYAI_DATABASE_POOL_MAX/)
+})
 
 describe("Moyai Helm chart node drain protection", () => {
   const serverSelector = /matchLabels:\n\s+app\.kubernetes\.io\/name: moyai\n\s+app\.kubernetes\.io\/instance: moyai\n\s+app\.kubernetes\.io\/component: server/
@@ -29,7 +46,7 @@ describe("Moyai Helm chart node drain protection", () => {
   })
 
   it("allows one evacuation with multiple replicas and spreads replicas across eligible nodes", () => {
-    const sets = ["replicaCount=3"]
+    const sets = ["replicaCount=3", "storage.s3Bucket=moyai-checkpoints"]
     const budget = renderTemplate("poddisruptionbudget", sets)
     assert.match(budget, /minAvailable: 2\n/)
     assert.match(budget, serverSelector)
@@ -46,6 +63,13 @@ describe("Moyai Helm chart node drain protection", () => {
 })
 
 describe("Moyai Helm chart image wiring", () => {
+  it("keeps production mode on the server instead of inheriting it in sandbox shells", () => {
+    const dockerfile = readFileSync(new URL("../../Dockerfile", import.meta.url), "utf8")
+    assert.doesNotMatch(dockerfile, /^ENV\b[^\n]*\bNODE_ENV(?:=|\s)/m)
+    assert.match(dockerfile, /^CMD \["env", "NODE_ENV=production", "node", "\/app\/packages\/server\/dist\/index\.js"\]$/m)
+    assert.match(renderDeployment([]), /name: NODE_ENV\n\s+value: "production"/)
+  })
+
   it("selects the server command and passes the same image to OpenSandbox by default", () => {
     const defaults = renderDeployment([])
     const image = defaults.match(/image: "(ghcr\.io\/berriai\/moyai:[^"]+)"/)?.[1]
@@ -71,7 +95,268 @@ describe("Moyai Helm chart image wiring", () => {
   })
 })
 
+describe("Moyai Helm chart sandbox image pre-pull", () => {
+  const enabled = "sandboxImagePrepull.enabled=true"
+  const sandboxImage = deployment => deployment.match(/name: MOYAI_SANDBOX_IMAGE\n\s+value: "([^"]+)"/)?.[1]
+  const initImage = daemonSet => daemonSet.match(/initContainers:\n\s+- name: sandbox-image\n\s+image: "([^"]+)"/)?.[1]
+
+  it("does not render a DaemonSet by default", () => {
+    assert.doesNotMatch(renderTemplate(undefined), /kind: DaemonSet/)
+  })
+
+  it("renders the server without a DaemonSet when sandboxImagePrepull is absent", () => {
+    const rendered = renderTemplate(undefined, ["sandboxImagePrepull=null"])
+    assert.match(rendered, /kind: Deployment/)
+    assert.doesNotMatch(rendered, /kind: DaemonSet/)
+  })
+
+  it("shares the sandbox reference for a server image fallback and a digest-pinned override", () => {
+    const fallback = ["image.repository=registry.example.test/moyai", "image.tag=canary"]
+    const override = `opensandbox.sandboxImage=registry.example.test/runner@sha256:${"a".repeat(64)}`
+    const before = renderTemplate("sandbox-image-prepull", [enabled, ...fallback])
+    const after = renderTemplate("sandbox-image-prepull", [enabled, ...fallback, override])
+    assert.equal(initImage(before), "registry.example.test/moyai:canary")
+    assert.equal(initImage(before), sandboxImage(renderDeployment(fallback)))
+    assert.equal(initImage(after), override.split("=")[1])
+    assert.equal(initImage(after), sandboxImage(renderDeployment([...fallback, override])))
+    assert.match(after, /kind: DaemonSet/)
+    assert.match(after, /imagePullPolicy: IfNotPresent/)
+    assert.match(after, /name: pause\n\s+image: registry\.k8s\.io\/pause:/)
+  })
+
+  it("defaults placement to the reference sandbox NodePool when enabled bare", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [enabled])
+    assert.match(rendered, /nodeSelector:\n\s+karpenter\.sh\/nodepool: opensandbox-sandboxes/)
+    assert.match(rendered, /tolerations:\n\s+- key: workload\.litellm\.ai\/opensandbox\n\s+operator: Exists\n\s+effect: NoSchedule/)
+  })
+
+  it("replaces the default placement entirely once any placement value is set", () => {
+    const sets = [
+      ["sandboxImagePrepull.nodeSelector.pool=sandboxes"],
+      ["sandboxImagePrepull.tolerations[0].key=sandbox", "sandboxImagePrepull.tolerations[0].operator=Exists"],
+    ]
+    for (const set of sets) {
+      const rendered = renderTemplate("sandbox-image-prepull", [enabled, ...set])
+      assert.doesNotMatch(rendered, /karpenter\.sh\/nodepool|workload\.litellm\.ai\/opensandbox/)
+    }
+  })
+
+  it("appends the startup taint toleration to the default placement", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [enabled, "sandboxImagePrepull.startupTaintKey=example.com/sandbox-prepull"])
+    assert.match(rendered, /tolerations:\n\s+- key: workload\.litellm\.ai\/opensandbox\n\s+operator: Exists\n\s+effect: NoSchedule\n\s+- key: "example\.com\/sandbox-prepull"/)
+  })
+
+  it("waits for node readiness before removing the startup taint", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [enabled, "sandboxImagePrepull.startupTaintKey=example.com/sandbox-prepull"])
+    assert.match(rendered, /condition\.type === "Ready" && condition\.status === "True"/)
+  })
+
+  it("configures sandbox-node placement and keeps the pre-pull pods out of the server selector", () => {
+    const daemonSet = renderTemplate("sandbox-image-prepull", [
+      enabled,
+      "sandboxImagePrepull.nodeSelector.pool=sandboxes",
+      "sandboxImagePrepull.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution[0].weight=1",
+      "sandboxImagePrepull.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution[0].preference.matchExpressions[0].key=pool",
+      "sandboxImagePrepull.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution[0].preference.matchExpressions[0].operator=Exists",
+      "sandboxImagePrepull.tolerations[0].key=sandbox",
+      "sandboxImagePrepull.tolerations[0].operator=Exists",
+      "sandboxImagePrepull.priorityClassName=prepull",
+      "sandboxImagePrepull.resources.requests.cpu=10m",
+    ])
+    assert.match(daemonSet, /nodeSelector:\n\s+pool: sandboxes/)
+    assert.match(daemonSet, /affinity:\n\s+nodeAffinity:/)
+    assert.match(daemonSet, /tolerations:\n\s+- key: sandbox/)
+    assert.match(daemonSet, /priorityClassName: "prepull"/)
+    assert.equal([...daemonSet.matchAll(/cpu: 10m/g)].length, 2)
+    assert.match(daemonSet, /app\.kubernetes\.io\/component: sandbox-image-prepull/)
+    assert.match(renderTemplate("service"), /app\.kubernetes\.io\/component: server/)
+  })
+
+  it("references registry pull secrets when configured", () => {
+    assert.doesNotMatch(renderTemplate("sandbox-image-prepull", [enabled]), /imagePullSecrets:/)
+    const daemonSet = renderTemplate("sandbox-image-prepull", [enabled, "sandboxImagePrepull.imagePullSecrets[0].name=registry-credentials"])
+    assert.match(daemonSet, /imagePullSecrets:\n\s+- name: registry-credentials/)
+  })
+
+  it("renders no node credentials or taint helper without a startup taint key", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [enabled])
+    assert.doesNotMatch(rendered, /remove-startup-taint|kind: ServiceAccount|kind: ClusterRole|serviceAccountName:/)
+  })
+
+  it("gates nodes on the startup taint using the runner image as the pull proof", () => {
+    const gate = "sandboxImagePrepull.startupTaintKey=example.com/sandbox-prepull"
+    const override = `opensandbox.sandboxImage=registry.example.test/runner@sha256:${"b".repeat(64)}`
+    const rendered = renderTemplate("sandbox-image-prepull", [enabled, gate, override])
+    // The untaint step runs on the exact runner reference, after the pre-pull step.
+    assert.match(rendered, new RegExp(`- name: remove-startup-taint\\n\\s+image: "${override.split("=")[1]}"\\n\\s+imagePullPolicy: IfNotPresent`))
+    assert.ok(rendered.indexOf("name: sandbox-image") < rendered.indexOf("name: remove-startup-taint"))
+    // The DaemonSet tolerates the taint it removes and names the key for the helper.
+    assert.match(rendered, /- key: "example\.com\/sandbox-prepull"\n\s+operator: Exists\n\s+effect: NoSchedule/)
+    assert.match(rendered, /name: STARTUP_TAINT_KEY\n\s+value: "example\.com\/sandbox-prepull"/)
+    assert.match(rendered, /name: NODE_NAME\n\s+valueFrom:\n\s+fieldRef:\n\s+fieldPath: spec\.nodeName/)
+    // Credentials: projected token only, bound to get/patch on nodes.
+    assert.match(rendered, /serviceAccountName: moyai-sandbox-prepull\n\s+automountServiceAccountToken: false/)
+    assert.match(rendered, /kind: ClusterRole[\s\S]+resources: \["nodes"\]\n\s+verbs: \["get", "patch"\]/)
+    assert.match(rendered, /kind: ClusterRoleBinding[\s\S]+- kind: ServiceAccount\n\s+name: moyai-sandbox-prepull/)
+    assert.match(rendered, /projected:\n\s+sources:\n\s+- serviceAccountToken:/)
+  })
+
+  it("keeps operator tolerations alongside the startup taint toleration", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [
+      enabled,
+      "sandboxImagePrepull.startupTaintKey=example.com/sandbox-prepull",
+      "sandboxImagePrepull.tolerations[0].key=sandbox",
+      "sandboxImagePrepull.tolerations[0].operator=Exists",
+    ])
+    assert.match(rendered, /tolerations:\n\s+- key: sandbox\n\s+operator: Exists\n\s+- key: "example\.com\/sandbox-prepull"/)
+  })
+
+  it("caches extra images before the runner image and the taint removal", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [
+      enabled,
+      "sandboxImagePrepull.startupTaintKey=example.com/sandbox-prepull",
+      `sandboxImagePrepull.extraImages[0]=registry.example.test/runner@sha256:${"c".repeat(64)}`,
+    ])
+    assert.match(rendered, new RegExp(`- name: extra-image-0\\n\\s+image: "registry.example.test/runner@sha256:${"c".repeat(64)}"\\n\\s+imagePullPolicy: IfNotPresent\\n\\s+command: \\["/bin/true"\\]`))
+    assert.ok(rendered.indexOf("name: extra-image-0") < rendered.indexOf("name: sandbox-image"))
+    assert.ok(rendered.indexOf("name: sandbox-image") < rendered.indexOf("name: remove-startup-taint"))
+  })
+})
+
+describe("Moyai Helm chart rolling availability", () => {
+  it("requires a Kubernetes version that enables lifecycle sleep by default", () => {
+    assert.throws(() => renderTemplate("deployment", [], ["--kube-version", "1.29.9"]), /incompatible with Kubernetes/)
+    assert.match(renderTemplate("deployment", [], ["--kube-version", "v1.30.0-eks-test"]), /preStop:\s+sleep:/)
+  })
+
+  it("keeps the old replica serving while its replacement starts and allows time to drain", () => {
+    const deployment = renderDeployment(["auth.mode=accounts", "database.existingSecret=moyai-database"])
+    assert.match(deployment, /type: RollingUpdate\s+rollingUpdate:\s+maxSurge: 1\s+maxUnavailable: 0/)
+    assert.match(deployment, /minReadySeconds: 10/)
+    assert.match(deployment, /terminationGracePeriodSeconds: 100/)
+    assert.match(deployment, /preStop:\s+sleep:\s+seconds: 35/)
+    assert.match(deployment, /startupProbe:\s+httpGet:\s+path: \/api\/health/)
+  })
+
+  it("recreates deployments with pod-local checkpoints without a surge pod", () => {
+    const deployment = renderDeployment([])
+    assert.match(deployment, /strategy:\s+type: Recreate/)
+    assert.doesNotMatch(deployment, /rollingUpdate:/)
+  })
+
+  it("routes an opt-in IP ALB to the service with a consistent drain budget", () => {
+    assert.doesNotMatch(renderTemplate(undefined), /kind: Ingress/)
+    const sets = ["ingress.enabled=true", "ingress.host=moyai.example.test"]
+    const ingress = renderTemplate("ingress", sets)
+    assert.match(ingress, /target-type: ip/)
+    assert.match(ingress, /healthcheck-path: \/api\/health/)
+    assert.match(ingress, /healthcheck-interval-seconds: "10"/)
+    assert.match(ingress, /target-group-attributes: deregistration_delay.timeout_seconds=30/)
+    assert.match(ingress, /service:\s+name: moyai\s+port:\s+name: http/)
+    assert.throws(() => renderTemplate("ingress", [...sets, "rollout.preStopSeconds=30"]), /preStopSeconds must exceed/)
+  })
+
+  it("passes the configured HTTP drain timeout and reserves time for cleanup", () => {
+    const sets = ["rollout.preStopSeconds=35", "rollout.drainSeconds=20"]
+    assert.match(renderDeployment([...sets, "rollout.terminationGracePeriodSeconds=65"]), /name: MOYAI_HTTP_DRAIN_SECONDS\s+value: "20"/)
+    assert.throws(() => renderDeployment([...sets, "rollout.terminationGracePeriodSeconds=64"]), /10 seconds for cleanup/)
+  })
+
+  it("preserves operator target group attributes and enforces the configured deregistration delay", () => {
+    const annotation = "ingress.annotations.alb\\.ingress\\.kubernetes\\.io/target-group-attributes"
+    const ingress = renderTemplate("ingress", [
+      "ingress.enabled=true",
+      "ingress.host=moyai.example.test",
+      "ingress.alb.deregistrationDelaySeconds=20",
+    ], ["--set-string", `${annotation}=stickiness.enabled=true\\, deregistration_delay.timeout_seconds=90\\,load_balancing.algorithm.type=least_outstanding_requests`])
+    const attributes = ingress.match(/target-group-attributes: (.+)/)?.[1].split(",")
+    assert.deepEqual(new Set(attributes), new Set([
+      "stickiness.enabled=true",
+      "load_balancing.algorithm.type=least_outstanding_requests",
+      "deregistration_delay.timeout_seconds=20",
+    ]))
+  })
+})
+
+describe("Moyai Helm chart autoscaling", () => {
+  it("lets the HPA manage replicas and uses its minimum for placement and eviction protection", () => {
+    assert.doesNotMatch(renderTemplate(undefined), /kind: HorizontalPodAutoscaler/)
+    const sets = ["autoscaling.enabled=true", "autoscaling.minReplicas=3", "replicaCount=0", "storage.s3Bucket=moyai-checkpoints"]
+    const hpa = renderTemplate("hpa", sets)
+    assert.match(hpa, /apiVersion: autoscaling\/v2/)
+    assert.match(hpa, /minReplicas: 3\s+maxReplicas: 5/)
+    assert.match(hpa, /name: cpu\s+target:\s+type: Utilization\s+averageUtilization: 70/)
+    assert.match(hpa, /name: memory\s+target:\s+type: Utilization\s+averageUtilization: 80/)
+    assert.match(hpa, /scaleDown:\s+stabilizationWindowSeconds: 300/)
+    const deployment = renderDeployment(sets)
+    assert.match(deployment, /\breplicas: 3\n/)
+    assert.match(deployment, /topologySpreadConstraints:/)
+    assert.match(renderTemplate("poddisruptionbudget", sets), /minAvailable: 2/)
+  })
+
+  it("renders the configured replica count when it exceeds the HPA minimum and no live Deployment is available", () => {
+    const deployment = renderDeployment(["autoscaling.enabled=true", "autoscaling.minReplicas=2", "replicaCount=4", "storage.s3Bucket=moyai-checkpoints"])
+    assert.match(deployment, /\breplicas: 4\n/)
+  })
+
+  it("caps replicas at the HPA maximum when no live Deployment is available", () => {
+    const deployment = renderDeployment(["autoscaling.enabled=true", "autoscaling.maxReplicas=5", "replicaCount=7", "storage.s3Bucket=moyai-checkpoints"])
+    assert.match(deployment, /\breplicas: 5\n/)
+  })
+
+  it("preserves an in-range live replica count and brings out-of-range counts within HPA bounds", async (t) => {
+    let replicas
+    const groups = { apps: "v1", policy: "v1", autoscaling: "v2" }
+    const resources = (groupVersion, kinds) => ({
+      groupVersion,
+      resources: Object.entries(kinds).map(([name, kind]) => ({ name, kind, namespaced: true })),
+    })
+    const server = createServer((request, response) => {
+      const payload = {
+        "/version": { gitVersion: "v1.36.0" },
+        "/api": { versions: ["v1"] },
+        "/apis": { groups: Object.entries(groups).map(([name, version]) => ({ name, versions: [{ groupVersion: `${name}/${version}`, version }] })) },
+        "/api/v1": resources("v1", { serviceaccounts: "ServiceAccount", services: "Service" }),
+        "/apis/apps/v1": resources("apps/v1", { deployments: "Deployment" }),
+        "/apis/policy/v1": resources("policy/v1", { poddisruptionbudgets: "PodDisruptionBudget" }),
+        "/apis/autoscaling/v2": resources("autoscaling/v2", { horizontalpodautoscalers: "HorizontalPodAutoscaler" }),
+        "/apis/apps/v1/namespaces/default/deployments/moyai": {
+          apiVersion: "apps/v1", kind: "Deployment",
+          metadata: {
+            name: "moyai", namespace: "default",
+            labels: { "app.kubernetes.io/managed-by": "Helm" },
+            annotations: { "meta.helm.sh/release-name": "moyai", "meta.helm.sh/release-namespace": "default" },
+          },
+          spec: { replicas },
+        },
+      }[new URL(request.url, "http://localhost").pathname]
+      response.writeHead(payload ? 200 : 404, { "Content-Type": "application/json" })
+      response.end(JSON.stringify(payload ?? {}))
+    })
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
+    t.after(() => new Promise((resolve) => server.close(resolve)))
+    for (const [live, expected] of [[0, 2], [3, 3], [7, 5]]) {
+      replicas = live
+      const { stdout } = await promisify(execFile)("helm", [
+        "template", "moyai", chartDir, "--show-only", "templates/deployment.yaml",
+        "--dry-run=server", "--disable-openapi-validation", "--namespace", "default", "--kubeconfig", "/dev/null",
+        "--kube-apiserver", `http://127.0.0.1:${server.address().port}`,
+        "--set", "autoscaling.enabled=true,autoscaling.minReplicas=2,autoscaling.maxReplicas=5,storage.s3Bucket=moyai-checkpoints",
+      ])
+      assert.match(stdout, new RegExp(`^  replicas: ${expected}$`, "m"), `live replica count: ${live}`)
+    }
+  })
+
+  it("rejects missing resource requests", () => {
+    assert.throws(() => renderTemplate("hpa", ["autoscaling.enabled=true", "storage.s3Bucket=moyai-checkpoints", "resources.requests.cpu=null"]), /requires resources.requests.cpu and resources.requests.memory/)
+  })
+})
 describe("Moyai Helm chart gateway env wiring", () => {
+  it("defaults the model to Anthropic Fable 5 and supports overriding it", () => {
+    assert.match(renderDeployment(["auth.mode=accounts"]), /name: MOYAI_DEFAULT_MODEL\n\s+value: "anthropic\/claude-fable-5"/)
+    assert.match(renderDeployment(["auth.mode=accounts", "gateway.defaultModel=openai/gpt-5.4"]), /name: MOYAI_DEFAULT_MODEL\n\s+value: "openai\/gpt-5\.4"/)
+  })
+
   it("forwards SSO users to LITELLM_API_URL in accounts mode and keeps the key for password accounts", () => {
     const accountsWithGatewayAndSecret = renderDeployment([
       "auth.mode=accounts",
@@ -124,5 +409,189 @@ describe("Moyai Helm chart single sign-on", () => {
     assert.doesNotMatch(renderDeployment(["auth.mode=accounts"]), /MOYAI_SSO_/)
     assert.doesNotMatch(renderDeployment(["auth.mode=litellm", `gateway.apiBase=${gatewayUrl}`, ...sso]), /MOYAI_SSO_/)
     assert.throws(() => renderDeployment(["auth.mode=accounts", "auth.sso.issuer=https://example.okta.com"]), /requires auth\.sso\.clientId/)
+  })
+})
+
+describe("Moyai Helm chart checkpoint storage", () => {
+  const backend = (sets = []) => renderDeployment(sets).match(/name: MOYAI_CHECKPOINT_STORAGE\n\s+value: "([^"]+)"/)?.[1]
+  const database = ["auth.mode=accounts", "database.existingSecret=moyai-database"]
+
+  it("selects local for a default install, PostgreSQL with a database, and S3 with a bucket", () => {
+    assert.equal(backend(), "local")
+    assert.doesNotMatch(renderDeployment([]), /MOYAI_S3_BUCKET/)
+    assert.equal(backend(database), "postgres")
+    assert.equal(backend(["auth.mode=accounts", "database.url=postgresql://database.example.test/moyai"]), "postgres")
+    assert.equal(backend([...database, "storage.s3Bucket=moyai-checkpoints"]), "s3")
+    assert.match(renderDeployment(["storage.s3Bucket=moyai-checkpoints"]), /name: MOYAI_S3_BUCKET\n\s+value: "moyai-checkpoints"/)
+    assert.equal(backend([...database, "storage.backend=postgres", "replicaCount=2"]), "postgres")
+    assert.equal(backend(["storage.backend=local"]), "local")
+  })
+
+  it("rejects PostgreSQL checkpoints without a database or a supported signing mode", () => {
+    assert.throws(() => renderDeployment(["storage.backend=postgres", "auth.mode=accounts"]), /requires database\.existingSecret or database\.url/)
+    assert.throws(() => renderDeployment(["database.existingSecret=moyai-database"]), /auth\.mode=dev is not supported/)
+    assert.throws(() => renderDeployment(["storage.backend=postgres", "database.existingSecret=moyai-database"]), /auth\.mode=dev is not supported/)
+    assert.throws(() => renderDeployment(["auth.mode=local", "database.existingSecret=moyai-database"]), /requires auth\.mode=proxy, litellm, or accounts.*auth\.mode=local is not supported/)
+  })
+
+  it("rejects pod-local checkpoints with several replicas and invalid backends", () => {
+    assert.throws(() => renderDeployment(["replicaCount=2"]), /cannot be used with replicaCount > 1/)
+    assert.throws(() => renderDeployment(["storage.backend=local", "replicaCount=2"]), /cannot be used with replicaCount > 1/)
+    assert.throws(() => renderDeployment(["storage.backend=local", "autoscaling.enabled=true"]), /cannot be used with autoscaling.maxReplicas > 1/)
+    assert.throws(() => renderDeployment(["storage.backend=s3"]), /requires storage\.s3Bucket/)
+    assert.throws(() => renderDeployment(["storage.backend=disk"]), /(must be postgres, s3 or local|backend)/)
+  })
+})
+
+describe("remove-startup-taint helper behavior", () => {
+  // The helper is plain JavaScript embedded verbatim in the template (no Go
+  // templating inside the block scalar), so it can be extracted and executed
+  // against a mock TLS Kubernetes API without rendering the chart.
+  const template = readFileSync(join(chartDir, "templates", "sandbox-image-prepull.yaml"), "utf8")
+  const lines = template.split("\n")
+  const container = lines.findIndex((line) => line.includes("- name: remove-startup-taint"))
+  const start = lines.findIndex((line, i) => i > container && line.trim() === "- |")
+  const end = lines.findIndex((line, i) => i > start && line.trim() === "env:")
+  const extracted = lines.slice(start + 1, end).map((line) => line.slice(14)).join("\n")
+  assert.match(extracted, /^const fs = require\("fs"\)/, "expected the embedded helper script after the block scalar")
+
+  const credentials = mkdtempSync(join(tmpdir(), "sandbox-prepull-api-"))
+  execFileSync("openssl", [
+    "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+    "-keyout", join(credentials, "key.pem"), "-out", join(credentials, "ca.crt"),
+    "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+  ], { stdio: "ignore" })
+  writeFileSync(join(credentials, "token"), "test-token\n")
+  const script = extracted.replace("/var/run/sandbox-prepull-api", credentials)
+  const tls = { key: readFileSync(join(credentials, "key.pem")), cert: readFileSync(join(credentials, "ca.crt")) }
+
+  const TAINT = "example.com/sandbox-prepull"
+  const OTHER = { key: "example.com/sandboxes", value: "true", effect: "NoSchedule" }
+
+  // One mock API per test: `respond` sees each request plus its parsed body and
+  // returns [status, responseObject]; `requests` records the full exchange.
+  function serve(respond) {
+    const requests = []
+    const server = createTlsServer(tls, (request, response) => {
+      let body = ""
+      request.on("data", (chunk) => { body += chunk })
+      request.on("end", () => {
+        const record = { method: request.method, url: request.url, auth: request.headers.authorization, type: request.headers["content-type"], body }
+        requests.push(record)
+        const [status, payload] = respond(record, requests)
+        response.statusCode = status
+        response.end(JSON.stringify(payload))
+      })
+    })
+    return new Promise((resolve) => server.listen(0, "localhost", () => resolve({
+      port: server.address().port,
+      requests,
+      close: () => new Promise((done) => server.close(done)),
+    })))
+  }
+
+  function runHelper(port) {
+    return new Promise((resolve) => {
+      execFile(process.execPath, ["-e", script], {
+        encoding: "utf8",
+        timeout: 30_000,
+        env: {
+          ...process.env,
+          NODE_NAME: "test-node",
+          STARTUP_TAINT_KEY: TAINT,
+          KUBERNETES_SERVICE_HOST: "localhost",
+          KUBERNETES_SERVICE_PORT_HTTPS: String(port),
+        },
+      }, (error, stdout, stderr) => resolve({ code: error ? error.code : 0, stdout, stderr }))
+    })
+  }
+
+  const node = (taints, ready) => ({ spec: { taints }, status: { conditions: [{ type: "Ready", status: ready ? "True" : "False" }] } })
+
+  it("waits for Ready, then removes only its own taint", async () => {
+    let taints = [OTHER, { key: TAINT, value: "true", effect: "NoSchedule" }]
+    let polls = 0
+    const api = await serve((request) => {
+      if (request.method === "GET") return [200, node(taints, ++polls > 2)]
+      taints = taints.filter((taint) => taint.key !== TAINT)
+      return [200, node(taints, true)]
+    })
+    try {
+      const result = await runHelper(api.port)
+      assert.equal(result.code, 0, result.stderr)
+      const methods = api.requests.map((request) => request.method)
+      assert.equal(methods.indexOf("PATCH"), -1 + methods.length, "patched only after the Ready polls: " + methods)
+      assert.ok(polls > 2, "kept polling while the node was NotReady")
+      const patch = api.requests.at(-1)
+      assert.equal(patch.auth, "Bearer test-token")
+      assert.equal(patch.type, "application/json-patch+json")
+      assert.deepEqual(JSON.parse(patch.body), [
+        { op: "test", path: "/spec/taints/1/key", value: TAINT },
+        { op: "remove", path: "/spec/taints/1" },
+      ])
+      assert.deepEqual(taints, [OTHER], "unrelated taints survive")
+    } finally { await api.close() }
+  })
+
+  it("re-reads the taint list after a conflicting write and retries the patch", async () => {
+    let taints = [{ key: TAINT, value: "true", effect: "NoSchedule" }]
+    let patches = 0
+    const api = await serve((request) => {
+      if (request.method === "GET") return [200, node(taints, true)]
+      if (++patches === 1) return [409, { kind: "Status", reason: "Conflict" }]
+      taints = []
+      return [200, node(taints, true)]
+    })
+    try {
+      const result = await runHelper(api.port)
+      assert.equal(result.code, 0, result.stderr)
+      assert.deepEqual(api.requests.map((request) => request.method), ["GET", "PATCH", "GET", "PATCH"])
+      assert.deepEqual(taints, [])
+    } finally { await api.close() }
+  })
+
+  it("no-ops when the startup taint is already absent", async () => {
+    const api = await serve((request) => [200, node([OTHER], true)])
+    try {
+      const result = await runHelper(api.port)
+      assert.equal(result.code, 0, result.stderr)
+      assert.match(result.stdout, /absent/)
+      assert.ok(api.requests.every((request) => request.method === "GET"), "never patched")
+    } finally { await api.close() }
+  })
+
+  it("fails closed when the API rejects the patch", async () => {
+    const taints = [{ key: TAINT, value: "true", effect: "NoSchedule" }]
+    const api = await serve((request) => request.method === "GET" ? [200, node(taints, true)] : [403, { kind: "Status", reason: "Forbidden" }])
+    try {
+      const result = await runHelper(api.port)
+      assert.notEqual(result.code, 0, "a rejected patch must fail the init container so the node stays gated")
+      assert.equal(taints.length, 1, "taint untouched")
+    } finally { await api.close() }
+  })
+})
+
+describe("Moyai Helm chart sandbox test services", () => {
+  const sets = [
+    "testServices.existingSecret=moyai-test-services",
+    "testServices.blueprints={fast-sandbox-kvm}",
+    "testServices.bots={bot-qa}",
+  ]
+
+  it("stays absent by default and requires explicit blueprint and QA bot opt-ins", () => {
+    assert.doesNotMatch(renderDeployment([]), /MOYAI_SANDBOX_TEST/)
+    assert.throws(() => renderDeployment(["testServices.existingSecret=moyai-test-services"]),
+      /testServices\.blueprints and testServices\.bots/)
+    assert.throws(() => renderDeployment(sets.slice(0, 2)), /testServices\.bots/)
+    assert.throws(() => renderDeployment([sets[0], sets[2]]), /testServices\.blueprints/)
+  })
+
+  it("references the existing Secret for both test service values without plaintext", () => {
+    const deployment = renderDeployment(sets)
+    assert.match(deployment, /name: MOYAI_SANDBOX_TEST_SERVICES_BLUEPRINTS\n\s+value: "fast-sandbox-kvm"/)
+    assert.match(deployment, /name: MOYAI_SANDBOX_TEST_SERVICES_BOTS\n\s+value: "bot-qa"/)
+    assert.match(deployment, /name: MOYAI_SANDBOX_TEST_DATABASE_URL\n\s+valueFrom:\n\s+secretKeyRef:\n\s+name: "moyai-test-services"\n\s+key: "MOYAI_TEST_DATABASE_URL"\n\s+optional: true/)
+    assert.match(deployment, /name: MOYAI_SANDBOX_TEST_TEMPORAL_ADDRESS\n\s+valueFrom:\n\s+secretKeyRef:\n\s+name: "moyai-test-services"\n\s+key: "MOYAI_TEST_TEMPORAL_ADDRESS"\n\s+optional: true/)
+    assert.doesNotMatch(deployment, /name: MOYAI_SANDBOX_TEST_DATABASE_URL\n\s+value:/)
   })
 })

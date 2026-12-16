@@ -1,6 +1,7 @@
+import pg from "pg"
 import { z } from "zod"
-import { DEFAULT_BLUEPRINTS, McpEndpointSchema, RuntimeProfileSchema } from "@moyai/shared"
-import { signInEndpoint } from "./gateway/url.js"
+import { DEFAULT_BLUEPRINTS, McpEndpointSchema, PrepareCommands, RuntimeProfileSchema } from "@moyai/shared"
+import { gatewayRoot, signInEndpoint } from "./gateway/url.js"
 
 const CpuLimit = z.union([z.number(), z.string()])
   .transform(String)
@@ -15,6 +16,54 @@ const BlueprintResourcesSchema = z.record(
   z.string().refine(id => DEFAULT_BLUEPRINTS.some(b => b.id === id), "Unknown blueprint ID"),
   z.object({ cpu: CpuLimit.optional(), memory: MemoryLimit.optional() }).strict(),
 )
+const BlueprintPrepareCommandsSchema = z.record(
+  z.string().refine(id => DEFAULT_BLUEPRINTS.some(b => b.id === id), "Unknown blueprint ID"),
+  PrepareCommands,
+)
+
+// QA test services forwarded to sandbox turns of explicitly configured QA bots
+// on explicitly opted-in blueprints. They are kept out of the blueprint catalog
+// and the sandbox creation spec.
+const SandboxTestServicesSchema = z.object({
+  blueprints: z.array(
+    z.string().refine(id => DEFAULT_BLUEPRINTS.some(b => b.id === id), "Unknown blueprint ID"),
+  ).min(1),
+  bots: z.array(z.string().trim().min(1)).min(1),
+  databaseUrl: z.string().trim().min(1).optional(),
+  temporalAddress: z.string().trim().min(1).optional(),
+})
+
+function parseIdList(raw: string | undefined) {
+  return raw?.split(",").map(id => id.trim()).filter(Boolean) ?? []
+}
+
+function postgresTarget(connectionString: string): string | undefined {
+  try {
+    const { host, port, database } = new pg.Client({ connectionString })
+    return JSON.stringify([host.startsWith("/") ? host : host.toLowerCase(), port, database])
+  } catch {
+    return undefined
+  }
+}
+
+function sandboxTestServices(env: NodeJS.ProcessEnv) {
+  const databaseUrl = env.MOYAI_SANDBOX_TEST_DATABASE_URL?.trim() || undefined
+  const temporalAddress = env.MOYAI_SANDBOX_TEST_TEMPORAL_ADDRESS?.trim() || undefined
+  if (!databaseUrl && !temporalAddress) return undefined
+  const blueprints = parseIdList(env.MOYAI_SANDBOX_TEST_SERVICES_BLUEPRINTS)
+  const bots = parseIdList(env.MOYAI_SANDBOX_TEST_SERVICES_BOTS)
+  if (!blueprints.length || !bots.length) {
+    throw new Error("Sandbox test services require MOYAI_SANDBOX_TEST_SERVICES_BLUEPRINTS and MOYAI_SANDBOX_TEST_SERVICES_BOTS to opt in blueprint and QA bot IDs.")
+  }
+  const controlPlaneUrl = env.DATABASE_URL?.trim()
+  if (databaseUrl && controlPlaneUrl) {
+    const testTarget = postgresTarget(databaseUrl)
+    if (databaseUrl === controlPlaneUrl || (testTarget !== undefined && testTarget === postgresTarget(controlPlaneUrl))) {
+      throw new Error("MOYAI_SANDBOX_TEST_DATABASE_URL must point at a dedicated test database, never the control-plane DATABASE_URL.")
+    }
+  }
+  return { blueprints, bots, databaseUrl, temporalAddress }
+}
 
 const HindsightEndpoint = McpEndpointSchema.extend({
   url: z.string().transform(value => signInEndpoint(value, "MOYAI_HINDSIGHT_MCP"))
@@ -35,23 +84,35 @@ export const DEFAULT_SESSION_SECRET = "moyai-dev-session-secret"
 
 const ConfigSchema = z.object({
   port: z.coerce.number().int().default(8787),
+  httpDrainSeconds: z.coerce.number().int().min(1).max(2147483).default(45),
   host: z.string().default("0.0.0.0"),
   publicUrl: z.string().default("http://localhost:8787"),
   internalUrl: z.string().default("http://localhost:8787"),
   databaseUrl: z.string().trim().optional(),
+  databasePoolMax: z.coerce.number().int().min(2).default(10),
   temporalEnabled: z.enum(["true", "false"]).default("true").transform(value => value === "true"),
+  temporalCommandSequenceEnabled: z.enum(["true", "false"]).default("false").transform(value => value === "true"),
   temporalAddress: z.string().trim().min(1).default("127.0.0.1:7233"),
   temporalNamespace: z.string().trim().min(1).default("default"),
   temporalTaskQueue: z.string().trim().min(1).default("moyai-sessions"),
+  temporalWorkflowBundle: z.string().trim().min(1).optional(),
   runtimeProfile: RuntimeProfileSchema.default("portable"),
 
   // OpenSandbox control plane
   openSandboxDomain: z.string().optional(),
   openSandboxApiKey: z.string().optional(),
+  runnerBindPrivateKey: z.string().optional(),
   openSandboxProtocol: z.enum(["http", "https"]).default("http"),
+  openSandboxReadyTimeoutSeconds: z.coerce.number().int().positive().default(180),
+  openSandboxWarmPoolMin: z.coerce.number().int().min(0).max(10).default(2),
+  openSandboxWarmPoolMax: z.coerce.number().int().min(0).max(10).default(10),
+  openSandboxWarmPoolMaxConcurrentCreates: z.coerce.number().int().min(1).max(10).default(3),
+  openSandboxReadyReserve: z.coerce.number().int().min(17).max(100).optional(),
   sandboxImage: z.string().optional(),
   blueprintResources: BlueprintResourcesSchema.optional(),
+  sandboxTestServices: SandboxTestServicesSchema.optional(),
   hindsightMcp: z.record(z.record(HindsightEndpoint)).optional(),
+  blueprintPrepareCommands: BlueprintPrepareCommandsSchema.optional(),
   // Optional comma-separated runner endpoints for warm K8s Pod pool without CRDs
   sandboxEndpoints: z.string().optional(),
   sandboxRunnerPort: z.coerce.number().int().default(8788),
@@ -60,10 +121,12 @@ const ConfigSchema = z.object({
   // AI Gateway (LiteLLM default)
   litellmApiBase: z.string().default("http://litellm-gateway.litellm.svc.cluster.local:4000/v1"),
   litellmApiUrl: z.string().optional(),
+  /** LITELLM_API_BASE when set explicitly for an accounts deployment without LITELLM_API_URL. */
+  litellmSeedBase: z.string().optional(),
   gatewayLoginRegistration: z.string().optional(),
   litellmApiKey: z.string().default(""),
   anthropicApiKey: z.string().optional(),
-  defaultModel: z.string().default("gpt-6.2-sol"),
+  defaultModel: z.string().default("anthropic/claude-fable-5"),
 
   // GitHub repository access (per-user OAuth App or single org GitHub App installation).
   githubOrganization: z.string().optional(),
@@ -86,6 +149,9 @@ const ConfigSchema = z.object({
   s3Bucket: z.string().optional(),
   s3Region: z.string().default("us-west-1"),
   s3Endpoint: z.string().optional(),
+  // postgres (default without S3), s3 (default with MOYAI_S3_BUCKET) or local (development only).
+  checkpointStorage: z.enum(["postgres", "s3", "local"]).optional(),
+  checkpointMaxBytes: z.coerce.number().int().positive().max(1024 ** 3).optional(),
   localCheckpointDir: z.string().default("/tmp/moyai-checkpoints"),
 
   // Proxy mode verifies a shared secret from the deployment's identity-aware access proxy.
@@ -109,6 +175,9 @@ const ConfigSchema = z.object({
 
   // Static UI directory
   staticDir: z.string().optional(),
+}).refine(config => config.openSandboxWarmPoolMin <= config.openSandboxWarmPoolMax, {
+  path: ["openSandboxWarmPoolMax"],
+  message: "OpenSandbox warm pool maximum must be at least its minimum",
 })
 
 export type AppConfig = z.infer<typeof ConfigSchema>
@@ -130,8 +199,11 @@ function ssoSeed(env: NodeJS.ProcessEnv): SsoSeed | undefined {
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
+  const legacyWarmPoolSize = env.MOYAI_OPENSANDBOX_WARM_POOL_SIZE?.trim()
+  const warmPoolMin = env.MOYAI_OPENSANDBOX_WARM_POOL_MIN?.trim()
   let litellmApiBase = env.LITELLM_API_BASE
   let litellmApiUrl: string | undefined
+  let litellmSeedBase: string | undefined
   if (env.MOYAI_AUTH_MODE === "litellm") {
     const url = env.LITELLM_API_URL?.trim()
     if (!url) throw new Error("MOYAI_AUTH_MODE=litellm requires LITELLM_API_URL, e.g. https://gateway.example.com.")
@@ -143,9 +215,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   } else if (env.MOYAI_AUTH_MODE === "accounts") {
     const url = env.LITELLM_API_URL?.trim()
     if (url) {
-      const gateway = signInEndpoint(url, "LITELLM_API_URL")
+      const gateway = gatewayRoot(url, "LITELLM_API_URL", { allowHttp: true })
       litellmApiUrl = gateway
-      litellmApiBase = gateway.endsWith("/v1") ? gateway : `${gateway}/v1`
+      litellmApiBase = `${gateway}/v1`
+    } else {
+      litellmSeedBase = env.LITELLM_API_BASE?.trim() || undefined
     }
   } else if (env.MOYAI_GATEWAY_LOGIN?.trim().toLowerCase() === "true") {
     // A stale v1 deployment must not fall through to unauthenticated dev mode.
@@ -153,26 +227,40 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   }
   return ConfigSchema.parse({
     port: env.PORT,
+    httpDrainSeconds: env.MOYAI_HTTP_DRAIN_SECONDS,
     host: env.HOST,
     publicUrl: env.MOYAI_PUBLIC_URL,
     internalUrl: env.MOYAI_INTERNAL_URL?.trim() || env.MOYAI_PUBLIC_URL || undefined,
     databaseUrl: env.DATABASE_URL,
+    databasePoolMax: env.MOYAI_DATABASE_POOL_MAX?.trim() || undefined,
     temporalEnabled: env.MOYAI_TEMPORAL_ENABLED?.trim().toLowerCase(),
+    temporalCommandSequenceEnabled: env.MOYAI_TEMPORAL_COMMAND_SEQUENCE_ENABLED?.trim().toLowerCase(),
     temporalAddress: env.MOYAI_TEMPORAL_ADDRESS,
     temporalNamespace: env.MOYAI_TEMPORAL_NAMESPACE,
     temporalTaskQueue: env.MOYAI_TEMPORAL_TASK_QUEUE,
+    temporalWorkflowBundle: env.MOYAI_TEMPORAL_WORKFLOW_BUNDLE,
     runtimeProfile: env.MOYAI_RUNTIME_PROFILE,
     openSandboxDomain: env.OPENSANDBOX_DOMAIN,
     openSandboxApiKey: env.OPENSANDBOX_API_KEY,
+    runnerBindPrivateKey: env.MOYAI_RUNNER_BIND_PRIVATE_KEY,
     openSandboxProtocol: env.OPENSANDBOX_PROTOCOL,
+    openSandboxReadyTimeoutSeconds: env.MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS || undefined,
+    openSandboxWarmPoolMin: warmPoolMin || legacyWarmPoolSize || undefined,
+    openSandboxWarmPoolMax: env.MOYAI_OPENSANDBOX_WARM_POOL_MAX?.trim()
+      || (!warmPoolMin && legacyWarmPoolSize === "0" ? "0" : undefined),
+    openSandboxWarmPoolMaxConcurrentCreates: env.MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES?.trim() || undefined,
+    openSandboxReadyReserve: env.MOYAI_OPENSANDBOX_READY_RESERVE?.trim() || undefined,
     sandboxImage: env.MOYAI_SANDBOX_IMAGE,
     blueprintResources: parseJsonSetting(env.MOYAI_BLUEPRINT_RESOURCES, "MOYAI_BLUEPRINT_RESOURCES"),
+    sandboxTestServices: sandboxTestServices(env),
     hindsightMcp: parseJsonSetting(env.MOYAI_HINDSIGHT_MCP, "MOYAI_HINDSIGHT_MCP"),
+    blueprintPrepareCommands: parseJsonSetting(env.MOYAI_BLUEPRINT_PREPARE_COMMANDS, "MOYAI_BLUEPRINT_PREPARE_COMMANDS"),
     sandboxEndpoints: env.MOYAI_SANDBOX_ENDPOINTS,
     sandboxRunnerPort: env.MOYAI_SANDBOX_RUNNER_PORT,
     sandboxIdleTimeoutSeconds: env.MOYAI_SANDBOX_IDLE_TIMEOUT_SECONDS,
     litellmApiBase,
     litellmApiUrl,
+    litellmSeedBase,
     gatewayLoginRegistration: env.MOYAI_GATEWAY_LOGIN_REGISTRATION || undefined,
     litellmApiKey: env.LITELLM_API_KEY,
     anthropicApiKey: env.ANTHROPIC_API_KEY,
@@ -191,6 +279,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     s3Bucket: env.MOYAI_S3_BUCKET,
     s3Region: env.AWS_REGION ?? env.MOYAI_S3_REGION,
     s3Endpoint: env.MOYAI_S3_ENDPOINT,
+    checkpointStorage: env.MOYAI_CHECKPOINT_STORAGE?.trim() || undefined,
+    checkpointMaxBytes: env.MOYAI_CHECKPOINT_MAX_BYTES?.trim() || undefined,
     localCheckpointDir: env.MOYAI_LOCAL_CHECKPOINT_DIR,
     authMode: env.MOYAI_AUTH_MODE,
     authProxySecret: env.MOYAI_AUTH_PROXY_SECRET,

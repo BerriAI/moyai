@@ -1,0 +1,260 @@
+import assert from "node:assert/strict"
+import { link, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { buffer } from "node:stream/consumers"
+import type { Readable } from "node:stream"
+import { test } from "node:test"
+import Fastify from "fastify"
+import { Client } from "@modelcontextprotocol/sdk/client/index.js"
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
+import { TurnSteering } from "./steering.js"
+import { openAttachment, prepareInputs, saveAttachment } from "./attachments.js"
+import { CaptureFiles } from "./computer/files.js"
+import { registerSlackFiles } from "./slack-files.js"
+
+test("attachments reject traversals, links, hidden state and unpublished captures", async t => {
+  const folder = await mkdtemp(join(tmpdir(), "moyai-attachments-"))
+  t.after(() => rm(folder, { recursive: true, force: true }))
+  const root = join(folder, "workspace")
+  await mkdir(join(root, "report"), { recursive: true })
+  await mkdir(join(root, ".agent"))
+  const outside = join(folder, "outside")
+  await writeFile(outside, "private")
+  await writeFile(join(root, ".agent", "account"), "private")
+  await symlink(outside, join(root, "link"))
+  await symlink(folder, join(root, "nested"))
+  await link(outside, join(root, "hardlink"))
+  const captures = new CaptureFiles(join(folder, "captures"))
+  const open = (path: string) => openAttachment(root, path, name => captures.readPath(name))
+  for (const name of ["key.pem", "id.KEY", "my-credentials.json", "secrets.toml", "identity.p12"]) {
+    await writeFile(join(root, "report", name), "private")
+    await assert.rejects(open("report/" + name))
+  }
+  const clip = await captures.prepare("recording")
+  await writeFile(clip.path, "video")
+  for (const path of ["../outside", outside, ".agent/account", "link", "nested/outside", "hardlink", "report", clip.path]) {
+    await assert.rejects(open(path))
+  }
+  clip.publish()
+  const attachment = await open(clip.path)
+  assert.equal(await attachment.handle.readFile("utf8"), "video")
+  await attachment.handle.close()
+  await rm(clip.path)
+  await symlink(outside, clip.path)
+  await assert.rejects(open(clip.path))
+
+  const blocked = new Response("abort")
+  await assert.rejects(saveAttachment(join(root, "missing"), blocked, new AbortController().signal))
+  assert.equal(blocked.bodyUsed, true)
+  const response = new Response("partial", { headers: { "content-length": "120" } })
+  await assert.rejects(saveAttachment(root, response, new AbortController().signal), /Incomplete/)
+  assert.equal((await readdir(root)).some(name => name.startsWith("slack-")), false)
+})
+
+test("Slack file tools transfer exact bytes without exposing tokens, file contents or download URLs", async t => {
+  const workspace = await mkdtemp(join(tmpdir(), "moyai-slack-files-"))
+  const api = Fastify()
+  const runner = Fastify()
+  const files = registerSlackFiles(runner, workspace)
+  const bytes = Buffer.alloc(2 * 1024 * 1024, 19)
+  const calls: unknown[] = []
+  let status = 200
+  api.addContentTypeParser("application/vnd.moyai.slack-file", (_, stream, done) => done(null, stream))
+  api.post("/download", async (request, reply) => {
+    assert.equal(request.headers.authorization, "Bearer example-turn")
+    calls.push(request.body)
+    return reply.header("x-moyai-extension", ".png").type("application/octet-stream").send(bytes)
+  })
+  api.post("/upload", async (request, reply) => {
+    assert.equal(request.headers.authorization, "Bearer example-turn")
+    if (status === 403) return reply.code(403).send()
+    const length = Number(request.headers["x-moyai-upload-length"])
+    const body = await buffer(request.body as Readable)
+    const meta = JSON.parse(body.subarray(0, length).toString())
+    assert.equal(request.headers["content-length"], String(length + bytes.length))
+    assert.deepEqual(body.subarray(length), bytes)
+    calls.push(meta)
+    if (status !== 200) return reply.code(status).send("private details")
+    return { channel: "C1", fileId: "F2" }
+  })
+  t.after(async () => {
+    files.end()
+    await Promise.all([api.close(), runner.close()])
+    await rm(workspace, { recursive: true, force: true })
+  })
+  const url = await api.listen({ port: 0, host: "localhost" })
+  await runner.listen({ port: 0, host: "localhost" })
+  const turn = new AbortController()
+  assert.equal(files.begin(undefined, turn.signal), undefined)
+  const local = files.begin({ url, token: "example-turn" }, turn.signal)!
+  assert.notEqual(local.token, "example-turn")
+  const headers = { authorization: "Bearer " + local.token }
+  const client = new Client({ name: "example", version: "1" })
+  t.after(() => client.close())
+  await client.connect(new StreamableHTTPClientTransport(new URL(local.url), { requestInit: { headers } }))
+  assert.deepEqual((await client.listTools()).tools.map(tool => tool.name), ["download_file", "send_file"])
+  const call = (name: string, args: object) => client.callTool({ name, arguments: { ...args } })
+  const download = await call("download_file", { fileId: "F1" })
+  assert.equal(download.isError, false)
+  const path = (download.content as { text: string }[])[0].text.slice("Saved ".length)
+  assert.deepEqual(await readFile(path), bytes)
+  assert.ok(path.endsWith(".png"))
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0], { fileId: "F1" })
+  const send = () => call("send_file", { path, text: "Report", channel: "C1", threadTs: "1700.123" })
+  const result = await send()
+  assert.equal(result.isError, false)
+  assert.match(JSON.stringify(result), /F2/)
+  assert.equal(typeof (calls[1] as { requestId: number }).requestId, "number")
+  assert.deepEqual(calls[1], { filename: path.split("/").at(-1), text: "Report", channel: "C1", threadTs: "1700.123",
+    requestId: (calls[1] as { requestId: number }).requestId })
+  assert.ok(JSON.stringify([result, download]).length < 1024)
+  assert.doesNotMatch(JSON.stringify([result, download]), /example-turn|https?:/)
+  status = 424
+  const denied = await send()
+  assert.equal(denied.isError, true)
+  assert.match(JSON.stringify(denied), /files:write/)
+  assert.doesNotMatch(JSON.stringify(denied), /private details/)
+  const before = calls.length
+  const invalid = await call("send_file", { path, text: "   " })
+  assert.equal(invalid.isError, true)
+  assert.doesNotMatch(JSON.stringify(invalid), /unconfirmed/)
+  const preflight = await call("send_file", { path: ".hidden" })
+  assert.equal(preflight.isError, true)
+  assert.match(JSON.stringify(preflight), /No file was sent/)
+  assert.equal(calls.length, before)
+  // Reject before consuming the file, then reuse the same runner and descriptor source.
+  status = 403
+  assert.equal((await send()).isError, true)
+  status = 200
+  const comment = "工具".repeat(4_000)
+  assert.equal((await call("send_file", { path, text: comment })).isError, false)
+  assert.equal((calls.at(-1) as { text: string }).text, comment)
+  turn.abort()
+  const probe = () => runner.inject({ method: "POST", url: "/slack-files/mcp", payload: {}, headers })
+  assert.equal((await probe()).statusCode, 403)
+  files.end()
+  files.begin({ url, token: "next" }, new AbortController().signal)
+  assert.equal((await probe()).statusCode, 403)
+})
+
+test("a live direction stages its inputs once and keeps text when one file fails", async t => {
+  const root = await mkdtemp(join(tmpdir(), "moyai-inputs-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const read = t.mock.fn(async (_messageId: string, id: string) => id === "F1"
+    ? new Response("plot", { headers: { "content-length": "4", "x-moyai-extension": ".png" } })
+    : new Response(null, { status: 424 }))
+  const prepare = prepareInputs(root, new AbortController().signal, read)
+  const steering = new TurnSteering({ runId: "run", sessionId: "session", writerEpoch: 1 }, prepare)
+  const received: string[] = []
+  steering.connect(async text => { received.push(text); return { outcome: "injected" } })
+  const files = { messageId: "msg", files: [{ id: "F1", name: "../plot.png" }, { id: "F2" }] }
+  const submit = () => steering.submit("update", "review", files)
+  assert.deepEqual(await Promise.all([submit(), submit()]), ["injected", "injected"])
+  assert.equal(await steering.submit("update", "review", { ...files, files: [] }), "uncertain")
+  assert.equal(read.mock.callCount(), 2)
+  const paths = await readdir(root)
+  assert.equal(paths.length, 1)
+  assert.match(paths[0], /^attachment-[-a-f0-9]+\.png$/)
+  const path = join(root, paths[0])
+  assert.equal(await readFile(path, "utf8"), "plot")
+  assert.equal(received.length, 1)
+  assert.ok(received[0].startsWith("review") && received[0].includes(path))
+  assert.match(received[0], /Missing app permissions/)
+})
+
+test("a stalled attachment cannot block a prompt, while cancelling the turn still wins", async t => {
+  const controller = new AbortController()
+  const stalled = new AbortController()
+  const timeout = t.mock.method(AbortSignal, "timeout", () => stalled.signal)
+  const prepare = prepareInputs(tmpdir(), controller.signal, (_messageId, _id, signal) => {
+    return new Promise<Response>((_, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true })
+    })
+  })
+  const inputs = { messageId: "message", files: [{ id: "F1" }] }
+  const prompt = prepare("still here", inputs)
+  assert.equal(timeout.mock.callCount(), 1)
+  stalled.abort()
+  assert.match((await prompt).prompt, /still here[\s\S]*File unavailable/)
+  controller.abort()
+  await assert.rejects(prepare("cancelled", inputs), { name: "AbortError" })
+})
+
+test("closing a turn cancels all input writes before checkpoint and preserves the direction", async t => {
+  const root = await mkdtemp(join(tmpdir(), "moyai-closing-"))
+  const run = new AbortController()
+  t.after(async () => {
+    run.abort()
+    await rm(root, { recursive: true, force: true })
+  })
+  const signals: AbortSignal[] = []
+  const prepare = prepareInputs(root, run.signal, async (_messageId, _id, signal) => {
+    signals.push(signal)
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) { controller.enqueue(new Uint8Array([1])) },
+    })
+    return new Response(body, { headers: { "content-length": "2" } })
+  })
+  const steering = new TurnSteering({ runId: "run", sessionId: "session", writerEpoch: 1 }, prepare)
+  steering.connect(async () => assert.fail("a partial upload reached the harness"))
+  const files = { messageId: "msg", files: [{ id: "F1" }, { id: "F2" }] }
+  const submit = () => steering.submit("update", "review", files)
+  const pending = submit()
+  for (let n = 0; n < 100 && (await readdir(root)).length < 2; n++) {
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+  assert.equal((await readdir(root)).length, 2)
+  await steering.disconnect()
+  assert.equal(run.signal.aborted, false)
+  assert.ok(signals.every(signal => signal.aborted))
+  assert.deepEqual(await readdir(root), [])
+  assert.equal(await pending, "promptRequired")
+  assert.equal(await submit(), "promptRequired")
+})
+
+test("an interrupted transfer is safe to retry until injection begins", async () => {
+  const run = new AbortController()
+  const prepare = prepareInputs(tmpdir(), run.signal, async () => {
+    run.abort()
+    throw run.signal.reason
+  })
+  const steering = new TurnSteering({ runId: "run", sessionId: "session", writerEpoch: 1 }, prepare)
+  steering.connect(async () => assert.fail("an interrupted transfer reached the harness"))
+  const submit = () => steering.submit("update", "review", { messageId: "msg", files: [{ id: "F" }] })
+  assert.equal(await submit(), "promptRequired")
+  assert.equal(await submit(), "promptRequired")
+  await steering.disconnect()
+})
+
+test("image blocks preserve input order and keep binary data out of the text prompt", async t => {
+  const root = await mkdtemp(join(tmpdir(), "moyai-images-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const prepare = prepareInputs(root, new AbortController().signal, async (_messageId, id) => {
+    if (id === "first") await new Promise(resolve => setImmediate(resolve))
+    const type = id === "document" ? "application/octet-stream" : "image/png"
+    return new Response(id, { headers: { "content-length": String(id.length), "content-type": type } })
+  })
+  const { prompt, inputImages } = await prepare("compare", {
+    messageId: "msg", files: [{ id: "first" }, { id: "document", name: "looks-like.png" }, { id: "last" }],
+  })
+  assert.deepEqual(inputImages.map(image => Buffer.from(image.data, "base64").toString()), ["first", "last"])
+  for (const { data } of inputImages) assert.ok(!prompt.includes(data))
+  assert.equal((await readdir(root)).length, 3)
+})
+
+test("only successfully staged images count against one prompt's inline allowance", async t => {
+  const root = await mkdtemp(join(tmpdir(), "moyai-preview-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const image = Buffer.alloc(4 * 1024 * 1024, 7)
+  const prepare = prepareInputs(root, new AbortController().signal, async (_messageId, id) =>
+    new Response(id === "partial" ? image.subarray(0, 1) : image, {
+      headers: { "content-length": String(image.length), "content-type": "image/png" },
+    }))
+  const result = await prepare("compare", { messageId: "msg", files: [{ id: "partial" }, { id: "complete" }] })
+  const followUp = await prepare("and this", { messageId: "next", files: [{ id: "another" }] })
+  assert.match(result.prompt, /File unavailable/)
+  assert.deepEqual([result.inputImages.length, followUp.inputImages.length], [1, 1])
+  assert.equal((await readdir(root)).length, 2)
+})

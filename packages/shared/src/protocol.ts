@@ -1,6 +1,29 @@
 import { z } from "zod"
+import { ModelPolicySchema } from "./model-policy.js"
 import { SkillSelection } from "./skills.js"
-import { HarnessEntrySchema } from "./catalog.js"
+import { HarnessEntrySchema, PrepareCommands } from "./catalog.js"
+
+export const RUNNER_RESET_TTL_MS = 15_000
+/** Deadline the PostgreSQL checkpoint relay enforces on a single upload or download transfer. */
+export const CHECKPOINT_TRANSFER_TIMEOUT_MS = 5 * 60_000
+/** Slack the runner's upload keeps past the relay deadline so the relay, not the client, reports the timeout. */
+export const CHECKPOINT_UPLOAD_MARGIN_MS = 15_000
+/** Runner-side budget for the checkpoint PUT: slightly longer than the relay's own transfer deadline. */
+export const CHECKPOINT_UPLOAD_TIMEOUT_MS = CHECKPOINT_TRANSFER_TIMEOUT_MS + CHECKPOINT_UPLOAD_MARGIN_MS
+// File transfers run in parallel before prompt delivery. The steering RPC
+// must allow this time in addition to its normal round-trip deadline.
+export const INPUT_TRANSFER_TIMEOUT_MS = 45_000
+export const GATEWAY_REQUEST_BYTES = 16 * 1024 * 1024
+export const RunnerResetSchema = z.object({
+  challenge: z.string().uuid(),
+  nonce: z.string().uuid(),
+  expiresAt: z.number().int(),
+  sessionId: z.string().min(1),
+  action: z.enum(["bind", "release"]),
+  origins: z.array(z.string()).max(3),
+}).strict()
+
+export type RunnerReset = z.infer<typeof RunnerResetSchema>
 
 export const AttributionHeadersSchema = z.object({
   "x-moyai-user-id": z.string(),
@@ -21,19 +44,70 @@ export type ConversationMessage = z.infer<typeof ConversationMessageSchema>
 
 export const McpEndpointSchema = z.object({ url: z.string().url(), token: z.string().trim().min(1) })
 
+// Only these public explanations may cross from the image relay to the agent.
+export const imageFailureReasons = {
+  catalog: "LiteLLM could not list the available image models. No image request was sent.",
+  catalog_timeout: "The LiteLLM model lookup timed out. No image request was sent.",
+  no_model: "No authorized model advertises the requested image operation. Check the model catalog and access.",
+  no_image: "The Responses endpoint returned no image generation result. Check the model’s image tool support.",
+  invalid_image: "LiteLLM returned an unreadable image. Expected inline PNG, JPEG or WebP data.",
+  invalid_reference: "Use a PNG, JPEG or WebP reference image.",
+  rejected: "LiteLLM rejected the image request. Check the model and image parameters.",
+  denied: "This account or model cannot generate images. Check LiteLLM access.",
+  rate_limit: "LiteLLM’s image rate limit was reached.",
+  timeout: "The image request timed out. Delivery is unknown.",
+  upstream: "The image provider failed to process the request.",
+  transport: "Moyai could not complete the image request to LiteLLM.",
+} as const
+
+export const ImageRequestSchema = z.object({
+  prompt: z.string().trim().min(1),
+  image_model: z.string().trim().min(1).optional(),
+  quality: z.enum(["low", "medium", "high"]).optional(),
+  // Only the runner reads workspace paths. The relay never fetches a URL.
+  referenceBase64: z.string().min(1).max(GATEWAY_REQUEST_BYTES).optional(),
+}).strict()
+
+export const GeneratedImageName = z.string().regex(/^image-[a-f0-9-]{36}\.(png|jpeg|webp)$/)
+
+// Only trusted ingress adapters supply attachment references. The provider
+// reads the bytes separately so event replay never carries binary content.
+export const InputFiles = z.object({
+  messageId: z.string().min(1),
+  files: z.array(z.object({ id: z.string().min(1), name: z.string().optional() })),
+})
+export type InputFiles = z.infer<typeof InputFiles>
+
 export const RunnerTurnRequestSchema = z.object({
   sessionId: z.string(),
   runId: z.string(),
   writerEpoch: z.number().int().min(1),
   prompt: z.string().min(1),
+  workspaceInstructions: z.string().min(1).optional(),
+  workspacePreparation: z.object({
+    commands: PrepareCommands.min(1),
+    expiresAt: z.number().int(),
+    signature: z.string().regex(/^[\w-]{86}$/),
+  }).optional(),
+  inputFiles: InputFiles.optional(),
   history: z.array(ConversationMessageSchema).default([]),
+  // "handoff": the prompt already embeds the prior conversation, so a new native session
+  // must not also be given the history.
+  priorContext: z.literal("handoff").optional(),
   harness: HarnessEntrySchema,
   modelId: z.string(),
   nativeSessionId: z.string().nullable().default(null),
   gatewayBaseUrl: z.string(),
   gatewayApiKey: z.string(),
+  gatewayModelMetadata: z.object({ nonChat: z.array(z.string()), policy: ModelPolicySchema.optional() }).optional(),
   gatewayMcpToken: z.string().optional(),
+  gatewayImageToken: z.string().min(1).optional(),
   skills: z.object({ token: z.string().min(1), selected: SkillSelection }).optional(),
+  slackToken: z.string().min(1).optional(),
+  // Also emit each completed assistant message, independently of the transcript.
+  streamMessages: z.boolean().optional(),
+  // A workspace request names its reply transport. This never grants access.
+  replyServer: z.string().min(1).optional(),
   delegation: McpEndpointSchema.optional(),
   hindsight: McpEndpointSchema.optional(),
   attribution: AttributionHeadersSchema,
@@ -42,8 +116,35 @@ export const RunnerTurnRequestSchema = z.object({
   env: z.record(z.string()).default({}),
   callbackUrl: z.string().optional(),
   computerKey: z.string().optional(),
+  steeringKey: z.string().min(1).optional(),
 })
 export type RunnerTurnRequest = z.infer<typeof RunnerTurnRequestSchema>
+
+export const WORKSPACE_PREPARATION_TTL_MS = 5 * 60_000
+
+export function workspacePreparationPayload(
+  turn: Pick<RunnerTurnRequest, "sessionId" | "runId" | "writerEpoch">,
+  scope: string,
+  commands: string[],
+  expiresAt: number,
+): Buffer {
+  return Buffer.from(JSON.stringify(["moyai-workspace-preparation-v1", turn.sessionId, turn.runId, turn.writerEpoch, scope, commands, expiresAt]))
+}
+
+export const RUNNER_TURN_SCOPE_HEADER = "x-moyai-runner-turn-scope"
+export const RUNNER_SCOPED_TURN_CONTENT_TYPE = "application/vnd.moyai.scoped-turn+json"
+export const RUNNER_TURN_INTERRUPTED_HEADER = "x-moyai-runner-turn-interrupted"
+
+export const RunnerSteerRequestSchema = z.object({
+  sessionId: z.string().min(1),
+  writerEpoch: z.number().int().positive(),
+  operationKey: z.string().min(1),
+  text: z.string().min(1),
+  inputFiles: InputFiles.optional(),
+}).strict()
+export type RunnerSteerRequest = z.infer<typeof RunnerSteerRequestSchema>
+export const SteeringOutcome = z.enum(["injected", "promptRequired", "pending", "uncertain"])
+export type SteeringOutcome = z.infer<typeof SteeringOutcome>
 
 export const RunnerCheckpointRequestSchema = z.object({
   sessionId: z.string(),
@@ -66,9 +167,13 @@ export const RunnerActivitySchema = z.object({
   canRelease: z.boolean(),
   writerEpoch: z.number().int().min(0),
   sessionId: z.string().nullable(),
+  sandboxId: z.string().optional(),
   reason: z.string().optional(),
   needsRestore: z.boolean().optional(),
   canStartTurn: z.boolean().optional(),
+  turnAdmissionScope: z.string().uuid().optional(),
+  supportsWorkspacePreparation: z.boolean().optional(),
+  supportsPreparedMcpAttach: z.boolean().optional(),
 })
 export type RunnerActivity = z.infer<typeof RunnerActivitySchema>
 
@@ -79,16 +184,64 @@ export const RunnerApprovalDecisionSchema = z.object({
 })
 export type RunnerApprovalDecision = z.infer<typeof RunnerApprovalDecisionSchema>
 
+export const TOOL_ACTIVITY_LIMITS = { command: 2048, output: 8192, path: 512, editText: 4096, edits: 8 } as const
+export const THOUGHT_STREAM_LIMITS = { maxBytes: 8192 } as const
+export const PLAN_LIMITS = { entries: 32, content: 256 } as const
+
+export const PlanEntrySchema = z.object({
+  content: z.string().min(1).max(PLAN_LIMITS.content),
+  status: z.enum(["pending", "in_progress", "completed"]),
+  priority: z.enum(["high", "medium", "low"]).optional(),
+})
+export type PlanEntry = z.infer<typeof PlanEntrySchema>
+
+export const ToolActivityDetailsSchema = z.object({
+  kind: z.enum(["execute", "edit"]).optional(),
+  command: z.string().max(TOOL_ACTIVITY_LIMITS.command).optional(),
+  path: z.string().min(1).max(TOOL_ACTIVITY_LIMITS.path).optional(),
+  output: z.string().max(TOOL_ACTIVITY_LIMITS.output).optional(),
+  stderr: z.string().max(TOOL_ACTIVITY_LIMITS.output).optional(),
+  exitCode: z.number().int().safe().optional(),
+  edits: z.array(z.object({
+    path: z.string().min(1).max(TOOL_ACTIVITY_LIMITS.path),
+    oldText: z.string().max(TOOL_ACTIVITY_LIMITS.editText).nullable(),
+    newText: z.string().max(TOOL_ACTIVITY_LIMITS.editText),
+    truncated: z.boolean().optional(),
+  })).max(TOOL_ACTIVITY_LIMITS.edits).optional(),
+  editsTruncated: z.boolean().optional(),
+})
+export type ToolActivityDetails = z.infer<typeof ToolActivityDetailsSchema>
+
 export const RunnerStreamEventSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("prepared_mcp_prompt") }),
   z.object({ type: z.literal("native_session"), nativeSessionId: z.string() }),
   z.object({ type: z.literal("delta"), text: z.string() }),
+  z.object({ type: z.literal("generated_image"), name: GeneratedImageName }),
+  z.object({ type: z.literal("thought_delta"), text: z.string().max(THOUGHT_STREAM_LIMITS.maxBytes) }),
+  z.object({ type: z.literal("plan"), entries: z.array(PlanEntrySchema).max(PLAN_LIMITS.entries) }),
   z.object({ type: z.literal("message"), text: z.string() }),
-  z.object({ type: z.literal("tool_call"), callId: z.string(), name: z.string(), input: z.record(z.unknown()) }),
-  z.object({ type: z.literal("tool_result"), callId: z.string(), output: z.string(), isError: z.boolean().default(false) }),
+  z.object({ type: z.literal("tool_call"), callId: z.string(), name: z.string(), input: z.record(z.unknown()), details: ToolActivityDetailsSchema.optional() }),
+  z.object({ type: z.literal("tool_result"), callId: z.string(), output: z.string(), isError: z.boolean().default(false), details: ToolActivityDetailsSchema.optional() }),
   z.object({ type: z.literal("approval_request"), approvalId: z.string(), toolName: z.string(), summary: z.string(), input: z.record(z.unknown()) }),
-  z.object({ type: z.literal("status"), message: z.string() }),
-  z.object({ type: z.literal("interrupted") }),
-  z.object({ type: z.literal("complete"), text: z.string(), usage: z.record(z.number()).optional() }),
+  z.object({ type: z.literal("status"), message: z.string(), code: z.enum(["reply_unavailable", "checkpoint_missing"]).optional() }),
+  z.object({ type: z.literal("interrupted"), reason: z.literal("sandbox_shutdown").optional() }),
+  z.object({ type: z.literal("complete"), text: z.string(), segments: z.array(z.string()).optional(), usage: z.record(z.number()).optional() }),
   z.object({ type: z.literal("error"), message: z.string() }),
 ])
 export type RunnerStreamEvent = z.infer<typeof RunnerStreamEventSchema>
+
+export function joinTextSegments(segments: readonly string[]): string {
+  if (segments.length <= 1) return segments[0] ?? ""
+  const nonempty = segments.filter(segment => segment.trim())
+  return nonempty.map((segment, i) => {
+    let start = 0
+    let end = segment.length
+    if (i > 0) {
+      while (start < end && (segment[start] === "\n" || segment[start] === "\r")) start++
+    }
+    if (i < nonempty.length - 1) {
+      while (end > start && (segment[end - 1] === "\n" || segment[end - 1] === "\r")) end--
+    }
+    return segment.slice(start, end)
+  }).join("\n\n")
+}

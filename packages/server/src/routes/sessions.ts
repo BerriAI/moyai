@@ -1,14 +1,40 @@
 import type { FastifyInstance } from "fastify"
+import type { ServerResponse } from "node:http"
 import {
   CreateSessionInputSchema,
+  GeneratedImageName,
+  OpenSessionPullRequest,
   SendMessageInputSchema,
   SwitchHarnessInputSchema,
+  type Run,
+  type Session,
+  type SessionEvent,
 } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
+import { taskFollowupPrefix } from "../runtime/tasks.js"
 import type { Store } from "../db/store.js"
 import type { SkillsHub } from "../gateway/skills.js"
-import type { SessionOrchestrator } from "../runtime/lifecycle.js"
-import { getRequestUser } from "../auth/auth.js"
+import { isEventCursor, type SessionOrchestrator } from "../runtime/lifecycle.js"
+import { getRequestUser, type Authenticator } from "../auth/auth.js"
+
+// A web retry can replay a workspace run. Both responses must show only the
+// authored text, keeping any additional execution context inside the runner.
+function visibleRuns(runs: Run[], events: SessionEvent[]) {
+  const authored = new Map(events.filter(e => e.kind === "user_message" && e.payload.source && !e.payload.steered)
+    .map(e => [e.runId, String(e.payload.text)]))
+  return runs.map(run => ({ ...run, prompt: authored.get(run.id) ?? run.prompt }))
+}
+
+const AUTO_TITLE_MAX_UNITS = 64
+
+function autoTitle(prompt: string): string {
+  const title = prompt.slice(0, AUTO_TITLE_MAX_UNITS)
+  if (prompt.length <= AUTO_TITLE_MAX_UNITS) return title
+  const last = title.charCodeAt(title.length - 1)
+  const next = prompt.charCodeAt(AUTO_TITLE_MAX_UNITS)
+  const splits = last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff
+  return splits ? title.slice(0, -1) : title
+}
 
 export function registerSessionRoutes(
   app: FastifyInstance,
@@ -16,7 +42,14 @@ export function registerSessionRoutes(
   store: Store,
   orchestrator: SessionOrchestrator,
   skills: SkillsHub,
+  authenticate: Authenticator,
 ): void {
+  const eventStreams = new Set<ServerResponse>()
+  let draining = false
+  app.addHook("preClose", async () => {
+    draining = true
+    for (const stream of eventStreams) stream.end()
+  })
   // All operations on a session, including replay, switching and approvals, use its owner's grant.
   app.addHook("preHandler", async (request, reply) => {
     const path = request.routeOptions.url
@@ -44,17 +77,119 @@ export function registerSessionRoutes(
     return { sessions: sessions.map(session => ({ ...session, sandboxEndpoint: null })) }
   })
 
+  app.get("/api/sessions/stream", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+
+    reply.raw.writeHead(200, {
+      "content-type": "text/event-stream",
+      "cache-control": "no-cache",
+      connection: "close",
+      "x-accel-buffering": "no",
+    })
+    reply.raw.flushHeaders()
+    if (draining) {
+      reply.raw.end()
+      return reply
+    }
+    eventStreams.add(reply.raw)
+    const sendSse = (data: unknown) => {
+      if (!reply.raw.writableEnded) {
+        reply.raw.write(`data: ${JSON.stringify(data)}\n\n`)
+      }
+    }
+
+    let closed = false
+    let unsubscribe = () => {}
+    let heartbeat: NodeJS.Timeout | null = null
+    const close = () => {
+      if (closed) return
+      closed = true
+      eventStreams.delete(reply.raw)
+      if (heartbeat) clearInterval(heartbeat)
+      unsubscribe()
+      if (!reply.raw.writableEnded) reply.raw.end()
+    }
+
+    const verifyViewer = async (): Promise<"valid" | "revoked" | "error"> => {
+      try {
+        const viewer = await authenticate(request)
+        return viewer && viewer.id === user.id ? "valid" : "revoked"
+      } catch {
+        return "error"
+      }
+    }
+
+    let pendingSessions: Session[] | null = null
+    let flushing = false
+    const flushSessions = async () => {
+      if (flushing || closed) return
+      flushing = true
+      try {
+        while (pendingSessions && !closed) {
+          const next = pendingSessions
+          pendingSessions = null
+          const authState = await verifyViewer()
+          if (authState === "revoked") {
+            close()
+            return
+          }
+          if (authState === "error") {
+            if (!pendingSessions) pendingSessions = next
+            return
+          }
+          if (closed || reply.raw.writableEnded) return
+          sendSse({ sessions: next })
+        }
+      } finally {
+        flushing = false
+      }
+    }
+
+    unsubscribe = orchestrator.watchSessions(
+      user.id,
+      sessions => {
+        if (closed) return
+        pendingSessions = sessions
+        void flushSessions()
+      },
+      () => { close() },
+    )
+
+    let heartbeatChecking = false
+    heartbeat = setInterval(() => {
+      if (closed || heartbeatChecking) return
+      heartbeatChecking = true
+      void verifyViewer().then(authState => {
+        if (closed) return
+        if (authState === "revoked") {
+          close()
+          return
+        }
+        if (!reply.raw.writableEnded) reply.raw.write(": ping\n\n")
+        if (authState === "valid" && pendingSessions) void flushSessions()
+      }).finally(() => {
+        heartbeatChecking = false
+      })
+    }, 15_000)
+
+    reply.raw.on("close", close)
+
+    return reply
+  })
+
   app.post("/api/sessions", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const input = CreateSessionInputSchema.parse(request.body ?? {})
 
+    if (input.operationKey?.startsWith(taskFollowupPrefix)) return reply.code(400).send({ error: "Reserved operation key." })
     if (input.botId && input.mentions?.length) return reply.code(400).send({ error: "Mentions require a chat session." })
     const selection = await skills.select(user.id, input.prompt ?? "", input.mentions)
     const session = await orchestrator.createSession({
       userId: user.id,
       teamId: user.teamId,
-      title: input.title ?? input.prompt?.slice(0, 64),
+      title: input.title ?? (input.prompt === undefined ? undefined : autoTitle(input.prompt)),
       harnessId: input.harnessId,
       blueprintId: input.blueprintId,
       modelId: input.modelId,
@@ -63,21 +198,19 @@ export function registerSessionRoutes(
       botId: input.botId,
     })
 
-    let run = null
-    if (input.prompt?.trim()) {
-      const started = await orchestrator.startTurn({
-        interactive: true,
-        sessionId: session.id,
-        prompt: input.prompt,
-        ...selection,
-        modelId: input.modelId,
-        operationKey: input.operationKey,
-        userId: user.id,
-        teamId: user.teamId,
-      })
-      run = started.run
-    }
-    return reply.status(201).send({ session, run })
+    const started = input.prompt?.trim()
+      ? await orchestrator.startTurn({
+          interactive: true,
+          sessionId: session.id,
+          prompt: input.prompt,
+          ...selection,
+          modelId: input.modelId,
+          operationKey: input.operationKey,
+          userId: user.id,
+          teamId: user.teamId,
+        })
+      : null
+    return reply.status(201).send({ session, run: started?.run ?? null, event: started?.event ?? null })
   })
 
   app.get("/api/sessions/:id", async (request, reply) => {
@@ -86,12 +219,29 @@ export function registerSessionRoutes(
     const { id } = request.params as { id: string }
     const session = await store.getSession(id)
     if (!session) return reply.status(404).send({ error: "Session not found" })
+    const metadataOnly = (request.query as { metadataOnly?: string }).metadataOnly === "true"
     const [events, runs, approvals] = await Promise.all([
-      store.listEvents(id, 0),
-      store.listRuns(id),
+      metadataOnly ? [] : store.listEvents(id, 0),
+      // The event snapshot may predate a just-queued run or be omitted entirely.
+      store.listRuns(id, { unfinishedOnly: metadataOnly, authored: true }),
       store.listApprovals(id),
     ])
-    return { session: { ...session, sandboxEndpoint: null }, events, runs, approvals }
+    return { session: { ...session, sandboxEndpoint: null }, events, approvals, runs }
+  })
+
+  app.get<{ Params: { id: string; name: string } }>("/api/sessions/:id/images/:name", async (request, reply) => {
+    const { id, name } = request.params
+    reply.header("cache-control", "private, no-store")
+    if (!GeneratedImageName.safeParse(name).success || request.headers["sec-fetch-site"] === "cross-site") {
+      return reply.code(404).send()
+    }
+    const bytes = await store.getImage(id, name)
+    if (!bytes) return reply.code(404).send()
+    return reply.type("image/" + name.split(".").at(-1))
+      .header("x-content-type-options", "nosniff")
+      .header("cross-origin-resource-policy", "same-origin")
+      .header("content-disposition", `inline; filename="${name}"`)
+      .send(bytes)
   })
 
   app.delete("/api/sessions/:id", async (request, reply) => {
@@ -102,11 +252,27 @@ export function registerSessionRoutes(
     return reply.status(deleted ? 200 : 404).send({ ok: deleted })
   })
 
+  app.get("/api/sessions/:id/git", async (request, reply) => {
+    const { id } = request.params as { id: string }
+    const session = await store.getSession(id)
+    if (!session) return reply.status(404).send({ error: "Session not found" })
+    return orchestrator.gitStatus(session)
+  })
+
+  app.post("/api/sessions/:id/pull-requests", async (request, reply) => {
+    const { id } = request.params as { id: string }
+    const session = await store.getSession(id)
+    if (!session) return reply.status(404).send({ error: "Session not found" })
+    const input = OpenSessionPullRequest.parse(request.body)
+    return reply.status(201).send(await orchestrator.openPullRequest(session, input))
+  })
+
   app.post("/api/sessions/:id/messages", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
     const input = SendMessageInputSchema.parse(request.body)
+    if (input.operationKey?.startsWith(taskFollowupPrefix)) return reply.code(400).send({ error: "Reserved operation key." })
     const result = await orchestrator.startTurn({
       interactive: true,
       sessionId: id,
@@ -117,7 +283,11 @@ export function registerSessionRoutes(
       userId: user.id,
       teamId: user.teamId,
     })
-    return reply.status(202).send(result)
+    if (result.deduplicated) {
+      const [run] = visibleRuns([result.run], await store.listEvents(id))
+      return reply.status(202).send({ run, deduplicated: true })
+    }
+    return reply.status(202).send({ run: result.run, deduplicated: result.deduplicated })
   })
 
   app.post("/api/sessions/:id/interrupt", async (request, reply) => {
@@ -161,8 +331,12 @@ export function registerSessionRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
     const query = request.query as { afterSeq?: string }
-    const headerCursor = request.headers["last-event-id"]
-    const afterSeq = Math.max(Number(query.afterSeq) || 0, Number(headerCursor) || 0)
+    const cursors = [query.afterSeq, request.headers["last-event-id"]].map(value => value === undefined ? 0
+      : typeof value === "string" && /^\d+$/.test(value) ? Number(value) : NaN)
+    if (!cursors.every(isEventCursor)) {
+      return reply.code(400).send({ error: "Event cursor must be a non-negative 32-bit integer" })
+    }
+    const afterSeq = Math.max(...cursors)
 
     const session = await store.getSession(id)
     if (!session) return reply.status(404).send({ error: "Session not found" })
@@ -170,11 +344,16 @@ export function registerSessionRoutes(
     reply.raw.writeHead(200, {
       "content-type": "text/event-stream",
       "cache-control": "no-cache",
-      connection: "keep-alive",
+      connection: "close",
       "x-accel-buffering": "no",
     })
 
     reply.raw.flushHeaders()
+    if (draining) {
+      reply.raw.end()
+      return reply
+    }
+    eventStreams.add(reply.raw)
     const sendSse = (seq: number, data: unknown) => {
       if (!reply.raw.writableEnded) {
         reply.raw.write(`id: ${seq}\ndata: ${JSON.stringify(data)}\n\n`)
@@ -190,6 +369,7 @@ export function registerSessionRoutes(
     }, 15_000)
 
     reply.raw.on("close", () => {
+      eventStreams.delete(reply.raw)
       clearInterval(heartbeat)
       unsubscribe()
     })

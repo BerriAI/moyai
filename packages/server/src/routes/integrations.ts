@@ -46,7 +46,7 @@ export function registerIntegrationRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     try {
       const mcps = await gateway.listMcpServers(user.id)
-      return { mcps, gatewayBaseUrl: gateway.baseUrl }
+      return { mcps, ...await gateway.endpoints() }
     } catch (error) {
       if (error instanceof SignInRequired) throw error
       return reply.status(502).send({

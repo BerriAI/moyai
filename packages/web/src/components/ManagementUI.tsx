@@ -1,6 +1,6 @@
 import React from "react"
 import { Dialog } from "radix-ui"
-import { AlertCircle, Search, X, type LucideIcon } from "lucide-react"
+import { AlertCircle, Check, Copy, Search, X, type LucideIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import "./management.css"
 
@@ -30,16 +30,19 @@ export function ManagementDialog({ open, onOpenChange, title, description, child
   </Dialog.Root>
 }
 
-export function PanelHeader({ eyebrow, title, description, children }: {
-  eyebrow?: string; title: string; description: string; children?: React.ReactNode;
+export function PanelHeader({ title, description, children }: {
+  title: string; description?: string; children?: React.ReactNode;
 }) {
-  return <header className="management-heading"><div>{eyebrow && <span className="management-eyebrow">{eyebrow}</span>}<h1>{title}</h1><p>{description}</p></div><div className="management-heading-actions">{children}</div></header>
+  return <header className="management-heading">
+    <div><h1>{title}</h1>{description && <p>{description}</p>}</div>
+    {children && <div className="management-heading-actions">{children}</div>}
+  </header>
 }
 
 export function EmptyState({ icon: Icon, title, description, children }: {
   icon?: LucideIcon; title: string; description: string; children?: React.ReactNode;
 }) {
-  return <div className="management-empty">{Icon && <span className="management-empty-icon"><Icon size={24} /></span>}<h3>{title}</h3><p>{description}</p>{children}</div>
+  return <div className="management-empty">{Icon && <Icon size={23} aria-hidden />}<h3>{title}</h3><p>{description}</p>{children}</div>
 }
 
 export function ErrorNotice({ children }: { children: React.ReactNode }) {
@@ -49,7 +52,7 @@ export function ErrorNotice({ children }: { children: React.ReactNode }) {
 export function SearchField({ value, onChange, placeholder = "Search" }: {
   value: string; onChange: (value: string) => void; placeholder?: string;
 }) {
-  return <label className="management-search"><Search size={16} aria-hidden="true" /><input type="search" aria-label={placeholder} placeholder={placeholder} value={value} onChange={(e) => onChange(e.target.value)} /></label>
+  return <label className="management-search"><Search size={16} aria-hidden="true" /><input type="search" autoComplete="off" aria-label={placeholder} placeholder={placeholder} value={value} onChange={(e) => onChange(e.target.value)} /></label>
 }
 
 export function Field({ label, hint, children }: { label: string; hint?: string; children: React.ReactNode }) {
@@ -57,3 +60,34 @@ export function Field({ label, hint, children }: { label: string; hint?: string;
 }
 
 export function errorMessage(error: unknown) { return error instanceof Error ? error.message : "Something went wrong. Please try again." }
+
+export function CopyValue({ value, label, multiline = false }: { value: string; label: string; multiline?: boolean }) {
+  const [copied, setCopied] = React.useState(false)
+  const [error, setError] = React.useState("")
+  React.useEffect(() => {
+    setCopied(false)
+    setError("")
+  }, [value])
+  React.useEffect(() => {
+    if (!copied) return
+    const timer = window.setTimeout(() => setCopied(false), 2000)
+    return () => window.clearTimeout(timer)
+  }, [copied])
+  return (
+    <div className="integration-copy-field">
+      <div className="integration-copy-label"><span>{label}</span>
+        <Button type="button" variant="ghost" size="sm" aria-label={`Copy ${label.toLowerCase()}`} onClick={async () => {
+          try {
+            await navigator.clipboard.writeText(value)
+            setCopied(true)
+            setError("")
+          } catch {
+            setError("Could not copy. Select the text below to copy it manually.")
+          }
+        }}>{copied ? <Check size={13} /> : <Copy size={13} />}{copied ? "Copied" : "Copy"}</Button>
+      </div>
+      {multiline ? <pre tabIndex={0}>{value}</pre> : <input aria-label={label} readOnly value={value} onFocus={(event) => event.currentTarget.select()} />}
+      <span className={error ? "management-muted" : "sr-only"} role="status">{error || (copied ? `${label} copied.` : "")}</span>
+    </div>
+  )
+}

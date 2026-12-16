@@ -1,0 +1,172 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+import { draftSessionOptions, modelForHarness, selectDraftDefaults, selectDraftHarness, sortModels } from "../src/modelSelection.js"
+
+test("submits a selected model without a harness when the harness request is unavailable", () => {
+  const modelId = "openai/gpt-5.5"
+  const models = [{ id: modelId }]
+  assert.deepEqual(draftSessionOptions(models, modelId, { modelId }, undefined, true, "Harness request failed"), {
+    harnessId: undefined, modelId,
+  })
+  const defaults = { harnessId: "codex", modelId }
+  assert.deepEqual(draftSessionOptions(models, modelId, undefined, defaults, true, ""), defaults)
+  assert.deepEqual(draftSessionOptions(models, modelId, { harnessId: "hermes" }, defaults, true, ""), {
+    harnessId: "hermes", modelId,
+  })
+})
+
+test("can omit both selections without fetched defaults but rejects unavailable catalog selections", () => {
+  const modelId = "openai/gpt-5.5"
+  const defaults = { harnessId: "codex", modelId }
+  assert.deepEqual(draftSessionOptions([], "", undefined, undefined, true, ""), { harnessId: undefined, modelId: undefined })
+  assert.throws(() => draftSessionOptions([], "", undefined, defaults, true, "Catalog failed"), /Catalog failed/)
+  assert.throws(() => draftSessionOptions([], modelId, { modelId }, undefined, true, ""), /Waiting for your LiteLLM models/)
+})
+
+test("does not submit the implicit catalog model before server defaults load", () => {
+  const selectedModel = "anthropic/claude-fable-5"
+  assert.deepEqual(draftSessionOptions([{ id: selectedModel }], selectedModel, undefined, undefined, true, ""), {
+    harnessId: undefined, modelId: undefined,
+  })
+})
+
+test("keeps the picked model on a harness switch without a compatible model", () => {
+  const modelId = "openai/gpt-5.5"
+  const claude = "anthropic/claude-fable-5"
+  const models = [{ id: claude }, { id: modelId }]
+  for (const harnessId of ["hermes", "custom"]) {
+    assert.deepEqual(selectDraftHarness(models, harnessId, { modelId }), { harnessId, modelId })
+    assert.deepEqual(selectDraftHarness(models, harnessId), { harnessId })
+  }
+  assert.deepEqual(selectDraftHarness(models, "claude-code", { modelId }), { harnessId: "claude-code", modelId: claude })
+  assert.deepEqual(selectDraftHarness([], "claude-code", { modelId }), { harnessId: "claude-code", modelId })
+})
+
+test("prefers the configured pair when the model is available", () => {
+  const defaults = { harnessId: "codex", modelId: "openai/gpt-5.4" }
+  assert.deepEqual(selectDraftDefaults([{ id: "anthropic/claude-fable-5" }, { id: "openai/gpt-5.4" }], defaults), defaults)
+})
+
+test("falls back to an available model for the configured harness", () => {
+  const defaults = { harnessId: "codex", modelId: "openai/gpt-5.4" }
+  assert.deepEqual(selectDraftDefaults([{ id: "anthropic/claude-fable-5" }, { id: "openai/gpt-5.5" }], defaults), {
+    harnessId: "codex", modelId: "openai/gpt-5.5",
+  })
+})
+
+test("does not invent a model when the catalog is empty or has no match", () => {
+  const defaults = { harnessId: "codex", modelId: "openai/gpt-5.4" }
+  for (const models of [[], [{ id: "anthropic/claude-fable-5" }]]) {
+    assert.deepEqual(selectDraftDefaults(models, defaults), { harnessId: "codex", modelId: "" })
+  }
+})
+
+test("falls back to the first available model for Hermes and custom harnesses", () => {
+  const models = [{ id: "openai/gpt-5.4" }, { id: "anthropic/claude-fable-5" }]
+  for (const harnessId of ["hermes", "custom"]) {
+    const defaults = { harnessId, modelId: "unavailable" }
+    assert.deepEqual(selectDraftDefaults(models, defaults), { harnessId, modelId: models[0].id })
+    assert.deepEqual(selectDraftDefaults([], defaults), { harnessId, modelId: "" })
+  }
+})
+
+test("keeps a model picked before defaults load without pinning the placeholder harness", () => {
+  const modelId = "openai/gpt-5.5"
+  const models = [{ id: modelId }, { id: "anthropic/claude-fable-5" }]
+  assert.deepEqual(selectDraftDefaults(models, { harnessId: "codex", modelId: "openai/gpt-5.4" }, { modelId }), {
+    harnessId: "codex", modelId,
+  })
+  assert.deepEqual(selectDraftDefaults(models, { harnessId: "codex", modelId }, { harnessId: "claude-code" }), {
+    harnessId: "claude-code", modelId: "anthropic/claude-fable-5",
+  })
+})
+
+test("ranks direct first-party Claude models ahead of Bedrock regional variants", () => {
+  const models = [
+    { id: "bedrock/us.anthropic.claude-fable-5-2", provider: "bedrock" },
+    { id: "bedrock/us-gov.anthropic.claude-fable-5-2", provider: "bedrock" },
+    { id: "bedrock/global.anthropic.claude-fable-5-2", provider: "bedrock" },
+    { id: "bedrock/eu.anthropic.claude-fable-5-2", provider: "bedrock" },
+    { id: "anthropic/claude-fable-5-2", provider: "anthropic" },
+    { id: "anthropic/claude-fable-5", provider: "anthropic" },
+    { id: "anthropic/claude-opus-4-7", provider: "anthropic" },
+    { id: "anthropic/claude-sonnet-4-6", provider: "anthropic" },
+    { id: "openai/gpt-6.2-sol", provider: "openai" },
+    { id: "openai/tts-1-hd-1106", provider: "openai" },
+    { id: "openai/whisper-1", provider: "openai" },
+  ]
+  const sorted = sortModels(models)
+  assert.equal(sorted[0]?.id, "anthropic/claude-fable-5")
+  assert.equal(modelForHarness(sorted, "claude-code"), "anthropic/claude-fable-5")
+  assert.equal(modelForHarness(sorted, "codex"), "openai/gpt-6.2-sol")
+  assert.ok(
+    sorted.findIndex((m) => m.id === "anthropic/claude-fable-5-2") <
+      sorted.findIndex((m) => m.id === "bedrock/us.anthropic.claude-fable-5-2"),
+    "direct Anthropic Fable models should rank above Bedrock Fable models",
+  )
+  assert.ok(
+    sorted.findIndex((m) => m.id === "openai/tts-1-hd-1106") >= sorted.length - 2,
+    "provider-prefixed non-chat models should sort to the bottom",
+  )
+})
+
+test("prefers Bedrock Fable 5 over other families when no direct Fable 5 is available", () => {
+  const models = [
+    { id: "anthropic/claude-opus-4-7", provider: "anthropic" },
+    { id: "openai/gpt-6.2-sol", provider: "openai" },
+    { id: "bedrock/us.anthropic.claude-fable-5", provider: "bedrock" },
+    { id: "bedrock/global.anthropic.claude-fable-5", provider: "bedrock" },
+  ]
+  const sorted = sortModels(models)
+  assert.equal(sorted[0]?.id, "bedrock/global.anthropic.claude-fable-5")
+  assert.equal(modelForHarness(sorted, "claude-code"), sorted[0]?.id)
+})
+
+test("returns no Claude model if the catalog is empty or has no compatible models", () => {
+  assert.equal(modelForHarness(sortModels([]), "claude-code"), undefined)
+  assert.equal(modelForHarness(sortModels([{ id: "openai/gpt-6.2-sol" }]), "claude-code"), undefined)
+})
+
+test("falls back cleanly to global/us Bedrock models when no direct Anthropic models exist", () => {
+  const models = [
+    { id: "bedrock/us-gov.anthropic.claude-opus-5", provider: "bedrock" },
+    { id: "bedrock/eu.anthropic.claude-opus-5", provider: "bedrock" },
+    { id: "bedrock/global.anthropic.claude-opus-5", provider: "bedrock" },
+    { id: "bedrock/us.anthropic.claude-opus-5", provider: "bedrock" },
+  ]
+  const sorted = sortModels(models)
+  assert.equal(sorted[0]?.id, "bedrock/global.anthropic.claude-opus-5")
+  assert.equal(sorted[1]?.id, "bedrock/us.anthropic.claude-opus-5")
+})
+
+test("ranks LiteLLM auto routers above every direct model, by flag or by name", () => {
+  const models = [
+    { id: "anthropic/claude-fable-5", provider: "anthropic" },
+    { id: "smart-router", provider: "openai", isAutoRouter: true },
+    { id: "openai/gpt-6.2-sol", provider: "openai" },
+    { id: "auto_router/dev", provider: "openai" },
+  ]
+  const sorted = sortModels(models)
+  assert.deepEqual(sorted.slice(0, 2).map((m) => m.id).sort(), ["auto_router/dev", "smart-router"])
+  assert.equal(sorted[2]?.id, "anthropic/claude-fable-5")
+})
+
+test("uses an auto router for a harness switch only when no family model exists", () => {
+  const router = { id: "smart-router", provider: "openai", isAutoRouter: true }
+  const withClaude = sortModels([router, { id: "anthropic/claude-fable-5", provider: "anthropic" }])
+  assert.equal(modelForHarness(withClaude, "claude-code"), "anthropic/claude-fable-5")
+  assert.equal(modelForHarness(withClaude, "codex"), "smart-router")
+  assert.equal(modelForHarness([router], "claude-code"), "smart-router")
+  assert.equal(modelForHarness([router], "hermes"), undefined)
+})
+
+test("prefers direct family models over auto routers with family tokens in their aliases", () => {
+  const models = sortModels([
+    { id: "auto-router-gpt-5" },
+    { id: "claude-smart", isAutoRouter: true },
+    { id: "openai/gpt-5.5" },
+    { id: "anthropic/claude-sonnet" },
+  ])
+  assert.equal(modelForHarness(models, "codex"), "openai/gpt-5.5")
+  assert.equal(modelForHarness(models, "claude-code"), "anthropic/claude-sonnet")
+})

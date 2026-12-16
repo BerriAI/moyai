@@ -1,4 +1,4 @@
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto"
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
 import { z } from "zod"
 import type { AuthUser } from "./auth/auth.js"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "./config.js"
@@ -27,7 +27,7 @@ export type AppKey = { id: string; slug: string; pem: string }
 type OAuthClient = { id: string; secret: string }
 export type Install = { id: number; organization: string }
 type AppSettings = { app: GitHubApp; installations: Install[]; ownerId?: string }
-type Link = { clientId: string; login: string; token: string; expires?: number; refreshToken?: string; refreshExpires?: number }
+type Link = { clientId: string; login: string; linkId?: string; token: string; expires?: number; refreshToken?: string; refreshExpires?: number }
 
 const appKey = "workspace:github:app"
 const developmentSecret = randomBytes(32).toString("base64url")
@@ -35,6 +35,10 @@ const linkKey = (userId: string) => `workspace:github:link:${userId}`
 const api = "https://api.github.com"
 const oauth = "https://github.com/login/oauth"
 const callbackPath = "/api/github/oauth/callback"
+
+export function needsTokenRefresh(expires: number | undefined, now: number): boolean {
+  return expires !== undefined && expires <= now + 30_000
+}
 
 export class GitHubAccessError extends Error {
   constructor(message: string, readonly statusCode = 502) {
@@ -101,6 +105,19 @@ export class GitHubConnections {
     return this.decode<AppSettings>(appKey, await this.store.getGatewayGrant(appKey))
   }
 
+  async syncInstallations(previous: AppSettings, installations: Install[]): Promise<void> {
+    const matchesPrevious = (list: Install[]) => list.length === previous.installations.length &&
+      list.every((item, index) => item.id === previous.installations[index]?.id &&
+        item.organization === previous.installations[index]?.organization)
+    if (matchesPrevious(installations)) return
+    await this.store.updateGatewayGrant(appKey, async raw => {
+      const settings = this.decode<AppSettings>(appKey, raw)
+      if (!settings || settings.app.id !== previous.app.id || settings.app.pem !== previous.app.pem ||
+        !matchesPrevious(settings.installations)) return raw
+      return this.box.seal(appKey, { ...settings, installations })
+    })
+  }
+
   async refreshOrganization(appId: string, previous: Install, organization: string): Promise<void> {
     if (previous.organization === organization) return
     await this.store.updateGatewayGrant(appKey, async raw => {
@@ -153,19 +170,19 @@ export class GitHubConnections {
     return state
   }
 
-  async saveApp(user: AuthUser, loadApp: () => Promise<GitHubApp>): Promise<void> {
+  async saveApp(user: AuthUser, loadApp: () => Promise<Pick<AppSettings, "app" | "installations">>): Promise<void> {
     if (user.role !== "admin") throw new GitHubAccessError("Only a Moyai administrator can configure GitHub.", 403)
     if (this.legacyApp || this.legacyClient) {
       throw new GitHubAccessError("GitHub credentials are already configured by this deployment.", 409)
     }
     this.requireSecret()
-    const app = await loadApp()
+    const { app, installations } = await loadApp()
     await this.store.updateGatewayGrant(appKey, async raw => {
       const settings = this.decode<AppSettings>(appKey, raw)
       if (settings && settings.app.id !== app.id) {
         throw new GitHubAccessError("These credentials belong to a different GitHub App.", 409)
       }
-      return this.box.seal(appKey, { ...settings, app, installations: settings?.installations ?? [] } satisfies AppSettings)
+      return this.box.seal(appKey, { ...settings, app, installations } satisfies AppSettings)
     })
   }
 
@@ -212,7 +229,9 @@ export class GitHubConnections {
     }
     const profile = await this.request(`${api}/user`, OAuthUserSchema, { headers: { authorization: `Bearer ${response.access_token}` } })
     const key = linkKey(user.id)
-    await this.store.updateGatewayGrant(key, async () => this.box.seal(key, this.linkFrom(client.id, profile.login, response)))
+    await this.store.updateGatewayGrant(key, async () => this.box.seal(key, this.linkFrom({
+      clientId: client.id, login: profile.login, linkId: randomUUID(),
+    }, response)))
     return false
   }
 
@@ -225,27 +244,35 @@ export class GitHubConnections {
   async token(userId: string | undefined, client: OAuthClient | null): Promise<Link | null> {
     const existing = await this.link(userId, client)
     if (!existing || !userId || !client) return null
-    if (!existing.expires || existing.expires > this.now() + 30_000) return existing
+    if (!needsTokenRefresh(existing.expires, this.now())) return existing
     const key = linkKey(userId)
     let result: Link | null = null
+    let expired = false
     await this.store.updateGatewayGrant(key, async raw => {
       const current = this.decode<Link>(key, raw)
       if (!current || current.clientId !== client.id) return raw
-      if (!current.expires || current.expires > this.now() + 30_000) {
+      if (!needsTokenRefresh(current.expires, this.now())) {
         result = current
         return raw
       }
-      if (!current.refreshToken || (current.refreshExpires && current.refreshExpires <= this.now())) return null
+      if (!current.refreshToken || (current.refreshExpires && current.refreshExpires <= this.now())) {
+        expired = true
+        return raw
+      }
       try {
-        result = this.linkFrom(client.id, current.login, await this.exchange(client, {
+        result = this.linkFrom(current, await this.exchange(client, {
           grant_type: "refresh_token", refresh_token: current.refreshToken,
         }))
         return this.box.seal(key, result)
       } catch (error) {
-        if (error instanceof GitHubAccessError && error.statusCode === 401) return null
+        if (error instanceof GitHubAccessError && error.statusCode === 401) {
+          expired = true
+          return this.box.seal(key, { ...current, refreshToken: undefined, refreshExpires: undefined })
+        }
         throw error
       }
     })
+    if (expired) throw new GitHubAccessError("Your GitHub account authorization expired. Connect it again.", 403)
     return result
   }
 
@@ -253,9 +280,9 @@ export class GitHubConnections {
     await this.store.updateGatewayGrant(linkKey(userId), async () => null)
   }
 
-  private linkFrom(clientId: string, login: string, response: z.infer<typeof OAuthTokenSchema>): Link {
+  private linkFrom({ clientId, login, linkId }: Pick<Link, "clientId" | "login" | "linkId">, response: z.infer<typeof OAuthTokenSchema>): Link {
     return {
-      clientId, login, token: response.access_token, refreshToken: response.refresh_token,
+      clientId, login, linkId, token: response.access_token, refreshToken: response.refresh_token,
       expires: response.expires_in ? this.now() + response.expires_in * 1000 : undefined,
       refreshExpires: response.refresh_token_expires_in ? this.now() + response.refresh_token_expires_in * 1000 : undefined,
     }

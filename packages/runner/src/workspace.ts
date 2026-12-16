@@ -1,10 +1,15 @@
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises"
+import { createReadStream, createWriteStream } from "node:fs"
+import { copyFile, lstat, mkdir, mkdtemp, open, realpath, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
-import { randomUUID } from "node:crypto"
+import { dirname, join, relative } from "node:path"
+import { pipeline } from "node:stream/promises"
+import { fileURLToPath } from "node:url"
+import { Agent } from "undici"
+import { CHECKPOINT_UPLOAD_TIMEOUT_MS } from "@moyai/shared"
 import { injectRunnerTraceHeaders } from "./telemetry.js"
+import { workspacePreparationState } from "./workspace-preparation.js"
 
 const execFileAsync = promisify(execFile)
 
@@ -14,28 +19,134 @@ const execFileAsync = promisify(execFile)
  */
 export const SECRET_EXCLUDE_PATTERNS = [
   ".env",
-  ".env.*",
   "*.pem",
   "*.key",
   "*.p12",
-  "*credentials*",
-  "*secret*",
+  "credentials",
+  "credentials.json",
+  "secrets.json",
   ".git/credentials",
   ".netrc",
   ".npmrc",
   "node_modules",
 ]
 
-export async function createWorkspaceBundle(
+const ambiguousNames = ["*credentials*", "*secret*"]
+const hardExcludes = [...SECRET_EXCLUDE_PATTERNS, ".codex/.tmp", workspacePreparationState, `${workspacePreparationState}.*`]
+const hardExcludeMatchers = hardExcludes.map(pattern => new RegExp(
+  "(?:^|/)" + pattern.split("*").map(text => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[^/]*") + "(?:/|$)",
+))
+const gitPaths = [":(glob)**/.env.example", ...ambiguousNames.flatMap(name => [`:(glob)**/${name}`, `:(glob)**/${name}/**`])]
+const pathOutput = { maxBuffer: 16 * 1024 * 1024, encoding: "buffer" } as const
+
+function* nullPaths(output: Buffer) {
+  for (let start = 0, end; (end = output.indexOf(0, start)) !== -1; start = end + 1) {
+    if (start !== end) yield output.toString("latin1", start, end)
+  }
+}
+
+function exitedNonzero(error: unknown): boolean {
+  const code = (error as { code?: number | string }).code
+  return typeof code === "number" && code !== 0
+}
+
+async function findGitMarkers(workspaceDir: string): Promise<Buffer> {
+  try {
+    const { stdout } = await execFileAsync("find", [
+      ".", "-ignore_readdir_race",
+      "-name", "node_modules", "-prune", "-o",
+      "-path", "*/.codex/.tmp", "-prune", "-o",
+      "-name", ".git", "-prune", "(", "-type", "d", "-o", "-type", "f", "-o", "-type", "l", ")", "-print0",
+    ], { ...pathOutput, cwd: workspaceDir })
+    return stdout
+  } catch (error) {
+    const { stdout } = error as { stdout?: Buffer }
+    if (exitedNonzero(error) && Buffer.isBuffer(stdout)) return stdout
+    throw error
+  }
+}
+
+async function indexedPaths(dir: Buffer): Promise<string[]> {
+  const cwd = dir.toString("utf8")
+  // execFile only accepts a UTF-8 cwd; use an open directory descriptor for raw names.
+  const handle = dir.equals(Buffer.from(cwd)) ? undefined : await open(dir)
+  const options = {
+    ...pathOutput,
+    cwd: handle ? `/proc/${process.pid}/fd/${handle.fd}` : cwd,
+    env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
+  }
+  const config = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
+  try {
+    let files: Buffer
+    try {
+      ({ stdout: files } = await execFileAsync("git", [...config, "ls-files", "-z", "--cached", "--", ...gitPaths], options))
+    } catch (error) {
+      if (exitedNonzero(error)) return []
+      throw error
+    }
+    if (!files.length) return []
+    const { stdout: unstagedAdds } = await execFileAsync("git", [
+      ...config, "diff", "--name-only", "--diff-filter=A", "-z", "--ita-invisible-in-index",
+      "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--", ...gitPaths,
+    ], options)
+    const intentToAdd = new Set(nullPaths(unstagedAdds))
+    return [...nullPaths(files)].filter(file => !intentToAdd.has(file))
+  } finally {
+    await handle?.close()
+  }
+}
+
+async function trackedWorkspacePaths(workspaceDir: string): Promise<Buffer> {
+  const root = (await realpath(workspaceDir, { encoding: "buffer" })).toString("latin1")
+  const tracked = new Set<string>()
+  for (const marker of nullPaths(await findGitMarkers(workspaceDir))) {
+    const cwd = join(root, dirname(marker))
+    let files: string[]
+    try {
+      files = await indexedPaths(Buffer.from(cwd, "latin1"))
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === "EACCES" && (error as NodeJS.ErrnoException).syscall === "open") continue
+      throw error
+    }
+    for (const file of files) {
+      const parts = file.split("/")
+      if (parts.some(part => !part || part === "." || part === ".." || part === ".git")) continue
+      if (parts.some((part, i) => part.startsWith(".env.") && (part !== ".env.example" || i !== parts.length - 1))) continue
+      const path = join(cwd, file)
+      const target = relative(root, path)
+      if (hardExcludeMatchers.some(pattern => pattern.test(target))) continue
+      const bytes = Buffer.from(path, "latin1")
+      try {
+        if ((await lstat(bytes)).isFile() && bytes.equals(await realpath(bytes, { encoding: "buffer" }))) {
+          tracked.add(`./${target}`)
+        }
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code
+        if (code !== "ENOENT" && code !== "ENOTDIR" && code !== "EACCES") throw error
+      }
+    }
+  }
+  return Buffer.from([...tracked].map(path => `${path}\0`).join(""), "latin1")
+}
+
+type WorkspaceBundle = { path: string; bytes: number }
+
+export async function createWorkspaceBundle<T>(
   workspaceDir: string,
-  extraPaths: string[] = [],
-): Promise<Buffer> {
+  extraPaths: string[],
+  use: (bundle: WorkspaceBundle) => Promise<T>,
+): Promise<T> {
   await mkdir(workspaceDir, { recursive: true })
-  const outPath = join(tmpdir(), `moyai-checkpoint-${randomUUID()}.tar.gz`)
+  const scratch = await mkdtemp(join(tmpdir(), "moyai-checkpoint-"))
+  const outPath = join(scratch, "workspace.tar.gz")
   // Codex refreshes its plugin cache in the background, even between turns.
-  const excludeArgs = [...SECRET_EXCLUDE_PATTERNS, ".codex/.tmp"].flatMap((p) => ["--exclude", p])
+  const excludeArgs = hardExcludes.flatMap((p) => ["--exclude", p])
   const targets = [".", ...extraPaths.filter((p) => p && !p.startsWith("/") && !p.includes(".."))]
   try {
+    const tracked = await trackedWorkspacePaths(workspaceDir)
+    const manifest = join(scratch, "tracked")
+    await writeFile(manifest, tracked)
     await execFileAsync("tar", [
       "-czf",
       outPath,
@@ -43,30 +154,35 @@ export async function createWorkspaceBundle(
       "--ignore-failed-read",
       "-C",
       workspaceDir,
+      // GNU tar applies exclusions to subsequent inputs; hard exclusions apply to both.
+      "--no-recursion", "--null", "-T", manifest, "--recursion",
+      ...[".env.*", ...ambiguousNames].flatMap(pattern => ["--exclude", pattern]),
       ...new Set(targets),
     ])
-    return await readFile(outPath)
+    return await use({ path: outPath, bytes: (await stat(outPath)).size })
   } finally {
-    await rm(outPath, { force: true })
+    await rm(scratch, { recursive: true, force: true })
   }
 }
 
 export async function extractWorkspaceBundle(
   workspaceDir: string,
-  bundle: Buffer,
+  bundle: WorkspaceBundle,
 ): Promise<void> {
   await mkdir(workspaceDir, { recursive: true })
-  const inPath = join(tmpdir(), `moyai-restore-${randomUUID()}.tar.gz`)
-  try {
-    await writeFile(inPath, bundle)
-    await execFileAsync("tar", ["-xzf", inPath, "-C", workspaceDir])
-  } finally {
-    await rm(inPath, { force: true })
-  }
+  await execFileAsync("tar", ["-xzf", bundle.path, "-C", workspaceDir])
 }
 
-function parseBundleUrl(raw: string): URL {
-  const parsed = new URL(raw)
+export function checkpointOrigins(values: string[]): ReadonlySet<string> {
+  return new Set(values.map(value => {
+    const url = new URL(value.trim())
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password ||
+        url.pathname !== "/" || url.search || url.hash) throw new Error("Expected a checkpoint origin")
+    return url.origin
+  }))
+}
+
+function assertBundleUrl(parsed: URL): void {
   if (parsed.protocol !== "https:" && parsed.protocol !== "http:" && parsed.protocol !== "file:") {
     throw new Error(`Unsupported checkpoint URL protocol: ${parsed.protocol}`)
   }
@@ -76,47 +192,100 @@ function parseBundleUrl(raw: string): URL {
       host === "169.254.169.254" ||
       host.startsWith("169.254.") ||
       host === "metadata.google.internal" ||
-      host === "fd00:ec2::254"
+      host === "[fd00:ec2::254]"
     ) {
       throw new Error(`Disallowed checkpoint host: ${parsed.hostname}`)
     }
-    const allowlist = process.env.MOYAI_ALLOWED_CHECKPOINT_HOSTS?.split(",")
-      .map((h) => h.trim().toLowerCase())
-      .filter(Boolean)
-    if (allowlist && allowlist.length > 0 && !allowlist.includes(host)) {
-      throw new Error(`Checkpoint host '${parsed.hostname}' is not in MOYAI_ALLOWED_CHECKPOINT_HOSTS`)
-    }
+    if (parsed.username || parsed.password) throw new Error("Checkpoint URL must not contain credentials")
   }
-  return parsed
 }
 
-export async function uploadBundle(url: string, data: Buffer): Promise<void> {
-  const parsed = parseBundleUrl(url)
+// Selects the destination from the configured allowlist (never from the request URL) and copies only
+// the already-normalized path and presigned query onto it, so the approved origin cannot change.
+function trustedCheckpointUrl(parsed: URL, allowed: ReadonlySet<string>): URL {
+  for (const origin of allowed) {
+    if (origin !== parsed.origin) continue
+    const trusted = new URL(origin)
+    trusted.pathname = parsed.pathname
+    trusted.search = parsed.search
+    return trusted
+  }
+  throw new Error("Checkpoint origin is not allowed")
+}
+
+/**
+ * A streamed PUT to the relay gets no response until the relay finishes storing it, which can exceed undici's
+ * default 300s headers/body timeouts. The upload's AbortSignal is the only deadline.
+ */
+export const checkpointUploadDispatcher = new Agent({ headersTimeout: 0, bodyTimeout: 0 })
+
+export async function uploadBundle(url: string, bundle: WorkspaceBundle, allowed: ReadonlySet<string>): Promise<void> {
+  const parsed = new URL(url)
+  assertBundleUrl(parsed)
   if (parsed.protocol === "file:") {
-    const filePath = parsed.pathname
+    const filePath = fileURLToPath(parsed)
     await mkdir(join(filePath, ".."), { recursive: true })
-    await writeFile(filePath, data)
+    await copyFile(bundle.path, filePath)
     return
   }
-  const res = await fetch(parsed, {
-    method: "PUT",
-    redirect: "error",
-    headers: injectRunnerTraceHeaders({ "content-type": "application/gzip" }),
-    body: new Uint8Array(data),
-  })
-  if (!res.ok) {
-    throw new Error(`Checkpoint upload failed (${res.status}): ${await res.text()}`)
+  const target = trustedCheckpointUrl(parsed, allowed)
+  const body = createReadStream(bundle.path)
+  const options = {
+    method: "PUT", redirect: "error" as const, duplex: "half" as const,
+    signal: AbortSignal.timeout(CHECKPOINT_UPLOAD_TIMEOUT_MS),
+    dispatcher: checkpointUploadDispatcher,
+    headers: injectRunnerTraceHeaders({ "content-type": "application/gzip", "content-length": String(bundle.bytes) }),
+    body,
+  }
+  try {
+    const res = await fetch(target, options)
+    if (!res.ok) {
+      throw new Error(`Checkpoint upload failed (${res.status}): ${await res.text()}`)
+    }
+    await res.body?.cancel()
+  } finally {
+    body.destroy()
   }
 }
 
-export async function downloadBundle(url: string): Promise<Buffer> {
-  const parsed = parseBundleUrl(url)
+export class CheckpointObjectMissing extends Error {
+  constructor() {
+    super("Checkpoint not found")
+  }
+}
+
+export async function downloadBundle<T>(
+  url: string,
+  allowed: ReadonlySet<string>,
+  use: (bundle: WorkspaceBundle) => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  const parsed = new URL(url)
+  assertBundleUrl(parsed)
   if (parsed.protocol === "file:") {
-    return await readFile(parsed.pathname)
+    signal?.throwIfAborted()
+    const path = fileURLToPath(parsed)
+    const info = await stat(path).catch(error => {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new CheckpointObjectMissing()
+      throw error
+    })
+    return use({ path, bytes: info.size })
   }
-  const res = await fetch(parsed, { redirect: "error" })
-  if (!res.ok) {
-    throw new Error(`Checkpoint download failed (${res.status}): ${await res.text()}`)
+  const target = trustedCheckpointUrl(parsed, allowed)
+  const scratch = await mkdtemp(join(tmpdir(), "moyai-restore-"))
+  const path = join(scratch, "workspace.tar.gz")
+  try {
+    const res = await fetch(target, { redirect: "error", signal })
+    if (!res.ok || !res.body) {
+      const body = await res.text()
+      if (res.status === 404 && (
+        body === '{"error":"Checkpoint not found"}' || /<Error>\s*<Code>NoSuchKey<\/Code>/.test(body)
+      )) throw new CheckpointObjectMissing()
+      throw new Error(`Checkpoint download failed (${res.status}): ${body}`)
+    }
+    await pipeline(res.body, createWriteStream(path), { signal })
+    return await use({ path, bytes: (await stat(path)).size })
+  } finally {
+    await rm(scratch, { recursive: true, force: true })
   }
-  return Buffer.from(await res.arrayBuffer())
 }

@@ -1,0 +1,96 @@
+import React from "react"
+import { Check, ChevronDown, Search } from "lucide-react"
+import { Popover } from "radix-ui"
+import "./search-select.css"
+
+type Choice<T extends string> = { value: T; label: string; disabled?: boolean }
+
+interface SearchSelectProps<T extends string> {
+  label: string
+  options: Choice<T>[]
+  value: T
+  onChange: (value: T) => void
+  disabled?: boolean
+  title?: string
+  compact?: boolean
+}
+
+export function SearchSelect<T extends string>({
+  label, options, value, onChange, disabled, title, compact,
+}: SearchSelectProps<T>) {
+  const [open, setOpen] = React.useState(false)
+  const [query, setQuery] = React.useState("")
+  const [highlight, setHighlight] = React.useState<T>()
+  const list = React.useId()
+  const selected = options.find(option => option.value === value)?.label ?? value
+  const filtered = options.filter(option => option.label.toLowerCase().includes(query.trim().toLowerCase()))
+  const enabled = filtered.filter(option => !option.disabled)
+  const active = enabled.find(option => option.value === highlight) ?? enabled[0]
+  const activeId = active && `${list}-${filtered.indexOf(active)}`
+
+  React.useEffect(() => {
+    if (open && activeId) document.getElementById(activeId)?.scrollIntoView({ block: "nearest" })
+  }, [open, activeId])
+
+  function choose(option: Choice<T>) {
+    if (option.disabled) return
+    setOpen(false)
+    if (option.value !== value) onChange(option.value)
+  }
+
+  function handleKey(event: React.KeyboardEvent<HTMLInputElement>) {
+    if (event.nativeEvent.isComposing) return
+    if (event.key === "Enter") {
+      event.preventDefault()
+      if (active) choose(active)
+    }
+    if (active && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+      event.preventDefault()
+      const step = event.key === "ArrowDown" ? 1 : -1
+      setHighlight(enabled[(enabled.indexOf(active) + step + enabled.length) % enabled.length].value)
+    }
+  }
+
+  return <Popover.Root open={open} onOpenChange={next => {
+    setQuery("")
+    setHighlight(value)
+    setOpen(next)
+  }}>
+    <Popover.Trigger type="button" className={`search-select${compact ? " compact" : ""}`}
+      aria-label={`${label}, ${selected || "No options"}`} title={title ?? selected}
+      disabled={disabled || !options.length}
+      onKeyDown={event => {
+        if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+          event.preventDefault()
+          event.currentTarget.click()
+        }
+      }}>
+      <span>{selected || label}</span><ChevronDown size={14} aria-hidden />
+    </Popover.Trigger>
+    <Popover.Portal>
+      <Popover.Content className="menu select-menu" aria-label={label} sideOffset={5} align="start" collisionPadding={10}>
+        <label className="select-search">
+          <Search size={16} aria-hidden />
+          <input type="text" autoComplete="off" spellCheck={false} role="combobox" aria-label={`Search ${label}`}
+            aria-autocomplete="list" aria-expanded aria-controls={list} aria-activedescendant={activeId}
+            placeholder={`Search ${label.toLowerCase()}`} value={query} onKeyDown={handleKey}
+            onChange={event => { setQuery(event.target.value); setHighlight(undefined) }} />
+        </label>
+        <div className="select-options" role="listbox" aria-label={label} id={list}>
+          {filtered.map((option, index) => (
+            <button key={option.value} type="button" role="option" tabIndex={-1}
+              id={`${list}-${index}`} disabled={option.disabled} aria-selected={option.value === value}
+              data-highlighted={option === active || undefined} onPointerMove={event => {
+                if (event.pointerType === "mouse" && !option.disabled) setHighlight(option.value)
+              }}
+              onMouseDown={event => event.preventDefault()} onClick={() => choose(option)}>
+              <span>{option.label}</span>
+              {option.value === value && <Check size={15} aria-hidden />}
+            </button>
+          ))}
+        </div>
+        {!filtered.length && <p role="status">No matches</p>}
+      </Popover.Content>
+    </Popover.Portal>
+  </Popover.Root>
+}

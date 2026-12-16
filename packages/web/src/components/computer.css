@@ -3,11 +3,10 @@
 }
 
 .computer-panel {
-  min-width: 0;
+  min-width: 0; min-height: 0; display: flex; flex-direction: column;
   overflow: auto;
   color: var(--ui-foreground);
-  background: var(--background);
-  border-left: 1px solid var(--ui-border);
+  background: var(--ui-subtle);
   font-size: 12px;
 }
 
@@ -17,25 +16,30 @@
   flex-wrap: wrap;
   gap: 4px;
   padding: 10px 12px;
-  border-bottom: 1px solid var(--ui-border);
 }
 
 .computer-toolbar > span { margin-right: auto; font-weight: 500; }
-.computer-panel .desktop-stage { background: var(--ui-subtle); }
-.computer-panel .desktop-stage + .computer-toolbar { border-top: 1px solid var(--ui-border); border-bottom: 0; }
+.desktop-stage { position: relative; flex: 1; min-width: 0; min-height: 160px; display: grid; place-items: center; overflow: hidden; }
+.desktop-stream { position: absolute; inset: 0; }
+.desktop-keyboard { position: absolute; top: 0; left: 0; width: 1px; height: 1px; opacity: 0; pointer-events: none; resize: none; padding: 0; }
+.desktop-stage.controlled { touch-action: none; }
+.desktop-stage:focus-visible { outline-offset: -2px; }
+.desktop-empty { position: relative; z-index: 1; display: grid; justify-items: center; text-align: center; gap: 10px; padding: 24px; }
+.desktop-empty p { max-width: 320px; font-size: 13px; color: var(--ui-muted); }
+.computer-panel .desktop-stage + .computer-toolbar { border-bottom: 0; }
 .computer-panel .desktop-stream canvas { outline: none; }
-.computer-request { padding: 14px 16px; border-bottom: 1px solid var(--ui-border); line-height: 1.55; }
+.computer-request { padding: 14px 16px; line-height: 1.55; }
 .computer-request strong { font-size: 14px; font-weight: 550; }
 .computer-request p { margin-top: 4px; overflow-wrap: anywhere; }
 .computer-request > div { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
 .computer-error { color: var(--ui-danger); margin: 10px 16px; }
 .capture-dot { color: var(--ui-danger); fill: currentColor; }
-.computer-captures { padding: 12px; border-top: 1px solid var(--ui-border); }
+.computer-captures { padding: 12px; }
 .computer-captures > div { display: flex; gap: 6px; overflow-x: auto; padding: 8px 0 2px; }
 .computer-captures dialog {
   margin: auto;
   color: inherit;
-  background: var(--background);
+  background: var(--ui-subtle);
   border: 1px solid var(--ui-border);
   border-radius: 12px;
   max-width: 94vw;

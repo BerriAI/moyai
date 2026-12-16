@@ -1,0 +1,6 @@
+.message-attachments { display: flex; align-items: start; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.message-attachments a { max-width: 100%; overflow-wrap: anywhere; }
+.attachment-preview { display: block; max-width: min(260px, 100%); max-height: 180px; border-radius: 8px; cursor: zoom-in; }
+.attachment-file { display: inline-flex; gap: 6px; max-width: 100%; align-items: center; }
+.attachment-file button { display: grid; place-items: center; padding: 5px; color: var(--ui-muted); }
+.attachment-file button:hover { color: var(--ui-accent); }

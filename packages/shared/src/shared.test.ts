@@ -5,7 +5,16 @@ import {
   DEFAULT_HARNESSES,
   CreateSessionInputSchema,
   RunnerTurnRequestSchema,
+  joinTextSegments,
+  looksLikeAutoRouterModel,
+  preferredHarness,
 } from "./index.js"
+
+it("joins text phases with one paragraph break without altering the outer formatting", () => {
+  assert.equal(joinTextSegments([]), "")
+  assert.equal(joinTextSegments(["\nOnly answer.\n"]), "\nOnly answer.\n")
+  assert.equal(joinTextSegments(["\nRunning tests.\r\n", "", "\n", "\n\nRenamed the file.\n"]), "\nRunning tests.\n\nRenamed the file.\n")
+})
 
 describe("@moyai/shared schemas", () => {
   it("provides certified default harnesses for Claude Code, Codex, Hermes, and Custom", () => {
@@ -23,7 +32,7 @@ describe("@moyai/shared schemas", () => {
 
   it("validates session creation defaults", () => {
     const parsed = CreateSessionInputSchema.parse({ title: "Fix auth bug" })
-    assert.equal(parsed.harnessId, "claude-code")
+    assert.equal(parsed.harnessId, undefined)
     assert.equal(parsed.blueprintId, "portable-default")
   })
 
@@ -45,5 +54,17 @@ describe("@moyai/shared schemas", () => {
       },
     })
     assert.equal(req.writerEpoch, 1)
+  })
+
+  it("spots conventional LiteLLM auto-router names and routes them to Claude Code", () => {
+    for (const id of ["auto_router/dev", "auto-router", "team-auto-router", "auto_router.prod", "Auto-Router/eu"]) {
+      assert.equal(looksLikeAutoRouterModel(id), true, id)
+      assert.equal(preferredHarness(id), "claude-code", id)
+    }
+    for (const id of ["smart-router", "autorouting-gpt", "gpt-6.2-sol", "claude-opus-4-6"]) {
+      assert.equal(looksLikeAutoRouterModel(id), false, id)
+    }
+    assert.equal(preferredHarness("gpt-6.2-sol"), "codex")
+    assert.equal(preferredHarness("claude-opus-4-6"), "claude-code")
   })
 })

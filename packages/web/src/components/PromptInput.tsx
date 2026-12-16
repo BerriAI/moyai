@@ -55,7 +55,13 @@ function useConnectors(open: boolean) {
   return { servers, error }
 }
 
+export interface PromptEditor {
+  insertTrigger: (symbol: "/" | "@") => void
+}
+
 interface PromptInputProps {
+  ref?: React.Ref<PromptEditor>
+  placement: "top" | "bottom"
   value: string
   onChange: (draft: MessageDraft) => void
   onSend: () => void
@@ -67,6 +73,7 @@ interface PromptInputProps {
 
 export default function PromptInput(props: PromptInputProps) {
   return <LexicalComposer initialConfig={{
+    editorState: props.value ? () => { $getRoot().selectEnd().insertRawText(props.value) } : undefined,
     namespace: "moyai-message", nodes: [MentionNode], onError: error => { throw error },
   }}>
     <HistoryPlugin />
@@ -74,18 +81,28 @@ export default function PromptInput(props: PromptInputProps) {
   </LexicalComposer>
 }
 
-function Editor({ value, onChange, onSend, pendingSkill, onInserted, label, placeholder }: PromptInputProps) {
+function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInserted, label, placeholder }: PromptInputProps) {
   const [editor] = useLexicalComposerContext()
+  const [shortcut, setShortcut] = React.useState<"/" | "@">()
+  React.useImperativeHandle(ref, () => ({
+    insertTrigger(symbol) {
+      editor.focus(() => {
+        setActive(0)
+        setMatch(undefined)
+        setShortcut(symbol)
+      })
+    },
+  }), [editor])
   const [match, setMatch] = React.useState<ReturnType<typeof $trigger>>()
   const [focused, setFocused] = React.useState(false)
   const [active, setActive] = React.useState(0)
   const id = React.useId()
-  const open = Boolean(focused && match)
-  const slash = match?.symbol === "/"
-  const { page } = useSkillCatalog(open && slash ? match.query : undefined)
+  const open = Boolean(focused && (shortcut || match))
+  const slash = (shortcut ?? match?.symbol) === "/"
+  const { page } = useSkillCatalog(open && slash ? match?.query ?? "" : undefined)
   const connectors = useConnectors(open && !slash)
   const query = match?.query.toLowerCase() ?? ""
-  const items = slash ? page?.skills.filter(s => s.portable && s.name.includes(query))
+  const items = slash ? page?.skills.filter(s => s.portable && s.name.toLowerCase().includes(query))
     : connectors.servers?.filter(s => s.name.toLowerCase().includes(query))
   const error = slash ? page?.error : connectors.error
   const title = slash ? "Skills" : "Connectors"
@@ -96,6 +113,7 @@ function Editor({ value, onChange, onSend, pendingSkill, onInserted, label, plac
   React.useLayoutEffect(() => editor.registerUpdateListener(({ editorState, dirtyLeaves, dirtyElements }) => {
     editorState.read(() => {
       if (dirtyLeaves.size || dirtyElements.size) {
+        setShortcut(undefined)
         onChange($readDraft())
         setActive(0)
         setMatch($trigger())
@@ -129,14 +147,28 @@ function Editor({ value, onChange, onSend, pendingSkill, onInserted, label, plac
       ? { kind: "skill", skill: SkillRefSchema.parse(item) }
       : { kind: "connector", name: item.name }
     editor.update(() => $insert(ref, match), { tag: HISTORY_PUSH_TAG })
-    setMatch(undefined)
+    closeMenu()
     editor.focus()
+  }
+
+  function closeMenu() {
+    setShortcut(undefined)
+    setMatch(undefined)
   }
 
   React.useLayoutEffect(() => editor.registerCommand(KEY_DOWN_COMMAND, event => {
     if (event.isComposing || editor.isComposing() || event.shiftKey) return false
     if (open) {
-      if (event.key === "Escape") { event.preventDefault(); setMatch(undefined); return true }
+      if (event.key === "Escape") { event.preventDefault(); closeMenu(); return true }
+      // Clicking a shortcut does not edit the draft. Typing starts the same query as / or @.
+      if (shortcut && !event.ctrlKey && !event.metaKey && !event.altKey && /^[\w.-]$/.test(event.key)) {
+        event.preventDefault()
+        const selection = $getSelection()
+        const range = $isRangeSelection(selection) ? selection : $getRoot().selectEnd()
+        const before = range.anchor.getNode().getTextContent().slice(0, range.anchor.offset)
+        range.insertText((/\S$/.test(before) ? " " : "") + shortcut + event.key)
+        return true
+      }
       if (count && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
         event.preventDefault()
         setActive((index + (event.key === "ArrowDown" ? 1 : -1) + count) % count)
@@ -154,22 +186,20 @@ function Editor({ value, onChange, onSend, pendingSkill, onInserted, label, plac
     return true
   }, COMMAND_PRIORITY_HIGH))
 
-  return <Popover.Root open={open} onOpenChange={next => { if (!next) setMatch(undefined) }}>
-    <Popover.Anchor asChild>
-      <div className="home-editor-input">
+  return <Popover.Root open={open} onOpenChange={next => { if (!next) closeMenu() }}>
+    <Popover.Anchor className="prompt-anchor" aria-hidden />
+    <div className="editor-input">
         <PlainTextPlugin ErrorBoundary={LexicalErrorBoundary} contentEditable={
           <ContentEditable className="skill-editor" aria-label={label} aria-multiline="true"
             aria-autocomplete="list" aria-controls={open ? id : undefined}
             aria-activedescendant={open && index >= 0 ? `${id}-${index}` : undefined}
-            onFocus={() => setFocused(true)} onBlur={() => setFocused(false)} />
+            onFocus={() => setFocused(true)} onBlur={() => { setFocused(false); closeMenu() }} />
         } placeholder={<span className="skill-editor-placeholder" aria-hidden>{placeholder}</span>} />
-      </div>
-    </Popover.Anchor>
+    </div>
     <Popover.Portal>
-      <Popover.Content className="prompt-menu" side="top" align="start" sideOffset={8} collisionPadding={12}
+      <Popover.Content className="menu prompt-menu" aria-label={title} side={placement} align="start" sideOffset={8} collisionPadding={12}
         onOpenAutoFocus={e => e.preventDefault()} onCloseAutoFocus={e => e.preventDefault()}
         onMouseDown={e => e.preventDefault()}>
-        <div className="prompt-menu-title">{title}</div>
         <div role="listbox" aria-label={title} id={id}>
           {items?.map((item, i) => (
             <button type="button" role="option" tabIndex={-1} aria-selected={i === index} id={`${id}-${i}`}

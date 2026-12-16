@@ -1,4 +1,5 @@
-{{- if gt (int .Values.replicaCount) 0 }}
+{{- $minReplicas := int (include "moyai.minReplicas" .) -}}
+{{- if gt $minReplicas 0 }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -6,7 +7,7 @@ metadata:
   labels:
     {{- include "moyai.labels" . | nindent 4 }}
 spec:
-  minAvailable: {{ max 1 (sub (int .Values.replicaCount) 1) }}
+  minAvailable: {{ max 1 (sub $minReplicas 1) }}
   selector:
     matchLabels:
       {{- include "moyai.selectorLabels" . | nindent 6 }}

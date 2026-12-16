@@ -29,6 +29,8 @@ export const HarnessEntrySchema = z.object({
 })
 export type HarnessEntry = z.infer<typeof HarnessEntrySchema>
 
+export const PrepareCommands = z.array(z.string().max(8192).refine(command => command.trim().length > 0)).max(32)
+
 export const BlueprintSchema = z.object({
   id: z.string(),
   name: z.string(),
@@ -41,7 +43,7 @@ export const BlueprintSchema = z.object({
   warmPoolMax: z.number().int().min(1).default(5),
   idleTimeoutSeconds: z.number().int().min(30).default(900),
   repoUrl: z.string().nullable().default(null),
-  prepareCommands: z.array(z.string()).default([]),
+  prepareCommands: PrepareCommands.default([]),
   env: z.record(z.string()).default({}),
 })
 export type Blueprint = z.infer<typeof BlueprintSchema>
@@ -141,7 +143,7 @@ export const DEFAULT_BLUEPRINTS: Blueprint[] = [
     imageRef: "moyai-sandbox:v2",
     runtimeProfile: "portable",
     cpuLimit: "500m",
-    memoryLimit: "1Gi",
+    memoryLimit: "4Gi",
     warmPoolMin: 1,
     warmPoolMax: 3,
     idleTimeoutSeconds: 900,
@@ -166,6 +168,19 @@ export const DEFAULT_BLUEPRINTS: Blueprint[] = [
   },
 ]
 
+/** LiteLLM registers every auto-router strategy under this litellm_params.model prefix. */
+export const AUTO_ROUTER_MODEL_PREFIX = "auto_router/"
+
+/**
+ * Name-based fallback for spotting a LiteLLM auto router when deployment
+ * metadata (/v1/model/info) is unavailable. The public alias is free-form, so
+ * this only catches conventional names like "auto_router/dev" or "auto-router".
+ */
+export function looksLikeAutoRouterModel(modelId: string) {
+  return modelId.startsWith(AUTO_ROUTER_MODEL_PREFIX) || /(?:^|[/_.-])auto[-_]?router(?:$|[/_.-])/i.test(modelId)
+}
+
 export function preferredHarness(modelId: string) {
+  if (looksLikeAutoRouterModel(modelId)) return "claude-code"
   return /claude|fable|opus|sonnet/i.test(modelId) ? "claude-code" : "codex"
 }

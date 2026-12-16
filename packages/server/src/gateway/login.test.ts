@@ -1,13 +1,20 @@
 import assert from "node:assert/strict"
 import { createHash, createPublicKey, verify } from "node:crypto"
+import { request as httpRequest } from "node:http"
 import { describe, it } from "node:test"
+import { setImmediate } from "node:timers/promises"
 import { zipSync, strToU8 } from "fflate"
 import type { RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
-import { MemoryStore } from "../db/store.js"
+import { MemoryStore, PostgresStore } from "../db/store.js"
+import { SessionOrchestrator } from "../runtime/lifecycle.js"
+import { createSandboxProvider } from "../runtime/opensandbox.js"
+import { createCheckpointStorage } from "../runtime/storage.js"
+import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
 import { createServer } from "../index.js"
 import { LiteLLMGateway } from "./litellm.js"
 import { GatewayLogin, SignInRequired } from "./login.js"
+import { GatewaySettings } from "./settings.js"
 import { AccountLogin } from "../auth/account-login.js"
 import type { Store } from "../db/store.js"
 
@@ -15,6 +22,7 @@ const issuer = "https://gateway.example.test"
 const publicUrl = "https://moyai.example.test"
 const callback = `${publicUrl}/auth/litellm/callback`
 const config = loadConfig({
+  MOYAI_CHECKPOINT_STORAGE: "local",
   MOYAI_TEMPORAL_ENABLED: "false",
   MOYAI_AUTH_MODE: "litellm", MOYAI_PUBLIC_URL: publicUrl, LITELLM_API_URL: issuer,
   MOYAI_SESSION_SECRET: "unit-test-only-secret-32-characters-long", LITELLM_API_KEY: "deployment-key",
@@ -59,10 +67,10 @@ describe("delegated LiteLLM sign-in", () => {
       assert.throws(() => loadConfig({ ...env, LITELLM_API_URL: url }), /LITELLM_API_URL/)
     }
     for (const url of [issuer, `${issuer}/`, `${issuer}/v1/`, ` ${issuer}/v1 `]) {
-      const settings = loadConfig({ ...env, LITELLM_API_URL: url })
+      const settings = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", ...env, LITELLM_API_URL: url })
       assert.equal(settings.litellmApiBase, `${issuer}/v1`)
     }
-    const local = loadConfig({ ...env, LITELLM_API_URL: "http://127.0.0.1:4000/proxy/" })
+    const local = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", ...env, LITELLM_API_URL: "http://127.0.0.1:4000/proxy/" })
     assert.equal(local.litellmApiBase, "http://127.0.0.1:4000/proxy/v1")
   })
 
@@ -185,6 +193,77 @@ describe("delegated LiteLLM sign-in", () => {
     assert.equal(await sessions.hasActiveGrant("user-unknown"), false)
   })
 
+  it("starts the model metadata deadline after renewing the delegated grant", async (t) => {
+    const store = new MemoryStore()
+    const login = new GatewayLogin(config, store)
+    let metadataDeadline: AbortController | undefined
+    const timeout = AbortSignal.timeout
+    t.mock.method(AbortSignal, "timeout", (ms: number) => {
+      if (ms !== 1000) return timeout(ms)
+      metadataDeadline = new AbortController()
+      return metadataDeadline.signal
+    })
+    const fetch = t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input) === issuer + "/token") {
+        if ((init?.body as URLSearchParams).get("grant_type") === "refresh_token") {
+          metadataDeadline?.abort()
+          return Response.json({ ...token, access_token: "renewed" })
+        }
+        return Response.json(token)
+      }
+      assert.equal(String(input), issuer + "/model/info")
+      assert.ok(metadataDeadline)
+      assert.equal(init?.signal, metadataDeadline.signal)
+      init?.signal?.throwIfAborted()
+      assert.equal(new Headers(init?.headers).get("authorization"), "DPoP renewed")
+      return Response.json({ data: [{ model_name: "chat", model_info: { mode: "chat", max_output_tokens: 4096 } }] })
+    })
+    const { url, flow } = await login.begin()
+    const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
+    const { id } = await login.identify(cookie)
+    const { revision } = await login.account(id)
+    await store.updateGatewayGrant(id, async (sealed) => {
+      const grant = login.open<{ renewAt: number }>(`grant:${id}`, sealed)!
+      return login.seal(`grant:${id}`, { ...grant, renewAt: Date.now() - 1000 })
+    })
+
+    const gateway = new LiteLLMGateway(config, login)
+    assert.equal((await gateway.modelPolicy("chat", id, revision))?.maxOutputTokens, 4096)
+    assert.equal((await gateway.modelPolicy("chat", id, revision))?.maxOutputTokens, 4096)
+    assert.equal(fetch.mock.callCount(), 3)
+  })
+
+  it("reloads model metadata when the service account token rotates without a revision change", async (t) => {
+    const store = new MemoryStore()
+    const settings = new GatewaySettings(config, store)
+    const login = new AccountLogin(config, store, { startPath: "/login", callbackPath: "/callback", current: async () => null }, settings)
+    const id = "password-user"
+    await store.createUser({
+      id, email: "pat@example.test", name: "Pat", role: "member", teamId: null, passwordHash: "hash",
+      disabled: false, sessionEpoch: 0, grantIds: [], createdAt: new Date().toISOString(), lastSignInAt: null,
+    })
+    const connection = { url: issuer, method: "service-account" } as const
+    await settings.save({ ...connection, token: "first" })
+    const { revision } = await login.account(id)
+    const fetch = t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+      assert.equal(String(input), issuer + "/model/info")
+      const credential = new Headers(init?.headers).get("authorization")?.split(" ")[1]
+      assert.ok(credential === "first" || credential === "second")
+      return Response.json({ data: [{ model_name: "chat", model_info: {
+        mode: "chat", max_output_tokens: credential === "first" ? 4096 : 8192,
+      } }] })
+    })
+    const gateway = new LiteLLMGateway(config, login, settings)
+    assert.equal((await gateway.modelPolicy("chat", id, revision))?.maxOutputTokens, 4096)
+    assert.equal((await gateway.modelPolicy("chat", id, revision))?.maxOutputTokens, 4096)
+    assert.equal(fetch.mock.callCount(), 1)
+
+    await settings.save({ ...connection, token: "second" })
+    assert.equal((await login.account(id)).revision, revision)
+    assert.equal((await gateway.modelPolicy("chat", id, revision))?.maxOutputTokens, 8192)
+    assert.equal(fetch.mock.callCount(), 2)
+  })
+
   it("checks a LiteLLM sign-in for background work without renewing it", async (t) => {
     const server = await createServer({ config })
     t.after(() => server.close())
@@ -229,11 +308,19 @@ describe("delegated LiteLLM sign-in", () => {
     let team = "engineering"
     let revocations = 0
     let forwardedModel: string | undefined
+    let policyFields: object | undefined
+    let modelId: string
     t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
       if (url === `${issuer}/v1/responses`) {
         checkProof(init, url, "access-one")
-        forwardedModel = JSON.parse(String(init.body)).model
+        const { model, ...parameters } = JSON.parse(String(init.body))
+        forwardedModel = model
+        policyFields = parameters
         return Response.json({})
+      }
+      if (url === `${issuer}/model/info`) {
+        checkProof(init, url, "access-one")
+        return Response.json({ data: [{ model_name: modelId, model_info: { mode: "responses", supports_reasoning: true, max_output_tokens: 2048 } }] })
       }
       if (url === `${issuer}/revoke`) {
         revocations++
@@ -249,6 +336,7 @@ describe("delegated LiteLLM sign-in", () => {
     const first = await signIn()
     const user = await login.identify(first)
     const session = await server.orchestrator.createSession({ userId: user.id })
+    modelId = session.modelId
     assert.equal(session.teamId, team)
     team = "finance"
     const second = await signIn()
@@ -265,12 +353,15 @@ describe("delegated LiteLLM sign-in", () => {
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
     })
     const access = await gateway.runnerAccess(user.id, run.id, "trace")
-    const relay = (model: string) => app.inject({
-      method: "POST", url: "/api/internal/gateway/v1/responses", payload: { model },
+    const relay = (model: string, overrides?: object) => app.inject({
+      method: "POST", url: "/api/internal/gateway/v1/responses", payload: { model, ...overrides },
       headers: { authorization: `Bearer ${access.gatewayApiKey}` },
     })
     assert.equal((await relay("other-model")).statusCode, 200)
     assert.equal(forwardedModel, session.modelId)
+    assert.deepEqual(policyFields, { reasoning: { effort: "medium" }, max_output_tokens: 2048 })
+    assert.equal((await relay(session.modelId, { reasoning: { effort: "low" }, max_output_tokens: 1024 })).statusCode, 200)
+    assert.deepEqual(policyFields, { reasoning: { effort: "low" }, max_output_tokens: 1024 })
     await login.logout(first)
     assert.equal(revocations, 1)
     assert.equal((await relay(session.modelId)).statusCode, 401)
@@ -280,7 +371,64 @@ describe("delegated LiteLLM sign-in", () => {
     assert.equal((await login.identify(second)).teamId, team)
   })
 
-  it("issues an MCP credential only for interactive non-bot turns and redacts runner echoes", async (t) => {
+  it("does not forward inference when the client disconnects during model metadata lookup", { timeout: 5_000 }, async (t) => {
+    const server = await createServer({ config })
+    const { app, store } = server
+    const login = new GatewayLogin(config, store)
+    const gateway = new LiteLLMGateway(config, delegated(login, store))
+    let start!: () => void
+    let release!: () => void
+    let disconnect!: () => void
+    const started = new Promise<void>(resolve => { start = resolve })
+    const released = new Promise<void>(resolve => { release = resolve })
+    const disconnected = new Promise<void>(resolve => { disconnect = resolve })
+    t.after(async () => {
+      release()
+      await server.close()
+    })
+    app.addHook("preHandler", async (_request, reply) => {
+      reply.raw.once("close", disconnect)
+    })
+    const requests = t.mock.method(AccountLogin.prototype, "request")
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      if (url === `${issuer}/token`) return Response.json(token)
+      assert.equal(url, `${issuer}/model/info`)
+      start()
+      await released
+      return Response.json({ data: [] })
+    })
+    const flow = await login.begin()
+    const cookie = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code")
+    const { id: userId } = await login.identify(cookie)
+    const session = await server.orchestrator.createSession({ userId })
+    const run = await store.createRun({
+      id: "relay-disconnect", sessionId: session.id, operationKey: "relay-disconnect", status: "running", prompt: "hello",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    const access = await gateway.runnerAccess(userId, run.id, "trace")
+    const address = await app.listen({ host: "127.0.0.1", port: 0 })
+    const payload = JSON.stringify({ input: "hello" })
+    const client = httpRequest(`${address}/api/internal/gateway/v1/responses`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${access.gatewayApiKey}`,
+        "content-type": "application/json",
+        "content-length": Buffer.byteLength(payload),
+      },
+    })
+    client.on("error", () => {})
+    t.after(() => { client.destroy() })
+    client.end(payload)
+    await started
+    client.destroy()
+    await disconnected
+    release()
+    await setImmediate()
+    assert.deepEqual(requests.mock.calls.map(call => call.arguments[1]), ["/model/info"])
+  })
+
+  it("grants interactive tools independently of web mentions and keeps unattended turns isolated", async (t) => {
     const server = await createServer({ config })
     t.after(() => server.close())
     const { orchestrator, store } = server
@@ -291,7 +439,7 @@ describe("delegated LiteLLM sign-in", () => {
       assert.equal(url, "https://runner.example.test/turns")
       const request = JSON.parse(String(init.body)) as RunnerTurnRequest
       turns.push(request)
-      return new Response(JSON.stringify({ type: "complete", text: request.gatewayMcpToken ?? "done" }) + "\n")
+      return new Response(JSON.stringify({ type: "complete", text: request.gatewayMcpToken ?? "done", usage: { thoughtTokens: 18 } }) + "\n")
     })
     const flow = await login.begin()
     const cookie = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code")
@@ -305,12 +453,283 @@ describe("delegated LiteLLM sign-in", () => {
       }
       assert.equal((await store.getRun(run.id))?.status, "completed")
       const result = (await store.listEvents(session.id)).find(event => event.kind === "assistant_message")
+      assert.deepEqual(result?.payload.usage, { thoughtTokens: 18 })
       assert.equal(result?.payload.text, options.interactive && !options.botId ? "[REDACTED]" : "done")
     }
+    assert.ok(turns[0].gatewayImageToken)
+    assert.notEqual(turns[0].gatewayImageToken, turns[0].gatewayMcpToken)
+    assert.equal(turns[1].gatewayImageToken, undefined)
+    assert.equal(turns[2].gatewayImageToken, undefined)
     assert.ok(turns[0].gatewayMcpToken)
+    assert.ok(turns[0].computerKey)
+    assert.deepEqual(turns[0].skills?.selected, [])
+    assert.ok(turns[0].skills?.token)
+    assert.notEqual(turns[0].skills.token, turns[0].gatewayMcpToken)
     assert.notEqual(turns[0].gatewayMcpToken, turns[0].gatewayApiKey)
-    assert.equal(turns[1].gatewayMcpToken, undefined)
-    assert.equal(turns[2].gatewayMcpToken, undefined)
+    for (const turn of turns.slice(1)) {
+      assert.equal(turn.gatewayMcpToken, undefined)
+      assert.equal(turn.computerKey, undefined)
+      assert.equal(turn.skills, undefined)
+    }
+  })
+
+  it("binds an interactive turn without mentions to the sign-in used at admission", async t => {
+    const memory = new MemoryStore()
+    const login = new GatewayLogin(config, memory)
+    const gateway = new LiteLLMGateway(config, delegated(login, memory))
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      if (url === `${issuer}/revoke`) return new Response()
+      assert.equal(url, `${issuer}/token`)
+      return Response.json(token)
+    })
+    const signIn = async () => {
+      const { flow, url } = await login.begin()
+      const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
+      return login.account((await login.identify(cookie)).id)
+    }
+    const { user: { id: userId }, revision } = await signIn()
+    // Exercise durable admission without requiring a Temporal worker or database in unit tests.
+    const store = new PostgresStore("")
+    t.after(() => store.close())
+    for (const name of ["getSetting", "createSession", "findRunByOperationKey", "createRun", "appendEvent"] as const) {
+      t.mock.method(store, name, memory[name].bind(memory))
+    }
+    const sessions = new SessionOrchestrator(
+      { ...config, temporalEnabled: true }, store, createSandboxProvider(config), createCheckpointStorage(config), gateway,
+    )
+    const session = await sessions.createSession({ userId })
+    t.mock.method(store, "withSession", (_id: string, apply: Parameters<typeof store.withSession>[1]) => apply(store, session))
+    const queued = t.mock.method(store, "enqueue", async () => {})
+    const { run } = await sessions.startTurn({ userId, sessionId: session.id, prompt: "hello", interactive: true })
+    const [command, actor, , interactive, , , saved] = queued.mock.calls[0].arguments
+    assert.ok(command && actor && interactive)
+    assert.equal(command.runId, run.id)
+    assert.equal(saved, revision)
+    assert.notEqual((await signIn()).revision, revision)
+    await assert.rejects(gateway.runnerAccess(actor, command.runId, "trace", interactive, saved), SignInRequired)
+  })
+
+  it("generates a private image using the pinned model or an authorized direct deployment", async t => {
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const { app, store } = server
+    const login = new GatewayLogin(config, store)
+    const sessions = delegated(login, store)
+    const gateway = new LiteLLMGateway(config, sessions)
+    const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIW2P4//8/AwAI/AL+KDvutwAAAABJRU5ErkJggg=="
+    const calls: Array<{ path: string; body: unknown; headers: Headers }> = []
+    let team = token.team_id
+    let hosted = true
+    let direct = false
+    let catalogFailure: "timeout" | "malformed" | undefined
+    let missingInfo = false
+    let noImage = false
+    let listOnly = false
+    let editKey = "example/legacy"
+    let refused = false
+    let invalid = false
+    let late = false
+    let infoDeadline: AbortController | undefined
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      if (url === issuer + "/token") return Response.json({ ...token, team_id: team })
+      if (url === issuer + "/revoke") return new Response()
+      checkProof(init, url, token.access_token)
+      if (catalogFailure && url === issuer + "/v1/model/info") {
+        if (catalogFailure === "timeout") throw new DOMException("deadline", "TimeoutError")
+        return new Response("private details")
+      }
+      if (missingInfo && url === issuer + "/model/info") return new Response(null, { status: 404 })
+      if (listOnly && url === issuer + "/v1/model/info") return new Response(null, { status: 404 })
+      if (url === issuer + "/model/info" || url === issuer + "/v1/model/info") return Response.json({ data: [
+        { model_name: "chat", model_info: { supported_endpoints: hosted ? ["/v1/responses"] : [] } },
+        { model_name: "high/1024-x-1536/art", model_info: { mode: "image_generation" } },
+        { model_name: "art", model_info: { mode: "image_generation", supported_endpoints: ["/v1/images/generations"] } },
+        { model_name: "edit", model_info: { key: editKey, mode: "image_generation", supported_endpoints: ["/v1/images/edits"] } },
+        { model_name: "blocked", model_info: { mode: "image_generation", blocked: true } },
+        { model_name: "hidden", model_info: { mode: "image_generation" } },
+      ] })
+      if (url === issuer + "/v1/models") {
+        infoDeadline?.abort()
+        init.signal?.throwIfAborted()
+        return Response.json({ data: [
+          { id: "chat" }, { id: "blocked" },
+          { id: "high/1024-x-1536/art", mode: "image_generation" },
+          ...(direct ? [{ id: "art", mode: "image_generation" }, { id: "edit" }] : []),
+        ] })
+      }
+      const body = init.body instanceof FormData ? init.body : JSON.parse(String(init.body))
+      calls.push({ path: url.slice(issuer.length), body, headers: new Headers(init.headers) })
+      if (noImage) return Response.json({ output: [{ type: "message", text: "private text" }] })
+      if (refused) return new Response("private details", { status: 403 })
+      if (invalid || (url.endsWith("/images/generations") && body.response_format !== "b64_json")) {
+        return Response.json({ data: [{ url: "https://example.test/image.png" }] })
+      }
+      if (late) await store.updateRun("one", { status: "interrupted" })
+      return Response.json(url.includes("/images/")
+        ? { data: [{ b64_json: png }] }
+        : { output: [{ type: "reasoning" }, { type: "image_generation_call", result: png }] })
+    })
+    const signIn = async () => {
+      const flow = await login.begin()
+      return login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code")
+    }
+    const cookie = await signIn()
+    const { id: userId } = await login.identify(cookie)
+    const session = await server.orchestrator.createSession({ userId, modelId: "chat" })
+    const run = await store.createRun({
+      id: "one", sessionId: session.id, operationKey: "one", status: "running", prompt: "image",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    const access = await gateway.runnerAccess(userId, run.id, "trace", true, undefined, [])
+    const key = access.gatewayImageToken!
+    const relay = (payload: object = {}, credential = key, path = "/images/generations") => app.inject({
+      method: "POST", url: "/api/internal/gateway/v1" + path, payload: { prompt: "A paper boat", ...payload },
+      headers: { authorization: "Bearer " + credential, "x-moyai-team-id": "wrong" },
+    })
+    for (const other of [access.gatewayApiKey, access.gatewayMcpToken!, access.skills!.token, sessions.seal("run-images", { expires: 0 })]) {
+      assert.equal((await relay({}, other)).statusCode, 401)
+    }
+    assert.equal((await relay({}, key, "/responses")).statusCode, 401)
+    assert.equal((await relay({ model: "other" })).statusCode, 400)
+    assert.equal((await relay({ tools: [] })).statusCode, 400)
+    assert.equal(calls.length, 0)
+    const image = await relay({ quality: "low" })
+    assert.equal(image.statusCode, 200)
+    assert.equal(image.headers["content-type"], "image/png")
+    assert.equal(image.rawPayload.toString("base64"), png)
+    const name = String(image.headers["x-moyai-image"])
+    const url = `/api/sessions/${session.id}/images/${name}`
+    assert.equal(calls[0].path, "/v1/responses")
+    assert.deepEqual(calls[0].body, {
+      model: "chat", input: "A paper boat", store: false, tools: [{ type: "image_generation", quality: "low" }],
+      tool_choice: { type: "image_generation" }, max_tool_calls: 1,
+    })
+    assert.equal(calls[0].headers.get("x-moyai-user-id"), userId)
+    assert.equal(calls[0].headers.get("x-moyai-team-id"), team)
+    assert.equal(calls[0].headers.get("x-moyai-run-id"), run.id)
+    const cookies = { [login.sessionCookie]: cookie }
+    const preview = await app.inject({ url, cookies })
+    assert.equal(preview.rawPayload.toString("base64"), png)
+    assert.equal(preview.headers["cache-control"], "private, no-store")
+    assert.equal(preview.headers["x-content-type-options"], "nosniff")
+    assert.equal((await app.inject({ url })).statusCode, 401)
+    assert.equal((await app.inject({ url, cookies, headers: { "sec-fetch-site": "cross-site" } })).statusCode, 404)
+    team = "another-team"
+    assert.equal((await app.inject({ url, cookies: { [login.sessionCookie]: await signIn() } })).statusCode, 404)
+
+    hosted = false
+    assert.equal((await relay()).statusCode, 403)
+    direct = true
+    for (const image_model of ["other", "chat", "blocked", "hidden"]) assert.equal((await relay({ image_model })).statusCode, 403)
+    assert.equal(calls.length, 1)
+    // Let the first deadline expire while the catalog request is in flight.
+    const timeout = t.mock.method(AbortSignal, "timeout", () => {
+      const deadline = new AbortController()
+      infoDeadline ??= deadline
+      return deadline.signal
+    })
+    assert.equal((await relay()).statusCode, 200)
+    timeout.mock.restore()
+    assert.equal(calls[1].path, "/v1/images/generations")
+    assert.deepEqual(calls[1].body, { model: "art", prompt: "A paper boat", response_format: "b64_json", drop_params: true })
+    assert.equal((await store.getSession(session.id))!.modelId, "chat")
+    invalid = true
+    assert.equal((await relay({ image_model: "art" })).statusCode, 502)
+    assert.equal(calls.length, 3)
+    invalid = false
+    hosted = true
+    refused = true
+    const denied = await relay()
+    assert.equal(denied.statusCode, 403)
+    assert.doesNotMatch(denied.body, /private details/)
+    assert.equal(calls.length, 4)
+    refused = false
+    for (const input of [{ reference_image: "file.png" }, { referenceBase64: "https://example.org/a.png" },
+      { referenceBase64: Buffer.from("not a picture").toString("base64") }, { referenceBase64: png + "\n" }]) {
+      assert.equal((await relay(input)).statusCode, 400)
+    }
+    const reference = { prompt: "Fold this boat", quality: "medium", referenceBase64: png }
+    assert.equal((await relay({ ...reference, image_model: "art" })).statusCode, 403)
+    assert.equal(calls.length, 4)
+    assert.equal((await relay(reference)).statusCode, 200)
+    assert.equal(calls[4].path, "/v1/responses")
+    assert.deepEqual(calls[4].body, {
+      model: "chat", input: [{ role: "user", content: [
+        { type: "input_text", text: reference.prompt }, { type: "input_image", image_url: "data:image/png;base64," + png },
+      ] }], store: false, tools: [{ type: "image_generation", quality: "medium" }],
+      tool_choice: { type: "image_generation" }, max_tool_calls: 1,
+    })
+    hosted = false
+    const edited = await relay(reference)
+    assert.equal(edited.statusCode, 200)
+    assert.equal(edited.rawPayload.toString("base64"), png)
+    assert.equal(calls[5].path, "/v1/images/edits")
+    assert.equal(calls[5].headers.get("content-type"), null, "fetch sets the multipart boundary")
+    assert.equal(calls[5].headers.get("x-moyai-user-id"), userId)
+    const form = calls[5].body
+    assert.ok(form instanceof FormData)
+    assert.equal(form.get("model"), "edit")
+    assert.equal(form.get("prompt"), reference.prompt)
+    assert.equal(form.get("quality"), "medium")
+    assert.equal(form.get("response_format"), "b64_json")
+    assert.equal(form.get("drop_params"), "true")
+    const file = form.get("image")
+    assert.ok(file instanceof File)
+    assert.equal(file.type, "image/png")
+    assert.equal(Buffer.from(await file.arrayBuffer()).toString("base64"), png)
+    assert.equal((await store.getSession(session.id))!.modelId, "chat")
+    editKey = "openai/gpt-image-1"
+    assert.equal((await relay({ ...reference, image_model: "edit" })).statusCode, 200)
+    const gptForm = calls.at(-1)!.body
+    assert.ok(gptForm instanceof FormData)
+    assert.equal(gptForm.has("response_format"), false, "GPT Image rejects this field even behind an alias")
+    refused = true
+    assert.equal((await relay(reference)).statusCode, 403)
+    assert.equal(calls.length, 8, "no retry or fallback on a refused edit")
+    refused = false
+    late = true
+    assert.equal((await relay(reference)).statusCode, 403)
+    assert.equal((await relay()).statusCode, 403)
+    assert.equal(calls.length, 9)
+    await store.updateRun("one", { status: "running" })
+    late = false
+    missingInfo = true
+    assert.equal((await relay(reference)).statusCode, 200)
+    assert.equal(calls.at(-1)?.path, "/v1/images/edits")
+    listOnly = true
+    assert.equal((await relay()).statusCode, 200)
+    assert.equal(calls.at(-1)?.path, "/v1/images/generations")
+    assert.equal((calls.at(-1)?.body as { model: string }).model, "art")
+    assert.equal((await relay(reference)).statusCode, 403, "mode alone cannot authorize edits")
+    assert.equal((await relay({ image_model: "hidden" })).statusCode, 403)
+    direct = false
+    const unavailable = await relay()
+    assert.equal(unavailable.statusCode, 403)
+    assert.equal(unavailable.headers["x-moyai-image-error"], "no_model")
+    assert.equal(calls.length, 11, "never send image requests to chat without capability evidence")
+    listOnly = false
+    hosted = true
+    noImage = true
+    const empty = await relay()
+    assert.equal(empty.statusCode, 502)
+    assert.equal(empty.headers["x-moyai-image-error"], "no_image")
+    assert.doesNotMatch(empty.body, /private text/)
+    catalogFailure = "timeout"
+    const timedOut = await relay()
+    assert.equal(timedOut.statusCode, 504)
+    assert.equal(timedOut.headers["x-moyai-image-error"], "catalog_timeout")
+    catalogFailure = "malformed"
+    const malformed = await relay()
+    assert.equal(malformed.statusCode, 502)
+    assert.equal(malformed.headers["x-moyai-image-error"], "catalog")
+    assert.doesNotMatch(malformed.body, /private details/)
+    assert.equal(calls.length, 12, "catalog failures never start generation")
+    await login.logout(cookie)
+    assert.equal((await relay()).statusCode, 401)
+    assert.equal(calls.length, 12)
+    await store.deleteSession(session.id)
+    assert.equal(await store.getImage(session.id, name), undefined)
   })
 
   it("scopes HTTP MCP sessions to a chat run and signs each upstream request", async (t) => {
@@ -476,6 +895,115 @@ describe("delegated LiteLLM sign-in", () => {
     assert.equal((await relay()).statusCode, 403)
   })
 
+  it("keeps relay access for a durable turn that outlives one hour and refuses it past the turn window", async (t) => {
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const { app, store } = server
+    const login = new GatewayLogin(config, store)
+    const gateway = new LiteLLMGateway(config, delegated(login, store))
+    let now = Date.now()
+    t.mock.method(Date, "now", () => now)
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      if (url === `${issuer}/token`) return Response.json(token)
+      assert.equal(url, `${issuer}/v1/messages`)
+      return Response.json({})
+    })
+    const { url, flow } = await login.begin()
+    const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
+    const user = await login.identify(cookie)
+    const session = await server.orchestrator.createSession({ userId: user.id })
+    const run = await store.createRun({
+      id: "run-long", sessionId: session.id, operationKey: "op-long", status: "running", prompt: "long task",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date(now).toISOString(), finishedAt: null,
+    })
+    const access = await gateway.runnerAccess(user.id, run.id, "trace")
+    const relay = (credential = access.gatewayApiKey) => app.inject({
+      method: "POST", url: "/api/internal/gateway/v1/messages", payload: {},
+      headers: { authorization: `Bearer ${credential}` },
+    })
+    assert.equal((await relay()).statusCode, 200)
+    // The Temporal turn activity allows 24 hours; the credential minted at admission must last as long.
+    now += 90 * 60_000
+    assert.equal((await relay()).statusCode, 200)
+    now += 22 * 60 * 60_000
+    assert.equal((await relay()).statusCode, 200)
+    now += 4 * 60 * 60_000
+    const outlived = await relay()
+    assert.equal(outlived.statusCode, 401)
+    assert.match(outlived.json().error, /expired/i)
+    const forged = await relay(delegated(login, store).seal("run-mcp", { userId: user.id, revision: "r", runId: run.id, traceparent: "trace", expires: now + 60_000 }))
+    assert.equal(forged.statusCode, 401)
+    assert.match(forged.json().error, /invalid/i)
+  })
+
+  const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
+  it("renews relay access when a durable activity reattaches without replacing the runner credential", { skip: !databaseUrl }, async t => {
+    const server = await createServer({ config: { ...config, databaseUrl } })
+    t.after(() => server.close())
+    const { store } = server
+    assert.ok(store instanceof PostgresStore)
+    const login = new GatewayLogin(config, store)
+    const gateway = new LiteLLMGateway(config, delegated(login, store))
+    let now = Date.now()
+    let imageRequests = 0
+    const modelId = "chat"
+    const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIW2P4//8/AwAI/AL+KDvutwAAAABJRU5ErkJggg=="
+    t.mock.method(Date, "now", () => now)
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      if (url === `${issuer}/token`) return Response.json(token)
+      if (url === `${issuer}/model/info`) {
+        return Response.json({ data: [{ model_name: modelId, model_info: { supported_endpoints: ["/v1/responses"] } }] })
+      }
+      if (url === `${issuer}/v1/responses`) {
+        imageRequests++
+        return Response.json({ output: [{ type: "image_generation_call", result: png }] })
+      }
+      assert.equal(url, `${issuer}/v1/messages`)
+      return Response.json({})
+    })
+    const { url, flow } = await login.begin()
+    const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
+    const user = await login.identify(cookie)
+    const session = await server.orchestrator.createSession({ userId: user.id, modelId })
+    const run = await store.createRun({
+      id: `${session.id}-run`, sessionId: session.id, operationKey: "op-long", status: "running", prompt: "long task",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date(now).toISOString(), finishedAt: null,
+    })
+    await store.enqueue({ id: run.id, sessionId: session.id, runId: run.id, kind: "turn" }, user.id, session.teamId)
+    const claim = (worker: string) => store.withSession(session.id, tx =>
+      tx.claimTurn(run.id, worker, now + RUN_CREDENTIAL_TTL_MS))
+    assert.equal((await claim("first-worker"))?.submitted, false)
+    const access = await gateway.runnerAccess(user.id, run.id, "trace", true)
+    assert.ok(access.gatewayImageToken)
+    await store.markSubmitted(run.id, null, false)
+    const relay = () => server.app.inject({
+      method: "POST", url: "/api/internal/gateway/v1/messages", payload: {},
+      headers: { authorization: `Bearer ${access.gatewayApiKey}` },
+    })
+    const image = () => server.app.inject({
+      method: "POST", url: "/api/internal/gateway/v1/images/generations", payload: { prompt: "A paper boat" },
+      headers: { authorization: `Bearer ${access.gatewayImageToken}` },
+    })
+    now += RUN_CREDENTIAL_TTL_MS
+    assert.equal((await relay()).statusCode, 401)
+    assert.equal((await image()).statusCode, 401)
+    assert.equal((await claim("reattached-worker"))?.submitted, true)
+    assert.equal((await relay()).statusCode, 200)
+    now += RUN_CREDENTIAL_TTL_MS - 1
+    assert.equal((await relay()).statusCode, 200)
+    const generated = await image()
+    assert.equal(generated.statusCode, 200)
+    assert.equal(generated.rawPayload.toString("base64"), png)
+    await store.updateRun(run.id, { status: "completed", finishedAt: new Date(now).toISOString() })
+    assert.equal((await relay()).statusCode, 403)
+    now++
+    assert.equal((await relay()).statusCode, 401)
+    assert.equal((await image()).statusCode, 401)
+    assert.equal(imageRequests, 1)
+  })
+
   it("rejects unauthenticated access, foreign origins, unbound hosted grants and expired run access", async (t) => {
     const server = await createServer({ config })
     t.after(() => server.close())
@@ -527,6 +1055,7 @@ describe("delegated LiteLLM Skills Hub", () => {
     const get = (path: string) => server.app.inject({ url: "/api/skills" + path, cookies: { [login.sessionCookie]: session } })
     const me = await server.app.inject({ url: "/api/me", cookies: { [login.sessionCookie]: session } })
     assert.equal(me.json().skillsEnabled, true)
+    assert.equal(me.json().gatewaySignIn, true)
     assert.equal(me.json().skillsHubUrl, issuer + "/ui/skills")
     assert.equal((await server.app.inject({ url: "/api/skills" })).statusCode, 401)
     const list = await get("?query=team+%26+ops&offset=2")
@@ -645,6 +1174,56 @@ describe("delegated LiteLLM Skills Hub", () => {
     assert.notEqual(turns[0].skills?.token, turns[1].skills?.token)
     const events = await store.listEvents(session.id)
     assert.deepEqual(events.find(e => e.kind === "user_message")?.payload.mentions, mentions)
+    assert.equal(events.filter(e => e.kind === "user_message")[1].payload.mentions, undefined)
     assert.deepEqual(events.filter(e => e.kind === "assistant_message").map(e => e.payload.text), ["[REDACTED]", "[REDACTED]"])
+  })
+
+  it("relays safe upstream provider error details instead of discarding the body", async t => {
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const { app, store } = server
+    const login = new GatewayLogin(config, store)
+    const gateway = new LiteLLMGateway(config, delegated(login, store))
+    const upstreamSecret = ["gw", "upstream", "secret"].join("-")
+    const bearerCredential = ["eyJ", "opaque", "cred9876"].join(".")
+    const jsonApiKey = ["json", "key", "value5432"].join("-")
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      if (url === `${issuer}/token`) return Response.json(token)
+      if (url === `${issuer}/v1/messages`) {
+        return new Response(JSON.stringify({
+          type: "error",
+          error: {
+            type: "invalid_request_error",
+            message: `litellm.BadRequestError: BedrockException - {"message":"data retention mode 'default' is not available for this model","api_key":"${jsonApiKey}"} Authorization: Bearer ${bearerCredential} (${upstreamSecret})`,
+          },
+        }), { status: 400, headers: { "content-type": "application/json" } })
+      }
+      throw new Error(`unexpected fetch ${url}`)
+    })
+    const flow = await login.begin()
+    const cookie = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code")
+    const user = await login.identify(cookie)
+    const session = await server.orchestrator.createSession({ userId: user.id })
+    const run = await store.createRun({
+      id: "run-err", sessionId: session.id, operationKey: "op-err", status: "running", prompt: "hi",
+      harnessId: session.harnessId, modelId: "bedrock/us.anthropic.claude-fable-5-2",
+      sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    const access = await gateway.runnerAccess(user.id, run.id, "trace")
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/internal/gateway/v1/messages",
+      headers: { authorization: `Bearer ${access.gatewayApiKey}` },
+      payload: { model: run.modelId, messages: [{ role: "user", content: "hi" }] },
+    })
+    assert.equal(res.statusCode, 400)
+    const body = res.json() as { type?: string; error?: { type?: string; message?: string } }
+    assert.equal(body.type, "error")
+    assert.equal(body.error?.type, "invalid_request_error")
+    assert.match(body.error?.message ?? "", /data retention mode 'default' is not available for this model/)
+    assert.match(body.error?.message ?? "", /\[REDACTED\]/)
+    assert.ok(!(body.error?.message ?? "").includes(bearerCredential), "Bearer credential must be fully redacted")
+    assert.ok(!(body.error?.message ?? "").includes(jsonApiKey), "JSON credential fields must be redacted")
   })
 })

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict"
-import { describe, it } from "node:test"
+import { after, before, describe, it } from "node:test"
+import { trace } from "@opentelemetry/api"
+import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import Fastify from "fastify"
 import { loadConfig } from "../config.js"
 import type { Store } from "../db/store.js"
@@ -10,7 +12,171 @@ import { createCheckpointStorage } from "../runtime/storage.js"
 import { LiteLLMGateway } from "./litellm.js"
 import type { DelegatedGatewayLogin } from "./login.js"
 
-const config = loadConfig({ MOYAI_AUTH_MODE: "dev", LITELLM_API_BASE: "https://gateway.example/v1", LITELLM_API_KEY: "private-test-key" })
+const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", LITELLM_API_BASE: "https://gateway.example/v1", LITELLM_API_KEY: "private-test-key" })
+
+describe("gateway model discovery diagnostics", () => {
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  before(() => { provider.register() })
+  after(async () => {
+    await provider.shutdown()
+    trace.disable()
+  })
+
+  it("records the source, class and status without exposing the cause to clients or telemetry", async (t) => {
+    const warn = t.mock.method(console, "warn", () => {})
+    for (const scenario of [
+      { source: "local", type: "Error", status: 503 },
+      { source: "upstream", type: "HTTPError", status: 429 },
+      { source: "upstream", type: "TypeError", status: undefined },
+    ]) {
+      const detail = "sensitive diagnostic detail"
+      const login = {
+        request: async (_userId: string, _path: string, _init: RequestInit, _revision?: string, onUpstreamRequest?: () => void) => {
+          if (scenario.source === "local") throw Object.assign(new Error(detail), { statusCode: 503 })
+          onUpstreamRequest?.()
+          if (scenario.status) return new Response(detail, { status: scenario.status })
+          throw new TypeError(detail)
+        },
+      } as unknown as DelegatedGatewayLogin
+      await assert.rejects(new LiteLLMGateway(config, login).listModels("user-1"), {
+        message: "Could not load your LiteLLM models.", statusCode: 502,
+      })
+      const span = exporter.getFinishedSpans().at(-1)
+      assert.equal(span?.name, "moyai.gateway.list_models")
+      assert.equal(span.attributes["moyai.gateway.error_source"], scenario.source)
+      assert.equal(span.attributes["error.type"], scenario.type)
+      assert.equal(span.attributes["moyai.gateway.error_status"], scenario.status)
+      assert.doesNotMatch(JSON.stringify(span.events), /sensitive diagnostic detail/)
+      const log = warn.mock.calls.at(-1)?.arguments
+      assert.deepEqual(log?.[1], { source: scenario.source, type: scenario.type, status: scenario.status })
+    }
+  })
+
+  it("attributes a model lookup deadline exceeded before dispatch to local work", async (t) => {
+    const controller = new AbortController()
+    t.mock.method(AbortSignal, "timeout", () => controller.signal)
+    const fetch = t.mock.method(globalThis, "fetch", async (_url: string | URL | Request, init?: RequestInit) => {
+      init?.signal?.throwIfAborted()
+      return Response.json({ data: [] })
+    })
+    const warn = t.mock.method(console, "warn", () => {})
+    const login = {
+      async request(_userId: string, _path: string, init: RequestInit, _revision?: string, onUpstreamRequest?: () => void) {
+        await Promise.resolve()
+        controller.abort(new DOMException("Lookup deadline exceeded", "TimeoutError"))
+        onUpstreamRequest?.()
+        return globalThis.fetch("https://gateway.example/v1/models", init)
+      },
+    } as unknown as DelegatedGatewayLogin
+    await assert.rejects(new LiteLLMGateway(config, login).listModels("user-1"), {
+      message: "Could not load your LiteLLM models.", statusCode: 502,
+    })
+    const span = exporter.getFinishedSpans().at(-1)
+    assert.equal(span?.attributes["moyai.gateway.error_source"], "local")
+    assert.equal(span?.attributes["error.type"], "TimeoutError")
+    assert.deepEqual(warn.mock.calls.at(-1)?.arguments[1], { source: "local", type: "TimeoutError", status: undefined })
+    assert.equal(fetch.mock.callCount(), 0)
+  })
+})
+
+describe("gateway model metadata", () => {
+  it("filters only known non-chat models and caches conservative deployment capabilities", async t => {
+    const count = t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+      const path = new URL(String(input)).pathname
+      if (path === "/v1/models") return Response.json({ data: ["chat", "search", "unknown", "mixed"].map(id => ({ id })) })
+      if (path === "/v1/model/info") return Response.json({ data: [] })
+      assert.equal(path, "/model/info")
+      return Response.json({ data: [
+        { model_name: "chat", model_info: { mode: "chat", supports_reasoning: true, max_output_tokens: 8192 } },
+        { model_name: "chat", model_info: { mode: "responses", supports_reasoning: true, max_output_tokens: 4096 } },
+        { model_name: "search", model_info: { mode: "embedding" } },
+        { model_name: "mixed", model_info: { mode: "image_generation" } },
+        { model_name: "mixed", model_info: { supported_endpoints: ["/v1/messages"], max_tokens: 64000 } },
+        { model_name: "hidden", model_info: { mode: "chat" } },
+      ] })
+    })
+    const gateway = new LiteLLMGateway(config)
+    const [models, policy] = await Promise.all([gateway.listModels(), gateway.modelPolicy("chat")])
+    assert.deepEqual(models.map(model => model.id), ["chat", "unknown", "mixed"])
+    assert.deepEqual(policy, { reasoningEffort: "medium", maxOutputTokens: 4096 })
+    assert.equal(await gateway.modelPolicy("mixed"), undefined)
+    assert.deepEqual(await gateway.directModelMetadata("chat"), { nonChat: ["search"], policy })
+    assert.equal(count.mock.calls.filter(call => new URL(String(call.arguments[0])).pathname === "/model/info").length, 1)
+  })
+
+  it("scopes metadata by caller and sign-in revision and preserves the list if metadata is unavailable", async () => {
+    const metadataCalls: string[] = []
+    const login = {
+      account: async () => ({ revision: "current" }),
+      request: async (userId: string, path: string, _init: RequestInit, revision?: string) => {
+        if (path === "/v1/models") return Response.json({ data: [{ id: "shared" }] })
+        if (path === "/v1/model/info") return Response.json({ data: [] })
+        metadataCalls.push(`${userId}:${revision}`)
+        if (revision === "old") return new Response("Not found", { status: 404 })
+        return Response.json({ data: [{ model_name: "shared", model_info: {
+          mode: userId === "user-a" ? "embedding" : "chat", supports_reasoning: false, max_output_tokens: 1024,
+        } }] })
+      },
+    } as unknown as DelegatedGatewayLogin
+    const gateway = new LiteLLMGateway(config, login)
+    assert.deepEqual(await gateway.listModels("user-a"), [])
+    assert.deepEqual((await gateway.listModels("user-b")).map(model => model.id), ["shared"])
+    assert.deepEqual(await gateway.modelPolicy("shared", "user-b", "current"), { maxOutputTokens: 1024, reasoningEffort: undefined })
+    assert.deepEqual((await gateway.listModels("user-a", "old")).map(model => model.id), ["shared"])
+    assert.equal(await gateway.modelPolicy("shared", "user-a", "old"), undefined)
+    assert.deepEqual(metadataCalls, ["user-a:current", "user-b:current", "user-a:old"])
+  })
+})
+
+describe("auto router discovery", () => {
+  it("marks model groups backed by auto_router deployments via /v1/model/info", async (t) => {
+    const paths: string[] = []
+    t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+      const url = String(input)
+      paths.push(url)
+      if (url === "https://gateway.example/v1/models") {
+        return Response.json({ data: [{ id: "smart-router", owned_by: "openai" }, { id: "gpt-6.2-sol", owned_by: "openai" }] })
+      }
+      if (url === "https://gateway.example/v1/model/info") {
+        return Response.json({ data: [
+          { model_name: "smart-router", litellm_params: { model: "auto_router/complexity_router" } },
+          { model_name: "gpt-6.2-sol", litellm_params: { model: "openai/gpt-6.2-sol" } },
+        ] })
+      }
+      throw new Error(`unexpected request ${url}`)
+    })
+    const models = await new LiteLLMGateway(config).listModels()
+    assert.deepEqual(models, [
+      { id: "smart-router", provider: "openai", ownedBy: "openai", isAutoRouter: true },
+      { id: "gpt-6.2-sol", provider: "openai", ownedBy: "openai" },
+    ])
+    assert.deepEqual(paths.sort(), ["https://gateway.example/model/info", "https://gateway.example/v1/model/info", "https://gateway.example/v1/models"])
+  })
+
+  it("falls back to conventional auto-router names when model info is unavailable", async (t) => {
+    t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+      const url = String(input)
+      if (url === "https://gateway.example/v1/models") {
+        return Response.json({ data: [{ id: "auto_router/dev", owned_by: "openai" }, { id: "smart-router", owned_by: "openai" }] })
+      }
+      return new Response("Forbidden", { status: 403 })
+    })
+    const models = await new LiteLLMGateway(config).listModels()
+    assert.deepEqual(models.map(m => [m.id, m.isAutoRouter ?? false]), [["auto_router/dev", true], ["smart-router", false]])
+  })
+
+  it("never fails the model listing because auto-router metadata failed", async (t) => {
+    t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+      const url = String(input)
+      if (url === "https://gateway.example/v1/models") {
+        return Response.json({ data: [{ id: "gpt-6.2-sol", owned_by: "openai" }] })
+      }
+      throw new Error("model info exploded")
+    })
+    assert.deepEqual(await new LiteLLMGateway(config).listModels(), [{ id: "gpt-6.2-sol", provider: "openai", ownedBy: "openai" }])
+  })
+})
 
 describe("gateway MCP registry", () => {
   it("distinguishes an empty registry from a failed request", async (t) => {
@@ -59,8 +225,16 @@ describe("internal sandbox callback URL", () => {
     seal: (purpose: string) => `sealed-${purpose}`,
   } as unknown as DelegatedGatewayLogin
 
+  it("never offers image generation with a deployment key", async () => {
+    const local = new LiteLLMGateway(config)
+    assert.equal((await local.runnerAccess("member", "run", "trace", true)).gatewayImageToken, undefined)
+    const deploymentGateway = new LiteLLMGateway(config, login)
+    assert.equal((await deploymentGateway.runnerAccess("member", "run", "trace", true)).gatewayImageToken, undefined)
+  })
+
   it("uses MOYAI_INTERNAL_URL for sandbox relay, delegation, and checkpoint callbacks when set", async () => {
     const internalConfig = loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
       MOYAI_AUTH_MODE: "accounts",
       MOYAI_PUBLIC_URL: "https://moyai.example.test",
       MOYAI_INTERNAL_URL: "http://moyai-v2.moyai.svc.cluster.local:8787/",
@@ -76,6 +250,7 @@ describe("internal sandbox callback URL", () => {
 
   it("falls back to MOYAI_PUBLIC_URL when MOYAI_INTERNAL_URL is unset", async () => {
     const fallbackConfig = loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
       MOYAI_AUTH_MODE: "accounts",
       MOYAI_PUBLIC_URL: "https://moyai.example.test/",
       MOYAI_SESSION_SECRET: "a".repeat(32),

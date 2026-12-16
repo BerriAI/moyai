@@ -1,0 +1,43 @@
+{{- if .Values.autoscaling.enabled }}
+{{- $scaling := .Values.autoscaling }}
+{{- $requests := .Values.resources.requests | default dict }}
+{{- if or (not $requests.cpu) (not $requests.memory) }}
+{{- fail "autoscaling requires resources.requests.cpu and resources.requests.memory" }}
+{{- end }}
+{{- if or (lt (int $scaling.minReplicas) 1) (lt (int $scaling.maxReplicas) (int $scaling.minReplicas)) }}
+{{- fail "autoscaling requires 1 <= minReplicas <= maxReplicas" }}
+{{- end }}
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "moyai.fullname" . }}
+  labels:
+    {{- include "moyai.labels" . | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ include "moyai.fullname" . }}
+  minReplicas: {{ $scaling.minReplicas }}
+  maxReplicas: {{ $scaling.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ $scaling.targetCPUUtilizationPercentage }}
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: {{ $scaling.targetMemoryUtilizationPercentage }}
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: {{ $scaling.scaleDownStabilizationSeconds }}
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 60
+{{- end }}

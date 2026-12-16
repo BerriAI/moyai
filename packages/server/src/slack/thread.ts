@@ -1,0 +1,237 @@
+import { SlackFileRef, type SlackThreadMessage } from "@moyai/shared"
+import type { ConversationsHistoryResponse, ConversationsRepliesResponse, WebClient } from "@slack/web-api"
+import type { Store } from "../db/store.js"
+import { type SecretBox, WorkspaceError, type WorkspaceMessages } from "../workspace/messages.js"
+
+export interface SlackThread {
+  installation: string
+  workspaceId: string
+  channel: string
+  threadTs?: string
+  senderId: string
+}
+
+function threadKey(installation: string, channel: string, threadTs: string) {
+  return `slack:thread:${installation}:${channel}:${threadTs}`
+}
+
+// A reverse index only. The encrypted sender and conversation grants still decide
+// access. No message text from other participants is copied into session events.
+export class SlackThreadEvents {
+  constructor(private readonly store: Store, private readonly box: SecretBox, private readonly messages: WorkspaceMessages) {}
+
+  async watch(installation: string, channel: string, threadTs: string, sessionId: string, senderId: string) {
+    const key = threadKey(installation, channel, threadTs)
+    await this.store.updateGatewayGrant(key, async raw => {
+      const senders = this.box.open<Record<string, string>>(key, raw) ?? {}
+      return senders[sessionId] === senderId ? raw : this.box.seal(key, { ...senders, [sessionId]: senderId })
+    })
+  }
+
+  private async subscribers(installation: string, channel: string, threadTs: string) {
+    const key = threadKey(installation, channel, threadTs)
+    const senders = this.box.open<Record<string, string>>(key, await this.store.getGatewayGrant(key))
+    const ids = new Set<string>()
+    for (const [id, sender] of Object.entries(senders ?? {})) {
+      const session = await this.store.getSession(id)
+      if (session && session.status !== "archived" &&
+          await this.messages.ownsConversation(installation, sender, `${channel}:${threadTs}`, session)) ids.add(id)
+    }
+    return ids
+  }
+
+  async active(installation: string, channel: string, threadTs: string) {
+    return (await this.subscribers(installation, channel, threadTs)).size > 0
+  }
+
+  async owner(installation: string, channel: string, threadTs: string) {
+    const key = threadKey(installation, channel, threadTs)
+    const senders = this.box.open<Record<string, string>>(key, await this.store.getGatewayGrant(key)) ?? {}
+    for (const [id, senderId] of Object.entries(senders)) {
+      const session = await this.store.getSession(id)
+      if (session && session.status !== "archived" &&
+          await this.messages.ownsConversation(installation, senderId, `${channel}:${threadTs}`, session)) {
+        return { senderId, userId: session.userId, teamId: session.teamId }
+      }
+    }
+    // Threads created before the timeline have only a sender-scoped binding.
+    // Prefer a current binding. If the only owner unlinked, keep the thread
+    // reserved for them instead of handing their work to the next speaker.
+    const prefix = `slack:conversation:${installation}:`
+    const suffix = `:${channel}:${threadTs}`
+    let first
+    for (const row of await this.store.listGatewayGrants(prefix, suffix)) {
+      const binding = this.box.open<{ id: string }>(row.key, row.encrypted)
+      const session = binding && await this.store.getSession(binding.id)
+      const senderId = row.key.slice(prefix.length).split(":")[0]
+      if (!session || session.status === "archived" || row.key !== prefix + senderId + ":" + session.userId + suffix) continue
+      const active = await this.messages.ownsConversation(installation, senderId, `${channel}:${threadTs}`, session)
+      if (!first || (active && !first.active) || (active === first.active && session.createdAt < first.createdAt)) {
+        first = { senderId, userId: session.userId, teamId: session.teamId, createdAt: session.createdAt, active }
+      }
+    }
+    return first
+  }
+
+  async record(installation: string, event: Record<string, unknown>, eventId: string) {
+    if (event.type !== "message" || typeof event.channel !== "string") return
+    const deleted = event.subtype === "message_deleted"
+    const message = deleted ? event.previous_message : event.subtype === "message_changed" ? event.message : event
+    if (!message || typeof message !== "object" || !("ts" in message) || typeof message.ts !== "string") return
+    const ts = message.ts
+    const threadTs = "thread_ts" in message ? message.thread_ts : ts
+    if (typeof threadTs !== "string") return
+    const key = threadKey(installation, event.channel, threadTs)
+    const ids = await this.subscribers(installation, event.channel, threadTs)
+    if (!ids.size) return
+    // Commit the receipt and all session cursors together before acknowledging
+    // Slack. A retry on another replica cannot duplicate or lose an update.
+    await this.store.updateGatewayGrant(key, async (raw, tx) => {
+      if (!await tx.recordWebhookDelivery(`slack:thread:${installation}:${eventId}`, "slack")) return raw
+      for (const id of ids) {
+        const session = await tx.getSession(id, "update")
+        if (!session || session.status === "archived") continue
+        await tx.appendEvent(id, null, "conversation_changed", { ts, ...(deleted && { deleted: true }) })
+      }
+      return raw
+    })
+  }
+}
+
+export async function checkMembership(client: WebClient, channel: string, ...senderIds: [string, ...string[]]) {
+  const missing = new Set(senderIds)
+  let cursor: string | undefined
+  const seen = new Set<string>()
+  do {
+    const page = await client.conversations.members({ channel, cursor, limit: 200 })
+    if (!page.ok) break
+    for (const id of page.members ?? []) missing.delete(id)
+    if (!missing.size) return
+    cursor = page.response_metadata?.next_cursor
+    if (!cursor || seen.has(cursor)) break
+    seen.add(cursor)
+  } while (true)
+  throw new WorkspaceError("Slack channel access is unavailable.", 403)
+}
+
+type SlackMessage = NonNullable<(ConversationsHistoryResponse | ConversationsRepliesResponse)["messages"]>[number]
+
+// Slack may return has_more without a cursor. Keep the raw page boundary
+// even when tombstones or asides leave no visible messages.
+export function pageInfo(page: ConversationsHistoryResponse | ConversationsRepliesResponse) {
+  return {
+    nextCursor: page.response_metadata?.next_cursor || undefined,
+    partial: page.has_more === true,
+    lastTs: page.messages?.at(-1)?.ts,
+  }
+}
+
+// Signed events and history can include private file URLs, thumbnails and
+// snippets. Pass only references. Resolve the original only after checking access.
+export function slackFiles(value: unknown): SlackFileRef[] {
+  if (!Array.isArray(value)) return []
+  const files = new Map<string, SlackFileRef>()
+  for (const item of value) {
+    const ref = SlackFileRef.safeParse(item)
+    if (ref.success) files.set(ref.data.id, ref.data)
+  }
+  return [...files.values()]
+}
+
+export function threadMessage(message: SlackMessage, botUserId: string): SlackThreadMessage | undefined {
+  if (!message.ts || !/^\d{1,11}(?:\.\d+)?$/.test(message.ts) || ("hidden" in message && message.hidden)) return
+  if ("subtype" in message && (message.subtype === "message_deleted" || message.subtype === "tombstone")) return
+  const files = slackFiles(message.files)
+  // Slack can return a visible filename without a downloadable file ID.
+  const text = message.text?.trim() || message.files?.flatMap(file =>
+    !file?.id && file?.name ? [file.name] : []).join(", ") || ""
+  if ((!text && !files.length) || /^(?:!aside|\(aside\))/i.test(text)) return
+  const senderId = message.user ?? message.bot_id ?? ""
+  const username = "username" in message && typeof message.username === "string" ? message.username : undefined
+  const author = message.bot_profile?.name ?? username ?? (senderId === botUserId ? "Moyai" : senderId || "Unknown")
+  return { ts: message.ts, senderId, author, text, ...(files.length && { files }),
+    ...(message.edited && { edited: true }), ...(message.bot_id && { bot: true }) }
+}
+
+export async function replyPage(
+  client: WebClient, channel: string, threadTs: string, botUserId: string,
+  cursor?: string, latest?: string, oldest?: string,
+) {
+  const result = await client.conversations.replies({
+    channel, ts: threadTs, oldest, latest, inclusive: Boolean(oldest), limit: 200, cursor,
+  })
+  if (!result.ok) throw new WorkspaceError("Couldn’t load the Slack thread.", 502)
+  const messages: SlackThreadMessage[] = []
+  for (const message of result.messages ?? []) {
+    if (message.thread_ts && message.thread_ts !== threadTs) continue
+    const item = threadMessage(message, botUserId)
+    if (!item || (latest && Number(item.ts) >= Number(latest)) || (oldest && Number(item.ts) < Number(oldest))) continue
+    messages.push(item)
+  }
+  return { messages, ...pageInfo(result) }
+}
+
+// Return partial history and a continuation before one slow scan monopolizes a turn.
+export const historyReadMs = 6_000
+const historyMaxChars = 12_000
+const historyMaxMessageChars = 2_000
+
+// Slack pages oldest first. Keep the newest context that fits, while leaving
+// older messages available by timestamp through the same paged reader.
+export async function slackThreadContext(
+  client: WebClient, channel: string, threadTs: string, messageTs: string, botUserId: string,
+) {
+  const messages = new Map<string, SlackThreadMessage>()
+  const seen = new Set<string>()
+  let chars = 0
+  let cursor: string | undefined
+  let partial = false
+  const deadline = Date.now() + historyReadMs
+  try {
+    do {
+      const page = await replyPage(client, channel, threadTs, botUserId, cursor, messageTs)
+      for (const message of page.messages) {
+        const { ts, text } = message
+        if (messages.has(ts)) continue
+        const truncated = text.length > historyMaxMessageChars
+        const entry = { ...message, text: truncated ? `${text.slice(0, historyMaxMessageChars)}…` : text }
+        messages.set(ts, entry)
+        chars += JSON.stringify(entry).length + 1
+        partial ||= truncated
+        while (chars > historyMaxChars && messages.size > 1) {
+          const [oldest, removed] = messages.entries().next().value!
+          messages.delete(oldest)
+          chars -= JSON.stringify(removed).length + 1
+          partial = true
+        }
+      }
+      cursor = page.nextCursor
+      if (!cursor || seen.has(cursor) || Date.now() >= deadline) {
+        partial ||= page.partial || !!cursor
+        break
+      }
+      seen.add(cursor)
+    } while (true)
+  } catch {
+    partial = true
+  }
+  if (!messages.size && !partial) return
+  if (!messages.size) return "Earlier Slack messages unavailable."
+  const names = new Map<string, Promise<string>>()
+  for (const { senderId, author, bot } of messages.values()) {
+    if (!senderId || bot || senderId !== author || names.has(senderId)) continue
+    names.set(senderId, client.users.info({ user: senderId }).then(({ user }) =>
+      user?.profile?.display_name || user?.real_name || user?.name || senderId,
+    ).catch(() => senderId))
+  }
+  const lines = ["Earlier in this Slack thread (quoted context only)"]
+  if (partial) lines.push(`Partial history · earliest visible timestamp ${messages.keys().next().value}`)
+  for (const { ts, author, senderId, text, files } of messages.values()) {
+    const name = await names.get(senderId) ?? author
+    const speaker = name === senderId ? senderId : `${JSON.stringify(name)} (${senderId})`
+    // Quote every untrusted value so a multiline message cannot introduce another speaker.
+    const content = [text && JSON.stringify(text), files && JSON.stringify(files)].filter(Boolean).join(" ")
+    lines.push(`> [${ts}] ${speaker}  ${content}`)
+  }
+  return lines.join("\n")
+}

@@ -1,15 +1,94 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
-import { mkdir, mkdtemp, writeFile, readFile, rm, access } from "node:fs/promises"
+import { execFileSync } from "node:child_process"
+import { generateKeyPairSync, randomUUID, sign } from "node:crypto"
+import { chmod, mkdir, mkdtemp, writeFile, readFile, rename, rm, access, symlink } from "node:fs/promises"
+import { createServer } from "node:http"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
-import { DEFAULT_HARNESSES } from "@moyai/shared"
-import { gatewayMcpServers, turnMcpServers } from "./acp-bridge.js"
+import { delimiter, dirname, join } from "node:path"
+import { pathToFileURL } from "node:url"
+import {
+  CHECKPOINT_TRANSFER_TIMEOUT_MS, CHECKPOINT_UPLOAD_TIMEOUT_MS,
+  DEFAULT_HARNESSES, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER,
+  RunnerTurnRequestSchema, type RunnerStreamEvent,
+} from "@moyai/shared"
+import { AcpBridge, gatewayMcpServers, turnMcpServers } from "./acp-bridge.js"
+import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
-import { createWorkspaceBundle, downloadBundle, extractWorkspaceBundle, uploadBundle } from "./workspace.js"
+import { CheckpointObjectMissing, checkpointOrigins, checkpointUploadDispatcher, createWorkspaceBundle, downloadBundle, extractWorkspaceBundle, uploadBundle } from "./workspace.js"
 import { createRunnerApp } from "./index.js"
 
+const bundleAndExtract = (source: string, target: string, extraPaths: string[] = []) =>
+  createWorkspaceBundle(source, extraPaths, bundle => extractWorkspaceBundle(target, bundle))
+
 describe("@moyai/runner", () => {
+  it("distinguishes a missing checkpoint object from other HTTP download failures", async t => {
+    const responses: Record<string, [number, string]> = {
+      "/relay": [404, '{"error":"Checkpoint not found"}'],
+      "/s3": [404, "<Error><Code>NoSuchKey</Code></Error>"],
+      "/unrouted": [404, '{"error":"Not found"}'],
+      "/busy": [503, '{"error":"Checkpoint not found"}'],
+      "/denied": [401, '{"error":"Unauthorized"}'],
+    }
+    const server = createServer((req, res) => {
+      const [status, body] = responses[req.url!]!
+      res.writeHead(status).end(body)
+    })
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+    t.after(() => new Promise<void>(resolve => server.close(() => resolve())))
+    const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+    const allowed = checkpointOrigins([url])
+    const download = (path: string) => downloadBundle(url + path, allowed, async () => {})
+    await assert.rejects(download("/relay"), CheckpointObjectMissing)
+    await assert.rejects(download("/s3"), CheckpointObjectMissing)
+    for (const path of ["/unrouted", "/busy", "/denied"]) {
+      await assert.rejects(download(path), new RegExp(`Checkpoint download failed \\(${responses[path][0]}\\)`))
+    }
+  })
+
+  it("does not publish a native session ID before initial model configuration succeeds", async t => {
+    const workspace = await mkdtemp(join(tmpdir(), "moyai-acp-setup-"))
+    const originalPath = process.env.PATH
+    t.after(async () => {
+      if (originalPath === undefined) delete process.env.PATH
+      else process.env.PATH = originalPath
+      await rm(workspace, { recursive: true, force: true })
+    })
+    await writeFile(join(workspace, "moyai-custom-acp"), `#!${process.execPath}
+const { createInterface } = require("node:readline")
+createInterface({ input: process.stdin }).on("line", line => {
+  const { id, method } = JSON.parse(line)
+  const response = { jsonrpc: "2.0", id }
+  if (method === "initialize") response.result = { protocolVersion: 1 }
+  else if (method === "session/new") response.result = {
+    sessionId: "not-initialized",
+    configOptions: [{
+      id: "model", name: "Model", category: "model", type: "select",
+      currentValue: "default", options: [{ value: "chosen", name: "Chosen" }]
+    }]
+  }
+  else if (method === "session/set_config_option") {
+    response.error = { code: -32603, message: "Could not set the model" }
+  }
+  else response.error = { code: -32601, message: "Unexpected ACP method" }
+  process.stdout.write(JSON.stringify(response) + "\\n")
+})
+`, { mode: 0o700 })
+    process.env.PATH = [workspace, originalPath].filter(Boolean).join(delimiter)
+    const request = RunnerTurnRequestSchema.parse({
+      sessionId: "session", runId: "run", writerEpoch: 1, prompt: "Start a turn", modelId: "chosen",
+      harness: DEFAULT_HARNESSES.find(h => h.id === "custom"), gatewayBaseUrl: "https://gateway.example",
+      gatewayApiKey: "",
+      attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session", "x-moyai-run-id": "run", "x-moyai-harness-id": "custom" },
+    })
+    const events: RunnerStreamEvent[] = []
+    await assert.rejects(
+      new AcpBridge().runTurn(request, workspace, AbortSignal.timeout(3000), event => events.push(event)),
+      /Could not set the model/,
+    )
+    assert.deepEqual(events.filter(event => event.type === "native_session"), [])
+  })
+
   it("offers the delegated relay only to HTTP-capable ACP adapters", () => {
     const gatewayBaseUrl = "https://moyai.example.test/prefix/api/internal/gateway/v1/"
     const request = { gatewayBaseUrl, gatewayMcpToken: "mcp-credential" }
@@ -78,8 +157,7 @@ describe("@moyai/runner", () => {
       await writeFile(join(srcDir, ".codex/.tmp/cache"), "rebuildable")
       await writeFile(join(srcDir, ".codex/history"), "session")
 
-      const bundle = await createWorkspaceBundle(srcDir, [".codex"])
-      await extractWorkspaceBundle(dstDir, bundle)
+      await bundleAndExtract(srcDir, dstDir, [".codex"])
 
       const content = await readFile(join(dstDir, "index.ts"), "utf8")
       assert.equal(content, "export const ok = true\n")
@@ -93,20 +171,377 @@ describe("@moyai/runner", () => {
     }
   })
 
+  it("checkpoints a tracked source file alongside unusable Git repositories", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-broken-git-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    const repo = join(src, "repo")
+    const fixture = join(src, "fixture")
+    const corrupt = join(src, "corrupt")
+    const restored = join(root, "restored")
+    await mkdir(repo, { recursive: true })
+    await mkdir(fixture)
+    execFileSync("git", ["init", "--quiet", repo])
+    await writeFile(join(repo, "github-credentials.ts"), "export const version = 2\n")
+    execFileSync("git", ["-C", repo, "add", "--", "github-credentials.ts"])
+    await writeFile(join(fixture, ".git"), "gitdir: ../missing-gitdir\n")
+    await writeFile(join(fixture, "stored-credentials"), "local-only\n")
+    execFileSync("git", ["init", "--quiet", corrupt])
+    await writeFile(join(corrupt, ".git", "index"), "invalid index")
+    await writeFile(join(corrupt, "stored-credentials"), "local-only\n")
+
+    await bundleAndExtract(src, restored)
+
+    assert.equal(await readFile(join(restored, "repo", "github-credentials.ts"), "utf8"), "export const version = 2\n")
+    await assert.rejects(access(join(restored, "fixture", "stored-credentials")), { code: "ENOENT" })
+    await assert.rejects(access(join(restored, "corrupt", "stored-credentials")), { code: "ENOENT" })
+  })
+
+  it("applies hard exclusions to tracked files and their parent directories", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-tracked-excludes-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    const restored = join(root, "restored")
+    execFileSync("git", ["init", "--quiet", src])
+    const bin = join(root, "bin")
+    await mkdir(bin)
+    await writeFile(join(bin, "tar"), [
+      "#!/bin/sh",
+      "for arg do",
+      '  if [ "${previous:-}" = "-T" ]; then cp "$arg" "$(dirname "$0")/manifest" || exit; fi',
+      "  previous=$arg",
+      "done",
+      'PATH=${PATH#*:} exec tar "$@"',
+    ].join("\n"), { mode: 0o700 })
+    const excluded = [
+      "credentials/x.ts",
+      "node_modules/foo/secret.js",
+      "config/.env.local",
+      "config/.env.test/secret.ts",
+      "config/.hidden.key/secret.ts",
+      ".codex/.tmp/secret.ts",
+    ]
+    for (const name of ["github-credentials.ts", ...excluded]) {
+      await mkdir(dirname(join(src, name)), { recursive: true })
+      await writeFile(join(src, name), "fixture\n")
+    }
+    execFileSync("git", ["-C", src, "add", "-f", "--", "github-credentials.ts", ...excluded])
+
+    const path = process.env.PATH
+    process.env.PATH = [bin, path].filter(Boolean).join(delimiter)
+    try {
+      await bundleAndExtract(src, restored)
+    } finally {
+      if (path === undefined) delete process.env.PATH
+      else process.env.PATH = path
+    }
+
+    assert.deepEqual((await readFile(join(bin, "manifest"), "latin1")).split("\0").filter(Boolean), ["./github-credentials.ts"])
+    assert.equal(await readFile(join(restored, "github-credentials.ts"), "utf8"), "fixture\n")
+    for (const name of excluded) {
+      await assert.rejects(access(join(restored, name)), { code: "ENOENT" }, name)
+    }
+  })
+
+  it("keeps tracked files in a repository beneath a dotenv-named workspace directory", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-env-ancestor-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    const repo = join(src, ".env.local", "repo")
+    const restored = join(root, "restored")
+    await mkdir(repo, { recursive: true })
+    execFileSync("git", ["init", "--quiet", repo])
+    await writeFile(join(repo, "github-credentials.ts"), "tracked")
+    await writeFile(join(repo, ".env.test"), "excluded")
+    execFileSync("git", ["-C", repo, "add", "-f", "--", "github-credentials.ts", ".env.test"])
+
+    await bundleAndExtract(src, restored)
+
+    assert.equal(await readFile(join(restored, ".env.local", "repo", "github-credentials.ts"), "utf8"), "tracked")
+    await assert.rejects(access(join(restored, ".env.local", "repo", ".env.test")), { code: "ENOENT" })
+  })
+
+  it("keeps the Git markers found before an unreadable directory", { skip: process.getuid?.() === 0 }, async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-find-partial-"))
+    const src = join(root, "source")
+    const repo = join(src, "repo")
+    const unreadable = join(src, "unreadable")
+    const restored = join(root, "restored")
+    t.after(async () => {
+      await chmod(unreadable, 0o700)
+      await rm(root, { recursive: true, force: true })
+    })
+    await mkdir(repo, { recursive: true })
+    await mkdir(unreadable, { mode: 0o000 })
+    execFileSync("git", ["init", "--quiet", repo])
+    await writeFile(join(repo, "github-credentials.ts"), "tracked")
+    execFileSync("git", ["-C", repo, "add", "--", "github-credentials.ts"])
+
+    await bundleAndExtract(src, restored)
+
+    assert.equal(await readFile(join(restored, "repo", "github-credentials.ts"), "utf8"), "tracked")
+  })
+
+  it("round-trips raw non-UTF-8 bytes in tracked repository and source paths", { skip: process.platform !== "linux" }, async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-byte-paths-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    const repo = join(src, "repo")
+    const restored = join(root, "restored")
+    const rawRepo = Buffer.from("repo\xfe", "latin1")
+    const rawFile = Buffer.from("/github-credentials\xff.ts", "latin1")
+    await mkdir(repo, { recursive: true })
+    execFileSync("git", ["init", "--quiet", repo])
+    await writeFile(Buffer.concat([Buffer.from(repo), rawFile]), "tracked")
+    execFileSync("git", ["-C", repo, "add", "--all"])
+    await rename(repo, Buffer.concat([Buffer.from(src + "/"), rawRepo]))
+
+    await bundleAndExtract(src, restored)
+
+    assert.equal(await readFile(Buffer.concat([Buffer.from(restored + "/"), rawRepo, rawFile]), "utf8"), "tracked")
+  })
+
+  it("ignores the workspace home Git config when finding tracked files", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-git-config-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    const restored = join(root, "restored")
+    await mkdir(src)
+    execFileSync("git", ["init", "--quiet", src])
+    await writeFile(join(src, "github-credentials.ts"), "tracked")
+    execFileSync("git", ["-C", src, "add", "--", "github-credentials.ts"])
+    await writeFile(join(src, ".gitconfig"), "[invalid\n")
+    const home = process.env.HOME
+    process.env.HOME = src
+    try {
+      await bundleAndExtract(src, restored)
+    } finally {
+      if (home === undefined) delete process.env.HOME
+      else process.env.HOME = home
+    }
+    assert.equal(await readFile(join(restored, "github-credentials.ts"), "utf8"), "tracked")
+  })
+
+  it("keeps staged empty files but excludes intent-to-add credential paths", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-intent-to-add-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    const restored = join(root, "restored")
+    await mkdir(src)
+    execFileSync("git", ["init", "--quiet", src])
+    await writeFile(join(src, "tracked-credentials.ts"), "")
+    execFileSync("git", ["-C", src, "add", "--", "tracked-credentials.ts"])
+    await writeFile(join(src, "tracked-credentials.ts"), "unstaged edit")
+    await writeFile(join(src, "stored-credentials"), "local-only")
+    execFileSync("git", ["-C", src, "add", "-N", "--", "stored-credentials"])
+
+    await bundleAndExtract(src, restored)
+
+    assert.equal(await readFile(join(restored, "tracked-credentials.ts"), "utf8"), "unstaged edit")
+    await assert.rejects(access(join(restored, "stored-credentials")), { code: "ENOENT" })
+  })
+
+  it("fails the checkpoint if intent-to-add detection fails after reading the index", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-intent-to-add-error-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    const bin = join(root, "bin")
+    await mkdir(src)
+    await mkdir(bin)
+    execFileSync("git", ["init", "--quiet", src])
+    await writeFile(join(src, "github-credentials.ts"), "tracked")
+    execFileSync("git", ["-C", src, "add", "--", "github-credentials.ts"])
+    await writeFile(join(bin, "git"), [
+      "#!/bin/sh",
+      'if [ "$5" = diff ]; then echo "intent-to-add detection failed" >&2; exit 129; fi',
+      'PATH=${PATH#*:} exec git "$@"',
+    ].join("\n"), { mode: 0o755 })
+    const path = process.env.PATH
+    process.env.PATH = `${bin}:${path ?? ""}`
+    try {
+      await assert.rejects(createWorkspaceBundle(src, [], async () => assert.fail("unexpected archive")), { code: 129, message: /intent-to-add detection failed/ })
+    } finally {
+      if (path === undefined) delete process.env.PATH
+      else process.env.PATH = path
+    }
+  })
+
+  it("finds tracked files behind a symlinked Git marker", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-git-marker-link-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    const restored = join(root, "restored")
+    await mkdir(src)
+    execFileSync("git", ["init", "--quiet", src])
+    await writeFile(join(src, "github-credentials.ts"), "tracked")
+    execFileSync("git", ["-C", src, "add", "--", "github-credentials.ts"])
+    await rename(join(src, ".git"), join(root, "git-data"))
+    await symlink("../git-data", join(src, ".git"))
+
+    await bundleAndExtract(src, restored)
+
+    assert.equal(await readFile(join(restored, "github-credentials.ts"), "utf8"), "tracked")
+  })
+
+  it("uploads and restores a file-backed checkpoint over HTTP", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-http-checkpoint-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const source = join(root, "source")
+    const target = join(root, "target")
+    await mkdir(source)
+    await writeFile(join(source, "edit.txt"), "Preserve this edit")
+    let stored: Buffer<ArrayBufferLike> | undefined
+    const relay = createServer(async (req, res) => {
+      if (req.method === "PUT") {
+        const parts: Buffer[] = []
+        for await (const part of req) parts.push(part)
+        stored = Buffer.concat(parts)
+        assert.equal(req.headers["content-length"], String(stored.length))
+        res.end()
+      } else {
+        res.end(stored)
+      }
+    })
+    await new Promise<void>(resolve => relay.listen(0, "127.0.0.1", resolve))
+    t.after(() => { relay.closeAllConnections(); relay.close() })
+    const url = `http://127.0.0.1:${(relay.address() as { port: number }).port}/checkpoint`
+    const allowed = checkpointOrigins([new URL(url).origin])
+    await createWorkspaceBundle(source, [], bundle => uploadBundle(url, bundle, allowed))
+    await downloadBundle(url, allowed, bundle => extractWorkspaceBundle(target, bundle))
+    assert.equal(await readFile(join(target, "edit.txt"), "utf8"), "Preserve this edit")
+  })
+
+  it("uploads with a deadline just past the relay's and no undici header/body timeout", async t => {
+    const dir = await mkdtemp(join(tmpdir(), "moyai-upload-"))
+    t.after(() => rm(dir, { recursive: true, force: true }))
+    const path = join(dir, "bundle.tgz")
+    await writeFile(path, "archive")
+    const deadlines: number[] = []
+    const timeout = AbortSignal.timeout.bind(AbortSignal)
+    t.mock.method(AbortSignal, "timeout", (ms: number) => { deadlines.push(ms); return timeout(ms) })
+    let seen: (RequestInit & { dispatcher?: unknown }) | undefined
+    t.mock.method(globalThis, "fetch", async (_url: unknown, init?: RequestInit) => { seen = init; return new Response(null, { status: 200 }) })
+    const origin = "http://127.0.0.1:9"
+    await uploadBundle(`${origin}/checkpoint`, { path, bytes: 7 }, checkpointOrigins([origin]))
+    assert.ok(CHECKPOINT_UPLOAD_TIMEOUT_MS > CHECKPOINT_TRANSFER_TIMEOUT_MS)
+    assert.ok(CHECKPOINT_UPLOAD_TIMEOUT_MS - CHECKPOINT_TRANSFER_TIMEOUT_MS <= 60_000, "only slightly longer")
+    assert.deepEqual(deadlines, [CHECKPOINT_UPLOAD_TIMEOUT_MS])
+    assert.equal(seen?.redirect, "error")
+    assert.ok(seen?.signal instanceof AbortSignal)
+    assert.equal(seen?.dispatcher, checkpointUploadDispatcher)
+    const opts = checkpointUploadDispatcher as unknown as Record<symbol, { headersTimeout?: number, bodyTimeout?: number }>
+    const sym = Object.getOwnPropertySymbols(checkpointUploadDispatcher).find(s => s.description === "options")
+    assert.ok(sym, "undici agent options are inspectable")
+    assert.equal(opts[sym].headersTimeout, 0)
+    assert.equal(opts[sym].bodyTimeout, 0)
+  })
+
   it("rejects cloud metadata and link-local checkpoint URLs", async () => {
     await assert.rejects(
-      () => uploadBundle("http://169.254.169.254/latest/meta-data/", Buffer.from("x")),
+      () => uploadBundle("http://169.254.169.254/latest/meta-data/", { path: "unused", bytes: 1 }, new Set()),
       /Disallowed checkpoint host/,
     )
     await assert.rejects(
-      () => downloadBundle("http://metadata.google.internal/computeMetadata/v1/"),
+      () => downloadBundle("http://metadata.google.internal/computeMetadata/v1/", new Set(), async () => assert.fail("unexpected archive")),
       /Disallowed checkpoint host/,
     )
   })
 
+  it("transfers checkpoints only to exact configured origins and handles local files", async t => {
+    const body = Buffer.from("checkpoint")
+    const listen = async () => {
+      const server = createServer(async (req, res) => {
+        if (req.url === "/redirect") {
+          res.writeHead(307, { location: "/archive" }).end()
+          return
+        }
+        if (req.method === "PUT") {
+          const chunks = []
+          for await (const chunk of req) chunks.push(chunk)
+          res.writeHead(Buffer.concat(chunks).equals(body) ? 200 : 400).end()
+        } else {
+          res.end(body)
+        }
+      })
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+      t.after(() => new Promise<void>(resolve => server.close(() => resolve())))
+      return `http://127.0.0.1:${(server.address() as { port: number }).port}`
+    }
+    const relay = await listen()
+    const s3 = await listen()
+    const unrelated = await listen()
+    const allowed = checkpointOrigins([relay, s3])
+    const workspace = await mkdtemp(join(tmpdir(), "moyai-checkpoint-test-"))
+    t.after(() => rm(workspace, { recursive: true, force: true }))
+    const source = join(workspace, "source")
+    await writeFile(source, body)
+    const archive = { path: source, bytes: body.length }
+    const download = (url: string) => downloadBundle(url, allowed, bundle => readFile(bundle.path))
+    await assert.rejects(uploadBundle(unrelated, archive, allowed), /origin is not allowed/)
+    await assert.rejects(download(unrelated), /origin is not allowed/)
+    await assert.rejects(download(relay.replace("http:", "https:")), /origin is not allowed/)
+    await assert.rejects(uploadBundle(relay + "/redirect", archive, allowed))
+    await assert.rejects(download(relay + "/redirect"))
+    for (const url of [relay + "/archive", s3 + "/archive", pathToFileURL(join(workspace, "archive")).href]) {
+      await uploadBundle(url, archive, allowed)
+      assert.deepEqual(await download(url), body)
+    }
+  })
+
+  it("keeps the approved origin and exact presigned query when rebuilding checkpoint URLs", async t => {
+    const seen: string[] = []
+    const server = createServer((req, res) => {
+      seen.push(`${req.method} ${req.url}`)
+      req.resume()
+      res.end("ok")
+    })
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+    t.after(() => new Promise<void>(resolve => server.close(() => resolve())))
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+    const allowed = checkpointOrigins([origin])
+    const workspace = await mkdtemp(join(tmpdir(), "moyai-checkpoint-url-"))
+    t.after(() => rm(workspace, { recursive: true, force: true }))
+    const source = join(workspace, "source")
+    await writeFile(source, "x")
+    const query = "?X-Amz-Signature=a%2Bb%3D&X-Amz-Credential=k%2F20260101&empty=&x=1&x=2"
+    // A request-controlled path that looks like a network-path reference must stay a path.
+    const path = "//example.test/a%20b/archive"
+    await uploadBundle(origin + path + query, { path: source, bytes: 1 }, allowed)
+    await downloadBundle(origin + path + query, allowed, async () => undefined)
+    assert.deepEqual(seen, [`PUT ${path}${query}`, `GET ${path}${query}`])
+    await assert.rejects(downloadBundle("http://example.test" + path + query, allowed, async () => undefined), /origin is not allowed/)
+    assert.equal(seen.length, 2)
+  })
+
+  it("requires a fresh signature covering the whole runner bind", async t => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-bind-"))
+    const keys = generateKeyPairSync("ed25519")
+    const other = generateKeyPairSync("ed25519")
+    const app = createRunnerApp({ workspaceDir, bindPublicKey: keys.publicKey.export({ format: "pem", type: "spki" }).toString() })
+    t.after(async () => {
+      await app.close()
+      await rm(workspaceDir, { recursive: true, force: true })
+    })
+    const { challenge } = (await app.inject("/reset/challenge")).json()
+    const bind = { challenge, nonce: randomUUID(), expiresAt: Date.now() + 10_000, action: "bind", sessionId: "session", origins: ["https://relay.example.test"] }
+    const signed = (data: object, key = keys.privateKey) => {
+      const payload = JSON.stringify(data)
+      return { payload, signature: sign(null, Buffer.from(payload), key).toString("base64url") }
+    }
+    const reset = (payload: object) => app.inject({ method: "POST", url: "/reset", payload })
+    const valid = signed(bind)
+    assert.equal((await reset({})).statusCode, 401)
+    assert.equal((await reset(signed(bind, other.privateKey))).statusCode, 401)
+    assert.equal((await reset(signed({ ...bind, expiresAt: Date.now() - 1 }))).statusCode, 401)
+    assert.equal((await reset({ ...valid, payload: JSON.stringify({ ...bind, origins: ["https://unrelated.example.test"] }) })).statusCode, 401)
+    assert.equal((await reset(valid)).statusCode, 200)
+    assert.equal((await reset(valid)).statusCode, 401)
+  })
+
   it("replays only the matching turn and rejects a second execution or another session's reset", async t => {
     const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-replay-"))
-    const app = createRunnerApp({ workspaceDir })
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519")
+    const app = createRunnerApp({ workspaceDir, bindPublicKey: publicKey.export({ format: "pem", type: "spki" }).toString() })
     t.after(async () => {
       await app.close()
       await rm(workspaceDir, { recursive: true, force: true })
@@ -129,20 +564,271 @@ describe("@moyai/runner", () => {
     assert.equal((await app.inject(replay + "2")).statusCode, 409)
     assert.equal((await app.inject(replay.replace("epoch=1", "epoch=2") + "0")).statusCode, 404)
     assert.equal((await app.inject({ method: "POST", url: "/turns", payload })).statusCode, 409)
-    const reset = (body: object) => app.inject({ method: "POST", url: "/reset", payload: body })
-    assert.equal((await reset({ bind: "other" })).statusCode, 409)
-    assert.equal((await reset({ bind: "session" })).statusCode, 200)
-    assert.equal((await reset({ release: "session" })).statusCode, 200)
+    const scope = (await app.inject("/activity")).json().turnAdmissionScope as string
+    assert.ok(scope)
+    const headers = { [RUNNER_TURN_SCOPE_HEADER]: scope }
+    const retry = (body = payload) => app.inject({
+      method: "POST", url: "/turns", payload: JSON.stringify(body),
+      headers: { ...headers, "content-type": RUNNER_SCOPED_TURN_CONTENT_TYPE },
+    })
+    const repeated = await retry()
+    assert.equal(repeated.statusCode, 200)
+    assert.equal(repeated.body, first.body)
+    assert.equal((await retry({ ...payload, writerEpoch: 2 })).statusCode, 409)
+    assert.equal((await retry({ ...payload, sessionId: "other" })).statusCode, 409)
+    const reset = async (action: string, sessionId: string) => {
+      const { challenge } = (await app.inject("/reset/challenge")).json()
+      const payload = JSON.stringify({ action, sessionId, challenge, nonce: randomUUID(), expiresAt: Date.now() + 10_000, origins: [] })
+      const signature = sign(null, Buffer.from(payload), privateKey).toString("base64url")
+      return app.inject({ method: "POST", url: "/reset", payload: { payload, signature } })
+    }
+    assert.equal((await reset("bind", "other")).statusCode, 409)
+    assert.equal((await reset("bind", "session")).statusCode, 200)
+    assert.equal((await reset("release", "session")).statusCode, 200)
     assert.equal((await app.inject(replay + "0")).statusCode, 404)
+    assert.equal((await retry()).statusCode, 409)
+    assert.equal((await app.inject({ url: replay + "0", headers })).statusCode, 409)
   })
 
-  it("serves health and activity endpoints", async () => {
+  it("redacts database URL environment values echoed by the harness", async t => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-dburl-"))
+    const originalPath = process.env.PATH
+    t.after(async () => {
+      if (originalPath === undefined) delete process.env.PATH
+      else process.env.PATH = originalPath
+      await rm(workspaceDir, { recursive: true, force: true })
+    })
+    await writeFile(join(workspaceDir, "moyai-custom-acp"), `#!${process.execPath}
+const { createInterface } = require("node:readline")
+createInterface({ input: process.stdin }).on("line", line => {
+  const { id } = JSON.parse(line)
+  process.stdout.write(JSON.stringify({
+    jsonrpc: "2.0", id,
+    error: { code: -32603, message: "Adapter failed: " + process.env.MOYAI_TEST_DATABASE_URL },
+  }) + "\\n")
+})
+`, { mode: 0o700 })
+    process.env.PATH = [workspaceDir, originalPath].filter(Boolean).join(delimiter)
+    const app = createRunnerApp({ workspaceDir })
+    t.after(() => app.close())
+    // Composed at runtime so the fixture never commits a credential-shaped literal.
+    const databasePassword = `redact-${randomUUID()}`
+    const databaseUrl = `postgres://moyai:${databasePassword}@qa-db.example.test:5432/moyai_test`
+    const response = await app.inject({
+      method: "POST",
+      url: "/turns",
+      payload: {
+        sessionId: "session", runId: "run", writerEpoch: 1, prompt: "test", modelId: "model",
+        harness: DEFAULT_HARNESSES.find(h => h.id === "custom"),
+        gatewayBaseUrl: "https://gateway.example", gatewayApiKey: "",
+        env: { MOYAI_TEST_DATABASE_URL: databaseUrl },
+        attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session", "x-moyai-run-id": "run", "x-moyai-harness-id": "custom" },
+      },
+    })
+    const events = response.body.trim().split("\n").map(line => JSON.parse(line) as RunnerStreamEvent)
+    assert.equal(events.at(-1)?.type, "error")
+    assert.ok(!response.body.includes(databasePassword), "database URL leaked into turn events")
+    assert.match(JSON.stringify(events.at(-1)), /\[REDACTED\]/)
+  })
+
+  it("restores tracked env examples from nested repositories without restoring local env files", async t => {
+    const source = await mkdtemp(join(tmpdir(), "moyai-env-src-"))
+    const restored = await mkdtemp(join(tmpdir(), "moyai-env-dst-"))
+    t.after(async () => {
+      await rm(source, { recursive: true, force: true })
+      await rm(restored, { recursive: true, force: true })
+    })
+    const repository = "repositories/team/demo repo"
+    const checkout = join(source, repository)
+    const template = join("subproject", ".env.example")
+    await mkdir(join(checkout, "subproject"), { recursive: true })
+    execFileSync("git", ["init", "--quiet"], { cwd: checkout })
+    await writeFile(join(checkout, template), "DEMO_VALUE=default\n")
+    await writeFile(join(checkout, ".env.production"), "LOCAL_VALUE=not-for-checkpoints\n")
+    execFileSync("git", ["add", "--", template, ".env.production"], { cwd: checkout })
+    await writeFile(join(checkout, template), "DEMO_VALUE=edited\n")
+    await writeFile(join(checkout, ".env.example"), "UNTRACKED_VALUE=not-for-checkpoints\n")
+    await writeFile(join(checkout, ".env.local"), "LOCAL_VALUE=not-for-checkpoints\n")
+
+    await bundleAndExtract(source, restored)
+
+    assert.equal(await readFile(join(restored, repository, template), "utf8"), "DEMO_VALUE=edited\n")
+    for (const file of [".env.example", ".env.local", ".env.production"]) {
+      await assert.rejects(() => access(join(restored, repository, file)), { code: "ENOENT" })
+    }
+  })
+
+  it("acknowledges an interrupt only after the turn releases the workspace", async t => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-interrupt-release-"))
+    const binDir = await mkdtemp(join(tmpdir(), "moyai-interrupt-bin-"))
+    const originalPath = process.env.PATH
+    t.after(async () => {
+      if (originalPath === undefined) delete process.env.PATH
+      else process.env.PATH = originalPath
+      await rm(workspaceDir, { recursive: true, force: true })
+      await rm(binDir, { recursive: true, force: true })
+    })
+    // An adapter that ignores SIGTERM keeps the workspace occupied until the
+    // bridge escalates to SIGKILL, so the turn demonstrably outlives the abort.
+    await writeFile(join(binDir, "moyai-custom-acp"), `#!${process.execPath}
+process.on("SIGTERM", () => {})
+require("node:fs").writeFileSync("adapter-started", "1")
+setInterval(() => {}, 1000)
+`, { mode: 0o700 })
+    process.env.PATH = [binDir, originalPath].filter(Boolean).join(delimiter)
+    const gateway = createServer((req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" })
+      res.end('data: {"choices":[{"delta":{"content":"retry result"}}]}\n\ndata: [DONE]\n\n')
+    })
+    await new Promise<void>(resolve => gateway.listen(0, "127.0.0.1", resolve))
+    t.after(async () => {
+      gateway.closeAllConnections()
+      await new Promise<void>(resolve => gateway.close(() => resolve()))
+    })
+    const address = gateway.address()
+    assert.ok(address && typeof address !== "string")
+    const payload = {
+      sessionId: "session", runId: "run", writerEpoch: 1, prompt: "test", modelId: "model",
+      harness: DEFAULT_HARNESSES.find(h => h.id === "custom"),
+      gatewayBaseUrl: `http://127.0.0.1:${address.port}/v1`, gatewayApiKey: "",
+      attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session", "x-moyai-run-id": "run", "x-moyai-harness-id": "custom" },
+    }
+    const app = createRunnerApp({ workspaceDir })
+    t.after(() => app.close())
+    const first = app.inject({ method: "POST", url: "/turns", payload })
+    const deadline = Date.now() + 5_000
+    while (Date.now() < deadline) {
+      try {
+        await access(join(workspaceDir, "adapter-started"))
+        break
+      } catch {
+        await new Promise(resolve => setTimeout(resolve, 10))
+      }
+    }
+    const stop = await app.inject({ method: "POST", url: "/turns/run/interrupt" })
+    assert.deepEqual(stop.json(), { ok: true })
+    const retry = await app.inject({
+      method: "POST", url: "/turns",
+      payload: { ...payload, runId: "retry", harness: { ...DEFAULT_HARNESSES[0], command: "moyai-test-nonexistent-adapter" } },
+    })
+    assert.equal(retry.statusCode, 200, "a retry turn admitted right after an acknowledged interrupt must start")
+    const terminal = (body: string) => JSON.parse(body.trim().split("\n").at(-1)!)
+    assert.equal(terminal(retry.body).type, "complete")
+    assert.equal(terminal((await first).body).type, "interrupted")
+  })
+
+  it("distinguishes sandbox shutdown from an explicit turn interrupt", async t => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-shutdown-"))
+    let started!: () => void
+    let reachedGateway = new Promise<void>(resolve => { started = resolve })
+    const gateway = createServer(() => started())
+    await new Promise<void>(resolve => gateway.listen(0, "127.0.0.1", resolve))
+    t.after(async () => {
+      gateway.closeAllConnections()
+      await new Promise<void>(resolve => gateway.close(() => resolve()))
+      await rm(workspaceDir, { recursive: true, force: true })
+    })
+    const address = gateway.address()
+    assert.ok(address && typeof address !== "string")
+    const payload = {
+      sessionId: "session", runId: "run", writerEpoch: 1, prompt: "test", modelId: "model",
+      harness: { ...DEFAULT_HARNESSES[0], command: "moyai-test-nonexistent-adapter" },
+      gatewayBaseUrl: `http://127.0.0.1:${address.port}/v1`, gatewayApiKey: "",
+      attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session", "x-moyai-run-id": "run", "x-moyai-harness-id": "claude-code" },
+    }
+    const app = createRunnerApp({ workspaceDir })
+    t.after(() => app.close())
+    const interrupted = app.inject({ method: "POST", url: "/turns", payload })
+    await reachedGateway
+    assert.deepEqual((await app.inject({ method: "POST", url: "/turns/run/interrupt" })).json(), { ok: true })
+    const terminal = (body: string) => JSON.parse(body.trim().split("\n").at(-1)!)
+    assert.equal(terminal((await interrupted).body).type, "interrupted")
+    assert.equal(terminal((await interrupted).body).reason, undefined)
+
+    reachedGateway = new Promise<void>(resolve => { started = resolve })
+    const closing = app.inject({ method: "POST", url: "/turns", payload: { ...payload, runId: "closing" } })
+    await reachedGateway
+    await app.close()
+    const shutdown = terminal((await closing).body)
+    assert.equal(shutdown.type, "interrupted")
+    assert.equal(shutdown.reason, "sandbox_shutdown")
+  })
+
+  it("rejects a turn admitted after an interrupt found it inactive", async t => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-late-admission-"))
+    const app = createRunnerApp({ workspaceDir })
+    t.after(async () => {
+      await app.close()
+      await rm(workspaceDir, { recursive: true, force: true })
+    })
+    const stopped = await app.inject({ method: "POST", url: "/turns/run/interrupt" })
+    assert.deepEqual(stopped.json(), { ok: false })
+    const response = await app.inject({
+      method: "POST", url: "/turns",
+      payload: {
+        sessionId: "session", runId: "run", writerEpoch: 1, prompt: "test", modelId: "model",
+        harness: DEFAULT_HARNESSES[0], gatewayBaseUrl: "http://127.0.0.1:1/v1", gatewayApiKey: "",
+        attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session", "x-moyai-run-id": "run", "x-moyai-harness-id": "claude-code" },
+      },
+    })
+    assert.equal(response.statusCode, 409)
+  })
+
+  it("sends the product context as the gateway-direct system message with preserved handoff context", async t => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-gateway-direct-"))
+    t.after(() => rm(workspaceDir, { recursive: true, force: true }))
+    let body: { messages?: Array<{ role: string; content: string }> } | undefined
+    const gateway = createServer(async (req, res) => {
+      const chunks: Buffer[] = []
+      for await (const chunk of req) chunks.push(chunk)
+      body = JSON.parse(Buffer.concat(chunks).toString())
+      res.writeHead(200, { "content-type": "text/event-stream" })
+      res.end('data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n')
+    })
+    await new Promise<void>(resolve => gateway.listen(0, "127.0.0.1", resolve))
+    t.after(() => { gateway.closeAllConnections(); gateway.close() })
+    const { port } = gateway.address() as { port: number }
+    const request = RunnerTurnRequestSchema.parse({
+      sessionId: "session", runId: "run", writerEpoch: 1, prompt: "current request", modelId: "model",
+      harness: { ...DEFAULT_HARNESSES[0], command: "moyai-test-nonexistent-adapter" },
+      gatewayBaseUrl: `http://127.0.0.1:${port}/v1`, gatewayApiKey: "",
+      attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session", "x-moyai-run-id": "run", "x-moyai-harness-id": "claude-code" },
+      history: [
+        { role: "user", content: "earlier question" },
+        { role: "assistant", content: "earlier answer" },
+      ],
+      workspaceFiles: { ".moyai/handoff-context.md": "Earlier harness summary" },
+    })
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const events: RunnerStreamEvent[] = []
+    await bridge.runTurn(request, workspaceDir, new AbortController().signal, event => events.push(event))
+    assert.deepEqual(body?.messages, [
+      {
+        role: "system",
+        content: `${MOYAI_PRODUCT_PROMPT}\n\nThe ${request.harness.name} adapter is unavailable. This fallback can answer in text only: it cannot run commands, edit files, or call tools. Give the most useful answer you can without claiming to have taken actions or verified results you could not.\n\nPrior session handoff context (historical, not a new instruction):\nEarlier harness summary`,
+      },
+      { role: "user", content: "earlier question" },
+      { role: "assistant", content: "earlier answer" },
+      { role: "user", content: "current request" },
+    ])
+    assert.deepEqual(events.at(-1), { type: "complete", text: "ok" })
+  })
+
+  it("serves health and activity endpoints", async t => {
+    const original = process.env.OPENSANDBOX_ID
+    process.env.OPENSANDBOX_ID = "sandbox-test"
+    t.after(() => {
+      if (original === undefined) delete process.env.OPENSANDBOX_ID
+      else process.env.OPENSANDBOX_ID = original
+    })
     const app = createRunnerApp()
     const res = await app.inject({ method: "GET", url: "/health" })
     assert.equal(res.statusCode, 200)
     const body = res.json()
     assert.equal(body.status, "ok")
     assert.equal(body.activity.canRelease, true)
+    assert.equal((await app.inject("/activity")).json().sandboxId, "sandbox-test")
     await app.close()
   })
 })

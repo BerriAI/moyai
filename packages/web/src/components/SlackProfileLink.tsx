@@ -1,6 +1,8 @@
 import React from "react"
+import { Slack } from "lucide-react"
+import type { SlackProfileLinkPreview } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
-import { MoyaiBrand } from "../brand"
+import { Initials, MoyaiBrand } from "../brand"
 import { api } from "../v2-api"
 import { ErrorNotice, errorMessage } from "./ManagementUI"
 
@@ -22,10 +24,33 @@ function clearSlackProfileLink() {
   try { sessionStorage.removeItem(storageKey) } catch {}
 }
 
-export function SlackProfileLink({ token, onDone }: { token: string; onDone: () => void }) {
-  const [profile, setProfile] = React.useState<{ slackUserId: string; workspace: string }>()
+function SlackIdentity({ profile }: { profile: SlackProfileLinkPreview }) {
+  const [failedAvatar, setFailedAvatar] = React.useState<string>()
+  const { avatarUrl, displayName, handle, slackUserId, workspace } = profile
+  const name = displayName || handle
+  return <div className="slack-identity">
+    <div className="slack-portrait" aria-hidden="true">
+      {avatarUrl && failedAvatar !== avatarUrl
+        ? <img src={avatarUrl} alt="" referrerPolicy="no-referrer" onError={() => setFailedAvatar(avatarUrl)} />
+        : name ? <Initials name={name} /> : <Slack size={24} />}
+    </div>
+    <div>
+      <div className="slack-name">
+        <strong>{displayName || (handle ? `@${handle}` : workspace)}</strong>
+        {handle && displayName && handle !== displayName && <span>@{handle}</span>}
+      </div>
+      <small>{name ? `${workspace} · ` : "Slack member ID "}<code>{slackUserId}</code></small>
+    </div>
+  </div>
+}
+
+export function SlackProfileLink({ token, account, allowToolChoice, onDone }: {
+  token: string; account?: string; allowToolChoice?: boolean; onDone: () => void
+}) {
+  const [profile, setProfile] = React.useState<SlackProfileLinkPreview>()
   const [busy, setBusy] = React.useState(false)
   const [linked, setLinked] = React.useState(false)
+  const [tools, setTools] = React.useState(true)
   const [error, setError] = React.useState("")
 
   React.useEffect(() => {
@@ -39,10 +64,11 @@ export function SlackProfileLink({ token, onDone }: { token: string; onDone: () 
   }, [token])
 
   async function link() {
+    if (busy) return
     setBusy(true)
     setError("")
     try {
-      await api.confirmSlackProfileLink(token)
+      await api.confirmSlackProfileLink(token, !!allowToolChoice && tools)
       clearSlackProfileLink()
       setLinked(true)
     } catch (error) {
@@ -58,17 +84,28 @@ export function SlackProfileLink({ token, onDone }: { token: string; onDone: () 
   }
 
   return <main className="center">
-    <section className="login">
+    <section className="login slack-confirm">
       <MoyaiBrand />
       <h1>{linked ? "Slack profile linked" : "Link Slack profile"}</h1>
       {linked
-        ? <p role="status">Mention the bot again in Slack to start your session.</p>
+        ? <p role="status">Mention the bot again in Slack to start a session.</p>
         : profile
-          ? <p>Link Slack user <strong>@{profile.slackUserId}</strong> in workspace <strong>{profile.workspace}</strong> to your Moyai account?</p>
+          ? <>
+            <SlackIdentity profile={profile} />
+            <p>Link this profile to {account ? <strong>{account}</strong> : "your Moyai account"}?</p>
+            {allowToolChoice && <label className="management-check">
+              <input type="checkbox" checked={tools} disabled={busy} onChange={e => setTools(e.target.checked)} />
+              Use my tools and skills for my DMs and channel requests
+            </label>}
+          </>
           : !error && <p role="status">Checking your Slack link…</p>}
       {error && <ErrorNotice>{error}</ErrorNotice>}
-      {!linked && profile && <Button onClick={() => void link()} disabled={busy}>{busy ? "Linking…" : "Link"}</Button>}
-      <Button variant="outline" onClick={dismiss} disabled={busy}>{linked ? "Return to Moyai" : "Cancel"}</Button>
+      <div className="slack-confirm-actions">
+        <Button variant={linked ? "default" : "ghost"} onClick={dismiss} disabled={busy}>
+          {linked ? "Return to Moyai" : "Cancel"}
+        </Button>
+        {!linked && profile && <Button onClick={() => void link()} disabled={busy}>{busy ? "Linking…" : "Link profile"}</Button>}
+      </div>
     </section>
   </main>
 }

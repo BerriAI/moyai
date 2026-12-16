@@ -9,7 +9,7 @@ import {
   SESSION_SECONDS, SignInRequired,
   type DelegatedGatewayLogin, type LoginRef,
 } from "../gateway/login.js"
-import { signInEndpoint, stripTrailingSlashes } from "../gateway/url.js"
+import { gatewayRoot, signInEndpoint, stripTrailingSlashes } from "../gateway/url.js"
 
 const FLOW_SECONDS = 600
 const CLOCK_SKEW_SECONDS = 60
@@ -26,6 +26,7 @@ const OidcDiscoverySchema = z.object({
   token_endpoint: z.string(),
   jwks_uri: z.string(),
   revocation_endpoint: z.string().optional(),
+  scopes_supported: z.array(z.string()).optional(),
   code_challenge_methods_supported: z.array(z.string()).optional(),
   token_endpoint_auth_methods_supported: z.array(z.string()).optional(),
   revocation_endpoint_auth_methods_supported: z.array(z.string()).optional(),
@@ -49,6 +50,7 @@ interface OidcDiscovery {
   tokenEndpoint: string
   jwksUri: string
   revocationEndpoint?: string
+  scopesSupported?: string[]
   tokenEndpointAuthMethods?: string[]
   revocationEndpointAuthMethods?: string[]
 }
@@ -57,6 +59,7 @@ interface OidcFlow {
   state: string
   nonce: string
   verifier: string
+  scopes?: string
   expires: number
 }
 
@@ -73,6 +76,7 @@ interface OidcGrant {
   accessIss?: string | null
   accessHasTeamClaim?: boolean
   revision: string
+  senderRevision?: string
   expires: number
   tokens: OidcTokenState | null
 }
@@ -165,6 +169,7 @@ export interface OidcOptions {
   teamClaim?: string | null
   audience?: string | null
   litellmApiUrl?: string
+  gatewayRevision?: string
   /** Changes whenever the connection is replaced, so sessions from an earlier connection stop opening. */
   connectionId?: string
 }
@@ -205,7 +210,7 @@ export class OidcLogin implements DelegatedGatewayLogin {
     this.audience = options.audience?.trim() || undefined
 
     if (options.litellmApiUrl?.trim()) {
-      this.gatewayRoot = signInEndpoint(options.litellmApiUrl.trim(), "LITELLM_API_URL").replace(/\/v1$/, "")
+      this.gatewayRoot = gatewayRoot(options.litellmApiUrl, "LITELLM_API_URL", { allowHttp: true })
       this.hasGatewayExchange = true
     } else {
       this.hasGatewayExchange = false
@@ -215,7 +220,10 @@ export class OidcLogin implements DelegatedGatewayLogin {
       "sha256",
       options.sessionSecret,
       "moyai-oidc-v2",
-      JSON.stringify([this.issuer, this.clientId, this.callback, this.gatewayRoot ?? "", options.connectionId ?? ""]),
+      JSON.stringify([
+        this.issuer, this.clientId, this.callback, this.gatewayRoot ?? "", options.connectionId ?? "",
+        ...(options.gatewayRevision ? [options.gatewayRevision] : []),
+      ]),
       32,
     ))
   }
@@ -267,6 +275,7 @@ export class OidcLogin implements DelegatedGatewayLogin {
       revocationEndpoint: parsed.revocation_endpoint
         ? signInEndpoint(parsed.revocation_endpoint, "OIDC revocation_endpoint")
         : undefined,
+      scopesSupported: parsed.scopes_supported,
       tokenEndpointAuthMethods: parsed.token_endpoint_auth_methods_supported,
       revocationEndpointAuthMethods: parsed.revocation_endpoint_auth_methods_supported,
     }
@@ -484,6 +493,9 @@ export class OidcLogin implements DelegatedGatewayLogin {
 
   async begin() {
     const metadata = await this.discovery()
+    const scopes = metadata.scopesSupported?.includes(this.teamClaim) && !this.scopes.split(" ").includes(this.teamClaim)
+      ? `${this.scopes} ${this.teamClaim}`
+      : this.scopes
     const state = random()
     const nonce = random()
     const verifier = random()
@@ -491,13 +503,14 @@ export class OidcLogin implements DelegatedGatewayLogin {
       state,
       nonce,
       verifier,
+      scopes,
       expires: Date.now() + FLOW_SECONDS * 1000,
     } satisfies OidcFlow)
     const params = new URLSearchParams({
       response_type: "code",
       client_id: this.clientId,
       redirect_uri: this.callback,
-      scope: this.scopes,
+      scope: scopes,
       state,
       nonce,
       code_challenge: digest(verifier),
@@ -535,6 +548,9 @@ export class OidcLogin implements DelegatedGatewayLogin {
       if (accessHasTeamClaim) accessTeamId = extractTeamClaim(accessClaims, this.teamClaim)
     }
     const teamId = accessHasTeamClaim ? accessTeamId : verified.teamId
+    if (teamId === null) {
+      console.warn(`OIDC sign-in has no usable team claim ${JSON.stringify(this.teamClaim)} in the verified token (requested scopes: ${JSON.stringify(flow.scopes ?? this.scopes)}). Configure the identity provider to emit the team claim.`)
+    }
     const user: AuthUser = {
       id: `oidc-${digest(JSON.stringify([this.issuer, verified.sub, teamId]))}`,
       email: verified.email ?? "",
@@ -559,6 +575,9 @@ export class OidcLogin implements DelegatedGatewayLogin {
     let previous: OidcGrant | null = null
     await this.store.updateGatewayGrant(user.id, async (current) => {
       previous = this.open<OidcGrant>(`oidc-grant:${user.id}`, current)
+      if (previous?.user.subject && previous.user.subject === user.subject && previous.expires > Date.now()) {
+        grant.senderRevision = previous.senderRevision ?? previous.revision
+      }
       return this.seal(`oidc-grant:${user.id}`, grant)
     })
     const prev = previous as OidcGrant | null
@@ -568,10 +587,11 @@ export class OidcLogin implements DelegatedGatewayLogin {
     return this.seal("session", { userId: user.id, revision } satisfies LoginRef)
   }
 
-  private async grant(userId: string, revision?: string): Promise<OidcGrant> {
+  private async grant(userId: string, revision?: string, scope?: "sender"): Promise<OidcGrant> {
     const purpose = `oidc-grant:${userId}`
     const current = this.open<OidcGrant>(purpose, await this.store.getGatewayGrant(userId))
-    if (!current?.user.subject || current.expires <= Date.now() || (revision && current.revision !== revision)) {
+    if (!current?.user.subject || current.expires <= Date.now() ||
+      (revision && (scope === "sender" ? current.senderRevision ?? current.revision : current.revision) !== revision)) {
       throw new SignInRequired("Sign in with your organization identity provider again.")
     }
     if (!current.tokens || current.tokens.renewAt > Date.now()) return current
@@ -640,17 +660,18 @@ export class OidcLogin implements DelegatedGatewayLogin {
     return (await this.grant(ref.userId, ref.revision)).user
   }
 
-  async hasActiveGrant(userId: string, expectedRevision?: string): Promise<boolean> {
+  async hasActiveGrant(userId: string, expectedRevision?: string, scope?: "sender"): Promise<boolean> {
     const current = this.open<OidcGrant>(`oidc-grant:${userId}`, await this.store.getGatewayGrant(userId))
-    return Boolean(current?.user.subject && current.expires > Date.now() && (!expectedRevision || current.revision === expectedRevision))
+    return Boolean(current?.user.subject && current.expires > Date.now() &&
+      (!expectedRevision || (scope === "sender" ? current.senderRevision ?? current.revision : current.revision) === expectedRevision))
   }
 
-  async account(userId: string, expectedRevision?: string) {
-    const { user, revision } = await this.grant(userId, expectedRevision)
-    return { user, revision }
+  async account(userId: string, expectedRevision?: string, scope?: "sender") {
+    const { user, revision, senderRevision } = await this.grant(userId, expectedRevision, scope)
+    return { user, revision, ...(scope === "sender" && { senderRevision: senderRevision ?? revision }) }
   }
 
-  async request(userId: string, path: string, init: RequestInit = {}, revision?: string) {
+  async request(userId: string, path: string, init: RequestInit = {}, revision?: string, onUpstreamRequest?: () => AbortSignal | void) {
     if (!this.gatewayRoot) {
       throw new Error("LiteLLM gateway forwarding is not configured")
     }
@@ -658,7 +679,8 @@ export class OidcLogin implements DelegatedGatewayLogin {
     if (!grant.tokens) throw new SignInRequired("Sign in with your organization identity provider again.")
     const headers = new Headers(init.headers)
     headers.set("authorization", `Bearer ${grant.tokens.bearerToken}`)
-    return fetch(this.gatewayRoot + path, { ...init, headers, redirect: "error" })
+    const signal = onUpstreamRequest?.() ?? init.signal
+    return fetch(this.gatewayRoot + path, { ...init, headers, signal, redirect: "error" })
   }
 
   private async revoke(grant: OidcGrant) {

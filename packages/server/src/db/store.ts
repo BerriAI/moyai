@@ -1,7 +1,10 @@
 import { randomUUID } from "node:crypto"
 import pg from "pg"
+import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./attachments.js"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
-import { and, asc, desc, eq, gt, isNotNull, sql } from "drizzle-orm"
+import { and, asc, desc, eq, getTableColumns, gt, isNotNull, isNull, lte, sql } from "drizzle-orm"
+import { PostgresWarmSlots } from "../runtime/warm-slots.js"
+import { taskFollowupPrefix } from "../runtime/tasks.js"
 import type {
   Approval,
   Automation,
@@ -16,7 +19,7 @@ import type {
 import {
   approvalsTable,
   automationsTable,
-  BOOTSTRAP_SQL,
+  BOOTSTRAP_STATEMENTS,
   botsTable,
   connectionsTable,
   runsTable,
@@ -27,8 +30,16 @@ import {
   webhookDeliveriesTable,
 } from "./schema.js"
 
+// A pre-execution claim from an older server has no execution trace yet.
+const unstartedTaskFollowup = sql`starts_with(r.operation_key, ${taskFollowupPrefix}) AND
+  (r.status = 'queued' OR (r.status = 'running' AND r.trace_id IS NULL))`
+
 // Refresh tokens rotate. Serialize refresh, replacement and logout for the same account.
-type GrantUpdate = (encrypted: string | null, sessions: Pick<Store, "getSession" | "createSession">) => Promise<string | null>
+type GrantUpdate = (encrypted: string | null, sessions: Pick<Store, "getSession" | "createSession" | "appendEvent" | "recordWebhookDelivery" | "updateGatewayGrant">) => Promise<string | null>
+
+const transcriptFields = ["harnessName", "title", "status", "taskId", "name", "callId", "sourceRunId", "text", "message"]
+type TranscriptEntry = Pick<SessionEvent, "kind" | "payload">
+type TranscriptContext = { events: TranscriptEntry[]; truncated: boolean }
 
 export interface DirectoryUser {
   id: string
@@ -51,6 +62,13 @@ export type UserPatch = Partial<Pick<DirectoryUser, "email" | "name" | "role" | 
 export interface StoredSetting {
   value: Record<string, unknown>
   updatedAt: string
+}
+
+export class CheckpointArchiveGone extends Error {
+  statusCode = 409
+  constructor(key: string) {
+    super(`Checkpoint archive ${key} is no longer available. Retry with a current checkpoint.`)
+  }
 }
 
 export class DirectoryConflict extends Error {
@@ -82,8 +100,12 @@ function canChangeApproval(
 }
 
 export interface Store {
+  readonly attachments: AttachmentStore
+  withSession<T>(id: string, fn: (store: Store, session: Session) => Promise<T>): Promise<T>
+  hasUnfinishedRun(sessionId: string): Promise<boolean>
   getGatewayGrant(userId: string): Promise<string | null>
   updateGatewayGrant(userId: string, update: GrantUpdate): Promise<void>
+  listGatewayGrants(prefix: string, suffix?: string): Promise<{ key: string; encrypted: string }[]>
   init(): Promise<void>
   close(): Promise<void>
 
@@ -91,9 +113,13 @@ export interface Store {
   createSession(session: Session): Promise<Session>
   getSession(id: string, lock?: "update"): Promise<Session | null>
   listSessions(userId?: string): Promise<Session[]>
-  updateSession(id: string, patch: Partial<Session>): Promise<Session | null>
+  updateSession(id: string, patch: Partial<Session>, requireCheckpointArchive?: boolean): Promise<Session | null>
   deleteSession(id: string): Promise<boolean>
   incrementWriterEpoch(id: string): Promise<number>
+
+  // Keep image bytes out of event replay, model history and session listings.
+  saveImage(sessionId: string, name: string, bytes: Buffer): Promise<void>
+  getImage(sessionId: string, name: string): Promise<Buffer | undefined>
 
   // Serialize admission across replicas until the session, first turn and command commit.
   withTaskLock<T>(botId: string | null, automationId: string | null, fn: (store: Store) => Promise<T>): Promise<T>
@@ -105,7 +131,9 @@ export interface Store {
   createRun(run: Run): Promise<Run>
   getRun(id: string): Promise<Run | null>
   findRunByOperationKey(sessionId: string, operationKey: string): Promise<Run | null>
-  listRuns(sessionId: string): Promise<Run[]>
+  openTurn(sessionId: string): Promise<{ run: Run; source: unknown } | undefined>
+  listRuns(sessionId: string, options?: { unfinishedOnly?: boolean; authored?: boolean }): Promise<Run[]>
+  hasCompletedRun(sessionId: string): Promise<boolean>
   updateRun(id: string, patch: Partial<Run>): Promise<Run | null>
 
   // Persisted monotonic session events (for disconnect/reconnect cursors)
@@ -115,13 +143,26 @@ export interface Store {
     kind: SessionEventKind,
     payload: Record<string, unknown>,
   ): Promise<SessionEvent>
-  listEvents(sessionId: string, afterSeq?: number): Promise<SessionEvent[]>
+  listEvents(sessionId: string, afterSeq?: number, limit?: number, throughSeq?: number): Promise<SessionEvent[]>
+  /** Optional cross-process push notification when a session appends an event. */
+  subscribeEvents?(sessionId: string, onNotify: () => void, onDisconnect?: () => void): () => void
+  /** Optional cross-process push notification when a user's session list changes. */
+  subscribeSessions?(userId: string, onNotify: () => void, onDisconnect?: () => void): () => void
+  /** Whether the cross-process event push channel is currently connected. */
+  isEventPushConnected?(): boolean
+  copyTranscript(source: Session, targetId: string, kinds: readonly SessionEventKind[], harnessName: string): Promise<void>
+  latestSwitch(sessionId: string): Promise<SessionEvent["payload"] | undefined>
+  turnStart(sessionId: string, runId: string): Promise<{ seq: number; mentions: unknown; source?: unknown; taskOrigin?: unknown } | undefined>
+  pendingTaskFollowup(sessionId: string): Promise<SessionEvent["payload"] | undefined>
+  latestUserMessage(sessionId: string, runId: string): Promise<{ text: string; source?: unknown } | undefined>
+  recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff"): Promise<TranscriptContext>
 
   // Approvals
   createApproval(approval: Approval): Promise<Approval>
   getApproval(id: string): Promise<Approval | null>
   listApprovals(sessionId?: string): Promise<Approval[]>
   changeApproval(expected: Approval, session: Session, decision: ApprovalDecision): Promise<Approval | null>
+  expirePendingApprovals(runId: string): Promise<void>
 
   // Bots
   upsertBot(bot: Bot): Promise<Bot>
@@ -140,6 +181,7 @@ export interface Store {
   listConnections(ownerId?: string): Promise<Connection[]>
   deleteConnection(id: string): Promise<boolean>
   recordWebhookDelivery(deliveryId: string, provider: string): Promise<boolean>
+  hasWebhookDelivery(deliveryId: string): Promise<boolean>
 
   // User directory. Changes that would leave no active admin throw DirectoryConflict.
   // createFirstAdmin promotes an existing row with the same id, and returns null once an admin exists.
@@ -172,13 +214,71 @@ export type SessionCommand = {
   kind: "turn" | "approval" | "interrupt"
 }
 
+export type DeliveredTurn = SessionCommand & { workflowRunId: string | null }
+
+const SESSION_EVENTS_CHANNEL = "moyai_session_events"
+const SESSION_COMMANDS_CHANNEL = "moyai_session_commands"
+const USER_SESSIONS_CHANNEL = "moyai_user_sessions"
+const LISTENER_MIN_BACKOFF_MS = 500
+const LISTENER_MAX_BACKOFF_MS = 10_000
+const LISTENER_PROBE_TIMEOUT_MS = 2_000
+
+type TurnRecoveryCandidate = { id: string; sessionId: string; seq: string }
+
+const recoverableTurn = sql`
+  c.kind = 'turn' AND c.delivered AND NOT c.submitted AND r.finished_at IS NULL
+  AND COALESCE(c.delivered_at, r.started_at) <= now() - interval '10 seconds'
+  AND NOT EXISTS (
+    SELECT 1 FROM session_commands earlier JOIN runs prior ON prior.id = earlier.run_id
+    WHERE earlier.session_id = c.session_id AND earlier.kind = 'turn' AND earlier.seq < c.seq
+      AND prior.finished_at IS NULL
+  )`
+
+function commandDispatchLock(sessionId: string) {
+  return sql`SELECT pg_try_advisory_xact_lock(hashtextextended(${`moyai:session-command:${sessionId}`}, 0)) AS locked`
+}
+
+// One statement per implicit transaction: a single multi-statement batch holds every
+// acquired lock until the batch ends, and its ALTER TABLE statements deadlock against
+// transactions that already hold a lock on a later table and then read an earlier one
+// (withTaskLock -> findTask on bots/sessions, checkpoint sweeps on archives/sessions).
+// The advisory lock serializes replicas bootstrapping the same database.
+async function bootstrapSchema(pool: pg.Pool): Promise<void> {
+  const client = await pool.connect()
+  try {
+    await client.query("SELECT pg_advisory_lock(hashtextextended('moyai:schema-bootstrap', 0))")
+    for (const statement of BOOTSTRAP_STATEMENTS) await client.query(statement)
+  } finally {
+    // Discard the connection; closing it also releases the session advisory lock.
+    client.release(true)
+  }
+}
+
 export class PostgresStore implements Store {
+  readonly attachments: PostgresAttachments
   private pool: pg.Pool
   private db: NodePgDatabase<Record<string, unknown>>
+  private readonly transactional: boolean
+  private readonly eventListeners = new Map<string, Set<() => void>>()
+  private readonly sessionListListeners = new Map<string, Set<() => void>>()
+  private readonly eventDisconnectListeners = new Set<() => void>()
+  private readonly commandListeners = new Set<() => void>()
+  private listenerClient: pg.PoolClient | null = null
+  private listenerReady = false
+  private listenerStarting: Promise<void> | null = null
+  private listenerReconnectTimer: NodeJS.Timeout | null = null
+  private listenerBackoffMs = LISTENER_MIN_BACKOFF_MS
+  private closed = false
 
   constructor(connection: string | pg.Pool, db?: NodePgDatabase<Record<string, unknown>>) {
     this.pool = typeof connection === "string" ? new pg.Pool({ connectionString: connection, max: 10 }) : connection
     this.db = db ?? drizzle(this.pool)
+    this.transactional = db !== undefined
+    this.attachments = new PostgresAttachments(this.pool)
+  }
+
+  warmSlots(pool: string) {
+    return new PostgresWarmSlots(this.pool, pool)
   }
 
   // Use the same lock order as changeApproval. Network operations stay outside
@@ -227,21 +327,29 @@ export class PostgresStore implements Store {
   ) {
     await this.db.execute(sql`INSERT INTO session_commands (id, session_id, run_id, kind, user_id, team_id, interactive, traceparent, tracestate, login_revision)
       VALUES (${command.id}, ${command.sessionId}, ${command.runId}, ${command.kind}, ${userId}, ${teamId}, ${interactive}, ${traceparent}, ${tracestate}, ${loginRevision ?? null})
-      ON CONFLICT (id) DO NOTHING`)
+      ON CONFLICT (id) DO NOTHING RETURNING pg_notify(${SESSION_COMMANDS_CHANNEL}, '')`)
   }
 
-  async pendingCommands(): Promise<SessionCommand[]> {
+  async pendingCommands(limit = 50): Promise<SessionCommand[]> {
     // Never let a second relay deliver a later command before the first is acknowledged.
     const result = await this.db.execute(sql`SELECT id, "sessionId", "runId", kind FROM (
       SELECT DISTINCT ON (session_id) id, session_id AS "sessionId", run_id AS "runId", kind, seq
       FROM session_commands WHERE NOT delivered ORDER BY session_id, seq
-    ) pending ORDER BY seq LIMIT 50`)
+    ) pending ORDER BY seq LIMIT ${limit}`)
     return result.rows as SessionCommand[]
   }
 
   async hasCommand(command: SessionCommand) {
     const result = await this.db.execute(sql`SELECT 1 FROM session_commands
       WHERE id = ${command.id} AND run_id = ${command.runId} AND session_id = ${command.sessionId} AND kind = ${command.kind}`)
+    return result.rows.length === 1
+  }
+
+  async hasSubmittedWorkflowTurn(command: DeliveredTurn) {
+    const result = await this.db.execute(sql`SELECT 1 FROM session_commands
+      WHERE id = ${command.id} AND run_id = ${command.runId} AND session_id = ${command.sessionId}
+        AND kind = 'turn' AND delivered AND submitted
+        AND workflow_run_id IS NOT DISTINCT FROM ${command.workflowRunId}`)
     return result.rows.length === 1
   }
 
@@ -257,77 +365,234 @@ export class PostgresStore implements Store {
     return Number(result.rows[0].count)
   }
 
-  async markDelivered(id: string) {
-    await this.db.execute(sql`UPDATE session_commands SET delivered = true WHERE id = ${id}`)
+  async spendRequestBudget(subject: string, bucket: string, max: number, now?: Date): Promise<number | null> {
+    const at = now?.toISOString() ?? null
+    const { rows } = await this.db.execute(sql`
+      WITH tick AS (
+        SELECT date_trunc('minute', COALESCE(${at}::timestamptz, statement_timestamp())) AS window_start
+      ), spent AS (
+        INSERT INTO request_budgets (subject, bucket, window_start, used)
+        SELECT ${subject}, ${bucket}, window_start, 1 FROM tick
+        ON CONFLICT (subject, bucket) DO UPDATE SET
+          used = CASE WHEN request_budgets.window_start < excluded.window_start THEN 1 ELSE request_budgets.used + 1 END,
+          window_start = excluded.window_start
+        WHERE request_budgets.window_start < excluded.window_start
+          OR (request_budgets.window_start = excluded.window_start AND request_budgets.used < ${max})
+        RETURNING 1
+      )
+      SELECT CASE WHEN EXISTS (SELECT 1 FROM spent) THEN NULL
+        ELSE greatest(1, ceil(extract(epoch FROM window_start + interval '1 minute' - COALESCE(${at}::timestamptz, clock_timestamp()))))::int
+        END AS retry_after FROM tick
+    `)
+    return rows[0].retry_after as number | null
+  }
+
+  async pruneRequestBudgets(): Promise<void> {
+    await this.db.execute(sql`
+      DELETE FROM request_budgets WHERE (subject, bucket) IN (
+        SELECT subject, bucket FROM request_budgets
+        WHERE window_start < now() - interval '10 minutes'
+        ORDER BY window_start LIMIT 1000 FOR UPDATE SKIP LOCKED
+      )
+    `)
+  }
+
+  async dispatchCommand(command: SessionCommand, send: (command: SessionCommand, allowWorkflowStart: boolean, seq: string) => Promise<string | void>) {
+    return this.db.transaction(async tx => {
+      if (!(await tx.execute(commandDispatchLock(command.sessionId))).rows[0]?.locked) return false
+      const result = await tx.execute<{ allowWorkflowStart: boolean; seq: string }>(sql`SELECT c.seq::text AS seq, NOT EXISTS (
+          SELECT 1 FROM session_commands earlier JOIN runs prior ON prior.id = earlier.run_id
+          WHERE earlier.session_id = c.session_id AND earlier.seq < c.seq
+            AND earlier.kind = 'turn' AND earlier.delivered AND NOT earlier.submitted AND prior.finished_at IS NULL
+        ) AS "allowWorkflowStart" FROM session_commands c
+        WHERE c.id = ${command.id} AND NOT c.delivered AND NOT EXISTS (
+          SELECT 1 FROM session_commands earlier
+          WHERE earlier.session_id = c.session_id AND NOT earlier.delivered AND earlier.seq < c.seq
+        ) FOR UPDATE OF c SKIP LOCKED`)
+      const [pending] = result.rows
+      if (!pending) return false
+      const workflowRunId = await send(command, pending.allowWorkflowStart, pending.seq)
+      await tx.execute(sql`UPDATE session_commands SET delivered = true, workflow_run_id = ${workflowRunId ?? null},
+        delivered_at = clock_timestamp(), reconcile_after = NULL WHERE id = ${command.id}`)
+      return true
+    })
+  }
+
+  async leaseDeliveredTurns(limit: number): Promise<DeliveredTurn[]> {
+    const { rows } = await this.db.execute(sql`
+      WITH candidates AS (
+        SELECT id FROM session_commands
+        WHERE delivered AND submitted AND kind = 'turn' AND (reconcile_after IS NULL OR reconcile_after <= now())
+        ORDER BY reconcile_after NULLS FIRST, seq LIMIT ${limit}
+        FOR UPDATE SKIP LOCKED
+      )
+      UPDATE session_commands c SET reconcile_after = now() + interval '30 seconds'
+      FROM candidates WHERE c.id = candidates.id
+      RETURNING c.id, c.session_id AS "sessionId", c.run_id AS "runId", c.kind, c.workflow_run_id AS "workflowRunId"
+    `)
+    return rows as DeliveredTurn[]
+  }
+
+  async advanceDeliveredTurnWorkflow(command: DeliveredTurn, successorRunId: string): Promise<boolean> {
+    const { rows } = await this.db.execute(sql`
+      UPDATE session_commands SET workflow_run_id = ${successorRunId}
+      WHERE id = ${command.id} AND delivered AND submitted AND kind = 'turn'
+        AND workflow_run_id IS NOT DISTINCT FROM ${command.workflowRunId}
+      RETURNING id
+    `)
+    return rows.length > 0
+  }
+
+  async reconcileSessionStatusFromNewestRun(sessionId: string) {
+    const result = await this.db.execute(sql`
+      WITH latest AS (
+        SELECT r.status FROM runs r
+        WHERE r.session_id = ${sessionId}
+        ORDER BY r.started_at DESC, (
+          SELECT min(e.seq) FROM session_events e
+          WHERE e.session_id = r.session_id AND e.run_id = r.id AND e.kind = 'user_message'
+        ) DESC NULLS LAST, r.id DESC
+        LIMIT 1
+      )
+      UPDATE sessions
+      SET status = CASE WHEN latest.status = 'failed' THEN 'failed' ELSE 'idle' END,
+      updated_at = now()
+      FROM latest
+      WHERE sessions.id = ${sessionId}
+        AND sessions.status IN ('allocating', 'running', 'waiting_approval')
+        AND NOT EXISTS (
+          SELECT 1 FROM runs WHERE session_id = ${sessionId} AND finished_at IS NULL
+        )
+      RETURNING sessions.user_id AS "userId"
+    `)
+    const userId = (result.rows[0] as { userId?: string } | undefined)?.userId
+    if (userId) await this.notifyUserSessions(this.db, userId)
+  }
+
+  async turnRecoveryCandidates(afterSeq: string, limit: number): Promise<TurnRecoveryCandidate[]> {
+    const result = await this.db.execute(sql`
+      SELECT c.id, c.session_id AS "sessionId", c.seq::text AS seq
+      FROM session_commands c JOIN runs r ON r.id = c.run_id
+      WHERE c.seq > ${afterSeq}::bigint AND ${recoverableTurn}
+      ORDER BY c.seq LIMIT ${limit}`)
+    return result.rows as TurnRecoveryCandidate[]
+  }
+
+  async requeueLostTurns(candidate: TurnRecoveryCandidate, workflowNeedsRestart: (id: string) => Promise<boolean>) {
+    await this.db.transaction(async tx => {
+      if (!(await tx.execute(commandDispatchLock(candidate.sessionId))).rows[0]?.locked) return
+      if (!await workflowNeedsRestart(candidate.sessionId)) return
+      const session = await tx.execute(sql`SELECT id FROM sessions WHERE id = ${candidate.sessionId} FOR UPDATE SKIP LOCKED`)
+      if (!session.rows.length) return
+      const eligible = await tx.execute(sql`
+        SELECT c.id FROM session_commands c JOIN runs r ON r.id = c.run_id
+        WHERE c.id = ${candidate.id} AND c.session_id = ${candidate.sessionId} AND ${recoverableTurn}`)
+      if (!eligible.rows.length) return
+      await tx.execute(sql`
+        WITH replayed_turns AS (
+          SELECT c.id, c.run_id FROM session_commands c JOIN runs r ON r.id = c.run_id
+          WHERE c.session_id = ${candidate.sessionId} AND c.kind = 'turn' AND c.delivered AND NOT c.submitted
+            AND r.finished_at IS NULL
+        ), requeued AS (
+          UPDATE session_commands c SET delivered = false, delivered_at = NULL, worker_id = NULL,
+            workflow_run_id = NULL, reconcile_after = NULL
+          FROM replayed_turns t WHERE c.run_id = t.run_id AND c.delivered
+            AND (c.id = t.id OR c.kind IN ('approval', 'interrupt'))
+          RETURNING c.id
+        )
+        SELECT pg_notify(${SESSION_COMMANDS_CHANNEL}, '') WHERE EXISTS (SELECT 1 FROM requeued)`)
+    })
   }
 
   async hasUnfinishedRun(sessionId: string) {
-    await this.recoverAbandonedRuns(sessionId)
     const result = await this.db.execute(sql`SELECT 1 FROM runs WHERE session_id = ${sessionId} AND finished_at IS NULL LIMIT 1`)
     return result.rows.length > 0
   }
 
-  async touchSession(sessionId: string) {
-    await this.db.execute(sql`UPDATE sessions SET updated_at = now() WHERE id = ${sessionId}`)
+  private async notifyUserSessions(db: typeof this.db, userId: string): Promise<void> {
+    if (!this.transactional && db === this.db) {
+      await db.execute(sql`SELECT pg_notify(${USER_SESSIONS_CHANNEL}, ${userId})`).catch(() => {})
+      return
+    }
+    await db.execute(sql`SELECT pg_notify(${USER_SESSIONS_CHANNEL}, ${userId})`)
   }
 
-  async recoverAbandonedRuns(sessionId?: string) {
-    await this.db.transaction(async tx => {
-      const abandoned = sessionId
-        ? await tx.execute(sql`
-            UPDATE runs r
-            SET status = 'failed',
-                error = COALESCE(r.error, 'Interrupted by server restart'),
-                finished_at = now()
-            FROM sessions s
-            WHERE r.session_id = s.id
-              AND r.session_id = ${sessionId}
-              AND r.finished_at IS NULL
-              AND s.updated_at < now() - interval '2 minutes'
-            RETURNING r.id, r.session_id
-          `)
-        : await tx.execute(sql`
-            UPDATE runs r
-            SET status = 'failed',
-                error = COALESCE(r.error, 'Interrupted by server restart'),
-                finished_at = now()
-            FROM sessions s
-            WHERE r.session_id = s.id
-              AND r.finished_at IS NULL
-              AND s.updated_at < now() - interval '2 minutes'
-            RETURNING r.id, r.session_id
-          `)
-      const payload = JSON.stringify({ message: "Interrupted by server restart", status: "failed" })
-      for (const row of abandoned.rows) {
-        const runId = String(row.id)
-        const sessId = String(row.session_id)
-        const evtId = `evt-${randomUUID()}`
-        await tx.execute(sql`
-          WITH next AS (
-            UPDATE sessions SET latest_event_seq = latest_event_seq + 1,
-              last_active_at = now(), updated_at = now() WHERE id = ${sessId}
-            RETURNING latest_event_seq
-          )
-          INSERT INTO session_events (id, session_id, run_id, seq, kind, payload)
-          SELECT ${evtId}, ${sessId}, ${runId}, latest_event_seq, 'error', ${payload}::jsonb FROM next
-        `)
-      }
-      const sessionIds = [...new Set(abandoned.rows.map(row => String(row.session_id)))]
-      for (const id of sessionIds) {
-        await tx.execute(sql`
-          UPDATE sessions
-          SET status = 'failed', updated_at = now()
-          WHERE id = ${id} AND status IN ('queued', 'starting', 'running', 'waiting_approval')
-        `)
-      }
+  async touchSession(sessionId: string) {
+    const result = await this.db.execute(sql`UPDATE sessions SET updated_at = now() WHERE id = ${sessionId} RETURNING user_id`)
+    const userId = result.rows[0]?.user_id
+    if (typeof userId === "string") await this.notifyUserSessions(this.db, userId)
+  }
+
+  async abandonedQueuedTaskFollowups() {
+    const rows = await this.db.select({ run: runsTable, userId: sessionsTable.userId, teamId: sessionsTable.teamId })
+      .from(runsTable).innerJoin(sessionsTable, eq(runsTable.sessionId, sessionsTable.id))
+      .where(sql`runs.finished_at IS NULL AND starts_with(runs.operation_key, ${taskFollowupPrefix})
+        AND (runs.status = 'queued' OR (runs.status = 'running' AND runs.trace_id IS NULL))
+        AND sessions.updated_at < now() - interval '2 minutes'`)
+    return rows.map(({ run, userId, teamId }) => ({ run: mapRun(run), actor: { userId, teamId, interactive: false } }))
+  }
+
+  async claimQueuedTaskFollowup(run: Run, traceId: string) {
+    return this.withSession(run.sessionId, async tx => {
+      const claimed = await tx.db.execute(sql`
+        UPDATE runs r SET status = 'running', trace_id = ${traceId}
+        FROM sessions s
+        WHERE r.id = ${run.id} AND r.session_id = s.id AND s.id = ${run.sessionId} AND r.finished_at IS NULL
+          AND (${unstartedTaskFollowup}) AND (r.status = 'queued' OR s.updated_at < now() - interval '2 minutes')
+        RETURNING r.id
+      `)
+      if (!claimed.rows.length) return false
+      await tx.touchSession(run.sessionId)
+      return true
     })
   }
 
-  async claimTurn(runId: string, workerId: string) {
+  async recoverAbandonedRuns(sessionId?: string, onRecovered?: (store: PostgresStore, session: Session, runIds: string[]) => Promise<void>) {
+    const sessionIds = sessionId ? [sessionId] : (await this.db.execute<{ id: string }>(sql`
+      SELECT DISTINCT s.id FROM sessions s JOIN runs r ON r.session_id = s.id
+      WHERE s.updated_at < now() - interval '2 minutes'
+        AND r.finished_at IS NULL AND (${unstartedTaskFollowup}) IS NOT TRUE
+    `)).rows.map(row => row.id)
+    for (const id of sessionIds) {
+      await this.db.transaction(async tx => {
+        const locked = await tx.execute(sql`
+          SELECT id FROM sessions WHERE id = ${id} AND updated_at < now() - interval '2 minutes' FOR UPDATE
+        `)
+        if (!locked.rows.length) return
+        const { rows } = await tx.execute<{ id: string }>(sql`
+          UPDATE runs r
+          SET status = 'failed', error = COALESCE(r.error, 'Interrupted by server restart'), finished_at = now()
+          WHERE r.session_id = ${id} AND r.finished_at IS NULL AND (${unstartedTaskFollowup}) IS NOT TRUE
+          RETURNING r.id
+        `)
+        if (!rows.length) return
+        const recoveryStore = new PostgresStore(this.pool, tx)
+        for (const { id: runId } of rows) {
+          await recoveryStore.appendEvent(id, runId, "error", { message: "Interrupted by server restart", status: "failed" })
+        }
+        const updated = await tx.execute(sql`
+          UPDATE sessions SET status = 'failed', updated_at = now()
+          WHERE id = ${id} AND status IN ('queued', 'starting', 'running', 'waiting_approval')
+          RETURNING user_id
+        `)
+        const userId = updated.rows[0]?.user_id
+        if (typeof userId === "string") await this.notifyUserSessions(tx, userId)
+        if (onRecovered) {
+          const session = await recoveryStore.getSession(id)
+          if (session) await onRecovered(recoveryStore, session, rows.map(row => row.id))
+        }
+      })
+    }
+  }
+
+  async claimTurn(runId: string, workerId: string, relayExpiresAt?: number) {
     const result = await this.db.execute(sql`UPDATE session_commands SET worker_id = ${workerId}
       WHERE id = ${runId} AND kind = 'turn'
       RETURNING user_id AS "userId", team_id AS "teamId", interactive, login_revision AS "loginRevision",
-        submitted, restore, runner_cursor AS cursor, traceparent, tracestate`)
+        submitted, restore, turn_admission_scope AS "turnAdmissionScope", runner_cursor AS cursor, traceparent, tracestate`)
+    if (result.rows.length && relayExpiresAt !== undefined) {
+      await this.db.execute(sql`UPDATE runs SET relay_activity_expires_at = ${new Date(relayExpiresAt).toISOString()} WHERE id = ${runId}`)
+    }
     return result.rows[0] as {
       userId: string
       teamId: string | null
@@ -335,6 +600,7 @@ export class PostgresStore implements Store {
       loginRevision: string | null
       submitted: boolean
       restore: boolean
+      turnAdmissionScope: string | null
       cursor: number
       traceparent: string | null
       tracestate: string | null
@@ -346,12 +612,32 @@ export class PostgresStore implements Store {
     return result.rows.length === 1
   }
 
+  async getTurnRelayExpiry(runId: string): Promise<number> {
+    const result = await this.db.execute(sql`SELECT EXTRACT(EPOCH FROM relay_activity_expires_at) * 1000 AS expires
+      FROM runs WHERE id = ${runId}`)
+    return Number(result.rows[0]?.expires ?? 0)
+  }
+
   async needRestore(runId: string) {
     await this.db.execute(sql`UPDATE session_commands SET restore = true WHERE id = ${runId}`)
   }
 
-  async markSubmitted(runId: string) {
-    await this.db.execute(sql`UPDATE session_commands SET submitted = true WHERE id = ${runId}`)
+  async hasDeliveredInterrupt(runId: string) {
+    const result = await this.db.execute(sql`SELECT 1 FROM session_commands
+      WHERE run_id = ${runId} AND kind = 'interrupt' AND delivered LIMIT 1`)
+    return result.rows.length > 0
+  }
+
+  async markSubmitted(runId: string, turnAdmissionScope: string | null, restore: boolean) {
+    await this.db.execute(sql`UPDATE session_commands
+      SET submitted = true, turn_admission_scope = ${turnAdmissionScope}, restore = ${restore}
+      WHERE id = ${runId}`)
+  }
+
+  async recordAdmissionFailure(runId: string): Promise<number> {
+    const result = await this.db.execute(sql`UPDATE session_commands SET admission_failures = admission_failures + 1
+      WHERE id = ${runId} RETURNING admission_failures`)
+    return Number(result.rows[0]!.admission_failures)
   }
 
   async advanceCursor(runId: string) {
@@ -366,7 +652,7 @@ export class PostgresStore implements Store {
     let lastErr: unknown
     for (let attempt = 1; attempt <= 15; attempt++) {
       try {
-        await this.pool.query(BOOTSTRAP_SQL)
+        await bootstrapSchema(this.pool)
         return
       } catch (err) {
         lastErr = err
@@ -377,12 +663,208 @@ export class PostgresStore implements Store {
   }
 
   async close(): Promise<void> {
+    this.closed = true
+    if (this.listenerReconnectTimer) {
+      clearTimeout(this.listenerReconnectTimer)
+      this.listenerReconnectTimer = null
+    }
+    this.listenerReady = false
+    const client = this.listenerClient
+    this.listenerClient = null
+    if (client) {
+      client.removeAllListeners("notification")
+      client.removeAllListeners("error")
+      client.removeAllListeners("end")
+      client.release(true)
+    }
+    if (this.listenerStarting) {
+      await this.listenerStarting.catch(() => {})
+    }
+    this.eventListeners.clear()
+    this.sessionListListeners.clear()
+    this.eventDisconnectListeners.clear()
+    this.commandListeners.clear()
     await this.pool.end()
+  }
+
+  isEventPushConnected(): boolean {
+    return this.listenerReady
+  }
+
+  subscribeCommands(onNotify: () => void): () => void {
+    this.commandListeners.add(onNotify)
+    this.ensureEventListener()
+    return () => { this.commandListeners.delete(onNotify) }
+  }
+
+  subscribeEvents(sessionId: string, onNotify: () => void, onDisconnect?: () => void): () => void {
+    let listeners = this.eventListeners.get(sessionId)
+    if (!listeners) {
+      listeners = new Set()
+      this.eventListeners.set(sessionId, listeners)
+    }
+    listeners.add(onNotify)
+    if (onDisconnect) this.eventDisconnectListeners.add(onDisconnect)
+    this.ensureEventListener()
+    return () => {
+      if (onDisconnect) this.eventDisconnectListeners.delete(onDisconnect)
+      const current = this.eventListeners.get(sessionId)
+      if (!current) return
+      current.delete(onNotify)
+      if (current.size === 0) this.eventListeners.delete(sessionId)
+    }
+  }
+
+  subscribeSessions(userId: string, onNotify: () => void, onDisconnect?: () => void): () => void {
+    let listeners = this.sessionListListeners.get(userId)
+    if (!listeners) {
+      listeners = new Set()
+      this.sessionListListeners.set(userId, listeners)
+    }
+    listeners.add(onNotify)
+    if (onDisconnect) this.eventDisconnectListeners.add(onDisconnect)
+    this.ensureEventListener()
+    return () => {
+      if (onDisconnect) this.eventDisconnectListeners.delete(onDisconnect)
+      const current = this.sessionListListeners.get(userId)
+      if (!current) return
+      current.delete(onNotify)
+      if (current.size === 0) this.sessionListListeners.delete(userId)
+    }
+  }
+
+  private notifyAllListeners(): void {
+    for (const fn of this.commandListeners) fn()
+    for (const listeners of this.eventListeners.values()) {
+      for (const fn of [...listeners]) fn()
+    }
+    for (const listeners of this.sessionListListeners.values()) {
+      for (const fn of [...listeners]) fn()
+    }
+  }
+
+  private ensureEventListener(): void {
+    if (this.pool.options.max === 1 || this.closed || this.listenerClient || this.listenerStarting || this.listenerReconnectTimer) return
+    this.listenerStarting = (async () => {
+      let client: pg.PoolClient | null = null
+      try {
+        client = await this.pool.connect()
+        if (this.closed) {
+          client.release(true)
+          return
+        }
+        const activeClient = client
+        const handleDisconnect = () => {
+          if (this.listenerClient !== activeClient) return
+          this.listenerClient = null
+          this.listenerReady = false
+          activeClient.removeAllListeners("notification")
+          activeClient.removeAllListeners("error")
+          activeClient.removeAllListeners("end")
+          activeClient.release(true)
+          this.scheduleListenerReconnect()
+          for (const onDisconnect of [...this.eventDisconnectListeners]) onDisconnect()
+        }
+        activeClient.on("notification", (msg) => {
+          if (msg.channel === SESSION_COMMANDS_CHANNEL) {
+            for (const fn of this.commandListeners) fn()
+            return
+          }
+          if (msg.channel === USER_SESSIONS_CHANNEL && msg.payload) {
+            const listeners = this.sessionListListeners.get(msg.payload)
+            if (!listeners) return
+            for (const fn of [...listeners]) fn()
+            return
+          }
+          if (msg.channel !== SESSION_EVENTS_CHANNEL || !msg.payload) return
+          const listeners = this.eventListeners.get(msg.payload)
+          if (!listeners) return
+          for (const fn of [...listeners]) fn()
+        })
+        activeClient.on("error", handleDisconnect)
+        activeClient.on("end", handleDisconnect)
+        await activeClient.query(`LISTEN ${SESSION_EVENTS_CHANNEL}; LISTEN ${SESSION_COMMANDS_CHANNEL}; LISTEN ${USER_SESSIONS_CHANNEL}`)
+        // Verify persistent notification delivery across a pooled connection.
+        // Behind a transaction-mode pooler, LISTEN can succeed without retaining
+        // a session subscription; fail the probe so watchEvents keeps 500ms polling.
+        const probe = `__probe__:${randomUUID()}`
+        const probeArrived = await new Promise<boolean>((resolve) => {
+          // The probe is opportunistic: do not queue behind application queries.
+          if (!this.pool.idleCount && this.pool.totalCount >= (this.pool.options.max ?? 10)) {
+            resolve(false)
+            return
+          }
+          const finish = (ok: boolean) => {
+            clearTimeout(timer)
+            activeClient.off("notification", onProbe)
+            resolve(ok)
+          }
+          const timer = setTimeout(() => finish(false), LISTENER_PROBE_TIMEOUT_MS)
+          const onProbe = (msg: pg.Notification) => {
+            if (msg.channel === SESSION_EVENTS_CHANNEL && msg.payload === probe) finish(true)
+          }
+          activeClient.on("notification", onProbe)
+          void this.pool.query(`
+            SELECT pg_notify($1, $2)
+            WHERE $1 NOT IN (SELECT pg_listening_channels())
+          `, [SESSION_EVENTS_CHANNEL, probe]).then(result => {
+            if (result.rowCount === 0) finish(false)
+          }).catch(() => finish(false))
+        })
+        if (this.closed || !probeArrived) {
+          activeClient.removeAllListeners("notification")
+          activeClient.removeAllListeners("error")
+          activeClient.removeAllListeners("end")
+          activeClient.release(true)
+          this.listenerReady = false
+          if (!this.closed) this.scheduleListenerReconnect()
+          return
+        }
+        this.listenerClient = activeClient
+        this.listenerReady = true
+        this.listenerBackoffMs = LISTENER_MIN_BACKOFF_MS
+        // Catch up any events committed while the listener was connecting or reconnecting.
+        this.notifyAllListeners()
+      } catch {
+        if (client && this.listenerClient !== client) {
+          client.removeAllListeners("notification")
+          client.removeAllListeners("error")
+          client.removeAllListeners("end")
+          client.release(true)
+        }
+        this.listenerReady = false
+        this.scheduleListenerReconnect()
+      } finally {
+        this.listenerStarting = null
+      }
+    })()
+  }
+
+  private hasListeners(): boolean {
+    return this.eventListeners.size > 0 || this.sessionListListeners.size > 0 || this.commandListeners.size > 0
+  }
+
+  private scheduleListenerReconnect(): void {
+    if (this.closed || this.listenerReconnectTimer || !this.hasListeners()) return
+    const delay = this.listenerBackoffMs
+    this.listenerBackoffMs = Math.min(LISTENER_MAX_BACKOFF_MS, this.listenerBackoffMs * 2)
+    this.listenerReconnectTimer = setTimeout(() => {
+      this.listenerReconnectTimer = null
+      if (!this.closed && this.hasListeners()) this.ensureEventListener()
+    }, delay)
+    this.listenerReconnectTimer.unref()
   }
 
   async getGatewayGrant(userId: string): Promise<string | null> {
     const result = await this.pool.query("SELECT encrypted FROM gateway_grants WHERE user_id = $1", [userId])
     return result.rows[0]?.encrypted ?? null
+  }
+
+  async listGatewayGrants(prefix: string, suffix = ""): Promise<{ key: string; encrypted: string }[]> {
+    const escape = (part: string) => part.replace(/[\\%_]/g, "\\$&")
+    const pattern = `${escape(prefix)}%${escape(suffix)}`
+    const result = await this.pool.query("SELECT user_id, encrypted FROM gateway_grants WHERE user_id LIKE $1", [pattern])
+    return result.rows.map(row => ({ key: row.user_id as string, encrypted: row.encrypted as string }))
   }
 
   async updateGatewayGrant(userId: string, update: GrantUpdate): Promise<void> {
@@ -415,9 +897,11 @@ export class PostgresStore implements Store {
         targetWhere: sql`is_bot_chat`,
         set: { title: s.title },
       }).returning()
+      await this.notifyUserSessions(this.db, chat.userId)
       return mapSession(chat)
     }
     await insert
+    await this.notifyUserSessions(this.db, s.userId)
     return s
   }
 
@@ -438,21 +922,41 @@ export class PostgresStore implements Store {
     return rows.map(mapSession)
   }
 
-  async updateSession(id: string, patch: Partial<Session>): Promise<Session | null> {
+  async updateSession(id: string, patch: Partial<Session>, requireCheckpointArchive = false): Promise<Session | null> {
     const values: Record<string, unknown> = { ...patch, updatedAt: new Date() }
     if (patch.lastActiveAt) values.lastActiveAt = new Date(patch.lastActiveAt)
     if (patch.createdAt) delete values.createdAt
-    const [row] = await this.db
-      .update(sessionsTable)
-      .set(values)
-      .where(eq(sessionsTable.id, id))
-      .returning()
-    return row ? mapSession(row) : null
+    const update = async (db: typeof this.db) => {
+      const [row] = await db.update(sessionsTable).set(values).where(eq(sessionsTable.id, id)).returning()
+      if (row) await this.notifyUserSessions(db, row.userId)
+      return row ? mapSession(row) : null
+    }
+    const key = patch.latestCheckpointKey
+    if (!requireCheckpointArchive || !key) return update(this.db)
+    // The reference and archive lock commit together. Cleanup skips locked rows and a
+    // publisher that loses to cleanup cannot point at a missing archive.
+    return this.db.transaction(async tx => {
+      const archive = await tx.execute(sql`SELECT 1 FROM checkpoint_archives WHERE key = ${key} FOR SHARE`)
+      if (!archive.rows.length) throw new CheckpointArchiveGone(key)
+      return update(tx)
+    })
   }
 
   async deleteSession(id: string): Promise<boolean> {
-    const res = await this.db.delete(sessionsTable).where(eq(sessionsTable.id, id)).returning()
+    const res = await this.db.delete(sessionsTable).where(eq(sessionsTable.id, id)).returning({ userId: sessionsTable.userId })
+    if (res[0]) await this.notifyUserSessions(this.db, res[0].userId)
     return res.length > 0
+  }
+
+  async saveImage(sessionId: string, name: string, bytes: Buffer) {
+    await this.pool.query("INSERT INTO session_images (session_id, name, bytes) VALUES ($1, $2, $3)", [sessionId, name, bytes])
+  }
+
+  async getImage(sessionId: string, name: string) {
+    const result = await this.pool.query<{ bytes: Buffer }>(
+      "SELECT bytes FROM session_images WHERE session_id = $1 AND name = $2", [sessionId, name],
+    )
+    return result.rows[0]?.bytes
   }
 
   async incrementWriterEpoch(id: string): Promise<number> {
@@ -490,13 +994,38 @@ export class PostgresStore implements Store {
     return row ? mapRun(row) : null
   }
 
-  async listRuns(sessionId: string): Promise<Run[]> {
+  // The first authored input fixes the audience of a running turn. Avoid
+  // replaying the entire session (including tool output) on each live input.
+  async openTurn(sessionId: string) {
+    const [row] = await this.db.select({ run: runsTable, source: sql<unknown>`${sessionEventsTable.payload}->'source'` })
+      .from(runsTable).innerJoin(sessionEventsTable, and(
+        eq(sessionEventsTable.sessionId, runsTable.sessionId), eq(sessionEventsTable.runId, runsTable.id),
+        eq(sessionEventsTable.kind, "user_message"),
+      ))
+      .where(and(eq(runsTable.sessionId, sessionId), isNull(runsTable.finishedAt)))
+      .orderBy(asc(sessionEventsTable.seq)).limit(1)
+    if (row) return { run: mapRun(row.run), source: row.source }
+  }
+
+  async listRuns(sessionId: string, { unfinishedOnly = false, authored = false } = {}): Promise<Run[]> {
+    const prompt = authored ? sql<string>`COALESCE((
+      SELECT payload->>'text' FROM session_events WHERE session_id = runs.session_id
+        AND run_id = runs.id AND kind = 'user_message' AND payload ? 'source' AND NOT (payload ? 'steered')
+      ORDER BY seq LIMIT 1
+    ), runs.prompt)` : runsTable.prompt
     const rows = await this.db
-      .select()
+      .select({ ...getTableColumns(runsTable), prompt })
       .from(runsTable)
-      .where(eq(runsTable.sessionId, sessionId))
+      .where(and(eq(runsTable.sessionId, sessionId), unfinishedOnly ? isNull(runsTable.finishedAt) : undefined))
       .orderBy(desc(runsTable.startedAt))
     return rows.map(mapRun)
+  }
+
+  async hasCompletedRun(sessionId: string) {
+    const result = await this.db.execute(sql`
+      SELECT 1 FROM runs WHERE session_id = ${sessionId} AND status = 'completed' LIMIT 1
+    `)
+    return result.rows.length > 0
   }
 
   async updateRun(id: string, patch: Partial<Run>): Promise<Run | null> {
@@ -519,26 +1048,34 @@ export class PostgresStore implements Store {
   ): Promise<SessionEvent> {
     const id = `evt-${randomUUID()}`
     // A replica must never see sequence N+1 before N has committed.
+    // pg_notify executes in the same transaction and delivers only after commit.
     const result = await this.db.execute(sql`
       WITH next AS (
         UPDATE sessions SET latest_event_seq = latest_event_seq + 1,
           last_active_at = now(), updated_at = now() WHERE id = ${sessionId}
         RETURNING latest_event_seq
+      ),
+      inserted AS (
+        INSERT INTO session_events (id, session_id, run_id, seq, kind, payload)
+        SELECT ${id}, ${sessionId}, ${runId}, latest_event_seq, ${kind}, ${JSON.stringify(payload)}::jsonb FROM next
+        RETURNING seq, created_at
       )
-      INSERT INTO session_events (id, session_id, run_id, seq, kind, payload)
-      SELECT ${id}, ${sessionId}, ${runId}, latest_event_seq, ${kind}, ${JSON.stringify(payload)}::jsonb FROM next
-      RETURNING seq, created_at`)
+      SELECT seq, created_at, pg_notify(${SESSION_EVENTS_CHANNEL}, ${sessionId}) FROM inserted`)
     const row = result.rows[0]
     if (!row) throw new Error(`Session ${sessionId} not found`)
     return { id, sessionId, runId, seq: Number(row.seq), kind, payload, createdAt: toIso(row.created_at as Date) }
   }
 
-  async listEvents(sessionId: string, afterSeq = 0): Promise<SessionEvent[]> {
-    const rows = await this.db
+  async listEvents(sessionId: string, afterSeq = 0, limit?: number, throughSeq?: number): Promise<SessionEvent[]> {
+    const filter = throughSeq === undefined
+      ? and(eq(sessionEventsTable.sessionId, sessionId), gt(sessionEventsTable.seq, afterSeq))
+      : and(eq(sessionEventsTable.sessionId, sessionId), gt(sessionEventsTable.seq, afterSeq), lte(sessionEventsTable.seq, throughSeq))
+    const query = this.db
       .select()
       .from(sessionEventsTable)
-      .where(and(eq(sessionEventsTable.sessionId, sessionId), gt(sessionEventsTable.seq, afterSeq)))
+      .where(filter)
       .orderBy(asc(sessionEventsTable.seq))
+    const rows = limit === undefined ? await query : await query.limit(limit)
     return rows.map((r) => ({
       id: r.id,
       sessionId: r.sessionId,
@@ -550,17 +1087,156 @@ export class PostgresStore implements Store {
     }))
   }
 
+  async copyTranscript(source: Session, targetId: string, kinds: readonly SessionEventKind[], harnessName: string) {
+    const copied = await this.db.execute(sql`
+      INSERT INTO session_events (id, session_id, seq, kind, payload, created_at)
+      SELECT ${targetId} || ':' || seq, ${targetId}, row_number() OVER (ORDER BY seq),
+        kind, CASE WHEN kind IN ('assistant_message', 'assistant_delta') THEN payload || jsonb_build_object(
+          'harnessId', COALESCE(payload->>'harnessId', ${source.harnessId}::text),
+          'harnessName', COALESCE(payload->>'harnessName', CASE
+            WHEN COALESCE(payload->>'harnessId', ${source.harnessId}::text) = ${source.harnessId}
+            THEN ${harnessName}::text ELSE payload->>'harnessId' END)
+        ) || CASE WHEN kind = 'assistant_delta' AND run_id IS NOT NULL AND EXISTS (
+          SELECT 1 FROM session_events completed
+          WHERE completed.session_id = original.session_id AND completed.run_id = original.run_id
+            AND completed.kind = 'assistant_message' AND completed.seq <= ${source.latestEventSeq}
+        ) THEN '{"handoffCompleted":true}'::jsonb ELSE '{}'::jsonb END ELSE payload END
+        || CASE WHEN run_id IS NOT NULL THEN jsonb_build_object('sourceRunId', run_id) ELSE '{}'::jsonb END,
+        created_at
+      FROM session_events original
+      WHERE session_id = ${source.id} AND seq <= ${source.latestEventSeq}
+        AND kind IN (${sql.join(kinds.map(kind => sql`${kind}`), sql`, `)})
+    `)
+    // Images are deleted with their session. Keep the new transcript self-contained.
+    if (copied.rowCount && kinds.includes("generated_image")) {
+      await this.db.execute(sql`
+        INSERT INTO session_images (session_id, name, bytes)
+        SELECT ${targetId}, name, bytes FROM session_images
+        WHERE session_id = ${source.id} AND name IN (
+          SELECT payload->>'name' FROM session_events WHERE session_id = ${targetId} AND kind = 'generated_image'
+        )
+      `)
+    }
+    if (copied.rowCount) await this.updateSession(targetId, { latestEventSeq: copied.rowCount })
+  }
+
+  async latestSwitch(sessionId: string) {
+    const [event] = await this.db.select({ kind: sessionEventsTable.kind, payload: sessionEventsTable.payload })
+      .from(sessionEventsTable)
+      .where(sql`session_id = ${sessionId} AND (kind = 'harness_switched' OR
+        (kind = 'user_message' AND payload->'automatic' IS DISTINCT FROM 'true'::jsonb))`)
+      .orderBy(desc(sessionEventsTable.seq)).limit(1)
+    if (event?.kind === "harness_switched") return event.payload
+  }
+
+  async turnStart(sessionId: string, runId: string) {
+    const result = await this.db.execute<{ seq: number; mentions: unknown; source?: unknown; taskOrigin?: unknown }>(sql`
+      SELECT seq, payload->'mentions' AS mentions, payload->'source' AS source,
+        payload->'taskOrigin' AS "taskOrigin" FROM session_events
+      WHERE session_id = ${sessionId} AND run_id = ${runId} AND kind = 'user_message'
+      ORDER BY seq ASC LIMIT 1
+    `)
+    return result.rows[0]
+  }
+
+  async pendingTaskFollowup(sessionId: string) {
+    const result = await this.db.execute<{ payload: SessionEvent["payload"] }>(sql`
+      SELECT event.payload FROM session_events event
+      WHERE event.session_id = ${sessionId} AND event.kind = 'task_result'
+        AND event.payload->'followup'->>'sessionId' = ${sessionId}
+        AND NOT EXISTS (
+          SELECT 1 FROM runs WHERE session_id = event.session_id
+            AND operation_key = event.payload->'followup'->>'operationKey'
+        )
+        AND (event.payload->'followup'->>'parentRunId' IS NULL OR EXISTS (
+          SELECT 1 FROM runs WHERE session_id = event.session_id
+            AND id = event.payload->'followup'->>'parentRunId'
+            AND status IN ('completed', 'failed') AND finished_at IS NOT NULL
+        ))
+      ORDER BY event.seq ASC LIMIT 1
+    `)
+    return result.rows[0]?.payload
+  }
+
+  async latestUserMessage(sessionId: string, runId: string) {
+    const result = await this.db.execute<{ text: string; source?: unknown }>(sql`
+      SELECT payload->>'text' AS text, payload->'source' AS source FROM session_events
+      WHERE session_id = ${sessionId} AND run_id = ${runId} AND kind = 'user_message'
+      ORDER BY seq DESC LIMIT 1
+    `)
+    return result.rows[0]
+  }
+
+  async recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff") {
+    // Only model history and handoff follow the server-authored context reference.
+    // Include the expanded prompt in the budget, without exposing it in copied events.
+    const fields = mode === "history" ? ["text"] : transcriptFields
+    const result = await this.db.execute<TranscriptEntry & { truncated: boolean }>(sql`
+      WITH projected AS (
+        SELECT kind, seq, payload->'isError' AS is_error,
+          CASE WHEN kind = 'user_message' AND (payload ? 'steered' OR payload->'source' ? 'ownerId')
+            THEN payload->'source' END AS speaker,
+          CASE WHEN kind = 'user_message' THEN payload->'steered' END AS steered, jsonb_strip_nulls(jsonb_build_object(
+          ${sql.join(fields.map(field => field === "text"
+            ? sql`'text', coalesce(context.prompt, payload->>'text')`
+            : sql`${field}::text, payload->>${field}::text`), sql`, `)}
+        )) AS fields
+        FROM session_events event
+        LEFT JOIN runs context
+          ON event.kind = 'user_message' AND context.id = event.payload->>'contextRunId'
+        WHERE event.session_id = ${sessionId}
+          AND NOT (kind = 'user_message' AND payload ? 'contextRunId' AND payload ? 'source'
+            AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.id = event.payload->>'contextRunId' AND (
+              r.status = 'completed' OR EXISTS (SELECT 1 FROM session_events s WHERE s.run_id = r.id
+              AND s.session_id = r.session_id AND (s.kind IN ('tool_call', 'assistant_delta', 'approval_request')
+              OR (s.kind IN ('error', 'status') AND s.payload @> '{"submitted":true}'))))))
+          AND kind IN (${sql.join(kinds.map(kind => sql`${kind}`), sql`, `)})
+          ${mode === "handoff" ? sql`AND seq < ${before} AND run_id IS NULL
+            AND NOT (kind = 'assistant_delta' AND payload @> '{"handoffCompleted":true}')` : sql`
+            AND payload->>'text' <> ''
+            AND ((run_id IS NULL AND seq < ${before}) OR EXISTS (
+              SELECT 1 FROM session_events prompt
+              WHERE prompt.session_id = event.session_id AND prompt.run_id = event.run_id
+                AND prompt.kind = 'user_message' AND prompt.seq < ${before}
+            ))`}
+      ), measured AS (
+        SELECT *, greatest(1, (SELECT sum(length(value)) FROM jsonb_each_text(fields))) AS chars
+        FROM projected
+      ), recent AS (
+        SELECT *, sum(chars) OVER (ORDER BY seq DESC) AS used, sum(chars) OVER () AS total
+        FROM measured
+      )
+      SELECT kind, (CASE WHEN used <= ${budget} THEN fields
+        WHEN speaker IS NOT NULL THEN '{}'::jsonb ELSE COALESCE((
+        SELECT jsonb_object_agg(key, right(value, least(length(value), available)::int))
+        FROM (
+          SELECT *, ${budget} - (used - chars) - coalesce(sum(length(value)) OVER (
+            ORDER BY (key IN ('text', 'message')), key ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+          ), 0) AS available
+          FROM jsonb_each_text(fields)
+        ) boundary WHERE available > 0
+      ), '{}'::jsonb) END) || jsonb_strip_nulls(jsonb_build_object('isError', is_error, 'speaker', speaker, 'steered', steered)) AS payload,
+      total > ${budget} AS truncated
+      FROM recent WHERE used - chars < ${budget}
+      ORDER BY seq
+    `)
+    const events = result.rows.filter(({ payload }) => !payload.speaker || payload.text !== undefined)
+    return { events, truncated: result.rows[0]?.truncated ?? false }
+  }
+
   async createApproval(a: Approval): Promise<Approval> {
     await this.db.transaction(async (tx) => {
-      await tx.update(sessionsTable)
+      const [updatedSession] = await tx.update(sessionsTable)
         .set({ status: "waiting_approval", updatedAt: new Date() })
         .where(eq(sessionsTable.id, a.sessionId))
+        .returning({ userId: sessionsTable.userId })
       await tx.update(runsTable).set({ status: "waiting_approval" }).where(eq(runsTable.id, a.runId))
       await tx.insert(approvalsTable).values({
         ...a,
         decidedAt: a.decidedAt ? new Date(a.decidedAt) : null,
         createdAt: new Date(a.createdAt),
       })
+      if (updatedSession) await this.notifyUserSessions(tx, updatedSession.userId)
     })
     return a
   }
@@ -571,14 +1247,23 @@ export class PostgresStore implements Store {
   }
 
   async listApprovals(sessionId?: string): Promise<Approval[]> {
-    const rows = sessionId
-      ? await this.db
-          .select()
-          .from(approvalsTable)
-          .where(eq(approvalsTable.sessionId, sessionId))
-          .orderBy(desc(approvalsTable.createdAt))
-      : await this.db.select().from(approvalsTable).orderBy(desc(approvalsTable.createdAt))
-    return rows.map(mapApproval)
+    const base = this.db.select().from(approvalsTable)
+      .leftJoin(runsTable, eq(approvalsTable.runId, runsTable.id))
+      .orderBy(desc(approvalsTable.createdAt))
+    const rows = sessionId ? await base.where(eq(approvalsTable.sessionId, sessionId)) : await base
+    return rows.map(row => {
+      const approval = mapApproval(row.approvals)
+      if (approval.status === "pending" && row.runs?.finishedAt != null) {
+        return { ...approval, status: "expired" as const }
+      }
+      return approval
+    })
+  }
+
+  async expirePendingApprovals(runId: string): Promise<void> {
+    await this.db.update(approvalsTable)
+      .set({ status: "expired" })
+      .where(and(eq(approvalsTable.runId, runId), eq(approvalsTable.status, "pending")))
   }
 
   async changeApproval(expected: Approval, session: Session, decision: ApprovalDecision): Promise<Approval | null> {
@@ -601,6 +1286,7 @@ export class PostgresStore implements Store {
       const status = pending ? "waiting_approval" : "running"
       await tx.update(sessionsTable).set({ status, updatedAt: new Date() }).where(eq(sessionsTable.id, session.id))
       await tx.update(runsTable).set({ status }).where(eq(runsTable.id, expected.runId))
+      await this.notifyUserSessions(tx, row.sessions.userId)
       return mapApproval(updated)
     })
   }
@@ -756,6 +1442,12 @@ export class PostgresStore implements Store {
     return res.length > 0
   }
 
+  async hasWebhookDelivery(deliveryId: string) {
+    const [row] = await this.db.select().from(webhookDeliveriesTable)
+      .where(eq(webhookDeliveriesTable.deliveryId, deliveryId))
+    return !!row
+  }
+
   async getUser(id: string): Promise<DirectoryUser | null> {
     const [row] = await this.db.select().from(usersTable).where(eq(usersTable.id, id))
     return row ? mapUser(row) : null
@@ -871,11 +1563,17 @@ export class PostgresStore implements Store {
 }
 
 export class MemoryStore implements Store {
+  readonly attachments = new MemoryAttachments()
   private grants = new Map<string, string>()
   private grantUpdates = new Map<string, Promise<void>>()
 
   async getGatewayGrant(userId: string): Promise<string | null> {
     return this.grants.get(userId) ?? null
+  }
+
+  async listGatewayGrants(prefix: string, suffix = ""): Promise<{ key: string; encrypted: string }[]> {
+    return [...this.grants].filter(([key]) => key.startsWith(prefix) && key.endsWith(suffix))
+      .map(([key, encrypted]) => ({ key, encrypted }))
   }
 
   async updateGatewayGrant(userId: string, update: GrantUpdate): Promise<void> {
@@ -919,27 +1617,70 @@ export class MemoryStore implements Store {
   }
 
   private sessions = new Map<string, Session>()
+  private sessionUpdates = new Map<string, Promise<unknown>>()
   private runs = new Map<string, Run>()
   private events = new Map<string, SessionEvent[]>()
+  private images = new Map<string, Map<string, Buffer>>()
   private approvals = new Map<string, Approval>()
   private bots = new Map<string, Bot>()
   private automations = new Map<string, Automation>()
   private connections = new Map<string, Connection>()
   private webhooks = new Set<string>()
+  private sessionListListeners = new Map<string, Set<() => void>>()
+
+  subscribeSessions(userId: string, onNotify: () => void): () => void {
+    let listeners = this.sessionListListeners.get(userId)
+    if (!listeners) {
+      listeners = new Set()
+      this.sessionListListeners.set(userId, listeners)
+    }
+    listeners.add(onNotify)
+    return () => {
+      const current = this.sessionListListeners.get(userId)
+      if (!current) return
+      current.delete(onNotify)
+      if (current.size === 0) this.sessionListListeners.delete(userId)
+    }
+  }
+
+  private notifyUserSessions(userId: string): void {
+    const listeners = this.sessionListListeners.get(userId)
+    if (!listeners) return
+    for (const fn of [...listeners]) fn()
+  }
 
   async init(): Promise<void> {}
-  async close(): Promise<void> {}
+  async close(): Promise<void> {
+    this.sessionListListeners.clear()
+  }
+
+  async withSession<T>(id: string, fn: (store: MemoryStore, session: Session) => Promise<T>): Promise<T> {
+    const previous = this.sessionUpdates.get(id) ?? Promise.resolve()
+    const pending = previous.catch(() => {}).then(async () => {
+      const session = await this.getSession(id)
+      if (!session) throw new Error(`Session ${id} not found`)
+      return fn(this, session)
+    })
+    this.sessionUpdates.set(id, pending)
+    try {
+      return await pending
+    } finally {
+      if (this.sessionUpdates.get(id) === pending) this.sessionUpdates.delete(id)
+    }
+  }
 
   async createSession(s: Session): Promise<Session> {
     if (s.isBotChat) {
       const chat = [...this.sessions.values()].find(row => row.isBotChat && row.userId === s.userId && row.botId === s.botId)
       if (chat) {
         chat.title = s.title
+        this.notifyUserSessions(chat.userId)
         return { ...chat }
       }
     }
     this.sessions.set(s.id, { ...s })
     this.events.set(s.id, [])
+    this.notifyUserSessions(s.userId)
     return { ...s }
   }
   async getSession(id: string): Promise<Session | null> {
@@ -956,11 +1697,26 @@ export class MemoryStore implements Store {
     if (!existing) return null
     const next: Session = { ...existing, ...patch, updatedAt: new Date().toISOString() }
     this.sessions.set(id, next)
+    this.notifyUserSessions(next.userId)
     return { ...next }
   }
   async deleteSession(id: string): Promise<boolean> {
+    const existing = this.sessions.get(id)
     this.events.delete(id)
-    return this.sessions.delete(id)
+    this.images.delete(id)
+    this.attachments.delete(id)
+    const deleted = this.sessions.delete(id)
+    if (deleted && existing) this.notifyUserSessions(existing.userId)
+    return deleted
+  }
+  async saveImage(sessionId: string, name: string, bytes: Buffer) {
+    if (!this.sessions.has(sessionId)) throw new Error("Session not found")
+    const images = this.images.get(sessionId) ?? new Map<string, Buffer>()
+    images.set(name, bytes)
+    this.images.set(sessionId, images)
+  }
+  async getImage(sessionId: string, name: string) {
+    return this.images.get(sessionId)?.get(name)
   }
   async incrementWriterEpoch(id: string): Promise<number> {
     const existing = this.sessions.get(id)
@@ -984,10 +1740,33 @@ export class MemoryStore implements Store {
     }
     return null
   }
-  async listRuns(sessionId: string): Promise<Run[]> {
-    return [...this.runs.values()]
-      .filter((r) => r.sessionId === sessionId)
+  async openTurn(sessionId: string) {
+    for (const event of await this.listEvents(sessionId)) {
+      if (event.kind !== "user_message" || !event.runId) continue
+      const run = this.runs.get(event.runId)
+      if (run && !run.finishedAt) return { run: { ...run }, source: event.payload.source }
+    }
+  }
+  async listRuns(sessionId: string, { unfinishedOnly = false, authored = false } = {}): Promise<Run[]> {
+    const runs = [...this.runs.values()]
+      .filter((r) => r.sessionId === sessionId && (!unfinishedOnly || r.finishedAt === null))
       .sort((a, b) => b.startedAt.localeCompare(a.startedAt))
+    if (!authored || !runs.length) return runs
+    const messages = new Map(this.events.get(sessionId)?.filter(e => e.kind === "user_message" && e.payload.source && !e.payload.steered)
+      .map(e => [e.runId, String(e.payload.text)]))
+    return runs.map(run => ({ ...run, prompt: messages.get(run.id) ?? run.prompt }))
+  }
+  async hasCompletedRun(sessionId: string) {
+    for (const run of this.runs.values()) {
+      if (run.sessionId === sessionId && run.status === "completed") return true
+    }
+    return false
+  }
+  async hasUnfinishedRun(sessionId: string) {
+    for (const run of this.runs.values()) {
+      if (run.sessionId === sessionId && !run.finishedAt) return true
+    }
+    return false
   }
   async updateRun(id: string, patch: Partial<Run>): Promise<Run | null> {
     const existing = this.runs.get(id)
@@ -1022,8 +1801,114 @@ export class MemoryStore implements Store {
     this.events.set(sessionId, list)
     return evt
   }
-  async listEvents(sessionId: string, afterSeq = 0): Promise<SessionEvent[]> {
-    return (this.events.get(sessionId) ?? []).filter((e) => e.seq > afterSeq)
+  async listEvents(sessionId: string, afterSeq = 0, limit?: number, throughSeq?: number): Promise<SessionEvent[]> {
+    const events = (this.events.get(sessionId) ?? []).filter((e) => e.seq > afterSeq && (throughSeq === undefined || e.seq <= throughSeq))
+    return limit === undefined ? events : events.slice(0, limit)
+  }
+
+  async copyTranscript(source: Session, targetId: string, kinds: readonly SessionEventKind[], harnessName: string) {
+    const target = this.sessions.get(targetId)!
+    const transcript = this.events.get(targetId)!
+    const visible = new Set(kinds)
+    const events = this.events.get(source.id) ?? []
+    const completed = new Set(events.filter(event => event.seq <= source.latestEventSeq && event.kind === "assistant_message").map(event => event.runId))
+    for (const event of events) {
+      if (event.seq > source.latestEventSeq) break
+      if (!visible.has(event.kind)) continue
+      const seq = ++target.latestEventSeq
+      let payload = event.runId === null ? event.payload : { ...event.payload, sourceRunId: event.runId }
+      if (event.kind === "generated_image" && typeof payload.name === "string") {
+        const bytes = this.images.get(source.id)?.get(payload.name)
+        if (bytes) await this.saveImage(targetId, payload.name, Buffer.from(bytes))
+      }
+      if (event.kind === "assistant_delta" || event.kind === "assistant_message") {
+        const harnessId = String(payload.harnessId ?? source.harnessId)
+        payload = { ...payload, harnessId, harnessName: payload.harnessName ?? (harnessId === source.harnessId ? harnessName : harnessId) }
+      }
+      if (event.kind === "assistant_delta" && event.runId && completed.has(event.runId)) {
+        payload = { ...payload, handoffCompleted: true }
+      }
+      transcript.push({ ...event, id: `${targetId}:${event.seq}`, sessionId: targetId, runId: null, seq, payload })
+    }
+  }
+
+  async latestSwitch(sessionId: string) {
+    const event = this.events.get(sessionId)?.findLast(e => e.kind === "harness_switched" ||
+      (e.kind === "user_message" && e.payload.automatic !== true))
+    if (event?.kind === "harness_switched") return event.payload
+  }
+
+  async turnStart(sessionId: string, runId: string) {
+    const event = this.events.get(sessionId)?.find(e => e.runId === runId && e.kind === "user_message")
+    if (event) return { seq: event.seq, mentions: event.payload.mentions, source: event.payload.source, taskOrigin: event.payload.taskOrigin }
+  }
+
+  async pendingTaskFollowup(sessionId: string) {
+    const runs = await this.listRuns(sessionId)
+    for (const event of this.events.get(sessionId) ?? []) {
+      const followup = event.payload.followup as { sessionId: string; operationKey: string; parentRunId: string | null } | undefined
+      if (event.kind !== "task_result" || followup?.sessionId !== sessionId ||
+          runs.some(run => run.operationKey === followup.operationKey)) continue
+      if (followup.parentRunId && !runs.some(run => run.id === followup.parentRunId && run.finishedAt &&
+          (run.status === "completed" || run.status === "failed"))) continue
+      return event.payload
+    }
+  }
+
+  async latestUserMessage(sessionId: string, runId: string) {
+    const event = this.events.get(sessionId)?.findLast(e => e.runId === runId && e.kind === "user_message")
+    if (typeof event?.payload.text === "string") return { text: event.payload.text, source: event.payload.source }
+  }
+
+  async recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff") {
+    const events = this.events.get(sessionId) ?? []
+    const visible = new Set(kinds)
+    const priorRuns = new Set<string>()
+    if (mode === "history") {
+      for (const event of events) {
+        if (event.seq >= before) break
+        if (event.kind === "user_message" && event.runId) priorRuns.add(event.runId)
+      }
+    }
+    // Only model history and handoff follow the server-authored context reference.
+    // Include the expanded prompt in the budget, without exposing it in copied events.
+    const fields = mode === "history" ? ["text"] : transcriptFields
+    const result: TranscriptEntry[] = []
+    let truncated = false
+    for (let i = (mode === "handoff" ? Math.min(before - 1, events.length) : events.length) - 1; i >= 0; i--) {
+      const { kind, payload, runId, seq } = events[i]
+      if (!visible.has(kind)) continue
+      if (mode === "history" ? (runId ? !priorRuns.has(runId) : seq >= before) || !payload.text
+        : runId !== null || (kind === "assistant_delta" && payload.handoffCompleted === true)) continue
+      if (budget <= 0) { truncated = true; break }
+      if (kind === "user_message" && payload.source && typeof payload.contextRunId === "string") {
+        const run = this.runs.get(payload.contextRunId)
+        if (!run || (run.status !== "completed" && !this.events.get(run.sessionId)?.some(e => e.runId === run.id && (
+          ((e.kind === "error" || e.kind === "status") && e.payload.submitted === true)
+          || e.kind === "tool_call" || e.kind === "assistant_delta" || e.kind === "approval_request")))) continue
+      }
+      const projected: SessionEvent["payload"] = { isError: payload.isError }
+      if (kind === "user_message" && (payload.steered || (payload.source as { ownerId?: string } | undefined)?.ownerId)) {
+        projected.steered = payload.steered
+        projected.speaker = payload.source
+      }
+      let chars = 0
+      for (const field of fields) {
+        const raw = field === "text" && kind === "user_message" && typeof payload.contextRunId === "string"
+          ? this.runs.get(payload.contextRunId)?.prompt ?? payload.text
+          : payload[field]
+        if (raw == null) continue
+        const value = String(raw)
+        const remaining = budget - chars
+        if (remaining > 0) projected[field] = value.length > remaining ? value.slice(-remaining) : value
+        chars += value.length
+      }
+      truncated ||= chars > budget
+      if (projected.speaker && chars > budget) break
+      budget -= Math.max(1, chars)
+      result.push({ kind, payload: projected })
+    }
+    return { events: result.reverse(), truncated }
   }
 
   async createApproval(a: Approval): Promise<Approval> {
@@ -1035,13 +1920,29 @@ export class MemoryStore implements Store {
     }
     if (run) run.status = "waiting_approval"
     this.approvals.set(a.id, { ...a })
+    if (session) this.notifyUserSessions(session.userId)
     return { ...a }
   }
   async getApproval(id: string): Promise<Approval | null> {
     return this.approvals.get(id) ?? null
   }
   async listApprovals(sessionId?: string): Promise<Approval[]> {
-    return [...this.approvals.values()].filter((a) => !sessionId || a.sessionId === sessionId)
+    return [...this.approvals.values()]
+      .filter(a => !sessionId || a.sessionId === sessionId)
+      .map(a => {
+        if (a.status === "pending") {
+          const run = this.runs.get(a.runId)
+          if (run?.finishedAt) return { ...a, status: "expired" as const }
+        }
+        return a
+      })
+  }
+  async expirePendingApprovals(runId: string): Promise<void> {
+    for (const a of this.approvals.values()) {
+      if (a.runId === runId && a.status === "pending") {
+        this.approvals.set(a.id, { ...a, status: "expired" })
+      }
+    }
   }
   async changeApproval(expected: Approval, target: Session, decision: ApprovalDecision): Promise<Approval | null> {
     const approval = this.approvals.get(expected.id)
@@ -1054,6 +1955,7 @@ export class MemoryStore implements Store {
     run.status = pending ? "waiting_approval" : "running"
     session.status = run.status
     session.updatedAt = new Date().toISOString()
+    this.notifyUserSessions(session.userId)
     return next
   }
 
@@ -1102,6 +2004,9 @@ export class MemoryStore implements Store {
     if (this.webhooks.has(deliveryId)) return false
     this.webhooks.add(deliveryId)
     return true
+  }
+  async hasWebhookDelivery(deliveryId: string) {
+    return this.webhooks.has(deliveryId)
   }
 
   private users = new Map<string, DirectoryUser>()

@@ -1,6 +1,6 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
-import type { RunnerTurnRequest } from "@moyai/shared"
+import { botAvatarPresets, type RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { delegationAccess } from "../runtime/delegation-access.js"
 import { createServer } from "../index.js"
@@ -8,21 +8,21 @@ import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
 
 function fixture() {
   return createServer({
-    config: loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
+    config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
     sandboxes: new WarmEndpointPoolProvider([]),
   })
 }
 
 describe("bot customization and delegation", () => {
-  it("defaults existing clients and persists custom avatars through updates", async t => {
+  it("defaults new bots to the Moyai rock and accepts legacy icons", async t => {
     const { app, store, close } = await fixture()
     t.after(close)
     const created = await app.inject({ method: "POST", url: "/api/bots", payload: { name: "  Reviewer  ", description: "Review code", systemPrompt: "Find concrete bugs." } })
     assert.equal(created.statusCode, 201)
     const original = created.json().bot
     assert.equal(original.name, "Reviewer")
-    assert.equal(original.avatarIcon, "bot")
-    assert.equal(original.avatarColor, "violet")
+    assert.equal(original.avatarIcon, "moyai")
+    assert.equal(original.avatarColor, "original")
 
     const patched = await app.inject({ method: "PATCH", url: `/api/bots/${original.id}`, payload: { name: "Code reviewer", avatarIcon: "shield", avatarColor: "teal", harnessId: "codex", maxChildSessions: 3 } })
     assert.equal(patched.statusCode, 200)
@@ -38,6 +38,24 @@ describe("bot customization and delegation", () => {
     assert.equal(updated.maxChildSessions, 3)
     assert.deepEqual(await store.getBot(original.id), updated)
     assert.deepEqual((await app.inject({ method: "GET", url: "/api/bots" })).json().bots, [updated])
+  })
+
+  it("persists illustrated presets without changing other bot settings", async t => {
+    const { app, close } = await fixture()
+    t.after(close)
+    const created = await app.inject({ method: "POST", url: "/api/bots",
+      payload: { name: "Scout", avatarIcon: "owl", avatarColor: "original", maxChildSessions: 0 } })
+    assert.equal(created.statusCode, 201)
+    const original = created.json().bot
+    assert.equal(original.avatarIcon, "owl")
+    for (const avatarIcon of botAvatarPresets) {
+      const saved = await app.inject({ method: "PATCH", url: `/api/bots/${original.id}`, payload: { avatarIcon } })
+      assert.equal(saved.statusCode, 200)
+      const [bot] = (await app.inject({ method: "GET", url: "/api/bots" })).json().bots
+      assert.equal(bot.avatarIcon, avatarIcon)
+      assert.equal(bot.avatarColor, "original")
+      assert.equal(bot.maxChildSessions, 0)
+    }
   })
 
   it("rejects invalid settings and immutable field updates without changing the bot", async t => {
@@ -71,7 +89,7 @@ describe("bot customization and delegation", () => {
 
   it("keeps a shared bot's chats and its delegation capability private to their owners", async t => {
     const secret = "test-proxy-secret-32-characters-long"
-    const config = loadConfig({ MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: secret, MOYAI_TEMPORAL_ENABLED: "false" })
+    const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: secret, MOYAI_TEMPORAL_ENABLED: "false" })
     const { app, store, close } = await createServer({ config, sandboxes: new WarmEndpointPoolProvider([]) })
     t.after(close)
     const headers = (name: string) => ({ "x-moyai-auth-secret": secret, "x-moyai-user-email": `${name}@example.org` })
@@ -101,6 +119,7 @@ describe("bot customization and delegation", () => {
   it("scopes Hindsight to the configured user and bot and keeps task reports out of prompts", async t => {
     const endpoint = { url: "https://memory.example.org/mcp/reviewer/", token: "test-memory-token" }
     const config = loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
       MOYAI_TEMPORAL_ENABLED: "false",
       MOYAI_HINDSIGHT_MCP: JSON.stringify({ alex: { reviewer: endpoint } }),
     })
@@ -110,10 +129,21 @@ describe("bot customization and delegation", () => {
     const bot = created.json().bot
     await store.upsertBot({ ...bot, id: "reviewer" })
     const turns: RunnerTurnRequest[] = []
+    let listedDelegation = false
     t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
       assert.equal(url, "https://runner.example.test/turns")
       const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
       turns.push(turn)
+      if (turn.delegation) {
+        const listed = await app.inject({
+          method: "POST", url: new URL(turn.delegation.url).pathname,
+          headers: { authorization: "Bearer " + turn.delegation.token, accept: "application/json, text/event-stream" },
+          payload: { id: 1, jsonrpc: "2.0", method: "tools/list", params: {} },
+        })
+        assert.equal(listed.statusCode, 200)
+        assert.match(listed.body, /Delegate independent work or verification that advances the current task/)
+        listedDelegation = true
+      }
       return new Response(JSON.stringify({ type: "complete", text: turn.hindsight?.token ?? "done" }) + "\n")
     })
     for (const options of [
@@ -125,12 +155,16 @@ describe("bot customization and delegation", () => {
       const session = await orchestrator.createSession(options)
       await store.updateSession(session.id, { sandboxId: "sandbox", sandboxEndpoint: "https://runner.example.test" })
       await store.appendEvent(session.id, null, "task_result", { text: "prior report" })
-      await orchestrator.startTurn({ userId: session.userId, sessionId: session.id, prompt: "Review" })
+      const { run } = await orchestrator.startTurn({ userId: session.userId, sessionId: session.id, prompt: "Review" })
       await new Promise(resolve => setImmediate(resolve))
+      for (let attempt = 0; attempt < 100 && !(await store.getRun(run.id))?.finishedAt; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 2))
+      }
       const events = await store.listEvents(session.id)
       assert.equal(events.at(-1)?.payload.text, turns.at(-1)?.hindsight ? "[REDACTED]" : "done")
     }
     assert.deepEqual(turns.map(turn => turn.hindsight), [endpoint, undefined, undefined, undefined])
+    assert.equal(listedDelegation, true)
     for (const turn of turns) assert.doesNotMatch(JSON.stringify([turn.prompt, turn.history]), /prior report/)
   })
 
@@ -159,9 +193,11 @@ describe("bot customization and delegation", () => {
     // The intentionally empty pool fails the child. Failures must return to chat too.
     await new Promise(resolve => setImmediate(resolve))
     const events = await store.listEvents(parent.id)
-    assert.deepEqual(events.map(e => e.kind), ["task_started", "task_result"])
+    assert.deepEqual(events.slice(0, 2).map(e => e.kind), ["task_started", "task_result"])
     assert.equal(events[1].payload.status, "failed")
     assert.equal(events[1].payload.taskId, session.id)
+    const [followup] = await store.listRuns(parent.id)
+    assert.match(followup.prompt, /"status":"failed"/)
     await app.inject({ method: "PATCH", url: `/api/bots/${bot.id}`, payload: { enabled: false } })
     const disabled = await delegate(parent.id)
     assert.equal(disabled.statusCode, 400)

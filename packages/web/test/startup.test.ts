@@ -1,0 +1,212 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+import { runStartupFetches } from "../src/startup"
+import { RECENT_SESSIONS_ERROR, refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "../src/sessionAlerts"
+
+test("sessions failure preserves models and selection", async () => {
+  let onModelErrorCalled = false
+  let onSessionErrorCalled = false
+
+  await runStartupFetches(
+    Promise.resolve(),
+    Promise.reject(new Error("network error")),
+    () => { onModelErrorCalled = true },
+    () => { onSessionErrorCalled = true },
+  )
+
+  assert.equal(onModelErrorCalled, false, "model state must not be cleared on sessions failure")
+  assert.equal(onSessionErrorCalled, true, "session error must be surfaced")
+})
+
+test("model failure clears picker state", async () => {
+  let onModelErrorCalled = false
+  let onSessionErrorCalled = false
+
+  await runStartupFetches(
+    Promise.reject(new Error("gateway error")),
+    Promise.resolve(),
+    () => { onModelErrorCalled = true },
+    () => { onSessionErrorCalled = true },
+  )
+
+  assert.equal(onModelErrorCalled, true, "model error handler must fire on model failure")
+  assert.equal(onSessionErrorCalled, false, "session error must not fire when sessions succeed")
+})
+
+test("a late recent sessions warning does not replace a specific session error", () => {
+  const sessionError = "Couldn’t refresh this session."
+  assert.equal(sessionAlertMessage(sessionError, ""), sessionError)
+  assert.equal(sessionAlertMessage(sessionError, RECENT_SESSIONS_ERROR), sessionError)
+  assert.equal(sessionAlertMessage("", RECENT_SESSIONS_ERROR), RECENT_SESSIONS_ERROR)
+})
+
+test("simultaneous startup failures report the model error and recent sessions warning", async () => {
+  let modelError = ""
+  let recentSessionsError = ""
+  await runStartupFetches(
+    Promise.reject(new Error("gateway error")),
+    Promise.reject(new Error("network error")),
+    (error) => { modelError = error.message },
+    () => { recentSessionsError = RECENT_SESSIONS_ERROR },
+  )
+  assert.equal(modelError, "gateway error")
+  assert.equal(sessionAlertMessage("", recentSessionsError), RECENT_SESSIONS_ERROR)
+})
+
+test("an accepted recent sessions refresh clears only the list warning", async () => {
+  const sessionError = "Couldn’t refresh this session."
+  let recentSessionsError = RECENT_SESSIONS_ERROR
+  const recentSessionsGeneration = { current: 0 }
+  let sessions = ["old"]
+  await refreshRecentSessions(
+    async () => ({ sessions: ["new"] }),
+    recentSessionsGeneration,
+    () => true,
+    (fresh) => { sessions = fresh },
+    (message) => { recentSessionsError = message },
+  )
+  assert.deepEqual(sessions, ["new"])
+  assert.equal(recentSessionsError, "")
+  assert.equal(sessionAlertMessage(sessionError, recentSessionsError), sessionError)
+})
+
+test("an older recent sessions success does not clear a newer warning", async () => {
+  let resolveOlder!: (value: { sessions: string[] }) => void
+  let rejectNewer!: (reason?: unknown) => void
+  const recentSessionsGeneration = { current: 0 }
+  let recentSessionsError = ""
+  let sessions = ["old"]
+
+  const older = refreshRecentSessions(
+    () => new Promise<{ sessions: string[] }>((resolve) => { resolveOlder = resolve }),
+    recentSessionsGeneration,
+    () => true,
+    (fresh) => { sessions = fresh },
+    (message) => { recentSessionsError = message },
+  )
+  const newer = refreshRecentSessions(
+    () => new Promise<{ sessions: string[] }>((_, reject) => { rejectNewer = reject }),
+    recentSessionsGeneration,
+    () => true,
+    (fresh) => { sessions = fresh },
+    (message) => { recentSessionsError = message },
+  ).catch(() => {})
+
+  rejectNewer(new Error("network error"))
+  await newer
+  resolveOlder({ sessions: ["new"] })
+  await older
+
+  assert.deepEqual(sessions, ["old"])
+  assert.equal(recentSessionsError, RECENT_SESSIONS_ERROR)
+})
+
+test("an older recent sessions failure does not replace a newer successful refresh", async () => {
+  let rejectOlder!: (reason?: unknown) => void
+  let resolveNewer!: (value: { sessions: string[] }) => void
+  const recentSessionsGeneration = { current: 0 }
+  let recentSessionsError = RECENT_SESSIONS_ERROR
+  let sessions = ["old"]
+
+  const older = refreshRecentSessions(
+    () => new Promise<{ sessions: string[] }>((_, reject) => { rejectOlder = reject }),
+    recentSessionsGeneration,
+    () => true,
+    (fresh) => { sessions = fresh },
+    (message) => { recentSessionsError = message },
+  ).catch(() => {})
+  const newer = refreshRecentSessions(
+    () => new Promise<{ sessions: string[] }>((resolve) => { resolveNewer = resolve }),
+    recentSessionsGeneration,
+    () => true,
+    (fresh) => { sessions = fresh },
+    (message) => { recentSessionsError = message },
+  )
+
+  resolveNewer({ sessions: ["new"] })
+  await newer
+  rejectOlder(new Error("network error"))
+  await older
+
+  assert.deepEqual(sessions, ["new"])
+  assert.equal(recentSessionsError, "")
+})
+
+test("the latest recent sessions refresh survives navigation away from the active session", async () => {
+  const detailRevision = { current: 0 }
+  const listGeneration = { current: 0 }
+  let cancelled = false
+  let sessions: string[] = []
+  let warning = ""
+  let resolveStartup!: (value: { sessions: string[] }) => void
+  let resolveStream!: (value: { sessions: string[] }) => void
+  let acceptDetail!: () => boolean
+  const refresh = (list: () => Promise<{ sessions: string[] }>, accept: () => boolean) =>
+    refreshRecentSessions(list, listGeneration, accept, fresh => { sessions = fresh }, message => { warning = message })
+
+  const startup = refresh(() => new Promise(resolve => { resolveStartup = resolve }), () => true)
+  const stream = refreshSessionDetailAndList(
+    detailRevision,
+    () => cancelled,
+    async (_revision, accept) => { acceptDetail = accept },
+    () => refresh(() => new Promise(resolve => { resolveStream = resolve }), () => true),
+  )
+  cancelled = true
+  assert.equal(acceptDetail(), false)
+
+  resolveStream({ sessions: ["latest"] })
+  await stream
+  resolveStartup({ sessions: ["older"] })
+  await startup
+
+  assert.deepEqual(sessions, ["latest"])
+  assert.equal(warning, "")
+})
+
+test("a cancelled recent sessions refresh preserves the existing warning and list", async () => {
+  let accept = true
+  const recentSessionsGeneration = { current: 0 }
+  const pending = refreshRecentSessions(
+    async () => ({ sessions: ["new"] }),
+    recentSessionsGeneration,
+    () => accept,
+    () => assert.fail("cancelled refresh applied its list"),
+    () => assert.fail("cancelled refresh cleared the warning"),
+  )
+  accept = false
+  await pending
+})
+
+test("a detail-only revision increment does not drop the pending recent sessions refresh", async () => {
+  let resolveDetail!: () => void
+  let resolveList!: (value: { sessions: string[] }) => void
+  const sessionRefreshRef = { current: 0 }
+  const recentSessionsGeneration = { current: 0 }
+  let recentSessionsError = RECENT_SESSIONS_ERROR
+  let sessions = ["old"]
+
+  const pending = refreshSessionDetailAndList(
+    sessionRefreshRef,
+    () => false,
+    (revision, accept) => {
+      assert.equal(revision, 1)
+      assert.equal(accept(), true)
+      return new Promise<void>((resolve) => { resolveDetail = resolve })
+    },
+    () => refreshRecentSessions(
+      () => new Promise<{ sessions: string[] }>((resolve) => { resolveList = resolve }),
+      recentSessionsGeneration,
+      () => true,
+      (fresh) => { sessions = fresh },
+      (message) => { recentSessionsError = message },
+    ),
+  )
+
+  sessionRefreshRef.current += 1
+  resolveList({ sessions: ["new"] })
+  resolveDetail()
+  await pending
+
+  assert.deepEqual(sessions, ["new"])
+  assert.equal(recentSessionsError, "")
+})

@@ -1,0 +1,46 @@
+# Moyai interface
+
+Start with the task someone came to do. On Home, that is writing a prompt. In a session, it is reading the answer or deciding whether to allow an action. In Settings, it is finding the right scope and changing one thing.
+
+## Layout
+
+Use the [shared navigation](src/components/Sidebar.tsx) and [theme](ui/theme.css). A 56px rail holds destinations, with appearance directly above Settings. The adjacent `SidebarPane` holds sessions or settings. Reuse its header, collapse button and `sidebar-link` rows. Each list can collapse independently. Use a book for Skills and a gear for Settings.
+
+| Surface | Width and alignment | Main action |
+| --- | --- | --- |
+| Home | Center the 760px composer in the remaining workspace | Send a prompt |
+| Conversation | Center the transcript and composer on the same 840px column | Reply, stop, or resolve a pending request |
+| Library | Center a column up to 1040px wide | Put the create action opposite the page title |
+| Settings | Keep navigation flush with the rail. Use up to 940px for content and 560px for a profile form | Keep Save beside the fields it affects |
+
+At 720px and below, move navigation into the drawer. Adapt each panel to its available width with container queries. Keep touch targets at least 44px high on small screens. Let long names wrap where they affect a decision.
+
+## Color and type
+
+- Use `--ui-canvas` for the workspace, `--ui-subtle` for the side pane and `--ui-secondary` for inputs. Leave space between groups. Keep shadows for floating controls.
+- Give hover and selection distinct tones with `--ui-hover` and `--ui-selection`. Reserve blue for focus, links, active icons and mentions. Pair semantic color with a word, icon or diff sign.
+- Use Geist for text and Geist Mono for code, commands and paths. Use a single page heading, 15px row titles, 14px controls and 13px supporting text. Use sentence case.
+- Use an 8px control radius, 8–12px between related controls and 24–28px between sections. The shared gutter scales with the viewport.
+
+## Build a page
+
+Start from [Skills](src/components/Skills.tsx) for a collection and [Settings](src/components/Settings.tsx) for a form. Reuse [ManagementUI](src/components/ManagementUI.tsx) for headings, search, fields, dialogs, empty states and errors.
+
+1. Put the primary action in `PanelHeader`. Add a label only when it resolves ambiguity. Account, Team and Organization clarify who is affected by a setting.
+2. Show frequently used setup actions in the first viewport. Keep account linking separate from automation triggers. Show admin controls only to admins.
+3. Use `SearchSelect` for choices that can grow. Keep short action menus direct. Support typing, arrow keys, Enter and Escape. Return focus when a dialog closes.
+4. Show progress at the action, preserve input after failures and offer a recovery path. Confirm destructive changes and name the item affected.
+
+## Bot portraits
+
+Use [BotAvatar](src/components/BotAvatar.tsx) anywhere a bot appears. Use upright SVG illustrations on a shared 40-unit grid. Give each a distinct silhouette that reads at 32px. Use 64px for the preview. Start custom bots with the Moyai rock. Show the selected portrait beside the name, with the built-in choices and color swatches below. Choose Original to restore the preset colors. Keep task settings separate.
+
+## Chat
+
+Keep the prompt and response readable during long runs. Group tool outcomes in one closed disclosure per turn. Show the reasoning count only when reported. Keep arguments, raw results and token accounting out of the transcript. Put proposed changes and commands in the approval request so the user can review them before acting.
+
+Use `/` for Skills and `@` for connectors. Opening a picker leaves the draft alone. Sending a message is always explicit, including after sign-in.
+
+## Review a change
+
+Compare light and dark at a laptop width and a phone width. Navigate by keyboard, collapse and restore both sidebars, try a long name, and check loading, empty, failure and retry states. Verify user and admin views separately. Check a long tool run, an interrupted turn and a pending approval. The answer and the next action should stay easy to find.

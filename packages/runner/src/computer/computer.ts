@@ -49,6 +49,7 @@ export class Computer {
   }
 
   readMedia(id: string) { return this.capture?.files.read(id) }
+  readCapture(path: string) { return this.capture?.files.readPath(path) }
 
   private serial<T>(fn: () => Promise<T>): Promise<T> {
     this.pending++

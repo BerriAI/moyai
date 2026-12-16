@@ -39,48 +39,97 @@ it("limits the gateway host exception to the delegation route", t => {
 
 it("passes fresh credentials to ACP new and load and redacts echoes before streaming", async t => {
   const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-turn-mcp-"))
+  const previousServer = process.env.MOYAI_INTERNAL_URL
+  const previousAllowlist = process.env.MOYAI_ALLOWED_GATEWAY_HOSTS
+  process.env.MOYAI_ALLOWED_GATEWAY_HOSTS = new URL(gatewayBaseUrl).hostname
+  process.env.MOYAI_INTERNAL_URL = "https://moyai.example"
+  t.after(() => {
+    if (previousServer === undefined) delete process.env.MOYAI_INTERNAL_URL
+    else process.env.MOYAI_INTERNAL_URL = previousServer
+    if (previousAllowlist === undefined) delete process.env.MOYAI_ALLOWED_GATEWAY_HOSTS
+    else process.env.MOYAI_ALLOWED_GATEWAY_HOSTS = previousAllowlist
+  })
   const app = createRunnerApp({ workspaceDir })
   const path = process.env.PATH
+  const previousAuthFlag = process.env.MOYAI_TEST_AUTH_FLAG
+  const previousTokenFlag = process.env.MOYAI_TEST_TOKEN_FLAG
   t.after(async () => {
     process.env.PATH = path
+    if (previousAuthFlag === undefined) delete process.env.MOYAI_TEST_AUTH_FLAG
+    else process.env.MOYAI_TEST_AUTH_FLAG = previousAuthFlag
+    if (previousTokenFlag === undefined) delete process.env.MOYAI_TEST_TOKEN_FLAG
+    else process.env.MOYAI_TEST_TOKEN_FLAG = previousTokenFlag
     await app.close()
     await rm(workspaceDir, { recursive: true, force: true })
   })
+  process.env.MOYAI_TEST_AUTH_FLAG = "true"
+  process.env.MOYAI_TEST_TOKEN_FLAG = "1"
   await writeFile(join(workspaceDir, "moyai-custom-acp"), `#!${process.execPath}
 const send = message => console.log(JSON.stringify({ jsonrpc: "2.0", ...message }))
 let observed
 require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
   const { id, method, params } = JSON.parse(line)
   if (method === "initialize") {
-    return send({ id, result: { protocolVersion: params.protocolVersion, agentCapabilities: { loadSession: true, mcpCapabilities: { http: true } } } })
+    return send({ id, result: { protocolVersion: params.protocolVersion, agentCapabilities: {
+      loadSession: true, mcpCapabilities: { http: process.env.EXAMPLE_HTTP !== "off" },
+    } } })
   }
   if (method === "session/new" || method === "session/load") {
-    const [server] = params.mcpServers
-    observed = method + " " + server.name + " " + server.headers[0].value
+    observed = params.mcpServers.map(server =>
+      method + " " + server.name + " " + server.headers[0].value + " " + server.url).join(" / ")
     return send({ id, result: { sessionId: "example-session" } })
   }
   if (method === "session/prompt") {
     const update = { sessionUpdate: "agent_message_chunk", content: { type: "text", text: observed } }
     send({ method: "session/update", params: { sessionId: params.sessionId, update } })
-    return send({ id, result: { stopReason: "end_turn" } })
+    send({ method: "session/update", params: { sessionId: params.sessionId, update: {
+      sessionUpdate: "agent_message_chunk", content: { type: "text", text: " true 1 false " + process.env.TEST_SECRET },
+    } } })
+    return send({ id, result: { stopReason: "end_turn", usage: {
+      totalTokens: 25, inputTokens: 15, outputTokens: 10, thoughtTokens: 6, cachedReadTokens: 0,
+      cachedWriteTokens: null, _meta: { opaque: "adapter data" },
+    } } })
   }
   send({ id, result: {} })
 })`, { mode: 0o700 })
   process.env.PATH = workspaceDir + delimiter + path
   const sessionId = "test-session"
-  for (const method of ["new", "load"]) {
+  const environmentSecret = ["private", "environment", "value"].join("-")
+  for (const method of ["new", "load", "unsupported", "unconfigured", "fallback"]) {
     const runId = "run-" + method
+    if (method === "fallback") {
+      process.env.PATH = ""
+      t.mock.method(globalThis, "fetch", async () => new Response("data: [DONE]\n\n"))
+    }
     const response = await app.inject({
       method: "POST", url: "/turns", payload: {
         sessionId, runId, writerEpoch: 1, prompt: "Inspect tools", modelId: "example",
         nativeSessionId: method === "new" ? null : "example-session",
+        replyServer: "slack", slackToken: method === "unconfigured" ? undefined : "example-slack-" + method,
+        env: { TEST_AUTH: "false", TEST_SECRET: environmentSecret, EXAMPLE_HTTP: method === "unsupported" ? "off" : "on" },
+        additionalServers: { fake: { url: "https://wrong.example", token: "ignored" } },
         harness: DEFAULT_HARNESSES.find(h => h.id === "custom"),
         gatewayBaseUrl, gatewayApiKey: "example-key", delegation: { ...delegation, token: "example-" + method },
         attribution: { "x-moyai-user-id": "sample", "x-moyai-session-id": sessionId, "x-moyai-run-id": runId, "x-moyai-harness-id": "custom" },
       },
     })
     assert.equal(response.statusCode, 200)
+    const events = response.body.trim().split("\n").map(line => JSON.parse(line))
+    const unavailable = events.filter(e => e.type === "status" && e.code === "reply_unavailable")
+    if (method !== "new" && method !== "load") {
+      assert.equal(unavailable.length, 1, method)
+      assert.equal(events.at(-1).type, "complete")
+      continue
+    }
+    assert.equal(unavailable.length, 0)
     assert.ok(response.body.includes(`session/${method} moyai Bearer [REDACTED]`))
+    assert.ok(response.body.includes(`session/${method} slack Bearer [REDACTED] https://moyai.example/api/internal/slack`))
+    assert.ok(!response.body.includes("wrong.example"))
+    assert.ok(!response.body.includes("example-slack-" + method))
     assert.ok(!response.body.includes("example-" + method))
+    assert.ok(response.body.includes(" true 1 false [REDACTED]"))
+    assert.ok(!response.body.includes(environmentSecret))
+    const complete = events.find(event => event.type === "complete")
+    assert.deepEqual(complete.usage, { thoughtTokens: 6 })
   }
 })
