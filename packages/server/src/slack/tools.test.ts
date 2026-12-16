@@ -365,7 +365,7 @@ test("a signed greeting gets just the model’s answer, including after recovery
   controls.stream = [{ type: "message", text: "Hey!" }, { type: "complete", text: "Hey!" }]
   const turn = await start()
   assert.match(turn.prompt, /Answer greetings and quick questions in a single message/)
-  assert.match(turn.prompt, /For longer work, briefly say what you’ll do before using tools/)
+  assert.match(turn.prompt, /When a task will take time,.*before the first tool call/)
   await workspace.recover()
   assert.deepEqual(notices, [])
   await complete()
