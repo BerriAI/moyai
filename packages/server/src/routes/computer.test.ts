@@ -161,3 +161,47 @@ it("finishes server shutdown with an open computer WebSocket", async t => {
     client.terminate()
   }
 })
+
+it("finishes server shutdown while a computer WebSocket upgrade is in flight", async t => {
+  const origin = "https://moyai.example.test"
+  const secret = randomUUID()
+  const config = loadConfig({
+    MOYAI_TEMPORAL_ENABLED: "false", MOYAI_AUTH_MODE: "proxy",
+    MOYAI_AUTH_PROXY_SECRET: secret, MOYAI_PUBLIC_URL: origin, MOYAI_HTTP_DRAIN_SECONDS: "1",
+    MOYAI_CHECKPOINT_STORAGE: "local",
+  })
+  const server = await createServer({ config })
+  t.after(() => server.close())
+  const headers = { origin, "x-moyai-auth-secret": secret, "x-moyai-user-email": "owner@example.test" }
+  let entered!: () => void
+  const upgradeEntered = new Promise<void>(resolve => { entered = resolve })
+  let resume!: () => void
+  const resumeUpgrade = new Promise<void>(resolve => { resume = resolve })
+  server.app.addHook("preHandler", async (request, reply) => {
+    if (!request.ws) return
+    entered()
+    await resumeUpgrade
+    return reply.code(403).send()
+  })
+  const created = await server.app.inject({ method: "POST", url: "/api/sessions", headers, payload: { title: "Test" } })
+  assert.equal(created.statusCode, 201)
+  const address = await server.app.listen({ port: 0, host: "localhost" })
+  const url = `${address.replace(/^http/, "ws")}/api/sessions/${created.json().session.id}/computer/stream?clientId=${randomUUID()}&mode=view&epoch=1`
+  const client = new WebSocket(url, { headers })
+  client.on("error", () => {})
+  const deadline = new AbortController()
+  try {
+    await Promise.race([
+      upgradeEntered,
+      delay(3000, undefined, { signal: deadline.signal }).then(() => assert.fail("Computer WebSocket did not reach the upgrade hook")),
+    ])
+    await Promise.race([
+      server.close(),
+      delay(3000, undefined, { signal: deadline.signal }).then(() => assert.fail("Shutdown waited for the in-flight computer WebSocket upgrade")),
+    ])
+  } finally {
+    deadline.abort()
+    resume()
+    client.terminate()
+  }
+})
