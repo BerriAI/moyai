@@ -7,6 +7,7 @@
     "build": "vite build --config src/vite.config.ts",
     "dev": "vite --config src/vite.config.ts",
     "test": "node --import tsx --test test/*.test.ts",
+    "pretypecheck": "tsc -b ../shared",
     "typecheck": "tsc --project tsconfig.json --noEmit"
   },
   "dependencies": {
