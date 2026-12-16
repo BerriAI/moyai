@@ -1998,10 +1998,10 @@ describe("@moyai/server end-to-end lifecycle", () => {
 
   it("does not retry checkpointing a deleted OpenSandbox on every idle reaper tick", async t => {
     const sandboxId = "deleted-sandbox"
-    const endpointLookups: string[] = []
+    const sandboxLookups: string[] = []
     const opensandbox = createHttpServer((req, res) => {
-      if (req.method === "GET" && req.url?.includes(`/sandboxes/${sandboxId}/endpoints/`)) {
-        endpointLookups.push(req.url)
+      if (req.method === "GET" && req.url?.includes(`/sandboxes/${sandboxId}`)) {
+        sandboxLookups.push(req.url)
       }
       res.writeHead(404, { "content-type": "application/json" })
       res.end(JSON.stringify({ code: "SANDBOX_NOT_FOUND", message: `Sandbox '${sandboxId}' not found` }))
@@ -2035,10 +2035,10 @@ describe("@moyai/server end-to-end lifecycle", () => {
     }, { times: 1 })
     await server.orchestrator.reapIdleSessions()
     assert.equal(listing.mock.callCount(), 1)
-    assert.equal(endpointLookups.length, 1, "the first tick must observe the missing sandbox")
+    assert.deepEqual(sandboxLookups, [`/v1/sandboxes/${sandboxId}`], "the first tick must observe the missing sandbox")
     assert.equal((await server.store.getSession(session.id))?.sandboxId, null, "an unrelated event must not prevent cleanup")
     await server.orchestrator.reapIdleSessions()
-    assert.equal(endpointLookups.length, 1, "the second tick must not reconnect to the missing sandbox")
+    assert.equal(sandboxLookups.length, 1, "the second tick must not reconnect to the missing sandbox")
     const reaped = await server.store.getSession(session.id)
     assert.equal(reaped?.sandboxId, null)
     assert.equal(reaped?.latestCheckpointKey, checkpointKey)

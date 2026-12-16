@@ -673,13 +673,20 @@ createInterface({ input: process.stdin }).on("line", line => {
     assert.equal(response.statusCode, 409)
   })
 
-  it("serves health and activity endpoints", async () => {
+  it("serves health and activity endpoints", async t => {
+    const original = process.env.OPENSANDBOX_ID
+    process.env.OPENSANDBOX_ID = "sandbox-test"
+    t.after(() => {
+      if (original === undefined) delete process.env.OPENSANDBOX_ID
+      else process.env.OPENSANDBOX_ID = original
+    })
     const app = createRunnerApp()
     const res = await app.inject({ method: "GET", url: "/health" })
     assert.equal(res.statusCode, 200)
     const body = res.json()
     assert.equal(body.status, "ok")
     assert.equal(body.activity.canRelease, true)
+    assert.equal((await app.inject("/activity")).json().sandboxId, "sandbox-test")
     await app.close()
   })
 })

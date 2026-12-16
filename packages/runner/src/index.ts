@@ -126,6 +126,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   })
   void app.register(fastifyRateLimit, { max: 300, timeWindow: "1 minute" })
   const activity = new ActivityTracker()
+  const sandboxId = process.env.OPENSANDBOX_ID
   const bridge = new AcpBridge()
   const skills = registerSkills(app)
   const images = registerImages(app, workspaceDir)
@@ -166,6 +167,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     const state = activity.getActivity()
     return {
       ...state,
+      ...(sandboxId && { sandboxId }),
       turnAdmissionScope,
       ...(isRestorePending() ? { needsRestore: true } : {}),
       // A viewer keeps this sandbox alive without blocking the next chat turn.
