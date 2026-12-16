@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { it } from "node:test"
-import { Sandbox, SandboxManager } from "@alibaba-group/opensandbox"
+import { Sandbox, SandboxApiException, SandboxManager } from "@alibaba-group/opensandbox"
 import { loadConfig } from "../config.js"
 import { PostgresStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
@@ -8,6 +8,48 @@ import { SessionOrchestrator } from "./lifecycle.js"
 import { OpenSandboxProvider } from "./opensandbox.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
+
+it("clears the native session when an interrupted turn loses its sandbox even with a checkpoint", { skip: !databaseUrl }, async t => {
+  const store = new PostgresStore(databaseUrl!)
+  t.after(() => store.close())
+  await store.init()
+  const config = loadConfig({
+    DATABASE_URL: databaseUrl,
+    MOYAI_TEMPORAL_ENABLED: "true",
+    OPENSANDBOX_DOMAIN: "opensandbox.test",
+    MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "0",
+  })
+  const provider = new OpenSandboxProvider(config)
+  t.after(() => provider.close())
+  const sessions = new SessionOrchestrator(config, store, provider, {} as never, new LiteLLMGateway(config))
+  const session = await sessions.createSession({ userId: "allocation-test" })
+  t.after(async () => {
+    const cleanup = new PostgresStore(databaseUrl!)
+    try { await cleanup.deleteSession(session.id) } finally { await cleanup.close() }
+  })
+  const binding = { sandboxId: "reclaimed-sandbox", writerEpoch: 1 }
+  await store.updateSession(session.id, {
+    ...binding,
+    sandboxEndpoint: "http://runner.test",
+    nativeSessionId: "created-after-checkpoint",
+    latestCheckpointKey: "previous-checkpoint",
+  })
+  const { run } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Run a turn" })
+  await store.updateRun(run.id, binding)
+  await store.markSubmitted(run.id, null, false)
+  t.mock.method(provider, "connect", async () => {
+    throw new SandboxApiException({ statusCode: 404 })
+  })
+
+  await sessions.failInterruptedTurn({ id: run.id, runId: run.id, sessionId: session.id, kind: "turn" }, true)
+
+  const current = await store.getSession(session.id)
+  assert.equal(current?.sandboxId, null)
+  assert.equal(current.sandboxEndpoint, null)
+  assert.equal(current.nativeSessionId, null)
+  assert.equal(current.latestCheckpointKey, "previous-checkpoint")
+  assert.equal((await store.getRun(run.id))?.status, "failed")
+})
 
 for (const failure of ["create timeout", "endpoint failure"] as const) {
   it(`records a cancelled allocation's ${failure} and allows a new prompt`, { skip: !databaseUrl }, async t => {

@@ -10,7 +10,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import type { ToolCallUpdate } from "@agentclientprotocol/sdk/unstable"
 import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
-import { RunnerStreamEventSchema, TOOL_ACTIVITY_LIMITS, DEFAULT_HARNESSES, RunnerTurnRequestSchema, type RunnerStreamEvent } from "@moyai/shared"
+import { RunnerStreamEventSchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, DEFAULT_HARNESSES, RunnerTurnRequestSchema, type RunnerStreamEvent } from "@moyai/shared"
 import { AcpBridge, normalizePlanEntries, normalizeToolActivity, ToolActivityOutput } from "./acp-bridge.js"
 import { GitHubCredentialLease } from "./github-credentials.js"
 import { createRunnerApp } from "./index.js"
@@ -136,16 +136,16 @@ createInterface({ input: process.stdin }).on("line", async line => {
         credential,
         childEnv: process.env.GH_TOKEN ?? null })
     }
-    if (text === "progress") {
+    if (text === "progress" || text === "unfinished progress") {
       send({ method: "session/update", params: { sessionId: params.sessionId, update: {
         sessionUpdate: "tool_call", toolCallId: "prog-1", title: "Bash", kind: "execute", status: "in_progress",
         rawInput: { command: "npm test" },
       } } })
       send({ method: "session/update", params: { sessionId: params.sessionId, update: {
         sessionUpdate: "tool_call_update", toolCallId: "prog-1", status: "in_progress",
-        rawOutput: { stdout: "running suite 1\\n" },
+        rawOutput: text === "progress" ? { stdout: "running suite 1\\n" } : { stdout: "partial output", stderr: "diagnostic tail" },
       } } })
-      send({ method: "session/update", params: { sessionId: params.sessionId, update: {
+      if (text === "progress") send({ method: "session/update", params: { sessionId: params.sessionId, update: {
         sessionUpdate: "tool_call_update", toolCallId: "prog-1", status: "completed",
         rawOutput: { stdout: "running suite 1\\nall passed\\n" },
       } } })
@@ -173,6 +173,45 @@ createInterface({ input: process.stdin }).on("line", async line => {
     active = id
     const update = update => send({ method: "session/update", params: { sessionId: params.sessionId, update } })
     const chunk = (text, messageId) => update({ sessionUpdate: "agent_message_chunk", messageId, content: { type: "text", text } })
+    const thought = text => update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text } })
+    if (text.startsWith("thought-timer:")) {
+      const secret = text.slice("thought-timer:".length)
+      const split = Math.floor(secret.length / 2)
+      for (let i = 0; i < 50; i++) thought("think ")
+      thought(secret.slice(0, split))
+      await new Promise(resolve => setTimeout(resolve, 600))
+      thought(secret.slice(split) + " before answering")
+      chunk("Answer")
+      reply({ stopReason: "end_turn" })
+      return
+    }
+    if (text.startsWith("thought-overlap:")) {
+      const secret = text.slice("thought-overlap:".length)
+      thought("Checking " + secret.slice(0, -2))
+      await new Promise(resolve => setTimeout(resolve, 600))
+      thought(secret.slice(-2) + " before answering")
+      reply({ stopReason: "end_turn" })
+      return
+    }
+    if (text.startsWith("thought-exit:")) {
+      thought("Buffered thought")
+      if (text.endsWith("error")) send({ id, error: { code: -32603, message: "fixture failed" } })
+      else if (text.endsWith("complete")) reply({ stopReason: "end_turn" })
+      else update({ sessionUpdate: "plan", entries: [{ content: "Cancel now", status: "in_progress", priority: "medium" }] })
+      return
+    }
+    if (text.startsWith("thought-prefix:")) {
+      const secret = text.slice("thought-prefix:".length)
+      thought("key " + secret + " tail " + secret.slice(0, Math.floor(secret.length / 2)))
+      reply({ stopReason: "end_turn" })
+      return
+    }
+    if (text.startsWith("thought-limit:")) {
+      thought(text.slice("thought-limit:".length))
+      await new Promise(resolve => setTimeout(resolve, 400))
+      reply({ stopReason: "end_turn" })
+      return
+    }
     if (text === "segmented" || text === "tool only") {
       if (text === "segmented") chunk("Running tests.")
       else chunk("  ")
@@ -664,6 +703,94 @@ describe("ACP process reuse", () => {
     ])
   })
 
+  it("batches thought chunks without newlines while the prompt is still running and holds split secrets", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const secret = randomUUID()
+    const events: RunnerStreamEvent[] = []
+    await withRedactedSecrets([secret], () => bridge.runTurn(
+      { ...request(), prompt: "thought-timer:" + secret }, root, new AbortController().signal, event => events.push(event),
+    ))
+    const output = events.filter(e => e.type === "thought_delta" || e.type === "delta")
+    assert.deepEqual(output, [
+      { type: "thought_delta", text: "think ".repeat(50) },
+      { type: "thought_delta", text: "[REDACTED] before answering" },
+      { type: "delta", text: "Answer" },
+    ])
+  })
+
+  for (const exit of ["complete", "error", "cancel"]) {
+    it(`flushes buffered thought on prompt ${exit}`, async t => {
+      const bridge = new AcpBridge()
+      t.after(() => bridge.close())
+      const controller = new AbortController()
+      const events: RunnerStreamEvent[] = []
+      const turn = bridge.runTurn({ ...request(), prompt: "thought-exit:" + exit }, root, controller.signal, event => {
+        events.push(event)
+        if (event.type === "plan") controller.abort()
+      })
+      if (exit === "complete") await turn
+      else await assert.rejects(turn, exit === "cancel" ? { name: "AbortError" } : /fixture failed/)
+      assert.deepEqual(events.filter(e => e.type === "thought_delta"), [{ type: "thought_delta", text: "Buffered thought" }])
+      if (exit === "complete") assert.equal(events.at(-2)?.type, "thought_delta")
+    })
+  }
+
+  it("keeps streaming thoughts after overlapping secrets split across updates", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const shortSecret = randomUUID()
+    const longSecret = shortSecret + "XYZ"
+    const events: RunnerStreamEvent[] = []
+    await withRedactedSecrets([shortSecret, longSecret], () => bridge.runTurn(
+      { ...request(), prompt: "thought-overlap:" + longSecret }, root, new AbortController().signal, event => events.push(event),
+    ))
+    assert.deepEqual(events.filter(e => e.type === "thought_delta"), [
+      { type: "thought_delta", text: "Checking " },
+      { type: "thought_delta", text: "[REDACTED] before answering" },
+    ])
+  })
+
+  it("emits an uncompleted secret prefix on the terminal flush while still redacting full secrets", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const secret = randomUUID()
+    const events: RunnerStreamEvent[] = []
+    await withRedactedSecrets([secret], () => bridge.runTurn(
+      { ...request(), prompt: "thought-prefix:" + secret }, root, new AbortController().signal, event => events.push(event),
+    ))
+    assert.deepEqual(events.filter(e => e.type === "thought_delta"), [
+      { type: "thought_delta", text: `key [REDACTED] tail ${secret.slice(0, Math.floor(secret.length / 2))}` },
+    ])
+  })
+
+  it("keeps a thought that fits the stream limit untruncated across the terminal flush", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const text = "x".repeat(THOUGHT_STREAM_LIMITS.maxBytes)
+    const events: RunnerStreamEvent[] = []
+    await bridge.runTurn({ ...request(), prompt: "thought-limit:" + text }, root, new AbortController().signal, event => events.push(event))
+    const thoughtText = events.flatMap(e => e.type === "thought_delta" ? [e.text] : []).join("")
+    assert.equal(thoughtText, text)
+  })
+
+  it("redacts a secret cut short by the thought capture limit", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const secret = randomUUID().repeat(4)
+    const prefix = secret.slice(0, secret.length / 2)
+    const captureLimit = 2 * THOUGHT_STREAM_LIMITS.maxBytes
+    const repeated = `${secret} `.repeat(Math.floor((captureLimit - prefix.length) / (secret.length + 1)))
+    const text = repeated.padEnd(captureLimit - prefix.length) + secret
+    const events: RunnerStreamEvent[] = []
+    await withRedactedSecrets([secret], () => bridge.runTurn(
+      { ...request(), prompt: "thought-limit:" + text }, root, new AbortController().signal, event => events.push(event),
+    ))
+    const thoughtText = events.flatMap(e => e.type === "thought_delta" ? [e.text] : []).join("")
+    assert.ok(!thoughtText.includes(prefix))
+    assert.ok(thoughtText.endsWith("[REDACTED]\n[… truncated]"))
+  })
+
   it("cancels a prompt, keeps a responsive process, and never replays a dispatched prompt", async t => {
     const bridge = new AcpBridge({ promptTimeoutMs: 500 })
     t.after(() => bridge.close())
@@ -939,6 +1066,19 @@ describe("ACP process reuse", () => {
     }
   })
 
+  it("flushes buffered diagnostics before completing a turn with unfinished tools", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const events: RunnerStreamEvent[] = []
+    await bridge.runTurn({ ...request(), prompt: "unfinished progress" }, root, new AbortController().signal,
+      event => events.push(event))
+    const updates = events.filter(event => event.type === "tool_call" && event.callId === "prog-1")
+    assert.deepEqual(updates.at(-1)?.details, {
+      kind: "execute", command: "npm test", output: "partial output", stderr: "diagnostic tail",
+    })
+    assert.equal(events.at(-1)?.type, "complete")
+  })
+
   it("keeps the missing native ID until a recovery prompt succeeds with history", async t => {
     const bridge = new AcpBridge({ idleMs: 60_000 })
     t.after(() => bridge.close())
@@ -1087,6 +1227,57 @@ test("normalizes command input and console output split across ACP updates", asy
     const event = RunnerStreamEventSchema.parse({ type: "tool_result", callId: "shell", output: "", details: final })
     assert.equal(event.type, "tool_result")
     assert.deepEqual(event.details, final)
+  })
+})
+
+test("flushes a non-terminal output tail and redacts stderr across ACP updates", async () => {
+  const secret = randomUUID()
+  await withRedactedSecrets([secret], async () => {
+    for (const content of [false, true]) {
+      const stderrBuffer = new ToolActivityOutput()
+      const inlineOutput = new ToolActivityOutput()
+      const started = normalizeToolActivity({
+        toolCallId: "shell", kind: "execute", status: "in_progress",
+      }, undefined, undefined, stderrBuffer, inlineOutput)
+      const output = "first line\nlast line"
+      const progress = normalizeToolActivity({
+        toolCallId: "shell", status: "in_progress",
+        ...(content ? { content: [{ type: "content", content: { type: "text", text: output } }] } : {}),
+        rawOutput: content ? undefined : { stdout: output },
+      }, started, undefined, stderrBuffer, inlineOutput)
+      assert.equal(progress.output, "first line\n")
+      const result = normalizeToolActivity(
+        { toolCallId: "shell", status: "completed" }, progress, undefined, stderrBuffer, inlineOutput)
+      assert.equal(result.output, output)
+    }
+    const stderrBuffer = new ToolActivityOutput()
+    const progress = normalizeToolActivity({
+      toolCallId: "shell", kind: "execute", status: "in_progress", rawOutput: { stderr: secret.slice(0, 8) },
+    }, undefined, undefined, stderrBuffer)
+    assert.equal(progress.stderr, undefined)
+    const result = normalizeToolActivity({
+      toolCallId: "shell", status: "failed", rawOutput: { stderr: secret.slice(8) + "\n" },
+    }, progress, undefined, stderrBuffer)
+    assert.equal(result.stderr, "[REDACTED]\n")
+  })
+})
+
+test("redacts a split stderr credential even when the second chunk repeats the prefix", () => {
+  const prefix = "example-"
+  const tail = prefix + randomUUID()
+  withRedactedSecrets([prefix + tail], () => {
+    const buffer = new ToolActivityOutput()
+    const progress = normalizeToolActivity({
+      toolCallId: "shell", kind: "execute", status: "in_progress", rawOutput: { stderr: prefix },
+    }, undefined, undefined, buffer)
+    const next = normalizeToolActivity({
+      toolCallId: "shell", status: "in_progress", rawOutput: { stderr: tail + "\n" },
+    }, progress, undefined, buffer)
+    assert.equal(next.stderr, "[REDACTED]\n")
+    const final = normalizeToolActivity({
+      toolCallId: "shell", status: "failed", rawOutput: { stderr: prefix + tail + "\nfinished" },
+    }, next, undefined, buffer)
+    assert.equal(final.stderr, "[REDACTED]\nfinished")
   })
 })
 

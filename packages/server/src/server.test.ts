@@ -390,6 +390,33 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(server.app.server.listening, false)
     assert.equal(await started, "portable-default")
   })
+
+  it("sends the default portable memory and CPU with an OpenSandbox create request", async t => {
+    const requests: Request[] = []
+    t.mock.method(globalThis, "fetch", async (...args: Parameters<typeof fetch>) => {
+      const request = new Request(...args)
+      if (request.method !== "POST" || new URL(request.url).pathname !== "/v1/sandboxes") {
+        return new Response(null, { status: 404 })
+      }
+      requests.push(request)
+      return Response.json({ code: "INVALID_PARAMETER", message: "test sandbox unavailable" }, { status: 400 })
+    })
+    const config = loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
+      MOYAI_TEMPORAL_ENABLED: "false",
+      OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+      MOYAI_OPENSANDBOX_WARM_POOL_MIN: "0",
+      MOYAI_OPENSANDBOX_WARM_POOL_MAX: "0",
+    })
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const blueprint = server.orchestrator.getBlueprint()
+    await assert.rejects(server.sandboxes.allocate("sess-default", blueprint), /test sandbox unavailable/)
+    assert.equal(requests.length, 1)
+    const payload = await requests[0].json() as { resourceLimits: unknown }
+    assert.deepEqual(payload.resourceLimits, { cpu: "500m", memory: "4Gi" })
+  })
+
   it("defaults to Temporal and requires Postgres for session recovery", async () => {
     const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local" })
     assert.equal(config.temporalEnabled, true)
@@ -1130,9 +1157,12 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.deepEqual(copied.map(e => [e.runId, e.payload.text, e.payload.segments]), [
       [null, text, segments], [null, text, segments], [null, "An independent answer.", undefined],
     ])
+    const copiedToolCalls = (await server.store.listEvents(linkedId)).filter(e => e.kind === "tool_call")
+    assert.deepEqual(new Set(copiedToolCalls.map(e => e.payload.sourceRunId)), runIds)
     await send(linkedId, "Continue from the switch")
     const handoff = await readFile(join(await workspaceFor(linkedId), ".moyai", "handoff-context.md"), "utf8")
     assert.equal(handoff.split(text).length - 1, 2)
+    assert.equal(handoff.match(/> Tool call: Run tests/g)?.length, runIds.size)
     assert.doesNotMatch(handoff, /tests\.Renamed/)
     assert.equal(handoff.split(segments[0]).length - 1, 2, "completed turns must not repeat deltas flushed before tool calls")
   })

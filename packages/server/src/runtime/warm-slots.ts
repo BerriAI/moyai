@@ -117,11 +117,11 @@ export class PostgresWarmSlots implements WarmSlots {
       ), locked AS (
         SELECT slots.slot, slots.owner FROM sandbox_warm_slots AS slots
         JOIN surplus USING (slot, owner)
-        WHERE slots.pool = $1 AND slots.replica = $5
+        WHERE slots.pool = $1
           AND slots.expires_at > statement_timestamp() AND slots.available_until > statement_timestamp()
         FOR UPDATE OF slots SKIP LOCKED
       )
-      UPDATE sandbox_warm_slots AS slots SET available_until = NULL
+      UPDATE sandbox_warm_slots AS slots SET available_until = NULL, replica = $5
       FROM locked WHERE slots.pool = $1 AND slots.slot = locked.slot AND slots.owner = locked.owner
       RETURNING slots.slot, slots.owner, slots.sandbox_id AS "sandboxId"`, [this.pool, min, max, compatibility, this.replica])
     return rows
