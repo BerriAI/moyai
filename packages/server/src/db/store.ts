@@ -810,9 +810,7 @@ export class PostgresStore implements Store {
     const copied = await this.db.execute(sql`
       INSERT INTO session_events (id, session_id, seq, kind, payload, created_at)
       SELECT ${targetId} || ':' || seq, ${targetId}, row_number() OVER (ORDER BY seq),
-        kind, CASE WHEN kind = 'generated_image' THEN payload || jsonb_build_object(
-          'sourceSession', COALESCE(payload->>'sourceSession', ${source.id}::text))
-        WHEN kind IN ('assistant_message', 'assistant_delta') THEN payload || jsonb_build_object(
+        kind, CASE WHEN kind IN ('assistant_message', 'assistant_delta') THEN payload || jsonb_build_object(
           'harnessId', COALESCE(payload->>'harnessId', ${source.harnessId}::text),
           'harnessName', COALESCE(payload->>'harnessName', CASE
             WHEN COALESCE(payload->>'harnessId', ${source.harnessId}::text) = ${source.harnessId}
@@ -828,6 +826,16 @@ export class PostgresStore implements Store {
       WHERE session_id = ${source.id} AND seq <= ${source.latestEventSeq}
         AND kind IN (${sql.join(kinds.map(kind => sql`${kind}`), sql`, `)})
     `)
+    // Images are deleted with their session. Keep the new transcript self-contained.
+    if (copied.rowCount && kinds.includes("generated_image")) {
+      await this.db.execute(sql`
+        INSERT INTO session_images (session_id, name, bytes)
+        SELECT ${targetId}, name, bytes FROM session_images
+        WHERE session_id = ${source.id} AND name IN (
+          SELECT payload->>'name' FROM session_events WHERE session_id = ${targetId} AND kind = 'generated_image'
+        )
+      `)
+    }
     if (copied.rowCount) await this.updateSession(targetId, { latestEventSeq: copied.rowCount })
   }
 
@@ -1429,7 +1437,10 @@ export class MemoryStore implements Store {
       if (!visible.has(event.kind)) continue
       const seq = ++target.latestEventSeq
       let payload = event.runId === null ? event.payload : { ...event.payload, sourceRunId: event.runId }
-      if (event.kind === "generated_image") payload = { ...payload, sourceSession: payload.sourceSession ?? source.id }
+      if (event.kind === "generated_image" && typeof payload.name === "string") {
+        const bytes = this.images.get(source.id)?.get(payload.name)
+        if (bytes) await this.saveImage(targetId, payload.name, Buffer.from(bytes))
+      }
       if (event.kind === "assistant_delta" || event.kind === "assistant_message") {
         const harnessId = String(payload.harnessId ?? source.harnessId)
         payload = { ...payload, harnessId, harnessName: payload.harnessName ?? (harnessId === source.harnessId ? harnessName : harnessId) }

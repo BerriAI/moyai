@@ -875,6 +875,8 @@ describe("@moyai/server end-to-end lifecycle", () => {
         const name = `image-${crypto.randomUUID()}.png`
         const bytes = Buffer.from("test image")
         await server.store.saveImage(session.id, name, bytes)
+        const unused = `image-${crypto.randomUUID()}.png`
+        await server.store.saveImage(session.id, unused, bytes)
         const events = [
           ["first", "user_message", { text: "First prompt" }],
           ["first", "tool_call", { callId: "read", name: "Read" }],
@@ -891,11 +893,14 @@ describe("@moyai/server end-to-end lifecycle", () => {
           payload: { harnessId: "claude-code", modelId: "sonnet" },
         })
         assert.equal(switchedBack.statusCode, 201, switchedBack.body)
-        for (const id of [linkedId, switchedBack.json().session.id]) {
+        for (const [parent, id] of [[session.id, linkedId], [linkedId, switchedBack.json().session.id]]) {
+          assert.equal((await server.app.inject({ method: "DELETE", url: `/api/sessions/${parent}` })).statusCode, 200)
+          assert.equal(await server.store.getImage(parent, name), undefined)
+          assert.equal(await server.store.getImage(id, unused), undefined)
           const copied = (await server.store.listEvents(id)).filter(event => events.some(([, kind]) => kind === event.kind))
           const image = copied.find(event => event.kind === "generated_image")!.payload
-          assert.equal(image.sourceSession, session.id)
-          const preview = await server.app.inject({ url: `/api/sessions/${image.sourceSession}/images/${image.name}` })
+          assert.equal(image.sourceSession, undefined)
+          const preview = await server.app.inject({ url: `/api/sessions/${id}/images/${image.name}` })
           assert.equal(preview.statusCode, 200)
           assert.deepEqual(preview.rawPayload, bytes)
           assert.deepEqual(copied.map(event => [event.runId, event.kind, event.payload.sourceRunId]),
