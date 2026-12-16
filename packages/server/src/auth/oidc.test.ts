@@ -1067,3 +1067,121 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     assert.equal(await store.getGatewayGrant(user.id), null)
   })
 })
+
+describe("OIDC recovery during a running turn", () => {
+  for (const mode of [
+    "silent", "expired", "rejected", "opaque", "outage", "new-login",
+    "logout", "interrupted", "different-team", "upstream-401",
+  ] as const) {
+    it(`keeps the active model request bound to its owner (${mode})`, { timeout: 10_000 }, async t => {
+      const key = makeKeyPair("ES256", "example-run")
+      let now = Date.now()
+      let nonce = ""
+      let refreshes = 0
+      let requests = 0
+      let currentToken = ""
+      let team = "example-team"
+      const renewable = ["rejected", "opaque", "outage", "silent"].includes(mode)
+      t.mock.method(Date, "now", () => now)
+      t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+        if (url === `${idpIssuer}/.well-known/openid-configuration`) return Response.json(discoveryDoc())
+        if (url === `${idpIssuer}/oauth2/jwks`) return Response.json({ keys: [key.jwk] })
+        if (url === `${idpIssuer}/oauth2/token`) {
+          if ((init?.body as URLSearchParams).get("grant_type") === "refresh_token") {
+            refreshes++
+            if (mode === "rejected") return Response.json({ error: "invalid_grant" }, { status: 400 })
+            if (mode === "opaque") return Response.json({ access_token: "example-opaque" })
+            // Both the optional metadata lookup and model authorization attempt renewal.
+            if (mode === "outage" && refreshes <= 2) return new Response(null, { status: 503 })
+          }
+          currentToken = signJwt(key, baseClaims(nonce, Math.floor(now / 1000), { groups: [team] }))
+          return Response.json({ id_token: currentToken, ...(renewable && { refresh_token: "example-refresh" }) })
+        }
+        if (url === `${gatewayUrl}/model/info`) return Response.json({ data: [] })
+        assert.equal(url, `${gatewayUrl}/v1/messages`)
+        requests++
+        assert.ok(new Headers(init?.headers).get("authorization") === `Bearer ${currentToken}`)
+        if (mode === "upstream-401") return Response.json({ error: "Unauthorized" }, { status: 401 })
+        return new Response("data: done\n\n", { headers: { "content-type": "text/event-stream" } })
+      })
+      const server = await serverWithSso(accountsConfig)
+      t.after(() => server.close())
+      const { store, app } = server
+      const oidc = (await new SsoConfiguration(accountsConfig, store).login())!
+      const login = new AccountLogin(accountsConfig, store, {
+        startPath: oidc.startPath, callbackPath: oidc.callbackPath, current: async () => oidc,
+      })
+      const gateway = new LiteLLMGateway(accountsConfig, login)
+      const signIn = async (previous?: string) => {
+        const start = await app.inject({ method: "POST", url: oidc.startPath })
+        const params = new URL(start.json().url).searchParams
+        nonce = params.get("nonce")!
+        const flow = start.cookies.find(c => c.name.endsWith("moyai_oidc_login"))!
+        const callback = await app.inject({
+          method: "GET", url: oidc.callbackPath, query: { code: "example-code", state: params.get("state")! },
+          cookies: { [flow.name]: flow.value, ...(previous && { [oidc.sessionCookie]: previous }) },
+        })
+        assert.equal(callback.headers.location, "/")
+        return callback.cookies.find(c => c.name === oidc.sessionCookie)!.value
+      }
+      const cookie = await signIn()
+      const user = await oidc.identify(cookie)
+      const session = await server.orchestrator.createSession({ userId: user.id })
+      const run = await store.createRun({
+        id: "example-run", sessionId: session.id, operationKey: "example-operation", status: "running", prompt: "test",
+        harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+        traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+      })
+      const access = await gateway.runnerAccess(user.id, run.id, "trace")
+      const post = () => app.inject({
+        method: "POST", url: "/api/internal/gateway/v1/messages",
+        headers: { "x-api-key": access.gatewayApiKey },
+        payload: { model: session.modelId, stream: true, messages: [] },
+      })
+      if (mode === "new-login") await signIn(cookie)
+      else if (mode !== "upstream-401") now += 601_000
+      let pause!: () => void
+      const waiting = new Promise<void>(resolve => { pause = resolve })
+      const append = store.appendEvent.bind(store)
+      t.mock.method(store, "appendEvent", async (...args: Parameters<typeof append>) => {
+        const event = await append(...args)
+        if (event.payload.code === "auth_required") pause()
+        return event
+      })
+      const result = post().then(response => response)
+      if (["expired", "rejected", "opaque", "logout", "interrupted", "different-team"].includes(mode)) {
+        await waiting
+        assert.equal(requests, 0)
+        await assert.rejects(oidc.identify(cookie), SignInRequired)
+        if (mode === "logout") await oidc.logout(cookie)
+        if (mode === "interrupted") await store.updateRun(run.id, { status: "interrupted" })
+        if (mode === "different-team") team = "other-team"
+        await signIn(cookie)
+      }
+      const response = await result
+      if (mode === "upstream-401") {
+        assert.equal(response.statusCode, 401)
+        assert.equal(requests, 1)
+        return
+      }
+      if (mode === "logout" || mode === "interrupted" || mode === "different-team") {
+        assert.equal(requests, 0)
+        assert.match(response.body, /event: error/)
+        return
+      }
+      assert.equal(response.statusCode, 200)
+      assert.match(response.body, /data: done/)
+      assert.equal(requests, 1)
+      if (mode !== "new-login" && mode !== "silent") {
+        const events = await store.listEvents(session.id)
+        assert.deepEqual(events.map(event => event.payload.code).filter(Boolean),
+          [mode === "outage" ? "auth_retry" : "auth_required", "auth_resumed"])
+        assert.match(response.body, /^: waiting for sign-in/)
+      }
+      assert.equal(refreshes, mode === "outage" ? 3 : renewable ? 1 : 0)
+      if (mode !== "outage" && mode !== "silent") await assert.rejects(oidc.identify(cookie), SignInRequired)
+      assert.equal((await post()).statusCode, 200)
+      assert.equal(requests, 2)
+    })
+  }
+})
