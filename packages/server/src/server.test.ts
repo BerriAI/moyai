@@ -419,11 +419,13 @@ describe("@moyai/server end-to-end lifecycle", () => {
         payload: { content: "Continue from where Claude Code left off" },
       })
       assert.equal(linkedTurn1.statusCode, 202)
+      const linkedRun1 = linkedTurn1.json().run.id
       for (let i = 0; i < 40; i++) {
         const cur = await server.store.getSession(linked.id)
-        if (cur?.status === "idle" && capturedPrompts.length >= 2) break
+        if (cur?.status === "idle" && (await server.store.getRun(linkedRun1))?.finishedAt) break
         await new Promise((r) => setTimeout(r, 50))
       }
+      assert.equal((await server.store.getRun(linkedRun1))?.status, "completed")
       const handoffFile = await readFile(join(wsDir, ".moyai/handoff-context.md"), "utf8")
       assert.equal(await readFile(join(repoDir, sourceFile), "utf8"), "export const version = 2\n")
       await assert.rejects(access(join(repoDir, ".env")), { code: "ENOENT" })
@@ -527,10 +529,12 @@ describe("@moyai/server end-to-end lifecycle", () => {
         payload: { content: "Continue with the workspace change" },
       })
       assert.equal(resumedTurn.statusCode, 202)
+      const resumedRun = resumedTurn.json().run.id
       for (let i = 0; i < 40; i++) {
-        if ((await server.store.getSession(resumed.id))?.status === "idle" && capturedPrompts.length >= 4) break
+        if ((await server.store.getSession(resumed.id))?.status === "idle" && (await server.store.getRun(resumedRun))?.finishedAt) break
         await new Promise((r) => setTimeout(r, 50))
       }
+      assert.equal((await server.store.getRun(resumedRun))?.status, "completed")
       assert.equal(await readFile(draft, "utf8"), "Uncommitted workspace change")
       const resumedHandoff = await readFile(join(wsDir, ".moyai/handoff-context.md"), "utf8")
       assert.match(resumedHandoff, /### Assistant \(Claude Code\)/)
@@ -553,11 +557,12 @@ describe("@moyai/server end-to-end lifecycle", () => {
       assert.equal(fullHistory.length, 113)
       assert.equal(fullHistory[0].payload.text, "Old transcript marker")
       assert.equal(fullHistory[1].payload.text, "x".repeat(5000))
-      await server.orchestrator.startTurn({ sessionId: longLinked.id, userId: session.userId, prompt: "Continue" })
+      const { run: longRun } = await server.orchestrator.startTurn({ sessionId: longLinked.id, userId: session.userId, prompt: "Continue" })
       for (let i = 0; i < 40; i++) {
-        if ((await server.store.getSession(longLinked.id))?.status === "idle" && capturedPrompts.length >= 5) break
+        if ((await server.store.getSession(longLinked.id))?.status === "idle" && (await server.store.getRun(longRun.id))?.finishedAt) break
         await new Promise((r) => setTimeout(r, 50))
       }
+      assert.equal((await server.store.getRun(longRun.id))?.status, "completed")
       const boundedHandoff = await readFile(join(wsDir, ".moyai/handoff-context.md"), "utf8")
       assert.ok(boundedHandoff.length <= 64_000)
       assert.match(boundedHandoff, /Earlier transcript content omitted/)
