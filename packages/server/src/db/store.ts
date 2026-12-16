@@ -105,6 +105,13 @@ const DUPLICATE_EMAIL = "A password account with this email already exists."
 
 type ApprovalDecision = Pick<Approval, "status" | "decidedBy" | "decidedAt">
 
+interface ConversationMessage {
+  seq: number
+  role: "user" | "assistant"
+  text: string
+  at: string
+}
+
 export interface SessionTextMatch {
   session: Session
   /** The most recent matching conversation message, or null when only the title matched. */
@@ -151,6 +158,8 @@ export interface Store {
   listSessions(userId?: string): Promise<Session[]>
   /** Sessions `userId` owns whose title or conversation text contains `query` (case-insensitive), most recently active first. */
   searchSessions(userId: string, query: string, limit: number): Promise<SessionTextMatch[]>
+  /** Newest first, excluding non-conversation events. */
+  conversationPage(sessionId: string, beforeSeq: number | undefined, limit: number, maxChars: number): Promise<ConversationMessage[]>
   updateSession(id: string, patch: Partial<Session>, requireCheckpointArchive?: boolean): Promise<Session | null>
   deleteSession(id: string): Promise<boolean>
   incrementWriterEpoch(id: string): Promise<number>
@@ -977,11 +986,28 @@ export class PostgresStore implements Store {
     return rows.map(mapSession)
   }
 
+  async conversationPage(sessionId: string, beforeSeq: number | undefined, limit: number, maxChars: number) {
+    const result = await this.db.execute(sql`
+      SELECT seq, CASE WHEN kind = 'user_message' THEN 'user' ELSE 'assistant' END AS role,
+             left(payload->>'text', ${maxChars}) AS text, created_at
+      FROM session_events
+      WHERE session_id = ${sessionId}
+        ${beforeSeq === undefined ? sql`` : sql`AND seq < ${beforeSeq}`}
+        AND kind IN ('user_message', 'assistant_message') AND jsonb_typeof(payload->'text') = 'string'
+      ORDER BY seq DESC LIMIT ${limit}`)
+    return result.rows.map(row => ({
+      seq: Number(row.seq), role: row.role as ConversationMessage["role"], text: String(row.text), at: toIso(row.created_at as Date),
+    }))
+  }
+
   async searchSessions(userId: string, query: string, limit: number): Promise<SessionTextMatch[]> {
     const pattern = likePattern(query)
+    // Drizzle drops column qualifiers in single-table projections. Keep the
+    // outer sessions.id explicit so it never resolves to session_events.id.
     const match = sql<string | null>`(
       SELECT payload->>'text' FROM session_events
-      WHERE session_id = ${sessionsTable.id}
+      WHERE session_id = sessions.id
+        AND jsonb_typeof(payload->'text') = 'string'
         AND kind IN ('user_message', 'assistant_message')
         AND payload->>'text' ILIKE ${pattern}
       ORDER BY seq DESC LIMIT 1)`
@@ -1873,6 +1899,18 @@ export class MemoryStore implements Store {
       .filter((s) => !userId || s.userId === userId)
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
   }
+  async conversationPage(sessionId: string, beforeSeq: number | undefined, limit: number, maxChars: number) {
+    const events = this.events.get(sessionId) ?? []
+    const page: ConversationMessage[] = []
+    for (let i = events.length - 1; i >= 0 && page.length < limit; i--) {
+      const { seq, kind, payload, createdAt } = events[i]
+      if (beforeSeq !== undefined && seq >= beforeSeq) continue
+      if ((kind !== "user_message" && kind !== "assistant_message") || typeof payload.text !== "string") continue
+      page.push({ seq, role: kind === "user_message" ? "user" : "assistant", text: payload.text.slice(0, maxChars), at: createdAt })
+    }
+    return page
+  }
+
   async searchSessions(userId: string, query: string, limit: number): Promise<SessionTextMatch[]> {
     const needle = query.toLowerCase()
     const results: SessionTextMatch[] = []

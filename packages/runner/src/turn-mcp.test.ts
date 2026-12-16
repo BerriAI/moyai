@@ -118,6 +118,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
         env: { TEST_AUTH: "false", TEST_SECRET: environmentSecret, EXAMPLE_HTTP: method === "unsupported" ? "off" : "on" },
         additionalServers: { fake: { url: "https://wrong.example", token: "ignored" } },
         harness: DEFAULT_HARNESSES.find(h => h.id === "custom"),
+        sessionLookup: { ...sessionLookup, token: "example-lookup-" + method },
         gatewayBaseUrl, gatewayApiKey: "example-key", delegation: { ...delegation, token: "example-" + method },
         attribution: { "x-moyai-user-id": "sample", "x-moyai-session-id": sessionId, "x-moyai-run-id": runId, "x-moyai-harness-id": "custom" },
       },
@@ -133,6 +134,8 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
     assert.equal(unavailable.length, 0)
     assert.ok(response.body.includes(`session/${method} moyai Bearer [REDACTED]`))
     assert.ok(response.body.includes(`session/${method} slack Bearer [REDACTED] https://moyai.example/api/internal/slack`))
+    assert.ok(response.body.includes(`session/${method} sessions Bearer [REDACTED]`))
+    assert.ok(!response.body.includes("example-lookup-" + method))
     assert.ok(!response.body.includes("wrong.example"))
     assert.ok(!response.body.includes("example-slack-" + method))
     assert.ok(!response.body.includes("example-" + method))

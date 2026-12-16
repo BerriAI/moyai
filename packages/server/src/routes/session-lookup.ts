@@ -12,7 +12,8 @@ const MESSAGE_CHARS = 2000
 const TRANSCRIPT_BUDGET_CHARS = 24_000
 
 function clip(text: string, max: number): string {
-  return text.length <= max ? text : text.slice(0, max) + "… [truncated]"
+  const suffix = "… [truncated]"
+  return text.length <= max ? text : text.slice(0, Math.max(0, max - suffix.length)) + suffix.slice(0, max)
 }
 
 /** A short excerpt centered on the first case-insensitive occurrence of `query`. */
@@ -69,7 +70,7 @@ export function registerSessionLookup(app: FastifyInstance, config: AppConfig, s
     })
 
     server.registerTool("read_session", {
-      description: "Read the conversation of one of the session owner's sessions, oldest of the returned page first. Each message carries its seq; pass beforeSeq (the smallest seq already seen) to page back through older messages.",
+      description: "Read the conversation of one of the session owner's sessions, oldest of the returned page first. Each message carries its seq; when hasMore is true, pass beforeSeq (the smallest seq already seen) to page back through older messages.",
       inputSchema: {
         sessionId: z.string().trim().min(1),
         limit: z.number().int().min(1).max(200).optional(),
@@ -81,21 +82,20 @@ export function registerSessionLookup(app: FastifyInstance, config: AppConfig, s
         if (!target || target.userId !== caller.userId) {
           return { isError: true, content: [{ type: "text", text: "Session not found." }] }
         }
-        const events = await store.listEvents(target.id, 0, undefined, beforeSeq === undefined ? undefined : beforeSeq - 1)
-        const conversation = events.filter(e =>
-          (e.kind === "user_message" || e.kind === "assistant_message") && typeof e.payload.text === "string")
-        const messages: Array<{ seq: number; role: "user" | "assistant"; text: string; at: string }> = []
+        // One extra row and character tell us if there is another page or a truncated message.
+        const page = await store.conversationPage(target.id, beforeSeq, limit + 1, MESSAGE_CHARS + 1)
+        const messages = []
         let budget = TRANSCRIPT_BUDGET_CHARS
-        for (const event of conversation.reverse()) {
+        for (const event of page) {
           if (messages.length >= limit || budget <= 0) break
-          const text = clip(String(event.payload.text), Math.min(MESSAGE_CHARS, Math.max(budget, SNIPPET_CHARS)))
+          const text = clip(event.text, Math.min(MESSAGE_CHARS, budget))
           budget -= text.length
-          messages.push({ seq: event.seq, role: event.kind === "user_message" ? "user" : "assistant", text, at: event.createdAt })
+          messages.push({ ...event, text })
         }
         messages.reverse()
         return { content: [{ type: "text", text: JSON.stringify({
           session: listedSession(target, caller.id),
-          olderMessages: conversation.length - messages.length,
+          hasMore: page.length > messages.length,
           messages,
         }) }] }
       } catch {

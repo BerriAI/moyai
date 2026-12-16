@@ -10,9 +10,10 @@ import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
-function fixture() {
+function fixture(mode = "dev") {
   return createServer({
-    config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
+    config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: mode, MOYAI_TEMPORAL_ENABLED: "false",
+      MOYAI_PUBLIC_URL: "https://moyai.example.test", MOYAI_AUTH_PROXY_SECRET: "test-only-session-lookup-fixture-32" }),
     sandboxes: new WarmEndpointPoolProvider([]),
   })
 }
@@ -42,6 +43,17 @@ function toolCaller(app: { inject: (opts: object) => Promise<{ statusCode: numbe
 }
 
 describe("session lookup MCP", () => {
+  it("requires the active run credential without a browser session in proxy mode", async t => {
+    const { app, store, orchestrator, config, close } = await fixture("proxy")
+    t.after(close)
+    const session = await orchestrator.createSession({ userId: "alex", title: "Notes" })
+    await activeRun(store, session.id, "run-protected")
+    const call = toolCaller(app, config)
+    assert.equal((await app.inject({ method: "GET", url: "/api/sessions" })).statusCode, 401)
+    assert.equal((await call("run-protected", "wrong", "search_sessions", {})).statusCode, 401)
+    assert.equal((await call("run-protected", undefined, "search_sessions", {})).statusCode, 200)
+  })
+
   it("scopes search and reads to the calling session's owner and requires an active interactive run", async t => {
     const { app, store, orchestrator, config, close } = await fixture()
     t.after(close)
@@ -77,8 +89,10 @@ describe("session lookup MCP", () => {
 
     // Reading returns the conversation and pages back by seq.
     const read = await call("run-mine", undefined, "read_session", { sessionId: other.id })
-    const transcript = JSON.parse(read.result!.content[0].text) as { olderMessages: number; messages: Array<{ seq: number; role: string; text: string }> }
-    assert.equal(transcript.olderMessages, 0)
+    const transcript = JSON.parse(read.result!.content[0].text) as { hasMore: boolean; messages: Array<{ seq: number; role: string; text: string }> }
+    assert.equal(transcript.hasMore, false)
+    const first = await call("run-mine", undefined, "read_session", { sessionId: other.id, limit: 1 })
+    assert.equal(JSON.parse(first.result!.content[0].text).hasMore, true)
     assert.deepEqual(transcript.messages.map(m => [m.role, m.text]), [
       ["user", "The retry loop in dispatch.ts is flaky"],
       ["assistant", "Fixed by pinning the temporal timeout"],
@@ -168,6 +182,13 @@ for (const mode of ["memory", "postgres"] as const) {
     await make("sess-search-c", "sam", "Helm experiments")
     await store.appendEvent("sess-search-b", null, "user_message", { text: "Please fix the HELM values file" })
     await store.appendEvent("sess-search-b", null, "tool_call", { text: "helm in a tool call must not match" })
+
+    await store.appendEvent("sess-search-b", null, "assistant_message", { text: "a".repeat(5000) })
+    const [last] = await store.conversationPage("sess-search-b", undefined, 1, 10)
+    assert.equal(last.role, "assistant")
+    assert.equal(last.text, "aaaaaaaaaa")
+    const older = await store.conversationPage("sess-search-b", last.seq, 2, 100)
+    assert.deepEqual(older.map(message => message.text), ["Please fix the HELM values file"])
 
     const results = await store.searchSessions("alex", "helm", 10)
     assert.deepEqual(results.map(r => r.session.id).sort(), ["sess-search-a", "sess-search-b"])
