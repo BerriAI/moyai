@@ -7,6 +7,7 @@ export function checkpointSecret(config: AppConfig): string | undefined {
 }
 
 const CHECKPOINT_URL_TTL_SECONDS = 15 * 60
+export const CHECKPOINT_URL_TTL_MS = CHECKPOINT_URL_TTL_SECONDS * 1000
 
 function checkpointSignature(key: string, method: string, expires: string, secret: string): string {
   return createHmac("sha256", secret)

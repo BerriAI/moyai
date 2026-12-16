@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
-import { SteeringOutcome, type Session } from "@moyai/shared"
+import { INPUT_TRANSFER_TIMEOUT_MS, SteeringOutcome, type Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
-import type { SecretBox } from "../workspace/messages.js"
+import { workspaceInputs, type SecretBox } from "../workspace/messages.js"
 import type { AuthoredMessage } from "./lifecycle.js"
 import type { RunnerEndpoint } from "./opensandbox.js"
 
@@ -57,7 +57,8 @@ export async function steer(
     || session.writerEpoch !== active.writerEpoch) return "pending"
   const target = await connect(session, active.id)
   if (!target) return previous ? "uncertain" : "pending"
-  const attempt = { runId: active.id, digest: hash(prompt) }
+  const inputFiles = workspaceInputs(message.source, box)
+  const attempt = { runId: active.id, digest: hash(inputFiles ? JSON.stringify([prompt, inputFiles]) : prompt) }
   let admitted = false
   let retry = !!previous
   await store.updateGatewayGrant(id, async raw => {
@@ -72,8 +73,8 @@ export async function steer(
   const submit = async (): Promise<SteeringOutcome> => {
     const response = await fetch(`${target.endpoint}/turns/${active.id}/steer`, {
       method: "POST", headers: { ...target.headers, "content-type": "application/json" },
-      body: JSON.stringify({ operationKey, sessionId, writerEpoch: session.writerEpoch, text: prompt }),
-      redirect: "error", signal: AbortSignal.timeout(10_000),
+      body: JSON.stringify({ operationKey, sessionId, writerEpoch: session.writerEpoch, text: prompt, inputFiles }),
+      redirect: "error", signal: AbortSignal.timeout(10_000 + (inputFiles ? INPUT_TRANSFER_TIMEOUT_MS : 0)),
     })
     if (!response.ok) {
       await response.body?.cancel()

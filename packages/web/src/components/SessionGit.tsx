@@ -98,6 +98,7 @@ function DraftPullRequest({ id, repo, disabled, updating, initialBaseBranch, onC
   const base = pullRequestBase(updating, initialBaseBranch, baseBranch)
   const [title, setTitle] = React.useState(repo.lastCommit?.subject || repo.branch || "")
   const [body, setBody] = React.useState(repo.lastCommit?.body || (repo.lastCommit ? `- ${repo.lastCommit.subject}` : ""))
+  const [draft, setDraft] = React.useState(false)
   const [error, setError] = React.useState("")
   const [saving, setSaving] = React.useState(false)
   const formId = React.useId()
@@ -110,6 +111,7 @@ function DraftPullRequest({ id, repo, disabled, updating, initialBaseBranch, onC
       const { url } = await api.openPullRequest(id, {
         path: repo.path, repository: repo.repository, branch: repo.branch,
         commit: repo.lastCommit.id, title, body, baseBranch: base, updateExisting: updating || !base || undefined,
+        draft: draft || undefined,
       })
       onOpened(url, base)
     } catch (err) {
@@ -119,24 +121,27 @@ function DraftPullRequest({ id, repo, disabled, updating, initialBaseBranch, onC
     }
   }
   return <ManagementDialog open onOpenChange={open => { if (!open && !saving) onClose() }}
-    title={updating ? "Update pull request" : "Open draft pull request"}
-    description={updating ? `Push ${repo.branch} to ${repo.repository} to update the pull request, or open a draft if it was closed.`
-      : `Push ${repo.branch} to ${repo.repository} and open a draft pull request.`}
+    title={updating ? "Update pull request" : "Open pull request"}
+    description={updating ? `Push ${repo.branch} to ${repo.repository} to update the pull request, or open a new one if it was closed.`
+      : `Push ${repo.branch} to ${repo.repository} and open a pull request.`}
     footer={<>
       <Button type="button" variant="ghost" disabled={saving} onClick={onClose}>Cancel</Button>
       <Button type="submit" form={formId} disabled={disabled || saving || !title.trim()}>
-        {updating ? (saving ? "Updating…" : "Update PR") : (saving ? "Opening…" : "Open draft PR")}
+        {updating ? (saving ? "Updating…" : "Update PR") : (saving ? "Opening…" : "Open PR")}
       </Button>
     </>}>
     <form id={formId} className="grid gap-4" onSubmit={submit}>
       {repo.dirty && <p className="management-muted">Uncommitted changes will not be included.</p>}
-      {updating && <p className="management-muted">Title and description are used only if a new draft is opened.</p>}
+      {updating && <p className="management-muted">Title, description, and the draft option are used only if a new pull request is opened.</p>}
       {error && <ErrorNotice>{error}</ErrorNotice>}
       <Field label="Base branch" hint={updating ? "The existing pull request keeps its base branch." : "Leave blank to use the repository’s default branch."}>
         <input value={updating ? base ?? "" : baseBranch} readOnly={updating} disabled={saving} onChange={event => setBaseBranch(event.target.value)} />
       </Field>
       <Field label="Title"><input required maxLength={256} value={title} disabled={saving} onChange={event => setTitle(event.target.value)} /></Field>
       <Field label="Description"><textarea rows={5} maxLength={65_536} value={body} disabled={saving} onChange={event => setBody(event.target.value)} /></Field>
+      <label className="management-check">
+        <input type="checkbox" checked={draft} disabled={saving} onChange={event => setDraft(event.target.checked)} /> Create as draft
+      </label>
     </form>
   </ManagementDialog>
 }
