@@ -3,12 +3,22 @@ import {
   CreateSessionInputSchema,
   SendMessageInputSchema,
   SwitchHarnessInputSchema,
+  type Run,
+  type SessionEvent,
 } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { SkillsHub } from "../gateway/skills.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { getRequestUser } from "../auth/auth.js"
+
+// A web retry can replay a workspace run. Both responses must show only the
+// authored text, keeping any additional execution context inside the runner.
+function visibleRuns(runs: Run[], events: SessionEvent[]) {
+  const authored = new Map(events.filter(e => e.kind === "user_message" && e.payload.source)
+    .map(e => [e.runId, String(e.payload.text)]))
+  return runs.map(run => ({ ...run, prompt: authored.get(run.id) ?? run.prompt }))
+}
 
 export function registerSessionRoutes(
   app: FastifyInstance,
@@ -91,11 +101,7 @@ export function registerSessionRoutes(
       store.listRuns(id),
       store.listApprovals(id),
     ])
-    // Keep execution-only context out of session responses, including the run list.
-    const authored = new Map(events.filter(e => e.kind === "user_message" && e.payload.source)
-      .map(e => [e.runId, String(e.payload.text)]))
-    return { session: { ...session, sandboxEndpoint: null }, events, approvals,
-      runs: runs.map(run => authored.has(run.id) ? { ...run, prompt: authored.get(run.id) } : run) }
+    return { session: { ...session, sandboxEndpoint: null }, events, approvals, runs: visibleRuns(runs, events) }
   })
 
   app.delete("/api/sessions/:id", async (request, reply) => {
@@ -121,6 +127,10 @@ export function registerSessionRoutes(
       userId: user.id,
       teamId: user.teamId,
     })
+    if (result.deduplicated) {
+      const [run] = visibleRuns([result.run], await store.listEvents(id))
+      return reply.status(202).send({ ...result, run })
+    }
     return reply.status(202).send(result)
   })
 

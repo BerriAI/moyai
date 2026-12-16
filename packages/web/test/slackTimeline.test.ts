@@ -102,3 +102,22 @@ test("a busy thread shows pages progressively, coalesces changes, retains data o
   await refresh()
   assert.equal(sizes.at(-1), 0)
 })
+
+test("a retry failing on page two keeps the complete thread until a successful replacement", async () => {
+  const snapshots: number[] = []
+  let offline = false
+  const refresh = slackHistory(async cursor => {
+    if (!cursor) return { ...page, messages: page.messages.slice(0, 2), nextCursor: "next" }
+    if (offline) throw new Error("invalid cursor")
+    return { ...page, messages: page.messages.slice(2) }
+  }, result => snapshots.push(result!.messages.length), new AbortController().signal)
+  await refresh()
+  assert.deepEqual(snapshots, [2, 6])
+  offline = true
+  await refresh()
+  await refresh()
+  assert.deepEqual(snapshots, [2, 6, 6, 6])
+  offline = false
+  await refresh()
+  assert.deepEqual(snapshots, [2, 6, 6, 6, 6])
+})

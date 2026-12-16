@@ -22,6 +22,7 @@ export function slackHistory(
     reading = true
     while (pending && !signal.aborted) {
       const from = complete ? pending.oldest : undefined
+      const initial = !current
       pending = undefined
       let cursor: string | undefined
       const seen = new Set<string>()
@@ -34,8 +35,9 @@ export function slackHistory(
           cursor = page.nextCursor
           if (cursor && seen.has(cursor)) throw new Error("Repeated Slack cursor")
           if (cursor) seen.add(cursor)
-          // Keep the previously loaded tail visible during a refresh.
-          if (!cursor || !complete) {
+          // Only the first load renders progressively. A retry after a failed
+          // refresh must retain the last good snapshot until all pages arrive.
+          if (!cursor || initial) {
             current = { ...page, turns: page.turns ?? current?.turns, messages: [...messages.values()] }
             publish(current, false)
           }

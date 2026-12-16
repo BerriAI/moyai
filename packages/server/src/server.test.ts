@@ -159,6 +159,13 @@ describe("@moyai/server end-to-end lifecycle", () => {
       const visible = await server.app.inject({ url: `/api/sessions/${session.id}` })
       assert.match(visible.body, /Follow up/)
       assert.ok(!visible.body.includes(context))
+      const retry = await server.app.inject({
+        method: "POST", url: `/api/sessions/${session.id}/messages`,
+        payload: { content: "Follow up", operationKey: added.run.operationKey },
+      })
+      assert.equal(retry.json().deduplicated, true)
+      assert.equal(retry.json().run.prompt, "Follow up")
+      assert.ok(!retry.body.includes(context))
 
       // 5. Checkpoint & release sandbox
       const cpRes = await server.app.inject({

@@ -144,6 +144,12 @@ async function lookupSlackUser(
 }
 
 const slackClientOptions = { timeout: 10_000, retryConfig: { retries: 0 }, rejectRateLimitedCalls: true }
+const threadAccessErrors = new Set([
+  "access_denied", "account_inactive", "channel_not_found", "ekm_access_denied", "invalid_auth",
+  "missing_scope", "no_permission", "not_allowed_token_type", "not_authed", "not_in_channel",
+  "org_login_required", "restricted_action", "team_access_not_granted", "thread_not_found",
+  "token_expired", "token_revoked",
+])
 
 async function exchangeOAuthCode({ clientId, clientSecret, code, redirectUri }: SlackOAuthExchangeParams): Promise<SlackOAuthToken> {
   const response = await new WebClient(undefined, slackClientOptions).oauth.v2.access({
@@ -389,8 +395,7 @@ export class SlackWorkspace {
       if (error instanceof WorkspaceError) throw error
       // Rate limits and transport failures can recover. Explicit access denials
       // must clear any previously displayed shared messages.
-      const code = error?.data?.error
-      if (code && !["ratelimited", "internal_error", "service_unavailable", "request_timeout"].includes(code)) {
+      if (threadAccessErrors.has(error?.data?.error) || [401, 403].includes(error?.statusCode)) {
         throw new WorkspaceError("Slack channel access is unavailable.", 403)
       }
       throw new WorkspaceError("Couldn’t load the Slack thread.", 502)

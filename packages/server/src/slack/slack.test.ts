@@ -1608,6 +1608,7 @@ test("only a current owner, linked sender and channel member can page through a 
   assert.equal(await workspace.threadFor(fake), null)
   let member = true
   let unlink = false
+  let failure: string | undefined
   const calls = t.mock.method(WebClient.prototype, "apiCall", async (method: string, body: Record<string, unknown>) => {
     if (method === "conversations.members") {
       return body.cursor
@@ -1622,6 +1623,7 @@ test("only a current owner, linked sender and channel member can page through a 
     assert.equal(body.channel, "C1")
     assert.equal(body.ts, root)
     if (unlink) await send(slackEvent("unlink"))
+    if (failure) throw Object.assign(new Error("Slack error"), { data: { error: failure } })
     if (body.cursor) return { ok: true, messages: [{ ts: "1700.103", bot_id: "B1", username: "CI", text: "Fixed" }] }
     return { ok: true, messages: [
       { ts: root, user: "U2", text: "run checks" },
@@ -1642,6 +1644,13 @@ test("only a current owner, linked sender and channel member can page through a 
   assert.ok(await workspace.isActiveThread(installation, "C1", root))
   const next = await workspace.sessionThread(user, id, first.nextCursor)
   assert.equal(next.messages[0].author, "CI")
+  for (failure of ["fatal_error", "invalid_cursor", "invalid_arguments", "ratelimited"]) {
+    await assert.rejects(workspace.sessionThread(user, id, first.nextCursor), { statusCode: 502 })
+  }
+  for (failure of ["not_in_channel", "channel_not_found", "missing_scope", "token_revoked"]) {
+    await assert.rejects(workspace.sessionThread(user, id), { statusCode: 403 })
+  }
+  failure = undefined
   member = false
   await assert.rejects(workspace.sessionThread(user, id), /channel access/)
   member = true
