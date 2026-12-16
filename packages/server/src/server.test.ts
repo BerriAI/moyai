@@ -8,6 +8,7 @@ import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promise
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
+import pg from "pg"
 import { createRunnerApp } from "@moyai/runner"
 import { Sandbox, SandboxApiException } from "@alibaba-group/opensandbox"
 import { loadConfig } from "./config.js"
@@ -1497,10 +1498,10 @@ describe("@moyai/server end-to-end lifecycle", () => {
     t.mock.method(store, "listSessions", async () => [previous])
     let markFinished!: () => void
     const finished = new Promise<void>(resolve => { markFinished = resolve })
-    const updateSession = store.updateSession.bind(store)
-    t.mock.method(store, "updateSession", async (...args: Parameters<typeof updateSession>) => {
-      const result = await updateSession(...args)
-      if (args[1].status === "failed") markFinished()
+    const withSession = store.withSession.bind(store)
+    t.mock.method(store, "withSession", async (...args: Parameters<typeof withSession>) => {
+      const result = await withSession(...args)
+      if ((await store.getSession(session.id))?.status === "failed") markFinished()
       return result
     })
 
@@ -1518,6 +1519,47 @@ describe("@moyai/server end-to-end lifecycle", () => {
       failReaperConnect()
       failTurnConnect()
       await Promise.all([reaping, finished])
+    }
+  })
+
+  it("commits a non-Temporal turn's terminal event together with its finished run and session", { skip: !databaseUrl, timeout: 5000 }, async t => {
+    const store = new PostgresStore(databaseUrl!)
+    const reader = new PostgresStore(databaseUrl!)
+    const pool = new pg.Pool({ connectionString: databaseUrl })
+    await store.init()
+    const provider: SandboxProvider = {
+      connect: async () => { throw new SandboxApiException({ statusCode: 404 }) },
+      allocate: async () => assert.fail("unexpected allocation"),
+      checkActivity: async () => assert.fail("unexpected activity probe"),
+      release: async () => assert.fail("unexpected release"),
+      status: () => assert.fail("unexpected pool status"),
+      close: async () => {},
+    }
+    const orchestrator = new SessionOrchestrator(loadConfig({ MOYAI_TEMPORAL_ENABLED: "false" }), store, provider, {} as never, {} as never)
+    const session = await orchestrator.createSession({ userId: "terminal-commit-test" })
+    t.after(async () => {
+      try { await store.deleteSession(session.id) } finally { await Promise.all([store.close(), reader.close(), pool.end()]) }
+    })
+    await store.updateSession(session.id, { sandboxId: "deleted-sandbox", sandboxEndpoint: "http://deleted.invalid" })
+    await new Promise<void>(resolve => t.after(reader.subscribeEvents(session.id, resolve)))
+
+    type Snapshot = { terminal: boolean; finished: boolean; status: string }
+    const snapshots: Promise<Snapshot>[] = []
+    let markTerminal!: () => void
+    const terminal = new Promise<void>(resolve => { markTerminal = resolve })
+    t.after(reader.subscribeEvents(session.id, () => {
+      const snapshot = pool.query<Snapshot>(`
+        SELECT EXISTS (SELECT 1 FROM session_events WHERE session_id = $1 AND kind = 'error') AS terminal,
+          EXISTS (SELECT 1 FROM runs WHERE session_id = $1 AND finished_at IS NOT NULL) AS finished,
+          (SELECT status FROM sessions WHERE id = $1) AS status`, [session.id]).then(result => result.rows[0])
+      snapshots.push(snapshot)
+      void snapshot.then(row => { if (row.terminal) markTerminal() })
+    }))
+
+    await orchestrator.startTurn({ sessionId: session.id, prompt: "hello", userId: session.userId })
+    await terminal
+    for (const snapshot of await Promise.all(snapshots)) {
+      if (snapshot.terminal) assert.deepEqual(snapshot, { terminal: true, finished: true, status: "failed" })
     }
   })
 
