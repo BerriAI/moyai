@@ -74,6 +74,47 @@ export function registerSessionRoutes(
     return { sessions: sessions.map(session => ({ ...session, sandboxEndpoint: null })) }
   })
 
+  app.get("/api/sessions/stream", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+
+    reply.raw.writeHead(200, {
+      "content-type": "text/event-stream",
+      "cache-control": "no-cache",
+      connection: "close",
+      "x-accel-buffering": "no",
+    })
+    reply.raw.flushHeaders()
+    if (draining) {
+      reply.raw.end()
+      return reply
+    }
+    eventStreams.add(reply.raw)
+    const sendSse = (data: unknown) => {
+      if (!reply.raw.writableEnded) {
+        reply.raw.write(`data: ${JSON.stringify(data)}\n\n`)
+      }
+    }
+
+    const unsubscribe = orchestrator.watchSessions(
+      user.id,
+      sessions => sendSse({ sessions }),
+      () => { reply.raw.end() },
+    )
+
+    const heartbeat = setInterval(() => {
+      if (!reply.raw.writableEnded) reply.raw.write(": ping\n\n")
+    }, 15_000)
+
+    reply.raw.on("close", () => {
+      eventStreams.delete(reply.raw)
+      clearInterval(heartbeat)
+      unsubscribe()
+    })
+
+    return reply
+  })
+
   app.post("/api/sessions", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })

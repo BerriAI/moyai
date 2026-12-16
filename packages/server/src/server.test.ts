@@ -1718,4 +1718,72 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(final?.sandboxEndpoint, "http://replacement.invalid")
     assert.equal(final?.status, "running")
   })
+
+  it("streams live session list updates over SSE on GET /api/sessions/stream", async t => {
+    const server = await createServer({
+      config: loadConfig({
+        MOYAI_AUTH_MODE: "dev",
+        MOYAI_CHECKPOINT_STORAGE: "local",
+        MOYAI_TEMPORAL_ENABLED: "false",
+      }),
+    })
+    t.after(() => server.close())
+
+    const address = await server.app.listen({ host: "127.0.0.1", port: 0 })
+    const controller = new AbortController()
+    t.after(() => controller.abort())
+    const response = await fetch(`${address}/api/sessions/stream`, { signal: controller.signal })
+    assert.equal(response.status, 200)
+    assert.match(response.headers.get("content-type") ?? "", /text\/event-stream/)
+
+    const reader = response.body!.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ""
+    const nextFrame = async (): Promise<{ sessions: Array<{ id: string; title: string; sandboxEndpoint: string | null }> }> => {
+      while (true) {
+        const split = buffer.indexOf("\n\n")
+        if (split !== -1) {
+          const block = buffer.slice(0, split)
+          buffer = buffer.slice(split + 2)
+          const dataLine = block.split("\n").find(line => line.startsWith("data: "))
+          if (dataLine) return JSON.parse(dataLine.slice(6))
+          continue
+        }
+        const { value, done } = await reader.read()
+        if (done) throw new Error("SSE stream ended before frame arrived")
+        buffer += decoder.decode(value, { stream: true })
+      }
+    }
+
+    const initial = await nextFrame()
+    assert.deepEqual(initial.sessions, [])
+
+    await server.orchestrator.createSession({ userId: "other-user", title: "Private session" })
+    const created = await server.orchestrator.createSession({ userId: "user-dev", title: "Slack · live sidebar" })
+    const afterCreate = await nextFrame()
+    assert.equal(afterCreate.sessions.length, 1)
+    assert.equal(afterCreate.sessions[0].id, created.id)
+    assert.equal(afterCreate.sessions[0].title, "Slack · live sidebar")
+    assert.equal(afterCreate.sessions[0].sandboxEndpoint, null)
+
+    await server.orchestrator.deleteSession(created.id)
+    const afterDelete = await nextFrame()
+    assert.deepEqual(afterDelete.sessions, [])
+    await reader.cancel()
+  })
+
+  it("rejects unauthenticated GET /api/sessions/stream with 401", async t => {
+    const server = await createServer({
+      config: loadConfig({
+        MOYAI_AUTH_MODE: "proxy",
+        MOYAI_PUBLIC_URL: "https://moyai.example.test",
+        MOYAI_AUTH_PROXY_SECRET: "x".repeat(48),
+        MOYAI_CHECKPOINT_STORAGE: "local",
+        MOYAI_TEMPORAL_ENABLED: "false",
+      }),
+    })
+    t.after(() => server.close())
+    const res = await server.app.inject({ method: "GET", url: "/api/sessions/stream" })
+    assert.equal(res.statusCode, 401)
+  })
 })

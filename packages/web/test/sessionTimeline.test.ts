@@ -5,7 +5,7 @@ import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { SessionActivity } from "../src/components/SessionActivity"
 import { createSessionTimeline, MAX_TOOL_CARDS, sessionTimeline, toolLabel } from "../src/components/sessionTimeline"
-import { subscribeSessionEvents, type StreamState } from "../src/v2-api"
+import { subscribeSessionEvents, subscribeSessions, type StreamState } from "../src/v2-api"
 
 function event(kind: SessionEvent["kind"], payload: SessionEvent["payload"], runId: string | null = "run"): SessionEvent {
   return { id: crypto.randomUUID(), kind, payload, runId, sessionId: "sample", seq: 1, createdAt: new Date().toISOString() }
@@ -420,6 +420,56 @@ test("subscribeSessionEvents reports connecting, open, reconnecting, and closed 
     assert.equal(es.closed, true)
     es.onopen?.()
     assert.equal(states.length, 5)
+  } finally {
+    ;(globalThis as unknown as { EventSource: typeof originalEventSource }).EventSource = originalEventSource
+  }
+})
+
+test("subscribeSessions streams session snapshots, ignores malformed frames, and cleans up on unsubscribe", () => {
+  const originalEventSource = globalThis.EventSource
+  class FakeEventSource {
+    static readonly CONNECTING = 0
+    static readonly OPEN = 1
+    static readonly CLOSED = 2
+    readyState = FakeEventSource.CONNECTING
+    onopen: (() => void) | null = null
+    onerror: (() => void) | null = null
+    onmessage: ((msg: { data: string }) => void) | null = null
+    closed = false
+    constructor(readonly url: string) {
+      FakeEventSource.last = this
+    }
+    close() {
+      this.closed = true
+      this.readyState = FakeEventSource.CLOSED
+    }
+    static last: FakeEventSource | null = null
+  }
+  ;(globalThis as unknown as { EventSource: typeof FakeEventSource }).EventSource = FakeEventSource
+  try {
+    const states: StreamState[] = []
+    const snapshots: Array<Array<{ id: string }>> = []
+    const unsub = subscribeSessions(sessions => snapshots.push(sessions), s => states.push(s))
+    const es = FakeEventSource.last!
+    assert.equal(es.url, "/api/sessions/stream")
+
+    es.readyState = FakeEventSource.OPEN
+    es.onopen?.()
+    es.onmessage?.({ data: JSON.stringify({ sessions: [{ id: "sess-1" }, { id: "sess-2" }] }) })
+    es.onmessage?.({ data: "not-json" })
+    es.onmessage?.({ data: JSON.stringify({ other: true }) })
+    es.readyState = FakeEventSource.CONNECTING
+    es.onerror?.()
+    es.readyState = FakeEventSource.CLOSED
+    es.onerror?.()
+
+    assert.deepEqual(states, ["connecting", "open", "reconnecting", "closed"])
+    assert.deepEqual(snapshots, [[{ id: "sess-1" }, { id: "sess-2" }]])
+
+    unsub()
+    assert.equal(es.closed, true)
+    es.onmessage?.({ data: JSON.stringify({ sessions: [{ id: "sess-3" }] }) })
+    assert.equal(snapshots.length, 1)
   } finally {
     ;(globalThis as unknown as { EventSource: typeof originalEventSource }).EventSource = originalEventSource
   }

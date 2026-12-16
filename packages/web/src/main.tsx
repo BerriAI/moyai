@@ -18,7 +18,7 @@ import {
   BotsPanel,
   IntegrationsPanel,
 } from "./components/Panels"
-import { ApiError, api, subscribeSessionEvents, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
+import { ApiError, api, subscribeSessionEvents, subscribeSessions, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
 import { applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, openCreatedSession, openSessionTranscript, SessionTranscriptCache } from "./sessionTranscript"
 import { buildSessionUrl, parseSessionId } from "./sessionRoute"
 import { draftSessionOptions, modelForHarness, selectDraftDefaults, selectDraftHarness, sortModels } from "./modelSelection"
@@ -193,6 +193,7 @@ function App({ account, onAccountChange, initialDraft }: {
 
   React.useEffect(() => {
     let cancelled = false
+    let streamDelivered = false
     setModelError("")
     const failed = (error: unknown) => {
       if (!cancelled) setModelError(error instanceof Error ? error.message : String(error))
@@ -215,9 +216,20 @@ function App({ account, onAccountChange, initialDraft }: {
         setModels([])
         failed(error)
       }),
-      refreshSessions().catch(failed),
+      api.listSessions().then((res) => {
+        if (!cancelled && !streamDelivered) setSessions(res.sessions)
+      }).catch(failed),
     ])
-    return () => { cancelled = true }
+    const unsubscribeSessions = typeof EventSource === "undefined"
+      ? undefined
+      : subscribeSessions((nextSessions) => {
+          streamDelivered = true
+          if (!cancelled) setSessions(nextSessions)
+        })
+    return () => {
+      cancelled = true
+      unsubscribeSessions?.()
+    }
   }, [refreshSessions, accountId, gatewayRevision])
 
   React.useEffect(() => {

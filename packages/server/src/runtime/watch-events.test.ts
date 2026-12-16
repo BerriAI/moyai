@@ -498,4 +498,85 @@ describe("SessionOrchestrator.watchEvents push catch-up", () => {
     await notified
     assert.deepEqual((await reader.listEvents(session.id)).map(event => event.kind), ["error"])
   })
+
+  it("streams user session list updates on create, update, and delete with user isolation", async () => {
+    const store = new MemoryStore()
+    const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "false" })
+    const orchestrator = new SessionOrchestrator(config, store, {} as never, {} as never, {} as never)
+
+    const aliceSnapshots: Array<Array<{ id: string; title: string; status: string; sandboxEndpoint: string | null }>> = []
+    const bobSnapshots: Array<Array<{ id: string }>> = []
+    const unsubAlice = orchestrator.watchSessions(
+      "alice",
+      sessions => aliceSnapshots.push(sessions.map(s => ({ id: s.id, title: s.title, status: s.status, sandboxEndpoint: s.sandboxEndpoint }))),
+      err => { throw err },
+    )
+    const unsubBob = orchestrator.watchSessions(
+      "bob",
+      sessions => bobSnapshots.push(sessions.map(s => ({ id: s.id }))),
+      err => { throw err },
+    )
+    try {
+      for (let i = 0; i < 50 && (aliceSnapshots.length < 1 || bobSnapshots.length < 1); i++) await delay(5)
+      assert.deepEqual(aliceSnapshots[0], [])
+      assert.deepEqual(bobSnapshots[0], [])
+
+      const created = await orchestrator.createSession({ userId: "alice", title: "Slack · deploy" })
+      for (let i = 0; i < 50 && aliceSnapshots.length < 2; i++) await delay(5)
+      assert.equal(aliceSnapshots.length, 2)
+      assert.equal(aliceSnapshots[1][0].id, created.id)
+      assert.equal(aliceSnapshots[1][0].title, "Slack · deploy")
+      assert.equal(aliceSnapshots[1][0].sandboxEndpoint, null)
+      assert.equal(bobSnapshots.length, 1)
+
+      await store.updateSession(created.id, { status: "running", sandboxEndpoint: "http://internal.invalid" })
+      for (let i = 0; i < 50 && aliceSnapshots.length < 3; i++) await delay(5)
+      assert.equal(aliceSnapshots[2][0].status, "running")
+      assert.equal(aliceSnapshots[2][0].sandboxEndpoint, null)
+      assert.equal(bobSnapshots.length, 1)
+
+      await store.deleteSession(created.id)
+      for (let i = 0; i < 50 && aliceSnapshots.length < 4; i++) await delay(5)
+      assert.deepEqual(aliceSnapshots[3], [])
+    } finally {
+      unsubAlice()
+      unsubBob()
+    }
+  })
+
+  it("streams session list changes across Postgres replicas via LISTEN/NOTIFY", { skip: !process.env.MOYAI_TEST_DATABASE_URL, timeout: 3000 }, async t => {
+    const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL!
+    const writer = new PostgresStore(databaseUrl)
+    const reader = new PostgresStore(databaseUrl)
+    t.after(() => Promise.all([writer.close(), reader.close()]))
+    await writer.init()
+    const config = loadConfig({ DATABASE_URL: databaseUrl, MOYAI_TEMPORAL_ENABLED: "false" })
+    const writerOrch = new SessionOrchestrator(config, writer, {} as never, {} as never, {} as never)
+    const readerOrch = new SessionOrchestrator(config, reader, {} as never, {} as never, {} as never)
+
+    const userId = `pg-list-${Date.now()}`
+    const snapshots: Array<string[]> = []
+    let resolveCreated!: () => void
+    const createdSeen = new Promise<void>(resolve => { resolveCreated = resolve })
+    const unsub = readerOrch.watchSessions(
+      userId,
+      sessions => {
+        snapshots.push(sessions.map(s => s.id))
+        if (sessions.length === 1) resolveCreated()
+      },
+      err => { throw err },
+    )
+    t.after(unsub)
+
+    for (let i = 0; i < 50 && !reader.isEventPushConnected(); i++) await delay(10)
+    assert.equal(reader.isEventPushConnected(), true)
+
+    const t0 = performance.now()
+    const created = await writerOrch.createSession({ userId, title: "Slack · cross-replica" })
+    t.after(async () => { await writer.deleteSession(created.id) })
+    await createdSeen
+    const elapsedMs = performance.now() - t0
+    assert.equal(snapshots.at(-1)?.[0], created.id)
+    assert.ok(elapsedMs < 250, `expected LISTEN/NOTIFY session list push under 250ms, got ${elapsedMs.toFixed(2)}ms`)
+  })
 })
