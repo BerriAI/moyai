@@ -60,13 +60,21 @@ COPY --from=hermes /opt/hermes-python /opt/hermes-python
 COPY --from=hermes /opt/hermes /opt/hermes
 COPY --from=hermes /opt/hermes-src /opt/hermes-src
 ENV PATH="/opt/hermes/bin:${PATH}"
+# Sandbox agents get pip only by bootstrapping a repo-local venv: the default
+# python3 ships without pip, and ensurepip installs it from the wheel bundled
+# with the uv-managed CPython without touching the network. Fail the build if
+# a uv or Python bump drops that wheel.
+RUN python3 -m venv /tmp/venv-smoke && \
+    /tmp/venv-smoke/bin/python3 -m pip --version && \
+    rm -rf /tmp/venv-smoke
 # The agent and browser share one headful X display. Start it on demand, never at image build time.
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
     rm -f /etc/apt/apt.conf.d/docker-clean && \
     apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      git gh curl ca-certificates tar gzip ripgrep \
+      git gh jq curl ca-certificates tar gzip unzip rsync ripgrep \
+      openssh-client build-essential python3-pip python3-venv \
       xvfb xauth x11-utils x11vnc openbox chromium ffmpeg \
       fonts-liberation fonts-noto-color-emoji fonts-noto-cjk \
       dbus-x11 at-spi2-core python3-gi gir1.2-atspi-2.0 python3-pyatspi \
@@ -78,7 +86,7 @@ RUN mkdir -p /etc/chromium/policies/managed && printf '%s\n' \
 
 WORKDIR /app
 RUN mkdir -p /workspace && chown 1000:1000 /workspace
-ENV NODE_ENV=production MOYAI_STATIC_DIR=/app/packages/web/dist MOYAI_COMPUTER_ENABLED=true
+ENV MOYAI_STATIC_DIR=/app/packages/web/dist MOYAI_COMPUTER_ENABLED=true
 COPY --from=prod-deps /app/package.json /app/package-lock.json ./
 COPY --from=prod-deps /app/packages/shared/package.json ./packages/shared/
 COPY --from=prod-deps /app/packages/runner/package.json ./packages/runner/
@@ -91,4 +99,4 @@ COPY --from=builder /app/packages/server/dist ./packages/server/dist
 COPY --from=builder /app/packages/web/dist ./packages/web/dist
 USER 1000:1000
 EXPOSE 8787 8788
-CMD ["node", "/app/packages/server/dist/index.js"]
+CMD ["env", "NODE_ENV=production", "node", "/app/packages/server/dist/index.js"]
