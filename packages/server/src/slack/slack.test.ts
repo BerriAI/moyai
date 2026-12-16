@@ -1281,6 +1281,10 @@ test("Slack updates thread status from run events and a duplicate does not clear
     t.mock.timers.tick(1500)
     await new Promise<void>(resolve => setImmediate(resolve))
     assert.equal(statuses.at(-1), "Reading files…")
+    receive(await store.appendEvent(sessionId, runId, "status", { code: "auth_required", message: "Private sign-in details" }))
+    t.mock.timers.tick(1500)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.equal(statuses.at(-1), "is waiting for you to open Moyai…")
     receive(await store.appendEvent(sessionId, runId, "status", { code: "internal_error", message: "Private diagnostic" }))
     receive(await store.appendEvent(sessionId, runId, "assistant_delta", { text: "private draft" }))
     t.mock.timers.tick(1500)
@@ -1291,7 +1295,7 @@ test("Slack updates thread status from run events and a duplicate does not clear
     assert.equal(await handling, undefined)
     assert.equal(statuses.at(-1), "")
     t.mock.timers.tick(1500)
-    assert.deepEqual(statuses, ["is opening the workspace…", "Reading files…", "Writing response…", ""])
+    assert.deepEqual(statuses, ["is opening the workspace…", "Reading files…", "is waiting for you to open Moyai…", "Writing response…", ""])
   } finally {
     await Promise.all([workspace.close(), replica.close()])
   }

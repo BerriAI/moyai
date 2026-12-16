@@ -79,6 +79,9 @@ function toolProgress({ name, details }: SessionEvent["payload"]) {
 }
 
 function statusProgress(payload: SessionEvent["payload"]) {
+  // Fixed activity text only. Never forward the private sign-in notice.
+  if (payload.code === "auth_required") return "is waiting for you to open Moyai…"
+  if (payload.code === "auth_resumed") return "is continuing the task…"
   if (payload.code || payload.status === "interrupted" || typeof payload.message !== "string") return
   const text = payload.message.trim()
   // Status text is already redacted by the runner. Do not forward diagnostics,
