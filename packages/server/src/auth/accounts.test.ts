@@ -3,7 +3,8 @@ import { generateKeyPairSync, sign } from "node:crypto"
 import { describe, it, type TestContext } from "node:test"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
-import { Accounts } from "./accounts.js"
+import { Accounts, SSO_SETTING_KEY } from "./accounts.js"
+import { SsoConfiguration } from "./sso.js"
 import { createServer } from "../index.js"
 
 const publicUrl = "https://moyai.example.test"
@@ -26,13 +27,13 @@ const config = loadConfig({
 function identityProvider(t: TestContext) {
   const pair = generateKeyPairSync("ec", { namedCurve: "P-256" })
   const jwk = { ...pair.publicKey.export({ format: "jwk" }), kid: "idp-key", use: "sig", alg: "ES256" }
-  const idp = { nonce: "", sub: "okta-alice", email: "alice@example.test", groups: ["team-alpha"], gatewayAuth: [] as string[] }
+  const idp = { nonce: "", sub: "okta-alice", email: "alice@example.test", emailVerified: true, groups: ["team-alpha"], gatewayAuth: [] as string[] }
   const idToken = () => {
     const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url")
     const now = Math.floor(Date.now() / 1000)
     const input = `${encode({ typ: "JWT", alg: "ES256", kid: "idp-key" })}.${encode({
       iss: idpIssuer, aud: "moyai-web", sub: idp.sub, nonce: idp.nonce, iat: now, exp: now + 600,
-      email: idp.email, name: idp.email.split("@")[0], groups: idp.groups,
+      email: idp.email, email_verified: idp.emailVerified, name: idp.email.split("@")[0], groups: idp.groups,
     })}`
     return `${input}.${sign("sha256", Buffer.from(input), { key: pair.privateKey, dsaEncoding: "ieee-p1363" }).toString("base64url")}`
   }
@@ -356,5 +357,26 @@ describe("accounts, roles and settings", () => {
     Object.assign(idp, { sub: "okta-mo", email: "mo@example.test" })
     const mo = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-moyai_session")
     assert.equal((await call("GET", "/api/me", mo)).json().user.role, "member")
+    Object.assign(idp, { sub: "okta-impostor", email: "ada@example.test", emailVerified: false })
+    const impostor = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-moyai_session")
+    assert.equal((await call("GET", "/api/me", impostor)).json().user.role, "member")
+  })
+
+  it("applies deployment SSO values once per change and skips an issuer without discovery", async (t) => {
+    identityProvider(t)
+    const store = new MemoryStore()
+    const sso = new SsoConfiguration(config, store)
+    const seed = { issuer: idpIssuer, clientId: "moyai-web", clientSecret: "idp-client-value" }
+    assert.equal(await sso.seed({ ...seed, issuer: "https://typo.example.test" }), "unreachable")
+    assert.equal((await sso.view()).configured, false)
+
+    assert.equal(await sso.seed(seed), "applied")
+    assert.equal((await sso.view()).issuer, idpIssuer)
+    await store.putSetting(SSO_SETTING_KEY, null)
+    assert.equal(await sso.seed(seed), "unchanged")
+    assert.equal((await sso.view()).configured, false)
+
+    assert.equal(await sso.seed({ ...seed, teamClaim: "teams" }), "applied")
+    assert.deepEqual([(await sso.view()).configured, (await sso.view()).teamClaim], [true, "teams"])
   })
 })

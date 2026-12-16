@@ -259,13 +259,13 @@ export class Accounts {
   }
 
   /**
-   * Adds someone signing in with SSO for the first time. They join as admin when their email belongs to an admin's
-   * password account or when no admin exists yet, and as a member otherwise.
+   * Adds someone signing in with SSO for the first time. They join as admin when their verified email belongs to an
+   * admin's password account or when no admin exists yet, and as a member otherwise.
    */
   private async provision(identity: AuthUser): Promise<DirectoryUser> {
     const member = this.member(identity)
     if (this.config.authMode !== "accounts") return this.store.ensureUser(member)
-    if (await this.adminEmail(identity.email)) return this.store.ensureUser({ ...member, role: "admin" })
+    if (identity.emailVerified && await this.adminEmail(identity.email)) return this.store.ensureUser({ ...member, role: "admin" })
     return (await this.store.createFirstAdmin({ ...member, role: "admin" })) ?? this.store.ensureUser(member)
   }
 

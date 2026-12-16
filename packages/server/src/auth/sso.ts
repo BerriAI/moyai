@@ -1,4 +1,4 @@
-import { createCipheriv, createDecipheriv, hkdfSync, randomBytes, randomUUID } from "node:crypto"
+import { createCipheriv, createDecipheriv, createHmac, hkdfSync, randomBytes, randomUUID } from "node:crypto"
 import { z } from "zod"
 import type { SsoSettingsView } from "@moyai/shared"
 import type { AppConfig, SsoSeed } from "../config.js"
@@ -8,6 +8,7 @@ import { DEFAULT_SCOPES, DEFAULT_TEAM_CLAIM, OidcLogin } from "./oidc.js"
 import { AccountError, SSO_SETTING_KEY } from "./accounts.js"
 
 const SETTING_KEY = SSO_SETTING_KEY
+const SEED_KEY = "sso_seed"
 const CACHE_MS = 10_000
 
 const StoredSso = z.object({
@@ -124,21 +125,43 @@ export class SsoConfiguration {
     return this.view()
   }
 
-  /** Saves the deployment's SSO settings when none are saved, so changes made in Settings stand. */
-  async seed(input: SsoSeed): Promise<void> {
-    await this.store.withDirectoryLock(async store => {
-      if (await store.getSetting(SETTING_KEY)) return
+  /**
+   * Applies the deployment's SSO settings once per distinct set of values, so edits made in Settings (including
+   * turning SSO off) stand until the deployment's values change. Settings whose issuer fails discovery are not
+   * saved, which leaves first-run setup open and lets a corrected value apply on the next start.
+   */
+  async seed(input: SsoSeed): Promise<"applied" | "unchanged" | "unreachable"> {
+    const fingerprint = createHmac("sha256", this.key).update(JSON.stringify(input)).digest("base64url")
+    const seeded = async (store: Store) => (await store.getSetting(SEED_KEY))?.value.fingerprint === fingerprint
+    if (await seeded(this.store)) return "unchanged"
+    const settings = {
+      issuer: input.issuer,
+      clientId: input.clientId,
+      clientSecret: input.clientSecret ?? null,
+      scopes: input.scopes || DEFAULT_SCOPES,
+      teamClaim: input.teamClaim || DEFAULT_TEAM_CLAIM,
+      audience: input.audience || null,
+      connectionId: randomUUID(),
+    }
+    try {
+      await this.build(settings).check()
+    } catch {
+      return "unreachable"
+    }
+    const applied = await this.store.withDirectoryLock(async store => {
+      if (await seeded(store)) return false
+      const previous = parseStored((await store.getSetting(SETTING_KEY))?.value)
+      const sameClient = previous?.issuer === settings.issuer && previous.clientId === settings.clientId
       await store.putSetting(SETTING_KEY, {
-        issuer: input.issuer,
-        clientId: input.clientId,
-        clientSecret: this.encrypt(input.clientSecret ?? null),
-        scopes: input.scopes || DEFAULT_SCOPES,
-        teamClaim: input.teamClaim || DEFAULT_TEAM_CLAIM,
-        audience: input.audience || null,
-        connectionId: randomUUID(),
+        ...settings,
+        clientSecret: this.encrypt(settings.clientSecret),
+        connectionId: sameClient && previous.connectionId ? previous.connectionId : settings.connectionId,
       } satisfies StoredSso)
+      await store.putSetting(SEED_KEY, { fingerprint })
+      return true
     })
     this.cached = undefined
+    return applied ? "applied" : "unchanged"
   }
 
   /** Admins who only sign in with SSO would be locked out, so a password admin must remain. */

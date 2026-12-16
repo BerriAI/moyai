@@ -112,7 +112,8 @@ auth:
     secretKey: "MOYAI_AUTH_PROXY_SECRET"
   # Existing Kubernetes Secret with key MOYAI_SESSION_SECRET
   sessionSecretExistingSecret: ""
-  # Accounts mode: single sign-on saved on startup when none is saved yet. The first person to sign in becomes admin.
+  # Accounts mode: single sign-on applied on startup whenever these values change. With no admin yet,
+  # the first person to sign in becomes admin.
   sso:
     issuer: ""
     clientId: ""
