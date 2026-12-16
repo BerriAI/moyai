@@ -1051,6 +1051,8 @@ export class SessionOrchestrator {
     if (delegation) secrets.push(delegation.token)
     const hindsight = botId ? this.config.hindsightMcp?.[session.userId]?.[botId] : undefined
     if (hindsight) secrets.push(hindsight.token)
+    const testServices = this.testServiceEnv(blueprint.id)
+    if (testServices?.MOYAI_TEST_DATABASE_URL) secrets.push(testServices.MOYAI_TEST_DATABASE_URL)
     return JSON.stringify({
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
       delegation, hindsight,
@@ -1066,8 +1068,20 @@ export class SessionOrchestrator {
       env: {
         ...blueprint.env, ...repositories.env,
         ...(!this.gateway.login && this.config.anthropicApiKey ? { ANTHROPIC_API_KEY: this.config.anthropicApiKey } : {}),
+        ...testServices,
       },
     })
+  }
+
+  // Secret-backed QA test services reach only the turn requests of opted-in
+  // blueprints, never the blueprint catalog or the sandbox creation spec.
+  private testServiceEnv(blueprintId: string): Record<string, string> | undefined {
+    const services = this.config.sandboxTestServices
+    if (!services?.blueprints.includes(blueprintId)) return undefined
+    return {
+      ...(services.databaseUrl ? { MOYAI_TEST_DATABASE_URL: services.databaseUrl } : {}),
+      ...(services.temporalAddress ? { MOYAI_TEST_TEMPORAL_ADDRESS: services.temporalAddress } : {}),
+    }
   }
 
   private async finishRun(

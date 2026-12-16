@@ -16,6 +16,30 @@ const BlueprintResourcesSchema = z.record(
   z.object({ cpu: CpuLimit.optional(), memory: MemoryLimit.optional() }).strict(),
 )
 
+// QA test services forwarded to sandbox turns on explicitly opted-in blueprints.
+// They are kept out of the blueprint catalog and the sandbox creation spec.
+const SandboxTestServicesSchema = z.object({
+  blueprints: z.array(
+    z.string().refine(id => DEFAULT_BLUEPRINTS.some(b => b.id === id), "Unknown blueprint ID"),
+  ).min(1),
+  databaseUrl: z.string().trim().min(1).optional(),
+  temporalAddress: z.string().trim().min(1).optional(),
+})
+
+function sandboxTestServices(env: NodeJS.ProcessEnv) {
+  const databaseUrl = env.MOYAI_SANDBOX_TEST_DATABASE_URL?.trim() || undefined
+  const temporalAddress = env.MOYAI_SANDBOX_TEST_TEMPORAL_ADDRESS?.trim() || undefined
+  if (!databaseUrl && !temporalAddress) return undefined
+  const blueprints = env.MOYAI_SANDBOX_TEST_SERVICES_BLUEPRINTS?.split(",").map(id => id.trim()).filter(Boolean) ?? []
+  if (!blueprints.length) {
+    throw new Error("Sandbox test services require MOYAI_SANDBOX_TEST_SERVICES_BLUEPRINTS to opt in blueprint IDs.")
+  }
+  if (databaseUrl && databaseUrl === env.DATABASE_URL?.trim()) {
+    throw new Error("MOYAI_SANDBOX_TEST_DATABASE_URL must point at a dedicated test database, never the control-plane DATABASE_URL.")
+  }
+  return { blueprints, databaseUrl, temporalAddress }
+}
+
 const HindsightEndpoint = McpEndpointSchema.extend({
   url: z.string().transform(value => signInEndpoint(value, "MOYAI_HINDSIGHT_MCP"))
     .refine(url => /\/mcp\/[a-zA-Z0-9_.:-]+$/.test(new URL(url).pathname), "Expected a single Hindsight bank endpoint")
@@ -58,6 +82,7 @@ const ConfigSchema = z.object({
   openSandboxWarmPoolMaxConcurrentCreates: z.coerce.number().int().min(1).max(10).default(3),
   sandboxImage: z.string().optional(),
   blueprintResources: BlueprintResourcesSchema.optional(),
+  sandboxTestServices: SandboxTestServicesSchema.optional(),
   hindsightMcp: z.record(z.record(HindsightEndpoint)).optional(),
   // Optional comma-separated runner endpoints for warm K8s Pod pool without CRDs
   sandboxEndpoints: z.string().optional(),
@@ -194,6 +219,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     openSandboxWarmPoolMaxConcurrentCreates: env.MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES?.trim() || undefined,
     sandboxImage: env.MOYAI_SANDBOX_IMAGE,
     blueprintResources: parseJsonSetting(env.MOYAI_BLUEPRINT_RESOURCES, "MOYAI_BLUEPRINT_RESOURCES"),
+    sandboxTestServices: sandboxTestServices(env),
     hindsightMcp: parseJsonSetting(env.MOYAI_HINDSIGHT_MCP, "MOYAI_HINDSIGHT_MCP"),
     sandboxEndpoints: env.MOYAI_SANDBOX_ENDPOINTS,
     sandboxRunnerPort: env.MOYAI_SANDBOX_RUNNER_PORT,
