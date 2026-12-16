@@ -1,93 +1,51 @@
-.home { height: 100%; overflow: auto; position: relative; isolation: isolate; display: flex; padding: 88px 48px 56px; }
-.home-content { position: relative; width: 100%; max-width: 720px; margin: auto; text-align: left; }
-.home-header { margin-bottom: 28px; }
-.home-header h1 { margin: 0; font: 500 clamp(32px, 3.4vw, 46px)/1.13 var(--ui-font); letter-spacing: -.045em; text-wrap: balance; }
-.home-form { text-align: left; }
-.home-connection-error { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; font-size: 12px; }
-.home-composer { background: var(--ui-glass-surface); background-image: var(--ui-glass-sheen); -webkit-backdrop-filter: var(--ui-glass-blur); backdrop-filter: var(--ui-glass-blur); border: 1px solid var(--ui-home-editor-border); border-radius: 10px; box-shadow: var(--ui-glass-shadow); overflow: hidden; }
-.home-composer:focus-within { border-color: var(--ui-focus-border); outline: none; }
-.home-editor-input { position: relative; }
-.home .home-composer .skill-editor { min-height: 132px; padding: 21px 22px; font: 14px/1.8 var(--ui-font); }
-.home .home-composer .skill-editor-placeholder { top: 21px; left: 22px; right: 22px; font: 14px/1.8 var(--ui-font); color: var(--ui-prompt-muted); }
-.home-composer textarea { display: block; min-height: 132px; padding: 21px 22px; font: 14px/1.8 var(--ui-font); resize: none; }
-.home-composer textarea::placeholder { color: var(--ui-prompt-muted); opacity: 1; }
-.home-composer .composer-actions { padding: 8px 12px; border-top: 1px solid var(--ui-border); background: var(--ui-glass-chrome); }
-.home-composer-tools { display: flex; align-items: center; gap: 6px; }
-.home-privacy-toggle { color: var(--ui-foreground); font-size: 11px; }
-.home-privacy-toggle[aria-pressed="true"] { color: var(--ui-primary); background: var(--ui-secondary); }
-.home-composer .send-actions { margin-left: auto; }
-.home-composer .send-actions > button { color: var(--ui-primary); background: var(--ui-selection); }
-.home-composer .send-actions > button:hover:not(:disabled) { background: var(--ui-secondary); }
-.home-composer .send-actions > button:disabled { color: var(--ui-muted); background: transparent; }
-.home-composer .send-actions [data-slot="select-trigger"] { width: auto; max-width: 230px; background: transparent; border: 0; font: 10px/1.5 var(--ui-font-mono); color: var(--ui-foreground); }
-.home-composer-hint { display: flex; justify-content: flex-end; gap: 12px; color: var(--ui-muted); font-size: 11px; line-height: 1.5; margin: 10px 0 0; }
-.home-composer-hint [role="status"] { margin-right: auto; }
-.home-recent { margin-top: 24px; }
-.home-recent-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.home-recent h2 { margin: 0; font-size: 12px; font-weight: 500; }
-.home-recent-header button, .home-recent > p { font-size: 11px; }
-.home-recent ul { list-style: none; padding: 0; margin: 4px 0 0; }
-.home-recent .home-recent-link { display: flex; justify-content: flex-start; width: 100%; min-width: 0; height: 36px; gap: 12px; padding: 6px 10px; font-size: 12px; font-weight: 400; }
-.home-recent-link span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.home-recent-link svg:last-child { margin-left: auto; }
-.home-starters { display: grid; gap: 2px; margin-top: 30px; }
-.home-starters[aria-hidden="true"] { visibility: hidden; }
-.home-starters-heading { margin: 0 0 8px; color: var(--ui-foreground); font-size: 11px; line-height: 1.5; }
-.home-starters > button { display: flex; justify-content: flex-start; height: 36px; min-height: 36px; padding: 6px 10px; gap: 12px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--ui-foreground); font-size: 12px; font-weight: 400; }
-.home-starters > button:hover { background: var(--ui-subtle); border-color: var(--ui-border); color: var(--ui-foreground); }
-.home-starters > button:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: 1px; }
-.home-starters > button > svg { width: 14px; height: 14px; color: var(--ui-foreground); }
-.home-starter-label { color: var(--ui-foreground); }
-.home-starter-detail { margin-left: auto; font-size: 11px; line-height: 1.5; }
-.home-starters > button > .home-starter-arrow { color: var(--ui-foreground); width: 12px; }
-@media (max-width: 1000px) {
-  .home { padding-inline: 28px; }
-  .home-header h1 { font-size: 36px; }
+.home {
+  container: home / inline-size;
+  display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: auto;
+  padding: clamp(30px, 6dvh, 76px) var(--ui-gutter);
 }
-@media (max-width: 600px) {
-  .home { padding: 92px 20px 36px; }
-  .home-header { margin-bottom: 24px; }
-  .home-header h1 { font-size: 36px; }
-  .home .home-composer .skill-editor { min-height: 148px; padding: 18px; font-size: 16px; }
-  .home .home-composer .skill-editor-placeholder { top: 18px; left: 18px; right: 18px; font-size: 16px; }
-  .home-composer textarea { min-height: 148px; padding: 18px; font-size: 16px; }
-  .home-composer .send-actions { width: auto; max-width: 100%; }
-  .home-composer .send-actions > button { width: 44px; height: 44px; }
-  .home-composer .send-actions [data-slot="select-trigger"] { max-width: 160px; font-size: 12px !important; }
-  .home-composer-hint { flex-wrap: wrap; justify-content: flex-start; }
-  .home-recent .home-recent-link { min-height: 44px; }
-  .home-starters { margin-top: 24px; }
-  .home-starters > button { min-height: 44px; gap: 8px; }
-  .home-starter-detail { display: none; }
-  .home-starter-arrow { margin-left: auto; }
+.home-content {
+  display: grid; grid-template: minmax(min-content, 1fr) auto minmax(min-content, 1fr) / minmax(0, 1fr);
+  width: 100%; max-width: 760px; flex: 1; margin: 0 auto;
 }
-
-/* Native controls retain keyboard support without platform-specific bevels. */
-.session-select { position: relative; display: inline-flex; min-width: 0; max-width: 230px; }
-.session-select > select { appearance: none; -webkit-appearance: none; width: 100%; min-width: 0; height: 30px; border: 0; border-radius: 6px; padding: 4px 26px 4px 8px; background: transparent; color: var(--ui-foreground); font: 12px/1.5 var(--ui-font); text-overflow: ellipsis; cursor: pointer; }
-.session-select > select:hover { background: var(--ui-secondary); }
-.session-select > select:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: 2px; }
-.session-select > svg { position: absolute; top: 50%; right: 8px; transform: translateY(-50%); pointer-events: none; color: var(--ui-muted); }
-.session-select option { background: var(--ui-background); color: var(--ui-foreground); }
-.session-select-model > select { font: 10px/1.5 var(--ui-font-mono); }
-.session-select-switch > select { border: 1px solid var(--ui-border); background: var(--ui-background); }
-.home-composer .send-actions { min-width: 0; }
-.home-composer .session-select { flex: 1 1 100px; }
-.home-composer .session-select-agent { max-width: 160px; }
-.home-composer .send-actions > button { flex: none; }
-.chat .composer-entry textarea { display: block; min-height: 52px; max-height: 240px; padding: 14px 52px 14px 16px; font: 13px/1.7 var(--ui-font); resize: none; }
-.chat .composer-entry textarea::placeholder { color: var(--ui-prompt-muted); opacity: 1; }
-.chat .composer-actions > .session-select { margin-left: auto; max-width: min(260px, 65%); }
-@media (max-width: 600px) {
-  .session-select > select { min-height: 44px; font-size: 16px; }
-  .home-composer .send-actions { width: 100%; }
-  .home-composer .session-select { flex-basis: 80px; }
-  .home-composer .session-select > select, .chat .session-select-model > select { font-size: 12px; }
-  .chat .composer-entry textarea { min-height: 58px; padding-block: 15px; font-size: 16px; }
+.home-content h1 { align-self: end; }
+.home h1, .sign-in-draft h1 {
+  margin: 0 0 24px; font-size: clamp(29px, 2.7vw, 40px);
+  line-height: 1.13; letter-spacing: -.05em; font-weight: 570; text-wrap: balance;
 }
-@media (max-width: 600px) {
-  .home-composer .send-actions { flex-wrap: nowrap; }
-  .home-composer .session-select-agent { flex: 1 1 90px; max-width: 160px; }
-  .home-composer .session-select-model { flex: 1 1 100px; }
-  .home-composer .composer-actions { gap: 4px; }
+.home .composer { --input-min: clamp(80px, 11dvh, 112px); --input-size: 17px; --inset: 16px; border-radius: 20px; }
+.home .composer-actions { margin-block-start: 12px; }
+.session-access, .home-bots-heading { display: flex; flex-wrap: wrap; align-items: center; }
+.session-access { gap: 2px; margin: 6px 0 0 4px; }
+.session-access button, .home-bots-heading button {
+  display: inline-flex; align-items: center; gap: 7px; min-height: var(--ui-control-height);
+  color: var(--ui-muted); font-size: 13.5px; font-weight: 470;
+  border-radius: var(--ui-radius); padding: 4px 9px;
+}
+.session-access button:hover, .home-bots-heading button:hover { background: var(--ui-secondary); color: var(--ui-foreground); }
+.home-bots {
+  margin-top: clamp(18px, 3dvh, 34px);
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 32px;
+}
+.home-bots > :not(.home-bot) { grid-column: 1 / -1; }
+.home-bots-heading { justify-content: space-between; margin-bottom: 8px; }
+.home-bots-heading button { margin-right: -9px; }
+.home-bot {
+  display: flex; align-items: center; gap: 12px; text-align: left;
+  padding: 11px 12px; margin: 0 -12px; width: calc(100% + 24px);
+  min-height: 58px; border-radius: 10px; font-size: 14px;
+}
+.home-bot:enabled:hover, .home-bot:focus-visible { background: var(--ui-secondary); }
+.home-bot > span:nth-child(2) { flex: 1; display: grid; gap: 1px; min-width: 0; }
+.home-bot strong, .home-bot small { text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+.home-bot > .lucide { opacity: 0; color: var(--ui-muted); transition: opacity 140ms, transform 140ms; }
+.home-bot:is(:hover, :focus-visible, :disabled) > .lucide { opacity: 1; transform: translate(2px, -2px); }
+@container home (max-width: 600px) {
+  .home-content { display: block; flex: none; margin-block: auto; }
+  .home-bots { grid-template-columns: minmax(0, 1fr); }
+  .home .composer { --input-size: 16px; --inset: 12px; --input-min: 120px; border-radius: 18px; }
+  .session-access { margin-left: -4px; }
+  .home h1 { font-size: clamp(26px, 7.7cqi, 34px); margin-bottom: 22px; }
+}
+@media (max-width: 720px) {
+  .home { padding-top: clamp(30px, 5vh, 56px); }
 }

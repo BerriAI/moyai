@@ -583,12 +583,12 @@ export class SessionOrchestrator {
 
   private async finishRun(
     store: Store, run: Run, status: "completed" | "interrupted" | "failed", text: string,
-    preserveSessionStatus = false,
+    { preserveSessionStatus, usage }: { preserveSessionStatus?: boolean; usage?: Record<string, number> } = {},
   ) {
     const { sessionId } = run
     const failed = status === "failed"
     if (failed) moyaiMetrics.runFailures.add(1, { harness: run.harnessId })
-    if (status === "completed") await this.record(store, sessionId, run.id, "assistant_message", { text })
+    if (status === "completed") await this.record(store, sessionId, run.id, "assistant_message", usage ? { text, usage } : { text })
     else await this.record(store, sessionId, run.id, failed ? "error" : "status", { message: text, status })
     await store.updateRun(run.id, { status, error: failed ? text : null, finishedAt: new Date().toISOString() })
     if (!preserveSessionStatus) await store.updateSession(sessionId, { status: failed ? "failed" : "idle" })
@@ -619,7 +619,9 @@ export class SessionOrchestrator {
       let submitted = recovery?.submitted ?? false
       let boundSession: Session | undefined
       let response: Response | undefined
-      const finish = async (status: "completed" | "interrupted" | "failed", text: string): Promise<boolean> => {
+      const finish = async (
+        status: "completed" | "interrupted" | "failed", text: string, usage?: Record<string, number>,
+      ): Promise<boolean> => {
         const finished = await this.writeRun(run, recovery, async store => {
           const current = await store.getRun(run.id)
           if (!current || current.finishedAt) {
@@ -628,7 +630,7 @@ export class SessionOrchestrator {
             }
             return false
           }
-          await this.finishRun(store, current, status, text)
+          await this.finishRun(store, current, status, text, { usage })
           return true
         })
         if (finished && status === "failed") {
@@ -726,7 +728,7 @@ export class SessionOrchestrator {
             let finalText = ""
             for await (const event of runnerEvents(response.body, secrets)) {
               if (event.type === "complete") {
-                await finish("completed", event.text || finalText)
+                await finish("completed", event.text || finalText, event.usage)
                 return
               }
               if (event.type === "interrupted") {
@@ -829,7 +831,7 @@ export class SessionOrchestrator {
         const run = await tx.getRun(active.id)
         if (!run || run.finishedAt) return false
         if (run.status === "queued") {
-          await this.finishRun(tx, run, "interrupted", "Run interrupted by user", true)
+          await this.finishRun(tx, run, "interrupted", "Run interrupted by user", { preserveSessionStatus: true })
           return true
         }
         const traceHeaders = injectTraceHeaders()

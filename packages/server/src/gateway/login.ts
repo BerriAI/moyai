@@ -56,6 +56,7 @@ export interface SessionLogin {
 }
 
 export interface DelegatedGatewayLogin extends SessionLogin {
+  readonly mcpDashboardUrl?: string
   seal(purpose: string, value: object): string
   open<T>(purpose: string, sealed?: string | null): T | null
   account(userId: string, expectedRevision?: string): Promise<{ user: AuthUser; revision: string }>
@@ -139,6 +140,7 @@ export class GatewayLogin implements DelegatedGatewayLogin {
 
   // Use the browser-facing issuer, which can differ from the API address.
   get skillsHubUrl() { return this.issuer + "/ui/skills" }
+  get mcpDashboardUrl() { return this.issuer + "/ui/mcp-servers" }
 
   private async registration(): Promise<Registration> {
     if (this.configured) return this.configured

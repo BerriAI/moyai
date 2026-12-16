@@ -1,51 +1,6 @@
-.github-access { border: 1px solid var(--ui-border); border-radius: 12px; background: var(--ui-subtle); overflow: hidden; }
-.github-access-main { display: flex; gap: 16px; padding: 22px; align-items: flex-start; }
-.github-logo { display: grid; place-items: center; flex-shrink: 0; width: 48px; height: 48px; border-radius: 12px; border: 1px solid var(--ui-border); background: var(--ui-background); }
-.github-access-copy { flex: 1; min-width: 0; }
-.github-access-title { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
-.github-access-title h2 { margin: 0; font-size: 15px; font-weight: 500; }
-.github-access-status { display: inline-flex; gap: 5px; align-items: center; font-size: 11px; color: var(--ui-success); }
-.github-access-copy p { margin: 7px 0 12px; font-size: 13px; line-height: 1.6; color: var(--ui-muted); }
-.github-access-meta { display: flex; align-items: center; gap: 6px; color: var(--ui-muted); font-size: 12px; }
-.github-access-actions { display: flex; align-items: center; gap: 4px; }
-.github-access-footnote { display: flex; align-items: center; gap: 8px; padding: 13px 20px; border-top: 1px solid var(--ui-border); color: var(--ui-muted); font-size: 12px; line-height: 1.6; }
-.github-access-footnote > svg { flex-shrink: 0; }
-.github-access-footnote > span { flex: 1; }
-.github-access-footnote a, .github-repo a { display: inline-flex; align-items: center; gap: 5px; text-decoration: none; color: var(--ui-foreground); }
-.github-access-footnote a { flex-shrink: 0; }
-.github-access > .management-error { margin: 0 20px 16px; }
-.github-repo-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin-bottom: 16px; }
-.github-repo-toolbar > span { display: flex; align-items: center; gap: 8px; font-weight: 500; }
-.github-repo-list { border: 1px solid var(--ui-border); border-radius: 10px; overflow: hidden; }
-.github-repo { display: flex; align-items: flex-start; gap: 12px; padding: 16px; }
-.github-repo + .github-repo { border-top: 1px solid var(--ui-border); }
-.github-repo > svg { flex-shrink: 0; color: var(--ui-muted); margin-top: 2px; }
-.github-repo > div { flex: 1; min-width: 0; }
-.github-repo a { font-weight: 500; overflow-wrap: anywhere; }
-.github-repo p { margin: 5px 0 7px; color: var(--ui-muted); line-height: 1.5; font-size: 12px; }
-.github-repo > div > span { display: flex; align-items: center; gap: 4px; color: var(--ui-muted); font-size: 11px; }
-.github-repo-visibility { display: inline-flex; align-items: center; gap: 4px; font-size: 10px; color: var(--ui-muted); border: 1px solid var(--ui-border); border-radius: 12px; padding: 2px 7px; }
-.github-footer-count { margin-right: auto; color: var(--ui-muted); font-size: 12px; }
-.github-session-access { border: 0; background: none; color: var(--ui-muted); font: inherit; font-size: 12px; display: inline-flex; align-items: center; gap: 6px; cursor: pointer; padding: 6px 2px; }
-.github-session-access:hover { color: var(--ui-foreground); }
-.github-session-access:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: 3px; border-radius: 4px; }
-@media (max-width: 1000px) {
-  .github-access-main { flex-wrap: wrap; }
-  .github-access-actions { margin-left: 64px; }
-}
-@media (max-width: 600px) {
-  .github-access-main { padding: 16px; gap: 12px; }
-  .github-logo { width: 40px; height: 40px; }
-  .github-access-copy { flex-basis: calc(100% - 52px); }
-  .github-access-actions { margin: 0; width: 100%; }
-  .github-access-actions > [data-slot="button"]:first-child { flex: 1; }
-  .github-access-footnote { flex-wrap: wrap; padding: 12px 16px; align-items: flex-start; }
-  .github-access-footnote a { margin-left: 22px; min-height: 32px; }
-  .github-repo-toolbar { flex-wrap: wrap; }
-  .github-repo { gap: 8px; padding: 14px 10px; flex-wrap: wrap; }
-  .github-repo > div { flex-basis: calc(100% - 30px); }
-  .github-repo-visibility { margin-left: 27px; }
-  .github-footer-count { display: none; }
-  .github-session-access { min-height: 44px; }
-  .github-access-title { gap: 6px; }
-}
+.github-repo-list { margin-top: 12px; }
+.github-repo-list .management-row { flex-wrap: nowrap; }
+.github-repo-list a, .github-repo-list small { display: inline-flex; align-items: center; gap: 6px; }
+.github-repo-list a { font-weight: 550; }
+.github-repo-list a:hover { color: var(--ui-accent); }
+.github-repo-list small { margin-top: 5px; font-size: 12px; }
