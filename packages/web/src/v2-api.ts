@@ -35,6 +35,8 @@ export type { GitHubRepository, GitHubStatus } from "@moyai/shared"
 export interface ModelItem {
   id: string
   provider: string
+  /** True for LiteLLM auto routers, which pick the underlying model per request. */
+  isAutoRouter?: boolean
 }
 
 export interface SessionDefaults {
