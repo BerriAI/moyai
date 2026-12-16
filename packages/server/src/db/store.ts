@@ -84,6 +84,7 @@ function canChangeApproval(
 export interface Store {
   getGatewayGrant(userId: string): Promise<string | null>
   updateGatewayGrant(userId: string, update: GrantUpdate): Promise<void>
+  listGatewayGrants(prefix: string): Promise<{ key: string; encrypted: string }[]>
   init(): Promise<void>
   close(): Promise<void>
 
@@ -383,6 +384,12 @@ export class PostgresStore implements Store {
   async getGatewayGrant(userId: string): Promise<string | null> {
     const result = await this.pool.query("SELECT encrypted FROM gateway_grants WHERE user_id = $1", [userId])
     return result.rows[0]?.encrypted ?? null
+  }
+
+  async listGatewayGrants(prefix: string): Promise<{ key: string; encrypted: string }[]> {
+    const pattern = `${prefix.replace(/[\\%_]/g, "\\$&")}%`
+    const result = await this.pool.query("SELECT user_id, encrypted FROM gateway_grants WHERE user_id LIKE $1", [pattern])
+    return result.rows.map(row => ({ key: row.user_id as string, encrypted: row.encrypted as string }))
   }
 
   async updateGatewayGrant(userId: string, update: GrantUpdate): Promise<void> {
@@ -876,6 +883,10 @@ export class MemoryStore implements Store {
 
   async getGatewayGrant(userId: string): Promise<string | null> {
     return this.grants.get(userId) ?? null
+  }
+
+  async listGatewayGrants(prefix: string): Promise<{ key: string; encrypted: string }[]> {
+    return [...this.grants].filter(([key]) => key.startsWith(prefix)).map(([key, encrypted]) => ({ key, encrypted }))
   }
 
   async updateGatewayGrant(userId: string, update: GrantUpdate): Promise<void> {

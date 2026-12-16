@@ -76,7 +76,7 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
       }
     })
     if (!slack) {
-      routes.get("/api/integrations/slack", async () => ({ available: false, bot: null, workspace: null }))
+      routes.get("/api/integrations/slack", async () => ({ available: false, bot: null, workspace: null, linked: false }))
       routes.get("/api/admin/integrations/slack", async () => {
         throw new WorkspaceError("Configure PostgreSQL to save workspace integrations.", 503)
       })
@@ -127,10 +127,11 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
         return reply.redirect(`${baseUrl}/?slack_error=${encodeURIComponent(message)}`)
       }
     })
-    routes.get("/api/integrations/slack", async () => {
+    routes.get("/api/integrations/slack", async request => {
       const settings = await slack.current()
-      if (!settings?.botToken) return { available: true, bot: null, workspace: null }
-      return { available: true, bot: settings.bot ?? null, workspace: settings.workspace ?? null }
+      if (!settings?.botToken) return { available: true, bot: null, workspace: null, linked: false }
+      const linked = await slack.messages.isLinked(settings.installation, getRequestUser(request, config)!.id)
+      return { available: true, bot: settings.bot ?? null, workspace: settings.workspace ?? null, linked }
     })
     routes.post("/api/integrations/slack/link", { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } }, async request => {
       const settings = await slack.current()

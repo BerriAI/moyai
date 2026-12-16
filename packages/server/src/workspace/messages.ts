@@ -152,6 +152,16 @@ export class WorkspaceMessages {
     })
   }
 
+  async isLinked(installation: string, userId: string): Promise<boolean> {
+    const prefix = `${this.channel.id}:sender:${installation}:`
+    for (const { key, encrypted } of await this.store.listGatewayGrants(prefix)) {
+      const account = this.box.open<SenderLink>(key, encrypted)?.account
+      if (account?.userId !== userId || (this.login && !account.revision)) continue
+      if (await this.accountActive(account)) return true
+    }
+    return false
+  }
+
   private async resolveAccount(user: Pick<AuthUser, "id" | "teamId" | "subject">): Promise<LinkedAccount> {
     const revision = this.login ? (await this.login.account(user.id)).revision : undefined
     return { userId: user.id, teamId: user.teamId, revision, directoryId: user.subject ?? user.id }
