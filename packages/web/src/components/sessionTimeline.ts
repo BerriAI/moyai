@@ -169,7 +169,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
   let lastUserMessageId: string | undefined
   let completedTurn: string | undefined
   let tail: string | undefined
-  const compactions = new Map<string, { callId: string; startedAt: string }>()
+  const compactions = new Map<string, { callId: string; startedAt: string; sessionId: string }>()
   const runQueueStates = new Map<string, { sessionId: string; state: "queued" | "started" | "finished" }>()
 
   function insert(key: string, entry: Entry) {
@@ -278,7 +278,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       const key = payload.callId
       if (runId !== null && kind === "tool_call" && payload.name === "Compact conversation") {
         if (compactions.get(runId)?.callId === key) return false
-        compactions.set(runId, { callId: key, startedAt: event.createdAt })
+        compactions.set(runId, { callId: key, startedAt: event.createdAt, sessionId: event.sessionId })
         return true
       }
       if (runId !== null && kind === "tool_result" && key === compactions.get(runId)?.callId) {
@@ -426,6 +426,13 @@ export function selectLiveActivity(last: SessionTimeline["items"][number] | unde
   live: boolean, queued: boolean, compactionStartedAt?: string) {
   return !compactionStartedAt && live && !queued && last?.kind === "activity" && !last.finished &&
     (last.thinking || last.tools.some(tool => tool.state === "pending")) ? last : undefined
+}
+
+export function selectCompactionStartedAt(timeline: SessionTimeline, sessionId: string): string | undefined {
+  for (const compaction of timeline.compactions.values()) {
+    if (compaction.sessionId === sessionId) return compaction.startedAt
+  }
+  return undefined
 }
 
 export function sessionTimeline(events: SessionEvent[]) {
