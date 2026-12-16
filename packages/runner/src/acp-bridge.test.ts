@@ -719,6 +719,34 @@ describe("ACP process reuse", () => {
     assert.ok(active.every(line => line.pid === starting.pid))
   })
 
+  it("adopts Hermes when background preparation outlives the prewarm request", async t => {
+    const hermes = DEFAULT_HARNESSES.find(harness => harness.id === "hermes")!
+    const executable = join(root, hermes.command)
+    await writeFile(executable, adapter, { mode: 0o700 })
+    t.after(() => rm(executable))
+    for (const [key, value] of Object.entries({ ACP_TEST_LOG: log, ACP_TEST_SLOW_HERMES: "1" })) {
+      const previous = process.env[key]
+      process.env[key] = value
+      t.after(() => {
+        if (previous === undefined) delete process.env[key]
+        else process.env[key] = previous
+      })
+    }
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const before = (await messages()).length
+    const caller = new AbortController()
+    assert.equal(await bridge.prewarm(root, false, caller.signal, ["claude-code", "codex"]), true)
+    const idle = (await messages()).slice(before)
+    const starting = idle.find(line => line.command === hermes.command && line.method === "initialize")
+    assert.ok(starting)
+    assert.ok(!idle.some(line => line.command === hermes.command && line.method === "session/new"))
+    const pendingTurn = turn(bridge, { ...request(), harness: hermes, modelId: "gpt-5.4",
+      gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" })
+    caller.abort(new DOMException("Prewarm request timed out", "TimeoutError"))
+    assert.equal(await pendingTurn, `native-${starting.pid}`)
+  })
+
   it("adopts the prepared Claude PID on a computer-capable runner without computer or image grants", async t => {
     const env = { ACP_TEST_LOG: log, MOCK_CONFIG_OPTIONS: "1", MOYAI_ACP_PREWARM: "true" }
     const previous = { ACP_TEST_LOG: process.env.ACP_TEST_LOG, MOCK_CONFIG_OPTIONS: process.env.MOCK_CONFIG_OPTIONS,

@@ -756,19 +756,26 @@ export class AcpBridge {
     const relayBase = await this.relay.listen()
     signal.throwIfAborted()
     if (this.closed || this.processes.size || this.prepared.size) return false
-    const preparations = candidates
-      .filter((_, index) => available[index])
-      .slice(0, this.maxProcesses)
-      .map(harness => ({
-        id: harness.id,
-        ready: this.prepare(harness, PREWARM_MODELS.get(harness.id)!, cwd, computer, signal, relayBase, waitFor !== undefined)
-          .catch(() => false),
-      }))
-    if (waitFor) {
-      const preferred = await Promise.all(preparations.filter(({ id }) => waitFor.includes(id)).map(({ ready }) => ready))
-      if (preferred.some(Boolean)) return true
+    const preparation = new AbortController()
+    const onAbort = () => preparation.abort(signal.reason)
+    signal.addEventListener("abort", onAbort, { once: true })
+    try {
+      const preparations = candidates
+        .filter((_, index) => available[index])
+        .slice(0, this.maxProcesses)
+        .map(harness => ({
+          id: harness.id,
+          ready: this.prepare(harness, PREWARM_MODELS.get(harness.id)!, cwd, computer, preparation.signal, relayBase, waitFor !== undefined)
+            .catch(() => false),
+        }))
+      if (waitFor) {
+        const preferred = await Promise.all(preparations.filter(({ id }) => waitFor.includes(id)).map(({ ready }) => ready))
+        if (preferred.some(Boolean)) return true
+      }
+      return (await Promise.all(preparations.map(({ ready }) => ready))).some(Boolean)
+    } finally {
+      signal.removeEventListener("abort", onAbort)
     }
-    return (await Promise.all(preparations.map(({ ready }) => ready))).some(Boolean)
   }
 
   private async prepare(harness: AcpTurn["harness"], model: string, cwd: string, computer: boolean, signal: AbortSignal,
