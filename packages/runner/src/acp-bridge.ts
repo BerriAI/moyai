@@ -801,8 +801,6 @@ export class AcpBridge {
                   )
                   sessionId = created.sessionId
                   options = created.configOptions
-                  nativeSessionId = sessionId
-                  emit({ type: "native_session", nativeSessionId: sessionId })
                 }
                 const model = options?.find(option => option.category === "model")
                 if (model?.type === "select" && model.options.some(option => "value" in option && option.value === req.modelId)) {
@@ -830,6 +828,10 @@ export class AcpBridge {
               requestTimer = timeout("prompt", this.promptTimeoutMs)
               signal.throwIfAborted()
               entry.connection.signal.throwIfAborted()
+              if (!nativeSessionId && sessionId) {
+                nativeSessionId = sessionId
+                emit({ type: "native_session", nativeSessionId: sessionId })
+              }
               const result = await withRunnerSpan(
                 "moyai.runner.acp.prompt",
                 {

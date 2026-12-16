@@ -1,10 +1,11 @@
-import { describe, it } from "node:test"
+import { describe, it, type TestContext } from "node:test"
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
 import { createServer as createHttpServer } from "node:http"
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { setTimeout as delay } from "node:timers/promises"
 import { createRunnerApp } from "@moyai/runner"
 import { Sandbox, SandboxApiException } from "@alibaba-group/opensandbox"
 import { loadConfig } from "./config.js"
@@ -12,6 +13,94 @@ import { PostgresStore } from "./db/store.js"
 import { createServer } from "./index.js"
 import { SessionOrchestrator } from "./runtime/lifecycle.js"
 import type { SandboxProvider } from "./runtime/opensandbox.js"
+
+async function harnessSwitchFixture(t: TestContext) {
+  const directory = await mkdtemp(join(tmpdir(), "moyai-switch-"))
+  const runners = ["source", "target"].map(name => {
+    const workspace = join(directory, name)
+    return { workspace, app: createRunnerApp({ workspaceDir: workspace, computer: false }), endpoint: "" }
+  })
+  const prompts: string[] = []
+  const failures = new Map<string, string>()
+  const gateway = createHttpServer(async (req, res) => {
+    try {
+      const chunks: Buffer[] = []
+      for await (const chunk of req) chunks.push(Buffer.from(chunk))
+      const { messages } = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+        messages: { role: string; content: string }[]
+      }
+      const prompt = messages.filter(message => message.role === "user").at(-1)!.content
+      prompts.push(prompt)
+      const failure = failures.get(prompt) ?? [...failures].find(([content]) => prompt.endsWith(`\n${content}`))?.[1]
+      if (failure) {
+        res.writeHead(502).end(failure)
+        return
+      }
+      res.writeHead(200, { "content-type": "text/event-stream" })
+      res.end(`data: ${JSON.stringify({ choices: [{ delta: { content: "Turn complete" } }] })}\n\ndata: [DONE]\n\n`)
+    } catch (error) {
+      res.writeHead(500).end(String(error))
+    }
+  })
+  t.after(async () => {
+    await Promise.all(runners.map(runner => runner.app.close()))
+    await new Promise<void>(resolve => gateway.close(() => resolve()))
+    await rm(directory, { recursive: true, force: true })
+  })
+  for (const runner of runners) runner.endpoint = await runner.app.listen({ port: 0, host: "127.0.0.1" })
+  await new Promise<void>(resolve => gateway.listen(0, "127.0.0.1", resolve))
+  const address = gateway.address()
+  assert.ok(address && typeof address !== "string")
+  const server = await createServer({ config: loadConfig({
+    MOYAI_AUTH_MODE: "dev",
+    MOYAI_TEMPORAL_ENABLED: "false",
+    MOYAI_SANDBOX_ENDPOINTS: runners.map(runner => runner.endpoint).join(","),
+    LITELLM_API_BASE: `http://127.0.0.1:${address.port}/v1`,
+    MOYAI_LOCAL_CHECKPOINT_DIR: join(directory, "checkpoints"),
+  }) })
+  t.after(() => server.close())
+
+  async function workspaceFor(sessionId: string) {
+    const session = await server.store.getSession(sessionId)
+    const runner = runners.find(runner => runner.endpoint === session?.sandboxEndpoint)
+    assert.ok(runner, `Expected a bound workspace for ${sessionId}`)
+    return runner.workspace
+  }
+
+  async function waitForTurn(sessionId: string, runId: string, expected: "completed" | "failed") {
+    for (let i = 0; i < 150; i++) {
+      const [session, run] = await Promise.all([server.store.getSession(sessionId), server.store.getRun(runId)])
+      if (run?.finishedAt && session?.status === (run.status === "failed" ? "failed" : "idle")) {
+        assert.equal(run.status, expected, run.error ?? undefined)
+        return run
+      }
+      await delay(20)
+    }
+    assert.fail(`Timed out waiting for ${runId}`)
+  }
+
+  async function createSource(prompt: string) {
+    const response = await server.app.inject({ method: "POST", url: "/api/sessions", payload: { harnessId: "claude-code", prompt } })
+    assert.equal(response.statusCode, 201, response.body)
+    const { session, run } = response.json()
+    await waitForTurn(session.id, run.id, "completed")
+    return session.id as string
+  }
+
+  async function send(sessionId: string, content: string, expected: "completed" | "failed" = "completed") {
+    const response = await server.app.inject({ method: "POST", url: `/api/sessions/${sessionId}/messages`, payload: { content } })
+    assert.equal(response.statusCode, 202, response.body)
+    return waitForTurn(sessionId, response.json().run.id, expected)
+  }
+
+  async function switchToCodex(sessionId: string) {
+    const response = await server.app.inject({ method: "POST", url: `/api/sessions/${sessionId}/switch-harness`, payload: { harnessId: "codex" } })
+    assert.equal(response.statusCode, 201, response.body)
+    return response.json().session.id as string
+  }
+
+  return { server, prompts, failures, workspaceFor, createSource, send, switchToCodex }
+}
 
 describe("@moyai/server end-to-end lifecycle", () => {
   it("starts prewarming the default blueprint on listen without waiting for the runner", async t => {
@@ -322,6 +411,34 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const explicit = await create({ title: explicitTitle, prompt: splitPrompt })
     assert.equal(explicit.session.title, explicitTitle)
     assert.equal(explicit.run?.prompt, splitPrompt)
+  })
+
+  it("reinjects the handoff when the first target turn fails before starting a native session", async t => {
+    const { server, prompts, failures, createSource, send, switchToCodex } = await harnessSwitchFixture(t)
+    const sourceId = await createSource("Remember this design decision")
+    const linkedId = await switchToCodex(sourceId)
+    const first = "Continue in Codex"
+    const expectedFailure = "Target failed before starting a native session"
+    failures.set(first, expectedFailure)
+    const failed = await send(linkedId, first, "failed")
+    assert.match(failed.error ?? "", new RegExp(expectedFailure))
+    assert.equal((await server.store.getSession(linkedId))?.nativeSessionId, null)
+    assert.match(prompts.at(-1) ?? "", /\[Moyai Harness Handoff\]/)
+
+    await send(linkedId, "Retry in Codex")
+    assert.match(prompts.at(-1) ?? "", /\[Moyai Harness Handoff\]/)
+  })
+
+  it("hands off the switch-time transcript even when the source chat continues", async t => {
+    const { workspaceFor, createSource, send, switchToCodex } = await harnessSwitchFixture(t)
+    const sourceId = await createSource("Decision made before the switch")
+    const linkedId = await switchToCodex(sourceId)
+    await send(sourceId, "Unrelated decision after the switch")
+    await send(linkedId, "Continue from the switch")
+
+    const handoff = await readFile(join(await workspaceFor(linkedId), ".moyai", "handoff-context.md"), "utf8")
+    assert.match(handoff, /Decision made before the switch/)
+    assert.doesNotMatch(handoff, /Unrelated decision after the switch/)
   })
 
   it("does not retry checkpointing a deleted OpenSandbox on every idle reaper tick", async t => {
