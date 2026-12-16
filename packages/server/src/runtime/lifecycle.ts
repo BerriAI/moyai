@@ -1078,7 +1078,17 @@ export class SessionOrchestrator {
       await this.record(store, session.id, run.id, "sandbox_released", { sandboxId: session.sandboxId })
       return unbound!
     }
-    return recovery ? this.writeRun(run, recovery, clear) : this.store.withSession(session.id, clear)
+    const unbound = await (recovery ? this.writeRun(run, recovery, clear) : this.store.withSession(session.id, clear))
+    this.releaseStaleSandbox(session)
+    return unbound
+  }
+
+  private releaseStaleSandbox(session: Session) {
+    const { sandboxId, sandboxEndpoint } = session
+    if (!sandboxId) return
+    void this.sandboxes.release(sandboxId, sandboxEndpoint ?? undefined, session.id).catch(error => {
+      if (!isDeletedSandbox(error)) console.warn(`Could not release stale sandbox ${sandboxId}.`)
+    })
   }
 
   private async runnerRequest(
@@ -1225,26 +1235,29 @@ export class SessionOrchestrator {
             if (current?.status === "failed") {
               span.setStatus({ code: SpanStatusCode.ERROR, message: current.error ?? text })
             }
-            return false
+            return
           }
+          let released: Session | undefined
           if (reclaimed) {
             const session = await store.getSession(sessionId)
             if (session && session.sandboxId === reclaimed.sandboxId && session.writerEpoch === reclaimed.writerEpoch) {
               await store.updateSession(sessionId, lostWorkspace(session))
               await this.record(store, sessionId, run.id, "sandbox_released", { sandboxId: reclaimed.sandboxId })
+              released = session
             }
           }
           await this.finishRun(store, current, status, text, { ...completion, submitted })
-          return true
+          return { released }
         }
         // Commit the terminal event with the finished run and session, so its notification never precedes them.
         const finished = !recovery && this.store instanceof PostgresStore
           ? await this.store.withSession(sessionId, tx => apply(tx))
           : await this.writeRun(run, recovery, apply, allowCancelledAllocationFailure)
+        if (finished?.released) this.releaseStaleSandbox(finished.released)
         if (finished && status === "failed") {
           span.setStatus({ code: SpanStatusCode.ERROR, message: text })
         }
-        return finished
+        return Boolean(finished)
       }
 
       try {
@@ -1264,8 +1277,9 @@ export class SessionOrchestrator {
             boundSession = workspace.session
             const { session, target, restoreUrl, freshlyBound } = workspace
             if (openSandbox || checkAdmission || (!submitted && !restoreUrl && session.latestCheckpointKey)) {
-              activity = await withPreSubmitSpan("activity_probe",
-                () => this.sandboxes.checkActivity(target.endpoint, target.headers)).catch(error => {
+              const probe = () => this.sandboxes.checkActivity(target.endpoint, target.headers)
+              activity = await withPreSubmitSpan("activity_probe", () =>
+                checkAdmission && !recovery ? probe().catch(probe) : probe()).catch(error => {
                 if (checkAdmission) throw new RunnerBusy()
                 throw error
               })
@@ -2140,6 +2154,7 @@ export class SessionOrchestrator {
       } catch (error) {
         if (isUnusableSandbox(error)) {
           if (await this.forgetDeletedSandbox(s).catch(() => false)) {
+            this.releaseStaleSandbox(s)
             await this.emitEvent(s.id, null, "sandbox_released", { sandboxId: s.sandboxId }).catch(() => {
               console.warn(`Could not publish sandbox release for session ${s.id}.`)
             })
