@@ -174,6 +174,31 @@ image: new runners without provisioned origins refuse HTTP(S) checkpoint transfe
 Replace running OpenSandbox runners as sessions finish so fresh allocations pick up the
 checkpoint configuration. Local `file:` checkpoints do not require an origin.
 
+### Prepare repository workspaces
+
+Operators can set `opensandbox.blueprintPrepareCommands` in Helm (or set
+`MOYAI_BLUEPRINT_PREPARE_COMMANDS` to a JSON object mapping blueprint IDs to command arrays):
+
+```yaml
+opensandbox:
+  blueprintPrepareCommands:
+    portable-default:
+      - mkdir -p "$HOME/.cache/build-tools"
+```
+
+Configure a runner binding key as above before enabling setup and use runners that
+have the matching public key and support workspace preparation. Only add trusted
+commands, and never put secrets in the command list. Moyai runs setup from the
+workspace root in Bash after writing the authorized repository catalog
+(`.moyai/repositories.json`) and before starting the agent. The Git credential helper
+is available if setup needs to clone an authorized repository. Repositories are not
+automatically cloned.
+
+The list has a two-minute total timeout and stops on command failure. The session
+shows bounded setup output; do not print secrets. A failed setup does not stop the
+agent. A live workspace attempts each changed command list once; a newly restored
+workspace runs setup again because checkpoints can omit installed dependencies.
+
 ### Recover turns after a worker restart
 
 Each Moyai server Pod runs the API and a Temporal worker together, sharing `nodeSelector` and `podLabels`. The worker uses plaintext gRPC, so use a trusted network. On upgrade, drain any turns started in process before switching all replicas together. Startup requires PostgreSQL and a reachable Temporal service.

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { it } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
-import { Sandbox, SandboxApiException, SandboxManager } from "@alibaba-group/opensandbox"
+import { Sandbox, SandboxApiException, SandboxManager, type SandboxInfo } from "@alibaba-group/opensandbox"
 import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { DEFAULT_BLUEPRINTS } from "@moyai/shared"
@@ -103,6 +103,8 @@ it("rejects an admission-unready warm sandbox and falls back to a fresh one", { 
     return sandbox("fresh-sandbox")
   })
   t.mock.method(Sandbox, "connect", async ({ sandboxId }: { sandboxId: string }) => sandbox(sandboxId))
+  t.mock.method(SandboxManager.prototype, "getSandboxInfo",
+    async (id: string) => ({ id, status: { state: "Running" } }) as unknown as SandboxInfo)
   t.mock.method(globalThis, "fetch", async (url: string, options?: RequestInit) => {
     if (url.endsWith("/health")) return new Response(null)
     // Stale warm sandbox: reports an orphaned active turn for a different session.
@@ -115,6 +117,7 @@ it("rejects an admission-unready warm sandbox and falls back to a fresh one", { 
     }
     if (url === "http://fresh-sandbox.test/activity") return Response.json({
       activeTurns: 0, backgroundProcesses: 0, canRelease: true, writerEpoch: 0, sessionId: null,
+      sandboxId: "fresh-sandbox", turnAdmissionScope: "fresh-scope",
     })
     if (url === "http://fresh-sandbox.test/turns") {
       assert.equal(options?.method, "POST")
@@ -183,7 +186,8 @@ for (const [description, sameSession] of [
       activityCalls++
       return Response.json({
         activeTurns: 1, backgroundProcesses: 0, canRelease: false,
-        writerEpoch: 7, sessionId: sameSession ? session.id : "foreign-session-id",
+        writerEpoch: 1, sessionId: sameSession ? session.id : "foreign-session-id",
+        sandboxId: "bound-sandbox", turnAdmissionScope: "bound-scope",
         reason: "Active work in progress (1 turns, 0 background processes)",
       })
     }
@@ -201,9 +205,9 @@ for (const [description, sameSession] of [
     await recovery
     const failed = await store.getRun(run.id)
     assert.equal(failed?.status, "failed", "run should be marked failed on a foreign-session runner")
-    assert.ok(failed?.error?.includes("not available"), `unexpected error: ${failed?.error}`)
+    assert.match(failed?.error ?? "", /no prompt was submitted/i)
   }
-  assert.equal(activityCalls, 1, "should probe activity exactly once and fail fast, not retry in a loop")
+  assert.equal(activityCalls, sameSession ? 1 : 2, "should try at most one replacement")
 })
 
 for (const [description, checkpointNativeSessionId] of [
@@ -298,7 +302,10 @@ for (const failure of ["create timeout", "endpoint failure"] as const) {
     t.mock.method(SandboxManager.prototype, "renewSandbox", async () => {})
     t.mock.method(globalThis, "fetch", async (url: string, options?: RequestInit) => {
       if (url === "http://runner.test/health") return new Response(null)
-      if (url === "http://runner.test/activity") return Response.json({ canStartTurn: true })
+      if (url === "http://runner.test/activity") {
+        return Response.json({ canStartTurn: true, sandboxId: "retry-sandbox", sessionId: null, writerEpoch: 0,
+          turnAdmissionScope: "runner-scope" })
+      }
       assert.equal(url, "http://runner.test/turns")
       assert.equal(options?.method, "POST")
       return new Response(JSON.stringify({ type: "complete", text: "Retry worked" }) + "\n")
