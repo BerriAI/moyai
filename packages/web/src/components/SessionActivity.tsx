@@ -119,7 +119,7 @@ export const SessionActivity = memo(function SessionActivity({ tools, omitted, n
   const total = tools.length + omitted
   const completedSteps = plan ? plan.filter(entry => entry.status === "completed").length : 0
   const planSummary = plan?.length ? `${completedSteps}/${plan.length} steps` : ""
-  const summary = pending ? `Using ${pending.name}` : total ? `${total} tool call${total === 1 ? "" : "s"}` : planSummary ? "Plan" : ""
+  const summary = pending ? `Using ${pending.name}` : total ? `${total} tool call${total === 1 ? "" : "s"}` : planSummary ? "Plan" : notes.length ? "Progress" : ""
   const tokens = reasoningTokens ? `${number.format(reasoningTokens)} reasoning token${reasoningTokens === 1 ? "" : "s"}` : ""
   const streamingThought = Boolean(running && thought && !pending)
   const thoughtNode = thought ? <details className="thought-disclosure">
