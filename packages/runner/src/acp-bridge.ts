@@ -530,6 +530,7 @@ type TurnHandlers = {
 type CacheOutcome = "miss" | "hit" | "prewarmed" | "config_changed" | "credential_changed" | "session_changed" | "disconnected" | "health_failed" | "turn_scoped"
 type PrewarmRejection = "absent" | "not_ready" | "dead" | "relay_ineligible" | "resume_ineligible"
   | "workspace_mismatch" | "harness_mismatch" | "mcp_timeout_mismatch" | "spawn_env_mismatch"
+  | "early_attach_mismatch"
 
 function prewarmEnvironmentMismatch(prepared: NodeJS.ProcessEnv, expected: NodeJS.ProcessEnv): PrewarmRejection | undefined {
   if (isDeepStrictEqual(prepared, expected)) return
@@ -585,6 +586,7 @@ type LiveProcess = {
   handlers?: TurnHandlers
   relay?: AcpRelaySession
   git?: GitHubCredentialLease
+  earlyAttach?: { key: string; routes: McpServer[]; settled: Promise<boolean> }
   stderrTail: string
   redactStderr?: (text: string) => string
 }
@@ -729,6 +731,9 @@ export class AcpBridge {
   private readonly maxPromptDurationMs: number
   private readonly toolUpdateIntervalMs: number
   private closed = false
+  // Fence delayed requests, including when DELETE arrives before POST.
+  private readonly cancelledAttaches = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly earlyAttaches = new Map<string, LiveProcess>()
 
   constructor(options: {
     maxProcesses?: number
@@ -763,8 +768,81 @@ export class AcpBridge {
 
   async close(): Promise<void> {
     this.closed = true
+    for (const timer of this.cancelledAttaches.values()) clearTimeout(timer)
+    this.cancelledAttaches.clear()
     await this.clear()
     await this.relay.close()
+  }
+
+  private cancelKey(p: { runId: string; sessionId: string; writerEpoch: number }): string {
+    return JSON.stringify([p.runId, p.sessionId, p.writerEpoch])
+  }
+
+  async earlyAttachPreparedMcp(params: {
+    runId: string
+    sessionId: string
+    writerEpoch: number
+    gatewayBaseUrl: string
+    gatewayMcpToken?: string
+    slack?: { url: string; token: string }
+    slackFiles?: { url: string; token: string }
+  }): Promise<{ attached: boolean; servers: string[] }> {
+    const none = { attached: false, servers: [] as string[] }
+    // Reject immediately if cancel arrived before we started (DELETE before POST race).
+    const key = this.cancelKey(params)
+    if (this.cancelledAttaches.has(key)) return none
+    const prepared = this.prepared.get("claude-code")
+    if (!prepared) return none
+    const { entry } = prepared
+    if (entry.disposal || entry.earlyAttach || entry.busy || entry.connection.signal.aborted
+        || entry.child.exitCode !== null || entry.child.signalCode !== null) return none
+    if (!entry.relay || !entry.initialized || !entry.preparedSession) return none
+    if (entry.initialized._meta?.moyaiPreparedMcp !== true || !entry.initialized.agentCapabilities?.mcpCapabilities?.http) return none
+    const traceHeaders = injectRunnerTraceHeaders()
+    const routes = turnMcpServers({ ...params, additionalServers: {
+      ...(params.slack && { slack: params.slack }),
+      ...(params.slackFiles && { slack_files: params.slackFiles }),
+    } }, entry.initialized.agentCapabilities, {})
+    const upstreamMcp = routes.filter((s): s is Extract<McpServer, { type: "http" }> => "type" in s && s.type === "http")
+    if (!upstreamMcp.length) return none
+    entry.relay.begin(undefined, upstreamMcp, traceHeaders, entry.connection.signal, undefined, true)
+    const mcpServers = entry.relay.localMcp(upstreamMcp)
+    const servers = mcpServers.map(server => server.name)
+    const settled = (async () => {
+      const deadline = setTimeout(() => { void this.dispose(entry) }, 5_000).unref()
+      try {
+        const result = await withRunnerSpan("moyai.runner.acp.attach_prepared_mcp_early", {},
+          () => entry.connection.agent.request<{ attached: boolean; servers?: string[] }>(
+            "_moyai/attach_prepared_mcp", { sessionId: entry.preparedSession!.sessionId, mcpServers },
+          ))
+        if (!entry.disposal && !this.cancelledAttaches.has(key) && result?.attached === true &&
+            isDeepStrictEqual(Array.isArray(result.servers) && [...result.servers].sort(), [...servers].sort())) return true
+      } catch {
+        // A lost reply does not prove the adapter left the prepared session untouched.
+      } finally {
+        clearTimeout(deadline)
+      }
+      await this.dispose(entry)
+      return false
+    })()
+    entry.earlyAttach = { key, routes, settled }
+    this.earlyAttaches.set(key, entry)
+    return await settled ? { attached: true, servers } : none
+  }
+
+  async cancelEarlyAttach(params: { runId: string; sessionId: string; writerEpoch: number }): Promise<{ disposed: boolean }> {
+    // Register FIRST so that earlyAttachPreparedMcp sees the cancel even if DELETE beats POST
+    // or if cancel arrives while the ACP _moyai/attach_prepared_mcp call is in-flight.
+    const key = this.cancelKey(params)
+    if (!this.cancelledAttaches.has(key)) {
+      const timer = setTimeout(() => this.cancelledAttaches.delete(key), 60_000).unref()
+      this.cancelledAttaches.set(key, timer)
+    }
+    const entry = this.earlyAttaches.get(key)
+    if (!entry) return { disposed: false }
+    await entry.earlyAttach?.settled
+    await this.dispose(entry)
+    return { disposed: true }
   }
 
   private dispose(entry: LiveProcess): Promise<void> {
@@ -782,6 +860,7 @@ export class AcpBridge {
     const profileRemoved = exited.then(() => entry.hermesRelayProfile &&
       rm(entry.hermesRelayProfile.directory, { recursive: true, force: true }))
     entry.disposal = Promise.allSettled([exited, relayClosed, gitClosed, profileRemoved]).then(() => {
+      if (entry.earlyAttach) this.earlyAttaches.delete(entry.earlyAttach.key)
       for (const [id, prepared] of this.prepared) {
         if (prepared.entry === entry) this.prepared.delete(id)
       }
@@ -984,6 +1063,12 @@ export class AcpBridge {
       const prepared = this.prepared.get(req.harness.id)
       if (prepared && (!prepared.claim || prepared.claim === req)) {
         const { entry } = prepared
+        const early = entry.earlyAttach
+        if (early) {
+          await early.settled
+          signal.throwIfAborted()
+          if (this.prepared.get(req.harness.id) !== prepared) continue
+        }
         const restore = prepared.restore
         const resumeMatches = restore
           ? entry.sessionId === nativeSessionId && restore.runId === req.runId && restore.sessionId === req.sessionId
@@ -992,6 +1077,8 @@ export class AcpBridge {
         const rejection = entry.disposal || entry.connection.signal.aborted || entry.child.exitCode !== null || entry.child.signalCode !== null
           ? "dead"
           : !canClaimPrewarm ? "relay_ineligible" : !resumeMatches ? "resume_ineligible"
+          : early && (req.history.length || early.key !== this.cancelKey(req) || this.cancelledAttaches.has(early.key) ||
+            !isDeepStrictEqual(early.routes, turnMcpServers(req, entry.initialized?.agentCapabilities, {}))) ? "early_attach_mismatch"
           : prepared.workspace !== resolve(cwd) ? "workspace_mismatch"
           : JSON.stringify(prepared.harness) !== JSON.stringify(req.harness) ? "harness_mismatch"
           : prewarmEnvironmentMismatch(prepared.env, withoutGitHubCredentials(relaySpawnEnvironment(
@@ -1568,6 +1655,8 @@ export class AcpBridge {
           const finished = await withRedactedSecrets([relaySecret], async () => {
             try {
               signal.throwIfAborted()
+              if (entry.earlyAttach) await entry.relay?.end()
+              signal.throwIfAborted()
               entry.relay?.begin(useGatewayRelay ? { url: gatewayBase,
                 headers: { Authorization: `Bearer ${req.gatewayApiKey}` },
                 codexCatalog: codexGatewayCatalog,
@@ -1632,8 +1721,8 @@ export class AcpBridge {
                 const canRestore = caps.sessionCapabilities?.resume || caps.loadSession
                 const preparedClaudeNeedsMcp = preparedSession && mcpServers.length > 0 &&
                   req.harness.command === "claude-code-acp"
-                let attachedMcp = false
-                if (preparedClaudeNeedsMcp && entry.relay && init?._meta?.moyaiPreparedMcp === true) {
+                let attachedMcp = Boolean(entry.earlyAttach)
+                if (!attachedMcp && preparedClaudeNeedsMcp && entry.relay && init?._meta?.moyaiPreparedMcp === true) {
                   const names = mcpServers.map(server => server.name).sort()
                   const result = await withRunnerSpan("moyai.runner.acp.attach_prepared_mcp", {},
                     () => agent.request<{ attached: boolean; servers?: string[] }>("_moyai/attach_prepared_mcp", {
@@ -1775,6 +1864,7 @@ export class AcpBridge {
                     { type: "text" as const, text },
                     ...(entry.capabilities?.promptCapabilities?.image && images ? images : []),
                   ]
+                  if (entry.earlyAttach) emit({ type: "prepared_mcp_prompt" })
                   const result = agent.request<PromptResponse>(methods.agent.session.prompt, {
                     sessionId: sessionId!,
                     prompt: blocks(prompt, req.inputImages),
@@ -1882,6 +1972,8 @@ export class AcpBridge {
                 if (!cleaned || !reusable || turnScoped || entry.connection.signal.aborted) {
                   await this.dispose(entry)
                 } else {
+                  if (entry.earlyAttach) this.earlyAttaches.delete(entry.earlyAttach.key)
+                  entry.earlyAttach = undefined
                   entry.busy = false
                   entry.idleTimer = setTimeout(expire, useGatewayRelay ? this.relayIdleMs : this.idleMs).unref()
                 }
