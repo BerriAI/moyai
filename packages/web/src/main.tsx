@@ -232,11 +232,9 @@ function App({ account, onAccountChange }: {
     )
     const unsubscribeSessions = typeof EventSource === "undefined"
       ? undefined
-      : subscribeSessions((nextSessions) => {
+      : subscribeSessions(() => {
           if (cancelled) return
-          ++recentSessionsGeneration.current
-          setSessions(nextSessions)
-          setRecentSessionsError("")
+          void refreshSessions(() => !cancelled).catch(() => {})
         })
     return () => {
       cancelled = true

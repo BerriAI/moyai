@@ -277,8 +277,6 @@ interface SessionListWatcher {
 interface SessionListWatchState {
   userId: string
   viewers: Set<SessionListWatcher>
-  latest: Session[] | null
-  latestJson: string | null
   dirty: boolean
   reading: boolean
   closed: boolean
@@ -357,9 +355,6 @@ export class SessionOrchestrator {
     const state = this.getSessionWatch(userId)
     const watcher: SessionListWatcher = { closed: false, lastSentJson: null, receive, onError }
     state.viewers.add(watcher)
-    if (state.latest !== null && state.latestJson !== null) {
-      this.deliverSessionsToWatcher(state, watcher, state.latest, state.latestJson)
-    }
     state.wake()
     return () => {
       if (watcher.closed) return
@@ -377,8 +372,6 @@ export class SessionOrchestrator {
     state = {
       userId,
       viewers: new Set(),
-      latest: null,
-      latestJson: null,
       dirty: false,
       reading: false,
       closed: false,
@@ -459,8 +452,6 @@ export class SessionOrchestrator {
         const sessions = (await this.store.listSessions(state.userId)).map(s => ({ ...s, sandboxEndpoint: null }))
         if (state.closed || !state.viewers.size) return
         const json = JSON.stringify(sessions)
-        state.latest = sessions
-        state.latestJson = json
         for (const watcher of [...state.viewers]) {
           if (watcher.closed || watcher.lastSentJson === json) continue
           this.deliverSessionsToWatcher(state, watcher, sessions, json)
