@@ -9,6 +9,10 @@ import { withSpan } from "./telemetry.js"
 
 export { GitHubAccessError } from "./github-connections.js"
 
+class GitHubPageHttpError extends GitHubAccessError {
+  constructor(message: string, readonly httpStatus: number) { super(message) }
+}
+
 const UserRepoSchema = z.object({
   id: z.number().int().positive(),
   name: z.string().regex(/^[a-zA-Z0-9_.-]+$/),
@@ -601,7 +605,13 @@ export class GitHubAccess {
     }
   }
 
-  private async request(path: string, token?: string, method = "GET", body = "{}", authScheme = "Bearer"): Promise<Response> {
+  private evictToken(token: string | undefined): void {
+    for (const [key, entry] of this.installationTokens) {
+      if (entry.token === token) this.installationTokens.delete(key)
+    }
+  }
+
+  private async request(path: string, token?: string, method = "GET", body = "{}", authScheme = "Bearer", noEvict = false): Promise<Response> {
     try {
       const response = await this.fetcher(`https://api.github.com${path}`, {
         method,
@@ -616,10 +626,8 @@ export class GitHubAccess {
         ...(method === "POST" ? { body } : {}),
         signal: AbortSignal.timeout(10_000),
       })
-      if (response.status === 401 || response.status === 403) {
-        for (const [key, entry] of this.installationTokens) {
-          if (entry.token === token) this.installationTokens.delete(key)
-        }
+      if (!noEvict && (response.status === 401 || response.status === 403)) {
+        this.evictToken(token)
       }
       return response
     } catch {
@@ -695,7 +703,6 @@ export class GitHubAccess {
     for (const key of this.installationTokens.keys()) {
       if (key.startsWith(prefix)) this.installationTokens.delete(key)
     }
-    this.multiPageCatalogs.delete(`installation:${installationId}`)
   }
 
   private async workspaceInstallationToken(app: AppKey, installation: Installation, scope?: InstallationScope): Promise<InstallationToken> {
@@ -762,17 +769,16 @@ export class GitHubAccess {
   private installationRepositories(token: string, installation: Installation, parallel: boolean) {
     const path = "/installation/repositories"
     if (!parallel) return this.repositoriesForToken(token, path, installation.account.login)
-    const hint = `installation:${installation.id}`
     const first = this.repositoryPage(token, path, 1)
-    const second = this.multiPageCatalogs.delete(hint) ? this.repositoryPage(token, path, 2) : undefined
-    void second?.catch(() => {})
-    return this.repositoriesForToken(token, path, installation.account.login, first, second, hint)
+    const second = this.repositoryPage(token, path, 2, true)
+    void second.catch(() => {})
+    return this.repositoriesForToken(token, path, installation.account.login, first, second, undefined, true)
   }
 
-  private async repositoryPage(token: string, path: string, page: number) {
+  private async repositoryPage(token: string, path: string, page: number, noEvict = false) {
     return withSpan("moyai.github.repositories.page", { "moyai.github.page": page }, async span => {
-      const response = await this.request(`${path}?per_page=100&page=${page}`, token)
-      if (!response.ok) throw new GitHubAccessError(`Authorized GitHub repositories could not be loaded (${response.status}). Try again shortly.`)
+      const response = await this.request(`${path}?per_page=100&page=${page}`, token, "GET", "{}", "Bearer", noEvict)
+      if (!response.ok) throw new GitHubPageHttpError(`Authorized GitHub repositories could not be loaded (${response.status}). Try again shortly.`, response.status)
       const parsed = RepositoryPageSchema.safeParse(await this.readJson(response))
       if (!parsed.success) throw new GitHubAccessError("GitHub returned an invalid repository list. Try again shortly.")
       span.setAttribute("moyai.github.repository_count", parsed.data.repositories.length)
@@ -782,7 +788,7 @@ export class GitHubAccess {
 
   private async repositoriesForToken(
     token: string, path: string, organization: string, firstPage?: ReturnType<GitHubAccess["repositoryPage"]>,
-    secondPage?: ReturnType<GitHubAccess["repositoryPage"]>, hint?: string,
+    secondPage?: ReturnType<GitHubAccess["repositoryPage"]>, hint?: string, deferSecondPageEviction = false,
   ): Promise<GitHubRepository[]> {
     return withSpan("moyai.github.repositories", { "moyai.github.organization": organization }, async (span) => {
       const repositories = new Map<string, GitHubRepository>()
@@ -791,7 +797,13 @@ export class GitHubAccess {
       let lastPage: number | undefined
       let pages = 0
       for (let page = 1; ; page++) {
-        const result = await (page === 1 && firstPage ? firstPage : pending.get(page) ?? this.repositoryPage(token, path, page))
+        let result: Awaited<ReturnType<GitHubAccess["repositoryPage"]>>
+        try {
+          result = await (page === 1 && firstPage ? firstPage : pending.get(page) ?? this.repositoryPage(token, path, page))
+        } catch (err) {
+          if (deferSecondPageEviction && page === 2 && pending.has(page) && err instanceof GitHubPageHttpError && (err.httpStatus === 401 || err.httpStatus === 403)) this.evictToken(token)
+          throw err
+        }
         pending.delete(page)
         pages = page
         span.setAttribute("moyai.github.page_count", page)
