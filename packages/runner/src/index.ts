@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { existsSync } from "node:fs"
 import { mkdir, readdir, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -10,6 +10,8 @@ import {
   RunnerCheckpointRequestSchema,
   RunnerRestoreRequestSchema,
   RunnerTurnRequestSchema,
+  RUNNER_SCOPED_TURN_CONTENT_TYPE,
+  RUNNER_TURN_SCOPE_HEADER,
   type RunnerStreamEvent,
 } from "@moyai/shared"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
@@ -96,6 +98,7 @@ function collectTurnSecrets(req: {
 export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const workspaceDir = options.workspaceDir ?? process.env.MOYAI_WORKSPACE_DIR ?? "/workspace"
   const app = Fastify({ logger: false })
+  app.addContentTypeParser(RUNNER_SCOPED_TURN_CONTENT_TYPE, { parseAs: "string" }, app.getDefaultJsonParser("error", "error"))
   registerRunnerHttpTelemetry(app, {
     resolveBodyTraceContext: (request) => {
       const body = request.body as { attribution?: { traceparent?: string; tracestate?: string } } | null | undefined
@@ -110,6 +113,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const skills = registerSkills(app)
   const computer = (options.computer ?? process.env.MOYAI_COMPUTER_ENABLED === "true") ? registerComputer(app) : undefined
   let turn: TurnStream | undefined
+  let turnAdmissionScope = randomUUID()
   let restorePending = false
   const started = new Set<string>()
   const decisions = new Map<string, boolean>()
@@ -140,6 +144,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     const state = activity.getActivity()
     return {
       ...state,
+      turnAdmissionScope,
       ...(isRestorePending() ? { needsRestore: true } : {}),
       // A viewer keeps this sandbox alive without blocking the next chat turn.
       ...(computer?.busy && state.canRelease ? { canRelease: false, canStartTurn: true, reason: "The desktop is in use" } : {}),
@@ -164,6 +169,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     }
     if (!release && computer?.busy) throw new StaleWriterError("The desktop is in use")
     activity.reset()
+    turnAdmissionScope = randomUUID()
     resetting = true
     try {
       await bridge.clear()
@@ -275,6 +281,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   app.get("/turns/:runId/events", async (request, reply) => {
     const { runId } = request.params as { runId: string }
     const { sessionId, epoch, after } = request.query as Record<string, string>
+    const scope = request.headers[RUNNER_TURN_SCOPE_HEADER]
+    if (scope !== undefined && scope !== turnAdmissionScope) {
+      throw new StaleWriterError("Runner turn admission scope changed")
+    }
     if (!turn || turn.runId !== runId || turn.sessionId !== sessionId || turn.epoch !== Number(epoch)) {
       return reply.status(404).send({ error: "Turn unavailable" })
     }
@@ -284,7 +294,20 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
   app.post("/turns", async (request, reply) => {
     const parsed = RunnerTurnRequestSchema.parse(request.body)
-    if (resetting || started.has(parsed.runId) || !activity.getActivity().canRelease) {
+    const scope = request.headers[RUNNER_TURN_SCOPE_HEADER]
+    const scoped = request.headers["content-type"] === RUNNER_SCOPED_TURN_CONTENT_TYPE
+    if (resetting || ((scoped || scope !== undefined) && scope !== turnAdmissionScope)) {
+      throw new StaleWriterError("Runner turn admission scope changed")
+    }
+    if (scope && turn?.runId === parsed.runId && turn.sessionId === parsed.sessionId && turn.epoch === parsed.writerEpoch) {
+      const state = activity.getActivity()
+      if (state.sessionId !== parsed.sessionId || state.writerEpoch !== parsed.writerEpoch) {
+        throw new StaleWriterError("Workspace ownership changed")
+      }
+      turn.attach(reply.raw, 0)
+      return reply.hijack()
+    }
+    if (started.has(parsed.runId) || !activity.getActivity().canRelease) {
       throw new StaleWriterError("Turn already started or workspace busy")
     }
     if (isRestorePending() && !parsed.restoreUrl) {

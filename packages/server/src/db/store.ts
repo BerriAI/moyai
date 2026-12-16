@@ -361,7 +361,7 @@ export class PostgresStore implements Store {
     const result = await this.db.execute(sql`UPDATE session_commands SET worker_id = ${workerId}
       WHERE id = ${runId} AND kind = 'turn'
       RETURNING user_id AS "userId", team_id AS "teamId", interactive, login_revision AS "loginRevision",
-        submitted, restore, runner_cursor AS cursor, traceparent, tracestate`)
+        submitted, restore, turn_admission_scope AS "turnAdmissionScope", runner_cursor AS cursor, traceparent, tracestate`)
     return result.rows[0] as {
       userId: string
       teamId: string | null
@@ -369,6 +369,7 @@ export class PostgresStore implements Store {
       loginRevision: string | null
       submitted: boolean
       restore: boolean
+      turnAdmissionScope: string | null
       cursor: number
       traceparent: string | null
       tracestate: string | null
@@ -384,8 +385,10 @@ export class PostgresStore implements Store {
     await this.db.execute(sql`UPDATE session_commands SET restore = true WHERE id = ${runId}`)
   }
 
-  async markSubmitted(runId: string) {
-    await this.db.execute(sql`UPDATE session_commands SET submitted = true WHERE id = ${runId}`)
+  async markSubmitted(runId: string, turnAdmissionScope: string | null, restore: boolean) {
+    await this.db.execute(sql`UPDATE session_commands
+      SET submitted = true, turn_admission_scope = ${turnAdmissionScope}, restore = ${restore}
+      WHERE id = ${runId}`)
   }
 
   async advanceCursor(runId: string) {
