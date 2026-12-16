@@ -2,11 +2,39 @@ import type { Approval, Run, Session, SessionEvent } from "@moyai/shared"
 import { createSessionTimeline, type SessionTimeline } from "./components/sessionTimeline"
 import type { StreamState } from "./v2-api"
 
-export interface FinishedRunSettlement {
+interface RunSettlementBase {
   runId: string
   sessionId: string
-  status: Extract<Run["status"], "interrupted">
   finishedAt: string
+  /** Event sequence; only the newest terminal run can explain a stale session status. */
+  seq: number
+  /** Refresh revision when recorded; only a later-issued snapshot can retire it. */
+  revision: number
+}
+
+export interface InterruptedRunSettlement extends RunSettlementBase {
+  status: Extract<Run["status"], "interrupted">
+}
+
+/**
+ * A run another terminal event (completion, error) finished. Its final status
+ * is the server's to report, so it never rewrites the run or settles the
+ * session; it only keeps an older interruption from standing in for it.
+ */
+export interface UnresolvedFinishedRun extends RunSettlementBase {
+  status: null
+}
+
+export type FinishedRunSettlement = InterruptedRunSettlement | UnresolvedFinishedRun
+
+/** The event kinds main.tsx treats as ending a run. */
+export function isTerminalRunEvent(evt: SessionEvent): boolean {
+  return (
+    evt.kind === "assistant_message" ||
+    evt.kind === "error" ||
+    (evt.kind === "status" &&
+      (evt.payload.status === "idle" || evt.payload.status === "error" || evt.payload.status === "interrupted"))
+  )
 }
 
 /**
@@ -14,28 +42,43 @@ export interface FinishedRunSettlement {
  * emits this event after persisting the finished run, so the stale run and
  * session a pending metadata fetch would still report can settle immediately.
  */
-export function interruptedRunSettlement(evt: SessionEvent): FinishedRunSettlement | null {
+export function interruptedRunSettlement(evt: SessionEvent, revision = 0): InterruptedRunSettlement | null {
   if (evt.kind !== "status" || evt.payload.status !== "interrupted" || !evt.runId) return null
-  return { runId: evt.runId, sessionId: evt.sessionId, status: "interrupted", finishedAt: evt.createdAt }
+  return { runId: evt.runId, sessionId: evt.sessionId, status: "interrupted", finishedAt: evt.createdAt, seq: evt.seq, revision }
 }
 
 /**
- * Settlements are kept per run until the session view resets: refreshes fetched
- * by other callers (Stop, a follow-up recovery, a load) can land long after the
- * event, and a later terminal event never stands in for an earlier run's.
+ * Settlements are kept per run until a later-issued refresh acknowledges the
+ * finished run or the session view resets: refreshes fetched by other callers
+ * (Stop, a follow-up recovery, a load) can land long after the event, and a
+ * later terminal event never stands in for an earlier run's. Every terminal
+ * event is recorded — an interruption with the settled status it carries, any
+ * other with a null status — so a snapshot can tell which run its stale
+ * session row belongs to; only an interruption's settlement is returned.
  */
 export function recordInterruptedRun(
   settlements: Map<string, FinishedRunSettlement>,
   evt: SessionEvent,
-): FinishedRunSettlement | null {
-  const settlement = interruptedRunSettlement(evt)
-  if (settlement) settlements.set(settlement.runId, settlement)
-  return settlement
+  revision = 0,
+): InterruptedRunSettlement | null {
+  const settlement = interruptedRunSettlement(evt, revision)
+  if (settlement) {
+    settlements.set(settlement.runId, settlement)
+    return settlement
+  }
+  if (!evt.runId || !isTerminalRunEvent(evt)) return null
+  // A known interruption is already the run's settled status; never widen it.
+  if (settlements.get(evt.runId)?.status === "interrupted") return null
+  settlements.set(evt.runId, {
+    runId: evt.runId, sessionId: evt.sessionId, status: null,
+    finishedAt: evt.createdAt, seq: evt.seq, revision,
+  })
+  return null
 }
 
 export function settleFinishedRun<R extends Pick<Run, "id" | "status" | "finishedAt">>(
   runs: R[],
-  settlement: FinishedRunSettlement,
+  settlement: InterruptedRunSettlement,
 ): R[] {
   if (!runs.some(run => run.id === settlement.runId && !run.finishedAt)) return runs
   return runs.map(run => run.id === settlement.runId && !run.finishedAt
@@ -58,10 +101,21 @@ function hasLiveRun(
 export function settleSessionStatus<S extends Pick<Session, "id" | "status">>(
   session: S,
   runs: readonly Pick<Run, "id" | "sessionId" | "status" | "finishedAt">[],
-  settlement: FinishedRunSettlement,
+  settlement: InterruptedRunSettlement,
 ): S {
   if (!settledSessionStatuses.includes(session.status)) return session
   return hasLiveRun(runs, session.id, settlement.runId) ? session : { ...session, status: "idle" }
+}
+
+/**
+ * A run-driven live status with no live run to drive it is still stale; only a
+ * snapshot that explains its session status may end a terminal retry.
+ */
+export function sessionStatusSettled(
+  session: Pick<Session, "id" | "status">,
+  runs: readonly Pick<Run, "id" | "sessionId" | "status" | "finishedAt">[],
+): boolean {
+  return !settledSessionStatuses.includes(session.status) || hasLiveRun(runs, session.id)
 }
 
 /**
@@ -70,24 +124,36 @@ export function settleSessionStatus<S extends Pick<Session, "id" | "status">>(
  * entirely (a metadata refresh returns only unfinished runs). Applied unsettled,
  * either shape would bring the stale spinner and Stop control back. Any run the
  * snapshot shows live on its own keeps the session's controls.
+ *
+ * The idle override is scoped to the interrupted run: it applies only while the
+ * newest terminal run the client has seen is an interruption, since a stale
+ * live status can equally belong to a later run that completed or failed and
+ * whose authoritative status (idle or failed) only a refresh can report.
+ * A settlement is retired once a snapshot from a request issued after its event
+ * (`revision` greater than the settlement's) accounts for the run as finished;
+ * earlier-issued requests can still be reporting pre-interruption state.
  */
 export function settleSessionSnapshot<
   S extends Pick<Session, "id" | "status">,
   R extends Pick<Run, "id" | "sessionId" | "status" | "finishedAt">,
   D extends { session: S; runs: R[] },
->(detail: D, settlements: ReadonlyMap<string, FinishedRunSettlement>): D {
+>(detail: D, settlements: Map<string, FinishedRunSettlement>, revision = 0): D {
   let runs = detail.runs
-  let pending = false
+  let newest: FinishedRunSettlement | undefined
+  const acknowledged: string[] = []
   for (const settlement of settlements.values()) {
     if (settlement.sessionId !== detail.session.id) continue
-    pending = true
-    runs = settleFinishedRun(runs, settlement)
+    if (!newest || settlement.seq > newest.seq) newest = settlement
+    if (settlement.status === "interrupted") runs = settleFinishedRun(runs, settlement)
+    const unfinished = detail.runs.some(run => run.id === settlement.runId && !run.finishedAt)
+    if (revision > settlement.revision && !unfinished) acknowledged.push(settlement.runId)
   }
-  if (!pending) return detail
+  if (!newest) return detail
   let session: S = detail.session
-  if (settledSessionStatuses.includes(session.status) && !hasLiveRun(runs, session.id)) {
+  if (newest.status === "interrupted" && settledSessionStatuses.includes(session.status) && !hasLiveRun(runs, session.id)) {
     session = { ...session, status: "idle" }
   }
+  for (const runId of acknowledged) settlements.delete(runId)
   if (runs === detail.runs && session === detail.session) return detail
   return { ...detail, runs, session }
 }
