@@ -210,7 +210,7 @@ async function webFixture() {
   await store.appendEvent(session.id, run.id, "user_message", { text: run.prompt, userId: "owner" })
   const webInput: Direction = {
     sessionId: session.id, userId: session.userId, teamId: null, operationKey: "follow-up",
-    prompt: "web follow-up", message: { text: "web follow-up" }, interactive: true,
+    prompt: "web follow-up", message: { text: "web follow-up" }, webFollowup: true,
   }
   const send = (change: Partial<Direction> = {}) => steer(store, box, { ...webInput, ...change },
     async () => ({ endpoint: session.sandboxEndpoint! }), () => {})
@@ -435,10 +435,39 @@ test("a queued web operation key cannot inject into a running turn on retry", { 
   assert.equal(posts.mock.callCount(), 1)
 })
 
+test("a pending web response cannot queue while a retry can still inject", { skip: !databaseUrl }, async t => {
+  const { sessions, params, store } = await queuedTurnFixture(t)
+  function deferred<T>() {
+    let resolve!: (value: T) => void
+    const promise = new Promise<T>(done => { resolve = done })
+    return { promise, resolve }
+  }
+  const arrivals = [deferred<void>(), deferred<void>()]
+  const outcomes = [deferred<Response>(), deferred<Response>()]
+  let requests = 0
+  t.mock.method(globalThis, "fetch", async () => {
+    const index = requests++
+    arrivals[index].resolve()
+    return outcomes[index].promise
+  })
+  const input = { ...params, operationKey: "overlapping", prompt: "one follow-up" }
+  const first = sessions.steerWebTurn(input)
+  await arrivals[0].promise
+  const retry = sessions.steerWebTurn(input)
+  await arrivals[1].promise
+  outcomes[0].resolve(Response.json({ outcome: "pending" }))
+  assert.equal((await first)?.outcome, "pending")
+  const queued = await sessions.startWebTurn(input)
+  outcomes[1].resolve(Response.json({ outcome: "injected" }))
+  assert.equal((await retry)?.outcome, "injected")
+  assert.equal(queued, undefined)
+  assert.equal(await store.findRunByOperationKey(params.sessionId, input.operationKey), null)
+})
+
 test("an interactive follow-up does not steer a workspace conversation", async t => {
   const { store, run, session, send } = await fixture()
   const posts = t.mock.method(globalThis, "fetch", async () => Response.json({ outcome: "injected" }))
-  assert.equal(await send({ interactive: true, message: { text: "web follow-up" } }), "pending")
+  assert.equal(await send({ webFollowup: true, message: { text: "web follow-up" } }), "pending")
   assert.equal(posts.mock.callCount(), 0)
   assert.equal((await store.listEvents(session.id)).filter(event => event.runId === run.id).length, 1)
 })

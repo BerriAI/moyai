@@ -11,14 +11,14 @@ export interface Direction {
   operationKey: string
   prompt: string
   message: { text: string; source?: Record<string, string>; files?: { id: string; name?: string }[] }
-  /** Interactive follow-ups may steer turns without a workspace source. */
-  interactive?: boolean
+  /** Web follow-ups may steer turns without a workspace source. */
+  webFollowup?: boolean
   expectedRunId?: string
   /** Limit the running turn's tools before its harness can act on new input. */
   beforeSubmit?(runId: string): Promise<() => Promise<void>>
 }
 
-type Attempt = { runId: string; digest: string }
+type Attempt = { runId: string; digest: string; inFlight?: number; uncertain?: boolean }
 const attemptPrefix = (sessionId: string) => `steer:${sessionId}:`
 export const steeringOperationId = (sessionId: string, operationKey: string) =>
   attemptPrefix(sessionId) + createHash("sha256").update(operationKey).digest("hex")
@@ -48,7 +48,7 @@ export async function steer(
   const previous = box.open<Attempt>(id, await store.getGatewayGrant(id))
   if (await store.hasWebhookDelivery(id)) return "injected"
   if (session.teamId !== input.teamId || session.status === "archived" || session.taskKey || session.automationId || session.parentSessionId
-    || session.botId || session.isBotChat) return input.interactive && !previous ? "pending" : "uncertain"
+    || session.botId || session.isBotChat) return input.webFollowup && !previous ? "pending" : "uncertain"
   const turn = await store.openTurn(sessionId)
   const active = turn?.run
   if (previous && previous.runId !== active?.id) return "uncertain"
@@ -56,7 +56,7 @@ export async function steer(
   if (active.status !== "running" || (input.expectedRunId && active.id !== input.expectedRunId)) {
     return previous ? "uncertain" : "pending"
   }
-  if (input.interactive) {
+  if (input.webFollowup) {
     if (turn?.source) return previous ? "uncertain" : "pending"
   } else {
     const origin = turn?.source as Record<string, unknown> | undefined
@@ -66,7 +66,7 @@ export async function steer(
   if (!session.sandboxId || !session.sandboxEndpoint || session.sandboxId !== active.sandboxId
     || session.writerEpoch !== active.writerEpoch) return "pending"
   const target = await connect(session, active.id).catch(error => {
-    if (!input.interactive) throw error
+    if (!input.webFollowup) throw error
     return undefined
   })
   if (!target) return previous ? "uncertain" : "pending"
@@ -77,7 +77,7 @@ export async function steer(
   let alreadyQueued = false
   let retry = !!previous
   await store.updateGatewayGrant(id, async (raw, tx) => {
-    if (input.interactive) {
+    if (input.webFollowup) {
       alreadyInjected = await tx.hasWebhookDelivery(id)
       alreadyQueued = Boolean(await tx.findRunByOperationKey(sessionId, operationKey))
       if (alreadyInjected || alreadyQueued) return raw
@@ -86,6 +86,10 @@ export async function steer(
     if (raw && (prior?.runId !== active.id || prior.digest !== attempt.digest)) return raw
     retry ||= !!raw
     admitted = true
+    if (input.webFollowup) {
+      const inFlight = prior?.inFlight ?? 0
+      return box.seal(id, { ...attempt, inFlight: inFlight + 1, uncertain: inFlight > 0 && prior?.uncertain })
+    }
     return raw ?? box.seal(id, attempt)
   })
   if (alreadyInjected) return "injected"
@@ -111,8 +115,8 @@ export async function steer(
     retry = true
     return submit().catch(() => "uncertain" as const)
   })
-  if (outcome === "uncertain") return outcome
-  if (outcome !== "injected") await release?.()
+  if (outcome === "uncertain" && !input.webFollowup) return outcome
+  if (outcome !== "injected" && outcome !== "uncertain") await release?.()
   await store.updateGatewayGrant(id, async (raw, tx) => {
     if (outcome === "injected" && await tx.recordWebhookDelivery(id, "steering")) {
       // Keep the exact accepted input (including attachment references) with
@@ -125,7 +129,14 @@ export async function steer(
         steered: box.seal("steer:prompt", { prompt }),
       })
     }
-    return box.open<Attempt>(id, raw)?.runId === active.id ? null : raw
+    const prior = box.open<Attempt>(id, raw)
+    if (prior?.runId !== active.id) return raw
+    if (input.webFollowup && outcome !== "injected") {
+      const inFlight = (prior.inFlight ?? 1) - 1
+      const uncertain = prior.uncertain || outcome === "uncertain"
+      if (inFlight || uncertain) return box.seal(id, { ...attempt, inFlight, uncertain })
+    }
+    return null
   })
   if (outcome === "injected") notify()
   // The adapter can finish just before the host commits its terminal event.

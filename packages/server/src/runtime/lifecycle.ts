@@ -1192,7 +1192,7 @@ export class SessionOrchestrator {
     if (!turn || turn.run.status !== "running" || (params.modelId && params.modelId !== turn.run.modelId)) return
     const outcome = await steer(
       this.store, this.box,
-      { ...params, message: { text: params.prompt }, interactive: true, expectedRunId: turn.run.id },
+      { ...params, message: { text: params.prompt }, webFollowup: true, expectedRunId: turn.run.id },
       async (session, runId) => {
         const key = this.steeringKey(session, runId)
         if (!key) return
