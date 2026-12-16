@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { acceptsSubmission, activeOrQueuedRunId, composerBlocked, composerControls, queueRefusalHint, submissionRefusal, submissionRefusalStands, submissionRefusalVisible } from "../src/components/composerState"
+import { acceptsSubmission, activeOrQueuedRunId, composerBlocked, composerControls, queueRefusalHint, reconcileQueueRefusal, submissionRefusal, submissionRefusalStands, submissionRefusalVisible } from "../src/components/composerState"
 
 const idle = { running: false, busy: false, submitting: false, checkpointing: false, queuesFollowUps: true }
 const noQueue = { ...idle, queuesFollowUps: false }
@@ -146,25 +146,34 @@ test("a queue refusal with a missing run identity never matches", () => {
   assert.equal(submissionRefusalVisible(null, "run-a", standing), false)
 })
 
-test("the live hint explains the hold only while the blocking run has no identity yet", () => {
+test("an early refusal is not pinned to an unverified run when its identity arrives", () => {
   const standing = { ...noQueue, running: true }
-  const hint = queueRefusalHint("follow-up", null, standing)
+  const pending = { message: "refused", runId: null }
+  assert.equal(reconcileQueueRefusal(pending, null, standing), pending)
+  assert.equal(reconcileQueueRefusal(pending, "run-a", standing), null)
+  const pinned = { message: pending.message, runId: "run-a" }
+  assert.equal(submissionRefusalVisible(pinned, "run-a", standing), true)
+  assert.equal(reconcileQueueRefusal(pinned, "run-b", standing), null)
+  assert.equal(reconcileQueueRefusal(pending, null, { ...standing, running: false }), null)
+})
+
+test("the live hint explains the current hold without relying on a run identity", () => {
+  const standing = { ...noQueue, running: true }
+  const hint = queueRefusalHint("follow-up", standing)
   assert.ok(hint)
   // Same wording as the refusal the server-identified run would get.
   assert.equal(hint, submissionRefusal("follow-up", standing))
-  assert.equal(queueRefusalHint("follow-up", undefined, standing), hint)
-  assert.equal(queueRefusalHint("follow-up", "run-a", standing), null)
 })
 
 test("the live hint vanishes with an empty draft, in-flight work, or once turns stop blocking", () => {
   const standing = { ...noQueue, running: true }
-  assert.equal(queueRefusalHint("   ", null, standing), null)
-  assert.equal(queueRefusalHint("follow-up", null, { ...standing, submitting: true }), null)
-  assert.equal(queueRefusalHint("follow-up", null, { ...standing, busy: true }), null)
-  assert.equal(queueRefusalHint("follow-up", null, { ...standing, checkpointing: true }), null)
-  assert.equal(queueRefusalHint("follow-up", null, { ...noQueue, running: false }), null)
-  assert.equal(queueRefusalHint("follow-up", null, { ...unknownQueue, running: true }), null)
-  assert.equal(queueRefusalHint("follow-up", null, { ...idle, running: true }), null)
+  assert.equal(queueRefusalHint("   ", standing), null)
+  assert.equal(queueRefusalHint("follow-up", { ...standing, submitting: true }), null)
+  assert.equal(queueRefusalHint("follow-up", { ...standing, busy: true }), null)
+  assert.equal(queueRefusalHint("follow-up", { ...standing, checkpointing: true }), null)
+  assert.equal(queueRefusalHint("follow-up", { ...noQueue, running: false }), null)
+  assert.equal(queueRefusalHint("follow-up", { ...unknownQueue, running: true }), null)
+  assert.equal(queueRefusalHint("follow-up", { ...idle, running: true }), null)
 })
 
 const run = (id: string, status: string, overrides: Partial<{ sessionId: string; finishedAt: string | null }> = {}) =>

@@ -79,6 +79,9 @@ function toolProgress({ name, details }: SessionEvent["payload"]) {
 }
 
 function statusProgress(payload: SessionEvent["payload"]) {
+  // Fixed activity text only. Never forward the private sign-in notice.
+  if (payload.code === "auth_required") return "is waiting for you to open Moyai…"
+  if (payload.code === "auth_resumed") return "is continuing the task…"
   if (payload.code || payload.status === "interrupted" || typeof payload.message !== "string") return
   const text = payload.message.trim()
   // Status text is already redacted by the runner. Do not forward diagnostics,
@@ -305,7 +308,7 @@ export class WorkspaceMessages {
     for (const { key, encrypted } of await this.store.listGatewayGrants(prefix)) {
       const account = this.box.open<SenderLink>(key, encrypted)?.account
       if (account?.userId !== userId || (this.login && !account.revision)) continue
-      if (await this.accountActive(account)) return true
+      if (await this.accountActive(account, "binding")) return true
     }
     return false
   }
@@ -374,9 +377,15 @@ export class WorkspaceMessages {
     return { userId: user.id, teamId: user.teamId, revision: account?.senderRevision ?? account?.revision, directoryId: user.subject ?? user.id }
   }
 
-  private async accountActive(account: LinkedAccount) {
+  private async accountActive(account: LinkedAccount, scope: "sender" | "binding" = "sender") {
     if (this.isActive && !(await this.isActive(account.directoryId ?? account.userId))) return false
-    return !this.login || !account.revision || this.login.hasActiveGrant(account.userId, account.revision, "sender")
+    return !this.login || !account.revision || this.login.hasActiveGrant(account.userId, account.revision, scope)
+  }
+
+  async hasProfileBinding(installation: string, senderId: string) {
+    const key = `${this.channel.id}:sender:${installation}:${senderId}`
+    const account = this.sender(key, await this.store.getGatewayGrant(key))?.account
+    return Boolean(account && (!this.login || account.revision) && await this.accountActive(account, "binding"))
   }
 
   async issueProfileLink(installation: string, sender: string, expiresAt: number) {
@@ -385,7 +394,7 @@ export class WorkspaceMessages {
     let pending: NonNullable<SenderLink["profileLink"]> | undefined
     await this.store.updateGatewayGrant(key, async raw => {
       const current = this.sender(key, raw)
-      if (current?.account && (!this.login || current.account.revision) && await this.accountActive(current.account)) return raw
+      if (current?.account && (!this.login || current.account.revision) && await this.accountActive(current.account, "binding")) return raw
       if (current?.profileLink && current.profileLink.expiresAt > Date.now()) {
         pending = current.profileLink
         return raw
@@ -561,6 +570,7 @@ export class WorkspaceMessages {
       return `Open ${this.publicUrl} → Integrations → Link ${this.channel.name}. Paste this private code within five minutes: \`${code}\``
     }
     const instruction = "Send me `link` in a direct message to connect your Moyai account."
+    const signIn = `Your ${this.channel.name} profile is still linked. Sign in to Moyai at ${this.publicUrl} with the same account, then try again.`
     // Follow-ups share a single admission queue, including directions from teammates.
     const threadStartKey = `${this.channel.id}:starting:${installation}:${context.conversation.id}`
     const queueKey = `${this.channel.id}:follow-ups:${installation}:${context.conversation.id}`
@@ -609,13 +619,13 @@ export class WorkspaceMessages {
           await this.updateThreadStarts(threadStartKey, starting, "renew").catch(() => {})
         }, threadStartLeaseMs / 3).unref()
       }
-      // A replaced link must never inherit queued input. An unchanged link
-      // with an expired sign-in still needs the private reconnect prompt.
+      // A replaced link must never inherit queued input.
       const link = this.sender(key, await this.store.getGatewayGrant(key))
       if (context.linkId !== undefined && context.linkId !== (link?.linkId ?? null)) return
       const author = await this.activeProfile(sender.id, link)
       if (!author) {
         if (context.followUpOnly || !await dedupe()) return
+        if (link?.account && await this.hasProfileBinding(installation, sender.id)) return signIn
         if (context.offerProfileLink && await context.offerProfileLink().then(() => true, () => false)) return
         return instruction
       }
@@ -784,7 +794,10 @@ export class WorkspaceMessages {
       if (notice && !signal.aborted) await context.notifyTurn?.(run.id, notice).catch(() => {})
     } catch (error) {
       if (error instanceof WatchError) return
-      if (error instanceof SignInRequired) return context.followUpOnly ? undefined : instruction
+      if (error instanceof SignInRequired) {
+        if (context.followUpOnly) return
+        return await this.hasProfileBinding(installation, sender.id) ? signIn : instruction
+      }
       if (error instanceof SessionBusy) return error.message
       // An inbox owns this event until admission succeeds. Let it retry
       // transient failures rather than acknowledging an unsaved turn.

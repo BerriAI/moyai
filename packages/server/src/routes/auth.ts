@@ -133,7 +133,7 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
       try {
         await accounts?.recordSignIn(await login.identify(session))
       } catch (error) {
-        await login.logout(session)
+        await login.revokeGrant(session)
         return reply.redirect(error instanceof AccountError && error.statusCode === 403 ? "/?signin=disabled" : "/?signin=failed", 303)
       }
       await login.logout(request.cookies[login.sessionCookie])

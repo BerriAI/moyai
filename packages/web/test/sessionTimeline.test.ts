@@ -4,7 +4,7 @@ import type { SessionEvent } from "@moyai/shared"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { SessionActivity } from "../src/components/SessionActivity"
-import { createSessionTimeline, MAX_TOOL_CARDS, sessionTimeline, toolLabel } from "../src/components/sessionTimeline"
+import { createSessionTimeline, lastUserPrompt, MAX_TOOL_CARDS, sessionTimeline, toolLabel } from "../src/components/sessionTimeline"
 import { subscribeSessionEvents, subscribeSessions, type StreamState } from "../src/v2-api"
 
 function event(kind: SessionEvent["kind"], payload: SessionEvent["payload"], runId: string | null = "run"): SessionEvent {
@@ -781,4 +781,18 @@ test("compaction only clears for the originating run, and repeated progress pres
   assert.equal(timeline.snapshot().compactions.get("run")?.startedAt, started.createdAt)
   timeline.append(event("status", { status: "idle" }))
   assert.equal(timeline.snapshot().compactions.has("run"), false)
+})
+
+test("recalls the newest prompt the user sent from this UI", () => {
+  const timeline = createSessionTimeline()
+  assert.equal(lastUserPrompt(timeline.snapshot()), undefined)
+  timeline.append(event("user_message", { text: "First prompt" }, "first"))
+  timeline.append(event("assistant_message", { text: "Done." }, "first"))
+  assert.equal(lastUserPrompt(timeline.snapshot()), "First prompt")
+  timeline.append(event("user_message", { text: "Second prompt" }, "second"))
+  assert.equal(lastUserPrompt(timeline.snapshot()), "Second prompt")
+  // Relayed and automatic messages are not what the user typed here.
+  timeline.append(event("user_message", { text: "From Slack", slack: { channel: "C1" } }, "third"))
+  timeline.append(event("user_message", { text: "Continue.", automatic: true }, "fourth"))
+  assert.equal(lastUserPrompt(timeline.snapshot()), "Second prompt")
 })
