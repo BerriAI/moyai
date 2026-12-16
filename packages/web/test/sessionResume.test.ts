@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import type { Run, SessionEvent } from "@moyai/shared"
 import { applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, openCreatedSession, openSessionTranscript, SessionTranscriptCache } from "../src/sessionTranscript"
+import { slackTimeline } from "../src/components/slackTimeline"
 import type { SessionTimeline } from "../src/components/sessionTimeline"
 
 interface Detail { session: { id: string }; events: SessionEvent[]; runs: Run[]; approvals: never[] }
@@ -75,6 +76,53 @@ function harness(server: Record<string, SessionEvent[]>, onEvent?: (event: Sessi
     hold() { let release!: () => void; gate = new Promise(resolve => { release = resolve }); return () => { gate = undefined; release() } },
   }
 }
+
+test("Slack history updates in place without replacing the private event cache or cursor", async () => {
+  const source = { kind: "slack", senderId: "U1", channel: "C1", ts: "10.1" }
+  const first = { ...message("one", 1), runId: "turn", payload: { text: "Look", source } }
+  const cache = new SessionTranscriptCache()
+  const h = harness({ one: [first] })
+  const transcript = h.open("one", cache)
+  const project = (events: SessionEvent[]) => slackTimeline(events, {
+    channel: "C1", senderId: "U1", threadTs: "10.1", botUserId: "B1",
+    messages: [
+      { ts: "10.1", senderId: "U1", author: "You", text: "Look", files: [{ id: "F1", name: "layout.png" }] },
+      { ts: "10.2", senderId: "U2", author: "Avery", text: "Try the second image" },
+      { ts: "10.3", senderId: "B1", author: "Bot", text: "Checking", bot: true },
+    ],
+  })
+  transcript.present(project)
+  await settle()
+  const snapshot = () => h.timelines.at(-1)!
+  assert.deepEqual(texts(snapshot()), ["Look", "Try the second image", "Checking"])
+  assert.match(JSON.stringify(snapshot()), /layout.png/)
+  assert.match(JSON.stringify(snapshot()), /Avery/)
+  const [sub] = h.subscriptions
+  sub.emit({ ...message("one", 2), runId: "turn", kind: "conversation_changed", payload: { ts: "10.3", mirrored: true } })
+  sub.emit({ ...message("one", 3), runId: "turn", kind: "assistant_delta", payload: { text: "Checking" } })
+  h.flushFrames()
+  assert.deepEqual(texts(snapshot()), ["Look", "Try the second image", "Checking"])
+  sub.emit({ ...message("one", 4), runId: "turn", payload: {
+    source: { ...source, ts: "10.2", senderId: "U2" }, text: "Try the second image",
+  } })
+  h.flushFrames()
+  assert.equal(texts(snapshot()).filter(text => text === "Try the second image").length, 1)
+  sub.emit({ ...message("one", 5), kind: "conversation_changed", payload: { ts: "10.1", deleted: true } })
+  h.flushFrames()
+  assert.doesNotMatch(JSON.stringify(snapshot()), /layout.png/)
+  assert.ok(texts(snapshot()).includes("Message deleted"))
+  transcript.present(events => slackTimeline(events))
+  assert.doesNotMatch(JSON.stringify(snapshot()), /Avery/)
+  assert.equal(h.subscriptions.length, 1)
+  assert.deepEqual(h.accepted, [2, 3, 4, 5])
+  transcript.reconnect()
+  assert.equal(h.subscriptions[1].afterSeq, 5)
+  transcript.close()
+  transcript.present(project)
+  const raw = cache.take("one")!
+  assert.deepEqual(raw.map(event => event.seq), [1, 2, 3, 4, 5])
+  assert.doesNotMatch(JSON.stringify(raw), /layout.png|Avery/)
+})
 
 test("a newer applied metadata refresh prevents a delayed send response from restoring a finished run", () => {
   const applied = { current: 0 }
