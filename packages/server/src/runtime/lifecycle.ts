@@ -1197,7 +1197,9 @@ export class SessionOrchestrator {
     operationKey: string; prompt: string; modelId?: string;
   }): Promise<{ outcome: "injected" | "promptRequired" | "pending" | "uncertain"; activeRun: Run } | undefined> {
     const turn = await this.store.openTurn(params.sessionId)
-    if (!turn || turn.run.status !== "running" || (params.modelId && params.modelId !== turn.run.modelId)) return
+    if (!turn || turn.run.status !== "running") return
+    const modelId = params.modelId ?? (await this.store.getSession(params.sessionId))?.modelId
+    if (modelId !== turn.run.modelId) return
     const outcome = await steer(
       this.store, this.box,
       { ...params, message: { text: params.prompt }, webFollowup: true, expectedRunId: turn.run.id },

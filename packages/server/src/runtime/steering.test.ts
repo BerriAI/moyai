@@ -403,6 +403,19 @@ test("Send now can interrupt a run waiting for approval", { skip: !databaseUrl }
   }), true)
 })
 
+test("a web message without a model uses the queued session default rather than steering a different model", { skip: !databaseUrl }, async t => {
+  const { sessions, store, activeRun, params } = await queuedTurnFixture(t)
+  const nextModel = activeRun.modelId === "gpt-5" ? "gpt-5.1" : "gpt-5"
+  const selected = await sessions.startWebTurn({ ...params, modelId: nextModel, operationKey: "select", prompt: "change model" })
+  assert.equal(selected?.run.modelId, nextModel)
+  assert.equal((await store.getSession(params.sessionId))?.modelId, nextModel)
+  const posts = t.mock.method(globalThis, "fetch", async () => Response.json({ outcome: "injected" }))
+  const followUp = { ...params, operationKey: "follow-up", prompt: "use the selected model" }
+  assert.equal(await sessions.steerWebTurn(followUp), undefined)
+  assert.equal(posts.mock.callCount(), 0)
+  assert.equal((await sessions.startWebTurn(followUp))?.run.modelId, nextModel)
+})
+
 test("a web retry queues neither an uncertain nor an accepted steering operation after completion", { skip: !databaseUrl }, async t => {
   const { sessions, store, activeRun, params } = await queuedTurnFixture(t)
   t.mock.method(globalThis, "fetch", async (_url: string, options: RequestInit) => {
