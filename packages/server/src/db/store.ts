@@ -306,10 +306,11 @@ export class PostgresStore implements Store {
     return Number(result.rows[0].count)
   }
 
-  async spendRequestBudget(subject: string, bucket: string, max: number): Promise<number | null> {
+  async spendRequestBudget(subject: string, bucket: string, max: number, now?: Date): Promise<number | null> {
+    const at = now?.toISOString() ?? null
     const { rows } = await this.db.execute(sql`
       WITH tick AS (
-        SELECT date_trunc('minute', statement_timestamp()) AS window_start
+        SELECT date_trunc('minute', COALESCE(${at}::timestamptz, statement_timestamp())) AS window_start
       ), spent AS (
         INSERT INTO request_budgets (subject, bucket, window_start, used)
         SELECT ${subject}, ${bucket}, window_start, 1 FROM tick
@@ -321,7 +322,7 @@ export class PostgresStore implements Store {
         RETURNING 1
       )
       SELECT CASE WHEN EXISTS (SELECT 1 FROM spent) THEN NULL
-        ELSE greatest(1, ceil(extract(epoch FROM window_start + interval '1 minute' - clock_timestamp())))::int
+        ELSE greatest(1, ceil(extract(epoch FROM window_start + interval '1 minute' - COALESCE(${at}::timestamptz, clock_timestamp()))))::int
         END AS retry_after FROM tick
     `)
     return rows[0].retry_after as number | null
