@@ -33,6 +33,7 @@ const ACP_HEALTH_TIMEOUT_MS = 750
 const TRUNCATED = "\n[… truncated]"
 const MAX_ACTIVE_TOOLS = 128
 const MAX_TOOL_CONTENT_BLOCKS = 64
+const DEFAULT_TOOL_UPDATE_INTERVAL_MS = 250
 
 function plainActivityText(value: string, truncated = false) {
   return redactRunnerText(stripVTControlCharacters(value)
@@ -84,16 +85,29 @@ export class ToolActivityOutput {
     this.truncated = data.length > written || Buffer.byteLength(data) > written
   }
 
-  preview() {
+  appendSnapshot(data: string, final: boolean) {
+    if (final || (this.buffer && data.startsWith(this.buffer.toString("utf8", 0, this.length)))) {
+      this.length = 0
+      this.truncated = false
+    }
+    this.append(data)
+  }
+
+  preview(complete = true) {
     if (!this.buffer) return
-    const text = plainActivityText(this.buffer.toString("utf8", 0, this.length), this.truncated)
-    return truncateActivity(text, TOOL_ACTIVITY_LIMITS.output, this.truncated)
+    const raw = this.buffer.toString("utf8", 0, this.length)
+    const safe = plainActivityText(raw, this.truncated || !complete)
+    if (complete) return truncateActivity(safe, TOOL_ACTIVITY_LIMITS.output, this.truncated)
+    const end = raw.endsWith("\r") && safe.endsWith("\n")
+      ? safe.slice(0, -1).lastIndexOf("\n")
+      : safe.lastIndexOf("\n")
+    if (end >= 0) return truncateActivity(safe.slice(0, end + 1), TOOL_ACTIVITY_LIMITS.output)
   }
 }
 
-function terminalOutputDelta(update: ToolCall | ToolCallUpdate) {
-  const delta = update._meta?.terminal_output_delta
-  if (textField(delta, "terminal_id") === update.toolCallId) return textField(delta, "data")
+function terminalText(update: ToolCall | ToolCallUpdate, key: "terminal_output" | "terminal_output_delta") {
+  const value = update._meta?.[key]
+  if (textField(value, "terminal_id") === update.toolCallId) return textField(value, "data")
 }
 
 export function normalizeToolActivity(
@@ -114,11 +128,12 @@ export function normalizeToolActivity(
   const raw = update.rawOutput
   const stdout = textField(raw, "stdout")
   const stderr = textField(raw, "stderr")
-  const delta = terminalOutputDelta(update)
+  const delta = terminalText(update, "terminal_output_delta")
+  const snapshot = terminalText(update, "terminal_output")
   const exit = update._meta?.terminal_exit
   const terminalExitCode = textField(exit, "terminal_id") === update.toolCallId ? integerField(exit, "exit_code") : undefined
   const canInferExecute = update.kind == null && !details.kind
-  if (canInferExecute && (command?.trim() || stdout || stderr || delta || terminalExitCode !== undefined)) details.kind = "execute"
+  if (canInferExecute && (command?.trim() || stdout || stderr || delta || snapshot || terminalExitCode !== undefined)) details.kind = "execute"
   const blocks = Array.isArray(update.content) ? update.content : []
   const edits = new Map(details.edits?.map(edit => [edit.path, edit]))
   const output = new ToolActivityOutput()
@@ -149,13 +164,15 @@ export function normalizeToolActivity(
   if (edits.size) details.edits = [...edits.values()]
   if (details.kind === "execute") {
     if (command?.trim()) details.command = activityText(command, limits.command)
+    const final = update.status === "completed" || update.status === "failed"
     if (delta) terminal?.append(delta)
+    else if (snapshot) terminal?.appendSnapshot(snapshot, final)
     const result = typeof raw === "string" ? raw : textField(raw, "output") || stdout
     const error = stderr || (update.status === "failed" ? textField(raw, "error") : undefined)
     if (error) details.stderr = activityText(error, limits.output)
     const exitCode = terminalExitCode ?? integerField(raw, "exit_code") ?? integerField(raw, "exitCode")
     if (exitCode !== undefined) details.exitCode = exitCode
-    const terminalOutput = update.status === "completed" || update.status === "failed" ? terminal?.preview() : undefined
+    const terminalOutput = final ? terminal?.preview() : update.status === "in_progress" ? terminal?.preview(false) : undefined
     const preview = terminalOutput || output.preview()
     if (preview) details.output = preview
     else if (result) details.output = activityText(result, limits.output)
@@ -321,13 +338,15 @@ export class AcpBridge {
   private readonly idleMs: number
   private readonly setupTimeoutMs: number
   private readonly promptTimeoutMs: number
+  private readonly toolUpdateIntervalMs: number
   private closed = false
 
-  constructor(options: { maxProcesses?: number; idleMs?: number; setupTimeoutMs?: number; promptTimeoutMs?: number } = {}) {
+  constructor(options: { maxProcesses?: number; idleMs?: number; setupTimeoutMs?: number; promptTimeoutMs?: number; toolUpdateIntervalMs?: number } = {}) {
     this.maxProcesses = positiveInteger(options.maxProcesses ?? process.env.MOYAI_ACP_MAX_PROCESSES, 2)
     this.idleMs = positiveInteger(options.idleMs ?? process.env.MOYAI_ACP_IDLE_MS, 5 * 60_000)
     this.setupTimeoutMs = positiveInteger(options.setupTimeoutMs ?? process.env.MOYAI_ACP_SETUP_TIMEOUT_MS, 20_000)
     this.promptTimeoutMs = positiveInteger(options.promptTimeoutMs ?? process.env.MOYAI_ACP_PROMPT_TIMEOUT_MS, 30 * 60_000)
+    this.toolUpdateIntervalMs = options.toolUpdateIntervalMs ?? DEFAULT_TOOL_UPDATE_INTERVAL_MS
   }
 
   async clear(): Promise<void> {
@@ -597,7 +616,15 @@ export class AcpBridge {
           let cancelTimer: NodeJS.Timeout | undefined
           let promptContext: Context = context.active()
           let promptSpan: Span | null = null
-          const activeTools = new Map<string, { span: Span; details?: ToolActivityDetails; terminal?: ToolActivityOutput; computer: boolean }>()
+          const activeTools = new Map<string, {
+            span: Span
+            name: string
+            details?: ToolActivityDetails
+            terminal?: ToolActivityOutput
+            lastEmittedDetails?: string
+            lastEmittedAt: number
+            computer: boolean
+          }>()
           const activeApprovalSpans = new Map<string, Span>()
           const pending = new Set<string>()
           const cancelPermissions = () => {
@@ -653,7 +680,16 @@ export class AcpBridge {
                   },
                   promptContext,
                 )
-                tool = { span: toolSpan, details, terminal, computer: !!computerName }
+                const serialized = details ? JSON.stringify(details) : undefined
+                tool = {
+                  span: toolSpan,
+                  name,
+                  details,
+                  terminal,
+                  lastEmittedDetails: serialized,
+                  lastEmittedAt: Date.now(),
+                  computer: !!computerName,
+                }
                 activeTools.set(callId, tool)
                 emit({ type: "tool_call", callId, name, input: {}, details })
               } else if (tool && update.sessionUpdate === "tool_call_update") {
@@ -661,7 +697,18 @@ export class AcpBridge {
                 if (tool.computer) tool.terminal = undefined
                 tool.details = tool.computer ? undefined : normalizeToolActivity(update, tool.details, tool.terminal)
               }
-              if (update.status !== "completed" && update.status !== "failed") return
+              if (update.status !== "completed" && update.status !== "failed") {
+                if (tool && update.sessionUpdate === "tool_call_update" && tool.details) {
+                  const serialized = JSON.stringify(tool.details)
+                  const now = Date.now()
+                  if (serialized !== tool.lastEmittedDetails && now - tool.lastEmittedAt >= this.toolUpdateIntervalMs) {
+                    tool.lastEmittedDetails = serialized
+                    tool.lastEmittedAt = now
+                    emit({ type: "tool_call", callId, name: tool.name, input: {}, details: tool.details })
+                  }
+                }
+                return
+              }
               const isError = update.status === "failed"
               if (tool) {
                 activeTools.delete(callId)
@@ -745,7 +792,11 @@ export class AcpBridge {
                   { "moyai.harness_id": req.harness.id },
                   () => agent.request(methods.agent.initialize, {
                     protocolVersion: PROTOCOL_VERSION,
-                    clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+                    clientCapabilities: {
+                      fs: { readTextFile: false, writeTextFile: false },
+                      terminal: false,
+                      _meta: { terminal_output: true, terminal_output_delta: true },
+                    },
                     clientInfo: { name: "moyai-runner", version: "2.0.0" },
                   }),
                 )
@@ -782,6 +833,7 @@ export class AcpBridge {
                 const mcpServers = !caps.mcpCapabilities?.http ? [] : entry.relay?.localMcp(upstreamMcp) ?? upstreamMcp
                 const setup = { cwd: workspaceDir, mcpServers }
                 let options: SessionConfigOption[] | null | undefined
+                const resumedSession = Boolean(sessionId)
                 if (sessionId) {
                   if (caps?.sessionCapabilities?.resume) {
                     const resumed = await withRunnerSpan(
@@ -810,16 +862,23 @@ export class AcpBridge {
                   options = created.configOptions
                 }
                 const model = options?.find(option => option.category === "model")
-                if (model?.type === "select" && model.options.some(option => "value" in option && option.value === req.modelId)) {
-                  if (model.currentValue !== req.modelId) {
-                    await withRunnerSpan(
-                      "moyai.runner.acp.set_model",
-                      { "moyai.model_id": req.modelId },
-                      () => agent.request(methods.agent.session.setConfigOption, {
-                        sessionId: sessionId!, configId: model.id, value: req.modelId,
-                      }),
-                    )
-                  }
+                const modelInOptions = Boolean(
+                  model?.type === "select" && model.options.some(option => "value" in option && option.value === req.modelId),
+                )
+                const modelAlreadySelected =
+                  model?.type === "select" &&
+                  (model.currentValue === req.modelId ||
+                    (!resumedSession && req.harness.id === "claude-code" && !modelInOptions))
+                if (modelAlreadySelected) {
+                  // Fresh claude-code sessions already receive ANTHROPIC_MODEL in env; skip redundant set_model probe.
+                } else if (model?.type === "select" && modelInOptions) {
+                  await withRunnerSpan(
+                    "moyai.runner.acp.set_model",
+                    { "moyai.model_id": req.modelId },
+                    () => agent.request(methods.agent.session.setConfigOption, {
+                      sessionId: sessionId!, configId: model.id, value: req.modelId,
+                    }),
+                  )
                 } else {
                   // Legacy adapters also receive the model through their per-turn environment.
                   await withRunnerSpan(

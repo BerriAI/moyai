@@ -325,3 +325,23 @@ test("subscribeSessionEvents reports connecting, open, reconnecting, and closed 
     ;(globalThis as unknown as { EventSource: typeof originalEventSource }).EventSource = originalEventSource
   }
 })
+
+test("incremental tool_call updates merge live details into the pending card without duplicating it", () => {
+  const timeline = createSessionTimeline()
+  assert.equal(timeline.append(event("tool_call", { callId: "cmd-1", name: "Bash", details: { kind: "execute", command: "npm test" } })), true)
+  assert.equal(timeline.append(event("tool_call", { callId: "cmd-1", name: "Bash", details: { kind: "execute", command: "npm test", output: "step 1\n" } })), true)
+  let snap = timeline.snapshot()
+  const act1 = snap.items.find(i => i.kind === "activity")
+  assert.ok(act1 && act1.kind === "activity")
+  assert.equal(act1.tools.length, 1)
+  assert.equal(act1.tools[0].state, "pending")
+  assert.equal(act1.tools[0].details?.output, "step 1\n")
+
+  assert.equal(timeline.append(event("tool_result", { callId: "cmd-1", isError: false, details: { kind: "execute", command: "npm test", output: "step 1\ndone\n" } })), true)
+  snap = timeline.snapshot()
+  const act2 = snap.items.find(i => i.kind === "activity")
+  assert.ok(act2 && act2.kind === "activity")
+  assert.equal(act2.tools.length, 1)
+  assert.equal(act2.tools[0].state, "done")
+  assert.equal(act2.tools[0].details?.output, "step 1\ndone\n")
+})

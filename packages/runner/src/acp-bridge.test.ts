@@ -43,8 +43,16 @@ createInterface({ input: process.stdin }).on("line", async line => {
     reply({ protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} }, mcpCapabilities: { http: true } } })
   } else if (method === "session/new") {
     mcp = params.mcpServers.find(server => server.name === "litellm")?.url
-    reply({ sessionId: "native-" + process.pid })
-  } else if (method === "session/resume" || method === "session/set_model") {
+    const configOptions = process.env.MOCK_CONFIG_OPTIONS === "1"
+      ? [{ id: "model", category: "model", type: "select", currentValue: "default", options: [{ value: "default", name: "Default" }] }]
+      : undefined
+    reply({ sessionId: "native-" + process.pid, ...(configOptions ? { configOptions } : {}) })
+  } else if (method === "session/resume") {
+    const configOptions = process.env.MOCK_CONFIG_OPTIONS === "1"
+      ? [{ id: "model", category: "model", type: "select", currentValue: "default", options: [{ value: "default", name: "Default" }] }]
+      : undefined
+    reply({ ...(configOptions ? { configOptions } : {}) })
+  } else if (method === "session/set_model") {
     reply({})
   } else if (method === "moyai/health") {
     const flag = join(process.cwd(), "hang-when-probed")
@@ -82,6 +90,20 @@ createInterface({ input: process.stdin }).on("line", async line => {
         model: await model.text(), git: JSON.parse(git).token, gitFile: process.env.MOYAI_GITHUB_CREDENTIAL_FILE,
         credential,
         childEnv: process.env.GH_TOKEN ?? null })
+    }
+    if (text === "progress") {
+      send({ method: "session/update", params: { sessionId: params.sessionId, update: {
+        sessionUpdate: "tool_call", toolCallId: "prog-1", title: "Bash", kind: "execute", status: "in_progress",
+        rawInput: { command: "npm test" },
+      } } })
+      send({ method: "session/update", params: { sessionId: params.sessionId, update: {
+        sessionUpdate: "tool_call_update", toolCallId: "prog-1", status: "in_progress",
+        rawOutput: { stdout: "running suite 1\\n" },
+      } } })
+      send({ method: "session/update", params: { sessionId: params.sessionId, update: {
+        sessionUpdate: "tool_call_update", toolCallId: "prog-1", status: "completed",
+        rawOutput: { stdout: "running suite 1\\nall passed\\n" },
+      } } })
     }
     if (text === "background") {
       const helper = spawn(process.execPath, ["-e", 'setTimeout(() => require("node:fs").writeFileSync("background", "ran"), 400)'], { stdio: "ignore" })
@@ -472,6 +494,40 @@ describe("ACP process reuse", () => {
       await assert.rejects(readFile(join(workspaceDir, "background")), { code: "ENOENT" })
     }
   })
+
+  it("skips redundant set_model probe on fresh claude-code sessions and streams incremental tool_call_update progress", async (t) => {
+    const bridge = new AcpBridge({ toolUpdateIntervalMs: 0 })
+    t.after(() => bridge.close())
+    const events: RunnerStreamEvent[] = []
+    const base = request()
+    const req = {
+      ...base,
+      runId: "fresh-claude",
+      prompt: "progress",
+      modelId: "anthropic/claude-sonnet-4-6",
+      env: { ...base.env, MOCK_CONFIG_OPTIONS: "1" },
+    }
+    await bridge.runTurn(req, root, new AbortController().signal, (event) => events.push(event))
+    const initial = (await messages()).slice(-3)
+    assert.deepEqual(initial.map(line => line.method), ["initialize", "session/new", "session/prompt"])
+
+    const toolEvents = events.filter(e => e.type === "tool_call" || e.type === "tool_result")
+    assert.equal(toolEvents.length, 3)
+    assert.equal(toolEvents[0].type, "tool_call")
+    assert.equal(toolEvents[0].details?.command, "npm test")
+    assert.equal(toolEvents[0].details?.output, undefined)
+    assert.equal(toolEvents[1].type, "tool_call")
+    assert.equal(toolEvents[1].details?.output, "running suite 1\n")
+    assert.equal(toolEvents[2].type, "tool_result")
+    assert.equal(toolEvents[2].details?.output, "running suite 1\nall passed\n")
+
+    // Resumed sessions still re-assert the model on a fresh process.
+    const resumedBridge = new AcpBridge()
+    t.after(() => resumedBridge.close())
+    await turn(resumedBridge, { ...req, runId: "resumed-claude", prompt: "ok", nativeSessionId: "native-prev" })
+    const resumed = (await messages()).slice(-4)
+    assert.deepEqual(resumed.map(line => line.method), ["initialize", "session/resume", "session/set_model", "session/prompt"])
+  })
 })
 
 test("normalizes command input and console output split across ACP updates", async () => {
@@ -656,4 +712,65 @@ test("ignores malformed, unsupported and arbitrary raw payloads", () => {
     rawOutput: { internal: "not shown" }, content: [null, { type: "content" }, { type: "diff", path: "bad" }] }
   assert.deepEqual(normalizeToolActivity(malformed as ToolCallUpdate), { kind: "execute" })
   assert.deepEqual(normalizeToolActivity({ toolCallId: "test", kind: "read", rawOutput: "private file" }), {})
+})
+
+test("extracts live terminal output without leaking split secrets or corrupting split escapes", async () => {
+  const secret = ["token", "sample"].join("-")
+  await withRedactedSecrets([secret], async () => {
+    const start = normalizeToolActivity({ toolCallId: "sh-1", kind: "execute", rawInput: { command: "echo hi" } })
+    const delta = new ToolActivityOutput()
+    const d1 = normalizeToolActivity({
+      toolCallId: "sh-1",
+      status: "in_progress",
+      _meta: { terminal_output_delta: { terminal_id: "sh-1", data: "line1 " + secret.slice(0, 3) } },
+    }, start, delta)
+    assert.equal(d1.output, undefined)
+    const d2 = normalizeToolActivity({
+      toolCallId: "sh-1",
+      status: "in_progress",
+      _meta: { terminal_output_delta: { terminal_id: "sh-1", data: secret.slice(3) + "\nline2" } },
+    }, d1, delta)
+    assert.equal(d2.output, "line1 [REDACTED]\n")
+    assert.equal(normalizeToolActivity({ toolCallId: "sh-1", status: "completed" }, d2, delta).output,
+      "line1 [REDACTED]\nline2")
+
+    const snapshot = new ToolActivityOutput()
+    const c1 = normalizeToolActivity({
+      toolCallId: "sh-2",
+      status: "in_progress",
+      _meta: { terminal_output: { terminal_id: "sh-2", data: "ok\r" } },
+    }, start, snapshot)
+    assert.equal(c1.output, undefined)
+    const c2 = normalizeToolActivity({
+      toolCallId: "sh-2",
+      status: "in_progress",
+      _meta: { terminal_output: { terminal_id: "sh-2", data: "\n\u001b[" } },
+    }, c1, snapshot)
+    assert.equal(c2.output, "ok\n")
+    const c3 = normalizeToolActivity({
+      toolCallId: "sh-2",
+      status: "in_progress",
+      _meta: { terminal_output: { terminal_id: "sh-2", data: "32mgreen\u001b[0m\r\n" } },
+    }, c2, snapshot)
+    assert.equal(c3.output, "ok\ngreen\n")
+    const cFinal = normalizeToolActivity({
+      toolCallId: "sh-2",
+      status: "completed",
+      _meta: { terminal_output: { terminal_id: "sh-2", data: "ok\ngreen\ndone\n" } },
+    }, c3, snapshot)
+    assert.equal(cFinal.output, "ok\ngreen\ndone\n")
+
+    const cr = normalizeToolActivity({
+      toolCallId: "sh-3",
+      status: "in_progress",
+      _meta: { terminal_output_delta: { terminal_id: "sh-3", data: "50%\r60%\r" } },
+    }, start, new ToolActivityOutput())
+    assert.equal(cr.output, "50%\n")
+    const clipped = normalizeToolActivity({
+      toolCallId: "sh-4",
+      status: "completed",
+      _meta: { terminal_output_delta: { terminal_id: "sh-4", data: "\u001b[38;5;196ma\u001b[0m".repeat(1200) + "\n" } },
+    }, start, new ToolActivityOutput())
+    assert.ok(clipped.output?.endsWith("\n[… truncated]"))
+  })
 })
