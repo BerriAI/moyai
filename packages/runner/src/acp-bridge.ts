@@ -522,7 +522,7 @@ function prewarmEnvironmentMismatch(prepared: NodeJS.ProcessEnv, expected: NodeJ
 }
 
 const PREWARM_MODELS = new Map([
-  ["claude-code", "anthropic/claude-sonnet-4-6"],
+  ["claude-code", "anthropic/claude-fable-5"],
   ["codex", "gpt-5.4"],
   ["hermes", "gpt-5.4"],
 ])

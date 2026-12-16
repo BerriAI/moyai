@@ -172,7 +172,9 @@ async function upload(
     const init = {
       method: "POST", redirect: "error", duplex: "half", signal,
       headers: { "content-type": "application/octet-stream", "content-length": String(size) },
-      body: stream,
+      // Reading the metadata disturbed the request stream. Give fetch a fresh
+      // iterator over the remaining file bytes without buffering the upload.
+      body: stream.iterator(),
     } as const
     const response = await fetch(url, init)
     await response.body?.cancel()
