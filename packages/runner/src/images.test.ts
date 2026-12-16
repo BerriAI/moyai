@@ -108,6 +108,12 @@ it("gives HTTP adapters a turn-local image tool, a file path and no image bytes"
   await truncate(source, GATEWAY_REQUEST_BYTES)
   assert.equal((await edit(source)).isError, true)
   assert.equal(calls, 5)
+  referenceBase64 = undefined
+  status = 502
+  const failed = await generate()
+  assert.equal(failed.isError, true)
+  assert.match(JSON.stringify(failed), /resolve the failure without creating a duplicate/)
+  assert.equal(calls, 6)
   const probe = () => runner.inject({ method: "POST", url: "/images/mcp", headers, payload: {} })
   controller.abort()
   assert.equal((await probe()).statusCode, 403)

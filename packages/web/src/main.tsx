@@ -18,8 +18,12 @@ import {
   BotsPanel,
   IntegrationsPanel,
 } from "./components/Panels"
-import { ApiError, api, subscribeSessionEvents, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
-import { applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, openCreatedSession, openSessionTranscript, SessionTranscriptCache } from "./sessionTranscript"
+import { ApiError, api, subscribeSessionEvents, subscribeSessions, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
+import {
+  applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, interruptedRunSettlement,
+  openCreatedSession, openSessionTranscript, SessionTranscriptCache, settleFinishedRun, settleSessionDetail,
+  settleSessionStatus, type FinishedRunSettlement,
+} from "./sessionTranscript"
 import { buildSessionUrl, parseSessionId } from "./sessionRoute"
 import { draftSessionOptions, modelForHarness, selectDraftDefaults, selectDraftHarness, sortModels } from "./modelSelection"
 import { runStartupFetches } from "./startup"
@@ -100,6 +104,8 @@ function App({ account, onAccountChange }: {
   }, [pendingSkill, activeSession, activeSessionId, navigateSession])
   const [timeline, setTimeline] = React.useState(emptyTimeline)
   const [runs, setRuns] = React.useState<Run[]>([])
+  const runsRef = React.useRef(runs)
+  runsRef.current = runs
   const [approvals, setApprovals] = React.useState<Approval[]>([])
   const [streamState, setStreamState] = React.useState<StreamState>("open")
   const transcriptRef = React.useRef<ReturnType<typeof openSessionTranscript> | null>(null)
@@ -195,9 +201,22 @@ function App({ account, onAccountChange }: {
   const openSlackSettings = account?.role === "admin" ? () => openSettings("slack") : undefined
   const openGitHubSettings = () => openSettings("github")
 
+  const lastAppliedSessionsGeneration = React.useRef(0)
+  const onSessionsAppliedRef = React.useRef<(() => void) | null>(null)
+
   const refreshSessions = React.useCallback(
     (accept: () => boolean = () => true) =>
-      refreshRecentSessions(() => api.listSessions(), recentSessionsGeneration, accept, setSessions, setRecentSessionsError),
+      refreshRecentSessions(
+        () => api.listSessions(),
+        recentSessionsGeneration,
+        accept,
+        (nextSessions) => {
+          lastAppliedSessionsGeneration.current = recentSessionsGeneration.current
+          setSessions(nextSessions)
+          onSessionsAppliedRef.current?.()
+        },
+        setRecentSessionsError,
+      ),
     [],
   )
 
@@ -232,7 +251,50 @@ function App({ account, onAccountChange }: {
       },
       () => {},
     )
-    return () => { cancelled = true }
+    let retryTimer: number | undefined
+    let retryDelayMs = 1_000
+    const clearRetry = () => {
+      if (retryTimer !== undefined) {
+        window.clearTimeout(retryTimer)
+        retryTimer = undefined
+      }
+    }
+    onSessionsAppliedRef.current = () => {
+      clearRetry()
+      retryDelayMs = 1_000
+    }
+    const scheduleRetry = (requiredGeneration: number) => {
+      if (cancelled || lastAppliedSessionsGeneration.current >= requiredGeneration) return
+      clearRetry()
+      const delay = retryDelayMs
+      retryDelayMs = Math.min(retryDelayMs * 2, 10_000)
+      retryTimer = window.setTimeout(syncSessionsFromStream, delay)
+    }
+    const syncSessionsFromStream = () => {
+      if (cancelled) return
+      clearRetry()
+      const requiredGeneration = recentSessionsGeneration.current + 1
+      void refreshSessions(() => !cancelled).then(
+        () => {
+          if (lastAppliedSessionsGeneration.current < requiredGeneration) {
+            scheduleRetry(requiredGeneration)
+          }
+        },
+        (error) => {
+          if (error instanceof ApiError && (error.status === 401 || error.status === 403)) return
+          scheduleRetry(requiredGeneration)
+        },
+      )
+    }
+    const unsubscribeSessions = typeof EventSource === "undefined"
+      ? undefined
+      : subscribeSessions(syncSessionsFromStream)
+    return () => {
+      cancelled = true
+      onSessionsAppliedRef.current = null
+      clearRetry()
+      unsubscribeSessions?.()
+    }
   }, [refreshSessions, accountId, gatewayRevision])
 
   React.useEffect(() => {
@@ -256,12 +318,14 @@ function App({ account, onAccountChange }: {
     let wasReconnecting = false
     let expectFinishedRunId: string | null = null
     let expectFinishedRevision = 0
+    let settledRun: FinishedRunSettlement | null = null
     let terminalRetriesLeft = 0
     let terminalRetryTimer: ReturnType<typeof setTimeout> | undefined
     const scheduleTerminalRetry = () => {
       if (cancelled || !expectFinishedRunId || terminalRetryTimer) return
       if (terminalRetriesLeft <= 0) {
         expectFinishedRunId = null
+        settledRun = null
         return
       }
       terminalRetriesLeft -= 1
@@ -277,13 +341,14 @@ function App({ account, onAccountChange }: {
         await api.getSession(activeSessionId, true).then((fresh) => {
           if (cancelled) return
           applySessionRevision(revision, appliedSessionRevision, () => {
-            applySessionState(fresh)
+            applySessionState(settledRun ? settleSessionDetail(fresh, settledRun) : fresh)
             if (
               expectFinishedRunId &&
               revision > expectFinishedRevision &&
               !fresh.runs.some(r => r.id === expectFinishedRunId && !r.finishedAt)
             ) {
               expectFinishedRunId = null
+              settledRun = null
               terminalRetriesLeft = 0
               clearTimeout(terminalRetryTimer)
               terminalRetryTimer = undefined
@@ -348,6 +413,14 @@ function App({ account, onAccountChange }: {
             terminalRetriesLeft = 2
             clearTimeout(terminalRetryTimer)
             terminalRetryTimer = undefined
+            settledRun = interruptedRunSettlement(evt)
+            if (settledRun) {
+              const settlement = settledRun
+              setRuns(current => settleFinishedRun(current, settlement))
+              setActiveSession(current => current?.id === evt.sessionId
+                ? settleSessionStatus(current, runsRef.current, settlement)
+                : current)
+            }
           }
           void syncSession()
         }

@@ -72,6 +72,7 @@ opensandbox:
   # Override CPU and/or memory for new OpenSandbox workspaces by blueprint ID.
   # Omitted fields inherit the built-in defaults. Static runner Pods are sized separately.
   blueprintResources: {}
+  blueprintPrepareCommands: {}
   #   portable-default:
   #     cpu: "4"
   #     memory: 32Gi
@@ -90,11 +91,26 @@ sandboxImagePrepull:
   enabled: false
   # Existing registry Secrets in the release namespace, as a list of name mappings.
   imagePullSecrets: []
-  # Set placement to match sandbox Pods, not the Moyai server.
+  # Set placement to match sandbox Pods, not the Moyai server. When enabled with no
+  # nodeSelector, affinity, or tolerations, the DaemonSet defaults to the reference
+  # sandbox NodePool: nodeSelector karpenter.sh/nodepool=opensandbox-sandboxes with a
+  # toleration for workload.litellm.ai/opensandbox. Setting any of the three replaces
+  # that default entirely, so non-Karpenter installs never inherit pieces of it.
   nodeSelector: {}
   affinity: {}
   tolerations: []
   priorityClassName: ""
+  # NoSchedule startup taint key that sandbox nodes join with (for example from a
+  # Karpenter NodePool's startupTaints). When set, the DaemonSet tolerates the taint,
+  # runs its final init step on the runner image itself, and removes the taint from
+  # its own node — so Pods that do not tolerate the key (sandbox runners included)
+  # cannot schedule before every configured image is cached locally. Rendering this
+  # adds a ServiceAccount and a ClusterRole/Binding with get/patch on nodes, and the
+  # runner image must provide `node`. Leave empty to render a plain pre-pull.
+  startupTaintKey: ""
+  # Additional image references to keep cached alongside the runner image, e.g. the
+  # outgoing release while a rollover's rollback window is open.
+  extraImages: []
   resources:
     requests:
       cpu: 5m
@@ -134,6 +150,22 @@ gateway:
 # Existing Kubernetes Secret with MOYAI_HINDSIGHT_MCP, keyed by user and bot ID.
 hindsight:
   existingSecret: ""
+
+# Opt-in QA test services forwarded to sandbox turns on the listed blueprint IDs.
+# Both values always come from an existing Secret (never plaintext values) and stay
+# out of the blueprint catalog. Point MOYAI_TEST_DATABASE_URL at a dedicated test
+# database; the control-plane DATABASE_URL is rejected and is never forwarded.
+testServices:
+  # Existing Kubernetes Secret with keys MOYAI_TEST_DATABASE_URL and/or MOYAI_TEST_TEMPORAL_ADDRESS.
+  existingSecret: ""
+  databaseUrlSecretKey: "MOYAI_TEST_DATABASE_URL"
+  temporalAddressSecretKey: "MOYAI_TEST_TEMPORAL_ADDRESS"
+  # Blueprint IDs whose turns may receive the test services, e.g. [fast-sandbox-kvm].
+  # Required with existingSecret; other blueprints never see the values.
+  blueprints: []
+  # Server-created QA bot IDs whose turns receive the test services, e.g. [bot-1a2b3c].
+  # Required with existingSecret; ordinary chat sessions and other bots never see the values.
+  bots: []
 
 # Optional legacy GitHub overrides. Leave blank to connect GitHub in Moyai.
 github:
