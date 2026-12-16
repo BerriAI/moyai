@@ -169,9 +169,8 @@ export function registerSessionRoutes(
           close()
           return
         }
-        if (authState === "error") return
         if (!reply.raw.writableEnded) reply.raw.write(": ping\n\n")
-        if (pendingSessions) void flushSessions()
+        if (authState === "valid" && pendingSessions) void flushSessions()
       }).finally(() => {
         heartbeatChecking = false
       })

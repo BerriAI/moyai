@@ -193,9 +193,22 @@ function App({ account, onAccountChange }: {
   const openSlackSettings = account?.role === "admin" ? () => openSettings("slack") : undefined
   const openGitHubSettings = () => openSettings("github")
 
+  const lastAppliedSessionsGeneration = React.useRef(0)
+  const onSessionsAppliedRef = React.useRef<(() => void) | null>(null)
+
   const refreshSessions = React.useCallback(
     (accept: () => boolean = () => true) =>
-      refreshRecentSessions(() => api.listSessions(), recentSessionsGeneration, accept, setSessions, setRecentSessionsError),
+      refreshRecentSessions(
+        () => api.listSessions(),
+        recentSessionsGeneration,
+        accept,
+        (nextSessions) => {
+          lastAppliedSessionsGeneration.current = recentSessionsGeneration.current
+          setSessions(nextSessions)
+          onSessionsAppliedRef.current?.()
+        },
+        setRecentSessionsError,
+      ),
     [],
   )
 
@@ -238,18 +251,30 @@ function App({ account, onAccountChange }: {
         retryTimer = undefined
       }
     }
+    onSessionsAppliedRef.current = () => {
+      clearRetry()
+      retryDelayMs = 1_000
+    }
+    const scheduleRetry = (requiredGeneration: number) => {
+      if (cancelled || lastAppliedSessionsGeneration.current >= requiredGeneration) return
+      clearRetry()
+      const delay = retryDelayMs
+      retryDelayMs = Math.min(retryDelayMs * 2, 10_000)
+      retryTimer = window.setTimeout(syncSessionsFromStream, delay)
+    }
     const syncSessionsFromStream = () => {
       if (cancelled) return
       clearRetry()
-      const startedGeneration = recentSessionsGeneration.current + 1
+      const requiredGeneration = recentSessionsGeneration.current + 1
       void refreshSessions(() => !cancelled).then(
-        () => { retryDelayMs = 1_000 },
+        () => {
+          if (lastAppliedSessionsGeneration.current < requiredGeneration) {
+            scheduleRetry(requiredGeneration)
+          }
+        },
         (error) => {
-          if (cancelled || recentSessionsGeneration.current !== startedGeneration) return
           if (error instanceof ApiError && (error.status === 401 || error.status === 403)) return
-          const delay = retryDelayMs
-          retryDelayMs = Math.min(retryDelayMs * 2, 10_000)
-          retryTimer = window.setTimeout(syncSessionsFromStream, delay)
+          scheduleRetry(requiredGeneration)
         },
       )
     }
@@ -258,6 +283,7 @@ function App({ account, onAccountChange }: {
       : subscribeSessions(syncSessionsFromStream)
     return () => {
       cancelled = true
+      onSessionsAppliedRef.current = null
       clearRetry()
       unsubscribeSessions?.()
     }
