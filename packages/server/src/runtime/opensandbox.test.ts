@@ -6,7 +6,7 @@ import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
-import { Sandbox, SandboxManager, type SandboxInfo } from "@alibaba-group/opensandbox"
+import { Sandbox, SandboxApiException, SandboxManager, type SandboxInfo } from "@alibaba-group/opensandbox"
 import { DEFAULT_BLUEPRINTS } from "@moyai/shared"
 import { createRunnerApp } from "@moyai/runner"
 import { loadConfig } from "../config.js"
@@ -255,6 +255,67 @@ describe("OpenSandbox rollout recovery", () => {
 })
 
 describe("OpenSandbox warm capacity", () => {
+  it("waits for a 17-runner ready reserve, and waits for refill rather than cold-creating on overflow", async t => {
+    const provider = new OpenSandboxProvider(loadConfig({
+      OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+      MOYAI_OPENSANDBOX_READY_RESERVE: "17",
+    }))
+    const blueprint = DEFAULT_BLUEPRINTS[0]
+    let yieldCreate!: () => void
+    const allowRefill = new Promise<void>(resolve => { yieldCreate = resolve })
+    t.after(async () => { yieldCreate(); await provider.close() })
+    const sandbox = (id: string) => ({
+      id, close: async () => {}, getEndpoint: async () => ({ endpoint: "http://runner.test" }),
+    }) as unknown as Sandbox
+    let created = 0
+    t.mock.method(Sandbox, "create", async () => {
+      const id = ++created
+      if (id > 17) await allowRefill
+      return sandbox(`warm-${id}`)
+    })
+    t.mock.method(Sandbox, "connect", async ({ sandboxId }: { sandboxId: string }) => sandbox(sandboxId))
+    t.mock.method(SandboxManager.prototype, "getSandboxInfo",
+      async (id: string) => ({ id, status: { state: "Running" } }) as unknown as SandboxInfo)
+    t.mock.method(SandboxManager.prototype, "renewSandbox", async () => {})
+    t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
+    t.mock.method(globalThis, "fetch", async (url: string) => url.endsWith("/activity")
+      ? Response.json({ canStartTurn: true })
+      : new Response(null, { status: 200 }))
+    provider.warmup(blueprint)
+    assert.equal(await provider.ready(), false)
+    const stop = Date.now() + 1000
+    while (!await provider.ready() && Date.now() < stop) await delay(5)
+    assert.equal(await provider.ready(), true)
+    const results = await Promise.all(Array.from({ length: 17 }, (_, i) => provider.allocate(`session-${i}`, blueprint)))
+    assert.equal(new Set(results.map(result => result.sandboxId)).size, 17)
+    assert.ok(results.every(result => result.fromWarmPool))
+    assert.equal(await provider.ready(), true)
+    const cancellation = new AbortController()
+    const cancelled = provider.allocate("cancelled", blueprint, cancellation.signal)
+    cancellation.abort(new Error("cancelled overflow"))
+    await assert.rejects(cancelled, { name: "AbortError", cause: cancellation.signal.reason })
+    const overflow = provider.allocate("overflow", blueprint)
+    assert.equal(await Promise.race([overflow.then(() => "claimed"), delay(25, "queued")]), "queued")
+    yieldCreate()
+    assert.equal((await overflow).fromWarmPool, true)
+  })
+
+  it("reports quota rejection while keeping the new generation unready", async t => {
+    const provider = new OpenSandboxProvider(loadConfig({
+      OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+      MOYAI_OPENSANDBOX_READY_RESERVE: "17",
+    }))
+    t.after(() => provider.close())
+    t.mock.method(Sandbox, "create", async () => {
+      throw new SandboxApiException({ statusCode: 403, message: "exceeded quota: devin" })
+    })
+    provider.warmup(DEFAULT_BLUEPRINTS[0])
+    const stop = Date.now() + 1000
+    while (!(await provider.status()).warmRefillError && Date.now() < stop) await delay(5)
+    assert.equal((await provider.status()).warmRefillError, "quota_rejected")
+    assert.equal(await provider.ready(), false)
+  })
+
   it("defaults to two, permits disabling, and rejects unbounded capacity", () => {
     assert.equal(loadConfig({}).openSandboxWarmPoolMin, 2)
     assert.equal(loadConfig({}).openSandboxWarmPoolMax, 10)
