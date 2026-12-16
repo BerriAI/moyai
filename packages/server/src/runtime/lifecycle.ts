@@ -1396,10 +1396,11 @@ export class SessionOrchestrator {
   async deliverControl(command: SessionCommand) {
     const durable = this.durable
     if (!durable) return
+    const run = await this.store.getRun(command.runId)
+    if (!run || run.sessionId !== command.sessionId) return
+    if (run.finishedAt) return command.kind === "interrupt" && run.status === "interrupted"
     const cmdTrace = await durable.getCommandTrace(command)
     if (!cmdTrace) return
-    const run = await this.store.getRun(command.runId)
-    if (!run || run.finishedAt || run.sessionId !== command.sessionId) return
     const session = await this.store.getSession(run.sessionId)
     if (!session) return
     if (!run.sandboxId || session.sandboxId !== run.sandboxId || session.writerEpoch !== run.writerEpoch) {
@@ -1408,7 +1409,7 @@ export class SessionOrchestrator {
     const parentContext = cmdTrace.traceparent
       ? extractTraceContext(undefined, cmdTrace.traceparent, cmdTrace.tracestate ?? undefined)
       : undefined
-    await withSpan(
+    return withSpan(
       `moyai.sandbox.${command.kind}`,
       {
         "moyai.session_id": session.id,
@@ -1429,12 +1430,14 @@ export class SessionOrchestrator {
           const { ok } = await res.json() as { ok?: boolean }
           if (ok === true) return
           if (ok !== false) throw new Error("Unexpected interrupt response")
-          await durable.withSession(session.id, async (tx, current) => {
+          return durable.withSession(session.id, async (tx, current) => {
             const active = await tx.getRun(run.id)
-            if (!active || active.finishedAt || active.sessionId !== current.id ||
-                active.sandboxId !== run.sandboxId || active.writerEpoch !== run.writerEpoch ||
+            if (!active || active.sessionId !== current.id) return
+            if (active.finishedAt) return active.status === "interrupted"
+            if (active.sandboxId !== run.sandboxId || active.writerEpoch !== run.writerEpoch ||
                 current.sandboxId !== run.sandboxId || current.writerEpoch !== run.writerEpoch) return
             await this.finishRun(tx, active, "interrupted", "Run interrupted by user")
+            return true
           })
         } else if (command.kind === "approval") {
           const approval = await this.store.getApproval(command.id)

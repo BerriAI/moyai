@@ -57,7 +57,7 @@ export async function startSessionWorker(config: AppConfig, store: PostgresStore
       },
       async deliverControl(command: SessionCommand) {
         try {
-          await sessions.deliverControl(command)
+          return await sessions.deliverControl(command)
         } catch {
           throw new Error("Runner control delivery interrupted")
         }

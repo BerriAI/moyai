@@ -19,7 +19,7 @@ const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 const temporalAddress = process.env.MOYAI_TEST_TEMPORAL_ADDRESS
 const enabled = Boolean(databaseUrl && temporalAddress)
 
-async function fixture(t: TestContext, holdFirstExecution = false, loseFirstResult = false) {
+async function fixture(t: TestContext, holdFirstExecution = false, loseFirstResult = false, stallFirstStream = false) {
   const database = `moyai_handoff_${randomUUID().replaceAll("-", "")}`
   const isolatedUrl = new URL(databaseUrl!)
   if (isolatedUrl.protocol === "socket:") isolatedUrl.searchParams.set("db", database)
@@ -82,11 +82,18 @@ async function fixture(t: TestContext, holdFirstExecution = false, loseFirstResu
   const runner = createRunnerApp({ workspaceDir, computer: false })
   const admissions: string[] = []
   const reattachments: string[] = []
-  runner.addHook("preHandler", async req => {
+  let closeStalledStream: (() => void) | undefined
+  runner.addHook("preHandler", async (req, reply) => {
     if (req.method === "POST" && req.routeOptions.url === "/turns") {
       const turn = req.body as RunnerTurnRequest
       turn.harness.command = "fixture-gateway-direct"
       admissions.push(turn.runId)
+      if (stallFirstStream && admissions.length === 1) {
+        reply.hijack()
+        reply.raw.writeHead(200, { "content-type": "application/x-ndjson" })
+        reply.raw.write("\n")
+        closeStalledStream = () => reply.raw.destroy()
+      }
     }
   })
   runner.addHook("preHandler", async (req, reply) => {
@@ -100,6 +107,7 @@ async function fixture(t: TestContext, holdFirstExecution = false, loseFirstResu
   })
   const runnerUrl = await runner.listen({ host: "127.0.0.1", port: 0 })
   t.after(async () => {
+    closeStalledStream?.()
     await runner.close()
     await rm(workspaceDir, { recursive: true, force: true })
   })
@@ -258,6 +266,31 @@ it("Stop finalizes a durable turn when the runner says it already ended", { skip
   assert.equal(finished.status, "interrupted")
   const events = (await store.listEvents(session.id)).filter(event => event.runId === run.id && event.payload.status === "interrupted")
   assert.equal(events.length, 1)
+})
+
+it("Stop releases a stalled stream when the runner has no active turn", { skip: !enabled, timeout: 30_000 }, async t => {
+  const { store, admissions, replica, createTurn } = await fixture(t, false, false, true)
+  const worker = await replica()
+  const { session, run } = await createTurn(worker.url)
+  await until(async () => admissions.includes(run.id) ? true : undefined)
+  const path = worker.url + `/api/sessions/${session.id}`
+  const stopped = await fetch(path + "/interrupt", { method: "POST", signal: AbortSignal.timeout(5_000) })
+  assert.deepEqual(await stopped.json(), { ok: true })
+  await until(async () => (await store.getRun(run.id))?.status === "interrupted" ? true : undefined, 5_000)
+
+  const next = await fetch(path + "/messages", {
+    method: "POST", headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(5_000),
+    body: JSON.stringify({ content: "Follow-up" }),
+  })
+  assert.equal(next.status, 202)
+  const { run: second } = await next.json() as { run: Run }
+  await until(async () => admissions.includes(second.id) ? true : undefined, 8_000)
+  const completed = await until(async () => {
+    const current = await store.getRun(second.id)
+    return current?.finishedAt ? current : undefined
+  }, 8_000)
+  assert.equal(completed.status, "completed", completed.error ?? undefined)
+  assert.equal((await store.getRun(run.id))?.status, "interrupted")
 })
 
 it("two replicas share turn and interrupt signals in order and stream the committed events", { skip: !enabled, timeout: 45_000 }, async t => {

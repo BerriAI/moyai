@@ -9,7 +9,7 @@ interface SessionActivities {
   triggerAutomation(id: string, revision: string, occurrence: string, scheduledAt: Date): Promise<void>
   failDisconnectedTurn(command: SessionCommand, workerId: string): Promise<void>
   failInterruptedTurn(command: SessionCommand, timedOut: boolean): Promise<void>
-  deliverControl(command: SessionCommand): Promise<void>
+  deliverControl(command: SessionCommand): Promise<boolean | void>
 }
 
 const turnTimeouts = {
@@ -56,14 +56,15 @@ async function executeOrReattach(command: SessionCommand) {
   }
 }
 
-async function runTurn(command: SessionCommand) {
+async function runTurn(command: SessionCommand, scope: CancellationScope, stopped: () => boolean) {
   try {
-    await executeOrReattach(command)
+    await scope.run(() => executeOrReattach(command))
   } catch (error) {
+    const workflowCancelled = CancellationScope.current().consideredCancelled
+    if (!workflowCancelled && stopped() && isCancellation(error)) return
     const cause = error instanceof ActivityFailure ? error.cause : error
     const timedOut = cause instanceof TimeoutFailure || (cause instanceof CancelledFailure && cause.message === "TIMED_OUT")
     if (!(timedOut || isCancellation(error)) || !patched("finalize-interrupted-turn")) throw error
-    const workflowCancelled = CancellationScope.current().consideredCancelled
     await CancellationScope.nonCancellable(() => failInterruptedTurn(command, timedOut))
     if (workflowCancelled) throw error
   }
@@ -72,10 +73,17 @@ async function runTurn(command: SessionCommand) {
 // One workflow per session. The agent may be waiting on a permission while the
 // turn activity is in flight, so control signals must bypass the turn queue.
 export async function sessionWorkflow(queue: SessionCommand[] = []): Promise<void> {
+  let active: { runId: string; scope: CancellationScope; stopped: boolean } | undefined
   setHandler(sessionCommand, async command => {
     if (command.sessionId !== workflowInfo().workflowId) return
     if (command.kind === "turn") queue.push(command)
-    else await deliverControl(command)
+    else {
+      const interrupted = await deliverControl(command)
+      if (interrupted === true && active?.runId === command.runId && patched("cancel-finalized-turn")) {
+        active.stopped = true
+        active.scope.cancel()
+      }
+    }
   })
   for (;;) {
     if (workflowInfo().continueAsNewSuggested) {
@@ -89,7 +97,11 @@ export async function sessionWorkflow(queue: SessionCommand[] = []): Promise<voi
         if (!queue.length) return
       }
     }
-    await runTurn(queue.shift()!)
+    const command = queue.shift()!
+    const turn = { runId: command.runId, scope: new CancellationScope(), stopped: false }
+    active = turn
+    await runTurn(command, turn.scope, () => turn.stopped)
+    active = undefined
   }
 }
 
