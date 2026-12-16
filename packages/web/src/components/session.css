@@ -13,6 +13,10 @@
 .session-opening [data-shape="user"] { align-self: flex-end; width: min(46%, 320px); height: 42px; border-radius: 17px; }
 .session-opening [data-shape="activity"] { width: min(34%, 200px); height: 13px; }
 .session-opening .skeleton-composer { height: 112px; border-radius: 18px; }
+/* Forced colors drop the background fills; GrayText keeps the marks visible yet inert-looking. */
+@media (forced-colors: active) {
+  .session-opening :is(.skeleton-row, .skeleton-composer) { border: 1px solid GrayText; }
+}
 .conversation, .chat { display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0; }
 .topbar, .session-heading, .header-controls { display: flex; align-items: center; gap: 12px; }
 .topbar { justify-content: space-between; flex-wrap: wrap; gap: 6px 14px; padding: 14px 24px; }

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 import test from "node:test"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
@@ -26,4 +27,16 @@ test("pending session fallback renders a transcript skeleton on the conversation
   // anything that could read as a working control or another session's content.
   assert.match(markup, /aria-hidden="true"/)
   assert.doesNotMatch(markup, /<(button|input|textarea|select|a|form|img)[\s/>]/, "renders no interactive or content elements")
+})
+
+// Regression for forced-colors mode: the skeleton is drawn with background
+// fills, which Windows High Contrast replaces with system colors. Without a
+// forced-colors override the opening state turns blank, so the stylesheet
+// must outline the marks with a system color there.
+test("forced-colors mode keeps the skeleton marks visible without background fills", () => {
+  const css = readFileSync(new URL("../src/components/session.css", import.meta.url), "utf8")
+  const blocks = [...css.matchAll(/@media \(forced-colors: active\) \{([^]*?)\n\}/g)].map(m => m[1])
+  const skeleton = blocks.find(block => block.includes("skeleton-row") && block.includes("skeleton-composer"))
+  assert.ok(skeleton, "session.css has a forced-colors override for the skeleton marks")
+  assert.match(skeleton, /(border|outline)[^;]*\b(GrayText|CanvasText|ButtonText)\b/, "outlines the marks with a system color")
 })
