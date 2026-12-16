@@ -19,3 +19,22 @@ diff --git a/gateway/run_platform_reconcile.py b/gateway/run_platform_reconcile.
      if done:
          return bool(recovery.result()), None
      logger.info("Plugin install for this profile's platforms continues beside the start; "
+diff --git a/hermes_cli/gateway_runtime_start.py b/hermes_cli/gateway_runtime_start.py
+--- a/hermes_cli/gateway_runtime_start.py
++++ b/hermes_cli/gateway_runtime_start.py
+@@ -195,11 +195,14 @@ def spawn_unmanaged_gateway(profile_home: Path, *, deadline: float, idle_exit: b
+         raise RuntimeStartError("stdio_log_unavailable", detail=os_refusal(exc)) from exc
+     with output:
+         remaining(deadline)  # a spent deadline is the caller's "deadline", not a refusal
++        # A Moyai ACP gateway must not outlive the process group that owns its relay.
++        moyai_acp = sys.platform == "linux" and idle_exit and env.get("MOYAI_HERMES_ACP") == "1"
++        detach = {} if moyai_acp else windows_detach_popen_kwargs()
+         try:
+             child = subprocess.Popen(command, cwd=root, env=env, close_fds=True,
+                                      stdin=subprocess.DEVNULL, stdout=output, stderr=output,
+                                      # detached-spawn: ok — a gateway daemon launch must outlive its launcher
+-                                     **windows_detach_popen_kwargs())
++                                     **detach)
+         except OSError as exc:
+             # Only CreateProcess's own refusal is the job's verdict.
+             reason = "windows_breakaway_unavailable" if sys.platform == "win32" else "spawn_failed"
