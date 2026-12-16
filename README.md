@@ -106,6 +106,8 @@ helm upgrade --install moyai charts/moyai --namespace moyai --create-namespace -
 
 When `temporal.address` is set, Moyai starts its Temporal worker alongside the API against that service and pre-existing namespace. Leave `temporal.address` empty for single-process development installs without Temporal.
 
+Roll out the version that adds `temporal.commandSequenceEnabled` with the setting left at its default, `false`. After all workers on the task queue have upgraded to that version or later, set `temporal.commandSequenceEnabled: true` (or `MOYAI_TEMPORAL_COMMAND_SEQUENCE_ENABLED=true` outside Helm) to deduplicate retried signals across continue-as-new. After enabling it, do not roll back to workers that predate the setting: turning it back off does not remove deduplication decisions recorded in workflow history.
+
 The chart defaults to one server replica. Its PodDisruptionBudget blocks voluntary eviction of that replica, so a node drain must wait rather than take Moyai offline. The budget does not protect against a node failure or forced termination.
 
 The chart requires Kubernetes 1.30 or later for the `preStop.sleep` lifecycle hook. On Kubernetes 1.30 through 1.33, the `PodLifecycleSleepAction` feature gate must remain enabled (the default).

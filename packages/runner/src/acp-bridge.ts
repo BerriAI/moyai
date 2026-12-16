@@ -500,6 +500,16 @@ type TurnHandlers = {
 }
 
 type CacheOutcome = "miss" | "hit" | "prewarmed" | "config_changed" | "credential_changed" | "session_changed" | "disconnected" | "health_failed" | "turn_scoped"
+type PrewarmRejection = "absent" | "not_ready" | "dead" | "relay_ineligible" | "resume_ineligible"
+  | "workspace_mismatch" | "harness_mismatch" | "mcp_timeout_mismatch" | "spawn_env_mismatch"
+
+function prewarmEnvironmentMismatch(prepared: NodeJS.ProcessEnv, expected: NodeJS.ProcessEnv): PrewarmRejection | undefined {
+  if (isDeepStrictEqual(prepared, expected)) return
+  const { MCP_TOOL_TIMEOUT: preparedTimeout, ...preparedEnv } = prepared
+  const { MCP_TOOL_TIMEOUT: expectedTimeout, ...expectedEnv } = expected
+  return preparedTimeout !== expectedTimeout && isDeepStrictEqual(preparedEnv, expectedEnv)
+    ? "mcp_timeout_mismatch" : "spawn_env_mismatch"
+}
 
 const PREWARM_MODELS = new Map([
   ["claude-code", "anthropic/claude-sonnet-4-6"],
@@ -794,6 +804,7 @@ export class AcpBridge {
     environment: (relay: AcpRelaySession | undefined, git: GitHubCredentialLease | undefined) => NodeJS.ProcessEnv,
     signal: AbortSignal,
     reportCache: (outcome: CacheOutcome) => void,
+    reportPrewarmRejection: (reason: PrewarmRejection) => void,
     useGatewayRelay: boolean,
     relayBase?: string,
     leaseGit = false,
@@ -828,12 +839,15 @@ export class AcpBridge {
       const prepared = this.prepared.get(req.harness.id)
       if (prepared) {
         const { entry } = prepared
-        if (!entry.busy && !entry.disposal && !entry.connection.signal.aborted && entry.child.exitCode === null &&
-            entry.child.signalCode === null && useGatewayRelay && !req.nativeSessionId &&
-            prepared.workspace === resolve(cwd) && JSON.stringify(prepared.harness) === JSON.stringify(req.harness) &&
-            isDeepStrictEqual(prepared.env, withoutGitHubCredentials(relaySpawnEnvironment(
-              req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, entry.prewarmModel!, entry.relay!.gatewayUrl,
-            )))) {
+        const rejection = entry.disposal || entry.connection.signal.aborted || entry.child.exitCode !== null || entry.child.signalCode !== null
+          ? "dead" : entry.busy ? "not_ready"
+          : !useGatewayRelay ? "relay_ineligible" : req.nativeSessionId ? "resume_ineligible"
+          : prepared.workspace !== resolve(cwd) ? "workspace_mismatch"
+          : JSON.stringify(prepared.harness) !== JSON.stringify(req.harness) ? "harness_mismatch"
+          : prewarmEnvironmentMismatch(prepared.env, withoutGitHubCredentials(relaySpawnEnvironment(
+            req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, entry.prewarmModel!, entry.relay!.gatewayUrl,
+          )))
+        if (!rejection) {
           this.prepared.delete(req.harness.id)
           clearTimeout(entry.idleTimer)
           entry.fingerprint = fingerprint
@@ -845,6 +859,7 @@ export class AcpBridge {
           reportCache("prewarmed")
           return entry
         }
+        reportPrewarmRejection(rejection)
         await this.dispose(entry)
         continue
       }
@@ -861,6 +876,7 @@ export class AcpBridge {
       this.processes.set(key, entry)
       for (const { entry: unused } of this.prepared.values()) void this.dispose(unused)
       reportCache("miss")
+      reportPrewarmRejection("absent")
       void entry.exited.then(() => { if (this.processes.get(key) === entry) this.processes.delete(key) })
       return entry
     }
@@ -1047,9 +1063,15 @@ export class AcpBridge {
           turnScoped ? req.runId : undefined,
         ])).digest("hex")
         let nativeSessionId = req.nativeSessionId
+        let prewarmRejection: PrewarmRejection | undefined
+        const reportPrewarmRejection = (reason: PrewarmRejection) => {
+          if (prewarmRejection !== undefined) return
+          prewarmRejection = reason
+          span.setAttribute("moyai.acp.prewarm.rejection", reason)
+        }
         for (let attempt = 0; ; attempt++) {
           const entry = await this.acquire(key, fingerprint, directGatewayKey, { ...req, nativeSessionId }, cwd, workspaceRoot,
-            environment, signal, reportCache, useGatewayRelay, relayBase, leaseGit)
+            environment, signal, reportCache, reportPrewarmRejection, useGatewayRelay, relayBase, leaseGit)
           entry.stderrTail = ""
           const relaySecret = entry.relay && new URL(entry.relay.url).pathname.slice(1)
           if (relaySecret) addSecret?.(relaySecret)
