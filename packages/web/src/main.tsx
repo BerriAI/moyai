@@ -13,6 +13,7 @@ import { MoyaiBrand, SidebarToggle } from "./brand"
 import { SkillsPanel } from "./components/Skills"
 import { SessionOpening } from "./components/SessionOpening"
 import { SessionView } from "./components/SessionView"
+import { activeOrQueuedRunId } from "./components/composerState"
 import { createSessionTimeline } from "./components/sessionTimeline"
 import {
   AutomationsPanel,
@@ -121,6 +122,10 @@ function App({ account, onAccountChange }: {
     setApprovals(current => current.filter(a => a.id !== id))
   }, [])
   const [harnesses, setHarnesses] = React.useState<HarnessEntry[]>([])
+  // Undefined until /api/harnesses reports the capability; stays undefined when
+  // the catalog fails or an older server omits the field, so the composer
+  // submits and lets the server decide instead of silently refusing.
+  const [queuesFollowUps, setQueuesFollowUps] = React.useState<boolean | undefined>(undefined)
   const [models, setModels] = React.useState<ModelItem[]>([])
   const [gatewayRevision, setGatewayRevision] = React.useState<string | null>(null)
 
@@ -239,6 +244,7 @@ function App({ account, onAccountChange }: {
       api.harnesses().then(r => {
         if (cancelled) return
         setHarnesses(r.harnesses)
+        setQueuesFollowUps(typeof r.queuesFollowUps === "boolean" ? r.queuesFollowUps : undefined)
         setDefaults(r.defaults)
       }).catch(failed),
       api.models().then((r) => {
@@ -571,6 +577,8 @@ function App({ account, onAccountChange }: {
             selectedHarness={selectedHarness}
             selectedModel={selectedModel}
             queued={runs.some(r => r.sessionId === activeSessionId && (r.status === "queued" || r.status === "running") && !r.finishedAt)}
+            activeRunId={activeOrQueuedRunId(runs, activeSessionId)}
+            queuesFollowUps={queuesFollowUps}
             streamState={streamState}
             onReconnectStream={() => { transcriptRef.current?.reconnect(); retryThread() }}
             onSelectSession={(id) => { navigateSession(id); void refreshSessions().catch(() => {}) }}
