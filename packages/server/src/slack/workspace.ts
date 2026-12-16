@@ -193,6 +193,7 @@ export class SlackWorkspace {
     private readonly refreshToken = refreshOAuthToken,
     private readonly deliver = deliverSlackReply,
     private readonly deliverEphemeral = deliverEphemeralReply,
+    isActive?: (directoryId: string) => Promise<boolean>,
   ) {
     this.sessionSecret = config.sessionSecret
     this.providedApp = config.slackApp
@@ -200,7 +201,7 @@ export class SlackWorkspace {
     this.publicUrl = trimTrailingSlashes(config.publicUrl)
     this.eventsUrl = `${this.publicUrl}/hooks/slack/events`
     this.redirectUrl = `${this.publicUrl}/api/admin/integrations/slack/oauth/callback`
-    this.messages = new WorkspaceMessages({ id: "slack", name: "Slack" }, store, config, sessions, login)
+    this.messages = new WorkspaceMessages({ id: "slack", name: "Slack" }, store, config, sessions, login, isActive)
   }
 
   private decode(raw: string | null) {

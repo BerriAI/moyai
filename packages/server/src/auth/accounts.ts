@@ -10,6 +10,11 @@ const scryptAsync = promisify(scrypt) as (password: string, salt: Buffer, keylen
 const SCRYPT = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 }
 const KEY_LENGTH = 64
 export const MIN_PASSWORD_LENGTH = 12
+export const SSO_SETTING_KEY = "sso"
+
+function isActiveAdmin(user: DirectoryUser): boolean {
+  return user.role === "admin" && !user.disabled
+}
 
 export class AccountError extends Error {
   constructor(message: string, readonly statusCode: number) { super(message) }
@@ -60,7 +65,7 @@ export class Accounts {
   private readonly secure: boolean
   private readonly decoy: Promise<string>
 
-  constructor(config: AppConfig, private readonly store: Store) {
+  constructor(private readonly config: AppConfig, private readonly store: Store) {
     const secret = config.sessionSecret.trim()
     if (isUserScopedAuth(config) && (secret === DEFAULT_SESSION_SECRET || secret.length < 32)) {
       throw new Error("Moyai sign-in requires a random MOYAI_SESSION_SECRET with at least 32 characters.")
@@ -147,8 +152,15 @@ export class Accounts {
   }
 
   async updateUser(id: string, change: UserChange): Promise<MoyaiUser> {
-    const current = await this.store.getUser(id)
+    const updated = await this.store.withDirectoryLock(store => this.applyChange(store, id, change))
+    if (change.disabled) await this.revokeGrants(updated)
+    return publicUser(updated)
+  }
+
+  private async applyChange(store: Store, id: string, change: UserChange): Promise<DirectoryUser> {
+    const current = await store.getUser(id)
     if (!current) throw new AccountError("User not found.", 404)
+    if (isActiveAdmin(current) && (change.role === "member" || change.disabled === true)) await this.keepReachableAdmin(store, id)
     if (!current.passwordHash && (change.password !== undefined || change.teamId !== undefined)) {
       throw new AccountError("Your identity provider manages this person's team and sign-in.", 400)
     }
@@ -160,16 +172,36 @@ export class Accounts {
       ...(change.password !== undefined ? { passwordHash: await hashPassword(change.password) } : {}),
       revokeSessions: change.disabled === true || change.password !== undefined,
     }
-    const updated = await this.store.updateUser(id, patch)
+    const updated = await store.updateUser(id, patch)
     if (!updated) throw new AccountError("User not found.", 404)
-    if (change.disabled) await this.revokeGrants(updated)
-    return publicUser(updated)
+    return updated
   }
 
   async deleteUser(id: string): Promise<void> {
-    const current = await this.store.getUser(id)
-    if (!current || !(await this.store.deleteUser(id))) throw new AccountError("User not found.", 404)
-    await this.revokeGrants(current)
+    const removed = await this.store.withDirectoryLock(async store => {
+      const current = await store.getUser(id)
+      if (!current) throw new AccountError("User not found.", 404)
+      if (isActiveAdmin(current)) await this.keepReachableAdmin(store, id)
+      if (!(await store.deleteUser(id))) throw new AccountError("User not found.", 404)
+      return current
+    })
+    await this.revokeGrants(removed)
+  }
+
+  /** Whether a directory person may still use Moyai, for work that arrives without a browser session. */
+  async isActive(id: string): Promise<boolean> {
+    const user = await this.store.getUser(id)
+    return Boolean(user && !user.disabled)
+  }
+
+  /** SSO admins cannot sign in while single sign-on is off, so they do not count toward the last admin. */
+  private async keepReachableAdmin(store: Store, leaving: string) {
+    if (this.config.authMode !== "accounts") return
+    const ssoOn = Boolean(await store.getSetting(SSO_SETTING_KEY))
+    const users = await store.listUsers()
+    if (!users.some(user => user.id !== leaving && isActiveAdmin(user) && (user.passwordHash || ssoOn))) {
+      throw new AccountError("Keep at least one admin who can sign in to Moyai.", 409)
+    }
   }
 
   private async revokeGrants(user: DirectoryUser) {

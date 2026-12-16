@@ -405,7 +405,13 @@ test("signed HTTP Events API verifies signatures, answers url_verification, and 
     async () => ({ botToken: "oauth-bot-token" }),
     undefined,
     async (_botToken, target, text) => { delivered.push({ channel: target.channel, text }) },
+    undefined,
+    async id => {
+      assert.equal(id, "user-dev")
+      return active
+    },
   )
+  let active = true
   const app = Fastify({ logger: false })
   await app.register(fastifyCookie)
   registerSlackRoutes(app, devConfig, workspace)
@@ -444,6 +450,15 @@ test("signed HTTP Events API verifies signatures, answers url_verification, and 
     assert.equal(starts.length, 1)
     assert.equal(starts[0].prompt, "hello")
     assert.equal(delivered.at(-1)?.text, "events-api-answer")
+
+    active = false
+    const after = JSON.stringify(slackEvent("<@U1> again", "im", "U2", { ts: "1700000000.000200", type: "message" }))
+    assert.equal((await app.inject({ method: "POST", url: "/hooks/slack/events", headers: signSlackBody(appCreds.signingSecret, after), payload: after })).statusCode, 200)
+    for (let i = 0; i < 40 && delivered.length < 3; i++) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    assert.equal(starts.length, 1)
+    assert.notEqual(delivered.at(-1)?.text, "events-api-answer")
   } finally {
     await workspace.close()
     await app.close()

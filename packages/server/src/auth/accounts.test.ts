@@ -69,7 +69,34 @@ async function moyai(t: TestContext, options = config) {
 }
 
 describe("accounts, roles and settings", () => {
+  it("keeps an admin who can sign in through SSO shutdown and identity provider changes", async (t) => {
+    const idp = identityProvider(t)
+    const { call, cookieFrom } = await moyai(t)
+    const ada = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
+    const adaId = (await call("GET", "/api/me", ada)).json().user.id
+    await call("PUT", "/api/admin/sso", ada, { issuer: idpIssuer, clientId: "moyai-web" })
+    const start = await call("POST", "/api/auth/oidc/start")
+    const authorize = new URL(start.json().url)
+    const flow = cookieFrom(start, "__Host-moyai_oidc_login")
+    const state = encodeURIComponent(authorize.searchParams.get("state")!)
+    idp.nonce = authorize.searchParams.get("nonce")!
+    const alice = cookieFrom(await call("GET", `/auth/oidc/callback?code=code&state=${state}`, flow), "__Host-moyai_session")
+    const aliceId = (await call("GET", "/api/admin/users", ada)).json().users.find((u: { email: string }) => u.email === "alice@example.test").id
+    await call("PATCH", `/api/admin/users/${aliceId}`, ada, { role: "admin" })
+    await call("PATCH", `/api/admin/users/${adaId}`, alice, { role: "member" })
+    const switched = await call("PUT", "/api/admin/sso", alice, { issuer: "https://other-idp.example.test", clientId: "moyai-web" })
+    assert.equal(switched.statusCode, 409)
+    await call("PATCH", `/api/admin/users/${adaId}`, alice, { role: "admin" })
+
+    assert.equal((await call("DELETE", "/api/admin/sso", ada)).statusCode, 200)
+    assert.equal((await call("PATCH", `/api/admin/users/${adaId}`, ada, { role: "member" })).statusCode, 409)
+    assert.equal((await call("PATCH", `/api/admin/users/${adaId}`, ada, { disabled: true })).statusCode, 409)
+    assert.equal((await call("DELETE", `/api/admin/users/${adaId}`, ada)).statusCode, 409)
+    assert.equal((await call("GET", "/api/me", ada)).json().user.role, "admin")
+  })
+
   it("keeps password sign-in working when saved SSO settings cannot be read or the gateway has no key", async (t) => {
+    identityProvider(t)
     const { call, cookieFrom, store } = await moyai(t, loadConfig({
       MOYAI_AUTH_MODE: "accounts", MOYAI_PUBLIC_URL: publicUrl, MOYAI_SESSION_SECRET: sessionSecret,
       LITELLM_API_URL: gatewayUrl, MOYAI_TEMPORAL_ENABLED: "false",
@@ -80,7 +107,11 @@ describe("accounts, roles and settings", () => {
     assert.equal(options.statusCode, 200)
     assert.equal(options.json().ssoSignIn, false)
     assert.equal((await call("POST", "/api/auth/password", {}, { email: "ada@example.test", password: adminPassword })).statusCode, 200)
-    assert.equal((await call("GET", "/api/admin/sso", admin)).json().configured, true)
+    const unreadable = (await call("GET", "/api/admin/sso", admin)).json()
+    assert.deepEqual([unreadable.configured, unreadable.hasClientSecret], [true, false])
+    const resaved = await call("PUT", "/api/admin/sso", admin, { issuer: idpIssuer, clientId: "moyai-web" })
+    assert.equal(resaved.statusCode, 200)
+    assert.equal((await call("GET", "/api/auth/config")).json().ssoSignIn, true)
     assert.equal((await call("GET", "/api/models", admin)).statusCode, 502)
     assert.equal((await call("GET", "/api/me", admin)).statusCode, 200)
   })

@@ -5,9 +5,9 @@ import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { signInEndpoint } from "../gateway/url.js"
 import { DEFAULT_SCOPES, DEFAULT_TEAM_CLAIM, OidcLogin } from "./oidc.js"
-import { AccountError } from "./accounts.js"
+import { AccountError, SSO_SETTING_KEY } from "./accounts.js"
 
-const SETTING_KEY = "sso"
+const SETTING_KEY = SSO_SETTING_KEY
 const CACHE_MS = 10_000
 
 const StoredSso = z.object({
@@ -20,6 +20,12 @@ const StoredSso = z.object({
   connectionId: z.string().optional(),
 })
 type StoredSso = z.infer<typeof StoredSso>
+
+/** Admins who only sign in through the current identity provider would be locked out. */
+async function requirePasswordAdmin(store: Store, message: string) {
+  const users = await store.listUsers()
+  if (!users.some(user => user.role === "admin" && !user.disabled && user.passwordHash)) throw new AccountError(message, 409)
+}
 
 function parseStored(value: unknown): StoredSso | null {
   const parsed = StoredSso.safeParse(value)
@@ -71,7 +77,7 @@ export class SsoConfiguration {
       configured: Boolean(settings),
       issuer: settings?.issuer ?? "",
       clientId: settings?.clientId ?? "",
-      hasClientSecret: Boolean(settings?.clientSecret),
+      hasClientSecret: Boolean(settings && this.readSecret(settings.clientSecret)),
       scopes: settings?.scopes ?? DEFAULT_SCOPES,
       teamClaim: settings?.teamClaim ?? DEFAULT_TEAM_CLAIM,
       audience: settings?.audience ?? "",
@@ -89,10 +95,13 @@ export class SsoConfiguration {
     } catch {
       throw new AccountError("Enter the issuer as an HTTPS URL, for example https://example.okta.com.", 400)
     }
+    const replacesIssuer = Boolean(previous && previous.issuer !== issuer)
+    const switchMessage = "Add an admin who signs in with a password before switching identity providers."
+    if (replacesIssuer) await requirePasswordAdmin(this.store, switchMessage)
     const sameClient = previous?.issuer === issuer && previous.clientId === input.clientId
     const clientSecret = input.clientSecret?.trim()
       ? input.clientSecret.trim()
-      : sameClient && !input.removeClientSecret ? this.decrypt(previous.clientSecret) : null
+      : sameClient && !input.removeClientSecret ? this.readSecret(previous.clientSecret) : null
     const settings = {
       issuer,
       clientId: input.clientId,
@@ -107,7 +116,10 @@ export class SsoConfiguration {
     } catch {
       throw new AccountError("Moyai could not read OpenID Connect discovery from this issuer. Check the issuer URL.", 400)
     }
-    await this.store.putSetting(SETTING_KEY, { ...settings, clientSecret: this.encrypt(clientSecret) } satisfies StoredSso)
+    await this.store.withDirectoryLock(async store => {
+      if (replacesIssuer) await requirePasswordAdmin(store, switchMessage)
+      await store.putSetting(SETTING_KEY, { ...settings, clientSecret: this.encrypt(clientSecret) } satisfies StoredSso)
+    })
     this.cached = undefined
     return this.view()
   }
@@ -115,10 +127,7 @@ export class SsoConfiguration {
   /** Admins who only sign in with SSO would be locked out, so a password admin must remain. */
   async clear(): Promise<SsoSettingsView> {
     await this.store.withDirectoryLock(async store => {
-      const users = await store.listUsers()
-      if (!users.some(user => user.role === "admin" && !user.disabled && user.passwordHash)) {
-        throw new AccountError("Add an admin who signs in with a password before turning off single sign-on.", 409)
-      }
+      await requirePasswordAdmin(store, "Add an admin who signs in with a password before turning off single sign-on.")
       await store.putSetting(SETTING_KEY, null)
     })
     this.cached = undefined
@@ -130,6 +139,14 @@ export class SsoConfiguration {
     const settings = parseStored(value)
     try {
       return settings ? this.build({ ...settings, clientSecret: this.decrypt(settings.clientSecret) }) : null
+    } catch {
+      return null
+    }
+  }
+
+  private readSecret(value: string | null): string | null {
+    try {
+      return this.decrypt(value)
     } catch {
       return null
     }
