@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto"
 import { SpanKind } from "@opentelemetry/api"
+import { AUTO_ROUTER_MODEL_PREFIX, looksLikeAutoRouterModel } from "@moyai/shared"
 import type { AttributionHeaders, GatewayMcpServer, ModelPolicy, SkillRef } from "@moyai/shared"
 import { AccountError } from "../auth/accounts.js"
 import { SignInRequired, type DelegatedGatewayLogin } from "./login.js"
@@ -14,6 +15,8 @@ export interface ModelEntry {
   id: string
   provider: string
   ownedBy?: string
+  /** True for LiteLLM auto routers, which pick the underlying model per request. */
+  isAutoRouter?: boolean
 }
 
 interface ModelCapabilities extends ModelPolicy {
@@ -212,10 +215,13 @@ export class LiteLLMGateway {
           responseStatus = res.status
           if (!res.ok) throw new Error("Unable to load models")
           const data = (await res.json()) as { data?: Array<{ id: string; owned_by?: string }> }
-          const models: ModelEntry[] = (data.data ?? []).map((m) => ({
+          const entries = data.data ?? []
+          const known = entries.length > 0 ? await this.autoRouterModelNames(userId, requestRevision) : null
+          const models: ModelEntry[] = entries.map((m) => ({
             id: m.id,
             provider: m.owned_by ?? "litellm",
             ownedBy: m.owned_by,
+            ...(known?.has(m.id) || looksLikeAutoRouterModel(m.id) ? { isAutoRouter: true } : {}),
           }))
           if (this.login) {
             const visible = models.filter(({ id }) => id && id !== "default" && !id.includes("*"))
@@ -266,6 +272,29 @@ export class LiteLLMGateway {
       },
       { kind: SpanKind.CLIENT },
     )
+  }
+
+  /**
+   * Names of model groups whose deployments are LiteLLM auto routers
+   * (litellm_params.model under "auto_router/"). The public alias is free-form,
+   * so /v1/models alone cannot identify them. Best effort: null when the
+   * gateway does not expose /v1/model/info to this caller.
+   */
+  private async autoRouterModelNames(userId?: string, revision?: string): Promise<Set<string> | null> {
+    try {
+      const res = await this.catalog(userId, "/v1/model/info", revision)
+      if (!res.ok) return null
+      const data = (await res.json()) as { data?: Array<{ model_name?: string; litellm_params?: { model?: string } }> }
+      if (!Array.isArray(data.data)) return null
+      const names = new Set<string>()
+      for (const entry of data.data) {
+        if (typeof entry?.model_name !== "string" || !entry.model_name) continue
+        if (entry.litellm_params?.model?.startsWith(AUTO_ROUTER_MODEL_PREFIX)) names.add(entry.model_name)
+      }
+      return names
+    } catch {
+      return null
+    }
   }
 
   /**

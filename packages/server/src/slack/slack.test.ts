@@ -225,6 +225,20 @@ test("outbound Slack messages render agent Markdown as mrkdwn", async t => {
   assert.deepEqual(fallback, { channel: "C1", thread_ts: "1700.100", text: malformedLink, unfurl_links: false, unfurl_media: false })
 })
 
+test("Slack puts the session link after a multiline reply without changing artifact links or mentions", async t => {
+  const calls = t.mock.method(WebClient.prototype, "apiCall", async () => ({ ok: true }))
+  const target = { channel: "C1", threadTs: "1700.100", senderId: "U1" }
+  const url = "https://example.com/pull/1"
+  const link = "<https://example.com/sessions/sess-1|[↗︎]>"
+  await deliverSlackReply("bot-oauth-token", target, `<@U2> please review [the PR](${url}).`, link)
+  await deliverSlackReply("bot-oauth-token", target, `<@U2> please review [the PR](${url}).\n\nReconnect once after it ships.`, link)
+  const payloads = calls.mock.calls.map(call => (call.arguments as unknown[])[1] as { text: string })
+  assert.deepEqual(payloads.map(payload => payload.text), [
+    `<@U2> please review <${url}|the PR>. ${link}`,
+    `<@U2> please review <${url}|the PR>.\n\nReconnect once after it ships.\n${link}`,
+  ])
+})
+
 test("only a linked sender's opted-in DM can request interactive Gateway tools", async () => {
   const { workspace, send, link, starts, signIn, login } = await setup()
   await signIn("first")
