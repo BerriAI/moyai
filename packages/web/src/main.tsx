@@ -20,8 +20,6 @@ import { api, subscribeSessionEvents, type ModelItem } from "./v2-api"
 
 const Settings = React.lazy(() => import("./components/Settings"))
 
-initializeAppearance()
-
 function App({ account, onAccountChange, initialDraft }: {
   account?: GatewayAccount; onAccountChange: AccountUpdate; initialDraft: string
 }) {
@@ -63,6 +61,12 @@ function App({ account, onAccountChange, initialDraft }: {
   }
   const [events, setEvents] = React.useState<SessionEvent[]>([])
   const [approvals, setApprovals] = React.useState<Approval[]>([])
+  // A session refresh started before a decision may still list it as pending.
+  const decidedApprovals = React.useRef(new Set<string>())
+  const dismissApproval = React.useCallback((id: string) => {
+    decidedApprovals.current.add(id)
+    setApprovals(current => current.filter(a => a.id !== id))
+  }, [])
   const [harnesses, setHarnesses] = React.useState<HarnessEntry[]>([])
   const [models, setModels] = React.useState<ModelItem[]>([])
 
@@ -150,6 +154,7 @@ function App({ account, onAccountChange, initialDraft }: {
   }, [refreshSessions, accountId])
 
   React.useEffect(() => {
+    decidedApprovals.current.clear()
     if (!activeSessionId) {
       setActiveSession(null)
       setEvents([])
@@ -169,12 +174,15 @@ function App({ account, onAccountChange, initialDraft }: {
         setSelectedModel(detail.session.modelId)
       }
       setEvents(detail.events)
-      setApprovals(detail.approvals)
+      setApprovals(detail.approvals.filter(a => !decidedApprovals.current.has(a.id)))
       let lastToolRun: string | null = null
       let refresh = 0
       const cursor = detail.events.at(-1)?.seq ?? 0
       unsub = subscribeSessionEvents(activeSessionId, cursor, (evt) => {
         setEvents((prev) => (prev.some((p) => p.seq === evt.seq) ? prev : [...prev, evt]))
+        if (evt.kind === "approval_decision" && typeof evt.payload.approvalId === "string") {
+          dismissApproval(evt.payload.approvalId)
+        }
         // A queued turn can still look idle when the user message arrives.
         // Refresh once the worker actually starts using tools.
         const firstTool = evt.kind === "tool_call" && evt.runId !== lastToolRun
@@ -197,9 +205,13 @@ function App({ account, onAccountChange, initialDraft }: {
           void api.getSession(activeSessionId).then((fresh) => {
             if (cancelled || revision !== refresh) return
             setActiveSession(fresh.session)
-            setApprovals(fresh.approvals)
+            setApprovals(fresh.approvals.filter(a => !decidedApprovals.current.has(a.id)))
+          }).catch(() => {
+            if (!cancelled && revision === refresh) setSessionError("Couldn’t refresh this session.")
           })
-          void refreshSessions()
+          void refreshSessions().catch(() => {
+            if (!cancelled && revision === refresh) setSessionError("Couldn’t update recent sessions.")
+          })
         }
       })
     }).catch(error => {
@@ -213,7 +225,7 @@ function App({ account, onAccountChange, initialDraft }: {
       cancelled = true
       unsub?.()
     }
-  }, [activeSessionId, refreshSessions])
+  }, [activeSessionId, dismissApproval, refreshSessions])
 
   const handleSubmitPrompt = async (prompt: string, mentions?: Mention[]) => {
     if (account && !selectedModel) throw new Error(modelError || "Waiting for your LiteLLM models.")
@@ -311,10 +323,7 @@ function App({ account, onAccountChange, initialDraft }: {
             }}
             onDecideApproval={async (approvalId, approved) => {
               await api.decideApproval(approvalId, approved)
-              if (activeSessionId) {
-                const fresh = await api.getSession(activeSessionId)
-                setApprovals(fresh.approvals)
-              }
+              dismissApproval(approvalId)
             }}
           />
         </React.Activity>}
@@ -361,6 +370,7 @@ function App({ account, onAccountChange, initialDraft }: {
 }
 
 function Root({ initialSlackToken }: { initialSlackToken: string | null }) {
+  React.useLayoutEffect(initializeAppearance, [])
   const [slackToken, setSlackToken] = React.useState(initialSlackToken)
   return <GatewaySignIn>{(account, update, draft) => slackToken
     ? <SlackProfileLink token={slackToken} account={account?.email || account?.name} onDone={() => setSlackToken(null)} />

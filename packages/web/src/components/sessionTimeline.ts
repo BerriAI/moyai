@@ -17,6 +17,11 @@ interface Activity {
 
 type Message = { kind: "message"; event: SessionEvent; text: string }
 type Entry = Activity | Message
+interface Turn {
+  activity?: Activity
+  streaming?: Message
+  tools: Map<string, ToolStep>
+}
 
 // ACP titles may contain commands or arguments. Only display short tool identifiers.
 export function toolLabel(title: unknown): string {
@@ -43,61 +48,65 @@ function reasoningTokens(usage: unknown) {
 // One disclosure per run. A result updates its call in place, including when calls overlap.
 export function sessionTimeline(events: SessionEvent[]) {
   const items: Entry[] = []
-  const activities = new Map<string | null, Activity>()
-  const tools = new Map<string, ToolStep>()
-  const streaming = new Map<string | null, Message>()
+  const turns = new Map<string | null, Turn>()
   const replaced = new Set<Message>()
   const finishedTasks = new Set(events.filter(e => e.kind === "task_result").map(e => e.payload.taskId))
 
-  function activity(event: SessionEvent): Activity {
-    const previous = activities.get(event.runId)
-    if (previous) return previous
-    const entry: Activity = { kind: "activity", id: event.id, runId: event.runId, tools: [], notes: [], finished: false }
-    activities.set(event.runId, entry)
+  function activity(turn: Turn, event: SessionEvent): Activity {
+    if (turn.activity) return turn.activity
+    const entry: Activity = { kind: "activity", id: event.id, runId: event.runId, tools: [], notes: [], finished: event.runId === null }
+    turn.activity = entry
     items.push(entry)
     return entry
   }
 
   for (const event of events) {
     const { kind, payload, runId } = event
+    // Switching agents copies the transcript without run IDs. Each copied
+    // prompt starts another historical turn, even if tool IDs are reused.
+    let turn = turns.get(runId)
+    if (!turn || (runId === null && kind === "user_message")) {
+      turn = { tools: new Map() }
+      turns.set(runId, turn)
+    }
     if (kind === "tool_call" || kind === "tool_result") {
-      const key = JSON.stringify([runId, payload.callId])
-      const step = tools.get(key)
+      const key = String(payload.callId)
+      const step = turn.tools.get(key)
       if (kind === "tool_result") {
         if (step) step.state = payload.isError ? "failed" : "done"
       } else if (!step) {
         const next: ToolStep = { name: toolLabel(payload.name), state: "pending" }
-        activity(event).tools.push(next)
-        tools.set(key, next)
+        activity(turn, event).tools.push(next)
+        turn.tools.set(key, next)
       }
       // Fold progress into the same disclosure while the run is still streaming.
-      const progress = streaming.get(runId)
-      const entry = activities.get(runId)
+      const progress = turn.streaming
+      const entry = turn.activity
       if (entry && progress) {
         entry.notes.push(progress.text)
         replaced.add(progress)
-        streaming.delete(runId)
+        turn.streaming = undefined
       }
       continue
     }
     let text = String(payload.text ?? payload.message ?? "")
     if (kind === "assistant_delta") {
-      const current = streaming.get(runId)
+      const current = turn.streaming
       if (current) current.text += text
       else {
         const message: Message = { kind: "message", event, text }
-        streaming.set(runId, message)
+        turn.streaming = message
         items.push(message)
       }
       continue
     } else if (kind === "assistant_message" || kind === "error" || (kind === "status" && payload.status === "interrupted")) {
       const count = reasoningTokens(payload.usage)
-      const entry = count ? activity(event) : activities.get(runId)
+      const entry = count ? activity(turn, event) : turn.activity
       if (entry) {
         entry.reasoningTokens = count
         entry.finished = true
       }
-      const delta = streaming.get(runId)
+      const delta = turn.streaming
       if (kind === "assistant_message") {
         if (delta) replaced.add(delta)
         // Some adapters concatenate progress with the answer. Only separate
@@ -108,7 +117,10 @@ export function sessionTimeline(events: SessionEvent[]) {
           else if (text.startsWith(progress)) entry.notes = []
         }
       }
-      streaming.delete(runId)
+      turns.delete(runId)
+    } else if (kind === "status") {
+      // Runner notices such as an unavailable adapter don't end the turn.
+      if (!text.trim()) continue
     } else if (kind === "task_started") {
       if (finishedTasks.has(payload.taskId)) continue
     } else if (kind !== "user_message" && kind !== "task_result" && kind !== "harness_switched") continue

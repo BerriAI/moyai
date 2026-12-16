@@ -3,7 +3,7 @@ import test from "node:test"
 import type { SessionEvent } from "@moyai/shared"
 import { sessionTimeline, toolLabel } from "../src/components/sessionTimeline"
 
-function event(kind: SessionEvent["kind"], payload: SessionEvent["payload"], runId = "run"): SessionEvent {
+function event(kind: SessionEvent["kind"], payload: SessionEvent["payload"], runId: string | null = "run"): SessionEvent {
   return { id: crypto.randomUUID(), kind, payload, runId, sessionId: "sample", seq: 1, createdAt: new Date().toISOString() }
 }
 
@@ -61,6 +61,28 @@ test("an independently composed final answer wins, even with incomplete deltas",
   assert.equal(result.length, 2)
 })
 
+test("runner notices stay visible without ending a turn or exposing result data", () => {
+  const warning = "Adapter unavailable. Routing via LiteLLM gateway."
+  const events = [
+    event("status", { message: warning }),
+    event("tool_call", { name: "Read", callId: "a" }),
+    event("status", { message: "Could not finish the screen recording." }),
+    event("status", { message: " " }),
+  ]
+  const live = sessionTimeline(events)
+  assert.equal(live.length, 3)
+  assert.ok(live[0].kind === "message" && live[0].text === warning)
+  assert.ok(live[1].kind === "activity" && !live[1].finished)
+  assert.ok(live[2].kind === "message" && live[2].text === events[2].payload.message)
+
+  events.push(event("tool_result", { callId: "a", output: "raw" }), event("assistant_message", { text: "Done" }))
+  const complete = sessionTimeline(events)
+  assert.equal(complete.length, 4)
+  assert.ok(complete[0].kind === "message" && complete[0].text === warning)
+  assert.ok(complete[1].kind === "activity" && complete[1].finished)
+  assert.ok(complete[3].kind === "message" && complete[3].text === "Done")
+})
+
 test("reused tool IDs and interruptions stay scoped to the original turn", () => {
   const result = sessionTimeline([
     event("tool_call", { name: "Test", callId: "a" }),
@@ -71,6 +93,27 @@ test("reused tool IDs and interruptions stay scoped to the original turn", () =>
   assert.ok(result[0].kind === "activity" && result[0].finished && result[0].tools[0].state === "pending")
   assert.ok(result[1].kind === "message" && result[1].text === "Stopped")
   assert.ok(result[2].kind === "activity" && result[2].tools[0].state === "done")
+})
+
+test("switched agent history separates copied turns with null run IDs and reused call IDs", () => {
+  const result = sessionTimeline([
+    event("user_message", { text: "First" }, null),
+    event("tool_call", { callId: "a", name: "Read" }, null),
+    event("tool_result", { callId: "a" }, null),
+    event("assistant_message", { text: "One", usage: { thoughtTokens: 15 } }, null),
+    event("user_message", { text: "Second" }, null),
+    event("tool_call", { callId: "a", name: "Search" }, null),
+    event("tool_result", { callId: "a", isError: true }, null),
+    event("assistant_message", { text: "Two", usage: { thoughtTokens: 32 } }, null),
+    event("status", { message: "Switched agent" }, null),
+    event("tool_call", { callId: "a", name: "Test" }),
+  ])
+  const activities = result.filter(item => item.kind === "activity")
+  assert.deepEqual(activities.map(a => [a.tools, a.reasoningTokens, a.finished]), [
+    [[{ name: "Read", state: "done" }], 15, true],
+    [[{ name: "Search", state: "failed" }], 32, true],
+    [[{ name: "Test", state: "pending" }], undefined, false],
+  ])
 })
 
 test("missing or invalid reasoning counts create no disclosure", () => {

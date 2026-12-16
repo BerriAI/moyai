@@ -182,29 +182,40 @@ export function BotsPanel({ onOpenSession }: { onOpenSession: (id: string) => vo
         {!filtered.length && <EmptyState icon={Search} title="No matching bots" description="Try a different name or description." />}
       </>}
     {editing && <BotEditor open onClose={() => setEditing(null)} bot={editing === "new" ? undefined : editing}
-      onSaved={saved => setBots(old => [saved, ...old.filter(b => b.id !== saved.id)])} />}
+      onSaved={saved => {
+        setBots(old => [saved, ...old.filter(b => b.id !== saved.id)])
+        window.dispatchEvent(new Event("moyai:bots-updated"))
+      }} />}
     <BotTaskDialog bot={active} onClose={() => setActive(null)} onOpenSession={onOpenSession} />
   </div></div>
 }
 
 export function HomeBots({ onViewAll, onOpenSession }: { onViewAll: () => void; onOpenSession: (id: string) => void }) {
   const chat = useBotChat(onOpenSession)
-  const [bots, setBots] = React.useState<Bot[]>()
-  const [failed, setFailed] = React.useState(false)
+  const [bots, setBots] = React.useState<Bot[] | null>()
   React.useEffect(() => {
-    let active = true
-    void api.listBots().then(({ bots }) => {
-      if (active) setBots(bots.filter(b => b.enabled).slice(0, 6))
-    }).catch(() => { if (active) setFailed(true) })
-    return () => { active = false }
+    let revision = 0
+    const load = () => {
+      const request = ++revision
+      setBots(undefined)
+      void api.listBots().then(({ bots }) => {
+        if (request === revision) setBots(bots.filter(b => b.enabled).slice(0, 6))
+      }).catch(() => { if (request === revision) setBots(null) })
+    }
+    load()
+    window.addEventListener("moyai:bots-updated", load)
+    return () => {
+      revision++
+      window.removeEventListener("moyai:bots-updated", load)
+    }
   }, [])
-  if (!bots && !failed) return null
+  if (bots === undefined) return null
   return <section className="home-bots" aria-label="Your bots">
     <div className="home-bots-heading">
       <h2>Your bots</h2>
-      <button onClick={onViewAll}>{bots?.length || failed ? "All bots" : "Set up a bot"}<ArrowRight size={15} /></button>
+      <button onClick={onViewAll}>{bots?.length === 0 ? "Set up a bot" : "All bots"}<ArrowRight size={15} /></button>
     </div>
-    {failed && <p className="management-muted">Couldn’t load bots. You can still start a session.</p>}
+    {bots === null && <p className="management-muted">Couldn’t load bots. You can still start a session.</p>}
     {bots?.length === 0 && <p className="management-muted">Save instructions for work you do often.</p>}
     {bots?.map(bot => <button key={bot.id} className="home-bot" disabled={Boolean(chat.opening)}
       onClick={() => void chat.open(bot)}>

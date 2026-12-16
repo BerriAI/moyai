@@ -102,6 +102,7 @@ export function Transcript({ session, sessions, events, approvals, harnesses, me
             </article>
           }
           if (kind === "error") return <ErrorNotice key={id}>{text || "This turn failed. Try again."}</ErrorNotice>
+          if (kind === "status") return <p key={id} role="status" className="management-muted">{text || "Run interrupted"}</p>
           return <p key={id} className="management-muted">{text || "Agent switched"}</p>
         })}
         {running && !usingTool && !pending.length && !(last?.kind === "message" && last.event.kind === "assistant_delta") &&

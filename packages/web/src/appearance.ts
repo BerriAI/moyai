@@ -3,15 +3,13 @@ export type Appearance = "light" | "dark"
 const storageKey = "moyai-appearance"
 const changeEvent = "moyai:appearance-change"
 
-function systemAppearance(): Appearance {
-  return matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"
-}
+let preference: Appearance | undefined
 
-function savedAppearance(): Appearance {
+function savedAppearance(): Appearance | undefined {
   try {
     const saved = localStorage.getItem(storageKey)
-    return saved === "dark" || saved === "light" ? saved : systemAppearance()
-  } catch { return systemAppearance() }
+    if (saved === "dark" || saved === "light") return saved
+  } catch { /* Use the device theme when storage is unavailable. */ }
 }
 
 export function currentAppearance(): Appearance {
@@ -26,29 +24,35 @@ function applyAppearance(appearance: Appearance) {
   document.querySelector('meta[name="color-scheme"]')?.setAttribute("content", appearance)
   const canvas = getComputedStyle(root).getPropertyValue("--ui-canvas").trim()
   document.querySelector('meta[name="theme-color"]')?.setAttribute("content", canvas || (appearance === "light" ? "#ffffff" : "#191a1d"))
-}
-
-export function initializeAppearance() {
-  applyAppearance(savedAppearance())
-}
-
-export function setAppearance(appearance: Appearance) {
-  applyAppearance(appearance)
-  try { localStorage.setItem(storageKey, appearance) } catch { /* Keep the choice for this page when storage is unavailable. */ }
   window.dispatchEvent(new Event(changeEvent))
 }
 
-export function subscribeAppearance(onChange: () => void) {
+export function initializeAppearance() {
+  const system = matchMedia("(prefers-color-scheme: dark)")
+  const sync = () => applyAppearance(preference ?? (system.matches ? "dark" : "light"))
   const onStorage = (event: StorageEvent) => {
     if (event.key !== storageKey && event.key !== null) return
     try { if (event.storageArea !== localStorage) return } catch { return }
-    applyAppearance(savedAppearance())
-    onChange()
+    preference = savedAppearance()
+    sync()
   }
-  window.addEventListener(changeEvent, onChange)
+  preference = savedAppearance()
+  sync()
+  system.addEventListener("change", sync)
   window.addEventListener("storage", onStorage)
   return () => {
-    window.removeEventListener(changeEvent, onChange)
+    system.removeEventListener("change", sync)
     window.removeEventListener("storage", onStorage)
   }
+}
+
+export function setAppearance(appearance: Appearance) {
+  preference = appearance
+  applyAppearance(appearance)
+  try { localStorage.setItem(storageKey, appearance) } catch { /* Keep the choice for this page when storage is unavailable. */ }
+}
+
+export function subscribeAppearance(onChange: () => void) {
+  window.addEventListener(changeEvent, onChange)
+  return () => window.removeEventListener(changeEvent, onChange)
 }
