@@ -41,8 +41,10 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci --no-audit --no-fund
+      - name: Typecheck workspaces before building
+        run: npm run typecheck --workspaces
       - run: npm run build
-      - name: Typecheck web and run tests
+      - name: Run tests
         env:
           MOYAI_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:5432/moyai_test
           MOYAI_TEST_TEMPORAL_ADDRESS: 127.0.0.1:7233
@@ -61,11 +63,7 @@ jobs:
             fi
             sleep 1
           done
-          npm run typecheck -w @moyai/web &
-          p1=$!
-          npm test &
-          p2=$!
-          wait $p1 && wait $p2
+          npm test
       - uses: azure/setup-helm@v4
       - run: helm lint charts/moyai
       - name: Check Helm chart external Temporal and placement values
