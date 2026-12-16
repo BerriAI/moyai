@@ -1182,7 +1182,7 @@ export class PostgresStore implements Store {
     // commit is unchanged, keep the stored values rather than the caller's stale pre-read.
     const sameHead = sql`${sessionPullRequestsTable.headSha} = excluded.head_sha`
     const keep = (column: ReturnType<typeof sql.raw>) =>
-      sql`CASE WHEN ${sameHead} THEN COALESCE(${column}, excluded.${column}) ELSE excluded.${column} END`
+      sql`CASE WHEN ${sameHead} THEN COALESCE(session_pull_requests.${column}, excluded.${column}) ELSE excluded.${column} END`
     const [row] = await this.db
       .insert(sessionPullRequestsTable)
       .values({ ...pr, repository: pr.repository.toLowerCase() })
