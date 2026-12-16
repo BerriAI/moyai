@@ -1,4 +1,4 @@
-import { createPrivateKey, sign } from "node:crypto"
+import { createPrivateKey, randomBytes, sign } from "node:crypto"
 import { z } from "zod"
 import type { GitHubRepository, GitHubStatus } from "@moyai/shared"
 import type { AppConfig } from "./config.js"
@@ -66,6 +66,27 @@ export class GitHubAccess {
 
   get organization(): string | null {
     return this.config.githubOrganization?.trim() || null
+  }
+
+  async configureApp(user: AuthUser, credentials: { clientId: string; clientSecret: string; privateKey: string }): Promise<void> {
+    await this.connections.saveApp(user, async () => {
+      const { clientId, clientSecret, privateKey } = credentials
+      const response = await this.request("/app", this.appJwt({ id: clientId, pem: privateKey }, "setup"))
+      const app = z.object({
+        id: z.number().int().positive(),
+        slug: z.string().regex(/^[a-zA-Z0-9-]+$/),
+        client_id: z.string().min(1),
+      }).safeParse(await this.readJson(response))
+      if (response.status === 401 || response.status === 403) {
+        throw new GitHubAccessError("GitHub could not authenticate the app. Check the Client ID and private key.", 400)
+      }
+      if (!response.ok || !app.success) throw new GitHubAccessError("GitHub could not verify the app. Try again shortly.")
+      if (app.data.client_id !== clientId) {
+        throw new GitHubAccessError("Enter the Client ID from your GitHub App settings, not the App ID.", 400)
+      }
+      await this.verifyClientSecret(app.data.client_id, clientSecret)
+      return { ...app.data, client_secret: clientSecret, pem: privateKey }
+    })
   }
 
   async status(userId?: string, admin = false): Promise<GitHubStatus> {
@@ -257,7 +278,7 @@ export class GitHubAccess {
     return [...repositories.values()].sort((a, b) => a.fullName.localeCompare(b.fullName))
   }
 
-  private appJwt(app: AppKey): string {
+  private appJwt(app: Pick<AppKey, "id" | "pem">, context: "setup" | "runtime" = "runtime"): string {
     const now = Math.floor(this.now() / 1000)
     const header = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT" })).toString("base64url")
     const payload = Buffer.from(JSON.stringify({ iat: now - 60, exp: now + 540, iss: app.id })).toString("base64url")
@@ -267,18 +288,36 @@ export class GitHubAccess {
       if (key.asymmetricKeyType !== "rsa") throw new Error("Expected RSA key")
       return `${unsigned}.${sign("RSA-SHA256", Buffer.from(unsigned), key).toString("base64url")}`
     } catch {
+      if (context === "setup") {
+        throw new GitHubAccessError("GitHub App credentials are invalid. Check the private key.", 400)
+      }
       throw new GitHubAccessError("GitHub App credentials are invalid. Ask your deployment administrator to check the App ID and private key.")
     }
   }
 
-  private async request(path: string, token: string, method = "GET", body = "{}"): Promise<Response> {
+  private async verifyClientSecret(clientId: string, clientSecret: string): Promise<void> {
+    const basic = Buffer.from(`${clientId}:${clientSecret}`).toString("base64")
+    const response = await this.request(
+      `/applications/${encodeURIComponent(clientId)}/token`, basic, "POST",
+      JSON.stringify({ access_token: randomBytes(20).toString("hex") }), "Basic",
+    )
+    if (response.status === 401) {
+      throw new GitHubAccessError("GitHub rejected the app credentials. Check the client secret.", 400)
+    }
+    // GitHub returns 404 for a nonexistent token after authenticating the app.
+    if (response.status !== 404) {
+      throw new GitHubAccessError("GitHub could not verify the app client secret. Try again shortly.")
+    }
+  }
+
+  private async request(path: string, token: string, method = "GET", body = "{}", authScheme = "Bearer"): Promise<Response> {
     try {
       const response = await this.fetcher(`https://api.github.com${path}`, {
         method,
         redirect: "error",
         headers: {
           accept: "application/vnd.github+json",
-          authorization: `Bearer ${token}`,
+          authorization: `${authScheme} ${token}`,
           "x-github-api-version": "2026-03-10",
           "user-agent": "Moyai",
           ...(method === "POST" ? { "content-type": "application/json" } : {}),

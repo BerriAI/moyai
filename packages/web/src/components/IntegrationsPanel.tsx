@@ -5,7 +5,6 @@ import { Button } from "@/components/ui/button"
 import { api, type TriggerStatus } from "../v2-api"
 import { ErrorNotice, ManagementDialog, PanelHeader, SearchField } from "./ManagementUI"
 import "./integrations.css"
-import { GitHubAccess } from "./GitHubAccess"
 import { McpServerLogo } from "./McpServerLogo"
 import { SlackAccount } from "./SlackAccount"
 
@@ -63,7 +62,7 @@ export function CopyValue({ value, label, multiline = false }: { value: string; 
   )
 }
 
-export function IntegrationsPanel({ githubReturn, onGitHubReturnHandled, gatewaySignIn = false, onCreateAutomation, onOpenSlackSettings }: { githubReturn?: { result: string | null; error: string | null }; onGitHubReturnHandled?: () => void; gatewaySignIn?: boolean; onCreateAutomation: (provider: IntegrationProvider) => void; onOpenSlackSettings?: () => void }) {
+export function IntegrationsPanel({ gatewaySignIn = false, onCreateAutomation, onOpenSlackSettings }: { gatewaySignIn?: boolean; onCreateAutomation: (provider: IntegrationProvider) => void; onOpenSlackSettings?: () => void }) {
   const [mcps, setMcps] = React.useState<GatewayMcpServer[]>([])
   const [slack, setSlack] = React.useState<Awaited<ReturnType<typeof api.slackBot>> | "error">()
   const [gatewayBaseUrl, setGatewayBaseUrl] = React.useState("")
@@ -140,7 +139,6 @@ export function IntegrationsPanel({ githubReturn, onGitHubReturnHandled, gateway
           <Button onClick={() => setGatewayGuideOpen(true)}><Plus size={14} /> Add tool server</Button>
         </PanelHeader>
 
-        <GitHubAccess result={githubReturn?.result} returnError={githubReturn?.error} onReturnHandled={onGitHubReturnHandled} />
         {category !== "triggers" && (slack === "error"
           ? <ErrorNotice>Could not load the Slack workspace. Use Refresh to try again.</ErrorNotice>
           : slack?.bot && slack.workspace
