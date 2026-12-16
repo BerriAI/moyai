@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto"
 import type { FastifyInstance } from "fastify"
 import type { ServerResponse } from "node:http"
 import { z } from "zod"
@@ -291,16 +292,29 @@ export function registerSessionRoutes(
     const { id } = request.params as { id: string }
     const input = SendMessageInputSchema.parse(request.body)
     if (input.operationKey?.startsWith(taskFollowupPrefix)) return reply.code(400).send({ error: "Reserved operation key." })
-    const result = await orchestrator.startTurn({
+    const operationKey = input.operationKey ?? `op-${randomUUID()}`
+
+    const selection = await skills.select(user.id, input.content, input.mentions)
+    const steered = !input.mentions?.length && await orchestrator.steerWebTurn({
+      sessionId: id, userId: user.id, teamId: user.teamId, operationKey, prompt: input.content,
+      modelId: input.modelId,
+    })
+    if (steered) {
+      if (steered.outcome === "injected") return reply.status(202).send({ run: steered.activeRun, steered: true })
+      if (steered.outcome === "uncertain") return reply.status(202).send({ deduplicated: true })
+    }
+
+    const result = await orchestrator.startWebTurn({
       interactive: true,
       sessionId: id,
       prompt: input.content,
-      ...await skills.select(user.id, input.content, input.mentions),
+      ...selection,
       modelId: input.modelId,
-      operationKey: input.operationKey,
+      operationKey,
       userId: user.id,
       teamId: user.teamId,
     })
+    if (!result) return reply.status(202).send({ deduplicated: true })
     if (result.deduplicated) {
       const [run] = visibleRuns([result.run], await store.listEvents(id))
       return reply.status(202).send({ run, deduplicated: true })
@@ -313,6 +327,15 @@ export function registerSessionRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
     const ok = await orchestrator.interruptSession(id)
+    return { ok }
+  })
+
+  app.post("/api/sessions/:id/send-now", async (request) => {
+    const { id } = request.params as { id: string }
+    const { activeRunId, queuedRunId } = z.object({
+      activeRunId: z.string().min(1), queuedRunId: z.string().min(1),
+    }).parse(request.body)
+    const ok = await orchestrator.sendQueuedTurnNow(id, activeRunId, queuedRunId)
     return { ok }
   })
 
