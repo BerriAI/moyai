@@ -1076,6 +1076,9 @@ for (const origin of ["channel", "dm"] as const) {
     assert.match(turn.prompt, /narration after the opening acknowledgement/)
     assert.match(turn.prompt, /caveat that changes what the reader should do/)
     assert.match(turn.prompt, /one short line, before the first tool call/)
+    for (const command of ["/model", "/agent", "/harness", "/allow", "/revoke", "/help", "/commands"]) {
+      assert.ok(turn.prompt.includes(command), `Slack turn prompt missing ${command}`)
+    }
     for (const target of [{}, { channel: "C1" }, { channel: "D1" }, { channel: "C5" }, { threadTs: "1700.123" }]) {
       assert.ok((await call(1, "send_message", { ...target, text: "Done." })).isError)
     }

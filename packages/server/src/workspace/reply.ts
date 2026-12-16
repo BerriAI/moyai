@@ -1,3 +1,5 @@
+import { SLACK_COMMANDS_SUMMARY } from "@moyai/shared"
+
 // Delivery is part of the signed turn, independent of connector availability.
 // Older queued turns still require their original explicit reply transport.
 export function workspaceReply(source: unknown) {
@@ -23,6 +25,7 @@ export function workspaceReply(source: unknown) {
         "Give the most useful link and any requested @mention or action right there.",
         "Use the second sentence only for an essential detail, next step, or caveat that changes what the reader should do.",
         "Leave the rest in the PR or session: no report headings, recap of tests or counts, restating the request, or narration after the opening acknowledgement. Give more detail only if explicitly requested.",
+        SLACK_COMMANDS_SUMMARY,
       ] : []),
     ].join(" "),
   }
