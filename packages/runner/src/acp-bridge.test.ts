@@ -1509,6 +1509,25 @@ describe("ACP process reuse", () => {
     assert.notEqual((await messages()).at(-1)!.pid, pid)
   })
 
+  it("retains a relay-backed bound adapter for a reopen before the default sandbox idle window", async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const req = {
+      ...request(), gatewayBaseUrl: "https://gateway.example/api/internal/gateway/v1",
+    }
+    const nativeSessionId = await turn(bridge, req)
+    const pid = (await messages()).at(-1)!.pid
+
+    t.mock.timers.tick((14 * 60 + 15) * 1000)
+    await turn(bridge, { ...req, runId: "reopen", nativeSessionId })
+    assert.equal((await messages()).at(-1)!.pid, pid)
+
+    t.mock.timers.tick(15 * 60_000)
+    await turn(bridge, { ...req, runId: "after-idle", nativeSessionId })
+    assert.notEqual((await messages()).at(-1)!.pid, pid)
+  })
+
   it("reuses the process while gateway, stateful MCP and GitHub grants rotate", async t => {
     const bridge = new AcpBridge({ maxProcesses: 2 })
     t.after(() => bridge.close())
