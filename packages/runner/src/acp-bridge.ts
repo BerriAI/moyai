@@ -76,12 +76,16 @@ export function gatewayMcpServers(
   }]
 }
 
-// Local endpoints are supplied by the runner after parsing the wire request.
+// Only the runner can supply these endpoints, after parsing the wire request.
 type LocalServer = { url: string; token: string }
-type AcpTurn = RunnerTurnRequest & { computer?: LocalServer; imageServer?: LocalServer; skillServer?: LocalServer & { instructions: string } }
+type AcpTurn = RunnerTurnRequest & {
+  computer?: LocalServer
+  skillServer?: LocalServer & { instructions: string }
+  additionalServers?: Record<string, LocalServer>
+}
 
 export function turnMcpServers(
-  req: Pick<AcpTurn, "gatewayMcpToken" | "gatewayBaseUrl" | "delegation" | "hindsight" | "computer" | "skillServer" | "imageServer">,
+  req: Pick<AcpTurn, "gatewayMcpToken" | "gatewayBaseUrl" | "delegation" | "hindsight" | "computer" | "skillServer" | "additionalServers">,
   capabilities?: AgentCapabilities,
   traceHeaders: Record<string, string> = injectRunnerTraceHeaders(),
 ): McpServer[] {
@@ -93,7 +97,8 @@ export function turnMcpServers(
       extraTraceHeaders.push({ name, value })
     }
   }
-  for (const [name, server] of [["computer", req.computer], ["skills", req.skillServer], ["images", req.imageServer]] as const) {
+  const servers = { computer: req.computer, skills: req.skillServer, ...req.additionalServers }
+  for (const [name, server] of Object.entries(servers)) {
     if (server) mcpServers.push({
       name, type: "http", url: server.url,
       headers: [{ name: "Authorization", value: `Bearer ${server.token}` }, ...extraTraceHeaders],
@@ -218,7 +223,7 @@ export class AcpBridge {
           ANTHROPIC_API_KEY: anthropicApiKey,
           ANTHROPIC_MODEL: req.modelId,
           // Sign-in and image generation can outlive Claude Code's default tool timeout.
-          ...((req.computer || req.imageServer) && req.harness.id === "claude-code" && !req.env.MCP_TOOL_TIMEOUT && !process.env.MCP_TOOL_TIMEOUT
+          ...((req.computer || req.additionalServers?.images) && req.harness.id === "claude-code" && !req.env.MCP_TOOL_TIMEOUT && !process.env.MCP_TOOL_TIMEOUT
             ? { MCP_TOOL_TIMEOUT: "900000" } : {}),
           MOYAI_SESSION_ID: req.sessionId,
           MOYAI_RUN_ID: req.runId,

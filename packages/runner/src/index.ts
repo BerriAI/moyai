@@ -344,13 +344,16 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
             )
           }
           controller.signal.throwIfAborted()
+          const additionalServers: Record<string, { url: string; token: string }> = {}
           const prepared = await skills.begin(parsed, controller.signal)
           controller.signal.throwIfAborted()
-          const local = computer?.begin(parsed, controller.signal)
           const imageServer = images.begin(parsed, controller.signal, emit)
-          const tokens = [local, prepared?.skillServer, imageServer].flatMap(server => server ? [server.token] : [])
+          if (imageServer) additionalServers.images = imageServer
+          delete parsed.gatewayImageToken
+          const local = computer?.begin(parsed, controller.signal)
+          const tokens = [local, prepared?.skillServer, ...Object.values(additionalServers)].flatMap(server => server ? [server.token] : [])
           secrets.push(...tokens)
-          const turn = { ...parsed, ...prepared, skills: undefined, computer: local, imageServer, gatewayImageToken: undefined }
+          const turn = { ...parsed, ...prepared, skills: undefined, computer: local, additionalServers }
           await withRedactedSecrets(tokens, () =>
             bridge.runTurn(turn, workspaceDir, controller.signal, local ? computerEvents(emit) : emit)
               .catch(error => { throw redactRunnerError(error) }),

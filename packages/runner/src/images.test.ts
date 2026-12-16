@@ -49,10 +49,11 @@ it("gives HTTP adapters a turn-local image tool, a file path and no image bytes"
   assert.equal(images.begin(base, controller.signal, emit), undefined)
   const imageServer = images.begin(req, controller.signal, emit)!
   assert.notEqual(imageServer.token, req.gatewayImageToken)
-  assert.deepEqual(turnMcpServers({ ...base, imageServer }), [])
+  const additionalServers = { images: imageServer }
+  assert.deepEqual(turnMcpServers({ ...base, additionalServers }), [])
   const http = { mcpCapabilities: { http: true } }
-  assert.deepEqual(turnMcpServers({ ...base, imageServer }, http).map(s => s.name), ["images"])
-  assert.ok(!("imageServer" in RunnerTurnRequestSchema.parse({ ...req, imageServer })))
+  assert.deepEqual(turnMcpServers({ ...base, additionalServers }, http).map(s => s.name), ["images"])
+  assert.ok(!("additionalServers" in RunnerTurnRequestSchema.parse({ ...req, additionalServers })))
   const client = new Client({ name: "example", version: "1" })
   t.after(() => client.close())
   const headers = { authorization: "Bearer " + imageServer.token }
