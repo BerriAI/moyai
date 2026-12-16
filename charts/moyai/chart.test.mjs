@@ -139,6 +139,50 @@ describe("Moyai Helm chart sandbox image pre-pull", () => {
     const daemonSet = renderTemplate("sandbox-image-prepull", [enabled, "sandboxImagePrepull.imagePullSecrets[0].name=registry-credentials"])
     assert.match(daemonSet, /imagePullSecrets:\n\s+- name: registry-credentials/)
   })
+
+  it("renders no node credentials or taint helper without a startup taint key", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [enabled])
+    assert.doesNotMatch(rendered, /remove-startup-taint|kind: ServiceAccount|kind: ClusterRole|serviceAccountName:/)
+  })
+
+  it("gates nodes on the startup taint using the runner image as the pull proof", () => {
+    const gate = "sandboxImagePrepull.startupTaintKey=example.com/sandbox-prepull"
+    const override = `opensandbox.sandboxImage=registry.example.test/runner@sha256:${"b".repeat(64)}`
+    const rendered = renderTemplate("sandbox-image-prepull", [enabled, gate, override])
+    // The untaint step runs on the exact runner reference, after the pre-pull step.
+    assert.match(rendered, new RegExp(`- name: remove-startup-taint\\n\\s+image: "${override.split("=")[1]}"\\n\\s+imagePullPolicy: IfNotPresent`))
+    assert.ok(rendered.indexOf("name: sandbox-image") < rendered.indexOf("name: remove-startup-taint"))
+    // The DaemonSet tolerates the taint it removes and names the key for the helper.
+    assert.match(rendered, /tolerations:\n\s+- key: "example\.com\/sandbox-prepull"\n\s+operator: Exists\n\s+effect: NoSchedule/)
+    assert.match(rendered, /name: STARTUP_TAINT_KEY\n\s+value: "example\.com\/sandbox-prepull"/)
+    assert.match(rendered, /name: NODE_NAME\n\s+valueFrom:\n\s+fieldRef:\n\s+fieldPath: spec\.nodeName/)
+    // Credentials: projected token only, bound to get/patch on nodes.
+    assert.match(rendered, /serviceAccountName: moyai-sandbox-prepull\n\s+automountServiceAccountToken: false/)
+    assert.match(rendered, /kind: ClusterRole[\s\S]+resources: \["nodes"\]\n\s+verbs: \["get", "patch"\]/)
+    assert.match(rendered, /kind: ClusterRoleBinding[\s\S]+- kind: ServiceAccount\n\s+name: moyai-sandbox-prepull/)
+    assert.match(rendered, /projected:\n\s+sources:\n\s+- serviceAccountToken:/)
+  })
+
+  it("keeps operator tolerations alongside the startup taint toleration", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [
+      enabled,
+      "sandboxImagePrepull.startupTaintKey=example.com/sandbox-prepull",
+      "sandboxImagePrepull.tolerations[0].key=sandbox",
+      "sandboxImagePrepull.tolerations[0].operator=Exists",
+    ])
+    assert.match(rendered, /tolerations:\n\s+- key: sandbox\n\s+operator: Exists\n\s+- key: "example\.com\/sandbox-prepull"/)
+  })
+
+  it("caches extra images before the runner image and the taint removal", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [
+      enabled,
+      "sandboxImagePrepull.startupTaintKey=example.com/sandbox-prepull",
+      `sandboxImagePrepull.extraImages[0]=registry.example.test/runner@sha256:${"c".repeat(64)}`,
+    ])
+    assert.match(rendered, new RegExp(`- name: extra-image-0\\n\\s+image: "registry.example.test/runner@sha256:${"c".repeat(64)}"\\n\\s+imagePullPolicy: IfNotPresent\\n\\s+command: \\["/bin/true"\\]`))
+    assert.ok(rendered.indexOf("name: extra-image-0") < rendered.indexOf("name: sandbox-image"))
+    assert.ok(rendered.indexOf("name: sandbox-image") < rendered.indexOf("name: remove-startup-taint"))
+  })
 })
 
 describe("Moyai Helm chart rolling availability", () => {

@@ -1,9 +1,10 @@
 {{- $prepull := .Values.sandboxImagePrepull | default dict }}
+{{- $prepullName := printf "%s-sandbox-prepull" (include "moyai.fullname" . | trunc 47 | trimSuffix "-") }}
 {{- if $prepull.enabled }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
-  name: {{ include "moyai.fullname" . | trunc 47 | trimSuffix "-" }}-sandbox-prepull
+  name: {{ $prepullName }}
   labels:
     {{- include "moyai.labels" . | nindent 4 }}
     app.kubernetes.io/component: sandbox-image-prepull
@@ -18,6 +19,9 @@ spec:
         {{- include "moyai.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: sandbox-image-prepull
     spec:
+      {{- if $prepull.startupTaintKey }}
+      serviceAccountName: {{ $prepullName }}
+      {{- end }}
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 0
       {{- with $prepull.imagePullSecrets }}
@@ -32,9 +36,16 @@ spec:
       affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with $prepull.tolerations }}
+      {{- if or $prepull.tolerations $prepull.startupTaintKey }}
       tolerations:
+        {{- with $prepull.tolerations }}
         {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- with $prepull.startupTaintKey }}
+        - key: {{ . | quote }}
+          operator: Exists
+          effect: NoSchedule
+        {{- end }}
       {{- end }}
       {{- with $prepull.priorityClassName }}
       priorityClassName: {{ . | quote }}
@@ -45,6 +56,21 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       initContainers:
+        {{- range $index, $reference := $prepull.extraImages }}
+        - name: extra-image-{{ $index }}
+          image: {{ $reference | quote }}
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/true"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
+          {{- with $prepull.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+        {{- end }}
         - name: sandbox-image
           image: {{ include "moyai.sandboxImage" . | quote }}
           imagePullPolicy: IfNotPresent
@@ -58,6 +84,88 @@ spec:
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+        {{- if $prepull.startupTaintKey }}
+        # Runs on the runner image itself, so the kubelet cannot start it — and the
+        # startup taint cannot come off — before every image above is cached locally.
+        - name: remove-startup-taint
+          image: {{ include "moyai.sandboxImage" . | quote }}
+          imagePullPolicy: IfNotPresent
+          command: ["node", "-e"]
+          args:
+            - |
+              const fs = require("fs")
+              const https = require("https")
+              const node = process.env.NODE_NAME
+              const key = process.env.STARTUP_TAINT_KEY
+              const dir = "/var/run/sandbox-prepull-api"
+              const call = (method, body, type) => new Promise((resolve, reject) => {
+                const request = https.request({
+                  host: process.env.KUBERNETES_SERVICE_HOST,
+                  port: process.env.KUBERNETES_SERVICE_PORT_HTTPS,
+                  path: "/api/v1/nodes/" + encodeURIComponent(node),
+                  method: method,
+                  ca: fs.readFileSync(dir + "/ca.crt"),
+                  headers: Object.assign(
+                    { authorization: "Bearer " + fs.readFileSync(dir + "/token", "utf8").trim() },
+                    type ? { "content-type": type } : {},
+                  ),
+                }, (response) => {
+                  let data = ""
+                  response.on("data", (chunk) => { data += chunk })
+                  response.on("end", () => {
+                    if (response.statusCode >= 300) {
+                      const error = new Error(method + " node " + node + " returned " + response.statusCode)
+                      error.statusCode = response.statusCode
+                      return reject(error)
+                    }
+                    resolve(JSON.parse(data))
+                  })
+                })
+                request.on("error", reject)
+                request.end(body)
+              })
+              const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+              const main = async () => {
+                for (let attempt = 0; attempt < 60; attempt++) {
+                  const taints = (await call("GET")).spec.taints || []
+                  const index = taints.findIndex((taint) => taint.key === key)
+                  if (index < 0) return console.log("startup taint " + key + " absent on " + node)
+                  const patch = JSON.stringify([
+                    { op: "test", path: "/spec/taints/" + index + "/key", value: key },
+                    { op: "remove", path: "/spec/taints/" + index },
+                  ])
+                  try {
+                    await call("PATCH", patch, "application/json-patch+json")
+                    return console.log("removed " + key + " from " + node)
+                  } catch (error) {
+                    if (error.statusCode !== 409 && error.statusCode !== 422) throw error
+                    await sleep(2000)
+                  }
+                }
+                throw new Error("failed to remove " + key + " from " + node)
+              }
+              main().catch((error) => { console.error(error.message); process.exit(1) })
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: STARTUP_TAINT_KEY
+              value: {{ $prepull.startupTaintKey | quote }}
+          volumeMounts:
+            - name: sandbox-prepull-api
+              mountPath: /var/run/sandbox-prepull-api
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
+          {{- with $prepull.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+        {{- end }}
       containers:
         - name: pause
           image: registry.k8s.io/pause:3.10.1
@@ -70,4 +178,60 @@ spec:
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+      {{- if $prepull.startupTaintKey }}
+      volumes:
+        # The only API credential in the Pod, visible solely to remove-startup-taint.
+        - name: sandbox-prepull-api
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+      {{- end }}
+{{- if $prepull.startupTaintKey }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $prepullName }}
+  labels:
+    {{- include "moyai.labels" . | nindent 4 }}
+    app.kubernetes.io/component: sandbox-image-prepull
+automountServiceAccountToken: false
+---
+# Removing a node taint needs patch on nodes, which RBAC cannot scope to the Pod's
+# own node; the helper only ever removes its configured startup taint key.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $prepullName }}-{{ .Release.Namespace }}
+  labels:
+    {{- include "moyai.labels" . | nindent 4 }}
+    app.kubernetes.io/component: sandbox-image-prepull
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $prepullName }}-{{ .Release.Namespace }}
+  labels:
+    {{- include "moyai.labels" . | nindent 4 }}
+    app.kubernetes.io/component: sandbox-image-prepull
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $prepullName }}-{{ .Release.Namespace }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $prepullName }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}
 {{- end }}

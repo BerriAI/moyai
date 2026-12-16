@@ -93,6 +93,17 @@ sandboxImagePrepull:
   affinity: {}
   tolerations: []
   priorityClassName: ""
+  # NoSchedule startup taint key that sandbox nodes join with (for example from a
+  # Karpenter NodePool's startupTaints). When set, the DaemonSet tolerates the taint,
+  # runs its final init step on the runner image itself, and removes the taint from
+  # its own node — so Pods that do not tolerate the key (sandbox runners included)
+  # cannot schedule before every configured image is cached locally. Rendering this
+  # adds a ServiceAccount and a ClusterRole/Binding with get/patch on nodes, and the
+  # runner image must provide `node`. Leave empty to render a plain pre-pull.
+  startupTaintKey: ""
+  # Additional image references to keep cached alongside the runner image, e.g. the
+  # outgoing release while a rollover's rollback window is open.
+  extraImages: []
   resources:
     requests:
       cpu: 5m
