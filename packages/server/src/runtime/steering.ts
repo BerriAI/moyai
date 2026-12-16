@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { SteeringOutcome, type Session } from "@moyai/shared"
+import { INPUT_TRANSFER_TIMEOUT_MS, SteeringOutcome, type Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import { workspaceInputs, type SecretBox } from "../workspace/messages.js"
 import type { AuthoredMessage } from "./lifecycle.js"
@@ -74,7 +74,7 @@ export async function steer(
     const response = await fetch(`${target.endpoint}/turns/${active.id}/steer`, {
       method: "POST", headers: { ...target.headers, "content-type": "application/json" },
       body: JSON.stringify({ operationKey, sessionId, writerEpoch: session.writerEpoch, text: prompt, inputFiles }),
-      redirect: "error", signal: AbortSignal.timeout(10_000),
+      redirect: "error", signal: AbortSignal.timeout(10_000 + (inputFiles ? INPUT_TRANSFER_TIMEOUT_MS : 0)),
     })
     if (!response.ok) {
       await response.body?.cancel()

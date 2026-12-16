@@ -66,11 +66,15 @@ export class PostgresAttachments implements AttachmentStore {
         [sessionId, reference, id, size])
       if (claim.rowCount) break
     }
+    // Network I/O may wait longer than a chunk interval. Renew ownership
+    // independently, without holding a database connection during the read.
+    const heartbeat = setInterval(() => {
+      void this.pool.query("UPDATE session_attachments SET updated_at = now() WHERE id = $1 AND chunks IS NULL", [id])
+        .catch(() => {}) // A lost claim still fails the insert or final publish below.
+    }, 30_000)
     try {
       const chunks = await ingest(source, async (data, seq) => {
-        await this.pool.query(`WITH active AS (
-          UPDATE session_attachments SET updated_at = now() WHERE id = $1 RETURNING id
-        ) INSERT INTO session_attachment_chunks (attachment_id, seq, data) SELECT id, $2, $3 FROM active`, [id, seq, data])
+        await this.pool.query("INSERT INTO session_attachment_chunks (attachment_id, seq, data) VALUES ($1, $2, $3)", [id, seq, data])
       })
       const saved = await this.pool.query("UPDATE session_attachments SET chunks = $2 WHERE id = $1", [id, chunks])
       if (!saved.rowCount) throw new Error("Attachment expired.")
@@ -78,7 +82,7 @@ export class PostgresAttachments implements AttachmentStore {
     } catch (error) {
       await this.pool.query("DELETE FROM session_attachments WHERE id = $1 AND chunks IS NULL", [id])
       throw error
-    }
+    } finally { clearInterval(heartbeat) }
   }
 
   private async file(id: string, count: number) {

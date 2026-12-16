@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { test, type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
-import { RunSchema, SessionSchema, type RunnerTurnRequest } from "@moyai/shared"
+import { INPUT_TRANSFER_TIMEOUT_MS, RunSchema, SessionSchema, type RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
@@ -178,10 +178,12 @@ test("steering carries sealed attachments to the active run without publishing n
   const { send, store, session, input, box } = await fixture()
   const inputFiles = { messageId: "1700.123", files: [{ id: "F1", name: "graph.png" }] }
   input.message.source.inputs = box.seal("workspace:inputs", inputFiles)
+  const deadlines = t.mock.method(AbortSignal, "timeout")
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
     assert.deepEqual(JSON.parse(String(init.body)).inputFiles, inputFiles)
     return Response.json({ outcome: "injected" })
   })
   assert.equal(await send(), "injected")
+  assert.ok(deadlines.mock.calls.some(call => call.arguments[0] > INPUT_TRANSFER_TIMEOUT_MS))
   assert.doesNotMatch(JSON.stringify(await store.listEvents(session.id)), /graph\.png/)
 })

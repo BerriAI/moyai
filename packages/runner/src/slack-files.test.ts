@@ -163,3 +163,21 @@ test("a live direction stages its inputs once and keeps text when one file fails
   assert.ok(received[0].startsWith("review") && received[0].includes(path))
   assert.match(received[0], /Missing app permissions/)
 })
+
+test("a stalled attachment cannot block a prompt, while cancelling the turn still wins", async t => {
+  const controller = new AbortController()
+  const stalled = new AbortController()
+  const timeout = t.mock.method(AbortSignal, "timeout", () => stalled.signal)
+  const prepare = prepareInputs(tmpdir(), controller.signal, (_messageId, _id, signal) => {
+    return new Promise<Response>((_, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true })
+    })
+  })
+  const inputs = { messageId: "message", files: [{ id: "F1" }] }
+  const prompt = prepare("still here", inputs)
+  assert.equal(timeout.mock.callCount(), 1)
+  stalled.abort()
+  assert.match(await prompt, /still here[\s\S]*File unavailable/)
+  controller.abort()
+  await assert.rejects(prepare("cancelled", inputs), { name: "AbortError" })
+})

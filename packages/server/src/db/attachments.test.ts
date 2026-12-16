@@ -11,7 +11,7 @@ for (const backend of ["memory", "postgres"] as const) {
   test(`${backend} publishes complete attachments once per session, even with concurrent readers`, async t => {
     const database = process.env.MOYAI_TEST_DATABASE_URL
     if (backend === "postgres" && !database) return t.skip("MOYAI_TEST_DATABASE_URL not set")
-    const pool = backend === "postgres" && database ? new pg.Pool({ connectionString: database }) : undefined
+    const pool = backend === "postgres" && database ? new pg.Pool({ connectionString: database, max: 1 }) : undefined
     const store = pool ? new PostgresStore(pool) : new MemoryStore()
     const sessionId = randomUUID()
     t.after(async () => {
@@ -47,5 +47,18 @@ for (const backend of ["memory", "postgres"] as const) {
     const next = await store.attachments.open(source)
     assert.deepEqual(await buffer(next.body), expected)
     assert.equal(imports, 2)
+    if (pool) {
+      // A slow source may go longer than a heartbeat without producing a chunk.
+      t.mock.timers.enable({ apis: ["setInterval"] })
+      const slow = { ...source, reference: "slow", read: async () => {
+        await pool.query("UPDATE session_attachments SET updated_at = now() - interval '5 minutes' WHERE session_id = $1", [sessionId])
+        t.mock.timers.tick(60_000)
+        const result = await pool.query("SELECT updated_at FROM session_attachments WHERE session_id = $1 AND reference = 'slow'", [sessionId])
+        assert.ok(Date.now() - result.rows[0].updated_at.getTime() < 120_000)
+        return source.read()
+      } }
+      const saved = await store.attachments.open(slow)
+      assert.deepEqual(await buffer(saved.body), expected)
+    }
   })
 }

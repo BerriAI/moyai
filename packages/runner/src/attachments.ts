@@ -1,4 +1,4 @@
-import type { InputFiles } from "@moyai/shared"
+import { INPUT_TRANSFER_TIMEOUT_MS, type InputFiles } from "@moyai/shared"
 import { randomUUID } from "node:crypto"
 import { constants } from "node:fs"
 import { lstat, open, realpath, rm, type FileHandle } from "node:fs/promises"
@@ -75,11 +75,13 @@ export type PrepareInputs = (text: string, inputs: InputFiles) => Promise<string
 // the user's text, the other files, or the rest of an active turn.
 export function prepareInputs(workspace: string, signal: AbortSignal, read?: ReadInput): PrepareInputs {
   return async (text, { messageId, files }) => {
+    signal.throwIfAborted()
+    const active = AbortSignal.any([signal, AbortSignal.timeout(INPUT_TRANSFER_TIMEOUT_MS)])
     const results = await Promise.all(files.map(async ({ id, name }) => {
       try {
-        const response = await read?.(messageId, id, signal)
+        const response = await read?.(messageId, id, active)
         if (response?.ok) {
-          return { name, path: await saveAttachment(workspace, response, signal, "attachment") }
+          return { name, path: await saveAttachment(workspace, response, active, "attachment") }
         }
         await response?.body?.cancel()
         if (response?.status === 424) return { name, error: "Missing app permissions. Ask an admin to reinstall with file access and resend." }

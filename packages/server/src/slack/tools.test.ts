@@ -7,7 +7,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import Fastify from "fastify"
 import { WebAPIPlatformError, WebAPIRateLimitedError, WebClient } from "@slack/web-api"
 import { ApprovalSchema, type RunnerStreamEvent, type RunnerTurnRequest } from "@moyai/shared"
-import { signSessionToken } from "../auth/auth.js"
+import { registerProxyApiAuthentication, signSessionToken } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
@@ -201,7 +201,7 @@ async function fixture(
     assert.equal((await store.getRun(runId))?.status, "completed")
     return store.listEvents(sessionId)
   }
-  return { store, start, complete, workspace, sessions, call, rpc, sends, notices, link, join, controls, app, files }
+  return { store, start, complete, workspace, sessions, call, rpc, sends, notices, link, join, controls, app, files, tools }
 }
 
 test("file-only history retains visible names even when Slack omits a file ID", () => {
@@ -1226,4 +1226,28 @@ test("a file extension cannot make active content an inline preview", async t =>
   })
   assert.equal(response.headers["content-type"], "application/octet-stream")
   assert.equal(response.headers["content-disposition"], "attachment")
+})
+
+test("incoming files use the active run grant in every authenticated deployment", async t => {
+  const attachment = { id: "F1", name: "plot.png", url_private: "https://files.slack.com/files-pri/example/plot.png" }
+  const { start, tools, workspace } = await fixture(t, attachment)
+  const turn = await start()
+  t.mock.method(globalThis, "fetch", async () => new Response("plot"))
+  for (const authMode of ["accounts", "litellm", "proxy"] as const) {
+    const server = Fastify()
+    t.after(() => server.close())
+    const settings = { ...config, authMode }
+    registerProxyApiAuthentication(server, settings, async () => null)
+    registerSlackRoutes(server, settings, workspace)
+    registerSlackFiles(server, tools)
+    const stage = (token?: string) => server.inject({
+      method: "POST", url: "/api/internal/slack/attachments",
+      headers: token ? { authorization: "Bearer " + token } : {},
+      payload: { fileId: "F1", messageId: "1700.123" },
+    })
+    const browser = await server.inject({ url: `/api/integrations/slack/threads/${turn.sessionId}/files/1700.123/F1` })
+    assert.equal(browser.statusCode, 401)
+    assert.equal((await stage(turn.slackToken)).statusCode, 200, authMode)
+    assert.equal((await stage()).statusCode, 403)
+  }
 })
