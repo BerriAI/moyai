@@ -87,13 +87,15 @@ function App({ account }: { account?: GatewayAccount }) {
         const rankModel = (id: string): number => {
           const lower = id.toLowerCase()
           if (lower.includes("healthcare")) return 50
-          if (/fable/.test(lower)) return 0
-          if (/opus/.test(lower)) return 1
-          if (/^gpt-6\.2-sol$/.test(lower)) return 2
-          if (/sol/.test(lower)) return 3
-          if (/^gpt-6\.3-astra$/.test(lower)) return 4
-          if (/astra/.test(lower)) return 5
-          if (/sonnet/.test(lower)) return 6
+          if (/^anthropic\/claude-opus/.test(lower)) return 0
+          if (/^anthropic\/claude-sonnet/.test(lower)) return 1
+          if (/opus/.test(lower)) return 2
+          if (/sonnet/.test(lower)) return 3
+          if (/^gpt-6\.2-sol$/.test(lower)) return 4
+          if (/sol/.test(lower)) return 5
+          if (/^gpt-6\.3-astra$/.test(lower)) return 6
+          if (/astra/.test(lower)) return 7
+          if (/fable/.test(lower)) return 30
           if (/^(tts-|whisper|text-embedding|dall-e|gpt-image|gpt-audio|gpt-realtime|gpt-live|gpt-transcribe|omni-moderation|ft:)/.test(lower)) return 99
           return 20
         }
@@ -128,6 +130,7 @@ function App({ account }: { account?: GatewayAccount }) {
     void api.getSession(activeSessionId).then((detail) => {
       if (cancelled) return
       setActiveSession(detail.session)
+      if (detail.session.modelId) setSelectedModel(detail.session.modelId)
       setEvents(detail.events)
       setApprovals(detail.approvals)
       const cursor = detail.events.at(-1)?.seq ?? 0
