@@ -45,13 +45,18 @@ export class SlackProfiles {
     return this.box.open<Record<string, SessionProfile>>(key, await this.store.getGatewayGrant(key)) ?? {}
   }
 
+  async get(installation: string, userId: string, name: string): Promise<SessionProfile | undefined> {
+    const profiles = await this.all(installation, userId)
+    return Object.hasOwn(profiles, name) ? profiles[name] : undefined
+  }
+
   /** Returns a refusal message when the profile cannot be saved. */
   async save(installation: string, userId: string, name: string, profile: SessionProfile): Promise<string | undefined> {
     const key = profilesKey(installation, userId)
     let refusal: string | undefined
     await this.store.updateGatewayGrant(key, async raw => {
       const profiles = this.box.open<Record<string, SessionProfile>>(key, raw) ?? {}
-      if (!(name in profiles) && Object.keys(profiles).length >= profileLimit) {
+      if (!Object.hasOwn(profiles, name) && Object.keys(profiles).length >= profileLimit) {
         refusal = `You already have ${profileLimit} profiles. Delete one first with \`/profile delete <name>\`.`
         return raw
       }
@@ -66,7 +71,7 @@ export class SlackProfiles {
     let removed = false
     await this.store.updateGatewayGrant(key, async raw => {
       const profiles = this.box.open<Record<string, SessionProfile>>(key, raw)
-      if (!profiles?.[name]) return raw
+      if (!profiles || !Object.hasOwn(profiles, name)) return raw
       delete profiles[name]
       removed = true
       return Object.keys(profiles).length ? this.box.seal(key, profiles) : null
