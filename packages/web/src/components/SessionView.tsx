@@ -7,7 +7,7 @@ import { ErrorNotice, errorMessage } from "./ManagementUI"
 import { Transcript } from "./Transcript"
 import { SearchSelect } from "./SearchSelect"
 import { SessionStatus } from "./SessionStatus"
-import type { SessionTimeline } from "./sessionTimeline"
+import { lastUserPrompt, type SessionTimeline } from "./sessionTimeline"
 import { SessionGit } from "./SessionGit"
 import { SlackAccess } from "./SlackAccount"
 import type { PromptEditor } from "./PromptInput"
@@ -84,6 +84,10 @@ export function SessionView({
   const [submissionError, setSubmissionError] = React.useState("")
   const editor = React.useRef<PromptEditor>(null)
   const promptRef = React.useRef<HTMLTextAreaElement>(null)
+  // The transcript echoes sent messages with a delay, so remember the newest one locally too.
+  const sent = React.useRef<{ sessionId?: string; text: string }>(null)
+  const lastSent = (sent.current && sent.current.sessionId === session?.id ? sent.current.text : undefined)
+    ?? lastUserPrompt(timeline)
   const activeStatus = session?.status === "running" || session?.status === "allocating" || session?.status === "waiting_approval"
   const isQueued = Boolean(session && queued && !activeStatus && session.status !== "checkpointing")
   const running = activeStatus || isQueued
@@ -125,6 +129,7 @@ export function SessionView({
         const leading = prompt.length - prompt.trimStart().length
         await onSubmitPrompt(trimmed, draft.mentions.map(item => ({ ...item, start: item.start - leading })))
       }
+      sent.current = { sessionId: session?.id, text: trimmed }
       setDraft(current => current.text === prompt ? { text: "", mentions: [] } : current)
     } catch (error) {
       setSubmissionError(error instanceof Error ? error.message : "Could not send your message. Please try again.")
@@ -139,15 +144,20 @@ export function SessionView({
   const input = mentionsEnabled ? (
     <React.Suspense fallback={<textarea aria-label={label} placeholder={placeholder} disabled />}>
       <PromptInput ref={editor} value={prompt} placement={session ? "top" : "bottom"} onChange={setDraft} onSend={() => void submit()}
-        pendingSkill={pendingSkill} onInserted={onSkillInserted} label={label} placeholder={placeholder} />
+        pendingSkill={pendingSkill} onInserted={onSkillInserted} label={label} placeholder={placeholder} lastSent={lastSent} />
     </React.Suspense>
   ) : (
     <textarea ref={promptRef} aria-label={label} value={prompt} placeholder={placeholder} rows={session ? 1 : 4}
       onChange={e => setDraft({ text: e.target.value, mentions: [] })}
       onKeyDown={e => {
-        if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+        if (e.nativeEvent.isComposing) return
+        if (e.key === "Enter" && !e.shiftKey) {
           e.preventDefault()
           void submit()
+        } else if (e.key === "ArrowUp" && !prompt && lastSent && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+          // An empty composer recalls the last sent message, like a terminal.
+          e.preventDefault()
+          setDraft({ text: lastSent, mentions: [] })
         }
       }} />
   )

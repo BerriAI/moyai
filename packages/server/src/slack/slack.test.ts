@@ -2210,7 +2210,8 @@ async function sharedThread(t: import("node:test").TestContext, listModels?: Sla
 }
 
 test("feedback and allow still work when both people have signed out of the browser", async t => {
-  const { starts, send, reply, teammate, login } = await sharedThread(t)
+  const { starts, send, reply, teammate, login, workspace, installation } = await sharedThread(t)
+  await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
   await login.logout(login.seal("session", { userId: user.id, revision: "first" }))
   await login.logout(login.seal("session", { userId: teammate.id, revision: "second" }))
   await send(slackEvent("/feedback keep the description short", "channel", "U3", { ts: "1701.100" }))
