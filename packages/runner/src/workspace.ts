@@ -197,6 +197,19 @@ function assertBundleUrl(parsed: URL): void {
   }
 }
 
+// Selects the destination from the configured allowlist (never from the request URL) and copies only
+// the already-normalized path and presigned query onto it, so the approved origin cannot change.
+function trustedCheckpointUrl(parsed: URL, allowed: ReadonlySet<string>): URL {
+  for (const origin of allowed) {
+    if (origin !== parsed.origin) continue
+    const trusted = new URL(origin)
+    trusted.pathname = parsed.pathname
+    trusted.search = parsed.search
+    return trusted
+  }
+  throw new Error("Checkpoint origin is not allowed")
+}
+
 export async function uploadBundle(url: string, bundle: WorkspaceBundle, allowed: ReadonlySet<string>): Promise<void> {
   const parsed = new URL(url)
   assertBundleUrl(parsed)
@@ -206,7 +219,7 @@ export async function uploadBundle(url: string, bundle: WorkspaceBundle, allowed
     await copyFile(bundle.path, filePath)
     return
   }
-  if (!allowed.has(parsed.origin)) throw new Error("Checkpoint origin is not allowed")
+  const target = trustedCheckpointUrl(parsed, allowed)
   const body = createReadStream(bundle.path)
   const options = {
     method: "PUT", redirect: "error" as const, duplex: "half" as const,
@@ -214,7 +227,7 @@ export async function uploadBundle(url: string, bundle: WorkspaceBundle, allowed
     body,
   }
   try {
-    const res = await fetch(parsed, options)
+    const res = await fetch(target, options)
     if (!res.ok) {
       throw new Error(`Checkpoint upload failed (${res.status}): ${await res.text()}`)
     }
@@ -237,11 +250,11 @@ export async function downloadBundle<T>(
     const path = fileURLToPath(parsed)
     return use({ path, bytes: (await stat(path)).size })
   }
-  if (!allowed.has(parsed.origin)) throw new Error("Checkpoint origin is not allowed")
+  const target = trustedCheckpointUrl(parsed, allowed)
   const scratch = await mkdtemp(join(tmpdir(), "moyai-restore-"))
   const path = join(scratch, "workspace.tar.gz")
   try {
-    const res = await fetch(parsed, { redirect: "error", signal })
+    const res = await fetch(target, { redirect: "error", signal })
     if (!res.ok || !res.body) {
       throw new Error(`Checkpoint download failed (${res.status}): ${await res.text()}`)
     }

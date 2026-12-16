@@ -437,6 +437,31 @@ createInterface({ input: process.stdin }).on("line", line => {
     }
   })
 
+  it("keeps the approved origin and exact presigned query when rebuilding checkpoint URLs", async t => {
+    const seen: string[] = []
+    const server = createServer((req, res) => {
+      seen.push(`${req.method} ${req.url}`)
+      req.resume()
+      res.end("ok")
+    })
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+    t.after(() => new Promise<void>(resolve => server.close(() => resolve())))
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+    const allowed = checkpointOrigins([origin])
+    const workspace = await mkdtemp(join(tmpdir(), "moyai-checkpoint-url-"))
+    t.after(() => rm(workspace, { recursive: true, force: true }))
+    const source = join(workspace, "source")
+    await writeFile(source, "x")
+    const query = "?X-Amz-Signature=a%2Bb%3D&X-Amz-Credential=k%2F20260101&empty=&x=1&x=2"
+    // A request-controlled path that looks like a network-path reference must stay a path.
+    const path = "//example.test/a%20b/archive"
+    await uploadBundle(origin + path + query, { path: source, bytes: 1 }, allowed)
+    await downloadBundle(origin + path + query, allowed, async () => undefined)
+    assert.deepEqual(seen, [`PUT ${path}${query}`, `GET ${path}${query}`])
+    await assert.rejects(downloadBundle("http://example.test" + path + query, allowed, async () => undefined), /origin is not allowed/)
+    assert.equal(seen.length, 2)
+  })
+
   it("requires a fresh signature covering the whole runner bind", async t => {
     const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-bind-"))
     const keys = generateKeyPairSync("ed25519")
