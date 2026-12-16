@@ -80,6 +80,11 @@ interface Recovery {
 
 class LostOwnership extends Error {}
 class RunnerBusy extends Error {}
+class SandboxAllocationFailed extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause })
+  }
+}
 export class RunnerDisconnected extends Error {
   constructor(readonly workerId: string) {
     super("Runner stream disconnected")
@@ -688,15 +693,19 @@ export class SessionOrchestrator {
     return this.sandboxes.connect?.(session.sandboxId) ?? { endpoint: session.sandboxEndpoint }
   }
 
-  private async assertTurnOwnership(store: PostgresStore, runId: string, recovery: Recovery): Promise<void> {
-    recovery.signal.throwIfAborted()
+  private async assertTurnOwnership(
+    store: PostgresStore, runId: string, recovery: Recovery, allowCancelledAllocationFailure = false,
+  ): Promise<void> {
+    if (!allowCancelledAllocationFailure) recovery.signal.throwIfAborted()
     if (!await store.ownsTurn(runId, recovery.workerId)) throw new LostOwnership()
   }
 
-  private async writeRun<T>(run: Run, recovery: Recovery | undefined, apply: (store: Store) => Promise<T>): Promise<T> {
+  private async writeRun<T>(
+    run: Run, recovery: Recovery | undefined, apply: (store: Store) => Promise<T>, allowCancelledAllocationFailure = false,
+  ): Promise<T> {
     if (!recovery) return apply(this.store)
     return this.durable!.withSession(run.sessionId, async tx => {
-      await this.assertTurnOwnership(tx, run.id, recovery)
+      await this.assertTurnOwnership(tx, run.id, recovery, allowCancelledAllocationFailure)
       return apply(tx)
     })
   }
@@ -715,7 +724,12 @@ export class SessionOrchestrator {
       await this.writeRun(run, recovery, store => store.updateRun(run.id, { traceId, status: "running" }))
       if (!session.sandboxId || !session.sandboxEndpoint) {
         await this.writeRun(run, recovery, store => store.updateSession(sessionId, { status: "allocating" }))
-        const allocated = await this.sandboxes.allocate(sessionId, blueprint)
+        let allocated: Awaited<ReturnType<SandboxProvider["allocate"]>>
+        try {
+          allocated = await this.sandboxes.allocate(sessionId, blueprint)
+        } catch (error) {
+          throw new SandboxAllocationFailed(error)
+        }
         target = allocated
         try {
           session = await this.writeRun(run, recovery, async store => {
@@ -849,6 +863,7 @@ export class SessionOrchestrator {
       const finish = async (
         status: "completed" | "interrupted" | "failed", text: string, completion?: { usage?: Record<string, number>; segments?: string[] },
         reclaimed?: Session,
+        allowCancelledAllocationFailure = false,
       ): Promise<boolean> => {
         const finished = await this.writeRun(run, recovery, async store => {
           const current = await store.getRun(run.id)
@@ -871,7 +886,7 @@ export class SessionOrchestrator {
           }
           await this.finishRun(store, current, status, text, completion)
           return true
-        })
+        }, allowCancelledAllocationFailure)
         if (finished && status === "failed") {
           span.setStatus({ code: SpanStatusCode.ERROR, message: text })
         }
@@ -1066,6 +1081,12 @@ export class SessionOrchestrator {
       } catch (error) {
         if (error instanceof LostOwnership) return
         if (error instanceof RunnerBusy) throw error
+        if (error instanceof SandboxAllocationFailed) {
+          await finish("failed", redactTokens(error.message, ...secrets), undefined, undefined, true).catch(cause => {
+            if (!(cause instanceof LostOwnership)) throw cause
+          })
+          return
+        }
         if (recovery?.signal.aborted) throw error
         const candidate = boundSession ?? sessionBeforeBinding
         if (candidate?.sandboxId && isDeletedSandbox(error)) {
