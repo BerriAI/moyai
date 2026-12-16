@@ -659,7 +659,7 @@ export class WorkspaceMessages {
         context.progress?.("starting")
         const defaults = await resolveSessionDefaults(this.store, { defaultModel: this.defaultModel })
         const selection = await route.openingSettings?.(defaults.modelId)
-        if (route.openingSettings && (signal.aborted || !await this.canDeliver(installation, owner.senderId, userId, revision)
+        if (route.openingSettings && (signal.aborted || !await this.canDeliver(installation, owner.senderId, owner.linkId, userId, revision)
           || await this.profileId(installation, owner.senderId) !== owner.linkId
           || await context.isCurrentInstallation?.() === false)) return
         if (typeof selection === "string") return selection
