@@ -1249,6 +1249,7 @@ export class SessionOrchestrator {
         reclaimed?: Session,
         allowCancelledAllocationFailure = false,
       ): Promise<boolean> => {
+        let released: Session | undefined
         const apply = async (store: Store) => {
           const current = await store.getRun(run.id)
           if (!current || current.finishedAt) {
@@ -1257,7 +1258,6 @@ export class SessionOrchestrator {
             }
             return
           }
-          let released: Session | undefined
           if (reclaimed) {
             const session = await store.getSession(sessionId)
             if (session && session.sandboxId === reclaimed.sandboxId && session.writerEpoch === reclaimed.writerEpoch) {
@@ -1267,13 +1267,13 @@ export class SessionOrchestrator {
             }
           }
           await this.finishRun(store, current, status, text, { ...completion, submitted })
-          return { released }
+          return true
         }
         // Commit the terminal event with the finished run and session, so its notification never precedes them.
         const finished = !recovery && this.store instanceof PostgresStore
           ? await this.store.withSession(sessionId, tx => apply(tx))
           : await this.writeRun(run, recovery, apply, allowCancelledAllocationFailure)
-        if (finished?.released) this.releaseStaleSandbox(finished.released)
+        if (finished && released) this.releaseStaleSandbox(released)
         if (finished && status === "failed") {
           span.setStatus({ code: SpanStatusCode.ERROR, message: text })
         }
