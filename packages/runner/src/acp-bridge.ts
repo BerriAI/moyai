@@ -590,7 +590,7 @@ type LiveProcess = {
 
 function canUsePrewarm(req: AcpTurn): boolean {
   return REUSABLE_HARNESS_COMMANDS.has(req.harness.command)
-    || (req.harness.command === "hermes" && !hasGitHubCredentials(req.env))
+    || req.harness.command === "hermes"
 }
 
 const MAX_STDERR_BYTES = 8 * 1024
