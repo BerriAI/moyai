@@ -655,6 +655,7 @@ export class WorkspaceMessages {
       if (existing && this.login && (await this.login.account(userId, revision)).user.teamId !== existing.teamId) return
       context.progress?.("queued")
       let session = existing
+      let configure = existing && binding?.openingMessageId !== message.id ? route.configure : undefined
       if (!session) {
         context.progress?.("starting")
         const defaults = await resolveSessionDefaults(this.store, { defaultModel: this.defaultModel })
@@ -673,6 +674,14 @@ export class WorkspaceMessages {
             openingMessageId: message.id,
           },
         })
+        if (route.configure) {
+          const saved = await readBinding()
+          if (saved && saved.openingMessageId !== message.id) {
+            configure = route.configure
+            await registerFollowUp()
+            await release()
+          }
+        }
       }
       let threadContext: string | undefined
       await context.onSession?.(session.id, owner.senderId)
@@ -691,7 +700,6 @@ export class WorkspaceMessages {
         }
       }
       const deadline = Date.now() + turnWaitMs
-      let configure = existing && binding?.openingMessageId !== message.id ? route.configure : undefined
       let started: Awaited<ReturnType<WorkspaceSessions["startTurn"]>>
       for (;;) {
         if (signal.aborted) return

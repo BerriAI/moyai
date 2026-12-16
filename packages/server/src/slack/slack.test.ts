@@ -1492,7 +1492,7 @@ test("Slack follow-ups wait for session creation when the first mention looks li
 test("Slack opening switch mentions start the first turn with the requested model and harness", async t => {
   const { send, link, starts, signIn, store, turns, workspace } = await setup(
     undefined, undefined, undefined, undefined, async () =>
-      ["anthropic/claude-haiku-latest", "anthropic/claude-haiku-5-5", "anthropic/claude-haiku-4-5"]
+      ["anthropic/claude-haiku-latest", "anthropic/claude-haiku-5-5", "anthropic/claude-haiku-4-5", "openai/gpt-5", "openai/gpt-5-mini"]
         .map(id => ({ id, provider: "litellm" })),
   )
   const app = Fastify()
@@ -1507,6 +1507,7 @@ test("Slack opening switch mentions start the first turn with the requested mode
     { text: "switch to codex", harnessId: "codex", modelId: config.defaultModel },
     { text: "switch to haiku", harnessId: "claude-code", modelId: "anthropic/claude-haiku-5-5" },
     { text: "use codex with haiku", harnessId: "codex", modelId: "anthropic/claude-haiku-5-5" },
+    { text: "switch to gpt", harnessId: "claude-code", modelId: config.defaultModel },
   ]
   const startTurn = turns.startTurn
   t.mock.method(turns, "startTurn", async (params: Parameters<typeof startTurn>[0]) => {
@@ -1522,6 +1523,56 @@ test("Slack opening switch mentions start the first turn with the requested mode
   assert.deepEqual(starts.map(turn => turn.message?.text), expected.map(({ text }) => text))
   assert.equal(new Set(starts.map(turn => turn.sessionId)).size, expected.length)
 })
+
+for (const winningTs of ["1700.101", "1700.103"]) {
+  test(`Slack applies an opening switch when a mention at ${winningTs} binds the thread first`, { timeout: 5000 }, async t => {
+    const modelId = "anthropic/claude-haiku-5-5"
+    const { send, link, starts, signIn, turns, store, workspace, makeWorkspace, delivered } =
+      await setup(undefined, undefined, undefined, undefined, async () => [{ id: modelId, provider: "litellm" }])
+    const replica = makeWorkspace()
+    const app = Fastify()
+    const secondApp = Fastify()
+    registerSlackRoutes(app, config, workspace)
+    registerSlackRoutes(secondApp, config, replica)
+    t.after(async () => {
+      await Promise.all([workspace.close(), replica.close(), app.close(), secondApp.close()])
+    })
+    await signIn("first")
+    await link((await send(slackEvent("link")))!.split("`")[1], false)
+    let entered!: () => void
+    let resume!: () => void
+    const creating = new Promise<void>(resolve => { entered = resolve })
+    const gate = new Promise<void>(resolve => { resume = resolve })
+    const createSession = turns.createSession
+    t.mock.method(turns, "createSession", async (params: Parameters<typeof createSession>[0]) => {
+      if (params.modelId === modelId) {
+        entered()
+        await gate
+      }
+      return createSession(params)
+    })
+    const threadTs = "1700.100"
+    try {
+      await signedEvent(app, slackEvent("switch to haiku", "channel", "U2", { ts: "1700.102", threadTs }))
+      await creating
+      await signedEvent(secondApp, slackEvent("start", "channel", "U2", { ts: winningTs, threadTs }))
+      const deadline = Date.now() + 2000
+      while (!starts.length && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20))
+      assert.deepEqual(starts.map(turn => turn.message?.text), ["start"])
+      assert.equal((await store.getSession(starts[0].sessionId))?.modelId, config.defaultModel)
+    } finally {
+      resume()
+    }
+    const deadline = Date.now() + 2000
+    while (!delivered.some(({ text }) => text.includes("Switching to")) && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+    assert.ok(delivered.some(({ text }) => text.includes(`Switching to \`${modelId}\``)))
+    assert.deepEqual(starts.map(turn => turn.message?.text), ["start"])
+    assert.equal((await store.getSession(starts[0].sessionId))?.modelId, modelId)
+    assert.equal((await store.listSessions()).length, 1)
+  })
+}
 
 test("Slack owner switch replies wait through a slow session creation", { timeout: 5000 }, async t => {
   const { send, link, starts, signIn, turns, store, workspace, makeWorkspace, delivered } =
@@ -2199,6 +2250,9 @@ test("an owner can switch model and harness from plain Slack replies", async t =
   await change("1700.206", "switch to the release branch with the latest fixes")
   assert.equal(starts.at(-1)?.sessionId, linked.id)
   assert.equal(starts.at(-1)?.message?.text, "switch to the release branch with the latest fixes")
+  await change("1700.207", "switch to gpt")
+  assert.equal(starts.at(-1)?.message?.text, "switch to gpt")
+  assert.equal((await store.getSession(linked.id))?.modelId, "openai/gpt-5")
 })
 
 test("Slack Haiku shorthand selects the newest concrete model on the current provider", async t => {
