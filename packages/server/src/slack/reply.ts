@@ -90,9 +90,10 @@ export async function replyInPlace(
   const messages = workspaceOutput(events, watch.through !== undefined)
     .filter(message => typeof message.text === "string" && message.text.trim())
   const replies = repliesToDirections(events, watch.pendingDirection)
-  // Only the model can acknowledge a request. A tool starting silently
-  // must not promote the next progress note to an opening.
-  const first = events.find(event => event.kind === "tool_call" || event.kind === "assistant_segment"
+  // Claude can look up tools before acknowledging the request. Once work
+  // starts, keep progress private even if the agent hasn't spoken yet.
+  const first = events.find(event => (event.kind === "tool_call" && event.payload.name !== "ToolSearch")
+    || event.kind === "assistant_segment"
     || (event.kind === "assistant_delta" && typeof event.payload.text === "string" && event.payload.text.trim()))
   const opening = watch.through === undefined && watch.legacyOffset === undefined && first?.kind !== "tool_call"
     ? messages[0] : undefined

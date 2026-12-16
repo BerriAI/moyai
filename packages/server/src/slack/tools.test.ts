@@ -246,13 +246,15 @@ test("older runners replay only the opening and result after a worker restart", 
   assert.deepEqual(events.filter(e => e.payload.mirrored).map(e => e.payload.ts), Array(2).fill("1800.100"))
 })
 
-test("only the opening goes out live, then the result, even across recovery", async t => {
+test("tool discovery preserves the live opening and final answer across recovery", async t => {
   const { store, controls, start, complete, workspace, notices } = await fixture(t)
   let stream!: ReadableStreamDefaultController<Uint8Array>
   controls.body = new ReadableStream({ start(controller) { stream = controller } })
   const emit = (event: RunnerStreamEvent) => stream.enqueue(Buffer.from(JSON.stringify(event) + "\n"))
   const { runId, sessionId } = await start()
   await start() // Redelivery of the same signed Slack event.
+  emit({ type: "tool_call", callId: "search", name: "ToolSearch", input: {} })
+  emit({ type: "tool_result", callId: "search", output: "private tools", isError: false })
   emit({ type: "delta", text: "Looking" })
   emit({ type: "delta", text: " now." })
   emit({ type: "message", text: "Looking now." })
@@ -346,6 +348,7 @@ test("a silent start posts nothing until the result, including after recovery", 
   await workspace.close()
   const worker = new SlackWorkspace(store, config, sessions)
   t.after(() => worker.close())
+  await store.appendEvent(sessionId, runId, "tool_call", { callId: "search", name: "ToolSearch" })
   await store.appendEvent(sessionId, runId, "tool_call", { callId: "1", name: "Read" })
   await worker.recover()
   const link = `<${new URL(config.publicUrl).origin}/sessions/${sessionId}|[↗︎]>`
