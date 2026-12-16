@@ -95,6 +95,10 @@ export class ToolActivityOutput {
   private length = 0
   private truncated = false
 
+  get hasOutput() {
+    return this.buffer !== undefined
+  }
+
   append(data: string) {
     if (this.truncated || !data) return
     const limit = TOOL_ACTIVITY_LIMITS.output
@@ -183,10 +187,13 @@ function terminalText(update: ToolCall | ToolCallUpdate, key: "terminal_output" 
 
 const provisionalEdits = new WeakSet<ToolActivityDetails>()
 
+type ToolActivityStreams = { output?: ToolActivityOutput; stderr: ToolActivityOutput }
+
 export function normalizeToolActivity(
   update: ToolCall | ToolCallUpdate,
   previous: ToolActivityDetails = {},
   terminal?: ToolActivityOutput,
+  streams?: ToolActivityStreams,
 ): ToolActivityDetails {
   const details = { ...previous }
   if (update.kind === "execute" || (update.kind === "edit" && details.kind !== "execute")) details.kind = update.kind
@@ -255,27 +262,34 @@ export function normalizeToolActivity(
   if (execute || (canInferExecute && !details.kind && !details.path && update.status === "failed")) {
     const result = typeof raw === "string" ? raw : textField(raw, "output") || stdout
     const error = stderr || (update.status === "failed" ? textField(raw, "error") : undefined)
-    if (error) details.stderr = activityText(error, limits.output)
-    const inProgress = update.status === "in_progress"
+    const final = update.status === "completed" || update.status === "failed"
+    if (streams) {
+      if (error) streams.stderr.appendSnapshot(error, false)
+      const diagnostics = final ? streams.stderr.preview() : undefined
+      if (diagnostics) details.stderr = diagnostics
+    } else if (error && update.status !== "in_progress") {
+      details.stderr = activityText(error, limits.output)
+    }
+    const inProgress = update.status === "in_progress" || Boolean(streams && !final)
     let preview: string | undefined
+    let terminalOutput: string | undefined
     if (execute) {
       if (command?.trim()) details.command = activityText(command, limits.command)
       if (exitCode !== undefined) details.exitCode = exitCode
-      const final = update.status === "completed" || update.status === "failed"
       if (delta) terminal?.append(delta)
       else if (snapshot) terminal?.appendSnapshot(snapshot, final)
-      const terminalOutput = final ? terminal?.preview() : inProgress ? terminal?.preview(false) : undefined
-      preview = terminalOutput || output.preview(!inProgress)
+      terminalOutput = final ? terminal?.preview() : inProgress ? terminal?.preview(false) : undefined
+      preview = output.preview(!inProgress)
     }
-    if (!preview && result) {
-      if (inProgress) {
-        const rawPreview = new ToolActivityOutput()
-        rawPreview.append(result)
-        preview = rawPreview.preview(false)
-      } else {
-        preview = activityText(result, limits.output)
-      }
+    if (streams) {
+      if (output.hasOutput) streams.output = output
+      else if (result) (streams.output ??= new ToolActivityOutput()).appendSnapshot(result, final)
+      preview = streams.output?.preview(final)
+    } else if (!preview && result) {
+      output.append(result)
+      preview = output.preview(!inProgress)
     }
+    preview = terminalOutput || preview
     if (preview) details.output = preview
   }
   return details
@@ -983,6 +997,7 @@ export class AcpBridge {
             name: string
             details?: ToolActivityDetails
             terminal?: ToolActivityOutput
+            streams?: ToolActivityStreams
             lastEmittedDetails?: string
             lastEmittedAt: number
             progressTimer?: NodeJS.Timeout
@@ -1088,7 +1103,8 @@ export class AcpBridge {
                   activeTools.delete(oldest)
                 }
                 const terminal = computerName ? undefined : new ToolActivityOutput()
-                const details = computerName ? undefined : normalizeToolActivity(update, undefined, terminal)
+                const streams = computerName ? undefined : { stderr: new ToolActivityOutput() }
+                const details = computerName ? undefined : normalizeToolActivity(update, undefined, terminal, streams)
                 const name = computerName ?? activityText(
                   typeof update.name === "string" ? update.name : typeof update.title === "string" ? update.title : "Tool", 256,
                 )
@@ -1110,6 +1126,7 @@ export class AcpBridge {
                   name,
                   details,
                   terminal,
+                  streams,
                   lastEmittedDetails: serialized,
                   lastEmittedAt: Date.now(),
                   computer: !!computerName,
@@ -1118,8 +1135,11 @@ export class AcpBridge {
                 emit({ type: "tool_call", callId, name, input: {}, details })
               } else if (tool && update.sessionUpdate === "tool_call_update") {
                 tool.computer ||= !!computerName
-                if (tool.computer) tool.terminal = undefined
-                tool.details = tool.computer ? undefined : normalizeToolActivity(update, tool.details, tool.terminal)
+                if (tool.computer) {
+                  tool.terminal = undefined
+                  tool.streams = undefined
+                }
+                tool.details = tool.computer ? undefined : normalizeToolActivity(update, tool.details, tool.terminal, tool.streams)
               }
               if (update.status !== "completed" && update.status !== "failed") {
                 if (tool && update.sessionUpdate === "tool_call_update" && tool.details) {

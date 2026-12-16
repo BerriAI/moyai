@@ -1048,9 +1048,12 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.deepEqual(copied.map(e => [e.runId, e.payload.text, e.payload.segments]), [
       [null, text, segments], [null, text, segments], [null, "An independent answer.", undefined],
     ])
+    const copiedToolCalls = (await server.store.listEvents(linkedId)).filter(e => e.kind === "tool_call")
+    assert.deepEqual(new Set(copiedToolCalls.map(e => e.payload.sourceRunId)), runIds)
     await send(linkedId, "Continue from the switch")
     const handoff = await readFile(join(await workspaceFor(linkedId), ".moyai", "handoff-context.md"), "utf8")
     assert.equal(handoff.split(text).length - 1, 2)
+    assert.equal(handoff.match(/> Tool call: Run tests/g)?.length, runIds.size)
     assert.doesNotMatch(handoff, /tests\.Renamed/)
     assert.equal(handoff.split(segments[0]).length - 1, 2, "completed turns must not repeat deltas flushed before tool calls")
   })

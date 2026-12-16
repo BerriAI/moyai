@@ -990,6 +990,36 @@ test("normalizes command input and console output split across ACP updates", asy
   })
 })
 
+test("flushes a non-terminal output tail and redacts stderr across ACP updates", async () => {
+  const secret = randomUUID()
+  await withRedactedSecrets([secret], async () => {
+    for (const content of [false, true]) {
+      const streams = { stderr: new ToolActivityOutput() }
+      const started = normalizeToolActivity({
+        toolCallId: "shell", kind: "execute", status: "in_progress",
+      }, undefined, undefined, streams)
+      const output = "first line\nlast line"
+      const progress = normalizeToolActivity({
+        toolCallId: "shell", status: "in_progress",
+        ...(content ? { content: [{ type: "content", content: { type: "text", text: output } }] } : {}),
+        rawOutput: content ? undefined : { stdout: output },
+      }, started, undefined, streams)
+      assert.equal(progress.output, "first line\n")
+      const result = normalizeToolActivity({ toolCallId: "shell", status: "completed" }, progress, undefined, streams)
+      assert.equal(result.output, output)
+    }
+    const streams = { stderr: new ToolActivityOutput() }
+    const progress = normalizeToolActivity({
+      toolCallId: "shell", kind: "execute", status: "in_progress", rawOutput: { stderr: secret.slice(0, 8) },
+    }, undefined, undefined, streams)
+    assert.equal(progress.stderr, undefined)
+    const result = normalizeToolActivity({
+      toolCallId: "shell", status: "failed", rawOutput: { stderr: secret.slice(8) + "\n" },
+    }, progress, undefined, streams)
+    assert.equal(result.stderr, "[REDACTED]\n")
+  })
+})
+
 test("infers shell activity from an omitted kind without exposing other tool output", () => {
   const call = normalizeToolActivity({ toolCallId: "shell", rawInput: { cmd: "cat missing.txt" } })
   const result = normalizeToolActivity({ toolCallId: "shell", status: "failed",
