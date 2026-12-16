@@ -825,6 +825,14 @@ describe("delegated LiteLLM sign-in", () => {
     assert.equal(proofs.size, 5)
   })
 
+  it("uses listed tools on older gateways and sends setup to the dashboard", () => {
+    const legacy = { mcps: [{ id: "tickets", name: "Pylon" }] }
+    assert.match(connectorAction(legacy, "Pylon").message, /Try its available MCP tools/)
+    assert.equal(connectorAction(legacy, "Pylon").target, undefined)
+    assert.equal(connectorAction(legacy, "Pylon", "share").target, "dashboard")
+    assert.equal(connectorAction(legacy, "Linear").target, "dashboard")
+  })
+
   it("uses existing connections by default and reserves team sharing for administrators", () => {
     const mcps = [{ name: "pylon_personal_0123456789ab", id: "tickets", state: "connected" as const }]
     const admin = { action: "configure" as const, teams: [{ id: "one", name: "Support", in_organization: true }], mcps }
