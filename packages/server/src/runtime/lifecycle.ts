@@ -4,6 +4,7 @@ import { SpanKind, SpanStatusCode } from "@opentelemetry/api"
 import { SandboxApiException } from "@alibaba-group/opensandbox"
 import { Agent } from "undici"
 import {
+  CHECKPOINT_UPLOAD_MARGIN_MS,
   DEFAULT_BLUEPRINTS,
   DEFAULT_HARNESSES,
   joinTextSegments,
@@ -346,6 +347,8 @@ export class SessionOrchestrator {
       this.blueprints.set(blueprint.id, {
         ...blueprint,
         cpuLimit: resources?.cpu ?? blueprint.cpuLimit,
+        // A cpu override without cpuRequest keeps requesting its explicit limit.
+        cpuRequest: resources?.cpuRequest ?? (resources?.cpu === undefined ? blueprint.cpuRequest : undefined),
         memoryLimit: resources?.memory ?? blueprint.memoryLimit,
       })
     }
@@ -2239,6 +2242,7 @@ export class SessionOrchestrator {
             writerEpoch: session.writerEpoch,
             uploadUrl,
             nativeStatePaths: harness.nativeStatePaths,
+            archiveBudgetMs: budgetMs - (this.storage.checkpointTransferTimeoutMs ?? 0) - CHECKPOINT_UPLOAD_MARGIN_MS,
           }),
         } satisfies RequestInit & { dispatcher: Agent }
         const res = await fetch(`${endpoint}/checkpoint`, options).catch(err => {

@@ -61,6 +61,8 @@ export const BlueprintSchema = z.object({
   runtimeProfile: RuntimeProfileSchema.default("portable"),
   dockerEnabled: z.boolean().default(false),
   cpuLimit: z.string().default("2"),
+  // Scheduler CPU reservation; without it the sandbox requests its full cpuLimit.
+  cpuRequest: z.string().optional(),
   memoryLimit: z.string().default("4Gi"),
   warmPoolMin: z.number().int().min(0).default(1),
   warmPoolMax: z.number().int().min(1).default(5),
@@ -190,7 +192,8 @@ export const DEFAULT_BLUEPRINTS: Blueprint[] = [
     imageRef: "moyai-sandbox:v2",
     runtimeProfile: "portable",
     dockerEnabled: false,
-    cpuLimit: "500m",
+    cpuLimit: "1",
+    cpuRequest: "500m",
     memoryLimit: "4Gi",
     warmPoolMin: 1,
     warmPoolMax: 3,
