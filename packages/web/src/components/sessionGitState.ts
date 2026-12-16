@@ -17,12 +17,28 @@ export type OpenedPullRequest = Pick<SessionGitRepository, "path" | "repository"
   baseBranch?: string
 }
 
-export function matchesPullRequest(repo: SessionGitRepository, opened: OpenedPullRequest) {
-  return repo.path === opened.path && repo.repository.toLowerCase() === opened.repository.toLowerCase() &&
-    repo.branch === opened.branch && Boolean(repo.lastCommit)
+export function matchesPullRequest(repo: SessionGitRepository, checkout: Pick<SessionGitRepository, "path" | "repository" | "branch">) {
+  return repo.path === checkout.path && repo.repository.toLowerCase() === checkout.repository.toLowerCase() &&
+    repo.branch === checkout.branch && Boolean(repo.lastCommit)
+}
+
+export function currentPullRequest(repo: SessionGitRepository, opened?: OpenedPullRequest): OpenedPullRequest | undefined {
+  if (opened && matchesPullRequest(repo, opened)) return opened
+  if (repo.openPullRequest) {
+    return { path: repo.path, repository: repo.repository, branch: repo.branch, ...repo.openPullRequest }
+  }
+}
+
+export function draftPullRequestState(repositories: SessionGitRepository[], draft: SessionGitRepository, opened?: OpenedPullRequest) {
+  const repo = repositories.find(repo => matchesPullRequest(repo, draft))
+  return { repo, pullRequest: repo && currentPullRequest(repo, opened) }
 }
 
 export function pullRequestAction(repo: SessionGitRepository, opened?: OpenedPullRequest) {
   if (!opened || !matchesPullRequest(repo, opened)) return "Open PR"
   return repo.lastCommit?.id === opened.commit ? null : "Update PR"
+}
+
+export function pullRequestBase(updating: boolean, existingBase: string | undefined, draftBase: string) {
+  return updating ? existingBase : draftBase.trim() || undefined
 }

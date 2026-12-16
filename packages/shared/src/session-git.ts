@@ -24,6 +24,7 @@ const selection = z.object({
 
 export const OpenSessionPullRequest = selection.extend({
   baseBranch: z.string().trim().min(1).optional(),
+  updateExisting: z.boolean().optional(),
   title: z.string().trim().min(1).max(256),
   body: z.string().max(65_536),
 })
@@ -35,6 +36,7 @@ export const SessionGitRepository = selection.pick({ path: true, repository: tru
   ahead: z.number().int().nonnegative().nullable(),
   upstream: z.string().nullable(),
   lastCommit: z.object({ id: commitId, subject: z.string(), body: z.string() }).nullable(),
+  openPullRequest: z.object({ url: z.string(), baseBranch: z.string(), commit: commitId }).optional(),
 })
 export type SessionGitRepository = z.infer<typeof SessionGitRepository>
 
