@@ -587,6 +587,7 @@ function App({ account, onAccountChange }: {
               onGatewayChange={settings => {
                 setGatewayRevision(settings.updatedAt)
                 onAccountChange({
+                  gatewaySignIn: Boolean(account?.subject && settings.method === "token-exchange"),
                   skillsEnabled: settings.supportsPasswordSkills || account?.signIn === "sso",
                   skillsHubUrl: settings.url + "/ui/skills",
                 })
