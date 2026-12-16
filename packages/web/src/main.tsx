@@ -27,10 +27,9 @@ const Settings = React.lazy(() => import("./components/Settings"))
 const emptyTimeline = createSessionTimeline().snapshot()
 const initialDefaults = { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" }
 
-function App({ account, onAccountChange, initialDraft }: {
-  account?: GatewayAccount; onAccountChange: AccountUpdate; initialDraft: string
+function App({ account, onAccountChange }: {
+  account?: GatewayAccount; onAccountChange: AccountUpdate
 }) {
-  const [signInDraft, setSignInDraft] = React.useState(initialDraft)
   const [githubReturn, setGitHubReturn] = React.useState(() => {
     const params = new URLSearchParams(window.location.search)
     return { result: params.get("github"), error: params.get("github_error") }
@@ -234,7 +233,6 @@ function App({ account, onAccountChange, initialDraft }: {
       setStreamState("open")
       return
     }
-    setSignInDraft("")
     setSessionError("")
     setStreamState("connecting")
     let cancelled = false
@@ -449,7 +447,6 @@ function App({ account, onAccountChange, initialDraft }: {
         <React.Activity mode={activeTab === "sessions" ? "visible" : "hidden"}>
           <SessionView
             key={activeSessionId}
-            initialDraft={activeSessionId ? "" : signInDraft}
             session={activeSession}
             sessions={sessions}
             timeline={timeline}
@@ -564,10 +561,10 @@ function App({ account, onAccountChange, initialDraft }: {
 function Root({ initialSlackToken }: { initialSlackToken: string | null }) {
   React.useLayoutEffect(initializeAppearance, [])
   const [slackToken, setSlackToken] = React.useState(initialSlackToken)
-  return <GatewaySignIn>{(account, update, draft) => slackToken
+  return <GatewaySignIn>{(account, update) => slackToken
     ? <SlackProfileLink token={slackToken} account={account?.email || account?.name}
         allowToolChoice={account?.gatewaySignIn} onDone={() => setSlackToken(null)} />
-    : <App account={account} onAccountChange={update} initialDraft={draft} />}</GatewaySignIn>
+    : <App account={account} onAccountChange={update} />}</GatewaySignIn>
 }
 
 createRoot(document.getElementById("root")!).render(<Root initialSlackToken={readSlackProfileLink()} />)
