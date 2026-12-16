@@ -201,6 +201,32 @@ it("distinguishes a workspace finishing a turn from an available workspace with 
   assert.deepEqual(empty.json(), { repositories: [], truncated: false })
 })
 
+it("passes the workspace catalog default branch through the session Git status", async t => {
+  const repo = {
+    path: "repositories/example/project", repository: "example/project", branch: "develop", defaultBranch: "develop",
+    dirty: false, ahead: 0, upstream: "origin/develop",
+    lastCommit: { id: "a".repeat(40), subject: "Update docs", body: "" },
+  }
+  const runner = createHttpServer((_req, res) => {
+    res.writeHead(200, { "content-type": "application/json" })
+    res.end(JSON.stringify({ repositories: [repo], truncated: false }))
+  })
+  await new Promise<void>(resolve => runner.listen(0, "127.0.0.1", resolve))
+  t.after(() => new Promise<void>(resolve => runner.close(() => resolve())))
+  const address = runner.address()
+  assert.ok(address && typeof address !== "string")
+  const endpoint = `http://127.0.0.1:${address.port}`
+  const server = await createServer({
+    config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SANDBOX_ENDPOINTS: endpoint }),
+  })
+  t.after(() => server.close())
+  const session = await server.orchestrator.createSession({ userId: "user-dev", harnessId: "codex" })
+  await server.store.updateSession(session.id, { sandboxId: "workspace", sandboxEndpoint: endpoint, status: "idle" })
+  const response = await server.app.inject({ url: `/api/sessions/${session.id}/git` })
+  assert.equal(response.statusCode, 200, response.body)
+  assert.deepEqual(response.json(), { repositories: [repo], truncated: false })
+})
+
 async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise<void>, databaseUrl?: string, gatewayApiKey?: string) {
   const directory = await mkdtemp(join(tmpdir(), "moyai-switch-"))
   const { privateKey, publicKey } = runnerBindKeys()
