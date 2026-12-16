@@ -16,7 +16,7 @@ import { AcpBridge, gatewayMcpServers, turnMcpServers } from "./acp-bridge.js"
 import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
 import { CheckpointObjectMissing, checkpointOrigins, checkpointUploadDispatcher, createWorkspaceBundle, downloadBundle, extractWorkspaceBundle, uploadBundle } from "./workspace.js"
-import { createRunnerApp } from "./index.js"
+import { createRunnerApp, type ComputerHandle } from "./index.js"
 
 const bundleAndExtract = (source: string, target: string, extraPaths: string[] = []) =>
   createWorkspaceBundle(source, extraPaths, bundle => extractWorkspaceBundle(target, bundle))
@@ -883,6 +883,69 @@ createInterface({ input: process.stdin }).on("line", line => {
       errors.some(e => /in progress/i.test(e)),
       `Expected one "in progress" rejection; got: ${JSON.stringify(errors)}`,
     )
+
+    await app.inject({ method: "POST", url: `/turns/${runId}/interrupt` })
+    await turnPromise
+  })
+
+  it("same-active-run push: passive desktop viewer passes guard; human control blocks with retryable error", async t => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-push-desktop-"))
+    let runStarted!: () => void
+    const turnReachedGateway = new Promise<void>(r => { runStarted = r })
+    const gateway = createServer(req => { runStarted(); req.resume() })
+    await new Promise<void>(r => gateway.listen(0, "127.0.0.1", r))
+    t.after(async () => {
+      gateway.closeAllConnections()
+      await new Promise<void>(r => gateway.close(() => r()))
+      await rm(workspaceDir, { recursive: true, force: true })
+    })
+    const { port } = gateway.address() as { port: number }
+
+    const sessionId = "sess-desktop-push"
+    const runId = "run-desktop-push"
+    const writerEpoch = 1
+    const push = {
+      sessionId, writerEpoch,
+      path: ".", repository: "example/project", branch: "feature/agent",
+      commit: "a".repeat(40), token: "tok",
+    }
+
+    // GREEN: computer is busy (passive viewer watching) but no human control.
+    // Before the fix this would throw StaleWriterError; now it passes the guard.
+    let humanControl = false
+    const stubComputer: ComputerHandle = {
+      get busy() { return true },
+      get hasHumanControl() { return humanControl },
+      readCapture(_path: string) { return undefined },
+      async reset() {},
+      begin(_req, _signal: AbortSignal) { return undefined },
+      async end() {},
+    }
+    const app = createRunnerApp({ workspaceDir, _computer: stubComputer })
+    t.after(() => app.close())
+
+    const turnPromise = app.inject({
+      method: "POST", url: "/turns",
+      payload: {
+        sessionId, runId, writerEpoch, prompt: "test", modelId: "model",
+        harness: { ...DEFAULT_HARNESSES[0], command: "moyai-test-nonexistent-adapter" },
+        gatewayBaseUrl: `http://127.0.0.1:${port}/v1`, gatewayApiKey: "",
+        attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": sessionId, "x-moyai-run-id": runId, "x-moyai-harness-id": "claude-code" },
+      },
+    })
+    await turnReachedGateway
+
+    // Viewer watching: busy=true, hasHumanControl=false → guard allows, fails at git level (not 409 guard).
+    const passGuard = await app.inject({ method: "POST", url: "/git/push", payload: { ...push, runId } })
+    assert.equal(passGuard.statusCode, 409)
+    assert.match(passGuard.json().error, /checkout changed/i,
+      "should fail at git level, not at the desktop-busy guard")
+
+    // RED: human takes control → guard blocks with accurate retryable message.
+    humanControl = true
+    const blocked = await app.inject({ method: "POST", url: "/git/push", payload: { ...push, runId } })
+    assert.equal(blocked.statusCode, 409)
+    assert.match(blocked.json().error, /person is using the desktop/i)
 
     await app.inject({ method: "POST", url: `/turns/${runId}/interrupt` })
     await turnPromise
