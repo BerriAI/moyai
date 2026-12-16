@@ -20,6 +20,7 @@ const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 for (const [scenario, expected] of [
   ["confirmed on disconnect", /sandbox ran out of memory \(1Gi limit\)/i],
   ["confirmed after reattachment retries", /sandbox ran out of memory \(configured limit: 4Gi\)/i],
+  ["confirmed when reattachment finds a failed sandbox", /sandbox ran out of memory \(configured limit: 4Gi\)/i],
   ["unconfirmed exit 137", /runner result unavailable/i],
 ] as const) it(`reports a submitted turn's runner loss: ${scenario}`, { skip: !databaseUrl }, async t => {
   const store = new PostgresStore(databaseUrl!)
@@ -40,8 +41,10 @@ for (const [scenario, expected] of [
   })
   const sandboxId = "oom-sandbox"
   const endpoint = "http://runner.test"
-  t.mock.method(provider, "allocate", async () => ({ sandboxId, endpoint, fromWarmPool: false, profile: "portable" }))
-  t.mock.method(provider, "connect", async () => ({ endpoint }))
+  const staleOnReattach = scenario === "confirmed when reattachment finds a failed sandbox"
+  const allocate = t.mock.method(provider, "allocate", async () => ({ sandboxId, endpoint, fromWarmPool: false, profile: "portable" }))
+  if (!staleOnReattach) t.mock.method(provider, "connect", async () => ({ endpoint }))
+  const kill = t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
   t.mock.method(provider, "renew", async () => {})
   t.mock.method(provider, "checkActivity", async () => ({
     activeTurns: 0, backgroundProcesses: 0, canRelease: true, writerEpoch: 0, sessionId: null,
@@ -49,7 +52,7 @@ for (const [scenario, expected] of [
   }))
   const status = t.mock.method(SandboxManager.prototype, "getSandboxInfo", async (id: string) => {
     assert.equal(id, sandboxId)
-    if (scenario === "confirmed after reattachment retries" && status.mock.callCount() === 0) {
+    if ((staleOnReattach || scenario === "confirmed after reattachment retries") && status.mock.callCount() === 0) {
       return { id, status: { state: "Running" } }
     }
     return { id, metadata: scenario === "confirmed on disconnect" ? { "moyai.memory-limit": "1Gi" } : {},
@@ -74,15 +77,23 @@ for (const [scenario, expected] of [
       workerId = error.workerId
       return true
     })
-    await sessions.failDisconnectedTurn(command, workerId!)
+    if (staleOnReattach) await sessions.recoverTurn(command, new AbortController().signal)
+    else await sessions.failDisconnectedTurn(command, workerId!)
   }
   const failed = await store.getRun(run.id)
   assert.equal(failed?.status, "failed")
   assert.match(failed?.error ?? "", expected)
   const errors = (await store.listEvents(session.id)).filter(event => event.runId === run.id && event.kind === "error")
   assert.deepEqual(errors.map(event => event.payload.message), [failed?.error])
-  assert.equal(status.mock.callCount(), scenario === "confirmed on disconnect" ? 1 : 2)
+  assert.equal(status.mock.callCount(), staleOnReattach ? 3 : scenario === "confirmed on disconnect" ? 1 : 2)
   assert.equal(requests.filter(url => url === endpoint + "/turns").length, 1)
+  if (staleOnReattach) {
+    const current = await store.getSession(session.id)
+    assert.equal(current?.sandboxId, null)
+    assert.equal(current?.sandboxEndpoint, null)
+    assert.equal(allocate.mock.callCount(), 1)
+    assert.deepEqual(kill.mock.calls.map(call => call.arguments), [[sandboxId]])
+  }
 })
 
 function deferred<T>() {

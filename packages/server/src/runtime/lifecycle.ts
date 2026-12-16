@@ -1918,8 +1918,11 @@ export class SessionOrchestrator {
           return
         }
         const candidate = boundSession ?? sessionBeforeBinding
+        const binding = boundSession ?? (candidate && run.sandboxId === candidate.sandboxId && run.writerEpoch === candidate.writerEpoch
+          ? candidate : undefined)
         if (candidate?.sandboxId && isUnusableSandbox(error)) {
-          await finish("failed", submitted ? sandboxReclaimed : admissionUnavailable, undefined, candidate)
+          const failure = submitted ? await this.diagnoseRunnerLoss(binding, recovery?.signal) : undefined
+          await finish("failed", failure ?? (submitted ? sandboxReclaimed : admissionUnavailable), undefined, candidate)
           return
         }
         if (submitted && error instanceof Error) {
@@ -1929,8 +1932,6 @@ export class SessionOrchestrator {
           }
         }
         if (submitted) {
-          const binding = boundSession ?? (candidate && run.sandboxId === candidate.sandboxId && run.writerEpoch === candidate.writerEpoch
-            ? candidate : undefined)
           const failure = await this.diagnoseRunnerLoss(binding, recovery?.signal)
           if (failure) {
             await finish("failed", failure).catch(cause => {
