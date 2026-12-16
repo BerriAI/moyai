@@ -872,6 +872,59 @@ test("Slack downloads verify every redirect and never send credentials to delive
   assert.deepEqual(calls.at(-1), ["files.slack.com", false])
 })
 
+test("Slack upload failures before publication are reported and safe to retry", async t => {
+  const { app, start, files, controls } = await fixture(t)
+  const turn = await start()
+  const upload = (requestId: number) => {
+    const metadata = Buffer.from(JSON.stringify({ requestId, filename: "plot.png" }))
+    const payload = Buffer.concat([metadata, Buffer.from("plot")])
+    return app.inject({
+      method: "POST", url: "/api/internal/slack/upload", payload,
+      headers: {
+        authorization: "Bearer " + turn.slackToken, "content-type": "application/vnd.moyai.slack-file",
+        "content-length": String(payload.length), "x-moyai-upload-length": String(metadata.length),
+      },
+    })
+  }
+  let timedOut = true
+  let staged = false
+  let failRecheck = false
+  t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
+    assert.equal(url.hostname, "files.slack.com")
+    if (timedOut) {
+      throw new TypeError("fetch failed", { cause: Object.assign(new Error("private diagnostic"), {
+        code: "UND_ERR_CONNECT_TIMEOUT",
+      }) })
+    }
+    assert.equal(await new Request(url, init).text(), "plot")
+    staged = true
+    return new Response("ok")
+  })
+  controls.beforeMembers = async () => {
+    if (staged && failRecheck) throw new DOMException("private diagnostic", "TimeoutError")
+  }
+
+  const transfer = await upload(1)
+  assert.equal(transfer.statusCode, 504)
+  assert.equal(transfer.headers["x-moyai-slack-upload-error"], "transfer_timeout")
+  assert.equal(transfer.body, "")
+  assert.equal(files.posts.length, 0)
+  timedOut = false
+  assert.equal((await upload(1)).statusCode, 200)
+  assert.equal(files.posts.length, 1)
+
+  staged = false
+  failRecheck = true
+  const recheck = await upload(2)
+  assert.equal(recheck.statusCode, 502)
+  assert.equal(recheck.headers["x-moyai-slack-upload-error"], "permission_check_failed")
+  assert.equal(recheck.body, "")
+  assert.equal(files.posts.length, 1)
+  failRecheck = false
+  assert.equal((await upload(2)).statusCode, 200)
+  assert.equal(files.posts.length, 2)
+})
+
 test("signed file-only mentions and thread history expose references and support explicit uploads", async t => {
   const attachment = { id: "F1", name: "plot.png", url_private: "https://files.slack.com/files-pri/example/plot.png" }
   const { start, complete, app, files, controls, call, sends } = await fixture(t, attachment)
@@ -1014,7 +1067,15 @@ for (const origin of ["channel", "dm"] as const) {
   test(`plain text is the only reply path in a native Slack ${origin}`, async t => {
     const { start, call, controls, sends, complete, workspace, notices } = await fixture(t, undefined, origin)
     controls.stream = [{ type: "complete", text: "Done." }]
-    await start()
+    const turn = await start()
+    assert.match(turn.prompt, /1 or 2 short, plain sentences/)
+    assert.match(turn.prompt, /answer, result, or blocker/)
+    assert.match(turn.prompt, /most useful link/)
+    assert.match(turn.prompt, /recap of tests or counts/)
+    assert.match(turn.prompt, /restating the request/)
+    assert.match(turn.prompt, /narration after the opening acknowledgement/)
+    assert.match(turn.prompt, /caveat that changes what the reader should do/)
+    assert.match(turn.prompt, /one short line, before the first tool call/)
     for (const target of [{}, { channel: "C1" }, { channel: "D1" }, { channel: "C5" }, { threadTs: "1700.123" }]) {
       assert.ok((await call(1, "send_message", { ...target, text: "Done." })).isError)
     }

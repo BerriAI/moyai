@@ -151,8 +151,9 @@ createInterface({ input: process.stdin }).on("line", async line => {
     send({ id, error: { code: -32601, message: "Method not found" } })
   } else if (method === "session/prompt") {
     let text = params.prompt[0].text
-    const withDelegation = text.endsWith("list attached Slack and delegation tools")
-    if (text.endsWith("list attached Slack file tools") || withDelegation) {
+    const userPrompt = text.split("\\n\\n").at(-1)
+    if (userPrompt === "list attached Slack file tools" || userPrompt === "list attached Slack and delegation tools") {
+      const withDelegation = userPrompt === "list attached Slack and delegation tools"
       if (!slackFiles) process.exit(1)
       const response = await fetch(slackFiles, {
         method: "POST",
