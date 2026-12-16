@@ -605,7 +605,6 @@ export class WorkspaceMessages {
           await this.updateThreadStarts(threadStartKey, starting, "renew").catch(() => {})
         }, threadStartLeaseMs / 3).unref()
       }
-      if (!context.followUpOnly) context.progress?.("queued")
       // A replaced link must never inherit queued input. An unchanged link
       // with an expired sign-in still needs the private reconnect prompt.
       const link = this.sender(key, await this.store.getGatewayGrant(key))
@@ -650,7 +649,7 @@ export class WorkspaceMessages {
       }
       if (await this.hasSeen(installation, message.id)) return
       if (existing && this.login && (await this.login.account(userId, revision)).user.teamId !== existing.teamId) return
-      if (context.followUpOnly) context.progress?.("queued")
+      context.progress?.("queued")
       let session = existing
       if (!session) {
         context.progress?.("starting")

@@ -1085,6 +1085,35 @@ test("a plain reply on another Slack replica publishes status only after it queu
   }
 })
 
+test("a signed linked Slack mention starts thread status before admitting the turn", { timeout: 5000 }, async t => {
+  let admit!: () => void
+  const admission = new Promise<void>(resolve => { admit = resolve })
+  let entering!: () => void
+  const entered = new Promise<void>(resolve => { entering = resolve })
+  const statuses: string[] = []
+  const { workspace, signIn, link, send, delivered, starts } = await setup(undefined, async () => {
+    entering()
+    await admission
+  }, async (_token, _channel, _threadTs, status) => { statuses.push(status) })
+  const app = Fastify()
+  registerSlackRoutes(app, config, workspace)
+  t.after(async () => {
+    admit()
+    await app.close()
+    await workspace.close()
+  })
+  await signIn("first")
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  delivered.length = 0
+  const event = slackEvent("start", "channel", "U2", { ts: "1700.500" })
+  await signedEvent(app, event)
+  await entered
+  await signedEvent(app, event)
+  assert.equal(starts.length, 0)
+  assert.deepEqual(delivered, [])
+  assert.deepEqual(statuses, ["is getting ready…"])
+})
+
 test("a Slack status error does not prevent starting a turn", async () => {
   const statuses: string[] = []
   const { send, link, starts, signIn, workspace } = await setup(undefined, undefined, async (_token, _channel, _threadTs, status) => {
