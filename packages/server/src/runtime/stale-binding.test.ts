@@ -481,6 +481,60 @@ test("rolls back a fresh binding owing a restore when durable admission retries 
   assert.ok(f.kill.mock.calls.some(call => call.arguments[0] === "sandbox-1"))
 })
 
+test("rolls back an unrestored binding when durable recovery cannot reconnect", { skip: !databaseUrl }, async t => {
+  const f = await incidentFixture(t, true)
+  const latestCheckpointKey = "checkpoints/reconnect/epoch-1.tar.gz"
+  await f.store.updateSession(f.session.id, {
+    status: "paused",
+    latestCheckpointKey,
+    nativeSessionId: "native-after-checkpoint",
+    checkpointNativeSessionId: "native-at-checkpoint",
+  })
+  const pod = f.healthy("sandbox-1", f.session.id, 1)
+  pod.activity.canRelease = false
+  f.pods.set("http://pod-1.test", pod)
+  const { run } = await f.sessions.startTurn({ sessionId: f.session.id, userId: f.session.userId, prompt: "Reopen" })
+  const command = { id: run.id, runId: run.id, sessionId: f.session.id, kind: "turn" as const }
+  const signal = new AbortController().signal
+  await assert.rejects(f.sessions.recoverTurn(command, signal), /Runner is still busy/)
+  assert.equal((await f.store.getSession(f.session.id))?.sandboxId, "sandbox-1")
+  assert.equal((await f.store.getRun(run.id))?.status, "running")
+
+  f.states.set("sandbox-1", "Unknown")
+  await f.sessions.recoverTurn(command, signal)
+  const failed = await f.store.getRun(run.id)
+  assert.equal(failed?.status, "failed")
+  assert.match(failed?.error ?? "", /no prompt was submitted/i)
+  assert.deepEqual(pod.turns, [])
+  assert.equal(f.allocations(), 1)
+  const session = await f.store.getSession(f.session.id)
+  assert.equal(session?.sandboxId, null)
+  assert.equal(session?.latestCheckpointKey, latestCheckpointKey)
+  assert.equal(session?.nativeSessionId, "native-at-checkpoint")
+  assert.ok(f.kill.mock.calls.some(call => call.arguments[0] === "sandbox-1"))
+})
+
+test("keeps an existing binding with no pending restore when durable recovery cannot reconnect", { skip: !databaseUrl }, async t => {
+  const f = await incidentFixture(t, true)
+  await f.store.updateSession(f.session.id, {
+    sandboxId: "existing-sandbox",
+    sandboxEndpoint: "http://existing-pod.test",
+    writerEpoch: 1,
+    latestCheckpointKey: "checkpoints/existing/epoch-1.tar.gz",
+    nativeSessionId: "live-native-session",
+  })
+  f.states.set("existing-sandbox", "Unknown")
+  const { run } = await f.sessions.startTurn({ sessionId: f.session.id, userId: f.session.userId, prompt: "Continue" })
+  const command = { id: run.id, runId: run.id, sessionId: f.session.id, kind: "turn" as const }
+
+  await f.sessions.recoverTurn(command, new AbortController().signal)
+  assert.equal((await f.store.getRun(run.id))?.status, "failed")
+  const session = await f.store.getSession(f.session.id)
+  assert.equal(session?.sandboxId, "existing-sandbox")
+  assert.equal(session?.nativeSessionId, "live-native-session")
+  assert.equal(f.kill.mock.callCount(), 0)
+})
+
 for (const needsRestore of [true, false]) test(
   `rejects an unbound busy runner and ${needsRestore ? "rolls back an unrestored binding" : "keeps a binding without a checkpoint"}`,
   { skip: !databaseUrl }, async t => {

@@ -1556,11 +1556,13 @@ export class SessionOrchestrator {
       let submitted = recovery?.submitted ?? false
       let boundSession: Session | undefined
       let boundFreshly = false
-      // Roll back a binding that still owes a restore so the next turn allocates and restores.
-      const unrestoredBinding = () => !submitted && (boundFreshly || recovery?.restore) && boundSession?.latestCheckpointKey
-        ? boundSession
-        : undefined
       let sessionBeforeBinding: Session | undefined
+      // Roll back a binding that still owes a restore so the next turn allocates and restores.
+      const unrestoredBinding = () => {
+        if (submitted || !(boundFreshly || recovery?.restore)) return
+        const binding = boundSession ?? sessionBeforeBinding
+        if (binding?.sandboxId && binding.latestCheckpointKey) return binding
+      }
       let response: Response | undefined
       let cancelPreparedMcp: (() => Promise<boolean>) | undefined
       const cancelOnAbort = () => { void cancelPreparedMcp?.() }
