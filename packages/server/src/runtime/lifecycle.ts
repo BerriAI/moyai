@@ -26,7 +26,7 @@ import {
 } from "@moyai/shared"
 import { selectedSkills } from "../gateway/skills.js"
 import type { AppConfig } from "../config.js"
-import { PostgresStore, type SessionCommand, type Store } from "../db/store.js"
+import { PostgresStore, type DeliveredTurn, type SessionCommand, type Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { currentTracestate, extractTraceContext, getTracer, injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
@@ -814,10 +814,10 @@ export class SessionOrchestrator {
     })
   }
 
-  async failClosedWorkflowTurn(command: SessionCommand, status: string) {
+  async failClosedWorkflowTurn(command: DeliveredTurn, status: string) {
     if (!this.durable) return
     const running = await this.durable.withSession(command.sessionId, async (tx, session) => {
-      if (!await tx.hasCommand(command)) return
+      if (!await tx.hasSubmittedWorkflowTurn(command)) return
       const run = await tx.getRun(command.runId)
       if (!run || run.finishedAt || run.sessionId !== session.id) return
       await this.finishRun(tx, run, "failed", `The session workflow ended (${status}) before the turn finished.`, {
