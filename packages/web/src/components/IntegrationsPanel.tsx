@@ -3,8 +3,8 @@ import { Check, ChevronRight, ExternalLink, Github, Hash, Plus, RefreshCw, Webho
 import type { Automation, GatewayMcpServer, IntegrationProvider } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type TriggerStatus } from "../v2-api"
-import { ConnectorIcon } from "./Mention"
 import { CopyValue, ErrorNotice, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
+import { McpServerLogo } from "./McpServerLogo"
 import "./integrations.css"
 import { SlackAccess } from "./SlackAccount"
 
@@ -134,7 +134,7 @@ export function IntegrationsPanel({
         <section aria-label="Connectors">
           {visibleServers.map(server => <button type="button" key={server.id} className="management-row integration-link"
             onClick={() => setSelectedServer(server)}>
-            <ConnectorIcon name={server.name} />
+            <McpServerLogo server={server} size={15} compact />
             <span className="management-row-copy"><strong>{server.name}</strong>
               {server.description && <small>{server.description}</small>}
             </span>

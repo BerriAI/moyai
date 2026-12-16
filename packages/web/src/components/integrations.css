@@ -13,6 +13,10 @@
 .integration-details details p { margin-block: 8px; }
 .integration-doc-link { display: inline-flex; align-items: center; gap: 5px; color: var(--ui-accent); font-weight: 500; }
 .integration-doc-link:hover { text-decoration: underline; text-underline-offset: 3px; }
+.mcp-logo-badge { display: inline-grid; place-items: center; width: 32px; height: 32px; flex: none; border-radius: 8px; background: rgba(255, 255, 255, 0.94); border: 1px solid rgba(255, 255, 255, 0.14); padding: 6px; }
+.mcp-logo-img { width: 20px; height: 20px; object-fit: contain; display: block; }
+.mcp-logo-badge-compact { display: inline-grid; place-items: center; width: 20px; height: 20px; flex: none; border-radius: 5px; background: rgba(255, 255, 255, 0.94); padding: 2px; }
+.mcp-logo-img-compact { width: 15px; height: 15px; object-fit: contain; display: block; }
 @container management-panel (max-width: 620px) {
   .integration-access { align-items: start; }
   .integration-access .management-actions, .integration-access > [data-slot=button] { margin-inline-start: 35px; }
