@@ -400,20 +400,23 @@ export class GitHubAccess {
       throw new GitHubAccessError("Create a feature branch and commit your changes before opening a pull request.", 422)
     }
     const prSchema = z.object({ number: z.number().int().positive(), base: z.object({ ref: z.string() }) })
+    const body = withMoyaiPrAttribution(input.body)
     const findOpenPullRequest = async (baseFilter?: string) => {
       const existing = prSchema.array().safeParse(await this.openPullRequestsForHead(repoPath, token, repo.owner.login, input.branch, baseFilter))
       if (!existing.success) throw new GitHubAccessError("GitHub returned invalid pull request details.")
       return existing.data[0]
     }
     if (input.updateExisting) {
-      const existing = await findOpenPullRequest()
+      const existing = input.updateDescription
+        ? await findOpenPullRequest(base) ?? await findOpenPullRequest()
+        : await findOpenPullRequest()
       if (existing !== undefined) {
         if (input.updateDescription) {
           if (existing.base.ref !== base) {
             throw new GitHubAccessError(`The existing pull request targets ${existing.base.ref}, not ${base}. Retarget it manually before updating the description.`, 422)
           }
           await push(token)
-          const patched = await this.request(`${repoPath}/pulls/${existing.number}`, token, "PATCH", JSON.stringify({ title: input.title, body: input.body }))
+          const patched = await this.request(`${repoPath}/pulls/${existing.number}`, token, "PATCH", JSON.stringify({ title: input.title, body }))
           if (!patched.ok) throw pullRequestError(patched.status)
         } else {
           await push(token)
@@ -433,7 +436,7 @@ export class GitHubAccess {
     }
     await push(token)
     const created = await this.request(`${repoPath}/pulls`, token, "POST", JSON.stringify({
-      title: input.title, body: withMoyaiPrAttribution(input.body), head: input.branch, base, draft: input.draft ?? false,
+      title: input.title, body, head: input.branch, base, draft: input.draft ?? false,
     }))
     if (created.status === 422) {
       const validation = await created.text().catch(() => "")
@@ -444,7 +447,7 @@ export class GitHubAccess {
             if (existing.base.ref !== base) {
               throw new GitHubAccessError(`The existing pull request targets ${existing.base.ref}, not ${base}. Retarget it manually before updating the description.`, 422)
             }
-            const patched = await this.request(`${repoPath}/pulls/${existing.number}`, token, "PATCH", JSON.stringify({ title: input.title, body: input.body }))
+            const patched = await this.request(`${repoPath}/pulls/${existing.number}`, token, "PATCH", JSON.stringify({ title: input.title, body }))
             if (!patched.ok) throw pullRequestError(patched.status)
           }
           return prUrl(existing.number)

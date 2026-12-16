@@ -6,7 +6,7 @@ import { it, after } from "node:test"
 import type { AddressInfo } from "node:net"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
-import { GitHubAccess } from "../github.js"
+import { GitHubAccess, MOYAI_PR_ATTRIBUTION } from "../github.js"
 import { SessionOrchestrator } from "./lifecycle.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import type { Run, Session } from "@moyai/shared"
@@ -73,6 +73,7 @@ async function setup(options: {
   sandboxMissing?: boolean
   /** When set, the PR list returns an open PR with this base branch instead of an empty list. */
   existingPrBase?: string
+  matchingPrAfterOtherBase?: boolean
   /** Simulates a concurrent creation race: first pr-list empty, POST returns 422 duplicate, recovery pr-list returns a PR. */
   concurrentRace?: boolean
 } = {}) {
@@ -145,6 +146,11 @@ async function setup(options: {
         githubCalls.push(`pr-patch-${num}`)
         return Response.json({ number: num })
       }
+      if (method === "GET" && path.startsWith("/repos/Example/project/pulls/")) {
+        return Response.json({
+          number: Number(path.split("/").at(-1)), state: "open", mergeable: true, head: { sha: "b".repeat(40) },
+        })
+      }
       switch (path) {
         case "/repos/Example/project/installation":
           githubCalls.push("installation")
@@ -164,16 +170,21 @@ async function setup(options: {
           })
         case "/repos/Example/project/pulls":
           if (new URL(String(resource)).searchParams.get("state") === "open") {
-            const listCount = githubCalls.filter(c => c === "pr-list").length
             githubCalls.push("pr-list")
+            if (options.matchingPrAfterOtherBase) {
+              const base = new URL(String(resource)).searchParams.get("base")
+              return Response.json([
+                { number: 98, base: { ref: "release" } },
+                { number: 99, base: { ref: "main" } },
+              ].filter(pr => !base || pr.base.ref === base))
+            }
             if (options.existingPrBase !== undefined) {
               return Response.json([{ number: 99, base: { ref: options.existingPrBase } }])
             }
-            if (options.concurrentRace && listCount > 0) {
-              // Recovery lookup: another caller created the PR between our first check and POST
+            if (options.concurrentRace && githubCalls.includes("pr-create")) {
               return Response.json([{ number: 99, base: { ref: "main" } }])
             }
-            return Response.json([])  // first lookup (or no race): no existing open PR
+            return Response.json([])
           }
           githubCalls.push("pr-create")
           if (options.concurrentRace) {
@@ -191,11 +202,11 @@ async function setup(options: {
   const config = loadConfig(baseConfigValues)
   const sessions = new SessionOrchestrator(config, store, {} as never, {} as never, new LiteLLMGateway(config), github)
 
-  return { sessions, run, session, githubCalls, pushBodies, patchBodies, runnerServer }
+  return { sessions, run, session, store, githubCalls, pushBodies, patchBodies, runnerServer }
 }
 
 it("opens a ready-for-review PR from an active run via the agent tool path", async () => {
-  const { sessions, run, pushBodies, runnerServer } = await setup()
+  const { sessions, run, store, pushBodies, runnerServer } = await setup()
   after(() => runnerServer.close())
 
   const result = await sessions.openPullRequestFromRun(run, { ...prInput, updateExisting: false })
@@ -209,6 +220,9 @@ it("opens a ready-for-review PR from an active run via the agent tool path", asy
   assert.equal(push.sessionId, "sess-pr-test")
   assert.equal(push.writerEpoch, 3)
   assert.equal(push.runId, "run-pr-test")
+  const tracked = await store.getSessionPullRequest(prInput.repository, 42)
+  assert.equal(tracked?.sessionId, run.sessionId)
+  assert.equal(tracked?.headSha, prInput.commit)
 })
 
 it("rejects with a clear error when the run's sandbox epoch is stale", async () => {
@@ -236,7 +250,7 @@ it("patches title and body when update_description is explicitly set and base ma
   after(() => runnerServer.close())
 
   const result = await sessions.openPullRequestFromRun(run, {
-    ...prInput, updateDescription: true,
+    ...prInput, body: prInput.body + "\n\nGenerated with Claude Code", updateDescription: true,
   })
 
   assert.equal(result.url, "https://github.com/Example/project/pull/99")
@@ -245,8 +259,18 @@ it("patches title and body when update_description is explicitly set and base ma
   assert.equal(patchBodies.length, 1)
   const patch = patchBodies[0] as { number: number; body: { title: string; body: string } }
   assert.equal(patch.body.title, prInput.title)
-  assert.equal(patch.body.body, prInput.body)
+  assert.equal(patch.body.body, prInput.body + "\n\n" + MOYAI_PR_ATTRIBUTION)
   assert.ok(!githubCalls.includes("pr-create"), "must not create a duplicate PR")
+})
+
+it("updates the PR targeting the requested base when the head has another open PR", async () => {
+  const { sessions, run, patchBodies, runnerServer } = await setup({ matchingPrAfterOtherBase: true })
+  after(() => runnerServer.close())
+
+  const result = await sessions.openPullRequestFromRun(run, { ...prInput, updateDescription: true })
+
+  assert.equal(result.url, "https://github.com/Example/project/pull/99")
+  assert.deepEqual(patchBodies.map(patch => patch.number), [99])
 })
 
 it("does not patch PR metadata on an ordinary agent retry without update_description", async () => {
@@ -275,7 +299,7 @@ it("applies updateDescription PATCH via the duplicate-422 recovery path when a c
   assert.equal(patchBodies.length, 1)
   const patch = patchBodies[0] as { number: number; body: { title: string; body: string } }
   assert.equal(patch.body.title, prInput.title)
-  assert.equal(patch.body.body, prInput.body)
+  assert.equal(patch.body.body, prInput.body + "\n\n" + MOYAI_PR_ATTRIBUTION)
   // push came before the PATCH (recovery does not re-push)
   assert.ok(githubCalls.indexOf("pr-patch-99") > githubCalls.indexOf("pr-create"))
 })
