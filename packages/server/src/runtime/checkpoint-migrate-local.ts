@@ -6,7 +6,7 @@ import { Readable } from "node:stream"
 import { pathToFileURL } from "node:url"
 import type pg from "pg"
 import { loadConfig } from "../config.js"
-import { CHECKPOINT_SCHEMA_SQL } from "../db/schema.js"
+import { CHECKPOINT_SCHEMA_STATEMENTS } from "../db/schema.js"
 import { createCheckpointPool, PostgresCheckpointStore, validCheckpointKey } from "./checkpoint-postgres.js"
 
 function fingerprint(maxBytes: number) {
@@ -117,7 +117,7 @@ async function main() {
     try {
       const { rows: [lock] } = await db.query<{ locked: boolean }>("SELECT pg_try_advisory_lock(150494815, 1) AS locked")
       if (!lock.locked) throw new Error("Another checkpoint migration is running")
-      await db.query(CHECKPOINT_SCHEMA_SQL)
+      for (const statement of CHECKPOINT_SCHEMA_STATEMENTS) await db.query(statement)
       const store = new PostgresCheckpointStore(pool, { maxBytes: checkpointMaxBytes })
       const counts = await migrateLocalCheckpoints(db, store, sourceDir)
       console.info(counts)
