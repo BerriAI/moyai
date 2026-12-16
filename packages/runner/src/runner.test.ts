@@ -2,7 +2,7 @@ import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
 import { generateKeyPairSync, randomUUID, sign } from "node:crypto"
-import { chmod, mkdir, mkdtemp, writeFile, readFile, rename, rm, access, symlink } from "node:fs/promises"
+import { chmod, copyFile, mkdir, mkdtemp, writeFile, readdir, readFile, rename, rm, access, symlink } from "node:fs/promises"
 import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { delimiter, dirname, join } from "node:path"
@@ -15,7 +15,7 @@ import {
 import { AcpBridge, gatewayMcpServers, turnMcpServers } from "./acp-bridge.js"
 import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
-import { CheckpointObjectMissing, checkpointOrigins, checkpointUploadDispatcher, createWorkspaceBundle, downloadBundle, extractWorkspaceBundle, uploadBundle } from "./workspace.js"
+import { CheckpointObjectMissing, checkpointOrigins, checkpointUploadDispatcher, clearWorkspace, createWorkspaceBundle, downloadBundle, extractWorkspaceBundle, uploadBundle } from "./workspace.js"
 import { createRunnerApp, type ComputerHandle } from "./index.js"
 
 const bundleAndExtract = (source: string, target: string, extraPaths: string[] = []) =>
@@ -656,6 +656,184 @@ createInterface({ input: process.stdin }).on("line", line => {
     for (const file of [".env.example", ".env.local", ".env.production"]) {
       await assert.rejects(() => access(join(restored, repository, file)), { code: "ENOENT" })
     }
+  })
+
+  // Reports the workspace contents it can see, so the turn's own output proves whether
+  // the restored checkpoint or stale content reached the model.
+  const reportingAdapter = `#!${process.execPath}
+const fs = require("node:fs")
+const { join } = require("node:path")
+const { createInterface } = require("node:readline")
+const send = value => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...value }) + "\\n")
+let cwd
+createInterface({ input: process.stdin }).on("line", line => {
+  const { id, method, params } = JSON.parse(line)
+  if (method === "initialize") send({ id, result: { protocolVersion: 1 } })
+  else if (method === "session/new") { cwd = params.cwd; send({ id, result: { sessionId: "native-restore" } }) }
+  else if (method === "session/set_model") send({ id, result: {} })
+  else if (method === "session/prompt") {
+    const names = fs.readdirSync(cwd).sort().join(",")
+    const marker = fs.existsSync(join(cwd, "restored.txt")) ? fs.readFileSync(join(cwd, "restored.txt"), "utf8") : "missing"
+    send({ method: "session/update", params: { sessionId: params.sessionId, update: {
+      sessionUpdate: "agent_message_chunk", content: { type: "text", text: "saw " + names + " with " + marker },
+    } } })
+    send({ id, result: { stopReason: "end_turn" } })
+  } else send({ id, error: { code: -32601, message: "Unexpected ACP method " + method } })
+})
+`
+
+  type Cleanup = { after: (fn: () => void | Promise<void>) => void }
+
+  async function installReportingAdapter(t: Cleanup): Promise<void> {
+    const bin = await mkdtemp(join(tmpdir(), "moyai-restore-bin-"))
+    const originalPath = process.env.PATH
+    process.env.PATH = [bin, originalPath].filter(Boolean).join(delimiter)
+    t.after(async () => {
+      if (originalPath === undefined) delete process.env.PATH
+      else process.env.PATH = originalPath
+      await rm(bin, { recursive: true, force: true })
+    })
+    await writeFile(join(bin, "moyai-custom-acp"), reportingAdapter, { mode: 0o700 })
+  }
+
+  async function checkpointBundleUrl(t: Cleanup, dir: string): Promise<string> {
+    const source = await mkdtemp(join(tmpdir(), "moyai-restore-src-"))
+    t.after(() => rm(source, { recursive: true, force: true }))
+    await writeFile(join(source, "restored.txt"), "checkpoint-content")
+    const bundlePath = join(dir, "checkpoint.tar.gz")
+    await createWorkspaceBundle(source, [], async bundle => { await copyFile(bundle.path, bundlePath) })
+    return pathToFileURL(bundlePath).href
+  }
+
+  const restoreTurnPayload = (runId: string, restoreUrl: string) => ({
+    sessionId: "session", runId, writerEpoch: 1, prompt: "report workspace", modelId: "model",
+    harness: DEFAULT_HARNESSES.find(h => h.id === "custom")!,
+    gatewayBaseUrl: "https://gateway.example", gatewayApiKey: "",
+    restoreUrl,
+    attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session",
+      "x-moyai-run-id": runId, "x-moyai-harness-id": "custom" },
+  })
+
+  const lateWriteEnotempty = (dir: string) => Object.assign(
+    new Error(`ENOTEMPTY: directory not empty, rmdir '${dir}'`),
+    { code: "ENOTEMPTY", syscall: "rmdir", path: dir },
+  )
+
+  it("retries restore cleanup when a late write makes recursive rm fail with ENOTEMPTY", async t => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-cleanup-"))
+    t.after(() => rm(workspaceDir, { recursive: true, force: true }))
+    const hermes = join(workspaceDir, ".hermes")
+    await mkdir(hermes)
+    await writeFile(join(hermes, "session.json"), "{}")
+    let attempts = 0
+    // Replays the production race: a concurrent writer adds an entry after rm has
+    // removed the directory's only enumerated child and before the final rmdir.
+    const raceOnce: typeof rm = async (path, options) => {
+      if (++attempts === 1) {
+        await rm(join(hermes, "session.json"))
+        await writeFile(join(hermes, "late-write.json"), "{}")
+        throw lateWriteEnotempty(hermes)
+      }
+      return rm(path, options)
+    }
+    await clearWorkspace(workspaceDir, raceOnce)
+    assert.equal(attempts, 2)
+    assert.deepEqual(await readdir(workspaceDir), [])
+  })
+
+  it("preserves the restore cleanup failure when retries are exhausted or the error is permanent", async t => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-cleanup-fail-"))
+    t.after(() => rm(workspaceDir, { recursive: true, force: true }))
+    await mkdir(join(workspaceDir, ".hermes"))
+    const failure = (code: string) => Object.assign(new Error(`${code}: cleanup failed`), { code })
+    let transientAttempts = 0
+    await assert.rejects(
+      clearWorkspace(workspaceDir, async () => { transientAttempts += 1; throw failure("ENOTEMPTY") }),
+      { code: "ENOTEMPTY" },
+    )
+    assert.equal(transientAttempts, 3)
+    let permanentAttempts = 0
+    await assert.rejects(
+      clearWorkspace(workspaceDir, async () => { permanentAttempts += 1; throw failure("EACCES") }),
+      { code: "EACCES" },
+    )
+    assert.equal(permanentAttempts, 1)
+  })
+
+  it("completes restore cleanup after a transient failure and hands the restored checkpoint to the turn", async t => {
+    await installReportingAdapter(t)
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-restore-ws-"))
+    const checkpoints = await mkdtemp(join(tmpdir(), "moyai-restore-cp-"))
+    t.after(async () => {
+      await rm(workspaceDir, { recursive: true, force: true })
+      await rm(checkpoints, { recursive: true, force: true })
+    })
+    const restoreUrl = await checkpointBundleUrl(t, checkpoints)
+    // Stale workspace from the previous harness, including the directory whose
+    // deletion fails transiently.
+    await writeFile(join(workspaceDir, "stale.txt"), "stale")
+    const hermes = join(workspaceDir, ".hermes")
+    await mkdir(hermes)
+    await writeFile(join(hermes, "session.json"), "{}")
+    let hermesAttempts = 0
+    const raceOnce: typeof rm = async (path, options) => {
+      if (String(path) === hermes && ++hermesAttempts === 1) {
+        await rm(join(hermes, "session.json"))
+        await writeFile(join(hermes, "late-write.json"), "{}")
+        throw lateWriteEnotempty(hermes)
+      }
+      return rm(path, options)
+    }
+    const app = createRunnerApp({ workspaceDir, removeWorkspaceEntry: raceOnce })
+    t.after(() => app.close())
+    const turn = await app.inject({ method: "POST", url: "/turns", payload: restoreTurnPayload("restore-run", restoreUrl) })
+    assert.equal(turn.statusCode, 200)
+    const events = turn.body.trim().split("\n").map(line => JSON.parse(line) as RunnerStreamEvent)
+    assert.equal(events.at(-1)?.type, "complete", turn.body)
+    assert.match(turn.body, /saw restored\.txt with checkpoint-content/)
+    assert.doesNotMatch(turn.body, /stale\.txt|late-write/)
+    assert.equal(hermesAttempts, 2)
+    assert.deepEqual(await readdir(workspaceDir), ["restored.txt"])
+    assert.equal((await app.inject("/activity")).json().needsRestore, undefined)
+    const checkpoint = await app.inject({ method: "POST", url: "/checkpoint", payload: {
+      sessionId: "session", writerEpoch: 1, uploadUrl: pathToFileURL(join(checkpoints, "next.tar.gz")).href,
+    } })
+    assert.equal(checkpoint.statusCode, 200, checkpoint.body)
+  })
+
+  it("keeps needsRestore and rejects checkpoints while restore cleanup keeps failing, then recovers on retry", async t => {
+    await installReportingAdapter(t)
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-restore-stuck-"))
+    const checkpoints = await mkdtemp(join(tmpdir(), "moyai-restore-stuck-cp-"))
+    t.after(async () => {
+      await rm(workspaceDir, { recursive: true, force: true })
+      await rm(checkpoints, { recursive: true, force: true })
+    })
+    const restoreUrl = await checkpointBundleUrl(t, checkpoints)
+    await mkdir(join(workspaceDir, ".hermes"))
+    let failing = true
+    const rmEntry: typeof rm = async (path, options) => {
+      if (failing) throw lateWriteEnotempty(String(path))
+      return rm(path, options)
+    }
+    const app = createRunnerApp({ workspaceDir, removeWorkspaceEntry: rmEntry })
+    t.after(() => app.close())
+    const stuck = await app.inject({ method: "POST", url: "/turns", payload: restoreTurnPayload("stuck-run", restoreUrl) })
+    assert.equal(stuck.statusCode, 200)
+    assert.match(stuck.body, /"type":"error"/)
+    assert.match(stuck.body, /ENOTEMPTY/)
+    assert.equal((await app.inject("/activity")).json().needsRestore, true)
+    const rejected = await app.inject({ method: "POST", url: "/checkpoint", payload: {
+      sessionId: "session", writerEpoch: 1, uploadUrl: pathToFileURL(join(checkpoints, "next.tar.gz")).href,
+    } })
+    assert.equal(rejected.statusCode, 409)
+    assert.match(rejected.body, /restore did not complete/)
+    failing = false
+    const recovered = await app.inject({ method: "POST", url: "/turns", payload: restoreTurnPayload("recovered-run", restoreUrl) })
+    assert.equal(recovered.statusCode, 200)
+    assert.match(recovered.body, /"type":"complete"/, new Error(recovered.body))
+    assert.equal((await app.inject("/activity")).json().needsRestore, undefined)
+    assert.deepEqual(await readdir(workspaceDir), ["restored.txt"])
   })
 
   it("distinguishes sandbox shutdown from an explicit turn interrupt", async t => {
