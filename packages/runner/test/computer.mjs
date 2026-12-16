@@ -2,6 +2,8 @@
 // MCP over HTTP without model calls or any external accounts.
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
+import { execFile } from "node:child_process"
+import { promisify } from "node:util"
 import { once } from "node:events"
 import { readFile, readdir, writeFile } from "node:fs/promises"
 import { createServer } from "node:http"
@@ -129,6 +131,29 @@ it("operates a shared browser and editor, pauses for handoff and discards a recy
     assert.match(await browser("back"), /Demo/)
     assert.equal(submissions, 0)
   })
+
+  for (const provider of ["claude", "codex"]) {
+    await t.test(provider + " has its own temporary desktop under exclusive control", async () => {
+      const profiles = async () => (await readdir("/tmp")).filter(name => name.startsWith("moyai-desktop-"))
+      const before = await profiles()
+      const stream = base.replace(/^http/, "ws") + "/computer/stream?mode=" + provider + "&epoch=1&clientId=" + clientId
+      const owner = new WebSocket(stream, { headers })
+      await once(owner, "message")
+      await eventually(state, s => s.controlled)
+      const added = (await profiles()).filter(name => !before.includes(name))
+      assert.equal(added.length, 1)
+      const env = { DISPLAY: ":98", XAUTHORITY: join("/tmp", added[0], "Xauthority") }
+      const visible = () => promisify(execFile)("xdotool", ["search", "--onlyvisible", "--class", "XTerm"], { env })
+        .then(result => result.stdout.trim(), () => "")
+      await eventually(visible, Boolean)
+      assert.equal((await command({ action: "screenshot" })).statusCode, 409)
+      assert.equal((await command({ action: "paste", text: "test", clientId: randomUUID() })).statusCode, 409)
+      owner.terminate()
+      await eventually(state, s => !s.controlled)
+      assert.deepEqual(await profiles(), before)
+      assert.match(await browser("snapshot"), /Demo/)
+    })
+  }
 
   await t.test("exclusive control, pause, answer exactly once and require a fresh observation", async () => {
     await tool("capture", "start_recording")

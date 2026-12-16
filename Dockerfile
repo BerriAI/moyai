@@ -35,7 +35,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
       xvfb xauth x11-utils x11vnc openbox chromium ffmpeg \
       fonts-liberation fonts-noto-color-emoji fonts-noto-cjk \
       dbus-x11 at-spi2-core python3-gi gir1.2-atspi-2.0 python3-pyatspi \
-      xdotool xclip mousepad
+      xdotool xclip mousepad xterm xfonts-base xdg-utils
 RUN --mount=type=cache,target=/root/.npm \
     npm install -g --no-audit --no-fund \
       @agentclientprotocol/claude-agent-acp@0.118.0 \

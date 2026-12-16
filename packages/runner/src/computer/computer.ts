@@ -7,6 +7,7 @@ import { Display } from "./display.js"
 import { streamDesktop } from "./stream.js"
 
 interface Viewer {
+  display: Display
   clientId: string
   socket: WebSocket
   stop: () => Promise<void>
@@ -24,6 +25,8 @@ function busy(message: string): never {
 // One actor owns this runner's desktop. Serialize claim, action and release at
 // the same boundary so an in-flight click cannot land after a human takes over.
 export class Computer {
+  constructor(private readonly workspace = "/workspace") {}
+
   private display?: Display
   private capture?: Capture
   private queue = Promise.resolve()
@@ -41,7 +44,7 @@ export class Computer {
   async state(): Promise<ComputerState> {
     const media = await this.capture?.files.list() ?? []
     return {
-      available: true, running: !!this.display, controlled: !!this.owner,
+      available: true, subscriptions: true, running: !!this.display, controlled: !!this.owner,
       recording: !!this.capture?.recording, recordingError: this.capture?.recordingError,
       request: this.handoff?.request ?? null,
       media,
@@ -122,9 +125,12 @@ export class Computer {
   private async disconnect(view: Viewer) {
     if (!this.viewers.delete(view)) return
     view.socket.terminate()
-    await view.stop()
-    if (this.owner !== view) return
-    this.owner = undefined
+    if (this.owner !== view) return view.stop()
+    try {
+      await view.stop()
+    } finally {
+      this.owner = undefined
+    }
     this.observeFirst = true
     if (this.closed) return
     await this.display?.run("xdotool", "mouseup", "1", "mouseup", "2", "mouseup", "3",
@@ -132,22 +138,38 @@ export class Computer {
     if (!this.handoff) await this.capture?.endPause("resume")
   }
 
-  connect(socket: WebSocket, clientId: string, control: boolean) {
+  connect(socket: WebSocket, clientId: string, mode: "view" | "control" | "claude" | "codex") {
     return this.serial(async () => {
       if (this.owner) busy("Another tab has control.")
+      const control = mode !== "view"
+      const subscription = mode === "claude" || mode === "codex"
+      if (subscription && this.handoff) busy("Finish the handoff first.")
       const { display, capture } = await this.open()
       if (socket.readyState !== socket.OPEN) return
       if (control) {
         await capture.pause()
         await Promise.all([...this.viewers].map(v => this.disconnect(v)))
       }
-      const stop = await streamDesktop(display, socket, control).catch(async error => {
+      // A subscription screen never becomes the agent's display or capture source.
+      let screen = display
+      let stopStream: () => Promise<void>
+      try {
+        if (subscription) screen = await Display.start({ command: mode, workspace: this.workspace })
+        if (socket.readyState !== socket.OPEN) throw new Error("Viewer disconnected")
+        stopStream = await streamDesktop(screen, socket, control)
+      } catch (error) {
+        if (screen !== display) await screen.close()
         if (control && !this.handoff) await capture.endPause("resume")
         throw error
-      })
-      const view = { clientId, socket, stop }
+      }
+      const stop = async () => {
+        await stopStream()
+        if (screen !== display) await screen.close()
+      }
+      const view = { clientId, socket, stop, display: screen }
       this.viewers.add(view)
       if (control) this.owner = view
+      screen.onTerminalExit(() => socket.terminate())
       if (socket.readyState !== socket.OPEN) return this.disconnect(view)
       socket.once("close", () => { void this.serial(() => this.disconnect(view)).catch(() => {}) })
     })
@@ -157,7 +179,7 @@ export class Computer {
     return this.serial(async () => {
       if (command.action === "paste") {
         if (this.owner?.clientId !== command.clientId) busy("Take control before pasting.")
-        await this.display!.paste(command.text)
+        await this.owner.display.paste(command.text)
       } else if ("clientId" in command) {
         if (this.owner && this.owner.clientId !== command.clientId) busy("Another tab has control.")
         if ("requestId" in command && this.handoff?.request.id !== command.requestId) busy("Request expired.")

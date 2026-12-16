@@ -1,7 +1,7 @@
 import { type ChildProcess, execFile, spawn } from "node:child_process"
 import { randomBytes } from "node:crypto"
 import { once } from "node:events"
-import { mkdtemp, rm } from "node:fs/promises"
+import { mkdir, mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
@@ -20,18 +20,19 @@ export class Display {
   private readonly children = new Set<ChildProcess>()
   private browser?: BrowserContext
   private ocu?: Client
+  private terminal?: ChildProcess
   readonly env: Record<string, string>
 
-  private constructor(readonly dir: string) {
+  private constructor(readonly dir: string, screenId: string) {
     this.env = {
-      HOME: dir, PATH: process.env.PATH!, LANG: "C.UTF-8", DISPLAY: ":99",
+      HOME: dir, PATH: process.env.PATH!, LANG: "C.UTF-8", DISPLAY: screenId,
       XAUTHORITY: join(dir, "Xauthority"), XDG_RUNTIME_DIR: dir,
       DBUS_SESSION_BUS_ADDRESS: `unix:path=${dir}/bus`, NO_AT_BRIDGE: "0", GTK_A11Y: "always",
     }
   }
 
-  static async start() {
-    const display = new Display(await mkdtemp(join(tmpdir(), "moyai-desktop-")))
+  static async start(subscription?: { command: "claude" | "codex"; workspace: string }) {
+    const display = new Display(await mkdtemp(join(tmpdir(), "moyai-desktop-")), subscription ? ":98" : ":99")
     try {
       const { env } = display
       const auth = spawn("xauth", ["-q"], { env, stdio: ["pipe", "ignore", "ignore"] })
@@ -45,7 +46,20 @@ export class Display {
         await sleep(50)
       }
       await display.launch("openbox", ["--sm-disable"])
-      await display.page()
+      if (subscription) {
+        // Keep both native sign-in and browser state outside the workspace checkpoint.
+        env.BROWSER = "/usr/bin/chromium"
+        // Codex requires its helper binaries to live outside its temporary directory.
+        env.TMPDIR = join(display.dir, "tmp")
+        await mkdir(env.TMPDIR)
+        display.terminal = await display.launch("xterm", [
+          "-geometry", "120x36", "-fa", "Liberation Mono", "-fs", "12",
+          "-bg", "black", "-fg", "white", "-xrm", "XTerm*VT100.translations: #override Ctrl <Key>v: insert-selection(CLIPBOARD)",
+          "-e", "/usr/local/bin/" + subscription.command,
+        ], subscription.workspace)
+      } else {
+        await display.page()
+      }
       return display
     } catch (error) {
       await display.close()
@@ -53,11 +67,18 @@ export class Display {
     }
   }
 
-  async launch(name: string, args: string[]) {
-    const child = spawn(name, args, { env: this.env, cwd: this.dir, detached: true, stdio: "ignore" })
+  async launch(name: string, args: string[], cwd = this.dir) {
+    const child = spawn(name, args, { env: this.env, cwd, detached: true, stdio: "ignore" })
     this.children.add(child)
     child.once("close", () => this.children.delete(child))
     await once(child, "spawn")
+    return child
+  }
+
+  onTerminalExit(close: () => void) {
+    if (!this.terminal) return
+    if (this.terminal.exitCode !== null || this.terminal.signalCode) close()
+    else this.terminal.once("close", close)
   }
 
   async run(name: string, ...args: string[]) {
@@ -124,6 +145,7 @@ export class Display {
       try { process.kill(-child.pid, "SIGKILL") } catch { /* Already exited. */ }
       await stopped
     }))
-    await rm(this.dir, { recursive: true, force: true })
+    // Native clients can finish writing their profile while X shuts down.
+    await rm(this.dir, { recursive: true, force: true, maxRetries: 5 })
   }
 }

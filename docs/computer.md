@@ -2,6 +2,12 @@
 
 Start a chat with **Codex** or **Claude Code** using the Moyai image for the sandbox runner. The agent and the **Computer** panel share one Linux desktop inside the sandbox. They cannot control your local desktop through this feature.
 
+## Use a Claude or ChatGPT subscription
+
+Open **Computer** in a trusted personal workspace. Once the desktop starts, choose **Claude via Claude Code** or **ChatGPT via Codex**. Sign in with your plan in the CLI and enter prompts in its terminal. The CLI works in the session workspace. Regular Moyai chat continues to use the configured gateway.
+
+The CLI shares the sandbox's operating system account and files with the agent. Only use it with code and processes you trust. The agent's desktop and recording stay paused while you have control. **End session**, closing the panel, or losing the connection closes the temporary desktop and removes its home directory. Save your work in the workspace before disconnecting. Sign in again for each new connection.
+
 ## Record a demo
 
 Ask for a video in the same message as the task. For example, with your app running in the sandbox, send this prompt.
