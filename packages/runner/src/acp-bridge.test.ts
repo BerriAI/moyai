@@ -72,6 +72,10 @@ createInterface({ input: process.stdin }).on("line", async line => {
     if (models.ok) await models.json()
     reply({})
   } else if (method === "session/new") {
+    if (process.env.ACP_TEST_NO_PREPARED_SESSION === "1") {
+      send({ id, error: { code: -32603, message: "Could not prepare session" } })
+      return
+    }
     mcp = params.mcpServers.find(server => server.name === "litellm")?.url
     const configOptions = process.env.MOCK_CONFIG_OPTIONS === "1"
       ? [{ id: "model", category: "model", type: "select", currentValue: "default", options: [{ value: "default", name: "Default" }] }]
@@ -658,6 +662,22 @@ describe("ACP process reuse", () => {
       }
     })
     assert.equal(exitedBeforeNewSession, true)
+  })
+
+  it("does not report prewarm readiness when adapters initialize but cannot create a session", async t => {
+    const previous = process.env.ACP_TEST_NO_PREPARED_SESSION
+    const previousLog = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_NO_PREPARED_SESSION = "1"
+    process.env.ACP_TEST_LOG = log
+    t.after(() => {
+      if (previous === undefined) delete process.env.ACP_TEST_NO_PREPARED_SESSION
+      else process.env.ACP_TEST_NO_PREPARED_SESSION = previous
+      if (previousLog === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = previousLog
+    })
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(3000), ["claude-code", "codex"]), false)
   })
 
   it("publishes prewarm readiness after Claude and Codex without waiting for Hermes", async t => {

@@ -755,7 +755,8 @@ export class AcpBridge {
       .slice(0, this.maxProcesses)
       .map(harness => ({
         id: harness.id,
-        ready: this.prepare(harness, PREWARM_MODELS.get(harness.id)!, cwd, computer, signal, relayBase).catch(() => false),
+        ready: this.prepare(harness, PREWARM_MODELS.get(harness.id)!, cwd, computer, signal, relayBase, waitFor !== undefined)
+          .catch(() => false),
       }))
     if (waitFor) {
       const preferred = await Promise.all(preparations.filter(({ id }) => waitFor.includes(id)).map(({ ready }) => ready))
@@ -764,7 +765,8 @@ export class AcpBridge {
     return (await Promise.all(preparations.map(({ ready }) => ready))).some(Boolean)
   }
 
-  private async prepare(harness: AcpTurn["harness"], model: string, cwd: string, computer: boolean, signal: AbortSignal, relayBase: string): Promise<boolean> {
+  private async prepare(harness: AcpTurn["harness"], model: string, cwd: string, computer: boolean, signal: AbortSignal,
+    relayBase: string, requireSession: boolean): Promise<boolean> {
     let env!: NodeJS.ProcessEnv
     const entry = this.spawnProcess(harness, cwd, (relay, git) => {
       env = withoutGitHubCredentials(relaySpawnEnvironment(harness, computer, {}, model, relay!.gatewayUrl))
@@ -794,6 +796,10 @@ export class AcpBridge {
         return entry.connection.agent.request<NewSessionResponse>(methods.agent.session.new, { cwd, mcpServers: [] })
       }
       entry.preparedSession = await prepareSession().catch(() => undefined)
+      if (requireSession && !entry.preparedSession?.sessionId) {
+        await expire()
+        return false
+      }
       setup.throwIfAborted()
       entry.connection.signal.throwIfAborted()
       entry.busy = false
