@@ -840,6 +840,8 @@ it("warms the next immutable generation's full minimum while the previous one se
       return fakeRolloutSandbox(`${generation}-${randomUUID().slice(0, 8)}`)
     })
     t.mock.method(Sandbox, "connect", async ({ sandboxId }: { sandboxId: string }) => fakeRolloutSandbox(sandboxId))
+    t.mock.method(SandboxManager.prototype, "getSandboxInfo",
+      async (id: string) => ({ id, status: { state: "Running" } }) as unknown as SandboxInfo)
     t.mock.method(SandboxManager.prototype, "renewSandbox", async () => {})
     const kill = t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
     t.mock.method(globalThis, "fetch", async (url: string) =>
