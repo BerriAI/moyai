@@ -280,7 +280,7 @@ describe("delegated LiteLLM sign-in", () => {
     assert.equal((await login.identify(second)).teamId, team)
   })
 
-  it("issues an MCP credential only for interactive non-bot turns and redacts runner echoes", async (t) => {
+  it("grants interactive tools independently of web mentions and keeps unattended turns isolated", async (t) => {
     const server = await createServer({ config })
     t.after(() => server.close())
     const { orchestrator, store } = server
@@ -309,9 +309,16 @@ describe("delegated LiteLLM sign-in", () => {
       assert.equal(result?.payload.text, options.interactive && !options.botId ? "[REDACTED]" : "done")
     }
     assert.ok(turns[0].gatewayMcpToken)
+    assert.ok(turns[0].computerKey)
+    assert.deepEqual(turns[0].skills?.selected, [])
+    assert.ok(turns[0].skills?.token)
+    assert.notEqual(turns[0].skills.token, turns[0].gatewayMcpToken)
     assert.notEqual(turns[0].gatewayMcpToken, turns[0].gatewayApiKey)
-    assert.equal(turns[1].gatewayMcpToken, undefined)
-    assert.equal(turns[2].gatewayMcpToken, undefined)
+    for (const turn of turns.slice(1)) {
+      assert.equal(turn.gatewayMcpToken, undefined)
+      assert.equal(turn.computerKey, undefined)
+      assert.equal(turn.skills, undefined)
+    }
   })
 
   it("scopes HTTP MCP sessions to a chat run and signs each upstream request", async (t) => {
@@ -646,6 +653,7 @@ describe("delegated LiteLLM Skills Hub", () => {
     assert.notEqual(turns[0].skills?.token, turns[1].skills?.token)
     const events = await store.listEvents(session.id)
     assert.deepEqual(events.find(e => e.kind === "user_message")?.payload.mentions, mentions)
+    assert.equal(events.filter(e => e.kind === "user_message")[1].payload.mentions, undefined)
     assert.deepEqual(events.filter(e => e.kind === "assistant_message").map(e => e.payload.text), ["[REDACTED]", "[REDACTED]"])
   })
 })

@@ -29,7 +29,11 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
   const root = await app.listen({ port: 0, host: "localhost" })
   t.after(() => app.close())
   const runner = Fastify()
-  const skills = registerSkills(runner, root + "/")
+  const previous = process.env.MOYAI_INTERNAL_URL
+  process.env.MOYAI_INTERNAL_URL = root + "/"
+  const skills = registerSkills(runner)
+  if (previous === undefined) delete process.env.MOYAI_INTERNAL_URL
+  else process.env.MOYAI_INTERNAL_URL = previous
   t.after(async () => { await skills.end(); await runner.close() })
   await runner.listen({ port: 0, host: "localhost" })
   const request = RunnerTurnRequestSchema.parse({

@@ -114,8 +114,8 @@ function configuredRelay(publicUrl?: string) {
   }
 }
 
-export function registerSkills(app: FastifyInstance, publicUrl = process.env.MOYAI_PUBLIC_URL) {
-  const relay = configuredRelay(publicUrl)
+export function registerSkills(app: FastifyInstance, serverUrl = process.env.MOYAI_INTERNAL_URL || process.env.MOYAI_PUBLIC_URL) {
+  const relay = configuredRelay(serverUrl)
   let current: TurnSkills | undefined
   app.post("/skills/mcp", async (request, reply) => {
     if (!current || current.signal.aborted || request.headers.authorization !== `Bearer ${current.token}`) {
@@ -133,7 +133,7 @@ export function registerSkills(app: FastifyInstance, publicUrl = process.env.MOY
     async begin(req: RunnerTurnRequest, signal: AbortSignal) {
       if (!req.skills) return
       if (!relay || relay !== req.gatewayBaseUrl) {
-        if (req.skills.selected.length) throw new Error("This runner needs the same MOYAI_PUBLIC_URL as the server to use skills.")
+        if (req.skills.selected.length) throw new Error("Match the runner's MOYAI_INTERNAL_URL or MOYAI_PUBLIC_URL to the server to use skills.")
         return
       }
       const turn = new TurnSkills(relay + "/skills", req.skills.token, signal)

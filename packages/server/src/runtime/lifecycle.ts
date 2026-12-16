@@ -371,6 +371,11 @@ export class SessionOrchestrator {
   }
 
   async startTurn(params: TurnInput): Promise<{ run: Run; deduplicated: boolean }> {
+    // A queued interactive turn must never pick up a replacement sign-in.
+    if (this.durable && this.gateway.login && params.interactive && !params.loginRevision) {
+      const { revision } = await this.gateway.login.account(params.userId)
+      params = { ...params, loginRevision: revision }
+    }
     const enqueue = async (store: Store, session: Session | null) => {
       if (!session) throw new Error(`Session ${params.sessionId} not found`)
       return this.enqueueTurn(store, session, params)
@@ -568,7 +573,7 @@ export class SessionOrchestrator {
     return JSON.stringify({
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
       delegation, hindsight,
-      computerKey: interactive && !session.botId && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
+      computerKey: allowTools && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
       prompt: [repositories.promptPrefix, bot?.systemPrompt, connectorHint, handoff.prompt].filter(Boolean).join("\n\n"),
       history, harness, modelId: run.modelId, nativeSessionId: session.nativeSessionId,
       gatewayBaseUrl: access.gatewayBaseUrl, gatewayApiKey: access.gatewayApiKey,

@@ -105,8 +105,7 @@ export class SkillsHub {
       if (item.start < cursor || !text.startsWith(label, item.start)) throw new HubError(400, "Invalid message mention.")
       cursor = item.start + label.length
     }
-    // The presence of a web draft (even with no mentions) enables discovery.
-    // Other callers, including Slack, never opt in. Plain chat does no Hub I/O.
+    if (!mentions.length) return
     const skills = selectedSkills(mentions)
     if (!skills.length) return this.login ? { mentions } : undefined
     const auth = await this.auth(userId)

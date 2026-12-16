@@ -58,6 +58,8 @@ describe("OpenSandbox ready timeout configuration", () => {
     const config = loadConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
       MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: "210",
+      MOYAI_INTERNAL_URL: "https://callbacks.example.test",
+      MOYAI_PUBLIC_URL: "https://app.example.test",
     })
     const provider = new OpenSandboxProvider(config)
     await provider.allocate("sess-1", DEFAULT_BLUEPRINTS[0])
@@ -70,6 +72,8 @@ describe("OpenSandbox ready timeout configuration", () => {
       210,
     )
     assert.equal(capturedCreateOptions?.readyTimeoutSeconds, 210)
+    assert.equal(capturedCreateOptions?.env?.MOYAI_INTERNAL_URL, config.internalUrl)
+    assert.equal(capturedCreateOptions?.env?.MOYAI_PUBLIC_URL, config.publicUrl)
 
     mock.restoreAll()
   })
