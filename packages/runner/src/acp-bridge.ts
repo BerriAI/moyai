@@ -954,7 +954,7 @@ export class AcpBridge {
       if (REUSABLE_HARNESS_COMMANDS.has(req.harness.command)) {
         await this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, addSecret)
       } else {
-        await withGitHubCredentialFile(req.env, files => this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, addSecret, files))
+        await withGitHubCredentialFile(req.env, files => this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, addSecret, files), key)
       }
       return
     }

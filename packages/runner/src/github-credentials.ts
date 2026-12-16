@@ -68,6 +68,69 @@ export function gitIdentityConfig(
   return lines.join("\n") + "\n"
 }
 
+/**
+ * Session-stable Git defaults. The file GIT_CONFIG_GLOBAL points at is written once,
+ * so `git config --global` writes made by the harness persist across turns; only the
+ * managed identity include is rewritten at turn boundaries.
+ */
+export class SessionGitDefaults {
+  private readonly dir = mkdtempSync(join(tmpdir(), "moyai-git-"))
+  private readonly gitConfig = join(this.dir, "gitconfig")
+  private readonly identityConfig = join(this.dir, "identity.gitconfig")
+  private configured = false
+
+  configure(inheritedEnv: Record<string, string | undefined>): string {
+    if (!this.configured) {
+      this.configured = true
+      try {
+        writeFileSync(this.identityConfig, gitIdentityConfig(undefined, {}), { mode: 0o600, flag: "wx" })
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
+      }
+      writeFileSync(this.gitConfig, gitIdentityConfig(undefined, inheritedEnv, this.identityConfig), { mode: 0o600 })
+    }
+    return this.gitConfig
+  }
+
+  begin(turnEnv: Record<string, string>): void {
+    // Apply the turn's granted identity; each turn replaces the previous one.
+    writeFileSync(this.identityConfig, gitIdentityConfig(gitIdentity(turnEnv), {}), { mode: 0o600 })
+  }
+
+  end(): void {
+    try {
+      // Idle sessions keep inherited and session-saved configuration, never the previous grant's identity.
+      writeFileSync(this.identityConfig, gitIdentityConfig(undefined, {}), { mode: 0o600 })
+    } catch {
+      // A closed session has nothing to restore.
+    }
+  }
+
+  close(): void {
+    rmSync(this.dir, { recursive: true, force: true })
+  }
+}
+
+// Turn-scoped harness processes die with their turn, so their saved Git settings
+// live in per-session defaults owned by the runner process instead.
+const turnScopedDefaults = new Map<string, SessionGitDefaults>()
+
+function sessionGitDefaults(sessionKey: string): SessionGitDefaults {
+  let defaults = turnScopedDefaults.get(sessionKey)
+  if (defaults) {
+    turnScopedDefaults.delete(sessionKey)
+  } else {
+    for (const [oldest, evicted] of turnScopedDefaults) {
+      if (turnScopedDefaults.size < 32) break
+      evicted.close()
+      turnScopedDefaults.delete(oldest)
+    }
+    defaults = new SessionGitDefaults()
+  }
+  turnScopedDefaults.set(sessionKey, defaults)
+  return defaults
+}
+
 function configureCredentialHelper(env: NodeJS.ProcessEnv, command: string, useHttpPath: boolean): void {
   env.GIT_TERMINAL_PROMPT = "0"
   const count = Number(env.GIT_CONFIG_COUNT || "0")
@@ -104,24 +167,30 @@ export function scopedGitHubTokens(serialized?: string): string[] {
 export async function withGitHubCredentialFile<T>(
   turnEnv: Record<string, string>,
   run: (files?: GitHubTurnFiles) => Promise<T>,
+  sessionKey?: string,
 ): Promise<T> {
   const scoped = turnEnv[scopedTokensKey]
   const identity = gitIdentity(turnEnv)
   if (!scoped && !identity) return run()
   if (scoped && scopedGitHubTokens(scoped).length === 0) throw new Error("Invalid GitHub installation credentials")
   const dir = await mkdtemp(join(tmpdir(), "moyai-github-"))
+  const defaults = identity && sessionKey !== undefined ? sessionGitDefaults(sessionKey) : undefined
   try {
     const files: GitHubTurnFiles = {}
     if (scoped) {
       files.credentials = join(dir, "credentials.json")
       await writeFile(files.credentials, scoped, { mode: 0o600 })
     }
-    if (identity) {
+    if (defaults) {
+      files.gitConfig = defaults.configure({ ...process.env, ...turnEnv })
+      defaults.begin(turnEnv)
+    } else if (identity) {
       files.gitConfig = join(dir, "gitconfig")
       await writeFile(files.gitConfig, gitIdentityConfig(identity, { ...process.env, ...turnEnv }), { mode: 0o600 })
     }
     return await run(files)
   } finally {
+    defaults?.end()
     await rm(dir, { recursive: true, force: true })
   }
 }
@@ -167,20 +236,15 @@ export class GitHubCredentialLease {
   private readonly dir = mkdtempSync(join(tmpdir(), "moyai-github-"))
   private readonly file = join(this.dir, "credentials.json")
   private readonly hosts = join(this.dir, "hosts.yml")
-  private readonly gitConfig = join(this.dir, "gitconfig")
-  private readonly identityConfig = join(this.dir, "identity.gitconfig")
-  private inheritedEnv: Record<string, string | undefined> = process.env
+  private readonly defaults = new SessionGitDefaults()
 
   environment(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-    this.inheritedEnv = { GIT_CONFIG_GLOBAL: baseEnv.GIT_CONFIG_GLOBAL, XDG_CONFIG_HOME: baseEnv.XDG_CONFIG_HOME, HOME: baseEnv.HOME }
-    writeFileSync(this.identityConfig, gitIdentityConfig(undefined, {}), { mode: 0o600 })
-    // `git config --global` writes land in this file and persist for the whole session;
-    // only the managed identity include below is rewritten at turn boundaries.
-    writeFileSync(this.gitConfig, gitIdentityConfig(undefined, this.inheritedEnv, this.identityConfig), { mode: 0o600 })
     const env = withoutGitHubCredentials(baseEnv)
     env[scopedFileKey] = this.file
     env.GH_CONFIG_DIR = this.dir
-    env.GIT_CONFIG_GLOBAL = this.gitConfig
+    env.GIT_CONFIG_GLOBAL = this.defaults.configure({
+      GIT_CONFIG_GLOBAL: baseEnv.GIT_CONFIG_GLOBAL, XDG_CONFIG_HOME: baseEnv.XDG_CONFIG_HOME, HOME: baseEnv.HOME,
+    })
     configureCredentialHelper(env, `!f() { if [ "$1" = get ]; then node -e '
       const input = require("node:fs").readFileSync(0, "utf8");
       const path = input.match(/^path=(.*)$/m)?.[1]?.replace(/[.]git$/i, "").toLowerCase();
@@ -207,22 +271,18 @@ export class GitHubCredentialLease {
       writeFileSync(this.hosts, JSON.stringify({ "github.com": { user: "x-access-token", oauth_token: cli, git_protocol: "https" } }),
         { mode: 0o600, flag: "wx" })
     }
-    // Apply the identity only once the turn's credential grant succeeds; each turn replaces the previous one.
-    writeFileSync(this.identityConfig, gitIdentityConfig(gitIdentity(turnEnv), {}), { mode: 0o600 })
+    // Apply the identity only once the turn's credential grant succeeds.
+    this.defaults.begin(turnEnv)
   }
 
   end(): void {
     rmSync(this.file, { force: true })
     rmSync(this.hosts, { force: true })
-    try {
-      // An idle lease keeps inherited and session-saved configuration, never the previous grant's identity.
-      writeFileSync(this.identityConfig, gitIdentityConfig(undefined, {}), { mode: 0o600 })
-    } catch {
-      // A closed lease has nothing to restore.
-    }
+    this.defaults.end()
   }
 
   close(): void {
     rmSync(this.dir, { recursive: true, force: true })
+    this.defaults.close()
   }
 }

@@ -359,6 +359,34 @@ describe("Sandbox Git identity", () => {
     }
   })
 
+  it("preserves Git settings saved by a turn-scoped harness for later turns of the same session", async () => {
+    const { home, env: base } = await identityFreeHome()
+    await writeFile(join(home, ".gitconfig"), imageConfig)
+    const turnEnv = { GITHUB_TOKEN: token, MOYAI_GIT_COMMITTER: JSON.stringify(identity) }
+    const sessionKey = `turn-scoped-session-${Date.now()}`
+    let repo: string | undefined
+    try {
+      await withGitHubCredentialFile(turnEnv, async files => {
+        const env = withGitHubCredentials({ ...base, ...turnEnv }, turnEnv, files)
+        repo = await initRepo(env)
+        execFileSync("git", ["config", "--global", "core.editor", "turn-editor"], { cwd: repo, env })
+        assert.equal(commit(repo, env, "granted"), `${grantedIdent}|${grantedIdent}`)
+      }, sessionKey)
+      await withGitHubCredentialFile(turnEnv, async files => {
+        const env = withGitHubCredentials({ ...base, ...turnEnv }, turnEnv, files)
+        assert.equal(execFileSync("git", ["config", "--get", "core.editor"], { cwd: repo!, env, encoding: "utf8" }).trim(),
+          "turn-editor", "a setting saved in one turn-scoped turn is still saved in the next turn")
+        assert.equal(commit(repo!, env, "next"), `${grantedIdent}|${grantedIdent}`,
+          "the granted identity still applies in the next turn")
+      }, sessionKey)
+      assert.equal(await readFile(join(home, ".gitconfig"), "utf8"), imageConfig,
+        "settings saved in the session never mutate the inherited global file")
+    } finally {
+      if (repo) await rm(repo, { recursive: true, force: true })
+      await rm(home, { recursive: true, force: true })
+    }
+  })
+
   it("ignores a malformed identity grant instead of configuring Git", async () => {
     const { home, env: base } = await identityFreeHome()
     const lease = new GitHubCredentialLease()
