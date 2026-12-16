@@ -229,6 +229,7 @@ describe("Moyai Helm chart checkpoint storage", () => {
 
   it("rejects pod-local checkpoints with several replicas and invalid backends", () => {
     assert.throws(() => renderDeployment(["storage.backend=local", "replicaCount=2"]), /cannot be used with replicaCount > 1/)
+    assert.throws(() => renderDeployment(["storage.backend=local", "autoscaling.enabled=true"]), /cannot be used with autoscaling.maxReplicas > 1/)
     assert.throws(() => renderDeployment(["storage.backend=s3"]), /requires storage\.s3Bucket/)
     assert.throws(() => renderDeployment(["storage.backend=disk"]), /(must be postgres, s3 or local|backend)/)
   })

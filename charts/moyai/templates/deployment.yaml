@@ -15,6 +15,9 @@
 {{- if and (eq $backend "local") (gt (int .Values.replicaCount) 1) }}
 {{- fail "storage.backend=local keeps checkpoints in one pod's filesystem and cannot be used with replicaCount > 1; use postgres or s3" }}
 {{- end }}
+{{- if and (eq $backend "local") .Values.autoscaling.enabled (gt (int .Values.autoscaling.maxReplicas) 1) }}
+{{- fail "storage.backend=local cannot be used with autoscaling.maxReplicas > 1; use postgres or s3" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
