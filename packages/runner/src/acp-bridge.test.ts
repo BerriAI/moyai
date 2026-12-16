@@ -3,9 +3,11 @@ import { execFileSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { createServer } from "node:http"
+import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
-import { delimiter, join } from "node:path"
+import { delimiter, dirname, join } from "node:path"
 import { after, before, describe, it, test } from "node:test"
+import { fileURLToPath } from "node:url"
 import { setTimeout as delay } from "node:timers/promises"
 import type { ToolCallUpdate } from "@agentclientprotocol/sdk/unstable"
 import { trace } from "@opentelemetry/api"
@@ -3149,5 +3151,167 @@ test("extracts redacted rawInput edit previews before diff content arrives", () 
       content: [{ type: "diff", path: "src/app.ts", oldText: "old", newText: "final" }],
     }, started)
     assert.deepEqual(completed.edits, [{ path: "src/app.ts", oldText: "old", newText: "final" }])
+  })
+})
+
+// A Codex app-server test double. The production codex-acp adapter spawns it via
+// CODEX_PATH, negotiates the app-server handshake, and sends the effective
+// thread/start and turn/start requests to it, which it logs for assertions.
+const fakeCodexAppServer = `#!${process.execPath}
+const fs = require("node:fs")
+const { createInterface } = require("node:readline")
+const log = entry => fs.appendFileSync(process.env.FAKE_CODEX_LOG, JSON.stringify(entry) + "\\n")
+const send = value => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...value }) + "\\n")
+const notify = (method, params) => send({ method, params })
+let threads = 0
+let turns = 0
+createInterface({ input: process.stdin }).on("line", line => {
+  const { id, method, params } = JSON.parse(line)
+  if (method === undefined) return
+  log({ method, params })
+  const reply = result => send({ id, result })
+  switch (method) {
+    case "initialize":
+      return reply({ userAgent: "fake-codex", codexHome: process.env.CODEX_HOME })
+    case "config/read":
+      return reply({ config: {}, layers: [], origins: {} })
+    case "configRequirements/read":
+      return reply({ requirements: null })
+    case "account/read":
+      return reply({ account: { type: "apiKey" }, requiresOpenaiAuth: false })
+    case "model/list":
+      return reply({ data: [{ id: "gpt-5.4", model: "gpt-5.4", displayName: "GPT 5.4", description: "",
+        supportedReasoningEfforts: [], defaultReasoningEffort: "medium", isDefault: true, isRecommended: true }], nextCursor: null })
+    case "thread/start": {
+      const thread = { id: "thread-" + ++threads, parentThreadId: null, status: { type: "idle" },
+        path: null, cwd: params.cwd, preset: null, metadata: null }
+      reply({ thread })
+      return notify("thread/started", { thread })
+    }
+    case "thread/read":
+      return reply({ thread: { id: params.threadId, parentThreadId: null, status: { type: "notLoaded" },
+        path: null, cwd: null, preset: null, metadata: null } })
+    case "thread/resume":
+      // Carries the permissions Codex persisted for the session, as the real app-server
+      // does, so the adapter restores the matching agent mode instead of the default.
+      return reply({ thread: { id: params.threadId, parentThreadId: null, status: { type: "idle" },
+        path: null, cwd: params.cwd ?? null, preset: null, metadata: null,
+        sandbox: { type: "workspaceWrite" }, approvalPolicy: "on-request", approvalsReviewer: "auto_review" } })
+    case "turn/start": {
+      const turn = { id: "turn-" + ++turns, clientTurnId: null, rootTurnId: null, items: [], itemsView: "notLoaded",
+        status: "completed", error: null, startedAt: null, completedAt: null, durationMs: null }
+      reply({ turn: { ...turn, status: "inProgress" } })
+      notify("turn/started", { threadId: params.threadId, turn: { ...turn, status: "inProgress" } })
+      notify("item/completed", { threadId: params.threadId, turnId: turn.id,
+        item: { id: "item-" + turns, type: "agentMessage", text: "ok", phase: null } })
+      return notify("turn/completed", { threadId: params.threadId, turn, usage: null })
+    }
+    default:
+      return reply({})
+  }
+})
+`
+
+describe("Codex workspace-write sandbox network access", () => {
+  let root: string
+  let adapterDir: string
+  let appServerLog: string
+  let gatewayBaseUrl: string
+  let gateway: ReturnType<typeof createServer>
+  const originalPath = process.env.PATH
+  const codexHarness = DEFAULT_HARNESSES.find(harness => harness.command === "codex-acp")!
+
+  before(async () => {
+    root = await mkdtemp(join(tmpdir(), "moyai-codex-network-"))
+    appServerLog = join(root, "app-server.log")
+    // The exact adapter package version the sandbox image installs.
+    adapterDir = dirname(createRequire(import.meta.url).resolve("@agentclientprotocol/codex-acp/package.json"))
+    const bin = join(root, "bin")
+    await mkdir(bin)
+    await writeFile(join(bin, "codex-acp"),
+      `#!/bin/sh\nexec "${process.execPath}" "${join(adapterDir, "dist", "index.js")}" "$@"\n`, { mode: 0o700 })
+    await writeFile(join(root, "codex"), fakeCodexAppServer, { mode: 0o700 })
+    await mkdir(join(root, "codex-home"))
+    await mkdir(join(root, "workspace"))
+    process.env.PATH = [bin, originalPath].filter(Boolean).join(delimiter)
+    gateway = createServer((req, res) => {
+      if (req.url?.endsWith("/models")) {
+        res.setHeader("content-type", "application/json")
+        res.end(JSON.stringify({ object: "list", data: [{ id: "gpt-5.4", object: "model", created: 0, owned_by: "openai" }] }))
+        return
+      }
+      res.statusCode = 404
+      res.end("{}")
+    })
+    await new Promise<void>(resolve => gateway.listen(0, "127.0.0.1", resolve))
+    gatewayBaseUrl = `http://127.0.0.1:${(gateway.address() as { port: number }).port}/v1`
+  })
+
+  after(async () => {
+    if (originalPath === undefined) delete process.env.PATH
+    else process.env.PATH = originalPath
+    await new Promise(resolve => gateway.close(resolve))
+    await rm(root, { recursive: true, force: true })
+  })
+
+  function codexRequest(runId: string, nativeSessionId?: string) {
+    return RunnerTurnRequestSchema.parse({
+      sessionId: "codex-network-session", runId, writerEpoch: 1, prompt: "hello", harness: codexHarness,
+      modelId: "gpt-5.4", gatewayBaseUrl, gatewayApiKey: "<API_KEY>",
+      attribution: { "x-moyai-user-id": "owner", "x-moyai-session-id": "codex-network-session",
+        "x-moyai-run-id": runId, "x-moyai-harness-id": codexHarness.id },
+      env: { CODEX_PATH: join(root, "codex"), CODEX_HOME: join(root, "codex-home"), FAKE_CODEX_LOG: appServerLog },
+      ...(nativeSessionId ? { nativeSessionId } : {}),
+    })
+  }
+
+  async function runCodexTurn(req: ReturnType<typeof codexRequest>) {
+    const bridge = new AcpBridge()
+    const events: RunnerStreamEvent[] = []
+    try {
+      await bridge.runTurn(req, join(root, "workspace"), new AbortController().signal, event => events.push(event))
+    } finally {
+      await bridge.close()
+    }
+    assert.deepEqual(events.at(-1), { type: "complete", text: "ok", usage: undefined })
+    return events.find(event => event.type === "native_session")?.nativeSessionId
+  }
+
+  async function turnStarts() {
+    return (await readFile(appServerLog, "utf8")).trim().split("\n").filter(Boolean)
+      .map(line => JSON.parse(line) as { method: string; params: Record<string, unknown> })
+      .filter(entry => entry.method === "turn/start")
+      .map(({ params }) => ({
+        approvalPolicy: params.approvalPolicy,
+        approvalsReviewer: params.approvalsReviewer,
+        sandboxPolicy: params.sandboxPolicy,
+      }))
+  }
+
+  it("starts fresh and resumed Codex turns with workspace-write network access and unchanged approvals", async () => {
+    // The Codex command sandbox may reach the network: OpenSandbox still constrains all egress,
+    // while the approval policy, the Guardian auto-review reviewer and the filesystem policy stay as shipped.
+    const expected = {
+      approvalPolicy: "on-request",
+      approvalsReviewer: "auto_review",
+      sandboxPolicy: {
+        type: "workspaceWrite", writableRoots: [], networkAccess: true,
+        excludeTmpdirEnvVar: false, excludeSlashTmp: false,
+      },
+    }
+    const nativeSessionId = await runCodexTurn(codexRequest("first"))
+    assert.ok(nativeSessionId)
+    assert.deepEqual(await turnStarts(), [expected])
+    // A resumed session on a fresh adapter process keeps the same effective policy.
+    await runCodexTurn(codexRequest("second", nativeSessionId))
+    assert.deepEqual(await turnStarts(), [expected, expected])
+    // The read-only mode stays network-denied in the shipped adapter.
+    const dist = await readFile(join(adapterDir, "dist", "index.js"), "utf8")
+    assert.match(dist, /type: "readOnly",\n {6}networkAccess: false/)
+    // The sandbox image installs the adapter version this regression test drives.
+    const dockerfile = await readFile(fileURLToPath(new URL("../../../Dockerfile", import.meta.url)), "utf8")
+    const manifest = JSON.parse(await readFile(join(adapterDir, "package.json"), "utf8")) as { version: string }
+    assert.ok(dockerfile.includes(`@agentclientprotocol/codex-acp@${manifest.version}`),
+      `Dockerfile must install the codex-acp version the regression test drives (${manifest.version})`)
   })
 })
