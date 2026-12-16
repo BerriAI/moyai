@@ -306,6 +306,37 @@ export class PostgresStore implements Store {
     return Number(result.rows[0].count)
   }
 
+  async spendRequestBudget(subject: string, bucket: string, max: number): Promise<number | null> {
+    const { rows } = await this.db.execute(sql`
+      WITH tick AS (
+        SELECT date_trunc('minute', statement_timestamp()) AS window_start
+      ), spent AS (
+        INSERT INTO request_budgets (subject, bucket, window_start, used)
+        SELECT ${subject}, ${bucket}, window_start, 1 FROM tick
+        ON CONFLICT (subject, bucket) DO UPDATE SET
+          used = CASE WHEN request_budgets.window_start < excluded.window_start THEN 1 ELSE request_budgets.used + 1 END,
+          window_start = excluded.window_start
+        WHERE request_budgets.window_start < excluded.window_start
+          OR (request_budgets.window_start = excluded.window_start AND request_budgets.used < ${max})
+        RETURNING 1
+      )
+      SELECT CASE WHEN EXISTS (SELECT 1 FROM spent) THEN NULL
+        ELSE greatest(1, ceil(extract(epoch FROM window_start + interval '1 minute' - clock_timestamp())))::int
+        END AS retry_after FROM tick
+    `)
+    return rows[0].retry_after as number | null
+  }
+
+  async pruneRequestBudgets(): Promise<void> {
+    await this.db.execute(sql`
+      DELETE FROM request_budgets WHERE (subject, bucket) IN (
+        SELECT subject, bucket FROM request_budgets
+        WHERE window_start < now() - interval '10 minutes'
+        ORDER BY window_start LIMIT 1000 FOR UPDATE SKIP LOCKED
+      )
+    `)
+  }
+
   async dispatchCommand(command: SessionCommand, send: (command: SessionCommand) => Promise<void>) {
     return this.db.transaction(async tx => {
       const result = await tx.execute(sql`SELECT c.id FROM session_commands c

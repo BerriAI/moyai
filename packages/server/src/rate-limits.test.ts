@@ -1,0 +1,72 @@
+import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
+import { it } from "node:test"
+import fastifyRateLimit from "@fastify/rate-limit"
+import Fastify from "fastify"
+import { createAuthenticator, registerProxyApiAuthentication } from "./auth/auth.js"
+import { loadConfig } from "./config.js"
+import { MemoryStore, PostgresStore } from "./db/store.js"
+import { registerAuthenticatedRateLimits } from "./rate-limits.js"
+
+it("isolates same-IP user budgets for metadata, SSE, and turns while limiting anonymous traffic", async t => {
+  t.mock.method(Date, "now", () => 60_000)
+  const proxySecret = randomUUID()
+  const config = loadConfig({ MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: proxySecret })
+  const app = Fastify()
+  t.after(() => app.close())
+  await app.register(fastifyRateLimit, { global: false, max: 600, timeWindow: "1 minute" })
+  const limitAnonymous = app.rateLimit()
+  registerProxyApiAuthentication(app, config, createAuthenticator(config), undefined, limitAnonymous)
+  registerAuthenticatedRateLimits(app, config, new MemoryStore(), limitAnonymous)
+
+  app.get("/api/me", async () => ({}))
+  app.get("/api/sessions/:id/events", async () => ({}))
+  app.post("/api/sessions", async () => ({}))
+  app.post("/api/sessions/:id/messages", async () => ({}))
+  const user = (name: string) => ({
+    "x-moyai-auth-secret": proxySecret, "x-moyai-user-email": `${name}@example.test`,
+  })
+  const a = user("a")
+  const b = user("b")
+  for (const [url, max] of [["/api/me", 2_400], ["/api/sessions/test/events", 1_200]] as const) {
+    for (let i = 0; i < max; i++) assert.equal((await app.inject({ url, headers: a })).statusCode, 200)
+    const rejected = await app.inject({ url, headers: a })
+    assert.equal(rejected.statusCode, 429)
+    assert.equal(rejected.headers["retry-after"], "60")
+    assert.equal((await app.inject({ url, headers: b })).statusCode, 200)
+  }
+
+  const create = { method: "POST", url: "/api/sessions", headers: a } as const
+  const turn = { method: "POST", url: "/api/sessions/test/messages", headers: a } as const
+  assert.equal((await app.inject({ ...create, payload: { title: "No prompt" } })).statusCode, 429)
+  assert.equal((await app.inject({ ...create, payload: { prompt: "Start a turn" } })).statusCode, 200)
+  for (let i = 0; i < 119; i++) assert.equal((await app.inject(turn)).statusCode, 200)
+  assert.equal((await app.inject(turn)).statusCode, 429)
+  assert.equal((await app.inject({ ...turn, headers: b })).statusCode, 200)
+
+  for (let i = 0; i < 600; i++) {
+    const headers = { "x-moyai-user-email": `unverified-${i}@example.test` }
+    assert.equal((await app.inject({ url: "/api/me", headers })).statusCode, 401)
+  }
+  const rejected = await app.inject({ url: "/api/me" })
+  assert.equal(rejected.statusCode, 429)
+  assert.ok(Number(rejected.headers["retry-after"]) > 0)
+  assert.equal((await app.inject({ url: "/api/me", remoteAddress: "192.0.2.1" })).statusCode, 401)
+  assert.equal((await app.inject({ url: "/api/me", headers: b })).statusCode, 200)
+})
+
+it("enforces a single atomic per-user budget across PostgreSQL store instances", async t => {
+  const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
+  if (!databaseUrl) return t.skip("MOYAI_TEST_DATABASE_URL not set")
+  const a = new PostgresStore(databaseUrl)
+  const b = new PostgresStore(databaseUrl)
+  t.after(() => Promise.all([a.close(), b.close()]))
+  await a.init()
+  const user = randomUUID()
+  const spent = await Promise.all(Array.from({ length: 40 }, (_, i) =>
+    (i % 2 ? a : b).spendRequestBudget(user, "turn", 8)))
+  assert.equal(spent.filter(result => result === null).length, 8)
+  assert.ok(spent.every(result => result === null || (result >= 1 && result <= 60)))
+  assert.equal(await b.spendRequestBudget(user, "metadata", 8), null)
+  assert.equal(await b.spendRequestBudget(randomUUID(), "turn", 8), null)
+})
