@@ -11,7 +11,7 @@ COPY packages ./packages
 RUN npm run build
 
 FROM mirror.gcr.io/library/node:22-slim AS runner
-RUN apt-get update && apt-get install -y --no-install-recommends bash git curl ca-certificates tar gzip ripgrep jq && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends bash git gh curl ca-certificates tar gzip ripgrep jq && rm -rf /var/lib/apt/lists/*
 RUN npm install -g @agentclientprotocol/claude-agent-acp@0.117.1 @agentclientprotocol/codex-acp@2.15.0 @anthropic-ai/claude-code@2.1.347 @openai/codex@0.177.4 && ln -sf /usr/local/bin/claude-agent-acp /usr/local/bin/claude-code-acp && npm cache clean --force
 WORKDIR /app
 RUN mkdir -p /workspace && chown 1000:1000 /workspace
