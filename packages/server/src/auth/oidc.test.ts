@@ -407,18 +407,21 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     const session = await login.finish(flow.flow, params.get("state"), "auth-code-1")
     const user = await login.identify(session)
 
+    // Model discovery may also hit /v1/model/info for auto-router metadata; assert on listings only.
+    const listings = () => gatewayRequests.filter((r) => r.url.endsWith("/v1/models"))
+
     // Initial request uses accessJwt1 with Bearer auth and no x-litellm-team-id header.
     const models = await gateway.listModels(user.id)
     assert.deepEqual(models.map((m) => m.id), ["claude-opus-4-6"])
-    assert.equal(gatewayRequests[0]?.auth, `Bearer ${accessJwt1}`)
-    assert.equal(gatewayRequests[0]?.teamHeader, null)
+    assert.equal(listings()[0]?.auth, `Bearer ${accessJwt1}`)
+    assert.equal(listings()[0]?.teamHeader, null)
 
     // Advance past renewAt -> concurrent callers share a single OIDC refresh_token call.
     now += 550_000
     await Promise.all([gateway.listModels(user.id), gateway.listModels(user.id)])
     assert.equal(idpRefreshCount, 1)
-    assert.equal(gatewayRequests[1]?.auth, `Bearer ${accessJwt2}`)
-    assert.equal(gatewayRequests[2]?.auth, `Bearer ${accessJwt2}`)
+    assert.equal(listings()[1]?.auth, `Bearer ${accessJwt2}`)
+    assert.equal(listings()[2]?.auth, `Bearer ${accessJwt2}`)
     assert.deepEqual(metadataRequests, [`Bearer ${accessJwt1}`, `Bearer ${accessJwt2}`])
 
     // Advance again -> changed team claim in refreshed ID token invalidates the grant.
