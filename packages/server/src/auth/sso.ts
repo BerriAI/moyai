@@ -1,4 +1,4 @@
-import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, randomUUID } from "node:crypto"
+import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, randomUUID, scryptSync } from "node:crypto"
 import { z } from "zod"
 import type { SsoSettingsView } from "@moyai/shared"
 import type { AppConfig, SsoSeed } from "../config.js"
@@ -9,6 +9,22 @@ import { AccountError, SSO_SETTING_KEY } from "./accounts.js"
 
 const SETTING_KEY = SSO_SETTING_KEY
 const SEED_KEY = "sso_seed"
+
+/** Identifies a set of deployment values without depending on the session secret or revealing the client secret. */
+function seedFingerprint({ clientSecret, ...values }: SsoSeed, salt = randomBytes(16).toString("base64url")) {
+  return {
+    values: createHash("sha256").update(JSON.stringify(values)).digest("base64url"),
+    salt,
+    secret: scryptSync(clientSecret ?? "", salt, 32).toString("base64url"),
+  }
+}
+
+function sameSeed(stored: unknown, input: SsoSeed): boolean {
+  const parsed = z.object({ values: z.string(), salt: z.string(), secret: z.string() }).safeParse(stored)
+  if (!parsed.success) return false
+  const current = seedFingerprint(input, parsed.data.salt)
+  return current.values === parsed.data.values && current.secret === parsed.data.secret
+}
 const CACHE_MS = 10_000
 
 const StoredSso = z.object({
@@ -136,9 +152,8 @@ export class SsoConfiguration {
    * read, for example after the session secret changes, are replaced.
    */
   async seed(input: SsoSeed): Promise<"applied" | "unchanged" | "unreachable" | "needs-password-admin"> {
-    const fingerprint = createHash("sha256").update(JSON.stringify(input)).digest("base64url")
     const seeded = async (store: Store) => {
-      if ((await store.getSetting(SEED_KEY))?.value.fingerprint !== fingerprint) return false
+      if (!sameSeed((await store.getSetting(SEED_KEY))?.value, input)) return false
       const saved = await store.getSetting(SETTING_KEY)
       return !saved || Boolean(this.restore(saved.value))
     }
@@ -167,7 +182,7 @@ export class SsoConfiguration {
         clientSecret: this.encrypt(settings.clientSecret),
         connectionId: sameClient && previous.connectionId ? previous.connectionId : settings.connectionId,
       } satisfies StoredSso)
-      await store.putSetting(SEED_KEY, { fingerprint })
+      await store.putSetting(SEED_KEY, seedFingerprint(input))
       return "applied" as const
     })
     this.cached = undefined

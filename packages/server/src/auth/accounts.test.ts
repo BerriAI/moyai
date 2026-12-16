@@ -382,6 +382,9 @@ describe("accounts, roles and settings", () => {
 
     assert.equal(await sso.seed({ ...seed, teamClaim: "teams" }), "applied")
     assert.deepEqual([(await sso.view()).configured, (await sso.view()).teamClaim], [true, "teams"])
+    assert.equal(await sso.seed({ ...seed, teamClaim: "teams", clientSecret: "idp-client-next" }), "applied")
+    assert.equal(await sso.seed({ ...seed, teamClaim: "teams", clientSecret: "idp-client-next" }), "unchanged")
+    assert.doesNotMatch(JSON.stringify((await store.getSetting("sso_seed"))?.value), /idp-client/)
 
     const otherIssuer = "https://idp-next.example.test"
     t.mock.method(globalThis, "fetch", async (url: string) => Response.json({
