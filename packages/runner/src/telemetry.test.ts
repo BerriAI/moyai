@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { randomBytes } from "node:crypto"
 import { mkdtemp, rm } from "node:fs/promises"
 import { createServer } from "node:http"
 import { tmpdir } from "node:os"
@@ -259,6 +260,42 @@ describe("@moyai/runner OTel trace propagation", () => {
       await runner.close()
       await rm(workspaceDir, { recursive: true, force: true })
     }
+  })
+
+  it("redacts each scoped GitHub token from runner HTTP turn errors and spans", async t => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-runner-scoped-"))
+    const tokens = Array.from({ length: 2 }, () => randomBytes(24).toString("base64url"))
+    const gateway = createServer((_req, res) => {
+      res.writeHead(500)
+      res.end(tokens.join(" and "))
+    })
+    await new Promise<void>(resolve => gateway.listen(0, "127.0.0.1", resolve))
+    const address = gateway.address()
+    assert.ok(address && typeof address === "object")
+    const runner = createRunnerApp({ workspaceDir })
+    t.after(async () => {
+      await runner.close()
+      await new Promise<void>(resolve => gateway.close(() => resolve()))
+      await rm(workspaceDir, { recursive: true, force: true })
+    })
+    const response = await runner.inject({
+      method: "POST", url: "/turns",
+      payload: {
+        sessionId: "sess-scoped", runId: "run-scoped", writerEpoch: 1, prompt: "test", history: [],
+        harness: { id: "direct-test", slug: "direct-test", name: "Direct Test", version: "1.0.0",
+          adapterType: "native", command: "moyai-missing-test-command", args: [], nativeStatePaths: [], capabilities: {} },
+        modelId: "gpt-4o", gatewayBaseUrl: `http://127.0.0.1:${address.port}`, gatewayApiKey: "test-local-key",
+        attribution: { "x-moyai-user-id": "user-1", "x-moyai-session-id": "sess-scoped",
+          "x-moyai-run-id": "run-scoped", "x-moyai-harness-id": "direct-test" },
+        env: { MOYAI_GITHUB_REPO_TOKENS: JSON.stringify({ "approved/first": tokens[0], "approved/second": tokens[1] }) },
+      },
+    })
+    assert.equal(response.statusCode, 200)
+    assert.match(response.body, /\[REDACTED\] and \[REDACTED\]/)
+    const span = exporter.getFinishedSpans().find(item => item.name === "moyai.runner.gateway_direct")
+    assert.ok(span)
+    assert.match(span.status.message ?? "", /\[REDACTED\] and \[REDACTED\]/)
+    for (const token of tokens) assert.ok(!JSON.stringify(span.events).includes(token))
   })
 
   it("redacts turn credentials from span exception events and error status messages", async () => {

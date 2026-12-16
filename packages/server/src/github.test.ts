@@ -1,6 +1,6 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
-import { generateKeyPairSync, verify } from "node:crypto"
+import { createHash, generateKeyPairSync, randomBytes, verify } from "node:crypto"
 import Fastify from "fastify"
 import { GitHubAccess } from "./github.js"
 import { loadConfig } from "./config.js"
@@ -8,6 +8,7 @@ import { registerGitHubRoutes } from "./routes/github.js"
 import { MemoryStore } from "./db/store.js"
 import { SessionOrchestrator } from "./runtime/lifecycle.js"
 import { LiteLLMGateway } from "./gateway/litellm.js"
+import { registerProxyApiAuthentication, registerProxyOriginProtection } from "./auth/auth.js"
 import type { RunnerTurnRequest } from "@moyai/shared"
 
 const now = Date.parse("2026-12-14T12:00:00Z")
@@ -24,6 +25,226 @@ const config = loadConfig({
 const installation = { id: 17, app_id: 42, account: { login: "Example", type: "Organization" }, repository_selection: "selected", suspended_at: null, permissions: { contents: "write", pull_requests: "write" } }
 const repository = (id: number) => ({ id, name: `repo-${id}`, owner: { login: "Example" }, description: "Project code", default_branch: "main", private: true, archived: false })
 const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } })
+
+describe("self-service GitHub access", () => {
+  it("allows self-service setup when legacy App credentials have no configured organization", async () => {
+    const origin = "https://moyai.example.com"
+    const github = new GitHubAccess(loadConfig({
+      MOYAI_AUTH_MODE: "oidc", MOYAI_PUBLIC_URL: origin,
+      MOYAI_OIDC_ISSUER: "https://idp.example.com", MOYAI_OIDC_CLIENT_ID: "moyai",
+      MOYAI_SESSION_SECRET: randomBytes(32).toString("base64url"),
+      GITHUB_APP_ID: "42", GITHUB_APP_SLUG: "moyai-test", GITHUB_APP_PRIVATE_KEY: privateKey,
+    }))
+    const user = { id: "oidc-member", email: "member@example.com", name: "Member", role: "member" as const, teamId: null }
+    const status = await github.status(user.id)
+    assert.equal(status.configured, false)
+    assert.equal(status.canManage, true)
+    const manifest = await github.connections.manifest(user, origin)
+    assert.equal(new URL(manifest.action).pathname, "/settings/apps/new")
+  })
+
+  it("allows an OIDC member to bootstrap GitHub and reserves later installations for the owner or an admin", async () => {
+    const origin = "https://moyai.example.com"
+    const oidcConfig = loadConfig({
+      MOYAI_AUTH_MODE: "oidc", MOYAI_PUBLIC_URL: origin,
+      MOYAI_OIDC_ISSUER: "https://idp.example.com", MOYAI_OIDC_CLIENT_ID: "moyai",
+      MOYAI_SESSION_SECRET: randomBytes(32).toString("base64url"),
+    })
+    const store = new MemoryStore()
+    const identity = { id: "oidc-owner", email: "owner@example.com", name: "Owner", role: "member" as const, teamId: null }
+    const other = { ...identity, id: "oidc-other" }
+    const admin = { ...other, role: "admin" as const }
+    let conversions = 0
+    const stub: typeof fetch = async input => {
+      switch (new URL(String(input)).pathname) {
+        case "/app-manifests/manifest-code/conversions":
+          conversions++
+          return json({ id: 42, slug: "moyai-test", client_id: "client-id", client_secret: randomBytes(32).toString("base64url"), pem: privateKey, webhook_secret: null })
+        case "/login/oauth/access_token": return json({ access_token: randomBytes(32).toString("base64url") })
+        case "/user/installations": return json({ installations: [installation] })
+        case "/app/installations/17": return json(installation)
+        default: throw new Error("Unexpected GitHub path")
+      }
+    }
+    const github = new GitHubAccess(oidcConfig, stub, () => now, store)
+    const { connections } = github
+    assert.equal((await github.status()).canManage, false)
+    assert.equal((await github.status(identity.id)).canManage, true)
+    const stateFrom = (url: string) => new URL(url).searchParams.get("state") ?? undefined
+    const ownerState = stateFrom((await connections.manifest(identity, origin)).action)
+    const otherState = stateFrom((await connections.manifest(other, origin)).action)
+    const install = await connections.convertManifest("manifest-code", ownerState, identity, origin)
+    await assert.rejects(connections.convertManifest("manifest-code", otherState, other, origin), /connection owner/)
+    assert.equal(conversions, 1)
+    connections.state(stateFrom(install), identity, origin, ["install"])
+    await assert.rejects(connections.installUrl(other, origin), /connection owner/)
+    await assert.rejects(connections.authorizeUrl(other, origin, installation.id), /connection owner/)
+    assert.match(await connections.installUrl(admin, origin), /installations\/new/)
+    const oauth = await connections.authorizeUrl(identity, origin, installation.id)
+    assert.equal(await github.completeOAuth("install-code", stateFrom(oauth), identity, origin), true)
+    const replica = new GitHubAccess(oidcConfig, stub, () => now, store)
+    const ownerStatus = await replica.status(identity.id)
+    assert.equal(ownerStatus.canManage, true)
+    assert.deepEqual(ownerStatus.organizations, ["Example"])
+    assert.equal(ownerStatus.installUrl, "/api/github/install/start")
+    const memberStatus = await replica.status(other.id)
+    assert.equal(memberStatus.canManage, false)
+    assert.equal(memberStatus.installUrl, null)
+  })
+
+  it("registers the app, verifies installation ownership, and persists private account links across instances", async t => {
+    const origin = "https://moyai.example.com"
+    const proxySecret = randomBytes(32).toString("base64url")
+    const clientSecret = randomBytes(32).toString("base64url")
+    const webhookSecret = randomBytes(32).toString("base64url")
+    const userToken = randomBytes(32).toString("base64url")
+    const refreshToken = randomBytes(32).toString("base64url")
+    const refreshedToken = randomBytes(32).toString("base64url")
+    const scopedToken = randomBytes(32).toString("base64url")
+    const config = loadConfig({
+      MOYAI_AUTH_MODE: "proxy", MOYAI_PUBLIC_URL: origin, MOYAI_AUTH_PROXY_SECRET: proxySecret,
+      MOYAI_ADMIN_EMAILS: "admin@example.com",
+    })
+    const store = new MemoryStore()
+    let clock = now
+    let refreshes = 0
+    let apiCalls = 0
+    let accessibleInstall = false
+    let organization = "Example"
+    let installationPermissions: Record<string, string> = installation.permissions
+    const stub: typeof fetch = async (input, init) => {
+      apiCalls++
+      const url = new URL(String(input))
+      const auth = new Headers(init?.headers).get("authorization")
+      if (url.pathname === "/app-manifests/manifest-code/conversions") {
+        assert.equal(init?.method, "POST")
+        assert.equal(auth, null)
+        return json({ id: 42, slug: "moyai-test", client_id: "client-id", client_secret: clientSecret, pem: privateKey, webhook_secret: webhookSecret })
+      }
+      if (url.pathname === "/login/oauth/access_token") {
+        assert.equal(init?.method, "POST")
+        const body = JSON.parse(String(init?.body))
+        assert.equal(body.client_id, "client-id")
+        assert.equal(body.client_secret, clientSecret)
+        if (body.grant_type === "refresh_token") {
+          refreshes++
+          assert.equal(body.refresh_token, refreshToken)
+          return json({ access_token: refreshedToken, expires_in: 3600 })
+        }
+        assert.equal(body.redirect_uri, `${origin}/api/github/oauth/callback`)
+        return json({ access_token: userToken, expires_in: 3600, refresh_token: refreshToken, refresh_token_expires_in: 7200 })
+      }
+      if (url.pathname === "/user/installations") {
+        assert.ok([userToken, refreshedToken].some(token => auth === `Bearer ${token}`))
+        return json({ installations: accessibleInstall ? [installation, { ...installation, id: 18, account: { login: "Unapproved", type: "Organization" } }] : [] })
+      }
+      if (url.pathname === "/app/installations/17") {
+        assert.equal(typeof auth, "string")
+        assert.equal(JSON.parse(Buffer.from(auth!.split(".")[1]!, "base64url").toString()).iss, "42")
+        return json({ ...installation, account: { ...installation.account, login: organization }, permissions: installationPermissions })
+      }
+      if (url.pathname === "/user") return json({ login: "octocat" })
+      if (url.pathname === "/user/installations/17/repositories") {
+        assert.ok(installationPermissions.contents, "should not request repositories without Contents permission")
+        return json({ repositories: [{ ...repository(1), owner: { login: organization }, permissions: { push: false } }] })
+      }
+      if (url.pathname === "/app/installations/17/access_tokens") {
+        assert.equal(init?.method, "POST")
+        assert.deepEqual(JSON.parse(String(init?.body)), { repository_ids: [1], permissions: { contents: "read", pull_requests: "read" } })
+        return json({ token: scopedToken, expires_at: new Date(clock + 3600_000).toISOString() })
+      }
+      throw new Error(`Unexpected GitHub path ${url.pathname}`)
+    }
+    function server() {
+      const app = Fastify()
+      registerProxyOriginProtection(app, config)
+      registerProxyApiAuthentication(app, config)
+      const github = new GitHubAccess(config, stub, () => clock, store)
+      registerGitHubRoutes(app, config, github)
+      t.after(() => app.close())
+      return { app, github }
+    }
+    const { app } = server()
+    const headers = (email: string) => ({ "x-moyai-auth-secret": proxySecret, "x-moyai-user-email": email })
+    const admin = headers("admin@example.com")
+    const member = headers("member@example.com")
+    assert.equal((await app.inject({ method: "POST", url: "/api/github/manifest/start", headers: member, payload: {} })).statusCode, 403)
+    const manifestResponse = await app.inject({
+      method: "POST", url: "/api/github/manifest/start", headers: { ...admin, "x-forwarded-host": "untrusted.example.com" },
+      payload: { organization: "Example" },
+    })
+    assert.equal(manifestResponse.statusCode, 200)
+    const manifest = manifestResponse.json()
+    const githubAction = new URL(manifest.action)
+    assert.equal(githubAction.origin, "https://github.com")
+    assert.equal(githubAction.pathname, "/organizations/Example/settings/apps/new")
+    const data = JSON.parse(manifest.manifest)
+    assert.equal(data.url, origin)
+    assert.equal(Object.hasOwn(data, "hook_attributes"), false)
+    assert.deepEqual(data.callback_urls, [`${origin}/api/github/oauth/callback`])
+    assert.equal(data.setup_url, `${origin}/api/github/install/callback`)
+    assert.equal(data.redirect_url, `${origin}/api/github/manifest/callback`)
+    assert.deepEqual(data.default_permissions, { metadata: "read", contents: "write", pull_requests: "write" })
+    const convert = `/api/github/manifest/callback?code=manifest-code&state=${githubAction.searchParams.get("state")}`
+    assert.match((await app.inject({ url: convert, headers: member })).headers.location!, /^\/\?github_error=/)
+    assert.equal(apiCalls, 0)
+    const install = new URL((await app.inject({ url: convert, headers: admin })).headers.location!)
+    assert.equal(install.pathname, "/apps/moyai-test/installations/new")
+    const encrypted = await store.getGatewayGrant("workspace:github:app")
+    assert.ok(encrypted)
+    for (const secret of [clientSecret, webhookSecret, privateKey]) assert.ok(!encrypted!.includes(secret))
+    assert.match((await app.inject({ url: convert, headers: admin })).headers.location!, /^\/\?github_error=/)
+    const setup = `/api/github/install/callback?installation_id=17&setup_action=install&state=${install.searchParams.get("state")}`
+    const authorize = new URL((await app.inject({ url: setup, headers: admin })).headers.location!)
+    assert.equal(authorize.pathname, "/login/oauth/authorize")
+    const verifyInstall = `/api/github/oauth/callback?code=install-code&state=${authorize.searchParams.get("state")}`
+    assert.match((await app.inject({ url: verifyInstall, headers: admin })).headers.location!, /^\/\?github_error=/)
+    accessibleInstall = true
+    assert.equal((await app.inject({ url: verifyInstall, headers: admin })).headers.location, "/?github=installed")
+    const restarted = server()
+    const status = (await restarted.app.inject({ url: "/api/github/status", headers: member })).json()
+    assert.deepEqual(status.organizations, ["Example"])
+    assert.equal(status.linkedAccount, null)
+    assert.deepEqual((await restarted.app.inject({ url: "/api/github/repositories", headers: member })).json().repositories, [])
+
+    const link = new URL((await restarted.app.inject({ url: "/api/github/oauth/start", headers: member })).headers.location!)
+    const callback = `/api/github/oauth/callback?code=link-code&state=${link.searchParams.get("state")}`
+    assert.match((await restarted.app.inject({ url: callback, headers: admin })).headers.location!, /^\/\?github_error=/)
+    assert.equal((await restarted.app.inject({ url: callback, headers: member })).headers.location, "/?github=connected")
+    assert.equal((await app.inject({ url: "/api/github/status", headers: member })).json().linkedAccount, "octocat")
+    assert.equal((await app.inject({ url: "/api/github/status", headers: admin })).json().linkedAccount, null)
+    clock += 3600_000
+    const afterRefresh = await Promise.all([app, restarted.app].map(instance =>
+      instance.inject({ url: "/api/github/repositories", headers: member })))
+    for (const response of afterRefresh) assert.deepEqual(response.json().repositories.map((repo: { fullName: string }) => repo.fullName), ["Example/repo-1"])
+    assert.equal(refreshes, 1)
+    const memberId = `user-${createHash("sha256").update("member@example.com").digest("hex").slice(0, 32)}`
+    const { env, scopedSecrets, workspaceFiles } = await restarted.github.workspaceContext(memberId)
+    assert.equal(env.GH_TOKEN, "")
+    assert.equal(env.GITHUB_TOKEN, "")
+    assert.deepEqual(JSON.parse(env.MOYAI_GITHUB_REPO_TOKENS!), { "example/repo-1": scopedToken })
+    assert.deepEqual(scopedSecrets, [scopedToken])
+    assert.ok(!JSON.stringify(env).includes(refreshedToken))
+    assert.ok(!JSON.stringify(workspaceFiles).includes(scopedToken))
+    organization = "Renamed"
+    assert.deepEqual((await restarted.github.repositoryCatalog(memberId)).repositories.map(repo => repo.fullName), ["Renamed/repo-1"])
+    assert.deepEqual((await app.inject({ url: "/api/github/status", headers: member })).json().organizations, ["Renamed"])
+    assert.deepEqual((await restarted.github.connections.settings())?.installations, [{ id: 17, organization: "Renamed" }])
+    assert.deepEqual(JSON.parse((await restarted.github.workspaceContext(memberId)).env.MOYAI_GITHUB_REPO_TOKENS!), { "renamed/repo-1": scopedToken })
+    installationPermissions = { pull_requests: "write" }
+    const statusWithoutContents = (await app.inject({ url: "/api/github/status", headers: member })).json()
+    assert.equal(statusWithoutContents.linkedAccount, "octocat")
+    assert.deepEqual(statusWithoutContents.permissions, { contents: "none", pullRequests: "write" })
+    const catalogWithoutContents = await restarted.app.inject({ url: "/api/github/repositories", headers: member })
+    assert.equal(catalogWithoutContents.statusCode, 200)
+    assert.deepEqual(catalogWithoutContents.json().repositories, [])
+    const turnWithoutContents = await restarted.github.workspaceContext(memberId)
+    assert.deepEqual(JSON.parse(turnWithoutContents.workspaceFiles[".moyai/repositories.json"]!).repositories, [])
+    assert.deepEqual(turnWithoutContents.env, { GH_TOKEN: "", GITHUB_TOKEN: "" })
+    assert.equal((await restarted.app.inject({ method: "POST", url: "/api/github/disconnect", headers: member })).statusCode, 200)
+    assert.equal((await app.inject({ url: "/api/github/status", headers: member })).json().linkedAccount, null)
+  })
+})
 
 function githubFixture(options: { missing?: boolean; suspended?: boolean; wrongOrg?: boolean; count?: number } = {}) {
   const calls: Array<{ url: string; authorization: string; body?: string }> = []

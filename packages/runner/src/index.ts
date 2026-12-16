@@ -17,6 +17,7 @@ import { TurnStream } from "./turn-stream.js"
 import { computerEvents } from "./computer/events.js"
 import { registerComputer } from "./computer/routes.js"
 import { AcpBridge } from "./acp-bridge.js"
+import { scopedGitHubTokens } from "./github-credentials.js"
 import {
   initRunnerTelemetry,
   redactRunnerError,
@@ -71,6 +72,7 @@ function collectTurnSecrets(req: {
   if (req.delegation?.token) secrets.push(req.delegation.token)
   if (req.hindsight?.token) secrets.push(req.hindsight.token)
   if (req.env) {
+    secrets.push(...scopedGitHubTokens(req.env.MOYAI_GITHUB_REPO_TOKENS))
     for (const [key, value] of Object.entries(req.env)) {
       if (SECRET_ENV_KEY_RE.test(key) && value) {
         secrets.push(value)

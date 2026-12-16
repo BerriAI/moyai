@@ -78,7 +78,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     : (await store.listSessions()).filter(session => session.sandboxId).length
   const sandboxes = deps.sandboxes ?? createSandboxProvider(config, countBound)
   const gateway = new LiteLLMGateway(config, gatewayLogin)
-  const github = deps.github ?? new GitHubAccess(config)
+  const github = deps.github ?? new GitHubAccess(config, fetch, Date.now, store)
   const orchestrator = new SessionOrchestrator(config, store, sandboxes, storage, gateway, github)
   const scheduler = new AutomationScheduler(store, orchestrator, config.temporalEnabled)
   let abandonedTimer: ReturnType<typeof setInterval> | undefined
