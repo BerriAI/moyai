@@ -98,12 +98,12 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     } else if (!["user_message", "tool_call", "tool_result", "assistant_delta", "assistant_message", "error", "status", "harness_switched"].includes(kind)) {
       return false
     }
-    // Switching agents copies the transcript without run IDs. Each copied
-    // prompt starts another historical turn, even if tool IDs are reused.
-    let turn = turns.get(runId)
-    if (!turn || (runId === null && kind === "user_message")) {
+    const turnId = runId ?? (typeof payload.sourceRunId === "string" ? payload.sourceRunId : null)
+    // Older copied transcripts only have prompt boundaries.
+    let turn = turns.get(turnId)
+    if (!turn || (turnId === null && kind === "user_message")) {
       turn = { tools: new Map() }
-      turns.set(runId, turn)
+      turns.set(turnId, turn)
     }
     if (kind === "generated_image") {
       const name = GeneratedImageName.safeParse(payload.name)
@@ -209,7 +209,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
         }
       }
       if (entry) setActivity(turn, { ...entry, notes, reasoningTokens: count, finished: true })
-      turns.delete(runId)
+      turns.delete(turnId)
     } else if (kind === "status") {
       // Runner notices such as an unavailable adapter don't end the turn.
       if (!text.trim()) return false

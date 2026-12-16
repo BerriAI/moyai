@@ -250,6 +250,22 @@ test("keeps reasoning counts alongside the answer when there are no tool calls",
   assert.equal(message.text, "Hello")
 })
 
+test("switched history keeps a streamed reply and its tool activity together across a queued prompt", () => {
+  const result = sessionTimeline([
+    event("user_message", { sourceRunId: "first", text: "First prompt" }, null),
+    event("tool_call", { sourceRunId: "first", callId: "read", name: "Read" }, null),
+    event("assistant_delta", { sourceRunId: "first", text: "First reply" }, null),
+    event("user_message", { sourceRunId: "second", text: "Queued prompt" }, null),
+    event("tool_result", { sourceRunId: "first", callId: "read" }, null),
+    event("assistant_message", { sourceRunId: "first", text: "First reply" }, null),
+  ])
+  const replies = result.flatMap(item =>
+    item.kind === "message" && item.event.kind.startsWith("assistant_") ? [[item.event.kind, item.text]] : [])
+  assert.deepEqual(replies, [["assistant_message", "First reply"]])
+  const activities = result.filter(item => item.kind === "activity")
+  assert.deepEqual(activities.map(item => [item.finished, item.tools[0].state]), [[true, "done"]])
+})
+
 test("missing or invalid reasoning counts create no disclosure", () => {
   for (const usage of [null, { totalTokens: 19 }, ...[0, -1, 1.5, "99", Infinity].map(thoughtTokens => ({ thoughtTokens }))]) {
     const result = sessionTimeline([event("assistant_message", { text: "Hello", usage })])
