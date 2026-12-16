@@ -47,6 +47,16 @@ describe("automation management", () => {
     assert.deepEqual(scheduleExpressions("0 0 L * 1"), ["0 0 0 * * 1 *", "0 0 0 28,29,30,31 * * *"])
   })
 
+  it("handles wildcard/full-range L combinations and deduplicates overlapping days", () => {
+    // L,* and L,1-31 match every day — Temporal DOM must stay '*', not '*,28,29,30,31'
+    assert.deepEqual(scheduleExpressions("0 0 L,* * *"), ["0 0 0 * * * *"])
+    assert.deepEqual(scheduleExpressions("0 0 L,1-31 * *"), ["0 0 0 * * * *"])
+    // L,28 overlaps with the 28-31 window — deduplicate to '28,29,30,31'
+    assert.deepEqual(scheduleExpressions("0 0 L,28 * *"), ["0 0 0 28,29,30,31 * * *"])
+    // L,30-31 partially overlaps — deduplicate and sort to '28,29,30,31'
+    assert.deepEqual(scheduleExpressions("0 0 L,30-31 * *"), ["0 0 0 28,29,30,31 * * *"])
+  })
+
   it("rejects stale schedule deliveries after edits, pauses or deletion", async t => {
     const context = setup()
     t.after(context.close)

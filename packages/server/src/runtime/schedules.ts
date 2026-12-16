@@ -25,9 +25,17 @@ export function scheduleExpressions(expression: string) {
   // Narrow last-day candidates to 28-31: every month's last day falls in that window.
   // Using "*" would wake the workflow every day; AutomationScheduler.fire discards the
   // non-last days anyway, but firing 28× more often wastes Temporal schedule capacity.
-  // Any explicit calendar days (e.g. L,15) are preserved alongside the 28-31 window.
+  // When L is combined with a wildcard/full range (e.g. L,* or L,1-31), field() already
+  // returns "*" and no narrowing is possible or needed. Otherwise, build the union of any
+  // explicit calendar days with {28,29,30,31} and deduplicate via Set so expressions like
+  // L,28 or L,30-31 do not emit duplicates that would produce an invalid Temporal DOM.
   const day = pattern.lastDayOfMonth
-    ? [field(pattern.day, 1), "28,29,30,31"].filter(Boolean).join(",")
+    ? (() => {
+        const explicit = field(pattern.day, 1)
+        if (explicit === "*") return "*"
+        const days = new Set([...pattern.day.flatMap((v, i) => v ? [i + 1] : []), 28, 29, 30, 31])
+        return [...days].sort((a, b) => a - b).join(",")
+      })()
     : field(pattern.day, 1)
   if (!pattern.starDOM && !pattern.starDOW) {
     // Croner combines the day fields with OR. Temporal combines them with AND.
