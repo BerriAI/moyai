@@ -9,7 +9,6 @@ import fastifyCookie from "@fastify/cookie"
 import fastifyCors from "@fastify/cors"
 import fastifyRateLimit from "@fastify/rate-limit"
 import websocket from "@fastify/websocket"
-import fastifyStatic from "@fastify/static"
 import pg from "pg"
 import { ZodError } from "zod"
 import { loadConfig, type AppConfig } from "./config.js"
@@ -44,6 +43,7 @@ import { registerSlackTools } from "./slack/tools.js"
 import { SlackWorkspace } from "./slack/workspace.js"
 import { GitHubAccess } from "./github.js"
 import { registerGitHubRoutes } from "./routes/github.js"
+import { registerStaticWeb } from "./static-web.js"
 import {
   applicationOrigin, createAuthenticator, registerProxyApiAuthentication, registerProxyOriginProtection, usesDirectory, validateDeploymentAuth,
 } from "./auth/auth.js"
@@ -262,13 +262,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const __dirname = dirname(fileURLToPath(import.meta.url))
   const staticDir = config.staticDir ?? resolve(__dirname, "../../web/dist")
   if (existsSync(staticDir)) {
-    await app.register(fastifyStatic, { root: staticDir, prefix: "/" })
-    app.setNotFoundHandler((req, reply) => {
-      if (req.url.startsWith("/api/") || req.url.startsWith("/hooks/")) {
-        return reply.status(404).send({ error: "Not found" })
-      }
-      return reply.sendFile("index.html")
-    })
+    await registerStaticWeb(app, staticDir)
   }
 
   let closing: Promise<void> | undefined

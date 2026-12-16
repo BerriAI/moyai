@@ -8,6 +8,7 @@ import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promise
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
+import { brotliCompressSync, brotliDecompressSync, gzipSync, gunzipSync } from "node:zlib"
 import pg from "pg"
 import { createRunnerApp } from "@moyai/runner"
 import { Sandbox, SandboxApiException } from "@alibaba-group/opensandbox"
@@ -25,6 +26,151 @@ import { CHECKPOINT_TRANSFER_TIMEOUT_MS } from "./runtime/checkpoint-postgres.js
 import { checkpointRunnerBudgetMs } from "./runtime/checkpoint-policy.js"
 import type { CheckpointStorage } from "./runtime/storage.js"
 import { runnerBindKeys } from "./runtime/runner-bind.fixture.js"
+
+describe("built web delivery", () => {
+  async function fixture(t: TestContext) {
+    const dir = await mkdtemp(join(tmpdir(), "moyai-static-"))
+    const html = "<!doctype html><title>Moyai</title>"
+    const script = "console.log('Built Moyai');\n".repeat(100)
+    const css = "body { background: black; }\n".repeat(100)
+    await mkdir(join(dir, "assets"))
+    try {
+      await Promise.all([
+        writeFile(join(dir, "index.html"), html),
+        writeFile(join(dir, "index.html.br"), brotliCompressSync(html)),
+        writeFile(join(dir, "assets", "index-DrSoQojV.js"), script),
+        writeFile(join(dir, "assets", "index-DrSoQojV.js.br"), brotliCompressSync(script)),
+        writeFile(join(dir, "assets", "index-DrSoQojV.js.gz"), gzipSync(script)),
+        writeFile(join(dir, "assets", "index-C592Uv4Q.css"), css),
+        writeFile(join(dir, "assets", "index-C592Uv4Q.css.gz"), gzipSync(css)),
+        writeFile(join(dir, "assets", "appearance.js"), "document.documentElement.dataset.theme = 'dark'"),
+        writeFile(join(dir, "api"), html),
+      ])
+      const server = await createServer({ config: loadConfig({
+        MOYAI_STATIC_DIR: dir, MOYAI_CHECKPOINT_STORAGE: "local",
+        MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false",
+      }) })
+      t.after(async () => {
+        await server.close()
+        await rm(dir, { recursive: true, force: true })
+      })
+      return { server, html, script, css }
+    } catch (error) {
+      await rm(dir, { recursive: true, force: true })
+      throw error
+    }
+  }
+
+  it("revalidates HTML and only marks fingerprinted JS and CSS as immutable", async t => {
+    const { server, html } = await fixture(t)
+    for (const url of ["/", "/index.html", "/settings?tab=models"]) {
+      const response = await server.app.inject({ url })
+      assert.equal(response.statusCode, 200)
+      assert.equal(response.body, html)
+      assert.equal(response.headers["cache-control"], "no-cache")
+      assert.equal(response.headers.vary, "Origin, Accept-Encoding")
+      assert.equal(response.headers["content-encoding"], undefined)
+      const { etag, "last-modified": modified } = response.headers
+      assert.ok(typeof etag === "string" && typeof modified === "string")
+      const conditional = await server.app.inject({ url, headers: { "if-none-match": etag } })
+      assert.equal(conditional.statusCode, 304)
+      assert.equal(conditional.body, "")
+      assert.equal(conditional.headers["cache-control"], "no-cache")
+      assert.equal(conditional.headers.vary, "Origin, Accept-Encoding")
+      assert.equal((await server.app.inject({ url, headers: { "if-modified-since": modified } })).statusCode, 304)
+    }
+
+    for (const path of ["index-DrSoQojV.js", "index-C592Uv4Q.css"]) {
+      const response = await server.app.inject({ url: "/assets/" + path })
+      assert.equal(response.statusCode, 200)
+      assert.equal(response.headers["cache-control"], "public, max-age=31536000, immutable")
+    }
+    const appearance = await server.app.inject({ url: "/assets/appearance.js" })
+    assert.equal(appearance.statusCode, 200)
+    assert.equal(appearance.headers["cache-control"], "public, max-age=0")
+  })
+
+  it("negotiates precompressed bytes without exposing alternate file URLs", async t => {
+    const { server, html, script, css } = await fixture(t)
+    const url = "/assets/index-DrSoQojV.js"
+    for (const [path, accept, encoding, type, source, decode] of [
+      [url, "gzip, br", "br", "application/javascript", script, brotliDecompressSync],
+      [url, "br;q=0, gzip;q=0.7", "gzip", "application/javascript", script, gunzipSync],
+      ["/assets/index-C592Uv4Q.css", "br, gzip", "gzip", "text/css", css, gunzipSync],
+      ["/settings", "br", "br", "text/html", html, brotliDecompressSync],
+    ] as const) {
+      const response = await server.app.inject({ url: path, headers: { "accept-encoding": accept } })
+      assert.equal(response.statusCode, 200)
+      assert.equal(response.headers["content-encoding"], encoding)
+      assert.match(String(response.headers["content-type"]), new RegExp("^" + type))
+      assert.equal(response.headers.vary, "Origin, Accept-Encoding")
+      assert.equal(decode(response.rawPayload).toString(), source)
+      const etag = response.headers.etag
+      assert.ok(typeof etag === "string")
+      const conditional = await server.app.inject({
+        url: path, headers: { "accept-encoding": accept, "if-none-match": etag },
+      })
+      assert.equal(conditional.statusCode, 304)
+      assert.equal(conditional.body, "")
+      assert.equal(conditional.headers.vary, "Origin, Accept-Encoding")
+      const identity = await server.app.inject({ url: path, headers: { "if-none-match": etag } })
+      assert.equal(identity.statusCode, 200)
+      assert.equal(identity.body, source)
+      assert.notEqual(identity.headers.etag, etag)
+    }
+    for (const accept of ["gzip;q=0, br;q=0", "identity, br;q=0.5", "zstd"]) {
+      const response = await server.app.inject({ url, headers: { "accept-encoding": accept } })
+      assert.equal(response.statusCode, 200)
+      assert.equal(response.headers["content-encoding"], undefined)
+      assert.equal(response.body, script)
+    }
+    const unacceptable = await server.app.inject({ url, headers: { "accept-encoding": "*;q=0" } })
+    assert.equal(unacceptable.statusCode, 406)
+    assert.equal(unacceptable.headers.vary, "Origin, Accept-Encoding")
+    const failedPrecondition = await server.app.inject({
+      url, headers: { "accept-encoding": "br", "if-match": '"stale"' },
+    })
+    assert.equal(failedPrecondition.statusCode, 412)
+    assert.equal(failedPrecondition.headers["content-encoding"], undefined)
+    for (const path of [url + ".gz", url + ".br", "/index.html.br", "/assets/missing", "/missing.js"]) {
+      const response = await server.app.inject({ url: path, headers: { "accept-encoding": "br, gzip" } })
+      assert.equal(response.statusCode, 404)
+      assert.equal(response.headers["content-encoding"], undefined)
+    }
+  })
+
+  it("does not apply static caching or compression to API responses and live event streams", async t => {
+    const { server } = await fixture(t)
+    const headers = { "accept-encoding": "br, gzip" }
+    for (const [url, status] of [["/api/health", 200], ["/api/missing", 404], ["/api", 404], ["/hooks/missing", 404]] as const) {
+      const response = await server.app.inject({ url, headers })
+      assert.equal(response.statusCode, status)
+      assert.match(String(response.headers["content-type"]), /^application\/json/)
+      assert.equal(response.headers["content-encoding"], undefined)
+      assert.doesNotMatch(String(response.headers["cache-control"]), /immutable/)
+      assert.doesNotMatch(String(response.headers.vary), /accept-encoding/i)
+    }
+
+    const session = await server.orchestrator.createSession({ userId: "user-dev", harnessId: "codex" })
+    await server.store.appendEvent(session.id, null, "user_message", { text: "A streamed event" })
+    const address = await server.app.listen({ host: "127.0.0.1", port: 0 })
+    const response = await fetch(`${address}/api/sessions/${session.id}/events`, {
+      headers, signal: AbortSignal.timeout(5000),
+    })
+    assert.equal(response.status, 200)
+    assert.equal(response.headers.get("content-type"), "text/event-stream")
+    assert.equal(response.headers.get("cache-control"), "no-cache")
+    assert.equal(response.headers.get("content-encoding"), null)
+    assert.equal(response.headers.get("vary"), null)
+    const reader = response.body!.getReader()
+    try {
+      const { value } = await reader.read()
+      assert.match(Buffer.from(value!).toString(), /data: .*A streamed event/)
+    } finally {
+      await reader.cancel()
+    }
+  })
+})
 
 it("distinguishes a workspace finishing a turn from an available workspace with no repositories", async t => {
   const runner = createHttpServer((_req, res) => {
