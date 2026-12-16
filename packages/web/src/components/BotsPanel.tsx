@@ -137,7 +137,7 @@ function useBotChat(onOpenSession: (id: string) => void) {
   return { open, error, opening }
 }
 
-export function BotsPanel({ onOpenSession }: { onOpenSession: (id: string) => void }) {
+export function BotsPanel({ accountId, onOpenSession }: { accountId: string | undefined; onOpenSession: (id: string) => void }) {
   const chat = useBotChat(onOpenSession)
   const [bots, setBots] = React.useState<Bot[]>([])
   const [search, setSearch] = React.useState("")
@@ -189,8 +189,10 @@ export function BotsPanel({ onOpenSession }: { onOpenSession: (id: string) => vo
                 {chat.opening === bot.id ? <LoaderCircle className="spinning" /> : <MessageSquare />}Chat
               </Button>
             </> : <span className="management-status">Disabled</span>}
-            <Button variant="ghost" size="icon" aria-label={`Edit ${bot.name}`} title="Edit bot" onClick={() => setEditing(bot)}><Pencil /></Button>
-            <Button variant="ghost" size="icon" aria-label={`Delete ${bot.name}`} title="Delete bot" onClick={() => { setDeleteError(""); setDeleting(bot) }}><Trash2 /></Button>
+            {accountId === bot.ownerId && <>
+              <Button variant="ghost" size="icon" aria-label={`Edit ${bot.name}`} title="Edit bot" onClick={() => setEditing(bot)}><Pencil /></Button>
+              <Button variant="ghost" size="icon" aria-label={`Delete ${bot.name}`} title="Delete bot" onClick={() => { setDeleteError(""); setDeleting(bot) }}><Trash2 /></Button>
+            </>}
           </div>
         </article>)}</div>
         {!filtered.length && <EmptyState icon={Search} title="No matching bots" description="Try a different name or description." />}
@@ -207,7 +209,7 @@ export function BotsPanel({ onOpenSession }: { onOpenSession: (id: string) => vo
         <Button variant="destructive" disabled={deleteBusy} onClick={() => void remove()}>{deleteBusy ? "Deleting…" : "Delete bot"}</Button>
       </>}>
       {deleteError && <ErrorNotice>{deleteError}</ErrorNotice>}
-      <p>“{deleting?.name}” will be removed, along with its instructions. Existing sessions are kept.</p>
+      <p>Deleting “{deleting?.name}” permanently removes its instructions. You can only delete a bot that no chats, tasks, or automations use.</p>
     </ManagementDialog>
   </div></div>
 }
