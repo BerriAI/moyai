@@ -130,6 +130,14 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
           return true
         }
         return filesChanged
+      } else if (step && step.state === "pending") {
+        const details = toolDetails(payload.details)
+        if (!details) return false
+        const entry = activity(turn, event)
+        const next: ToolStep = { ...step, details: { ...step.details, ...details } }
+        turn.tools.set(key, next)
+        setActivity(turn, { ...entry, tools: entry.tools.map(tool => tool === step ? next : tool) })
+        return true
       } else if (!step && !cards.has(event.id)) {
         if (cards.size >= MAX_TOOL_CARDS) {
           const oldestId = cards.keys().next().value!

@@ -34,8 +34,16 @@ createInterface({ input: process.stdin }).on("line", async line => {
     reply({ protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} }, mcpCapabilities: { http: true } } })
   } else if (method === "session/new") {
     mcp = params.mcpServers.find(server => server.name === "litellm")?.url
-    reply({ sessionId: "native-" + process.pid })
-  } else if (method === "session/resume" || method === "session/set_model") {
+    const configOptions = process.env.MOCK_CONFIG_OPTIONS === "1"
+      ? [{ id: "model", category: "model", type: "select", currentValue: "default", options: [{ value: "default", name: "Default" }] }]
+      : undefined
+    reply({ sessionId: "native-" + process.pid, ...(configOptions ? { configOptions } : {}) })
+  } else if (method === "session/resume") {
+    const configOptions = process.env.MOCK_CONFIG_OPTIONS === "1"
+      ? [{ id: "model", category: "model", type: "select", currentValue: "default", options: [{ value: "default", name: "Default" }] }]
+      : undefined
+    reply({ ...(configOptions ? { configOptions } : {}) })
+  } else if (method === "session/set_model") {
     reply({})
   } else if (method === "session/prompt") {
     let text = params.prompt[0].text
@@ -61,6 +69,20 @@ createInterface({ input: process.stdin }).on("line", async line => {
         model: await model.text(), git: JSON.parse(git).token, gitFile: process.env.MOYAI_GITHUB_CREDENTIAL_FILE,
         credential,
         childEnv: process.env.GH_TOKEN ?? null })
+    }
+    if (text === "progress") {
+      send({ method: "session/update", params: { sessionId: params.sessionId, update: {
+        sessionUpdate: "tool_call", toolCallId: "prog-1", title: "Bash", kind: "execute", status: "in_progress",
+        rawInput: { command: "npm test" },
+      } } })
+      send({ method: "session/update", params: { sessionId: params.sessionId, update: {
+        sessionUpdate: "tool_call_update", toolCallId: "prog-1", status: "in_progress",
+        rawOutput: { stdout: "running suite 1\\n" },
+      } } })
+      send({ method: "session/update", params: { sessionId: params.sessionId, update: {
+        sessionUpdate: "tool_call_update", toolCallId: "prog-1", status: "completed",
+        rawOutput: { stdout: "running suite 1\\nall passed\\n" },
+      } } })
     }
     if (text === "background") {
       const helper = spawn(process.execPath, ["-e", 'setTimeout(() => require("node:fs").writeFileSync("background", "ran"), 400)'], { stdio: "ignore" })
@@ -361,6 +383,40 @@ describe("ACP process reuse", () => {
       await delay(800)
       await assert.rejects(readFile(join(workspaceDir, "background")), { code: "ENOENT" })
     }
+  })
+
+  it("skips redundant set_model probe on fresh claude-code sessions and streams incremental tool_call_update progress", async (t) => {
+    const bridge = new AcpBridge({ toolUpdateIntervalMs: 0 })
+    t.after(() => bridge.close())
+    const events: RunnerStreamEvent[] = []
+    const base = request()
+    const req = {
+      ...base,
+      runId: "fresh-claude",
+      prompt: "progress",
+      modelId: "anthropic/claude-sonnet-4-6",
+      env: { ...base.env, MOCK_CONFIG_OPTIONS: "1" },
+    }
+    await bridge.runTurn(req, root, new AbortController().signal, (event) => events.push(event))
+    const initial = (await messages()).slice(-3)
+    assert.deepEqual(initial.map(line => line.method), ["initialize", "session/new", "session/prompt"])
+
+    const toolEvents = events.filter(e => e.type === "tool_call" || e.type === "tool_result")
+    assert.equal(toolEvents.length, 3)
+    assert.equal(toolEvents[0].type, "tool_call")
+    assert.equal(toolEvents[0].details?.command, "npm test")
+    assert.equal(toolEvents[0].details?.output, undefined)
+    assert.equal(toolEvents[1].type, "tool_call")
+    assert.equal(toolEvents[1].details?.output, "running suite 1\n")
+    assert.equal(toolEvents[2].type, "tool_result")
+    assert.equal(toolEvents[2].details?.output, "running suite 1\nall passed\n")
+
+    // Resumed sessions still re-assert the model on a fresh process.
+    const resumedBridge = new AcpBridge()
+    t.after(() => resumedBridge.close())
+    await turn(resumedBridge, { ...req, runId: "resumed-claude", prompt: "ok", nativeSessionId: "native-prev" })
+    const resumed = (await messages()).slice(-4)
+    assert.deepEqual(resumed.map(line => line.method), ["initialize", "session/resume", "session/set_model", "session/prompt"])
   })
 })
 

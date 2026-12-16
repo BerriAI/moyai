@@ -30,6 +30,7 @@ const REUSABLE_HARNESS_COMMANDS = new Set(["claude-agent-acp", "claude-code-acp"
 const TRUNCATED = "\n[… truncated]"
 const MAX_ACTIVE_TOOLS = 128
 const MAX_TOOL_CONTENT_BLOCKS = 64
+const DEFAULT_TOOL_UPDATE_INTERVAL_MS = 250
 
 function plainActivityText(value: string) {
   return redactRunnerText(stripVTControlCharacters(value)
@@ -260,13 +261,15 @@ export class AcpBridge {
   private readonly idleMs: number
   private readonly setupTimeoutMs: number
   private readonly promptTimeoutMs: number
+  private readonly toolUpdateIntervalMs: number
   private closed = false
 
-  constructor(options: { maxProcesses?: number; idleMs?: number; setupTimeoutMs?: number; promptTimeoutMs?: number } = {}) {
+  constructor(options: { maxProcesses?: number; idleMs?: number; setupTimeoutMs?: number; promptTimeoutMs?: number; toolUpdateIntervalMs?: number } = {}) {
     this.maxProcesses = positiveInteger(options.maxProcesses ?? process.env.MOYAI_ACP_MAX_PROCESSES, 2)
     this.idleMs = positiveInteger(options.idleMs ?? process.env.MOYAI_ACP_IDLE_MS, 5 * 60_000)
     this.setupTimeoutMs = positiveInteger(options.setupTimeoutMs ?? process.env.MOYAI_ACP_SETUP_TIMEOUT_MS, 20_000)
     this.promptTimeoutMs = positiveInteger(options.promptTimeoutMs ?? process.env.MOYAI_ACP_PROMPT_TIMEOUT_MS, 30 * 60_000)
+    this.toolUpdateIntervalMs = options.toolUpdateIntervalMs ?? DEFAULT_TOOL_UPDATE_INTERVAL_MS
   }
 
   async clear(): Promise<void> {
@@ -519,7 +522,14 @@ export class AcpBridge {
           let cancelTimer: NodeJS.Timeout | undefined
           let promptContext: Context = context.active()
           let promptSpan: Span | null = null
-          const activeTools = new Map<string, { span: Span; details?: ToolActivityDetails; computer: boolean }>()
+          const activeTools = new Map<string, {
+            span: Span
+            name: string
+            details?: ToolActivityDetails
+            lastEmittedDetails?: string
+            lastEmittedAt: number
+            computer: boolean
+          }>()
           const activeApprovalSpans = new Map<string, Span>()
           const pending = new Set<string>()
           const cancelPermissions = () => {
@@ -574,14 +584,33 @@ export class AcpBridge {
                   },
                   promptContext,
                 )
-                tool = { span: toolSpan, details, computer: !!computerName }
+                const serialized = details ? JSON.stringify(details) : undefined
+                tool = {
+                  span: toolSpan,
+                  name,
+                  details,
+                  lastEmittedDetails: serialized,
+                  lastEmittedAt: Date.now(),
+                  computer: !!computerName,
+                }
                 activeTools.set(callId, tool)
                 emit({ type: "tool_call", callId, name, input: {}, details })
               } else if (tool && update.sessionUpdate === "tool_call_update") {
                 tool.computer ||= !!computerName
                 tool.details = tool.computer ? undefined : normalizeToolActivity(update, tool.details)
               }
-              if (update.status !== "completed" && update.status !== "failed") return
+              if (update.status !== "completed" && update.status !== "failed") {
+                if (tool && update.sessionUpdate === "tool_call_update" && tool.details) {
+                  const serialized = JSON.stringify(tool.details)
+                  const now = Date.now()
+                  if (serialized !== tool.lastEmittedDetails && now - tool.lastEmittedAt >= this.toolUpdateIntervalMs) {
+                    tool.lastEmittedDetails = serialized
+                    tool.lastEmittedAt = now
+                    emit({ type: "tool_call", callId, name: tool.name, input: {}, details: tool.details })
+                  }
+                }
+                return
+              }
               const isError = update.status === "failed"
               if (tool) {
                 activeTools.delete(callId)
@@ -693,6 +722,7 @@ export class AcpBridge {
                 const mcpServers = !caps.mcpCapabilities?.http ? [] : entry.relay?.localMcp(upstreamMcp) ?? upstreamMcp
                 const setup = { cwd: workspaceDir, mcpServers }
                 let options: SessionConfigOption[] | null | undefined
+                const resumedSession = Boolean(sessionId)
                 if (sessionId) {
                   if (caps?.sessionCapabilities?.resume) {
                     const resumed = await withRunnerSpan(
@@ -721,16 +751,23 @@ export class AcpBridge {
                   options = created.configOptions
                 }
                 const model = options?.find(option => option.category === "model")
-                if (model?.type === "select" && model.options.some(option => "value" in option && option.value === req.modelId)) {
-                  if (model.currentValue !== req.modelId) {
-                    await withRunnerSpan(
-                      "moyai.runner.acp.set_model",
-                      { "moyai.model_id": req.modelId },
-                      () => agent.request(methods.agent.session.setConfigOption, {
-                        sessionId: sessionId!, configId: model.id, value: req.modelId,
-                      }),
-                    )
-                  }
+                const modelInOptions = Boolean(
+                  model?.type === "select" && model.options.some(option => "value" in option && option.value === req.modelId),
+                )
+                const modelAlreadySelected =
+                  model?.type === "select" &&
+                  (model.currentValue === req.modelId ||
+                    (!resumedSession && req.harness.id === "claude-code" && !modelInOptions))
+                if (modelAlreadySelected) {
+                  // Fresh claude-code sessions already receive ANTHROPIC_MODEL in env; skip redundant set_model probe.
+                } else if (model?.type === "select" && modelInOptions) {
+                  await withRunnerSpan(
+                    "moyai.runner.acp.set_model",
+                    { "moyai.model_id": req.modelId },
+                    () => agent.request(methods.agent.session.setConfigOption, {
+                      sessionId: sessionId!, configId: model.id, value: req.modelId,
+                    }),
+                  )
                 } else {
                   // Legacy adapters also receive the model through their per-turn environment.
                   await withRunnerSpan(
