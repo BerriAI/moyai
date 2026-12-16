@@ -188,10 +188,9 @@ function App({ account, onAccountChange, initialDraft }: {
 
   const sessionListVersionRef = React.useRef(0)
   const refreshSessions = React.useCallback(async () => {
-    const version = sessionListVersionRef.current
+    const version = ++sessionListVersionRef.current
     const res = await api.listSessions()
     if (sessionListVersionRef.current !== version) return
-    sessionListVersionRef.current += 1
     setSessions(res.sessions)
   }, [])
 
