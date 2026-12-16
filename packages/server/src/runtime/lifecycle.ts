@@ -1882,6 +1882,15 @@ export class SessionOrchestrator {
         )
       } catch (error) {
         if (cancelPreparedMcp) {
+          if (submitted && !recovery?.signal.aborted && !(error instanceof LostOwnership)) {
+            const failure = await this.diagnoseRunnerLoss(boundSession, recovery?.signal)
+            if (failure) {
+              await finish("failed", failure, undefined, boundSession).catch(cause => {
+                if (!(cause instanceof LostOwnership)) throw cause
+              })
+              return
+            }
+          }
           const disposed = await cancelPreparedMcp()
           if (!disposed) {
             await finish("failed", "Could not discard prepared MCP session.", undefined, boundSession, true)
