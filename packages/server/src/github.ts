@@ -334,6 +334,7 @@ export class GitHubAccess {
     scopeLabel: string | null
     repositories: GitHubRepository[]
     scoped?: Map<string, string>
+    identity?: GitIdentity
     credentialsForRunner?: RepositoryWorkspaceContext["credentialsForRunner"]
   }> {
     const settings = await this.connections.settings()
