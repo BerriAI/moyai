@@ -149,6 +149,7 @@ export async function createWorkspaceBundle<T>(
   workspaceDir: string,
   extraPaths: string[],
   use: (bundle: WorkspaceBundle) => Promise<T>,
+  archiveDeadline?: number,
 ): Promise<T> {
   await mkdir(workspaceDir, { recursive: true })
   const scratch = await mkdtemp(join(tmpdir(), "moyai-checkpoint-"))
@@ -173,6 +174,7 @@ export async function createWorkspaceBundle<T>(
       ...new Set(targets),
     ]
     for (let attempt = 1; ; attempt++) {
+      const startedAt = performance.now()
       try {
         await execFileAsync("tar", tarArgs, { env: { ...process.env, LC_ALL: "C" } })
         break
@@ -180,7 +182,11 @@ export async function createWorkspaceBundle<T>(
         // A concurrent write during the snapshot is transient: retry the whole archive
         // rather than uploading the unfaithful one. Any other failure stays fatal.
         if (!changedWhileArchiving(error) || attempt >= BUNDLE_TAR_ATTEMPTS) throw error
+        const finishedAt = performance.now()
+        const durationMs = finishedAt - startedAt
+        if (archiveDeadline !== undefined && archiveDeadline - finishedAt < BUNDLE_TAR_RETRY_DELAY_MS + durationMs) throw error
         await new Promise(resolve => setTimeout(resolve, BUNDLE_TAR_RETRY_DELAY_MS))
+        if (archiveDeadline !== undefined && archiveDeadline - performance.now() < durationMs) throw error
       }
     }
     return await use({ path: outPath, bytes: (await stat(outPath)).size })
