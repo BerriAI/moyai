@@ -38,6 +38,7 @@
 .slack-message a strong { font-weight: 550; }
 .slack-message a svg { flex: none; }
 .user-message {
+  position: relative;
   align-self: flex-end; max-width: 82%; white-space: pre-wrap; padding: 11px 17px;
   background: var(--ui-secondary); border-radius: 17px; line-height: 1.55;
 }
@@ -130,6 +131,12 @@
 .approval-preview svg { color: var(--ui-muted); align-self: flex-start; margin-top: 3px; }
 .approval-diff [data-change="-"] { color: var(--ui-danger); }
 .approval-diff [data-change="+"] { color: var(--ui-success); }
+
+.queue-badge {
+  position: absolute; inset-inline-end: 8px; inset-block-start: calc(100% + 1px);
+  font-size: 13px; line-height: 1; color: var(--ui-muted); white-space: nowrap;
+}
+.compaction-elapsed { font-variant-numeric: tabular-nums; }
 
 .chat .composer-wrap { width: calc(100% - 2 * var(--ui-gutter)); padding: 8px 0 24px; }
 :is(.composer-wrap, .home-prompt) > .management-error { margin-bottom: 12px; }

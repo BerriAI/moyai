@@ -25,6 +25,7 @@ import {
   settleFinishedRun, settleSessionSnapshot, settleSessionStatus, type FinishedRunSettlement,
 } from "./sessionTranscript"
 import { buildSessionUrl, parseSessionId } from "./sessionRoute"
+import { computeFollowUpRuns } from "./sessionQueue"
 import { draftSessionOptions, modelForHarness, selectDraftDefaults, selectDraftHarness, sortModels } from "./modelSelection"
 import { runStartupFetches } from "./startup"
 import { refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
@@ -403,7 +404,7 @@ function App({ account, onAccountChange }: {
           dismissApproval(evt.payload.approvalId)
         }
         // A queued turn can still look idle when the user message arrives.
-        // Refresh once the worker starts streaming deltas or using tools.
+        // Durable claims publish a status event; activity is a fallback for older servers.
         const firstActivity = (evt.kind === "tool_call" || evt.kind === "assistant_delta" || evt.kind === "thought_delta" || evt.kind === "plan") && evt.runId !== lastActiveRun
         if (firstActivity) lastActiveRun = evt.runId
         if (
@@ -576,6 +577,9 @@ function App({ account, onAccountChange }: {
             selectedModel={selectedModel}
             queued={runs.some(r => r.sessionId === activeSessionId && (r.status === "queued" || r.status === "running") && !r.finishedAt)}
             queuesFollowUps={queuesFollowUps}
+            followUpRuns={activeSessionId ? computeFollowUpRuns(runs, activeSessionId) : undefined}
+            compactionStartedAt={timeline.compactions.get(runs.find(run =>
+              run.sessionId === activeSessionId && run.status === "running" && !run.finishedAt)?.id ?? "")?.startedAt}
             streamState={streamState}
             onReconnectStream={() => { transcriptRef.current?.reconnect(); retryThread() }}
             onSelectSession={(id) => { navigateSession(id); void refreshSessions().catch(() => {}) }}
