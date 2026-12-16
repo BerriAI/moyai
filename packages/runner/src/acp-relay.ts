@@ -4,6 +4,8 @@ import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
 import { applyModelPolicy, GATEWAY_REQUEST_BYTES, type ModelPolicy } from "@moyai/shared"
 import type { McpServer } from "@agentclientprotocol/sdk/unstable"
+import { Agent } from "undici"
+import { BACKGROUND_WAIT_TRANSPORT_TIMEOUT_MS } from "./background-wait.js"
 
 type HttpMcp = Extract<McpServer, { type: "http" }>
 type Endpoint = { url: string; headers: Record<string, string> }
@@ -37,6 +39,7 @@ async function* tapStream(
 
 const MAX_RELAY_ERROR_BYTES = 16 * 1024
 const MAX_RELAY_ERROR_CHARS = 300
+const waitDispatcher = new Agent({ headersTimeout: BACKGROUND_WAIT_TRANSPORT_TIMEOUT_MS })
 
 function extractErrorMessage(raw: string): string {
   const trimmed = raw.trim()
@@ -242,6 +245,7 @@ export class AcpRelaySession {
     signal.throwIfAborted()
     const response = await fetch(model ? endpoint.url + "/" + model : endpoint.url, {
       method, headers, signal, redirect: "error",
+      ...(name === "wait" && rpc === "tools/call" ? { dispatcher: waitDispatcher } : {}),
       ...(method === "POST" ? { body: data ?? Readable.toWeb(request), duplex: "half" } : {}),
     } as RequestInit)
     if (route && response.ok) {
