@@ -1,6 +1,8 @@
 import assert from "node:assert/strict"
 import { createHash, createPublicKey, verify } from "node:crypto"
+import { request as httpRequest } from "node:http"
 import { describe, it } from "node:test"
+import { setImmediate } from "node:timers/promises"
 import { zipSync, strToU8 } from "fflate"
 import type { RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
@@ -11,6 +13,7 @@ import { createCheckpointStorage } from "../runtime/storage.js"
 import { createServer } from "../index.js"
 import { LiteLLMGateway } from "./litellm.js"
 import { GatewayLogin, SignInRequired } from "./login.js"
+import { GatewaySettings } from "./settings.js"
 import { AccountLogin } from "../auth/account-login.js"
 import type { Store } from "../db/store.js"
 
@@ -189,6 +192,77 @@ describe("delegated LiteLLM sign-in", () => {
     assert.equal(await sessions.hasActiveGrant("user-unknown"), false)
   })
 
+  it("starts the model metadata deadline after renewing the delegated grant", async (t) => {
+    const store = new MemoryStore()
+    const login = new GatewayLogin(config, store)
+    let metadataDeadline: AbortController | undefined
+    const timeout = AbortSignal.timeout
+    t.mock.method(AbortSignal, "timeout", (ms: number) => {
+      if (ms !== 1000) return timeout(ms)
+      metadataDeadline = new AbortController()
+      return metadataDeadline.signal
+    })
+    const fetch = t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input) === issuer + "/token") {
+        if ((init?.body as URLSearchParams).get("grant_type") === "refresh_token") {
+          metadataDeadline?.abort()
+          return Response.json({ ...token, access_token: "renewed" })
+        }
+        return Response.json(token)
+      }
+      assert.equal(String(input), issuer + "/model/info")
+      assert.ok(metadataDeadline)
+      assert.equal(init?.signal, metadataDeadline.signal)
+      init?.signal?.throwIfAborted()
+      assert.equal(new Headers(init?.headers).get("authorization"), "DPoP renewed")
+      return Response.json({ data: [{ model_name: "chat", model_info: { mode: "chat", max_output_tokens: 4096 } }] })
+    })
+    const { url, flow } = await login.begin()
+    const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
+    const { id } = await login.identify(cookie)
+    const { revision } = await login.account(id)
+    await store.updateGatewayGrant(id, async (sealed) => {
+      const grant = login.open<{ renewAt: number }>(`grant:${id}`, sealed)!
+      return login.seal(`grant:${id}`, { ...grant, renewAt: Date.now() - 1000 })
+    })
+
+    const gateway = new LiteLLMGateway(config, login)
+    assert.equal((await gateway.modelPolicy("chat", id, revision))?.maxOutputTokens, 4096)
+    assert.equal((await gateway.modelPolicy("chat", id, revision))?.maxOutputTokens, 4096)
+    assert.equal(fetch.mock.callCount(), 3)
+  })
+
+  it("reloads model metadata when the service account token rotates without a revision change", async (t) => {
+    const store = new MemoryStore()
+    const settings = new GatewaySettings(config, store)
+    const login = new AccountLogin(config, store, { startPath: "/login", callbackPath: "/callback", current: async () => null }, settings)
+    const id = "password-user"
+    await store.createUser({
+      id, email: "pat@example.test", name: "Pat", role: "member", teamId: null, passwordHash: "hash",
+      disabled: false, sessionEpoch: 0, grantIds: [], createdAt: new Date().toISOString(), lastSignInAt: null,
+    })
+    const connection = { url: issuer, method: "service-account" } as const
+    await settings.save({ ...connection, token: "first" })
+    const { revision } = await login.account(id)
+    const fetch = t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+      assert.equal(String(input), issuer + "/model/info")
+      const credential = new Headers(init?.headers).get("authorization")?.split(" ")[1]
+      assert.ok(credential === "first" || credential === "second")
+      return Response.json({ data: [{ model_name: "chat", model_info: {
+        mode: "chat", max_output_tokens: credential === "first" ? 4096 : 8192,
+      } }] })
+    })
+    const gateway = new LiteLLMGateway(config, login, settings)
+    assert.equal((await gateway.modelPolicy("chat", id, revision))?.maxOutputTokens, 4096)
+    assert.equal((await gateway.modelPolicy("chat", id, revision))?.maxOutputTokens, 4096)
+    assert.equal(fetch.mock.callCount(), 1)
+
+    await settings.save({ ...connection, token: "second" })
+    assert.equal((await login.account(id)).revision, revision)
+    assert.equal((await gateway.modelPolicy("chat", id, revision))?.maxOutputTokens, 8192)
+    assert.equal(fetch.mock.callCount(), 2)
+  })
+
   it("checks a LiteLLM sign-in for background work without renewing it", async (t) => {
     const server = await createServer({ config })
     t.after(() => server.close())
@@ -233,11 +307,19 @@ describe("delegated LiteLLM sign-in", () => {
     let team = "engineering"
     let revocations = 0
     let forwardedModel: string | undefined
+    let policyFields: object | undefined
+    let modelId: string
     t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
       if (url === `${issuer}/v1/responses`) {
         checkProof(init, url, "access-one")
-        forwardedModel = JSON.parse(String(init.body)).model
+        const { model, ...parameters } = JSON.parse(String(init.body))
+        forwardedModel = model
+        policyFields = parameters
         return Response.json({})
+      }
+      if (url === `${issuer}/model/info`) {
+        checkProof(init, url, "access-one")
+        return Response.json({ data: [{ model_name: modelId, model_info: { mode: "responses", supports_reasoning: true, max_output_tokens: 2048 } }] })
       }
       if (url === `${issuer}/revoke`) {
         revocations++
@@ -253,6 +335,7 @@ describe("delegated LiteLLM sign-in", () => {
     const first = await signIn()
     const user = await login.identify(first)
     const session = await server.orchestrator.createSession({ userId: user.id })
+    modelId = session.modelId
     assert.equal(session.teamId, team)
     team = "finance"
     const second = await signIn()
@@ -269,12 +352,15 @@ describe("delegated LiteLLM sign-in", () => {
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
     })
     const access = await gateway.runnerAccess(user.id, run.id, "trace")
-    const relay = (model: string) => app.inject({
-      method: "POST", url: "/api/internal/gateway/v1/responses", payload: { model },
+    const relay = (model: string, overrides?: object) => app.inject({
+      method: "POST", url: "/api/internal/gateway/v1/responses", payload: { model, ...overrides },
       headers: { authorization: `Bearer ${access.gatewayApiKey}` },
     })
     assert.equal((await relay("other-model")).statusCode, 200)
     assert.equal(forwardedModel, session.modelId)
+    assert.deepEqual(policyFields, { reasoning: { effort: "medium" }, max_output_tokens: 2048 })
+    assert.equal((await relay(session.modelId, { reasoning: { effort: "low" }, max_output_tokens: 1024 })).statusCode, 200)
+    assert.deepEqual(policyFields, { reasoning: { effort: "low" }, max_output_tokens: 1024 })
     await login.logout(first)
     assert.equal(revocations, 1)
     assert.equal((await relay(session.modelId)).statusCode, 401)
@@ -282,6 +368,63 @@ describe("delegated LiteLLM sign-in", () => {
     await store.updateRun(run.id, { status: "completed" })
     assert.equal((await relay(session.modelId)).statusCode, 403)
     assert.equal((await login.identify(second)).teamId, team)
+  })
+
+  it("does not forward inference when the client disconnects during model metadata lookup", { timeout: 5_000 }, async (t) => {
+    const server = await createServer({ config })
+    const { app, store } = server
+    const login = new GatewayLogin(config, store)
+    const gateway = new LiteLLMGateway(config, delegated(login, store))
+    let start!: () => void
+    let release!: () => void
+    let disconnect!: () => void
+    const started = new Promise<void>(resolve => { start = resolve })
+    const released = new Promise<void>(resolve => { release = resolve })
+    const disconnected = new Promise<void>(resolve => { disconnect = resolve })
+    t.after(async () => {
+      release()
+      await server.close()
+    })
+    app.addHook("preHandler", async (_request, reply) => {
+      reply.raw.once("close", disconnect)
+    })
+    const requests = t.mock.method(AccountLogin.prototype, "request")
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      if (url === `${issuer}/token`) return Response.json(token)
+      assert.equal(url, `${issuer}/model/info`)
+      start()
+      await released
+      return Response.json({ data: [] })
+    })
+    const flow = await login.begin()
+    const cookie = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code")
+    const { id: userId } = await login.identify(cookie)
+    const session = await server.orchestrator.createSession({ userId })
+    const run = await store.createRun({
+      id: "relay-disconnect", sessionId: session.id, operationKey: "relay-disconnect", status: "running", prompt: "hello",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    const access = await gateway.runnerAccess(userId, run.id, "trace")
+    const address = await app.listen({ host: "127.0.0.1", port: 0 })
+    const payload = JSON.stringify({ input: "hello" })
+    const client = httpRequest(`${address}/api/internal/gateway/v1/responses`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${access.gatewayApiKey}`,
+        "content-type": "application/json",
+        "content-length": Buffer.byteLength(payload),
+      },
+    })
+    client.on("error", () => {})
+    t.after(() => { client.destroy() })
+    client.end(payload)
+    await started
+    client.destroy()
+    await disconnected
+    release()
+    await setImmediate()
+    assert.deepEqual(requests.mock.calls.map(call => call.arguments[1]), ["/model/info"])
   })
 
   it("grants interactive tools independently of web mentions and keeps unattended turns isolated", async (t) => {

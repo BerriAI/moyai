@@ -365,7 +365,7 @@ test("a signed greeting gets just the model’s answer, including after recovery
   controls.stream = [{ type: "message", text: "Hey!" }, { type: "complete", text: "Hey!" }]
   const turn = await start()
   assert.match(turn.prompt, /Answer greetings and quick questions in a single message/)
-  assert.match(turn.prompt, /For longer work, briefly say what you’ll do before using tools/)
+  assert.match(turn.prompt, /When a task will take time,.*before the first tool call/)
   await workspace.recover()
   assert.deepEqual(notices, [])
   await complete()
@@ -395,7 +395,23 @@ test("a completed question reaches the thread with a session link and no progres
   assert.equal(events.find(e => e.kind === "assistant_message")?.payload.text, "Checking. Running tests. Which branch should I use?")
 })
 
-test("a turn ending on a tool posts the joined terminal answer instead of the last progress message", async t => {
+test("a cleanup tool after a distinct final answer still delivers the answer once", async t => {
+  const { controls, start, complete, workspace, notices } = await fixture(t)
+  const segments = ["Checking.", "Found it."]
+  controls.stream = [
+    { type: "message", text: "Checking." },
+    { type: "message", text: "Found it." },
+    { type: "tool_call", callId: "cleanup", name: "cleanup", input: {} },
+    { type: "complete", text: "Found it.", segments },
+  ]
+  await start()
+  await complete()
+  await workspace.recover()
+  await workspace.recover()
+  assert.deepEqual(notices, segments)
+})
+
+test("a turn ending on a tool keeps the joined transcript in Moyai", async t => {
   const { controls, start, complete, workspace, notices } = await fixture(t)
   controls.stream = [
     { type: "message", text: "Checking." },
@@ -405,9 +421,27 @@ test("a turn ending on a tool posts the joined terminal answer instead of the la
     { type: "complete", text: "Checking. Running tests." },
   ]
   await start()
+  const events = await complete()
+  await workspace.recover()
+  assert.deepEqual(notices, ["Checking."])
+  assert.equal(events.find(e => e.kind === "assistant_message")?.payload.text, "Checking. Running tests.")
+})
+
+test("a blank reply after a tool does not replay earlier narration after recovery", async t => {
+  const { controls, start, complete, workspace, notices } = await fixture(t)
+  controls.stream = [
+    { type: "tool_call", callId: "1", name: "history", input: {} },
+    { type: "message", text: "Reading." },
+    { type: "message", text: "Checking the thread." },
+    { type: "tool_call", callId: "2", name: "read", input: {} },
+    { type: "delta", text: " \n" },
+    { type: "complete", text: "Checking the thread.", segments: ["Reading.", "Checking the thread."] },
+  ]
+  await start()
   await complete()
   await workspace.recover()
-  assert.deepEqual(notices, ["Checking.", "Checking. Running tests."])
+  await workspace.recover()
+  assert.deepEqual(notices, [])
 })
 
 test("queued turns keep their original delivery contract", () => {
@@ -596,6 +630,9 @@ for (const origin of ["channel", "dm"] as const) {
     assert.equal(turn.slackToken, undefined)
     assert.equal(turn.streamMessages, true)
     assert.match(turn.prompt, /Skip progress updates/)
+    assert.match(turn.workspaceInstructions ?? "", /Answer like a teammate/)
+    assert.match(turn.prompt, /leave the reply blank/)
+    assert.match(turn.workspaceInstructions ?? "", /Link long work instead of pasting it unless asked/)
     assert.match(turn.prompt, origin === "dm" ? /direct message/ : /shared thread/)
     await complete()
     await workspace.recover()
@@ -661,6 +698,60 @@ for (const scenario of ["live", "restarted", "teammate"] as const) {
     assert.equal(notices.length, scenario === "teammate" ? 1 : 0)
   })
 }
+
+for (const scenario of ["live", "restarted"] as const) {
+  test(`a reply refused by the membership guard stays out of Slack and records one reason (${scenario})`, async t => {
+    const { start, complete, workspace, controls, store, sessions, notices, sends } = await fixture(t)
+    const warns: unknown[][] = []
+    t.mock.method(console, "warn", (...args: unknown[]) => { warns.push(args) })
+    controls.stream = [{ type: "message", text: "Hi!" }, { type: "complete", text: "Hi!" }]
+    // The signed mention is accepted and the run completes, but Slack never
+    // lists the requester among the channel members when the reply goes out.
+    controls.member = false
+    const { runId, sessionId } = await start()
+    if (scenario === "live") {
+      await complete()
+      await workspace.recover()
+    } else {
+      await workspace.close()
+      await complete()
+      const replica = new SlackWorkspace(store, config, sessions, undefined, undefined, undefined, undefined,
+        async () => { assert.fail("Unexpected public delivery") },
+        async () => { assert.fail("Unexpected private notice") })
+      t.after(() => replica.close())
+      await replica.recover()
+      await replica.recover()
+    }
+    assert.deepEqual(notices, [])
+    assert.deepEqual(sends, [])
+    const refusals = (await store.listEvents(sessionId)).filter(e => e.kind === "status" && e.payload.code === "reply_refused")
+    assert.equal(refusals.length, 1)
+    assert.equal(refusals[0].runId, runId)
+    assert.equal(refusals[0].payload.reason, "channel_access")
+    assert.match(String(refusals[0].payload.message), /withheld/)
+    assert.doesNotMatch(JSON.stringify(refusals[0].payload), /Hi!|C1|U2/)
+    const logged = warns.filter(args => args[0] === "Slack reply delivery refused")
+    assert.equal(logged.length, 1)
+    assert.deepEqual(logged[0][1], { sessionId, runId, reason: "channel_access" })
+    assert.doesNotMatch(JSON.stringify(logged), /Hi!|C1|U2/)
+  })
+}
+
+test("a reply after the requester relinks is withheld with its reason recorded", async t => {
+  const { start, complete, workspace, controls, store, link, notices, sends } = await fixture(t)
+  controls.stream = [{ type: "complete", text: "Result" }]
+  const { runId, sessionId } = await start()
+  await link() // Rotates the requester's linkId while the turn is running.
+  await complete()
+  await workspace.recover()
+  assert.deepEqual(notices, [])
+  assert.deepEqual(sends, [])
+  const refusals = (await store.listEvents(sessionId)).filter(e => e.kind === "status" && e.payload.code === "reply_refused")
+  assert.equal(refusals.length, 1)
+  assert.equal(refusals[0].runId, runId)
+  assert.equal(refusals[0].payload.reason, "sender_unlinked")
+  assert.doesNotMatch(JSON.stringify(refusals[0].payload), /Result|C1|U2/)
+})
 
 test("a signed DM saves only attachment references without fetching private DM history", async t => {
   const attachment = { id: "F2", name: "review.pdf", url_private: "https://files.example.com/private" }
@@ -1012,10 +1103,20 @@ for (const when of ["before send", "during lookup", "while claiming delivery"]) 
 }
 
 test("web turns require explicit, shared channels even with a Slack-like session title and operation key", async t => {
-  const { start, call, controls, sends, complete } = await fixture(t)
+  const { start, call, controls, sends, complete, app } = await fixture(t)
   const turn = await start(false)
   assert.equal(turn.replyServer, undefined)
   assert.match(turn.prompt, /private Moyai chat/)
+  assert.match(turn.prompt, /Post only if the task calls for sending to an authorized Slack destination/)
+  const listed = await app.inject({
+    method: "POST", url: "/api/internal/slack",
+    headers: { authorization: "Bearer " + turn.slackToken, accept: "application/json, text/event-stream" },
+    payload: { id: 1, jsonrpc: "2.0", method: "tools/list", params: {} },
+  })
+  assert.equal(listed.statusCode, 200)
+  assert.match(listed.body, /when the task calls for Slack delivery/)
+  assert.match(turn.workspaceInstructions ?? "", /Answer like a teammate/)
+  assert.doesNotMatch(turn.prompt, /leave the reply blank/)
   assert.deepEqual(JSON.parse((await call(1, "list_channels", {})).content[0].text).channels, [{ id: "C1", name: "dev" }])
   for (const channel of [undefined, "D1", "G1", "C2", "C3"]) {
     assert.ok((await call(2, "send_message", { channel, text: "wrong" })).isError)

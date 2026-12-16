@@ -1,15 +1,18 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
 import { once } from "node:events"
 import { createServer } from "node:http"
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
-import { Sandbox, SandboxApiException, SandboxManager } from "@alibaba-group/opensandbox"
+import { Sandbox, SandboxApiException, SandboxManager, type SandboxInfo } from "@alibaba-group/opensandbox"
 import { DEFAULT_BLUEPRINTS } from "@moyai/shared"
 import { createRunnerApp } from "@moyai/runner"
+import pg from "pg"
 import { loadConfig } from "../config.js"
+import { PostgresStore } from "../db/store.js"
 import { createSandboxProvider, OpenSandboxProvider } from "./opensandbox.js"
 import { runnerBindKeys } from "./runner-bind.fixture.js"
 import { LocalWarmSlots } from "./warm-slots.js"
@@ -139,6 +142,27 @@ it("provisions relay and S3 origins when binding a static runner", async t => {
 })
 
 describe("OpenSandbox rollout recovery", () => {
+  it("rejects a failed sandbox before resolving its stale runner endpoint", async t => {
+    const requests: string[] = []
+    const controlPlane = createServer((req, res) => {
+      requests.push(req.url!)
+      res.setHeader("content-type", "application/json")
+      res.end(JSON.stringify(req.url === "/v1/sandboxes/failed-sandbox" ? {
+        id: "failed-sandbox", entrypoint: [], status: { state: "Failed", reason: "OOMKilled" },
+        createdAt: new Date().toISOString(),
+      } : { endpoint: "127.0.0.1:8788", origin: "template" }))
+    })
+    controlPlane.listen(0, "127.0.0.1")
+    await once(controlPlane, "listening")
+    t.after(() => new Promise<void>(resolve => controlPlane.close(() => resolve())))
+    const address = controlPlane.address() as { port: number }
+    const provider = new OpenSandboxProvider(loadConfig({ OPENSANDBOX_DOMAIN: `127.0.0.1:${address.port}` }))
+    t.after(() => provider.close())
+
+    await assert.rejects(provider.connect("failed-sandbox"), /failed/i)
+    assert.deepEqual(requests, ["/v1/sandboxes/failed-sandbox"])
+  })
+
   for (const failure of ["refused", "reset", "unavailable", "unavailable-without-match", "invalid"] as const) {
     it(`handles ${failure} on create without posting twice`, { timeout: 8000 }, async t => {
       let sandbox: Record<string, unknown> | undefined
@@ -253,6 +277,8 @@ describe("OpenSandbox warm capacity", () => {
       return sandbox(`warm-${id}`)
     })
     t.mock.method(Sandbox, "connect", async ({ sandboxId }: { sandboxId: string }) => sandbox(sandboxId))
+    t.mock.method(SandboxManager.prototype, "getSandboxInfo",
+      async (id: string) => ({ id, status: { state: "Running" } }) as unknown as SandboxInfo)
     t.mock.method(SandboxManager.prototype, "renewSandbox", async () => {})
     t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
     t.mock.method(globalThis, "fetch", async (url: string) => url.endsWith("/activity")
@@ -378,6 +404,8 @@ describe("OpenSandbox warm capacity", () => {
     let created = 0
     const create = t.mock.method(Sandbox, "create", async (_spec: Parameters<typeof Sandbox.create>[0]) => sandbox(`sandbox-${++created}`))
     t.mock.method(Sandbox, "connect", async ({ sandboxId }: { sandboxId: string }) => sandbox(sandboxId))
+    t.mock.method(SandboxManager.prototype, "getSandboxInfo",
+      async (id: string) => ({ id, status: { state: "Running" } }) as unknown as SandboxInfo)
     const renew = t.mock.method(SandboxManager.prototype, "renewSandbox", async () => {})
     const kill = t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
     const fetch = t.mock.method(globalThis, "fetch", async (url: string) =>
@@ -647,6 +675,8 @@ describe("OpenSandbox warm capacity", () => {
         if (failure === "all" || (failure === "connect" && sandboxId === "warm-1")) throw new Error("connect failed")
         return sandbox(sandboxId)
       })
+      t.mock.method(SandboxManager.prototype, "getSandboxInfo",
+        async (id: string) => ({ id, status: { state: "Running" } }) as unknown as SandboxInfo)
       let allocating = false
       t.mock.method(globalThis, "fetch", async (url: string) =>
         url.endsWith("/activity") ? Response.json(idleActivity) : new Response(null, {
@@ -696,6 +726,8 @@ describe("OpenSandbox warm capacity", () => {
       const connect = t.mock.method(Sandbox, "connect",
         ({ sandboxId, signal }: { sandboxId: string; signal?: AbortSignal }) =>
           hang === "connect" ? stall(signal) : Promise.resolve(sandbox(sandboxId)))
+      t.mock.method(SandboxManager.prototype, "getSandboxInfo",
+        async (id: string) => ({ id, status: { state: "Running" } }) as unknown as SandboxInfo)
       let allocating = false
       t.mock.method(globalThis, "fetch", (url: string, init?: RequestInit) =>
         allocating && url === `http://warm-1.test/${hang}`
@@ -751,6 +783,8 @@ describe("OpenSandbox warm capacity", () => {
     let warmCreates = 0
     t.mock.method(Sandbox, "create", async () => sandbox(`warm-${++warmCreates}`))
     t.mock.method(Sandbox, "connect", async ({ sandboxId }: { sandboxId: string }) => sandbox(sandboxId))
+    t.mock.method(SandboxManager.prototype, "getSandboxInfo",
+      async (id: string) => ({ id, status: { state: "Running" } }) as unknown as SandboxInfo)
     t.mock.method(SandboxManager.prototype, "renewSandbox", async () => {})
     t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
     t.mock.method(globalThis, "fetch", async (url: string) =>
@@ -835,3 +869,76 @@ describe("OpenSandbox warm capacity", () => {
     assert.equal(reserve.mock.callCount(), 3)
   })
 })
+
+const rolloutDatabaseUrl = process.env.MOYAI_TEST_DATABASE_URL
+
+it("warms the next immutable generation's full minimum while the previous one serves every slot",
+  { skip: !rolloutDatabaseUrl }, async t => {
+    const db = new pg.Pool({ connectionString: rolloutDatabaseUrl, max: 4 })
+    const store = new PostgresStore(db)
+    const pool = `rollout-${randomUUID()}`
+    t.after(async () => {
+      await db.query("DELETE FROM sandbox_warm_slots WHERE pool LIKE $1", [`${pool}%`])
+      await db.query("DELETE FROM sandbox_warm_generations WHERE pool LIKE $1", [`${pool}%`])
+      await db.query("DELETE FROM sandbox_warm_cleanup WHERE pool = $1", [pool])
+      await db.query("DELETE FROM sandbox_warm_demand WHERE pool = $1", [pool])
+      await store.close()
+    })
+    await store.init()
+    const blueprint = DEFAULT_BLUEPRINTS[0]
+    let coldCreates = 0
+    t.mock.method(Sandbox, "create", async (options: Parameters<typeof Sandbox.create>[0]) => {
+      if (options.timeoutSeconds !== blueprint.idleTimeoutSeconds) coldCreates++
+      const generation = options.image === "registry.example.test/moyai:next" ? "next" : "previous"
+      return fakeRolloutSandbox(`${generation}-${randomUUID().slice(0, 8)}`)
+    })
+    t.mock.method(Sandbox, "connect", async ({ sandboxId }: { sandboxId: string }) => fakeRolloutSandbox(sandboxId))
+    t.mock.method(SandboxManager.prototype, "renewSandbox", async () => {})
+    const kill = t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
+    t.mock.method(globalThis, "fetch", async (url: string) =>
+      url.endsWith("/activity") ? Response.json(idleActivity) : new Response(null, { status: 200 }))
+    const environment = {
+      OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+      MOYAI_OPENSANDBOX_WARM_POOL_MIN: "2",
+      MOYAI_OPENSANDBOX_WARM_POOL_MAX: "2",
+    }
+    const previous = new OpenSandboxProvider(
+      loadConfig({ ...environment, MOYAI_SANDBOX_IMAGE: "registry.example.test/moyai:previous" }), undefined, store.warmSlots(pool))
+    const next = new OpenSandboxProvider(
+      loadConfig({ ...environment, MOYAI_SANDBOX_IMAGE: "registry.example.test/moyai:next" }), undefined, store.warmSlots(pool))
+    t.after(async () => {
+      await next.close()
+      await previous.close()
+    })
+    const settle = async (provider: OpenSandboxProvider, expected: number) => {
+      const until = Date.now() + 10_000
+      while ((await provider.status()).warmAvailable !== expected && Date.now() < until) await delay(10)
+      assert.equal((await provider.status()).warmAvailable, expected)
+    }
+
+    // The previous generation fills every slot of the configured minimum.
+    previous.warmup(blueprint)
+    await settle(previous, 2)
+
+    // The next generation prewarms its whole minimum in the same pool without
+    // claiming or evicting a single previous lease.
+    next.warmup(blueprint)
+    await settle(next, 2)
+    assert.equal((await previous.status()).warmAvailable, 2, "the serving generation keeps its ready reserve")
+
+    const served = await previous.allocate("session-serving", blueprint)
+    assert.equal(served.fromWarmPool, true)
+    assert.match(served.sandboxId, /^previous-/)
+    await settle(previous, 2)
+    await settle(next, 2)
+    assert.equal(coldCreates, 0, "the overlapping rollout never created a sandbox on an allocation path")
+    assert.ok(kill.mock.calls.every(call => !String(call.arguments[0]).startsWith("previous-")),
+      "warming the next generation never retires the serving generation's sandboxes")
+  })
+
+function fakeRolloutSandbox(id: string) {
+  return {
+    id, close: async () => {},
+    getEndpoint: async () => ({ endpoint: `http://${id}.test` }),
+  } as unknown as Sandbox
+}

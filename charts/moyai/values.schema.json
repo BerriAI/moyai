@@ -14,6 +14,17 @@
         "backend": { "enum": ["", "postgres", "s3", "local"] }
       }
     },
+    "testServices": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "existingSecret": { "type": "string" },
+        "databaseUrlSecretKey": { "type": "string" },
+        "temporalAddressSecretKey": { "type": "string" },
+        "blueprints": { "type": "array", "items": { "type": "string" } },
+        "bots": { "type": "array", "items": { "type": "string" } }
+      }
+    },
     "temporal": {
       "type": "object",
       "additionalProperties": false,
