@@ -150,11 +150,7 @@ export const appSettingsTable = pgTable("app_settings", {
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 })
 
-export const BOOTSTRAP_SQL = `
-CREATE TABLE IF NOT EXISTS sandbox_warm_demand (
-  pool TEXT PRIMARY KEY,
-  allocations TIMESTAMPTZ[] NOT NULL
-);
+export const CHECKPOINT_SCHEMA_SQL = `
 -- Checkpoint relay archives: one manifest per key, bytes in ordered ~1 MiB chunks. A replacement
 -- writes a new generation and swaps the manifest in the same transaction that removes the old one.
 CREATE TABLE IF NOT EXISTS checkpoint_archives (
@@ -172,6 +168,14 @@ CREATE TABLE IF NOT EXISTS checkpoint_chunks (
   PRIMARY KEY (key, generation, seq)
 );
 CREATE INDEX IF NOT EXISTS checkpoint_archives_created ON checkpoint_archives (created_at);
+`
+
+export const BOOTSTRAP_SQL = `
+CREATE TABLE IF NOT EXISTS sandbox_warm_demand (
+  pool TEXT PRIMARY KEY,
+  allocations TIMESTAMPTZ[] NOT NULL
+);
+${CHECKPOINT_SCHEMA_SQL}
 CREATE TABLE IF NOT EXISTS sandbox_warm_slots (
   pool TEXT NOT NULL,
   slot INTEGER NOT NULL,
@@ -235,6 +239,21 @@ CREATE UNIQUE INDEX IF NOT EXISTS sessions_bot_chat ON sessions(user_id, bot_id)
 CREATE UNIQUE INDEX IF NOT EXISTS sessions_task_key ON sessions(task_key) WHERE task_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS sessions_bot_tasks ON sessions(bot_id) WHERE task_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS sessions_automation ON sessions(automation_id) WHERE automation_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS session_attachments (
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  reference TEXT NOT NULL,
+  id UUID NOT NULL UNIQUE,
+  size BIGINT NOT NULL,
+  chunks INTEGER,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (session_id, reference)
+);
+CREATE TABLE IF NOT EXISTS session_attachment_chunks (
+  attachment_id UUID NOT NULL REFERENCES session_attachments(id) ON DELETE CASCADE,
+  seq INTEGER NOT NULL,
+  data BYTEA NOT NULL,
+  PRIMARY KEY (attachment_id, seq)
+);
 CREATE TABLE IF NOT EXISTS session_images (
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   name TEXT NOT NULL,
@@ -278,6 +297,10 @@ ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS login_revision TEXT;
 ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS traceparent TEXT;
 ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS tracestate TEXT;
 ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS turn_admission_scope TEXT;
+ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS workflow_run_id TEXT;
+ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS reconcile_after TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS session_commands_reconcile ON session_commands (reconcile_after NULLS FIRST, seq)
+  WHERE delivered AND kind = 'turn';
 CREATE INDEX IF NOT EXISTS session_commands_pending ON session_commands (session_id, seq) WHERE NOT delivered;
 CREATE INDEX IF NOT EXISTS session_commands_run ON session_commands (run_id);
 CREATE TABLE IF NOT EXISTS session_events (

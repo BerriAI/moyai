@@ -4,7 +4,7 @@ const concurrency = 4
 
 export function startOutbox(
   store: Pick<PostgresStore, "pendingCommands" | "dispatchCommand" | "subscribeCommands" | "isEventPushConnected">,
-  send: (command: SessionCommand) => Promise<void>,
+  send: (command: SessionCommand) => Promise<string | void>,
 ) {
   let pending: Promise<void> | undefined
   let dirty = false

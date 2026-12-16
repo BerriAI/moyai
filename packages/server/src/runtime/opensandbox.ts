@@ -17,6 +17,7 @@ import { allowedCheckpointOrigins } from "./storage.js"
 
 const CREATE_ID_LABEL = "moyai.create-id"
 const MAX_WARM_ATTACH_ATTEMPTS = 3
+const WARM_ATTACH_TIMEOUT_MS = 10_000
 const CONNECTABLE_SANDBOX_STATES = new Set(["Creating", "Running", "Resuming"])
 const TERMINAL_SANDBOX_STATES = new Set(["Failed", "Error", "Deleting", "Deleted"])
 
@@ -55,6 +56,17 @@ function isTransient(error: unknown): boolean {
 function backoff(attempt: number, signal: AbortSignal) {
   const cap = Math.min(2000, 200 * 2 ** Math.min(attempt, 4))
   return delay(cap / 2 + Math.random() * cap / 2, undefined, { signal })
+}
+
+// The settled operation keeps running after an abort; callers must tolerate it completing later.
+function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason)
+    if (signal.aborted) onAbort()
+    else signal.addEventListener("abort", onAbort, { once: true })
+    promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort))
+  })
 }
 
 async function retryTransient<T>(operation: () => Promise<T>, signal: AbortSignal, retry = isTransient): Promise<T> {
@@ -173,7 +185,7 @@ export interface SandboxProvider {
   allocate(sessionId: string, blueprint: Blueprint): Promise<AllocatedSandbox>
   release(sandboxId: string, endpoint?: string, sessionId?: string): Promise<void>
   connect?(sandboxId: string): Promise<RunnerEndpoint>
-  renew?(sandboxId: string, seconds: number): Promise<void>
+  renew?(sandboxId: string, seconds: number, signal?: AbortSignal): Promise<void>
   checkActivity(endpoint: string, headers?: Record<string, string>): Promise<RunnerActivity>
   status(): PoolStatus | Promise<PoolStatus>
   close(): Promise<void>
@@ -460,8 +472,15 @@ export class OpenSandboxProvider implements SandboxProvider {
         let reason = !max ? "disabled" : !this.blueprint ? "not_started"
           : this.blueprint.id !== blueprint.id ? "blueprint_mismatch" : "empty"
         if (reason === "empty") {
-          const demand = this.slots.recordAllocation(max - this.config.openSandboxWarmPoolMin).catch(() => {})
-          for (let attempt = 0; attempt < Math.min(max, MAX_WARM_ATTACH_ATTEMPTS); attempt++) {
+          // Demand bookkeeping stays off the critical path; the refill request on
+          // completion keeps the raised target from waiting for the next timer tick.
+          void this.slots.recordAllocation(max - this.config.openSandboxWarmPoolMin)
+            .catch(() => {}).finally(() => this.requestRefill())
+          // One short deadline shared by every attach step, so stale slots cannot
+          // each consume a full ready timeout before the cold fallback.
+          const deadline = AbortSignal.timeout(
+            Math.min(WARM_ATTACH_TIMEOUT_MS, this.config.openSandboxReadyTimeoutSeconds * 1000))
+          for (let attempt = 0; attempt < Math.min(max, MAX_WARM_ATTACH_ATTEMPTS) && !deadline.aborted; attempt++) {
             let entry: WarmSlot | undefined
             try {
               entry = await withSpan("moyai.sandbox.take_warm_slot", {},
@@ -469,14 +488,13 @@ export class OpenSandboxProvider implements SandboxProvider {
             } catch {
               reason = "pool_unavailable"
             }
-            if (attempt === 0) await demand
-            if (attempt === 0 || entry) this.requestRefill()
             if (!entry) break
+            this.requestRefill()
             try {
               const runner = await withSpan("moyai.sandbox.attach_warm", {}, async () => {
-                const runner = await this.connect(entry.sandboxId)
-                if (!(await this.probeRunner(runner))) throw new Error("Warm sandbox runner is no longer healthy")
-                await this.renew(entry.sandboxId, leaseSeconds(blueprint))
+                const runner = await this.connect(entry.sandboxId, deadline)
+                if (!(await this.probeRunner(runner, deadline))) throw new Error("Warm sandbox runner is no longer healthy")
+                await this.renew(entry.sandboxId, leaseSeconds(blueprint), deadline)
                 return runner
               })
               moyaiMetrics.warmPoolHits.add(1, metric)
@@ -506,8 +524,8 @@ export class OpenSandboxProvider implements SandboxProvider {
     return { endpoint, headers: ep.headers }
   }
 
-  async connect(sandboxId: string): Promise<RunnerEndpoint> {
-    const budget = this.sandboxBudget()
+  async connect(sandboxId: string, signal?: AbortSignal): Promise<RunnerEndpoint> {
+    const budget = this.sandboxBudget(signal)
     return this.adapterFactory.budget.run(budget, async () => {
       const info = await retryTransient(() => this.manager.getSandboxInfo(sandboxId), budget)
       const state = info.status?.state ?? "unknown"
@@ -529,7 +547,12 @@ export class OpenSandboxProvider implements SandboxProvider {
     })
   }
 
-  async renew(sandboxId: string, seconds: number) {
+  async renew(sandboxId: string, seconds: number, signal?: AbortSignal) {
+    if (signal) {
+      signal.throwIfAborted()
+      await abortable(this.adapterFactory.budget.run(signal, () => this.manager.renewSandbox(sandboxId, seconds)), signal)
+      return
+    }
     await this.manager.renewSandbox(sandboxId, seconds)
   }
 
