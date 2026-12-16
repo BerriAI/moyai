@@ -364,6 +364,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
 
     // Minimal OpenAI-compatible SSE gateway double
     const capturedPrompts: Array<{
+      runId: string
       system: string
       user: string
       messages: Array<{ role: string; content: string }>
@@ -381,13 +382,15 @@ describe("@moyai/server end-to-end lifecycle", () => {
       }
       assert.ok(req.headers["x-moyai-user-id"], "must attach user attribution header")
       assert.ok(req.headers["x-moyai-session-id"], "must attach session attribution header")
-      assert.ok(req.headers["x-moyai-run-id"], "must attach run attribution header")
+      const runId = req.headers["x-moyai-run-id"]
+      assert.ok(typeof runId === "string" && runId, "must attach run attribution header")
       const chunks: Buffer[] = []
       for await (const chunk of req) chunks.push(Buffer.from(chunk))
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
         messages?: Array<{ role: string; content: string }>
       }
       capturedPrompts.push({
+        runId,
         system: body.messages?.find((m) => m.role === "system")?.content ?? "",
         user: body.messages?.filter((m) => m.role === "user").at(-1)?.content ?? "",
         messages: body.messages ?? [],
@@ -554,20 +557,22 @@ describe("@moyai/server end-to-end lifecycle", () => {
       assert.equal(linked.linkedFromSessionId, session.id)
       assert.equal(linked.latestCheckpointKey, paused?.latestCheckpointKey)
 
-      const promptsBeforeHandoff = capturedPrompts.length
       const stopped = await server.app.inject({
         method: "POST",
         url: `/api/sessions/${linked.id}/messages`,
         payload: { content: "Pause during handoff" },
       })
       assert.equal(stopped.statusCode, 202)
-      for (let i = 0; i < 40 && capturedPrompts.length === promptsBeforeHandoff; i++) {
+      const stoppedRunId = stopped.json().run.id
+      const stoppedPrompt = () => capturedPrompts.find(prompt => prompt.runId === stoppedRunId)
+      for (let i = 0; i < 40 && !stoppedPrompt(); i++) {
         await new Promise((r) => setTimeout(r, 50))
       }
-      assert.match(capturedPrompts.at(-1)!.user, /\[Moyai Harness Handoff\][\s\S]+Pause during handoff/)
+      const handoffPrompt = stoppedPrompt()
+      assert.ok(handoffPrompt, "the interrupted turn must reach the gateway")
+      assert.match(handoffPrompt.user, /\[Moyai Harness Handoff\][\s\S]+Pause during handoff/)
       const interrupt = await server.app.inject({ method: "POST", url: `/api/sessions/${linked.id}/interrupt` })
       assert.equal(interrupt.json().ok, true)
-      const stoppedRunId = stopped.json().run.id
       for (let i = 0; i < 40; i++) {
         const cur = await server.store.getSession(linked.id)
         if (cur?.status === "idle" && (await server.store.getRun(stoppedRunId))?.finishedAt) break
@@ -616,10 +621,13 @@ describe("@moyai/server end-to-end lifecycle", () => {
         if (cur?.status === "idle" && (await server.store.getRun(linkedRun2))?.finishedAt) break
         await new Promise((r) => setTimeout(r, 50))
       }
-      assert.equal(capturedPrompts.at(-1)!.user, "Second turn without handoff")
-      assert.ok(capturedPrompts.at(-1)!.messages.some(m => m.role === "user" && m.content.includes(context)))
+      assert.equal((await server.store.getRun(linkedRun2))?.status, "completed")
+      const turn2Prompt = capturedPrompts.find(prompt => prompt.runId === linkedRun2)
+      assert.ok(turn2Prompt)
+      assert.equal(turn2Prompt.user, "Second turn without handoff")
+      assert.ok(turn2Prompt.messages.some(m => m.role === "user" && m.content.includes(context)))
       assert.ok(
-        capturedPrompts.at(-1)!.messages.some((m) => m.role === "assistant" && m.content.includes("Hello from Moyai v2!")),
+        turn2Prompt.messages.some((m) => m.role === "assistant" && m.content.includes("Hello from Moyai v2!")),
         "turn 2 must receive prior assistant message for continuity",
       )
 
