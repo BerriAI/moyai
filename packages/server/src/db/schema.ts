@@ -185,6 +185,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS sessions_bot_chat ON sessions(user_id, bot_id)
 CREATE UNIQUE INDEX IF NOT EXISTS sessions_task_key ON sessions(task_key) WHERE task_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS sessions_bot_tasks ON sessions(bot_id) WHERE task_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS sessions_automation ON sessions(automation_id) WHERE automation_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS session_images (
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  bytes BYTEA NOT NULL,
+  PRIMARY KEY (session_id, name)
+);
 CREATE TABLE IF NOT EXISTS runs (
   id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL,

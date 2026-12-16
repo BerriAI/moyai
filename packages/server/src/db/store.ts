@@ -96,6 +96,10 @@ export interface Store {
   deleteSession(id: string): Promise<boolean>
   incrementWriterEpoch(id: string): Promise<number>
 
+  // Keep image bytes out of event replay, model history and session listings.
+  saveImage(sessionId: string, name: string, bytes: Buffer): Promise<void>
+  getImage(sessionId: string, name: string): Promise<Buffer | undefined>
+
   // Serialize admission across replicas until the session, first turn and command commit.
   withTaskLock<T>(botId: string | null, automationId: string | null, fn: (store: Store) => Promise<T>): Promise<T>
   findTask(key: string): Promise<Session | null>
@@ -460,6 +464,17 @@ export class PostgresStore implements Store {
   async deleteSession(id: string): Promise<boolean> {
     const res = await this.db.delete(sessionsTable).where(eq(sessionsTable.id, id)).returning()
     return res.length > 0
+  }
+
+  async saveImage(sessionId: string, name: string, bytes: Buffer) {
+    await this.pool.query("INSERT INTO session_images (session_id, name, bytes) VALUES ($1, $2, $3)", [sessionId, name, bytes])
+  }
+
+  async getImage(sessionId: string, name: string) {
+    const result = await this.pool.query<{ bytes: Buffer }>(
+      "SELECT bytes FROM session_images WHERE session_id = $1 AND name = $2", [sessionId, name],
+    )
+    return result.rows[0]?.bytes
   }
 
   async incrementWriterEpoch(id: string): Promise<number> {
@@ -932,6 +947,7 @@ export class MemoryStore implements Store {
   private sessions = new Map<string, Session>()
   private runs = new Map<string, Run>()
   private events = new Map<string, SessionEvent[]>()
+  private images = new Map<string, Map<string, Buffer>>()
   private approvals = new Map<string, Approval>()
   private bots = new Map<string, Bot>()
   private automations = new Map<string, Automation>()
@@ -971,7 +987,17 @@ export class MemoryStore implements Store {
   }
   async deleteSession(id: string): Promise<boolean> {
     this.events.delete(id)
+    this.images.delete(id)
     return this.sessions.delete(id)
+  }
+  async saveImage(sessionId: string, name: string, bytes: Buffer) {
+    if (!this.sessions.has(sessionId)) throw new Error("Session not found")
+    const images = this.images.get(sessionId) ?? new Map<string, Buffer>()
+    images.set(name, bytes)
+    this.images.set(sessionId, images)
+  }
+  async getImage(sessionId: string, name: string) {
+    return this.images.get(sessionId)?.get(name)
   }
   async incrementWriterEpoch(id: string): Promise<number> {
     const existing = this.sessions.get(id)

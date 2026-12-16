@@ -2,19 +2,22 @@ import { Readable } from "node:stream"
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace } from "@opentelemetry/api"
 import { z } from "zod"
-import { SkillName, SkillRefSchema } from "@moyai/shared"
+import { ImageRequestSchema, SkillName, SkillRefSchema } from "@moyai/shared"
+import { generateImage } from "../gateway/images.js"
 import type { Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import type { DelegatedGatewayLogin, LoginRef } from "../gateway/login.js"
 import { extractTraceContext, getTracer, injectTraceHeaders } from "../telemetry.js"
 
 interface RunAccess extends LoginRef {
+  teamId?: string | null
   runId: string
   traceparent: string
   expires: number
 }
 
 const skillsPath = "/v1/skills"
+const imagesPath = "/v1/images/generations"
 const skillRequest = z.discriminatedUnion("action", [
   z.object({ action: z.literal("search"), query: z.string(), offset: z.number().int().nonnegative() }),
   z.object({ action: z.literal("load"), skill: z.union([SkillName, SkillRefSchema]) }),
@@ -22,6 +25,7 @@ const skillRequest = z.discriminatedUnion("action", [
 
 function relayPurpose(path: string) {
   if (path === skillsPath) return "run-skills"
+  if (path === imagesPath) return "run-images"
   return path === "/mcp" ? "run-mcp" : "run"
 }
 
@@ -47,7 +51,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
   app.get("/api/internal/gateway/mcp", async (_request, reply) =>
     reply.code(405).header("allow", "POST, DELETE").send())
 
-  for (const path of ["/v1/models", "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens", "/mcp", skillsPath]) {
+  for (const path of ["/v1/models", "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens", "/mcp", skillsPath, imagesPath]) {
     const catalog = path === "/v1/models"
     const mcp = path === "/mcp"
     app.route({
@@ -153,6 +157,32 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
             traceparent: propagated.traceparent ?? access.traceparent,
             tracestate: propagated.tracestate,
           }))
+          if (path === imagesPath) {
+            reply.header("cache-control", "private, no-store")
+            if (session.botId || access.teamId !== session.teamId) {
+              endSpan()
+              return reply.code(403).send({ error: "This run cannot generate images." })
+            }
+            const input = ImageRequestSchema.parse(request.body)
+            const abort = new AbortController()
+            reply.raw.once("close", () => abort.abort())
+            const image = await context.with(relayCtx, () =>
+              generateImage(login, access, run.modelId, input, headers, abort.signal))
+            // Generation can take minutes. Check revocation and sandbox ownership
+            // again before a late result can enter the session or workspace.
+            const live = await store.getRun(run.id)
+            const owner = await store.getSession(session.id)
+            if (abort.signal.aborted || access.expires <= Date.now() || live?.status !== "running" ||
+                owner?.writerEpoch !== run.writerEpoch || owner.sandboxId !== run.sandboxId ||
+                owner.userId !== access.userId || owner.teamId !== access.teamId ||
+                !(await login.hasActiveGrant(access.userId, access.revision))) {
+              endSpan()
+              return reply.code(403).send({ error: "This run is no longer active." })
+            }
+            await store.saveImage(session.id, image.name, image.bytes)
+            endSpan()
+            return reply.type(image.type).header("x-moyai-image", image.name).send(image.bytes)
+          }
           const allowedHeaders = mcp
             ? ["accept", "mcp-protocol-version", "mcp-method", "mcp-name"]
             : ["anthropic-version", "anthropic-beta", "openai-beta", "accept"]

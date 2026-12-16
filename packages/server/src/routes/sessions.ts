@@ -1,6 +1,7 @@
 import type { FastifyInstance } from "fastify"
 import {
   CreateSessionInputSchema,
+  GeneratedImageName,
   SendMessageInputSchema,
   SwitchHarnessInputSchema,
 } from "@moyai/shared"
@@ -92,6 +93,21 @@ export function registerSessionRoutes(
       store.listApprovals(id),
     ])
     return { session: { ...session, sandboxEndpoint: null }, events, runs, approvals }
+  })
+
+  app.get<{ Params: { id: string; name: string } }>("/api/sessions/:id/images/:name", async (request, reply) => {
+    const { id, name } = request.params
+    reply.header("cache-control", "private, no-store")
+    if (!GeneratedImageName.safeParse(name).success || request.headers["sec-fetch-site"] === "cross-site") {
+      return reply.code(404).send()
+    }
+    const bytes = await store.getImage(id, name)
+    if (!bytes) return reply.code(404).send()
+    return reply.type("image/" + name.split(".").at(-1))
+      .header("x-content-type-options", "nosniff")
+      .header("cross-origin-resource-policy", "same-origin")
+      .header("content-disposition", `inline; filename="${name}"`)
+      .send(bytes)
   })
 
   app.delete("/api/sessions/:id", async (request, reply) => {

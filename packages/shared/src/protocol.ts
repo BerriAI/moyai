@@ -21,6 +21,14 @@ export type ConversationMessage = z.infer<typeof ConversationMessageSchema>
 
 export const McpEndpointSchema = z.object({ url: z.string().url(), token: z.string().trim().min(1) })
 
+export const ImageRequestSchema = z.object({
+  prompt: z.string().trim().min(1),
+  image_model: z.string().trim().min(1).optional(),
+  quality: z.enum(["low", "medium", "high"]).optional(),
+}).strict()
+
+export const GeneratedImageName = z.string().regex(/^image-[a-f0-9-]{36}\.(png|jpeg|webp)$/)
+
 export const RunnerTurnRequestSchema = z.object({
   sessionId: z.string(),
   runId: z.string(),
@@ -33,6 +41,7 @@ export const RunnerTurnRequestSchema = z.object({
   gatewayBaseUrl: z.string(),
   gatewayApiKey: z.string(),
   gatewayMcpToken: z.string().optional(),
+  gatewayImageToken: z.string().min(1).optional(),
   skills: z.object({ token: z.string().min(1), selected: SkillSelection }).optional(),
   delegation: McpEndpointSchema.optional(),
   hindsight: McpEndpointSchema.optional(),
@@ -84,6 +93,7 @@ export const RunnerStreamEventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("delta"), text: z.string() }),
   z.object({ type: z.literal("message"), text: z.string() }),
   z.object({ type: z.literal("tool_call"), callId: z.string(), name: z.string(), input: z.record(z.unknown()) }),
+  z.object({ type: z.literal("generated_image"), name: GeneratedImageName }),
   z.object({ type: z.literal("tool_result"), callId: z.string(), output: z.string(), isError: z.boolean().default(false) }),
   z.object({ type: z.literal("approval_request"), approvalId: z.string(), toolName: z.string(), summary: z.string(), input: z.record(z.unknown()) }),
   z.object({ type: z.literal("status"), message: z.string() }),

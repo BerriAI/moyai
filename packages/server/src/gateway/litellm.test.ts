@@ -59,6 +59,13 @@ describe("internal sandbox callback URL", () => {
     seal: (purpose: string) => `sealed-${purpose}`,
   } as unknown as DelegatedGatewayLogin
 
+  it("never offers image generation with a deployment key", async () => {
+    const local = new LiteLLMGateway(config)
+    assert.equal((await local.runnerAccess("member", "run", "trace", true)).gatewayImageToken, undefined)
+    const password = new LiteLLMGateway(config, login)
+    assert.equal((await password.runnerAccess("member", "run", "trace", true)).gatewayImageToken, undefined)
+  })
+
   it("uses MOYAI_INTERNAL_URL for sandbox relay, delegation, and checkpoint callbacks when set", async () => {
     const internalConfig = loadConfig({
       MOYAI_AUTH_MODE: "accounts",

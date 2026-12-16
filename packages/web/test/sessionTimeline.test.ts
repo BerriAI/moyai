@@ -7,6 +7,22 @@ function event(kind: SessionEvent["kind"], payload: SessionEvent["payload"], run
   return { id: crypto.randomUUID(), kind, payload, runId, sessionId: "sample", seq: 1, createdAt: new Date().toISOString() }
 }
 
+test("a generated image appears once between activity and the final response", () => {
+  const name = `image-${crypto.randomUUID()}.png`
+  const image = event("generated_image", { name })
+  const result = sessionTimeline([
+    event("tool_call", { callId: "a", name: "mcp__images__generate_image" }),
+    image, event("generated_image", { name: "../private" }),
+    event("tool_result", { callId: "a", output: "Saved image" }),
+    event("assistant_message", { text: "Done" }),
+  ])
+  assert.deepEqual(result.map(entry => entry.kind), ["activity", "image", "message"])
+  assert.deepEqual(result[1], { kind: "image", id: image.id, name, sessionId: image.sessionId })
+  assert.equal(toolLabel("mcp__images__generate_image"), "Generate image")
+  const linked = sessionTimeline([event("generated_image", { name, sourceSession: "original" }, null)])
+  assert.ok(linked[0].kind === "image" && linked[0].sessionId === "original")
+})
+
 test("a long run stays in one row, including concurrent, repeated and failed tool calls", () => {
   const events: SessionEvent[] = []
   for (let i = 0; i < 100; i++) {
