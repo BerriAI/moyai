@@ -1,6 +1,16 @@
-import type { SessionEvent } from "@moyai/shared"
+import type { Approval, Run, SessionEvent } from "@moyai/shared"
 import { createSessionTimeline, type SessionTimeline } from "./components/sessionTimeline"
 import type { StreamState } from "./v2-api"
+
+export async function openCreatedSession<S extends { id: string }>(
+  create: () => Promise<{ session: S; event?: SessionEvent | null; run?: Run | null }>,
+  activeSessionId: () => string | null,
+  open: (detail: { session: S; events: SessionEvent[]; runs: Run[]; approvals: Approval[] }) => void,
+) {
+  const { session, event, run } = await create()
+  if (activeSessionId() !== null) return
+  open({ session, events: event ? [event] : [], runs: run ? [run] : [], approvals: [] })
+}
 
 const MAX_CACHED_TRANSCRIPTS = 2
 const MAX_CACHED_TRANSCRIPT_CHARS = 1_000_000
@@ -42,6 +52,7 @@ export function appendSessionEvent(events: SessionEvent[], event: SessionEvent):
 export interface OpenSessionTranscript<D extends { events: SessionEvent[] }> {
   id: string
   cache: SessionTranscriptCache
+  initial?: D
   /** A cached transcript is only ever revalidated with `metadataOnly = true`. */
   getSession: (id: string, metadataOnly: boolean) => Promise<D>
   subscribe: (
@@ -77,7 +88,9 @@ export function openSessionTranscript<D extends { events: SessionEvent[] }>(opti
   let reopen: (() => void) | null = null
 
   const remembered = transcript
-  const load: Promise<D> = remembered
+  const load: Promise<D> = options.initial
+    ? Promise.resolve(options.initial)
+    : remembered
     ? options.getSession(id, true).then(state => ({ ...state, events: remembered }))
     : options.getSession(id, false)
   void load.then(detail => {

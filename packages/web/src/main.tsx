@@ -1,6 +1,6 @@
 import React from "react"
 import { createRoot } from "react-dom/client"
-import { preferredHarness, type Approval, type HarnessEntry, type Run, type Session, type Mention, type SkillRef } from "@moyai/shared"
+import { preferredHarness, type Approval, type HarnessEntry, type Run, type Session, type SessionEvent, type Mention, type SkillRef } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
 import { initializeAppearance } from "./appearance"
@@ -19,7 +19,7 @@ import {
   IntegrationsPanel,
 } from "./components/Panels"
 import { api, subscribeSessionEvents, type ModelItem, type StreamState } from "./v2-api"
-import { coalesceSessionRefresh, openSessionTranscript, SessionTranscriptCache } from "./sessionTranscript"
+import { coalesceSessionRefresh, openCreatedSession, openSessionTranscript, SessionTranscriptCache } from "./sessionTranscript"
 
 const Settings = React.lazy(() => import("./components/Settings"))
 const emptyTimeline = createSessionTimeline().snapshot()
@@ -58,6 +58,7 @@ function App({ account, onAccountChange, initialDraft }: {
     pendingSkill?: SkillRef
   }>({ id: null })
   const [activeSession, setActiveSession] = React.useState<Session | null>(null)
+  const newSession = React.useRef<{ session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] } | null>(null)
   const addSkill = (skill: SkillRef) => {
     const selected = activeSession?.id === activeSessionId ? activeSession : sessions.find(s => s.id === activeSessionId)
     setChat({ id: selected && !selected.botId ? selected.id : null, pendingSkill: skill })
@@ -213,9 +214,12 @@ function App({ account, onAccountChange, initialDraft }: {
       })])
     }, () => cancelled)
 
+    const initial = newSession.current
+    newSession.current = null
     const transcript = openSessionTranscript({
       id: activeSessionId,
       cache: transcriptCache,
+      initial: initial?.session.id === activeSessionId ? initial : undefined,
       getSession: api.getSession,
       subscribe: subscribeSessionEvents,
       requestFrame: (callback) => requestAnimationFrame(callback),
@@ -283,14 +287,22 @@ function App({ account, onAccountChange, initialDraft }: {
   const handleSubmitPrompt = async (prompt: string, mentions?: Mention[]) => {
     if (account && !selectedModel) throw new Error(modelError || "Waiting for your LiteLLM models.")
     if (!activeSessionId) {
-      const res = await api.createSession({
+      await openCreatedSession(() => api.createSession({
         prompt, mentions,
         harnessId: selectedHarness,
         modelId: selectedModel,
         operationKey: `op-${crypto.randomUUID()}`,
+      }), () => activeSessionIdRef.current, (detail) => {
+        if (detail.runs.length) setRuns(detail.runs)
+        if (detail.events.length) {
+          const session = { ...detail.session, status: "allocating" } satisfies Session
+          newSession.current = { ...detail, session }
+          setActiveSession(session)
+          setTimeline(createSessionTimeline(detail.events).snapshot())
+          setApprovals([])
+        }
+        setChat({ id: detail.session.id })
       })
-      if (res.run) setRuns([res.run])
-      setChat({ id: res.session.id })
       void refreshSessions().catch(() => setSessionError("Couldn’t update recent sessions."))
     } else {
       const sessionId = activeSessionId

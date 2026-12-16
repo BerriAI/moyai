@@ -85,21 +85,19 @@ export function registerSessionRoutes(
       botId: input.botId,
     })
 
-    let run = null
-    if (input.prompt?.trim()) {
-      const started = await orchestrator.startTurn({
-        interactive: true,
-        sessionId: session.id,
-        prompt: input.prompt,
-        ...selection,
-        modelId: input.modelId,
-        operationKey: input.operationKey,
-        userId: user.id,
-        teamId: user.teamId,
-      })
-      run = started.run
-    }
-    return reply.status(201).send({ session, run })
+    const started = input.prompt?.trim()
+      ? await orchestrator.startTurn({
+          interactive: true,
+          sessionId: session.id,
+          prompt: input.prompt,
+          ...selection,
+          modelId: input.modelId,
+          operationKey: input.operationKey,
+          userId: user.id,
+          teamId: user.teamId,
+        })
+      : null
+    return reply.status(201).send({ session, run: started?.run ?? null, event: started?.event ?? null })
   })
 
   app.get("/api/sessions/:id", async (request, reply) => {
@@ -157,9 +155,9 @@ export function registerSessionRoutes(
     })
     if (result.deduplicated) {
       const [run] = visibleRuns([result.run], await store.listEvents(id))
-      return reply.status(202).send({ ...result, run })
+      return reply.status(202).send({ run, deduplicated: true })
     }
-    return reply.status(202).send(result)
+    return reply.status(202).send({ run: result.run, deduplicated: result.deduplicated })
   })
 
   app.post("/api/sessions/:id/interrupt", async (request, reply) => {

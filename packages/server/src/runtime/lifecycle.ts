@@ -399,7 +399,7 @@ export class SessionOrchestrator {
     return { run, event, actor, deduplicated: false }
   }
 
-  async startTurn(params: TurnInput): Promise<{ run: Run; deduplicated: boolean }> {
+  async startTurn(params: TurnInput): Promise<{ run: Run; deduplicated: boolean; event?: SessionEvent }> {
     // A queued interactive turn must never pick up a replacement sign-in.
     if (this.durable && this.gateway.login && params.interactive && !params.loginRevision) {
       const { revision } = await this.gateway.login.account(params.userId)
@@ -417,7 +417,7 @@ export class SessionOrchestrator {
       if (event) this.bus.emit(`session:${run.sessionId}`, event)
       void this.executeRun(run, actor)
     }
-    return { run, deduplicated: false }
+    return { run, deduplicated: false, event }
   }
 
   private async record(store: Store, sessionId: string, runId: string, kind: SessionEventKind, payload: Record<string, unknown>) {

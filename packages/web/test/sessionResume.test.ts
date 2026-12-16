@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { Run, SessionEvent } from "@moyai/shared"
-import { coalesceSessionRefresh, openSessionTranscript, SessionTranscriptCache } from "../src/sessionTranscript"
+import { coalesceSessionRefresh, openCreatedSession, openSessionTranscript, SessionTranscriptCache } from "../src/sessionTranscript"
 import type { SessionTimeline } from "../src/components/sessionTimeline"
 
 interface Detail { session: { id: string }; events: SessionEvent[]; runs: Run[]; approvals: never[] }
@@ -36,8 +36,8 @@ function harness(server: Record<string, SessionEvent[]>, onEvent?: (event: Sessi
   let nextFrame = 1
   let gate: Promise<void> | undefined
 
-  const open = (id: string, cache: SessionTranscriptCache) => openSessionTranscript<Detail>({
-    id, cache,
+  const open = (id: string, cache: SessionTranscriptCache, initial?: Detail) => openSessionTranscript<Detail>({
+    id, cache, initial,
     getSession: async (sessionId, metadataOnly) => {
       requests.push({ id: sessionId, metadataOnly })
       await gate
@@ -106,6 +106,49 @@ test("a replay burst triggers one immediate and at most one trailing refresh", a
   await settle()
   assert.equal(refreshes.length, 3, "closing the session drops its queued refresh")
 })
+
+test("opens from the creation response without a GET and subscribes after the first message", async () => {
+  const first = message("A", 1)
+  const h = harness({ A: [first, message("A", 2)] })
+  const opened = h.open("A", new SessionTranscriptCache(), {
+    session: { id: "A" }, events: [first], runs: [], approvals: [],
+  })
+  await settle()
+  assert.deepEqual(h.requests, [])
+  assert.equal(h.subscriptions[0].afterSeq, 1)
+  assert.deepEqual(texts(h.timelines[0]), ["A-1"])
+  h.replay(h.subscriptions[0], first)
+  h.flushFrames()
+  assert.deepEqual(texts(h.timelines.at(-1)!), ["A-1", "A-2"])
+  opened.close()
+})
+
+for (const selected of ["A", "B"]) {
+  test(`a delayed creation response leaves the already-open transcript and stream for ${selected} intact`, async () => {
+    const first = message(selected, 1)
+    const h = harness({ [selected]: [first, { ...message(selected, 2, "Finished"), kind: "assistant_message" }] })
+    const cache = new SessionTranscriptCache()
+    let resolveCreation!: (response: { session: { id: string }; event: SessionEvent }) => void
+    const response = new Promise<{ session: { id: string }; event: SessionEvent }>(resolve => { resolveCreation = resolve })
+    let activeId: string | null = null
+    const opening = openCreatedSession(() => response, () => activeId, () => {
+      assert.fail("the creation response must not replace an already-open session")
+    })
+    activeId = selected
+    const opened = h.open(activeId, cache)
+    await settle()
+    resolveCreation({ session: { id: "A" }, event: message("A", 1) })
+    try {
+      await opening
+      assert.deepEqual(texts(h.timelines.at(-1)!), [`${selected}-1`, "Finished"])
+      assert.equal(h.subscriptions.length, 1)
+      assert.equal(h.subscriptions[0].afterSeq, 2)
+      assert.equal(h.subscriptions[0].closed, false)
+    } finally {
+      opened.close()
+    }
+  })
+}
 
 test("reopening A after B resumes from A's last sequence without reloading its transcript", async () => {
   const server = { A: [message("A", 1)], B: [message("B", 1)] }
