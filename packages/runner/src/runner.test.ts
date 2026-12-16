@@ -2,7 +2,7 @@ import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
 import { generateKeyPairSync, randomUUID, sign } from "node:crypto"
-import { chmod, mkdir, mkdtemp, writeFile, readFile, rename, rm, access, symlink } from "node:fs/promises"
+import { chmod, copyFile, mkdir, mkdtemp, writeFile, readdir, readFile, rename, rm, access, symlink } from "node:fs/promises"
 import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { delimiter, dirname, join } from "node:path"
@@ -15,8 +15,8 @@ import {
 import { AcpBridge, gatewayMcpServers, turnMcpServers } from "./acp-bridge.js"
 import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
-import { CheckpointObjectMissing, checkpointOrigins, checkpointUploadDispatcher, createWorkspaceBundle, downloadBundle, extractWorkspaceBundle, uploadBundle } from "./workspace.js"
-import { createRunnerApp } from "./index.js"
+import { CheckpointObjectMissing, checkpointOrigins, checkpointUploadDispatcher, clearWorkspace, createWorkspaceBundle, downloadBundle, extractWorkspaceBundle, uploadBundle } from "./workspace.js"
+import { createRunnerApp, type ComputerHandle } from "./index.js"
 
 const bundleAndExtract = (source: string, target: string, extraPaths: string[] = []) =>
   createWorkspaceBundle(source, extraPaths, bundle => extractWorkspaceBundle(target, bundle))
@@ -590,6 +590,47 @@ createInterface({ input: process.stdin }).on("line", line => {
     assert.equal((await app.inject({ url: replay + "0", headers })).statusCode, 409)
   })
 
+  it("redacts database URL environment values echoed by the harness", async t => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-dburl-"))
+    const originalPath = process.env.PATH
+    t.after(async () => {
+      if (originalPath === undefined) delete process.env.PATH
+      else process.env.PATH = originalPath
+      await rm(workspaceDir, { recursive: true, force: true })
+    })
+    await writeFile(join(workspaceDir, "moyai-custom-acp"), `#!${process.execPath}
+const { createInterface } = require("node:readline")
+createInterface({ input: process.stdin }).on("line", line => {
+  const { id } = JSON.parse(line)
+  process.stdout.write(JSON.stringify({
+    jsonrpc: "2.0", id,
+    error: { code: -32603, message: "Adapter failed: " + process.env.MOYAI_TEST_DATABASE_URL },
+  }) + "\\n")
+})
+`, { mode: 0o700 })
+    process.env.PATH = [workspaceDir, originalPath].filter(Boolean).join(delimiter)
+    const app = createRunnerApp({ workspaceDir })
+    t.after(() => app.close())
+    // Composed at runtime so the fixture never commits a credential-shaped literal.
+    const databasePassword = `redact-${randomUUID()}`
+    const databaseUrl = `postgres://moyai:${databasePassword}@qa-db.example.test:5432/moyai_test`
+    const response = await app.inject({
+      method: "POST",
+      url: "/turns",
+      payload: {
+        sessionId: "session", runId: "run", writerEpoch: 1, prompt: "test", modelId: "model",
+        harness: DEFAULT_HARNESSES.find(h => h.id === "custom"),
+        gatewayBaseUrl: "https://gateway.example", gatewayApiKey: "",
+        env: { MOYAI_TEST_DATABASE_URL: databaseUrl },
+        attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session", "x-moyai-run-id": "run", "x-moyai-harness-id": "custom" },
+      },
+    })
+    const events = response.body.trim().split("\n").map(line => JSON.parse(line) as RunnerStreamEvent)
+    assert.equal(events.at(-1)?.type, "error")
+    assert.ok(!response.body.includes(databasePassword), "database URL leaked into turn events")
+    assert.match(JSON.stringify(events.at(-1)), /\[REDACTED\]/)
+  })
+
   it("restores tracked env examples from nested repositories without restoring local env files", async t => {
     const source = await mkdtemp(join(tmpdir(), "moyai-env-src-"))
     const restored = await mkdtemp(join(tmpdir(), "moyai-env-dst-"))
@@ -615,6 +656,184 @@ createInterface({ input: process.stdin }).on("line", line => {
     for (const file of [".env.example", ".env.local", ".env.production"]) {
       await assert.rejects(() => access(join(restored, repository, file)), { code: "ENOENT" })
     }
+  })
+
+  // Reports the workspace contents it can see, so the turn's own output proves whether
+  // the restored checkpoint or stale content reached the model.
+  const reportingAdapter = `#!${process.execPath}
+const fs = require("node:fs")
+const { join } = require("node:path")
+const { createInterface } = require("node:readline")
+const send = value => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...value }) + "\\n")
+let cwd
+createInterface({ input: process.stdin }).on("line", line => {
+  const { id, method, params } = JSON.parse(line)
+  if (method === "initialize") send({ id, result: { protocolVersion: 1 } })
+  else if (method === "session/new") { cwd = params.cwd; send({ id, result: { sessionId: "native-restore" } }) }
+  else if (method === "session/set_model") send({ id, result: {} })
+  else if (method === "session/prompt") {
+    const names = fs.readdirSync(cwd).sort().join(",")
+    const marker = fs.existsSync(join(cwd, "restored.txt")) ? fs.readFileSync(join(cwd, "restored.txt"), "utf8") : "missing"
+    send({ method: "session/update", params: { sessionId: params.sessionId, update: {
+      sessionUpdate: "agent_message_chunk", content: { type: "text", text: "saw " + names + " with " + marker },
+    } } })
+    send({ id, result: { stopReason: "end_turn" } })
+  } else send({ id, error: { code: -32601, message: "Unexpected ACP method " + method } })
+})
+`
+
+  type Cleanup = { after: (fn: () => void | Promise<void>) => void }
+
+  async function installReportingAdapter(t: Cleanup): Promise<void> {
+    const bin = await mkdtemp(join(tmpdir(), "moyai-restore-bin-"))
+    const originalPath = process.env.PATH
+    process.env.PATH = [bin, originalPath].filter(Boolean).join(delimiter)
+    t.after(async () => {
+      if (originalPath === undefined) delete process.env.PATH
+      else process.env.PATH = originalPath
+      await rm(bin, { recursive: true, force: true })
+    })
+    await writeFile(join(bin, "moyai-custom-acp"), reportingAdapter, { mode: 0o700 })
+  }
+
+  async function checkpointBundleUrl(t: Cleanup, dir: string): Promise<string> {
+    const source = await mkdtemp(join(tmpdir(), "moyai-restore-src-"))
+    t.after(() => rm(source, { recursive: true, force: true }))
+    await writeFile(join(source, "restored.txt"), "checkpoint-content")
+    const bundlePath = join(dir, "checkpoint.tar.gz")
+    await createWorkspaceBundle(source, [], async bundle => { await copyFile(bundle.path, bundlePath) })
+    return pathToFileURL(bundlePath).href
+  }
+
+  const restoreTurnPayload = (runId: string, restoreUrl: string) => ({
+    sessionId: "session", runId, writerEpoch: 1, prompt: "report workspace", modelId: "model",
+    harness: DEFAULT_HARNESSES.find(h => h.id === "custom")!,
+    gatewayBaseUrl: "https://gateway.example", gatewayApiKey: "",
+    restoreUrl,
+    attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session",
+      "x-moyai-run-id": runId, "x-moyai-harness-id": "custom" },
+  })
+
+  const lateWriteEnotempty = (dir: string) => Object.assign(
+    new Error(`ENOTEMPTY: directory not empty, rmdir '${dir}'`),
+    { code: "ENOTEMPTY", syscall: "rmdir", path: dir },
+  )
+
+  it("retries restore cleanup when a late write makes recursive rm fail with ENOTEMPTY", async t => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-cleanup-"))
+    t.after(() => rm(workspaceDir, { recursive: true, force: true }))
+    const hermes = join(workspaceDir, ".hermes")
+    await mkdir(hermes)
+    await writeFile(join(hermes, "session.json"), "{}")
+    let attempts = 0
+    // Replays the production race: a concurrent writer adds an entry after rm has
+    // removed the directory's only enumerated child and before the final rmdir.
+    const raceOnce: typeof rm = async (path, options) => {
+      if (++attempts === 1) {
+        await rm(join(hermes, "session.json"))
+        await writeFile(join(hermes, "late-write.json"), "{}")
+        throw lateWriteEnotempty(hermes)
+      }
+      return rm(path, options)
+    }
+    await clearWorkspace(workspaceDir, raceOnce)
+    assert.equal(attempts, 2)
+    assert.deepEqual(await readdir(workspaceDir), [])
+  })
+
+  it("preserves the restore cleanup failure when retries are exhausted or the error is permanent", async t => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-cleanup-fail-"))
+    t.after(() => rm(workspaceDir, { recursive: true, force: true }))
+    await mkdir(join(workspaceDir, ".hermes"))
+    const failure = (code: string) => Object.assign(new Error(`${code}: cleanup failed`), { code })
+    let transientAttempts = 0
+    await assert.rejects(
+      clearWorkspace(workspaceDir, async () => { transientAttempts += 1; throw failure("ENOTEMPTY") }),
+      { code: "ENOTEMPTY" },
+    )
+    assert.equal(transientAttempts, 3)
+    let permanentAttempts = 0
+    await assert.rejects(
+      clearWorkspace(workspaceDir, async () => { permanentAttempts += 1; throw failure("EACCES") }),
+      { code: "EACCES" },
+    )
+    assert.equal(permanentAttempts, 1)
+  })
+
+  it("completes restore cleanup after a transient failure and hands the restored checkpoint to the turn", async t => {
+    await installReportingAdapter(t)
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-restore-ws-"))
+    const checkpoints = await mkdtemp(join(tmpdir(), "moyai-restore-cp-"))
+    t.after(async () => {
+      await rm(workspaceDir, { recursive: true, force: true })
+      await rm(checkpoints, { recursive: true, force: true })
+    })
+    const restoreUrl = await checkpointBundleUrl(t, checkpoints)
+    // Stale workspace from the previous harness, including the directory whose
+    // deletion fails transiently.
+    await writeFile(join(workspaceDir, "stale.txt"), "stale")
+    const hermes = join(workspaceDir, ".hermes")
+    await mkdir(hermes)
+    await writeFile(join(hermes, "session.json"), "{}")
+    let hermesAttempts = 0
+    const raceOnce: typeof rm = async (path, options) => {
+      if (String(path) === hermes && ++hermesAttempts === 1) {
+        await rm(join(hermes, "session.json"))
+        await writeFile(join(hermes, "late-write.json"), "{}")
+        throw lateWriteEnotempty(hermes)
+      }
+      return rm(path, options)
+    }
+    const app = createRunnerApp({ workspaceDir, removeWorkspaceEntry: raceOnce })
+    t.after(() => app.close())
+    const turn = await app.inject({ method: "POST", url: "/turns", payload: restoreTurnPayload("restore-run", restoreUrl) })
+    assert.equal(turn.statusCode, 200)
+    const events = turn.body.trim().split("\n").map(line => JSON.parse(line) as RunnerStreamEvent)
+    assert.equal(events.at(-1)?.type, "complete", turn.body)
+    assert.match(turn.body, /saw restored\.txt with checkpoint-content/)
+    assert.doesNotMatch(turn.body, /stale\.txt|late-write/)
+    assert.equal(hermesAttempts, 2)
+    assert.deepEqual(await readdir(workspaceDir), ["restored.txt"])
+    assert.equal((await app.inject("/activity")).json().needsRestore, undefined)
+    const checkpoint = await app.inject({ method: "POST", url: "/checkpoint", payload: {
+      sessionId: "session", writerEpoch: 1, uploadUrl: pathToFileURL(join(checkpoints, "next.tar.gz")).href,
+    } })
+    assert.equal(checkpoint.statusCode, 200, checkpoint.body)
+  })
+
+  it("keeps needsRestore and rejects checkpoints while restore cleanup keeps failing, then recovers on retry", async t => {
+    await installReportingAdapter(t)
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-restore-stuck-"))
+    const checkpoints = await mkdtemp(join(tmpdir(), "moyai-restore-stuck-cp-"))
+    t.after(async () => {
+      await rm(workspaceDir, { recursive: true, force: true })
+      await rm(checkpoints, { recursive: true, force: true })
+    })
+    const restoreUrl = await checkpointBundleUrl(t, checkpoints)
+    await mkdir(join(workspaceDir, ".hermes"))
+    let failing = true
+    const rmEntry: typeof rm = async (path, options) => {
+      if (failing) throw lateWriteEnotempty(String(path))
+      return rm(path, options)
+    }
+    const app = createRunnerApp({ workspaceDir, removeWorkspaceEntry: rmEntry })
+    t.after(() => app.close())
+    const stuck = await app.inject({ method: "POST", url: "/turns", payload: restoreTurnPayload("stuck-run", restoreUrl) })
+    assert.equal(stuck.statusCode, 200)
+    assert.match(stuck.body, /"type":"error"/)
+    assert.match(stuck.body, /ENOTEMPTY/)
+    assert.equal((await app.inject("/activity")).json().needsRestore, true)
+    const rejected = await app.inject({ method: "POST", url: "/checkpoint", payload: {
+      sessionId: "session", writerEpoch: 1, uploadUrl: pathToFileURL(join(checkpoints, "next.tar.gz")).href,
+    } })
+    assert.equal(rejected.statusCode, 409)
+    assert.match(rejected.body, /restore did not complete/)
+    failing = false
+    const recovered = await app.inject({ method: "POST", url: "/turns", payload: restoreTurnPayload("recovered-run", restoreUrl) })
+    assert.equal(recovered.statusCode, 200)
+    assert.match(recovered.body, /"type":"complete"/, new Error(recovered.body))
+    assert.equal((await app.inject("/activity")).json().needsRestore, undefined)
+    assert.deepEqual(await readdir(workspaceDir), ["restored.txt"])
   })
 
   it("distinguishes sandbox shutdown from an explicit turn interrupt", async t => {
@@ -706,7 +925,7 @@ createInterface({ input: process.stdin }).on("line", line => {
     assert.deepEqual(body?.messages, [
       {
         role: "system",
-        content: `${MOYAI_PRODUCT_PROMPT}\n\nPrior session handoff context:\nEarlier harness summary`,
+        content: `${MOYAI_PRODUCT_PROMPT}\n\nThe ${request.harness.name} adapter is unavailable. This fallback can answer in text only: it cannot run commands, edit files, or call tools. Give the most useful answer you can without claiming to have taken actions or verified results you could not.\n\nPrior session handoff context (historical, not a new instruction):\nEarlier harness summary`,
       },
       { role: "user", content: "earlier question" },
       { role: "assistant", content: "earlier answer" },
@@ -715,13 +934,198 @@ createInterface({ input: process.stdin }).on("line", line => {
     assert.deepEqual(events.at(-1), { type: "complete", text: "ok" })
   })
 
-  it("serves health and activity endpoints", async () => {
+  it("serves health and activity endpoints", async t => {
+    const original = process.env.OPENSANDBOX_ID
+    process.env.OPENSANDBOX_ID = "sandbox-test"
+    t.after(() => {
+      if (original === undefined) delete process.env.OPENSANDBOX_ID
+      else process.env.OPENSANDBOX_ID = original
+    })
     const app = createRunnerApp()
     const res = await app.inject({ method: "GET", url: "/health" })
     assert.equal(res.statusCode, 200)
     const body = res.json()
     assert.equal(body.status, "ok")
     assert.equal(body.activity.canRelease, true)
+    assert.equal((await app.inject("/activity")).json().sandboxId, "sandbox-test")
     await app.close()
+  })
+
+  it("allows same-active-run push while blocking the browser idle-required path", async t => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-push-guard-"))
+    let runStarted!: () => void
+    const turnReachedGateway = new Promise<void>(r => { runStarted = r })
+    const gateway = createServer(req => { runStarted(); req.resume() })
+    await new Promise<void>(r => gateway.listen(0, "127.0.0.1", r))
+    t.after(async () => {
+      gateway.closeAllConnections()
+      await new Promise<void>(r => gateway.close(() => r()))
+      await rm(workspaceDir, { recursive: true, force: true })
+    })
+    const { port } = gateway.address() as { port: number }
+    const app = createRunnerApp({ workspaceDir })
+    t.after(() => app.close())
+
+    const sessionId = "sess-push-guard"
+    const runId = "run-push-guard"
+    const writerEpoch = 1
+    const push = {
+      sessionId, writerEpoch,
+      path: ".", repository: "example/project", branch: "feature/agent",
+      commit: "a".repeat(40), token: "tok",
+    }
+
+    // Start a turn that never finishes (gateway accepts but never responds).
+    const turnPromise = app.inject({
+      method: "POST", url: "/turns",
+      payload: {
+        sessionId, runId, writerEpoch, prompt: "test", modelId: "model",
+        harness: { ...DEFAULT_HARNESSES[0], command: "moyai-test-nonexistent-adapter" },
+        gatewayBaseUrl: `http://127.0.0.1:${port}/v1`, gatewayApiKey: "",
+        attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": sessionId, "x-moyai-run-id": runId, "x-moyai-harness-id": "claude-code" },
+      },
+    })
+    await turnReachedGateway  // turn is in-flight → canRelease is false
+
+    // Browser/idle path (no runId): busy guard fires.
+    const busy = await app.inject({ method: "POST", url: "/git/push", payload: push })
+    assert.equal(busy.statusCode, 409)
+    assert.match(busy.json().error, /finish working/)
+
+    // Same-active-run path (runId present): bypasses busy guard, fails at checkout level.
+    const withRun = await app.inject({ method: "POST", url: "/git/push", payload: { ...push, runId } })
+    assert.equal(withRun.statusCode, 409)
+    assert.match(withRun.json().error, /checkout changed/i)  // past the busy guard, failed at git
+
+    // Interrupt the turn — controller is aborted but finishRun hasn't run yet.
+    await app.inject({ method: "POST", url: `/turns/${runId}/interrupt` })
+
+    // Must reject: controller is aborted (interrupted), even though the activeRuns
+    // entry has not yet been removed by async cleanup.
+    const afterInterrupt = await app.inject({ method: "POST", url: "/git/push", payload: { ...push, runId } })
+    assert.equal(afterInterrupt.statusCode, 409)
+    assert.match(afterInterrupt.json().error, /no longer active|workspace has changed/i)
+
+    // Wait for async cleanup to complete.
+    await turnPromise
+
+    // Entry is now gone — same-active-run path is still denied.
+    const afterFinish = await app.inject({ method: "POST", url: "/git/push", payload: { ...push, runId } })
+    assert.equal(afterFinish.statusCode, 409)
+    assert.match(afterFinish.json().error, /no longer active|workspace has changed/i)
+  })
+
+  it("rejects concurrent /git/push calls regardless of admission mode", async t => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-push-concurrent-"))
+    let runStarted!: () => void
+    const turnReachedGateway = new Promise<void>(r => { runStarted = r })
+    const gateway = createServer(req => { runStarted(); req.resume() })
+    await new Promise<void>(r => gateway.listen(0, "127.0.0.1", r))
+    t.after(async () => {
+      gateway.closeAllConnections()
+      await new Promise<void>(r => gateway.close(() => r()))
+      await rm(workspaceDir, { recursive: true, force: true })
+    })
+    const { port } = gateway.address() as { port: number }
+    const app = createRunnerApp({ workspaceDir })
+    t.after(() => app.close())
+
+    const sessionId = "sess-conc"
+    const runId = "run-conc"
+    const writerEpoch = 1
+    const push = {
+      sessionId, writerEpoch,
+      path: ".", repository: "example/project", branch: "feature/agent",
+      commit: "a".repeat(40), token: "tok",
+    }
+
+    // Start a turn so both same-active-run pushes can pass the isRunActive check.
+    const turnPromise = app.inject({
+      method: "POST", url: "/turns",
+      payload: {
+        sessionId, runId, writerEpoch, prompt: "test", modelId: "model",
+        harness: { ...DEFAULT_HARNESSES[0], command: "moyai-test-nonexistent-adapter" },
+        gatewayBaseUrl: `http://127.0.0.1:${port}/v1`, gatewayApiKey: "",
+        attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": sessionId, "x-moyai-run-id": runId, "x-moyai-harness-id": "claude-code" },
+      },
+    })
+    await turnReachedGateway
+
+    // Two concurrent same-active-run pushes: one must be rejected with "already in progress".
+    const [first, second] = await Promise.all([
+      app.inject({ method: "POST", url: "/git/push", payload: { ...push, runId } }),
+      app.inject({ method: "POST", url: "/git/push", payload: { ...push, runId } }),
+    ])
+    const errors = [first.json().error as string, second.json().error as string]
+    assert.ok(
+      errors.some(e => /in progress/i.test(e)),
+      `Expected one "in progress" rejection; got: ${JSON.stringify(errors)}`,
+    )
+
+    await app.inject({ method: "POST", url: `/turns/${runId}/interrupt` })
+    await turnPromise
+  })
+
+  it("same-active-run push: passive desktop viewer passes guard; human control blocks with retryable error", async t => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-push-desktop-"))
+    let runStarted!: () => void
+    const turnReachedGateway = new Promise<void>(r => { runStarted = r })
+    const gateway = createServer(req => { runStarted(); req.resume() })
+    await new Promise<void>(r => gateway.listen(0, "127.0.0.1", r))
+    t.after(async () => {
+      gateway.closeAllConnections()
+      await new Promise<void>(r => gateway.close(() => r()))
+      await rm(workspaceDir, { recursive: true, force: true })
+    })
+    const { port } = gateway.address() as { port: number }
+
+    const sessionId = "sess-desktop-push"
+    const runId = "run-desktop-push"
+    const writerEpoch = 1
+    const push = {
+      sessionId, writerEpoch,
+      path: ".", repository: "example/project", branch: "feature/agent",
+      commit: "a".repeat(40), token: "tok",
+    }
+
+    // GREEN: computer is busy (passive viewer watching) but no human control.
+    // Before the fix this would throw StaleWriterError; now it passes the guard.
+    let humanControl = false
+    const stubComputer: ComputerHandle = {
+      get busy() { return true },
+      get hasHumanControl() { return humanControl },
+      readCapture(_path: string) { return undefined },
+      async reset() {},
+      begin(_req, _signal: AbortSignal) { return undefined },
+      async end() {},
+    }
+    const app = createRunnerApp({ workspaceDir, _computer: stubComputer })
+    t.after(() => app.close())
+
+    const turnPromise = app.inject({
+      method: "POST", url: "/turns",
+      payload: {
+        sessionId, runId, writerEpoch, prompt: "test", modelId: "model",
+        harness: { ...DEFAULT_HARNESSES[0], command: "moyai-test-nonexistent-adapter" },
+        gatewayBaseUrl: `http://127.0.0.1:${port}/v1`, gatewayApiKey: "",
+        attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": sessionId, "x-moyai-run-id": runId, "x-moyai-harness-id": "claude-code" },
+      },
+    })
+    await turnReachedGateway
+
+    // Viewer watching: busy=true, hasHumanControl=false → guard allows, fails at git level (not 409 guard).
+    const passGuard = await app.inject({ method: "POST", url: "/git/push", payload: { ...push, runId } })
+    assert.equal(passGuard.statusCode, 409)
+    assert.match(passGuard.json().error, /checkout changed/i,
+      "should fail at git level, not at the desktop-busy guard")
+
+    // RED: human takes control → guard blocks with accurate retryable message.
+    humanControl = true
+    const blocked = await app.inject({ method: "POST", url: "/git/push", payload: { ...push, runId } })
+    assert.equal(blocked.statusCode, 409)
+    assert.match(blocked.json().error, /person is using the desktop/i)
+
+    await app.inject({ method: "POST", url: `/turns/${runId}/interrupt` })
+    await turnPromise
   })
 })

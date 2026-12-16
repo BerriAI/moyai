@@ -29,6 +29,8 @@ export const HarnessEntrySchema = z.object({
 })
 export type HarnessEntry = z.infer<typeof HarnessEntrySchema>
 
+export const PrepareCommands = z.array(z.string().max(8192).refine(command => command.trim().length > 0)).max(32)
+
 export const BlueprintSchema = z.object({
   id: z.string(),
   name: z.string(),
@@ -36,12 +38,14 @@ export const BlueprintSchema = z.object({
   imageRef: z.string(),
   runtimeProfile: RuntimeProfileSchema.default("portable"),
   cpuLimit: z.string().default("2"),
+  // Scheduler CPU reservation; without it the sandbox requests its full cpuLimit.
+  cpuRequest: z.string().optional(),
   memoryLimit: z.string().default("4Gi"),
   warmPoolMin: z.number().int().min(0).default(1),
   warmPoolMax: z.number().int().min(1).default(5),
   idleTimeoutSeconds: z.number().int().min(30).default(900),
   repoUrl: z.string().nullable().default(null),
-  prepareCommands: z.array(z.string()).default([]),
+  prepareCommands: PrepareCommands.default([]),
   env: z.record(z.string()).default({}),
 })
 export type Blueprint = z.infer<typeof BlueprintSchema>
@@ -140,7 +144,8 @@ export const DEFAULT_BLUEPRINTS: Blueprint[] = [
     description: "Warm Pod pool on any standard Kubernetes cluster with S3 workspace checkpoints",
     imageRef: "moyai-sandbox:v2",
     runtimeProfile: "portable",
-    cpuLimit: "500m",
+    cpuLimit: "1",
+    cpuRequest: "500m",
     memoryLimit: "4Gi",
     warmPoolMin: 1,
     warmPoolMax: 3,

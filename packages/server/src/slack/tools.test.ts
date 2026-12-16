@@ -699,6 +699,115 @@ for (const scenario of ["live", "restarted", "teammate"] as const) {
   })
 }
 
+for (const scenario of ["live", "restarted"] as const) {
+  test(`a reply refused by the membership guard stays out of Slack and records one reason (${scenario})`, async t => {
+    const { start, complete, workspace, controls, store, sessions, notices, sends } = await fixture(t)
+    const warns: unknown[][] = []
+    t.mock.method(console, "warn", (...args: unknown[]) => { warns.push(args) })
+    controls.stream = [{ type: "message", text: "Hi!" }, { type: "complete", text: "Hi!" }]
+    // The signed mention is accepted and the run completes, but Slack never
+    // lists the requester among the channel members when the reply goes out.
+    controls.member = false
+    const { runId, sessionId } = await start()
+    if (scenario === "live") {
+      await complete()
+      await workspace.recover()
+    } else {
+      await workspace.close()
+      await complete()
+      const replica = new SlackWorkspace(store, config, sessions, undefined, undefined, undefined, undefined,
+        async () => { assert.fail("Unexpected public delivery") },
+        async () => { assert.fail("Unexpected private notice") })
+      t.after(() => replica.close())
+      await replica.recover()
+      await replica.recover()
+    }
+    assert.deepEqual(notices, [])
+    assert.deepEqual(sends, [])
+    const refusals = (await store.listEvents(sessionId)).filter(e => e.kind === "status" && e.payload.code === "reply_refused")
+    assert.equal(refusals.length, 1)
+    assert.equal(refusals[0].runId, runId)
+    assert.equal(refusals[0].payload.reason, "channel_access")
+    assert.match(String(refusals[0].payload.message), /withheld/)
+    assert.doesNotMatch(JSON.stringify(refusals[0].payload), /Hi!|C1|U2/)
+    const logged = warns.filter(args => args[0] === "Slack reply delivery refused")
+    assert.equal(logged.length, 1)
+    assert.deepEqual(logged[0][1], { sessionId, runId, reason: "channel_access" })
+    assert.doesNotMatch(JSON.stringify(logged), /Hi!|C1|U2/)
+  })
+}
+
+for (const failure of ["append", "release"] as const) {
+  test(`a restarted Slack notifier records exactly one refusal after a failed ${failure}`, async t => {
+    const { start, complete, workspace, controls, store, sessions, notices, sends } = await fixture(t)
+    controls.member = false
+    controls.stream = [{ type: "complete", text: "Result" }]
+    const { runId, sessionId } = await start()
+    await workspace.close()
+    await complete()
+
+    const replica = () => new SlackWorkspace(store, config, sessions, undefined, undefined, undefined, undefined,
+      async () => { assert.fail("Unexpected public delivery") },
+      async () => { assert.fail("Unexpected private notice") })
+    const first = replica()
+    t.after(() => first.close())
+    const appendEvent = store.appendEvent.bind(store)
+    const updateGatewayGrant = store.updateGatewayGrant.bind(store)
+    const watchKey = `slack:turn:${runId}:watch`
+    let appended = false
+    let failed = false
+    t.mock.method(store, "appendEvent", async (...args: Parameters<MemoryStore["appendEvent"]>) => {
+      if (args[3].code !== "reply_refused") return appendEvent(...args)
+      if (failure === "append" && !failed) {
+        failed = true
+        throw new Error("Refusal write failed")
+      }
+      const event = await appendEvent(...args)
+      appended = true
+      return event
+    })
+    t.mock.method(store, "updateGatewayGrant", async (...args: Parameters<MemoryStore["updateGatewayGrant"]>) => {
+      if (failure === "release" && args[0] === watchKey && appended && !failed) {
+        failed = true
+        throw new Error("Worker lost after committing refusal")
+      }
+      await updateGatewayGrant(...args)
+    })
+    t.mock.method(console, "warn", () => {})
+    const refusals = async () => (await store.listEvents(sessionId))
+      .filter(event => event.runId === runId && event.kind === "status" && event.payload.code === "reply_refused")
+    await first.recover()
+    assert.equal(failed, true)
+    assert.equal((await refusals()).length, failure === "append" ? 0 : 1)
+    await first.close()
+
+    const later = Date.now() + 61_000
+    t.mock.method(Date, "now", () => later)
+    const restarted = replica()
+    t.after(() => restarted.close())
+    await restarted.recover()
+    assert.deepEqual((await refusals()).map(event => event.payload.reason), ["channel_access"])
+    assert.deepEqual(notices, [])
+    assert.deepEqual(sends, [])
+  })
+}
+
+test("a reply after the requester relinks is withheld with its reason recorded", async t => {
+  const { start, complete, workspace, controls, store, link, notices, sends } = await fixture(t)
+  controls.stream = [{ type: "complete", text: "Result" }]
+  const { runId, sessionId } = await start()
+  await link() // Rotates the requester's linkId while the turn is running.
+  await complete()
+  await workspace.recover()
+  assert.deepEqual(notices, [])
+  assert.deepEqual(sends, [])
+  const refusals = (await store.listEvents(sessionId)).filter(e => e.kind === "status" && e.payload.code === "reply_refused")
+  assert.equal(refusals.length, 1)
+  assert.equal(refusals[0].runId, runId)
+  assert.equal(refusals[0].payload.reason, "sender_unlinked")
+  assert.doesNotMatch(JSON.stringify(refusals[0].payload), /Result|C1|U2/)
+})
+
 test("a signed DM saves only attachment references without fetching private DM history", async t => {
   const attachment = { id: "F2", name: "review.pdf", url_private: "https://files.example.com/private" }
   const { start, complete, workspace } = await fixture(t, attachment, "dm")
@@ -1049,10 +1158,18 @@ for (const when of ["before send", "during lookup", "while claiming delivery"]) 
 }
 
 test("web turns require explicit, shared channels even with a Slack-like session title and operation key", async t => {
-  const { start, call, controls, sends, complete } = await fixture(t)
+  const { start, call, controls, sends, complete, app } = await fixture(t)
   const turn = await start(false)
   assert.equal(turn.replyServer, undefined)
   assert.match(turn.prompt, /private Moyai chat/)
+  assert.match(turn.prompt, /Post only if the task calls for sending to an authorized Slack destination/)
+  const listed = await app.inject({
+    method: "POST", url: "/api/internal/slack",
+    headers: { authorization: "Bearer " + turn.slackToken, accept: "application/json, text/event-stream" },
+    payload: { id: 1, jsonrpc: "2.0", method: "tools/list", params: {} },
+  })
+  assert.equal(listed.statusCode, 200)
+  assert.match(listed.body, /when the task calls for Slack delivery/)
   assert.match(turn.workspaceInstructions ?? "", /Answer like a teammate/)
   assert.doesNotMatch(turn.prompt, /leave the reply blank/)
   assert.deepEqual(JSON.parse((await call(1, "list_channels", {})).content[0].text).channels, [{ id: "C1", name: "dev" }])

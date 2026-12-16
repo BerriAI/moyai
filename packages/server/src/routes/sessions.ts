@@ -1,5 +1,6 @@
 import type { FastifyInstance } from "fastify"
 import type { ServerResponse } from "node:http"
+import { z } from "zod"
 import {
   CreateSessionInputSchema,
   GeneratedImageName,
@@ -7,13 +8,15 @@ import {
   SendMessageInputSchema,
   SwitchHarnessInputSchema,
   type Run,
+  type Session,
   type SessionEvent,
 } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
+import { taskFollowupPrefix } from "../runtime/tasks.js"
 import type { Store } from "../db/store.js"
 import type { SkillsHub } from "../gateway/skills.js"
 import { isEventCursor, type SessionOrchestrator } from "../runtime/lifecycle.js"
-import { getRequestUser } from "../auth/auth.js"
+import { getRequestUser, type Authenticator } from "../auth/auth.js"
 
 // A web retry can replay a workspace run. Both responses must show only the
 // authored text, keeping any additional execution context inside the runner.
@@ -24,6 +27,8 @@ function visibleRuns(runs: Run[], events: SessionEvent[]) {
 }
 
 const AUTO_TITLE_MAX_UNITS = 64
+
+const SessionGitPatchQuery = z.object({ path: z.string().min(1).max(512), file: z.string().min(1).max(1024) })
 
 function autoTitle(prompt: string): string {
   const title = prompt.slice(0, AUTO_TITLE_MAX_UNITS)
@@ -40,6 +45,7 @@ export function registerSessionRoutes(
   store: Store,
   orchestrator: SessionOrchestrator,
   skills: SkillsHub,
+  authenticate: Authenticator,
 ): void {
   const eventStreams = new Set<ServerResponse>()
   let draining = false
@@ -74,11 +80,113 @@ export function registerSessionRoutes(
     return { sessions: sessions.map(session => ({ ...session, sandboxEndpoint: null })) }
   })
 
+  app.get("/api/sessions/stream", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+
+    reply.raw.writeHead(200, {
+      "content-type": "text/event-stream",
+      "cache-control": "no-cache",
+      connection: "close",
+      "x-accel-buffering": "no",
+    })
+    reply.raw.flushHeaders()
+    if (draining) {
+      reply.raw.end()
+      return reply
+    }
+    eventStreams.add(reply.raw)
+    const sendSse = (data: unknown) => {
+      if (!reply.raw.writableEnded) {
+        reply.raw.write(`data: ${JSON.stringify(data)}\n\n`)
+      }
+    }
+
+    let closed = false
+    let unsubscribe = () => {}
+    let heartbeat: NodeJS.Timeout | null = null
+    const close = () => {
+      if (closed) return
+      closed = true
+      eventStreams.delete(reply.raw)
+      if (heartbeat) clearInterval(heartbeat)
+      unsubscribe()
+      if (!reply.raw.writableEnded) reply.raw.end()
+    }
+
+    const verifyViewer = async (): Promise<"valid" | "revoked" | "error"> => {
+      try {
+        const viewer = await authenticate(request)
+        return viewer && viewer.id === user.id ? "valid" : "revoked"
+      } catch {
+        return "error"
+      }
+    }
+
+    let pendingSessions: Session[] | null = null
+    let flushing = false
+    const flushSessions = async () => {
+      if (flushing || closed) return
+      flushing = true
+      try {
+        while (pendingSessions && !closed) {
+          const next = pendingSessions
+          pendingSessions = null
+          const authState = await verifyViewer()
+          if (authState === "revoked") {
+            close()
+            return
+          }
+          if (authState === "error") {
+            if (!pendingSessions) pendingSessions = next
+            return
+          }
+          if (closed || reply.raw.writableEnded) return
+          sendSse({ sessions: next })
+        }
+      } finally {
+        flushing = false
+      }
+    }
+
+    unsubscribe = orchestrator.watchSessions(
+      user.id,
+      sessions => {
+        if (closed) return
+        pendingSessions = sessions
+        void flushSessions()
+      },
+      () => { close() },
+    )
+
+    let heartbeatChecking = false
+    heartbeat = setInterval(() => {
+      if (closed || heartbeatChecking) return
+      heartbeatChecking = true
+      void verifyViewer().then(authState => {
+        if (closed) return
+        if (authState === "revoked") {
+          close()
+          return
+        }
+        if (!reply.raw.writableEnded) reply.raw.write(": ping\n\n")
+        if (authState === "valid" && pendingSessions) void flushSessions()
+      }).finally(() => {
+        heartbeatChecking = false
+      })
+    }, 15_000)
+
+    reply.raw.on("close", close)
+
+    return reply
+  })
+
   app.post("/api/sessions", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const input = CreateSessionInputSchema.parse(request.body ?? {})
 
+    if (input.operationKey?.startsWith(taskFollowupPrefix)) return reply.code(400).send({ error: "Reserved operation key." })
     if (input.botId && input.mentions?.length) return reply.code(400).send({ error: "Mentions require a chat session." })
     const selection = await skills.select(user.id, input.prompt ?? "", input.mentions)
     const session = await orchestrator.createSession({
@@ -154,6 +262,21 @@ export function registerSessionRoutes(
     return orchestrator.gitStatus(session)
   })
 
+  app.get("/api/sessions/:id/git/patch", async (request, reply) => {
+    const { id } = request.params as { id: string }
+    const session = await store.getSession(id)
+    if (!session) return reply.status(404).send({ error: "Session not found" })
+    const query = SessionGitPatchQuery.parse(request.query)
+    const patch = await orchestrator.gitFilePatch(session, query.path, query.file)
+    const name = query.file.split("/").at(-1)!.replace(/[^\w.-]/g, "_").slice(0, 64) || "file"
+    return reply.type("text/x-patch")
+      .header("cache-control", "private, no-store")
+      .header("x-content-type-options", "nosniff")
+      .header("cross-origin-resource-policy", "same-origin")
+      .header("content-disposition", `attachment; filename="${name}.patch"`)
+      .send(patch)
+  })
+
   app.post("/api/sessions/:id/pull-requests", async (request, reply) => {
     const { id } = request.params as { id: string }
     const session = await store.getSession(id)
@@ -167,6 +290,7 @@ export function registerSessionRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
     const input = SendMessageInputSchema.parse(request.body)
+    if (input.operationKey?.startsWith(taskFollowupPrefix)) return reply.code(400).send({ error: "Reserved operation key." })
     const result = await orchestrator.startTurn({
       interactive: true,
       sessionId: id,

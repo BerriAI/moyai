@@ -1,6 +1,60 @@
-import type { Approval, Run, SessionEvent } from "@moyai/shared"
+import type { Approval, Run, Session, SessionEvent } from "@moyai/shared"
 import { createSessionTimeline, type SessionTimeline } from "./components/sessionTimeline"
 import type { StreamState } from "./v2-api"
+
+export interface FinishedRunSettlement {
+  runId: string
+  status: Extract<Run["status"], "interrupted">
+  finishedAt: string
+}
+
+/**
+ * The settlement an interruption event implies for its run. The server only
+ * emits this event after persisting the finished run, so the stale run and
+ * session a pending metadata fetch would still report can settle immediately.
+ */
+export function interruptedRunSettlement(evt: SessionEvent): FinishedRunSettlement | null {
+  if (evt.kind !== "status" || evt.payload.status !== "interrupted" || !evt.runId) return null
+  return { runId: evt.runId, status: "interrupted", finishedAt: evt.createdAt }
+}
+
+export function settleFinishedRun<R extends Pick<Run, "id" | "status" | "finishedAt">>(
+  runs: R[],
+  settlement: FinishedRunSettlement,
+): R[] {
+  if (!runs.some(run => run.id === settlement.runId && !run.finishedAt)) return runs
+  return runs.map(run => run.id === settlement.runId && !run.finishedAt
+    ? { ...run, status: settlement.status, finishedAt: settlement.finishedAt }
+    : run)
+}
+
+const liveRunStatuses: readonly Run["status"][] = ["queued", "running", "waiting_approval"]
+const settledSessionStatuses: readonly Session["status"][] = ["allocating", "running", "waiting_approval"]
+
+export function settleSessionStatus<S extends Pick<Session, "id" | "status">>(
+  session: S,
+  runs: readonly Pick<Run, "id" | "sessionId" | "status" | "finishedAt">[],
+  settlement: FinishedRunSettlement,
+): S {
+  if (!settledSessionStatuses.includes(session.status)) return session
+  const live = runs.some(run => run.sessionId === session.id && run.id !== settlement.runId &&
+    !run.finishedAt && liveRunStatuses.includes(run.status))
+  return live ? session : { ...session, status: "idle" }
+}
+
+/**
+ * A refresh that raced the interruption can still report the run unfinished;
+ * applied unsettled, it would bring the stale spinner and Stop control back.
+ */
+export function settleSessionDetail<
+  S extends Pick<Session, "id" | "status">,
+  R extends Pick<Run, "id" | "sessionId" | "status" | "finishedAt">,
+  D extends { session: S; runs: R[] },
+>(detail: D, settlement: FinishedRunSettlement): D {
+  const runs = settleFinishedRun(detail.runs, settlement)
+  if (runs === detail.runs) return detail
+  return { ...detail, runs, session: settleSessionStatus(detail.session, runs, settlement) }
+}
 
 export async function openCreatedSession<S extends { id: string }>(
   create: () => Promise<{ session: S; event?: SessionEvent | null; run?: Run | null }>,

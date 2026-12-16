@@ -1,5 +1,6 @@
 import { SecretBox } from "./workspace/messages.js"
 import { WebClient } from "@slack/web-api"
+import Fastify from "fastify"
 import { describe, it, type TestContext } from "node:test"
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
@@ -13,10 +14,13 @@ import pg from "pg"
 import { createRunnerApp } from "@moyai/runner"
 import type { RunnerTurnRequest } from "@moyai/shared"
 import { Sandbox, SandboxApiException } from "@alibaba-group/opensandbox"
+import { NativeConnection, Worker } from "@temporalio/worker"
 import { loadConfig } from "./config.js"
-import { PostgresStore } from "./db/store.js"
+import { MemoryStore, PostgresStore } from "./db/store.js"
+import { GitHubAccess } from "./github.js"
 import { LiteLLMGateway } from "./gateway/litellm.js"
 import { createServer, type MoyaiServer } from "./index.js"
+import { registerSessionRoutes } from "./routes/sessions.js"
 import {
   SessionOrchestrator,
   checkpointDispatcher,
@@ -30,6 +34,93 @@ import {
 } from "./runtime/checkpoint-policy.js"
 import type { CheckpointStorage } from "./runtime/storage.js"
 import { runnerBindKeys } from "./runtime/runner-bind.fixture.js"
+
+it("serves readiness without connecting the Temporal worker until the reserve is ready", async t => {
+  const config = loadConfig({
+    MOYAI_CHECKPOINT_STORAGE: "local",
+    MOYAI_AUTH_MODE: "dev",
+    OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+    MOYAI_OPENSANDBOX_READY_RESERVE: "17",
+  })
+  const store = new PostgresStore("postgresql://localhost/postgres")
+  t.mock.method(store, "init", async () => {})
+  const connect = t.mock.method(NativeConnection, "connect", async () => assert.fail("worker started before the reserve"))
+  const sandboxes: SandboxProvider = {
+    connect: async () => assert.fail("unexpected sandbox connection"),
+    allocate: async () => assert.fail("unexpected allocation"),
+    checkActivity: async () => assert.fail("unexpected activity probe"),
+    release: async () => assert.fail("unexpected release"),
+    status: () => assert.fail("unexpected pool status"),
+    close: async () => {},
+    ready: async () => false,
+  }
+  const server = await createServer({ config, store, sandboxes })
+  try {
+    const response = await server.app.inject({ url: "/readyz" })
+    assert.equal(response.statusCode, 503)
+    assert.deepEqual(response.json(), { ready: false })
+  } finally {
+    await server.close()
+  }
+  assert.equal(connect.mock.callCount(), 0)
+})
+
+it("does not report readiness until the Temporal worker starts after the reserve is ready", { timeout: 5000 }, async t => {
+  const config = loadConfig({
+    MOYAI_CHECKPOINT_STORAGE: "local",
+    MOYAI_AUTH_MODE: "dev",
+    OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+    MOYAI_OPENSANDBOX_READY_RESERVE: "17",
+  })
+  const store = new PostgresStore("postgresql://localhost/postgres")
+  t.mock.method(store, "init", async () => {})
+  t.mock.method(store, "pendingCommands", async () => [])
+  t.mock.method(store, "turnRecoveryCandidates", async () => [])
+  t.mock.method(store, "leaseDeliveredTurns", async () => [])
+  t.mock.method(store, "pendingSchedules", async () => [])
+  t.mock.method(NativeConnection, "connect", async () => ({ close: async () => {} }) as NativeConnection)
+  let workerCreating!: () => void
+  const creating = new Promise<void>(resolve => { workerCreating = resolve })
+  let workerCreated!: () => void
+  const finishCreating = new Promise<void>(resolve => { workerCreated = resolve })
+  t.mock.method(Worker, "create", async () => {
+    workerCreating()
+    await finishCreating
+    return { run: async () => {}, getState: () => "STOPPED" } as Worker
+  })
+  let ready = false
+  const sandboxes: SandboxProvider = {
+    connect: async () => assert.fail("unexpected sandbox connection"),
+    allocate: async () => assert.fail("unexpected allocation"),
+    checkActivity: async () => assert.fail("unexpected activity probe"),
+    release: async () => assert.fail("unexpected release"),
+    status: () => assert.fail("unexpected pool status"),
+    close: async () => {},
+    ready: async () => ready,
+  }
+  const server = await createServer({ config, store, sandboxes })
+  try {
+    assert.equal((await server.app.inject("/readyz")).statusCode, 503)
+    ready = true
+    const timeout = new AbortController()
+    try {
+      await Promise.race([
+        creating,
+        delay(2000, undefined, { signal: timeout.signal }).then(() => assert.fail("worker did not start")),
+      ])
+    } finally {
+      timeout.abort()
+    }
+    assert.equal((await server.app.inject("/readyz")).statusCode, 503)
+    workerCreated()
+    const response = await server.app.inject("/readyz")
+    assert.equal(response.statusCode, 200)
+    assert.deepEqual(response.json(), { ready: true })
+  } finally {
+    workerCreated()
+    await server.close()
+  }
+})
 
 describe("built web delivery", () => {
   async function fixture(t: TestContext) {
@@ -140,7 +231,23 @@ describe("built web delivery", () => {
       const response = await server.app.inject({ url: path, headers: { "accept-encoding": "br, gzip" } })
       assert.equal(response.statusCode, 404)
       assert.equal(response.headers["content-encoding"], undefined)
+      assert.equal(response.headers["cache-control"], "no-store")
     }
+  })
+
+  it("marks missing asset chunks no-store so CDNs never cache rollout 404s", async t => {
+    const { server } = await fixture(t)
+    const missing = await server.app.inject({
+      url: "/assets/missing-chunk.js", headers: { "accept-encoding": "br, gzip" },
+    })
+    assert.equal(missing.statusCode, 404)
+    assert.equal(missing.headers["cache-control"], "no-store")
+    const missingCss = await server.app.inject({ url: "/assets/missing-chunk.css" })
+    assert.equal(missingCss.statusCode, 404)
+    assert.equal(missingCss.headers["cache-control"], "no-store")
+    const html = await server.app.inject({ url: "/index.html" })
+    assert.equal(html.statusCode, 200)
+    assert.equal(html.headers["cache-control"], "no-cache")
   })
 
   it("does not apply static caching or compression to API responses and live event streams", async t => {
@@ -199,6 +306,82 @@ it("distinguishes a workspace finishing a turn from an available workspace with 
   const empty = await server.app.inject({ url })
   assert.equal(empty.statusCode, 200, empty.body)
   assert.deepEqual(empty.json(), { repositories: [], truncated: false })
+})
+
+it("passes the workspace catalog default branch through the session Git status", async t => {
+  const repo = {
+    path: "repositories/example/project", repository: "example/project", branch: "develop", defaultBranch: "develop",
+    dirty: false, ahead: 0, upstream: "origin/develop",
+    lastCommit: { id: "a".repeat(40), subject: "Update docs", body: "" },
+  }
+  const runner = createHttpServer((_req, res) => {
+    res.writeHead(200, { "content-type": "application/json" })
+    res.end(JSON.stringify({ repositories: [repo], truncated: false }))
+  })
+  await new Promise<void>(resolve => runner.listen(0, "127.0.0.1", resolve))
+  t.after(() => new Promise<void>(resolve => runner.close(() => resolve())))
+  const address = runner.address()
+  assert.ok(address && typeof address !== "string")
+  const endpoint = `http://127.0.0.1:${address.port}`
+  const server = await createServer({
+    config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SANDBOX_ENDPOINTS: endpoint }),
+  })
+  t.after(() => server.close())
+  const session = await server.orchestrator.createSession({ userId: "user-dev", harnessId: "codex" })
+  await server.store.updateSession(session.id, { sandboxId: "workspace", sandboxEndpoint: endpoint, status: "idle" })
+  const response = await server.app.inject({ url: `/api/sessions/${session.id}/git` })
+  assert.equal(response.statusCode, 200, response.body)
+  assert.deepEqual(response.json(), { repositories: [repo], truncated: false })
+})
+
+it("downloads a session file patch as an attachment for its owner and keeps the runner's size error explicit", async t => {
+  const patch = Buffer.from(`diff --git a/src/notes.txt b/src/notes.txt\n${"+x\n".repeat(4000)}`)
+  assert.ok(patch.byteLength > 8192, `expected a patch above the preview size, got ${patch.byteLength} bytes`)
+  const requests: string[] = []
+  const runner = createHttpServer((req, res) => {
+    requests.push(req.url ?? "")
+    const url = new URL(req.url ?? "/", "http://127.0.0.1")
+    res.setHeader("content-type", "application/json")
+    if (url.pathname !== "/git/patch") return void res.end(JSON.stringify({ repositories: [], truncated: false }))
+    if (url.searchParams.get("file") === "big.txt") {
+      res.statusCode = 413
+      return void res.end(JSON.stringify({ error: "This file's patch is larger than 1 MiB. Commit and push the branch to review it on GitHub." }))
+    }
+    res.end(JSON.stringify({ patch: patch.toString("base64") }))
+  })
+  await new Promise<void>(resolve => runner.listen(0, "127.0.0.1", resolve))
+  t.after(() => new Promise<void>(resolve => runner.close(() => resolve())))
+  const address = runner.address()
+  assert.ok(address && typeof address !== "string")
+  const endpoint = `http://127.0.0.1:${address.port}`
+  const server = await createServer({
+    config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SANDBOX_ENDPOINTS: endpoint }),
+  })
+  t.after(() => server.close())
+
+  // The dev-mode caller is user-dev; a session owned by someone else stays hidden.
+  const foreign = await server.orchestrator.createSession({ userId: "user-other", harnessId: "codex" })
+  await server.store.updateSession(foreign.id, { sandboxId: "workspace", sandboxEndpoint: endpoint, status: "idle", writerEpoch: 7 })
+  const denied = await server.app.inject({ url: `/api/sessions/${foreign.id}/git/patch?path=.&file=src/notes.txt` })
+  assert.equal(denied.statusCode, 404, denied.body)
+  assert.deepEqual(requests, [])
+
+  const session = await server.orchestrator.createSession({ userId: "user-dev", harnessId: "codex" })
+  await server.store.updateSession(session.id, { sandboxId: "workspace", sandboxEndpoint: endpoint, status: "idle", writerEpoch: 3 })
+  const download = await server.app.inject({ url: `/api/sessions/${session.id}/git/patch?path=.&file=src/notes.txt` })
+  assert.equal(download.statusCode, 200, download.body)
+  assert.equal(download.headers["content-disposition"], 'attachment; filename="notes.txt.patch"')
+  assert.equal(download.headers["x-content-type-options"], "nosniff")
+  assert.ok(!String(download.headers["content-type"]).includes("html"), String(download.headers["content-type"]))
+  assert.deepEqual(download.rawPayload, patch)
+  assert.deepEqual(requests, [`/git/patch?${new URLSearchParams({ sessionId: session.id, writerEpoch: "3", path: ".", file: "src/notes.txt" })}`])
+
+  const oversize = await server.app.inject({ url: `/api/sessions/${session.id}/git/patch?path=.&file=big.txt` })
+  assert.equal(oversize.statusCode, 413, oversize.body)
+  assert.match((oversize.json() as { error: string }).error, /1 MiB/)
+
+  const invalid = await server.app.inject({ url: `/api/sessions/${session.id}/git/patch?path=.` })
+  assert.equal(invalid.statusCode, 400, invalid.body)
 })
 
 async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise<void>, databaseUrl?: string, gatewayApiKey?: string) {
@@ -356,6 +539,25 @@ async function scriptedRunnerFixture(t: TestContext, streams: Record<string, unk
 }
 
 describe("@moyai/server end-to-end lifecycle", () => {
+  it("reserves delegation continuation keys on both client message routes", async t => {
+    const server = await createServer({
+      config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
+    })
+    t.after(() => server.close())
+    const operationKey = "delegation-result:child-run"
+    const create = await server.app.inject({
+      method: "POST", url: "/api/sessions", payload: { prompt: "Check the tests", operationKey },
+    })
+    assert.equal(create.statusCode, 400)
+    assert.deepEqual((await server.app.inject("/api/sessions")).json().sessions, [])
+    const session = (await server.app.inject({ method: "POST", url: "/api/sessions" })).json().session
+    const send = await server.app.inject({
+      method: "POST", url: `/api/sessions/${session.id}/messages`, payload: { content: "Check the tests", operationKey },
+    })
+    assert.equal(send.statusCode, 400)
+    assert.deepEqual(await server.store.listRuns(session.id), [])
+  })
+
   it("defaults new sessions to Claude Code with Fable 5 when no harness or model is supplied", async t => {
     const server = await createServer({
       config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
@@ -583,7 +785,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(await started, "portable-default")
   })
 
-  it("sends the default portable memory and CPU with an OpenSandbox create request", async t => {
+  async function sandboxCreatePayload(t: TestContext, blueprintResources?: object, blueprintId?: string) {
     const requests: Request[] = []
     t.mock.method(globalThis, "fetch", async (...args: Parameters<typeof fetch>) => {
       const request = new Request(...args)
@@ -599,14 +801,44 @@ describe("@moyai/server end-to-end lifecycle", () => {
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
       MOYAI_OPENSANDBOX_WARM_POOL_MIN: "0",
       MOYAI_OPENSANDBOX_WARM_POOL_MAX: "0",
+      ...(blueprintResources ? { MOYAI_BLUEPRINT_RESOURCES: JSON.stringify(blueprintResources) } : {}),
     })
     const server = await createServer({ config })
     t.after(() => server.close())
-    const blueprint = server.orchestrator.getBlueprint()
+    const blueprint = server.orchestrator.getBlueprint(blueprintId)
     await assert.rejects(server.sandboxes.allocate("sess-default", blueprint), /test sandbox unavailable/)
     assert.equal(requests.length, 1)
-    const payload = await requests[0].json() as { resourceLimits: unknown }
-    assert.deepEqual(payload.resourceLimits, { cpu: "500m", memory: "4Gi" })
+    return await requests[0].json() as Record<string, unknown>
+  }
+
+  it("sends the default portable memory and CPU with an OpenSandbox create request", async t => {
+    const payload = await sandboxCreatePayload(t)
+    assert.deepEqual(payload.resourceLimits, { cpu: "1", memory: "4Gi" })
+    assert.deepEqual(payload.resourceRequests, { cpu: "500m", memory: "4Gi" })
+  })
+
+  it("leaves resourceRequests absent for blueprints without a CPU request", async t => {
+    const payload = await sandboxCreatePayload(t, undefined, "fast-sandbox-kvm")
+    assert.deepEqual(payload.resourceLimits, { cpu: "2", memory: "4Gi" })
+    assert.equal("resourceRequests" in payload, false)
+  })
+
+  it("keeps a legacy cpu-only override requesting its explicit limit by omitting resourceRequests", async t => {
+    const payload = await sandboxCreatePayload(t, { "portable-default": { cpu: 2 } })
+    assert.deepEqual(payload.resourceLimits, { cpu: "2", memory: "4Gi" })
+    assert.equal("resourceRequests" in payload, false)
+  })
+
+  it("keeps the default portable CPU request under a memory-only override", async t => {
+    const payload = await sandboxCreatePayload(t, { "portable-default": { memory: "32Gi" } })
+    assert.deepEqual(payload.resourceLimits, { cpu: "1", memory: "32Gi" })
+    assert.deepEqual(payload.resourceRequests, { cpu: "500m", memory: "32Gi" })
+  })
+
+  it("sends an explicit cpuRequest override alongside an overridden limit", async t => {
+    const payload = await sandboxCreatePayload(t, { "portable-default": { cpu: 4, cpuRequest: "1" } })
+    assert.deepEqual(payload.resourceLimits, { cpu: "4", memory: "4Gi" })
+    assert.deepEqual(payload.resourceRequests, { cpu: "1", memory: "4Gi" })
   })
 
   it("defaults to Temporal and requires Postgres for session recovery", async () => {
@@ -632,9 +864,34 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const portable = server.orchestrator.getBlueprint("portable-default")
     const kvm = server.orchestrator.getBlueprint("fast-sandbox-kvm")
     assert.equal(portable.cpuLimit, "4")
+    assert.equal(portable.cpuRequest, undefined)
     assert.equal(portable.memoryLimit, "32Gi")
     assert.equal(kvm.cpuLimit, "2")
+    assert.equal(kvm.cpuRequest, undefined)
     assert.equal(kvm.memoryLimit, "16Gi")
+  })
+
+  it("applies an explicit cpuRequest override to the blueprint", async t => {
+    const config = loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
+      MOYAI_TEMPORAL_ENABLED: "false",
+      MOYAI_BLUEPRINT_RESOURCES: JSON.stringify({ "portable-default": { cpuRequest: "250m" } }),
+    })
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const portable = server.orchestrator.getBlueprint("portable-default")
+    assert.equal(portable.cpuLimit, "1")
+    assert.equal(portable.cpuRequest, "250m")
+    assert.equal(portable.memoryLimit, "4Gi")
+  })
+
+  it("rejects CPU requests above the blueprint's effective limit", () => {
+    const parse = (cpuRequest: string, cpu?: number) => loadConfig({
+      MOYAI_BLUEPRINT_RESOURCES: JSON.stringify({ "portable-default": { cpu, cpuRequest } }),
+    })
+    assert.throws(() => parse("1001m"), /CPU request must not exceed the CPU limit/)
+    assert.throws(() => parse("501m", 0.5), /CPU request must not exceed the CPU limit/)
+    assert.equal(parse("1001m", 1.001).blueprintResources?.["portable-default"]?.cpuRequest, "1001m")
   })
 
   it("runs a turn on a warm sandbox, deduplicates by operationKey, checkpoints/releases, resumes, and switches harness", async t => {
@@ -651,6 +908,13 @@ describe("@moyai/server end-to-end lifecycle", () => {
       messages: Array<{ role: string; content: string }>
     }> = []
     const gatewayServer = createHttpServer(async (req, res) => {
+      if (req.url === "/model/info") {
+        res.writeHead(200, { "content-type": "application/json" })
+        res.end(JSON.stringify({ data: [{
+          model_name: "claude-sonnet-4", model_info: { mode: "chat", supports_reasoning: true, max_output_tokens: 4096 },
+        }] }))
+        return
+      }
       if (req.url?.endsWith("/models")) {
         res.writeHead(200, { "content-type": "application/json" })
         res.end(JSON.stringify({ data: [{ id: "claude-sonnet-4", owned_by: "anthropic" }] }))
@@ -669,6 +933,13 @@ describe("@moyai/server end-to-end lifecycle", () => {
       for await (const chunk of req) chunks.push(Buffer.from(chunk))
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
         messages?: Array<{ role: string; content: string }>
+        model?: string
+        reasoning_effort?: string
+        max_completion_tokens?: number
+      }
+      if (body.model === "claude-sonnet-4") {
+        assert.equal(body.reasoning_effort, "medium")
+        assert.equal(body.max_completion_tokens, 4096)
       }
       capturedPrompts.push({
         runId,
@@ -1518,6 +1789,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(failed.status, "failed")
     assert.match(failed.error ?? "", /Handoff prompt failed/)
     assert.match(submissions[1]?.prompt ?? "", /\[Moyai Harness Handoff\][\s\S]*Source question[\s\S]*Source answer[\s\S]*Continue on Codex/)
+    assert.match(submissions[1]?.prompt ?? "", /follow the current request if it changes direction/)
     assert.equal(submissions[1]?.priorContext, "handoff")
     assert.equal(submissions[1]?.nativeSessionId, null)
     assert.ok(submissions[1]?.history.length, "the copied transcript is also sent as history, which the marker tells the runner to skip")
@@ -1821,9 +2093,10 @@ describe("@moyai/server end-to-end lifecycle", () => {
 
     await orchestrator.failInterruptedTurn({ id: run.id, sessionId, runId: run.id, kind: "turn" }, false)
     assert.deepEqual(connects, ["reclaimed"])
-    const failed = await store.getRun(run.id)
-    assert.equal(failed?.status, "failed")
-    assert.match(failed?.error ?? "", /turn activity was cancelled/i)
+    const interrupted = await store.getRun(run.id)
+    assert.equal(interrupted?.status, "interrupted")
+    const event = (await store.listEvents(sessionId)).find(event => event.runId === run.id && event.payload.status === "interrupted")
+    assert.match(String(event?.payload.message ?? ""), /turn activity was cancelled/i)
     const reclaimed = await store.getSession(sessionId)
     assert.equal(reclaimed?.sandboxId, null)
     assert.equal(reclaimed?.sandboxEndpoint, null)
@@ -2020,10 +2293,10 @@ describe("@moyai/server end-to-end lifecycle", () => {
 
   it("does not retry checkpointing a deleted OpenSandbox on every idle reaper tick", async t => {
     const sandboxId = "deleted-sandbox"
-    const endpointLookups: string[] = []
+    const sandboxLookups: string[] = []
     const opensandbox = createHttpServer((req, res) => {
-      if (req.method === "GET" && req.url?.includes(`/sandboxes/${sandboxId}/endpoints/`)) {
-        endpointLookups.push(req.url)
+      if (req.method === "GET" && req.url?.includes(`/sandboxes/${sandboxId}`)) {
+        sandboxLookups.push(req.url)
       }
       res.writeHead(404, { "content-type": "application/json" })
       res.end(JSON.stringify({ code: "SANDBOX_NOT_FOUND", message: `Sandbox '${sandboxId}' not found` }))
@@ -2057,10 +2330,10 @@ describe("@moyai/server end-to-end lifecycle", () => {
     }, { times: 1 })
     await server.orchestrator.reapIdleSessions()
     assert.equal(listing.mock.callCount(), 1)
-    assert.equal(endpointLookups.length, 1, "the first tick must observe the missing sandbox")
+    assert.deepEqual(sandboxLookups, [`/v1/sandboxes/${sandboxId}`], "the first tick must observe the missing sandbox")
     assert.equal((await server.store.getSession(session.id))?.sandboxId, null, "an unrelated event must not prevent cleanup")
     await server.orchestrator.reapIdleSessions()
-    assert.equal(endpointLookups.length, 1, "the second tick must not reconnect to the missing sandbox")
+    assert.equal(sandboxLookups.length, 1, "the second tick must not reconnect to the missing sandbox")
     const reaped = await server.store.getSession(session.id)
     assert.equal(reaped?.sandboxId, null)
     assert.equal(reaped?.latestCheckpointKey, checkpointKey)
@@ -2176,11 +2449,12 @@ describe("@moyai/server end-to-end lifecycle", () => {
   })
 
   it("keeps reaping other deleted sandboxes when publishing a release fails", async t => {
+    const released: string[] = []
     const provider: SandboxProvider = {
       connect: async () => { throw new SandboxApiException({ statusCode: 404 }) },
       allocate: async () => assert.fail("unexpected allocation"),
       checkActivity: async () => assert.fail("unexpected activity probe"),
-      release: async () => assert.fail("unexpected release"),
+      release: async sandboxId => { released.push(sandboxId) },
       status: () => assert.fail("unexpected pool status"),
       close: async () => {},
     }
@@ -2203,6 +2477,200 @@ describe("@moyai/server end-to-end lifecycle", () => {
     for (const session of sessions) assert.equal((await server.store.getSession(session.id))?.sandboxId, null)
     assert.equal((await server.store.listEvents(sessions[1].id)).at(-1)?.kind, "sandbox_released")
     assert.match(String(warn.mock.calls[0]?.arguments[0]), /Could not publish sandbox release/)
+    assert.deepEqual(released, [])
+  })
+
+  it("streams live session list updates over SSE on GET /api/sessions/stream", async t => {
+    const server = await createServer({
+      config: loadConfig({
+        MOYAI_AUTH_MODE: "dev",
+        MOYAI_CHECKPOINT_STORAGE: "local",
+        MOYAI_TEMPORAL_ENABLED: "false",
+      }),
+    })
+    t.after(() => server.close())
+
+    const address = await server.app.listen({ host: "127.0.0.1", port: 0 })
+    const controller = new AbortController()
+    t.after(() => controller.abort())
+    const response = await fetch(`${address}/api/sessions/stream`, { signal: controller.signal })
+    assert.equal(response.status, 200)
+    assert.match(response.headers.get("content-type") ?? "", /text\/event-stream/)
+
+    const reader = response.body!.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ""
+    const nextFrame = async (): Promise<{ sessions: Array<{ id: string; title: string; sandboxEndpoint: string | null }> }> => {
+      while (true) {
+        const split = buffer.indexOf("\n\n")
+        if (split !== -1) {
+          const block = buffer.slice(0, split)
+          buffer = buffer.slice(split + 2)
+          const dataLine = block.split("\n").find(line => line.startsWith("data: "))
+          if (dataLine) return JSON.parse(dataLine.slice(6))
+          continue
+        }
+        const { value, done } = await reader.read()
+        if (done) throw new Error("SSE stream ended before frame arrived")
+        buffer += decoder.decode(value, { stream: true })
+      }
+    }
+
+    const initial = await nextFrame()
+    assert.deepEqual(initial.sessions, [])
+
+    await server.orchestrator.createSession({ userId: "other-user", title: "Private session" })
+    const created = await server.orchestrator.createSession({ userId: "user-dev", title: "Slack · live sidebar" })
+    const afterCreate = await nextFrame()
+    assert.equal(afterCreate.sessions.length, 1)
+    assert.equal(afterCreate.sessions[0].id, created.id)
+    assert.equal(afterCreate.sessions[0].title, "Slack · live sidebar")
+    assert.equal(afterCreate.sessions[0].sandboxEndpoint, null)
+
+    await server.orchestrator.deleteSession(created.id)
+    const afterDelete = await nextFrame()
+    assert.deepEqual(afterDelete.sessions, [])
+    await reader.cancel()
+  })
+
+  it("rejects unauthenticated GET /api/sessions/stream with 401", async t => {
+    const server = await createServer({
+      config: loadConfig({
+        MOYAI_AUTH_MODE: "proxy",
+        MOYAI_PUBLIC_URL: "https://moyai.example.test",
+        MOYAI_AUTH_PROXY_SECRET: "x".repeat(48),
+        MOYAI_CHECKPOINT_STORAGE: "local",
+        MOYAI_TEMPORAL_ENABLED: "false",
+      }),
+    })
+    t.after(() => server.close())
+    const res = await server.app.inject({ method: "GET", url: "/api/sessions/stream" })
+    assert.equal(res.statusCode, 401)
+  })
+
+  it("closes GET /api/sessions/stream without sending the initial snapshot if login is already revoked", async t => {
+    const config = loadConfig({
+      MOYAI_AUTH_MODE: "dev",
+      MOYAI_CHECKPOINT_STORAGE: "local",
+      MOYAI_TEMPORAL_ENABLED: "false",
+    })
+    const store = new MemoryStore()
+    await store.init()
+    const orchestrator = new SessionOrchestrator(config, store, {} as never, {} as never, {} as never)
+    const app = Fastify()
+    registerSessionRoutes(app, config, store, orchestrator, {} as never, async () => null)
+    t.after(async () => {
+      await app.close()
+      await store.close()
+    })
+
+    const address = await app.listen({ host: "127.0.0.1", port: 0 })
+    const response = await fetch(`${address}/api/sessions/stream`, { signal: AbortSignal.timeout(1000) })
+    assert.equal(response.status, 200)
+    assert.equal((await response.body!.getReader().read()).done, true)
+  })
+
+  it("closes GET /api/sessions/stream without sending updates after login is revoked", async t => {
+    const config = loadConfig({
+      MOYAI_AUTH_MODE: "dev",
+      MOYAI_CHECKPOINT_STORAGE: "local",
+      MOYAI_TEMPORAL_ENABLED: "false",
+    })
+    const store = new MemoryStore()
+    await store.init()
+    const orchestrator = new SessionOrchestrator(config, store, {} as never, {} as never, {} as never)
+    let revoked = false
+    const app = Fastify()
+    registerSessionRoutes(app, config, store, orchestrator, {} as never, async () =>
+      revoked ? null : { id: "user-dev", email: "dev@moyai.local", name: "Developer", role: "admin", teamId: null },
+    )
+    t.after(async () => {
+      await app.close()
+      await store.close()
+    })
+
+    const address = await app.listen({ host: "127.0.0.1", port: 0 })
+    const controller = new AbortController()
+    t.after(() => controller.abort())
+    const response = await fetch(`${address}/api/sessions/stream`, { signal: controller.signal })
+    assert.equal(response.status, 200)
+
+    const reader = response.body!.getReader()
+    const decoder = new TextDecoder()
+    const firstChunk = await reader.read()
+    assert.equal(firstChunk.done, false)
+    const initialText = decoder.decode(firstChunk.value, { stream: true })
+    assert.match(initialText, /"sessions":\[\]/)
+
+    revoked = true
+    await orchestrator.createSession({ userId: "user-dev", title: "Secret after password reset" })
+
+    let remaining = ""
+    while (true) {
+      const { value, done } = await reader.read()
+      if (value) remaining += decoder.decode(value, { stream: true })
+      if (done) break
+    }
+    assert.equal(remaining.includes("Secret after password reset"), false)
+  })
+
+  it("keeps GET /api/sessions/stream open during transient auth errors and resumes after recovery", { timeout: 5000 }, async t => {
+    t.mock.timers.enable({ apis: ["setInterval"] })
+    const config = loadConfig({
+      MOYAI_AUTH_MODE: "dev",
+      MOYAI_CHECKPOINT_STORAGE: "local",
+      MOYAI_TEMPORAL_ENABLED: "false",
+    })
+    const store = new MemoryStore()
+    await store.init()
+    const orchestrator = new SessionOrchestrator(config, store, {} as never, {} as never, {} as never)
+    let authFailing = false
+    let failedAttempts = 0
+    const app = Fastify()
+    registerSessionRoutes(app, config, store, orchestrator, {} as never, async () => {
+      if (authFailing) {
+        failedAttempts++
+        throw new Error("Transient database timeout")
+      }
+      return { id: "user-dev", email: "dev@moyai.local", name: "Developer", role: "admin", teamId: null }
+    })
+    t.after(async () => {
+      await app.close()
+      await store.close()
+    })
+
+    const address = await app.listen({ host: "127.0.0.1", port: 0 })
+    const controller = new AbortController()
+    t.after(() => controller.abort())
+    const response = await fetch(`${address}/api/sessions/stream`, { signal: controller.signal })
+    assert.equal(response.status, 200)
+
+    const reader = response.body!.getReader()
+    const decoder = new TextDecoder()
+    const firstChunk = await reader.read()
+    assert.equal(firstChunk.done, false)
+    assert.match(decoder.decode(firstChunk.value, { stream: true }), /"sessions":\[\]/)
+
+    authFailing = true
+    await orchestrator.createSession({ userId: "user-dev", title: "Created during auth blip" })
+    await new Promise(resolve => setTimeout(resolve, 150))
+    assert.ok(failedAttempts >= 1)
+
+    t.mock.timers.tick(15_000)
+    const heartbeat = await reader.read()
+    assert.equal(heartbeat.done, false)
+    assert.equal(decoder.decode(heartbeat.value, { stream: true }), ": ping\n\n")
+
+    authFailing = false
+    await orchestrator.createSession({ userId: "user-dev", title: "Created after recovery" })
+    let received = ""
+    while (!received.includes("Created after recovery")) {
+      const { value, done } = await reader.read()
+      assert.equal(done, false, "stream should stay open across transient auth errors")
+      if (value) received += decoder.decode(value, { stream: true })
+    }
+    assert.match(received, /Created during auth blip/)
+    assert.match(received, /Created after recovery/)
   })
 
   it("preserves a replacement binding during deleted-sandbox cleanup without Temporal", { skip: !databaseUrl, timeout: 5000 }, async t => {
@@ -2269,6 +2737,61 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(final?.sandboxEndpoint, "http://replacement.invalid")
     assert.equal(final?.status, "running")
   })
+
+it("consumes workspaceContext rejection when turnContext rejects concurrently", async t => {
+  // Regression for the floating-promise bug: workspaceContext starts before turnContext
+  // is awaited, so if turnContext rejects before we reach the Promise.all that includes
+  // repositoriesPromise, the GitHub rejection would surface as an unhandledRejection.
+  // The fix joins both into a single Promise.all immediately.
+  const unhandled: Error[] = []
+  const listener = (err: Error) => unhandled.push(err as Error)
+  process.on("unhandledRejection", listener)
+  t.after(() => process.off("unhandledRejection", listener))
+
+  const githubError = new Error("github-unreachable")
+  const workspaceContext = t.mock.fn(() => new Promise<never>((_, rej) => setImmediate(() => rej(githubError))))
+  const store = new MemoryStore()
+  const orchestrator = new SessionOrchestrator(
+    loadConfig({ MOYAI_TEMPORAL_ENABLED: "false" }),
+    store,
+    {} as never,  // sandboxes (not reached)
+    {} as never,  // storage (not reached)
+    {} as never,  // gateway (not reached)
+    { workspaceContext } as unknown as GitHubAccess,
+  )
+
+  // Make turnContext reject synchronously — simulates DB being unavailable while
+  // workspaceContext is still in flight (the race window the bug was about).
+  ;(orchestrator as unknown as Record<string, unknown>).turnContext = async () => { throw new Error("db-down") }
+
+  const session = await orchestrator.createSession({ userId: "u-test", harnessId: "codex" })
+  t.after(() => store.deleteSession(session.id))
+  const actor = { userId: "u-test", teamId: null, interactive: false }
+  const internal = orchestrator as unknown as {
+    prepareGitHubContext(session: unknown, actor: unknown): Promise<unknown>
+    runnerRequest(...a: unknown[]): Promise<unknown>
+  }
+
+  await assert.rejects(
+    () => internal.runnerRequest(
+      session,
+      { id: "run-test", sessionId: session.id },
+      {},
+      actor,
+      "00-0000000000000000000000000000000-0000000000000000-00",
+      null,
+      [],
+      internal.prepareGitHubContext(session, actor),
+    ),
+    /db-down/,
+  )
+
+  // Drain the event loop so the deferred github rejection has time to settle.
+  await new Promise(resolve => setImmediate(resolve))
+
+  assert.equal(workspaceContext.mock.callCount(), 1)
+  assert.equal(unhandled.length, 0, "workspaceContext rejection must be consumed by Promise.all, not leaked")
+})
 })
 
 describe("stale approval expiry", () => {

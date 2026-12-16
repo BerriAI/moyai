@@ -1,11 +1,20 @@
+import pg from "pg"
 import { z } from "zod"
-import { DEFAULT_BLUEPRINTS, McpEndpointSchema, RuntimeProfileSchema } from "@moyai/shared"
+import { DEFAULT_BLUEPRINTS, McpEndpointSchema, PrepareCommands, RuntimeProfileSchema } from "@moyai/shared"
 import { gatewayRoot, signInEndpoint } from "./gateway/url.js"
 
-const CpuLimit = z.union([z.number(), z.string()])
+const cpuQuantityPattern = /^(\d+)(?:\.(\d{1,3})|(m))?$/
+const CpuQuantity = z.union([z.number(), z.string()])
   .transform(String)
-  .pipe(z.string().regex(/^\d+(?:m|\.\d{1,3})?$/, "Use CPU cores or millicores, e.g. 4 or 500m"))
+  .pipe(z.string().regex(cpuQuantityPattern, "Use CPU cores or millicores, e.g. 4 or 500m"))
   .refine(value => parseFloat(value) > 0, "CPU must be positive")
+
+function cpuMillicores(quantity: string): bigint | undefined {
+  const match = cpuQuantityPattern.exec(quantity)
+  if (!match) return undefined
+  const [, whole, fraction = "", millicores] = match
+  return millicores ? BigInt(whole) : BigInt(whole) * 1000n + BigInt(fraction.padEnd(3, "0"))
+}
 
 const MemoryLimit = z.string()
   .regex(/^\d+(?:\.\d+)?(?:[KMGTPE]i|[kMGTPE])$/, "Include a memory unit, e.g. 512Mi or 32Gi")
@@ -13,8 +22,70 @@ const MemoryLimit = z.string()
 
 const BlueprintResourcesSchema = z.record(
   z.string().refine(id => DEFAULT_BLUEPRINTS.some(b => b.id === id), "Unknown blueprint ID"),
-  z.object({ cpu: CpuLimit.optional(), memory: MemoryLimit.optional() }).strict(),
+  z.object({ cpu: CpuQuantity.optional(), cpuRequest: CpuQuantity.optional(), memory: MemoryLimit.optional() }).strict(),
+).superRefine((overrides, ctx) => {
+  for (const blueprint of DEFAULT_BLUEPRINTS) {
+    const override = overrides[blueprint.id]
+    if (override?.cpuRequest === undefined) continue
+    const request = cpuMillicores(override.cpuRequest)
+    const limit = cpuMillicores(override.cpu ?? blueprint.cpuLimit)
+    if (request !== undefined && limit !== undefined && request > limit) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [blueprint.id, "cpuRequest"],
+        message: "CPU request must not exceed the CPU limit",
+      })
+    }
+  }
+})
+const BlueprintPrepareCommandsSchema = z.record(
+  z.string().refine(id => DEFAULT_BLUEPRINTS.some(b => b.id === id), "Unknown blueprint ID"),
+  PrepareCommands,
 )
+
+// QA test services forwarded to sandbox turns of explicitly configured QA bots
+// on explicitly opted-in blueprints. They are kept out of the blueprint catalog
+// and the sandbox creation spec.
+const SandboxTestServicesSchema = z.object({
+  blueprints: z.array(
+    z.string().refine(id => DEFAULT_BLUEPRINTS.some(b => b.id === id), "Unknown blueprint ID"),
+  ).min(1),
+  bots: z.array(z.string().trim().min(1)).min(1),
+  databaseUrl: z.string().trim().min(1).optional(),
+  temporalAddress: z.string().trim().min(1).optional(),
+})
+
+function parseIdList(raw: string | undefined) {
+  return raw?.split(",").map(id => id.trim()).filter(Boolean) ?? []
+}
+
+function postgresTarget(connectionString: string): string | undefined {
+  try {
+    const { host, port, database } = new pg.Client({ connectionString })
+    return JSON.stringify([host.startsWith("/") ? host : host.toLowerCase(), port, database])
+  } catch {
+    return undefined
+  }
+}
+
+function sandboxTestServices(env: NodeJS.ProcessEnv) {
+  const databaseUrl = env.MOYAI_SANDBOX_TEST_DATABASE_URL?.trim() || undefined
+  const temporalAddress = env.MOYAI_SANDBOX_TEST_TEMPORAL_ADDRESS?.trim() || undefined
+  if (!databaseUrl && !temporalAddress) return undefined
+  const blueprints = parseIdList(env.MOYAI_SANDBOX_TEST_SERVICES_BLUEPRINTS)
+  const bots = parseIdList(env.MOYAI_SANDBOX_TEST_SERVICES_BOTS)
+  if (!blueprints.length || !bots.length) {
+    throw new Error("Sandbox test services require MOYAI_SANDBOX_TEST_SERVICES_BLUEPRINTS and MOYAI_SANDBOX_TEST_SERVICES_BOTS to opt in blueprint and QA bot IDs.")
+  }
+  const controlPlaneUrl = env.DATABASE_URL?.trim()
+  if (databaseUrl && controlPlaneUrl) {
+    const testTarget = postgresTarget(databaseUrl)
+    if (databaseUrl === controlPlaneUrl || (testTarget !== undefined && testTarget === postgresTarget(controlPlaneUrl))) {
+      throw new Error("MOYAI_SANDBOX_TEST_DATABASE_URL must point at a dedicated test database, never the control-plane DATABASE_URL.")
+    }
+  }
+  return { blueprints, bots, databaseUrl, temporalAddress }
+}
 
 const HindsightEndpoint = McpEndpointSchema.extend({
   url: z.string().transform(value => signInEndpoint(value, "MOYAI_HINDSIGHT_MCP"))
@@ -58,9 +129,14 @@ const ConfigSchema = z.object({
   openSandboxWarmPoolMax: z.coerce.number().int().min(0).max(10).default(10),
   openSandboxWarmPoolMaxConcurrentCreates: z.coerce.number().int().min(1).max(10).default(3),
   openSandboxReadyReserve: z.coerce.number().int().min(17).max(100).optional(),
+  // queue keeps a durable caller's overflowing turn parked as queued until a
+  // compatible ready warm sandbox appears; create falls back to one per turn.
+  openSandboxWarmPoolOverflow: z.enum(["queue", "create"]).default("queue"),
   sandboxImage: z.string().optional(),
   blueprintResources: BlueprintResourcesSchema.optional(),
+  sandboxTestServices: SandboxTestServicesSchema.optional(),
   hindsightMcp: z.record(z.record(HindsightEndpoint)).optional(),
+  blueprintPrepareCommands: BlueprintPrepareCommandsSchema.optional(),
   // Optional comma-separated runner endpoints for warm K8s Pod pool without CRDs
   sandboxEndpoints: z.string().optional(),
   sandboxRunnerPort: z.coerce.number().int().default(8788),
@@ -197,9 +273,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       || (!warmPoolMin && legacyWarmPoolSize === "0" ? "0" : undefined),
     openSandboxWarmPoolMaxConcurrentCreates: env.MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES?.trim() || undefined,
     openSandboxReadyReserve: env.MOYAI_OPENSANDBOX_READY_RESERVE?.trim() || undefined,
+    openSandboxWarmPoolOverflow: env.MOYAI_OPENSANDBOX_WARM_POOL_OVERFLOW?.trim() || undefined,
     sandboxImage: env.MOYAI_SANDBOX_IMAGE,
     blueprintResources: parseJsonSetting(env.MOYAI_BLUEPRINT_RESOURCES, "MOYAI_BLUEPRINT_RESOURCES"),
+    sandboxTestServices: sandboxTestServices(env),
     hindsightMcp: parseJsonSetting(env.MOYAI_HINDSIGHT_MCP, "MOYAI_HINDSIGHT_MCP"),
+    blueprintPrepareCommands: parseJsonSetting(env.MOYAI_BLUEPRINT_PREPARE_COMMANDS, "MOYAI_BLUEPRINT_PREPARE_COMMANDS"),
     sandboxEndpoints: env.MOYAI_SANDBOX_ENDPOINTS,
     sandboxRunnerPort: env.MOYAI_SANDBOX_RUNNER_PORT,
     sandboxIdleTimeoutSeconds: env.MOYAI_SANDBOX_IDLE_TIMEOUT_SECONDS,
