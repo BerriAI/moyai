@@ -24,6 +24,7 @@ const { basename, join } = require("node:path")
 const { createInterface } = require("node:readline")
 const send = value => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...value }) + "\\n")
 let slackFiles
+let delegation
 if (fs.existsSync(join(process.cwd(), "slow-exit"))) {
   const hold = setInterval(() => {}, 1000)
   process.on("SIGTERM", () => setTimeout(() => { clearInterval(hold); process.exit() }, 200))
@@ -86,6 +87,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
   } else if (method === "session/new") {
     mcp = params.mcpServers.find(server => server.name === "litellm")?.url
     slackFiles = params.mcpServers.find(server => server.name === "slack_files")?.url
+    delegation = params.mcpServers.find(server => server.name === "moyai")?.url
     const configOptions = process.env.MOCK_CONFIG_OPTIONS === "1"
       ? [{ id: "model", category: "model", type: "select", currentValue: "default", options: [{ value: "default", name: "Default" }] }]
       : undefined
@@ -93,10 +95,15 @@ createInterface({ input: process.stdin }).on("line", async line => {
   } else if (method === "_moyai/attach_prepared_mcp") {
     const mode = fs.readFileSync(join(process.cwd(), "attach-mcp"), "utf8")
     if (mode === "refuse") { reply({ attached: false }); return }
+    if (mode === "refuse-delegation" && params.mcpServers.some(server => server.name === "moyai")) {
+      reply({ attached: false })
+      return
+    }
     const server = params.mcpServers.find(server => server.name === "slack")
     if (params.sessionId !== "native-" + process.pid || !server) process.exit(1)
     mcp = server.url
     slackFiles = params.mcpServers.find(server => server.name === "slack_files")?.url
+    delegation = params.mcpServers.find(server => server.name === "moyai")?.url
     if (mode === "gated" || mode === "gated-refuse") {
       while (!fs.existsSync(join(process.cwd(), "release-attach"))) await new Promise(resolve => setTimeout(resolve, 10))
     }
@@ -144,7 +151,8 @@ createInterface({ input: process.stdin }).on("line", async line => {
     send({ id, error: { code: -32601, message: "Method not found" } })
   } else if (method === "session/prompt") {
     let text = params.prompt[0].text
-    if (text === "list attached Slack file tools") {
+    if (text === "list attached Slack file tools" || text === "list attached Slack and delegation tools") {
+      const withDelegation = text === "list attached Slack and delegation tools"
       if (!slackFiles) process.exit(1)
       const response = await fetch(slackFiles, {
         method: "POST",
@@ -153,6 +161,15 @@ createInterface({ input: process.stdin }).on("line", async line => {
       })
       const { result } = await response.json()
       text = result.tools.map(tool => tool.name).sort().join(",")
+      if (withDelegation) {
+        const response = await fetch(delegation, {
+          method: "POST",
+          headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+        })
+        const { result } = await response.json()
+        text += "," + result.tools.map(tool => tool.name).join(",")
+      }
     }
     if (text === "check Slack tools") {
       const call = (url, method, id) => fetch(url, {
@@ -645,8 +662,30 @@ describe("ACP process reuse", () => {
       "prompt should still be dispatched on the prepared process")
   })
 
-  for (const refuse of [false, true]) it(refuse ? "keeps Slack file tools live when in-flight attachment is refused" :
-    "adopts a prepared Slack turn with the same live slack_files registration", async t => {
+  for (const { refuse, github, refuseDelegation } of [
+    { refuse: false }, { refuse: true }, { refuse: false, github: true }, { refuse: false, github: true, refuseDelegation: true },
+  ]) it(
+    refuseDelegation ? "disposes prepared MCP when admission-time delegation attachment is refused" :
+      github ? "adopts a prepared GitHub-enabled Slack turn with live delegation tools" :
+      refuse ? "keeps Slack file tools live when in-flight attachment is refused" :
+        "adopts a prepared Slack turn with the same live slack_files registration", async t => {
+    const token = randomUUID()
+    const upstream = createServer(async (request, response) => {
+      if (request.url !== "/api/internal/delegation/first" || request.headers.authorization !== "Bearer " + token) {
+        response.writeHead(403).end()
+        return
+      }
+      const chunks = []
+      for await (const chunk of request) chunks.push(chunk)
+      const { id, method } = JSON.parse(Buffer.concat(chunks).toString())
+      assert.equal(method, "tools/list")
+      response.writeHead(200, { "content-type": "application/json" })
+        .end(JSON.stringify({ jsonrpc: "2.0", id, result: { tools: [{ name: "open_pull_request" }] } }))
+    })
+    if (github) {
+      await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+      t.after(() => { upstream.closeAllConnections(); upstream.close() })
+    }
     const env = { ACP_TEST_LOG: log, MOYAI_ACP_PREWARM: "true", MOYAI_INTERNAL_URL: "http://127.0.0.1:1" }
     const previous = Object.fromEntries(Object.keys(env).map(name => [name, process.env[name]]))
     Object.assign(process.env, env)
@@ -657,7 +696,7 @@ describe("ACP process reuse", () => {
       }
     })
     const workspaceDir = await mkdtemp(join(root, "slack-workspace-"))
-    await writeFile(join(workspaceDir, "attach-mcp"), refuse ? "gated-refuse" : "attach")
+    await writeFile(join(workspaceDir, "attach-mcp"), refuseDelegation ? "refuse-delegation" : refuse ? "gated-refuse" : "attach")
     const app = createRunnerApp({ workspaceDir })
     t.after(() => app.close())
     await app.listen({ host: "127.0.0.1", port: 0 })
@@ -665,7 +704,11 @@ describe("ACP process reuse", () => {
     assert.deepEqual((await app.inject({ method: "POST", url: "/acp/prewarm" })).json(), { prewarmed: true })
     const admissionScope = (await app.inject("/activity")).json().turnAdmissionScope
     const req = { ...request(), modelId: "anthropic/claude-fable-5",
-      prompt: "list attached Slack file tools", slackToken: randomUUID(),
+      prompt: github ? "list attached Slack and delegation tools" : "list attached Slack file tools", slackToken: randomUUID(),
+      ...(github && {
+        delegation: { url: `http://127.0.0.1:${(upstream.address() as { port: number }).port}/api/internal/delegation/first`, token },
+        env: { GH_TOKEN: token, GITHUB_TOKEN: token },
+      }),
       gatewayBaseUrl: env.MOYAI_INTERNAL_URL + "/api/internal/gateway/v1" }
     const binding = { runId: req.runId, sessionId: req.sessionId, writerEpoch: req.writerEpoch, admissionScope }
     const earlyRequest = app.inject({ method: "POST", url: "/acp/prepared-mcp-attach", payload: {
@@ -694,16 +737,22 @@ describe("ACP process reuse", () => {
     const response = await (submitted ?? submit())
     assert.equal(response.statusCode, 200)
     const events = response.body.trim().split("\n").map(line => RunnerStreamEventSchema.parse(JSON.parse(line)))
-    assert.equal(events.some(event => event.type === "prepared_mcp_prompt"), !refuse)
+    assert.equal(events.some(event => event.type === "prepared_mcp_prompt"), !refuse && !refuseDelegation)
     assert.equal(events.at(-1)?.type, "complete")
-    assert.equal(events.find(event => event.type === "complete")?.text, "download_file,send_file")
+    assert.equal(events.find(event => event.type === "complete")?.text,
+      github ? "download_file,send_file,open_pull_request" : "download_file,send_file")
     const active = (await messages()).slice(start)
     const attached = active.filter(line => line.method === "_moyai/attach_prepared_mcp")
-    assert.equal(attached.length, 1)
+    assert.equal(attached.length, github ? 2 : 1)
     assert.deepEqual(attached[0]?.mcpNames, ["slack", "slack_files"])
+    if (github) {
+      assert.deepEqual(attached[1]?.mcpNames, ["slack", "slack_files", "moyai"])
+      assert.equal(attached[1]?.pid, attached[0]?.pid)
+    }
     const promptPid = active.find(line => line.method === "session/prompt")?.pid
     assert.ok(promptPid)
-    assert.equal(promptPid === attached[0]?.pid, !refuse)
+    assert.equal(promptPid === attached[0]?.pid, !refuse && !refuseDelegation)
+    if (refuseDelegation) await waitForExit(attached[0]!.pid)
   })
 
   it("disposes the early-attached prepared entry when runId differs, routing the turn to a fresh process", async t => {
