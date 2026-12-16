@@ -13,6 +13,10 @@ RUN curl -fsSL --retry 3 https://codeload.github.com/NousResearch/hermes-agent/t
     mv /opt/hermes/bin/hermes /opt/hermes/bin/hermes-cli && \
     rm /tmp/hermes.tar.gz
 COPY --chmod=0755 packages/runner/hermes-launcher.py /opt/hermes/bin/hermes
+RUN curl -fsSL --retry 3 --max-time 30 https://models.dev/api.json -o /opt/hermes-src/models-dev-registry.json && \
+    /opt/hermes/bin/python -c 'import json; data = json.load(open("/opt/hermes-src/models-dev-registry.json")); assert isinstance(data, dict) and data and all(isinstance(entry.get("models"), dict) for entry in data.values())'
+RUN /opt/hermes/bin/python -m compileall -q -j 4 -x '/(tests|docs|scripts|node_modules)/' \
+    /opt/hermes/lib /opt/hermes-src
 
 FROM node AS prod-deps
 WORKDIR /app
