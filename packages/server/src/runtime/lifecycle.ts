@@ -840,6 +840,7 @@ export class SessionOrchestrator {
       if (followup) followups.push(followup)
     })
     for (const followup of followups) this.dispatchTaskFollowup(followup)
+    for (const followup of await this.store.abandonedQueuedTaskFollowups()) this.dispatchTaskFollowup(followup)
   }
 
   async failClosedWorkflowTurn(command: DeliveredTurn, status: string) {
@@ -1851,7 +1852,13 @@ export class SessionOrchestrator {
     if (this.durable || !queued?.actor) return
     const { run, actor, event } = queued
     if (event) this.bus.emit(`session:${run.sessionId}`, event)
-    void this.executeRun(run, actor)
+    if (this.store instanceof PostgresStore) {
+      void this.store.claimQueuedTaskFollowup(run).then(claimed => {
+        if (claimed) return this.executeRun(run, actor)
+      }).catch(() => console.warn(`Could not dispatch delegated continuation ${run.id}.`))
+    } else {
+      void this.executeRun(run, actor)
+    }
   }
 
   private async finishCheckpoint(
@@ -1920,19 +1927,23 @@ export class SessionOrchestrator {
         targetHarnessId: params.harnessId,
       })
     }
+    const existingSwitch = async (store: Store) => {
+      const previous = await store.latestSwitch(source.id)
+      if (typeof previous?.linkedSessionId !== "string") return
+      const existing = await store.getSession(previous.linkedSessionId)
+      if (existing?.linkedFromSessionId !== source.id) return
+      if (existing.userId === linked.userId && existing.harnessId === linked.harnessId && existing.modelId === linked.modelId &&
+          existing.blueprintId === linked.blueprintId) return existing
+      throw taskError(409, "This session already switched agents. Continue from the linked session.")
+    }
     if (source.sandboxId) {
+      const existing = await existingSwitch(this.store)
+      if (existing) return existing
       await this.checkpointAndRelease(source.id, { source, publish })
     } else {
       const fork = async (store: Store, current: Session) => {
-        const previous = await store.latestSwitch(source.id)
-        if (typeof previous?.linkedSessionId === "string") {
-          const existing = await store.getSession(previous.linkedSessionId)
-          if (existing?.linkedFromSessionId === source.id) {
-            if (existing.userId === linked.userId && existing.harnessId === linked.harnessId && existing.modelId === linked.modelId &&
-                existing.blueprintId === linked.blueprintId) return existing
-            throw taskError(409, "This session already switched agents. Continue from the linked session.")
-          }
-        }
+        const existing = await existingSwitch(store)
+        if (existing) return existing
         if (source.status !== current.status || source.latestEventSeq !== current.latestEventSeq ||
             current.sandboxId || source.latestCheckpointKey !== current.latestCheckpointKey ||
             await store.hasUnfinishedRun(source.id)) throw new SessionBusy()

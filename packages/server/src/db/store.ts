@@ -4,6 +4,7 @@ import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
 import { and, asc, desc, eq, getTableColumns, gt, isNotNull, isNull, lte, sql } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
+import { taskFollowupPrefix } from "../runtime/tasks.js"
 import type {
   Approval,
   Automation,
@@ -483,6 +484,28 @@ export class PostgresStore implements Store {
     await this.db.execute(sql`UPDATE sessions SET updated_at = now() WHERE id = ${sessionId}`)
   }
 
+  async abandonedQueuedTaskFollowups() {
+    const rows = await this.db.select({ run: runsTable, userId: sessionsTable.userId, teamId: sessionsTable.teamId })
+      .from(runsTable).innerJoin(sessionsTable, eq(runsTable.sessionId, sessionsTable.id))
+      .where(sql`runs.finished_at IS NULL AND runs.status = 'queued'
+        AND starts_with(runs.operation_key, ${taskFollowupPrefix})
+        AND sessions.updated_at < now() - interval '2 minutes'`)
+    return rows.map(({ run, userId, teamId }) => ({ run: mapRun(run), actor: { userId, teamId, interactive: false } }))
+  }
+
+  async claimQueuedTaskFollowup(run: Run) {
+    return this.withSession(run.sessionId, async tx => {
+      const claimed = await tx.db.execute(sql`
+        UPDATE runs SET status = 'running'
+        WHERE id = ${run.id} AND session_id = ${run.sessionId} AND status = 'queued' AND finished_at IS NULL
+        RETURNING id
+      `)
+      if (!claimed.rows.length) return false
+      await tx.touchSession(run.sessionId)
+      return true
+    })
+  }
+
   async recoverAbandonedRuns(sessionId?: string, onRecovered?: (store: Store, session: Session) => Promise<void>) {
     await this.db.transaction(async tx => {
       const abandoned = sessionId
@@ -495,6 +518,7 @@ export class PostgresStore implements Store {
             WHERE r.session_id = s.id
               AND r.session_id = ${sessionId}
               AND r.finished_at IS NULL
+              AND NOT (r.status = 'queued' AND starts_with(r.operation_key, ${taskFollowupPrefix}))
               AND s.updated_at < now() - interval '2 minutes'
             RETURNING r.id, r.session_id
           `)
@@ -506,6 +530,7 @@ export class PostgresStore implements Store {
             FROM sessions s
             WHERE r.session_id = s.id
               AND r.finished_at IS NULL
+              AND NOT (r.status = 'queued' AND starts_with(r.operation_key, ${taskFollowupPrefix}))
               AND s.updated_at < now() - interval '2 minutes'
             RETURNING r.id, r.session_id
           `)
@@ -1022,7 +1047,8 @@ export class PostgresStore implements Store {
   async latestSwitch(sessionId: string) {
     const [event] = await this.db.select({ kind: sessionEventsTable.kind, payload: sessionEventsTable.payload })
       .from(sessionEventsTable)
-      .where(sql`session_id = ${sessionId} AND kind IN ('user_message', 'harness_switched')`)
+      .where(sql`session_id = ${sessionId} AND (kind = 'harness_switched' OR
+        (kind = 'user_message' AND payload->'automatic' IS DISTINCT FROM 'true'::jsonb))`)
       .orderBy(desc(sessionEventsTable.seq)).limit(1)
     if (event?.kind === "harness_switched") return event.payload
   }
@@ -1698,7 +1724,8 @@ export class MemoryStore implements Store {
   }
 
   async latestSwitch(sessionId: string) {
-    const event = this.events.get(sessionId)?.findLast(e => e.kind === "user_message" || e.kind === "harness_switched")
+    const event = this.events.get(sessionId)?.findLast(e => e.kind === "harness_switched" ||
+      (e.kind === "user_message" && e.payload.automatic !== true))
     if (event?.kind === "harness_switched") return event.payload
   }
 

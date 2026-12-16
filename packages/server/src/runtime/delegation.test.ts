@@ -47,6 +47,7 @@ for (const mode of ["memory", "postgres", "postgres non-durable"] as const) {
       async getDownloadUrl() { return "file:///checkpoint" },
     }, new LiteLLMGateway(config))
     const active = new Map<string, { request: RunnerTurnRequest; finish: (event: RunnerStreamEvent) => void }>()
+    const submissions = new Map<string, number>()
     let checkpoint: (() => void) | undefined
     t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
       if (url.endsWith("/checkpoint")) {
@@ -60,6 +61,7 @@ for (const mode of ["memory", "postgres", "postgres non-durable"] as const) {
       }
       assert.equal(url, "http://runner.test/turns")
       const request = JSON.parse(String(init.body)) as RunnerTurnRequest
+      submissions.set(request.runId, (submissions.get(request.runId) ?? 0) + 1)
       const result = await new Promise<RunnerStreamEvent>(finish => active.set(request.runId, { request, finish }))
       return new Response(JSON.stringify(result) + "\n")
     })
@@ -80,7 +82,7 @@ for (const mode of ["memory", "postgres", "postgres non-durable"] as const) {
       })
     }
 
-    const regressions = durable ? ["durable-cancel"] : pool ? ["restart"] : ["switch"]
+    const regressions = durable ? ["durable-cancel"] : pool ? ["restart", "restart-queued", "switch"] : ["switch"]
     for (const scenario of ["continue", "cancel", "delete", ...regressions]) {
       const userId = randomUUID()
       const now = new Date().toISOString()
@@ -108,6 +110,7 @@ for (const mode of ["memory", "postgres", "postgres non-durable"] as const) {
         assert.equal(await sessions.deleteSession(parent.id), true)
       }
       if (scenario === "switch") {
+        checkpoint = undefined
         parentTurn.finish({ type: "complete", text: "Initial response." })
         await finished(origin.id)
         const switching = sessions.switchHarness({ sessionId: parent.id, userId, harnessId: "codex" })
@@ -120,19 +123,30 @@ for (const mode of ["memory", "postgres", "postgres non-durable"] as const) {
         const linked = await switching
         cleanup.sessions.push(linked.id)
         assert.equal(linked.linkedFromSessionId, parent.id)
+        assert.equal((await store.latestSwitch(parent.id))?.linkedSessionId, linked.id)
         const [followup] = (await store.listRuns(parent.id)).filter(run => run.id !== origin.id)
         assert.ok(followup)
         const continuation = await submit(followup)
         assert.match(continuation.request.prompt, /Found a missing assertion/)
         continuation.finish({ type: "complete", text: "I added the missing assertion." })
         await finished(followup.id)
+        checkpoint = undefined
+        const retried = sessions.switchHarness({ sessionId: parent.id, userId, harnessId: "codex" })
+        const replay = await eventually(async () => {
+          if (checkpoint) {
+            checkpoint()
+            assert.fail("Retry should reuse the linked session without another checkpoint")
+          }
+          return await Promise.race([retried, delay(5).then(() => undefined)])
+        })
+        assert.equal(replay.id, linked.id)
         assert.equal((await store.listRuns(parent.id)).length, 2)
         assert.equal(await store.pendingTaskFollowup(parent.id), undefined)
         continue
       }
       childTurn.finish({ type: "complete", text: "Found a missing assertion." })
       await finished(first.run.id)
-      if (["continue", "durable-cancel", "restart"].includes(scenario)) {
+      if (["continue", "durable-cancel", "restart", "restart-queued"].includes(scenario)) {
         await eventually(async () => (await store.listEvents(parent.id)).find(event => event.kind === "task_result"))
       }
       assert.equal((await store.listRuns(parent.id)).filter(run => run.id !== origin.id).length, 0, scenario)
@@ -157,6 +171,29 @@ for (const mode of ["memory", "postgres", "postgres non-durable"] as const) {
         await finished(followup.id)
         await sessions.recoverAbandonedRuns()
         assert.equal((await store.listRuns(parent.id)).length, 2)
+        assert.equal(await store.pendingTaskFollowup(parent.id), undefined)
+        continue
+      }
+      if (scenario === "restart-queued") {
+        assert.ok(store instanceof PostgresStore)
+        const dispatch = t.mock.method(store, "claimQueuedTaskFollowup", async () => false)
+        parentTurn.finish({ type: "complete", text: "Initial response." })
+        await finished(origin.id)
+        await eventually(async () => dispatch.mock.callCount() > 0 ? true : undefined)
+        dispatch.mock.restore()
+        const [queued] = (await store.listRuns(parent.id)).filter(run => run.id !== origin.id)
+        assert.equal(queued?.status, "queued")
+        assert.equal(submissions.has(queued.id), false)
+        await pool!.query("UPDATE sessions SET updated_at = now() - interval '3 minutes' WHERE id = $1", [parent.id])
+        await Promise.all([sessions.recoverAbandonedRuns(), sessions.recoverAbandonedRuns()])
+        const continuation = await submit(queued)
+        assert.match(continuation.request.prompt, /Found a missing assertion/)
+        continuation.finish({ type: "complete", text: "I added the missing assertion." })
+        assert.equal((await finished(queued.id)).status, "completed")
+        await sessions.recoverAbandonedRuns()
+        assert.equal(submissions.get(queued.id), 1)
+        assert.equal((await store.listRuns(parent.id)).length, 2)
+        assert.equal((await store.listEvents(parent.id)).filter(event => event.payload.automatic === true).length, 1)
         assert.equal(await store.pendingTaskFollowup(parent.id), undefined)
         continue
       }
