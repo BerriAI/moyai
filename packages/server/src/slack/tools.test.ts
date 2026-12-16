@@ -596,6 +596,9 @@ for (const origin of ["channel", "dm"] as const) {
     assert.equal(turn.slackToken, undefined)
     assert.equal(turn.streamMessages, true)
     assert.match(turn.prompt, /Skip progress updates/)
+    assert.match(turn.workspaceInstructions ?? "", /Answer like a teammate/)
+    assert.match(turn.prompt, /leave the reply blank/)
+    assert.match(turn.workspaceInstructions ?? "", /Link long work instead of pasting it unless asked/)
     assert.match(turn.prompt, origin === "dm" ? /direct message/ : /shared thread/)
     await complete()
     await workspace.recover()
@@ -1016,6 +1019,8 @@ test("web turns require explicit, shared channels even with a Slack-like session
   const turn = await start(false)
   assert.equal(turn.replyServer, undefined)
   assert.match(turn.prompt, /private Moyai chat/)
+  assert.match(turn.workspaceInstructions ?? "", /Answer like a teammate/)
+  assert.doesNotMatch(turn.prompt, /leave the reply blank/)
   assert.deepEqual(JSON.parse((await call(1, "list_channels", {})).content[0].text).channels, [{ id: "C1", name: "dev" }])
   for (const channel of [undefined, "D1", "G1", "C2", "C3"]) {
     assert.ok((await call(2, "send_message", { channel, text: "wrong" })).isError)
