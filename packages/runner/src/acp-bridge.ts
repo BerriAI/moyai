@@ -272,6 +272,9 @@ type CacheOutcome = "miss" | "hit" | "config_changed" | "credential_changed" | "
 
 type LiveProcess = {
   command: string
+  workspace: string
+  ownerSessionId: string
+  writerEpoch: number
   fingerprint: string
   directGatewayKey?: string
   connection: ClientConnection
@@ -426,7 +429,10 @@ export class AcpBridge {
         .onRequest(methods.client.session.requestPermission, async ({ params }) =>
           entry.handlers?.permission(params) ?? { outcome: { outcome: "cancelled" } })
         .connect(ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout)))
-      entry = { command, fingerprint, directGatewayKey, child, exited, connection, busy: true, sessionId: req.nativeSessionId, relay, git }
+      entry = {
+        command, workspace: resolve(workspaceDir), ownerSessionId: req.sessionId, writerEpoch: req.writerEpoch,
+        fingerprint, directGatewayKey, child, exited, connection, busy: true, sessionId: req.nativeSessionId, relay, git,
+      }
       this.processes.set(key, entry)
       reportCache("miss")
       child.once("error", () => void this.dispose(entry))
@@ -455,7 +461,12 @@ export class AcpBridge {
     addSecret?: (secret: string) => void,
   ): Promise<void> {
     if (this.closed) throw new Error("ACP bridge is closed")
-    const key = JSON.stringify([resolve(workspaceDir), req.sessionId, req.writerEpoch,
+    const workspace = resolve(workspaceDir)
+    await Promise.all([...this.processes.values()]
+      .filter(entry => !entry.busy && entry.workspace === workspace
+        && entry.ownerSessionId === req.sessionId && entry.writerEpoch < req.writerEpoch)
+      .map(entry => this.dispose(entry)))
+    const key = JSON.stringify([workspace, req.sessionId, req.writerEpoch,
       req.attribution["x-moyai-user-id"], req.attribution["x-moyai-team-id"]])
     const cached = this.processes.get(key)
     if (cached?.command === req.harness.command || await isCommandAvailable(req.harness.command)) {
