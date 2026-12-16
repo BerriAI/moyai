@@ -191,7 +191,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   app.get("/activity", async () => activityState())
 
   let resetting = false
-  app.post("/acp/prewarm", async (_request, reply) => {
+  app.post("/acp/prewarm", async (request, reply) => {
     if (process.env.MOYAI_ACP_PREWARM !== "true") return reply.code(404).send()
     const state = activity.getActivity()
     if (resetting || state.sessionId || !state.canRelease || isRestorePending()) {
@@ -200,7 +200,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     resetting = true
     try {
       // An idle sandbox has no turn grants yet. Keep the default spawn environment.
-      const prewarmed = await bridge.prewarm(workspaceDir, false, AbortSignal.timeout(18_000), ["claude-code", "codex"])
+      const body = (request.body ?? {}) as { waitFor?: unknown }
+      const waitFor = Array.isArray(body.waitFor) && body.waitFor.every(x => typeof x === "string")
+        ? (body.waitFor as string[]) : ["claude-code", "codex"]
+      const prewarmed = await bridge.prewarm(workspaceDir, false, AbortSignal.timeout(18_000), waitFor)
       return { prewarmed }
     } finally {
       resetting = false
