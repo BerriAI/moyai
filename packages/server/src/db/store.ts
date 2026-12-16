@@ -35,7 +35,7 @@ const unstartedTaskFollowup = sql`starts_with(r.operation_key, ${taskFollowupPre
   (r.status = 'queued' OR (r.status = 'running' AND r.trace_id IS NULL))`
 
 // Refresh tokens rotate. Serialize refresh, replacement and logout for the same account.
-type GrantUpdate = (encrypted: string | null, sessions: Pick<Store, "getSession" | "createSession" | "appendEvent" | "recordWebhookDelivery" | "updateGatewayGrant">) => Promise<string | null>
+type GrantUpdate = (encrypted: string | null, store: Store) => Promise<string | null>
 
 const transcriptFields = ["harnessName", "title", "status", "taskId", "name", "callId", "sourceRunId", "text", "message"]
 type TranscriptEntry = Pick<SessionEvent, "kind" | "payload">
@@ -983,6 +983,14 @@ export class PostgresStore implements Store {
       .where(and(eq(runsTable.sessionId, sessionId), isNull(runsTable.finishedAt)))
       .orderBy(asc(sessionEventsTable.seq)).limit(1)
     if (row) return { run: mapRun(row.run), source: row.source }
+  }
+
+  async nextQueuedTurn(sessionId: string): Promise<string | undefined> {
+    const result = await this.db.execute<{ run_id: string }>(sql`
+      SELECT c.run_id FROM session_commands c JOIN runs r ON r.id = c.run_id
+      WHERE c.session_id = ${sessionId} AND c.kind = 'turn' AND r.status = 'queued' AND r.finished_at IS NULL
+      ORDER BY c.seq LIMIT 1`)
+    return result.rows[0]?.run_id
   }
 
   async listRuns(sessionId: string, { unfinishedOnly = false, authored = false } = {}): Promise<Run[]> {

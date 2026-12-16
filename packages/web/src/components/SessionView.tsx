@@ -55,7 +55,7 @@ interface SessionViewProps {
   onCheckpoint: () => Promise<void>
   onSwitchHarness: (harnessId: string) => Promise<void>
   onDecideApproval: (approvalId: string, approved: boolean) => Promise<void>
-  onSendNow?: (activeRunId: string) => void
+  onSendNow?: (activeRunId: string, queuedRunId: string) => void
 }
 
 export function SessionView({

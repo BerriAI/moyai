@@ -631,10 +631,14 @@ function App({ account, onAccountChange }: {
               await api.decideApproval(approvalId, approved)
               dismissApproval(approvalId)
             }}
-            onSendNow={async (activeRunId) => {
+            onSendNow={queuesFollowUps ? async (activeRunId, queuedRunId) => {
               if (!activeSessionId) return
-              await api.sendNow(activeSessionId, activeRunId)
-            }}
+              try {
+                await api.sendNow(activeSessionId, activeRunId, queuedRunId)
+              } catch {
+                if (activeSessionIdRef.current === activeSessionId) setSessionError("Couldn’t send the queued message now.")
+              }
+            } : undefined}
           />
         </React.Activity>}
         {activeTab === "skills" && account?.skillsEnabled && <SkillsPanel onUse={addSkill} hubUrl={account.skillsHubUrl} />}

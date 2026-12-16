@@ -294,29 +294,27 @@ export function registerSessionRoutes(
     if (input.operationKey?.startsWith(taskFollowupPrefix)) return reply.code(400).send({ error: "Reserved operation key." })
     const operationKey = input.operationKey ?? `op-${randomUUID()}`
 
-    // Attempt to steer the follow-up into the active running turn. When the
-    // adapter supports steering the message is injected at the next tool step
-    // and no new run is queued. "uncertain" means we may have already injected
-    // so we must not replay; "pending" means the adapter cannot accept right now
-    // (or there is no active turn) and we fall through to the queue path.
-    const steered = await orchestrator.steerWebTurn({
+    const selection = await skills.select(user.id, input.content, input.mentions)
+    const steered = !input.mentions?.length && await orchestrator.steerWebTurn({
       sessionId: id, userId: user.id, teamId: user.teamId, operationKey, prompt: input.content,
+      modelId: input.modelId,
     })
     if (steered) {
       if (steered.outcome === "injected") return reply.status(202).send({ run: steered.activeRun, steered: true })
       if (steered.outcome === "uncertain") return reply.status(202).send({ deduplicated: true })
     }
 
-    const result = await orchestrator.startTurn({
+    const result = await orchestrator.startWebTurn({
       interactive: true,
       sessionId: id,
       prompt: input.content,
-      ...await skills.select(user.id, input.content, input.mentions),
+      ...selection,
       modelId: input.modelId,
       operationKey,
       userId: user.id,
       teamId: user.teamId,
     })
+    if (!result) return reply.status(202).send({ deduplicated: true })
     if (result.deduplicated) {
       const [run] = visibleRuns([result.run], await store.listEvents(id))
       return reply.status(202).send({ run, deduplicated: true })
@@ -328,11 +326,16 @@ export function registerSessionRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
-    // 'Send now': optional guard so the interrupt only fires when the caller's
-    // expected active run is still running (prevents hitting a replacement turn).
-    const body = request.body as { activeRunId?: unknown } | undefined
-    const activeRunId = typeof body?.activeRunId === "string" ? body.activeRunId : undefined
-    const ok = await orchestrator.interruptSession(id, activeRunId)
+    const ok = await orchestrator.interruptSession(id)
+    return { ok }
+  })
+
+  app.post("/api/sessions/:id/send-now", async (request) => {
+    const { id } = request.params as { id: string }
+    const { activeRunId, queuedRunId } = z.object({
+      activeRunId: z.string().min(1), queuedRunId: z.string().min(1),
+    }).parse(request.body)
+    const ok = await orchestrator.sendQueuedTurnNow(id, activeRunId, queuedRunId)
     return { ok }
   })
 

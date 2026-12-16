@@ -46,7 +46,7 @@ import { SecretBox, WorkspaceAccessRevoked, workspaceDirection, workspaceInputs 
 import { workspaceReply } from "../workspace/reply.js"
 import { admitTask, chatSettings, reportTask, taskError, taskKey, type TaskRequest } from "./tasks.js"
 import { delegationAccess } from "./delegation-access.js"
-import { steer, type Direction } from "./steering.js"
+import { steer, steeringOperationId, type Direction } from "./steering.js"
 import { taskFollowupPrefix } from "./tasks.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 import { RUN_CREDENTIAL_TTL_MS } from "./turn-limits.js"
@@ -950,15 +950,34 @@ export class SessionOrchestrator {
   }
 
   async startTurn(params: TurnInput): Promise<{ run: Run; deduplicated: boolean; event?: SessionEvent }> {
+    return (await this.admitTurn(params))!
+  }
+
+  async startWebTurn(params: TurnInput & { operationKey: string }) {
+    return this.admitTurn(params, steeringOperationId(params.sessionId, params.operationKey))
+  }
+
+  private async admitTurn(params: TurnInput, steeringId?: string): Promise<{ run: Run; deduplicated: boolean; event?: SessionEvent } | undefined> {
     // A queued interactive turn must never pick up a replacement sign-in.
     if (this.durable && this.gateway.login && params.interactive && !params.loginRevision) {
       const { revision } = await this.gateway.login.account(params.userId)
       params = { ...params, loginRevision: revision }
     }
     const recoveredFollowups: QueuedFollowup[] = []
-    const { run, event, actor, deduplicated } = await this.store.withSession(params.sessionId,
-      (store, session) => this.enqueueTurn(store, session, params, recoveredFollowups))
+    const enqueue = (store: Store) => store.withSession(params.sessionId,
+      (tx, session) => this.enqueueTurn(tx, session, params, recoveredFollowups))
+    let result: Awaited<ReturnType<typeof enqueue>> | undefined
+    if (steeringId) {
+      await this.store.updateGatewayGrant(steeringId, async (raw, tx) => {
+        if (!raw && !await tx.hasWebhookDelivery(steeringId)) result = await enqueue(tx)
+        return raw
+      })
+    } else {
+      result = await enqueue(this.store)
+    }
     for (const followup of recoveredFollowups) this.dispatchTaskFollowup(followup)
+    if (!result) return
+    const { run, event, actor, deduplicated } = result
     if (deduplicated) return { run, deduplicated: true }
     if (!this.durable && actor) {
       if (event) this.bus.emit(`session:${run.sessionId}`, event)
@@ -1157,20 +1176,15 @@ export class SessionOrchestrator {
     }, () => this.bus.emit(`session:${input.sessionId}`))
   }
 
-  /**
-   * Attempts to steer a web/API follow-up into the currently running turn.
-   * Returns the outcome and the active run when steering was attempted, or
-   * undefined when there is no running turn to steer into.
-   */
   async steerWebTurn(params: {
     sessionId: string; userId: string; teamId: string | null;
-    operationKey: string; prompt: string;
+    operationKey: string; prompt: string; modelId?: string;
   }): Promise<{ outcome: "injected" | "promptRequired" | "pending" | "uncertain"; activeRun: Run } | undefined> {
     const turn = await this.store.openTurn(params.sessionId)
-    if (!turn?.run || turn.run.status !== "running") return undefined
+    if (!turn || turn.run.status !== "running" || (params.modelId && params.modelId !== turn.run.modelId)) return
     const outcome = await steer(
       this.store, this.box,
-      { ...params, message: { text: params.prompt }, interactive: true },
+      { ...params, message: { text: params.prompt }, interactive: true, expectedRunId: turn.run.id },
       async (session, runId) => {
         const key = this.steeringKey(session, runId)
         if (!key) return
@@ -2067,19 +2081,37 @@ export class SessionOrchestrator {
     return this.store.deleteSession(sessionId)
   }
 
-  /**
-   * Interrupts the active run for a session. When `activeRunId` is provided the
-   * interrupt only fires if that specific run is still active — guards the
-   * 'Send now' action against races where the turn already ended.
-   */
-  async interruptSession(sessionId: string, activeRunId?: string): Promise<boolean> {
+  async sendQueuedTurnNow(sessionId: string, activeRunId: string, queuedRunId: string): Promise<boolean> {
+    if (!this.durable || activeRunId === queuedRunId) return false
+    return this.durable.withSession(sessionId, async (tx, current) => {
+      const active = await tx.getRun(activeRunId)
+      if (!active || active.sessionId !== sessionId || active.finishedAt
+        || (active.status !== "running" && active.status !== "waiting_approval")) return false
+      if (await tx.nextQueuedTurn(sessionId) !== queuedRunId) return false
+      await this.enqueueInterrupt(tx, current, activeRunId)
+      return true
+    })
+  }
+
+  private async enqueueInterrupt(tx: PostgresStore, session: Session, runId: string) {
+    const traceHeaders = injectTraceHeaders()
+    await tx.enqueue(
+      { id: `interrupt-${runId}`, kind: "interrupt", sessionId: session.id, runId },
+      session.userId,
+      session.teamId,
+      false,
+      traceHeaders.traceparent ?? null,
+      traceHeaders.tracestate ?? null,
+    )
+  }
+
+  async interruptSession(sessionId: string): Promise<boolean> {
     const session = await this.store.getSession(sessionId)
     if (!session) return false
     const runs = await this.store.listRuns(sessionId)
     const active = runs.find((r) => r.status === "running" || r.status === "waiting_approval")
       ?? runs.find((r) => r.status === "queued")
     if (!active) return false
-    if (activeRunId && active.id !== activeRunId) return false
     if (this.durable) {
       return this.durable.withSession(sessionId, async (tx, current) => {
         const run = await tx.getRun(active.id)
@@ -2091,15 +2123,7 @@ export class SessionOrchestrator {
           await this.finishRun(tx, run, "interrupted", "Run interrupted by user", { preserveSessionStatus: !parkedAllocating })
           return true
         }
-        const traceHeaders = injectTraceHeaders()
-        await tx.enqueue(
-          { id: `interrupt-${run.id}`, kind: "interrupt", sessionId, runId: run.id },
-          session.userId,
-          session.teamId,
-          false,
-          traceHeaders.traceparent ?? null,
-          traceHeaders.tracestate ?? null,
-        )
+        await this.enqueueInterrupt(tx, current, run.id)
         return true
       })
     }

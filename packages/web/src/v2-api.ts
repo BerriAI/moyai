@@ -186,17 +186,16 @@ export const api = {
     req<ComputerState>(`/api/sessions/${encodeURIComponent(id)}/computer`, command && { method: "POST", body: JSON.stringify(command) }),
   deleteSession: (id: string) => req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }),
   sendMessage: (sessionId: string, content: string, modelId?: string, mentions?: Mention[]) =>
-    req<{ run: Run; deduplicated: boolean; steered?: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
+    req<{ run?: Run; deduplicated?: boolean; steered?: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
       method: "POST",
       body: JSON.stringify({ content, modelId, mentions, operationKey: `op-${crypto.randomUUID()}` }),
     }),
   interruptSession: (sessionId: string) =>
     req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/interrupt`, { method: "POST" }),
-  /** Interrupt only the specific active run; a no-op if that run already ended. */
-  sendNow: (sessionId: string, activeRunId: string) =>
-    req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/interrupt`, {
+  sendNow: (sessionId: string, activeRunId: string, queuedRunId: string) =>
+    req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/send-now`, {
       method: "POST",
-      body: JSON.stringify({ activeRunId }),
+      body: JSON.stringify({ activeRunId, queuedRunId }),
     }),
   checkpointSession: (sessionId: string) =>
     req<{ ok: boolean; checkpointKey: string }>(`/api/sessions/${encodeURIComponent(sessionId)}/checkpoint`, {

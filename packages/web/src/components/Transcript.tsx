@@ -77,13 +77,11 @@ interface TranscriptProps {
   running: boolean
   queued?: boolean
   followUpRuns?: Array<{ id: string }>
-  /** The ID of the currently active run; enables the 'Send now' action on queued follow-ups. */
   activeRunId?: string
   compactionStartedAt?: string
   onSelectSession: (id: string) => void
   onDecideApproval: (approvalId: string, approved: boolean) => Promise<void>
-  /** Called when the user clicks 'Send now' on a queued message. */
-  onSendNow?: (activeRunId: string) => void
+  onSendNow?: (activeRunId: string, queuedRunId: string) => void
 }
 
 export function Transcript({ session, sessions, timeline, approvals, harnesses, media, running, queued = false, followUpRuns, activeRunId, compactionStartedAt, onSelectSession, onDecideApproval, onSendNow }: TranscriptProps) {
@@ -141,14 +139,15 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
           }
           if (kind === "user_message" && payload.slack) return <SlackMessage key={id} sessionId={session.id} message={payload.slack as SlackMessageView} />
           if (kind === "user_message") {
-            const queuePos = followUpRuns && event.runId ? followUpRuns.findIndex(r => r.id === event.runId) : -1
+            const queuedRunId = event.runId
+            const queuePos = followUpRuns && queuedRunId ? followUpRuns.findIndex(r => r.id === queuedRunId) : -1
             return <article key={id} className="message user-message" aria-label="You">
               <MessageText text={text} mentions={payload.mentions} />
               {queuePos >= 0 && <span className="queue-badge" role="status">
                 Queued · {queuePos + 1} of {followUpRuns?.length}
-                {activeRunId && onSendNow && <button
+                {queuePos === 0 && activeRunId && queuedRunId && onSendNow && <button
                   className="send-now-action"
-                  onClick={() => onSendNow(activeRunId)}
+                  onClick={() => onSendNow(activeRunId, queuedRunId)}
                   aria-label="Send now"
                 >Send now</button>}
               </span>}

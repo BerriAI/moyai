@@ -213,6 +213,14 @@ test("a pre-commit refresh cannot hide an active run or bring back a finished on
   }
 })
 
+test("a steering receipt without a run refreshes the transcript without adding a queued turn", async () => {
+  let refreshed = false
+  await applySubmittedRun(async () => undefined, { current: 0 }, { current: 0 }, () => true,
+    () => assert.fail("a steering receipt is not a run"),
+    async () => { refreshed = true })
+  assert.equal(refreshed, true)
+})
+
 test("a slow full transcript on reopen applies events without replacing the newer run state", async () => {
   const server = { A: [message("A", 1)] }
   const h = harness(server)

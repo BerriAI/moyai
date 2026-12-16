@@ -4,7 +4,7 @@ import { test, type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import { INPUT_TRANSFER_TIMEOUT_MS, RunSchema, SessionSchema, type RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
-import { MemoryStore } from "../db/store.js"
+import { MemoryStore, PostgresStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { SecretBox, WorkspaceAccessRevoked, workspaceDirection } from "../workspace/messages.js"
 import { SessionOrchestrator } from "./lifecycle.js"
@@ -257,50 +257,97 @@ test("interactive steer is a no-op when the turn has already ended", async t => 
   assert.equal(posts.mock.callCount(), 0)
 })
 
-// --- targeted interrupt (Send now) tests ---
+const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
-async function interruptSessionFixture(t: TestContext) {
-  const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SESSION_SECRET: randomUUID() })
-  const store = new MemoryStore()
+async function queuedTurnFixture(t: TestContext) {
+  const config = loadConfig({ DATABASE_URL: databaseUrl, MOYAI_CHECKPOINT_STORAGE: "local",
+    MOYAI_TEMPORAL_ENABLED: "true", MOYAI_SESSION_SECRET: randomUUID() })
+  const store = new PostgresStore(databaseUrl!)
   const sandboxes = createSandboxProvider(config)
-  t.after(() => sandboxes.close())
+  let sessionId: string | undefined
+  t.after(async () => {
+    try {
+      if (sessionId) await store.deleteSession(sessionId)
+    } finally {
+      await Promise.all([store.close(), sandboxes.close()])
+    }
+  })
+  await store.init()
   const sessions = new SessionOrchestrator(
     config, store, sandboxes, createCheckpointStorage(config), new LiteLLMGateway(config), undefined,
   )
   const session = await sessions.createSession({ userId: "owner", harnessId: "codex" })
-  const now = new Date().toISOString()
-  const activeRun = await store.createRun(RunSchema.parse({
-    id: "run-active", sessionId: session.id, operationKey: "op-active", status: "running",
-    prompt: "first", harnessId: session.harnessId, modelId: session.modelId,
-    sandboxId: "sandbox", writerEpoch: 0, traceId: null, error: null,
-    startedAt: now, finishedAt: null,
-  }))
+  sessionId = session.id
+  const params = { sessionId, userId: session.userId, teamId: null, interactive: true }
+  const { run: activeRun } = await sessions.startTurn({ ...params, prompt: "active" })
+  await store.updateRun(activeRun.id, { status: "running", sandboxId: "sandbox" })
   await store.updateSession(session.id, {
     sandboxId: "sandbox", sandboxEndpoint: "https://runner.example", status: "running",
   })
-  return { sessions, session, store, activeRun }
+  return { sessions, session, store, activeRun, params }
 }
 
-test("Send now interrupts only the specified active run", async t => {
-  const { sessions, session, activeRun } = await interruptSessionFixture(t)
-  t.mock.method(globalThis, "fetch", async () => Response.json({ ok: true }))
-  // Guard matches the active run → interrupt fires.
-  assert.equal(await sessions.interruptSession(session.id, activeRun.id), true)
+test("Send now interrupts only the specified active run and only for the FIFO head", { skip: !databaseUrl }, async t => {
+  const { sessions, session, store, activeRun, params } = await queuedTurnFixture(t)
+  const { run: first } = await sessions.startTurn({ ...params, prompt: "first queued" })
+  const { run: later } = await sessions.startTurn({ ...params, prompt: "later queued" })
+  const interrupt = { id: `interrupt-${activeRun.id}`, kind: "interrupt", sessionId: session.id, runId: activeRun.id } as const
+  assert.equal(await sessions.sendQueuedTurnNow(session.id, activeRun.id, later.id), false)
+  assert.equal(await store.hasCommand(interrupt), false)
+  assert.equal(await sessions.sendQueuedTurnNow(session.id, activeRun.id, first.id), true)
+  assert.equal(await store.hasCommand(interrupt), true)
 })
 
-test("Send now is a no-op when the target run was replaced before the request arrived", async t => {
-  const { sessions, session, store, activeRun } = await interruptSessionFixture(t)
-  // The original run finished and a replacement started.
+test("Send now is a no-op when the target run was replaced before the request arrived", { skip: !databaseUrl }, async t => {
+  const { sessions, session, store, activeRun, params } = await queuedTurnFixture(t)
+  const { run: replacement } = await sessions.startTurn({ ...params, prompt: "replacement" })
+  const { run: queued } = await sessions.startTurn({ ...params, prompt: "still queued" })
   await store.updateRun(activeRun.id, { status: "completed", finishedAt: new Date().toISOString() })
-  const replacement = await store.createRun(RunSchema.parse({
-    id: "run-replacement", sessionId: session.id, operationKey: "op-replacement", status: "running",
-    prompt: "second", harnessId: session.harnessId, modelId: session.modelId,
-    sandboxId: "sandbox", writerEpoch: 0, traceId: null, error: null,
-    startedAt: new Date().toISOString(), finishedAt: null,
-  }))
-  const posts = t.mock.method(globalThis, "fetch", async () => Response.json({ ok: true }))
-  // Guard mismatch (old run id) → returns false without interrupting the replacement.
-  assert.equal(await sessions.interruptSession(session.id, activeRun.id), false)
-  assert.equal(posts.mock.callCount(), 0)
+  await store.updateRun(replacement.id, { status: "running" })
+  assert.equal(await sessions.sendQueuedTurnNow(session.id, activeRun.id, replacement.id), false)
+  assert.equal(await sessions.sendQueuedTurnNow(session.id, activeRun.id, queued.id), false)
+  for (const runId of [activeRun.id, replacement.id]) {
+    assert.equal(await store.hasCommand({ id: `interrupt-${runId}`, kind: "interrupt", sessionId: session.id, runId }), false)
+  }
   assert.equal((await store.getRun(replacement.id))?.finishedAt, null)
+})
+
+test("a web retry queues neither an uncertain nor an accepted steering operation after completion", { skip: !databaseUrl }, async t => {
+  const { sessions, store, activeRun, params } = await queuedTurnFixture(t)
+  t.mock.method(globalThis, "fetch", async (_url: string, options: RequestInit) => {
+    if (JSON.parse(String(options.body)).operationKey === "uncertain") throw new Error("Lost acknowledgement")
+    return Response.json({ outcome: "injected" })
+  })
+  const accepted = { ...params, prompt: "accepted", operationKey: "accepted" }
+  const uncertain = { ...params, prompt: "uncertain", operationKey: "uncertain" }
+  assert.equal((await sessions.steerWebTurn(accepted))?.outcome, "injected")
+  assert.equal((await sessions.steerWebTurn(uncertain))?.outcome, "uncertain")
+  await store.updateRun(activeRun.id, { status: "completed", finishedAt: new Date().toISOString() })
+  for (const input of [accepted, uncertain]) {
+    assert.equal(await sessions.steerWebTurn(input), undefined)
+    assert.equal(await sessions.startWebTurn(input), undefined)
+    assert.equal(await store.findRunByOperationKey(params.sessionId, input.operationKey), null)
+  }
+})
+
+test("a queued web operation key cannot inject into a running turn on retry", { skip: !databaseUrl }, async t => {
+  const { sessions, params } = await queuedTurnFixture(t)
+  const posts = t.mock.method(globalThis, "fetch", async () => Response.json({ outcome: "promptRequired" }))
+  const input = { ...params, prompt: "queued", operationKey: "queued" }
+  assert.equal((await sessions.steerWebTurn(input))?.outcome, "pending")
+  const first = await sessions.startWebTurn(input)
+  assert.ok(first)
+  assert.equal((await sessions.steerWebTurn(input))?.outcome, "pending")
+  const retry = await sessions.startWebTurn(input)
+  assert.equal(retry?.run.id, first.run.id)
+  assert.equal(retry?.deduplicated, true)
+  assert.equal(posts.mock.callCount(), 1)
+})
+
+test("an interactive follow-up does not steer a workspace conversation", async t => {
+  const { store, run, session, send } = await fixture()
+  const posts = t.mock.method(globalThis, "fetch", async () => Response.json({ outcome: "injected" }))
+  assert.equal(await send({ interactive: true, message: { text: "web follow-up" } }), "pending")
+  assert.equal(posts.mock.callCount(), 0)
+  assert.equal((await store.listEvents(session.id)).filter(event => event.runId === run.id).length, 1)
 })
