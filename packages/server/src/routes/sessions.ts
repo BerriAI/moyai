@@ -110,12 +110,12 @@ export function registerSessionRoutes(
       if (!reply.raw.writableEnded) reply.raw.end()
     }
 
-    const verifyViewer = async (): Promise<boolean> => {
+    const verifyViewer = async (): Promise<"valid" | "revoked" | "error"> => {
       try {
         const viewer = await authenticate(request)
-        return Boolean(viewer && viewer.id === user.id)
+        return viewer && viewer.id === user.id ? "valid" : "revoked"
       } catch {
-        return false
+        return "error"
       }
     }
 
@@ -129,9 +129,16 @@ export function registerSessionRoutes(
         while (pendingSessions && !closed) {
           const next = pendingSessions
           pendingSessions = null
-          if (initialSent && !(await verifyViewer())) {
-            close()
-            return
+          if (initialSent) {
+            const authState = await verifyViewer()
+            if (authState === "revoked") {
+              close()
+              return
+            }
+            if (authState === "error") {
+              if (!pendingSessions) pendingSessions = next
+              return
+            }
           }
           if (closed || reply.raw.writableEnded) return
           initialSent = true
@@ -156,13 +163,15 @@ export function registerSessionRoutes(
     heartbeat = setInterval(() => {
       if (closed || heartbeatChecking) return
       heartbeatChecking = true
-      void verifyViewer().then(valid => {
+      void verifyViewer().then(authState => {
         if (closed) return
-        if (!valid) {
+        if (authState === "revoked") {
           close()
           return
         }
+        if (authState === "error") return
         if (!reply.raw.writableEnded) reply.raw.write(": ping\n\n")
+        if (pendingSessions) void flushSessions()
       }).finally(() => {
         heartbeatChecking = false
       })

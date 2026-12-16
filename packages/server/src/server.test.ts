@@ -2320,6 +2320,59 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(remaining.includes("Secret after password reset"), false)
   })
 
+  it("keeps GET /api/sessions/stream open during transient auth errors and resumes after recovery", async t => {
+    const config = loadConfig({
+      MOYAI_AUTH_MODE: "dev",
+      MOYAI_CHECKPOINT_STORAGE: "local",
+      MOYAI_TEMPORAL_ENABLED: "false",
+    })
+    const store = new MemoryStore()
+    await store.init()
+    const orchestrator = new SessionOrchestrator(config, store, {} as never, {} as never, {} as never)
+    let authFailing = false
+    let failedAttempts = 0
+    const app = Fastify()
+    registerSessionRoutes(app, config, store, orchestrator, {} as never, async () => {
+      if (authFailing) {
+        failedAttempts++
+        throw new Error("Transient database timeout")
+      }
+      return { id: "user-dev", email: "dev@moyai.local", name: "Developer", role: "admin", teamId: null }
+    })
+    t.after(async () => {
+      await app.close()
+      await store.close()
+    })
+
+    const address = await app.listen({ host: "127.0.0.1", port: 0 })
+    const controller = new AbortController()
+    t.after(() => controller.abort())
+    const response = await fetch(`${address}/api/sessions/stream`, { signal: controller.signal })
+    assert.equal(response.status, 200)
+
+    const reader = response.body!.getReader()
+    const decoder = new TextDecoder()
+    const firstChunk = await reader.read()
+    assert.equal(firstChunk.done, false)
+    assert.match(decoder.decode(firstChunk.value, { stream: true }), /"sessions":\[\]/)
+
+    authFailing = true
+    await orchestrator.createSession({ userId: "user-dev", title: "Created during auth blip" })
+    await new Promise(resolve => setTimeout(resolve, 150))
+    assert.ok(failedAttempts >= 1)
+
+    authFailing = false
+    await orchestrator.createSession({ userId: "user-dev", title: "Created after recovery" })
+    let received = ""
+    while (!received.includes("Created after recovery")) {
+      const { value, done } = await reader.read()
+      assert.equal(done, false, "stream should stay open across transient auth errors")
+      if (value) received += decoder.decode(value, { stream: true })
+    }
+    assert.match(received, /Created during auth blip/)
+    assert.match(received, /Created after recovery/)
+  })
+
   it("preserves a replacement binding during deleted-sandbox cleanup without Temporal", { skip: !databaseUrl, timeout: 5000 }, async t => {
     const store = new PostgresStore(databaseUrl!)
     await store.init()
