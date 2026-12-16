@@ -644,3 +644,16 @@ test("thinking is live only until the next assistant text, tool start, or termin
   timeline.append(event("assistant_message", { text: "Answer" }))
   assert.equal(thinking(), false)
 })
+
+test("invisible assistant whitespace never replaces the live indicator", () => {
+  const timeline = createSessionTimeline()
+  timeline.append(event("assistant_delta", { text: "\n" }))
+  assert.deepEqual(timeline.snapshot().items, [])
+  timeline.append(event("tool_call", { callId: "run", name: "Run" }))
+  timeline.append(event("assistant_delta", { text: " " }))
+  const last = timeline.snapshot().items.at(-1)
+  assert.ok(last?.kind === "activity" && last.tools[0]?.state === "pending")
+  timeline.append(event("assistant_delta", { text: "Done." }))
+  const answer = timeline.snapshot().items.at(-1)
+  assert.ok(answer?.kind === "message" && answer.text === " Done.")
+})

@@ -385,7 +385,17 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
   }
 
   for (const event of events) append(event)
-  return { append, snapshot: () => ({ items: [...items.values()].flat(), files: [...paths], filesTruncated, lastUserMessageId, completedTurn }) }
+  // Retain whitespace for subsequent deltas and phase reconciliation. Only
+  // visible rows should determine which tool or response is live.
+  function snapshot() {
+    const visible = [...items.values()].flat().filter(item => {
+      if (item.kind !== "message") return true
+      const { kind } = item.event
+      return !(kind === "assistant_delta" || kind === "assistant_segment" || kind === "assistant_message") || /\S/.test(item.text)
+    })
+    return { items: visible, files: [...paths], filesTruncated, lastUserMessageId, completedTurn }
+  }
+  return { append, snapshot }
 }
 
 export type SessionTimeline = ReturnType<ReturnType<typeof createSessionTimeline>["snapshot"]>

@@ -120,7 +120,6 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
             <MessageText text={text} mentions={payload.mentions} />
           </article>
           if (kind === "assistant_message" || kind === "assistant_delta" || kind === "assistant_segment") {
-            if (!text.trim()) return null
             const agentId = String(payload.harnessId ?? session.harnessId)
             const name = String(payload.harnessName ?? harnessNames.get(agentId) ?? agentId)
             return <article key={id} className="message assistant-message" aria-label={name}>
