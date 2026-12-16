@@ -57,12 +57,13 @@ async function fixture(env: NodeJS.ProcessEnv = {}) {
       turns.push(params)
       return {}
     },
-  }, { retryDelaysMs: [1, 1], idlePollMs: 5 })
+  }, { retryDelaysMs: [1, 1], idlePollMs: 5, conflictPollMs: 5 })
   const app = Fastify()
   registerGitHubHook(app, loadConfig({ MOYAI_AUTH_MODE: "local", GITHUB_WEBHOOK_SECRET: webhookSecret, ...env }), store, loop)
   return {
     app, store, session, loop, comments, turns, state,
     conflict: () => { details = { ...details, mergeable: false, mergeableState: "dirty" } },
+    setDetails: (patch: Partial<PullRequestDetails>) => { details = { ...details, ...patch } },
   }
 }
 
@@ -395,8 +396,8 @@ describe("pull request review loop", () => {
     } finally { await app.close() }
   })
 
-  it("defers a queued wake while the pull request is conflicted", async () => {
-    const { app, store, session, loop, turns, state, conflict } = await fixture()
+  it("defers a queued wake while the pull request is conflicted and delivers once it clears", async () => {
+    const { app, store, session, loop, turns, state, conflict, setDetails } = await fixture()
     try {
       await loop.trackPullRequest(session, input, prUrl)
       state.failTurns = Number.MAX_SAFE_INTEGER
@@ -405,8 +406,32 @@ describe("pull request review loop", () => {
       state.failTurns = 0
       await new Promise(resolve => setTimeout(resolve, 100))
       assert.deepEqual<typeof turns>(turns, [])
-      // Parked, not dropped: the next push replaces it; a restart sweep retries it.
+      // Parked, not dropped: the watcher keeps checking mergeability.
       assert.match((await store.getSessionPullRequest(repository, prNumber))?.pendingPrompt ?? "", /queued before conflict/)
+      // A base-branch change clears the conflict without a push; the wake now delivers.
+      setDetails({ mergeable: true, mergeableState: "clean" })
+      await until(() => turns.length === 1)
+      assert.match(turns[0].prompt, /queued before conflict/)
+      assert.equal((await store.getSessionPullRequest(repository, prNumber))?.pendingPrompt, null)
+    } finally { await app.close() }
+  })
+
+  it("aborts a queued wake when the pull request closes during the lookup", async () => {
+    const { app, store, session, loop, turns, state, setDetails } = await fixture()
+    try {
+      await loop.trackPullRequest(session, input, prUrl)
+      state.failTurns = Number.MAX_SAFE_INTEGER
+      await deliver(app, "issue_comment", issueComment("cursor[bot]", "Bug: queued before close"), { id: "d-closed-wake" })
+      setDetails({ state: "closed" })
+      state.failTurns = 0
+      for (let i = 0; i < 400 && (await store.getSessionPullRequest(repository, prNumber))?.status !== "closed"; i++) {
+        await new Promise(resolve => setTimeout(resolve, 10))
+      }
+      assert.deepEqual<typeof turns>(turns, [])
+      const row = await store.getSessionPullRequest(repository, prNumber)
+      assert.equal(row?.status, "closed")
+      assert.equal(row?.pendingPrompt, null)
+      assert.equal(row?.pendingOperationKey, null)
     } finally { await app.close() }
   })
 

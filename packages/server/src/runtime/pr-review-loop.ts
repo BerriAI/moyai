@@ -14,6 +14,7 @@ const DETAIL_CHAR_LIMIT = 4_000
 // GitHub only redelivers webhooks on request, so transient failures retry in-process first.
 const RETRY_DELAYS_MS = [250, 1_000]
 const IDLE_POLL_MS = 2_000
+const CONFLICT_POLL_MS = 30_000
 
 export interface PullRequestDetails {
   state: "open" | "closed"
@@ -141,7 +142,7 @@ export class PullRequestReviewLoop {
     private readonly store: Store,
     private readonly github: PullRequestGateway,
     private readonly sessions: SessionWaker,
-    private readonly options: { retryDelaysMs?: readonly number[]; idlePollMs?: number } = {},
+    private readonly options: { retryDelaysMs?: readonly number[]; idlePollMs?: number; conflictPollMs?: number } = {},
   ) {}
 
   // Bounded retries for transient failures (busy sessions, flaky GitHub reads). The last
@@ -230,7 +231,9 @@ export class PullRequestReviewLoop {
     const row = await this.store.getSessionPullRequest(repository.full_name, pull_request.number)
     if (!row) return { handled: false }
     if (action === "closed") {
-      await this.store.updateSessionPullRequest(row.repository, row.prNumber, { status: "closed" })
+      await this.store.updateSessionPullRequest(row.repository, row.prNumber, {
+        status: "closed", pendingPrompt: null, pendingOperationKey: null,
+      })
       return { handled: true }
     }
     if (action === "synchronize" || action === "reopened") {
@@ -360,12 +363,24 @@ export class PullRequestReviewLoop {
       if (!session) return
       if (await this.store.hasUnfinishedRun(row.sessionId)) continue
       try {
-        // Resolving a conflict requires pushing a new head, which replaces this wake,
-        // so a conflicted pull request parks the queued wake instead of delivering it.
-        if (await this.conflicted(session.userId, row)) return
+        const details = await this.withRetries(() =>
+          this.github.sessionPullRequestDetails(session.userId, row.repository, row.prNumber))
+        if (details.state === "closed") {
+          await this.store.updateSessionPullRequest(repository, prNumber, {
+            status: "closed", pendingPrompt: null, pendingOperationKey: null,
+          })
+          return
+        }
+        // A base-branch change can clear a conflict without a push to this branch,
+        // so a conflicted pull request parks the queued wake and keeps checking.
+        if (details.mergeable === false || details.mergeableState === "dirty") {
+          await sleep(this.options.conflictPollMs ?? CONFLICT_POLL_MS, undefined, { ref: false })
+          continue
+        }
         // The checks take time; deliver only the exact wake read above.
         const current = await this.store.getSessionPullRequest(repository, prNumber)
-        if (!current || current.headSha !== row.headSha || current.pendingOperationKey !== row.pendingOperationKey) continue
+        if (!current || current.status === "closed") return
+        if (current.headSha !== row.headSha || current.pendingOperationKey !== row.pendingOperationKey) continue
         await this.sessions.startTurn({
           sessionId: session.id, userId: session.userId, teamId: session.teamId,
           prompt: row.pendingPrompt, operationKey: row.pendingOperationKey,
