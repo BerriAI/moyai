@@ -44,11 +44,12 @@ it("keeps an overflowing turn queued and recoverable until a compatible ready ru
     id: sandboxId, close: async () => {},
     getEndpoint: async () => ({ endpoint: "http://runner.test" }),
   }) as unknown as Sandbox)
+  t.mock.method(SandboxManager.prototype, "getSandboxInfo", async id => ({ id, status: { state: "Running" } } as Awaited<ReturnType<SandboxManager["getSandboxInfo"]>>))
   t.mock.method(SandboxManager.prototype, "renewSandbox", async () => {})
   t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
   t.mock.method(globalThis, "fetch", async (url: string, options?: RequestInit) => {
     if (url === "http://runner.test/health") return new Response(null)
-    if (url === "http://runner.test/activity") return Response.json({ canStartTurn: true })
+    if (url === "http://runner.test/activity") return Response.json({ canStartTurn: true, turnAdmissionScope: "test-scope" })
     assert.equal(url, "http://runner.test/turns")
     assert.equal(options?.method, "POST")
     return new Response(JSON.stringify({ type: "complete", text: "Warm turn complete" }) + "\n")
