@@ -30,7 +30,7 @@ export async function startSessionWorker(config: AppConfig, store: PostgresStore
         const context = Context.current()
         const timer = setInterval(() => context.heartbeat(), 3000)
         try {
-          await sessions.recoverTurn(command, context.cancellationSignal)
+          await sessions.recoverTurn(command, context.cancellationSignal, context.info.attempt)
         } catch (error) {
           // Activity failures become workflow history. Keep provider errors in Moyai.
           if (error instanceof RunnerDisconnected) {

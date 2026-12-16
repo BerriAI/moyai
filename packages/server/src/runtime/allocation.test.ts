@@ -101,7 +101,10 @@ for (const failure of ["create timeout", "endpoint failure"] as const) {
     t.mock.method(SandboxManager.prototype, "renewSandbox", async () => {})
     t.mock.method(globalThis, "fetch", async (url: string, options?: RequestInit) => {
       if (url === "http://runner.test/health") return new Response(null)
-      if (url === "http://runner.test/activity") return Response.json({ canStartTurn: true })
+      if (url === "http://runner.test/activity") {
+        return Response.json({ canStartTurn: true, sandboxId: "retry-sandbox", sessionId: null, writerEpoch: 0,
+          turnAdmissionScope: "runner-scope" })
+      }
       assert.equal(url, "http://runner.test/turns")
       assert.equal(options?.method, "POST")
       return new Response(JSON.stringify({ type: "complete", text: "Retry worked" }) + "\n")

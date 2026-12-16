@@ -17,6 +17,15 @@ import { allowedCheckpointOrigins } from "./storage.js"
 
 const CREATE_ID_LABEL = "moyai.create-id"
 const MAX_WARM_ATTACH_ATTEMPTS = 3
+const CONNECTABLE_SANDBOX_STATES = new Set(["Creating", "Running", "Resuming"])
+const TERMINAL_SANDBOX_STATES = new Set(["Failed", "Error", "Deleting", "Deleted"])
+
+export class StaleSandboxError extends Error {
+  constructor(readonly sandboxId: string, detail: string) {
+    super(`Sandbox ${sandboxId} is no longer usable: ${detail}`)
+    this.name = "StaleSandboxError"
+  }
+}
 
 function bindSigningKey(pem?: string) {
   if (!pem) return
@@ -205,7 +214,7 @@ export class OpenSandboxProvider implements SandboxProvider {
       protocol: config.openSandboxProtocol,
       requestTimeoutSeconds: Math.max(90, config.openSandboxReadyTimeoutSeconds),
     })
-    this.manager = SandboxManager.create({ connectionConfig: this.connectionConfig })
+    this.manager = SandboxManager.create({ connectionConfig: this.connectionConfig, adapterFactory: this.adapterFactory })
   }
 
   warmup(blueprint: Blueprint): void {
@@ -500,6 +509,14 @@ export class OpenSandboxProvider implements SandboxProvider {
   async connect(sandboxId: string): Promise<RunnerEndpoint> {
     const budget = this.sandboxBudget()
     return this.adapterFactory.budget.run(budget, async () => {
+      const info = await retryTransient(() => this.manager.getSandboxInfo(sandboxId), budget)
+      const state = info.status?.state ?? "unknown"
+      if (info.id !== sandboxId || TERMINAL_SANDBOX_STATES.has(state)) {
+        throw new StaleSandboxError(sandboxId, info.id !== sandboxId
+          ? `the control plane resolved sandbox ${info.id}`
+          : `the control plane reports state ${state}`)
+      }
+      if (!CONNECTABLE_SANDBOX_STATES.has(state)) throw new Error(`Sandbox is not ready (state: ${state})`)
       const sandbox = await Sandbox.connect({
         sandboxId, connectionConfig: this.connectionConfig, adapterFactory: this.adapterFactory,
         skipHealthCheck: true, signal: budget,
