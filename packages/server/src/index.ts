@@ -10,9 +10,10 @@ import fastifyCors from "@fastify/cors"
 import fastifyRateLimit from "@fastify/rate-limit"
 import websocket from "@fastify/websocket"
 import fastifyStatic from "@fastify/static"
+import pg from "pg"
 import { ZodError } from "zod"
 import { loadConfig, type AppConfig } from "./config.js"
-import { initTelemetry, registerHttpTelemetry, shutdownTelemetry } from "./telemetry.js"
+import { initTelemetry, observePostgresPool, registerHttpTelemetry, shutdownTelemetry } from "./telemetry.js"
 import { MemoryStore, PostgresStore, type Store } from "./db/store.js"
 import { assertCheckpointStorage, createCheckpointStorage, type CheckpointStorage } from "./runtime/storage.js"
 import { createCheckpointPool, PostgresCheckpointStore, registerPostgresCheckpointRelay } from "./runtime/checkpoint-postgres.js"
@@ -74,8 +75,11 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   if (config.authMode === "accounts" && !deps.store && !config.databaseUrl) {
     throw new Error("MOYAI_AUTH_MODE=accounts requires DATABASE_URL so accounts and settings survive restarts.")
   }
-  const store =
-    deps.store ?? (config.databaseUrl ? new PostgresStore(config.databaseUrl) : new MemoryStore())
+  const mainPool = !deps.store && config.databaseUrl ? new pg.Pool({
+    connectionString: config.databaseUrl,
+    max: config.databasePoolMax,
+  }) : undefined
+  const store = deps.store ?? (mainPool ? new PostgresStore(mainPool) : new MemoryStore())
   const gatewaySettings = config.authMode === "accounts" ? new GatewaySettings(config, store) : undefined
   const sso = gatewaySettings ? new SsoConfiguration(config, store, gatewaySettings) : undefined
   const accounts = usesDirectory(config) ? new Accounts(config, store, sso) : undefined
@@ -129,8 +133,9 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     : undefined
   if (slack) tools = new SlackTools(store, config.sessionSecret, slack)
   const scheduler = new AutomationScheduler(store, orchestrator, config.temporalEnabled)
-  const checkpoints = checkpointBackend === "postgres"
-    ? new PostgresCheckpointStore(createCheckpointPool(config.databaseUrl!))
+  const checkpointPool = checkpointBackend === "postgres" ? createCheckpointPool(config.databaseUrl!) : undefined
+  const checkpoints = checkpointPool
+    ? new PostgresCheckpointStore(checkpointPool)
     : undefined
   let abandonedTimer: ReturnType<typeof setInterval> | undefined
   if (!config.temporalEnabled && store instanceof PostgresStore) {
@@ -144,6 +149,14 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     : undefined
 
   const app = Fastify({ logger: false, return503OnClosing: false })
+  if (config.otelEndpoint) {
+    const stopMain = mainPool && observePostgresPool(mainPool, "main")
+    const stopCheckpoint = checkpointPool && observePostgresPool(checkpointPool, "checkpoint")
+    app.addHook("onClose", async () => {
+      stopMain?.()
+      stopCheckpoint?.()
+    })
+  }
   let drainingHttp = false
   app.addHook("onSend", async (_request, reply, payload) => {
     if (drainingHttp) reply.header("connection", "close")
@@ -186,11 +199,11 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   })
 
   registerAuthRoutes(app, config, { login: sessionLogin, accounts, sso, skillsEnabled: Boolean(gatewayLogin), gatewaySettings })
-  if (accounts) registerSettingsRoutes(app, config, accounts, sso, gatewaySettings, gatewayLogin)
+  if (accounts) registerSettingsRoutes(app, config, accounts, store, sso, gatewaySettings, gatewayLogin)
   if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
   registerSessionRoutes(app, config, store, orchestrator, gateway.skills)
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
-  registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config)
+  registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
   registerBotRoutes(app, config, store, orchestrator)
   registerDelegation(app, config, store, orchestrator)
   registerAutomationRoutes(app, config, store, scheduler)

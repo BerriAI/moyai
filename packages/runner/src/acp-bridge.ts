@@ -187,6 +187,8 @@ export function normalizeToolActivity(
   update: ToolCall | ToolCallUpdate,
   previous: ToolActivityDetails = {},
   terminal?: ToolActivityOutput,
+  stderrBuffer?: ToolActivityOutput,
+  inlineOutput?: ToolActivityOutput,
 ): ToolActivityDetails {
   const details = { ...previous }
   if (update.kind === "execute" || (update.kind === "edit" && details.kind !== "execute")) details.kind = update.kind
@@ -215,6 +217,7 @@ export function normalizeToolActivity(
   const hadProvisional = provisionalEdits.has(previous)
   const edits = new Map(hadProvisional && hasDiffBlock ? [] : details.edits?.map(edit => [edit.path, edit]))
   const output = new ToolActivityOutput()
+  const contentChunks: string[] = []
   for (const block of blocks.slice(0, MAX_TOOL_CONTENT_BLOCKS)) {
     if (!block || typeof block !== "object") continue
     if (block.type === "diff" && typeof block.path === "string" && block.path && typeof block.newText === "string") {
@@ -231,7 +234,9 @@ export function normalizeToolActivity(
       const text = block.content.text
       const consoleBody = /^(`{3,})console\r?\n([\s\S]*?)\r?\n\1\s*$/.exec(text)?.[2]
       if (canInferExecute && consoleBody !== undefined) details.kind ??= "execute"
-      output.append(consoleBody ?? text)
+      const chunk = consoleBody ?? text
+      output.append(chunk)
+      contentChunks.push(chunk)
     }
   }
   if (details.kind === "edit" && blocks.length > MAX_TOOL_CONTENT_BLOCKS) details.editsTruncated = true
@@ -253,21 +258,51 @@ export function normalizeToolActivity(
   if (canInferExecute && !details.kind && exitCode !== undefined) details.kind = "execute"
   const execute = details.kind === "execute"
   if (execute || (canInferExecute && !details.kind && !details.path && update.status === "failed")) {
+    const final = update.status === "completed" || update.status === "failed"
+    const inProgress = update.status === "in_progress"
     const result = typeof raw === "string" ? raw : textField(raw, "output") || stdout
     const error = stderr || (update.status === "failed" ? textField(raw, "error") : undefined)
-    if (error) details.stderr = activityText(error, limits.output)
-    const inProgress = update.status === "in_progress"
+    if (error) {
+      if (!final) {
+        if (stderrBuffer) {
+          stderrBuffer.appendSnapshot(error, false)
+          const safeErr = stderrBuffer.preview(false)
+          if (safeErr) details.stderr = safeErr
+        } else {
+          const errPreview = new ToolActivityOutput()
+          errPreview.append(error)
+          const safeErr = errPreview.preview(false)
+          if (safeErr) details.stderr = safeErr
+        }
+      } else {
+        if (stderrBuffer) {
+          stderrBuffer.appendSnapshot(error, true)
+          const finalErr = stderrBuffer.preview()
+          if (finalErr) details.stderr = finalErr
+        } else {
+          details.stderr = activityText(error, limits.output)
+        }
+      }
+    } else if (final) {
+      const bufferedErr = stderrBuffer?.preview()
+      if (bufferedErr) details.stderr = bufferedErr
+    }
     let preview: string | undefined
     if (execute) {
       if (command?.trim()) details.command = activityText(command, limits.command)
       if (exitCode !== undefined) details.exitCode = exitCode
-      const final = update.status === "completed" || update.status === "failed"
       if (delta) terminal?.append(delta)
       else if (snapshot) terminal?.appendSnapshot(snapshot, final)
+      const bufferedInline = contentChunks.join("") || result
+      if (inlineOutput && bufferedInline) inlineOutput.appendSnapshot(bufferedInline, final)
       const terminalOutput = final ? terminal?.preview() : inProgress ? terminal?.preview(false) : undefined
-      preview = terminalOutput || output.preview(!inProgress)
+      const inlinePreview = inlineOutput
+        ? (final ? inlineOutput.preview() : inlineOutput.preview(false))
+        : undefined
+      preview = terminalOutput || inlinePreview
+      if (!preview && !inlineOutput) preview = output.preview(!inProgress)
     }
-    if (!preview && result) {
+    if (!preview && result && (!execute || !inlineOutput)) {
       if (inProgress) {
         const rawPreview = new ToolActivityOutput()
         rawPreview.append(result)
@@ -439,6 +474,7 @@ const PREWARM_MODELS = new Map([
 type LiveProcess = {
   command: string
   cwd: string
+  owner?: { workspaceRoot: string; sessionId: string; writerEpoch: number }
   fingerprint: string
   directGatewayKey?: string
   connection: ClientConnection
@@ -695,6 +731,7 @@ export class AcpBridge {
     directGatewayKey: string | undefined,
     req: AcpTurn,
     cwd: string,
+    workspaceRoot: string,
     environment: (relay: AcpRelaySession | undefined, git: GitHubCredentialLease | undefined) => NodeJS.ProcessEnv,
     signal: AbortSignal,
     reportCache: (outcome: CacheOutcome) => void,
@@ -746,6 +783,7 @@ export class AcpBridge {
           this.prepared.delete(req.harness.id)
           clearTimeout(entry.idleTimer)
           entry.fingerprint = fingerprint
+          entry.owner = { workspaceRoot, sessionId: req.sessionId, writerEpoch: req.writerEpoch }
           entry.busy = true
           this.processes.set(key, entry)
           void entry.exited.then(() => { if (this.processes.get(key) === entry) this.processes.delete(key) })
@@ -763,6 +801,7 @@ export class AcpBridge {
       }
       const entry = this.spawnProcess(req.harness, cwd, environment, fingerprint, directGatewayKey,
         req.nativeSessionId, relayBase, leaseGit)
+      entry.owner = { workspaceRoot, sessionId: req.sessionId, writerEpoch: req.writerEpoch }
       this.processes.set(key, entry)
       reportCache("miss")
       void entry.exited.then(() => { if (this.processes.get(key) === entry) this.processes.delete(key) })
@@ -830,6 +869,10 @@ export class AcpBridge {
   ): Promise<void> {
     if (this.closed) throw new Error("ACP bridge is closed")
     const workspaceRoot = resolve(workspaceDir)
+    await Promise.all([...this.processes.values()]
+      .filter(entry => !entry.busy && entry.owner?.workspaceRoot === workspaceRoot
+        && entry.owner.sessionId === req.sessionId && entry.owner.writerEpoch < req.writerEpoch)
+      .map(entry => this.dispose(entry)))
     const key = JSON.stringify([workspaceRoot, req.sessionId, req.writerEpoch,
       req.attribution["x-moyai-user-id"], req.attribution["x-moyai-team-id"]])
     const cached = this.processes.get(key)
@@ -947,7 +990,7 @@ export class AcpBridge {
         ])).digest("hex")
         let nativeSessionId = req.nativeSessionId
         for (let attempt = 0; ; attempt++) {
-          const entry = await this.acquire(key, fingerprint, directGatewayKey, { ...req, nativeSessionId }, cwd,
+          const entry = await this.acquire(key, fingerprint, directGatewayKey, { ...req, nativeSessionId }, cwd, workspaceRoot,
             environment, signal, reportCache, useGatewayRelay, relayBase, leaseGit)
           entry.stderrTail = ""
           const relaySecret = entry.relay && new URL(entry.relay.url).pathname.slice(1)
@@ -962,6 +1005,7 @@ export class AcpBridge {
           let reusable = false
           const segments: string[] = []
           const seenToolCalls = new Set<string>()
+          const isCodex = req.harness.command === "codex-acp"
           let currentSegment = ""
           let messageId: string | undefined
           const finishSegment = () => {
@@ -983,6 +1027,8 @@ export class AcpBridge {
             name: string
             details?: ToolActivityDetails
             terminal?: ToolActivityOutput
+            stderrBuffer?: ToolActivityOutput
+            inlineOutput?: ToolActivityOutput
             lastEmittedDetails?: string
             lastEmittedAt: number
             progressTimer?: NodeJS.Timeout
@@ -1018,7 +1064,7 @@ export class AcpBridge {
             }
             clearThoughtFlushTimer()
             let rawSlice = thoughtStream.output
-            if (!force) {
+            if (!final) {
               const lineEnd = lastCompleteLineEnd(thoughtStream.output)
               if (lineEnd < 0) return
               rawSlice = thoughtStream.output.slice(0, lineEnd + 1)
@@ -1088,7 +1134,9 @@ export class AcpBridge {
                   activeTools.delete(oldest)
                 }
                 const terminal = computerName ? undefined : new ToolActivityOutput()
-                const details = computerName ? undefined : normalizeToolActivity(update, undefined, terminal)
+                const stderrBuffer = computerName ? undefined : new ToolActivityOutput()
+                const inlineOutput = computerName ? undefined : new ToolActivityOutput()
+                const details = computerName ? undefined : normalizeToolActivity(update, undefined, terminal, stderrBuffer, inlineOutput)
                 const name = computerName ?? activityText(
                   typeof update.name === "string" ? update.name : typeof update.title === "string" ? update.title : "Tool", 256,
                 )
@@ -1110,6 +1158,8 @@ export class AcpBridge {
                   name,
                   details,
                   terminal,
+                  stderrBuffer,
+                  inlineOutput,
                   lastEmittedDetails: serialized,
                   lastEmittedAt: Date.now(),
                   computer: !!computerName,
@@ -1118,8 +1168,12 @@ export class AcpBridge {
                 emit({ type: "tool_call", callId, name, input: {}, details })
               } else if (tool && update.sessionUpdate === "tool_call_update") {
                 tool.computer ||= !!computerName
-                if (tool.computer) tool.terminal = undefined
-                tool.details = tool.computer ? undefined : normalizeToolActivity(update, tool.details, tool.terminal)
+                if (tool.computer) {
+                  tool.terminal = undefined
+                  tool.stderrBuffer = undefined
+                  tool.inlineOutput = undefined
+                }
+                tool.details = tool.computer ? undefined : normalizeToolActivity(update, tool.details, tool.terminal, tool.stderrBuffer, tool.inlineOutput)
               }
               if (update.status !== "completed" && update.status !== "failed") {
                 if (tool && update.sessionUpdate === "tool_call_update" && tool.details) {
@@ -1237,7 +1291,7 @@ export class AcpBridge {
                   requestTimer = timeout("setup", this.setupTimeoutMs)
                 }
               }
-              let recoveredFromMissingNativeSession = false
+              let recoveringNativeSession = false
               if (!sessionId || !entry.capabilities) {
                 const init = entry.initialized ?? await this.initialize(entry, req.harness.id)
                 const caps = init.agentCapabilities ?? {}
@@ -1303,10 +1357,11 @@ export class AcpBridge {
                   } catch (resumeError) {
                     if (!isNativeSessionNotFound(resumeError)) throw resumeError
                     await createNewSession()
-                    recoveredFromMissingNativeSession = true
+                    recoveringNativeSession = true
                   }
                 } else {
                   await createNewSession()
+                  recoveringNativeSession = req.history.length > 0
                 }
                 const model = options?.find(option => option.category === "model")
                 const modelChanged = entry.prewarmModel !== undefined && entry.prewarmModel !== req.modelId
@@ -1352,7 +1407,7 @@ export class AcpBridge {
               requestTimer = timeout("prompt", this.promptTimeoutMs)
               signal.throwIfAborted()
               entry.connection.signal.throwIfAborted()
-              if (!recoveredFromMissingNativeSession && sessionId && nativeSessionId !== sessionId) {
+              if (!recoveringNativeSession && sessionId && nativeSessionId !== sessionId) {
                 nativeSessionId = sessionId
                 emit({ type: "native_session", nativeSessionId: sessionId })
               }
@@ -1377,7 +1432,7 @@ export class AcpBridge {
                       `Resolve Moyai workspace-relative paths against this root, not the current repository. Use absolute paths for workspace metadata, prior harness state, and checkout destinations (for example, ${join(workspaceRoot, ".moyai/handoff-context.md")}, ${join(workspaceRoot, ".moyai/repositories.json")}, and ${join(workspaceRoot, "repositories/<owner>/<name>")}).`,
                       "Keep the current working directory for commands within the checked-out repository.",
                     ].join("\n") : null,
-                    recoveredFromMissingNativeSession ? formatRecoveryHistory(req.history) : null,
+                    recoveringNativeSession ? formatRecoveryHistory(req.history) : null,
                     req.prompt,
                   ].filter(Boolean).join("\n\n")
                   const result = agent.request<PromptResponse>(methods.agent.session.prompt, {
@@ -1399,7 +1454,7 @@ export class AcpBridge {
               reusable = true
               signal.throwIfAborted()
               if (result.stopReason !== "end_turn") throw new Error(`ACP stopped with ${result.stopReason}`)
-              if (recoveredFromMissingNativeSession && sessionId && nativeSessionId !== sessionId) {
+              if (recoveringNativeSession && sessionId && nativeSessionId !== sessionId) {
                 nativeSessionId = sessionId
                 emit({ type: "native_session", nativeSessionId: sessionId })
               }
@@ -1410,7 +1465,8 @@ export class AcpBridge {
               flushThought(true, true)
               const hasFinalSegment = Boolean(currentSegment.trim())
               finishSegment()
-              emit({ type: "complete", text: joinTextSegments(segments), ...(hasFinalSegment && segments.length > 1 ? { segments } : {}), usage })
+              const text = isCodex ? segments.at(-1) ?? "" : joinTextSegments(segments)
+              emit({ type: "complete", text, ...((hasFinalSegment || isCodex) && segments.length > 1 ? { segments } : {}), usage })
               return true
             } catch (error) {
               signal.throwIfAborted()
@@ -1432,6 +1488,7 @@ export class AcpBridge {
               }
               throw formatAcpError(error, req.modelId, gatewayError)
             } finally {
+              if (streamingPrompt) flushThought(true, true)
               clearThoughtFlushTimer()
               let cleaned = false
               try {

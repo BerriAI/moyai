@@ -2,6 +2,18 @@ import { z } from "zod"
 import { SkillSelection } from "./skills.js"
 import { HarnessEntrySchema } from "./catalog.js"
 
+export const RUNNER_RESET_TTL_MS = 15_000
+export const RunnerResetSchema = z.object({
+  challenge: z.string().uuid(),
+  nonce: z.string().uuid(),
+  expiresAt: z.number().int(),
+  sessionId: z.string().min(1),
+  action: z.enum(["bind", "release"]),
+  origins: z.array(z.string()).max(3),
+}).strict()
+
+export type RunnerReset = z.infer<typeof RunnerResetSchema>
+
 export const AttributionHeadersSchema = z.object({
   "x-moyai-user-id": z.string(),
   "x-moyai-team-id": z.string().optional(),
@@ -62,6 +74,7 @@ export type RunnerTurnRequest = z.infer<typeof RunnerTurnRequestSchema>
 
 export const RUNNER_TURN_SCOPE_HEADER = "x-moyai-runner-turn-scope"
 export const RUNNER_SCOPED_TURN_CONTENT_TYPE = "application/vnd.moyai.scoped-turn+json"
+export const RUNNER_TURN_INTERRUPTED_HEADER = "x-moyai-runner-turn-interrupted"
 
 export const RunnerSteerRequestSchema = z.object({
   sessionId: z.string().min(1),

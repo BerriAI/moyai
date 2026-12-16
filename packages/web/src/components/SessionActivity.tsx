@@ -10,8 +10,15 @@ function LiveOutputPre({ output, live, label = "Output" }: { output: string; liv
   const follow = useRef(true)
   useLayoutEffect(() => {
     const el = ref.current
-    if (!el || !live || !follow.current) return
-    el.scrollTop = el.scrollHeight
+    if (!el || !live) return
+    const snap = () => {
+      if (follow.current && el.clientHeight > 0) el.scrollTop = el.scrollHeight
+    }
+    snap()
+    if (typeof ResizeObserver === "undefined") return
+    const observer = new ResizeObserver(snap)
+    observer.observe(el)
+    return () => observer.disconnect()
   }, [output, live])
   return <pre
     ref={ref}
@@ -112,7 +119,7 @@ export const SessionActivity = memo(function SessionActivity({ tools, omitted, n
   const total = tools.length + omitted
   const completedSteps = plan ? plan.filter(entry => entry.status === "completed").length : 0
   const planSummary = plan?.length ? `${completedSteps}/${plan.length} steps` : ""
-  const summary = pending ? `Using ${pending.name}` : total ? `${total} tool call${total === 1 ? "" : "s"}` : planSummary ? "Plan" : ""
+  const summary = pending ? `Using ${pending.name}` : total ? `${total} tool call${total === 1 ? "" : "s"}` : planSummary ? "Plan" : notes.length ? "Progress" : ""
   const tokens = reasoningTokens ? `${number.format(reasoningTokens)} reasoning token${reasoningTokens === 1 ? "" : "s"}` : ""
   const streamingThought = Boolean(running && thought && !pending)
   const thoughtNode = thought ? <details className="thought-disclosure">

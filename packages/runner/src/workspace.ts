@@ -107,10 +107,9 @@ async function trackedWorkspacePaths(workspaceDir: string): Promise<Buffer> {
     for (const file of files) {
       const parts = file.split("/")
       if (parts.some(part => !part || part === "." || part === ".." || part === ".git")) continue
+      if (parts.some((part, i) => part.startsWith(".env.") && (part !== ".env.example" || i !== parts.length - 1))) continue
       const path = join(cwd, file)
       const target = relative(root, path)
-      const targetParts = target.split("/")
-      if (targetParts.some((part, i) => part.startsWith(".env.") && (part !== ".env.example" || i !== targetParts.length - 1))) continue
       if (hardExcludeMatchers.some(pattern => pattern.test(target))) continue
       const bytes = Buffer.from(path, "latin1")
       try {
@@ -172,8 +171,16 @@ export async function extractWorkspaceBundle(
   }
 }
 
-function parseBundleUrl(raw: string): URL {
-  const parsed = new URL(raw)
+export function checkpointOrigins(values: string[]): ReadonlySet<string> {
+  return new Set(values.map(value => {
+    const url = new URL(value.trim())
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password ||
+        url.pathname !== "/" || url.search || url.hash) throw new Error("Expected a checkpoint origin")
+    return url.origin
+  }))
+}
+
+function assertBundleUrl(parsed: URL): void {
   if (parsed.protocol !== "https:" && parsed.protocol !== "http:" && parsed.protocol !== "file:") {
     throw new Error(`Unsupported checkpoint URL protocol: ${parsed.protocol}`)
   }
@@ -183,28 +190,24 @@ function parseBundleUrl(raw: string): URL {
       host === "169.254.169.254" ||
       host.startsWith("169.254.") ||
       host === "metadata.google.internal" ||
-      host === "fd00:ec2::254"
+      host === "[fd00:ec2::254]"
     ) {
       throw new Error(`Disallowed checkpoint host: ${parsed.hostname}`)
     }
-    const allowlist = process.env.MOYAI_ALLOWED_CHECKPOINT_HOSTS?.split(",")
-      .map((h) => h.trim().toLowerCase())
-      .filter(Boolean)
-    if (allowlist && allowlist.length > 0 && !allowlist.includes(host)) {
-      throw new Error(`Checkpoint host '${parsed.hostname}' is not in MOYAI_ALLOWED_CHECKPOINT_HOSTS`)
-    }
+    if (parsed.username || parsed.password) throw new Error("Checkpoint URL must not contain credentials")
   }
-  return parsed
 }
 
-export async function uploadBundle(url: string, data: Buffer): Promise<void> {
-  const parsed = parseBundleUrl(url)
+export async function uploadBundle(url: string, data: Buffer, allowed: ReadonlySet<string>): Promise<void> {
+  const parsed = new URL(url)
+  assertBundleUrl(parsed)
   if (parsed.protocol === "file:") {
     const filePath = parsed.pathname
     await mkdir(join(filePath, ".."), { recursive: true })
     await writeFile(filePath, data)
     return
   }
+  if (!allowed.has(parsed.origin)) throw new Error("Checkpoint origin is not allowed")
   const res = await fetch(parsed, {
     method: "PUT",
     redirect: "error",
@@ -216,11 +219,13 @@ export async function uploadBundle(url: string, data: Buffer): Promise<void> {
   }
 }
 
-export async function downloadBundle(url: string): Promise<Buffer> {
-  const parsed = parseBundleUrl(url)
+export async function downloadBundle(url: string, allowed: ReadonlySet<string>): Promise<Buffer> {
+  const parsed = new URL(url)
+  assertBundleUrl(parsed)
   if (parsed.protocol === "file:") {
     return await readFile(parsed.pathname)
   }
+  if (!allowed.has(parsed.origin)) throw new Error("Checkpoint origin is not allowed")
   const res = await fetch(parsed, { redirect: "error" })
   if (!res.ok) {
     throw new Error(`Checkpoint download failed (${res.status}): ${await res.text()}`)

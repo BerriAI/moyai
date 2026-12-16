@@ -2,11 +2,16 @@ import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import { once } from "node:events"
 import { createServer } from "node:http"
+import { mkdtemp, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { Sandbox, SandboxManager } from "@alibaba-group/opensandbox"
 import { DEFAULT_BLUEPRINTS } from "@moyai/shared"
+import { createRunnerApp } from "@moyai/runner"
 import { loadConfig } from "../config.js"
-import { OpenSandboxProvider } from "./opensandbox.js"
+import { createSandboxProvider, OpenSandboxProvider } from "./opensandbox.js"
+import { runnerBindKeys } from "./runner-bind.fixture.js"
 import { LocalWarmSlots } from "./warm-slots.js"
 
 describe("OpenSandbox ready timeout configuration", () => {
@@ -35,11 +40,16 @@ describe("OpenSandbox ready timeout configuration", () => {
     })
     t.mock.method(globalThis, "fetch", async () => new Response("ok", { status: 200 }))
 
+    const { privateKey, publicKey } = runnerBindKeys()
     const config = loadConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
       MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: "210",
       MOYAI_INTERNAL_URL: "https://callbacks.example.test",
       MOYAI_PUBLIC_URL: "https://app.example.test",
+      MOYAI_RUNNER_BIND_PRIVATE_KEY: privateKey,
+      MOYAI_S3_BUCKET: "moyai-test-checkpoints",
+      MOYAI_S3_REGION: "us-west-2",
+      OTEL_EXPORTER_OTLP_ENDPOINT: "http://collector.example.internal:4318",
     })
     const provider = new OpenSandboxProvider(config)
     await provider.allocate("sess-1", DEFAULT_BLUEPRINTS[0])
@@ -52,8 +62,52 @@ describe("OpenSandbox ready timeout configuration", () => {
     assert.equal(capturedCreateOptions?.readyTimeoutSeconds, 210)
     assert.equal(capturedCreateOptions?.env?.MOYAI_INTERNAL_URL, config.internalUrl)
     assert.equal(capturedCreateOptions?.env?.MOYAI_PUBLIC_URL, config.publicUrl)
+    assert.equal(capturedCreateOptions?.env?.MOYAI_RUNNER_BIND_PUBLIC_KEY, publicKey)
+    assert.equal(capturedCreateOptions?.env?.MOYAI_ALLOWED_CHECKPOINT_ORIGINS,
+      "https://callbacks.example.test,https://moyai-test-checkpoints.s3.us-west-2.amazonaws.com")
+    assert.equal(Object.values(capturedCreateOptions!.env!).includes(privateKey), false)
+    assert.equal(capturedCreateOptions?.env?.OTEL_EXPORTER_OTLP_ENDPOINT, config.otelEndpoint)
+    assert.equal(capturedCreateOptions?.env?.OTEL_METRICS_EXPORTER, "none")
 
   })
+})
+
+it("provisions relay and S3 origins when binding a static runner", async t => {
+  const { privateKey, publicKey } = runnerBindKeys()
+  const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-bind-test-"))
+  const runner = createRunnerApp({ workspaceDir, bindPublicKey: publicKey, computer: false })
+  const uploads: string[] = []
+  const storage = createServer(async (req, res) => {
+    if (req.method === "PUT") uploads.push(req.url!)
+    for await (const _chunk of req) { /* drain the checkpoint body */ }
+    res.end()
+  })
+  storage.listen(0, "127.0.0.1")
+  await once(storage, "listening")
+  t.after(() => new Promise<void>(resolve => storage.close(() => resolve())))
+  const storageAddress = storage.address() as { port: number }
+  const storageOrigin = `http://127.0.0.1:${storageAddress.port}`
+  t.after(async () => {
+    await runner.close()
+    await rm(workspaceDir, { recursive: true, force: true })
+  })
+  const url = await runner.listen({ host: "127.0.0.1", port: 0 })
+  const provider = createSandboxProvider(loadConfig({
+    MOYAI_SANDBOX_ENDPOINTS: url, MOYAI_RUNNER_BIND_PRIVATE_KEY: privateKey,
+    MOYAI_INTERNAL_URL: "https://relay.example.test", MOYAI_S3_BUCKET: "moyai-checkpoints",
+    MOYAI_S3_ENDPOINT: storageOrigin + "/checkpoints",
+  }))
+  t.after(() => provider.close())
+  const sandbox = await provider.allocate("session", DEFAULT_BLUEPRINTS[0])
+  assert.equal((await provider.checkActivity(sandbox.endpoint)).sessionId, "session")
+  const checkpoint = (uploadUrl: string) => runner.inject({
+    method: "POST", url: "/checkpoint", payload: { sessionId: "session", writerEpoch: 1, uploadUrl },
+  })
+  assert.equal((await checkpoint(storageOrigin + "/checkpoints/archive")).statusCode, 200)
+  assert.match((await checkpoint(url + "/unrelated")).body, /Checkpoint origin is not allowed/)
+  assert.deepEqual(uploads, ["/checkpoints/archive"])
+  await provider.release(sandbox.sandboxId, sandbox.endpoint, "session")
+  assert.equal((await provider.checkActivity(sandbox.endpoint)).sessionId, null)
 })
 
 describe("OpenSandbox rollout recovery", () => {

@@ -17,6 +17,17 @@ export interface Direction {
 }
 
 type Attempt = { runId: string; digest: string }
+const attemptPrefix = (sessionId: string) => `steer:${sessionId}:`
+
+// Submission records an attempt before contacting the runner. Acceptance
+// commits the new user message and clears the attempt in one transaction.
+export async function steeringPending(store: Store, box: SecretBox, sessionId: string, runId: string) {
+  const attempts = await store.listGatewayGrants(attemptPrefix(sessionId))
+  return attempts.some(({ key, encrypted }) => {
+    const attempt = box.open<Attempt>(key, encrypted)
+    return !attempt || attempt.runId === runId
+  })
+}
 
 // A timed-out POST might already have changed the active prompt. Pin any
 // retry to that runner turn until it confirms whether input was accepted.
@@ -30,7 +41,7 @@ export async function steer(
   if (!session || session.userId !== input.userId || session.teamId !== input.teamId || session.status === "archived"
     || session.taskKey || session.automationId || session.parentSessionId || session.botId || session.isBotChat) return "uncertain"
   const hash = (value: string) => createHash("sha256").update(value).digest("hex")
-  const id = `steer:${sessionId}:${hash(operationKey)}`
+  const id = attemptPrefix(sessionId) + hash(operationKey)
   const previous = box.open<Attempt>(id, await store.getGatewayGrant(id))
   if (await store.hasWebhookDelivery(id)) return "injected"
   const turn = await store.openTurn(sessionId)

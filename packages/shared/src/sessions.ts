@@ -127,7 +127,7 @@ export const CreateSessionInputSchema = z.object({
   title: z.string().min(1).max(200).optional(),
   prompt: z.string().optional(),
   mentions: Mentions.optional(),
-  harnessId: z.string().default("claude-code"),
+  harnessId: z.string().optional(),
   blueprintId: z.string().default("portable-default"),
   modelId: z.string().optional(),
   folderId: z.string().nullable().optional(),

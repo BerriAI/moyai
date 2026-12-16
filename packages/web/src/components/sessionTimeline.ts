@@ -230,15 +230,18 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     } else if (kind === "assistant_message" || kind === "error" || (kind === "status" && payload.status === "interrupted")) {
       if (runId !== null) completedTurn = event.id
       const count = reasoningTokens(payload.usage)
-      const entry = count || turn.activityId ? activity(turn, event) : undefined
+      const segments = kind === "assistant_message" && Array.isArray(payload.segments)
+        ? payload.segments.filter((segment): segment is string => typeof segment === "string" && Boolean(segment.trim()))
+        : []
+      const noFinalSegment = text === "" && segments.length > 0 && Array.isArray(payload.segments) && payload.segments.at(-1) === ""
+      const entry = count || turn.activityId || segments.length > 1 || noFinalSegment ? activity(turn, event) : undefined
       let notes = entry?.notes ?? []
       const delta = turn.streaming
       if (kind === "assistant_message") {
         if (delta) items.delete(messageKey(delta.event.id))
-        const segments = Array.isArray(payload.segments)
-          ? payload.segments.filter((segment): segment is string => typeof segment === "string" && Boolean(segment.trim()))
-          : []
-        if (entry && segments.length > 1) {
+        if (entry && noFinalSegment) {
+          notes = segments
+        } else if (entry && segments.length > 1) {
           notes = segments.slice(0, -1)
           text = segments[segments.length - 1]
         } else if (entry && entry.notes.length) {

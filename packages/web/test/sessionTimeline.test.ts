@@ -344,6 +344,26 @@ test("empty or malformed segment metadata leaves a legacy answer intact", () => 
   }
 })
 
+test("keeps Codex commentary visible when no tool call created an activity card", () => {
+  const result = sessionTimeline([
+    event("assistant_delta", { text: "Checking.CLONE_PROBE_OK" }),
+    event("assistant_message", { text: "CLONE_PROBE_OK", segments: ["Checking.", "CLONE_PROBE_OK"] }),
+  ])
+  assert.equal(result.length, 2)
+  assert.ok(result[0].kind === "activity")
+  assert.deepEqual(result[0].notes, ["Checking."])
+  assert.ok(result[1].kind === "message" && result[1].text === "CLONE_PROBE_OK")
+})
+
+test("does not promote Codex progress to an answer when the final segment is empty", () => {
+  const [activity, answer] = sessionTimeline([
+    event("assistant_message", { text: "", segments: ["Checking.", ""] }),
+  ])
+  assert.ok(activity.kind === "activity")
+  assert.deepEqual(activity.notes, ["Checking."])
+  assert.ok(answer.kind === "message" && answer.text === "")
+})
+
 test("use short tool names and keep arguments out of the title", () => {
   assert.equal(toolLabel("mcp__litellm__list_issues"), "List issues")
   assert.equal(toolLabel("Read /tmp/example.txt"), "Read file")

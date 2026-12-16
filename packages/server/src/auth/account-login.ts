@@ -107,7 +107,7 @@ export class AccountLogin implements DelegatedGatewayLogin {
     return Boolean(login && await login.hasActiveGrant(userId, expectedRevision))
   }
 
-  async request(userId: string, path: string, init: RequestInit = {}, revision?: string): Promise<Response> {
+  async request(userId: string, path: string, init: RequestInit = {}, revision?: string, onUpstreamRequest?: () => void): Promise<Response> {
     const password = await this.passwordAccount(userId, revision)
     if (this.gateway) {
       const connection = await this.gateway.current()
@@ -117,23 +117,24 @@ export class AccountLogin implements DelegatedGatewayLogin {
           const login = await this.login()
           await this.assertActive((await login.account(userId, revision)).user)
         }
-        return this.gateway.request(connection, path, init)
+        return this.gateway.request(connection, path, init, onUpstreamRequest)
       }
-      if (password && connection.original && connection.token) return this.gateway.request(connection, path, init)
+      if (password && connection.original && connection.token) return this.gateway.request(connection, path, init, onUpstreamRequest)
       if (password) {
-        throw Object.assign(new Error("Sign in with single sign-on to use your team's models."), { statusCode: 403 })
+        throw new AccountError("Sign in with single sign-on to use your team's models.", 403)
       }
     }
     if (!password) {
       const login = await this.login()
       await this.assertActive((await login.account(userId, revision)).user)
-      return login.request(userId, path, init, revision)
+      return login.request(userId, path, init, revision, onUpstreamRequest)
     }
     if (!this.gatewayRoot || !this.config.litellmApiKey) {
       throw Object.assign(new Error("This deployment has no LiteLLM key for password accounts. Sign in with single sign-on to use your team's models."), { statusCode: 503 })
     }
     const headers = new Headers(init.headers)
     headers.set("authorization", `Bearer ${this.config.litellmApiKey}`)
+    onUpstreamRequest?.()
     return fetch(this.gatewayRoot + path, { ...init, headers, redirect: "error" })
   }
 
