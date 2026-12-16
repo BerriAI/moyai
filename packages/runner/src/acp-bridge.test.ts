@@ -569,6 +569,29 @@ describe("ACP process reuse", () => {
     await waitForExit(preparedCodex[0].pid)
   })
 
+  it("dispatches the default Claude model on its prepared session without a model switch", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const env = { ACP_TEST_LOG: log, MOCK_CONFIG_OPTIONS: "1" }
+    for (const [key, value] of Object.entries(env)) {
+      const previous = process.env[key]
+      process.env[key] = value
+      t.after(() => {
+        if (previous === undefined) delete process.env[key]
+        else process.env[key] = previous
+      })
+    }
+    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(3000)), true)
+    const idle = await messages()
+    const prepared = idle.filter(line => line.command === claude.command && line.method === "session/new").at(-1)!
+    const base = request()
+    await turn(bridge, { ...base, modelId: "anthropic/claude-fable-5", env,
+      gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" })
+    const active = (await messages()).slice(idle.length)
+    assert.deepEqual(active.map(line => line.method), ["moyai/health", "session/prompt"])
+    assert.ok(active.every(line => line.pid === prepared.pid))
+  })
+
   it("starts cold when a turn without a computer grant needs a different spawn-time MCP timeout", async t => {
     const bridge = new AcpBridge({ maxProcesses: 2 })
     const exporter = new InMemorySpanExporter()
