@@ -1,7 +1,7 @@
 import { z } from "zod"
 import { ModelPolicySchema } from "./model-policy.js"
 import { SkillSelection } from "./skills.js"
-import { HarnessEntrySchema } from "./catalog.js"
+import { HarnessEntrySchema, PrepareCommands } from "./catalog.js"
 
 export const RUNNER_RESET_TTL_MS = 15_000
 /** Deadline the PostgreSQL checkpoint relay enforces on a single upload or download transfer. */
@@ -68,6 +68,11 @@ export const RunnerTurnRequestSchema = z.object({
   writerEpoch: z.number().int().min(1),
   prompt: z.string().min(1),
   workspaceInstructions: z.string().min(1).optional(),
+  workspacePreparation: z.object({
+    commands: PrepareCommands.min(1),
+    expiresAt: z.number().int(),
+    signature: z.string().regex(/^[\w-]{86}$/),
+  }).optional(),
   inputFiles: InputFiles.optional(),
   history: z.array(ConversationMessageSchema).default([]),
   // "handoff": the prompt already embeds the prior conversation, so a new native session
@@ -98,6 +103,17 @@ export const RunnerTurnRequestSchema = z.object({
   steeringKey: z.string().min(1).optional(),
 })
 export type RunnerTurnRequest = z.infer<typeof RunnerTurnRequestSchema>
+
+export const WORKSPACE_PREPARATION_TTL_MS = 5 * 60_000
+
+export function workspacePreparationPayload(
+  turn: Pick<RunnerTurnRequest, "sessionId" | "runId" | "writerEpoch">,
+  scope: string,
+  commands: string[],
+  expiresAt: number,
+): Buffer {
+  return Buffer.from(JSON.stringify(["moyai-workspace-preparation-v1", turn.sessionId, turn.runId, turn.writerEpoch, scope, commands, expiresAt]))
+}
 
 export const RUNNER_TURN_SCOPE_HEADER = "x-moyai-runner-turn-scope"
 export const RUNNER_SCOPED_TURN_CONTENT_TYPE = "application/vnd.moyai.scoped-turn+json"

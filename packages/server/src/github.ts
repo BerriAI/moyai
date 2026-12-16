@@ -40,6 +40,15 @@ const RepositoryPageSchema = z.object({
   repositories: z.array(UserRepoSchema),
 })
 const scopedCredentialsKey = "MOYAI_GITHUB_REPO_TOKENS"
+const gitIdentityKey = "MOYAI_GIT_COMMITTER"
+
+type GitIdentity = { name: string; email: string }
+const GitHubAccountSchema = z.object({ id: z.number().int().positive(), login: z.string().min(1) })
+const BotAccountSchema = GitHubAccountSchema.extend({ type: z.string() })
+
+function noreplyIdentity(account: z.infer<typeof GitHubAccountSchema>): GitIdentity {
+  return { name: account.login, email: `${account.id}+${account.login}@users.noreply.github.com` }
+}
 
 const UserInstallationsSchema = z.object({
   installations: z.array(z.object({
@@ -308,7 +317,8 @@ export class GitHubAccess {
     const app = this.connections.app(settings)
     if (link) {
       if (!settings || !app || this.connections.legacyClient) {
-        return { token: link.token, scopeLabel: link.login, repositories: await this.repositoriesForUserToken(link.token) }
+        return { token: link.token, scopeLabel: link.login, repositories: await this.repositoriesForUserToken(link.token),
+          identity: requireContents ? await this.linkedGitIdentity(link.token) : undefined }
       }
       const accessible = new Set((await this.userInstallations(link.token)).map(item => item.id))
       const repositories = await Promise.all(settings.installations.filter(item => accessible.has(item.id)).map(async item => {
@@ -317,7 +327,9 @@ export class GitHubAccess {
         return this.repositoriesForToken(link.token, `/user/installations/${installation.id}/repositories`, installation.account.login)
       }))
       const accessibleRepositories = repositories.flat()
-      return { token: accessibleRepositories.length ? link.token : "", scopeLabel: link.login, repositories: accessibleRepositories }
+      const token = accessibleRepositories.length ? link.token : ""
+      return { token, scopeLabel: link.login, repositories: accessibleRepositories,
+        identity: token && requireContents ? await this.linkedGitIdentity(token) : undefined }
     }
     if (app && this.appConfigured) {
       const installation = await this.findInstallation()
@@ -326,7 +338,8 @@ export class GitHubAccess {
           throw new GitHubAccessError("The GitHub App needs repository Contents permission. Ask your organization administrator to approve code access.")
         }
         const token = await this.createInstallationToken(app, installation.id)
-        return { token, scopeLabel: this.organization, repositories: await this.repositoriesForToken(token, "/installation/repositories", this.organization!) }
+        return { token, scopeLabel: this.organization, repositories: await this.repositoriesForToken(token, "/installation/repositories", this.organization!),
+          identity: requireContents ? await this.botGitIdentity(app, token) : undefined }
       }
       return { token: "", scopeLabel: this.organization, repositories: [] }
     }
@@ -354,12 +367,46 @@ export class GitHubAccess {
       token: "", scoped,
       scopeLabel: [...new Set(active.map(grant => grant.organization))].join(", ") || null,
       repositories: active.flatMap(grant => grant.repositories),
+      identity: scoped.size ? await this.botGitIdentity(app, active[0]!.token) : undefined,
+    }
+  }
+
+  private readonly botIdentities = new Map<string, GitIdentity>()
+
+  /** The commit identity for a linked user grant: their id-based noreply address. Best-effort. */
+  private async linkedGitIdentity(token: string): Promise<GitIdentity | undefined> {
+    try {
+      const response = await this.request("/user", token)
+      if (!response.ok) return
+      const account = GitHubAccountSchema.safeParse(await this.readJson(response))
+      return account.success ? noreplyIdentity(account.data) : undefined
+    } catch {
+      return
+    }
+  }
+
+  /** The commit identity for an app grant: the app's bot user, whose id differs from the App id and the installation id. Best-effort. */
+  private async botGitIdentity(app: AppKey, token: string): Promise<GitIdentity | undefined> {
+    const key = `${app.id}:${app.slug}`
+    const cached = this.botIdentities.get(key)
+    if (cached) return cached
+    const login = `${app.slug}[bot]`
+    try {
+      const response = await this.request(`/users/${encodeURIComponent(login)}`, token)
+      if (!response.ok) return
+      const account = BotAccountSchema.safeParse(await this.readJson(response))
+      if (!account.success || account.data.type !== "Bot" || account.data.login.toLowerCase() !== login.toLowerCase()) return
+      const identity = noreplyIdentity(account.data)
+      this.botIdentities.set(key, identity)
+      return identity
+    } catch {
+      return
     }
   }
 
   /** Refresh both permissions and credentials for each turn, including warm resumes. */
   async workspaceContext(userId?: string): Promise<RepositoryWorkspaceContext> {
-    const { repositories, token, scopeLabel, scoped } = await this.repositoryAccess(userId, true)
+    const { repositories, token, scopeLabel, scoped, identity } = await this.repositoryAccess(userId, true)
     const scopedSecrets = scoped ? [...new Set(scoped.values())] : []
     return {
       promptPrefix: repositories.length ? [
@@ -376,7 +423,11 @@ export class GitHubAccess {
       ].join("\n") : "",
       // Overwrite a restored catalog even after access is removed, without persisting credentials.
       workspaceFiles: { ".moyai/repositories.json": JSON.stringify({ organization: scopeLabel, repositories }, null, 2) + "\n" },
-      env: { GH_TOKEN: token, GITHUB_TOKEN: token, ...(scoped?.size ? { [scopedCredentialsKey]: JSON.stringify(Object.fromEntries(scoped)) } : {}) },
+      env: {
+        GH_TOKEN: token, GITHUB_TOKEN: token,
+        ...(scoped?.size ? { [scopedCredentialsKey]: JSON.stringify(Object.fromEntries(scoped)) } : {}),
+        ...(identity ? { [gitIdentityKey]: JSON.stringify(identity) } : {}),
+      },
       ...(scopedSecrets.length ? { scopedSecrets } : {}),
     }
   }

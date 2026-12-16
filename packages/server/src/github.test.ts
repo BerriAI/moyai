@@ -11,7 +11,7 @@ import { LiteLLMGateway } from "./gateway/litellm.js"
 import { createAuthenticator, registerProxyApiAuthentication, registerProxyOriginProtection } from "./auth/auth.js"
 import { Accounts } from "./auth/accounts.js"
 import { registerAuthRoutes } from "./routes/auth.js"
-import type { RunnerTurnRequest } from "@moyai/shared"
+import { RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER, workspacePreparationPayload, type RunnerTurnRequest } from "@moyai/shared"
 
 const now = Date.parse("2026-12-14T12:00:00Z")
 const keys = generateKeyPairSync("rsa", { modulusLength: 2048 })
@@ -229,7 +229,11 @@ describe("self-service GitHub access", () => {
         return json({ ...installation, account: { ...installation.account, login: organization }, permissions: installationPermissions,
           suspended_at: installationSuspended ? new Date(clock).toISOString() : null })
       }
-      if (url.pathname === "/user") return json({ login: "octocat" })
+      if (url.pathname === "/user") return json({ login: "octocat", id: 583231 })
+      if (url.pathname === "/users/moyai-test%5Bbot%5D") {
+        assert.ok(appTokens.some(token => auth === `Bearer ${token}`), "the bot identity lookup uses the same grant as the Git credentials")
+        return json({ id: 424242, login: "moyai-test[bot]", type: "Bot" })
+      }
       if (url.pathname === "/user/installations/17/repositories") {
         assert.ok(installationPermissions.contents, "should not request repositories without Contents permission")
         return json({ repositories: [{ ...repository(1), owner: { login: organization }, permissions: { push: false } }] })
@@ -313,6 +317,9 @@ describe("self-service GitHub access", () => {
     assert.equal(botTurn.env.GH_TOKEN, "")
     assert.equal(botTurn.env.GITHUB_TOKEN, "")
     assert.deepEqual(JSON.parse(botTurn.env.MOYAI_GITHUB_REPO_TOKENS!), { "example/repo-1": botToken })
+    assert.deepEqual(JSON.parse(botTurn.env.MOYAI_GIT_COMMITTER!),
+      { name: "moyai-test[bot]", email: "424242+moyai-test[bot]@users.noreply.github.com" },
+      "an unlinked session commits as the app's bot user, not the App id or installation id")
     assert.deepEqual(botTurn.scopedSecrets, [botToken])
     assert.ok(!JSON.stringify(botTurn.workspaceFiles).includes(botToken))
     assert.ok(!botTurn.promptPrefix.includes(botToken))
@@ -333,7 +340,10 @@ describe("self-service GitHub access", () => {
     assert.equal(refreshes, 1)
     const appTokenCount = appTokens.length
     const { env, scopedSecrets, workspaceFiles } = await restarted.github.workspaceContext(memberId)
-    assert.deepEqual(env, { GH_TOKEN: refreshedToken, GITHUB_TOKEN: refreshedToken })
+    const { MOYAI_GIT_COMMITTER: linkedIdentity, ...linkedCredentials } = env
+    assert.deepEqual(linkedCredentials, { GH_TOKEN: refreshedToken, GITHUB_TOKEN: refreshedToken })
+    assert.deepEqual(JSON.parse(linkedIdentity!), { name: "octocat", email: "583231+octocat@users.noreply.github.com" },
+      "a linked session commits as the linked GitHub user")
     assert.equal(scopedSecrets, undefined)
     assert.ok(!JSON.stringify(workspaceFiles).includes(refreshedToken))
     assert.equal(appTokens.length, appTokenCount)
@@ -408,6 +418,7 @@ function githubFixture(options: { missing?: boolean; suspended?: boolean; wrongO
       const count = options.count ?? 2
       return json({ total_count: count, repositories: Array.from({ length: count }, (_, index) => repository(index + 1)).slice((page - 1) * 100, page * 100) })
     }
+    if (url.endsWith("/users/moyai-test%5Bbot%5D")) return json({ id: 424242, login: "moyai-test[bot]", type: "Bot" })
     throw new Error(`Unexpected GitHub path ${url}`)
   }, () => now)
   return { github, calls }
@@ -424,13 +435,16 @@ describe("organization GitHub App access", () => {
       const path = new URL(String(input)).pathname
       if (path === "/login/oauth/access_token") return json({ access_token: oauthToken })
       assert.equal(new Headers(init?.headers).get("authorization"), `Bearer ${oauthToken}`)
-      if (path === "/user") return json({ login: "member" })
+      if (path === "/user") return json({ login: "member", id: 31337 })
       if (path === "/user/repos") return json([repository(1)])
       throw new Error("Unexpected GitHub path")
     })
     const link = new URL(await github.connections.authorizeUrl(user, origin))
     await github.completeOAuth("link-code", link.searchParams.get("state")!, user, origin)
-    assert.deepEqual((await github.workspaceContext(user.id)).env, { GH_TOKEN: oauthToken, GITHUB_TOKEN: oauthToken })
+    const { env } = await github.workspaceContext(user.id)
+    assert.equal(env.GH_TOKEN, oauthToken)
+    assert.equal(env.GITHUB_TOKEN, oauthToken)
+    assert.deepEqual(JSON.parse(env.MOYAI_GIT_COMMITTER!), { name: "member", email: "31337+member@users.noreply.github.com" })
   })
 
   it("creates signed, short-lived app JWTs and binds discovery to the configured organization", async () => {
@@ -457,6 +471,12 @@ describe("organization GitHub App access", () => {
     assert.equal(catalog.repositories[0].cloneUrl, "https://github.com/Example/repo-1.git")
     assert.equal(first.env.GH_TOKEN, "fixture-installation-token-1")
     assert.equal(first.env.GITHUB_TOKEN, first.env.GH_TOKEN)
+    const identity = JSON.parse(first.env.MOYAI_GIT_COMMITTER!)
+    assert.deepEqual(identity, { name: "moyai-test[bot]", email: "424242+moyai-test[bot]@users.noreply.github.com" })
+    for (const wrongId of [String(installation.app_id), String(installation.id)]) {
+      assert.ok(!identity.email.startsWith(`${wrongId}+`), "the noreply address uses the bot user id, not the App id or installation id")
+    }
+    assert.equal(calls.find(call => call.url.endsWith("/users/moyai-test%5Bbot%5D"))?.authorization, "Bearer fixture-installation-token-1")
     assert.ok(!JSON.stringify(first.workspaceFiles).includes(first.env.GH_TOKEN!))
     assert.ok(!first.promptPrefix.includes(first.env.GH_TOKEN!))
     assert.match(first.promptPrefix, /choose the repositories relevant/)
@@ -464,6 +484,7 @@ describe("organization GitHub App access", () => {
     assert.equal(calls.find(call => call.url.endsWith("/access_tokens"))?.body, "{}", "token scope comes from the organization grant, never a browser repo selector")
     const second = await github.workspaceContext()
     assert.equal(second.env.GH_TOKEN, "fixture-installation-token-2")
+    assert.equal(calls.filter(call => call.url.endsWith("/users/moyai-test%5Bbot%5D")).length, 1, "the bot identity is cached across turns")
   })
 
   it("keeps normal sessions usable before installation and clears repository credentials after removal or suspension", async () => {
@@ -524,6 +545,58 @@ describe("organization GitHub App access", () => {
       assert.ok(!response.body.includes("PRIVATE KEY"))
     }
     assert.ok(calls.every(call => !call.url.includes("999")))
+  })
+
+  it("signs configured preparation only for a repository turn after binding and records its status", async t => {
+    const { github } = githubFixture()
+    const store = new MemoryStore()
+    const runnerKeys = generateKeyPairSync("ed25519")
+    const commands = ["printf setup"]
+    const configured = loadConfig({
+      MOYAI_TEMPORAL_ENABLED: "false",
+      MOYAI_RUNNER_BIND_PRIVATE_KEY: runnerKeys.privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
+      MOYAI_BLUEPRINT_PREPARE_COMMANDS: JSON.stringify({ "portable-default": commands }),
+    })
+    const scope = "fixture-admission-scope"
+    const fetched: RunnerTurnRequest[] = []
+    t.mock.method(globalThis, "fetch", async (_input: unknown, init: RequestInit) => {
+      const body = JSON.parse(init.body as string) as RunnerTurnRequest
+      fetched.push(body)
+      assert.equal((await store.getSession(body.sessionId))?.sandboxId, "bound-sandbox")
+      if (body.workspacePreparation) {
+        const headers = new Headers(init.headers)
+        assert.equal(headers.get("content-type"), RUNNER_SCOPED_TURN_CONTENT_TYPE)
+        assert.equal(headers.get(RUNNER_TURN_SCOPE_HEADER), scope)
+      }
+      return new Response([
+        JSON.stringify({ type: "status", message: "Workspace preparation completed.\nsetup" }),
+        JSON.stringify({ type: "complete", text: "Done." }),
+        "",
+      ].join("\n"))
+    })
+    const sandboxes = {
+      async allocate() { return { sandboxId: "bound-sandbox", endpoint: "http://fixture-runner", fromWarmPool: true, profile: "portable" as const } },
+      async release() {}, async close() {},
+      async checkActivity() { return { activeTurns: 0, backgroundProcesses: 0, canRelease: true, writerEpoch: 0, sessionId: null, turnAdmissionScope: scope } },
+      status() { return { provider: "warm-endpoints" as const, profile: "portable" as const, warmAvailable: 1, boundActive: 0, totalCapacity: 1 } },
+    }
+    const storage = { async getUploadUrl() { return "file:///unused" }, async getDownloadUrl() { return "file:///unused" } }
+    for (const access of [github, new GitHubAccess(configured)]) {
+      const orchestrator = new SessionOrchestrator(configured, store, sandboxes, storage, new LiteLLMGateway(configured), access)
+      const session = await orchestrator.createSession({ userId: "user-test" })
+      const { run } = await orchestrator.startTurn({ sessionId: session.id, userId: "user-test", prompt: "Work here" })
+      for (let retry = 0; retry < 100 && !(await store.getRun(run.id))?.finishedAt; retry++) {
+        await new Promise(resolve => setTimeout(resolve, 2))
+      }
+      assert.equal((await store.getRun(run.id))?.status, "completed")
+      assert.ok((await store.listEvents(session.id)).some(event => event.kind === "status" && event.payload.message === "Workspace preparation completed.\nsetup"))
+    }
+    const [authorized, unauthorized] = fetched
+    const preparation = authorized.workspacePreparation!
+    assert.deepEqual(preparation.commands, commands)
+    assert.ok(verify(null, workspacePreparationPayload(authorized, scope, commands, preparation.expiresAt),
+      runnerKeys.publicKey, Buffer.from(preparation.signature, "base64url")))
+    assert.equal(unauthorized.workspacePreparation, undefined)
   })
 
   it("passes the full catalog and refreshed credentials to warm turns without persisting tokens", async t => {
