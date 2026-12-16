@@ -451,6 +451,13 @@ test("signed HTTP Events API verifies signatures, answers url_verification, and 
     assert.equal(starts[0].prompt, "hello")
     assert.equal(delivered.at(-1)?.text, "events-api-answer")
 
+    const key = `slack:sender:${installation}:U2`
+    const box = new SecretBox(devConfig.sessionSecret)
+    await store.updateGatewayGrant(key, async raw => {
+      const saved = box.open<{ account: { directoryId?: string } }>(key, raw)!
+      delete saved.account.directoryId
+      return box.seal(key, saved)
+    })
     active = false
     const after = JSON.stringify(slackEvent("<@U1> again", "im", "U2", { ts: "1700000000.000200", type: "message" }))
     assert.equal((await app.inject({ method: "POST", url: "/hooks/slack/events", headers: signSlackBody(appCreds.signingSecret, after), payload: after })).statusCode, 200)

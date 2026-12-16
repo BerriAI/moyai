@@ -73,7 +73,7 @@ interface LinkedAccount {
   userId: string
   teamId: string | null
   revision?: string
-  /** The person's directory key, checked before each turn so disabled or removed people lose Slack access. */
+  /** The person's directory key, checked before each turn so disabled or removed people lose Slack access. Older links fall back to `userId`. */
   directoryId?: string
 }
 interface SenderLink {
@@ -144,7 +144,7 @@ export class WorkspaceMessages {
   }
 
   private async accountActive(account: LinkedAccount) {
-    return !this.isActive || !account.directoryId || this.isActive(account.directoryId)
+    return !this.isActive || this.isActive(account.directoryId ?? account.userId)
   }
 
   async issueProfileLink(installation: string, sender: string, expiresAt: number) {
