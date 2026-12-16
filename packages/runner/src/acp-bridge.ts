@@ -13,7 +13,7 @@ import {
   type SessionNotification, type SystemPrompt, type ToolCall, type ToolCallUpdate,
 } from "@agentclientprotocol/sdk/unstable"
 import {
-  DEFAULT_HARNESSES, joinTextSegments, PLAN_LIMITS, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
+  applyModelPolicy, DEFAULT_HARNESSES, joinTextSegments, PLAN_LIMITS, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
   type PlanEntry, type RunnerStreamEvent, type RunnerTurnRequest, type ToolActivityDetails,
 } from "@moyai/shared"
 import { computerToolName } from "./computer/events.js"
@@ -1017,8 +1017,8 @@ export class AcpBridge {
         }
         if (turnScoped) reportCache("turn_scoped")
         const gatewayBase = stripTrailingSlashes(req.gatewayBaseUrl)
-        const useGatewayRelay = gatewayBase.endsWith("/api/internal/gateway/v1") &&
-          (!turnScoped || (req.harness.command === "hermes" && !hasGitHubCredentials(req.env) && this.prepared.has(req.harness.id)))
+        const useGatewayRelay = Boolean(req.gatewayModelMetadata) || (gatewayBase.endsWith("/api/internal/gateway/v1") &&
+          (!turnScoped || (req.harness.command === "hermes" && !hasGitHubCredentials(req.env) && this.prepared.has(req.harness.id))))
         if (useGatewayRelay) assertHttpUrl(gatewayBase)
         const traceHeaders = (): Record<string, string> => {
           const headers = injectRunnerTraceHeaders()
@@ -1063,7 +1063,7 @@ export class AcpBridge {
 
         const directGatewayKey = useGatewayRelay ? undefined : req.gatewayApiKey
         const fingerprint = createHmac("sha256", this.fingerprintKey).update(JSON.stringify([
-          req.harness, req.modelId, req.gatewayBaseUrl,
+          req.harness, req.modelId, req.gatewayBaseUrl, useGatewayRelay,
           Object.entries(turnScoped ? req.env : withoutGitHubCredentials(req.env)).sort(([left], [right]) => left.localeCompare(right)),
           upstreamMcp.map(server => server.name), leaseGit,
           turnScoped ? req.runId : undefined,
@@ -1381,7 +1381,9 @@ export class AcpBridge {
             try {
               signal.throwIfAborted()
               entry.relay?.begin(useGatewayRelay ? { url: gatewayBase,
-                headers: { Authorization: `Bearer ${req.gatewayApiKey}` } } : undefined, upstreamMcp, acpTraceHeaders, signal, resetPromptTimeout)
+                headers: { Authorization: `Bearer ${req.gatewayApiKey}` },
+                ...(req.gatewayModelMetadata && { modelMetadata: { ...req.gatewayModelMetadata, selected: req.modelId } }),
+              } : undefined, upstreamMcp, acpTraceHeaders, signal, resetPromptTimeout)
               entry.git?.begin(req.env)
               if (entry.capabilities || entry.initialized) {
                 // A JSON-RPC method-not-found response also proves the transport is responsive.
@@ -1697,7 +1699,7 @@ export class AcpBridge {
       headers,
       signal,
       redirect: "error",
-      body: JSON.stringify({
+      body: JSON.stringify(applyModelPolicy("chat/completions", {
         model: req.modelId,
         stream: true,
         messages: [
@@ -1709,7 +1711,7 @@ export class AcpBridge {
           { role: "user", content: req.prompt },
         ],
         user: req.attribution["x-moyai-user-id"],
-      }),
+      }, req.gatewayModelMetadata?.policy)),
     })
 
     span?.setAttribute("http.response.status_code", res.status)

@@ -233,11 +233,19 @@ describe("delegated LiteLLM sign-in", () => {
     let team = "engineering"
     let revocations = 0
     let forwardedModel: string | undefined
+    let policyFields: object | undefined
+    let modelId: string
     t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
       if (url === `${issuer}/v1/responses`) {
         checkProof(init, url, "access-one")
-        forwardedModel = JSON.parse(String(init.body)).model
+        const { model, ...parameters } = JSON.parse(String(init.body))
+        forwardedModel = model
+        policyFields = parameters
         return Response.json({})
+      }
+      if (url === `${issuer}/model/info`) {
+        checkProof(init, url, "access-one")
+        return Response.json({ data: [{ model_name: modelId, model_info: { mode: "responses", supports_reasoning: true, max_output_tokens: 2048 } }] })
       }
       if (url === `${issuer}/revoke`) {
         revocations++
@@ -253,6 +261,7 @@ describe("delegated LiteLLM sign-in", () => {
     const first = await signIn()
     const user = await login.identify(first)
     const session = await server.orchestrator.createSession({ userId: user.id })
+    modelId = session.modelId
     assert.equal(session.teamId, team)
     team = "finance"
     const second = await signIn()
@@ -269,12 +278,15 @@ describe("delegated LiteLLM sign-in", () => {
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
     })
     const access = await gateway.runnerAccess(user.id, run.id, "trace")
-    const relay = (model: string) => app.inject({
-      method: "POST", url: "/api/internal/gateway/v1/responses", payload: { model },
+    const relay = (model: string, overrides?: object) => app.inject({
+      method: "POST", url: "/api/internal/gateway/v1/responses", payload: { model, ...overrides },
       headers: { authorization: `Bearer ${access.gatewayApiKey}` },
     })
     assert.equal((await relay("other-model")).statusCode, 200)
     assert.equal(forwardedModel, session.modelId)
+    assert.deepEqual(policyFields, { reasoning: { effort: "medium" }, max_output_tokens: 2048 })
+    assert.equal((await relay(session.modelId, { reasoning: { effort: "low" }, max_output_tokens: 1024 })).statusCode, 200)
+    assert.deepEqual(policyFields, { reasoning: { effort: "low" }, max_output_tokens: 1024 })
     await login.logout(first)
     assert.equal(revocations, 1)
     assert.equal((await relay(session.modelId)).statusCode, 401)

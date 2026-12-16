@@ -633,6 +633,13 @@ describe("@moyai/server end-to-end lifecycle", () => {
       messages: Array<{ role: string; content: string }>
     }> = []
     const gatewayServer = createHttpServer(async (req, res) => {
+      if (req.url === "/model/info") {
+        res.writeHead(200, { "content-type": "application/json" })
+        res.end(JSON.stringify({ data: [{
+          model_name: "claude-sonnet-4", model_info: { mode: "chat", supports_reasoning: true, max_output_tokens: 4096 },
+        }] }))
+        return
+      }
       if (req.url?.endsWith("/models")) {
         res.writeHead(200, { "content-type": "application/json" })
         res.end(JSON.stringify({ data: [{ id: "claude-sonnet-4", owned_by: "anthropic" }] }))
@@ -651,6 +658,13 @@ describe("@moyai/server end-to-end lifecycle", () => {
       for await (const chunk of req) chunks.push(Buffer.from(chunk))
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
         messages?: Array<{ role: string; content: string }>
+        model?: string
+        reasoning_effort?: string
+        max_completion_tokens?: number
+      }
+      if (body.model === "claude-sonnet-4") {
+        assert.equal(body.reasoning_effort, "medium")
+        assert.equal(body.max_completion_tokens, 4096)
       }
       capturedPrompts.push({
         runId,
