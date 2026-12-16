@@ -35,6 +35,7 @@ import { workspaceReply } from "../workspace/reply.js"
 import { admitTask, chatSettings, reportTask, taskError, taskKey, type TaskRequest } from "./tasks.js"
 import { delegationAccess } from "./delegation-access.js"
 import { steer, type Direction } from "./steering.js"
+import { resolveSessionDefaults } from "../session-defaults.js"
 
 interface NewSession {
   userId: string
@@ -515,7 +516,8 @@ export class SessionOrchestrator {
 
   async createSession(params: NewSession): Promise<Session> {
     const { conversation } = params
-    const harness = this.getHarness(params.harnessId ?? "claude-code")
+    const resolved = await this.resolveNewSession(params)
+    const harness = this.getHarness(resolved.harnessId)
     const blueprint = this.getBlueprint(params.blueprintId)
     return withSpan(
       "moyai.session.create",
@@ -523,12 +525,12 @@ export class SessionOrchestrator {
         "moyai.user_id": params.userId,
         "moyai.harness_id": harness.id,
         "moyai.blueprint_id": blueprint.id,
-        "moyai.model_id": params.modelId ?? this.config.defaultModel,
+        "moyai.model_id": resolved.modelId,
         ...(params.botId ? { "moyai.bot_id": params.botId } : {}),
       },
       async (span) => {
         const account = await this.gateway.login?.account(params.userId, conversation?.loginRevision)
-        let session = this.newSession({ ...params, teamId: account ? account.user.teamId : params.teamId })
+        let session = this.newSession({ ...resolved, teamId: account ? account.user.teamId : params.teamId })
         if (!conversation) {
           span.setAttribute("moyai.session_id", session.id)
           return this.store.createSession(session)
@@ -552,8 +554,15 @@ export class SessionOrchestrator {
     )
   }
 
-  private newSession(params: NewSession): Session {
-    const harness = this.getHarness(params.harnessId ?? "claude-code")
+  private async resolveNewSession(params: NewSession, store = this.store) {
+    const { harnessId, modelId } = params
+    if (harnessId !== undefined && modelId !== undefined) return { ...params, harnessId, modelId }
+    const defaults = await resolveSessionDefaults(store, this.config)
+    return { ...params, harnessId: harnessId ?? defaults.harnessId, modelId: modelId ?? defaults.modelId }
+  }
+
+  private newSession(params: NewSession & { harnessId: string; modelId: string }): Session {
+    const harness = this.getHarness(params.harnessId)
     const blueprint = this.getBlueprint(params.blueprintId)
     const now = new Date().toISOString()
     return {
@@ -568,7 +577,7 @@ export class SessionOrchestrator {
       botId: params.botId ?? null,
       harnessId: harness.id,
       blueprintId: blueprint.id,
-      modelId: params.modelId ?? this.config.defaultModel,
+      modelId: params.modelId,
       runtimeProfile: blueprint.runtimeProfile,
       status: "idle",
       nativeSessionId: null,
@@ -606,12 +615,12 @@ export class SessionOrchestrator {
       }
       const summary = input.prompt.length > 48 ? `${input.prompt.slice(0, 48)}…` : input.prompt
       const sessionDraft = {
-        ...this.newSession({
+        ...this.newSession(await this.resolveNewSession({
           userId, teamId, parentSessionId, botId: bot?.id,
           title: automation ? `[Auto] ${automation.name}` : `${bot?.name}: ${summary}`,
           harnessId: bot?.harnessId ?? automation?.harnessId,
           blueprintId: bot?.blueprintId ?? automation?.blueprintId, modelId: bot?.modelId,
-        }),
+        }, store)),
         taskKey: key, automationId: automation?.id ?? null,
       }
       const session = await withSpan(

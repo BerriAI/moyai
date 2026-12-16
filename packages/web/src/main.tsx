@@ -1,6 +1,6 @@
 import React from "react"
 import { createRoot } from "react-dom/client"
-import { preferredHarness, type Approval, type HarnessEntry, type Run, type Session, type SessionEvent, type Mention, type SkillRef } from "@moyai/shared"
+import type { Approval, HarnessEntry, Run, Session, SessionEvent, Mention, SkillRef } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
 import { initializeAppearance } from "./appearance"
@@ -18,13 +18,14 @@ import {
   BotsPanel,
   IntegrationsPanel,
 } from "./components/Panels"
-import { ApiError, api, subscribeSessionEvents, type ModelItem, type StreamState } from "./v2-api"
+import { ApiError, api, subscribeSessionEvents, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
 import { applySessionRevision, applySubmittedRun, coalesceSessionRefresh, openCreatedSession, openSessionTranscript, SessionTranscriptCache } from "./sessionTranscript"
 import { buildSessionUrl, parseSessionId } from "./sessionRoute"
-import { modelForHarness, sortModels } from "./modelSelection"
+import { draftSessionOptions, modelForHarness, selectDraftDefaults, selectDraftHarness, sortModels } from "./modelSelection"
 
 const Settings = React.lazy(() => import("./components/Settings"))
 const emptyTimeline = createSessionTimeline().snapshot()
+const initialDefaults = { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" }
 
 function App({ account, onAccountChange, initialDraft }: {
   account?: GatewayAccount; onAccountChange: AccountUpdate; initialDraft: string
@@ -104,9 +105,11 @@ function App({ account, onAccountChange, initialDraft }: {
   const [models, setModels] = React.useState<ModelItem[]>([])
   const [gatewayRevision, setGatewayRevision] = React.useState<string | null>(null)
 
-  const [selectedHarness, setSelectedHarnessState] = React.useState("claude-code")
-  const [selectedModel, setSelectedModel] = React.useState(account ? "" : "anthropic/claude-fable-5")
-  const preferredModelApplied = React.useRef(false)
+  const [defaults, setDefaults] = React.useState<SessionDefaults>()
+  const [draftChoice, setDraftChoice] = React.useState<Partial<SessionDefaults>>()
+  const [sessionChoice, setSessionChoice] = React.useState<SessionDefaults>(initialDefaults)
+  const { harnessId: selectedHarness, modelId: selectedModel } = activeSessionId
+    ? sessionChoice : selectDraftDefaults(models, defaults ?? initialDefaults, draftChoice)
   const accountId = account?.id
   const transcriptCache = React.useMemo(() => new SessionTranscriptCache(), [accountId])
   const [sessionError, setSessionError] = React.useState("")
@@ -115,10 +118,12 @@ function App({ account, onAccountChange, initialDraft }: {
   const [modelError, setModelError] = React.useState("")
   const modelFor = (harness: string) => modelForHarness(models, harness)
   const setSelectedHarness = (harness: string) => {
-    preferredModelApplied.current = true
-    setSelectedHarnessState(harness)
-    const model = modelFor(harness)
-    if (model) setSelectedModel(model)
+    if (activeSessionId) setSessionChoice({ harnessId: harness, modelId: modelFor(harness) ?? selectedModel })
+    else setDraftChoice(previous => selectDraftHarness(models, harness, previous))
+  }
+  const setSelectedModel = (modelId: string) => {
+    if (activeSessionId) setSessionChoice({ harnessId: selectedHarness, modelId })
+    else setDraftChoice(current => ({ ...current, modelId }))
   }
   const closeMobileSidebar = React.useCallback(() => setMobileOpen(false), [])
 
@@ -181,39 +186,27 @@ function App({ account, onAccountChange, initialDraft }: {
       if (!cancelled) setModelError(error instanceof Error ? error.message : String(error))
     }
     void Promise.all([
-      api.harnesses().then((r) => setHarnesses(r.harnesses)).catch(failed),
+      api.harnesses().then(r => {
+        if (cancelled) return
+        setHarnesses(r.harnesses)
+        setDefaults(r.defaults)
+      }).catch(failed),
       api.models().then((r) => {
         if (cancelled) return
         const sorted = sortModels(r.models)
         setModels(sorted)
         if (accountId && !sorted.length) {
-          setSelectedModel("")
           setModelError("No models are available. Ask an admin to check the AI Gateway settings.")
-        }
-        const preferred = sorted[0]
-        if (preferred && !activeSessionIdRef.current) {
-          preferredModelApplied.current = true
-          setSelectedModel(preferred.id)
-          setSelectedHarnessState(preferredHarness(preferred.id))
         }
       }).catch((error) => {
         if (cancelled) return
         setModels([])
-        setSelectedModel("")
         failed(error)
       }),
       refreshSessions().catch(failed),
     ])
     return () => { cancelled = true }
   }, [refreshSessions, accountId, gatewayRevision])
-
-  React.useEffect(() => {
-    if (activeSessionId || !models.length) return
-    if (preferredModelApplied.current && selectedModel) return
-    preferredModelApplied.current = true
-    setSelectedModel(models[0].id)
-    setSelectedHarnessState(preferredHarness(models[0].id))
-  }, [activeSessionId, selectedModel, models])
 
   React.useEffect(() => {
     appliedSessionRevision.current = ++sessionRefreshRef.current
@@ -292,9 +285,7 @@ function App({ account, onAccountChange, initialDraft }: {
         setSessionLoadError("")
         setActiveSession(detail.session)
         if (!detail.session.isBotChat) {
-          preferredModelApplied.current = true
-          setSelectedHarnessState(detail.session.harnessId)
-          setSelectedModel(detail.session.modelId)
+          setSessionChoice({ harnessId: detail.session.harnessId, modelId: detail.session.modelId })
         }
         setRuns(detail.runs)
         setApprovals(detail.approvals.filter(a => !decidedApprovals.current.has(a.id)))
@@ -368,12 +359,11 @@ function App({ account, onAccountChange, initialDraft }: {
   }, [activeSessionId, sessionLoadAttempt, dismissApproval, navigateSession, refreshSessions, transcriptCache])
 
   const handleSubmitPrompt = async (prompt: string, mentions?: Mention[]) => {
-    if (account && !activeSession?.isBotChat && !selectedModel) throw new Error(modelError || "Waiting for your LiteLLM models.")
     if (!activeSessionId) {
+      const options = draftSessionOptions(models, selectedModel, draftChoice, defaults, Boolean(account), modelError)
       await openCreatedSession(() => api.createSession({
         prompt, mentions,
-        harnessId: selectedHarness,
-        modelId: selectedModel,
+        ...options,
         operationKey: `op-${crypto.randomUUID()}`,
       }), () => activeSessionIdRef.current, (detail) => {
         if (detail.runs.length) setRuns(detail.runs)
@@ -384,6 +374,8 @@ function App({ account, onAccountChange, initialDraft }: {
           setTimeline(createSessionTimeline(detail.events).snapshot())
           setApprovals([])
         }
+        setDraftChoice(undefined)
+        setSessionChoice({ harnessId: detail.session.harnessId, modelId: detail.session.modelId })
         navigateSession(detail.session.id)
       })
       void refreshSessions().catch(() => setSessionError("Couldn’t update recent sessions."))
@@ -475,7 +467,7 @@ function App({ account, onAccountChange, initialDraft }: {
             allowToolChoice={account?.gatewaySignIn}
             onManageRepositories={openGitHubSettings}
             onChangeHarness={setSelectedHarness}
-            onChangeModel={(model) => { preferredModelApplied.current = true; setSelectedModel(model) }}
+            onChangeModel={setSelectedModel}
             onSubmitPrompt={handleSubmitPrompt}
             onInterrupt={async () => {
               const sessionId = activeSessionId
@@ -553,6 +545,7 @@ function App({ account, onAccountChange, initialDraft }: {
         {activeTab === "settings" && account && (
           <React.Suspense fallback={<p role="status">Loading settings…</p>}>
             <Settings account={account} onAccountChange={onAccountChange} section={settingsSection} onSelectSection={setSettingsSection}
+              harnesses={harnesses} models={models} modelsError={modelError} onSessionDefaultsChange={setDefaults}
               onGatewayChange={settings => {
                 setGatewayRevision(settings.updatedAt)
                 onAccountChange({

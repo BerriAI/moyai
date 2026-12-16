@@ -161,6 +161,18 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const { session } = response.json()
     assert.equal(session.harnessId, "claude-code")
     assert.equal(session.modelId, "anthropic/claude-fable-5")
+    await server.store.putSetting("session_defaults", { harnessId: "codex", modelId: "openai/gpt-5.4" })
+    for (const [payload, harnessId, modelId] of [
+      [{}, "codex", "openai/gpt-5.4"],
+      [{ harnessId: "claude-code" }, "claude-code", "openai/gpt-5.4"],
+      [{ modelId: "openai/gpt-5.5" }, "codex", "openai/gpt-5.5"],
+      [{ harnessId: "claude-code", modelId: "anthropic/claude-sonnet-4-6" }, "claude-code", "anthropic/claude-sonnet-4-6"],
+    ] as const) {
+      const created = await server.app.inject({ method: "POST", url: "/api/sessions", payload })
+      assert.equal(created.statusCode, 201, created.body)
+      const { session: actual } = created.json()
+      assert.deepEqual([actual.harnessId, actual.modelId], [harnessId, modelId])
+    }
   })
 
   const database = process.env.MOYAI_TEST_DATABASE_URL

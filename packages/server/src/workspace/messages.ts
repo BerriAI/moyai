@@ -1,10 +1,11 @@
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, randomUUID } from "node:crypto"
 import { setTimeout as delay } from "node:timers/promises"
-import { preferredHarness, type SessionEvent } from "@moyai/shared"
+import type { SessionEvent } from "@moyai/shared"
 import type { AuthUser } from "../auth/auth.js"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { SignInRequired, type GatewayLogin } from "../gateway/login.js"
+import { resolveSessionDefaults } from "../session-defaults.js"
 
 /** Resolves the Moyai account behind a linked sender, whether it signs in with a password or through LiteLLM. */
 export type SenderLogin = Pick<GatewayLogin, "account" | "hasActiveGrant">
@@ -539,14 +540,19 @@ export class WorkspaceMessages {
         await this.updateFollowUp(queueKey, waiter, { timestamp: message.metadata.ts })
       }
       if (context.followUpOnly) context.progress?.("queued")
-      if (!existing) context.progress?.("starting")
-      let session = existing ?? await this.sessions.createSession({
-        userId, teamId: teamId ?? undefined, title: `${this.channel.name} · ${prompt.slice(0, 48)}`, harnessId: preferredHarness(this.defaultModel),
-        conversation: {
-          key: conversationKey,
-          loginRevision: revision,
-        },
-      })
+      let session = existing
+      if (!session) {
+        context.progress?.("starting")
+        const defaults = await resolveSessionDefaults(this.store, { defaultModel: this.defaultModel })
+        session = await this.sessions.createSession({
+          userId, teamId: teamId ?? undefined, title: `${this.channel.name} · ${prompt.slice(0, 48)}`,
+          ...defaults,
+          conversation: {
+            key: conversationKey,
+            loginRevision: revision,
+          },
+        })
+      }
       let threadContext: string | undefined
       await context.onSession?.(session.id, owner.senderId)
       // A receiver can exit after creating the conversation but before

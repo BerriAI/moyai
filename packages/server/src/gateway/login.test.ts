@@ -347,7 +347,7 @@ describe("delegated LiteLLM sign-in", () => {
     // Exercise durable admission without requiring a Temporal worker or database in unit tests.
     const store = new PostgresStore("")
     t.after(() => store.close())
-    for (const name of ["createSession", "findRunByOperationKey", "createRun", "appendEvent"] as const) {
+    for (const name of ["getSetting", "createSession", "findRunByOperationKey", "createRun", "appendEvent"] as const) {
       t.mock.method(store, name, memory[name].bind(memory))
     }
     const sessions = new SessionOrchestrator(
