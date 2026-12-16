@@ -10,7 +10,9 @@ import { SessionOrchestrator } from "./lifecycle.js"
 import { createSandboxProvider } from "./opensandbox.js"
 import { createCheckpointStorage } from "./storage.js"
 
-const testDatabaseUrl = "postgres://moyai:test-services-fixture@qa-db.example.test:5432/moyai_test"
+// Composed at runtime so the fixture never commits a credential-shaped literal.
+const testDatabasePassword = randomUUID()
+const testDatabaseUrl = `postgres://moyai:${testDatabasePassword}@qa-db.example.test:5432/moyai_test`
 const testTemporalAddress = "qa-temporal.example.test:7233"
 const controlPlaneDatabaseUrl = "postgres://control-plane.example.test:5432/moyai"
 

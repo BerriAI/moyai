@@ -501,7 +501,9 @@ createInterface({ input: process.stdin }).on("line", line => {
     process.env.PATH = [workspaceDir, originalPath].filter(Boolean).join(delimiter)
     const app = createRunnerApp({ workspaceDir })
     t.after(() => app.close())
-    const databaseUrl = "postgres://moyai:redact-me-fixture@qa-db.example.test:5432/moyai_test"
+    // Composed at runtime so the fixture never commits a credential-shaped literal.
+    const databasePassword = `redact-${randomUUID()}`
+    const databaseUrl = `postgres://moyai:${databasePassword}@qa-db.example.test:5432/moyai_test`
     const response = await app.inject({
       method: "POST",
       url: "/turns",
@@ -515,7 +517,7 @@ createInterface({ input: process.stdin }).on("line", line => {
     })
     const events = response.body.trim().split("\n").map(line => JSON.parse(line) as RunnerStreamEvent)
     assert.equal(events.at(-1)?.type, "error")
-    assert.ok(!response.body.includes("redact-me-fixture"), "database URL leaked into turn events")
+    assert.ok(!response.body.includes(databasePassword), "database URL leaked into turn events")
     assert.match(JSON.stringify(events.at(-1)), /\[REDACTED\]/)
   })
 
