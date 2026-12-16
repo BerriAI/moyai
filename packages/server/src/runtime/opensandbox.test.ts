@@ -1008,3 +1008,73 @@ it("overlaps both ready generations until the new reserve meets capacity, queuei
     assert.ok(kill.mock.calls.every(call => !String(call.arguments[0]).startsWith("previous-")),
       "warming the next generation never retires the serving generation's sandboxes")
   })
+
+it("isolates a legacy pool's holds per generation so a rollout prewarms without freeing the previous reserve",
+  { skip: !rolloutDatabaseUrl }, async t => {
+    const db = new pg.Pool({ connectionString: rolloutDatabaseUrl, max: 4 })
+    const store = new PostgresStore(db)
+    const pool = `legacy-${randomUUID()}`
+    const blueprint = DEFAULT_BLUEPRINTS[0]
+    t.after(async () => {
+      await db.query("DELETE FROM sandbox_warm_slots WHERE pool LIKE $1", [`${pool}%`])
+      await db.query("DELETE FROM sandbox_warm_generations WHERE pool LIKE $1", [`${pool}%`])
+      await db.query("DELETE FROM sandbox_warm_cleanup WHERE pool LIKE $1", [`${pool}%`])
+      await db.query("DELETE FROM sandbox_warm_demand WHERE pool LIKE $1", [`${pool}%`])
+      await store.close()
+    })
+    await store.init()
+    let coldCreates = 0
+    t.mock.method(Sandbox, "create", async (options: Parameters<typeof Sandbox.create>[0]) => {
+      if (options.timeoutSeconds !== blueprint.idleTimeoutSeconds) coldCreates++
+      const generation = options.image === "registry.example.test/moyai:next" ? "next" : "previous"
+      const id = `${generation}-${randomUUID().slice(0, 8)}`
+      return {
+        id, close: async () => {},
+        getEndpoint: async () => ({ endpoint: `http://${id}.test` }),
+      } as unknown as Sandbox
+    })
+    t.mock.method(Sandbox, "connect", async ({ sandboxId }: { sandboxId: string }) => ({
+      id: sandboxId, close: async () => {},
+      getEndpoint: async () => ({ endpoint: `http://${sandboxId}.test` }),
+    }) as unknown as Sandbox)
+    t.mock.method(SandboxManager.prototype, "renewSandbox", async () => {})
+    const kill = t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
+    t.mock.method(globalThis, "fetch", async (url: string) => url.endsWith("/activity")
+      ? Response.json({ canStartTurn: true })
+      : new Response(null, { status: 200 }))
+    const environment = {
+      OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+      MOYAI_OPENSANDBOX_WARM_POOL_MIN: "1",
+      MOYAI_OPENSANDBOX_WARM_POOL_MAX: "1",
+    }
+    const previous = new OpenSandboxProvider(
+      loadConfig({ ...environment, MOYAI_SANDBOX_IMAGE: "registry.example.test/moyai:previous" }), undefined, store.warmSlots(pool))
+    const next = new OpenSandboxProvider(
+      loadConfig({ ...environment, MOYAI_SANDBOX_IMAGE: "registry.example.test/moyai:next" }), undefined, store.warmSlots(pool))
+    t.after(async () => {
+      await next.close()
+      await previous.close()
+    })
+    const settle = async (provider: OpenSandboxProvider, expected: number) => {
+      const until = Date.now() + 10_000
+      while ((await provider.status()).warmAvailable !== expected && Date.now() < until) await delay(10)
+      assert.equal((await provider.status()).warmAvailable, expected)
+    }
+
+    // Without a ready reserve configured, the next generation still prewarms
+    // its own slot space while the previous generation's hold stays ready.
+    previous.warmup(blueprint)
+    await settle(previous, 1)
+    next.warmup(blueprint)
+    await settle(next, 1)
+    assert.equal((await previous.status()).warmAvailable, 1, "the serving generation keeps its ready reserve")
+
+    const served = await previous.allocate("session-serving", blueprint)
+    assert.equal(served.fromWarmPool, true)
+    assert.match(served.sandboxId, /^previous-/)
+    await settle(previous, 1)
+    await settle(next, 1)
+    assert.equal(coldCreates, 0, "the legacy rollout never created a sandbox on an allocation path")
+    assert.ok(kill.mock.calls.every(call => !String(call.arguments[0]).startsWith("previous-")),
+      "warming the next generation never retires the serving generation's sandboxes")
+  })

@@ -57,8 +57,9 @@ export class PostgresWarmSlots implements WarmSlots {
       FROM generate_series(1, $4::integer) n
       WHERE COALESCE((
         SELECT compatibility FROM sandbox_warm_generations
-        WHERE pool = $1 AND last_seen_at > statement_timestamp() - interval '2 minutes'
-        ORDER BY generation DESC LIMIT 1
+        WHERE pool = $1 AND activated_at IS NOT NULL
+          AND last_seen_at > statement_timestamp() - interval '2 minutes'
+        ORDER BY activated_at DESC LIMIT 1
       ), $6) = $6 AND NOT EXISTS (
         SELECT 1 FROM sandbox_warm_slots WHERE pool = $1 AND slot = n AND expires_at > clock_timestamp()
       ) ORDER BY n LIMIT 1
@@ -125,18 +126,33 @@ export class PostgresWarmSlots implements WarmSlots {
     try {
       await tx.query("BEGIN")
       await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 747150))", [this.pool])
+      // Registration is only a liveness heartbeat. Authority comes from the
+      // explicit activation below, so a compatibility key first seen late can
+      // register as a desired candidate but never outrank the live pool.
+      await tx.query(`
+        INSERT INTO sandbox_warm_generations (pool, compatibility, last_seen_at)
+        VALUES ($1, $2, clock_timestamp())
+        ON CONFLICT (pool, compatibility) DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at`,
+      [this.pool, compatibility])
       const { rows: [active] } = await tx.query<{ compatibility: string }>(`
         SELECT compatibility FROM sandbox_warm_generations
-        WHERE pool = $1 AND last_seen_at > statement_timestamp() - interval '2 minutes'
-        ORDER BY generation DESC LIMIT 1`, [this.pool])
+        WHERE pool = $1 AND activated_at IS NOT NULL
+          AND last_seen_at > statement_timestamp() - interval '2 minutes'
+        ORDER BY activated_at DESC LIMIT 1`, [this.pool])
       let retired: WarmSlot[] = []
-      // A compatibility hash identifies a spec but doesn't order deployments.
+      // A compatibility hash identifies a spec but doesn't order deployments:
+      // cutover is explicit. A desired candidate keeps heartbeating and takes
+      // over only after the active generation stops heartbeating (its pods
+      // were replaced or rolled back), so a trim never retires a live pool
+      // and reserve() never fences the replicas that are still serving it.
       if (!active || active.compatibility === compatibility) {
+        // activated_at is a tenure heartbeat, not a first-seen rank: the
+        // generation exercising authority refreshes it on every trim, so a
+        // deposed key that comes back to life never outranks the incumbent
+        // with a stale activation stamp from an earlier takeover.
         await tx.query(`
-          INSERT INTO sandbox_warm_generations (pool, compatibility, last_seen_at)
-          VALUES ($1, $2, clock_timestamp())
-          ON CONFLICT (pool, compatibility) DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at`,
-        [this.pool, compatibility])
+          UPDATE sandbox_warm_generations SET activated_at = clock_timestamp()
+          WHERE pool = $1 AND compatibility = $2`, [this.pool, compatibility])
         retired = await this.trimActive(tx, { min, max }, compatibility)
       }
       await tx.query("COMMIT")

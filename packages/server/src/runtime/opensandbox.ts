@@ -293,7 +293,11 @@ export class OpenSandboxProvider implements SandboxProvider {
     this.blueprint = blueprint
     this.compatibility = this.creationSpec(blueprint).then(spec => {
       const compatibility = createHash("sha256").update(JSON.stringify(spec)).digest("hex")
-      if (this.config.openSandboxReadyReserve) this.slots = this.slots.forGeneration?.(compatibility) ?? this.slots
+      // Generation-isolated holds: every reservation, including an ambiguous
+      // create still waiting for its sandbox id, lives in this generation's
+      // own slot space, so another generation's rollout can never free it or
+      // reuse its slot while the created sandbox may still be running.
+      this.slots = this.slots.forGeneration?.(compatibility) ?? this.slots
       return compatibility
     })
     this.timer = setInterval(() => this.refill(), 1000)
