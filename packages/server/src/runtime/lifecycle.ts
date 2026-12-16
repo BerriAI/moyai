@@ -4,6 +4,7 @@ import { SpanKind, SpanStatusCode } from "@opentelemetry/api"
 import { SandboxApiException } from "@alibaba-group/opensandbox"
 import { Agent } from "undici"
 import {
+  CHECKPOINT_UPLOAD_MARGIN_MS,
   DEFAULT_BLUEPRINTS,
   DEFAULT_HARNESSES,
   joinTextSegments,
@@ -46,7 +47,7 @@ import { SecretBox, WorkspaceAccessRevoked, workspaceDirection, workspaceInputs 
 import { workspaceReply } from "../workspace/reply.js"
 import { PullRequestReviewLoop } from "./pr-review-loop.js"
 import { admitTask, chatSettings, reportTask, taskError, taskKey, type TaskRequest } from "./tasks.js"
-import { delegationAccess } from "./delegation-access.js"
+import { delegationAccess, sessionLookupAccess } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
 import { taskFollowupPrefix } from "./tasks.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
@@ -771,6 +772,13 @@ export class SessionOrchestrator {
         let session = this.newSession({ ...resolved, teamId: account ? account.user.teamId : params.teamId })
         if (!conversation) {
           span.setAttribute("moyai.session_id", session.id)
+          if (session.isBotChat && session.botId) {
+            const botId = session.botId
+            return this.store.withTaskLock(botId, null, async tx => {
+              if (!(await tx.getBot(botId))?.enabled) throw taskError(409, "This bot is unavailable.")
+              return tx.createSession(session)
+            })
+          }
           return this.store.createSession(session)
         }
         // Commit the session and its encrypted conversation mapping under one lock.
@@ -1547,6 +1555,9 @@ export class SessionOrchestrator {
     secrets.push(delegation.token)
     const delegationPayload = !run.operationKey.startsWith(taskFollowupPrefix)
       && ((session.isBotChat && bot?.maxChildSessions) || repositories.promptPrefix) ? delegation : undefined
+    // Interactive turns can look up the owner's other sessions: the same scope the owner already sees.
+    const sessionLookup = allowTools ? sessionLookupAccess(this.config, run.id) : undefined
+    if (sessionLookup) secrets.push(sessionLookup.token)
     const hindsight = botId ? this.config.hindsightMcp?.[session.userId]?.[botId] : undefined
     if (hindsight) secrets.push(hindsight.token)
     const testServices = this.testServiceEnv(blueprint.id, bot, session.userId)
@@ -1556,7 +1567,7 @@ export class SessionOrchestrator {
     const body = JSON.stringify({
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
       workspacePreparation,
-      delegation: delegationPayload, hindsight,
+      delegation: delegationPayload, sessionLookup, hindsight,
       computerKey: allowTools && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
       workspaceInstructions,
       prompt: [repositories.promptPrefix, bot?.systemPrompt, connectorHint, handoff.prompt].filter(Boolean).join("\n\n"),
@@ -2003,6 +2014,15 @@ export class SessionOrchestrator {
         )
       } catch (error) {
         if (cancelPreparedMcp) {
+          if (submitted && !recovery?.signal.aborted && !(error instanceof LostOwnership)) {
+            const failure = await this.diagnoseRunnerLoss(boundSession, recovery?.signal)
+            if (failure) {
+              await finish("failed", failure, undefined, boundSession).catch(cause => {
+                if (!(cause instanceof LostOwnership)) throw cause
+              })
+              return
+            }
+          }
           const disposed = await cancelPreparedMcp()
           if (!disposed) {
             await finish("failed", "Could not discard prepared MCP session.", undefined, boundSession, true)
@@ -2040,8 +2060,11 @@ export class SessionOrchestrator {
           return
         }
         const candidate = boundSession ?? sessionBeforeBinding
+        const binding = boundSession ?? (candidate && run.sandboxId === candidate.sandboxId && run.writerEpoch === candidate.writerEpoch
+          ? candidate : undefined)
         if (candidate?.sandboxId && isUnusableSandbox(error)) {
-          await finish("failed", submitted ? sandboxReclaimed : admissionUnavailable, undefined, candidate)
+          const failure = submitted ? await this.diagnoseRunnerLoss(binding, recovery?.signal) : undefined
+          await finish("failed", failure ?? (submitted ? sandboxReclaimed : admissionUnavailable), undefined, candidate)
           return
         }
         if (submitted && error instanceof Error) {
@@ -2051,8 +2074,6 @@ export class SessionOrchestrator {
           }
         }
         if (submitted) {
-          const binding = boundSession ?? (candidate && run.sandboxId === candidate.sandboxId && run.writerEpoch === candidate.writerEpoch
-            ? candidate : undefined)
           const failure = await this.diagnoseRunnerLoss(binding, recovery?.signal)
           if (failure) {
             await finish("failed", failure).catch(cause => {
@@ -2383,6 +2404,7 @@ export class SessionOrchestrator {
             writerEpoch: session.writerEpoch,
             uploadUrl,
             nativeStatePaths: harness.nativeStatePaths,
+            archiveBudgetMs: budgetMs - (this.storage.checkpointTransferTimeoutMs ?? 0) - CHECKPOINT_UPLOAD_MARGIN_MS,
           }),
         } satisfies RequestInit & { dispatcher: Agent }
         const res = await fetch(`${endpoint}/checkpoint`, options).catch(err => {
