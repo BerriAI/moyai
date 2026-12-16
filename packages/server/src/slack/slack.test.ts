@@ -60,6 +60,14 @@ function signSlackBody(secret: string, body: string, timestamp = Math.floor(Date
   }
 }
 
+async function signedEvent(app: ReturnType<typeof Fastify>, event: ReturnType<typeof slackEvent>) {
+  const body = JSON.stringify(event)
+  const result = await app.inject({ method: "POST", url: "/hooks/slack/events",
+    headers: signSlackBody(appCreds.signingSecret, body), payload: body })
+  assert.equal(result.statusCode, 200)
+  await new Promise(resolve => setImmediate(resolve))
+}
+
 async function installOAuth(workspace: SlackWorkspace, adminId = "admin-1") {
   const { url, stateCookie } = await workspace.startOAuth(adminId)
   const state = new URL(url).searchParams.get("state")!
@@ -609,10 +617,10 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
   const offer = async (sender: string, threadTs?: string, ts?: string) => {
     const mention = slackEvent("first prompt", "channel", sender, { threadTs, ts })
     const previousCalls = calls.mock.callCount()
-    await workspace.handleEvent(mention)
+    await signedEvent(app, mention)
     const newCalls = calls.mock.calls.slice(previousCalls).map(call => call.arguments)
     assert.deepEqual(newCalls.map(([method]) => method), ["assistant.threads.setStatus", "chat.postEphemeral", "assistant.threads.setStatus"])
-    await workspace.handleEvent(mention)
+    await signedEvent(app, mention)
     assert.equal(calls.mock.calls.slice(previousCalls).filter(call => call.arguments[0] === "chat.postEphemeral").length, 1)
     for (const index of [0, 2]) {
       const [, status] = newCalls[index]
@@ -689,8 +697,12 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
     active = true
 
     revision = "password:1:team-default"
-    await offer("U2", "1700.400", "1700.400")
+    const replacement = await offer("U2", "1700.400", "1700.400")
     assert.equal(starts.length, 1)
+    assert.equal((await post(app, redeem, replacement)).statusCode, 200)
+    await signedEvent(app, slackEvent("hi", "channel", "U2", { ts: "1700.410" }))
+    assert.equal(starts.length, 2)
+    assert.equal(starts[1].loginRevision, revision)
 
     const next = await offer("U3")
     await offer("U4", "1700.200", "1700.200")
@@ -712,6 +724,33 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
     await workspace.close()
     await Promise.all([app.close(), unauthenticated.close()])
   }
+})
+
+test("signed Slack requests distinguish an expired sign-in from an account replaced in flight", async t => {
+  const { send, link, starts, delivered, signIn, workspace, store } = await setup()
+  const app = Fastify()
+  registerSlackRoutes(app, config, workspace)
+  t.after(async () => { await app.close(); await workspace.close() })
+  await signIn("first")
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  const root = "1700.101"
+  await signedEvent(app, slackEvent("start", "channel", "U2", { ts: root }))
+  await store.updateGatewayGrant(user.id, async () => null)
+  delivered.length = 0
+  await signedEvent(app, slackEvent("aside", "channel", "U2", { ts: "1700.102", threadTs: root, type: "message" }))
+  assert.equal(delivered.length, 0)
+  await signedEvent(app, slackEvent("hi", "im", "U2", { ts: "1700.103" }))
+  assert.match(delivered[0]?.text, /direct message/)
+
+  const old = await workspace.messages.profileId((await workspace.current())!.installation, "U2")
+  assert.ok(old)
+  await signIn("second")
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  delivered.length = 0
+  t.mock.method(workspace.messages, "profileId", async () => old, { times: 1 })
+  await signedEvent(app, slackEvent("stale request", "channel", "U2", { ts: "1700.104" }))
+  assert.deepEqual(delivered, [])
+  assert.deepEqual(starts.map(turn => turn.prompt), ["start"])
 })
 
 test("a completed assistant response stays private when LiteLLM renewal becomes due", async () => {
@@ -1774,7 +1813,7 @@ test("organization steering tracks workspace membership, account state and polic
   assert.notEqual(starts[2].message!.source.permissionId, source.permissionId)
 })
 
-test("a signed deletion on another replica withdraws a pending grant before Slack lookup returns", async t => {
+for (const stage of ["Slack lookup", "grant lock"]) test(`a signed deletion withdraws a pending allow during ${stage}`, async t => {
   const { workspace, makeWorkspace, controls, reply, send, store, starts } = await sharedThread(t)
   const replica = makeWorkspace()
   const app = Fastify()
@@ -1790,7 +1829,15 @@ test("a signed deletion on another replica withdraws a pending grant before Slac
   let resume!: () => void, ready!: () => void
   const pause = new Promise<void>(resolve => { resume = resolve })
   const started = new Promise<void>(resolve => { ready = resolve })
-  controls.lookup = async () => { ready(); await pause }
+  if (stage === "Slack lookup") {
+    controls.lookup = async () => { ready(); await pause }
+  } else {
+    const update = store.updateGatewayGrant.bind(store)
+    t.mock.method(store, "updateGatewayGrant", async (...args: Parameters<typeof update>) => {
+      if (args[0].startsWith("slack:steering:")) { ready(); await pause }
+      return update(...args)
+    })
+  }
   await workspace.handleEvent(command, (await workspace.current())!)
   await started
   try {
@@ -1815,6 +1862,7 @@ for (const stage of ["createSession", "startTurn"] as const) {
     await signIn("first")
     await link((await send(slackEvent("link")))!.split("`")[1], false)
     delivered.length = 0
+    const warning = t.mock.method(console, "warn", () => {})
     const failure = t.mock.method(turns, stage, async () => { throw new Error("temporary database failure") })
     const body = JSON.stringify(slackEvent("start", "channel", "U2", { ts: "1700.101" }))
     const post = () => app.inject({ method: "POST", url: "/hooks/slack/events",
@@ -1822,6 +1870,9 @@ for (const stage of ["createSession", "startTurn"] as const) {
     assert.equal((await post()).statusCode, 200)
     await new Promise(resolve => setImmediate(resolve))
     assert.equal(failure.mock.callCount(), 1)
+    assert.deepEqual(warning.mock.calls.map(call => call.arguments), [
+      ["Slack inbox dispatch failed", { kind: "mention", admitted: false }],
+    ])
     failure.mock.restore()
     assert.equal((await store.listGatewayGrants("slack:incoming:")).length, 1)
     assert.equal(starts.length, 0)

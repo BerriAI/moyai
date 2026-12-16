@@ -31,7 +31,15 @@ async function canPost(
     thread.channel !== target.channel || thread.threadTs !== target.threadTs) return false
   if (source.delivery !== "dm") {
     const bot = await workspace.botClient(installation)
-    await checkMembership(bot, thread.channel, target.senderId)
+    try {
+      await checkMembership(bot, thread.channel, target.senderId)
+    } catch (error) {
+      // Older installs can post but cannot list members. A signed owner
+      // message already identifies its reply thread. An actual denial, a
+      // failed lookup or a teammate's direction still requires verification.
+      if (!(error instanceof WebAPIPlatformError && error.data.error === "missing_scope"
+        && source.delivery === "thread" && target.threadTs && !source.ownerId)) throw error
+    }
     const speakers = await workspace.steering.participants(run.id)
     const checked = new Set<string>()
     if (source.ownerId) speakers.push(source)

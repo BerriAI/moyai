@@ -234,6 +234,22 @@ function App({ account, onAccountChange, initialDraft }: {
     let cancelled = false
     let lastActiveRun: string | null = null
     let wasReconnecting = false
+    let expectFinishedRunId: string | null = null
+    let expectFinishedRevision = 0
+    let terminalRetriesLeft = 0
+    let terminalRetryTimer: ReturnType<typeof setTimeout> | undefined
+    const scheduleTerminalRetry = () => {
+      if (cancelled || !expectFinishedRunId || terminalRetryTimer) return
+      if (terminalRetriesLeft <= 0) {
+        expectFinishedRunId = null
+        return
+      }
+      terminalRetriesLeft -= 1
+      terminalRetryTimer = setTimeout(() => {
+        terminalRetryTimer = undefined
+        if (!cancelled) void syncSession()
+      }, 250)
+    }
     const syncSession = coalesceSessionRefresh(async () => {
       const revision = ++sessionRefreshRef.current
       await Promise.all([api.getSession(activeSessionId, true).then((fresh) => {
@@ -242,9 +258,21 @@ function App({ account, onAccountChange, initialDraft }: {
           setActiveSession(fresh.session)
           setRuns(fresh.runs)
           setApprovals(fresh.approvals.filter(a => !decidedApprovals.current.has(a.id)))
+          if (
+            expectFinishedRunId &&
+            revision > expectFinishedRevision &&
+            !fresh.runs.some(r => r.id === expectFinishedRunId && !r.finishedAt)
+          ) {
+            expectFinishedRunId = null
+            terminalRetriesLeft = 0
+            clearTimeout(terminalRetryTimer)
+            terminalRetryTimer = undefined
+          }
         })
+        if (expectFinishedRunId && revision > expectFinishedRevision) scheduleTerminalRetry()
       }).catch(() => {
         if (!cancelled && revision === sessionRefreshRef.current) setSessionError("Couldn’t refresh this session.")
+        if (expectFinishedRunId && revision > expectFinishedRevision) scheduleTerminalRetry()
       }), refreshSessions().catch(() => {
         if (!cancelled && revision === sessionRefreshRef.current) setSessionError("Couldn’t update recent sessions.")
       })])
@@ -295,6 +323,17 @@ function App({ account, onAccountChange, initialDraft }: {
           evt.kind === "approval_request" ||
           evt.kind === "error"
         ) {
+          const isTerminal =
+            evt.kind === "assistant_message" ||
+            evt.kind === "error" ||
+            (evt.kind === "status" && (evt.payload.status === "idle" || evt.payload.status === "error" || evt.payload.status === "interrupted"))
+          if (isTerminal && evt.runId) {
+            expectFinishedRunId = evt.runId
+            expectFinishedRevision = sessionRefreshRef.current
+            terminalRetriesLeft = 2
+            clearTimeout(terminalRetryTimer)
+            terminalRetryTimer = undefined
+          }
           void syncSession()
         }
       },
@@ -322,6 +361,7 @@ function App({ account, onAccountChange, initialDraft }: {
 
     return () => {
       cancelled = true
+      clearTimeout(terminalRetryTimer)
       reconnectStreamRef.current = null
       transcript.close()
     }

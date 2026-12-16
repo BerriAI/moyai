@@ -121,7 +121,7 @@ export class AccountLogin implements DelegatedGatewayLogin {
       }
       if (password && connection.original && connection.token) return this.gateway.request(connection, path, init)
       if (password) {
-        throw Object.assign(new Error("Sign in with single sign-on to use your team's models."), { statusCode: 403 })
+        throw new AccountError("Sign in with single sign-on to use your team's models.", 403)
       }
     }
     if (!password) {

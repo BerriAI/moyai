@@ -154,6 +154,18 @@ with `GET /api/blueprints`. Existing sandboxes pick up the new size on their nex
 The chart's top-level `resources` sets the Moyai server size. If you use
 `opensandbox.staticEndpoints`, set resources on the runner Pods directly.
 
+For static runner pools, set `runnerBind.existingSecret` and `runnerBind.secretKey` to
+an operator-created Secret and its Ed25519 private PEM key in the server's namespace.
+Set `MOYAI_RUNNER_BIND_PUBLIC_KEY` to the matching public PEM in each static runner's
+deployment. Do not give the private key to runners. New OpenSandbox runners receive
+the public key and `MOYAI_ALLOWED_CHECKPOINT_ORIGINS` at creation. A signed bind supplies the origins
+to static runners. Drain and upgrade static pools with the server together: old pool
+servers cannot bind new runners, and new servers with a signing key do not send unsigned
+requests to old runners. Upgrade the OpenSandbox provider before switching the runner
+image: new runners without provisioned origins refuse HTTP(S) checkpoint transfers.
+Replace running OpenSandbox runners as sessions finish so fresh allocations pick up the
+checkpoint configuration. Local `file:` checkpoints do not require an origin.
+
 ### Recover turns after a worker restart
 
 Each Moyai server Pod runs the API and a Temporal worker together, sharing `nodeSelector` and `podLabels`. The worker uses plaintext gRPC, so use a trusted network. On upgrade, drain any turns started in process before switching all replicas together. Startup requires PostgreSQL and a reachable Temporal service.

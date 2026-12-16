@@ -23,7 +23,7 @@ interface Ticket {
 }
 export interface Admission {
   linkId: string | null
-  current(): Promise<boolean>
+  current(tx?: Pick<Store, "updateGatewayGrant">): Promise<boolean>
   admitted(): Promise<void>
 }
 const leaseMs = 60_000
@@ -88,11 +88,12 @@ export class SlackInbox {
   private process(key: string, ticket: Ticket) {
     let done = false
     const owns = (raw: string | null) => this.box.open<Ticket>(key, raw)?.owner === ticket.owner
-    const current = async () => {
+    const current: Admission["current"] = async tx => {
       if (this.signal.aborted || done) return false
-      if (ticket.until - Date.now() > leaseMs / 2) return owns(await this.store.getGatewayGrant(key))
+      if (!tx && ticket.until - Date.now() > leaseMs / 2) return owns(await this.store.getGatewayGrant(key))
+      // A grant change must serialize with cancellation until its transaction commits.
       let renewed = false
-      await this.store.updateGatewayGrant(key, async raw => {
+      await (tx ?? this.store).updateGatewayGrant(key, async raw => {
         if (!owns(raw)) return raw
         ticket.until = Date.now() + leaseMs
         renewed = true
@@ -107,6 +108,10 @@ export class SlackInbox {
     }
     void this.dispatch(ticket.request, { linkId: ticket.linkId, current, admitted })
       .then(() => this.signal.aborted ? undefined : admitted())
-      .catch(() => { /* A failed handoff is retried after the claim expires. */ })
+      .catch(() => {
+        // Errors can include private message text or Slack credentials.
+        const kind = ticket.request.direct ? "dm" : ticket.request.isMention ? "mention" : "reply"
+        console.warn("Slack inbox dispatch failed", { kind, admitted: done })
+      })
   }
 }

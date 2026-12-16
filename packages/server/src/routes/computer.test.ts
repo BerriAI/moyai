@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { randomUUID } from "node:crypto"
+import { randomUUID, sign } from "node:crypto"
 import { once } from "node:events"
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -14,28 +14,35 @@ import { DEFAULT_BLUEPRINTS } from "@moyai/shared"
 import { createServer } from "../index.js"
 import { loadConfig } from "../config.js"
 import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
+import { runnerBindKeys } from "../runtime/runner-bind.fixture.js"
 
 it("isolates concurrent desktops, rejects pool exhaustion and releases only the owner", async t => {
+  const { privateKey, publicKey } = runnerBindKeys()
   const endpoints = await Promise.all([1, 2].map(async () => {
     const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-warm-"))
-    const runner = createRunnerApp({ workspaceDir, computer: true })
+    const runner = createRunnerApp({ workspaceDir, computer: true, bindPublicKey: publicKey })
     t.after(async () => {
       await runner.close()
       await rm(workspaceDir, { recursive: true, force: true })
     })
     return runner.listen({ host: "localhost", port: 0 })
   }))
-  const pool = new WarmEndpointPoolProvider(endpoints)
+  const pool = new WarmEndpointPoolProvider(endpoints, "portable", undefined, loadConfig({
+    MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_RUNNER_BIND_PRIVATE_KEY: privateKey,
+  }))
   const allocate = (id: string) => pool.allocate(id, DEFAULT_BLUEPRINTS[0])
   const [a, b] = await Promise.all([allocate("first"), allocate("second")])
   assert.notEqual(a.endpoint, b.endpoint)
   assert.equal((await pool.checkActivity(a.endpoint)).sessionId, "first")
   await assert.rejects(allocate("third"), /No free warm/)
+  const { challenge } = await fetch(a.endpoint + "/reset/challenge").then(res => res.json()) as { challenge: string }
+  const payload = JSON.stringify({ challenge, nonce: randomUUID(), expiresAt: Date.now() + 10_000, action: "release", sessionId: "second", origins: [] })
+  const signature = sign(null, Buffer.from(payload), privateKey).toString("base64url")
   const stale = await fetch(a.endpoint + "/reset", {
-    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ release: "second" }),
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ payload, signature }),
   })
   assert.equal(stale.status, 409)
-  await pool.release(a.sandboxId)
+  await pool.release(a.sandboxId, a.endpoint, "first")
   assert.equal((await allocate("third")).endpoint, a.endpoint)
   assert.equal((await pool.checkActivity(b.endpoint)).sessionId, "second")
 })

@@ -127,9 +127,9 @@ function projectedText(payload: SessionEvent["payload"], box: SecretBox) {
   const text = String(payload.text ?? payload.message ?? "")
   if (typeof payload.steered === "string" && payload.speaker) {
     const original = box.open<{ prompt: string }>("steer:prompt", payload.steered)
-    if (original) return original.prompt
+    return original?.prompt ?? workspaceDirection(payload.speaker as Record<string, string>, text)
   }
-  return payload.speaker ? workspaceDirection(payload.speaker as Record<string, string>, text) : text
+  return text
 }
 
 const contextCharLimit = 64_000
@@ -160,31 +160,40 @@ function sliceTailSafe(text: string, maxUnits: number): string {
   return code >= 0xdc00 && code <= 0xdfff ? text.slice(start + 1) : text.slice(start)
 }
 
+// A direction and its speaker are one unit. Only ordinary entries may
+// contribute a partial tail when a transcript reaches its size limit.
+type HandoffEntry = string | { attributed: string }
+const entryText = (entry: HandoffEntry) => typeof entry === "string" ? entry : entry.attributed
+
+function handoffTail(entries: readonly HandoffEntry[], remaining: number) {
+  let start = entries.length
+  while (start > 0) {
+    const cost = entryText(entries[start - 1]).length + (start < entries.length ? 1 : 0)
+    if (cost > remaining) break
+    remaining -= cost
+    start--
+  }
+  const tail = entries.slice(start).map(entryText)
+  const boundary = entries[start - 1]
+  if (typeof boundary === "string") {
+    const clipped = sliceTailSafe(boundary, remaining - (tail.length ? 1 : 0))
+    if (clipped) tail.unshift(clipped)
+  }
+  return { text: tail.join("\n"), truncated: start > 0 }
+}
+
 export function formatInlineHandoffTranscript(
-  entries: readonly string[],
+  entries: readonly HandoffEntry[],
   handoffPath: string,
   charLimit = inlineHandoffCharLimit,
   earlierTruncated = false,
 ): string {
   if (entries.length === 0) return "(No prior conversation messages recorded.)"
   const omission = `[Earlier transcript omitted; read \`${handoffPath}\` for the full history.]\n\n`
-  const full = entries.join("\n").trim()
+  const full = entries.map(entryText).join("\n").trim()
   if (!earlierTruncated && full.length <= charLimit) return full
   const budget = Math.max(0, charLimit - omission.length)
-  if (full.length <= budget) return `${omission}${full}`
-  let start = entries.length
-  let remaining = budget
-  while (start > 0) {
-    const entry = entries[start - 1]
-    const cost = entry.length + (start < entries.length ? 1 : 0)
-    if (cost > remaining) break
-    remaining -= cost
-    start--
-  }
-  const tail = entries.slice(start).join("\n")
-  const clippedBudget = remaining - (start < entries.length ? 1 : 0)
-  const clipped = start > 0 && clippedBudget > 0 ? sliceTailSafe(entries[start - 1], clippedBudget) : ""
-  const body = clipped && tail ? `${clipped}\n${tail}` : clipped || tail
+  const body = full.length <= budget ? full : handoffTail(entries, budget).text
   return `${omission}${body}`.trim()
 }
 
@@ -1333,7 +1342,8 @@ export class SessionOrchestrator {
       if (typeof payload.text !== "string") continue
       if (remaining <= 0) break
       const text = projectedText(payload, this.box)
-      const content = text.length > remaining ? text.slice(-remaining) : text
+      if (payload.speaker && text.length > remaining) break
+      const content = sliceTailSafe(text, remaining)
       remaining -= content.length
       history.push({ role: kind === "user_message" ? "user" : "assistant", content })
     }
@@ -1735,7 +1745,7 @@ export class SessionOrchestrator {
       ``,
     ]
 
-    const entries: string[] = []
+    const entries: HandoffEntry[] = []
     const finishedTasks = new Set(events.filter(e => e.kind === "task_result").map(e => e.payload.taskId))
     const toolsByTurn = new Map<string, Map<string, string>>()
     const legacyTools = new Map<string, string>()
@@ -1757,10 +1767,12 @@ export class SessionOrchestrator {
         case "assistant_message":
           entries.push(`### Assistant (${name})\n\n${text}\n`)
           break
-        case "user_message":
+        case "user_message": {
           legacyTools.clear()
-          entries.push(`### User\n\n${text}\n`)
+          const entry = `### User\n\n${text}\n`
+          entries.push(payload.speaker ? { attributed: entry } : entry)
           break
+        }
         case "tool_call": {
           if (typeof payload.callId !== "string") break
           const turnId = typeof payload.sourceRunId === "string" ? payload.sourceRunId : undefined
@@ -1800,12 +1812,8 @@ export class SessionOrchestrator {
     if (!entries.length) entries.push("(No prior conversation messages recorded.)")
     const header = transcriptLines.join("\n").slice(0, 4096)
     const overhead = header.length + handoffTruncation.length + 2
-    let start = entries.length
-    let remaining = contextCharLimit - overhead
-    while (start && remaining >= entries[start - 1].length + 1) remaining -= entries[--start].length + 1
-    const clipped = start && remaining > 0 ? entries[start - 1].slice(-remaining) : ""
-    const tail = clipped + entries.slice(start).join("\n")
-    const omission = truncated || start > 0 ? handoffTruncation + "\n\n" : ""
+    const tail = handoffTail(entries, contextCharLimit - overhead)
+    const omission = truncated || tail.truncated ? handoffTruncation + "\n\n" : ""
 
     const handoffPath = ".moyai/handoff-context.md"
     const stateNote =
@@ -1830,7 +1838,7 @@ export class SessionOrchestrator {
     return {
       prompt: injectedPrompt,
       workspaceFiles: {
-        [handoffPath]: header + omission + tail,
+        [handoffPath]: header + omission + tail.text,
       },
     }
   }

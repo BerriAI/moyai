@@ -29,7 +29,7 @@ import {
 } from "./schema.js"
 
 // Refresh tokens rotate. Serialize refresh, replacement and logout for the same account.
-type GrantUpdate = (encrypted: string | null, sessions: Pick<Store, "getSession" | "createSession" | "appendEvent" | "recordWebhookDelivery">) => Promise<string | null>
+type GrantUpdate = (encrypted: string | null, sessions: Pick<Store, "getSession" | "createSession" | "appendEvent" | "recordWebhookDelivery" | "updateGatewayGrant">) => Promise<string | null>
 
 const transcriptFields = ["harnessName", "title", "status", "taskId", "name", "callId", "sourceRunId", "text", "message"]
 type TranscriptEntry = Pick<SessionEvent, "kind" | "payload">
@@ -879,15 +879,17 @@ export class PostgresStore implements Store {
     const result = await this.db.execute<TranscriptEntry & { truncated: boolean }>(sql`
       WITH projected AS (
         SELECT kind, seq, payload->'isError' AS is_error,
-          CASE WHEN kind = 'user_message' AND payload ? 'steered' THEN payload->'source' END AS speaker,
+          CASE WHEN kind = 'user_message' AND (payload ? 'steered' OR payload->'source' ? 'ownerId')
+            THEN payload->'source' END AS speaker,
           CASE WHEN kind = 'user_message' THEN payload->'steered' END AS steered, jsonb_strip_nulls(jsonb_build_object(
           ${sql.join(fields.map(field => field === "text"
-            ? sql`'text', COALESCE((SELECT prompt FROM runs WHERE id = event.payload->>'contextRunId'
-              AND event.kind = 'user_message'), event.payload->>'text')`
+            ? sql`'text', coalesce(context.prompt, payload->>'text')`
             : sql`${field}::text, payload->>${field}::text`), sql`, `)}
         )) AS fields
         FROM session_events event
-        WHERE session_id = ${sessionId}
+        LEFT JOIN runs context
+          ON event.kind = 'user_message' AND context.id = event.payload->>'contextRunId'
+        WHERE event.session_id = ${sessionId}
           AND NOT (kind = 'user_message' AND payload ? 'contextRunId' AND payload ? 'source'
             AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.id = event.payload->>'contextRunId' AND (
               r.status = 'completed' OR EXISTS (SELECT 1 FROM session_events s WHERE s.run_id = r.id
@@ -909,7 +911,8 @@ export class PostgresStore implements Store {
         SELECT *, sum(chars) OVER (ORDER BY seq DESC) AS used, sum(chars) OVER () AS total
         FROM measured
       )
-      SELECT kind, (CASE WHEN used <= ${budget} THEN fields ELSE COALESCE((
+      SELECT kind, (CASE WHEN used <= ${budget} THEN fields
+        WHEN speaker IS NOT NULL THEN '{}'::jsonb ELSE COALESCE((
         SELECT jsonb_object_agg(key, right(value, least(length(value), available)::int))
         FROM (
           SELECT *, ${budget} - (used - chars) - coalesce(sum(length(value)) OVER (
@@ -922,7 +925,8 @@ export class PostgresStore implements Store {
       FROM recent WHERE used - chars < ${budget}
       ORDER BY seq
     `)
-    return { events: result.rows, truncated: result.rows[0]?.truncated ?? false }
+    const events = result.rows.filter(({ payload }) => !payload.speaker || payload.text !== undefined)
+    return { events, truncated: result.rows[0]?.truncated ?? false }
   }
 
   async createApproval(a: Approval): Promise<Approval> {
@@ -1527,22 +1531,23 @@ export class MemoryStore implements Store {
           || e.kind === "tool_call" || e.kind === "assistant_delta" || e.kind === "approval_request")))) continue
       }
       const projected: SessionEvent["payload"] = { isError: payload.isError }
-      if (kind === "user_message" && payload.steered) {
+      if (kind === "user_message" && (payload.steered || (payload.source as { ownerId?: string } | undefined)?.ownerId)) {
         projected.steered = payload.steered
         projected.speaker = payload.source
       }
       let chars = 0
       for (const field of fields) {
-        if (payload[field] == null) continue
-        const contextRun = kind === "user_message" && field === "text" && typeof payload.contextRunId === "string"
-          ? this.runs.get(payload.contextRunId)
-          : undefined
-        const value = String(contextRun?.prompt ?? payload[field])
+        const raw = field === "text" && kind === "user_message" && typeof payload.contextRunId === "string"
+          ? this.runs.get(payload.contextRunId)?.prompt ?? payload.text
+          : payload[field]
+        if (raw == null) continue
+        const value = String(raw)
         const remaining = budget - chars
         if (remaining > 0) projected[field] = value.length > remaining ? value.slice(-remaining) : value
         chars += value.length
       }
       truncated ||= chars > budget
+      if (projected.speaker && chars > budget) break
       budget -= Math.max(1, chars)
       result.push({ kind, payload: projected })
     }

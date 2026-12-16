@@ -994,28 +994,30 @@ test("flushes a non-terminal output tail and redacts stderr across ACP updates",
   const secret = randomUUID()
   await withRedactedSecrets([secret], async () => {
     for (const content of [false, true]) {
-      const streams = { stderr: new ToolActivityOutput() }
+      const stderrBuffer = new ToolActivityOutput()
+      const inlineOutput = new ToolActivityOutput()
       const started = normalizeToolActivity({
         toolCallId: "shell", kind: "execute", status: "in_progress",
-      }, undefined, undefined, streams)
+      }, undefined, undefined, stderrBuffer, inlineOutput)
       const output = "first line\nlast line"
       const progress = normalizeToolActivity({
         toolCallId: "shell", status: "in_progress",
         ...(content ? { content: [{ type: "content", content: { type: "text", text: output } }] } : {}),
         rawOutput: content ? undefined : { stdout: output },
-      }, started, undefined, streams)
+      }, started, undefined, stderrBuffer, inlineOutput)
       assert.equal(progress.output, "first line\n")
-      const result = normalizeToolActivity({ toolCallId: "shell", status: "completed" }, progress, undefined, streams)
+      const result = normalizeToolActivity(
+        { toolCallId: "shell", status: "completed" }, progress, undefined, stderrBuffer, inlineOutput)
       assert.equal(result.output, output)
     }
-    const streams = { stderr: new ToolActivityOutput() }
+    const stderrBuffer = new ToolActivityOutput()
     const progress = normalizeToolActivity({
       toolCallId: "shell", kind: "execute", status: "in_progress", rawOutput: { stderr: secret.slice(0, 8) },
-    }, undefined, undefined, streams)
+    }, undefined, undefined, stderrBuffer)
     assert.equal(progress.stderr, undefined)
     const result = normalizeToolActivity({
       toolCallId: "shell", status: "failed", rawOutput: { stderr: secret.slice(8) + "\n" },
-    }, progress, undefined, streams)
+    }, progress, undefined, stderrBuffer)
     assert.equal(result.stderr, "[REDACTED]\n")
   })
 })
@@ -1224,6 +1226,65 @@ test("preserves command, exit code and bounded error output for failed shell cal
   assert.equal(normalizeToolActivity({ toolCallId: "shell", status: "failed",
     _meta: { terminal_exit: { terminal_id: "other", exit_code: 9 } }, rawOutput: { exit_code: "1" },
   }, call).exitCode, undefined)
+})
+
+test("buffers unterminated in-progress stderr and flushes it on terminal update", () => {
+  const terminal = new ToolActivityOutput()
+  const stderrBuffer = new ToolActivityOutput()
+  const call = normalizeToolActivity(
+    { toolCallId: "shell-err", kind: "execute", rawInput: { command: "cat /root/secret" } },
+    undefined,
+    terminal,
+    stderrBuffer,
+  )
+  const mid = normalizeToolActivity(
+    { toolCallId: "shell-err", status: "in_progress", rawOutput: { stderr: "permission denied" } },
+    call,
+    terminal,
+    stderrBuffer,
+  )
+  assert.equal(mid.stderr, undefined)
+  const done = normalizeToolActivity(
+    { toolCallId: "shell-err", status: "failed", rawOutput: { exit_code: 1 } },
+    mid,
+    terminal,
+    stderrBuffer,
+  )
+  assert.equal(done.exitCode, 1)
+  assert.equal(done.stderr, "permission denied")
+})
+
+test("redacts secrets split across in-progress inline stdout updates", async () => {
+  const secret = ["split", "inline", "token", "98765"].join("-")
+  await withRedactedSecrets([secret], async () => {
+    const terminal = new ToolActivityOutput()
+    const stderrBuffer = new ToolActivityOutput()
+    const inlineOutput = new ToolActivityOutput()
+    const call = normalizeToolActivity(
+      { toolCallId: "shell-split", kind: "execute", rawInput: { command: "echo secret" } },
+      undefined,
+      terminal,
+      stderrBuffer,
+      inlineOutput,
+    )
+    const part1 = normalizeToolActivity(
+      { toolCallId: "shell-split", status: "in_progress", rawOutput: { stdout: `val=${secret.slice(0, 12)}` } },
+      call,
+      terminal,
+      stderrBuffer,
+      inlineOutput,
+    )
+    assert.equal(part1.output, undefined)
+    const part2 = normalizeToolActivity(
+      { toolCallId: "shell-split", status: "in_progress", rawOutput: { stdout: `${secret.slice(12)}\n` } },
+      part1,
+      terminal,
+      stderrBuffer,
+      inlineOutput,
+    )
+    assert.equal(part2.output, "val=[REDACTED]\n")
+    assert.doesNotMatch(part2.output!, /98765/)
+  })
 })
 
 test("ignores malformed, unsupported and arbitrary raw payloads", () => {

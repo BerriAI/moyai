@@ -21,6 +21,7 @@ const server = await createServer({
     MOYAI_TEMPORAL_TASK_QUEUE: process.env.MOYAI_TEST_TASK_QUEUE,
     MOYAI_AUTH_MODE: "dev",
     MOYAI_SANDBOX_ENDPOINTS: runnerUrl,
+    MOYAI_RUNNER_BIND_PRIVATE_KEY: process.env.MOYAI_RUNNER_BIND_PRIVATE_KEY,
     LITELLM_API_BASE: process.env.MOYAI_TEST_GATEWAY_URL,
     LITELLM_API_KEY: "<API_KEY>",
   }),

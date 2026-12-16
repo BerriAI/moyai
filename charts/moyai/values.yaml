@@ -78,6 +78,11 @@ opensandbox:
   # Optional comma-separated runner endpoints for static/local dev pools when OpenSandbox is not used
   staticEndpoints: ""
 
+runnerBind:
+  # Existing Secret in the release namespace containing an Ed25519 private PEM.
+  existingSecret: ""
+  secretKey: ""
+
 # Cache the OpenSandbox runner image on nodes that run Kubernetes sandboxes.
 sandboxImagePrepull:
   enabled: false
