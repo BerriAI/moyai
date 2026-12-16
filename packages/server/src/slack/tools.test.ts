@@ -365,7 +365,7 @@ test("a signed greeting gets just the model’s answer, including after recovery
   controls.stream = [{ type: "message", text: "Hey!" }, { type: "complete", text: "Hey!" }]
   const turn = await start()
   assert.match(turn.prompt, /Answer greetings and quick questions in a single message/)
-  assert.match(turn.prompt, /For longer work, briefly say what you’ll do before using tools/)
+  assert.match(turn.prompt, /When a task will take time,.*before the first tool call/)
   await workspace.recover()
   assert.deepEqual(notices, [])
   await complete()
@@ -395,7 +395,23 @@ test("a completed question reaches the thread with a session link and no progres
   assert.equal(events.find(e => e.kind === "assistant_message")?.payload.text, "Checking. Running tests. Which branch should I use?")
 })
 
-test("a turn ending on a tool posts the joined terminal answer instead of the last progress message", async t => {
+test("a cleanup tool after a distinct final answer still delivers the answer once", async t => {
+  const { controls, start, complete, workspace, notices } = await fixture(t)
+  const segments = ["Checking.", "Found it."]
+  controls.stream = [
+    { type: "message", text: "Checking." },
+    { type: "message", text: "Found it." },
+    { type: "tool_call", callId: "cleanup", name: "cleanup", input: {} },
+    { type: "complete", text: "Found it.", segments },
+  ]
+  await start()
+  await complete()
+  await workspace.recover()
+  await workspace.recover()
+  assert.deepEqual(notices, segments)
+})
+
+test("a turn ending on a tool keeps the joined transcript in Moyai", async t => {
   const { controls, start, complete, workspace, notices } = await fixture(t)
   controls.stream = [
     { type: "message", text: "Checking." },
@@ -405,9 +421,27 @@ test("a turn ending on a tool posts the joined terminal answer instead of the la
     { type: "complete", text: "Checking. Running tests." },
   ]
   await start()
+  const events = await complete()
+  await workspace.recover()
+  assert.deepEqual(notices, ["Checking."])
+  assert.equal(events.find(e => e.kind === "assistant_message")?.payload.text, "Checking. Running tests.")
+})
+
+test("a blank reply after a tool does not replay earlier narration after recovery", async t => {
+  const { controls, start, complete, workspace, notices } = await fixture(t)
+  controls.stream = [
+    { type: "tool_call", callId: "1", name: "history", input: {} },
+    { type: "message", text: "Reading." },
+    { type: "message", text: "Checking the thread." },
+    { type: "tool_call", callId: "2", name: "read", input: {} },
+    { type: "delta", text: " \n" },
+    { type: "complete", text: "Checking the thread.", segments: ["Reading.", "Checking the thread."] },
+  ]
+  await start()
   await complete()
   await workspace.recover()
-  assert.deepEqual(notices, ["Checking.", "Checking. Running tests."])
+  await workspace.recover()
+  assert.deepEqual(notices, [])
 })
 
 test("queued turns keep their original delivery contract", () => {
@@ -595,8 +629,10 @@ for (const origin of ["channel", "dm"] as const) {
     const turn = await start()
     assert.equal(turn.slackToken, undefined)
     assert.equal(turn.streamMessages, true)
-    assert.match(turn.prompt, /Skip routine progress updates/)
-    assert.match(turn.prompt, /Keep working on anything that does not depend on the answer/)
+    assert.match(turn.prompt, /Skip progress updates/)
+    assert.match(turn.workspaceInstructions ?? "", /Answer like a teammate/)
+    assert.match(turn.prompt, /leave the reply blank/)
+    assert.match(turn.workspaceInstructions ?? "", /Link long work instead of pasting it unless asked/)
     assert.match(turn.prompt, origin === "dm" ? /direct message/ : /shared thread/)
     await complete()
     await workspace.recover()
@@ -1025,6 +1061,8 @@ test("web turns require explicit, shared channels even with a Slack-like session
   })
   assert.equal(listed.statusCode, 200)
   assert.match(listed.body, /when the task calls for Slack delivery/)
+  assert.match(turn.workspaceInstructions ?? "", /Answer like a teammate/)
+  assert.doesNotMatch(turn.prompt, /leave the reply blank/)
   assert.deepEqual(JSON.parse((await call(1, "list_channels", {})).content[0].text).channels, [{ id: "C1", name: "dev" }])
   for (const channel of [undefined, "D1", "G1", "C2", "C3"]) {
     assert.ok((await call(2, "send_message", { channel, text: "wrong" })).isError)
