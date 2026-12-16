@@ -98,15 +98,19 @@ export class AcpRelaySession {
   private async connectMcp(
     route: Route, endpoint: Endpoint, headers: Headers, signal: AbortSignal,
   ): Promise<string | undefined> {
+    const handshakeHeaders = new Headers(headers)
+    handshakeHeaders.set("accept", "application/json, text/event-stream")
+    handshakeHeaders.set("content-type", "application/json")
     const response = await fetch(endpoint.url, {
-      method: "POST", headers, body: route.initialize, signal, redirect: "error",
+      method: "POST", headers: handshakeHeaders, body: route.initialize, signal, redirect: "error",
     })
     await response.body?.cancel()
     if (!response.ok) throw new Error("MCP upstream refused session initialization")
     const id = response.headers.get("mcp-session-id") ?? undefined
     if (id && route.initialized) {
+      handshakeHeaders.set("mcp-session-id", id)
       const notify = await fetch(endpoint.url, {
-        method: "POST", headers: new Headers([...headers, ["mcp-session-id", id]]),
+        method: "POST", headers: handshakeHeaders,
         body: route.initialized, signal, redirect: "error",
       })
       await notify.body?.cancel()
@@ -159,7 +163,7 @@ export class AcpRelaySession {
       }
       if (supplied) {
         let session = turn.sessions.get(name)
-        if (!session && method === "POST" && route.initialize) {
+        if (!session && (method === "POST" || method === "GET") && route.initialize) {
           session = this.connectMcp(route, endpoint, headers, turn.signal)
           turn.sessions.set(name, session)
           void session.catch(() => { if (turn.sessions.get(name) === session) turn.sessions.delete(name) })
