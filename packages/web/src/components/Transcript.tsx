@@ -50,6 +50,7 @@ interface TranscriptProps {
 
 export function Transcript({ session, sessions, timeline, approvals, harnesses, media, running, queued = false, onSelectSession, onDecideApproval }: TranscriptProps) {
   const { items, lastUserMessageId } = timeline
+  const harnessNames = React.useMemo(() => new Map(harnesses.map(h => [h.id, h.name])), [harnesses])
   const viewport = React.useRef<HTMLDivElement>(null)
   const follow = React.useRef(true)
   const previousUserMessageId = React.useRef<string | undefined>(undefined)
@@ -100,7 +101,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
           </article>
           if (kind === "assistant_message" || kind === "assistant_delta") {
             const agentId = String(payload.harnessId ?? session.harnessId)
-            const name = String(payload.harnessName ?? harnesses.find(h => h.id === agentId)?.name ?? agentId)
+            const name = String(payload.harnessName ?? harnessNames.get(agentId) ?? agentId)
             return <article key={id} className="message assistant-message" aria-label={name}>
               <small>{name}</small>
               <ResponseText sessionId={session.id} media={media} text={text} />

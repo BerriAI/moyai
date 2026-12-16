@@ -9,7 +9,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import { createRunnerApp } from "@moyai/runner"
 import { Sandbox } from "@alibaba-group/opensandbox"
 import { loadConfig } from "./config.js"
-import { createServer } from "./index.js"
+import { createServer, type MoyaiServer } from "./index.js"
 import { PostgresStore } from "./db/store.js"
 import { LiteLLMGateway } from "./gateway/litellm.js"
 import { SessionOrchestrator } from "./runtime/lifecycle.js"
@@ -278,10 +278,12 @@ describe("@moyai/server end-to-end lifecycle", () => {
 
     const runner = createRunnerApp({ workspaceDir: wsDir })
     let rejectCheckpoint = false
+    let heldCheckpoint: { reached: () => void; release: Promise<void> } | undefined
     runner.addHook("onRequest", async (request, reply) => {
-      if (rejectCheckpoint && request.method === "POST" && request.url === "/checkpoint") {
-        return reply.code(503).send("Checkpoint storage unavailable")
-      }
+      if (request.method !== "POST" || request.url !== "/checkpoint") return
+      if (rejectCheckpoint) return reply.code(503).send("Checkpoint storage unavailable")
+      heldCheckpoint?.reached()
+      await heldCheckpoint?.release
     })
     await runner.listen({ port: 0, host: "127.0.0.1" })
     const runnerPort = (runner.server.address() as { port: number }).port
@@ -293,11 +295,14 @@ describe("@moyai/server end-to-end lifecycle", () => {
       MOYAI_SANDBOX_ENDPOINTS: `http://127.0.0.1:${runnerPort}`,
       LITELLM_API_BASE: `http://127.0.0.1:${gwPort}/v1`,
       LITELLM_API_KEY: "test-gateway-key",
+      DATABASE_URL: process.env.MOYAI_TEST_DATABASE_URL,
       MOYAI_LOCAL_CHECKPOINT_DIR: cpDir,
     })
     const server = await createServer({ config })
+    let replica: MoyaiServer | undefined
 
     try {
+      if (config.databaseUrl) replica = await createServer({ config })
       // 1. Catalog endpoints
       const harnessesRes = await server.app.inject({ method: "GET", url: "/api/harnesses" })
       assert.equal(harnessesRes.statusCode, 200)
@@ -416,7 +421,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
       assert.equal(linkedTurn1.statusCode, 202)
       for (let i = 0; i < 40; i++) {
         const cur = await server.store.getSession(linked.id)
-        if (cur?.status === "idle" && cur.latestEventSeq >= 4) break
+        if (cur?.status === "idle" && capturedPrompts.length >= 2) break
         await new Promise((r) => setTimeout(r, 50))
       }
       const handoffFile = await readFile(join(wsDir, ".moyai/handoff-context.md"), "utf8")
@@ -466,7 +471,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
         title: "Background check",
         text: "Background check completed",
       })
-      const switchBack = () => server.app.inject({
+      const switchBack = (app = server.app) => app.inject({
         method: "POST",
         url: `/api/sessions/${linked.id}/switch-harness`,
         payload: { harnessId: "claude-code" },
@@ -483,9 +488,27 @@ describe("@moyai/server end-to-end lifecycle", () => {
       assert.equal(await readFile(draft, "utf8"), "Uncommitted workspace change")
 
       rejectCheckpoint = false
-      const warmSwitch = await switchBack()
+      let reached!: () => void
+      let release!: () => void
+      const checkpointReached = new Promise<void>(resolve => { reached = resolve })
+      const releaseCheckpoint = new Promise<void>(resolve => { release = resolve })
+      heldCheckpoint = { reached, release: releaseCheckpoint }
+      const pendingSwitch = switchBack()
+      try {
+        await Promise.race([checkpointReached, pendingSwitch.then(res => assert.fail(res.body))])
+        const contender = await switchBack(replica?.app)
+        assert.equal(contender.statusCode, 409, contender.body)
+      } finally {
+        release()
+        heldCheckpoint = undefined
+      }
+      const warmSwitch = await pendingSwitch
       assert.equal(warmSwitch.statusCode, 201, warmSwitch.body)
       const resumed = warmSwitch.json().session
+      const retry = await switchBack(replica?.app)
+      assert.equal(retry.statusCode, 201, retry.body)
+      assert.equal(retry.json().session.id, resumed.id)
+      assert.equal((await server.store.listSessions()).length, 3)
       assert.ok(resumed.latestCheckpointKey)
       assert.notEqual(resumed.latestCheckpointKey, warm.latestCheckpointKey)
       const history = await server.store.listEvents(resumed.id)
@@ -518,6 +541,32 @@ describe("@moyai/server end-to-end lifecycle", () => {
       assert.match(resumedHandoff, /A visible run notice/)
       assert.match(resumedHandoff, /Background check completed/)
 
+      await server.orchestrator.checkpointAndRelease(resumed.id)
+      const long = await server.orchestrator.createSession({ userId: session.userId, harnessId: "claude-code" })
+      await server.store.appendEvent(long.id, null, "user_message", { text: "Old transcript marker" })
+      for (let i = 0; i < 110; i++) {
+        await server.store.appendEvent(long.id, null, "assistant_message", { text: "x".repeat(5000) })
+      }
+      await server.store.appendEvent(long.id, null, "assistant_message", { text: "Newest transcript marker" })
+      const longLinked = await server.orchestrator.switchHarness({ sessionId: long.id, userId: session.userId, harnessId: "codex" })
+      const fullHistory = await server.store.listEvents(longLinked.id)
+      assert.equal(fullHistory.length, 113)
+      assert.equal(fullHistory[0].payload.text, "Old transcript marker")
+      assert.equal(fullHistory[1].payload.text, "x".repeat(5000))
+      await server.orchestrator.startTurn({ sessionId: longLinked.id, userId: session.userId, prompt: "Continue" })
+      for (let i = 0; i < 40; i++) {
+        if ((await server.store.getSession(longLinked.id))?.status === "idle" && capturedPrompts.length >= 5) break
+        await new Promise((r) => setTimeout(r, 50))
+      }
+      const boundedHandoff = await readFile(join(wsDir, ".moyai/handoff-context.md"), "utf8")
+      assert.ok(boundedHandoff.length <= 64_000)
+      assert.match(boundedHandoff, /Earlier transcript content omitted/)
+      assert.match(boundedHandoff, /Newest transcript marker/)
+      assert.doesNotMatch(boundedHandoff, /Old transcript marker/)
+      const historyChars = capturedPrompts.at(-1)!.messages.reduce((sum, message) =>
+        sum + (message.role === "assistant" ? message.content.length : 0), 0)
+      assert.ok(historyChars <= 64_000)
+
       // 7. Trigger hooks (Slack mention + generic webhook deduplication) & Gateway MCP listing
       const mcpsRes = await server.app.inject({ method: "GET", url: "/api/integrations/mcps" })
       assert.equal(mcpsRes.statusCode, 200)
@@ -547,6 +596,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
       })
       assert.equal(hook2.json().deduplicated, true)
     } finally {
+      await replica?.close()
       await server.close()
       await runner.close()
       gatewayServer.close()
