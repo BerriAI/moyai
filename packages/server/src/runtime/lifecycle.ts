@@ -994,6 +994,7 @@ export class SessionOrchestrator {
         body: JSON.stringify({
           sessionId: session.id, writerEpoch: session.writerEpoch, path: input.path,
           repository: input.repository, branch: input.branch, commit: input.commit, token,
+          runId: run.id,
         }),
       })
     })

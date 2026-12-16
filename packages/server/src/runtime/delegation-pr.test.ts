@@ -184,6 +184,7 @@ it("opens a ready-for-review PR from an active run via the agent tool path", asy
   assert.equal(push.commit, prInput.commit)
   assert.equal(push.sessionId, "sess-pr-test")
   assert.equal(push.writerEpoch, 3)
+  assert.equal(push.runId, "run-pr-test")
 })
 
 it("rejects with a clear error when the run's sandbox epoch is stale", async () => {

@@ -31,7 +31,6 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
         title: z.string().trim().min(1).max(256).describe("Pull request title"),
         body: z.string().max(65_536).describe("Pull request description in Markdown"),
         baseBranch: z.string().trim().min(1).optional().describe("Base branch to merge into (defaults to the repository default branch)"),
-        draft: z.boolean().optional().describe("Open as a draft pull request"),
       },
     }, async (input) => {
       try {

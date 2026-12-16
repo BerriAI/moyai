@@ -223,9 +223,18 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   app.post("/git/push", async (request, reply) => {
     const parsed = RunnerGitPush.safeParse(request.body)
     if (!parsed.success) return reply.status(400).send({ error: "Invalid branch push request." })
-    if (!ownsGitWorkspace(parsed.data.sessionId, parsed.data.writerEpoch) ||
-        !activity.getActivity().canRelease || computer?.busy) {
-      throw new StaleWriterError("Wait for the session to finish working before opening a pull request.")
+    const { sessionId, writerEpoch, runId } = parsed.data
+    if (runId !== undefined) {
+      // Same-active-run path: the agent's MCP tool calls this during its own turn.
+      // canRelease is false because the calling turn is running — that is expected.
+      if (!activity.isRunActive(runId) || !ownsGitWorkspace(sessionId, writerEpoch) || computer?.busy) {
+        throw new StaleWriterError("This run is no longer active or the workspace has changed.")
+      }
+    } else {
+      // Browser/idle path: requires the workspace to be fully idle.
+      if (!ownsGitWorkspace(sessionId, writerEpoch) || !activity.getActivity().canRelease || computer?.busy) {
+        throw new StaleWriterError("Wait for the session to finish working before opening a pull request.")
+      }
     }
     pushing = true
     const operation = "git-push"

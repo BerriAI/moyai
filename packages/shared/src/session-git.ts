@@ -48,4 +48,9 @@ export const SessionGitStatus = z.object({
 export type SessionGitStatus = z.infer<typeof SessionGitStatus>
 
 export const SessionGitBinding = z.object({ sessionId: z.string().min(1), writerEpoch: z.number().int().positive() })
-export const RunnerGitPush = SessionGitBinding.merge(selection).extend({ token: z.string().min(1) })
+export const RunnerGitPush = SessionGitBinding.merge(selection).extend({
+  token: z.string().min(1),
+  // When present, the push comes from an active run via the open_pull_request MCP tool.
+  // The runner allows it without canRelease; absent means the browser/idle path (requires canRelease).
+  runId: z.string().optional(),
+})
