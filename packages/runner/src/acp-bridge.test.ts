@@ -382,6 +382,34 @@ describe("ACP process reuse", () => {
     assert.equal(events.find(event => event.type === "complete")?.text, "Result")
   })
 
+  it("cancels a stalled gateway response body when the turn is interrupted", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const req = { ...request(), harness: { ...claude, command: "moyai-test-missing-adapter" } }
+    const controller = new AbortController()
+    const reason = new Error("Turn interrupted")
+    let response!: ReadableStreamDefaultController<Uint8Array>
+    let canceled: unknown
+    const body = new ReadableStream<Uint8Array>({
+      start(stream) {
+        response = stream
+        stream.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"Partial"}}]}\n\n'))
+      },
+      cancel(value) { canceled = value },
+    })
+    t.mock.method(globalThis, "fetch", async () => new Response(body))
+    const events: RunnerStreamEvent[] = []
+    await assert.rejects(bridge.runTurn(req, root, controller.signal, event => {
+      events.push(event)
+      if (event.type === "delta") setImmediate(() => {
+        controller.abort(reason)
+        if (canceled === undefined) response.close()
+      })
+    }), error => error === reason)
+    assert.equal(canceled, reason)
+    assert.equal(events.some(event => event.type === "complete"), false)
+  })
+
   it("rejects adapter arguments outside the runner allowlist", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
@@ -1539,6 +1567,58 @@ describe("ACP process reuse", () => {
     assert.equal((await messages()).findLast(line => line.method === "session/new")?.systemPrompt, undefined)
     // Warm reuse keeps delivering the fallback copy with each turn.
     await turn(bridge, { ...req, runId: "warm", nativeSessionId }, root, expected)
+  })
+
+  it("appends the product system prompt to the prewarmed session a first turn adopts", async t => {
+    const expected = { mode: "append", content: [{ type: "text" as const, text: MOYAI_PRODUCT_PROMPT }] }
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const previous = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_LOG = log
+    t.after(() => {
+      if (previous === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = previous
+    })
+    const before = (await messages()).length
+    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(3000)), true)
+    const idle = (await messages()).slice(before)
+    const prepared = idle.find(line => line.command === claude.command && line.method === "session/new")
+    assert.ok(prepared, "prewarm did not create an idle session")
+    assert.deepEqual(prepared.systemPrompt, expected)
+    const req = { ...request(), gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
+    // turn() asserts the adapter echo matches req.prompt exactly, so no prompt copy rode along in the turn.
+    assert.equal(await turn(bridge, req), `native-${prepared.pid}`)
+    const active = (await messages()).slice(before + idle.length)
+    assert.ok(active.some(line => line.method === "session/prompt" && line.pid === prepared.pid))
+    assert.ok(!active.some(line => line.method === "session/new" || line.method === "initialize"))
+  })
+
+  it("delivers the product prompt as turn context when a first turn adopts a prewarmed session without systemPrompt support", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const previousLog = process.env.ACP_TEST_LOG
+    const previousNoSystemPrompt = process.env.ACP_TEST_NO_SYSTEM_PROMPT
+    process.env.ACP_TEST_LOG = log
+    process.env.ACP_TEST_NO_SYSTEM_PROMPT = "1"
+    t.after(() => {
+      if (previousLog === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = previousLog
+      if (previousNoSystemPrompt === undefined) delete process.env.ACP_TEST_NO_SYSTEM_PROMPT
+      else process.env.ACP_TEST_NO_SYSTEM_PROMPT = previousNoSystemPrompt
+    })
+    const before = (await messages()).length
+    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(3000)), true)
+    const idle = (await messages()).slice(before)
+    const prepared = idle.find(line => line.command === claude.command && line.method === "session/new")
+    assert.ok(prepared, "prewarm did not create an idle session")
+    assert.equal(prepared.systemPrompt, undefined)
+    const base = request()
+    const req = { ...base, gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1",
+      env: { ...base.env, ACP_TEST_NO_SYSTEM_PROMPT: "1" } }
+    assert.equal(await turn(bridge, req, root, `${MOYAI_PRODUCT_PROMPT}\n\n${req.prompt}`), `native-${prepared.pid}`)
+    const active = (await messages()).slice(before + idle.length)
+    assert.ok(active.some(line => line.method === "session/prompt" && line.pid === prepared.pid))
+    assert.ok(!active.some(line => line.method === "session/new" || line.method === "initialize"))
   })
 
   it("surfaces actionable gateway error and logs bounded redacted stderr on opaque Internal error", async (t) => {

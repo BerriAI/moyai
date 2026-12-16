@@ -18,7 +18,7 @@ import type {
 import {
   approvalsTable,
   automationsTable,
-  BOOTSTRAP_SQL,
+  BOOTSTRAP_STATEMENTS,
   botsTable,
   connectionsTable,
   runsTable,
@@ -269,6 +269,22 @@ const recoverableTurn = sql`
 
 function commandDispatchLock(sessionId: string) {
   return sql`SELECT pg_try_advisory_xact_lock(hashtextextended(${`moyai:session-command:${sessionId}`}, 0)) AS locked`
+}
+
+// One statement per implicit transaction: a single multi-statement batch holds every
+// acquired lock until the batch ends, and its ALTER TABLE statements deadlock against
+// transactions that already hold a lock on a later table and then read an earlier one
+// (withTaskLock -> findTask on bots/sessions, checkpoint sweeps on archives/sessions).
+// The advisory lock serializes replicas bootstrapping the same database.
+async function bootstrapSchema(pool: pg.Pool): Promise<void> {
+  const client = await pool.connect()
+  try {
+    await client.query("SELECT pg_advisory_lock(hashtextextended('moyai:schema-bootstrap', 0))")
+    for (const statement of BOOTSTRAP_STATEMENTS) await client.query(statement)
+  } finally {
+    // Discard the connection; closing it also releases the session advisory lock.
+    client.release(true)
+  }
 }
 
 export class PostgresStore implements Store {
@@ -605,6 +621,12 @@ export class PostgresStore implements Store {
     await this.db.execute(sql`UPDATE session_commands SET restore = true WHERE id = ${runId}`)
   }
 
+  async hasDeliveredInterrupt(runId: string) {
+    const result = await this.db.execute(sql`SELECT 1 FROM session_commands
+      WHERE run_id = ${runId} AND kind = 'interrupt' AND delivered LIMIT 1`)
+    return result.rows.length > 0
+  }
+
   async markSubmitted(runId: string, turnAdmissionScope: string | null, restore: boolean) {
     await this.db.execute(sql`UPDATE session_commands
       SET submitted = true, turn_admission_scope = ${turnAdmissionScope}, restore = ${restore}
@@ -623,7 +645,7 @@ export class PostgresStore implements Store {
     let lastErr: unknown
     for (let attempt = 1; attempt <= 15; attempt++) {
       try {
-        await this.pool.query(BOOTSTRAP_SQL)
+        await bootstrapSchema(this.pool)
         return
       } catch (err) {
         lastErr = err

@@ -29,6 +29,10 @@ const PRODUCT_SYSTEM_PROMPT: SystemPrompt = {
   content: [{ type: "text", text: MOYAI_PRODUCT_PROMPT }],
 }
 
+function productSystemPromptField(capabilities: AgentCapabilities | undefined): { systemPrompt?: SystemPrompt } {
+  return capabilities?.sessionCapabilities?.systemPrompt ? { systemPrompt: PRODUCT_SYSTEM_PROMPT } : {}
+}
+
 const REUSABLE_HARNESS_COMMANDS = new Set(["claude-agent-acp", "claude-code-acp", "codex-acp"])
 const ACP_HEALTH_TIMEOUT_MS = 750
 
@@ -784,7 +788,9 @@ export class AcpBridge {
         if (harness.command === "codex-acp" && entry.initialized?.agentCapabilities?.providers) {
           await configureCodexProvider(entry.connection.agent, entry.relay!.gatewayUrl, "<RUNNER_RELAY>")
         }
-        return entry.connection.agent.request<NewSessionResponse>(methods.agent.session.new, { cwd, mcpServers: [] })
+        return entry.connection.agent.request<NewSessionResponse>(methods.agent.session.new, {
+          cwd, mcpServers: [], ...productSystemPromptField(entry.initialized?.agentCapabilities),
+        })
       }
       entry.preparedSession = await prepareSession().catch(() => undefined)
       setup.throwIfAborted()
@@ -1421,7 +1427,7 @@ export class AcpBridge {
                 const mcpServers = !caps.mcpCapabilities?.http ? [] : entry.relay?.localMcp(upstreamMcp) ?? upstreamMcp
                 const setup = {
                   cwd, mcpServers,
-                  ...(caps.sessionCapabilities?.systemPrompt ? { systemPrompt: PRODUCT_SYSTEM_PROMPT } : {}),
+                  ...productSystemPromptField(caps),
                 }
                 let options: SessionConfigOption[] | null | undefined
                 let resumedSession = Boolean(sessionId)
@@ -1723,39 +1729,49 @@ export class AcpBridge {
     }
 
     const reader = res.body.getReader()
+    const cancel = () => { void reader.cancel(signal.reason).catch(() => {}) }
+    signal.addEventListener("abort", cancel, { once: true })
     const decoder = new TextDecoder()
     let buffer = ""
     let fullText = ""
     let firstTokenRecorded = false
 
-    while (true) {
-      const { value, done } = await reader.read()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
-      const lines = buffer.split("\n")
-      buffer = lines.pop() ?? ""
-      for (const line of lines) {
-        const trimmed = line.trim()
-        if (!trimmed.startsWith("data:")) continue
-        const payload = trimmed.slice(5).trim()
-        if (payload === "[DONE]") continue
-        try {
-          const chunk = JSON.parse(payload) as {
-            choices?: Array<{ delta?: { content?: string } }>
-          }
-          const delta = chunk.choices?.[0]?.delta?.content
-          if (delta) {
-            if (!firstTokenRecorded) {
-              firstTokenRecorded = true
-              span?.addEvent("first_token")
+    try {
+      if (signal.aborted) cancel()
+      while (true) {
+        const { value, done } = await reader.read()
+        if (done) break
+        signal.throwIfAborted()
+        buffer += decoder.decode(value, { stream: true })
+        const lines = buffer.split("\n")
+        buffer = lines.pop() ?? ""
+        for (const line of lines) {
+          const trimmed = line.trim()
+          if (!trimmed.startsWith("data:")) continue
+          const payload = trimmed.slice(5).trim()
+          if (payload === "[DONE]") continue
+          try {
+            const chunk = JSON.parse(payload) as {
+              choices?: Array<{ delta?: { content?: string } }>
             }
-            fullText += delta
-            emit({ type: "delta", text: delta })
+            const delta = chunk.choices?.[0]?.delta?.content
+            if (delta) {
+              if (!firstTokenRecorded) {
+                firstTokenRecorded = true
+                span?.addEvent("first_token")
+              }
+              fullText += delta
+              emit({ type: "delta", text: delta })
+            }
+          } catch {
+            // ignore malformed SSE keepalives
           }
-        } catch {
-          // ignore malformed SSE keepalives
         }
       }
+      signal.throwIfAborted()
+    } finally {
+      signal.removeEventListener("abort", cancel)
+      reader.releaseLock()
     }
 
     emit({ type: "complete", text: fullText })
