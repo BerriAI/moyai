@@ -2265,9 +2265,11 @@ test("the owner saves, lists, applies and deletes agent × model profiles", asyn
   const picker = delivered.at(-1)!
   const actions = (picker.blocks as Array<Record<string, unknown>>).find(block => block.type === "actions")!
   assert.equal(actions.block_id, `moyai_profile:${root}`)
-  const buttons = actions.elements as Array<{ action_id: string; value?: string; text: { text: string }; style?: string }>
-  assert.deepEqual(buttons.map(button => [button.action_id, button.value, button.text.text, button.style]),
-    [["apply_profile_0", "fast", "fast", "primary"], ["save_profile", undefined, "Save", undefined]])
+  const [select, save] = actions.elements as Array<Record<string, any>>
+  assert.equal(select.action_id, "pick_profile")
+  assert.deepEqual(select.options.map((option: Record<string, any>) => [option.value, option.text.text]), [["fast", "fast"]])
+  assert.equal(select.initial_option.value, "fast")
+  assert.deepEqual([save.action_id, save.text.text], ["save", "Save"])
   // Applying a profile on the same agent only moves the model back.
   await store.updateSession(source.id, { modelId: "test/drifted" })
   assert.match((await send(reply("1700.105", "/profile fast", "U2")))!, /Switching to `anthropic\/claude-fable-5`/)
@@ -2285,65 +2287,53 @@ test("the owner saves, lists, applies and deletes agent × model profiles", asyn
   assert.equal(starts.length, 1)
 })
 
-test("bare /agent and /model render dropdowns whose pick applies on Save", async t => {
+test("/agent and /model render pickers whose staged choice applies on Save", async t => {
   const { send, reply, store, starts, turns, workspace, responses, delivered, root } = await sharedThread(t,
     async () => ["anthropic/claude-fable-5", "openai/gpt-5"].map(id => ({ id, provider: "litellm" })))
   const source = (await store.getSession(starts[0].sessionId))!
-  // The slash form works without the mention once the thread has a session.
-  assert.match((await send(reply("1700.101", "/agent", "U2", "message")))!, /Available agents: `claude-code`, `codex`/)
+  assert.match((await send(reply("1700.101", "/agent", "U2")))!, /Available agents: `claude-code`, `codex`/)
   const agents = (delivered.at(-1)!.blocks as Array<Record<string, unknown>>).find(block => block.block_id === `moyai_pick:${root}`)!
   const [agentSelect, agentSave] = agents.elements as Array<Record<string, any>>
-  assert.equal(agentSelect.action_id, "pick_agent")
-  assert.deepEqual(agentSelect.options.map((option: any) => option.value), ["claude-code", "codex", "hermes", "custom"])
+  assert.deepEqual(agentSelect.options.map((option: Record<string, unknown>) => option.value),
+    ["claude-code", "codex", "hermes", "custom"])
   assert.equal(agentSelect.initial_option.value, "claude-code")
-  assert.equal(agentSave.action_id, "save_agent")
+  assert.equal(agentSave.action_id, "save")
+  // A bare slash reply works without tagging the bot.
   assert.match((await send(reply("1700.102", "/model", "U2", "message")))!, /model `anthropic\/claude-fable-5`/)
   const models = (delivered.at(-1)!.blocks as Array<Record<string, unknown>>).find(block => block.block_id === `moyai_pick_model:${root}`)!
-  const [select, save] = models.elements as Array<Record<string, any>>
-  assert.equal(select.action_id, "stage_model")
-  assert.deepEqual(select.option_groups.map((group: any) => [group.label.text, group.options.map((o: any) => o.value)]),
-    [["anthropic", ["anthropic/claude-fable-5"]], ["openai", ["openai/gpt-5"]]])
+  const select = (models.elements as Array<{ action_id: string; option_groups: Array<{ options: Array<{ value: string }> }>; initial_option: { value: string } }>)[0]
+  assert.equal(select.action_id, "pick_model")
+  assert.deepEqual(select.option_groups.flatMap(group => group.options.map(option => option.value)),
+    ["anthropic/claude-fable-5", "openai/gpt-5"])
   assert.equal(select.initial_option.value, "anthropic/claude-fable-5")
-  assert.equal(save.action_id, "save_model")
-  const pick = (actionTs: string, action: Record<string, unknown>, state?: Record<string, unknown>) => ({
+  const save = (actionTs: string, blockId: string, selectId: string, value?: string) => ({
     type: "block_actions",
     team: { id: "T1" },
     user: { id: "U2" },
     channel: { id: "C1" },
     response_url: "https://hooks.slack.com/actions/T1/9/z",
-    actions: [{ action_ts: actionTs, ...action }],
-    ...(state ? { state: { values: state } } : {}),
+    actions: [{ action_ts: actionTs, block_id: blockId, action_id: "save" }],
+    ...(value !== undefined ? { state: { values: { [blockId]: { [selectId]: { selected_option: { value } } } } } } : {}),
   })
-  // The dropdown's own dispatch only stages the pick.
-  await workspace.handleInteraction(pick("1701.000", {
-    block_id: `moyai_pick_model:${root}`, action_id: "stage_model", selected_option: { value: "openai/gpt-5" },
-  }))
-  assert.equal(responses.length, 0)
-  assert.equal((await store.getSession(source.id))!.modelId, "anthropic/claude-fable-5")
-  // Save without a staged pick asks for one instead of failing.
-  await workspace.handleInteraction(pick("1701.001", { block_id: `moyai_pick_model:${root}`, action_id: "save_model" }))
+  // Saving before picking explains instead of applying anything.
+  await workspace.handleInteraction(save("1701.000", `moyai_pick_model:${root}`, "pick_model"))
   assert.match(responses.at(-1)!.text, /Pick a model from the dropdown first/)
-  await workspace.handleInteraction(pick("1701.002", { block_id: `moyai_pick_model:${root}`, action_id: "save_model" },
-    { [`moyai_pick_model:${root}`]: { stage_model: { selected_option: { value: "openai/gpt-5" } } } }))
+  await workspace.handleInteraction(save("1701.001", `moyai_pick_model:${root}`, "pick_model", "openai/gpt-5"))
   assert.match(responses.at(-1)!.text, /Switching to `openai\/gpt-5`/)
   assert.equal((await store.getSession(source.id))!.modelId, "openai/gpt-5")
   turns.switchHarness = async params => store.createSession({
     ...source, id: `sess-${randomUUID()}`, harnessId: params.harnessId,
     modelId: params.modelId ?? "openai/gpt-5", linkedFromSessionId: source.id,
   })
-  const agentState = { [`moyai_pick:${root}`]: { pick_agent: { selected_option: { value: "codex" } } } }
-  await workspace.handleInteraction(pick("1701.003", { block_id: `moyai_pick:${root}`, action_id: "save_agent" }, agentState))
+  await workspace.handleInteraction(save("1701.002", `moyai_pick:${root}`, "pick_agent", "codex"))
   assert.match(responses.at(-1)!.text, /Switched to Codex with model `openai\/gpt-5`.*continues there/)
-  // The thread now follows the linked session, so the same pick reports no change.
-  await workspace.handleInteraction(pick("1701.004", { block_id: `moyai_pick:${root}`, action_id: "save_agent" }, agentState))
+  // The thread now follows the linked session, so the same Save reports no change.
+  await workspace.handleInteraction(save("1701.003", `moyai_pick:${root}`, "pick_agent", "codex"))
   assert.match(responses.at(-1)!.text, /Already running Codex/)
-  // The profile list's Save button stores the current setup under the agent's name.
-  await workspace.handleInteraction(pick("1701.005", { block_id: `moyai_profile:${root}`, action_id: "save_profile" }))
-  assert.match(responses.at(-1)!.text, /Saved `codex` → Codex · `openai\/gpt-5`/)
   assert.equal(starts.length, 1)
 })
 
-test("a model click waits for an in-flight agent click and updates the linked session", async t => {
+test("a model Save waits for an in-flight agent Save and updates the linked session", async t => {
   const { store, starts, turns, workspace, root } = await sharedThread(t)
   const source = (await store.getSession(starts[0].sessionId))!
   let entered!: () => void
@@ -2357,17 +2347,15 @@ test("a model click waits for an in-flight agent click and updates the linked se
       ...source, id: `sess-${randomUUID()}`, harnessId: params.harnessId, linkedFromSessionId: source.id,
     })
   }
-  const click = (action: object) => ({
-    type: "block_actions", team: { id: "T1" }, user: { id: "U2" }, channel: { id: "C1" }, actions: [action],
+  const click = (actionTs: string, blockId: string, selectId: string, value: string) => ({
+    type: "block_actions", team: { id: "T1" }, user: { id: "U2" }, channel: { id: "C1" },
+    actions: [{ action_ts: actionTs, block_id: blockId, action_id: "save" }],
+    state: { values: { [blockId]: { [selectId]: { selected_option: { value } } } } },
   })
-  const agent = workspace.handleInteraction(click({
-    action_ts: "1701.001", block_id: `moyai_pick:${root}`, action_id: "pick_agent_1", value: "codex",
-  }))
+  const agent = workspace.handleInteraction(click("1701.001", `moyai_pick:${root}`, "pick_agent", "codex"))
   await switching
-  const model = workspace.handleInteraction(click({
-    action_ts: "1701.002", block_id: `moyai_pick_model:${root}`, action_id: "pick_model",
-    selected_option: { value: "test/new-model" },
-  }))
+  const model = workspace.handleInteraction(
+    click("1701.002", `moyai_pick_model:${root}`, "pick_model", "test/new-model"))
   try {
     await Promise.race([model, new Promise(resolve => setImmediate(resolve))])
   } finally {
@@ -2379,7 +2367,7 @@ test("a model click waits for an in-flight agent click and updates the linked se
   assert.equal((await store.getSession(source.id))?.modelId, source.modelId)
 })
 
-test("a failed signed click remains pending and is recovered without Slack redelivery", async t => {
+test("a failed signed Save remains pending and is recovered without Slack redelivery", async t => {
   const { store, starts, workspace, root } = await sharedThread(t)
   const source = (await store.getSession(starts[0].sessionId))!
   const update = store.updateSession.bind(store)
@@ -2393,10 +2381,8 @@ test("a failed signed click remains pending and is recovered without Slack redel
   })
   const click = {
     type: "block_actions", team: { id: "T1" }, user: { id: "U2" }, channel: { id: "C1" },
-    actions: [{
-      action_ts: "1701.001", block_id: `moyai_pick_model:${root}`, action_id: "pick_model",
-      selected_option: { value: "test/recovered-model" },
-    }],
+    actions: [{ action_ts: "1701.001", block_id: `moyai_pick_model:${root}`, action_id: "save" }],
+    state: { values: { [`moyai_pick_model:${root}`]: { pick_model: { selected_option: { value: "test/recovered-model" } } } } },
   }
   await assert.rejects(workspace.handleInteraction(click), /temporary storage failure/)
   assert.equal((await store.getSession(source.id))?.modelId, source.modelId)
@@ -2405,7 +2391,7 @@ test("a failed signed click remains pending and is recovered without Slack redel
   assert.equal((await store.getSession(source.id))?.modelId, "test/recovered-model")
 })
 
-test("a one-tap profile button applies the saved agent and model for the owner only", async t => {
+test("a profile Save tap applies the saved agent and model for the owner only", async t => {
   const { send, reply, store, starts, turns, workspace, responses, root } = await sharedThread(t)
   const app = Fastify()
   registerSlackRoutes(app, config, workspace)
@@ -2418,7 +2404,8 @@ test("a one-tap profile button applies the saved agent and model for the owner o
     user: { id: user },
     channel: { id: "C1" },
     response_url: "https://hooks.slack.com/actions/T1/123/abc",
-    actions: [{ type: "button", block_id: `moyai_profile:${root}`, action_id: "apply_profile_0", value: name, action_ts: actionTs }],
+    actions: [{ type: "button", block_id: `moyai_profile:${root}`, action_id: "save", action_ts: actionTs }],
+    state: { values: { [`moyai_profile:${root}`]: { pick_profile: { selected_option: { value: name } } } } },
   })
   const post = async (payload: object, signed = true) => {
     const body = `payload=${encodeURIComponent(JSON.stringify(payload))}`
@@ -2448,7 +2435,7 @@ test("a one-tap profile button applies the saved agent and model for the owner o
   // Slack redelivery of the same click applies once.
   assert.equal((await post(click("U2", "base", "1700.902"))).statusCode, 200)
   await settle(2)
-  // A saved profile can move the thread to another agent in one tap.
+  // A saved profile can move the thread to another agent in one Save.
   turns.switchHarness = async params => store.createSession({
     ...source, id: `sess-${randomUUID()}`, harnessId: params.harnessId,
     modelId: params.modelId ?? source.modelId, linkedFromSessionId: source.id,

@@ -80,9 +80,8 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
         done(error as Error)
       }
     })
-    // A block_actions payload embeds the full source message, so a 100-option
-    // model dropdown easily exceeds 128 KiB once URL-encoded; a 413 here makes
-    // Slack tell the clicker the app returned an error.
+    // block_actions payloads echo the full source message (up to 100 dropdown
+    // options) URL-encoded, so they run far larger than Events API bodies.
     events.post("/hooks/slack/interactive", { bodyLimit: 1_048_576 }, async (request, reply) => {
       if (!slack) return reply.code(401).send({ error: "Slack integration is not configured." })
       const verified = await slack.verifySignature(request.headers, rawBodies.get(request))

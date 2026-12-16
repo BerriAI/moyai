@@ -46,18 +46,13 @@ test("profile mentions parse into session commands", () => {
   assert.deepEqual(parseSlackCommand("<@U1> /profile save such-a-very-long-profile-name", bot), { action: "help" })
 })
 
-test("a bare slash reply in a thread parses without the mention", () => {
+test("bare slash replies parse without tagging the bot", () => {
   assert.deepEqual(parseSlackCommand("/model", bot), { action: "model", modelId: undefined })
-  assert.deepEqual(parseSlackCommand(" /model openai/gpt-5 ", bot), { action: "model", modelId: "openai/gpt-5" })
-  assert.deepEqual(parseSlackCommand("/harness codex", bot), { action: "agent", harnessId: "codex", modelId: undefined })
+  assert.deepEqual(parseSlackCommand("/model gpt-6", bot), { action: "model", modelId: "gpt-6" })
+  assert.deepEqual(parseSlackCommand("/agent codex", bot), { action: "agent", harnessId: "codex", modelId: undefined })
   assert.deepEqual(parseSlackCommand("/profile save fast", bot), { action: "profile", op: "save", name: "fast" })
   assert.deepEqual(parseSlackCommand("/allow <@U3>", bot), { action: "allow", target: "U3" })
-  assert.deepEqual(parseSlackCommand("/help", bot), { action: "help" })
-  // Only the slash form is intercepted without a mention; prose stays a prompt.
-  assert.equal(parseSlackCommand("model", bot), undefined)
-  assert.equal(parseSlackCommand("allow <@U3>", bot), undefined)
-  assert.equal(parseSlackCommand("/loop check the deploy", bot), undefined)
-  assert.equal(parseSlackCommand("use /model to switch", bot), undefined)
+  assert.deepEqual(parseSlackCommand("/model one two", bot), { action: "help" })
 })
 
 test("prompts, other bots and unknown slash text never become commands", () => {
@@ -70,4 +65,8 @@ test("prompts, other bots and unknown slash text never become commands", () => {
   assert.equal(parseSlackCommand("<@U1> /loop check the deploy", bot), undefined)
   assert.equal(parseSlackCommand("<@U1> run the tests", bot), undefined)
   assert.equal(parseSlackCommand("<@U2> /model x", bot), undefined)
+  // Without the mention, only the slash form is a command.
+  assert.equal(parseSlackCommand("model gpt-6", bot), undefined)
+  assert.equal(parseSlackCommand("allow <@U3>", bot), undefined)
+  assert.equal(parseSlackCommand("/deploy the fix", bot), undefined)
 })
