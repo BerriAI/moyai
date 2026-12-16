@@ -152,6 +152,7 @@
 
 .queue-badge {
   position: absolute; inset-inline-end: 8px; inset-block-start: calc(100% + 1px);
+  display: inline-flex; align-items: baseline; gap: 8px;
   font-size: 13px; line-height: 1; color: var(--ui-muted); white-space: nowrap;
 }
 .compaction-elapsed { font-variant-numeric: tabular-nums; }
