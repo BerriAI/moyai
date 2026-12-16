@@ -10,7 +10,9 @@ RUN curl -fsSL --retry 3 https://codeload.github.com/NousResearch/hermes-agent/t
     echo '58ea134a2a8805555c71f23abbcd95693c4d84e007138a14f2894c5c24d64b5a  /tmp/hermes.tar.gz' | sha256sum -c - && \
     mkdir /opt/hermes-src && tar -xz --strip-components=1 -C /opt/hermes-src -f /tmp/hermes.tar.gz && \
     uv sync --directory /opt/hermes-src --python 3.14 --locked --no-dev --extra acp && \
+    mv /opt/hermes/bin/hermes /opt/hermes/bin/hermes-cli && \
     rm /tmp/hermes.tar.gz
+COPY --chmod=0755 packages/runner/hermes-launcher.py /opt/hermes/bin/hermes
 
 FROM node AS prod-deps
 WORKDIR /app
