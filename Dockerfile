@@ -31,7 +31,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     rm -f /etc/apt/apt.conf.d/docker-clean && \
     apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      git curl ca-certificates tar gzip ripgrep \
+      git gh curl ca-certificates tar gzip ripgrep \
       xvfb xauth x11-utils x11vnc openbox chromium ffmpeg \
       fonts-liberation fonts-noto-color-emoji fonts-noto-cjk \
       dbus-x11 at-spi2-core python3-gi gir1.2-atspi-2.0 python3-pyatspi \
