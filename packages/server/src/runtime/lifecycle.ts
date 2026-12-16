@@ -1305,8 +1305,13 @@ export class SessionOrchestrator {
 
   private async runnerRequest(
     session: Session, run: Run, blueprint: Blueprint, actor: TurnActor,
-    traceparent: string, restoreUrl: string | null, secrets: string[], admissionScope?: string | null,
-    prepareAdmission?: () => Promise<{ admissionScope?: string | null; restoreUrl: string | null }>,
+    traceparent: string, restoreUrl: string | null, secrets: string[],
+    admission: {
+      scope?: string | null
+      activity?: RunnerActivity
+      probe: () => Promise<{ activity: RunnerActivity; restoreUrl: string | null }>
+    },
+    recovery?: Recovery,
   ) {
     const { sessionId } = run
     const { userId, teamId, interactive } = actor
@@ -1357,13 +1362,21 @@ export class SessionOrchestrator {
     const reply = workspaceReply(source)
     const connectorHint = [selection, reply?.instructions, workspace?.instructions].filter(Boolean).join("\n\n")
     const commands = repositories.promptPrefix ? this.prepareCommands(blueprint) : []
+    let admissionScope = admission.scope
     let workspacePreparation
     if (commands.length && this.preparationKey) {
-      if (prepareAdmission) ({ admissionScope, restoreUrl } = await prepareAdmission())
-      if (!admissionScope) throw new Error("The sandbox does not support scoped workspace preparation.")
-      const expiresAt = Date.now() + WORKSPACE_PREPARATION_TTL_MS
-      const payload = workspacePreparationPayload({ sessionId, runId: run.id, writerEpoch: session.writerEpoch }, admissionScope, commands, expiresAt)
-      workspacePreparation = { commands, expiresAt, signature: sign(null, payload, this.preparationKey).toString("base64url") }
+      let activity = admission.activity
+      if (!activity) ({ activity, restoreUrl } = await admission.probe())
+      admissionScope ??= activity.turnAdmissionScope
+      if (activity.supportsWorkspacePreparation === true && admissionScope) {
+        const expiresAt = Date.now() + WORKSPACE_PREPARATION_TTL_MS
+        const payload = workspacePreparationPayload({ sessionId, runId: run.id, writerEpoch: session.writerEpoch }, admissionScope, commands, expiresAt)
+        workspacePreparation = { commands, expiresAt, signature: sign(null, payload, this.preparationKey).toString("base64url") }
+      } else {
+        await this.writeRun(run, recovery, store => this.record(store, sessionId, run.id, "status", {
+          message: "Setup skipped: runner does not support workspace setup.",
+        }))
+      }
     }
     secrets.push(repositories.env.GH_TOKEN ?? "", ...(repositories.scopedSecrets ?? []), access.gatewayApiKey)
     if (access.gatewayMcpToken) secrets.push(access.gatewayMcpToken)
@@ -1598,6 +1611,7 @@ export class SessionOrchestrator {
         }
         const { endpoint, headers } = target
         const signal = recovery?.signal
+        const probeAdmission = () => withPreSubmitSpan("activity_probe", () => this.sandboxes.checkActivity(endpoint, headers))
         let turnBody: string | undefined
         let admissionScope = recovery?.turnAdmissionScope
         if (!recovery?.submitted) {
@@ -1608,11 +1622,12 @@ export class SessionOrchestrator {
           if (activity) admissionScope = activity.turnAdmissionScope
           const effectiveRestoreUrl = await restoreForActivity(activity)
           const request = await withPreSubmitSpan("build_request",
-            () => this.runnerRequest(session, run, blueprint, actor, traceparent, effectiveRestoreUrl, secrets, admissionScope,
-              activity ? undefined : async () => {
-                const preparationActivity = await withPreSubmitSpan("activity_probe", () => this.sandboxes.checkActivity(endpoint, headers))
-                return { admissionScope: preparationActivity.turnAdmissionScope, restoreUrl: await restoreForActivity(preparationActivity) }
-              }))
+            () => this.runnerRequest(session, run, blueprint, actor, traceparent, effectiveRestoreUrl, secrets, {
+              scope: admissionScope, activity, probe: async () => {
+                const probed = await probeAdmission()
+                return { activity: probed, restoreUrl: await restoreForActivity(probed) }
+              },
+            }, recovery))
           turnBody = request.body
           admissionScope = request.admissionScope
           if (recovery) {
@@ -1662,7 +1677,9 @@ export class SessionOrchestrator {
                   ? await this.storage.getDownloadUrl(session.latestCheckpointKey)
                   : null
                 const { body } = await withPreSubmitSpan("build_request",
-                  () => this.runnerRequest(session, run, blueprint, actor, traceparent, download, secrets, admissionScope))
+                  () => this.runnerRequest(session, run, blueprint, actor, traceparent, download, secrets, {
+                    scope: admissionScope, activity, probe: async () => ({ activity: await probeAdmission(), restoreUrl: download }),
+                  }, recovery))
                 await this.durable!.withSession(sessionId, tx => this.assertTurnOwnership(tx, run.id, recovery))
                 response = await postTurn(body)
               }

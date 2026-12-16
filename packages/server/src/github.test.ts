@@ -579,11 +579,12 @@ describe("organization GitHub App access", () => {
     })
     const scope = "fixture-admission-scope"
     const fetched: RunnerTurnRequest[] = []
+    let legacyRunner = false
     t.mock.method(globalThis, "fetch", async (_input: unknown, init: RequestInit) => {
       const body = JSON.parse(init.body as string) as RunnerTurnRequest
       fetched.push(body)
       assert.equal((await store.getSession(body.sessionId))?.sandboxId, "bound-sandbox")
-      if (body.workspacePreparation) {
+      if (body.workspacePreparation || legacyRunner) {
         const headers = new Headers(init.headers)
         assert.equal(headers.get("content-type"), RUNNER_SCOPED_TURN_CONTENT_TYPE)
         assert.equal(headers.get(RUNNER_TURN_SCOPE_HEADER), scope)
@@ -591,7 +592,7 @@ describe("organization GitHub App access", () => {
         assert.equal(new Headers(init.headers).get(RUNNER_TURN_SCOPE_HEADER), null)
       }
       return new Response([
-        JSON.stringify({ type: "status", message: "Workspace preparation completed.\nsetup" }),
+        ...(!legacyRunner ? [JSON.stringify({ type: "status", message: "Workspace preparation completed.\nsetup" })] : []),
         JSON.stringify({ type: "complete", text: "Done." }),
         "",
       ].join("\n"))
@@ -601,8 +602,11 @@ describe("organization GitHub App access", () => {
       async allocate() { return { sandboxId: "bound-sandbox", endpoint: "http://fixture-runner", fromWarmPool: true, profile: "portable" as const } },
       async release() {}, async close() {},
       async checkActivity() {
-        assert.equal(++probes, 1, "An unauthorized static turn must not probe preparation admission")
-        return { activeTurns: 0, backgroundProcesses: 0, canRelease: true, writerEpoch: 0, sessionId: null, turnAdmissionScope: scope }
+        assert.equal(++probes, legacyRunner ? 2 : 1, "An unauthorized static turn must not probe preparation admission")
+        return {
+          activeTurns: 0, backgroundProcesses: 0, canRelease: true, writerEpoch: 0, sessionId: null,
+          turnAdmissionScope: scope, ...(!legacyRunner && { supportsWorkspacePreparation: true }),
+        }
       },
       status() { return { provider: "warm-endpoints" as const, profile: "portable" as const, warmAvailable: 1, boundActive: 0, totalCapacity: 1 } },
     }
@@ -624,6 +628,19 @@ describe("organization GitHub App access", () => {
       runnerKeys.publicKey, Buffer.from(preparation.signature, "base64url")))
     assert.equal(unauthorized.workspacePreparation, undefined)
     assert.equal(probes, 1)
+
+    legacyRunner = true
+    const orchestrator = new SessionOrchestrator(configured, store, sandboxes, storage, new LiteLLMGateway(configured), github)
+    const session = await orchestrator.createSession({ userId: "user-test" })
+    const { run } = await orchestrator.startTurn({ sessionId: session.id, userId: "user-test", prompt: "Work here" })
+    for (let retry = 0; retry < 100 && !(await store.getRun(run.id))?.finishedAt; retry++) {
+      await new Promise(resolve => setTimeout(resolve, 2))
+    }
+    assert.equal((await store.getRun(run.id))?.status, "completed")
+    assert.equal(fetched[2].workspacePreparation, undefined)
+    assert.equal(probes, 2)
+    const statuses = (await store.listEvents(session.id)).filter(event => event.runId === run.id && event.kind === "status")
+    assert.equal(statuses.filter(event => event.payload.message === "Setup skipped: runner does not support workspace setup.").length, 1)
   })
 
   it("starts the unauthenticated bot identity GET before installation discovery returns", async () => {
