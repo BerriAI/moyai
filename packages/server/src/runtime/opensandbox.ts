@@ -485,6 +485,10 @@ export class OpenSandboxProvider implements SandboxProvider {
               const runner = await withSpan("moyai.sandbox.attach_warm", {}, async () => {
                 const runner = await this.connect(entry.sandboxId, deadline)
                 if (!(await this.probeRunner(runner, deadline))) throw new Error("Warm sandbox runner is no longer healthy")
+                const activity = await this.checkActivity(runner.endpoint, runner.headers, deadline)
+                if (!(activity.canStartTurn ?? activity.canRelease)) {
+                  throw new Error(`Warm sandbox is not admission-ready: ${activity.reason ?? "active work detected"}`)
+                }
                 await this.renew(entry.sandboxId, leaseSeconds(blueprint), deadline)
                 return runner
               })
@@ -549,11 +553,12 @@ export class OpenSandboxProvider implements SandboxProvider {
     )
   }
 
-  async checkActivity(endpoint: string, headers?: Record<string, string>): Promise<RunnerActivity> {
+  async checkActivity(endpoint: string, headers?: Record<string, string>, signal?: AbortSignal): Promise<RunnerActivity> {
+    const timeout = AbortSignal.timeout(3000)
     const res = await fetch(`${endpoint}/activity`, {
       headers: injectTraceHeaders(headers),
       redirect: "error",
-      signal: AbortSignal.timeout(3000),
+      signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
     })
     if (!res.ok) throw new Error(`Activity probe failed (${res.status})`)
     return (await res.json()) as RunnerActivity

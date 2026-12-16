@@ -1207,7 +1207,15 @@ export class SessionOrchestrator {
             const activity = await this.sandboxes.checkActivity(endpoint, headers).catch(err => {
               throw new RunnerBusy(err instanceof Error ? err.message : String(err))
             })
-            if (!(activity.canStartTurn ?? activity.canRelease)) throw new RunnerBusy(activity.reason ?? "Runner is still busy")
+            if (!(activity.canStartTurn ?? activity.canRelease)) {
+              // Runner is busy because it belongs to a different session (or has an orphaned run
+              // with no session). Retrying won't help — fail the run immediately.
+              if (activity.sessionId !== run.sessionId) {
+                await finish("failed", `Runner is not available for this session. Please retry.`)
+                return
+              }
+              throw new RunnerBusy(activity.reason ?? "Runner is still busy")
+            }
             admissionScope = activity.turnAdmissionScope
             if (activity.needsRestore && !effectiveRestoreUrl && session.latestCheckpointKey) {
               effectiveRestoreUrl = await this.storage.getDownloadUrl(session.latestCheckpointKey)

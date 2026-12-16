@@ -14,6 +14,8 @@ import { createSandboxProvider, OpenSandboxProvider } from "./opensandbox.js"
 import { runnerBindKeys } from "./runner-bind.fixture.js"
 import { LocalWarmSlots } from "./warm-slots.js"
 
+const idleActivity = { activeTurns: 0, backgroundProcesses: 0, canRelease: true, writerEpoch: 0, sessionId: null }
+
 describe("OpenSandbox ready timeout configuration", () => {
   it("defaults openSandboxReadyTimeoutSeconds to 180 and validates overrides", () => {
     assert.equal(loadConfig({}).openSandboxReadyTimeoutSeconds, 180)
@@ -267,7 +269,8 @@ describe("OpenSandbox warm capacity", () => {
     const renew = t.mock.method(SandboxManager.prototype, "renewSandbox", async () => {})
     const kill = t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
     const fetch = t.mock.method(globalThis, "fetch", async (url: string) =>
-      new Response(null, { status: url.endsWith("/acp/prewarm") ? 503 : 200 }))
+      url.endsWith("/activity") ? Response.json(idleActivity)
+        : new Response(null, { status: url.endsWith("/acp/prewarm") ? 503 : 200 }))
 
     async function ready() {
       const end = Date.now() + 500
@@ -532,9 +535,10 @@ describe("OpenSandbox warm capacity", () => {
         return sandbox(sandboxId)
       })
       let allocating = false
-      t.mock.method(globalThis, "fetch", async (url: string) => new Response(null, {
-        status: failure === "probe" && allocating && url === "http://warm-1.test/health" ? 503 : 200,
-      }))
+      t.mock.method(globalThis, "fetch", async (url: string) =>
+        url.endsWith("/activity") ? Response.json(idleActivity) : new Response(null, {
+          status: failure === "probe" && allocating && url === "http://warm-1.test/health" ? 503 : 200,
+        }))
       t.mock.method(SandboxManager.prototype, "renewSandbox", async (id: string) => {
         if (failure === "renew" && id === "warm-1") throw new Error("renew failed")
       })
@@ -555,7 +559,7 @@ describe("OpenSandbox warm capacity", () => {
     })
   }
 
-  for (const hang of ["connect", "health", "renew"] as const) {
+  for (const hang of ["connect", "health", "activity", "renew"] as const) {
     it(`falls back to a cold create when a warm ${hang} stalls past the shared attach deadline`, async t => {
       const provider = new OpenSandboxProvider(loadConfig({
         OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
@@ -581,8 +585,9 @@ describe("OpenSandbox warm capacity", () => {
           hang === "connect" ? stall(signal) : Promise.resolve(sandbox(sandboxId)))
       let allocating = false
       t.mock.method(globalThis, "fetch", (url: string, init?: RequestInit) =>
-        hang === "health" && allocating && url === "http://warm-1.test/health"
-          ? stall(init?.signal) : Promise.resolve(new Response(null, { status: 200 })))
+        allocating && url === `http://warm-1.test/${hang}`
+          ? stall(init?.signal) : Promise.resolve(
+            url.endsWith("/activity") ? Response.json(idleActivity) : new Response(null, { status: 200 })))
       t.mock.method(SandboxManager.prototype, "renewSandbox",
         () => hang === "renew" ? new Promise(() => {}) : Promise.resolve())
       const kill = t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
@@ -635,7 +640,8 @@ describe("OpenSandbox warm capacity", () => {
     t.mock.method(Sandbox, "connect", async ({ sandboxId }: { sandboxId: string }) => sandbox(sandboxId))
     t.mock.method(SandboxManager.prototype, "renewSandbox", async () => {})
     t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
-    t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 200 }))
+    t.mock.method(globalThis, "fetch", async (url: string) =>
+      url.endsWith("/activity") ? Response.json(idleActivity) : new Response(null, { status: 200 }))
     const flush = () => new Promise(resolve => setImmediate(resolve))
 
     provider.warmup(DEFAULT_BLUEPRINTS[0])
