@@ -703,6 +703,48 @@ describe("delegated LiteLLM sign-in", () => {
     assert.equal((await relay()).statusCode, 403)
   })
 
+  it("keeps relay access for a durable turn that outlives one hour and refuses it past the turn window", async (t) => {
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const { app, store } = server
+    const login = new GatewayLogin(config, store)
+    const gateway = new LiteLLMGateway(config, delegated(login, store))
+    let now = Date.now()
+    t.mock.method(Date, "now", () => now)
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      if (url === `${issuer}/token`) return Response.json(token)
+      assert.equal(url, `${issuer}/v1/messages`)
+      return Response.json({})
+    })
+    const { url, flow } = await login.begin()
+    const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
+    const user = await login.identify(cookie)
+    const session = await server.orchestrator.createSession({ userId: user.id })
+    const run = await store.createRun({
+      id: "run-long", sessionId: session.id, operationKey: "op-long", status: "running", prompt: "long task",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date(now).toISOString(), finishedAt: null,
+    })
+    const access = await gateway.runnerAccess(user.id, run.id, "trace")
+    const relay = (credential = access.gatewayApiKey) => app.inject({
+      method: "POST", url: "/api/internal/gateway/v1/messages", payload: {},
+      headers: { authorization: `Bearer ${credential}` },
+    })
+    assert.equal((await relay()).statusCode, 200)
+    // The Temporal turn activity allows 24 hours; the credential minted at admission must last as long.
+    now += 90 * 60_000
+    assert.equal((await relay()).statusCode, 200)
+    now += 22 * 60 * 60_000
+    assert.equal((await relay()).statusCode, 200)
+    now += 4 * 60 * 60_000
+    const outlived = await relay()
+    assert.equal(outlived.statusCode, 401)
+    assert.match(outlived.json().error, /expired/i)
+    const forged = await relay(delegated(login, store).seal("run-mcp", { userId: user.id, revision: "r", runId: run.id, traceparent: "trace", expires: now + 60_000 }))
+    assert.equal(forged.statusCode, 401)
+    assert.match(forged.json().error, /invalid/i)
+  })
+
   it("rejects unauthenticated access, foreign origins, unbound hosted grants and expired run access", async (t) => {
     const server = await createServer({ config })
     t.after(() => server.close())
