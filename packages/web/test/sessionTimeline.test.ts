@@ -8,6 +8,17 @@ function event(kind: SessionEvent["kind"], payload: SessionEvent["payload"], run
   return { id: crypto.randomUUID(), kind, payload, runId, sessionId: "sample", seq: 1, createdAt: new Date().toISOString() }
 }
 
+test("exposes turn completion even without a running status event", () => {
+  const first = event("assistant_message", { text: "Done." }, "first")
+  const timeline = createSessionTimeline([first])
+  assert.equal(timeline.snapshot().completedTurn, first.id)
+  timeline.append(event("assistant_delta", { text: "Working" }, "second"))
+  assert.equal(timeline.snapshot().completedTurn, first.id)
+  const second = event("assistant_message", { text: "Done." }, "second")
+  timeline.append(second)
+  assert.equal(timeline.snapshot().completedTurn, second.id)
+})
+
 test("incrementally pairs normalized details without leaking legacy payloads", () => {
   const call = event("tool_call", { callId: "shell", name: "Bash", details: { kind: "execute", command: "cat greeting.js" } })
   const timeline = createSessionTimeline([call, event("tool_call", { callId: "edit", name: "Edit" })])

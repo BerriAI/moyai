@@ -1,10 +1,6 @@
-import type { Run, SessionGitRepository, SessionGitStatus } from "@moyai/shared"
+import type { SessionGitRepository, SessionGitStatus } from "@moyai/shared"
 
 export type GitStatusView = SessionGitStatus & { failed: boolean }
-
-export function latestCompletedTurn(runs: Run[]) {
-  return runs.find(run => Boolean(run.finishedAt))?.id
-}
 
 export function updateGitStatus(previous: GitStatusView, result: SessionGitStatus | null): GitStatusView {
   return result ? { ...result, failed: false } : { ...previous, failed: true }

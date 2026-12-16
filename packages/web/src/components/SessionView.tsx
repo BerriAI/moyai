@@ -26,7 +26,6 @@ interface SessionViewProps {
   session: Session | null
   sessions: Session[]
   timeline: SessionTimeline
-  completedTurn?: string
   approvals: Approval[]
   harnesses: HarnessEntry[]
   models: ModelItem[]
@@ -57,7 +56,6 @@ export function SessionView({
   session,
   sessions,
   timeline,
-  completedTurn,
   approvals,
   harnesses,
   models,
@@ -239,7 +237,7 @@ export function SessionView({
             </ul>
           </details>}
           {!session.isBotChat && <SessionGit key={`git-${session.id}`} session={session}
-            completedTurn={completedTurn}
+            completedTurn={timeline.completedTurn}
             busy={running || busy || Boolean(desktopBusy)} />}
           <ComputerButton computer={computer} />
           {session.sandboxId && session.status === "idle" &&

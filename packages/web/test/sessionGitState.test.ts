@@ -1,16 +1,7 @@
 import assert from "node:assert/strict"
 import { it } from "node:test"
 import type { SessionGitRepository } from "@moyai/shared"
-import { latestCompletedTurn, matchesPullRequest, pullRequestAction, updateGitStatus, upstreamSummary } from "../src/components/sessionGitState"
-
-it("tracks the latest completed turn for Git refreshes", () => {
-  const runs = [
-    { id: "active", finishedAt: null },
-    { id: "done", finishedAt: "2026-01-01T00:00:00.000Z" },
-  ] as never[]
-  assert.equal(latestCompletedTurn(runs), "done")
-  assert.equal(latestCompletedTurn([{ id: "active", finishedAt: null }] as never[]), undefined)
-})
+import { matchesPullRequest, pullRequestAction, updateGitStatus, upstreamSummary } from "../src/components/sessionGitState"
 
 it("preserves the last successful status when a refresh fails and clears failure on retry", () => {
   const initial = { repositories: [], truncated: false, failed: false }
