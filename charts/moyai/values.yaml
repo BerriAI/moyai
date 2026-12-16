@@ -91,11 +91,26 @@ sandboxImagePrepull:
   enabled: false
   # Existing registry Secrets in the release namespace, as a list of name mappings.
   imagePullSecrets: []
-  # Set placement to match sandbox Pods, not the Moyai server.
+  # Set placement to match sandbox Pods, not the Moyai server. When enabled with no
+  # nodeSelector, affinity, or tolerations, the DaemonSet defaults to the reference
+  # sandbox NodePool: nodeSelector karpenter.sh/nodepool=opensandbox-sandboxes with a
+  # toleration for workload.litellm.ai/opensandbox. Setting any of the three replaces
+  # that default entirely, so non-Karpenter installs never inherit pieces of it.
   nodeSelector: {}
   affinity: {}
   tolerations: []
   priorityClassName: ""
+  # NoSchedule startup taint key that sandbox nodes join with (for example from a
+  # Karpenter NodePool's startupTaints). When set, the DaemonSet tolerates the taint,
+  # runs its final init step on the runner image itself, and removes the taint from
+  # its own node — so Pods that do not tolerate the key (sandbox runners included)
+  # cannot schedule before every configured image is cached locally. Rendering this
+  # adds a ServiceAccount and a ClusterRole/Binding with get/patch on nodes, and the
+  # runner image must provide `node`. Leave empty to render a plain pre-pull.
+  startupTaintKey: ""
+  # Additional image references to keep cached alongside the runner image, e.g. the
+  # outgoing release while a rollover's rollback window is open.
+  extraImages: []
   resources:
     requests:
       cpu: 5m
