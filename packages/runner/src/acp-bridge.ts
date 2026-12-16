@@ -21,7 +21,8 @@ import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
 import { BACKGROUND_WAIT_INSTRUCTIONS, BACKGROUND_WAIT_TRANSPORT_TIMEOUT_MS } from "./background-wait.js"
 import { AcpRelay, type AcpRelaySession } from "./acp-relay.js"
 import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, withGitHubCredentials, withoutGitHubCredentials, type GitHubTurnFiles } from "./github-credentials.js"
-import { getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
+import { configuredServer } from "./relay.js"
+import { addRedactedSecret, getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
 import type { InputImage } from "./attachments.js"
 import type { TurnSteering } from "./steering.js"
 
@@ -1197,7 +1198,7 @@ export class AcpBridge {
     const cached = this.processes.get(key)
     if (cached?.command === req.harness.command || await isCommandAvailable(req.harness.command)) {
       const cwd = await repositoryCwd(workspaceRoot)
-      if (REUSABLE_HARNESS_COMMANDS.has(req.harness.command)) {
+      if (REUSABLE_HARNESS_COMMANDS.has(req.harness.command) || req.gitHubRefresh) {
         await this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, addSecret)
       } else {
         await withGitHubCredentialFile(req.env, files => this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, addSecret, files), workspaceRoot)
@@ -1273,7 +1274,7 @@ export class AcpBridge {
         const upstreamMcp = turnMcpServers(req, { mcpCapabilities: { http: true } }, turnScoped ? acpTraceHeaders : {})
           .filter((server): server is Extract<McpServer, { type: "http" }> => "type" in server && server.type === "http")
         const relayBase = useGatewayRelay || (!turnScoped && upstreamMcp.length) ? await this.relay.listen() : undefined
-        const leaseGit = (!turnScoped || req.harness.command === "hermes") && hasGitCredentials
+        const leaseGit = (!turnScoped || req.harness.command === "hermes" || Boolean(req.gitHubRefresh)) && hasGitCredentials
 
         let isOpenAiDirect = false
         try {
@@ -1650,7 +1651,27 @@ export class AcpBridge {
                 codexCatalog: codexGatewayCatalog,
                 ...(req.gatewayModelMetadata && { modelMetadata: { ...req.gatewayModelMetadata, selected: req.modelId } }),
               } : undefined, upstreamMcp, acpTraceHeaders, signal, resetPromptTimeout)
-              entry.git?.begin(req.env)
+              const refresh = req.gitHubRefresh
+              const server = refresh && configuredServer()
+              const refreshUrl = server && new URL("/api/internal/github/credential", server)
+              await entry.git?.begin(req.env, refresh && {
+                expiresAt: refresh.expiresAt,
+                repositories: refresh.repositories,
+                refresh: async repository => {
+                  if (!refreshUrl) return null
+                  const response = await fetch(refreshUrl, {
+                    method: "POST", headers: { "content-type": "application/json" },
+                    body: JSON.stringify({ capability: refresh.capability, repository }),
+                    signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]), redirect: "error",
+                  })
+                  if (!response.ok || signal.aborted) return null
+                  const { token, expiresAt } = await response.json() as Record<string, unknown>
+                  if (typeof token !== "string" || typeof expiresAt !== "number" || !Number.isFinite(expiresAt)) return null
+                  addSecret?.(token)
+                  addRedactedSecret(token)
+                  return { token, expiresAt }
+                },
+              })
               if (entry.capabilities || entry.initialized) {
                 // A JSON-RPC method-not-found response also proves the transport is responsive.
                 await agent.request("moyai/health", {}).catch((error: unknown) => {

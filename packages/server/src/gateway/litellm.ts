@@ -3,7 +3,7 @@ import { SpanKind } from "@opentelemetry/api"
 import { AUTO_ROUTER_MODEL_PREFIX, looksLikeAutoRouterModel } from "@moyai/shared"
 import type { AttributionHeaders, GatewayMcpServer, ModelPolicy, SkillRef } from "@moyai/shared"
 import { AccountError } from "../auth/accounts.js"
-import { SignInRequired, type DelegatedGatewayLogin } from "./login.js"
+import { RenewalUnavailable, SignInRequired, type DelegatedGatewayLogin } from "./login.js"
 import { SkillsHub } from "./skills.js"
 import { stripTrailingSlashes } from "./url.js"
 import type { GatewaySettings } from "./settings.js"
@@ -104,14 +104,14 @@ export class LiteLLMGateway {
     const login = this.login
     if (!login && skills) throw new SignInRequired()
     if (!login) return { gatewayBaseUrl: this.baseUrl, gatewayApiKey: this.config.litellmApiKey }
-    const { revision, user } = await withSpan("moyai.gateway.login_account",
+    const { revision, user, runRevision } = await withSpan("moyai.gateway.login_account",
       { "moyai.user_id": userId },
-      () => login.account(userId, loginRevision))
+      () => login.account(userId, loginRevision, "task"))
     const access = { userId, revision, runId, traceparent, expires: Date.now() + RUN_CREDENTIAL_TTL_MS }
     const relayBase = stripTrailingSlashes(this.config.internalUrl || login.publicUrl)
     return {
       gatewayBaseUrl: `${relayBase}/api/internal/gateway/v1`,
-      gatewayApiKey: login.seal("run", access),
+      gatewayApiKey: login.seal("run", { ...access, runRevision }),
       // Password accounts have no delegated subject. Never spend a deployment key on images.
       gatewayImageToken: allowMcp && user.subject ? login.seal("run-images", { ...access, teamId: user.teamId }) : undefined,
       gatewayMcpToken: allowMcp ? login.seal("run-mcp", access) : undefined,
@@ -249,7 +249,7 @@ export class LiteLLMGateway {
           const metadata = await this.modelMetadata()
           return models.filter(({ id }) => metadata.get(id)?.chat !== false)
         } catch (error) {
-          if (error instanceof SignInRequired || (error instanceof AccountError && error.statusCode === 403)) throw error
+          if (error instanceof RenewalUnavailable || error instanceof SignInRequired || (error instanceof AccountError && error.statusCode === 403)) throw error
           if (this.login) {
             const source = upstream ? "upstream" : "local"
             const name = error instanceof DOMException ? error.name : error instanceof Error ? error.constructor.name : ""

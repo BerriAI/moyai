@@ -31,6 +31,18 @@ const errorLocation = (error: unknown) => `/?github_error=${encodeURIComponent(e
 export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, github: GitHubAccess): void {
   const service = github.connections
 
+  app.post("/api/internal/github/credential", async (request, reply) => {
+    reply.header("cache-control", "no-store")
+    const input = z.object({
+      capability: z.string().min(1),
+      repository: z.string().regex(/^[a-z0-9_.-]+\/[a-z0-9_.-]+$/),
+    }).safeParse(request.body)
+    if (!input.success) return reply.code(403).send({ error: "GitHub credential refresh denied" })
+    const credential = await github.refreshTurnCredential(input.data.capability, input.data.repository).catch(() => null)
+    if (!credential) return reply.code(403).send({ error: "GitHub credential refresh denied" })
+    return credential
+  })
+
   app.get("/api/github/status", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })

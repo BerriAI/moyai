@@ -1,7 +1,8 @@
 import assert from "node:assert/strict"
 import { describe, it } from "node:test"
-import { execFileSync } from "node:child_process"
+import { execFile, execFileSync, spawn } from "node:child_process"
 import { access, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises"
+import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import { DEFAULT_HARNESSES, RunnerTurnRequestSchema, type RunnerStreamEvent } from "@moyai/shared"
@@ -15,6 +16,113 @@ const isolatedEnv: NodeJS.ProcessEnv = { ...process.env, GIT_CONFIG_GLOBAL: "/de
 delete isolatedEnv.GIT_CONFIG_COUNT
 
 describe("GitHub credentials for a harness turn", () => {
+  it("refreshes the credential on the next Git lookup after an active lease expires", async () => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-git-refresh-test-"))
+    const lease = new GitHubCredentialLease(root)
+    let clock = Date.now()
+    const initialExpiry = clock + 60_000
+    const fresh = token + "-fresh"
+    let calls = 0
+    try {
+      const env = lease.environment(isolatedEnv)
+      const fill = () => new Promise<string>((resolve, reject) => {
+        const child = execFile("git", ["credential", "fill"], { env, cwd: root }, (error, stdout) =>
+          error ? reject(error) : resolve(stdout))
+        child.stdin!.end("protocol=https\nhost=github.com\npath=example/repo.git\n\n")
+      })
+      const turnEnv = { MOYAI_GITHUB_REPO_TOKENS: JSON.stringify({ "example/repo": token }) }
+      const refresh = { expiresAt: initialExpiry, now: () => clock, refresh: async (repository: string) => {
+        assert.equal(repository, "example/repo")
+        return ++calls === 1 ? { token: fresh, expiresAt: clock + 60_000 } : null
+      } }
+      const begin = lease.begin.bind(lease)
+      await Reflect.apply(begin, null, [turnEnv, refresh])
+      assert.ok((await fill()).includes(`password=${token}\n`))
+      clock = initialExpiry + 1
+      assert.ok((await fill()).includes(`password=${fresh}\n`), "Git must receive a fresh token after expiry")
+      clock += 60_001
+      await assert.rejects(fill)
+      assert.equal(calls, 2)
+    } finally {
+      lease.close()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it("pushes a throwaway branch through the Git helper after forced expiry", async () => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-push-refresh-test-"))
+    const lease = new GitHubCredentialLease(root)
+    const remote = join(root, "example", "repo.git")
+    const fresh = token + "-fresh"
+    let clock = Date.now()
+    const expiresAt = clock + 60_000
+    let refreshes = 0
+    const git = (args: string[], env = isolatedEnv) => execFileSync("git", args, {
+      cwd: root, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+    })
+    const server = createServer((req, res) => {
+      const expected = "Basic " + Buffer.from("x-access-token:" + (clock < expiresAt ? token : fresh)).toString("base64")
+      if (req.headers.authorization !== expected) {
+        return res.writeHead(401, { "www-authenticate": 'Basic realm="fixture"' }).end()
+      }
+      const url = new URL(req.url!, "http://localhost")
+      const backend = spawn("git", ["http-backend"], { env: {
+        ...isolatedEnv, GIT_HTTP_EXPORT_ALL: "1", GIT_PROJECT_ROOT: root, PATH_INFO: url.pathname,
+        QUERY_STRING: url.search.slice(1), REQUEST_METHOD: req.method,
+        CONTENT_TYPE: req.headers["content-type"], REMOTE_USER: "x-access-token",
+      }, stdio: ["pipe", "pipe", "ignore"] })
+      req.pipe(backend.stdin)
+      backend.stdin.on("error", () => {})
+      const chunks: Buffer[] = []
+      backend.stdout.on("data", chunk => chunks.push(chunk))
+      backend.on("close", status => {
+        const output = Buffer.concat(chunks)
+        const end = output.indexOf("\r\n\r\n")
+        if (status || end === -1) return res.writeHead(500).end()
+        for (const header of output.subarray(0, end).toString().split("\r\n")) {
+          const split = header.indexOf(": ")
+          if (split !== -1) res.setHeader(header.slice(0, split), header.slice(split + 2))
+        }
+        res.end(output.subarray(end + 4))
+      })
+    })
+    try {
+      git(["init", "."])
+      git(["init", "--bare", remote])
+      git(["-C", remote, "config", "http.receivepack", "true"])
+      git(["-C", remote, "config", "http.getanyfile", "false"])
+      git(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "--allow-empty", "-m", "fixture"])
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+      const address = server.address()
+      assert.ok(address && typeof address === "object")
+      const origin = `http://127.0.0.1:${address.port}`
+      const env = lease.environment(isolatedEnv)
+      // Route Git to a local HTTP fixture while using the production helper command.
+      for (const key of Object.keys(env)) {
+        if (key.startsWith("GIT_CONFIG_KEY_")) env[key] = env[key]?.replace("https://github.com", origin)
+      }
+      await lease.begin({ MOYAI_GITHUB_REPO_TOKENS: JSON.stringify({ "example/repo": token }) }, {
+        expiresAt, now: () => clock,
+        refresh: async repo => {
+          assert.equal(repo, "example/repo")
+          refreshes++
+          return { token: fresh, expiresAt: clock + 60_000 }
+        },
+      })
+      clock = expiresAt + 1
+      await new Promise<void>((resolve, reject) => {
+        execFile("git", ["push", origin + "/example/repo.git", "HEAD:refs/heads/throwaway-refresh"], { cwd: root, env },
+          error => error ? reject(error) : resolve())
+      })
+      assert.equal(refreshes, 1)
+      assert.equal(git(["-C", remote, "rev-parse", "refs/heads/throwaway-refresh"]), git(["rev-parse", "HEAD"]))
+    } finally {
+      lease.close()
+      server.close()
+      server.closeAllConnections()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
   it("provides credentials only for HTTPS github.com and preserves unrelated Git configuration", () => {
     const baseEnv = { ...isolatedEnv, GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.autocrlf", GIT_CONFIG_VALUE_0: "false" }
     const env = withGitHubCredentials(baseEnv, { GITHUB_TOKEN: token })
@@ -128,7 +236,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     }
   })
 
-  it("refreshes ephemeral Git authentication in the actual ACP harness on native session resume", async () => {
+  it("refreshes ephemeral Git authentication in the actual ACP harness on native session resume", async t => {
     const root = await mkdtemp(join(tmpdir(), "moyai-github-acp-"))
     const originalPath = process.env.PATH
     try {
@@ -168,6 +276,15 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   }
   else if (request.method === "session/prompt") {
     try {
+      if (process.env.MOYAI_RUN_ID.startsWith("refresh-endpoint-")) {
+        let refreshed = false
+        try {
+          const credentials = execFileSync("git", ["credential", "fill"], { input: "protocol=https\\nhost=github.com\\npath=example/repo\\n\\n", encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] })
+          refreshed = credentials.includes("-refreshed")
+        } catch {}
+        if (refreshed !== (process.env.MOYAI_RUN_ID === "refresh-endpoint-configured")) throw new Error("Unexpected credential refresh result")
+        return finish(request.id)
+      }
       if (!authenticated || selectedModel !== process.env.MOYAI_MODEL_ID || selectedModel !== process.env.OPENAI_MODEL || selectedModel !== process.env.ANTHROPIC_MODEL) throw new Error("Missing ACP authentication or model selection")
       const credentials = execFileSync("git", ["credential", "fill"], { input: "protocol=https\\nhost=github.com\\n\\n", encoding: "utf8" })
       if (!process.env.GITHUB_TOKEN || process.env.GH_TOKEN !== process.env.GITHUB_TOKEN || !credentials.includes("password=" + process.env.GITHUB_TOKEN)) throw new Error("Missing GitHub credential")
@@ -201,6 +318,32 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       assert.ok(!JSON.stringify(resumedEvents).includes(token))
       assert.ok(!JSON.stringify(resumedEvents).includes("Prior replay"))
 
+      const { MOYAI_INTERNAL_URL: originalInternal, MOYAI_PUBLIC_URL: originalPublic } = process.env
+      const requests: string[] = []
+      const fetch = t.mock.method(globalThis, "fetch", async (input: URL) => {
+        requests.push(input.href)
+        return Response.json({ token: token + "-refreshed", expiresAt: Date.now() + 60_000 })
+      })
+      try {
+        const refresh = {
+          ...request,
+          gitHubRefresh: { capability: "<CAPABILITY>", expiresAt: Date.now() - 1, repositories: ["example/repo"] },
+        }
+        delete process.env.MOYAI_INTERNAL_URL
+        delete process.env.MOYAI_PUBLIC_URL
+        await new AcpBridge().runTurn({ ...refresh, runId: "refresh-endpoint-unconfigured" }, root, new AbortController().signal, () => {})
+        assert.deepEqual(requests, [], "an unconfigured runner must not request refresh")
+        process.env.MOYAI_INTERNAL_URL = "https://moyai.example"
+        await new AcpBridge().runTurn({ ...refresh, runId: "refresh-endpoint-configured" }, root, new AbortController().signal, () => {})
+        assert.deepEqual(requests, ["https://moyai.example/api/internal/github/credential"])
+      } finally {
+        fetch.mock.restore()
+        if (originalInternal === undefined) delete process.env.MOYAI_INTERNAL_URL
+        else process.env.MOYAI_INTERNAL_URL = originalInternal
+        if (originalPublic === undefined) delete process.env.MOYAI_PUBLIC_URL
+        else process.env.MOYAI_PUBLIC_URL = originalPublic
+      }
+
       const permissionBridge = new AcpBridge()
       let approvals = 0
       await permissionBridge.runTurn({ ...request, runId: "permission-once" }, root, new AbortController().signal, (event) => {
@@ -232,6 +375,13 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       else process.env.PATH = originalPath
       await rm(root, { recursive: true, force: true })
     }
+  })
+
+  it("accepts Git refresh grants without an endpoint and ignores a supplied endpoint", () => {
+    const grant = { capability: "<CAPABILITY>", expiresAt: Date.now(), repositories: ["example/repo"] }
+    const schema = RunnerTurnRequestSchema.shape.gitHubRefresh
+    assert.deepEqual(schema.parse(grant), grant)
+    assert.deepEqual(schema.parse({ ...grant, url: "https://moyai.example/api/internal/github/credential" }), grant)
   })
 
   it("keeps credentials out of repository config, credential stores, and checkpoints", async () => {

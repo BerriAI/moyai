@@ -7,6 +7,7 @@ import { loadConfig } from "../config.js"
 import { delegationAccess } from "../runtime/delegation-access.js"
 import { createServer } from "../index.js"
 import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
+import { taskFollowupPrefix } from "../runtime/tasks.js"
 
 function fixture() {
   return createServer({
@@ -200,6 +201,39 @@ describe("bot customization and delegation", () => {
     assert.deepEqual(turns.map(turn => turn.hindsight), [endpoint, undefined, undefined, undefined])
     assert.equal(listedDelegation, true)
     for (const turn of turns) assert.doesNotMatch(JSON.stringify([turn.prompt, turn.history]), /prior report/)
+  })
+
+  it("exposes PR publishing but not delegation to a task-result follow-up", async t => {
+    const { app, store, orchestrator, close } = await fixture()
+    t.after(close)
+    const bot = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Reviewer" } })).json().bot
+    const session = await orchestrator.createSession({ userId: bot.ownerId, botId: bot.id, isBotChat: true })
+    await store.updateSession(session.id, { sandboxId: "sandbox", sandboxEndpoint: "https://runner.example.test" })
+    let listed: { statusCode: number; body: string } | undefined
+    let payloadSent: RunnerTurnRequest | undefined
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      assert.equal(url, "https://runner.example.test/turns")
+      const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
+      if (turn.delegation) {
+        listed = await app.inject({
+          method: "POST", url: new URL(turn.delegation.url).pathname,
+          headers: { authorization: "Bearer " + turn.delegation.token, accept: "application/json, text/event-stream" },
+          payload: { id: 1, jsonrpc: "2.0", method: "tools/list", params: {} },
+        })
+      }
+      payloadSent = turn
+      return new Response(JSON.stringify({ type: "complete", text: "done" }) + "\n")
+    })
+    const { run } = await orchestrator.startTurn({
+      userId: session.userId, sessionId: session.id, prompt: "Publish the work", operationKey: taskFollowupPrefix + "child",
+    })
+    for (let attempt = 0; attempt < 100 && !(await store.getRun(run.id))?.finishedAt; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 2))
+    }
+    assert.ok(payloadSent?.delegation, "the follow-up runner needs a PR tool capability")
+    assert.equal(listed?.statusCode, 200)
+    assert.match(listed.body, /"name":"open_pull_request"/)
+    assert.doesNotMatch(listed.body, /"name":"delegate_task"/)
   })
 
   it("requires a meaningful task and refuses disabled bots before creating a session", async t => {

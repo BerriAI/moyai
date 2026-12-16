@@ -35,7 +35,13 @@ it("waits for a wrapped background command to exit or log a pattern, bounded and
   t.after(() => client.close())
   const headers = { authorization: "Bearer " + server.token }
   await client.connect(new StreamableHTTPClientTransport(new URL(server.url), { requestInit: { headers } }))
-  assert.deepEqual((await client.listTools()).tools.map(tool => tool.name), ["wait_for_task"])
+  const tools = (await client.listTools()).tools
+  assert.deepEqual(tools.map(tool => tool.name), ["wait_for_task"])
+  // MCP clients route tool approvals by these hints; Codex's default Auto mode
+  // treats a tool with no read-only hint as needing approval, which stalls the
+  // wait this tool exists to make unattended. The hint must stay truthful: the
+  // tool only reads bounded, workspace-validated files.
+  assert.deepEqual(tools[0].annotations, { readOnlyHint: true })
   const call = (args: Record<string, unknown>) => client.callTool({ name: "wait_for_task", arguments: args })
   const payload = (result: unknown) =>
     JSON.parse((result as { content: Array<{ text: string }> }).content[0].text) as Record<string, unknown>

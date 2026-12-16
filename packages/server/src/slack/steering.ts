@@ -24,10 +24,12 @@ function isOwner(owner: Owner, sender: SenderProfile) {
 }
 
 function permission(thread: Thread, owner: SenderProfile, participant: SenderProfile, ts: string) {
-  if (owner.allowOrganization) return owner.policyId
+  // Keep the ID used by turns admitted under a per-thread grant before
+  // organization steering became the default. Explicit policy changes rotate it.
   const entry = thread.access[participant.senderId]
-  if (entry?.ownerLinkId === owner.linkId && entry.policyId === owner.policyId
+  if (entry?.id && entry.ownerLinkId === owner.linkId && entry.policyId === owner.policyId
     && entry.linkId === participant.linkId && Number(entry.ts) < Number(ts)) return entry.id
+  if (owner.allowOrganization) return owner.policyId
 }
 
 // A grant authorizes input to one thread. It never creates a conversation
@@ -86,6 +88,15 @@ export class SlackSteering {
     }
   }
 
+  // A different person's failed renewal must not prompt the requester to sign in.
+  private async otherProfile(installation: string, senderId: string) {
+    try {
+      return await this.messages.profile(installation, senderId)
+    } catch (error) {
+      if (!(error instanceof SignInRequired)) throw error
+    }
+  }
+
   private async change(request: SlackRequest, workspaceId: string, sender: SenderProfile, current?: Admission["current"]) {
     const { installation, channel, threadTs, ts, command } = request
     if (!threadTs || !command || (command.action !== "allow" && command.action !== "revoke")) return
@@ -97,13 +108,11 @@ export class SlackSteering {
       if (!await this.members(installation, workspaceId, channel, sender.senderId, target)) {
         return "I couldn’t verify channel membership. Choose a full member of this workspace who’s in this channel."
       }
-      try {
-        other = await this.messages.profile(installation, target)
-      } catch (error) {
-        // The teammate's renewal failed, so the owner shouldn't be asked to sign in.
-        if (!(error instanceof SignInRequired)) throw error
-      }
+      other = await this.otherProfile(installation, target)
       if (!other) {
+        if (await this.messages.hasProfileBinding(installation, target)) {
+          return "Your teammate is linked. Ask them to sign in to Moyai with the same account, then try `allow` again."
+        }
         return "Ask your teammate to mention me in this channel and follow the private link to connect or reconnect. Then try `allow` again."
       }
     }
@@ -148,8 +157,14 @@ export class SlackSteering {
       return steers ? "Only the session owner can change who can steer."
         : "Only the session owner can change the agent or model."
     }
-    const owner = await this.messages.profile(installation, thread.owner.senderId)
-    if (!owner || !isOwner(thread.owner, owner)) return isMention ? "The owner needs to reconnect this session." : undefined
+    const owner = await this.otherProfile(installation, thread.owner.senderId)
+    if (!owner || !isOwner(thread.owner, owner)) {
+      if (!isMention) return
+      if (!owner && await this.messages.hasProfileBinding(installation, thread.owner.senderId)) {
+        return "The session owner needs to sign in to Moyai again."
+      }
+      return "The owner needs to reconnect this session."
+    }
     const permissionId = permission(thread, owner, sender, ts)
     if (!permissionId) {
       if (isMention) return `You can’t steer <@${owner.senderId}>’s session. Ask them to reply with \`@Moyai allow @yourname\` in this thread.`

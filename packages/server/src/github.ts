@@ -3,9 +3,12 @@ import { z } from "zod"
 import type { GitHubRepository, GitHubStatus, OpenSessionPullRequest } from "@moyai/shared"
 import type { AppConfig } from "./config.js"
 import { MemoryStore, type Store } from "./db/store.js"
-import { GitHubAccessError, GitHubConnections, needsTokenRefresh, type AppKey, type Install } from "./github-connections.js"
+import { GitHubAccessError, GitHubConnections, githubDeploymentSecret, needsTokenRefresh, type AppKey, type Install } from "./github-connections.js"
 import type { AuthUser } from "./auth/auth.js"
+import { isActiveDirectoryUser } from "./auth/accounts.js"
 import { withSpan } from "./telemetry.js"
+import { SecretBox } from "./workspace/messages.js"
+import { RUN_CREDENTIAL_TTL_MS } from "./runtime/turn-limits.js"
 
 export { GitHubAccessError } from "./github-connections.js"
 
@@ -72,6 +75,20 @@ function noreplyIdentity(account: z.infer<typeof GitHubAccountSchema>): GitIdent
 }
 type InstallationToken = { token: string; expires: number }
 type InstallationScope = { permissions: Record<string, string> }
+type RefreshScope = { appId: string; installationId: number; repositoryId: number; authorization: string; permissions: Record<string, string> }
+type TurnBinding = { runId: string; sessionId: string; userId: string; writerEpoch: number; sandboxId: string }
+type RefreshGrant = { expiresAt: number; scopes: Record<string, RefreshScope> }
+const refreshPurpose = "github-installation-turn"
+
+function refreshGrant(app: AppKey, grants: { installation: Installation; issued: InstallationToken; repositories: GitHubRepository[] }[]): RefreshGrant {
+  const scopes = Object.fromEntries(grants.flatMap(({ installation, repositories }) => repositories.map(repo => [
+    repo.fullName.toLowerCase(), {
+      appId: app.id, installationId: installation.id, repositoryId: Number(repo.id),
+      authorization: installationAuthorization(installation), permissions: installationScope(installation).permissions,
+    },
+  ])))
+  return { expiresAt: Math.min(...grants.map(grant => grant.issued.expires)), scopes }
+}
 
 function installationScope(installation: Installation): InstallationScope {
   const contents = permission(installation.permissions.contents)
@@ -112,7 +129,7 @@ export interface RepositoryWorkspaceContext {
   workspaceFiles: Record<string, string>
   env: Record<string, string>
   scopedSecrets?: string[]
-  credentialsForRunner?: () => Promise<{ env: Record<string, string>; scopedSecrets?: string[] }>
+  credentialsForRunner?: () => Promise<{ env: Record<string, string>; scopedSecrets?: string[]; refreshGrant?: RefreshGrant }>
 }
 
 export const MOYAI_PR_ATTRIBUTION = "🤖 Generated with [Moyai](https://github.com/BerriAI/moyai)"
@@ -135,14 +152,17 @@ export class GitHubAccess {
   private readonly multiPageCatalogs = new Set<string>()
   private readonly installationTokens = new Map<string, { token: string; expires: number }>()
   private legacyInstallationId?: number
+  private readonly turnCredentials?: SecretBox
 
   constructor(
     private readonly config: AppConfig,
     private readonly fetcher: typeof fetch = fetch,
     private readonly now: () => number = Date.now,
-    store: Store = new MemoryStore(),
+    private readonly store: Store = new MemoryStore(),
   ) {
     this.connections = new GitHubConnections(config, store, fetcher, now)
+    const secret = githubDeploymentSecret(config, store)
+    if (secret) this.turnCredentials = new SecretBox(secret, "moyai-github-turn-v1")
   }
 
   get appConfigured(): boolean {
@@ -311,8 +331,28 @@ export class GitHubAccess {
     return this.readJson(response)
   }
 
-  async sessionPullRequest(userId: string, repository: string, branch: string) {
+  async sessionPullRequestStatus(userId: string, repository: string, branch: string) {
     const { repoPath, token, prUrl, owner } = await this.sessionPullRequestAccess(userId, repository, false)
+    const [defaultBranch, openPullRequest] = await Promise.all([
+      this.sessionDefaultBranch(repoPath, token, repository).catch(() => undefined),
+      this.findSessionPullRequest(repoPath, token, owner, branch, prUrl).catch(() => undefined),
+    ])
+    return { defaultBranch, openPullRequest }
+  }
+
+  private async sessionDefaultBranch(repoPath: string, token: string, repository: string) {
+    const response = await this.request(repoPath, token)
+    if (!response.ok) throw pullRequestError(response.status)
+    const schema = UserRepoSchema.pick({ owner: true, name: true }).extend({ default_branch: z.string().min(1).max(255) })
+    const parsed = schema.safeParse(await this.readJson(response))
+    if (parsed.success && `${parsed.data.owner.login}/${parsed.data.name}`.toLowerCase() === repository.toLowerCase()) {
+      return parsed.data.default_branch
+    }
+  }
+
+  private async findSessionPullRequest(
+    repoPath: string, token: string, owner: string, branch: string, prUrl: (number: number) => { url: string },
+  ) {
     const parsed = z.object({
       number: z.number().int().positive(),
       base: z.object({ ref: z.string() }),
@@ -399,17 +439,29 @@ export class GitHubAccess {
     if (input.branch === base || input.branch === repo.default_branch) {
       throw new GitHubAccessError("Create a feature branch and commit your changes before opening a pull request.", 422)
     }
-    const pullRequestNumber = z.object({ number: z.number().int().positive() })
-    const findOpenPullRequest = async (base?: string) => {
-      const existing = pullRequestNumber.array().safeParse(await this.openPullRequestsForHead(repoPath, token, repo.owner.login, input.branch, base))
+    const prSchema = z.object({ number: z.number().int().positive(), base: z.object({ ref: z.string() }) })
+    const body = withMoyaiPrAttribution(input.body)
+    const findOpenPullRequest = async (baseFilter?: string) => {
+      const existing = prSchema.array().safeParse(await this.openPullRequestsForHead(repoPath, token, repo.owner.login, input.branch, baseFilter))
       if (!existing.success) throw new GitHubAccessError("GitHub returned invalid pull request details.")
-      return existing.data[0]?.number
+      return existing.data[0]
     }
     if (input.updateExisting) {
-      const existing = await findOpenPullRequest()
+      const existing = input.updateDescription
+        ? await findOpenPullRequest(base) ?? await findOpenPullRequest()
+        : await findOpenPullRequest()
       if (existing !== undefined) {
-        await push(token)
-        return prUrl(existing)
+        if (input.updateDescription) {
+          if (existing.base.ref !== base) {
+            throw new GitHubAccessError(`The existing pull request targets ${existing.base.ref}, not ${base}. Retarget it manually before updating the description.`, 422)
+          }
+          await push(token)
+          const patched = await this.request(`${repoPath}/pulls/${existing.number}`, token, "PATCH", JSON.stringify({ title: input.title, body }))
+          if (!patched.ok) throw pullRequestError(patched.status)
+        } else {
+          await push(token)
+        }
+        return prUrl(existing.number)
       }
     }
     if (input.baseBranch !== undefined) {
@@ -424,18 +476,27 @@ export class GitHubAccess {
     }
     await push(token)
     const created = await this.request(`${repoPath}/pulls`, token, "POST", JSON.stringify({
-      title: input.title, body: withMoyaiPrAttribution(input.body), head: input.branch, base, draft: input.draft ?? false,
+      title: input.title, body, head: input.branch, base, draft: input.draft ?? false,
     }))
     if (created.status === 422) {
       const validation = await created.text().catch(() => "")
       if (/pull request already exists/i.test(validation)) {
         const existing = await findOpenPullRequest(base)
-        if (existing !== undefined) return prUrl(existing)
+        if (existing !== undefined) {
+          if (input.updateDescription) {
+            if (existing.base.ref !== base) {
+              throw new GitHubAccessError(`The existing pull request targets ${existing.base.ref}, not ${base}. Retarget it manually before updating the description.`, 422)
+            }
+            const patched = await this.request(`${repoPath}/pulls/${existing.number}`, token, "PATCH", JSON.stringify({ title: input.title, body }))
+            if (!patched.ok) throw pullRequestError(patched.status)
+          }
+          return prUrl(existing.number)
+        }
       }
       throw pullRequestError(422, validation)
     }
     if (!created.ok) throw pullRequestError(created.status)
-    const result = pullRequestNumber.safeParse(await this.readJson(created))
+    const result = z.object({ number: z.number().int().positive() }).safeParse(await this.readJson(created))
     if (!result.success) throw new GitHubAccessError("GitHub returned an invalid pull request response.")
     return prUrl(result.data.number)
   }
@@ -517,15 +578,16 @@ export class GitHubAccess {
         }
         const issued = requireContents ? await this.workspaceInstallationToken(app, installation) : undefined
         const token = issued?.token ?? await this.createInstallationToken(app, installation.id)
+        const repositories = await this.installationRepositories(token, installation, requireContents)
         return {
           token, scopeLabel: this.organization,
-          repositories: await this.installationRepositories(token, installation, requireContents),
+          repositories,
           identity: includeIdentity ? ((await speculativeBot) ?? await this.botGitIdentity(app, token)) : undefined,
           authorization: JSON.stringify(["legacy", app.id, installationAuthorization(installation)]),
           validateLocal: () => validateLocal(),
           credentialsForRunner: issued ? async () => {
             const fresh = await this.refreshWorkspaceInstallationToken(app, installation, issued)
-            return { env: githubEnv(fresh.token) }
+            return { env: githubEnv(fresh.token), refreshGrant: refreshGrant(app, [{ installation, issued: fresh, repositories }]) }
           } : undefined,
         }
       }
@@ -576,7 +638,8 @@ export class GitHubAccess {
           if (needsTokenRefresh(issued.expires, this.now())) throw this.expiringInstallationToken()
           for (const repo of grant.repositories) credentials.set(repo.fullName.toLowerCase(), issued.token)
         }
-        return { env: githubEnv("", credentials), scopedSecrets: [...new Set(credentials.values())] }
+        return { env: githubEnv("", credentials), scopedSecrets: [...new Set(credentials.values())],
+          refreshGrant: refreshGrant(app, workspaceGrants.map((grant, index) => ({ ...grant, issued: fresh[index]! }))) }
       } : undefined,
     }
   }
@@ -632,15 +695,15 @@ export class GitHubAccess {
         "[Moyai organization repositories]",
         "Use .moyai/repositories.json at the workspace root to find authorized repos. Reuse checkouts. Clone only what you need into repositories/<owner>/<name> and keep origin on the catalog HTTPS URL.",
         "Questions and reviews are read-only. When the session owner asks for code or docs changes, open or update a PR by default. A teammate can steer the work but cannot authorize publishing it.",
-        "Use a task branch off the requested base or the default branch. Commit and push the task branch to origin. Update its open PR or use gh pr create with the correct repo, head and base.",
+        "Use a task branch off the requested base or the default branch. Commit and push the task branch to origin. Then call the open_pull_request tool on the moyai MCP server with the repository, branch name, HEAD commit SHA, title, and body. The tool pushes the branch and opens a ready-for-review PR; an existing open PR for that head is reused automatically.",
         "Keep any configured Git author identity. If none is configured, use Moyai <moyai@users.noreply.github.com> for the commit without changing global Git settings.",
         `Attribute the work to Moyai, not the coding harness: these lines replace any harness attribution defaults, such as Claude Code or Codex lines.${
           coAuthor ? ` End commit messages with "Co-Authored-By: ${coAuthor.name} <${coAuthor.email}>".` : ""
         } End pull request descriptions with "${MOYAI_PR_ATTRIBUTION}".`,
         "Never push without GitHub authorization or to the base or default branch. Keep local-only changes local. If asked for no PR, push only if explicitly requested.",
-        "Use Moyai's Git credential helper. If gh has no suitable token, use git credential fill with the catalog HTTPS clone URL and pass the returned password as GH_TOKEN only to the gh command for that repository. Do not log in interactively, print credentials, or put them in command arguments, remote URLs, or files.",
+        "To open a pull request, use only the open_pull_request tool on the moyai MCP server. Do not use gh pr create, curl --netrc, curl -n, credential helpers, or any other method to open PRs — the tool handles authentication through the configured GitHub App. The credential helper is available only for git clone and git fetch.",
         "Link the PR and any verified preview from CI or deployments. If blocked, say why and what remains local.",
-        "When authorized follow-up commits materially change that PR's scope, refresh its title and body with gh api --method PATCH repos/<owner>/<repo>/pulls/<number> -f title=... -f body=..., preserving any PR template sections. Do not use gh pr edit for this: it can fail on the deprecated GitHub Projects (classic) GraphQL lookup.",
+        "When the session owner explicitly asks you to update an existing PR's title and body, call open_pull_request with updateDescription: true, preserving any PR template sections. Omit updateDescription when only pushing follow-up commits.",
         "[/Moyai organization repositories]",
       ].map(line => identity && line.startsWith("Keep any configured Git author identity.")
         ? `Use the granted Git author and committer identity, ${identity.name} <${identity.email}>, for commits. It takes precedence over saved Git identity settings for this turn; do not set a competing identity or change persistent Git settings.`
@@ -666,11 +729,54 @@ export class GitHubAccess {
             env: githubEnv(current.token, current.scoped),
             scopedSecrets: current.scoped ? [...new Set(current.scoped.values())] : undefined,
           }
-          return { env: { ...credentials.env, ...identityEnv }, scopedSecrets: credentials.scopedSecrets }
+          return { ...credentials, env: { ...credentials.env, ...identityEnv } }
         },
       } : {}),
       ...(scopedSecrets.length ? { scopedSecrets } : {}),
     }
+  }
+
+  turnRefresh(binding: TurnBinding, grant: RefreshGrant) {
+    if (!this.turnCredentials || !Object.keys(grant.scopes).length) return undefined
+    return {
+      capability: this.turnCredentials.seal(refreshPurpose, { ...binding, scopes: grant.scopes, expires: this.now() + RUN_CREDENTIAL_TTL_MS }),
+      expiresAt: grant.expiresAt,
+      repositories: Object.keys(grant.scopes),
+    }
+  }
+
+  async refreshTurnCredential(capability: string, repository: string) {
+    const access = this.turnCredentials?.open<TurnBinding & { scopes: Record<string, RefreshScope>; expires: number }>(refreshPurpose, capability)
+    if (!access || access.expires <= this.now() || !Object.hasOwn(access.scopes, repository)) return null
+    const scope = access.scopes[repository]!
+    const active = async () => {
+      const run = await this.store.getRun(access.runId)
+      const session = run && await this.store.getSession(run.sessionId)
+      return run?.status === "running" && !run.finishedAt && run.sessionId === access.sessionId &&
+        run.writerEpoch === access.writerEpoch && run.sandboxId === access.sandboxId &&
+        session?.writerEpoch === access.writerEpoch && session.sandboxId === access.sandboxId && session.userId === access.userId &&
+        await isActiveDirectoryUser(this.store, access.userId) && access.expires > this.now()
+    }
+    if (!await active()) return null
+    const currentApp = async () => {
+      const settings = await this.connections.settings()
+      const app = this.connections.app(settings)
+      if (app?.id !== scope.appId || (!this.connections.legacyApp && !settings?.installations.some(item => item.id === scope.installationId))
+        || await this.connections.link(access.userId, this.connections.client(settings))) return null
+      return app
+    }
+    const app = await currentApp()
+    if (!app) return null
+    const installed = await this.request(`/repos/${repository}/installation`, this.appJwt(app))
+    const parsed = installed.ok ? InstallationSchema.safeParse(await this.readJson(installed)) : null
+    if (!parsed?.success || parsed.data.suspended_at || String(parsed.data.app_id) !== app.id ||
+        installationAuthorization(parsed.data) !== scope.authorization) return null
+    const credential = await this.mintInstallationToken(app, scope.installationId, {
+      repository_ids: [scope.repositoryId], permissions: scope.permissions,
+    })
+    const checked = await this.repositoriesForToken(credential.token, "/installation/repositories", parsed.data.account.login)
+    if (checked.length !== 1 || checked[0]?.fullName.toLowerCase() !== repository || Number(checked[0].id) !== scope.repositoryId) return null
+    return (await currentApp())?.pem === app.pem && await active() ? { token: credential.token, expiresAt: credential.expires } : null
   }
 
   private changedRunnerAuthorization(): GitHubAccessError {
@@ -753,9 +859,9 @@ export class GitHubAccess {
           ...(token !== undefined ? { authorization: `${authScheme} ${token}` } : {}),
           "x-github-api-version": "2026-03-10",
           "user-agent": "Moyai",
-          ...(method === "POST" ? { "content-type": "application/json" } : {}),
+          ...(method === "POST" || method === "PATCH" ? { "content-type": "application/json" } : {}),
         },
-        ...(method === "POST" ? { body } : {}),
+        ...(method === "POST" || method === "PATCH" ? { body } : {}),
         signal: AbortSignal.timeout(10_000),
       })
       if (!noEvict && (response.status === 401 || response.status === 403)) {
