@@ -3,14 +3,57 @@ import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
 import { mkdir, mkdtemp, writeFile, readFile, rm, access } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
-import { DEFAULT_HARNESSES } from "@moyai/shared"
-import { gatewayMcpServers, turnMcpServers } from "./acp-bridge.js"
+import { delimiter, join } from "node:path"
+import { DEFAULT_HARNESSES, RunnerTurnRequestSchema, type RunnerStreamEvent } from "@moyai/shared"
+import { AcpBridge, gatewayMcpServers, turnMcpServers } from "./acp-bridge.js"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
 import { createWorkspaceBundle, downloadBundle, extractWorkspaceBundle, uploadBundle } from "./workspace.js"
 import { createRunnerApp } from "./index.js"
 
 describe("@moyai/runner", () => {
+  it("does not publish a native session ID before initial model configuration succeeds", async t => {
+    const workspace = await mkdtemp(join(tmpdir(), "moyai-acp-setup-"))
+    const originalPath = process.env.PATH
+    t.after(async () => {
+      if (originalPath === undefined) delete process.env.PATH
+      else process.env.PATH = originalPath
+      await rm(workspace, { recursive: true, force: true })
+    })
+    await writeFile(join(workspace, "moyai-custom-acp"), `#!${process.execPath}
+const { createInterface } = require("node:readline")
+createInterface({ input: process.stdin }).on("line", line => {
+  const { id, method } = JSON.parse(line)
+  const response = { jsonrpc: "2.0", id }
+  if (method === "initialize") response.result = { protocolVersion: 1 }
+  else if (method === "session/new") response.result = {
+    sessionId: "not-initialized",
+    configOptions: [{
+      id: "model", name: "Model", category: "model", type: "select",
+      currentValue: "default", options: [{ value: "chosen", name: "Chosen" }]
+    }]
+  }
+  else if (method === "session/set_config_option") {
+    response.error = { code: -32603, message: "Could not set the model" }
+  }
+  else response.error = { code: -32601, message: "Unexpected ACP method" }
+  process.stdout.write(JSON.stringify(response) + "\\n")
+})
+`, { mode: 0o700 })
+    process.env.PATH = [workspace, originalPath].filter(Boolean).join(delimiter)
+    const request = RunnerTurnRequestSchema.parse({
+      sessionId: "session", runId: "run", writerEpoch: 1, prompt: "Start a turn", modelId: "chosen",
+      harness: DEFAULT_HARNESSES.find(h => h.id === "custom"), gatewayBaseUrl: "https://gateway.example",
+      gatewayApiKey: "",
+      attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session", "x-moyai-run-id": "run", "x-moyai-harness-id": "custom" },
+    })
+    const events: RunnerStreamEvent[] = []
+    await assert.rejects(
+      new AcpBridge().runTurn(request, workspace, AbortSignal.timeout(3000), event => events.push(event)),
+      /Could not set the model/,
+    )
+    assert.deepEqual(events.filter(event => event.type === "native_session"), [])
+  })
+
   it("offers the delegated relay only to HTTP-capable ACP adapters", () => {
     const gatewayBaseUrl = "https://moyai.example.test/prefix/api/internal/gateway/v1/"
     const request = { gatewayBaseUrl, gatewayMcpToken: "mcp-credential" }
