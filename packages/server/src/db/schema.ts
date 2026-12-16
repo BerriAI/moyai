@@ -298,6 +298,7 @@ CREATE TABLE IF NOT EXISTS runs (
   finished_at TIMESTAMPTZ,
   UNIQUE(session_id, operation_key)
 );
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS relay_activity_expires_at TIMESTAMPTZ;
 -- Rows are committed with the user action. Only the IDs cross the Temporal boundary.
 CREATE TABLE IF NOT EXISTS session_commands (
   id TEXT PRIMARY KEY,

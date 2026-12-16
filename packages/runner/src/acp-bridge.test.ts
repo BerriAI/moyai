@@ -102,7 +102,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
     if (report) {
       const file = join(process.env.HERMES_MANAGED_DIR || process.cwd(), "config.yaml")
       const seed = fs.existsSync(file) && JSON.parse(fs.readFileSync(file, "utf8")).model
-      const provider = report === "route mismatch" ? "custom:stale" : seed?.provider || "custom"
+      const provider = report.startsWith("route mismatch") ? "custom:stale" : seed?.provider || "custom"
       const model = report === "model mismatch" ? "anthropic/claude-sonnet-4-6" : "anthropic/claude-fable-5"
       const currentValue = provider + ":" + model
       configOptions = [{ id: "model", category: "model", type: "select", currentValue, options: [{ value: currentValue, name: currentValue }] }]
@@ -116,6 +116,11 @@ createInterface({ input: process.stdin }).on("line", async line => {
     mcp = server.url
     reply({ attached: true, servers: mode === "partial" ? [] : params.mcpServers.map(server => server.name) })
   } else if (method === "session/resume" || method === "session/load") {
+    if (method === "session/resume" && params.cwd !== process.cwd() &&
+        fs.existsSync(join(process.cwd(), "reject-rebound-resume"))) {
+      send({ id, error: { code: -32603, message: "Cannot resume in a different checkout" } })
+      return
+    }
     if (params?.sessionId === "missing-native") {
       send({ id, error: { code: -32002, message: "Resource not found" } })
       return
@@ -141,7 +146,8 @@ createInterface({ input: process.stdin }).on("line", async line => {
       send({ id, error: { code: -32603, message: "Internal error" } })
       return
     }
-    if (basename(process.argv[1]) === "hermes" && fs.existsSync(join(process.cwd(), "reject-hermes-model"))) {
+    if (basename(process.argv[1]) === "hermes" && (fs.existsSync(join(process.cwd(), "reject-hermes-model")) ||
+      (process.env.ACP_TEST_HERMES_MODEL === "route mismatch retry" && process.env.HERMES_MANAGED_DIR))) {
       send({ id, error: { code: -32602, message: "Hermes rejected model selection" } })
       return
     }
@@ -575,7 +581,7 @@ describe("ACP process reuse", () => {
     }
   })
 
-  for (const mode of ["match", "model mismatch", "route mismatch", "unowned route", "new MCP session"] as const) {
+  for (const mode of ["match", "model mismatch", "route mismatch", "unowned route", "new MCP session", "route mismatch retry"] as const) {
     it(`skips the Hermes model switch only for an adopted session on the exact seeded route (${mode})`, async t => {
       const bridge = new AcpBridge()
       t.after(() => bridge.close())
@@ -619,13 +625,22 @@ describe("ACP process reuse", () => {
         ...(mode === "new MCP session" && { gatewayMcpToken: "<MCP_TOKEN>" }),
       })
       const active = (await messages()).slice(before + idle.length)
-      assert.ok(active.every(line => line.pid === prepared.pid))
-      assert.deepEqual(active.map(line => line.method), [
-        "moyai/health",
-        ...(mode === "new MCP session" ? ["session/new"] : []),
-        ...(mode === "match" ? [] : ["session/set_model"]),
-        "session/prompt",
-      ])
+      if (mode === "route mismatch retry") {
+        const warm = active.filter(line => line.pid === prepared.pid)
+        const cold = active.filter(line => line.pid !== prepared.pid)
+        assert.deepEqual(warm.map(line => line.method), ["moyai/health", "session/set_model"])
+        assert.deepEqual(cold.map(line => line.method), ["initialize", "session/new", "session/set_model", "session/prompt"])
+        assert.equal(new Set(cold.map(line => line.pid)).size, 1)
+        assert.equal(cold.find(line => line.method === "session/set_model")?.model, `custom:${modelId}`)
+      } else {
+        assert.ok(active.every(line => line.pid === prepared.pid))
+        assert.deepEqual(active.map(line => line.method), [
+          "moyai/health",
+          ...(mode === "new MCP session" ? ["session/new"] : []),
+          ...(mode === "match" ? [] : ["session/set_model"]),
+          "session/prompt",
+        ])
+      }
       if (mode !== "match") assert.equal(active.find(line => line.method === "session/set_model")?.model, `custom:${modelId}`)
       await bridge.close()
       if (!operatorDir) await assert.rejects(readFile(join(prepared.managedDir!, "config.yaml")), { code: "ENOENT" })
@@ -1501,6 +1516,74 @@ describe("ACP process reuse", () => {
     assert.equal(setup?.processCwd, workspace)
     assert.equal(calls.some(line => line.method === "initialize"), false)
     assert.equal(calls.at(-1)?.pid, initial.pid)
+  })
+
+  it("preserves prewarmed Claude capabilities when the workspace path uses a different spelling", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const previousLog = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_LOG = log
+    t.after(() => {
+      if (previousLog === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = previousLog
+    })
+    const workspace = await mkdtemp(join(root, "workspace-"))
+    const before = (await messages()).length
+    assert.equal(await bridge.prewarm(workspace + "/.", false, AbortSignal.timeout(3000)), true)
+    const prepared = (await messages()).slice(before).find(line => line.command === claude.command && line.method === "session/new")!
+    const req = { ...request(), gatewayBaseUrl: "https://gateway.example/api/internal/gateway/v1" }
+    const nativeSessionId = await turn(bridge, req, workspace)
+    assert.equal(nativeSessionId, `native-${prepared.pid}`)
+
+    const repo = join(workspace, "repositories", "example", "project")
+    await mkdir(repo, { recursive: true })
+    execFileSync("git", ["init", "--quiet", repo])
+    const offset = (await messages()).length
+    const events: RunnerStreamEvent[] = []
+    await bridge.runTurn({ ...req, runId: "after-clone", nativeSessionId }, workspace,
+      new AbortController().signal, event => events.push(event))
+    assert.equal(events.at(-1)?.type, "complete")
+    const calls = (await messages()).slice(offset)
+    const resume = calls.find(line => line.method === "session/resume")
+    assert.equal(resume?.pid, prepared.pid)
+    assert.equal(resume?.setupCwd, repo)
+    assert.equal(calls.some(line => line.method === "initialize"), false)
+  })
+
+  it("restarts Claude in the checkout when the warm adapter rejects the rebound resume", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const workspace = await mkdtemp(join(root, "workspace-"))
+    const repo = join(workspace, "repositories", "example", "project")
+    await mkdir(repo, { recursive: true })
+    const req = { ...request(), gatewayBaseUrl: "https://gateway.example/api/internal/gateway/v1" }
+    const nativeSessionId = await turn(bridge, req, workspace)
+    assert.ok(nativeSessionId)
+    const initial = (await messages()).at(-1)!
+
+    execFileSync("git", ["init", "--quiet", repo])
+    await writeFile(join(workspace, "reject-rebound-resume"), "")
+    const offset = (await messages()).length
+    const events: RunnerStreamEvent[] = []
+    await bridge.runTurn({ ...req, runId: "after-clone", nativeSessionId }, workspace,
+      new AbortController().signal, event => events.push(event))
+    assert.equal(events.at(-1)?.type, "complete")
+
+    const calls = (await messages()).slice(offset)
+    const [warm, restarted] = calls.filter(line => line.method === "session/resume")
+    assert.equal(calls.filter(line => line.method === "session/resume").length, 2)
+    assert.equal(warm.pid, initial.pid)
+    assert.equal(warm.processCwd, workspace)
+    assert.notEqual(restarted.pid, initial.pid)
+    assert.equal(restarted.processCwd, repo)
+    for (const resume of [warm, restarted]) {
+      assert.equal(resume.nativeId, nativeSessionId)
+      assert.equal(resume.setupCwd, repo)
+    }
+    const prompts = calls.filter(line => line.method === "session/prompt")
+    assert.equal(prompts.length, 1)
+    assert.equal(prompts[0].pid, restarted.pid)
+    assert.equal(prompts[0].nativeId, nativeSessionId)
   })
 
   it("starts a new adapter after a clone when Claude supports only session load", async t => {
