@@ -38,7 +38,7 @@ describe("self-service GitHub access", () => {
     }), async input => {
       if (new URL(String(input)).pathname === "/applications/client-id/token") return json({}, 404)
       assert.equal(new URL(String(input)).pathname, "/app")
-      return json({ id: 42, slug: "moyai-test" })
+      return json({ id: 42, slug: "moyai-test", client_id: "client-id" })
     })
     const user = { id: "admin", email: "admin@example.com", name: "Admin", role: "admin" as const, teamId: null }
     const status = await github.status(user.id, true)
@@ -63,7 +63,7 @@ describe("self-service GitHub access", () => {
       switch (new URL(String(input)).pathname) {
         case "/app":
           verifications++
-          return json({ id: 42, slug: "moyai-test" })
+          return json({ id: 42, slug: "moyai-test", client_id: "client-id" })
         case "/applications/client-id/token": return json({}, 404)
         case "/login/oauth/access_token": return json({ access_token: randomBytes(32).toString("base64url") })
         case "/user/installations": return json({ installations: [installation] })
@@ -124,9 +124,10 @@ describe("self-service GitHub access", () => {
         assert.equal(init?.method, "GET")
         assert.ok(auth)
         const [header, payload, signature] = auth.slice("Bearer ".length).split(".")
-        assert.equal(JSON.parse(Buffer.from(payload!, "base64url").toString()).iss, "client-id")
+        const issuer = JSON.parse(Buffer.from(payload!, "base64url").toString()).iss
+        assert.ok(["client-id", String(installation.app_id)].includes(issuer))
         assert.ok(verify("RSA-SHA256", Buffer.from(`${header}.${payload}`), keys.publicKey, Buffer.from(signature!, "base64url")))
-        return json({ id: 42, slug: "moyai-test" })
+        return json({ id: installation.app_id, slug: "moyai-test", client_id: "client-id" })
       }
       if (url.pathname === "/applications/client-id/token") {
         assert.equal(init?.method, "POST")
@@ -189,8 +190,15 @@ describe("self-service GitHub access", () => {
     const credentials = { clientId: "client-id", clientSecret, privateKey }
     assert.equal((await configure(member, credentials)).statusCode, 403)
     assert.equal((await configure(admin, {})).statusCode, 400)
-    assert.equal((await configure(admin, { ...credentials, privateKey: "invalid" })).statusCode, 400)
+    const invalidKey = await configure(admin, { ...credentials, privateKey: "invalid" })
+    assert.equal(invalidKey.statusCode, 400)
+    assert.equal(invalidKey.json().message, "GitHub App credentials are invalid. Check the private key.")
     assert.equal(apiCalls, 0)
+    const appIdInsteadOfClientId = await configure(admin, { ...credentials, clientId: String(installation.app_id) })
+    assert.equal(appIdInsteadOfClientId.statusCode, 400)
+    assert.match(appIdInsteadOfClientId.json().message, /Client ID.*not the App ID/)
+    assert.equal(apiCalls, 1)
+    assert.equal(await store.getGatewayGrant("workspace:github:app"), null)
     const response = await configure(admin, credentials)
     assert.equal(response.statusCode, 200)
     assert.deepEqual(response.json(), { ok: true })
@@ -343,7 +351,10 @@ describe("organization GitHub App access", () => {
     const malformed = new GitHubAccess(config, async () => new Response("private-token-must-not-leak"), () => now)
     await assert.rejects(malformed.status(), /unreadable response/)
     const badKey = new GitHubAccess({ ...config, githubAppPrivateKey: "not-a-key" }, async () => { throw new Error("Must not call GitHub") })
-    await assert.rejects(badKey.status(), /credentials are invalid/)
+    await assert.rejects(badKey.status(), {
+      statusCode: 502,
+      message: "GitHub App credentials are invalid. Ask your deployment administrator to check the App ID and private key.",
+    })
     const metadataOnly = new GitHubAccess(config, async () => json({ ...installation, permissions: { metadata: "read" } }), () => now)
     assert.equal((await metadataOnly.status()).permissions?.contents, "none")
     await assert.rejects(metadataOnly.workspaceContext(), /needs repository Contents permission/)
