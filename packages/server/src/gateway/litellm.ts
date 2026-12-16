@@ -39,7 +39,9 @@ export class LiteLLMGateway {
     const login = this.login
     if (!login && skills) throw new SignInRequired()
     if (!login) return { gatewayBaseUrl: this.baseUrl, gatewayApiKey: this.config.litellmApiKey }
-    const { revision, user } = await login.account(userId, loginRevision)
+    const { revision, user } = await withSpan("moyai.gateway.login_account",
+      { "moyai.user_id": userId },
+      () => login.account(userId, loginRevision))
     const access = { userId, revision, runId, traceparent, expires: Date.now() + 3600000 }
     const relayBase = stripTrailingSlashes(this.config.internalUrl || login.publicUrl)
     return {

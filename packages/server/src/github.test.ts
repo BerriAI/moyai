@@ -11,7 +11,7 @@ import { LiteLLMGateway } from "./gateway/litellm.js"
 import { createAuthenticator, registerProxyApiAuthentication, registerProxyOriginProtection } from "./auth/auth.js"
 import { Accounts } from "./auth/accounts.js"
 import { registerAuthRoutes } from "./routes/auth.js"
-import type { RunnerTurnRequest } from "@moyai/shared"
+import { RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER, workspacePreparationPayload, type RunnerTurnRequest } from "@moyai/shared"
 
 const now = Date.parse("2026-12-14T12:00:00Z")
 const keys = generateKeyPairSync("rsa", { modulusLength: 2048 })
@@ -524,6 +524,58 @@ describe("organization GitHub App access", () => {
       assert.ok(!response.body.includes("PRIVATE KEY"))
     }
     assert.ok(calls.every(call => !call.url.includes("999")))
+  })
+
+  it("signs configured preparation only for a repository turn after binding and records its status", async t => {
+    const { github } = githubFixture()
+    const store = new MemoryStore()
+    const runnerKeys = generateKeyPairSync("ed25519")
+    const commands = ["printf setup"]
+    const configured = loadConfig({
+      MOYAI_TEMPORAL_ENABLED: "false",
+      MOYAI_RUNNER_BIND_PRIVATE_KEY: runnerKeys.privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
+      MOYAI_BLUEPRINT_PREPARE_COMMANDS: JSON.stringify({ "portable-default": commands }),
+    })
+    const scope = "fixture-admission-scope"
+    const fetched: RunnerTurnRequest[] = []
+    t.mock.method(globalThis, "fetch", async (_input: unknown, init: RequestInit) => {
+      const body = JSON.parse(init.body as string) as RunnerTurnRequest
+      fetched.push(body)
+      assert.equal((await store.getSession(body.sessionId))?.sandboxId, "bound-sandbox")
+      if (body.workspacePreparation) {
+        const headers = new Headers(init.headers)
+        assert.equal(headers.get("content-type"), RUNNER_SCOPED_TURN_CONTENT_TYPE)
+        assert.equal(headers.get(RUNNER_TURN_SCOPE_HEADER), scope)
+      }
+      return new Response([
+        JSON.stringify({ type: "status", message: "Workspace preparation completed.\nsetup" }),
+        JSON.stringify({ type: "complete", text: "Done." }),
+        "",
+      ].join("\n"))
+    })
+    const sandboxes = {
+      async allocate() { return { sandboxId: "bound-sandbox", endpoint: "http://fixture-runner", fromWarmPool: true, profile: "portable" as const } },
+      async release() {}, async close() {},
+      async checkActivity() { return { activeTurns: 0, backgroundProcesses: 0, canRelease: true, writerEpoch: 0, sessionId: null, turnAdmissionScope: scope } },
+      status() { return { provider: "warm-endpoints" as const, profile: "portable" as const, warmAvailable: 1, boundActive: 0, totalCapacity: 1 } },
+    }
+    const storage = { async getUploadUrl() { return "file:///unused" }, async getDownloadUrl() { return "file:///unused" } }
+    for (const access of [github, new GitHubAccess(configured)]) {
+      const orchestrator = new SessionOrchestrator(configured, store, sandboxes, storage, new LiteLLMGateway(configured), access)
+      const session = await orchestrator.createSession({ userId: "user-test" })
+      const { run } = await orchestrator.startTurn({ sessionId: session.id, userId: "user-test", prompt: "Work here" })
+      for (let retry = 0; retry < 100 && !(await store.getRun(run.id))?.finishedAt; retry++) {
+        await new Promise(resolve => setTimeout(resolve, 2))
+      }
+      assert.equal((await store.getRun(run.id))?.status, "completed")
+      assert.ok((await store.listEvents(session.id)).some(event => event.kind === "status" && event.payload.message === "Workspace preparation completed.\nsetup"))
+    }
+    const [authorized, unauthorized] = fetched
+    const preparation = authorized.workspacePreparation!
+    assert.deepEqual(preparation.commands, commands)
+    assert.ok(verify(null, workspacePreparationPayload(authorized, scope, commands, preparation.expiresAt),
+      runnerKeys.publicKey, Buffer.from(preparation.signature, "base64url")))
+    assert.equal(unauthorized.workspacePreparation, undefined)
   })
 
   it("passes the full catalog and refreshed credentials to warm turns without persisting tokens", async t => {

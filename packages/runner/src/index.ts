@@ -16,6 +16,8 @@ import {
   RUNNER_RESET_TTL_MS,
   RUNNER_TURN_INTERRUPTED_HEADER,
   RUNNER_TURN_SCOPE_HEADER,
+  WORKSPACE_PREPARATION_TTL_MS,
+  workspacePreparationPayload,
   SessionGitBinding,
   type RunnerStreamEvent,
 } from "@moyai/shared"
@@ -29,6 +31,7 @@ import { registerImages } from "./images.js"
 import { registerComputer } from "./computer/routes.js"
 import { prepareInputs } from "./attachments.js"
 import { registerSlackFiles, slackInputs } from "./slack-files.js"
+import { prepareWorkspace, workspacePreparationState } from "./workspace-preparation.js"
 import { AcpBridge } from "./acp-bridge.js"
 import { scopedGitHubTokens } from "./github-credentials.js"
 import { GitPushError, pushWorkspaceBranch, workspaceRepositories } from "./session-git.js"
@@ -59,6 +62,7 @@ export interface RunnerOptions {
   computer?: boolean
   bindPublicKey?: string
   allowedCheckpointOrigins?: string[]
+  preparationTimeoutMs?: number
 }
 
 const SECRET_ENV_KEY_RE = /(?:TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL|AUTH|DATABASE_URL|DB_URL)/i
@@ -67,6 +71,8 @@ function isEnvironmentSecret(key: string, value: string | undefined): value is s
   return SECRET_ENV_KEY_RE.test(key) && typeof value === "string"
     && value.length >= 4 && !/^(true|false)$/i.test(value)
 }
+
+const WORKSPACE_PREPARATION_CLOCK_SKEW_MS = 5_000
 
 function collectTurnSecrets(req: {
   gatewayApiKey?: string
@@ -126,6 +132,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   })
   void app.register(fastifyRateLimit, { max: 300, timeWindow: "1 minute" })
   const activity = new ActivityTracker()
+  const sandboxId = process.env.OPENSANDBOX_ID
   const bridge = new AcpBridge()
   const skills = registerSkills(app)
   const images = registerImages(app, workspaceDir)
@@ -166,6 +173,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     const state = activity.getActivity()
     return {
       ...state,
+      ...(sandboxId && { sandboxId }),
       turnAdmissionScope,
       ...(isRestorePending() ? { needsRestore: true } : {}),
       // A viewer keeps this sandbox alive without blocking the next chat turn.
@@ -305,6 +313,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     resetting = true
     try {
       await bridge.clear()
+      await rm(join(workspaceDir, workspacePreparationState), { recursive: true, force: true })
       const bytes = await withRunnerSpan(
         "moyai.runner.restore",
         { "moyai.session_id": parsed.sessionId, "moyai.writer_epoch": parsed.writerEpoch },
@@ -413,6 +422,16 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       }
       turn.attach(reply.raw, 0)
       return reply.hijack()
+    }
+    const preparation = parsed.workspacePreparation
+    if (preparation) {
+      const now = Date.now()
+      if (!publicKey || !scoped || typeof scope !== "string" ||
+          preparation.expiresAt <= now || preparation.expiresAt > now + WORKSPACE_PREPARATION_TTL_MS + WORKSPACE_PREPARATION_CLOCK_SKEW_MS ||
+          !verify(null, workspacePreparationPayload(parsed, scope, preparation.commands, preparation.expiresAt),
+            publicKey, Buffer.from(preparation.signature, "base64url"))) {
+        return reply.code(401).send({ error: "Invalid workspace preparation authorization" })
+      }
     }
     const admission = admissions.get(parsed.runId)
     if (admission === "interrupted") {
@@ -524,6 +543,9 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
               },
             )
           }
+          controller.signal.throwIfAborted()
+          const preparationNotice = await prepareWorkspace(parsed, wsRoot, controller.signal, emit, options.preparationTimeoutMs)
+          if (preparationNotice) parsed.prompt = `${preparationNotice}\n\nCurrent request:\n${parsed.prompt}`
           controller.signal.throwIfAborted()
           const additionalServers: Record<string, { url: string; token: string }> = {}
           const prepared = await skills.begin(parsed, controller.signal)
