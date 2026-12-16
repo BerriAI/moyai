@@ -1005,6 +1005,21 @@ test("infers shell activity from an omitted kind without exposing other tool out
   assert.deepEqual(normalizeToolActivity({ toolCallId: "read", kind: "read", content, rawInput: { cmd: "private" } }), {})
 })
 
+test("keeps kindless failure diagnostics without inferring execute from plain output", () => {
+  const failed = { toolCallId: "unknown", status: "failed" as const }
+  assert.deepEqual(normalizeToolActivity({ ...failed, rawOutput: { exit_code: 1, output: "partial", error: "failed" } }),
+    { kind: "execute", exitCode: 1, output: "partial", stderr: "failed" })
+  assert.deepEqual(normalizeToolActivity({ ...failed, rawOutput: { exitCode: 2 } }), { kind: "execute", exitCode: 2 })
+  assert.deepEqual(normalizeToolActivity({ ...failed, rawOutput: { output: "partial", error: "failed" } }),
+    { output: "partial", stderr: "failed" })
+  assert.deepEqual(normalizeToolActivity({ ...failed, rawOutput: "failed" }), { output: "failed" })
+  assert.deepEqual(normalizeToolActivity({ toolCallId: "unknown", status: "completed", rawOutput: "file contents" }), {})
+  assert.deepEqual(normalizeToolActivity({ ...failed, rawOutput: { output: "file contents" } }, { path: "file.txt" }),
+    { path: "file.txt" })
+  assert.deepEqual(normalizeToolActivity({ ...failed, rawOutput: { output: "file contents" } }, { kind: "edit" }),
+    { kind: "edit" })
+})
+
 test("redacts joined ACP content blocks before emitting a bounded preview", async () => {
   const secret = ["sensitive", "content", "fragment"].join("-").repeat(3)
   const first = secret.slice(0, 32)

@@ -37,7 +37,7 @@ interface Turn {
 
 // ACP titles may contain commands or arguments. Only display short tool identifiers.
 export function toolLabel(title: unknown, details?: ToolActivityDetails): string {
-  if (details?.kind === "execute" || details?.command) return "Run command"
+  if (details?.command || (details?.kind === "execute" && !details.path)) return "Run command"
   const fallback = details?.kind === "edit" ? "Edit file" : "Tool"
   if (typeof title !== "string") return fallback
   const name = title.replace(/^(?:mcp__)?(?:litellm|skills|images|moyai)(?::\s*|__|\.|\s+)/i, "")
@@ -162,7 +162,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
         if (step) {
           const entry = activity(turn, event)
           const combined = details ? { ...step.details, ...details } : step.details
-          const name = combined?.kind === "execute" || combined?.command || step.name === "Tool"
+          const name = combined?.command || step.name === "Tool"
             ? toolLabel(undefined, combined) : step.name
           const next: ToolStep = { ...step, name, state: payload.isError ? "failed" : "done",
             details: combined }

@@ -181,6 +181,7 @@ export function normalizeToolActivity(
   const snapshot = terminalText(update, "terminal_output")
   const exit = update._meta?.terminal_exit
   const terminalExitCode = textField(exit, "terminal_id") === update.toolCallId ? integerField(exit, "exit_code") : undefined
+  const exitCode = terminalExitCode ?? integerField(raw, "exit_code") ?? integerField(raw, "exitCode")
   const canInferExecute = update.kind == null && !details.kind
   if (canInferExecute && (command?.trim() || stdout || stderr || delta || snapshot || terminalExitCode !== undefined)) details.kind = "execute"
   const blocks = Array.isArray(update.content) ? update.content : []
@@ -233,19 +234,23 @@ export function normalizeToolActivity(
   }
   if (edits.size) details.edits = [...edits.values()]
   if (isProvisional) provisionalEdits.add(details)
-  if (details.kind === "execute") {
-    if (command?.trim()) details.command = activityText(command, limits.command)
-    const final = update.status === "completed" || update.status === "failed"
-    if (delta) terminal?.append(delta)
-    else if (snapshot) terminal?.appendSnapshot(snapshot, final)
+  if (canInferExecute && !details.kind && exitCode !== undefined) details.kind = "execute"
+  const execute = details.kind === "execute"
+  if (execute || (canInferExecute && !details.kind && !details.path && update.status === "failed")) {
     const result = typeof raw === "string" ? raw : textField(raw, "output") || stdout
     const error = stderr || (update.status === "failed" ? textField(raw, "error") : undefined)
     if (error) details.stderr = activityText(error, limits.output)
-    const exitCode = terminalExitCode ?? integerField(raw, "exit_code") ?? integerField(raw, "exitCode")
-    if (exitCode !== undefined) details.exitCode = exitCode
     const inProgress = update.status === "in_progress"
-    const terminalOutput = final ? terminal?.preview() : inProgress ? terminal?.preview(false) : undefined
-    let preview = terminalOutput || output.preview(!inProgress)
+    let preview: string | undefined
+    if (execute) {
+      if (command?.trim()) details.command = activityText(command, limits.command)
+      if (exitCode !== undefined) details.exitCode = exitCode
+      const final = update.status === "completed" || update.status === "failed"
+      if (delta) terminal?.append(delta)
+      else if (snapshot) terminal?.appendSnapshot(snapshot, final)
+      const terminalOutput = final ? terminal?.preview() : inProgress ? terminal?.preview(false) : undefined
+      preview = terminalOutput || output.preview(!inProgress)
+    }
     if (!preview && result) {
       if (inProgress) {
         const rawPreview = new ToolActivityOutput()

@@ -117,6 +117,19 @@ test("preserves a failed read path without marking the file as changed", () => {
   assert.deepEqual(timeline.files, [])
 })
 
+test("keeps a commandless read label when the result adds execution diagnostics", () => {
+  const details = { kind: "execute", path: "missing.txt", exitCode: 1, output: "No such file" }
+  const [activity] = sessionTimeline([
+    event("tool_call", { callId: "read", name: "Read missing.txt", details: { path: details.path } }),
+    event("tool_result", { callId: "read", isError: true, details }),
+  ])
+  assert.ok(activity.kind === "activity")
+  assert.equal(activity.tools[0].name, "Read file")
+  assert.equal(activity.tools[0].state, "failed")
+  assert.deepEqual(activity.tools[0].details, details)
+  assert.equal(toolLabel("Read missing.txt", activity.tools[0].details), "Read file")
+})
+
 test("progress folds when a new tool starts and the final answer appears once", () => {
   const events = [
     event("assistant_delta", { text: "Checking." }),
