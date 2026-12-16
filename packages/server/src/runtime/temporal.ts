@@ -48,6 +48,13 @@ export async function startSessionWorker(config: AppConfig, store: PostgresStore
           throw new Error("Could not record runner disconnection")
         }
       },
+      async failInterruptedTurn(command: SessionCommand, timedOut: boolean) {
+        try {
+          await sessions.failInterruptedTurn(command, timedOut)
+        } catch {
+          throw new Error("Could not record turn activity interruption")
+        }
+      },
       async deliverControl(command: SessionCommand) {
         try {
           await sessions.deliverControl(command)

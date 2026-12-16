@@ -1,6 +1,6 @@
 import {
-  ActivityFailure, ApplicationFailure, allHandlersFinished, condition, continueAsNew,
-  defineSignal, isCancellation, proxyActivities, setHandler, workflowInfo,
+  ActivityFailure, ApplicationFailure, CancellationScope, CancelledFailure, TimeoutFailure, allHandlersFinished, condition, continueAsNew,
+  defineSignal, isCancellation, patched, proxyActivities, setHandler, workflowInfo,
 } from "@temporalio/workflow"
 import type { SessionCommand } from "../db/store.js"
 
@@ -8,6 +8,7 @@ interface SessionActivities {
   executeTurn(command: SessionCommand): Promise<void>
   triggerAutomation(id: string, revision: string, occurrence: string, scheduledAt: Date): Promise<void>
   failDisconnectedTurn(command: SessionCommand, workerId: string): Promise<void>
+  failInterruptedTurn(command: SessionCommand, timedOut: boolean): Promise<void>
   deliverControl(command: SessionCommand): Promise<void>
 }
 
@@ -23,7 +24,7 @@ const { executeTurn: reattachTurn } = proxyActivities<SessionActivities>({
   ...turnTimeouts,
   retry: { maximumAttempts: 3, nonRetryableErrorTypes: ["SessionActivityInterrupted"] },
 })
-const { deliverControl, failDisconnectedTurn, triggerAutomation } = proxyActivities<SessionActivities>({
+const { deliverControl, failDisconnectedTurn, failInterruptedTurn, triggerAutomation } = proxyActivities<SessionActivities>({
   startToCloseTimeout: "2 minutes",
   retry: { maximumInterval: "10 seconds" },
 })
@@ -35,7 +36,7 @@ function disconnectedWorker(error: unknown): string | undefined {
   if (error.cause.type === "RunnerDisconnected") return error.cause.details?.[0] as string
 }
 
-async function runTurn(command: SessionCommand) {
+async function executeOrReattach(command: SessionCommand) {
   // Start a fresh retry policy only after losing a submitted turn's stream.
   // Checkpoint waits and earlier worker restarts belong to the first activity.
   for (;;) {
@@ -52,6 +53,19 @@ async function runTurn(command: SessionCommand) {
       if (isCancellation(error) || !(error instanceof ActivityFailure)) throw error
       // A worker interruption returns to the normal retry policy.
     }
+  }
+}
+
+async function runTurn(command: SessionCommand) {
+  try {
+    await executeOrReattach(command)
+  } catch (error) {
+    const cause = error instanceof ActivityFailure ? error.cause : error
+    const timedOut = cause instanceof TimeoutFailure || (cause instanceof CancelledFailure && cause.message === "TIMED_OUT")
+    if (!(timedOut || isCancellation(error)) || !patched("finalize-interrupted-turn")) throw error
+    const workflowCancelled = CancellationScope.current().consideredCancelled
+    await CancellationScope.nonCancellable(() => failInterruptedTurn(command, timedOut))
+    if (workflowCancelled) throw error
   }
 }
 

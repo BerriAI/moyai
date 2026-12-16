@@ -714,6 +714,29 @@ export class SessionOrchestrator {
     })
   }
 
+  async failInterruptedTurn(command: SessionCommand, timedOut: boolean) {
+    const durable = this.durable
+    if (!durable || !await durable.hasCommand(command)) return
+    const workerId = randomUUID()
+    const binding = await durable.withSession(command.sessionId, async (tx, session) => {
+      const run = await tx.getRun(command.runId)
+      if (!run || run.finishedAt || run.sessionId !== session.id || !await tx.claimTurn(run.id, workerId)) return
+      return { session, run }
+    })
+    if (!binding) return
+    const { session, run } = binding
+    if (run.sandboxId === session.sandboxId && run.writerEpoch === session.writerEpoch) {
+      await this.interruptRunner(session, run.id)
+    }
+    await durable.withSession(command.sessionId, async tx => {
+      if (!await tx.ownsTurn(run.id, workerId)) return
+      const current = await tx.getRun(run.id)
+      if (!current || current.finishedAt) return
+      const reason = timedOut ? "The turn activity timed out" : "The turn activity was cancelled"
+      await this.finishRun(tx, current, "failed", `${reason}. Review the workspace and any external actions before retrying.`)
+    })
+  }
+
   private async interruptRunner(session: Session, runId: string): Promise<void> {
     if (!session.sandboxId || !session.sandboxEndpoint) return
     try {
@@ -1371,7 +1394,9 @@ export class SessionOrchestrator {
   }
 
   async deliverControl(command: SessionCommand) {
-    const cmdTrace = await this.durable?.getCommandTrace(command)
+    const durable = this.durable
+    if (!durable) return
+    const cmdTrace = await durable.getCommandTrace(command)
     if (!cmdTrace) return
     const run = await this.store.getRun(command.runId)
     if (!run || run.finishedAt || run.sessionId !== command.sessionId) return
@@ -1400,7 +1425,17 @@ export class SessionOrchestrator {
         } as const
         if (command.kind === "interrupt") {
           const res = await fetch(`${endpoint}/turns/${run.id}/interrupt`, options)
-          if (!res.ok || !(await res.json() as { ok: boolean }).ok) throw new Error("Turn not active")
+          if (!res.ok) throw new Error("Interrupt delivery failed")
+          const { ok } = await res.json() as { ok?: boolean }
+          if (ok === true) return
+          if (ok !== false) throw new Error("Unexpected interrupt response")
+          await durable.withSession(session.id, async (tx, current) => {
+            const active = await tx.getRun(run.id)
+            if (!active || active.finishedAt || active.sessionId !== current.id ||
+                active.sandboxId !== run.sandboxId || active.writerEpoch !== run.writerEpoch ||
+                current.sandboxId !== run.sandboxId || current.writerEpoch !== run.writerEpoch) return
+            await this.finishRun(tx, active, "interrupted", "Run interrupted by user")
+          })
         } else if (command.kind === "approval") {
           const approval = await this.store.getApproval(command.id)
           if (!approval || approval.runId !== run.id || approval.status === "pending") return

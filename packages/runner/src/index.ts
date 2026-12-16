@@ -327,6 +327,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
   app.post("/turns/:runId/interrupt", async (request, reply) => {
     const { runId } = request.params as { runId: string }
+    started.add(runId)
     const interrupted = activity.interruptRun(runId)
     return reply.send({ ok: interrupted })
   })
