@@ -1,8 +1,8 @@
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises"
+import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join, relative } from "node:path"
 import { randomUUID } from "node:crypto"
 import { injectRunnerTraceHeaders } from "./telemetry.js"
 
@@ -18,24 +18,62 @@ export const SECRET_EXCLUDE_PATTERNS = [
   "*.pem",
   "*.key",
   "*.p12",
-  "*credentials*",
-  "*secret*",
+  "credentials",
+  "credentials.json",
+  "secrets.json",
   ".git/credentials",
   ".netrc",
   ".npmrc",
   "node_modules",
 ]
 
+const ambiguousNames = ["*credentials*", "*secret*"]
+const gitPaths = ambiguousNames.flatMap(name => [`:(glob)**/${name}`, `:(glob)**/${name}/**`])
+const pathOutput = { maxBuffer: 16 * 1024 * 1024 }
+
+async function trackedWorkspacePaths(workspaceDir: string): Promise<string[]> {
+  const root = await realpath(workspaceDir)
+  const { stdout } = await execFileAsync("find", [
+    ".", "-ignore_readdir_race",
+    "-name", "node_modules", "-prune", "-o",
+    "-path", "*/.codex/.tmp", "-prune", "-o",
+    "-name", ".git", "-prune", "(", "-type", "d", "-o", "-type", "f", ")", "-print0",
+  ], { ...pathOutput, cwd: root })
+
+  const tracked = new Set<string>()
+  for (const marker of stdout.split("\0").filter(Boolean)) {
+    const cwd = join(root, dirname(marker))
+    const { stdout: files } = await execFileAsync("git", ["ls-files", "-z", "--cached", "--", ...gitPaths], { ...pathOutput, cwd })
+    for (const file of files.split("\0").filter(Boolean)) {
+      if (file.split("/").some(part => !part || part === "." || part === ".." || part === ".git")) continue
+      const path = join(cwd, file)
+      try {
+        if ((await lstat(path)).isFile() && await realpath(path) === path) {
+          tracked.add(`./${relative(root, path)}`)
+        }
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code
+        if (code !== "ENOENT" && code !== "ENOTDIR") throw error
+      }
+    }
+  }
+  return [...tracked]
+}
+
 export async function createWorkspaceBundle(
   workspaceDir: string,
   extraPaths: string[] = [],
 ): Promise<Buffer> {
   await mkdir(workspaceDir, { recursive: true })
-  const outPath = join(tmpdir(), `moyai-checkpoint-${randomUUID()}.tar.gz`)
+  const scratch = await mkdtemp(join(tmpdir(), "moyai-checkpoint-"))
+  const outPath = join(scratch, "workspace.tar.gz")
   // Codex refreshes its plugin cache in the background, even between turns.
   const excludeArgs = [...SECRET_EXCLUDE_PATTERNS, ".codex/.tmp"].flatMap((p) => ["--exclude", p])
   const targets = [".", ...extraPaths.filter((p) => p && !p.startsWith("/") && !p.includes(".."))]
   try {
+    const tracked = await trackedWorkspacePaths(workspaceDir)
+    const manifest = join(scratch, "tracked")
+    await writeFile(manifest, tracked.map(path => `${path}\0`).join(""))
     await execFileAsync("tar", [
       "-czf",
       outPath,
@@ -43,11 +81,14 @@ export async function createWorkspaceBundle(
       "--ignore-failed-read",
       "-C",
       workspaceDir,
+      // GNU tar applies exclusions to subsequent inputs; hard exclusions apply to both.
+      "--no-recursion", "--null", "-T", manifest, "--recursion",
+      ...ambiguousNames.flatMap(pattern => ["--exclude", pattern]),
       ...new Set(targets),
     ])
     return await readFile(outPath)
   } finally {
-    await rm(outPath, { force: true })
+    await rm(scratch, { recursive: true, force: true })
   }
 }
 
