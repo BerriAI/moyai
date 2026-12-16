@@ -84,7 +84,8 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
       }}>
         {items.map(item => {
           if (item.kind === "activity") return <SessionActivity key={`activity-${item.id}`}
-            notes={item.notes} tools={item.tools} omitted={item.omitted} reasoningTokens={item.reasoningTokens} running={running && !item.finished} />
+            notes={item.notes} tools={item.tools} omitted={item.omitted} thought={item.thought} plan={item.plan}
+            reasoningTokens={item.reasoningTokens} running={running && !item.finished} />
           const { event: { id, kind, payload }, text } = item
           if (kind === "task_started" || kind === "task_result") {
             const taskId = String(payload.taskId)

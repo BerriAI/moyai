@@ -1,4 +1,7 @@
-import { TOOL_ACTIVITY_LIMITS, ToolActivityDetailsSchema, type SessionEvent, type ToolActivityDetails } from "@moyai/shared"
+import {
+  PLAN_LIMITS, PlanEntrySchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, ToolActivityDetailsSchema,
+  type PlanEntry, type SessionEvent, type ToolActivityDetails,
+} from "@moyai/shared"
 
 export interface ToolStep {
   id: string
@@ -17,6 +20,8 @@ interface Activity {
   tools: ToolStep[]
   omitted: number
   notes: string[]
+  thought?: string
+  plan?: PlanEntry[]
   reasoningTokens?: number
   finished: boolean
 }
@@ -58,6 +63,23 @@ function toolDetails(value: unknown) {
   return result.success ? result.data : undefined
 }
 
+function planEntries(value: unknown): PlanEntry[] | undefined {
+  if (!Array.isArray(value) || value.length === 0 || value.length > PLAN_LIMITS.entries) return undefined
+  const parsed: PlanEntry[] = []
+  for (const item of value) {
+    const result = PlanEntrySchema.safeParse(item)
+    if (result.success) parsed.push(result.data)
+  }
+  return parsed.length > 0 ? parsed : undefined
+}
+
+function appendBoundedThought(current: string, delta: string): string {
+  if (!delta || current.length >= THOUGHT_STREAM_LIMITS.maxBytes) return current
+  const combined = current + delta
+  if (combined.length <= THOUGHT_STREAM_LIMITS.maxBytes) return combined
+  return combined.slice(0, THOUGHT_STREAM_LIMITS.maxBytes - 15) + "\n[… truncated]"
+}
+
 export function createSessionTimeline(events: SessionEvent[] = []) {
   const items = new Map<string, Entry>()
   const turns = new Map<string | null, Turn>()
@@ -88,7 +110,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     } else if (kind === "task_started") {
       if (finishedTasks.has(payload.taskId)) return false
       pendingTasks.set(payload.taskId, event.id)
-    } else if (!["user_message", "tool_call", "tool_result", "assistant_delta", "assistant_message", "error", "status", "harness_switched"].includes(kind)) {
+    } else if (!["user_message", "tool_call", "tool_result", "thought_delta", "plan", "assistant_delta", "assistant_message", "error", "status", "harness_switched"].includes(kind)) {
       return false
     }
     // Switching agents copies the transcript without run IDs. Each copied
@@ -161,6 +183,21 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
         return true
       }
       return false
+    }
+    if (kind === "thought_delta") {
+      if (typeof payload.text !== "string" || !payload.text) return false
+      const entry = activity(turn, event)
+      const nextThought = appendBoundedThought(entry.thought ?? "", payload.text)
+      if (nextThought === entry.thought) return false
+      setActivity(turn, { ...entry, thought: nextThought })
+      return true
+    }
+    if (kind === "plan") {
+      const entries = planEntries(payload.entries)
+      if (!entries) return false
+      const entry = activity(turn, event)
+      setActivity(turn, { ...entry, plan: entries })
+      return true
     }
     let text = String(payload.text ?? payload.message ?? "")
     if (kind === "assistant_delta") {

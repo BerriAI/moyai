@@ -12,7 +12,10 @@ import {
   type InitializeResponse, type NewSessionResponse, type PromptResponse, type RequestPermissionRequest, type RequestPermissionResponse,
   type SessionNotification, type ToolCall, type ToolCallUpdate,
 } from "@agentclientprotocol/sdk/unstable"
-import { DEFAULT_HARNESSES, joinTextSegments, preferredHarness, TOOL_ACTIVITY_LIMITS, type RunnerStreamEvent, type RunnerTurnRequest, type ToolActivityDetails } from "@moyai/shared"
+import {
+  DEFAULT_HARNESSES, joinTextSegments, PLAN_LIMITS, preferredHarness, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
+  type PlanEntry, type RunnerStreamEvent, type RunnerTurnRequest, type ToolActivityDetails,
+} from "@moyai/shared"
 import { computerToolName } from "./computer/events.js"
 import { AcpRelay, type AcpRelaySession } from "./acp-relay.js"
 import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, withGitHubCredentials, withoutGitHubCredentials } from "./github-credentials.js"
@@ -32,6 +35,7 @@ const TRUNCATED = "\n[… truncated]"
 const MAX_ACTIVE_TOOLS = 128
 const MAX_TOOL_CONTENT_BLOCKS = 64
 const DEFAULT_TOOL_UPDATE_INTERVAL_MS = 250
+const MAX_RAW_THOUGHT_BYTES = THOUGHT_STREAM_LIMITS.maxBytes * 2
 
 function plainActivityText(value: string) {
   return redactRunnerText(stripVTControlCharacters(value)
@@ -60,6 +64,61 @@ function textField(value: unknown, field: string) {
     const candidate = (value as Record<string, unknown>)[field]
     if (typeof candidate === "string") return candidate
   }
+}
+
+function appendBoundedText(stream: { output: string; truncated: boolean }, chunk: string, maxBytes: number) {
+  if (!chunk) return stream.output
+  const used = Buffer.byteLength(stream.output)
+  if (used >= maxBytes) {
+    stream.truncated = true
+    return stream.output
+  }
+  const remaining = maxBytes - used
+  if (Buffer.byteLength(chunk) <= remaining) return stream.output + chunk
+  stream.truncated = true
+  let end = 0
+  let left = remaining
+  for (const ch of chunk) {
+    left -= Buffer.byteLength(ch)
+    if (left < 0) break
+    end += ch.length
+  }
+  return stream.output + chunk.slice(0, end)
+}
+
+function lastCompleteLineEnd(text: string): number {
+  const nl = text.lastIndexOf("\n")
+  const cr = text.length >= 2 ? text.lastIndexOf("\r", text.length - 2) : -1
+  return Math.max(nl, cr)
+}
+
+function formatBoundedStream(rawText: string, truncated: boolean, limit: number): string {
+  const cleaned = activityText(rawText, limit)
+  if (!truncated || cleaned.endsWith(TRUNCATED)) return cleaned
+  const maxPrefix = limit - Buffer.byteLength(TRUNCATED)
+  const prefix = truncateActivity(cleaned, maxPrefix)
+  return (prefix.endsWith(TRUNCATED) ? prefix.slice(0, -TRUNCATED.length) : prefix) + TRUNCATED
+}
+
+export function normalizePlanEntries(entries: unknown): PlanEntry[] {
+  if (!Array.isArray(entries)) return []
+  const normalized: PlanEntry[] = []
+  for (const raw of entries) {
+    if (normalized.length >= PLAN_LIMITS.entries) break
+    if (!raw || typeof raw !== "object") continue
+    const record = raw as Record<string, unknown>
+    if (typeof record.content !== "string") continue
+    const content = activityText(record.content.trim(), PLAN_LIMITS.content)
+    if (!content) continue
+    const status = record.status === "pending" || record.status === "in_progress" || record.status === "completed"
+      ? record.status
+      : "pending"
+    const priority = record.priority === "high" || record.priority === "medium" || record.priority === "low"
+      ? record.priority
+      : undefined
+    normalized.push(priority ? { content, status, priority } : { content, status })
+  }
+  return normalized
 }
 
 export function normalizeToolActivity(update: ToolCall | ToolCallUpdate, previous: ToolActivityDetails = {}): ToolActivityDetails {
@@ -759,6 +818,28 @@ export class AcpBridge {
           }>()
           const activeApprovalSpans = new Map<string, Span>()
           const pending = new Set<string>()
+          const thoughtStream = { output: "", truncated: false }
+          let thoughtEmitted = ""
+          let lastThoughtFlushAt = 0
+          let lastPlanSerialized = ""
+          const flushThought = (force: boolean) => {
+            if (!thoughtStream.output || thoughtEmitted.endsWith(TRUNCATED)) return
+            const now = Date.now()
+            if (!force && now - lastThoughtFlushAt < this.toolUpdateIntervalMs) return
+            let rawSlice = thoughtStream.output
+            if (!force) {
+              const lineEnd = lastCompleteLineEnd(thoughtStream.output)
+              if (lineEnd < 0) return
+              rawSlice = thoughtStream.output.slice(0, lineEnd + 1)
+            }
+            const cleaned = formatBoundedStream(rawSlice, thoughtStream.truncated, THOUGHT_STREAM_LIMITS.maxBytes)
+            if (cleaned.length > thoughtEmitted.length && cleaned.startsWith(thoughtEmitted)) {
+              const delta = cleaned.slice(thoughtEmitted.length)
+              thoughtEmitted = cleaned
+              lastThoughtFlushAt = now
+              emit({ type: "thought_delta", text: delta })
+            }
+          }
           const cancelPermissions = () => {
             for (const id of pending) this.resolveApproval(id, false)
           }
@@ -767,7 +848,22 @@ export class AcpBridge {
               // session/load may replay history before the current prompt starts.
               if (!streamingPrompt || params?.sessionId !== sessionId || !params?.update) return
               const { update } = params
+              if (update.sessionUpdate === "agent_thought_chunk" && update.content?.type === "text" && typeof update.content.text === "string") {
+                thoughtStream.output = appendBoundedText(thoughtStream, update.content.text, MAX_RAW_THOUGHT_BYTES)
+                flushThought(false)
+                return
+              }
+              if (update.sessionUpdate === "plan" && "entries" in update) {
+                const entries = normalizePlanEntries(update.entries)
+                const serialized = JSON.stringify(entries)
+                if (entries.length > 0 && serialized !== lastPlanSerialized) {
+                  lastPlanSerialized = serialized
+                  emit({ type: "plan", entries })
+                }
+                return
+              }
               if (update.sessionUpdate === "agent_message_chunk" && update.content?.type === "text" && typeof update.content.text === "string") {
+                flushThought(true)
                 if (!firstTokenRecorded) {
                   firstTokenRecorded = true
                   promptSpan?.addEvent("first_token")
@@ -777,6 +873,7 @@ export class AcpBridge {
                 return
               }
               if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") return
+              if (update.sessionUpdate === "tool_call") flushThought(true)
               const callId = update.toolCallId
               if (typeof callId !== "string" || !callId || callId.length > 256) return
               const computerName = computerToolName(
@@ -1062,6 +1159,7 @@ export class AcpBridge {
               const thoughtTokens = result.usage?.thoughtTokens
               const usage = typeof thoughtTokens === "number" && Number.isSafeInteger(thoughtTokens) && thoughtTokens > 0
                 ? { thoughtTokens } : undefined
+              flushThought(true)
               if (currentSegment.trim()) segments.push(currentSegment)
               emit({ type: "complete", text: joinTextSegments(segments), ...(segments.length > 1 ? { segments } : {}), usage })
               return true

@@ -1,5 +1,6 @@
 import { memo } from "react"
-import { Check, ChevronRight, CircleAlert, FileCode, LoaderCircle, Minus, Terminal } from "lucide-react"
+import { Check, ChevronRight, Circle, CircleAlert, FileCode, LoaderCircle, Minus, Terminal } from "lucide-react"
+import type { PlanEntry } from "@moyai/shared"
 import type { ToolStep } from "./sessionTimeline"
 
 const number = new Intl.NumberFormat()
@@ -53,31 +54,63 @@ const ToolCard = memo(function ToolCard({ step, running }: { step: ToolStep; run
   </details>
 })
 
-export const SessionActivity = memo(function SessionActivity({ tools, omitted, notes, reasoningTokens, running }: {
+function PlanList({ entries, running }: { entries: PlanEntry[]; running: boolean }) {
+  return <ul className="plan-list" aria-label="Plan">
+    {entries.map((entry, index) => {
+      const Icon = entry.status === "completed" ? Check : entry.status === "in_progress" && running ? LoaderCircle : Circle
+      return <li key={index} data-status={entry.status}>
+        <Icon size={13} className={entry.status === "in_progress" && running ? "spinning" : undefined} aria-hidden />
+        <span>{entry.content}</span>
+      </li>
+    })}
+  </ul>
+}
+
+export const SessionActivity = memo(function SessionActivity({ tools, omitted, notes, thought, plan, reasoningTokens, running }: {
   notes: string[]
   tools: ToolStep[]
   omitted: number
+  thought?: string
+  plan?: PlanEntry[]
   reasoningTokens?: number
   running: boolean
 }) {
   const pending = running && tools.find(step => step.state === "pending")
   const failed = tools.filter(step => step.state === "failed").length
   const total = tools.length + omitted
-  const summary = pending ? `Using ${pending.name}` : total ? `${total} tool call${total === 1 ? "" : "s"}` : ""
+  const completedSteps = plan ? plan.filter(entry => entry.status === "completed").length : 0
+  const planSummary = plan?.length ? `${completedSteps}/${plan.length} steps` : ""
+  const summary = pending ? `Using ${pending.name}` : total ? `${total} tool call${total === 1 ? "" : "s"}` : planSummary ? "Plan" : ""
   const tokens = reasoningTokens ? `${number.format(reasoningTokens)} reasoning token${reasoningTokens === 1 ? "" : "s"}` : ""
-  if (!total && !notes.length) return tokens ? <p className="session-activity">{tokens}</p> : null
-  return <details className="session-activity">
+  const streamingThought = Boolean(running && thought && !pending)
+  const thoughtNode = thought ? <details className="thought-disclosure">
     <summary>
-      {pending && <LoaderCircle className="spinning" size={14} aria-hidden />}
-      <span>{[summary, failed ? `${failed} failed` : "", tokens].filter(Boolean).join(" · ")}</span>
-      <ChevronRight size={14} aria-hidden />
+      {streamingThought && <LoaderCircle className="spinning" size={13} aria-hidden />}
+      <span>{[streamingThought ? "Thinking…" : "Thought", !total && !notes.length && !plan?.length ? tokens : ""].filter(Boolean).join(" · ")}</span>
+      <ChevronRight size={13} aria-hidden />
     </summary>
-    <div className="activity-body">
-      {omitted > 0 && <p>{omitted} earlier tool {omitted === 1 ? "call" : "calls"} omitted.</p>}
-      {tools.length > 0 && <ol>{tools.map(step =>
-        <li key={step.id} data-state={step.state}><ToolCard step={step} running={running} /></li>
-      )}</ol>}
-      {notes.map((note, index) => <p key={index}>{note}</p>)}
-    </div>
-  </details>
+    <pre className="thought-body">{thought}</pre>
+  </details> : null
+  if (!total && !notes.length && !plan?.length) {
+    if (thoughtNode) return thoughtNode
+    return tokens ? <p className="session-activity">{tokens}</p> : null
+  }
+  return <>
+    {thoughtNode}
+    <details className="session-activity">
+      <summary>
+        {pending && <LoaderCircle className="spinning" size={14} aria-hidden />}
+        <span>{[summary, planSummary && summary !== "Plan" ? planSummary : "", failed ? `${failed} failed` : "", tokens].filter(Boolean).join(" · ")}</span>
+        <ChevronRight size={14} aria-hidden />
+      </summary>
+      <div className="activity-body">
+        {plan && plan.length > 0 && <PlanList entries={plan} running={running} />}
+        {omitted > 0 && <p>{omitted} earlier tool {omitted === 1 ? "call" : "calls"} omitted.</p>}
+        {tools.length > 0 && <ol>{tools.map(step =>
+          <li key={step.id} data-state={step.state}><ToolCard step={step} running={running} /></li>
+        )}</ol>}
+        {notes.map((note, index) => <p key={index}>{note}</p>)}
+      </div>
+    </details>
+  </>
 })

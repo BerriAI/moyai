@@ -78,6 +78,8 @@ export const SessionEventKindSchema = z.enum([
   "task_started",
   "task_result",
   "assistant_delta",
+  "thought_delta",
+  "plan",
   "assistant_message",
   "tool_call",
   "tool_result",
