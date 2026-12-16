@@ -146,6 +146,15 @@ export type RunnerSteerRequest = z.infer<typeof RunnerSteerRequestSchema>
 export const SteeringOutcome = z.enum(["injected", "promptRequired", "pending", "uncertain"])
 export type SteeringOutcome = z.infer<typeof SteeringOutcome>
 
+// Installation tokens expire mid-turn on long runs; the host re-mints and
+// redelivers them so the turn's Git credential grant stays valid throughout.
+export const RunnerCredentialRefreshSchema = z.object({
+  sessionId: z.string().min(1),
+  writerEpoch: z.number().int().positive(),
+  env: z.record(z.string()),
+}).strict()
+export type RunnerCredentialRefresh = z.infer<typeof RunnerCredentialRefreshSchema>
+
 export const RunnerCheckpointRequestSchema = z.object({
   sessionId: z.string(),
   writerEpoch: z.number().int().min(1),

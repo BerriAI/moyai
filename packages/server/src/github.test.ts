@@ -958,6 +958,36 @@ describe("organization GitHub App access", () => {
     })
   }
 
+  it("re-mints runner credentials that would expire within the requested TTL", async () => {
+    const store = new MemoryStore()
+    let clock = now
+    const minted: string[] = []
+    const github = new GitHubAccess(config, async (input) => {
+      const path = new URL(String(input)).pathname
+      if (path === "/orgs/Example/installation") return json(installation)
+      if (path === "/app/installations/17/access_tokens") {
+        const token = randomBytes(32).toString("base64url")
+        minted.push(token)
+        return json({ token, expires_at: new Date(clock + 3600_000).toISOString() })
+      }
+      if (path === "/installation/repositories") return json({ repositories: [repository(17)] })
+      throw new Error(`Unexpected GitHub path ${path}`)
+    }, () => clock, store)
+    const context = await github.workspaceContext("user-test")
+    assert.ok(context.credentialsForRunner)
+    assert.equal(minted.length, 1)
+    assert.equal((await context.credentialsForRunner()).env.GH_TOKEN, minted[0])
+    clock += 45 * 60_000 // 15 minutes of validity left on the cached token
+    assert.equal((await context.credentialsForRunner()).env.GH_TOKEN, minted[0],
+      "without a TTL floor the cached token is still delivered")
+    const renewed = await context.credentialsForRunner(20 * 60_000)
+    assert.equal(minted.length, 2, "a token expiring within the TTL floor is replaced")
+    assert.equal(renewed.env.GH_TOKEN, minted[1])
+    clock += 10 * 60_000 // the replacement still has 50 minutes
+    assert.equal((await context.credentialsForRunner(20 * 60_000)).env.GH_TOKEN, minted[1])
+    assert.equal(minted.length, 2)
+  })
+
   for (const change of ["linked account", "installation", "contents permission", "repository",
     "same-account refresh", "replacement account", "refreshed repository removed"] as const) {
     const rotates = change === "same-account refresh" || change === "refreshed repository removed"

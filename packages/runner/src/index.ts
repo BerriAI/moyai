@@ -8,6 +8,7 @@ import fastifyRateLimit from "@fastify/rate-limit"
 import {
   RunnerApprovalDecisionSchema,
   RunnerCheckpointRequestSchema,
+  RunnerCredentialRefreshSchema,
   RunnerGitPush,
   RunnerRestoreRequestSchema,
   RunnerResetSchema,
@@ -34,7 +35,7 @@ import { prepareInputs } from "./attachments.js"
 import { registerSlackFiles, slackInputs } from "./slack-files.js"
 import { prepareWorkspace, workspacePreparationState } from "./workspace-preparation.js"
 import { AcpBridge } from "./acp-bridge.js"
-import { scopedGitHubTokens } from "./github-credentials.js"
+import { gitHubCredentialSecrets, scopedGitHubTokens } from "./github-credentials.js"
 import { GitPushError, pushWorkspaceBranch, workspaceRepositories } from "./session-git.js"
 import {
   initRunnerTelemetry,
@@ -142,6 +143,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const attachments = registerSlackFiles(app, workspaceDir, computer?.readCapture)
   let turn: TurnStream | undefined
   let steering: TurnSteering | undefined
+  let credentialRefresh: ((turnEnv: Record<string, string>) => boolean) | undefined
   registerSteering(app, () => steering)
   let turnAdmissionScope = randomUUID()
   let restorePending = false
@@ -383,6 +385,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       await computer?.reset()
       turn = undefined
       steering = undefined
+      credentialRefresh = undefined
       restorePending = false
       await rm(restoreMarker, { force: true })
       admissions.clear()
@@ -500,6 +503,20 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     return reply.status(resolved ? 200 : 404).send({ ok: resolved })
   })
 
+  app.post("/turns/:runId/credentials", async (request, reply) => {
+    const { runId } = request.params as { runId: string }
+    const scope = request.headers[RUNNER_TURN_SCOPE_HEADER]
+    if (scope !== undefined && scope !== turnAdmissionScope) {
+      throw new StaleWriterError("Runner turn admission scope changed")
+    }
+    const parsed = RunnerCredentialRefreshSchema.parse(request.body)
+    if (!turn || turn.runId !== runId || turn.sessionId !== parsed.sessionId
+      || turn.epoch !== parsed.writerEpoch || !credentialRefresh) {
+      return reply.status(404).send({ error: "Turn unavailable" })
+    }
+    return reply.send({ ok: credentialRefresh(parsed.env) })
+  })
+
   app.get("/turns/:runId/events", async (request, reply) => {
     const { runId } = request.params as { runId: string }
     const { sessionId, epoch, after } = request.query as Record<string, string>
@@ -581,6 +598,11 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     reply.hijack()
     stream.attach(reply.raw, 0)
     const secrets = collectTurnSecrets(parsed)
+    credentialRefresh = turnEnv => {
+      // The new tokens redact this turn's remaining events whether or not the grant applies.
+      secrets.push(...gitHubCredentialSecrets(turnEnv))
+      return bridge.refreshGitHubCredentials(parsed.runId, turnEnv)
+    }
     let terminal: RunnerStreamEvent | undefined
     const emit = (event: RunnerStreamEvent) => {
       if (event.type === "complete" || event.type === "error") terminal = event

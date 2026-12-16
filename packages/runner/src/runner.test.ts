@@ -896,6 +896,92 @@ createInterface({ input: process.stdin }).on("line", line => {
     }
   })
 
+  it("delivers freshly minted GitHub credentials to a live turn and redacts them from its events", async t => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-credential-refresh-"))
+    const binDir = await mkdtemp(join(tmpdir(), "moyai-credential-refresh-bin-"))
+    const originalPath = process.env.PATH
+    t.after(async () => {
+      if (originalPath === undefined) delete process.env.PATH
+      else process.env.PATH = originalPath
+      await rm(workspaceDir, { recursive: true, force: true })
+      await rm(binDir, { recursive: true, force: true })
+    })
+    // An adapter that reports when the Git credential helper starts returning
+    // a different token than the one its turn started with.
+    await writeFile(join(binDir, "moyai-custom-acp"), `#!${process.execPath}
+const { createInterface } = require("node:readline")
+const { execFileSync } = require("node:child_process")
+const { writeFileSync } = require("node:fs")
+const send = payload => process.stdout.write(JSON.stringify(payload) + "\\n")
+const fill = () => {
+  try {
+    return execFileSync("git", ["credential", "fill"], {
+      input: "protocol=https\\nhost=github.com\\npath=approved/first.git\\n\\n", encoding: "utf8", stdio: ["pipe", "pipe", "pipe"],
+    }).match(/^password=(.*)$/m)[1]
+  } catch { return "" }
+}
+createInterface({ input: process.stdin }).on("line", line => {
+  const { id, method } = JSON.parse(line)
+  if (method === "initialize") send({ jsonrpc: "2.0", id, result: { protocolVersion: 1, agentCapabilities: {} } })
+  else if (method === "session/new") send({ jsonrpc: "2.0", id, result: { sessionId: "rotation-test" } })
+  else if (method === "session/prompt") {
+    const initial = fill()
+    writeFileSync("adapter-ready", initial)
+    const deadline = Date.now() + 8000
+    const wait = () => {
+      const current = fill()
+      if ((current && current !== initial) || Date.now() > deadline) {
+        const text = "credentials-" + (current !== initial ? "rotated " + current : "stale")
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "rotation-test",
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } })
+        send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } })
+      } else setTimeout(wait, 25)
+    }
+    wait()
+  } else if (id !== undefined) send({ jsonrpc: "2.0", id, error: { code: -32601, message: "Unexpected ACP method" } })
+})
+`, { mode: 0o700 })
+    process.env.PATH = [binDir, originalPath].filter(Boolean).join(delimiter)
+    const app = createRunnerApp({ workspaceDir })
+    t.after(() => app.close())
+    const payload = {
+      sessionId: "session", runId: "run", writerEpoch: 1, prompt: "test", modelId: "model",
+      harness: DEFAULT_HARNESSES.find(h => h.id === "custom"),
+      gatewayBaseUrl: "https://gateway.example", gatewayApiKey: "",
+      env: { MOYAI_GITHUB_REPO_TOKENS: JSON.stringify({ "approved/first": "initial-installation-token" }) },
+      attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session", "x-moyai-run-id": "run", "x-moyai-harness-id": "custom" },
+    }
+    const refresh = (body: object) => app.inject({ method: "POST", url: "/turns/run/credentials", payload: body })
+    const fresh = { MOYAI_GITHUB_REPO_TOKENS: JSON.stringify({ "approved/first": "rotated-installation-token" }) }
+    assert.equal((await refresh({ sessionId: "session", writerEpoch: 1, env: fresh })).statusCode, 404,
+      "credentials are not accepted before the turn starts")
+    const turn = app.inject({ method: "POST", url: "/turns", payload })
+    const deadline = Date.now() + 5_000
+    for (;;) {
+      try {
+        await access(join(workspaceDir, "adapter-ready"))
+        break
+      } catch {
+        assert.ok(Date.now() < deadline, "the adapter never started its turn")
+        await new Promise(resolve => setTimeout(resolve, 10))
+      }
+    }
+    assert.equal((await refresh({ sessionId: "other", writerEpoch: 1, env: fresh })).statusCode, 404)
+    assert.equal((await refresh({ sessionId: "session", writerEpoch: 2, env: fresh })).statusCode, 404)
+    assert.equal((await app.inject({ method: "POST", url: "/turns/run/credentials", payload: { sessionId: "session", writerEpoch: 1, env: fresh },
+      headers: { [RUNNER_TURN_SCOPE_HEADER]: "stale-scope" } })).statusCode, 409)
+    const accepted = await refresh({ sessionId: "session", writerEpoch: 1, env: fresh })
+    assert.equal(accepted.statusCode, 200)
+    assert.deepEqual(accepted.json(), { ok: true })
+    const events = (await turn).body
+    const terminal = JSON.parse(events.trim().split("\n").at(-1)!) as RunnerStreamEvent
+    assert.equal(terminal.type, "complete")
+    assert.match(events, /credentials-rotated \[REDACTED\]/, "the running adapter observed the rotated token")
+    assert.ok(!events.includes("rotated-installation-token"), "fresh tokens stay redacted in turn events")
+    assert.deepEqual((await refresh({ sessionId: "session", writerEpoch: 1, env: fresh })).json(), { ok: false },
+      "a finished turn no longer applies credentials")
+  })
+
   it("acknowledges an interrupt only after the turn releases the workspace", async t => {
     const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-interrupt-release-"))
     const binDir = await mkdtemp(join(tmpdir(), "moyai-interrupt-bin-"))

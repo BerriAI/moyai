@@ -145,6 +145,11 @@ const unavailable = "Runner result unavailable. Review the workspace and any ext
 const sandboxReclaimed = "The sandbox was reclaimed. The next turn will restore the last checkpoint if one exists."
 const admissionUnavailable = "The sandbox could not accept the turn. No prompt was submitted. Please retry."
 const maxAdmissionAttempts = 4
+// GitHub App installation tokens live for one hour, but a turn can run for
+// many. Re-mint any grant that would expire within the minimum TTL and
+// redeliver it to the runner so a long turn never holds an expired token.
+const runnerCredentialRefreshIntervalMs = 15 * 60_000
+const runnerCredentialMinTtlMs = 20 * 60_000
 
 function isDeletedSandbox(error: unknown): boolean {
   return error instanceof SandboxApiException && error.statusCode === 404 &&
@@ -1531,6 +1536,7 @@ export class SessionOrchestrator {
       let firstTokenRecorded = false
       const secrets: string[] = []
       let renewal: NodeJS.Timeout | undefined
+      let credentialRenewal: NodeJS.Timeout | undefined
       const heartbeat = !this.durable && this.store instanceof PostgresStore
         ? setInterval(() => void (this.store as PostgresStore).touchSession(sessionId).catch(() => {}), 30_000)
         : undefined
@@ -1701,6 +1707,53 @@ export class SessionOrchestrator {
             if (stopped) return
           }
           submitted = true
+        }
+        {
+          // Keep the runner's GitHub grant valid across installation-token
+          // expiry. The renewal revalidates authorization on every mint, stops
+          // for good once authorization changes, and skips redelivery while
+          // the credentials are unchanged.
+          let credentialsSource = githubContext
+          let delivered: string | undefined
+          const stopCredentialRenewal = () => clearInterval(credentialRenewal)
+          const refreshRunnerCredentials = () => withSpan("moyai.github.runner_credential_refresh",
+            { "moyai.session_id": sessionId, "moyai.run_id": run.id }, async () => {
+              credentialsSource ??= this.prepareGitHubContext(session, actor)
+              const renewCredentials = (await credentialsSource).credentialsForRunner
+              if (!renewCredentials) {
+                stopCredentialRenewal()
+                return
+              }
+              const fresh = await renewCredentials(runnerCredentialMinTtlMs)
+              const serialized = JSON.stringify(fresh.env)
+              if (serialized === delivered) return
+              secrets.push(fresh.env.GH_TOKEN ?? "", ...(fresh.scopedSecrets ?? []))
+              const res = await fetch(`${endpoint}/turns/${run.id}/credentials`, {
+                method: "POST",
+                headers: injectTraceHeaders({
+                  ...headers, "content-type": "application/json",
+                  ...(admissionScope && { [RUNNER_TURN_SCOPE_HEADER]: admissionScope }),
+                }),
+                body: JSON.stringify({ sessionId, writerEpoch: session.writerEpoch, env: fresh.env }),
+                redirect: "error", signal: AbortSignal.timeout(10_000),
+              })
+              if (res.ok) {
+                const outcome = await res.json().catch(() => undefined) as { ok?: boolean } | undefined
+                // A turn whose grant cannot be swapped reports ok: false for its whole run.
+                if (outcome?.ok === false) stopCredentialRenewal()
+                else delivered = serialized
+              } else {
+                await res.body?.cancel()
+                // The turn is gone or the runner predates credential delivery.
+                if (res.status === 404) stopCredentialRenewal()
+              }
+            }).catch((error: unknown) => {
+              // Transient mint or delivery failures retry on the next interval.
+              if (credentialsSource !== githubContext) credentialsSource = githubContext
+              if (error instanceof GitHubAccessError && error.statusCode === 403) stopCredentialRenewal()
+            })
+          credentialRenewal = setInterval(() => void refreshRunnerCredentials(), runnerCredentialRefreshIntervalMs)
+          credentialRenewal.unref()
         }
         await withSpan(
           "moyai.sandbox.turn",
@@ -1926,6 +1979,7 @@ export class SessionOrchestrator {
         recovery?.signal.removeEventListener("abort", cancelOnAbort)
         clearInterval(heartbeat)
         clearInterval(renewal)
+        clearInterval(credentialRenewal)
         await response?.body?.cancel().catch(() => {})
         this.dispatchTaskFollowup(followup)
       }

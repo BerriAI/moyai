@@ -20,7 +20,7 @@ import { computerToolName } from "./computer/events.js"
 import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
 import { BACKGROUND_WAIT_INSTRUCTIONS, BACKGROUND_WAIT_TRANSPORT_TIMEOUT_MS } from "./background-wait.js"
 import { AcpRelay, type AcpRelaySession } from "./acp-relay.js"
-import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, withGitHubCredentials, withoutGitHubCredentials, type GitHubTurnFiles } from "./github-credentials.js"
+import { GitHubCredentialLease, hasGitHubCredentials, refreshGitHubCredentialFile, withGitHubCredentialFile, withGitHubCredentials, withoutGitHubCredentials, type GitHubTurnFiles } from "./github-credentials.js"
 import { getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
 import type { InputImage } from "./attachments.js"
 import type { TurnSteering } from "./steering.js"
@@ -692,6 +692,7 @@ function signalHarness(child: ChildProcessWithoutNullStreams, signal: NodeJS.Sig
  */
 export class AcpBridge {
   private pendingApprovals = new Map<string, ApprovalResolver>()
+  private readonly credentialRefreshers = new Map<string, (turnEnv: Record<string, string>) => void>()
   private readonly processes = new Map<string, LiveProcess>()
   private readonly prepared = new Map<string, { entry: LiveProcess; harness: AcpTurn["harness"]; workspace: string; env: NodeJS.ProcessEnv }>()
   private readonly fingerprintKey = randomBytes(32)
@@ -1081,6 +1082,14 @@ export class AcpBridge {
     return entry
   }
 
+  /** Apply freshly minted GitHub credentials to a live turn's grant. */
+  refreshGitHubCredentials(runId: string, turnEnv: Record<string, string>): boolean {
+    const refresh = this.credentialRefreshers.get(runId)
+    if (!refresh) return false
+    refresh(turnEnv)
+    return true
+  }
+
   resolveApproval(approvalId: string, approved: boolean, reason?: string): boolean {
     const resolve = this.pendingApprovals.get(approvalId)
     if (typeof resolve !== "function") return false
@@ -1110,7 +1119,14 @@ export class AcpBridge {
       if (REUSABLE_HARNESS_COMMANDS.has(req.harness.command)) {
         await this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, addSecret)
       } else {
-        await withGitHubCredentialFile(req.env, files => this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, addSecret, files), workspaceRoot)
+        await withGitHubCredentialFile(req.env, files => {
+          const credentialFile = files?.credentials
+          if (credentialFile) {
+            this.credentialRefreshers.set(req.runId, turnEnv => refreshGitHubCredentialFile(credentialFile, turnEnv))
+          }
+          return this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, addSecret, files)
+            .finally(() => this.credentialRefreshers.delete(req.runId))
+        }, workspaceRoot)
       }
       return
     }
@@ -1558,6 +1574,10 @@ export class AcpBridge {
                 ...(req.gatewayModelMetadata && { modelMetadata: { ...req.gatewayModelMetadata, selected: req.modelId } }),
               } : undefined, upstreamMcp, acpTraceHeaders, signal, resetPromptTimeout)
               entry.git?.begin(req.env)
+              if (entry.git) {
+                const lease = entry.git
+                this.credentialRefreshers.set(req.runId, turnEnv => lease.refresh(turnEnv))
+              }
               if (entry.capabilities || entry.initialized) {
                 // A JSON-RPC method-not-found response also proves the transport is responsive.
                 await agent.request("moyai/health", {}).catch((error: unknown) => {
@@ -1835,6 +1855,7 @@ export class AcpBridge {
               try {
                 const relayClosed = (async () => entry.relay?.end())()
                 try {
+                  if (entry.git) this.credentialRefreshers.delete(req.runId)
                   entry.git?.end()
                 } finally {
                   try {

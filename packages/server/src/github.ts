@@ -112,7 +112,8 @@ export interface RepositoryWorkspaceContext {
   workspaceFiles: Record<string, string>
   env: Record<string, string>
   scopedSecrets?: string[]
-  credentialsForRunner?: () => Promise<{ env: Record<string, string>; scopedSecrets?: string[] }>
+  /** Mint turn credentials, replacing any that would expire within minTtlMs. */
+  credentialsForRunner?: (minTtlMs?: number) => Promise<{ env: Record<string, string>; scopedSecrets?: string[] }>
 }
 
 export const MOYAI_PR_ATTRIBUTION = "🤖 Generated with [Moyai](https://github.com/BerriAI/moyai)"
@@ -523,8 +524,8 @@ export class GitHubAccess {
           identity: includeIdentity ? ((await speculativeBot) ?? await this.botGitIdentity(app, token)) : undefined,
           authorization: JSON.stringify(["legacy", app.id, installationAuthorization(installation)]),
           validateLocal: () => validateLocal(),
-          credentialsForRunner: issued ? async () => {
-            const fresh = await this.refreshWorkspaceInstallationToken(app, installation, issued)
+          credentialsForRunner: issued ? async (minTtlMs?: number) => {
+            const fresh = await this.refreshWorkspaceInstallationToken(app, installation, issued, undefined, minTtlMs)
             return { env: githubEnv(fresh.token) }
           } : undefined,
         }
@@ -567,9 +568,9 @@ export class GitHubAccess {
       authorization: workspaceGrants.length ? JSON.stringify(["installation", app.id,
         workspaceGrants.map(grant => installationAuthorization(grant.installation)).sort()]) : undefined,
       validateLocal: workspaceGrants.length ? () => validateLocal(workspaceGrants.map(grant => grant.installation.id)) : undefined,
-      credentialsForRunner: workspaceGrants.length ? async () => {
+      credentialsForRunner: workspaceGrants.length ? async (minTtlMs?: number) => {
         const fresh = await Promise.all(workspaceGrants.map(grant =>
-          this.refreshWorkspaceInstallationToken(app, grant.installation, grant.issued, grant.scope)))
+          this.refreshWorkspaceInstallationToken(app, grant.installation, grant.issued, grant.scope, minTtlMs)))
         const credentials = new Map<string, string>()
         for (const [index, grant] of workspaceGrants.entries()) {
           const issued = fresh[index]!
@@ -648,7 +649,7 @@ export class GitHubAccess {
       workspaceFiles: { ".moyai/repositories.json": JSON.stringify({ organization: scopeLabel, repositories }, null, 2) + "\n" },
       env: { ...githubEnv(token, scoped), ...identityEnv },
       ...(access.authorization ? {
-        credentialsForRunner: async () => {
+        credentialsForRunner: async (minTtlMs?: number) => {
           const linkedTokenChanged = await access.validateLocal?.()
           let current = access
           if (this.now() - authorizationStartedAt >= runnerGitHubAuthorizationMaxAgeMs ||
@@ -661,7 +662,7 @@ export class GitHubAccess {
             }
             if (await current.validateLocal?.()) throw this.changedRunnerAuthorization()
           }
-          const credentials = current.credentialsForRunner ? await current.credentialsForRunner() : {
+          const credentials = current.credentialsForRunner ? await current.credentialsForRunner(minTtlMs) : {
             env: githubEnv(current.token, current.scoped),
             scopedSecrets: current.scoped ? [...new Set(current.scoped.values())] : undefined,
           }
@@ -836,7 +837,7 @@ export class GitHubAccess {
     }
   }
 
-  private async workspaceInstallationToken(app: AppKey, installation: Installation, scope?: InstallationScope): Promise<InstallationToken> {
+  private async workspaceInstallationToken(app: AppKey, installation: Installation, scope?: InstallationScope, minTtlMs = 0): Promise<InstallationToken> {
     const prefix = this.installationPrefix(app, installation.id)
     const permissions = scope?.permissions ?? installation.permissions
     const key = prefix + (scope ? "scoped:" : "default:") + permissionKey(permissions)
@@ -844,7 +845,7 @@ export class GitHubAccess {
       if (existingKey !== key && existingKey.startsWith(prefix)) this.installationTokens.delete(existingKey)
     }
     const existing = this.installationTokens.get(key)
-    if (existing && !needsTokenRefresh(existing.expires, this.now())) return existing
+    if (existing && !needsTokenRefresh(existing.expires, this.now() + minTtlMs)) return existing
     this.installationTokens.delete(key)
     const issued = await this.mintInstallationToken(app, installation.id, scope)
     if (!needsTokenRefresh(issued.expires, this.now())) {
@@ -860,8 +861,8 @@ export class GitHubAccess {
     return new GitHubAccessError("GitHub repository credentials expire too soon. Try again shortly.")
   }
 
-  private async refreshWorkspaceInstallationToken(app: AppKey, installation: Installation, issued: InstallationToken, scope?: InstallationScope): Promise<InstallationToken> {
-    if (!needsTokenRefresh(issued.expires, this.now())) return issued
+  private async refreshWorkspaceInstallationToken(app: AppKey, installation: Installation, issued: InstallationToken, scope?: InstallationScope, minTtlMs = 0): Promise<InstallationToken> {
+    if (!needsTokenRefresh(issued.expires, this.now() + minTtlMs)) return issued
     const settings = scope ? await this.connections.settings() : null
     const currentApp = this.connections.app(settings)
     let current: Installation | null = null
@@ -878,7 +879,7 @@ export class GitHubAccess {
       this.evictInstallation(app, installation.id)
       throw new GitHubAccessError("Your GitHub App installation authorization changed. Try the turn again.", 403)
     }
-    const fresh = await this.workspaceInstallationToken(app, current, scope)
+    const fresh = await this.workspaceInstallationToken(app, current, scope, minTtlMs)
     if (needsTokenRefresh(fresh.expires, this.now())) throw this.expiringInstallationToken()
     return fresh
   }

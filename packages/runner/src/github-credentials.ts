@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process"
 import { mkdtemp, rm, writeFile } from "node:fs/promises"
-import { appendFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { appendFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 
@@ -154,6 +154,28 @@ function configureCredentialHelper(env: NodeJS.ProcessEnv, command: string, useH
   appendGitConfig(env, entries)
 }
 
+/** Every credential value a refreshed grant can carry, for event redaction. */
+export function gitHubCredentialSecrets(env: Record<string, string>): string[] {
+  return [...new Set([env.GITHUB_TOKEN, env.GH_TOKEN, ...scopedGitHubTokens(env[scopedTokensKey])]
+    .filter((value): value is string => Boolean(value)))]
+}
+
+// The credential helper reads its file on every invocation, so a rename swap
+// hands running git processes the new tokens without a partial read.
+function replaceCredentialFile(path: string, content: string): void {
+  const staging = `${path}.next`
+  writeFileSync(staging, content, { mode: 0o600 })
+  renameSync(staging, path)
+}
+
+export function refreshGitHubCredentialFile(file: string, turnEnv: Record<string, string>): void {
+  const scoped = turnEnv[scopedTokensKey]
+  const tokens = scopedGitHubTokens(scoped)
+  if (!scoped || tokens.length === 0) throw new Error("Invalid GitHub installation credentials")
+  if (tokens.some(value => /[\r\n]/.test(value))) throw new Error("Invalid GitHub installation credential")
+  replaceCredentialFile(file, scoped)
+}
+
 export function scopedGitHubTokens(serialized?: string): string[] {
   if (!serialized) return []
   try {
@@ -281,6 +303,24 @@ export class GitHubCredentialLease {
     }
     // Apply the identity only once the turn's credential grant succeeds.
     this.defaults.begin(turnEnv)
+  }
+
+  /** Swap freshly minted tokens into the live turn's grant without touching the identity. */
+  refresh(turnEnv: Record<string, string>): void {
+    const scoped = turnEnv[scopedTokensKey]
+    const token = scoped ? "" : turnEnv.GITHUB_TOKEN || turnEnv.GH_TOKEN || ""
+    const tokens = scopedGitHubTokens(scoped)
+    if (!token && tokens.length === 0) throw new Error("Invalid GitHub installation credentials")
+    if ([token, ...tokens].some(value => /[\r\n]/.test(value))) throw new Error("Invalid GitHub installation credential")
+    const repositories = scoped ? JSON.parse(scoped) : {}
+    replaceCredentialFile(this.file, JSON.stringify({ token, repositories }))
+    const cli = token || (tokens.length === 1 ? tokens[0] : undefined)
+    if (cli) {
+      replaceCredentialFile(this.hosts,
+        JSON.stringify({ "github.com": { user: "x-access-token", oauth_token: cli, git_protocol: "https" } }))
+    } else {
+      rmSync(this.hosts, { force: true })
+    }
   }
 
   end(): void {

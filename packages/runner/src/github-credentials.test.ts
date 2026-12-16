@@ -6,7 +6,7 @@ import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import { DEFAULT_HARNESSES, RunnerTurnRequestSchema, type RunnerStreamEvent } from "@moyai/shared"
 import { AcpBridge } from "./acp-bridge.js"
-import { GitHubCredentialLease, withGitHubCredentialFile, withGitHubCredentials, withoutGitHubCredentials } from "./github-credentials.js"
+import { GitHubCredentialLease, refreshGitHubCredentialFile, withGitHubCredentialFile, withGitHubCredentials, withoutGitHubCredentials } from "./github-credentials.js"
 import { workspaceRepositories } from "./session-git.js"
 import { createWorkspaceBundle, extractWorkspaceBundle } from "./workspace.js"
 
@@ -75,6 +75,27 @@ describe("GitHub credentials for a harness turn", () => {
       assert.ok(result.includes(`password=${token}-7\n`))
     })
     await assert.rejects(access(credentialFile!), { code: "ENOENT" })
+  })
+
+  it("hands running git processes freshly minted scoped tokens without an environment change", async () => {
+    const freshToken = `${token}-rotated`
+    const turnEnv = { MOYAI_GITHUB_REPO_TOKENS: JSON.stringify({ "approved/first": token }) }
+    await withGitHubCredentialFile(turnEnv, files => {
+      assert.ok(files?.credentials)
+      const env = withGitHubCredentials(isolatedEnv, turnEnv, files)
+      const fill = () => execFileSync("git", ["credential", "fill"], {
+        env, input: "protocol=https\nhost=github.com\npath=approved/first.git\n\n", encoding: "utf8", stdio: ["pipe", "pipe", "pipe"],
+      })
+      assert.match(fill(), new RegExp(`password=${token}\\n`))
+      refreshGitHubCredentialFile(files.credentials, { MOYAI_GITHUB_REPO_TOKENS: JSON.stringify({ "approved/first": freshToken }) })
+      assert.match(fill(), new RegExp(`password=${freshToken}\\n`))
+      assert.throws(() => refreshGitHubCredentialFile(files!.credentials!, { MOYAI_GITHUB_REPO_TOKENS: "not json" }))
+      assert.throws(() => refreshGitHubCredentialFile(files!.credentials!, {}))
+      assert.throws(() => refreshGitHubCredentialFile(files!.credentials!,
+        { MOYAI_GITHUB_REPO_TOKENS: JSON.stringify({ "approved/first": "with\nnewline" }) }))
+      assert.match(fill(), new RegExp(`password=${freshToken}\\n`), "a rejected refresh leaves the live grant intact")
+      return Promise.resolve()
+    })
   })
 
   it("refreshes ephemeral Git authentication in the actual ACP harness on native session resume", async () => {
@@ -258,6 +279,37 @@ describe("Sandbox Git identity", () => {
       execFileSync("git", ["config", "--unset", "user.email"], { cwd: repo, env })
       assert.equal(commit(repo, env, "image"), "Image Default <image@example.test>|Image Default <image@example.test>",
         "a turn without an identity grant does not keep the previous turn's identity")
+    } finally {
+      lease.close()
+      if (repo) await rm(repo, { recursive: true, force: true })
+      await rm(home, { recursive: true, force: true })
+    }
+  })
+
+  it("swaps freshly minted tokens into a leased session mid-turn without touching the identity grant", async () => {
+    const { home, env: base } = await identityFreeHome()
+    const freshToken = `${token}-rotated`
+    const lease = new GitHubCredentialLease(home)
+    let repo: string | undefined
+    try {
+      const env = lease.environment(base)
+      lease.begin({
+        MOYAI_GITHUB_REPO_TOKENS: JSON.stringify({ "approved/first": token }),
+        MOYAI_GIT_COMMITTER: JSON.stringify(identity),
+      })
+      const fill = () => execFileSync("git", ["credential", "fill"], {
+        env, input: "protocol=https\nhost=github.com\npath=approved/first.git\n\n", encoding: "utf8", stdio: ["pipe", "pipe", "pipe"],
+      })
+      assert.match(fill(), new RegExp(`password=${token}\\n`))
+      lease.refresh({ MOYAI_GITHUB_REPO_TOKENS: JSON.stringify({ "approved/first": freshToken }) })
+      assert.match(fill(), new RegExp(`password=${freshToken}\\n`), "running git processes read the fresh token")
+      const hosts = JSON.parse(await readFile(join(env.GH_CONFIG_DIR!, "hosts.yml"), "utf8")) as Record<string, { oauth_token: string }>
+      assert.equal(hosts["github.com"]!.oauth_token, freshToken, "gh reads the fresh token on its next invocation")
+      repo = await initRepo(env)
+      assert.equal(commit(repo, env, "after refresh"), `${grantedIdent}|${grantedIdent}`,
+        "the refresh keeps the turn's identity grant")
+      assert.throws(() => lease.refresh({}))
+      assert.match(fill(), new RegExp(`password=${freshToken}\\n`), "a rejected refresh leaves the live grant intact")
     } finally {
       lease.close()
       if (repo) await rm(repo, { recursive: true, force: true })
