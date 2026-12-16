@@ -24,7 +24,7 @@ export const RunStatusSchema = z.enum([
 ])
 export type RunStatus = z.infer<typeof RunStatusSchema>
 
-export const ApprovalStatusSchema = z.enum(["pending", "approved", "denied"])
+export const ApprovalStatusSchema = z.enum(["pending", "approved", "denied", "expired"])
 export type ApprovalStatus = z.infer<typeof ApprovalStatusSchema>
 
 export const SessionSchema = z.object({

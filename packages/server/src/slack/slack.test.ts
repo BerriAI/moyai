@@ -14,6 +14,7 @@ import { SessionBusy, SessionOrchestrator } from "../runtime/lifecycle.js"
 import { createSandboxProvider } from "../runtime/opensandbox.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
 import { SecretBox, WorkspaceError, type WorkspaceSessions } from "../workspace/messages.js"
+import { slackCommandHelp, type SlackWorkspaceSessions } from "./commands.js"
 import { deliverSlackReply, SlackWorkspace, type SlackOAuthToken, type SlackTarget } from "./workspace.js"
 
 const config = loadConfig({
@@ -88,7 +89,7 @@ async function setup(
   const starts: Parameters<SessionOrchestrator["startTurn"]>[0][] = []
   const runsByOp = new Map<string, ReturnType<typeof RunSchema.parse>>()
   const now = new Date().toISOString()
-  const turns: WorkspaceSessions = {
+  const turns: SlackWorkspaceSessions = {
     createSession: sessions.createSession.bind(sessions),
     watchEvents: sessions.watchEvents.bind(sessions),
     async startTurn(params) {
@@ -1822,6 +1823,53 @@ test("only the owner can grant steering, and a grant never transfers the session
   assert.equal(directions.length, 2)
   assert.equal(await workspace.steering.authorized(installation, "T1", (await store.getSession(initial.sessionId))!, next.message!.source), false)
   assert.equal(starts.length, 2)
+})
+
+test("session commands show and change the model for the thread owner only", async t => {
+  const { starts, send, reply, store } = await sharedThread(t)
+  const sessionId = starts[0].sessionId
+  assert.equal(await send(reply("1700.101", "/help", "U2")), slackCommandHelp)
+  assert.equal(await send(reply("1700.102", "/help")), slackCommandHelp)
+  assert.match((await send(reply("1700.103", "/model", "U2")))!, /model `anthropic\/claude-fable-5-2`/)
+  assert.match((await send(reply("1700.104", "/model test/model-x")))!, /Only the session owner can change the agent or model/)
+  assert.match((await send(reply("1700.105", "/model test/model-x", "U2")))!, /Switching to `test\/model-x`/)
+  assert.equal((await store.getSession(sessionId))!.modelId, "test/model-x")
+  assert.match((await send(reply("1700.106", "/model test/model-x", "U2")))!, /Already using/)
+  // A malformed known command replies with usage instead of starting a turn.
+  assert.equal(await send(reply("1700.107", "/model one two", "U2")), slackCommandHelp)
+  assert.equal(starts.length, 1)
+  // A slash prompt for the coding agent still becomes a turn.
+  await send(reply("1700.108", "/compact now", "U2"))
+  assert.equal(starts.length, 2)
+  assert.equal(starts[1].message?.text, "/compact now")
+})
+
+test("the owner can switch the agent and the thread follows the linked session", async t => {
+  const { starts, send, reply, store, turns } = await sharedThread(t)
+  const source = (await store.getSession(starts[0].sessionId))!
+  assert.equal(source.harnessId, "claude-code")
+  assert.match((await send(reply("1700.101", "/agent", "U2")))!, /Available agents: `claude-code`, `codex`/)
+  assert.match((await send(reply("1700.102", "/agent warp", "U2")))!, /don’t know the agent `warp`/)
+  assert.match((await send(reply("1700.103", "/agent claude-code", "U2")))!, /Pick a different agent/)
+  assert.match((await send(reply("1700.104", "/agent codex", "U2")))!, /Switching agents isn’t available here/)
+  assert.match((await send(reply("1700.105", "/agent codex", "U3")))!, /Only the session owner/)
+  turns.switchHarness = async params => {
+    assert.equal(params.sessionId, source.id)
+    assert.equal(params.userId, source.userId)
+    return store.createSession({
+      ...source, id: `sess-${randomUUID()}`, harnessId: params.harnessId,
+      modelId: params.modelId ?? source.modelId, linkedFromSessionId: source.id,
+    })
+  }
+  assert.match((await send(reply("1700.106", "/agent codex test/model-y", "U2")))!, /Switched to Codex with model `test\/model-y`.*continues there/)
+  const linked = (await store.listSessions()).find(session => session.id !== source.id)!
+  assert.equal(linked.harnessId, "codex")
+  assert.equal(linked.modelId, "test/model-y")
+  await send(reply("1700.107", "continue here", "U2", "message"))
+  assert.equal(starts.length, 2)
+  assert.equal(starts.at(-1)?.sessionId, linked.id)
+  turns.switchHarness = async () => { throw new SessionBusy() }
+  assert.match((await send(reply("1700.108", "/agent claude-code", "U2")))!, /busy/)
 })
 
 test("organization steering tracks workspace membership, account state and policy replacement", async t => {
