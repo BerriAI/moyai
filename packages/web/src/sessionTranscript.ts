@@ -95,6 +95,8 @@ export function openSessionTranscript<D extends { events: SessionEvent[]; runs: 
   let frame: number | undefined
   let transcript = cache.take(id)
   let reopen: (() => void) | null = null
+  let project: ((events: SessionEvent[]) => SessionEvent[]) | undefined
+  let redraw: (() => void) | undefined
 
   const remembered = transcript
   const loadRevision = ++revision.issued.current
@@ -123,7 +125,14 @@ export function openSessionTranscript<D extends { events: SessionEvent[]; runs: 
       }
     }
     transcript = detail.events
-    const timeline = createSessionTimeline(transcript)
+    // Keep the cursor and cache on the original event log. Shared history
+    // can change independently, without reopening SSE or replaying callbacks.
+    const index = () => createSessionTimeline(project?.(detail.events) ?? detail.events)
+    let timeline = index()
+    redraw = () => {
+      timeline = index()
+      options.onTimeline(timeline.snapshot())
+    }
     options.onTimeline(timeline.snapshot())
     const open = () => {
       unsubscribe?.()
@@ -132,7 +141,9 @@ export function openSessionTranscript<D extends { events: SessionEvent[]; runs: 
         transcriptCursor(detail.events),
         evt => {
           if (closed || !appendSessionEvent(detail.events, evt)) return
-          if (timeline.append(evt) && frame === undefined) {
+          const reindex = project && (evt.kind === "conversation_changed" || (evt.kind === "user_message" && evt.payload.source))
+          if (reindex) timeline = index()
+          if ((reindex || timeline.append(evt)) && frame === undefined) {
             frame = options.requestFrame(() => {
               frame = undefined
               options.onTimeline(timeline.snapshot())
@@ -155,6 +166,11 @@ export function openSessionTranscript<D extends { events: SessionEvent[]; runs: 
   })
 
   return {
+    present(next: typeof project) {
+      if (closed || next === project) return
+      project = next
+      redraw?.()
+    },
     reconnect() {
       if (!closed) reopen?.()
     },

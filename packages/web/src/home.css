@@ -8,7 +8,7 @@
   width: 100%; max-width: 760px; flex: 1; margin: 0 auto;
 }
 .home-content h1 { align-self: end; }
-.home h1, .sign-in-draft h1 {
+.home h1 {
   margin: 0 0 24px; font-size: clamp(29px, 2.7vw, 40px);
   line-height: 1.13; letter-spacing: -.05em; font-weight: 570; text-wrap: balance;
 }

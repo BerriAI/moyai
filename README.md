@@ -194,7 +194,15 @@ The PostgreSQL relay stores each archive as a manifest plus ordered 1 MiB `bytea
 
 Retention: every 10 minutes each server removes up to 250 archives that no session references (`sessions.latest_checkpoint_key`, including sessions that share a key after a harness switch) and that were uploaded more than 24 hours ago. Archives are never removed because a session is old or deleted, only because nothing references them.
 
-**Migrating.** Checkpoints are not copied between backends, and Moyai never reads a pod-local directory as a fallback. After switching, a session whose archive lives in the old backend cannot restore it. Before the upgrade, either keep `storage.backend=local` on a single replica, or copy existing archives to the new backend with a signed or presigned upload using the same key.
+**Migrating.** Checkpoints are not copied automatically between backends, and Moyai never reads a pod-local directory as a fallback. Before switching backends, copy existing archives to the destination under the same keys.
+
+For a local-to-PostgreSQL cutover, drain active turns and stop all session, checkpoint and destination archive writers. Before Helm replaces the source pod, stage a read-only copy of its `MOYAI_LOCAL_CHECKPOINT_DIR`, preserving the full relative key of each archive. From a built Moyai checkout, set `DATABASE_URL` for the session database and set `MOYAI_CHECKPOINT_MAX_BYTES` if the destination uses a smaller cap, then run:
+
+```sh
+node packages/server/dist/runtime/checkpoint-migrate-local.js /path/to/staged-checkpoints
+```
+
+Only change `storage.backend` after the command succeeds. It copies referenced archives under their existing keys and verifies the stored length and SHA-256. It leaves the source and session pointers unchanged and refuses missing, oversized, or mismatched archives. On failure, keep the source and do not cut over. After correcting the issue, rerun the command; matching destination copies are verified rather than overwritten. Keep writers stopped until the cutover completes.
 
 To run the two-replica handoff tests locally, start `temporal server start-dev` and use a dedicated PostgreSQL test database. The test role needs `CREATEDB`: each handoff fixture creates and drops its own database to isolate both rows and Postgres notifications.
 
@@ -237,7 +245,7 @@ Open **Settings → Slack → Connect Slack**. If your deployment already has a 
 
 Moyai verifies incoming Slack events and stores the app credentials and OAuth tokens encrypted in PostgreSQL. If Slack asks you to verify the request URL, retry under **Event Subscriptions** after saving the credentials in Moyai. **Disconnect** removes the stored installation and stops delivery.
 
-Mention Moyai or send a DM. Each message Moyai writes goes to that conversation as it works. Tool calls and reasoning stay in Moyai. You can ask follow-ups without another mention.
+Mention Moyai or send a DM. For longer tasks, Moyai acknowledges the request and replies when it needs your input or has a result. Click `[↗]` on a reply to follow the work in Moyai. You can ask follow-ups without another mention.
 
 To share files, attach a screenshot and ask Moyai to review it or ask for a demo recording in the thread. For an existing Slack app, an admin can add the `files:read` and `files:write` bot scopes under **OAuth & Permissions** and reinstall the app. Text still works without these scopes.
 
