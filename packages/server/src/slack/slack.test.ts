@@ -329,6 +329,11 @@ test("operator-provided credentials start Slack OAuth directly and the callback 
     const status = await app.inject({ url: "/api/admin/integrations/slack" })
     assert.equal(status.json().state, "pending")
     assert.equal(status.json().revision, null)
+    assert.equal(status.json().clientId, appCreds.clientId)
+    assert.equal(status.json().clientSecretSet, true)
+    assert.equal(status.json().signingSecretSet, true)
+    assert.equal(status.json().deploymentCredentials, true)
+    assert.ok(!status.body.includes(appCreds.clientSecret) && !status.body.includes(appCreds.signingSecret))
     assert.equal(await store.getGatewayGrant("slack:workspace"), null)
     const challenge = JSON.stringify({ type: "url_verification", challenge: "challenge" })
     const challengeResponse = await app.inject({
@@ -352,10 +357,46 @@ test("operator-provided credentials start Slack OAuth directly and the callback 
     assert.deepEqual((await app.inject({ url: "/api/integrations/slack" })).json(), { bot: "Moyai", workspace: "Workspace" })
     assert.equal((await workspace.current())?.workspaceId, "T1")
     assert.ok(!(await store.getGatewayGrant("slack:workspace"))!.includes("bot-token-from-oauth"))
+    const connected = (await app.inject({ url: "/api/admin/integrations/slack" })).json()
+    assert.equal(connected.deploymentCredentials, true)
+    const signingSecret = randomUUID()
+    const updated = await app.inject({ method: "PUT", url: "/api/admin/integrations/slack", payload: {
+      revision: connected.revision, clientId: connected.clientId, clientSecret: "  ", signingSecret,
+    } })
+    assert.equal(updated.statusCode, 200)
+    assert.equal(updated.json().state, "running")
+    assert.equal(updated.json().deploymentCredentials, false)
+    assert.equal(updated.json().clientSecretSet, true)
+    assert.equal(updated.json().signingSecretSet, true)
+    assert.ok(!updated.body.includes(appCreds.clientSecret) && !updated.body.includes(signingSecret))
+    assert.equal((await workspace.current())?.clientSecret, appCreds.clientSecret)
+    assert.equal((await workspace.current())?.signingSecret, signingSecret)
+    const saved = await app.inject({ method: "PUT", url: "/api/admin/integrations/slack", payload: {
+      revision: updated.json().revision, clientId: connected.clientId, clientSecret: "",
+    } })
+    assert.equal(saved.statusCode, 200)
+    assert.equal((await workspace.current())?.signingSecret, signingSecret)
   } finally {
     await app.close()
     await workspace.close()
   }
+})
+
+test("saving a new Slack app requires both secrets and cannot reuse deployment secrets for a different client ID", async t => {
+  const { workspace, turns } = await setup()
+  t.after(() => workspace.close())
+  await workspace.saveApp((await workspace.status()).revision, null)
+  await assert.rejects(workspace.saveApp(null, { clientId: appCreds.clientId }), /Enter the Client Secret and Signing Secret/)
+  const store = new MemoryStore()
+  const deployment = new SlackWorkspace(store, { ...config, slackApp: appCreds }, turns)
+  t.after(() => deployment.close())
+  await assert.rejects(deployment.saveApp(null, { clientId: "different-app" }), /Enter the Client Secret and Signing Secret/)
+  const signingSecret = randomUUID()
+  const saved = await deployment.saveApp(null, { clientId: appCreds.clientId, signingSecret })
+  assert.equal(saved.state, "pending")
+  assert.equal(saved.deploymentCredentials, false)
+  assert.equal((await deployment.current())?.clientSecret, appCreds.clientSecret)
+  assert.equal((await deployment.current())?.signingSecret, signingSecret)
 })
 
 test("automatically rotates expiring OAuth bot tokens using refresh_token", async () => {

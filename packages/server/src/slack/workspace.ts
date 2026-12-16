@@ -271,16 +271,25 @@ export class SlackWorkspace {
 
   async status(): Promise<SlackStatus> {
     const settings = await this.current()
-    const base = { eventsUrl: this.eventsUrl, redirectUrl: this.redirectUrl }
+    const credentials = settings ?? this.providedApp
+    const base = {
+      eventsUrl: this.eventsUrl, redirectUrl: this.redirectUrl,
+      clientId: credentials?.clientId,
+      clientSecretSet: Boolean(credentials?.clientSecret),
+      signingSecretSet: Boolean(credentials?.signingSecret),
+      deploymentCredentials: Boolean(this.providedApp && credentials
+        && credentials.clientId === this.providedApp.clientId
+        && credentials.clientSecret === this.providedApp.clientSecret
+        && credentials.signingSecret === this.providedApp.signingSecret),
+    }
     if (!settings) return this.providedApp
       ? { revision: null, ...base, state: "pending" }
       : { revision: null, ...base, state: "disconnected" }
     if (!settings.botToken) {
-      return { revision: settings.revision, clientId: settings.clientId, ...base, state: "pending" }
+      return { revision: settings.revision, ...base, state: "pending" }
     }
     return {
       revision: settings.revision,
-      clientId: settings.clientId,
       workspace: settings.workspace,
       bot: settings.bot,
       ...base,
@@ -288,7 +297,7 @@ export class SlackWorkspace {
     }
   }
 
-  async saveApp(revision: string | null, app: SlackAppCredentials | null): Promise<SlackStatus> {
+  async saveApp(revision: string | null, app: Pick<SlackAppCredentials, "clientId"> & Partial<Omit<SlackAppCredentials, "clientId">> | null): Promise<SlackStatus> {
     if (app) assertWorkspaceEncryptionSecret(this.sessionSecret)
     await this.store.updateGatewayGrant(settingsKey, async raw => {
       const previous = this.decode(raw)
@@ -299,9 +308,18 @@ export class SlackWorkspace {
       if (previous && previous.clientId !== app.clientId) {
         throw new WorkspaceError("Disconnect the current Slack app before connecting a different one.", 409)
       }
+      const effective = previous ?? this.providedApp
+      const existing = effective?.clientId === app.clientId ? effective : undefined
+      const clientSecret = app.clientSecret || existing?.clientSecret
+      const signingSecret = app.signingSecret || existing?.signingSecret
+      if (!clientSecret || !signingSecret) {
+        throw new WorkspaceError("Enter the Client Secret and Signing Secret from your Slack app.")
+      }
       const next: SlackSettings = {
         ...previous,
-        ...app,
+        clientId: app.clientId,
+        clientSecret,
+        signingSecret,
         installation: previous?.installation ?? randomUUID(),
         revision: randomUUID(),
       }

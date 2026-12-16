@@ -66,10 +66,8 @@ export default function WorkspaceIntegrations() {
           </div>
           <div className="flex items-center gap-3 flex-wrap">
             {status.state === "running" && <span className="management-status active">Connected</span>}
-            {status.revision && <>
-              <Button variant="outline" onClick={() => setDialog("connect")}>Manage</Button>
-              <Button variant="outline" onClick={() => setDialog("disconnect")}>Disconnect</Button>
-            </>}
+            {status.clientId && <Button variant="outline" onClick={() => setDialog("connect")}>Manage</Button>}
+            {status.revision && <Button variant="outline" onClick={() => setDialog("disconnect")}>Disconnect</Button>}
             {status.state !== "running" && (
               <Button disabled={loading || installing} onClick={() => {
                 if (status.state === "pending") void installToSlack()
@@ -98,6 +96,7 @@ function SlackDialog({ status, disconnect, onSaved, onClose, onInstall, installi
 }) {
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
+  const editing = Boolean(status.clientId)
   const urls = { eventsUrl: status.eventsUrl, redirectUrl: status.redirectUrl }
   const template = reviewSlackManifest({ display_information: { name: "Moyai" } }, urls).updated
   const createUrl = `https://api.slack.com/apps?new_app=1&manifest_json=${encodeURIComponent(JSON.stringify(template))}`
@@ -116,12 +115,12 @@ function SlackDialog({ status, disconnect, onSaved, onClose, onInstall, installi
           signingSecret: String(form.get("signingSecret")),
         })
       onSaved(next)
-      if (!disconnect && !status.revision) await onInstall()
+      if (!disconnect && !editing) await onInstall()
     } catch (err) { setError(errorMessage(err)) }
     finally { setBusy(false) }
   }
 
-  const title = disconnect ? "Disconnect Slack?" : status.revision ? "Manage Slack" : "Connect Slack"
+  const title = disconnect ? "Disconnect Slack?" : editing ? "Manage Slack" : "Connect Slack"
   return <ManagementDialog open onOpenChange={open => { if (!open && !busy && !installing) onClose() }} title={title}
     description={disconnect ? `Stop @${status.bot ?? "the Slack bot"} and remove the saved app credentials and OAuth tokens. People will need to link their accounts again.`
       : "Enter the credentials from your Slack app’s Basic Information page."}
@@ -130,25 +129,31 @@ function SlackDialog({ status, disconnect, onSaved, onClose, onInstall, installi
       {!disconnect && status.state === "running" &&
         <Button variant="outline" disabled={busy || installing} onClick={() => void onInstall()}>Reinstall in Slack</Button>}
       <Button type="submit" form="slack-settings" disabled={busy || installing}>
-        {busy ? "Working…" : disconnect ? "Disconnect" : status.revision ? "Save credentials" : "Save and connect"}
+        {busy ? "Working…" : disconnect ? "Disconnect" : editing ? "Save credentials" : "Save and connect"}
       </Button>
     </>}>
     <div className="management-form">
       <form id="slack-settings" className="management-form" onSubmit={save}>
         {!disconnect && <>
-          {!status.revision && <div className="integration-setup-notice"><div>
+          {!editing && <div className="integration-setup-notice"><div>
             <strong>Create an app for this Moyai deployment</strong>
             <p>Slack opens with your bot’s settings already filled in. Choose your workspace and create the app, then come back here.</p>
             <a className="integration-doc-link" href={createUrl} target="_blank" rel="noopener noreferrer">Create Slack app <ExternalLink size={13} /></a>
           </div></div>}
+          {status.deploymentCredentials && <div className="integration-setup-notice"><div>
+            <strong>This deployment provides these Slack app credentials.</strong>
+            <p>To override a secret for this app, enter its replacement below. Saved credentials take precedence over deployment defaults.</p>
+          </div></div>}
           <Field label="Client ID">
-            <input type="text" name="clientId" defaultValue={status.clientId ?? ""} autoComplete="off" required maxLength={256} />
+            <input type="text" name="clientId" defaultValue={status.clientId ?? ""} autoComplete="off" required readOnly={status.deploymentCredentials} maxLength={256} />
           </Field>
           <Field label="Client Secret">
-            <input type="password" name="clientSecret" autoComplete="off" required maxLength={4096} />
+            <input type="password" name="clientSecret" autoComplete="off" required={!status.clientSecretSet}
+              placeholder={status.clientSecretSet ? "Saved, leave blank to keep" : undefined} maxLength={4096} />
           </Field>
           <Field label="Signing Secret">
-            <input type="password" name="signingSecret" autoComplete="off" required maxLength={4096} />
+            <input type="password" name="signingSecret" autoComplete="off" required={!status.signingSecretSet}
+              placeholder={status.signingSecretSet ? "Saved, leave blank to keep" : undefined} maxLength={4096} />
           </Field>
         </>}
       </form>

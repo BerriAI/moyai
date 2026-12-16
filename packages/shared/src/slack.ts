@@ -66,6 +66,9 @@ export interface SlackStatus {
   workspace?: string
   bot?: string
   clientId?: string
+  clientSecretSet: boolean
+  signingSecretSet: boolean
+  deploymentCredentials: boolean
   eventsUrl: string
   redirectUrl: string
   state: "disconnected" | "pending" | "running" | "error"
