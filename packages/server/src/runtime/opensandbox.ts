@@ -398,9 +398,16 @@ export class OpenSandboxProvider implements SandboxProvider {
 
   private async creationSpec(blueprint: Blueprint) {
     const origins = await (this.checkpointOrigins ??= allowedCheckpointOrigins(this.config))
+    const useFastSandbox = blueprint.runtimeProfile === "fast-sandbox" || blueprint.dockerEnabled
+    const image = useFastSandbox
+      ? (this.config.fastSandboxImage || blueprint.imageRef)
+      : (this.config.sandboxImage || blueprint.imageRef)
+    const entrypoint = blueprint.dockerEnabled
+      ? ["/usr/local/bin/moyai-runner-entrypoint.sh", "node", "/app/packages/runner/dist/index.js"]
+      : ["node", "/app/packages/runner/dist/index.js"]
     return {
-      image: this.config.sandboxImage || blueprint.imageRef,
-      entrypoint: ["node", "/app/packages/runner/dist/index.js"],
+      image,
+      entrypoint,
       resource: { cpu: blueprint.cpuLimit, memory: blueprint.memoryLimit },
       // The server uses explicit requests as the entire map, so a CPU request
       // must carry the memory request too. Absent, requests fall back to limits.
@@ -410,11 +417,13 @@ export class OpenSandboxProvider implements SandboxProvider {
       metadata: {
         "moyai.blueprint": blueprint.id,
         "moyai.profile": blueprint.runtimeProfile,
+        ...(blueprint.dockerEnabled ? { "moyai.docker": "true" } : {}),
         [memoryLimitMetadata]: blueprint.memoryLimit,
       },
       env: {
         PORT: String(this.config.sandboxRunnerPort),
         HOME: "/workspace",
+        ...(blueprint.dockerEnabled ? { MOYAI_DOCKER_ENABLED: "1" } : {}),
         ...(this.config.otelEndpoint
           ? {
               OTEL_EXPORTER_OTLP_ENDPOINT: this.config.otelEndpoint,

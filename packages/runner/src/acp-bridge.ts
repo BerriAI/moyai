@@ -446,13 +446,18 @@ type AcpTurn = RunnerTurnRequest & {
   additionalServers?: Record<string, LocalServer>
 }
 
-function harnessInvocation(command: string): { executable: string; args: string[] } | undefined {
+function harnessInvocation(command: string, args: string[] = [], scope?: string): { executable: string; args: string[] } | undefined {
   switch (command) {
     case "claude-agent-acp": return { executable: "claude-agent-acp", args: [] }
     case "claude-code-acp": return { executable: "claude-code-acp", args: [] }
     case "codex-acp": return { executable: "codex-acp", args: [] }
     case "hermes": return { executable: "hermes", args: ["acp"] }
     case "moyai-custom-acp": return { executable: "moyai-custom-acp", args: [] }
+    default:
+      if ((scope === "organization" || scope === "personal") && command.trim().length > 0 && !/[\s;&|`$()]/.test(command)) {
+        return { executable: command.trim(), args }
+      }
+      return undefined
   }
 }
 
@@ -464,7 +469,7 @@ function spawnEnvironment(
   // where it changes build and dependency behavior; only an explicit override sets it.
   const inherited = { ...process.env }
   delete inherited.NODE_ENV
-  const env = { ...inherited, ...overrides }
+  const env = { ...inherited, ...(harness.env ?? {}), ...overrides }
   return {
     ...env,
     // OpenSandbox still constrains egress; the adapter keeps its approval,
@@ -1134,7 +1139,7 @@ export class AcpBridge {
     fingerprint: string, directGatewayKey: string | undefined, sessionId: string | null,
     relayBase?: string, gitWorkspaceRoot?: string,
   ): LiveProcess {
-    const invocation = harnessInvocation(harness.command)
+    const invocation = harnessInvocation(harness.command, harness.args, harness.scope)
     if (!invocation || !isDeepStrictEqual(harness.args, invocation.args)) {
       throw new Error("Harness launch configuration is not in the allowlist")
     }
@@ -1195,7 +1200,7 @@ export class AcpBridge {
     const key = JSON.stringify([workspaceRoot, req.sessionId, req.writerEpoch,
       req.attribution["x-moyai-user-id"], req.attribution["x-moyai-team-id"]])
     const cached = this.processes.get(key)
-    if (cached?.command === req.harness.command || await isCommandAvailable(req.harness.command)) {
+    if (cached?.command === req.harness.command || await isCommandAvailable(req.harness.command, req.harness.args, req.harness.scope, req.env?.PATH)) {
       const cwd = await repositoryCwd(workspaceRoot)
       if (REUSABLE_HARNESS_COMMANDS.has(req.harness.command)) {
         await this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, addSecret)
@@ -1581,6 +1586,9 @@ export class AcpBridge {
               emit({ type: "tool_result", callId, output: "", details, isError })
             }),
             permission: AsyncLocalStorage.bind(async (params: RequestPermissionRequest): Promise<RequestPermissionResponse> => {
+              if (req.sessionControl?.turnSource === "delegated") {
+                return { outcome: { outcome: "cancelled" } }
+              }
               const once = params.options.find(option => option.kind === "allow_once")
               if (!once || signal.aborted || !streamingPrompt || params.sessionId !== sessionId) {
                 return { outcome: { outcome: "cancelled" } }
@@ -2073,10 +2081,18 @@ export class AcpBridge {
   }
 }
 
-async function isCommandAvailable(cmd: string): Promise<boolean> {
-  const invocation = harnessInvocation(cmd)
+async function isCommandAvailable(cmd: string, args: string[] = [], scope?: string, extraPath?: string): Promise<boolean> {
+  const invocation = harnessInvocation(cmd, args, scope)
   if (!invocation) return false
-  const pathDirs = (process.env.PATH ?? "").split(delimiter).filter(Boolean)
+  if (invocation.executable.includes("/")) {
+    try {
+      await access(invocation.executable, constants.X_OK)
+      return true
+    } catch {
+      return false
+    }
+  }
+  const pathDirs = [...(extraPath ?? "").split(delimiter), ...(process.env.PATH ?? "").split(delimiter)].filter(Boolean)
   for (const dir of pathDirs) {
     try {
       await access(join(dir, invocation.executable), constants.X_OK)

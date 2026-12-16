@@ -6,6 +6,7 @@ import { SlackNotices } from "./notices.js"
 import { SlackInbox, type Admission, type SlackRequest } from "./inbox.js"
 import { parseSlackCommand, SlackSessionCommands, type SlackModelCatalog, type SlackWorkspaceSessions } from "./commands.js"
 import { SlackSteering } from "./steering.js"
+import { SlackPersonaStore } from "./personas.js"
 import { checkMembership, replyPage, slackFiles, SlackThreadEvents, slackThreadContext, type SlackThread } from "./thread.js"
 import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
@@ -315,6 +316,7 @@ function threadProgress(write: (status: ThreadStatus | undefined) => Promise<voi
 
 export class SlackWorkspace {
   readonly messages: WorkspaceMessages
+  readonly personas: SlackPersonaStore
   private readonly threads: SlackThreadEvents
   private readonly notices: SlackNotices
   private readonly inbox: SlackInbox
@@ -332,7 +334,7 @@ export class SlackWorkspace {
   constructor(
     private readonly store: Store,
     config: Pick<AppConfig, "sessionSecret" | "publicUrl" | "defaultModel" | "slackApp">,
-    sessions: SlackWorkspaceSessions,
+    private readonly sessions: SlackWorkspaceSessions,
     login?: SenderLogin,
     private readonly verify = testSlackToken,
     private readonly exchangeCode = exchangeOAuthCode,
@@ -350,6 +352,7 @@ export class SlackWorkspace {
     this.eventsUrl = `${this.publicUrl}/hooks/slack/events`
     this.redirectUrl = `${this.publicUrl}/api/admin/integrations/slack/oauth/callback`
     this.messages = new WorkspaceMessages({ id: "slack", name: "Slack" }, store, config, sessions, login, isActive)
+    this.personas = new SlackPersonaStore(store)
     this.threads = new SlackThreadEvents(store, this.box, this.messages)
     this.notices = new SlackNotices(store, this.box, this, this.notifyRequester.bind(this))
     const commands = new SlackSessionCommands(store, this.messages, this.threads, sessions, id => this.sessionLink(id), listModels)
@@ -780,9 +783,9 @@ export class SlackWorkspace {
     const channelType = typeof event.channel_type === "string" ? event.channel_type : undefined
     const isMention = eventType === "app_mention"
     const isDirectMessage = eventType === "message" && channelType === "im"
-    const isChannelReply = eventType === "message" && (channelType === "channel" || channelType === "group")
-      && typeof event.thread_ts === "string" && event.thread_ts !== event.ts
-    if (!isMention && !isDirectMessage && !isChannelReply) return
+    const isChannelMessage = eventType === "message" && (channelType === "channel" || channelType === "group")
+    const isChannelReply = isChannelMessage && typeof event.thread_ts === "string" && event.thread_ts !== event.ts
+    if (!isMention && !isDirectMessage && !isChannelMessage) return
     const files = slackFiles(event.files)
     const allowedSubtype = (isChannelReply && event.subtype === "thread_broadcast") || event.subtype === "file_share"
     if ((event.subtype && !allowedSubtype) || event.bot_id || event.bot_profile || event.app_id
@@ -793,12 +796,16 @@ export class SlackWorkspace {
     const ts = typeof event.ts === "string" ? event.ts : ""
     const rawText = typeof event.text === "string" ? event.text : ""
     if (!userId || userId === settings.botUserId || !channel || !ts) return
-    if (isChannelReply && rawText.includes(`<@${settings.botUserId}>`)) return
-    if (isChannelReply && /^\s*(?:!aside\b|\(aside\))/i.test(rawText)) return
     const direct = channelType === "im"
     const eventThreadTs = typeof event.thread_ts === "string" ? event.thread_ts : undefined
     const threadTs = eventThreadTs ?? (!direct ? ts : undefined)
     const text = stripBotMention(rawText, settings.botUserId) || (files.length ? "Shared a file" : "")
+    if (await this.tryHandlePersonaEvent(settings, { channel, ts, threadTs, userId, direct, isMention, text, files })) {
+      return
+    }
+    if (!isMention && !isDirectMessage && !isChannelReply) return
+    if (isChannelReply && rawText.includes(`<@${settings.botUserId}>`)) return
+    if (isChannelReply && /^\s*(?:!aside\b|\(aside\))/i.test(rawText)) return
     const request: SlackRequest = {
       installation: settings.installation, channel, ts, threadTs, userId, isMention, direct, isChannelReply,
       command: !direct && isMention ? parseSlackCommand(rawText, settings.botUserId) : undefined,
@@ -912,6 +919,166 @@ export class SlackWorkspace {
       if (!this.abort.signal.aborted) this.timer = setTimeout(tick, 15_000).unref()
     }
     void tick()
+  }
+
+  async resolveChannelTarget(raw: string): Promise<{ id: string; name?: string }> {
+    const trimmed = raw.trim()
+    if (/^[CGD][A-Z0-9]{8,}$/i.test(trimmed)) return { id: trimmed.toUpperCase() }
+    const settings = await this.current()
+    const token = settings ? await this.activeBotToken(settings.installation) : null
+    if (!token) throw new WorkspaceError("Connect a Slack workspace first.", 409)
+    const want = trimmed.replace(/^#/, "").toLowerCase()
+    const client = new WebClient(token, slackClientOptions)
+    let cursor: string | undefined
+    for (let page = 0; page < 10; page++) {
+      const res = await client.conversations.list({
+        types: "public_channel,private_channel",
+        exclude_archived: true,
+        limit: 200,
+        cursor,
+      })
+      for (const ch of res.channels ?? []) {
+        if (ch.id && ch.name?.toLowerCase() === want) {
+          if (!ch.is_member && !ch.is_private) {
+            await client.conversations.join({ channel: ch.id }).catch(() => {})
+          }
+          return { id: ch.id, name: ch.name }
+        }
+      }
+      cursor = res.response_metadata?.next_cursor || undefined
+      if (!cursor) break
+    }
+    throw new WorkspaceError(`Slack channel '${raw}' not found. Invite the bot if it is private.`, 404)
+  }
+
+  async postAsPersona(
+    sessionId: string,
+    input: { channel: string; threadTs?: string; text: string },
+  ): Promise<{ ok: true; channel: string; ts?: string }> {
+    const settings = await this.current()
+    const token = settings ? await this.activeBotToken(settings.installation) : null
+    if (!token) throw new WorkspaceError("Connect a Slack workspace first.", 409)
+    const persona = await this.personas.getBySession(sessionId)
+    const resolved = await this.resolveChannelTarget(input.channel)
+    const client = new WebClient(token, slackClientOptions)
+    const text = slackifyMarkdown(input.text).trim() || input.text
+    let res: { ts?: string }
+    try {
+      res = await client.chat.postMessage({
+        channel: resolved.id,
+        text,
+        ...(input.threadTs ? { thread_ts: input.threadTs } : {}),
+        ...(persona ? { username: persona.name } : {}),
+      })
+    } catch {
+      res = await client.chat.postMessage({
+        channel: resolved.id,
+        text: persona ? `*${persona.name}*: ${text}` : text,
+        ...(input.threadTs ? { thread_ts: input.threadTs } : {}),
+      })
+    }
+    const threadRoot = input.threadTs ?? res.ts
+    if (persona && threadRoot) {
+      await this.personas.recordThreadOwnership(sessionId, `${resolved.id}:${threadRoot}`).catch(() => {})
+    }
+    return { ok: true, channel: resolved.id, ts: res.ts }
+  }
+
+  async getHistory(input: { channel: string; threadTs?: string; limit?: number }) {
+    const settings = await this.current()
+    const token = settings ? await this.activeBotToken(settings.installation) : null
+    if (!token) throw new WorkspaceError("Connect a Slack workspace first.", 409)
+    const resolved = await this.resolveChannelTarget(input.channel)
+    const client = new WebClient(token, slackClientOptions)
+    const limit = Math.min(Math.max(input.limit ?? 20, 1), 100)
+    const res = input.threadTs
+      ? await client.conversations.replies({ channel: resolved.id, ts: input.threadTs, limit })
+      : await client.conversations.history({ channel: resolved.id, limit })
+    return (res.messages ?? []).map((m) => ({
+      ts: m.ts ?? "",
+      user: m.user ?? m.bot_id ?? "unknown",
+      text: m.text ?? "",
+      threadTs: m.thread_ts,
+    }))
+  }
+
+  async downloadFile(fileId: string): Promise<{ name: string; mimetype: string; data: Buffer }> {
+    const settings = await this.current()
+    const token = settings ? await this.activeBotToken(settings.installation) : null
+    if (!token) throw new WorkspaceError("Connect a Slack workspace first.", 409)
+    const client = new WebClient(token, slackClientOptions)
+    const info = await client.files.info({ file: fileId })
+    const file = info.file
+    const url = file?.url_private_download ?? file?.url_private
+    if (!url) throw new WorkspaceError("Slack file download URL unavailable.", 404)
+    const res = await fetch(url, { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(15_000) })
+    if (!res.ok) throw new WorkspaceError(`Could not download Slack file (${res.status}).`, 502)
+    const buf = Buffer.from(await res.arrayBuffer())
+    if (buf.length > 20 * 1024 * 1024) throw new WorkspaceError("Slack file exceeds 20 MiB limit.", 413)
+    return {
+      name: file?.name ?? fileId,
+      mimetype: file?.mimetype ?? "application/octet-stream",
+      data: buf,
+    }
+  }
+
+  private async tryHandlePersonaEvent(
+    settings: SlackSettings,
+    event: {
+      channel: string
+      ts: string
+      threadTs?: string
+      userId: string
+      direct: boolean
+      isMention: boolean
+      text: string
+      files: { id: string; name?: string }[]
+    },
+  ): Promise<boolean> {
+    const decision = await this.personas.route({
+      channel: event.channel,
+      threadTs: event.threadTs,
+      text: event.text,
+      isDm: event.direct,
+    })
+    if (decision.targets.length === 0) return false
+    const token = await this.activeBotToken(settings.installation)
+    const author = token ? (await lookupSlackUser(token, event.userId)).displayName ?? event.userId : event.userId
+    for (const target of decision.targets) {
+      if (target.reason === "multi_bot_hint") {
+        if (event.isMention || event.direct) {
+          const names = [target.persona.name, ...target.otherPersonas].join(", ")
+          if (token) {
+            await new WebClient(token, slackClientOptions).chat.postMessage({
+              channel: event.channel,
+              thread_ts: event.threadTs ?? event.ts,
+              text: `Multiple bots are listening here (${names}). Start your message with the bot's name (for example, "${target.persona.name}: ...").`,
+            }).catch(() => {})
+          }
+          return true
+        }
+        return false
+      }
+      const session = await this.store.getSession(target.persona.sessionId)
+      if (!session || session.status === "archived") continue
+      const fileHint = event.files.length
+        ? `\nAttached files: ${event.files.map((f) => `${f.id}${f.name ? ` (${f.name})` : ""}`).join(", ")}`
+        : ""
+      const prompt = [
+        `[moyai slack] channel=${event.channel} thread_ts=${event.threadTs ?? event.ts} ts=${event.ts} from="${author}" (${event.userId}) reason=${target.reason}`,
+        `Message:\n${event.text}${fileHint}`,
+        `Reply in-thread using \`moyai slack say ${event.channel} --thread ${event.threadTs ?? event.ts} "<reply>"\`, or stay silent if no reply is needed.`,
+      ].join("\n\n")
+      await this.sessions.startTurn({
+        sessionId: session.id,
+        prompt,
+        userId: session.userId,
+        teamId: session.teamId,
+        operationKey: `slack-persona:${target.persona.sessionId}:${event.channel}:${event.ts}`,
+        interactive: false,
+      }).catch(() => {})
+    }
+    return true
   }
 
   async close() {

@@ -34,6 +34,8 @@ import { prepareInputs } from "./attachments.js"
 import { registerSlackFiles, slackInputs } from "./slack-files.js"
 import { prepareWorkspace, workspacePreparationState } from "./workspace-preparation.js"
 import { AcpBridge } from "./acp-bridge.js"
+import { JobManager } from "./jobs.js"
+import { prepareVmWorkspace } from "./vm-setup.js"
 import { scopedGitHubTokens } from "./github-credentials.js"
 import { GitPushError, pushWorkspaceBranch, workspaceRepositories } from "./session-git.js"
 import {
@@ -137,6 +139,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const activity = new ActivityTracker()
   const sandboxId = process.env.OPENSANDBOX_ID
   const bridge = new AcpBridge()
+  const jobs = new JobManager(workspaceDir, activity)
+  let lastJobEnv: Record<string, string> = {}
   const skills = registerSkills(app)
   const images = registerImages(app, workspaceDir)
   const waits = registerBackgroundWait(app, workspaceDir)
@@ -166,6 +170,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   app.addHook("preClose", async () => {
     if (turn) activity.interruptRun(turn.runId, sandboxShutdown)
     if (preparedMcp) await dropPreparedMcp(preparedMcp)
+    await jobs.stopAll()
     await bridge.close()
   })
 
@@ -188,15 +193,19 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
   const activityState = () => {
     const state = activity.getActivity()
+    const keepAwakeJobs = jobs.keepAwakeCount()
     return {
       ...state,
+      keepAwakeJobs,
+      jobs: jobs.list(),
       ...(sandboxId && { sandboxId }),
       turnAdmissionScope,
       ...(publicKey && { supportsWorkspacePreparation: true }),
       ...(isRestorePending() ? { needsRestore: true } : {}),
       ...(process.env.MOYAI_ACP_PREWARM === "true" && { supportsPreparedMcpAttach: true }),
-      // A viewer keeps this sandbox alive without blocking the next chat turn.
+      // A viewer or keep-awake job keeps this sandbox alive without blocking the next chat turn.
       ...(computer?.busy && state.canRelease ? { canRelease: false, canStartTurn: true, reason: "The desktop is in use" } : {}),
+      ...(keepAwakeJobs > 0 && state.activeTurns === 0 ? { canStartTurn: true } : {}),
     }
   }
 
@@ -381,6 +390,14 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     resetting = true
     try {
       if (preparedMcp) await dropPreparedMcp(preparedMcp)
+      await jobs.stopAll()
+      lastJobEnv = {}
+      const tmpEntries = await readdir(tmpdir()).catch(() => [])
+      await Promise.all(
+        tmpEntries
+          .filter((entry) => entry.startsWith("moyai-control-token-"))
+          .map((entry) => rm(join(tmpdir(), entry), { recursive: true, force: true })),
+      )
       await bridge.clear()
       await computer?.reset()
       turn = undefined
@@ -516,6 +533,89 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     reply.hijack()
   })
 
+  const assertLocalJobCaller = (ip: string | undefined): string | null => {
+    const normalized = ip ?? ""
+    if (normalized !== "127.0.0.1" && normalized !== "::1" && normalized !== "::ffff:127.0.0.1") {
+      return "Job endpoints are restricted to local sandbox callers"
+    }
+    if (!activity.getActivity().sessionId) {
+      return "No active session is bound to this workspace"
+    }
+    return null
+  }
+
+  app.get("/jobs", async (request, reply) => {
+    const denied = assertLocalJobCaller(request.ip)
+    if (denied) return reply.status(403).send({ error: denied })
+    return { jobs: jobs.list() }
+  })
+
+  app.post("/jobs", async (request, reply) => {
+    const denied = assertLocalJobCaller(request.ip)
+    if (denied) return reply.status(403).send({ error: denied })
+    const body = (request.body ?? {}) as { name?: string; command?: string; cwd?: string; keepAwake?: boolean }
+    try {
+      const result = await jobs.start(
+        {
+          name: String(body.name ?? ""),
+          command: String(body.command ?? ""),
+          cwd: typeof body.cwd === "string" ? body.cwd : undefined,
+          keepAwake: body.keepAwake === true,
+        },
+        lastJobEnv,
+      )
+      return reply.send(result)
+    } catch (err) {
+      return reply.status(400).send({ error: err instanceof Error ? err.message : String(err) })
+    }
+  })
+
+  app.get("/jobs/:name/logs", async (request, reply) => {
+    const denied = assertLocalJobCaller(request.ip)
+    if (denied) return reply.status(403).send({ error: denied })
+    const { name } = request.params as { name: string }
+    const { lines } = request.query as { lines?: string }
+    try {
+      return reply.send(jobs.logs(name, Number(lines) || 100))
+    } catch (err) {
+      return reply.status(404).send({ error: err instanceof Error ? err.message : String(err) })
+    }
+  })
+
+  app.post("/jobs/:name/stop", async (request, reply) => {
+    const denied = assertLocalJobCaller(request.ip)
+    if (denied) return reply.status(403).send({ error: denied })
+    const { name } = request.params as { name: string }
+    try {
+      return reply.send({ job: await jobs.stop(name) })
+    } catch (err) {
+      return reply.status(404).send({ error: err instanceof Error ? err.message : String(err) })
+    }
+  })
+
+  app.post("/jobs/:name/restart", async (request, reply) => {
+    const denied = assertLocalJobCaller(request.ip)
+    if (denied) return reply.status(403).send({ error: denied })
+    const { name } = request.params as { name: string }
+    try {
+      return reply.send({ job: await jobs.restart(name, lastJobEnv) })
+    } catch (err) {
+      return reply.status(404).send({ error: err instanceof Error ? err.message : String(err) })
+    }
+  })
+
+  app.delete("/jobs/:name", async (request, reply) => {
+    const denied = assertLocalJobCaller(request.ip)
+    if (denied) return reply.status(403).send({ error: denied })
+    const { name } = request.params as { name: string }
+    try {
+      await jobs.remove(name)
+      return reply.send({ ok: true })
+    } catch (err) {
+      return reply.status(404).send({ error: err instanceof Error ? err.message : String(err) })
+    }
+  })
+
   app.post("/turns", async (request, reply) => {
     const parsed = RunnerTurnRequestSchema.parse(request.body)
     const scope = request.headers[RUNNER_TURN_SCOPE_HEADER]
@@ -545,7 +645,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     if (admission === "interrupted") {
       return reply.header(RUNNER_TURN_INTERRUPTED_HEADER, "true").status(409).send({ error: "Turn interrupted before admission" })
     }
-    if (admission || !activity.getActivity().canRelease) {
+    if (admission || activity.getActivity().activeTurns > 0) {
       throw new StaleWriterError("Turn already started or workspace busy")
     }
     if (isRestorePending() && !parsed.restoreUrl) {
@@ -582,7 +682,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     turn = stream
     reply.hijack()
     stream.attach(reply.raw, 0)
-    const secrets = collectTurnSecrets(parsed)
+    const secrets = [
+      ...collectTurnSecrets(parsed),
+      ...(parsed.sessionControl?.token ? [parsed.sessionControl.token] : []),
+    ]
     let terminal: RunnerStreamEvent | undefined
     const emit = (event: RunnerStreamEvent) => {
       if (event.type === "complete" || event.type === "error") terminal = event
@@ -601,6 +704,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
         },
         async () => {
           let workspaceLost = false
+          let restored = false
           if (pending && !reuseFiles) await dropPreparedMcp(pending)
           if (parsed.restoreUrl) {
             await bridge.clear()
@@ -627,6 +731,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
                   await extract?.()
                   await rm(restoreMarker, { force: true })
                   restorePending = false
+                  restored = true
                 }
                 try {
                   await downloadBundle(parsed.restoreUrl!, allowedOrigins, async bundle => {
@@ -663,6 +768,29 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           controller.signal.throwIfAborted()
           const preparationNotice = await prepareWorkspace(parsed, wsRoot, controller.signal, emit, options.preparationTimeoutMs)
           if (preparationNotice) parsed.prompt = `${preparationNotice}\n\nCurrent request:\n${parsed.prompt}`
+          controller.signal.throwIfAborted()
+          const needsVmSetup = Boolean(
+            parsed.sessionControl ||
+            parsed.setupScripts?.organization?.trim() ||
+            parsed.setupScripts?.personal?.trim() ||
+            parsed.harness.installScript?.trim() ||
+            (parsed.harness.scope && parsed.harness.scope !== "builtin"),
+          )
+          if (needsVmSetup) {
+            const vmPrepared = await prepareVmWorkspace(parsed, wsRoot, controller.signal, emit)
+            lastJobEnv = vmPrepared.env
+            if (restored) {
+              const jobNotice = await jobs.resumeAfterRestore(vmPrepared.env)
+              if (jobNotice) {
+                emit({ type: "status", message: jobNotice })
+                parsed.prompt = `${jobNotice}\n\n${parsed.prompt}`
+              }
+            }
+            parsed.env = { ...vmPrepared.env, ...parsed.env }
+            if (vmPrepared.instructionsText) {
+              parsed.workspaceInstructions = [parsed.workspaceInstructions, vmPrepared.instructionsText].filter(Boolean).join("\n\n")
+            }
+          }
           controller.signal.throwIfAborted()
           const additionalServers: Record<string, { url: string; token: string }> = {}
           const prepared = await skills.begin(parsed, controller.signal)

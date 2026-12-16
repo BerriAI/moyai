@@ -14,6 +14,7 @@ import type {
   HarnessEntry,
   Run,
   Session,
+  SetupScriptsView,
   OpenSessionPullRequest,
   SessionGitStatus,
   SessionEvent,
@@ -31,6 +32,7 @@ import type {
 } from "@moyai/shared"
 
 export type { GitHubRepository, GitHubStatus } from "@moyai/shared"
+export type EditableHarness = HarnessEntry & { editable?: boolean }
 
 export interface ModelItem {
   id: string
@@ -146,7 +148,16 @@ export const api = {
   }),
   disconnectGitHub: () => req<{ ok: true }>("/api/github/disconnect", { method: "POST" }),
   health: () => req<{ status: string; version: string; runtimeProfile: string }>("/api/health"),
-  harnesses: () => req<{ harnesses: HarnessEntry[]; defaults: SessionDefaults }>("/api/harnesses"),
+  harnesses: () => req<{ harnesses: Array<HarnessEntry & { editable?: boolean }>; defaults: SessionDefaults; settings?: { defaultHarness: string; personalHarnesses: boolean } }>("/api/harnesses"),
+  createHarness: (input: Record<string, unknown>) =>
+    req<{ harness: HarnessEntry & { editable?: boolean } }>("/api/harnesses", { method: "POST", body: JSON.stringify(input) }),
+  updateHarness: (id: string, input: Record<string, unknown>) =>
+    req<{ harness: HarnessEntry & { editable?: boolean } }>(`/api/harnesses/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify(input) }),
+  deleteHarness: (id: string) =>
+    req<{ ok: boolean }>(`/api/harnesses/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  getSetupScripts: () => req<{ setup: SetupScriptsView }>("/api/setup-scripts"),
+  saveSetupScripts: (input: { organization?: string; personal?: string; personalEnabled?: boolean }) =>
+    req<{ setup: SetupScriptsView }>("/api/setup-scripts", { method: "PUT", body: JSON.stringify(input) }),
   blueprints: () => req<{ blueprints: Blueprint[] }>("/api/blueprints"),
   models: () => req<{ models: ModelItem[] }>("/api/models"),
   runtimeStatus: () => req<{ pool: PoolStatus }>("/api/runtime/status"),

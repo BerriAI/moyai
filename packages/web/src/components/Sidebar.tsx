@@ -1,7 +1,7 @@
 import React from "react"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import {
-  Bot, BookOpen, Clock3, House, Link2, LogOut, Moon, Plug, Search, Settings as SettingsIcon, Slack, SquarePen, Sun, Trash2,
+  Bot, BookOpen, ChevronDown, ChevronRight, Clock3, House, Link2, LogOut, Moon, Plug, Search, Settings as SettingsIcon, Slack, SquarePen, Sun, Trash2, Wrench,
 } from "lucide-react"
 import type { Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -19,6 +19,7 @@ const destinations = [
   ["bots", "Bots", Bot],
   ["automations", "Automations", Clock3],
   ["skills", "Skills", BookOpen],
+  ["harnesses", "Harnesses", Wrench],
   ["integrations", "Integrations", Plug],
 ] as const
 
@@ -103,11 +104,38 @@ export function Sidebar({
   sessions, activeSessionId, onSelectSession, onDeleteSession,
 }: SidebarProps) {
   const [search, setSearch] = React.useState("")
+  const [collapsedNodes, setCollapsedNodes] = React.useState<Record<string, boolean>>({})
   const slack = React.useContext(SlackSessions)
   const [deleting, setDeleting] = React.useState<Session>()
   const [busy, setBusy] = React.useState(false)
   const term = search.trim().toLowerCase()
   const results = sessions.filter(session => session.title.toLowerCase().includes(term))
+
+  const treeRows = React.useMemo(() => {
+    if (term) return results.map(session => ({ session, depth: 0, hasChildren: false }))
+    const byId = new Map(results.map(s => [s.id, s]))
+    const childrenMap = new Map<string, Session[]>()
+    const roots: Session[] = []
+    for (const s of results) {
+      if (s.parentSessionId && byId.has(s.parentSessionId)) {
+        const list = childrenMap.get(s.parentSessionId) ?? []
+        list.push(s)
+        childrenMap.set(s.parentSessionId, list)
+      } else {
+        roots.push(s)
+      }
+    }
+    const out: Array<{ session: Session; depth: number; hasChildren: boolean }> = []
+    const visit = (node: Session, depth: number) => {
+      const kids = childrenMap.get(node.id) ?? []
+      out.push({ session: node, depth, hasChildren: kids.length > 0 })
+      if (!collapsedNodes[node.id]) {
+        for (const kid of kids) visit(kid, depth + 1)
+      }
+    }
+    for (const root of roots) visit(root, 0)
+    return out
+  }, [results, term, collapsedNodes])
 
   function open(id: string | null) {
     setSearch("")
@@ -163,8 +191,19 @@ export function Sidebar({
       </label>
       <div className="session-list">
         {!results.length && <p role="status">{term ? "No matching sessions" : "No sessions yet"}</p>}
-        {results.map(session => (
-          <div key={session.id} className="sidebar-session">
+        {treeRows.map(({ session, depth, hasChildren }) => (
+          <div key={session.id} className="sidebar-session" style={depth > 0 ? { paddingLeft: `${Math.min(depth, 4) * 14}px` } : undefined}>
+            {hasChildren && (
+              <button
+                type="button"
+                className="sidebar-tree-toggle"
+                aria-label={collapsedNodes[session.id] ? `Expand ${session.title}` : `Collapse ${session.title}`}
+                onClick={() => setCollapsedNodes(prev => ({ ...prev, [session.id]: !prev[session.id] }))}
+                style={{ background: "none", border: "none", padding: "0 2px", cursor: "pointer", display: "inline-flex", alignItems: "center", color: "inherit", opacity: 0.7 }}
+              >
+                {collapsedNodes[session.id] ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+              </button>
+            )}
             <button className="sidebar-session-link" onClick={() => open(session.id)}
               aria-current={activeTab === "sessions" && activeSessionId === session.id ? "page" : undefined}
               title={`${session.title} · ${sessionStatus[session.status]}`}>

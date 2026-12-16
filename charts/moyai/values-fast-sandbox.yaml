@@ -4,3 +4,4 @@ runtimeProfile: fast-sandbox
 opensandbox:
   domain: "opensandbox-server.opensandbox.svc.cluster.local:8080"
   protocol: http
+  fastSandboxImage: "moyai-sandbox-docker:v2"

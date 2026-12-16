@@ -174,6 +174,10 @@ spec:
             {{- end }}
             - name: MOYAI_SANDBOX_IMAGE
               value: {{ include "moyai.sandboxImage" . | quote }}
+            {{- if .Values.opensandbox.fastSandboxImage }}
+            - name: MOYAI_FAST_SANDBOX_IMAGE
+              value: {{ .Values.opensandbox.fastSandboxImage | quote }}
+            {{- end }}
             {{- if .Values.opensandbox.readyTimeoutSeconds }}
             - name: MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS
               value: {{ .Values.opensandbox.readyTimeoutSeconds | quote }}

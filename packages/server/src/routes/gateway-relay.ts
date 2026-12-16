@@ -91,7 +91,8 @@ const skillRequest = z.discriminatedUnion("action", [
 function relayPurpose(path: string) {
   if (path === skillsPath) return "run-skills"
   if (path === imagesPath) return "run-images"
-  return path === "/mcp" ? "run-mcp" : "run"
+  if (path === "/mcp" || path.startsWith("/mcp-rest/")) return "run-mcp"
+  return "run"
 }
 
 export function extractGatewayRelayTraceparent(
@@ -116,11 +117,12 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
   app.get("/api/internal/gateway/mcp", async (_request, reply) =>
     reply.code(405).header("allow", "POST, DELETE").send())
 
-  for (const path of ["/v1/models", "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens", "/mcp", skillsPath, imagesPath]) {
+  for (const path of ["/v1/models", "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens", "/mcp", "/mcp-rest/tools/list", "/mcp-rest/tools/call", skillsPath, imagesPath]) {
     const catalog = path === "/v1/models"
-    const mcp = path === "/mcp"
+    const mcpRestList = path === "/mcp-rest/tools/list"
+    const mcp = path === "/mcp" || path.startsWith("/mcp-rest/")
     app.route({
-      method: mcp ? ["POST", "DELETE"] : catalog ? "GET" : "POST",
+      method: path === "/mcp" ? ["POST", "DELETE"] : (catalog || mcpRestList) ? "GET" : "POST",
       url: `/api/internal/gateway${path}`,
       bodyLimit: GATEWAY_REQUEST_BYTES,
       async handler(request, reply) {
@@ -296,18 +298,19 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
             }
             headers.set("mcp-session-id", id)
           }
-          if (!closing && (!request.body || typeof request.body !== "object" || Array.isArray(request.body))) {
+          const noBody = closing || mcpRestList
+          if (!noBody && (!request.body || typeof request.body !== "object" || Array.isArray(request.body))) {
             relaySpan.setAttribute("http.response.status_code", 400)
             endSpan()
             return reply.code(400).send({ error: mcp ? "Expected an MCP request." : "Expected a model request." })
           }
-          if (!closing) headers.set("content-type", "application/json")
+          if (!noBody) headers.set("content-type", "application/json")
           const send = (revision: string) => context.with(relayCtx, async () => {
             // Recompute policy with the restored login. MCP messages are JSON-RPC.
             const policy = mcp || path === "/v1/messages/count_tokens" ? undefined
               : await gateway.modelPolicy(run.modelId, access.userId, revision)
             abort.signal.throwIfAborted()
-            const body = closing ? undefined : JSON.stringify(mcp ? request.body
+            const body = noBody ? undefined : JSON.stringify(mcp ? request.body
               : applyModelPolicy(path.slice("/v1/".length), { ...request.body as object, model: run.modelId }, policy))
             return login.request(access.userId, path, {
               // Give MCP DELETE a bounded chance to finish even after disconnect.

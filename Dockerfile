@@ -67,7 +67,7 @@ RUN --mount=type=cache,target=/root/.npm \
 RUN codex debug models --bundled > /opt/codex-bundled-models.json
 ENV MOYAI_CODEX_BUILTIN_CATALOG=/opt/codex-bundled-models.json
 
-FROM sandbox-tools AS moyai
+FROM sandbox-tools AS moyai-base
 COPY --from=hermes /opt/hermes-python /opt/hermes-python
 COPY --from=hermes /opt/hermes /opt/hermes
 COPY --from=hermes /opt/hermes-src /opt/hermes-src
@@ -109,6 +109,24 @@ COPY --from=builder /app/packages/shared/dist ./packages/shared/dist
 COPY --from=builder /app/packages/runner/dist ./packages/runner/dist
 COPY --from=builder /app/packages/server/dist ./packages/server/dist
 COPY --from=builder /app/packages/web/dist ./packages/web/dist
+
+# Docker-in-sandbox runner image for fast-sandbox (Firecracker KVM) microVMs.
+FROM moyai-base AS moyai-docker
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      docker.io docker-compose sudo iptables iproute2 uidmap && \
+    usermod -aG docker node && \
+    echo "node ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/moyai-runner && \
+    chmod 0440 /etc/sudoers.d/moyai-runner
+COPY --chmod=0755 packages/runner/bin/moyai-runner-entrypoint.sh /usr/local/bin/moyai-runner-entrypoint.sh
+EXPOSE 8788
+ENTRYPOINT ["/usr/local/bin/moyai-runner-entrypoint.sh"]
+CMD ["env", "NODE_ENV=production", "node", "/app/packages/runner/dist/index.js"]
+
+# Default unified server + sandbox image.
+FROM moyai-base AS moyai
 USER 1000:1000
 EXPOSE 8787 8788
 CMD ["env", "NODE_ENV=production", "node", "/app/packages/server/dist/index.js"]
