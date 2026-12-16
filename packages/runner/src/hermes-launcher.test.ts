@@ -31,6 +31,7 @@ with TemporaryDirectory() as root:
 test("seeds the separate models.dev registry without replacing a profile's cache", (t) => {
   const launcher = fileURLToPath(new URL("../hermes-launcher.py", import.meta.url))
   const result = spawnSync("python3", ["-c", `
+from os import utime
 from pathlib import Path
 from runpy import run_path
 from tempfile import TemporaryDirectory
@@ -41,9 +42,11 @@ with TemporaryDirectory() as root:
     home = Path(root) / "profile"
     bundled = Path(root) / "bundled.json"
     bundled.write_text('{"provider":{"models":{}}}')
+    utime(bundled, (946684800, 946684800))
     registry = home / "models_dev_cache.json"
     seed(home, bundled)
     assert registry.read_bytes() == bundled.read_bytes()
+    assert registry.stat().st_mtime_ns == bundled.stat().st_mtime_ns
     registry.write_text('{"another-provider":{"models":{}}}')
     seed(home, bundled)
     assert registry.read_text() == '{"another-provider":{"models":{}}}'
