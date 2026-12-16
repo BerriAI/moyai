@@ -1,6 +1,8 @@
-# Moyai v2
+# Moyai
 
 Self-hosted orchestration layer for coding agents (Claude Code, Codex, Hermes, and custom ACP harnesses) running inside isolated sandboxes on Kubernetes.
+
+**Installing Moyai?** [Deploy and connect Moyai](docs/deploy-and-connect.md) with Helm, Okta, LiteLLM, GitHub, and Slack. The guide also covers adding users and teams.
 
 ## Architecture
 
@@ -88,22 +90,7 @@ An ACP adapter with HTTP MCP support exposes these tools to the agent. Memory is
 
 ### Kubernetes
 
-Moyai does not bundle PostgreSQL, OpenSandbox or Temporal in its Helm chart. Provision those services separately and pass their connection parameters in your Helm values.
-
-```yaml
-database:
-  existingSecret: moyai-db # DATABASE_URL
-temporal:
-  address: temporal-frontend.platform.svc.cluster.local:7233
-  namespace: default
-  taskQueue: moyai-sessions
-```
-
-```bash
-helm upgrade --install moyai charts/moyai --namespace moyai --create-namespace -f values.yaml
-```
-
-When `temporal.address` is set, Moyai starts its Temporal worker alongside the API against that service and pre-existing namespace. Leave `temporal.address` empty for single-process development installs without Temporal.
+Follow the [Helm deployment guide](docs/deploy-and-connect.md#2-deploy-moyai-with-helm) for installation. For single-process development installs without Temporal, leave `temporal.address` empty.
 
 The chart uses one Moyai image for the server and for OpenSandbox runners. The Deployment starts `node /app/packages/server/dist/index.js`; OpenSandbox starts `node /app/packages/runner/dist/index.js`. By default, the runner follows the server's `image.repository` and `image.tag`. Set `opensandbox.sandboxImage` only if you need a custom sandbox image. If you manage static runner Pods yourself, use the same image with the runner command and set `HOME=/workspace`.
 
@@ -149,53 +136,30 @@ Moyai's approval button selects an offered one-time permission. The runner cance
 
 ## Sign in with LiteLLM Gateway
 
-Set the authentication mode and the public URL of your LiteLLM gateway. Users sign in, choose a team, and use that team's models and MCP tools without creating a virtual key.
+Follow the [LiteLLM sign-in setup](docs/deploy-and-connect.md#5-connect-slack) to let users choose a team and use its models and MCP tools without a virtual key.
 
-```sh
-MOYAI_AUTH_MODE=litellm
-LITELLM_API_URL=https://gateway.example.com
-```
-
-`LITELLM_API_URL` is required in this mode. Moyai accepts the gateway URL with or without `/v1` and uses it for sign-in, inference and MCP. The gateway must publish `/.well-known/litellm-cli-auth` and support hosted sign-in. Moyai registers automatically or accepts an existing `MOYAI_GATEWAY_LOGIN_REGISTRATION` for the same gateway and callback.
-
-Open **Integrations → Connections** to see the MCP servers LiteLLM lists for your team. After changing access in LiteLLM, click **Refresh** in Moyai.
-
-In new and resumed interactive chats, ACP v1 adapters that support HTTP MCP receive one server named `litellm`. Moyai relays tool discovery and calls to the gateway's `/mcp` endpoint with the signed-in user's team permissions. The adapter decides when to ask for approval, and Moyai displays those requests in chat. Only interactive, non-bot turns receive a LiteLLM MCP credential.
-
-Set `MOYAI_PUBLIC_URL` to Moyai's HTTPS origin, reachable from browsers and runners. Connect this URL in the LiteLLM dashboard (`moyai_url`). The callback is `/auth/litellm/callback`. Supply a random `MOYAI_SESSION_SECRET` of at least 32 characters, identical across replicas. Use a shared `DATABASE_URL` for persistent encrypted grants. In-memory mode keeps sign-ins for the lifetime of one process.
-
-In Helm, set `auth.mode` to `litellm` and `gateway.apiBase` to the gateway URL. Use `publicUrl`, `auth.sessionSecretExistingSecret` (key `MOYAI_SESSION_SECRET`) and `database.existingSecret` for the deployment settings. Choose a `gateway.defaultModel` available to the teams running automations.
+Outside Helm, set `MOYAI_AUTH_MODE=litellm`, `LITELLM_API_URL`, `MOYAI_PUBLIC_URL`, `MOYAI_SESSION_SECRET`, and `DATABASE_URL`. Moyai accepts the gateway URL with or without `/v1`. It registers automatically or accepts an existing `MOYAI_GATEWAY_LOGIN_REGISTRATION` for the same gateway and callback. In-memory mode keeps sign-ins for the lifetime of one process.
 
 Moyai uses authorization code with S256 PKCE and signs hosted requests with a per-login DPoP key. Runners receive a credential for the active run and selected model, valid for up to one hour. Each team has separate Moyai sessions and automations. Signing out ends the grant immediately in Moyai and requests revocation in LiteLLM. Sign in again after seven days or when LiteLLM rejects renewal. HTTP loopback callbacks are for local development and can receive LiteLLM's CLI bearer grant.
 
 ## Slack workspace bot
 
-Open **Admin → Workspace Integrations → Connect Slack**. If your deployment already has a Slack app, approve the install in Slack and return to Moyai. Otherwise, click **Create Slack app** to open Slack with the app settings prefilled for your deployment. Copy the **Client ID**, **Client Secret**, and **Signing Secret** from the app's **Basic Information** page into Moyai, then click **Save and connect** and approve the install.
+Follow [Connect Slack](docs/deploy-and-connect.md#5-connect-slack) to install and test the workspace bot.
 
-Moyai verifies incoming Slack events and stores the app credentials and OAuth tokens encrypted in PostgreSQL. If Slack asks you to verify the request URL, retry under **Event Subscriptions** after saving the credentials in Moyai. **Disconnect** removes the stored installation and stops delivery.
+Moyai verifies incoming Slack events and stores the app credentials and OAuth tokens encrypted in PostgreSQL. **Disconnect** removes the stored installation and stops delivery.
 
 Moyai shows Slack's native working indicator in the thread while preparing and running a reply. It uses the existing `chat:write` bot scope and does not require the assistant split view.
 
 Invite the bot to a channel and @mention it. If you haven't linked your account, Moyai sends you a private Slack reply with a link. Open it, sign in if prompted, confirm the Slack user and workspace, then @mention the bot again to start a session. You can also send `link` in a DM to the bot and paste the five-minute code into **Integrations → Link Slack**. Moyai replies in the same thread, and the linked account that started the session can continue by replying without another mention. Existing apps need `message.channels` and `message.groups` events and the corresponding `channels:history` and `groups:history` bot scopes; see **Manage** for the app settings, then reinstall in Slack. When LiteLLM sign-in is enabled, the DM code flow also lets you opt in to personal Gateway MCP tools in DMs. Review approvals in Moyai. Send `unlink` in a DM to remove the link.
 
-For deployment operators: the Slack callback needs Moyai's public HTTPS URL, and Slack must be able to POST to `/hooks/slack/events` without interactive proxy authentication. PostgreSQL and a persistent `MOYAI_SESSION_SECRET` are required for encrypted storage. To supply an app ahead of time, optionally set `SLACK_CLIENT_ID`, `SLACK_CLIENT_SECRET`, and `SLACK_SIGNING_SECRET` on the server. No Slack environment variables are needed when setting up an app in Moyai.
+For deployment operators: to supply an app ahead of time, optionally set `SLACK_CLIENT_ID`, `SLACK_CLIENT_SECRET`, and `SLACK_SIGNING_SECRET` on the server. No Slack environment variables are needed when setting up an app in Moyai.
 
 ## Sign in with OIDC
 
-Set `MOYAI_AUTH_MODE=oidc` with your organization's OIDC issuer and client ID. Moyai discovers endpoints from `/.well-known/openid-configuration`, authenticates users with Authorization Code + S256 PKCE + `nonce`, and verifies ID tokens against `jwks_uri`.
+See [Set up Okta](docs/deploy-and-connect.md#1-set-up-okta) for OIDC sign-in and [Connect LiteLLM](docs/deploy-and-connect.md#3-connect-litellm-for-models-and-mcp-tools) for gateway access.
 
-```sh
-MOYAI_AUTH_MODE=oidc
-MOYAI_OIDC_ISSUER=https://idp.example.com
-MOYAI_OIDC_CLIENT_ID=moyai-web
-MOYAI_OIDC_CLIENT_SECRET=...   # Optional for public PKCE clients
-LITELLM_API_URL=https://gateway.example.com   # Optional: forward the IdP JWT directly to LiteLLM
-```
-
-Register `${MOYAI_PUBLIC_URL}/auth/oidc/callback` as a redirect URI with your identity provider and set a random `MOYAI_SESSION_SECRET` (at least 32 characters). When `LITELLM_API_URL` is configured, Moyai forwards the user's IdP-issued JWT directly to LiteLLM (`Authorization: Bearer <jwt>`) through `/api/internal/gateway/*`, renews it with the OIDC `refresh_token`, and reads the team ID from the configured group claim (`MOYAI_OIDC_TEAM_CLAIM`, default `groups`). Optional settings: `MOYAI_OIDC_SCOPES` (default `openid profile email offline_access`) and `MOYAI_OIDC_AUDIENCE`.
-
-In Helm, set `auth.mode=oidc`, `auth.oidcIssuer`, `auth.oidcClientId`, `auth.sessionSecretExistingSecret`, and optionally `auth.oidcClientSecretExistingSecret`, `auth.oidcTeamClaim`, `auth.oidcScopes`, `auth.oidcAudience`, and `gateway.apiBase`.
+Outside Helm, set `MOYAI_AUTH_MODE=oidc`, `MOYAI_OIDC_ISSUER`, `MOYAI_OIDC_CLIENT_ID`, `MOYAI_SESSION_SECRET`, and `MOYAI_PUBLIC_URL`. Add `MOYAI_OIDC_CLIENT_SECRET` for confidential clients, and `LITELLM_API_URL` to forward the IdP JWT to LiteLLM. Optional settings include `MOYAI_OIDC_TEAM_CLAIM` (default `groups`), `MOYAI_OIDC_SCOPES` (default `openid profile email offline_access`), and `MOYAI_OIDC_AUDIENCE`.
 
 ## GitHub organization access
 
-A Moyai administrator can connect GitHub from **Integrations** and approve repositories in GitHub. Users then link their GitHub accounts so their agents can discover the repositories they can access. See [Connect GitHub](docs/github-access.md).
+See [Connect GitHub](docs/github-access.md) to approve organization repositories and link individual GitHub accounts.
