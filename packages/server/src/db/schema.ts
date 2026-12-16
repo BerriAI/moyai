@@ -237,6 +237,7 @@ ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS interactive BOOLEAN NOT NU
 ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS login_revision TEXT;
 ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS traceparent TEXT;
 ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS tracestate TEXT;
+ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS turn_admission_scope TEXT;
 CREATE INDEX IF NOT EXISTS session_commands_pending ON session_commands (session_id, seq) WHERE NOT delivered;
 CREATE INDEX IF NOT EXISTS session_commands_run ON session_commands (run_id);
 CREATE TABLE IF NOT EXISTS session_events (

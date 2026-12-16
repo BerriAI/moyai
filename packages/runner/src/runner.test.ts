@@ -4,7 +4,10 @@ import { execFileSync } from "node:child_process"
 import { chmod, mkdir, mkdtemp, writeFile, readFile, rename, rm, access, symlink } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
-import { DEFAULT_HARNESSES, RunnerTurnRequestSchema, type RunnerStreamEvent } from "@moyai/shared"
+import {
+  DEFAULT_HARNESSES, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER,
+  RunnerTurnRequestSchema, type RunnerStreamEvent,
+} from "@moyai/shared"
 import { AcpBridge, gatewayMcpServers, turnMcpServers } from "./acp-bridge.js"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
 import { createWorkspaceBundle, downloadBundle, extractWorkspaceBundle, uploadBundle } from "./workspace.js"
@@ -321,11 +324,25 @@ createInterface({ input: process.stdin }).on("line", line => {
     assert.equal((await app.inject(replay + "2")).statusCode, 409)
     assert.equal((await app.inject(replay.replace("epoch=1", "epoch=2") + "0")).statusCode, 404)
     assert.equal((await app.inject({ method: "POST", url: "/turns", payload })).statusCode, 409)
+    const scope = (await app.inject("/activity")).json().turnAdmissionScope as string
+    assert.ok(scope)
+    const headers = { [RUNNER_TURN_SCOPE_HEADER]: scope }
+    const retry = (body = payload) => app.inject({
+      method: "POST", url: "/turns", payload: JSON.stringify(body),
+      headers: { ...headers, "content-type": RUNNER_SCOPED_TURN_CONTENT_TYPE },
+    })
+    const repeated = await retry()
+    assert.equal(repeated.statusCode, 200)
+    assert.equal(repeated.body, first.body)
+    assert.equal((await retry({ ...payload, writerEpoch: 2 })).statusCode, 409)
+    assert.equal((await retry({ ...payload, sessionId: "other" })).statusCode, 409)
     const reset = (body: object) => app.inject({ method: "POST", url: "/reset", payload: body })
     assert.equal((await reset({ bind: "other" })).statusCode, 409)
     assert.equal((await reset({ bind: "session" })).statusCode, 200)
     assert.equal((await reset({ release: "session" })).statusCode, 200)
     assert.equal((await app.inject(replay + "0")).statusCode, 404)
+    assert.equal((await retry()).statusCode, 409)
+    assert.equal((await app.inject({ url: replay + "0", headers })).statusCode, 409)
   })
 
   it("restores tracked env examples from nested repositories without restoring local env files", async t => {

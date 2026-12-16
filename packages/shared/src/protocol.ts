@@ -54,6 +54,9 @@ export const RunnerTurnRequestSchema = z.object({
 })
 export type RunnerTurnRequest = z.infer<typeof RunnerTurnRequestSchema>
 
+export const RUNNER_TURN_SCOPE_HEADER = "x-moyai-runner-turn-scope"
+export const RUNNER_SCOPED_TURN_CONTENT_TYPE = "application/vnd.moyai.scoped-turn+json"
+
 export const RunnerCheckpointRequestSchema = z.object({
   sessionId: z.string(),
   writerEpoch: z.number().int().min(1),
@@ -78,6 +81,7 @@ export const RunnerActivitySchema = z.object({
   reason: z.string().optional(),
   needsRestore: z.boolean().optional(),
   canStartTurn: z.boolean().optional(),
+  turnAdmissionScope: z.string().uuid().optional(),
 })
 export type RunnerActivity = z.infer<typeof RunnerActivitySchema>
 

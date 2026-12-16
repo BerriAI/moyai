@@ -13,6 +13,8 @@ import {
   type SessionEvent,
   type SessionEventKind,
   Mentions,
+  RUNNER_SCOPED_TURN_CONTENT_TYPE,
+  RUNNER_TURN_SCOPE_HEADER,
   type Mention,
 } from "@moyai/shared"
 import { selectedSkills } from "../gateway/skills.js"
@@ -70,6 +72,7 @@ interface Recovery {
   submitted: boolean
   cursor: number
   restore: boolean
+  turnAdmissionScope: string | null
   traceparent?: string | null
   tracestate?: string | null
 }
@@ -500,11 +503,15 @@ export class SessionOrchestrator {
     return this.sandboxes.connect?.(session.sandboxId) ?? { endpoint: session.sandboxEndpoint }
   }
 
+  private async assertTurnOwnership(store: PostgresStore, runId: string, recovery: Recovery): Promise<void> {
+    recovery.signal.throwIfAborted()
+    if (!await store.ownsTurn(runId, recovery.workerId)) throw new LostOwnership()
+  }
+
   private async writeRun<T>(run: Run, recovery: Recovery | undefined, apply: (store: Store) => Promise<T>): Promise<T> {
     if (!recovery) return apply(this.store)
     return this.durable!.withSession(run.sessionId, async tx => {
-      recovery.signal.throwIfAborted()
-      if (!await tx.ownsTurn(run.id, recovery.workerId)) throw new LostOwnership()
+      await this.assertTurnOwnership(tx, run.id, recovery)
       return apply(tx)
     })
   }
@@ -693,6 +700,7 @@ export class SessionOrchestrator {
         const { endpoint, headers } = target
         const signal = recovery?.signal
         let turnBody: string | undefined
+        let admissionScope = recovery?.turnAdmissionScope
         if (!recovery?.submitted) {
           let effectiveRestoreUrl = restoreUrl
           if (recovery) {
@@ -700,6 +708,7 @@ export class SessionOrchestrator {
               throw new RunnerBusy(err instanceof Error ? err.message : String(err))
             })
             if (!(activity.canStartTurn ?? activity.canRelease)) throw new RunnerBusy(activity.reason ?? "Runner is still busy")
+            admissionScope = activity.turnAdmissionScope
             if (activity.needsRestore && !effectiveRestoreUrl && session.latestCheckpointKey) {
               effectiveRestoreUrl = await this.storage.getDownloadUrl(session.latestCheckpointKey)
             }
@@ -712,7 +721,9 @@ export class SessionOrchestrator {
           turnBody = await this.runnerRequest(session, run, blueprint, actor, traceparent, effectiveRestoreUrl, secrets)
           if (recovery) {
             await this.writeRun(run, recovery, async store => {
-              if (store instanceof PostgresStore) await store.markSubmitted(run.id)
+              if (store instanceof PostgresStore) {
+                await store.markSubmitted(run.id, admissionScope ?? null, Boolean(effectiveRestoreUrl))
+              }
             })
           }
           submitted = true
@@ -726,32 +737,48 @@ export class SessionOrchestrator {
             "http.request.method": recovery?.submitted ? "GET" : "POST",
           },
           async (turnSpan) => {
+            const postTurn = (body: string | undefined) => fetch(`${endpoint}/turns`, {
+              method: "POST",
+              headers: injectTraceHeaders({
+                ...headers,
+                // Legacy runners must reject scoped submissions rather than ignore the fence.
+                "content-type": admissionScope ? RUNNER_SCOPED_TURN_CONTENT_TYPE : "application/json",
+                ...(admissionScope && { [RUNNER_TURN_SCOPE_HEADER]: admissionScope }),
+              }),
+              redirect: "error",
+              signal,
+              body,
+            })
             if (recovery?.submitted) {
-              // Once POST may have reached the harness, only attach. A missing journal
-              // is ambiguous even if the sandbox itself appears healthy.
               const query = new URLSearchParams({ sessionId, epoch: String(run.writerEpoch), after: String(recovery.cursor) })
               response = await fetch(`${endpoint}/turns/${run.id}/events?${query}`, {
-                headers: injectTraceHeaders(headers),
+                headers: injectTraceHeaders({
+                  ...headers,
+                  ...(admissionScope && { [RUNNER_TURN_SCOPE_HEADER]: admissionScope }),
+                }),
                 redirect: "error",
                 signal,
               })
-              turnSpan.setAttribute("http.response.status_code", response.status)
-              // The runner has discarded the requested cursor. Retrying cannot recover it.
-              if (response.status === 409) {
+              // Only the same runner reservation can distinguish a lost admission from a lost journal.
+              if (response.status === 404 && recovery.cursor === 0 && admissionScope) {
+                await response.body?.cancel()
+                const download = recovery.restore && session.latestCheckpointKey
+                  ? await this.storage.getDownloadUrl(session.latestCheckpointKey)
+                  : null
+                const body = await this.runnerRequest(session, run, blueprint, actor, traceparent, download, secrets)
+                await this.durable!.withSession(sessionId, tx => this.assertTurnOwnership(tx, run.id, recovery))
+                response = await postTurn(body)
+              }
+              // The runner has discarded the cursor or reservation. Never replay it elsewhere.
+              if (response.status === 409 || response.status === 415) {
                 turnSpan.setStatus({ code: SpanStatusCode.ERROR, message: unavailable })
                 if (await finish("failed", unavailable)) await this.interruptRunner(session, run.id)
                 return
               }
             } else {
-              response = await fetch(`${endpoint}/turns`, {
-                method: "POST",
-                headers: injectTraceHeaders({ ...headers, "content-type": "application/json" }),
-                redirect: "error",
-                signal,
-                body: turnBody,
-              })
-              turnSpan.setAttribute("http.response.status_code", response.status)
+              response = await postTurn(turnBody)
             }
+            turnSpan.setAttribute("http.response.status_code", response.status)
             if (!response.ok || !response.body) {
               throw new Error(
                 `Runner error (${response.status}): ${redactTokens(await response.text().catch(() => ""), ...secrets)}`,

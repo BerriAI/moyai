@@ -21,6 +21,19 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: moyai_test
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d moyai_test"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -30,7 +43,24 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - run: npm run build
       - name: Typecheck web and run tests
+        env:
+          MOYAI_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:5432/moyai_test
+          MOYAI_TEST_TEMPORAL_ADDRESS: 127.0.0.1:7233
         run: |
+          curl -fsSL https://github.com/temporalio/cli/releases/download/v1.10.2/temporal_cli_1.10.2_linux_amd64.tar.gz | tar -xz -C "$RUNNER_TEMP" temporal
+          "$RUNNER_TEMP/temporal" server start-dev --headless > "$RUNNER_TEMP/temporal.log" 2>&1 &
+          temporal_pid=$!
+          trap 'kill "$temporal_pid" 2>/dev/null || true' EXIT
+          for attempt in {1..30}; do
+            if "$RUNNER_TEMP/temporal" operator cluster health --address "$MOYAI_TEST_TEMPORAL_ADDRESS" --command-timeout 1s > /dev/null 2>&1; then
+              break
+            fi
+            if [ "$attempt" -eq 30 ]; then
+              cat "$RUNNER_TEMP/temporal.log"
+              exit 1
+            fi
+            sleep 1
+          done
           npm run typecheck -w @moyai/web &
           p1=$!
           npm test &
