@@ -179,7 +179,10 @@ export class SlackSessionCommands {
         return explicit ? "I couldn’t load your model catalog. Try again in a moment." : undefined
       }
       const matches = matchingModels([...new Set(models?.map(model => model.id))], wanted, currentModel)
-      if (matches.length > 1) return `Several models match \`${wanted}\`: ${matches.slice(0, 8).map(id => `\`${id}\``).join(", ")}. Use the exact model ID.`
+      if (matches.length > 1) {
+        if (chat.kind !== "model" && !harness) return
+        return `Several models match \`${wanted}\`: ${matches.slice(0, 8).map(id => `\`${id}\``).join(", ")}. Use the exact model ID.`
+      }
       if (!matches.length) return explicit ? `I couldn’t find model \`${wanted}\` in your catalog.` : undefined
       modelId = matches[0]
       if (modelId.length > modelIdMax) return "That model id is too long."
