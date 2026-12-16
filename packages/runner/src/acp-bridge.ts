@@ -29,8 +29,18 @@ const PRODUCT_SYSTEM_PROMPT: SystemPrompt = {
   content: [{ type: "text", text: MOYAI_PRODUCT_PROMPT }],
 }
 
-function productSystemPromptField(capabilities: AgentCapabilities | undefined): { systemPrompt?: SystemPrompt } {
-  return capabilities?.sessionCapabilities?.systemPrompt ? { systemPrompt: PRODUCT_SYSTEM_PROMPT } : {}
+function productSystemPromptField(
+  capabilities: AgentCapabilities | undefined,
+  extraSystemPrompt?: string,
+): { systemPrompt?: SystemPrompt } {
+  if (!capabilities?.sessionCapabilities?.systemPrompt) return {}
+  if (!extraSystemPrompt) return { systemPrompt: PRODUCT_SYSTEM_PROMPT }
+  return {
+    systemPrompt: {
+      mode: "append",
+      content: [{ type: "text", text: [MOYAI_PRODUCT_PROMPT, extraSystemPrompt].filter(Boolean).join("\n\n") }],
+    },
+  }
 }
 
 const REUSABLE_HARNESS_COMMANDS = new Set(["claude-agent-acp", "claude-code-acp", "codex-acp"])
@@ -1427,7 +1437,7 @@ export class AcpBridge {
                 const mcpServers = !caps.mcpCapabilities?.http ? [] : entry.relay?.localMcp(upstreamMcp) ?? upstreamMcp
                 const setup = {
                   cwd, mcpServers,
-                  ...productSystemPromptField(caps),
+                  ...productSystemPromptField(caps, req.systemPrompt),
                 }
                 let options: SessionConfigOption[] | null | undefined
                 let resumedSession = Boolean(sessionId)
@@ -1542,8 +1552,9 @@ export class AcpBridge {
                   entry.relay?.setTraceHeaders(traceHeaders())
                   signal.throwIfAborted()
                   promptSent = streamingPrompt = true
+                  const fallbackSystemPrompt = [MOYAI_PRODUCT_PROMPT, req.systemPrompt].filter(Boolean).join("\n\n")
                   const prompt = [
-                    entry.capabilities?.sessionCapabilities?.systemPrompt ? null : MOYAI_PRODUCT_PROMPT,
+                    entry.capabilities?.sessionCapabilities?.systemPrompt ? null : fallbackSystemPrompt,
                     req.workspaceInstructions,
                     req.skillServer && entry.capabilities?.mcpCapabilities?.http ? req.skillServer.instructions : null,
                     cwd !== workspaceRoot ? [
@@ -1694,6 +1705,7 @@ export class AcpBridge {
     const handoffContext = req.workspaceFiles?.[".moyai/handoff-context.md"]
     const systemPrompt = [
       MOYAI_PRODUCT_PROMPT,
+      req.systemPrompt,
       req.workspaceInstructions,
       handoffContext ? `Prior session handoff context:\n${handoffContext}` : null,
     ].filter(Boolean).join("\n\n")

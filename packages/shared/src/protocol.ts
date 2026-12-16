@@ -66,6 +66,7 @@ export const RunnerTurnRequestSchema = z.object({
   runId: z.string(),
   writerEpoch: z.number().int().min(1),
   prompt: z.string().min(1),
+  systemPrompt: z.string().min(1).optional(),
   workspaceInstructions: z.string().min(1).optional(),
   inputFiles: InputFiles.optional(),
   history: z.array(ConversationMessageSchema).default([]),
