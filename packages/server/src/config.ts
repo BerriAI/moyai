@@ -132,6 +132,10 @@ const ConfigSchema = z.object({
   // queue keeps a durable caller's overflowing turn parked as queued until a
   // compatible ready warm sandbox appears; create falls back to one per turn.
   openSandboxWarmPoolOverflow: z.enum(["queue", "create"]).default("queue"),
+  openSandboxReadyReserves: z.record(
+    z.string().refine(id => DEFAULT_BLUEPRINTS.some(b => b.id === id), { message: "Unknown blueprint ID" }),
+    z.number().int().positive(),
+  ).optional(),
   sandboxImage: z.string().optional(),
   blueprintResources: BlueprintResourcesSchema.optional(),
   sandboxTestServices: SandboxTestServicesSchema.optional(),
@@ -203,6 +207,25 @@ const ConfigSchema = z.object({
 }).refine(config => config.openSandboxWarmPoolMin <= config.openSandboxWarmPoolMax, {
   path: ["openSandboxWarmPoolMax"],
   message: "OpenSandbox warm pool maximum must be at least its minimum",
+}).refine(config => !(config.openSandboxReadyReserve && config.openSandboxReadyReserves), {
+  path: ["openSandboxReadyReserves"],
+  message: "Cannot set both MOYAI_OPENSANDBOX_READY_RESERVE and MOYAI_OPENSANDBOX_READY_RESERVES",
+}).superRefine((config, ctx) => {
+  const reserves = config.openSandboxReadyReserves
+  if (!reserves) return
+  if (!config.openSandboxDomain?.trim()) {
+    ctx.addIssue({
+      code: "custom", path: ["openSandboxReadyReserves"],
+      message: "MOYAI_OPENSANDBOX_READY_RESERVES requires OPENSANDBOX_DOMAIN",
+    })
+  }
+  for (const blueprint of DEFAULT_BLUEPRINTS) {
+    if (reserves[blueprint.id] !== undefined) continue
+    ctx.addIssue({
+      code: "custom", path: ["openSandboxReadyReserves", blueprint.id],
+      message: `Blueprint "${blueprint.id}" must have an entry in MOYAI_OPENSANDBOX_READY_RESERVES`,
+    })
+  }
 })
 
 export type AppConfig = z.infer<typeof ConfigSchema>
@@ -275,6 +298,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     openSandboxWarmPoolMaxConcurrentCreates: env.MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES?.trim() || undefined,
     openSandboxReadyReserve: env.MOYAI_OPENSANDBOX_READY_RESERVE?.trim() || undefined,
     openSandboxWarmPoolOverflow: env.MOYAI_OPENSANDBOX_WARM_POOL_OVERFLOW?.trim() || undefined,
+    openSandboxReadyReserves: parseJsonSetting(env.MOYAI_OPENSANDBOX_READY_RESERVES, "MOYAI_OPENSANDBOX_READY_RESERVES"),
     sandboxImage: env.MOYAI_SANDBOX_IMAGE,
     blueprintResources: parseJsonSetting(env.MOYAI_BLUEPRINT_RESOURCES, "MOYAI_BLUEPRINT_RESOURCES"),
     sandboxTestServices: sandboxTestServices(env),

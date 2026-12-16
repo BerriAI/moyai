@@ -114,10 +114,11 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const countBound = async () => store instanceof PostgresStore
     ? store.countBoundSandboxes()
     : (await store.listSessions()).filter(session => session.sandboxId).length
-  const warmSlots = config.openSandboxDomain && store instanceof PostgresStore
-    ? store.warmSlots(config.internalUrl)
+  const slotsFactory = config.openSandboxDomain && store instanceof PostgresStore
+    ? (blueprintId: string) => store.warmSlots(blueprintId === "portable-default"
+      ? config.internalUrl : `${config.internalUrl}/blueprint/${blueprintId}`)
     : undefined
-  const sandboxes = deps.sandboxes ?? createSandboxProvider(config, countBound, warmSlots)
+  const sandboxes = deps.sandboxes ?? createSandboxProvider(config, countBound, slotsFactory)
   const gateway = new LiteLLMGateway(config, gatewayLogin, gatewaySettings)
   const github = deps.github ?? new GitHubAccess(config, fetch, Date.now, store)
   let tools: SlackTools | undefined
@@ -145,7 +146,9 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     abandonedTimer = setInterval(() => void orchestrator.recoverAbandonedRuns().catch(() => {}), 60_000)
     abandonedTimer.unref()
   }
-  sandboxes.warmup?.(orchestrator.getBlueprint())
+  const usesReserves = Boolean(config.openSandboxReadyReserve || config.openSandboxReadyReserves)
+  const warmBlueprints = config.openSandboxReadyReserves ? orchestrator.listBlueprints() : [orchestrator.getBlueprint()]
+  for (const blueprint of warmBlueprints) sandboxes.warmup?.(blueprint)
   const isReady = async () => await sandboxes.ready?.().catch(() => false) ?? true
   const workerStartup = new AbortController()
   let stopWorker: (() => Promise<void>) | undefined
@@ -153,7 +156,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   if (config.temporalEnabled && store instanceof PostgresStore) {
     const { startSessionWorker } = await import("./runtime/temporal.js")
     const start = () => startSessionWorker(config, store, orchestrator, scheduler, sandboxes)
-    if (config.openSandboxReadyReserve) {
+    if (usesReserves) {
       pendingWorker = (async () => {
         while (!workerStartup.signal.aborted && !await isReady()) {
           await delay(200, undefined, { signal: workerStartup.signal, ref: false }).catch(() => {})
