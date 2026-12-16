@@ -753,16 +753,17 @@ export class AcpBridge {
     const results = await Promise.allSettled(candidates
       .filter((_, index) => available[index])
       .slice(0, this.maxProcesses)
-      .map(harness => this.prepare(harness, PREWARM_MODELS.get(harness.id)!, cwd, computer, signal, relayBase)))
+      .map(harness => this.prepare(harness, PREWARM_MODELS.get(harness.id)!, cwd, resolve(workspaceDir), computer, signal, relayBase)))
     return results.some(result => result.status === "fulfilled" && result.value)
   }
 
-  private async prepare(harness: AcpTurn["harness"], model: string, cwd: string, computer: boolean, signal: AbortSignal, relayBase: string): Promise<boolean> {
+  private async prepare(harness: AcpTurn["harness"], model: string, cwd: string, workspaceRoot: string, computer: boolean,
+    signal: AbortSignal, relayBase: string): Promise<boolean> {
     let env!: NodeJS.ProcessEnv
     const entry = this.spawnProcess(harness, cwd, (relay, git) => {
       env = withoutGitHubCredentials(relaySpawnEnvironment(harness, computer, {}, model, relay!.gatewayUrl))
       return git!.environment(env)
-    }, "", undefined, null, relayBase, true)
+    }, "", undefined, null, relayBase, workspaceRoot)
     entry.prewarmModel = model
     const prepared = { entry, harness, workspace: resolve(cwd), env }
     this.prepared.set(harness.id, prepared)
@@ -877,7 +878,7 @@ export class AcpBridge {
         continue
       }
       const entry = this.spawnProcess(req.harness, cwd, environment, fingerprint, directGatewayKey,
-        req.nativeSessionId, relayBase, leaseGit)
+        req.nativeSessionId, relayBase, leaseGit ? workspaceRoot : undefined)
       entry.owner = { workspaceRoot, sessionId: req.sessionId, writerEpoch: req.writerEpoch }
       this.processes.set(key, entry)
       for (const { entry: unused } of this.prepared.values()) void this.dispose(unused)
@@ -892,7 +893,7 @@ export class AcpBridge {
     harness: AcpTurn["harness"], workspaceDir: string,
     environment: (relay: AcpRelaySession | undefined, git: GitHubCredentialLease | undefined) => NodeJS.ProcessEnv,
     fingerprint: string, directGatewayKey: string | undefined, sessionId: string | null,
-    relayBase?: string, leaseGit = false,
+    relayBase?: string, gitWorkspaceRoot?: string,
   ): LiveProcess {
     const invocation = harnessInvocation(harness.command)
     if (!invocation || !isDeepStrictEqual(harness.args, invocation.args)) {
@@ -902,7 +903,7 @@ export class AcpBridge {
     let git: GitHubCredentialLease | undefined
     let child: ChildProcessWithoutNullStreams
     try {
-      git = leaseGit ? new GitHubCredentialLease() : undefined
+      git = gitWorkspaceRoot === undefined ? undefined : new GitHubCredentialLease(gitWorkspaceRoot)
       child = spawn(invocation.executable, invocation.args, {
         cwd: workspaceDir, env: environment(relay, git), stdio: ["pipe", "pipe", "pipe"],
         detached: process.platform !== "win32",
@@ -960,7 +961,7 @@ export class AcpBridge {
       if (REUSABLE_HARNESS_COMMANDS.has(req.harness.command)) {
         await this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, addSecret)
       } else {
-        await withGitHubCredentialFile(req.env, files => this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, addSecret, files), key)
+        await withGitHubCredentialFile(req.env, files => this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, addSecret, files), workspaceRoot)
       }
       return
     }
