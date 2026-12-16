@@ -2320,7 +2320,8 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(remaining.includes("Secret after password reset"), false)
   })
 
-  it("keeps GET /api/sessions/stream open during transient auth errors and resumes after recovery", async t => {
+  it("keeps GET /api/sessions/stream open during transient auth errors and resumes after recovery", { timeout: 5000 }, async t => {
+    t.mock.timers.enable({ apis: ["setInterval"] })
     const config = loadConfig({
       MOYAI_AUTH_MODE: "dev",
       MOYAI_CHECKPOINT_STORAGE: "local",
@@ -2360,6 +2361,11 @@ describe("@moyai/server end-to-end lifecycle", () => {
     await orchestrator.createSession({ userId: "user-dev", title: "Created during auth blip" })
     await new Promise(resolve => setTimeout(resolve, 150))
     assert.ok(failedAttempts >= 1)
+
+    t.mock.timers.tick(15_000)
+    const heartbeat = await reader.read()
+    assert.equal(heartbeat.done, false)
+    assert.equal(decoder.decode(heartbeat.value, { stream: true }), ": ping\n\n")
 
     authFailing = false
     await orchestrator.createSession({ userId: "user-dev", title: "Created after recovery" })
