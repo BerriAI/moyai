@@ -732,6 +732,10 @@ export class SessionOrchestrator {
     return evt
   }
 
+  async offerConnector(sessionId: string, runId: string, target: string, label: string) {
+    await this.emitEvent(sessionId, runId, "status", { code: "connector_action", message: label, target })
+  }
+
   async createSession(params: NewSession): Promise<Session> {
     const { conversation } = params
     const resolved = await this.resolveNewSession(params)
@@ -1387,7 +1391,10 @@ export class SessionOrchestrator {
         + ". Use their MCP tools for the requested data. If unavailable, say so."
       : undefined
     const reply = workspaceReply(source)
-    const connectorHint = [selection, reply?.instructions, workspace?.instructions].filter(Boolean).join("\n\n")
+    const setupHint = access.gatewayMcpToken
+      ? "When asked to set up a connector or when a needed connector is missing, call Moyai’s connector_setup tool with the service name. It checks access and presents a private setup path. Never ask for credentials in chat."
+      : undefined
+    const connectorHint = [setupHint, selection, reply?.instructions, workspace?.instructions].filter(Boolean).join("\n\n")
     const commands = repositories.promptPrefix ? this.prepareCommands(blueprint) : []
     let admissionScope = admission.scope
     let workspacePreparation
@@ -1416,7 +1423,9 @@ export class SessionOrchestrator {
     const botId = session.isBotChat || session.taskKey ? session.botId : null
     const bot = botId ? await this.store.getBot(botId) : null
     if (botId && !bot?.enabled) throw new Error("Bot is unavailable")
-    const delegation = session.isBotChat && bot?.maxChildSessions && !run.operationKey.startsWith(taskFollowupPrefix)
+    const delegation = access.gatewayMcpToken
+      ? { url: delegationAccess(this.config, run.id).url, token: access.gatewayMcpToken }
+      : session.isBotChat && bot?.maxChildSessions && !run.operationKey.startsWith(taskFollowupPrefix)
       ? delegationAccess(this.config, run.id) : undefined
     if (delegation) secrets.push(delegation.token)
     const hindsight = botId ? this.config.hindsightMcp?.[session.userId]?.[botId] : undefined

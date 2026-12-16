@@ -1,4 +1,4 @@
-import type { Run, Session, SessionEvent } from "@moyai/shared"
+import { connectorTarget, type Run, type Session, type SessionEvent } from "@moyai/shared"
 import { WebAPIPlatformError } from "@slack/web-api"
 import type { Store } from "../db/store.js"
 import { WorkspaceError, type SecretBox } from "../workspace/messages.js"
@@ -25,6 +25,7 @@ export interface Destination {
   issue?: "missing_scope" | "unavailable"
   refusal?: ReplyRefusal
   through?: number
+  connectorThrough?: number
   pendingDirection?: number
   legacyOffset?: number
 }
@@ -134,7 +135,13 @@ export async function replyInPlace(
     || (event.kind === "assistant_delta" && typeof event.payload.text === "string" && event.payload.text.trim()))
   const opening = watch.through === undefined && watch.legacyOffset === undefined && first?.kind !== "tool_call"
     ? messages[0] : undefined
-  for (const message of messages) {
+  const actions = events.flatMap(event => {
+    if (event.seq <= (watch.connectorThrough ?? 0) || event.kind !== "status" || event.payload.code !== "connector_action") return []
+    const connector = connectorTarget(String(event.payload.target))
+    if (!connector) return []
+    return [{ seq: event.seq, index: undefined, text: String(event.payload.message), final: true, connector }]
+  })
+  for (const message of [...messages, ...actions].sort((a, b) => a.seq - b.seq)) {
     if (!message.final && replies.get(message.seq) !== "answered" && message !== opening) continue
     const { seq, index, text } = message
     if (index !== undefined && index < (watch.legacyOffset ?? 0)) continue
@@ -149,8 +156,9 @@ export async function replyInPlace(
       const post = await workspace.prepareReply(installation, session.id)
       await renew()
       const key = `slack:turn:${run.id}:native:${seq}:${index ?? 0}`
-      const sent = await deliverOnce(store, box, key, { target, text }, async () => {
-        const ts = await post(target, text)
+      const connector = "connector" in message && typeof message.connector === "string" ? message.connector : undefined
+      const sent = await deliverOnce(store, box, key, { target, text, ...(connector && { connector }) }, async () => {
+        const ts = await post(target, text, connector)
         return { channel: target.channel, ts: ts || undefined }
       })
       if (sent.ts && target.threadTs) {
@@ -169,7 +177,10 @@ export async function replyInPlace(
         throw error
       }
     }
-    if (index === undefined) {
+    if ("connector" in message) {
+      // Buttons do not consume pending replies or mark a legacy turn as streaming.
+      watch.connectorThrough = seq
+    } else if (index === undefined) {
       // A direction can precede the delivery cursor when the opening was
       // already streaming. Preserve it until a later message answers it.
       watch.pendingDirection = replies.get(seq) === "pending" ? seq : undefined

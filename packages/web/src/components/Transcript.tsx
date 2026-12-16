@@ -3,6 +3,8 @@ import ReactMarkdown from "react-markdown"
 import remarkGfm from "remark-gfm"
 import { ArrowDown, ArrowUpRight, Check, Copy, Download, LoaderCircle } from "lucide-react"
 import type { Approval, ComputerMedia, HarnessEntry, Session } from "@moyai/shared"
+import { connectorTarget } from "@moyai/shared"
+import { Button } from "@/components/ui/button"
 import { captureLinks } from "./computerMedia"
 import { MessageText } from "./Mention"
 import { ApprovalRequest } from "./ApprovalRequest"
@@ -132,6 +134,11 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
             </article>
           }
           if (kind === "error") return <ErrorNotice key={id}>{text || "This turn failed. Try again."}</ErrorNotice>
+          if (kind === "status" && payload.code === "connector_action" && connectorTarget(String(payload.target))) {
+            return <div key={id}><Button asChild variant="outline">
+              <a href={"/?connector=" + encodeURIComponent(String(payload.target))} target="_blank" rel="noreferrer">{text}<ArrowUpRight size={15} /></a>
+            </Button></div>
+          }
           if (kind === "status") return <p key={id} role="status" className="management-muted">{text || "Run interrupted"}</p>
           return <p key={id} className="management-muted">{text || "Agent switched"}</p>
         })}

@@ -1,5 +1,6 @@
 import React from "react"
 import { createRoot } from "react-dom/client"
+import { connectorTarget } from "@moyai/shared"
 import type { Approval, HarnessEntry, Run, Session, SessionEvent, Mention, SkillRef } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
@@ -31,6 +32,16 @@ import { refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage
 import { ErrorBoundary } from "./components/ErrorBoundary"
 import { installChunkReloadHandlers, isChunkLoadError, reloadOnceOnChunkError, type ChunkReloadDeps } from "./chunkReload"
 
+const connectorKey = "moyai.pendingConnector"
+const incoming = connectorTarget(new URLSearchParams(location.search).get("connector"))
+function pendingConnector() {
+  try { return incoming ?? connectorTarget(sessionStorage.getItem(connectorKey)) }
+  catch { return incoming }
+}
+if (incoming) {
+  try { sessionStorage.setItem(connectorKey, incoming) } catch { /* storage is optional */ }
+}
+
 const Settings = React.lazy(() => import("./components/Settings"))
 const emptyTimeline = createSessionTimeline().snapshot()
 const initialDefaults = { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" }
@@ -50,12 +61,19 @@ function App({ account, onAccountChange }: {
     const params = new URLSearchParams(window.location.search)
     return account?.role === "admin" && (params.has("slack") || params.has("slack_error"))
   }, [account])
+  const [target, setTarget] = React.useState(pendingConnector)
   const [activeTab, setActiveTab] = React.useState<NavTab>(() =>
-    githubReturn.result || githubReturn.error || slackReturn ? "settings" : "sessions")
+    githubReturn.result || githubReturn.error || slackReturn ? "settings" : target ? "integrations" : "sessions")
+  React.useEffect(() => { if (activeTab !== "integrations") setTarget(undefined) }, [activeTab])
   const [settingsSection, setSettingsSection] = React.useState<SettingsSection>(() =>
     githubReturn.result || githubReturn.error ? "github" : slackReturn ? "slack" : "profile")
   React.useEffect(() => {
     const url = new URL(window.location.href)
+    try { sessionStorage.removeItem(connectorKey) } catch { /* storage is optional */ }
+    if (url.searchParams.has("connector")) {
+      url.searchParams.delete("connector")
+      window.history.replaceState(window.history.state, "", url)
+    }
     if (!url.searchParams.has("github") && !url.searchParams.has("github_error")) return
     url.searchParams.delete("github")
     url.searchParams.delete("github_error")
@@ -640,7 +658,7 @@ function App({ account, onAccountChange }: {
           />
         )}
         {activeTab === "integrations" && (
-          <IntegrationsPanel
+          <IntegrationsPanel target={target}
             onOpenSlackSettings={openSlackSettings}
             onOpenGitHubSettings={openGitHubSettings}
             gatewaySignIn={Boolean(account?.gatewaySignIn)}

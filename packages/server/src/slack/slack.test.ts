@@ -176,6 +176,20 @@ async function setup(
   return { store, login, sessions, turns, starts, signIn, send, link, workspace, makeWorkspace, delivered, status, getRefreshes: () => refreshes }
 }
 
+test("a connector action posts a button to the originating Slack thread", async t => {
+  const calls = t.mock.method(WebClient.prototype, "apiCall", async () => ({ ok: true }))
+  const url = "https://example.org/?connector=pylon"
+  await deliverSlackReply("test", { channel: "C1", threadTs: "1700.100", senderId: "U2" }, "Connect", undefined, url)
+  const [method, payload] = calls.mock.calls[0].arguments as unknown[]
+  assert.equal(method, "chat.postMessage")
+  assert.deepEqual(payload, {
+    channel: "C1", thread_ts: "1700.100", text: "Connect", unfurl_links: false, unfurl_media: false,
+    blocks: [{ type: "actions", elements: [{
+      type: "button", action_id: "open_moyai_connector", text: { type: "plain_text", text: "Connect" }, url,
+    }] }],
+  })
+})
+
 test("outbound Slack messages render agent Markdown as mrkdwn", async t => {
   const calls = t.mock.method(WebClient.prototype, "apiCall", async () => ({ ok: true }))
   const target: SlackTarget = {

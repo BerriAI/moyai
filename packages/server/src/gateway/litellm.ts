@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto"
 import { SpanKind } from "@opentelemetry/api"
-import { AUTO_ROUTER_MODEL_PREFIX, looksLikeAutoRouterModel } from "@moyai/shared"
+import { AUTO_ROUTER_MODEL_PREFIX, looksLikeAutoRouterModel, ConnectorCatalogSchema, ConnectorReceiptSchema, type ConnectorSetup } from "@moyai/shared"
 import type { AttributionHeaders, GatewayMcpServer, ModelPolicy, SkillRef } from "@moyai/shared"
 import { AccountError } from "../auth/accounts.js"
 import { SignInRequired, type DelegatedGatewayLogin } from "./login.js"
@@ -295,6 +295,40 @@ export class LiteLLMGateway {
     } catch {
       return null
     }
+  }
+
+  private async connectorLogin(userId: string, revision?: string) {
+    if (!this.login || (this.settings && (await this.settings.current())?.method === "service-account")) return
+    const account = await this.login.account(userId, revision)
+    if (!account.user.subject) return
+    return { login: this.login, revision: account.revision }
+  }
+
+  async connectors(userId: string, revision?: string) {
+    const access = await this.connectorLogin(userId, revision)
+    if (access) {
+      const response = await access.login.request(userId, "/v1/mcp/connectors", {
+        signal: AbortSignal.timeout(6000),
+      }, access.revision)
+      if (response.status === 401) throw new SignInRequired()
+      if (response.ok) return ConnectorCatalogSchema.parse(await response.json())
+      if (![403, 404, 405].includes(response.status)) throw new Error("Could not check connector access.")
+    }
+    return { mcps: await this.listMcpServers(userId) }
+  }
+
+  async setupConnector(userId: string, input: ConnectorSetup) {
+    const access = await this.connectorLogin(userId)
+    if (!access) throw new AccountError("Sign in through LiteLLM to set up a connector.", 403)
+    const response = await access.login.request(userId, "/v1/mcp/connectors", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify(input), signal: AbortSignal.timeout(20000),
+    }, access.revision)
+    if (response.status === 401) throw new SignInRequired()
+    if (response.status === 403) throw new AccountError("You don’t have permission for this action. Refresh and try again.", 403)
+    if ([400, 409, 422].includes(response.status)) throw new AccountError("Could not add this connector. Check the settings and refresh to see existing connections.", 400)
+    if (!response.ok) throw new Error("Setup could not be confirmed.")
+    return ConnectorReceiptSchema.parse(await response.json())
   }
 
   /**

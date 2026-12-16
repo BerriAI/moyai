@@ -224,11 +224,17 @@ export function formatSlackReply(text: string, link?: string) {
   return body ? `${body}${body.includes("\n") ? "\n" : " "}${link}` : link
 }
 
-export async function deliverSlackReply(botToken: string, target: SlackTarget, text: string, link?: string): Promise<string | void> {
+export function connectorBlocks(url: string, text: string) {
+  return [{ type: "actions" as const, elements: [{ type: "button" as const, action_id: "open_moyai_connector",
+    text: { type: "plain_text" as const, text }, url }] }]
+}
+
+export async function deliverSlackReply(botToken: string, target: SlackTarget, text: string, link?: string, connectorUrl?: string): Promise<string | void> {
   const sent = await new WebClient(botToken, slackClientOptions).chat.postMessage({
     channel: target.channel,
     ...(target.threadTs ? { thread_ts: target.threadTs } : {}),
     text: formatSlackReply(text, link),
+    ...(connectorUrl && { blocks: connectorBlocks(connectorUrl, text) }),
     unfurl_links: false, unfurl_media: false,
   })
   return sent.ts
@@ -758,7 +764,13 @@ export class SlackWorkspace {
   async prepareReply(installation: string, sessionId: string) {
     const token = await this.activeBotToken(installation)
     if (!token) throw new WorkspaceError("Slack is disconnected.", 409)
-    return (target: SlackTarget, text: string) => this.deliver(token, target, text, this.sessionLink(sessionId))
+    return (target: SlackTarget, text: string, connector?: string) => {
+      const link = this.sessionLink(sessionId)
+      if (!connector) return this.deliver(token, target, text, link)
+      const url = new URL("/", this.publicUrl)
+      url.searchParams.set("connector", connector)
+      return this.deliver(token, target, text, link, url.href)
+    }
   }
 
   private async notifyRequester(installation: string, target: SlackTarget, text: string, sessionId?: string) {

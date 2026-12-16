@@ -6,7 +6,7 @@ import type {
   Connection,
   ComputerAction,
   ComputerState,
-  GatewayMcpServer,
+  GatewayMcpServer, ConnectorCatalog, ConnectorReceipt, ConnectorSetup,
   GatewaySettingsInput,
   GatewaySettingsView,
   GitHubRepository,
@@ -257,7 +257,8 @@ export const api = {
     req<SlackProfileLinkPreview>("/api/integrations/slack/profile-link/preview", { method: "POST", body: JSON.stringify({ token }) }),
   confirmSlackProfileLink: (token: string, allowTools: boolean) =>
     req("/api/integrations/slack/profile-link", { method: "POST", body: JSON.stringify({ token, allowTools }) }).then(slackChanged),
-  listGatewayMcps: (signal?: AbortSignal) => req<{ mcps: GatewayMcpServer[]; dashboardUrl?: string }>("/api/integrations/mcps", { signal }),
+  listGatewayMcps: (signal?: AbortSignal) => req<Partial<ConnectorCatalog> & { mcps: GatewayMcpServer[]; dashboardUrl?: string }>("/api/integrations/mcps", { signal }),
+  setupConnector: (input: ConnectorSetup) => req<ConnectorReceipt>("/api/integrations/mcps", { method: "POST", body: JSON.stringify(input) }),
   triggerStatus: () => req<TriggerStatus>("/api/integrations/triggers/status"),
   listConnections: () => req<{ connections: Connection[] }>("/api/connections"),
   createConnection: (body: { provider: Connection["provider"]; displayName: string; scope?: Connection["scope"] }) =>

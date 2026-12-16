@@ -347,6 +347,29 @@ for (const during of ["opening", "whitespace"] as const) {
   })
 }
 
+test("connector actions survive Slack recovery without duplicating the button or suppressing the answer", async t => {
+  const { store, start, workspace, sessions, complete, controls, sends } = await fixture(t)
+  const { runId, sessionId } = await start()
+  await workspace.close()
+  const worker = new SlackWorkspace(store, config, sessions)
+  t.after(() => worker.close())
+  await store.appendEvent(sessionId, runId, "tool_call", { callId: "1", name: "connector_setup" })
+  await store.appendEvent(sessionId, runId, "status", { code: "connector_action", target: "pylon", message: "Set up connector" })
+  await worker.recover()
+  await worker.recover()
+  assert.equal(sends.length, 1)
+  assert.deepEqual(sends[0].blocks, [{ type: "actions", elements: [{
+    type: "button", action_id: "open_moyai_connector", text: { type: "plain_text", text: "Set up connector" },
+    url: new URL("/?connector=pylon", config.publicUrl).href,
+  }] }])
+  controls.stream = [{ type: "message", text: "Finish setup." }, { type: "complete", text: "Finish setup." }]
+  await complete()
+  await worker.recover()
+  await worker.recover()
+  assert.equal(sends.length, 2)
+  assert.match(String(sends[1].text), /^Finish setup\./)
+})
+
 test("a silent start posts nothing until the result, including after recovery", async t => {
   const { store, start, workspace, sessions, complete, controls, sends } = await fixture(t)
   const { runId, sessionId } = await start()

@@ -5,6 +5,7 @@ import { describe, it } from "node:test"
 import { setImmediate } from "node:timers/promises"
 import { zipSync, strToU8 } from "fflate"
 import type { RunnerTurnRequest } from "@moyai/shared"
+import { connectorAction } from "./connector-action.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore, PostgresStore } from "../db/store.js"
 import { SessionOrchestrator } from "../runtime/lifecycle.js"
@@ -461,6 +462,8 @@ describe("delegated LiteLLM sign-in", () => {
     assert.equal(turns[1].gatewayImageToken, undefined)
     assert.equal(turns[2].gatewayImageToken, undefined)
     assert.ok(turns[0].gatewayMcpToken)
+    assert.ok(turns[0].delegation)
+    assert.equal(turns[2].delegation, undefined)
     assert.ok(turns[0].computerKey)
     assert.deepEqual(turns[0].skills?.selected, [])
     assert.ok(turns[0].skills?.token)
@@ -822,13 +825,100 @@ describe("delegated LiteLLM sign-in", () => {
     assert.equal(proofs.size, 5)
   })
 
+  it("uses existing connections by default and reserves team sharing for administrators", () => {
+    const mcps = [{ name: "pylon_personal_0123456789ab", id: "tickets", state: "connected" as const }]
+    const admin = { action: "configure" as const, teams: [{ id: "one", name: "Support", in_organization: true }], mcps }
+    assert.equal(connectorAction(admin, "Pylon").target, undefined)
+    assert.equal(connectorAction(admin, "Pylon", "share").target, "share-pylon")
+    const member = { action: "request" as const, mcps }
+    assert.equal(connectorAction(member, "Pylon", "share").target, undefined)
+    assert.equal(connectorAction(member, "Linear").label, "Request connector")
+    assert.equal(connectorAction({ ...member, pending: ["linear_personal_abcdef012345"] }, "Linear").target, undefined)
+    assert.equal(connectorAction({ action: "none", mcps }, "Linear").target, undefined)
+  })
+
+  it("offers the connector button in the current chat without delegating setup writes", async t => {
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const { app, store, orchestrator } = server
+    const login = new GatewayLogin(config, store)
+    const gateway = new LiteLLMGateway(config, delegated(login, store))
+    let connected = false
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      if (url === `${issuer}/token`) return Response.json(token)
+      assert.equal(url, `${issuer}/v1/mcp/connectors`)
+      assert.equal(init.method ?? "GET", "GET")
+      return Response.json({ action: "request", teams: [], pending: [], mcps: [
+        { name: "pylon_personal_0123456789ab", id: "tickets", state: connected ? "connected" : "connect" },
+      ] })
+    })
+    const flow = await login.begin()
+    const cookie = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code")
+    const user = await login.identify(cookie)
+    const session = await orchestrator.createSession({ userId: user.id })
+    await store.createRun({
+      id: "setup", sessionId: session.id, operationKey: "setup", status: "running", prompt: "Connect Pylon",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    const access = await gateway.runnerAccess(user.id, "setup", "trace", true)
+    const call = (key = access.gatewayMcpToken, run = "setup") => app.inject({
+      method: "POST", url: "/api/internal/delegation/" + run,
+      headers: { authorization: `Bearer ${key}`, accept: "application/json, text/event-stream" },
+      payload: { id: 1, jsonrpc: "2.0", method: "tools/call", params: { name: "connector_setup", arguments: { name: "Pylon" } } },
+    })
+    assert.equal((await call(access.gatewayApiKey)).statusCode, 401)
+    assert.equal((await call(access.gatewayMcpToken, "another")).statusCode, 401)
+    assert.match((await call()).body, /Sign in with your own account/)
+    connected = true
+    assert.match((await call()).body, /Connected/)
+    const events = await store.listEvents(session.id)
+    assert.deepEqual(events.filter(event => event.payload.code === "connector_action").map(event => event.payload),
+      [{ code: "connector_action", target: "tickets", message: "Connect" }])
+    await login.logout(cookie)
+    assert.equal((await call()).statusCode, 403)
+  })
+
+  it("binds connector discovery and setup to the signed-in user and keeps credentials out of the response", async t => {
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const login = new GatewayLogin(config, server.store)
+    const calls: string[] = []
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      if (url === `${issuer}/token`) return Response.json(token)
+      assert.equal(url, `${issuer}/v1/mcp/connectors`)
+      checkProof(init, url, token.access_token)
+      calls.push(init.method ?? "GET")
+      if (init.method === "POST") {
+        assert.deepEqual(JSON.parse(String(init.body)), {
+          provider: "pylon", action: "request", region: "us", read_only: true, audience: "personal", teams: [],
+        })
+        return Response.json({ id: "tickets", status: "pending", credentials: "discard" })
+      }
+      return Response.json({ action: "request", teams: [], mcps: [{ id: "docs", name: "Docs", state: "connected",
+        credentials: "discard" }], pending: [] })
+    })
+    const flow = await login.begin()
+    const cookie = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code")
+    const request = { url: "/api/integrations/mcps", cookies: { [login.sessionCookie]: cookie } }
+    const result = await server.app.inject(request)
+    assert.equal(result.json().action, "request")
+    assert.deepEqual(result.json().mcps, [{ id: "docs", name: "Docs", state: "connected" }])
+    const payload = { provider: "pylon", action: "request" }
+    const invalid = await server.app.inject({ ...request, method: "POST", payload: { ...payload, token: "discard" } })
+    assert.equal(invalid.statusCode, 400)
+    const submitted = await server.app.inject({ ...request, method: "POST", payload })
+    assert.deepEqual(submitted.json(), { id: "tickets", status: "pending" })
+    assert.deepEqual(calls, ["GET", "POST"])
+  })
+
   it("preserves sign-in errors from the delegated MCP registry", async (t) => {
     const server = await createServer({ config })
     t.after(() => server.close())
     const login = new GatewayLogin(config, server.store)
     t.mock.method(globalThis, "fetch", async (url: string) => {
       if (url === `${issuer}/token`) return Response.json(token)
-      assert.equal(url, `${issuer}/v1/mcp/server`)
+      assert.equal(url, `${issuer}/v1/mcp/connectors`)
       return new Response(null, { status: 401 })
     })
     const flow = await login.begin()

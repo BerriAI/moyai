@@ -1,10 +1,11 @@
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto"
 import { trace } from "@opentelemetry/api"
 import type { FastifyInstance, FastifyRequest } from "fastify"
-import { ConnectionSchema, IntegrationProviderSchema } from "@moyai/shared"
+import { ConnectionSchema, IntegrationProviderSchema, ConnectorSetupSchema } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
+import { AccountError } from "../auth/accounts.js"
 import { SignInRequired } from "../gateway/login.js"
 import type { AutomationScheduler } from "./automations.js"
 import { getRequestUser, isUserScopedAuth } from "../auth/auth.js"
@@ -45,13 +46,27 @@ export function registerIntegrationRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     try {
-      const mcps = await gateway.listMcpServers(user.id)
-      return { mcps, ...await gateway.endpoints() }
+      reply.header("cache-control", "private, no-store")
+      return { ...await gateway.connectors(user.id), ...await gateway.endpoints() }
     } catch (error) {
       if (error instanceof SignInRequired) throw error
       return reply.status(502).send({
         error: "Could not load MCP servers from the AI gateway. Check its URL, availability, and MCP access permissions, then retry.",
       })
+    }
+  })
+
+  app.post("/api/integrations/mcps", { bodyLimit: 32768 }, async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    reply.header("cache-control", "private, no-store")
+    const input = ConnectorSetupSchema.safeParse(request.body)
+    if (!input.success) return reply.status(400).send({ error: "Check the connector settings." })
+    try {
+      return await gateway.setupConnector(user.id, input.data)
+    } catch (error) {
+      if (error instanceof SignInRequired || error instanceof AccountError) throw error
+      return reply.status(502).send({ error: "Could not confirm setup. Refresh your connectors before retrying." })
     }
   })
 

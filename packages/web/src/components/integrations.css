@@ -20,3 +20,5 @@
   .integration-link .management-row-copy { flex-basis: 0; }
   .integration-link small { white-space: normal; overflow-wrap: anywhere; }
 }
+.connector-teams { border: 0; min-width: 0; padding: 0; max-height: 12rem; overflow-y: auto; overflow-wrap: anywhere; }
+.integration-details select { width: 100%; }

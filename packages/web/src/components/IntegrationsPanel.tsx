@@ -1,5 +1,7 @@
 import React from "react"
 import { Check, ChevronRight, ExternalLink, Github, Hash, Plus, RefreshCw, Webhook } from "lucide-react"
+import { connectorLabel, personalConnector, ConnectorCatalogSchema, type ConnectorCatalog } from "@moyai/shared"
+import { ConnectorSetupDialog, authorizationUrl } from "./ConnectorSetupDialog"
 import type { Automation, GatewayMcpServer, IntegrationProvider } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type TriggerStatus } from "../v2-api"
@@ -28,6 +30,7 @@ function endpointHost(value?: string): string {
 }
 
 interface IntegrationsPanelProps {
+  target?: string
   onOpenGitHubSettings: () => void
   gatewaySignIn?: boolean
   onOpenSlackSettings?: () => void
@@ -35,7 +38,7 @@ interface IntegrationsPanelProps {
 }
 
 export function IntegrationsPanel({
-  onOpenGitHubSettings, gatewaySignIn, onCreateAutomation, onOpenSlackSettings,
+  target, onOpenGitHubSettings, gatewaySignIn, onCreateAutomation, onOpenSlackSettings,
 }: IntegrationsPanelProps) {
   const [mcps, setMcps] = React.useState<GatewayMcpServer[]>([])
   const [dashboardUrl, setDashboardUrl] = React.useState<string>()
@@ -50,6 +53,9 @@ export function IntegrationsPanel({
   const [selectedServer, setSelectedServer] = React.useState<GatewayMcpServer | null>(null)
   const [selectedTrigger, setSelectedTrigger] = React.useState<IntegrationProvider | null>(null)
   const [gatewayGuideOpen, setGatewayGuideOpen] = React.useState(false)
+  const [catalog, setCatalog] = React.useState<ConnectorCatalog>()
+  const [setup, setSetup] = React.useState<string>()
+  const initial = React.useRef(target)
   const toolsRequest = React.useRef(0)
   const triggersRequest = React.useRef(0)
 
@@ -62,6 +68,20 @@ export function IntegrationsPanel({
       if (request !== toolsRequest.current) return
       setMcps(gateway.mcps)
       setDashboardUrl(gateway.dashboardUrl)
+      const parsed = ConnectorCatalogSchema.safeParse(gateway)
+      setCatalog(parsed.data)
+      setSelectedServer(current => gateway.mcps.find(item => item.id === current?.id) ?? null)
+      const key = initial.current
+      initial.current = undefined
+      if (key === "dashboard") setGatewayGuideOpen(true)
+      else if (key) {
+        const server = gateway.mcps.find(item => item.id === key) ??
+          gateway.mcps.find(item => connectorLabel(item.name).toLowerCase() === key.toLowerCase() && item.state !== "external")
+        if (key.startsWith("share-") && parsed.data?.action !== "configure") return
+        if (server) setSelectedServer(server)
+        else if (parsed.data && parsed.data.action !== "none") setSetup(key)
+        else if (!parsed.data) setGatewayGuideOpen(true)
+      }
     } catch (error) {
       if (request === toolsRequest.current) setToolsError(errorMessage(error))
     } finally {
@@ -92,6 +112,12 @@ export function IntegrationsPanel({
     return () => { toolsRequest.current++; triggersRequest.current++ }
   }, [refreshTools, refreshTriggers])
 
+  React.useEffect(() => {
+    function resume() { if (selectedServer?.state === "connect" || setup) void refreshTools() }
+    window.addEventListener("focus", resume)
+    return () => window.removeEventListener("focus", resume)
+  }, [refreshTools, selectedServer, setup])
+
   const search = query.trim().toLowerCase()
   const visibleServers = mcps.filter(server => [server.name, server.description, server.transport, endpointHost(server.url)]
     .some(value => value?.toLowerCase().includes(search)))
@@ -112,7 +138,10 @@ export function IntegrationsPanel({
       <PanelHeader title="Integrations">
         <Button variant="ghost" size="icon" title="Refresh" aria-label="Refresh integrations"
           onClick={() => void refresh()} disabled={refreshing}><RefreshCw className={refreshing ? "spinning" : undefined} /></Button>
-        <Button onClick={() => setGatewayGuideOpen(true)}><Plus />Add connector</Button>
+        {!toolsLoading && !toolsError && catalog?.action !== "none" &&
+          <Button onClick={() => catalog ? setSetup("new") : setGatewayGuideOpen(true)}>
+            <Plus />{catalog?.action === "request" ? "Request connector" : "Add connector"}
+          </Button>}
       </PanelHeader>
       <div>
         <button className="management-row integration-link" onClick={onOpenGitHubSettings}>
@@ -132,15 +161,23 @@ export function IntegrationsPanel({
           <span className="management-muted">Type @ in chat</span>
         </div>
         <section aria-label="Connectors">
+          {catalog?.pending.filter(key => connectorLabel(key).toLowerCase().includes(search)).map(key =>
+            <div key={key} className="management-row"><ConnectorIcon name={key} />
+              <span className="management-row-copy"><strong>{connectorLabel(key)}</strong></span>
+              <span className="management-status">Pending approval</span></div>)}
           {visibleServers.map(server => <button type="button" key={server.id} className="management-row integration-link"
             onClick={() => setSelectedServer(server)}>
             <ConnectorIcon name={server.name} />
-            <span className="management-row-copy"><strong>{server.name}</strong>
+            <span className="management-row-copy"><strong>{connectorLabel(server.name)}</strong>
+              {server.name.endsWith("_shared") && <small>Shared account</small>}
+              {personalConnector(server.name) && <small>Personal sign-in</small>}
               {server.description && <small>{server.description}</small>}
             </span>
+            {server.state && <span className="management-status">{server.state === "connected" ? "Connected"
+              : server.state === "connect" ? "Connect" : server.state === "external" ? "External sign-in" : "Unavailable"}</span>}
             <ChevronRight size={16} />
           </button>)}
-          {!visibleServers.length && !problem && <p className="management-muted" role="status">
+          {!visibleServers.length && !catalog?.pending.length && !problem && <p className="management-muted" role="status">
             {toolsLoading ? "Loading connectors…" : search ? "No matching connectors." : "No MCP servers available to this account."}
           </p>}
         </section>
@@ -158,6 +195,8 @@ export function IntegrationsPanel({
         })}
       </section>}
 
+      {setup && catalog && catalog.action !== "none" && <ConnectorSetupDialog catalog={catalog} initial={setup}
+        close={() => setSetup(undefined)} refresh={refreshTools} select={setSelectedServer} dashboard={dashboardUrl} />}
       <ManagementDialog open={gatewayGuideOpen} onOpenChange={setGatewayGuideOpen} title="Add connector"
         description="Register an MCP server in LiteLLM and give your account or team access."
         footer={<>
@@ -172,13 +211,19 @@ export function IntegrationsPanel({
       </ManagementDialog>
 
       <ManagementDialog open={Boolean(selectedServer)} onOpenChange={open => { if (!open) setSelectedServer(null) }}
-        title={selectedServer?.name || "Connector"} description={selectedServer?.description || undefined}
-        footer={<Button variant="outline" asChild><a href={dashboardUrl || MCP_DOCS} target="_blank" rel="noreferrer">
-          {dashboardUrl ? "Manage in LiteLLM" : "LiteLLM setup guide"}<ExternalLink /></a></Button>}>
+        title={connectorLabel(selectedServer?.name || "Connector")} description={selectedServer?.description || undefined}
+        footer={selectedServer?.state === "connect" && dashboardUrl
+          ? <Button asChild><a href={authorizationUrl(dashboardUrl, selectedServer.id)} target="_blank" rel="noreferrer">Connect {connectorLabel(selectedServer.name)}<ExternalLink /></a></Button>
+          : <Button variant="outline" asChild><a href={dashboardUrl || MCP_DOCS} target="_blank" rel="noreferrer">
+          {dashboardUrl ? "View in LiteLLM" : "LiteLLM setup guide"}<ExternalLink /></a></Button>}>
         {selectedServer && <div className="integration-details">
+          {selectedServer.state === "connected" && <p>Connected. Type @ in chat to select this connector.</p>}
+          {selectedServer.state === "connect" && <p>Sign in on the connector’s Tools tab, then return here.</p>}
+          {selectedServer.state === "external" && <p>This connector requires credentials from another client. Ask an admin for a shared or personal connection.</p>}
+          {selectedServer.state === "unavailable" && <p>The last gateway health check failed.</p>}
           <dl>
             <div><dt>Transport</dt><dd>{selectedServer.transport?.toUpperCase() || "MCP"}</dd></div>
-            <div><dt>Host</dt><dd>{endpointHost(selectedServer.url)}</dd></div>
+            {selectedServer.url && <div><dt>Host</dt><dd>{endpointHost(selectedServer.url)}</dd></div>}
           </dl>
           <CopyValue value={selectedServer.id} label="Server ID" />
           <small>Available tools depend on your agent and LiteLLM permissions.</small>

@@ -8,6 +8,7 @@ export const GatewayMcpServerSchema = z.object({
   name: z.string(),
   url: z.string().optional(),
   transport: z.string().optional(),
+  state: z.enum(["connected", "connect", "external", "unavailable"]).optional(),
   description: z.string().optional(),
 })
 export type GatewayMcpServer = z.infer<typeof GatewayMcpServerSchema>
@@ -104,3 +105,40 @@ export const AutomationSchema = z.object({
   updatedAt: z.string(),
 })
 export type Automation = z.infer<typeof AutomationSchema>
+
+export const ConnectorSetupSchema = z.object({
+  provider: z.enum(["pylon", "linear"]),
+  action: z.enum(["configure", "request"]),
+  region: z.enum(["us", "eu"]).default("us"),
+  audience: z.enum(["personal", "teams", "organization"]).default("personal"),
+  teams: z.array(z.string().min(1).max(256)).max(500).default([]),
+  token: z.string().min(1).max(4096).regex(/^[!-~]+$/).optional(),
+  read_only: z.boolean().default(true),
+}).strict().refine(input => {
+  if (input.provider === "linear" && input.region !== "us") return false
+  if (input.action === "request" && (!input.read_only || input.audience !== "personal")) return false
+  return (input.audience === "personal") === !input.token && (input.audience === "teams") === Boolean(input.teams.length)
+})
+export type ConnectorSetup = z.infer<typeof ConnectorSetupSchema>
+
+export const ConnectorCatalogSchema = z.object({
+  action: z.enum(["configure", "request", "none"]),
+  teams: z.array(z.object({ id: z.string(), name: z.string(), in_organization: z.boolean() })),
+  pending: z.array(z.string()),
+  mcps: z.array(GatewayMcpServerSchema),
+})
+export type ConnectorCatalog = z.infer<typeof ConnectorCatalogSchema>
+export const ConnectorReceiptSchema = z.object({ status: z.enum(["created", "pending", "sharing_failed"]), id: z.string() })
+export type ConnectorReceipt = z.infer<typeof ConnectorReceiptSchema>
+
+export function connectorTarget(value: string | null) {
+  return value && /^[a-zA-Z0-9_-]{1,128}$/.test(value) ? value : undefined
+}
+
+export function personalConnector(name: string) {
+  return /_personal(?:_[a-f0-9]{12})?$/.test(name)
+}
+
+export function connectorLabel(name: string) {
+  return name.replace(/_(shared|personal(?:_[a-f0-9]{12})?)$/, "").replace(/^pylon$/i, "Pylon").replace(/^linear$/i, "Linear")
+}
