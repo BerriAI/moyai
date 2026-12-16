@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { Run, SessionEvent } from "@moyai/shared"
-import { applySessionRevision, applySubmittedRun, coalesceSessionRefresh, openCreatedSession, openSessionTranscript, SessionTranscriptCache } from "../src/sessionTranscript"
+import { applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, openCreatedSession, openSessionTranscript, SessionTranscriptCache } from "../src/sessionTranscript"
 import type { SessionTimeline } from "../src/components/sessionTimeline"
 
 interface Detail { session: { id: string }; events: SessionEvent[]; runs: Run[]; approvals: never[] }
@@ -33,11 +33,12 @@ function harness(server: Record<string, SessionEvent[]>, onEvent?: (event: Sessi
   const accepted: number[] = []
   const frames = new Map<number, () => void>()
   const runs: Record<string, Run[]> = {}
+  const revision = { issued: { current: 0 }, applied: { current: 0 } }
   let nextFrame = 1
   let gate: Promise<void> | undefined
 
-  const open = (id: string, cache: SessionTranscriptCache, initial?: Detail) => openSessionTranscript<Detail>({
-    id, cache, initial,
+  const open = (id: string, cache: SessionTranscriptCache, initial?: Detail, onLoaded?: (detail: Detail) => void) => openSessionTranscript<Detail>({
+    id, cache, initial, revision,
     getSession: async (sessionId, metadataOnly) => {
       requests.push({ id: sessionId, metadataOnly })
       await gate
@@ -55,7 +56,7 @@ function harness(server: Record<string, SessionEvent[]>, onEvent?: (event: Sessi
     },
     requestFrame: callback => { frames.set(nextFrame, callback); return nextFrame++ },
     cancelFrame: handle => { frames.delete(handle) },
-    onLoaded: detail => { loaded.push(detail); log.push(`loaded:${detail.session.id}`) },
+    onLoaded: detail => { loaded.push(detail); log.push(`loaded:${detail.session.id}`); onLoaded?.(detail) },
     onMissingRuns,
     onTimeline: timeline => { timelines.push(timeline); log.push(`timeline:${texts(timeline).length}`) },
     onEvent: evt => { accepted.push(evt.seq); onEvent?.(evt) },
@@ -70,7 +71,7 @@ function harness(server: Record<string, SessionEvent[]>, onEvent?: (event: Sessi
     for (const [handle, callback] of [...frames]) { frames.delete(handle); callback() }
   }
   return {
-    open, replay, flushFrames, requests, subscriptions, log, timelines, loaded, accepted, frames, runs,
+    open, replay, flushFrames, requests, subscriptions, log, timelines, loaded, accepted, frames, runs, revision,
     hold() { let release!: () => void; gate = new Promise(resolve => { release = resolve }); return () => { gate = undefined; release() } },
   }
 }
@@ -103,6 +104,40 @@ test("an older successful refresh can apply when a newer request fails", async (
   assert.equal(applied.current, 1)
 })
 
+test("the session choice initializes once per session and survives same-session refreshes", () => {
+  const initialized: { current: string | null } = { current: null }
+  const choices: { harnessId: string; modelId: string }[] = []
+  const snapshot = (id: string, modelId: string, isBotChat = false) =>
+    ({ id, isBotChat, harnessId: "claude-code", modelId })
+  const apply = (session: ReturnType<typeof snapshot>) => initializeSessionChoice(initialized, session, c => choices.push(c))
+
+  // The first valid snapshot initializes the choice, even when an earlier load attempt failed.
+  apply(snapshot("A", "model-a"))
+  assert.deepEqual(choices, [{ harnessId: "claude-code", modelId: "model-a" }])
+
+  // Metadata refreshes after a send, interrupt or retried load of the same
+  // session keep whatever the user selected in the meantime.
+  apply(snapshot("A", "model-a"))
+  apply(snapshot("A", "model-a"))
+  assert.equal(choices.length, 1)
+
+  // A different session still initializes from its own snapshot.
+  apply(snapshot("B", "model-b"))
+  assert.deepEqual(choices.at(-1), { harnessId: "claude-code", modelId: "model-b" })
+  assert.equal(choices.length, 2)
+
+  // Leaving to the composer resets the marker, so reopening re-reads the snapshot.
+  initialized.current = null
+  apply(snapshot("A", "model-a"))
+  assert.equal(choices.length, 3)
+
+  // A bot chat is marked initialized without touching the choice.
+  initialized.current = null
+  apply(snapshot("C", "model-c", true))
+  assert.equal(choices.length, 3)
+  assert.equal(initialized.current, "C")
+})
+
 test("a pre-commit refresh cannot hide an active run or bring back a finished one", async () => {
   const run: Run = {
     id: "run-new", sessionId: "A", operationKey: "queued", status: "queued", prompt: "Follow-up",
@@ -128,6 +163,97 @@ test("a pre-commit refresh cannot hide an active run or bring back a finished on
     assert.deepEqual(runs, current)
     assert.equal(applied.current, 3)
   }
+})
+
+test("a slow full transcript on reopen applies events without replacing the newer run state", async () => {
+  const server = { A: [message("A", 1)] }
+  const h = harness(server)
+  const cache = new SessionTranscriptCache()
+  const run: Run = {
+    id: "run-new", sessionId: "A", operationKey: "queued", status: "queued", prompt: "Follow-up",
+    harnessId: "claude-code", modelId: "model", sandboxId: null, writerEpoch: 0, traceId: null,
+    error: null, startedAt: new Date(0).toISOString(), finishedAt: null,
+  }
+  let runs: Run[] = []
+  const first = h.open("A", cache)
+  await settle()
+  let resolveSend!: (run: Run) => void
+  const pending = applySubmittedRun(
+    () => new Promise(resolve => { resolveSend = resolve }),
+    h.revision.issued,
+    h.revision.applied,
+    () => true,
+    () => { assert.fail("the send must refresh after reopening") },
+    async () => { applySessionRevision(++h.revision.issued.current, h.revision.applied, () => { runs = [run] }) },
+  )
+
+  first.close()
+  cache.take("A")
+  server.A.push(message("A", 2))
+  const release = h.hold()
+  h.revision.applied.current = ++h.revision.issued.current
+  const reopened = h.open("A", cache, undefined, detail => { runs = detail.runs })
+  assert.deepEqual(h.requests.at(-1), { id: "A", metadataOnly: false })
+  resolveSend(run)
+  await pending
+  assert.deepEqual(runs, [run])
+
+  release()
+  await settle()
+  assert.deepEqual(texts(h.timelines.at(-1)!), ["A-1", "A-2"])
+  assert.equal(h.subscriptions.at(-1)?.afterSeq, 2)
+  assert.deepEqual(runs, [run])
+  reopened.close()
+})
+
+test("a stale full transcript load requests one authoritative metadata refresh instead of applying", async () => {
+  const queued: Run = {
+    id: "A-run", sessionId: "A", operationKey: "queued", status: "queued", prompt: "Follow-up",
+    harnessId: "claude-code", modelId: "model", sandboxId: null, writerEpoch: 0, traceId: null,
+    error: null, startedAt: new Date(0).toISOString(), finishedAt: null,
+  }
+  const completed: Run = { ...queued, status: "completed", finishedAt: new Date(1).toISOString() }
+  // The transcript carries the completion, and it names a run the load already
+  // returns, so the missing-run fallback alone cannot recover the newer state.
+  const server: Record<string, SessionEvent[]> = {
+    A: [
+      { ...message("A", 1), runId: queued.id },
+      { ...message("A", 2, "Finished"), kind: "assistant_message", runId: queued.id },
+    ],
+    B: [{ ...message("B", 1), runId: "B-run" }],
+  }
+  let runs: Run[] = []
+  let refreshes = 0
+  let reconcile = () => {}
+  const h = harness(server, undefined, () => { refreshes++; reconcile() })
+  h.runs.A = [completed]
+  const cache = new SessionTranscriptCache()
+
+  const release = h.hold()
+  const opened = h.open("A", cache, undefined, detail => { runs = detail.runs })
+  assert.deepEqual(h.requests, [{ id: "A", metadataOnly: false }])
+  // A refresh issued after the load reaches the server first and still sees the run unfinished.
+  applySessionRevision(++h.revision.issued.current, h.revision.applied, () => { runs = [queued] })
+  reconcile = () => { applySessionRevision(++h.revision.issued.current, h.revision.applied, () => { runs = [completed] }) }
+  release()
+  await settle()
+
+  assert.deepEqual(h.loaded, [], "the stale load's metadata must not overwrite the newer state directly")
+  assert.deepEqual(texts(h.timelines.at(-1)!), ["A-1", "Finished"])
+  assert.equal(h.subscriptions.at(-1)?.afterSeq, 2, "the stream resumes after the loaded events")
+  assert.equal(refreshes, 1, "a stale load requests exactly one reconciliation")
+  assert.deepEqual(runs, [completed], "the authoritative refresh reconciles the completed run")
+  opened.close()
+
+  // A stale load whose events also name a run it omitted still reconciles only once.
+  reconcile = () => {}
+  const holdB = h.hold()
+  const openedB = h.open("B", new SessionTranscriptCache())
+  applySessionRevision(++h.revision.issued.current, h.revision.applied, () => {})
+  holdB()
+  await settle()
+  assert.equal(refreshes, 2, "one load dispatches one refresh even when runs are missing")
+  openedB.close()
 })
 
 test("requests a metadata refresh when a full transcript already has a message for a missing run", async () => {

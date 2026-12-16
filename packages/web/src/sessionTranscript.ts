@@ -55,6 +55,7 @@ export interface OpenSessionTranscript<D extends { events: SessionEvent[] }> {
   id: string
   cache: SessionTranscriptCache
   initial?: D
+  revision: { issued: { current: number }; applied: { current: number } }
   /** A cached transcript is only ever revalidated with `metadataOnly = true`. */
   getSession: (id: string, metadataOnly: boolean) => Promise<D>
   subscribe: (
@@ -65,8 +66,13 @@ export interface OpenSessionTranscript<D extends { events: SessionEvent[] }> {
   ) => () => void
   requestFrame: (callback: () => void) => number
   cancelFrame: (handle: number) => void
-  /** Session metadata, runs and approvals. Runs before the first timeline and stream. */
+  /** Applies current session metadata, runs and approvals before the first timeline and stream. */
   onLoaded: (detail: D) => void
+  /**
+   * Requests a coalesced authoritative metadata refresh: the load either omitted
+   * runs for events it returned, or lost the revision race so its own metadata
+   * could not apply. Called at most once per load.
+   */
   onMissingRuns?: () => void
   onTimeline: (timeline: SessionTimeline) => void
   /** An event the transcript accepted; stale or duplicate sequences never reach this. */
@@ -83,7 +89,7 @@ export interface OpenSessionTranscript<D extends { events: SessionEvent[] }> {
  * puts the transcript back in the cache for the next visit.
  */
 export function openSessionTranscript<D extends { events: SessionEvent[]; runs: { id: string }[] }>(options: OpenSessionTranscript<D>) {
-  const { id, cache } = options
+  const { id, cache, revision } = options
   let closed = false
   let unsubscribe: (() => void) | null = null
   let frame: number | undefined
@@ -91,6 +97,7 @@ export function openSessionTranscript<D extends { events: SessionEvent[]; runs: 
   let reopen: (() => void) | null = null
 
   const remembered = transcript
+  const loadRevision = ++revision.issued.current
   const load: Promise<D> = options.initial
     ? Promise.resolve(options.initial)
     : remembered
@@ -98,8 +105,18 @@ export function openSessionTranscript<D extends { events: SessionEvent[]; runs: 
     : options.getSession(id, false)
   void load.then(detail => {
     if (closed) return
-    options.onLoaded(detail)
-    if (!remembered && options.onMissingRuns) {
+    let stale = true
+    applySessionRevision(loadRevision, revision.applied, () => {
+      stale = false
+      options.onLoaded(detail)
+    })
+    if (stale) {
+      // A later-issued refresh already applied, possibly from an older server
+      // snapshot than this response. The events below still load and the stream
+      // resumes after them, so a completion or approval they carry is never
+      // replayed; only a fresh metadata snapshot can reconcile runs and approvals.
+      options.onMissingRuns?.()
+    } else if (!remembered && options.onMissingRuns) {
       const loadedRunIds = new Set(detail.runs.map(run => run.id))
       if (detail.events.some(event => event.kind === "user_message" && event.runId && !loadedRunIds.has(event.runId))) {
         options.onMissingRuns()
@@ -155,6 +172,22 @@ export function applySessionRevision(revision: number, applied: { current: numbe
   if (revision <= applied.current) return
   applied.current = revision
   apply()
+}
+
+/**
+ * Adopts the harness/model choice from the first snapshot of each session, keyed
+ * by session id so later refreshes of the same session (send, interrupt, a retry
+ * after a failed load) never clobber a selection the user changed in between.
+ * The caller clears `initialized` only when leaving to no session.
+ */
+export function initializeSessionChoice(
+  initialized: { current: string | null },
+  session: { id: string; isBotChat?: boolean; harnessId: string; modelId: string },
+  setChoice: (choice: { harnessId: string; modelId: string }) => void,
+) {
+  if (initialized.current === session.id) return
+  initialized.current = session.id
+  if (!session.isBotChat) setChoice({ harnessId: session.harnessId, modelId: session.modelId })
 }
 
 export async function applySubmittedRun(
