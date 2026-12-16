@@ -1,7 +1,6 @@
 import { SecretBox } from "./workspace/messages.js"
 import { WebClient } from "@slack/web-api"
 import Fastify from "fastify"
-import { MemoryStore } from "./db/store.js"
 import { describe, it, type TestContext } from "node:test"
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
