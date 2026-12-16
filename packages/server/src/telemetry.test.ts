@@ -5,7 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, it, before, after, beforeEach } from "node:test"
 import Fastify from "fastify"
-import { context, SpanStatusCode, trace } from "@opentelemetry/api"
+import { context, metrics, SpanStatusCode, trace } from "@opentelemetry/api"
 import { MeterProvider, MetricReader } from "@opentelemetry/sdk-metrics"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { createRunnerApp } from "@moyai/runner"
@@ -20,11 +20,14 @@ it("observes current PostgreSQL pool utilization and acquire waiters by pool", a
     protected async onShutdown() {}
   }()
   const provider = new MeterProvider({ readers: [reader] })
-  t.after(() => provider.shutdown())
-  const meter = provider.getMeter("test")
+  assert.equal(metrics.setGlobalMeterProvider(provider), true)
+  t.after(async () => {
+    metrics.disable()
+    await provider.shutdown()
+  })
   const main = { totalCount: 10, idleCount: 0, waitingCount: 3 }
-  const stopMain = observePostgresPool(main, "main", meter)
-  observePostgresPool({ totalCount: 5, idleCount: 2, waitingCount: 0 }, "checkpoint", meter)
+  const stopMain = observePostgresPool(main, "main")
+  observePostgresPool({ totalCount: 5, idleCount: 2, waitingCount: 0 }, "checkpoint")
   const collect = async (name: string) => {
     const { resourceMetrics } = await reader.collect()
     return resourceMetrics.scopeMetrics.flatMap(scope => scope.metrics)

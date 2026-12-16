@@ -12,7 +12,6 @@ import {
   trace,
   type Attributes,
   type Context,
-  type Meter,
   type Span,
   type Tracer,
 } from "@opentelemetry/api"
@@ -110,8 +109,8 @@ const meter = metrics.getMeter("moyai-server", "2.0.0")
 export function observePostgresPool(
   pool: { totalCount: number; idleCount: number; waitingCount: number },
   name: "main" | "checkpoint",
-  poolMeter: Meter = meter,
 ): () => void {
+  const poolMeter = metrics.getMeter("moyai-server", "2.0.0")
   const connections = poolMeter.createObservableGauge("moyai.postgres.pool.connections", {
     description: "PostgreSQL connections currently in the pool",
   })
