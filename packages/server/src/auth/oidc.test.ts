@@ -1,12 +1,13 @@
 import assert from "node:assert/strict"
 import { createHash, generateKeyPairSync, sign, type KeyObject } from "node:crypto"
 import { describe, it } from "node:test"
-import { loadConfig } from "../config.js"
+import { loadConfig, type AppConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { createServer } from "../index.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { SignInRequired } from "../gateway/login.js"
-import { OidcLogin } from "./oidc.js"
+import { OidcLogin, type OidcOptions } from "./oidc.js"
+import { SsoConfiguration, type SsoInput } from "./sso.js"
 
 const idpIssuer = "https://idp.example.test"
 const gatewayUrl = "https://gateway.example.test"
@@ -66,55 +67,51 @@ function discoveryDoc() {
   }
 }
 
-const oidcWithGatewayConfig = loadConfig({
-  MOYAI_AUTH_MODE: "oidc",
+const accountsConfig = loadConfig({
+  MOYAI_AUTH_MODE: "accounts",
   MOYAI_PUBLIC_URL: publicUrl,
-  MOYAI_OIDC_ISSUER: idpIssuer,
-  MOYAI_OIDC_CLIENT_ID: clientId,
-  MOYAI_OIDC_CLIENT_SECRET: "test-client-value",
-  MOYAI_OIDC_AUDIENCE: "litellm-gateway",
   LITELLM_API_URL: gatewayUrl,
   MOYAI_SESSION_SECRET: testSecret,
   MOYAI_TEMPORAL_ENABLED: "false",
 })
 
+const ssoSettings = { issuer: idpIssuer, clientId, clientSecret: "test-client-value", audience: "litellm-gateway" }
+
+const oidcWithGatewayConfig: OidcOptions = {
+  ...ssoSettings,
+  publicUrl,
+  sessionSecret: testSecret,
+  litellmApiUrl: accountsConfig.litellmApiUrl,
+}
+
+async function serverWithSso(config: AppConfig, settings: SsoInput = ssoSettings) {
+  const store = new MemoryStore()
+  await new SsoConfiguration(config, store).save(settings)
+  return createServer({ config, store })
+}
+
 describe("OIDC login and direct LiteLLM JWT forwarding", () => {
-  it("validates required OIDC settings and optional gateway URL", () => {
+  it("replaces environment OIDC settings with SSO configured in Settings", () => {
     assert.throws(
-      () => loadConfig({ MOYAI_AUTH_MODE: "oidc", MOYAI_OIDC_CLIENT_ID: clientId }),
-      /MOYAI_OIDC_ISSUER/,
+      () => loadConfig({ MOYAI_AUTH_MODE: "oidc", MOYAI_OIDC_ISSUER: idpIssuer, MOYAI_OIDC_CLIENT_ID: clientId }),
+      /MOYAI_AUTH_MODE=accounts/,
     )
     assert.throws(
-      () => loadConfig({ MOYAI_AUTH_MODE: "oidc", MOYAI_OIDC_ISSUER: "http://idp.example.test", MOYAI_OIDC_CLIENT_ID: clientId }),
-      /MOYAI_OIDC_ISSUER/,
-    )
-    assert.throws(
-      () => loadConfig({ MOYAI_AUTH_MODE: "oidc", MOYAI_OIDC_ISSUER: idpIssuer }),
-      /MOYAI_OIDC_CLIENT_ID/,
-    )
-    assert.throws(
-      () => loadConfig({
-        MOYAI_AUTH_MODE: "oidc",
-        MOYAI_OIDC_ISSUER: idpIssuer,
-        MOYAI_OIDC_CLIENT_ID: clientId,
-        LITELLM_API_URL: "http://gateway.example.test",
-      }),
+      () => loadConfig({ MOYAI_AUTH_MODE: "accounts", LITELLM_API_URL: "http://gateway.example.test" }),
       /LITELLM_API_URL/,
     )
-    const standalone = loadConfig({
-      MOYAI_AUTH_MODE: "oidc",
-      MOYAI_OIDC_ISSUER: `${idpIssuer}/`,
-      MOYAI_OIDC_CLIENT_ID: clientId,
-      MOYAI_SESSION_SECRET: testSecret,
-    })
-    assert.equal(standalone.oidcIssuer, idpIssuer)
+    const standalone = loadConfig({ MOYAI_AUTH_MODE: "accounts", MOYAI_SESSION_SECRET: testSecret })
     assert.equal(standalone.litellmApiUrl, undefined)
-    assert.equal(standalone.oidcTeamClaim, "groups")
 
     assert.throws(
       () => new OidcLogin({ ...oidcWithGatewayConfig, sessionSecret: "short" }, new MemoryStore()),
       /MOYAI_SESSION_SECRET/,
     )
+    assert.throws(
+      () => new OidcLogin({ ...oidcWithGatewayConfig, issuer: "http://idp.example.test" }, new MemoryStore()),
+      /Issuer URL/,
+    )
+    assert.throws(() => new OidcLogin({ ...oidcWithGatewayConfig, clientId: " " }, new MemoryStore()), /client ID/)
   })
 
   it("verifies RS256 and ES256 ID tokens, handles JWKS key rotation, and rejects bad claims", async (t) => {
@@ -203,7 +200,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
 
     const store = new MemoryStore()
     const login = new OidcLogin(oidcWithGatewayConfig, store)
-    const gateway = new LiteLLMGateway(oidcWithGatewayConfig, login)
+    const gateway = new LiteLLMGateway(accountsConfig, login)
 
     let expectedNonce = ""
     let accessJwt1 = ""
@@ -327,15 +324,15 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
       throw new Error(`Unexpected fetch: ${url}`)
     })
 
-    const server = await createServer({ config: oidcWithGatewayConfig })
+    const server = await serverWithSso(accountsConfig)
     try {
       // Unauthenticated requests are rejected, discovery stays public, dev login is disabled.
       const unauth = await server.app.inject({ method: "GET", url: "/api/me" })
       assert.equal(unauth.statusCode, 401)
       const cfg = await server.app.inject({ method: "GET", url: "/api/auth/config" })
       assert.equal(cfg.statusCode, 200)
-      assert.equal(cfg.json().mode, "oidc")
-      assert.equal(cfg.json().oidcEnabled, true)
+      assert.equal(cfg.json().mode, "accounts")
+      assert.equal(cfg.json().ssoSignIn, true)
       const devLoginUnauth = await server.app.inject({ method: "POST", url: "/api/auth/login", payload: { email: "x@y.test" } })
       assert.equal(devLoginUnauth.statusCode, 401)
 
@@ -452,14 +449,12 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     })
 
     const standaloneConfig = loadConfig({
-      MOYAI_AUTH_MODE: "oidc",
+      MOYAI_AUTH_MODE: "accounts",
       MOYAI_PUBLIC_URL: publicUrl,
-      MOYAI_OIDC_ISSUER: idpIssuer,
-      MOYAI_OIDC_CLIENT_ID: clientId,
       MOYAI_SESSION_SECRET: testSecret,
       MOYAI_TEMPORAL_ENABLED: "false",
     })
-    const server = await createServer({ config: standaloneConfig })
+    const server = await serverWithSso(standaloneConfig, { issuer: idpIssuer, clientId })
     try {
       const start = await server.app.inject({ method: "POST", url: "/api/auth/oidc/start" })
       const authUrl = new URL(start.json().url)
@@ -546,7 +541,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
 
     const store = new MemoryStore()
     const login = new OidcLogin(oidcWithGatewayConfig, store)
-    const gateway = new LiteLLMGateway(oidcWithGatewayConfig, login)
+    const gateway = new LiteLLMGateway(accountsConfig, login)
 
     // 1. Re-login with identical refresh token must NOT revoke it; re-login with a new token DOES revoke the old one.
     const flow1 = await login.begin()
@@ -624,7 +619,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     })
 
     const login = new OidcLogin(oidcWithGatewayConfig, new MemoryStore())
-    const gateway = new LiteLLMGateway(oidcWithGatewayConfig, login)
+    const gateway = new LiteLLMGateway(accountsConfig, login)
 
     const flow = await login.begin()
     expectedNonce = new URL(flow.url).searchParams.get("nonce")!
@@ -690,7 +685,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     })
 
     const login = new OidcLogin(oidcWithGatewayConfig, new MemoryStore())
-    const gateway = new LiteLLMGateway(oidcWithGatewayConfig, login)
+    const gateway = new LiteLLMGateway(accountsConfig, login)
 
     // 1. Login succeeds when access_token has a different issuer and omits groups (groups only in id_token).
     const flow1 = await login.begin()
@@ -778,7 +773,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
 
     const store = new MemoryStore()
     const login = new OidcLogin(oidcWithGatewayConfig, store)
-    const gateway = new LiteLLMGateway(oidcWithGatewayConfig, login)
+    const gateway = new LiteLLMGateway(accountsConfig, login)
 
     const flow = await login.begin()
     expectedNonce = new URL(flow.url).searchParams.get("nonce")!
@@ -841,7 +836,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
 
     const store = new MemoryStore()
     const login = new OidcLogin(oidcWithGatewayConfig, store)
-    const gateway = new LiteLLMGateway(oidcWithGatewayConfig, login)
+    const gateway = new LiteLLMGateway(accountsConfig, login)
 
     const flow = await login.begin()
     expectedNonce = new URL(flow.url).searchParams.get("nonce")!
@@ -903,7 +898,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
 
     const store = new MemoryStore()
     const login = new OidcLogin(oidcWithGatewayConfig, store)
-    const gateway = new LiteLLMGateway(oidcWithGatewayConfig, login)
+    const gateway = new LiteLLMGateway(accountsConfig, login)
 
     const flow = await login.begin()
     expectedNonce = new URL(flow.url).searchParams.get("nonce")!

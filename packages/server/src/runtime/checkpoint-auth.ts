@@ -2,7 +2,7 @@ import { createHmac, timingSafeEqual } from "node:crypto"
 import type { AppConfig } from "../config.js"
 
 export function checkpointSecret(config: AppConfig): string | undefined {
-  if (config.authMode === "litellm" || config.authMode === "oidc") return config.sessionSecret
+  if (config.authMode === "litellm" || config.authMode === "accounts") return config.sessionSecret
   if (config.authMode === "proxy") return config.authProxySecret
 }
 

@@ -21,7 +21,7 @@ import type { GatewayAccount } from "./GatewaySignIn"
 import { currentAppearance, setAppearance } from "../appearance"
 import "./sidebar.css"
 
-export type NavTab = "sessions" | "bots" | "automations" | "integrations" | "skills" | "admin"
+export type NavTab = "sessions" | "bots" | "automations" | "integrations" | "skills" | "settings"
 
 interface SidebarProps {
   account?: GatewayAccount
@@ -137,7 +137,7 @@ export function Sidebar({
               ["automations", "Automations", Clock],
               ["integrations", "Integrations", Plug],
               ...(account?.skillsEnabled ? [["skills", "Skills", BookOpen] as const] : []),
-              ...(account?.role === "admin" ? [["admin", "Admin", Settings] as const] : []),
+              ...(account ? [["settings", "Settings", Settings] as const] : []),
             ] as const
           ).map(([id, label, Icon]) => (
             <Button

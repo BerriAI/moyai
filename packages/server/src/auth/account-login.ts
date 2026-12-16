@@ -1,0 +1,120 @@
+import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:crypto"
+import type { AppConfig } from "../config.js"
+import type { Store } from "../db/store.js"
+import { SignInRequired, type DelegatedGatewayLogin } from "../gateway/login.js"
+import { signInEndpoint } from "../gateway/url.js"
+import type { AuthUser } from "./auth.js"
+import { directoryId } from "./accounts.js"
+
+export interface LoginProvider {
+  startPath: string
+  callbackPath: string
+  current(): Promise<DelegatedGatewayLogin | null>
+}
+
+/**
+ * Routes sign-in to the active identity provider and gateway calls to the account
+ * that started them. Password accounts have no identity provider token, so their
+ * gateway calls use the deployment's LiteLLM key when one is configured.
+ */
+export class AccountLogin implements DelegatedGatewayLogin {
+  readonly publicUrl: string
+  readonly sessionCookie: string
+  readonly startPath: string
+  readonly callbackPath: string
+  readonly skillsHubUrl?: string
+  private readonly key: Buffer
+  private readonly gatewayRoot?: string
+
+  constructor(private readonly config: AppConfig, private readonly store: Store, private readonly provider: LoginProvider) {
+    this.publicUrl = signInEndpoint(config.publicUrl, "MOYAI_PUBLIC_URL")
+    this.sessionCookie = this.publicUrl.startsWith("https:") ? "__Host-moyai_session" : "moyai_session"
+    this.startPath = provider.startPath
+    this.callbackPath = provider.callbackPath
+    this.key = Buffer.from(hkdfSync("sha256", config.sessionSecret, "moyai-accounts-v1", "run-capability", 32))
+    if (config.litellmApiUrl) {
+      this.gatewayRoot = signInEndpoint(config.litellmApiUrl, "LITELLM_API_URL").replace(/\/v1$/, "")
+      this.skillsHubUrl = `${this.gatewayRoot}/ui/skills`
+    }
+  }
+
+  private async login(): Promise<DelegatedGatewayLogin> {
+    const login = await this.provider.current()
+    if (!login) throw new SignInRequired("Single sign-on is not configured.")
+    return login
+  }
+
+  async begin() { return (await this.login()).begin() }
+  async finish(cookie: string | undefined, state: unknown, code: unknown) { return (await this.login()).finish(cookie, state, code) }
+  async identify(cookie?: string) { return (await this.login()).identify(cookie) }
+
+  async logout(cookie?: string) {
+    await (await this.provider.current())?.logout(cookie)
+  }
+
+  seal(purpose: string, value: object): string {
+    const iv = randomBytes(12)
+    const cipher = createCipheriv("aes-256-gcm", this.key, iv)
+    cipher.setAAD(Buffer.from(purpose))
+    const ciphertext = Buffer.concat([cipher.update(JSON.stringify(value)), cipher.final()])
+    return Buffer.concat([iv, cipher.getAuthTag(), ciphertext]).toString("base64url")
+  }
+
+  open<T>(purpose: string, sealed?: string | null): T | null {
+    if (!sealed) return null
+    try {
+      const data = Buffer.from(sealed, "base64url")
+      const decipher = createDecipheriv("aes-256-gcm", this.key, data.subarray(0, 12))
+      decipher.setAAD(Buffer.from(purpose))
+      decipher.setAuthTag(data.subarray(12, 28))
+      return JSON.parse(Buffer.concat([decipher.update(data.subarray(28)), decipher.final()]).toString()) as T
+    } catch {
+      return null
+    }
+  }
+
+  async account(userId: string, expectedRevision?: string): Promise<{ user: AuthUser; revision: string }> {
+    const local = await this.passwordAccount(userId, expectedRevision)
+    if (local) return local
+    const account = await (await this.login()).account(userId, expectedRevision)
+    await this.assertActive(account.user)
+    return account
+  }
+
+  async hasActiveGrant(userId: string, expectedRevision?: string): Promise<boolean> {
+    try {
+      if (await this.passwordAccount(userId, expectedRevision)) return true
+    } catch (error) {
+      if (error instanceof SignInRequired) return false
+      throw error
+    }
+    const login = await this.provider.current()
+    return Boolean(login && await login.hasActiveGrant(userId, expectedRevision))
+  }
+
+  async request(userId: string, path: string, init: RequestInit = {}, revision?: string): Promise<Response> {
+    if (!(await this.passwordAccount(userId, revision))) {
+      const login = await this.login()
+      await this.assertActive((await login.account(userId, revision)).user)
+      return login.request(userId, path, init, revision)
+    }
+    if (!this.gatewayRoot || !this.config.litellmApiKey) {
+      throw Object.assign(new Error("This deployment has no LiteLLM key for password accounts. Sign in with single sign-on to use your team's models."), { statusCode: 503 })
+    }
+    const headers = new Headers(init.headers)
+    headers.set("authorization", `Bearer ${this.config.litellmApiKey}`)
+    return fetch(this.gatewayRoot + path, { ...init, headers, redirect: "error" })
+  }
+
+  private async assertActive(identity: AuthUser) {
+    if ((await this.store.getUser(directoryId(identity)))?.disabled) throw new SignInRequired("Your Moyai account is disabled.")
+  }
+
+  private async passwordAccount(userId: string, expectedRevision?: string) {
+    const user = await this.store.getUser(userId)
+    if (!user?.passwordHash) return null
+    const revision = `password:${user.sessionEpoch}:${user.teamId ?? ""}`
+    if (user.disabled || (expectedRevision && expectedRevision !== revision)) throw new SignInRequired("Sign in to Moyai again.")
+    return { user: { id: user.id, email: user.email, name: user.name, role: user.role, teamId: user.teamId }, revision }
+  }
+}

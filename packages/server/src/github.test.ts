@@ -8,7 +8,9 @@ import { registerGitHubRoutes } from "./routes/github.js"
 import { MemoryStore } from "./db/store.js"
 import { SessionOrchestrator } from "./runtime/lifecycle.js"
 import { LiteLLMGateway } from "./gateway/litellm.js"
-import { registerProxyApiAuthentication, registerProxyOriginProtection } from "./auth/auth.js"
+import { createAuthenticator, registerProxyApiAuthentication, registerProxyOriginProtection } from "./auth/auth.js"
+import { Accounts } from "./auth/accounts.js"
+import { registerAuthRoutes } from "./routes/auth.js"
 import type { RunnerTurnRequest } from "@moyai/shared"
 
 const now = Date.parse("2026-12-14T12:00:00Z")
@@ -30,8 +32,7 @@ describe("self-service GitHub access", () => {
   it("allows self-service setup when legacy App credentials have no configured organization", async () => {
     const origin = "https://moyai.example.com"
     const github = new GitHubAccess(loadConfig({
-      MOYAI_AUTH_MODE: "oidc", MOYAI_PUBLIC_URL: origin,
-      MOYAI_OIDC_ISSUER: "https://idp.example.com", MOYAI_OIDC_CLIENT_ID: "moyai",
+      MOYAI_AUTH_MODE: "accounts", MOYAI_PUBLIC_URL: origin,
       MOYAI_SESSION_SECRET: randomBytes(32).toString("base64url"),
       GITHUB_APP_ID: "42", GITHUB_APP_SLUG: "moyai-test", GITHUB_APP_PRIVATE_KEY: privateKey,
     }))
@@ -46,8 +47,7 @@ describe("self-service GitHub access", () => {
   it("allows an OIDC member to bootstrap GitHub and reserves later installations for the owner or an admin", async () => {
     const origin = "https://moyai.example.com"
     const oidcConfig = loadConfig({
-      MOYAI_AUTH_MODE: "oidc", MOYAI_PUBLIC_URL: origin,
-      MOYAI_OIDC_ISSUER: "https://idp.example.com", MOYAI_OIDC_CLIENT_ID: "moyai",
+      MOYAI_AUTH_MODE: "accounts", MOYAI_PUBLIC_URL: origin,
       MOYAI_SESSION_SECRET: randomBytes(32).toString("base64url"),
     })
     const store = new MemoryStore()
@@ -103,7 +103,6 @@ describe("self-service GitHub access", () => {
     const scopedToken = randomBytes(32).toString("base64url")
     const config = loadConfig({
       MOYAI_AUTH_MODE: "proxy", MOYAI_PUBLIC_URL: origin, MOYAI_AUTH_PROXY_SECRET: proxySecret,
-      MOYAI_ADMIN_EMAILS: "admin@example.com",
     })
     const store = new MemoryStore()
     let clock = now
@@ -158,7 +157,9 @@ describe("self-service GitHub access", () => {
     function server() {
       const app = Fastify()
       registerProxyOriginProtection(app, config)
-      registerProxyApiAuthentication(app, config)
+      const accounts = new Accounts(config, store)
+      registerProxyApiAuthentication(app, config, createAuthenticator(config, accounts))
+      registerAuthRoutes(app, config, { accounts })
       const github = new GitHubAccess(config, stub, () => clock, store)
       registerGitHubRoutes(app, config, github)
       t.after(() => app.close())
@@ -168,6 +169,7 @@ describe("self-service GitHub access", () => {
     const headers = (email: string) => ({ "x-moyai-auth-secret": proxySecret, "x-moyai-user-email": email })
     const admin = headers("admin@example.com")
     const member = headers("member@example.com")
+    assert.equal((await app.inject({ method: "POST", url: "/api/auth/setup", headers: admin })).statusCode, 200)
     assert.equal((await app.inject({ method: "POST", url: "/api/github/manifest/start", headers: member, payload: {} })).statusCode, 403)
     const manifestResponse = await app.inject({
       method: "POST", url: "/api/github/manifest/start", headers: { ...admin, "x-forwarded-host": "untrusted.example.com" },

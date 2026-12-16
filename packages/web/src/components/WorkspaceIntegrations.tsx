@@ -54,7 +54,7 @@ export default function WorkspaceIntegrations() {
 
   return <div className="management-panel integrations-panel">
     <div className="panel-content">
-      <PanelHeader eyebrow="Admin" title="Workspace Integrations" description="Connect a workspace bot so people can start Moyai sessions from chat.">
+      <PanelHeader title="Slack" description="Connect a workspace bot so people can start Moyai sessions from chat.">
         <Button variant="outline" disabled={loading} onClick={() => void refresh()}><RefreshCw size={14} /> Refresh</Button>
       </PanelHeader>
       {(error || status?.error) && <ErrorNotice>{error || status?.error}</ErrorNotice>}

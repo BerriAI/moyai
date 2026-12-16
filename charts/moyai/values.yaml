@@ -100,6 +100,8 @@ storage:
 
 # Auth / SSO
 auth:
+  # For accounts, set publicUrl and sessionSecretExistingSecret; the first visitor creates the
+  # admin and configures single sign-on in Settings.
   # For litellm, set gateway.apiBase, publicUrl and sessionSecretExistingSecret.
   # Connect publicUrl in the gateway dashboard.
   # Legacy shared GitHub installation overrides require proxy mode, an organization-restricted access proxy,
@@ -108,13 +110,6 @@ auth:
   proxy:
     existingSecret: ""
     secretKey: "MOYAI_AUTH_PROXY_SECRET"
-  oidcIssuer: ""
-  oidcClientId: ""
-  # Existing Kubernetes Secret with key MOYAI_OIDC_CLIENT_SECRET (for confidential OIDC clients)
-  oidcClientSecretExistingSecret: ""
-  oidcScopes: ""
-  oidcTeamClaim: ""
-  oidcAudience: ""
   # Existing Kubernetes Secret with key MOYAI_SESSION_SECRET
   sessionSecretExistingSecret: ""
 

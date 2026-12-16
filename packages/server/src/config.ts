@@ -88,15 +88,9 @@ const ConfigSchema = z.object({
   localCheckpointDir: z.string().default("/tmp/moyai-checkpoints"),
 
   // Proxy mode verifies a shared secret from the deployment's identity-aware access proxy.
-  authMode: z.enum(["litellm", "proxy", "oidc", "local", "dev"]).default("dev"),
+  // Accounts mode keeps users, roles and single sign-on settings in Moyai's database.
+  authMode: z.enum(["accounts", "litellm", "proxy", "local", "dev"]).default("dev"),
   authProxySecret: z.string().min(32).optional(),
-  adminEmails: z.array(z.string()).default([]),
-  oidcIssuer: z.string().optional(),
-  oidcClientId: z.string().optional(),
-  oidcClientSecret: z.string().optional(),
-  oidcScopes: z.string().default("openid profile email offline_access"),
-  oidcTeamClaim: z.string().default("groups"),
-  oidcAudience: z.string().optional(),
   sessionSecret: z.string().default(DEFAULT_SESSION_SECRET),
 
   // OpenTelemetry
@@ -112,8 +106,6 @@ export type AppConfig = z.infer<typeof ConfigSchema>
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   let litellmApiBase = env.LITELLM_API_BASE
   let litellmApiUrl: string | undefined
-  let oidcIssuer = env.MOYAI_OIDC_ISSUER?.trim() || undefined
-  const oidcClientId = env.MOYAI_OIDC_CLIENT_ID?.trim() || undefined
   if (env.MOYAI_AUTH_MODE === "litellm") {
     const url = env.LITELLM_API_URL?.trim()
     if (!url) throw new Error("MOYAI_AUTH_MODE=litellm requires LITELLM_API_URL, e.g. https://gateway.example.com.")
@@ -121,9 +113,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     litellmApiUrl = gateway
     litellmApiBase = gateway.endsWith("/v1") ? gateway : `${gateway}/v1`
   } else if (env.MOYAI_AUTH_MODE === "oidc") {
-    if (!oidcIssuer) throw new Error("MOYAI_AUTH_MODE=oidc requires MOYAI_OIDC_ISSUER, e.g. https://idp.example.com.")
-    oidcIssuer = signInEndpoint(oidcIssuer, "MOYAI_OIDC_ISSUER")
-    if (!oidcClientId) throw new Error("MOYAI_AUTH_MODE=oidc requires MOYAI_OIDC_CLIENT_ID.")
+    throw new Error("Replace MOYAI_AUTH_MODE=oidc with MOYAI_AUTH_MODE=accounts, then configure single sign-on in Settings.")
+  } else if (env.MOYAI_AUTH_MODE === "accounts") {
     const url = env.LITELLM_API_URL?.trim()
     if (url) {
       const gateway = signInEndpoint(url, "LITELLM_API_URL")
@@ -176,15 +167,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     localCheckpointDir: env.MOYAI_LOCAL_CHECKPOINT_DIR,
     authMode: env.MOYAI_AUTH_MODE,
     authProxySecret: env.MOYAI_AUTH_PROXY_SECRET,
-    adminEmails: env.MOYAI_ADMIN_EMAILS
-      ? env.MOYAI_ADMIN_EMAILS.split(",").map(email => email.trim().toLowerCase()).filter(Boolean)
-      : undefined,
-    oidcIssuer,
-    oidcClientId,
-    oidcClientSecret: env.MOYAI_OIDC_CLIENT_SECRET || undefined,
-    oidcScopes: env.MOYAI_OIDC_SCOPES || undefined,
-    oidcTeamClaim: env.MOYAI_OIDC_TEAM_CLAIM || undefined,
-    oidcAudience: env.MOYAI_OIDC_AUDIENCE?.trim() || undefined,
     sessionSecret: env.MOYAI_SESSION_SECRET,
     otelEndpoint: env.OTEL_EXPORTER_OTLP_ENDPOINT,
     otelServiceName: env.OTEL_SERVICE_NAME,
