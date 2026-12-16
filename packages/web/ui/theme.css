@@ -55,7 +55,7 @@
   --ui-font-mono: "Geist Mono", ui-monospace, monospace;
   --ui-gutter: clamp(24px, 5vw, 88px);
   --ui-page-width: 1040px;
-  --ui-reading-width: 840px;
+  --ui-reading-width: 980px;
   --ui-radius: 8px;
   --ui-control-height: 38px;
 }

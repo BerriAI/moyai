@@ -86,13 +86,13 @@ function RailButton({ label, active, onClick, children }: {
   </Tooltip.Root>
 }
 
-export function SidebarPane({ title, className, onCollapse, children }: {
-  title: string; className: string; onCollapse?: () => void; children: React.ReactNode
+export function SidebarPane({ title, className, onCollapse, header, children }: {
+  title: string; className: string; onCollapse?: () => void; header?: React.ReactNode; children: React.ReactNode
 }) {
   return <nav aria-label={title} className={`sidebar-pane ${className}`}>
-    {onCollapse && <header>
-      <h2>{title}</h2>
-      <SidebarToggle collapsed={false} onToggle={onCollapse} />
+    {(header || onCollapse) && <header>
+      {header || <h2>{title}</h2>}
+      {onCollapse && <SidebarToggle collapsed={false} onToggle={onCollapse} />}
     </header>}
     {children}
   </nav>
@@ -147,11 +147,11 @@ export function Sidebar({
         </footer>
       </div>
     </Tooltip.Provider>
-    {showList && <SidebarPane title="Sessions" className="recent-sessions" onCollapse={mobileOpen ? undefined : onToggle}>
-      <button className="sidebar-link" onClick={() => open(null)}
+    {showList && <SidebarPane title="Sessions" className="recent-sessions" onCollapse={mobileOpen ? undefined : onToggle}
+      header={<div className="recent-sessions-toolbar"><button className="sidebar-link" onClick={() => open(null)}
         aria-current={activeTab === "sessions" && !activeSessionId ? "page" : undefined}>
         <SquarePen size={16} />New session
-      </button>
+      </button></div>}>
       <label className="sidebar-link sidebar-search">
         <Search size={17} />
         <input type="search" aria-label="Search sessions" placeholder="Search" value={search}
