@@ -11,6 +11,8 @@ import {
   type RunnerStreamEvent,
   type Run,
   type Session,
+  type OpenSessionPullRequest,
+  SessionGitRepository,
   type SessionEvent,
   type SessionEventKind,
   Mentions,
@@ -26,7 +28,7 @@ import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { currentTracestate, extractTraceContext, injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
 import { leaseSeconds, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
 import type { CheckpointStorage } from "./storage.js"
-import { GitHubAccess } from "../github.js"
+import { GitHubAccess, GitHubAccessError } from "../github.js"
 import { SecretBox } from "../workspace/messages.js"
 import { admitTask, chatSettings, reportTask, taskError, taskKey, type TaskRequest } from "./tasks.js"
 import { delegationAccess } from "./delegation-access.js"
@@ -734,6 +736,60 @@ export class SessionOrchestrator {
   private async runner(session: Session): Promise<RunnerEndpoint> {
     if (!session.sandboxId || !session.sandboxEndpoint) throw new Error("Session sandbox is not active")
     return this.sandboxes.connect?.(session.sandboxId) ?? { endpoint: session.sandboxEndpoint }
+  }
+
+  private async gitRequest(session: Session, path: string, init?: RequestInit) {
+    let response: Response
+    try {
+      const { endpoint, headers } = await this.runner(session)
+      response = await fetch(`${endpoint}${path}`, {
+        ...init,
+        headers: injectTraceHeaders({ ...headers, ...(init?.body ? { "content-type": "application/json" } : {}) }),
+        redirect: "error",
+        signal: AbortSignal.timeout(init?.body ? 60_000 : 10_000),
+      })
+    } catch {
+      throw new GitHubAccessError("Could not reach the session workspace. Try again shortly.")
+    }
+    const body = await response.json().catch(() => null) as { error?: unknown; repositories?: unknown } | null
+    if (response.ok) return body
+    throw new GitHubAccessError(
+      typeof body?.error === "string" ? body.error : "Could not read the session workspace.",
+      response.status === 401 ? 502 : response.status,
+    )
+  }
+
+  async gitStatus(session: Session) {
+    if (!session.sandboxId || !session.sandboxEndpoint || !["idle", "failed"].includes(session.status)) {
+      return { repositories: [] }
+    }
+    const query = new URLSearchParams({ sessionId: session.id, writerEpoch: String(session.writerEpoch) })
+    const body = await this.gitRequest(session, `/git?${query}`)
+    const parsed = SessionGitRepository.array().safeParse(body?.repositories)
+    if (!parsed.success) throw new GitHubAccessError("The session workspace returned invalid Git status.")
+    return { repositories: parsed.data }
+  }
+
+  async openPullRequest(session: Session, input: OpenSessionPullRequest) {
+    const { repositories } = await this.gitStatus(session)
+    const repo = repositories.find(item => item.path === input.path)
+    if (!repo || repo.repository !== input.repository || repo.branch !== input.branch || repo.lastCommit?.id !== input.commit) {
+      throw new GitHubAccessError("The checkout changed or is not active. Refresh its Git status and try again.", 409)
+    }
+    return this.github.openSessionPullRequest(session.userId, input, async token => {
+      const current = await this.store.getSession(session.id)
+      if (!current || current.sandboxId !== session.sandboxId || current.writerEpoch !== session.writerEpoch ||
+          !["idle", "failed"].includes(current.status)) {
+        throw new SessionBusy()
+      }
+      await this.gitRequest(session, "/git/push", {
+        method: "POST",
+        body: JSON.stringify({
+          sessionId: session.id, writerEpoch: session.writerEpoch, path: input.path,
+          repository: input.repository, branch: input.branch, commit: input.commit, token,
+        }),
+      })
+    })
   }
 
   private async assertTurnOwnership(

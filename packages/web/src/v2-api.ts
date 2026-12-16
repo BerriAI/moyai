@@ -14,6 +14,8 @@ import type {
   HarnessEntry,
   Run,
   Session,
+  OpenSessionPullRequest,
+  SessionGitRepository,
   SessionEvent,
   SlackProfileLinkPreview,
   SlackStatus,
@@ -130,6 +132,10 @@ export const api = {
     req<{ session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] }>(
       `/api/sessions/${encodeURIComponent(id)}${metadataOnly ? "?metadataOnly=true" : ""}`,
     ),
+  sessionGit: (id: string, signal?: AbortSignal) =>
+    req<{ repositories: SessionGitRepository[] }>(`/api/sessions/${id}/git`, { signal }),
+  openPullRequest: (id: string, input: OpenSessionPullRequest) =>
+    req<{ url: string }>(`/api/sessions/${id}/pull-requests`, { method: "POST", body: JSON.stringify(input) }),
   createSession: (body: {
     title?: string
     prompt?: string

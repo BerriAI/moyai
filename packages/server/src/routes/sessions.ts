@@ -2,6 +2,7 @@ import type { FastifyInstance } from "fastify"
 import type { ServerResponse } from "node:http"
 import {
   CreateSessionInputSchema,
+  OpenSessionPullRequest,
   SendMessageInputSchema,
   SwitchHarnessInputSchema,
 } from "@moyai/shared"
@@ -117,6 +118,21 @@ export function registerSessionRoutes(
     const { id } = request.params as { id: string }
     const deleted = await orchestrator.deleteSession(id)
     return reply.status(deleted ? 200 : 404).send({ ok: deleted })
+  })
+
+  app.get("/api/sessions/:id/git", async (request, reply) => {
+    const { id } = request.params as { id: string }
+    const session = await store.getSession(id)
+    if (!session) return reply.status(404).send({ error: "Session not found" })
+    return orchestrator.gitStatus(session)
+  })
+
+  app.post("/api/sessions/:id/pull-requests", async (request, reply) => {
+    const { id } = request.params as { id: string }
+    const session = await store.getSession(id)
+    if (!session) return reply.status(404).send({ error: "Session not found" })
+    const input = OpenSessionPullRequest.parse(request.body)
+    return reply.status(201).send(await orchestrator.openPullRequest(session, input))
   })
 
   app.post("/api/sessions/:id/messages", async (request, reply) => {
