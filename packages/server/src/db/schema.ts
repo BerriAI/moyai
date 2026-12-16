@@ -149,11 +149,7 @@ export const appSettingsTable = pgTable("app_settings", {
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 })
 
-export const BOOTSTRAP_SQL = `
-CREATE TABLE IF NOT EXISTS sandbox_warm_demand (
-  pool TEXT PRIMARY KEY,
-  allocations TIMESTAMPTZ[] NOT NULL
-);
+export const CHECKPOINT_SCHEMA_SQL = `
 -- Checkpoint relay archives: one manifest per key, bytes in ordered ~1 MiB chunks. A replacement
 -- writes a new generation and swaps the manifest in the same transaction that removes the old one.
 CREATE TABLE IF NOT EXISTS checkpoint_archives (
@@ -171,6 +167,14 @@ CREATE TABLE IF NOT EXISTS checkpoint_chunks (
   PRIMARY KEY (key, generation, seq)
 );
 CREATE INDEX IF NOT EXISTS checkpoint_archives_created ON checkpoint_archives (created_at);
+`
+
+export const BOOTSTRAP_SQL = `
+CREATE TABLE IF NOT EXISTS sandbox_warm_demand (
+  pool TEXT PRIMARY KEY,
+  allocations TIMESTAMPTZ[] NOT NULL
+);
+${CHECKPOINT_SCHEMA_SQL}
 CREATE TABLE IF NOT EXISTS sandbox_warm_slots (
   pool TEXT NOT NULL,
   slot INTEGER NOT NULL,
