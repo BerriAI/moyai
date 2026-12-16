@@ -1556,7 +1556,8 @@ export class SessionOrchestrator {
         if (command.kind === "interrupt") {
           const res = await fetch(`${endpoint}/turns/${run.id}/interrupt`, options)
           if (!res.ok) throw new Error("Interrupt delivery failed")
-          const { ok, result } = await res.json() as { ok?: boolean; result?: unknown }
+          const { ok, result, nativeSessionId } = await res.json() as
+            { ok?: boolean; result?: unknown; nativeSessionId?: unknown }
           if (typeof ok !== "boolean") throw new Error("Unexpected interrupt response")
           const completion = result === undefined ? undefined : RunnerStreamEventSchema.parse(result)
           if (completion && completion.type !== "complete") throw new Error("Unexpected interrupt result")
@@ -1569,8 +1570,12 @@ export class SessionOrchestrator {
               throw new Error("Runner binding changed during interrupt")
             }
             if (ok) return
-            if (completion) await this.finishRun(tx, active, "completed", completion.text, completion)
-            else await this.finishRun(tx, active, "interrupted", "Run interrupted by user")
+            if (completion) {
+              if (typeof nativeSessionId === "string" && nativeSessionId !== current.nativeSessionId) {
+                await tx.updateSession(session.id, { nativeSessionId })
+              }
+              await this.finishRun(tx, active, "completed", completion.text, completion)
+            } else await this.finishRun(tx, active, "interrupted", "Run interrupted by user")
             return true
           })
         } else if (command.kind === "approval") {

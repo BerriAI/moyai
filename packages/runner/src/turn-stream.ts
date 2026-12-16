@@ -14,6 +14,7 @@ export class TurnStream {
   private response?: { stream: ServerResponse; keepalive: NodeJS.Timeout }
   private finished = false
   private completedLine?: string
+  private nativeSessionLine?: string
 
   constructor(
     readonly runId: string,
@@ -24,6 +25,11 @@ export class TurnStream {
 
   completedResult(): unknown {
     if (this.completedLine) return JSON.parse(this.completedLine)
+  }
+
+  nativeSessionId(): string | undefined {
+    if (!this.nativeSessionLine) return
+    return (JSON.parse(this.nativeSessionLine) as { nativeSessionId: string }).nativeSessionId
   }
 
   attach(response: ServerResponse, after: number) {
@@ -53,6 +59,7 @@ export class TurnStream {
       return value
     }) + "\n"
     if (event.type === "complete") this.completedLine = line
+    if (event.type === "native_session") this.nativeSessionLine = line
     this.lines.push(line)
     this.bytes += Buffer.byteLength(line)
     while (this.bytes > MAX_REPLAY_BYTES) {

@@ -378,8 +378,11 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     const { runId } = request.params as { runId: string }
     if (!admissions.has(runId)) admissions.set(runId, "interrupted")
     const interrupted = activity.interruptRun(runId)
-    const result = !interrupted && turn?.runId === runId ? turn.completedResult() : undefined
-    return reply.send(result === undefined ? { ok: interrupted } : { ok: interrupted, result })
+    if (!interrupted && turn?.runId === runId) {
+      const result = turn.completedResult()
+      if (result !== undefined) return reply.send({ ok: false, result, nativeSessionId: turn.nativeSessionId() })
+    }
+    return reply.send({ ok: interrupted })
   })
 
   app.post("/approvals/:approvalId/decide", async (request, reply) => {

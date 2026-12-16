@@ -314,8 +314,8 @@ it("Stop preserves a completed result still in flight from the runner", { skip: 
     const write = raw.write.bind(raw)
     const end = raw.end.bind(raw)
     t.mock.method(raw, "write", (line: string) => {
-      if (!line.includes('"type":"complete"')) return write(line)
-      terminal.resolve()
+      if (!line.includes('"type":"complete"') && !line.includes('"type":"native_session"')) return write(line)
+      if (line.includes('"type":"complete"')) terminal.resolve()
       void flush.promise.then(() => write(line))
       return true
     })
@@ -335,6 +335,10 @@ it("Stop preserves a completed result still in flight from the runner", { skip: 
     const current = await store.getRun(run.id)
     return current?.finishedAt ? current : undefined
   }, 8_000)
+  assert.equal(
+    (await store.getSession(session.id))?.nativeSessionId, `native-${session.id}`,
+    "Stop committed the completion without the native session id the activity had not persisted yet",
+  )
   flush.resolve()
   assert.equal(finished.status, "completed")
   const results = (await store.listEvents(session.id)).filter(event => event.runId === run.id && event.kind === "assistant_message")
