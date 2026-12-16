@@ -100,7 +100,7 @@ export interface SenderProfile {
 export interface ConversationRoute {
   owner: SenderProfile
   source?: Record<string, string>
-  configure?(): Promise<string | undefined>
+  configure?(session?: Session): Promise<string | undefined>
   allowed?(): Promise<boolean>
   beforeSubmit?(runId: string): Promise<() => Promise<void>>
 }
@@ -617,42 +617,20 @@ export class WorkspaceMessages {
       const { owner } = route
       const { userId, teamId, revision } = owner.account
       const conversationKey = `${this.channel.id}:conversation:${installation}:${owner.senderId}:${userId}:${context.conversation.id}`
-      const readBinding = async () =>
-        this.box.open<{ id: string; openingMessageId?: string }>(conversationKey, await this.store.getGatewayGrant(conversationKey))
-      let binding = await readBinding()
-      if (route.configure && binding?.openingMessageId !== message.id) {
-        if (binding) {
-          await registerFollowUp()
-          await release()
-        }
-        const deadline = Date.now() + turnWaitMs
-        for (;;) {
-          if (signal.aborted || await context.isCurrentInstallation?.() === false) return
-          const admission = waiter ? await this.updateFollowUp(queueKey, waiter, "claim") : "admitted"
-          if (admission === "expired") return
-          if (admission === "admitted") break
-          if (Date.now() >= deadline) throw new SessionBusy()
-          await delay(1000, undefined, { signal }).catch(() => {})
-        }
-        if (signal.aborted || !await this.canDeliver(installation, owner.senderId, userId, revision)
-          || await this.profileId(installation, owner.senderId) !== owner.linkId
-          || await context.isCurrentInstallation?.() === false) return
-        const id = waiter
-        const heartbeat = id && setInterval(() => {
-          void this.updateFollowUp(queueKey, id, "claim").catch(() => {})
-          void context.isCurrentInstallation?.().catch(() => {})
-        }, followUpLeaseMs / 3).unref()
-        try {
-          const response = await route.configure()
-          if (response !== undefined) return response
-        } finally {
-          if (heartbeat) clearInterval(heartbeat)
-        }
-        binding = await readBinding()
-      }
+      const binding = this.box.open<{ id: string; openingMessageId?: string }>(conversationKey, await this.store.getGatewayGrant(conversationKey))
       const { onQueued } = context
       const existing = binding && await this.store.getSession(binding.id)
       if (existing && (existing.userId !== userId || existing.teamId !== teamId)) return
+      if (existing) {
+        await registerFollowUp()
+        await release()
+      } else if (route.configure) {
+        if (signal.aborted || !await this.canDeliver(installation, owner.senderId, userId, revision)
+          || await this.profileId(installation, owner.senderId) !== owner.linkId
+          || await context.isCurrentInstallation?.() === false) return
+        const response = await route.configure()
+        if (response !== undefined) return response
+      }
       if ((context.followUpOnly || owner.senderId !== sender.id) && !existing) return
       if (!prompt) {
         if (context.followUpOnly || !await dedupe()) return
@@ -660,7 +638,6 @@ export class WorkspaceMessages {
       }
       if (await this.hasSeen(installation, message.id)) return
       if (existing && this.login && (await this.login.account(userId, revision)).user.teamId !== existing.teamId) return
-      if (existing) await registerFollowUp()
       if (context.followUpOnly) context.progress?.("queued")
       let session = existing
       if (!session) {
@@ -693,6 +670,7 @@ export class WorkspaceMessages {
         }
       }
       const deadline = Date.now() + turnWaitMs
+      let configure = existing && binding?.openingMessageId !== message.id ? route.configure : undefined
       let started: Awaited<ReturnType<WorkspaceSessions["startTurn"]>>
       for (;;) {
         if (signal.aborted) return
@@ -709,13 +687,27 @@ export class WorkspaceMessages {
           session = current
           if (await this.hasSeen(installation, message.id)) return
           if (await this.hasConversationRun(session, message.id)) return
-          if (session.status === "archived") throw new SessionBusy()
+          if (!configure && session.status === "archived") throw new SessionBusy()
           try {
-            if (session.status === "checkpointing" || session.status === "waiting_approval") throw new SessionBusy()
             if (await route.allowed?.() === false
               || await this.profileId(installation, owner.senderId) !== owner.linkId
               || !await this.canDeliver(installation, owner.senderId, userId, revision)
               || await context.isCurrentInstallation?.() === false || signal.aborted) return
+            if (configure) {
+              const id = waiter
+              const heartbeat = id && setInterval(() => {
+                void this.updateFollowUp(queueKey, id, "claim").catch(() => {})
+                void context.isCurrentInstallation?.().catch(() => {})
+              }, followUpLeaseMs / 3).unref()
+              try {
+                const response = await configure(session)
+                if (response !== undefined) return response
+                configure = undefined
+              } finally {
+                if (heartbeat) clearInterval(heartbeat)
+              }
+            }
+            if (session.status === "archived" || session.status === "checkpointing" || session.status === "waiting_approval") throw new SessionBusy()
             const source = context.source && { ...context.source, ...route.source, linkId: owner.linkId,
               ...(message.inputs && { inputs: this.box.seal("workspace:inputs", message.inputs) }) }
             const text = source && route.source ? workspaceDirection(source, prompt) : prompt

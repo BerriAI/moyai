@@ -1,4 +1,5 @@
 import { DEFAULT_HARNESSES } from "@moyai/shared"
+import type { Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
@@ -147,20 +148,17 @@ export class SlackSessionCommands {
 
   prepare(request: SlackRequest, sender: SenderProfile, isCurrent?: Admission["current"]) {
     const chat = !request.command ? chatSwitch(request.message.text) : undefined
-    if (request.command || chat) return () => this.run(request, sender, chat, isCurrent)
+    if (request.command || chat) return (session?: Session) => this.run(request, sender, session, chat, isCurrent)
   }
 
   private async run(
-    request: SlackRequest, sender: SenderProfile, chat?: ChatSwitch, isCurrent?: Admission["current"],
+    request: SlackRequest, sender: SenderProfile, session?: Session, chat?: ChatSwitch, isCurrent?: Admission["current"],
   ): Promise<string | undefined> {
     const { installation, channel, threadTs } = request
     let { command } = request
     if (command && (command.action !== "model" && command.action !== "agent")) return slackCommandHelp
     if (!threadTs) return
-    const session = await this.messages.conversationSession(
-      installation, sender.senderId, sender.account.userId, `${channel}:${threadTs}`,
-    )
-    if (!session || session.teamId !== sender.account.teamId) {
+    if (!session) {
       return command ? "Start a session in this thread first." : undefined
     }
     if (chat) {

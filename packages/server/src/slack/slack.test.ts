@@ -1503,6 +1503,50 @@ test("Slack owner switch replies wait through a slow session creation", { timeou
   assert.equal((await store.getSession(starts[0].sessionId))?.modelId, "anthropic/claude-haiku-5-5")
 })
 
+test("an ordinary Slack mention does not block an earlier plain reply on another replica", { timeout: 5000 }, async t => {
+  const { send, link, starts, signIn, store, workspace, makeWorkspace } = await setup()
+  const replica = makeWorkspace()
+  const app = Fastify()
+  const secondApp = Fastify()
+  registerSlackRoutes(app, config, workspace)
+  registerSlackRoutes(secondApp, config, replica)
+  t.after(async () => {
+    await Promise.all([workspace.close(), replica.close(), app.close(), secondApp.close()])
+  })
+  await signIn("first")
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  const root = "1700.100"
+  await signedEvent(app, slackEvent("start", "channel", "U2", { ts: root }))
+  let entered!: () => void
+  let resume!: () => void
+  const reading = new Promise<void>(resolve => { entered = resolve })
+  const gate = new Promise<void>(resolve => { resume = resolve })
+  const get = store.getGatewayGrant.bind(store)
+  let first = true
+  t.mock.method(store, "getGatewayGrant", async (key: string) => {
+    if (first && key.startsWith("slack:starting:")) {
+      first = false
+      entered()
+      await gate
+    }
+    return get(key)
+  })
+  try {
+    await signedEvent(secondApp, slackEvent("earlier", "channel", "U2", {
+      type: "message", threadTs: root, ts: "1700.101",
+    }))
+    await reading
+    await signedEvent(app, slackEvent("later", "channel", "U2", { threadTs: root, ts: "1700.102" }))
+    assert.equal(starts.length, 1)
+  } finally {
+    resume()
+  }
+  for (let attempt = 0; attempt < 40 && starts.length < 3; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 50))
+  }
+  assert.deepEqual(starts.map(turn => turn.message?.text), ["start", "earlier", "later"])
+})
+
 test("Slack replicas admit registered replies in timestamp order and discard expired waiters", async () => {
   let sawBusy!: () => void
   const busy = new Promise<void>(resolve => { sawBusy = resolve })
