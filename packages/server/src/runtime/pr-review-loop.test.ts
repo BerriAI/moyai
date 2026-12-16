@@ -68,6 +68,11 @@ async function fixture(env: NodeJS.ProcessEnv = {}) {
 
 type App = Awaited<ReturnType<typeof fixture>>["app"]
 
+async function until(predicate: () => boolean) {
+  for (let i = 0; i < 400 && !predicate(); i++) await new Promise(resolve => setTimeout(resolve, 10))
+  assert.ok(predicate())
+}
+
 let deliverySeq = 0
 function deliver(app: App, event: string, payload: unknown, { id = `delivery-${++deliverySeq}`, signature }: { id?: string; signature?: string | null } = {}) {
   const body = JSON.stringify(payload)
@@ -314,13 +319,94 @@ describe("pull request review loop", () => {
       assert.equal(queued?.pendingOperationKey, `pr-review:${prNumber}:${headSha}:d-busy`)
       // The turn finishes: the idle watcher delivers the queued wake and clears it.
       state.failTurns = 0
-      for (let i = 0; i < 400 && turns.length === 0; i++) await new Promise(resolve => setTimeout(resolve, 10))
-      assert.equal(turns.length, 1)
+      await until(() => turns.length === 1)
       assert.match(turns[0].prompt, /lost while busy/)
       assert.equal(turns[0].operationKey, `pr-review:${prNumber}:${headSha}:d-busy`)
       const flushed = await store.getSessionPullRequest(repository, prNumber)
       assert.equal(flushed?.pendingPrompt, null)
       assert.equal(flushed?.pendingOperationKey, null)
+    } finally { await app.close() }
+  })
+
+  it("clears a delivered wake only while it is still the queued one", async () => {
+    const { app, store } = await fixture()
+    try {
+      await store.upsertSessionPullRequest({
+        repository, prNumber, sessionId: "sess-pr", branch: input.branch, headSha,
+        greptileCleanSha: null, bugbotCleanSha: null, greptileTriggeredSha: null, bugbotTriggeredSha: null,
+        pendingPrompt: "newer finding", pendingOperationKey: "op-newer", status: "open",
+      })
+      await store.clearPendingPullRequestWake(repository, prNumber, "op-older")
+      assert.equal((await store.getSessionPullRequest(repository, prNumber))?.pendingOperationKey, "op-newer")
+      await store.clearPendingPullRequestWake(repository, prNumber, "op-newer")
+      const cleared = await store.getSessionPullRequest(repository, prNumber)
+      assert.equal(cleared?.pendingPrompt, null)
+      assert.equal(cleared?.pendingOperationKey, null)
+    } finally { await app.close() }
+  })
+
+  it("resumes queued wakes after a restart and retries transient delivery failures", async () => {
+    const { app, store, session, loop, turns, state } = await fixture()
+    try {
+      await store.upsertSessionPullRequest({
+        repository, prNumber, sessionId: session.id, branch: input.branch, headSha,
+        greptileCleanSha: null, bugbotCleanSha: null, greptileTriggeredSha: headSha, bugbotTriggeredSha: headSha,
+        pendingPrompt: "Queued before restart: fix the paging bug.",
+        pendingOperationKey: `pr-review:${prNumber}:${headSha}:d-restart`, status: "open",
+      })
+      state.hardFailTurns = 1
+      await loop.resumePendingWakes()
+      await until(() => turns.length === 1)
+      assert.match(turns[0].prompt, /before restart/)
+      assert.equal(turns[0].operationKey, `pr-review:${prNumber}:${headSha}:d-restart`)
+      assert.equal((await store.getSessionPullRequest(repository, prNumber))?.pendingPrompt, null)
+    } finally { await app.close() }
+  })
+
+  it("drops a queued wake when a push replaces the head commit", async () => {
+    const { app, store, session, loop, turns, state } = await fixture()
+    try {
+      await loop.trackPullRequest(session, input, prUrl)
+      state.failTurns = Number.MAX_SAFE_INTEGER
+      await deliver(app, "issue_comment", issueComment("cursor[bot]", "Bug: superseded by push"), { id: "d-stale-wake" })
+      assert.ok((await store.getSessionPullRequest(repository, prNumber))?.pendingPrompt)
+      await deliver(app, "pull_request", prEvent("synchronize", nextSha))
+      assert.equal((await store.getSessionPullRequest(repository, prNumber))?.pendingPrompt, null)
+      state.failTurns = 0
+      await new Promise(resolve => setTimeout(resolve, 100))
+      assert.deepEqual<typeof turns>(turns, [])
+    } finally { await app.close() }
+  })
+
+  it("still delivers a queued wake after the loop turns clean", async () => {
+    const { app, store, session, loop, turns, state } = await fixture()
+    try {
+      await loop.trackPullRequest(session, input, prUrl)
+      state.failTurns = Number.MAX_SAFE_INTEGER
+      await deliver(app, "check_run", checkRun("failure"), { id: "d-queued-check" })
+      assert.ok((await store.getSessionPullRequest(repository, prNumber))?.pendingPrompt)
+      // Both reviewers come back clean while the session is still busy.
+      await deliver(app, "pull_request_review", reviewEvent("greptile-apps[bot]", `No issues found for commit ${headSha}. Confidence score: 5/5`))
+      await deliver(app, "issue_comment", issueComment("cursor[bot]", `Bugbot reviewed commit ${headSha}: no bugs found.`))
+      assert.equal((await store.getSessionPullRequest(repository, prNumber))?.status, "clean")
+      state.failTurns = 0
+      await until(() => turns.length === 1)
+      assert.match(turns[0].prompt, /ci\/test/)
+    } finally { await app.close() }
+  })
+
+  it("defers a queued wake while the pull request is conflicted", async () => {
+    const { app, store, session, loop, turns, state, conflict } = await fixture()
+    try {
+      await loop.trackPullRequest(session, input, prUrl)
+      state.failTurns = Number.MAX_SAFE_INTEGER
+      await deliver(app, "issue_comment", issueComment("cursor[bot]", "Bug: queued before conflict"), { id: "d-conflict-wake" })
+      conflict()
+      state.failTurns = 0
+      await new Promise(resolve => setTimeout(resolve, 100))
+      assert.deepEqual<typeof turns>(turns, [])
+      // Parked, not dropped: the next push replaces it; a restart sweep retries it.
+      assert.match((await store.getSessionPullRequest(repository, prNumber))?.pendingPrompt ?? "", /queued before conflict/)
     } finally { await app.close() }
   })
 

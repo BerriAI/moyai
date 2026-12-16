@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import pg from "pg"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
-import { and, asc, desc, eq, getTableColumns, gt, isNotNull, isNull, lte, sql } from "drizzle-orm"
+import { and, asc, desc, eq, getTableColumns, gt, isNotNull, isNull, lte, ne, sql } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
 import type {
   Approval,
@@ -206,6 +206,10 @@ export interface Store {
   claimPullRequestTrigger(repository: string, prNumber: number, headSha: string, reviewer: PullRequestReviewer): Promise<boolean>
   /** Release a reviewer's trigger claim whose comment failed to post, so a retry posts it again. */
   releasePullRequestTrigger(repository: string, prNumber: number, headSha: string, reviewer: PullRequestReviewer): Promise<void>
+  /** Rows with a queued wake still to deliver (any status but closed), e.g. to resume after a restart. */
+  listPendingPullRequestWakes(): Promise<SessionPullRequest[]>
+  /** Clear a delivered wake only while it is still the queued one, so a newer wake is never erased. */
+  clearPendingPullRequestWake(repository: string, prNumber: number, operationKey: string): Promise<void>
 
   // User directory. Changes that would leave no active admin throw DirectoryConflict.
   // createFirstAdmin promotes an existing row with the same id, and returns null once an admin exists.
@@ -1262,6 +1266,22 @@ export class PostgresStore implements Store {
         AND head_sha = ${headSha} AND ${column} = ${headSha}`)
   }
 
+  async listPendingPullRequestWakes(): Promise<SessionPullRequest[]> {
+    const rows = await this.db.select().from(sessionPullRequestsTable)
+      .where(and(isNotNull(sessionPullRequestsTable.pendingPrompt), ne(sessionPullRequestsTable.status, "closed")))
+    return rows.map(mapSessionPullRequest)
+  }
+
+  async clearPendingPullRequestWake(repository: string, prNumber: number, operationKey: string): Promise<void> {
+    await this.db.update(sessionPullRequestsTable)
+      .set({ pendingPrompt: null, pendingOperationKey: null, updatedAt: new Date() })
+      .where(and(
+        eq(sessionPullRequestsTable.repository, repository.toLowerCase()),
+        eq(sessionPullRequestsTable.prNumber, prNumber),
+        eq(sessionPullRequestsTable.pendingOperationKey, operationKey),
+      ))
+  }
+
   async getUser(id: string): Promise<DirectoryUser | null> {
     const [row] = await this.db.select().from(usersTable).where(eq(usersTable.id, id))
     return row ? mapUser(row) : null
@@ -1820,6 +1840,17 @@ export class MemoryStore implements Store {
     const existing = this.pullRequests.get(key)
     if (!existing || existing.headSha !== headSha || existing[field] !== headSha) return
     this.pullRequests.set(key, { ...existing, [field]: null, updatedAt: new Date().toISOString() })
+  }
+  async listPendingPullRequestWakes(): Promise<SessionPullRequest[]> {
+    return [...this.pullRequests.values()]
+      .filter(pr => pr.pendingPrompt !== null && pr.status !== "closed")
+      .map(pr => ({ ...pr }))
+  }
+  async clearPendingPullRequestWake(repository: string, prNumber: number, operationKey: string): Promise<void> {
+    const key = `${repository.toLowerCase()}#${prNumber}`
+    const existing = this.pullRequests.get(key)
+    if (!existing || existing.pendingOperationKey !== operationKey) return
+    this.pullRequests.set(key, { ...existing, pendingPrompt: null, pendingOperationKey: null, updatedAt: new Date().toISOString() })
   }
 
   private users = new Map<string, DirectoryUser>()

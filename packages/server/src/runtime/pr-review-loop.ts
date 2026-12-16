@@ -339,28 +339,45 @@ export class PullRequestReviewLoop {
     return true
   }
 
+  /** Re-arm queued wakes after a restart; each delivers once its session is idle. */
+  async resumePendingWakes(): Promise<void> {
+    for (const row of await this.store.listPendingPullRequestWakes()) {
+      void this.deliverWhenIdle(row.repository, row.prNumber).catch(() => {})
+    }
+  }
+
   // A new push clears the queued wake with its head commit, and startTurn deduplicates
-  // by operation key, so polling until the turn finishes can only deliver it once.
+  // by operation key, so polling until the turn finishes can only deliver it once. A wake
+  // queued on a loop that went clean still delivers; only a closed pull request drops it.
   private async deliverWhenIdle(repository: string, prNumber: number): Promise<void> {
+    const delays = this.options.retryDelaysMs ?? RETRY_DELAYS_MS
+    let failures = 0
     for (;;) {
       await sleep(this.options.idlePollMs ?? IDLE_POLL_MS, undefined, { ref: false })
       const row = await this.store.getSessionPullRequest(repository, prNumber)
-      if (!row?.pendingPrompt || !row.pendingOperationKey || row.status !== "open") return
+      if (!row?.pendingPrompt || !row.pendingOperationKey || row.status === "closed") return
       const session = await this.store.getSession(row.sessionId)
       if (!session) return
       if (await this.store.hasUnfinishedRun(row.sessionId)) continue
       try {
+        // Resolving a conflict requires pushing a new head, which replaces this wake,
+        // so a conflicted pull request parks the queued wake instead of delivering it.
+        if (await this.conflicted(session.userId, row)) return
+        // The checks take time; deliver only the exact wake read above.
+        const current = await this.store.getSessionPullRequest(repository, prNumber)
+        if (!current || current.headSha !== row.headSha || current.pendingOperationKey !== row.pendingOperationKey) continue
         await this.sessions.startTurn({
           sessionId: session.id, userId: session.userId, teamId: session.teamId,
           prompt: row.pendingPrompt, operationKey: row.pendingOperationKey,
         })
       } catch (error) {
         if ((error as { statusCode?: number }).statusCode === 409) continue
-        throw error
+        // Bounded backoff for transient failures; the row survives for a later resume.
+        if (failures >= delays.length) return
+        await sleep(delays[failures++], undefined, { ref: false })
+        continue
       }
-      await this.store.updateSessionPullRequest(repository, prNumber, {
-        pendingPrompt: null, pendingOperationKey: null,
-      })
+      await this.store.clearPendingPullRequestWake(repository, prNumber, row.pendingOperationKey)
       return
     }
   }

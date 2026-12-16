@@ -41,4 +41,11 @@ it("upserts session pull requests, preserving same-head claims and clearing them
   assert.equal(replaced.headSha, nextSha)
   assert.equal(replaced.greptileTriggeredSha, null)
   assert.equal(replaced.greptileCleanSha, null)
+  // Queued wakes list for the restart sweep and clear only while still the queued one.
+  await store.updateSessionPullRequest(repository, base.prNumber, { pendingPrompt: "queued wake", pendingOperationKey: "op-newer" })
+  assert.ok((await store.listPendingPullRequestWakes()).some(row => row.repository === repository.toLowerCase()))
+  await store.clearPendingPullRequestWake(repository, base.prNumber, "op-older")
+  assert.equal((await store.getSessionPullRequest(repository, base.prNumber))?.pendingOperationKey, "op-newer")
+  await store.clearPendingPullRequestWake(repository, base.prNumber, "op-newer")
+  assert.equal((await store.getSessionPullRequest(repository, base.prNumber))?.pendingPrompt, null)
 })

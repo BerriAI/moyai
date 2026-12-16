@@ -203,6 +203,10 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   }
   registerGitHubRoutes(app, config, github)
   registerGitHubHook(app, config, store, orchestrator.pullRequestReviews)
+  // PR wakes queued behind busy sessions survive restarts; re-arm their delivery watchers.
+  app.addHook("onReady", async () => {
+    void orchestrator.pullRequestReviews.resumePendingWakes().catch(() => {})
+  })
 
   // Internal checkpoint blob relay for remote sandbox Pods. Direct S3 needs no relay.
   const secret = checkpointSecret(config)
