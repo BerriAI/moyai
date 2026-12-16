@@ -1157,8 +1157,8 @@ export class SessionOrchestrator {
     if (delegation) secrets.push(delegation.token)
     const hindsight = botId ? this.config.hindsightMcp?.[session.userId]?.[botId] : undefined
     if (hindsight) secrets.push(hindsight.token)
-    const githubEnv = repositories.credentialsForRunner ? await repositories.credentialsForRunner() : repositories.env
-    secrets.push(githubEnv.GH_TOKEN ?? "", ...(repositories.scopedSecrets ?? []))
+    const { env: githubEnv, scopedSecrets } = repositories.credentialsForRunner ? await repositories.credentialsForRunner() : repositories
+    secrets.push(githubEnv.GH_TOKEN ?? "", ...(scopedSecrets ?? []))
     return JSON.stringify({
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
       delegation, hindsight,
