@@ -42,6 +42,7 @@ export function appendSessionEvent(events: SessionEvent[], event: SessionEvent):
 export interface OpenSessionTranscript<D extends { events: SessionEvent[] }> {
   id: string
   cache: SessionTranscriptCache
+  initial?: D
   /** A cached transcript is only ever revalidated with `metadataOnly = true`. */
   getSession: (id: string, metadataOnly: boolean) => Promise<D>
   subscribe: (
@@ -77,7 +78,9 @@ export function openSessionTranscript<D extends { events: SessionEvent[] }>(opti
   let reopen: (() => void) | null = null
 
   const remembered = transcript
-  const load: Promise<D> = remembered
+  const load: Promise<D> = options.initial
+    ? Promise.resolve(options.initial)
+    : remembered
     ? options.getSession(id, true).then(state => ({ ...state, events: remembered }))
     : options.getSession(id, false)
   void load.then(detail => {
