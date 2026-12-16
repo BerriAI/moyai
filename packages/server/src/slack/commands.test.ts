@@ -31,10 +31,26 @@ test("a malformed known command asks for usage instead of starting a turn", () =
   assert.deepEqual(parseSlackCommand("<@U1> /help me", bot), { action: "help" })
 })
 
+test("profile mentions parse into session commands", () => {
+  assert.deepEqual(parseSlackCommand("<@U1> /profile", bot), { action: "profile", op: "list" })
+  assert.deepEqual(parseSlackCommand("<@U1> /profiles", bot), { action: "profile", op: "list" })
+  assert.deepEqual(parseSlackCommand("<@U1> /profile Fast", bot), { action: "profile", op: "apply", name: "fast" })
+  assert.deepEqual(parseSlackCommand("<@U1> /profile save fast", bot), { action: "profile", op: "save", name: "fast" })
+  assert.deepEqual(parseSlackCommand("<@U1> /profile `SAVE` `fast`", bot), { action: "profile", op: "save", name: "fast" })
+  assert.deepEqual(parseSlackCommand("<@U1> /profile rm fast", bot), { action: "profile", op: "delete", name: "fast" })
+  assert.deepEqual(parseSlackCommand("<@U1> /profile save", bot), { action: "help" })
+  assert.deepEqual(parseSlackCommand("<@U1> /profile save a b", bot), { action: "help" })
+  assert.deepEqual(parseSlackCommand("<@U1> /profile -bad", bot), { action: "help" })
+  assert.deepEqual(parseSlackCommand("<@U1> /profile save such-a-very-long-profile-name", bot), { action: "help" })
+})
+
 test("prompts, other bots and unknown slash text never become commands", () => {
   assert.equal(parseSlackCommand("<@U1> allow <@U3> please", bot), undefined)
   assert.equal(parseSlackCommand("<@U1> allow everyone", bot), undefined)
   assert.equal(parseSlackCommand("<@U1> model trains are fun", bot), undefined)
+  assert.equal(parseSlackCommand("<@U1> switch to codex", bot), undefined)
+  assert.equal(parseSlackCommand("<@U1> /switch codex gpt-5", bot), undefined)
+  assert.equal(parseSlackCommand("<@U1> profile me", bot), undefined)
   assert.equal(parseSlackCommand("<@U1> /loop check the deploy", bot), undefined)
   assert.equal(parseSlackCommand("<@U1> run the tests", bot), undefined)
   assert.equal(parseSlackCommand("<@U2> /model x", bot), undefined)

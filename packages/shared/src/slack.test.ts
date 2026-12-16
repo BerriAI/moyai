@@ -7,6 +7,7 @@ import {
 
 const urls = {
   eventsUrl: "https://moyai.example.test/hooks/slack/events",
+  interactiveUrl: "https://moyai.example.test/hooks/slack/interactive",
   redirectUrl: "https://moyai.example.test/api/admin/integrations/slack/oauth/callback",
 }
 
