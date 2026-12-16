@@ -244,6 +244,32 @@ describe("pull request review loop", () => {
     } finally { await app.close() }
   })
 
+  it("posts previously skipped reviewer triggers after mergeability clears without a push", async () => {
+    const { app, session, loop, comments, conflict, setDetails } = await fixture()
+    try {
+      conflict()
+      await loop.trackPullRequest(session, input, prUrl)
+      assert.deepEqual(comments, [])
+      setDetails({ mergeable: true, mergeableState: "clean" })
+      await until(() => comments.length === 2)
+      assert.deepEqual(comments, [GREPTILE_TRIGGER, BUGBOT_TRIGGER])
+    } finally { await app.close() }
+  })
+
+  it("resumes missing reviewer triggers after a restart without repeating claimed ones", async () => {
+    const { app, store, session, loop, comments } = await fixture()
+    try {
+      await store.upsertSessionPullRequest({
+        repository, prNumber, sessionId: session.id, branch: input.branch, headSha,
+        greptileCleanSha: null, bugbotCleanSha: null, greptileTriggeredSha: headSha, bugbotTriggeredSha: null,
+        pendingPrompt: null, pendingOperationKey: null, status: "open",
+      })
+      await loop.resumePendingWakes()
+      await until(() => comments.length === 1)
+      assert.deepEqual(comments, [BUGBOT_TRIGGER])
+    } finally { await app.close() }
+  })
+
   it("wakes the owning session on reviewer findings, collaborator comments, and failing checks", async () => {
     const { app, session, loop, turns } = await fixture()
     try {
