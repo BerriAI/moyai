@@ -996,6 +996,7 @@ export class SessionOrchestrator {
     let target: RunnerEndpoint
     let restoreUrl: string | null = null
     let restore = recovery?.restore ?? false
+    let leaseRenewed = false
     if (recovery?.submitted) {
       if (run.sandboxId !== session.sandboxId || run.writerEpoch !== session.writerEpoch) {
         throw new Error("Workspace ownership changed")
@@ -1012,6 +1013,7 @@ export class SessionOrchestrator {
           throw new SandboxAllocationFailed(error)
         }
         target = allocated
+        leaseRenewed = allocated.leaseRenewed ?? false
         try {
           session = await withPreSubmitSpan("bind_persist", () => this.writeRun(run, recovery, async store => {
             const writerEpoch = await store.incrementWriterEpoch(sessionId)
@@ -1045,7 +1047,7 @@ export class SessionOrchestrator {
         restoreUrl = await this.storage.getDownloadUrl(session.latestCheckpointKey)
       }
     }
-    return { session, target, restoreUrl }
+    return { session, target, restoreUrl, leaseRenewed }
   }
 
   private async runnerRequest(
@@ -1206,7 +1208,7 @@ export class SessionOrchestrator {
         sessionBeforeBinding = current
         const blueprint = this.getBlueprint(current.blueprintId)
         if (this.gateway.login && current.userId !== actor.userId) throw new Error("Session owner mismatch")
-        const { session, target, restoreUrl } = await this.bindWorkspace(
+        const { session, target, restoreUrl, leaseRenewed } = await this.bindWorkspace(
           current, blueprint, run, span.spanContext().traceId, recovery,
         )
         boundSession = session
@@ -1220,7 +1222,7 @@ export class SessionOrchestrator {
             }
             await this.sandboxes.renew!(sandboxId, leaseSeconds(blueprint))
           }
-          await withPreSubmitSpan("lease_renew.initial", renew)
+          if (!leaseRenewed) await withPreSubmitSpan("lease_renew.initial", renew)
             .catch(() => console.warn(`Could not renew sandbox ${sandboxId}. Retrying on next interval.`))
           renewal = setInterval(() => {
             void renew().catch(() => console.warn(`Could not renew sandbox ${sandboxId}. Retrying on next interval.`))
