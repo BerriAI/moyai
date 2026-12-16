@@ -345,7 +345,7 @@ describe("OpenSandbox warm capacity", () => {
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
       MOYAI_OPENSANDBOX_READY_RESERVE: String(reserve),
       MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES: "1",
-    }), undefined, slots)
+    }), undefined, () => slots)
     t.after(() => provider.close())
     t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
     const reserveSlot = LocalWarmSlots.prototype.reserve.bind(slots)
@@ -394,7 +394,7 @@ describe("OpenSandbox warm capacity", () => {
       MOYAI_AUTH_MODE: "accounts",
     })
     const slots = new LocalWarmSlots()
-    const provider = new OpenSandboxProvider(config, undefined, slots)
+    const provider = new OpenSandboxProvider(config, undefined, () => slots)
     t.after(() => provider.close())
     const blueprint = DEFAULT_BLUEPRINTS[0]
     const sandbox = (id: string) => ({
@@ -445,7 +445,7 @@ describe("OpenSandbox warm capacity", () => {
       MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES: "2",
     })
     const slots = new LocalWarmSlots()
-    const provider = new OpenSandboxProvider(config, undefined, slots)
+    const provider = new OpenSandboxProvider(config, undefined, () => slots)
     const finish: (() => void)[] = []
     t.after(async () => {
       finish.splice(0).forEach(resolve => resolve())
@@ -497,7 +497,7 @@ describe("OpenSandbox warm capacity", () => {
       MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES: "2",
     })
     const slots = new LocalWarmSlots()
-    const provider = new OpenSandboxProvider(config, undefined, slots)
+    const provider = new OpenSandboxProvider(config, undefined, () => slots)
     let ready!: () => void
     const first = new Promise<void>(resolve => { ready = resolve })
     t.after(async () => {
@@ -588,7 +588,7 @@ describe("OpenSandbox warm capacity", () => {
     const provider = new OpenSandboxProvider(loadConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
       MOYAI_OPENSANDBOX_WARM_POOL_MIN: "1",
-    }), undefined, slots)
+    }), undefined, () => slots)
     let ready!: () => void
     const waitForReady = new Promise<void>(resolve => { ready = resolve })
     t.after(async () => {
@@ -630,7 +630,7 @@ describe("OpenSandbox warm capacity", () => {
     const provider = new OpenSandboxProvider(loadConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
       MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "2",
-    }), undefined, slots)
+    }), undefined, () => slots)
     t.after(() => provider.close())
     let killFails = true
     const kill = t.mock.method(SandboxManager.prototype, "killSandbox", async (id: string) => {
@@ -764,7 +764,7 @@ describe("OpenSandbox warm capacity", () => {
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
       MOYAI_OPENSANDBOX_WARM_POOL_MIN: "1",
       MOYAI_OPENSANDBOX_WARM_POOL_MAX: "3",
-    }), undefined, slots)
+    }), undefined, () => slots)
     let releaseDemand!: () => void
     const demandGate = new Promise<void>(resolve => { releaseDemand = resolve })
     t.after(async () => {
@@ -811,7 +811,7 @@ describe("OpenSandbox warm capacity", () => {
     t.mock.timers.enable({ apis: ["Date", "setInterval"] })
     const config = loadConfig({ OPENSANDBOX_DOMAIN: "opensandbox.example.internal", MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "1" })
     const slots = new LocalWarmSlots()
-    const provider = new OpenSandboxProvider(config, undefined, slots)
+    const provider = new OpenSandboxProvider(config, undefined, () => slots)
     t.after(() => provider.close())
     const reserve = slots.reserve.bind(slots)
     t.mock.method(slots, "reserve", (size: number, _holdMs: number, compatibility: string) =>
@@ -848,7 +848,7 @@ describe("OpenSandbox warm capacity", () => {
     t.mock.timers.enable({ apis: ["Date", "setInterval"] })
     const config = loadConfig({ OPENSANDBOX_DOMAIN: "opensandbox.example.internal", MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "1" })
     const slots = new LocalWarmSlots()
-    const provider = new OpenSandboxProvider(config, undefined, slots)
+    const provider = new OpenSandboxProvider(config, undefined, () => slots)
     t.after(() => provider.close())
     const reserve = t.mock.method(slots, "reserve", async () => {
       if (reserve.mock.callCount() <= 2) throw new Error("store unavailable")
@@ -905,9 +905,9 @@ it("warms the next immutable generation's full minimum while the previous one se
       MOYAI_OPENSANDBOX_WARM_POOL_MAX: "2",
     }
     const previous = new OpenSandboxProvider(
-      loadConfig({ ...environment, MOYAI_SANDBOX_IMAGE: "registry.example.test/moyai:previous" }), undefined, store.warmSlots(pool))
+      loadConfig({ ...environment, MOYAI_SANDBOX_IMAGE: "registry.example.test/moyai:previous" }), undefined, () => store.warmSlots(pool))
     const next = new OpenSandboxProvider(
-      loadConfig({ ...environment, MOYAI_SANDBOX_IMAGE: "registry.example.test/moyai:next" }), undefined, store.warmSlots(pool))
+      loadConfig({ ...environment, MOYAI_SANDBOX_IMAGE: "registry.example.test/moyai:next" }), undefined, () => store.warmSlots(pool))
     t.after(async () => {
       await next.close()
       await previous.close()

@@ -217,7 +217,7 @@ it("rejects an admission-unready warm sandbox and falls back to a fresh one", { 
     OPENSANDBOX_DOMAIN: "opensandbox.test",
     MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "1",
   })
-  const provider = new OpenSandboxProvider(config, async () => 0, slots)
+  const provider = new OpenSandboxProvider(config, async () => 0, () => slots)
   t.after(() => provider.close())
   const sessions = new SessionOrchestrator(config, store, provider, {} as never, new LiteLLMGateway(config))
   const session = await sessions.createSession({ userId: "warm-attach-test" })

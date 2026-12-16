@@ -107,6 +107,10 @@ const ConfigSchema = z.object({
   openSandboxWarmPoolMax: z.coerce.number().int().min(0).max(10).default(10),
   openSandboxWarmPoolMaxConcurrentCreates: z.coerce.number().int().min(1).max(10).default(3),
   openSandboxReadyReserve: z.coerce.number().int().min(17).max(100).optional(),
+  openSandboxReadyReserves: z.record(
+    z.string().refine(id => DEFAULT_BLUEPRINTS.some(b => b.id === id), { message: "Unknown blueprint ID" }),
+    z.number().int().positive(),
+  ).optional(),
   sandboxImage: z.string().optional(),
   blueprintResources: BlueprintResourcesSchema.optional(),
   sandboxTestServices: SandboxTestServicesSchema.optional(),
@@ -177,6 +181,9 @@ const ConfigSchema = z.object({
 }).refine(config => config.openSandboxWarmPoolMin <= config.openSandboxWarmPoolMax, {
   path: ["openSandboxWarmPoolMax"],
   message: "OpenSandbox warm pool maximum must be at least its minimum",
+}).refine(config => !(config.openSandboxReadyReserve && config.openSandboxReadyReserves), {
+  path: ["openSandboxReadyReserves"],
+  message: "Cannot set both MOYAI_OPENSANDBOX_READY_RESERVE and MOYAI_OPENSANDBOX_READY_RESERVES",
 })
 
 export type AppConfig = z.infer<typeof ConfigSchema>
@@ -248,6 +255,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       || (!warmPoolMin && legacyWarmPoolSize === "0" ? "0" : undefined),
     openSandboxWarmPoolMaxConcurrentCreates: env.MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES?.trim() || undefined,
     openSandboxReadyReserve: env.MOYAI_OPENSANDBOX_READY_RESERVE?.trim() || undefined,
+    openSandboxReadyReserves: parseJsonSetting(env.MOYAI_OPENSANDBOX_READY_RESERVES, "MOYAI_OPENSANDBOX_READY_RESERVES"),
     sandboxImage: env.MOYAI_SANDBOX_IMAGE,
     blueprintResources: parseJsonSetting(env.MOYAI_BLUEPRINT_RESOURCES, "MOYAI_BLUEPRINT_RESOURCES"),
     sandboxTestServices: sandboxTestServices(env),
