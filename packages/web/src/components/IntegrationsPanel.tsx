@@ -144,7 +144,7 @@ export function IntegrationsPanel({ githubReturn, onGitHubReturnHandled, gateway
           ? <ErrorNotice>Could not load the Slack workspace. Use Refresh to try again.</ErrorNotice>
           : slack?.bot && slack.workspace
             ? <SlackAccount key={`${slack.workspace}:${slack.bot}`} bot={slack.bot} workspace={slack.workspace} allowToolChoice={gatewaySignIn} />
-            : slack && <section className="integration-card" aria-label="Slack">
+            : slack?.available && <section className="integration-card" aria-label="Slack">
               <div className="integration-section-header">
                 <div className="flex items-center gap-3">
                   <span className="integration-icon integration-icon-slack"><Hash size={19} /></span>

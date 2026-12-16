@@ -150,7 +150,7 @@ export const api = {
     req<{ url: string }>("/api/admin/integrations/slack/oauth/start", { method: "POST" }),
   disconnectSlack: (revision: string) =>
     req<SlackStatus>("/api/admin/integrations/slack", { method: "DELETE", body: JSON.stringify({ revision }) }),
-  slackBot: () => req<{ bot: string | null; workspace: string | null }>("/api/integrations/slack"),
+  slackBot: () => req<{ available: boolean; bot: string | null; workspace: string | null }>("/api/integrations/slack"),
   linkSlack: (code: string, allowTools: boolean) =>
     req("/api/integrations/slack/link", { method: "POST", body: JSON.stringify({ code, allowTools }) }),
   previewSlackProfileLink: (token: string) =>
