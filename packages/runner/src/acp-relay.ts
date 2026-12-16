@@ -22,6 +22,7 @@ type ActiveTurn = {
   signal: AbortSignal
   traceHeaders: Record<string, string>
   onActivity?: () => void
+  discoveryOnly?: boolean
   lastGatewayError?: GatewayError
 }
 
@@ -105,12 +106,13 @@ export class AcpRelaySession {
     traceHeaders: Record<string, string>,
     signal: AbortSignal,
     onActivity?: () => void,
+    discoveryOnly?: boolean,
   ): void {
     const abort = new AbortController()
     this.active = {
       gateway, mcp: new Map(servers.map(server => [server.name, {
         url: server.url, headers: Object.fromEntries(server.headers.map(({ name, value }) => [name, value])),
-      }])), sessions: new Map(), traceHeaders, onActivity, abort, signal: AbortSignal.any([abort.signal, signal]),
+      }])), sessions: new Map(), traceHeaders, onActivity, discoveryOnly, abort, signal: AbortSignal.any([abort.signal, signal]),
     }
   }
 
@@ -213,6 +215,11 @@ export class AcpRelaySession {
           reply.writeHead(400).end()
           return
         }
+      }
+      if (turn.discoveryOnly && method === "POST" &&
+          !["initialize", "notifications/initialized", "tools/list", "ping"].includes(rpc ?? "")) {
+        reply.writeHead(403).end()
+        return
       }
       if (supplied) {
         let session = turn.sessions.get(name)
