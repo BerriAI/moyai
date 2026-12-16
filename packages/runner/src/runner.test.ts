@@ -8,18 +8,43 @@ import { tmpdir } from "node:os"
 import { delimiter, dirname, join } from "node:path"
 import { pathToFileURL } from "node:url"
 import {
+  CHECKPOINT_TRANSFER_TIMEOUT_MS, CHECKPOINT_UPLOAD_TIMEOUT_MS,
   DEFAULT_HARNESSES, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER,
   RunnerTurnRequestSchema, type RunnerStreamEvent,
 } from "@moyai/shared"
 import { AcpBridge, gatewayMcpServers, turnMcpServers } from "./acp-bridge.js"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
-import { checkpointOrigins, createWorkspaceBundle, downloadBundle, extractWorkspaceBundle, uploadBundle } from "./workspace.js"
+import { CheckpointObjectMissing, checkpointOrigins, checkpointUploadDispatcher, createWorkspaceBundle, downloadBundle, extractWorkspaceBundle, uploadBundle } from "./workspace.js"
 import { createRunnerApp } from "./index.js"
 
 const bundleAndExtract = (source: string, target: string, extraPaths: string[] = []) =>
   createWorkspaceBundle(source, extraPaths, bundle => extractWorkspaceBundle(target, bundle))
 
 describe("@moyai/runner", () => {
+  it("distinguishes a missing checkpoint object from other HTTP download failures", async t => {
+    const responses: Record<string, [number, string]> = {
+      "/relay": [404, '{"error":"Checkpoint not found"}'],
+      "/s3": [404, "<Error><Code>NoSuchKey</Code></Error>"],
+      "/unrouted": [404, '{"error":"Not found"}'],
+      "/busy": [503, '{"error":"Checkpoint not found"}'],
+      "/denied": [401, '{"error":"Unauthorized"}'],
+    }
+    const server = createServer((req, res) => {
+      const [status, body] = responses[req.url!]!
+      res.writeHead(status).end(body)
+    })
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+    t.after(() => new Promise<void>(resolve => server.close(() => resolve())))
+    const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+    const allowed = checkpointOrigins([url])
+    const download = (path: string) => downloadBundle(url + path, allowed, async () => {})
+    await assert.rejects(download("/relay"), CheckpointObjectMissing)
+    await assert.rejects(download("/s3"), CheckpointObjectMissing)
+    for (const path of ["/unrouted", "/busy", "/denied"]) {
+      await assert.rejects(download(path), new RegExp(`Checkpoint download failed \\(${responses[path][0]}\\)`))
+    }
+  })
+
   it("does not publish a native session ID before initial model configuration succeeds", async t => {
     const workspace = await mkdtemp(join(tmpdir(), "moyai-acp-setup-"))
     const originalPath = process.env.PATH
@@ -383,6 +408,31 @@ createInterface({ input: process.stdin }).on("line", line => {
     await createWorkspaceBundle(source, [], bundle => uploadBundle(url, bundle, allowed))
     await downloadBundle(url, allowed, bundle => extractWorkspaceBundle(target, bundle))
     assert.equal(await readFile(join(target, "edit.txt"), "utf8"), "Preserve this edit")
+  })
+
+  it("uploads with a deadline just past the relay's and no undici header/body timeout", async t => {
+    const dir = await mkdtemp(join(tmpdir(), "moyai-upload-"))
+    t.after(() => rm(dir, { recursive: true, force: true }))
+    const path = join(dir, "bundle.tgz")
+    await writeFile(path, "archive")
+    const deadlines: number[] = []
+    const timeout = AbortSignal.timeout.bind(AbortSignal)
+    t.mock.method(AbortSignal, "timeout", (ms: number) => { deadlines.push(ms); return timeout(ms) })
+    let seen: (RequestInit & { dispatcher?: unknown }) | undefined
+    t.mock.method(globalThis, "fetch", async (_url: unknown, init?: RequestInit) => { seen = init; return new Response(null, { status: 200 }) })
+    const origin = "http://127.0.0.1:9"
+    await uploadBundle(`${origin}/checkpoint`, { path, bytes: 7 }, checkpointOrigins([origin]))
+    assert.ok(CHECKPOINT_UPLOAD_TIMEOUT_MS > CHECKPOINT_TRANSFER_TIMEOUT_MS)
+    assert.ok(CHECKPOINT_UPLOAD_TIMEOUT_MS - CHECKPOINT_TRANSFER_TIMEOUT_MS <= 60_000, "only slightly longer")
+    assert.deepEqual(deadlines, [CHECKPOINT_UPLOAD_TIMEOUT_MS])
+    assert.equal(seen?.redirect, "error")
+    assert.ok(seen?.signal instanceof AbortSignal)
+    assert.equal(seen?.dispatcher, checkpointUploadDispatcher)
+    const opts = checkpointUploadDispatcher as unknown as Record<symbol, { headersTimeout?: number, bodyTimeout?: number }>
+    const sym = Object.getOwnPropertySymbols(checkpointUploadDispatcher).find(s => s.description === "options")
+    assert.ok(sym, "undici agent options are inspectable")
+    assert.equal(opts[sym].headersTimeout, 0)
+    assert.equal(opts[sym].bodyTimeout, 0)
   })
 
   it("rejects cloud metadata and link-local checkpoint URLs", async () => {

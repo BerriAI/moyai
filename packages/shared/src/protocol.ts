@@ -3,6 +3,12 @@ import { SkillSelection } from "./skills.js"
 import { HarnessEntrySchema } from "./catalog.js"
 
 export const RUNNER_RESET_TTL_MS = 15_000
+/** Deadline the PostgreSQL checkpoint relay enforces on a single upload or download transfer. */
+export const CHECKPOINT_TRANSFER_TIMEOUT_MS = 5 * 60_000
+/** Slack the runner's upload keeps past the relay deadline so the relay, not the client, reports the timeout. */
+export const CHECKPOINT_UPLOAD_MARGIN_MS = 15_000
+/** Runner-side budget for the checkpoint PUT: slightly longer than the relay's own transfer deadline. */
+export const CHECKPOINT_UPLOAD_TIMEOUT_MS = CHECKPOINT_TRANSFER_TIMEOUT_MS + CHECKPOINT_UPLOAD_MARGIN_MS
 // File transfers run in parallel before prompt delivery. The steering RPC
 // must allow this time in addition to its normal round-trip deadline.
 export const INPUT_TRANSFER_TIMEOUT_MS = 45_000
@@ -176,7 +182,7 @@ export const RunnerStreamEventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("tool_call"), callId: z.string(), name: z.string(), input: z.record(z.unknown()), details: ToolActivityDetailsSchema.optional() }),
   z.object({ type: z.literal("tool_result"), callId: z.string(), output: z.string(), isError: z.boolean().default(false), details: ToolActivityDetailsSchema.optional() }),
   z.object({ type: z.literal("approval_request"), approvalId: z.string(), toolName: z.string(), summary: z.string(), input: z.record(z.unknown()) }),
-  z.object({ type: z.literal("status"), message: z.string(), code: z.literal("reply_unavailable").optional() }),
+  z.object({ type: z.literal("status"), message: z.string(), code: z.enum(["reply_unavailable", "checkpoint_missing"]).optional() }),
   z.object({ type: z.literal("interrupted"), reason: z.literal("sandbox_shutdown").optional() }),
   z.object({ type: z.literal("complete"), text: z.string(), segments: z.array(z.string()).optional(), usage: z.record(z.number()).optional() }),
   z.object({ type: z.literal("error"), message: z.string() }),

@@ -212,6 +212,32 @@ createInterface({ input: process.stdin }).on("line", async line => {
       reply({ stopReason: "end_turn" })
       return
     }
+    if (text === "steady-progress") {
+      for (let i = 1; i <= 5; i++) {
+        await new Promise(resolve => setTimeout(resolve, 120))
+        update({ sessionUpdate: "tool_call", toolCallId: "step-" + i, title: "Step " + i, status: "pending" })
+        update({ sessionUpdate: "tool_call_update", toolCallId: "step-" + i, status: "completed" })
+        chunk("step-" + i)
+      }
+      reply({ stopReason: "end_turn" })
+      return
+    }
+    if (text === "runaway-progress") {
+      const interval = setInterval(() => chunk("tick "), 80)
+      interval.unref()
+      return
+    }
+    if (text === "relay-stream") {
+      const res = await fetch(process.env.ANTHROPIC_BASE_URL + "/v1/messages", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: process.env.ANTHROPIC_MODEL, messages: [{ role: "user", content: "stream" }] }),
+      })
+      const body = await res.text()
+      chunk(body)
+      reply({ stopReason: "end_turn" })
+      return
+    }
     if (text === "segmented" || text === "tool only") {
       if (text === "segmented") chunk("Running tests.")
       else chunk("  ")
@@ -419,7 +445,10 @@ describe("ACP process reuse", () => {
 
   it("starts cold when a turn without a computer grant needs a different spawn-time MCP timeout", async t => {
     const bridge = new AcpBridge({ maxProcesses: 2 })
-    t.after(() => bridge.close())
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => { await bridge.close(); await provider.shutdown(); trace.disable() })
     const oldLog = process.env.ACP_TEST_LOG
     const oldTimeout = process.env.MCP_TOOL_TIMEOUT
     process.env.ACP_TEST_LOG = log
@@ -439,7 +468,55 @@ describe("ACP process reuse", () => {
     assert.deepEqual(active.map(line => line.method), ["initialize", "session/new", "session/set_model", "session/prompt"])
     assert.notEqual(active[0].pid, prepared.pid)
     assert.ok(active.every(line => line.mcpToolTimeout === undefined))
+    const acp = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.acp")
+    assert.equal(acp?.attributes["moyai.acp.prewarm.rejection"], "mcp_timeout_mismatch")
     await waitForExit(prepared.pid)
+  })
+
+  it("adopts the prepared Claude PID on a computer-capable runner without computer or image grants", async t => {
+    const env = { ACP_TEST_LOG: log, MOCK_CONFIG_OPTIONS: "1", MOYAI_ACP_PREWARM: "true" }
+    const previous = { ACP_TEST_LOG: process.env.ACP_TEST_LOG, MOCK_CONFIG_OPTIONS: process.env.MOCK_CONFIG_OPTIONS,
+      MCP_TOOL_TIMEOUT: process.env.MCP_TOOL_TIMEOUT, MOYAI_ACP_PREWARM: process.env.MOYAI_ACP_PREWARM }
+    Object.assign(process.env, env)
+    delete process.env.MCP_TOOL_TIMEOUT
+    t.after(() => {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    })
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    const app = createRunnerApp({ workspaceDir: await mkdtemp(join(root, "workspace-")), computer: true })
+    t.after(async () => { await app.close(); await provider.shutdown(); trace.disable() })
+    const req = { ...request(), env: { ACP_TEST_LOG: log, MOCK_CONFIG_OPTIONS: "1" }, modelId: "claude-requested",
+      gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
+    const prewarm = await app.inject({ method: "POST", url: "/acp/prewarm" })
+    assert.equal(prewarm.statusCode, 200, prewarm.body)
+    assert.equal(prewarm.json().prewarmed, true)
+    const idle = await messages()
+    const prepared = idle.findLast(line => line.command === claude.command)!
+    assert.equal(prepared.method, "_providers/models")
+    exporter.reset()
+
+    const response = await app.inject({ method: "POST", url: "/turns", payload: req })
+    assert.equal(response.statusCode, 200, response.body)
+    assert.match(response.body, /"type":"complete"/)
+    const active = (await messages()).slice(idle.length)
+    const spans = exporter.getFinishedSpans()
+    const acp = spans.find(span => span.name === "moyai.runner.acp")!
+    const outcome = acp.attributes["moyai.acp.cache.outcome"]
+    const initializes = spans.filter(span => span.name === "moyai.runner.acp.initialize").length
+    t.diagnostic(JSON.stringify({ traceId: acp.spanContext().traceId, preparedPid: prepared.pid,
+      turnPid: active.at(-1)?.pid, outcome, initializes, spans: spans.map(span => span.name) }))
+    assert.equal(outcome, "prewarmed")
+    assert.equal(initializes, 0)
+    assert.deepEqual(active.map(line => line.method),
+      ["moyai/health", "session/new", "session/set_config_option", "session/prompt"])
+    assert.ok(active.every(line => line.pid === prepared.pid && line.mcpToolTimeout === undefined))
+    assert.equal(prepared.mcpToolTimeout, undefined)
+    assert.equal(active[2].model, req.modelId)
   })
 
   it("configures a different first-turn model on the same prepared Claude adapter before prompting", async t => {
@@ -807,10 +884,70 @@ describe("ACP process reuse", () => {
       ["session/cancel", pid], ["moyai/health", pid], ["session/prompt", pid],
     ])
     const mark = (await messages()).length
-    await assert.rejects(bridge.runTurn(hang, root, new AbortController().signal, () => {}), /timed out during prompt/)
+    await assert.rejects(bridge.runTurn(hang, root, new AbortController().signal, () => {}), /timed out during prompt \(no activity\)/)
     assert.deepEqual((await messages()).slice(mark).map(line => line.method), ["moyai/health", "session/prompt"])
     await turn(bridge, { ...req, runId: "after-timeout", nativeSessionId })
     assert.notEqual((await messages()).at(-1)!.pid, pid)
+  })
+
+  it("keeps active prompts alive past promptTimeoutMs, pauses during approval, and enforces maxPromptDurationMs", async t => {
+    const bridge = new AcpBridge({ promptTimeoutMs: 250 })
+    t.after(() => bridge.close())
+    const req = request()
+
+    // Active tool/delta updates spaced well below promptTimeoutMs outlast the inactivity window.
+    const steadyEvents: RunnerStreamEvent[] = []
+    await bridge.runTurn({ ...req, runId: "steady", prompt: "steady-progress" }, root, new AbortController().signal, event => {
+      steadyEvents.push(event)
+    })
+    const steadyComplete = steadyEvents.find(event => event.type === "complete")
+    assert.equal(steadyComplete?.type, "complete")
+    assert.equal(steadyComplete.text, "step-1\n\nstep-2\n\nstep-3\n\nstep-4\n\nstep-5")
+
+    // Waiting on human approval pauses the inactivity timeout.
+    const approvalEvents: RunnerStreamEvent[] = []
+    await bridge.runTurn({ ...req, runId: "approval-wait", prompt: "approve:slow-human" }, root, new AbortController().signal, event => {
+      approvalEvents.push(event)
+      if (event.type === "approval_request") {
+        setTimeout(() => bridge.resolveApproval(event.approvalId, true), 400)
+      }
+    })
+    assert.ok(approvalEvents.some(event => event.type === "complete"))
+
+    // Gateway relay traffic also refreshes the inactivity window before ACP emits updates.
+    const upstream = createServer((_req, reply) => {
+      reply.writeHead(200, { "content-type": "text/plain" })
+      let count = 0
+      const timer = setInterval(() => {
+        count++
+        reply.write(`chunk-${count} `)
+        if (count === 4) {
+          clearInterval(timer)
+          reply.end()
+        }
+      }, 120)
+    })
+    await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+    t.after(() => new Promise<void>(resolve => upstream.close(() => resolve())))
+    const port = (upstream.address() as { port: number }).port
+    const relayEvents: RunnerStreamEvent[] = []
+    await bridge.runTurn(
+      { ...req, runId: "relay-stream", prompt: "relay-stream", gatewayBaseUrl: `http://127.0.0.1:${port}/api/internal/gateway/v1` },
+      root,
+      new AbortController().signal,
+      event => relayEvents.push(event),
+    )
+    const relayComplete = relayEvents.find(event => event.type === "complete")
+    assert.equal(relayComplete?.type, "complete")
+    assert.equal(relayComplete.text.trim(), "chunk-1 chunk-2 chunk-3 chunk-4")
+
+    // A runaway active prompt is still bounded by maxPromptDurationMs.
+    const capped = new AcpBridge({ promptTimeoutMs: 250, maxPromptDurationMs: 450 })
+    t.after(() => capped.close())
+    await assert.rejects(
+      capped.runTurn({ ...req, runId: "runaway", prompt: "runaway-progress" }, root, new AbortController().signal, () => {}),
+      /timed out during prompt \(exceeded max duration\)/,
+    )
   })
 
   it("isolates users and sessions, evicts at capacity, and shuts down all remaining processes", async t => {

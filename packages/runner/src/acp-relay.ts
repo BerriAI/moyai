@@ -19,7 +19,18 @@ type ActiveTurn = {
   abort: AbortController
   signal: AbortSignal
   traceHeaders: Record<string, string>
+  onActivity?: () => void
   lastGatewayError?: GatewayError
+}
+
+async function* tapStream(
+  body: ReadableStream<Uint8Array>,
+  onActivity: () => void,
+): AsyncGenerator<Uint8Array> {
+  for await (const chunk of Readable.fromWeb(body)) {
+    onActivity()
+    yield chunk as Uint8Array
+  }
 }
 
 const MAX_RELAY_ERROR_BYTES = 16 * 1024
@@ -86,12 +97,18 @@ export class AcpRelaySession {
     return servers.map(server => ({ ...server, url: this.url + "/mcp/" + server.name, headers: [] }))
   }
 
-  begin(gateway: Endpoint | undefined, servers: HttpMcp[], traceHeaders: Record<string, string>, signal: AbortSignal): void {
+  begin(
+    gateway: Endpoint | undefined,
+    servers: HttpMcp[],
+    traceHeaders: Record<string, string>,
+    signal: AbortSignal,
+    onActivity?: () => void,
+  ): void {
     const abort = new AbortController()
     this.active = {
       gateway, mcp: new Map(servers.map(server => [server.name, {
         url: server.url, headers: Object.fromEntries(server.headers.map(({ name, value }) => [name, value])),
-      }])), sessions: new Map(), traceHeaders, abort, signal: AbortSignal.any([abort.signal, signal]),
+      }])), sessions: new Map(), traceHeaders, onActivity, abort, signal: AbortSignal.any([abort.signal, signal]),
     }
   }
 
@@ -166,6 +183,7 @@ export class AcpRelaySession {
       reply.writeHead(404).end()
       return
     }
+    turn.onActivity?.()
     const disconnected = new AbortController()
     reply.once("close", () => disconnected.abort())
     const signal = AbortSignal.any([disconnected.signal, turn.signal])
@@ -237,6 +255,7 @@ export class AcpRelaySession {
     }
     reply.writeHead(response.status, { "cache-control": "no-store", "x-accel-buffering": "no" })
     reply.flushHeaders()
+    turn.onActivity?.()
     if (model && response.ok) turn.lastGatewayError = undefined
     if (model && !response.ok && response.body) {
       const reader = response.body.getReader()
@@ -247,6 +266,7 @@ export class AcpRelaySession {
           const { value, done } = await reader.read()
           if (done) break
           if (!value) continue
+          turn.onActivity?.()
           if (capturedBytes < MAX_RELAY_ERROR_BYTES) {
             const take = Math.min(value.byteLength, MAX_RELAY_ERROR_BYTES - capturedBytes)
             captured.push(take === value.byteLength ? value : value.subarray(0, take))
@@ -261,7 +281,10 @@ export class AcpRelaySession {
       const message = extractErrorMessage(Buffer.concat(captured).toString("utf8"))
       turn.lastGatewayError = { status: response.status, message: message || `HTTP ${response.status}` }
     } else if (response.body) {
-      await pipeline(Readable.fromWeb(response.body), reply)
+      await pipeline(
+        turn.onActivity ? Readable.from(tapStream(response.body, turn.onActivity)) : Readable.fromWeb(response.body),
+        reply,
+      )
     } else {
       if (model && !response.ok) {
         turn.lastGatewayError = { status: response.status, message: `HTTP ${response.status}` }

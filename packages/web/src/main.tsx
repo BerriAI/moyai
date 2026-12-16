@@ -22,6 +22,8 @@ import { ApiError, api, subscribeSessionEvents, subscribeSessions, type ModelIte
 import { applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, openCreatedSession, openSessionTranscript, SessionTranscriptCache } from "./sessionTranscript"
 import { buildSessionUrl, parseSessionId } from "./sessionRoute"
 import { draftSessionOptions, modelForHarness, selectDraftDefaults, selectDraftHarness, sortModels } from "./modelSelection"
+import { runStartupFetches } from "./startup"
+import { refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
 
 const Settings = React.lazy(() => import("./components/Settings"))
 const emptyTimeline = createSessionTimeline().snapshot()
@@ -123,6 +125,8 @@ function App({ account, onAccountChange }: {
   const [sessionError, setSessionError] = React.useState("")
   const [sessionLoadError, setSessionLoadError] = React.useState("")
   const [sessionLoadAttempt, setSessionLoadAttempt] = React.useState(0)
+  const [recentSessionsError, setRecentSessionsError] = React.useState("")
+  const recentSessionsGeneration = React.useRef(0)
   const [modelError, setModelError] = React.useState("")
   const modelFor = (harness: string) => modelForHarness(models, harness)
   const setSelectedHarness = (harness: string) => {
@@ -189,15 +193,11 @@ function App({ account, onAccountChange }: {
   const openSlackSettings = account?.role === "admin" ? () => openSettings("slack") : undefined
   const openGitHubSettings = () => openSettings("github")
 
-  const sessionListRequestSeqRef = React.useRef(0)
-  const sessionListAppliedSeqRef = React.useRef(0)
-  const refreshSessions = React.useCallback(async () => {
-    const seq = ++sessionListRequestSeqRef.current
-    const res = await api.listSessions()
-    if (seq <= sessionListAppliedSeqRef.current) return
-    sessionListAppliedSeqRef.current = seq
-    setSessions(res.sessions)
-  }, [])
+  const refreshSessions = React.useCallback(
+    (accept: () => boolean = () => true) =>
+      refreshRecentSessions(() => api.listSessions(), recentSessionsGeneration, accept, setSessions, setRecentSessionsError),
+    [],
+  )
 
   React.useEffect(() => {
     let cancelled = false
@@ -205,7 +205,7 @@ function App({ account, onAccountChange }: {
     const failed = (error: unknown) => {
       if (!cancelled) setModelError(error instanceof Error ? error.message : String(error))
     }
-    void Promise.all([
+    const catalog = Promise.all([
       api.harnesses().then(r => {
         if (cancelled) return
         setHarnesses(r.harnesses)
@@ -218,23 +218,28 @@ function App({ account, onAccountChange }: {
         if (accountId && !sorted.length) {
           setModelError("No models are available. Ask an admin to check the AI Gateway settings.")
         }
-      }).catch((error) => {
+      }),
+    ])
+    void runStartupFetches(
+      catalog,
+      refreshSessions(() => !cancelled),
+      (error) => {
         if (cancelled) return
         setModels([])
         failed(error)
-      }),
-      refreshSessions().catch(failed),
-    ])
+      },
+      () => {},
+    )
     const unsubscribeSessions = typeof EventSource === "undefined"
       ? undefined
       : subscribeSessions((nextSessions) => {
           if (cancelled) return
-          sessionListAppliedSeqRef.current = ++sessionListRequestSeqRef.current
+          ++recentSessionsGeneration.current
           setSessions(nextSessions)
+          setRecentSessionsError("")
         })
     return () => {
       cancelled = true
-      sessionListAppliedSeqRef.current = ++sessionListRequestSeqRef.current
       unsubscribeSessions?.()
     }
   }, [refreshSessions, accountId, gatewayRevision])
@@ -274,31 +279,33 @@ function App({ account, onAccountChange }: {
         if (!cancelled) void syncSession()
       }, 250)
     }
-    const syncSession = coalesceSessionRefresh(async () => {
-      const revision = ++sessionRefreshRef.current
-      await Promise.all([api.getSession(activeSessionId, true).then((fresh) => {
-        if (cancelled) return
-        applySessionRevision(revision, appliedSessionRevision, () => {
-          applySessionState(fresh)
-          if (
-            expectFinishedRunId &&
-            revision > expectFinishedRevision &&
-            !fresh.runs.some(r => r.id === expectFinishedRunId && !r.finishedAt)
-          ) {
-            expectFinishedRunId = null
-            terminalRetriesLeft = 0
-            clearTimeout(terminalRetryTimer)
-            terminalRetryTimer = undefined
-          }
+    const syncSession = coalesceSessionRefresh(() => refreshSessionDetailAndList(
+      sessionRefreshRef,
+      () => cancelled,
+      async (revision, accept) => {
+        await api.getSession(activeSessionId, true).then((fresh) => {
+          if (cancelled) return
+          applySessionRevision(revision, appliedSessionRevision, () => {
+            applySessionState(fresh)
+            if (
+              expectFinishedRunId &&
+              revision > expectFinishedRevision &&
+              !fresh.runs.some(r => r.id === expectFinishedRunId && !r.finishedAt)
+            ) {
+              expectFinishedRunId = null
+              terminalRetriesLeft = 0
+              clearTimeout(terminalRetryTimer)
+              terminalRetryTimer = undefined
+            }
+          })
+          if (expectFinishedRunId && revision > expectFinishedRevision) scheduleTerminalRetry()
+        }).catch(() => {
+          if (accept()) setSessionError("Couldn’t refresh this session.")
+          if (expectFinishedRunId && revision > expectFinishedRevision) scheduleTerminalRetry()
         })
-        if (expectFinishedRunId && revision > expectFinishedRevision) scheduleTerminalRetry()
-      }).catch(() => {
-        if (!cancelled && revision === sessionRefreshRef.current) setSessionError("Couldn’t refresh this session.")
-        if (expectFinishedRunId && revision > expectFinishedRevision) scheduleTerminalRetry()
-      }), refreshSessions().catch(() => {
-        if (!cancelled && revision === sessionRefreshRef.current) setSessionError("Couldn’t update recent sessions.")
-      })])
-    }, () => cancelled)
+      },
+      () => refreshSessions().catch(() => {}),
+    ), () => cancelled)
 
     const initial = newSession.current
     newSession.current = null
@@ -371,7 +378,7 @@ function App({ account, onAccountChange }: {
         } else {
           setSessionLoadError(error.message)
         }
-        void refreshSessions()
+        void refreshSessions().catch(() => {})
       },
     })
     transcriptRef.current = transcript
@@ -408,7 +415,7 @@ function App({ account, onAccountChange }: {
         setSessionChoice({ harnessId: detail.session.harnessId, modelId: detail.session.modelId })
         navigateSession(detail.session.id)
       }, creationGeneration)
-      void refreshSessions().catch(() => setSessionError("Couldn’t update recent sessions."))
+      void refreshSessions().catch(() => {})
     } else {
       const sessionId = activeSessionId
       await applySubmittedRun(
@@ -431,6 +438,8 @@ function App({ account, onAccountChange }: {
     }
   }
 
+  const sessionAlert = sessionAlertMessage(sessionError, recentSessionsError)
+
   return (
     <SlackSessions.Provider value={slackSessions}><div className="app">
       <Sidebar
@@ -448,10 +457,11 @@ function App({ account, onAccountChange }: {
           try {
             await api.deleteSession(id)
             if (activeSessionIdRef.current === id) navigateSession(null, { replace: true })
-            await refreshSessions()
           } catch (error) {
             setSessionError(error instanceof Error ? error.message : "Could not delete this session.")
+            return
           }
+          await refreshSessions().catch(() => {})
         }}
       />
       <main className="main" inert={mobileOpen}>
@@ -459,11 +469,15 @@ function App({ account, onAccountChange }: {
           <SidebarToggle collapsed={!mobileOpen} onToggle={() => setMobileOpen(open => !open)} />
           <MoyaiBrand onClick={() => { selectTab("sessions"); selectSession(null) }} />
         </div>
-        {modelError && <div className="action-toast" role="alert">{modelError}<button onClick={() => location.reload()}>Retry</button></div>}
-        {activeTab === "sessions" && threadFailed && <div className="action-toast" role="alert">
-          Couldn’t load the Slack thread. <button onClick={retryThread}>Retry</button>
-        </div>}
-        {sessionError && <div className="action-toast" role="alert">{sessionError}<button onClick={() => setSessionError("")}>Dismiss</button></div>}
+        {(modelError || sessionAlert || (activeTab === "sessions" && threadFailed)) && (
+          <div className="app-alerts">
+            {modelError && <div className="action-toast" role="alert">{modelError}<button onClick={() => location.reload()}>Retry</button></div>}
+            {activeTab === "sessions" && threadFailed && <div className="action-toast" role="alert">
+              Couldn’t load the Slack thread. <button onClick={retryThread}>Retry</button>
+            </div>}
+            {sessionAlert && <div className="action-toast" role="alert">{sessionAlert}<button onClick={() => sessionError ? setSessionError("") : setRecentSessionsError("")}>Dismiss</button></div>}
+          </div>
+        )}
         {/* Opening settings or connecting a tool must not discard the draft or its undo history. */}
         {activeTab === "sessions" && activeSessionId && sessionLoadError && (
           <div className="loading-session" role="alert">{sessionLoadError} <button onClick={() => setSessionLoadAttempt(n => n + 1)}>Retry</button></div>
@@ -486,7 +500,7 @@ function App({ account, onAccountChange }: {
             queued={runs.some(r => r.sessionId === activeSessionId && (r.status === "queued" || r.status === "running") && !r.finishedAt)}
             streamState={streamState}
             onReconnectStream={() => { transcriptRef.current?.reconnect(); retryThread() }}
-            onSelectSession={(id) => { navigateSession(id); void refreshSessions() }}
+            onSelectSession={(id) => { navigateSession(id); void refreshSessions().catch(() => {}) }}
             onViewBots={() => setActiveTab("bots")}
             pendingSkill={pendingSkill}
             onSkillInserted={() => setChatState(current => current.pendingSkill ? { id: current.id } : current)}
@@ -542,7 +556,7 @@ function App({ account, onAccountChange }: {
             onOpenSession={(id) => {
               setActiveTab("sessions")
               navigateSession(id)
-              void refreshSessions()
+              void refreshSessions().catch(() => {})
             }}
           />
         )}
@@ -554,7 +568,7 @@ function App({ account, onAccountChange }: {
             onOpenSession={(id) => {
               setActiveTab("sessions")
               navigateSession(id)
-              void refreshSessions()
+              void refreshSessions().catch(() => {})
             }}
           />
         )}

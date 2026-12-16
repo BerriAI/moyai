@@ -2,13 +2,14 @@ import { randomUUID } from "node:crypto"
 import { Readable } from "node:stream"
 import pg from "pg"
 import type { FastifyInstance } from "fastify"
+import { CHECKPOINT_TRANSFER_TIMEOUT_MS } from "@moyai/shared"
 import { verifyCheckpointSignature } from "./checkpoint-auth.js"
 
 const DEFAULT_CHECKPOINT_MAX_BYTES = 1024 ** 3
 export const CHECKPOINT_CHUNK_BYTES = 1024 * 1024
 /** Transfers use their own small pool so slow clients cannot take connections from queries and turns. */
 export const CHECKPOINT_MAX_TRANSFERS = 4
-export const CHECKPOINT_TRANSFER_TIMEOUT_MS = 5 * 60_000
+export { CHECKPOINT_TRANSFER_TIMEOUT_MS }
 /** An archive is never collected within this window of its upload, whatever references it. */
 export const CHECKPOINT_GRACE_MS = 24 * 60 * 60_000
 const CLEANUP_INTERVAL_MS = 10 * 60_000
