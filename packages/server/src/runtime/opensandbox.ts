@@ -30,7 +30,7 @@ export class StaleSandboxError extends Error {
 
 export class SandboxNotReady extends Error {}
 
-function bindSigningKey(pem?: string) {
+export function bindSigningKey(pem?: string) {
   if (!pem) return
   const key = createPrivateKey(pem)
   if (key.asymmetricKeyType !== "ed25519") throw new Error("Runner bind key must be Ed25519")

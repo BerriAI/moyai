@@ -58,6 +58,7 @@ for (const rejectCatalog of [false, true]) {
         catalogStarted.resolve()
         return catalog.promise
       }
+      if (path === "/user") return Response.json({ id: 42, login: "test-account" })
       assert.equal(path, "/login/oauth/access_token")
       assert.equal(JSON.parse(String(init?.body)).refresh_token, refreshToken)
       return Response.json({ access_token: newToken, expires_in: 3600 })
@@ -83,11 +84,11 @@ for (const rejectCatalog of [false, true]) {
       const cleanup = new PostgresStore(databaseUrl!)
       try { await cleanup.deleteSession(session.id) } finally { await cleanup.close() }
     })
-    let sentFreshToken = false
+    let runnerEnv: Record<string, string> | undefined
     const submit = t.mock.method(globalThis, "fetch", async (url: string, options?: RequestInit) => {
       assert.equal(url, "http://runner.test/turns")
       const { env } = JSON.parse(String(options?.body))
-      sentFreshToken = env.GH_TOKEN === newToken && env.GITHUB_TOKEN === newToken
+      runnerEnv = env
       return new Response(JSON.stringify({ type: "complete", text: "Done" }) + "\n")
     })
     const { run } = await sessions.startTurn({ sessionId: session.id, userId, prompt: "Test" })
@@ -105,8 +106,12 @@ for (const rejectCatalog of [false, true]) {
     assert.equal(completed?.status, rejectCatalog ? "failed" : "completed", completed?.error ?? undefined)
     assert.equal(submit.mock.callCount(), rejectCatalog ? 0 : 1)
     if (rejectCatalog) assert.match(completed?.error ?? "", /GitHub could not be reached/)
-    else assert.ok(sentFreshToken, "runner received stale credentials")
-    assert.equal(githubFetch.mock.callCount(), rejectCatalog ? 1 : 2)
+    else {
+      assert.ok(runnerEnv?.GH_TOKEN === newToken && runnerEnv.GITHUB_TOKEN === newToken, "runner received stale credentials")
+      assert.deepEqual(JSON.parse(runnerEnv.MOYAI_GIT_COMMITTER!),
+        { name: "test-account", email: "42+test-account@users.noreply.github.com" })
+    }
+    assert.equal(githubFetch.mock.callCount(), rejectCatalog ? 1 : 3)
   })
 }
 
@@ -144,7 +149,9 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
     status: () => ({ provider: "opensandbox", profile: "portable", warmAvailable: 1, boundActive: 0, totalCapacity: 1 }),
     close: async () => {},
   }
-  const sessions = new SessionOrchestrator(config, store, sandboxes, {} as never, new LiteLLMGateway(config), github)
+  const gateway = new LiteLLMGateway(config)
+  t.mock.method(gateway, "directModelMetadata", async () => undefined)
+  const sessions = new SessionOrchestrator(config, store, sandboxes, {} as never, gateway, github)
   const session = await sessions.createSession({ userId: "warm-turn-trace-test" })
   t.after(async () => { await store.deleteSession(session.id); await store.close() })
   let atSubmit: string[] = []
