@@ -2,20 +2,95 @@
 
 ## 1. Deploy Moyai with Helm
 
-1. Provision PostgreSQL, install [OpenSandbox](https://github.com/alibaba/OpenSandbox) separately, and provision Temporal for durable turns. The chart does not install any of them. Give Moyai a database user that can create tables, and point it at an existing Temporal namespace.
-2. Create the `moyai` namespace and these Kubernetes Secrets in it:
+Use a Kubernetes cluster with Helm and kubectl. Bring your own PostgreSQL. Moyai needs its own database and a user that can create tables. Install Temporal and OpenSandbox as separate Helm releases before installing Moyai.
 
-   ```bash
-   kubectl create namespace moyai
-   ```
+### Install Temporal
+
+On your PostgreSQL server, create two more databases named `temporal` and `temporal_visibility`, both owned by the Temporal database user. Replace the PostgreSQL address and username below. The chart initializes the schemas and registers a Temporal namespace named `moyai`.
+
+```bash
+TEMPORAL_DB_ADDR=postgres.example.com:5432
+TEMPORAL_DB_USER=temporal
+kubectl create namespace temporal
+read -rsp 'Temporal database password: ' TEMPORAL_DB_PASSWORD; printf '\n'
+printf '%s' "$TEMPORAL_DB_PASSWORD" | kubectl -n temporal create secret generic temporal-db --from-file=password=/dev/stdin
+unset TEMPORAL_DB_PASSWORD
+
+helm upgrade --install temporal temporal --repo https://temporalio.github.io/helm-charts \
+  --version 1.9.0 -n temporal --wait --timeout 10m -f - <<EOF
+server:
+  config:
+    persistence:
+      datastores:
+        default:
+          sql: &postgres
+            pluginName: postgres12
+            driverName: postgres12
+            databaseName: temporal
+            connectAddr: "$TEMPORAL_DB_ADDR"
+            connectProtocol: tcp
+            user: "$TEMPORAL_DB_USER"
+            existingSecret: temporal-db
+            manageSchema: true
+        visibility:
+          sql:
+            <<: *postgres
+            databaseName: temporal_visibility
+    namespaces:
+      create: true
+      namespace:
+        - name: moyai
+          retention: 3d
+EOF
+```
+
+Moyai connects to `temporal-frontend.temporal.svc.cluster.local:7233` in the Temporal namespace `moyai`. Keep the frontend on a trusted network; Moyai connects over plain gRPC. If your PostgreSQL requires TLS, configure it in [both Temporal datastores](https://github.com/temporalio/helm-charts/blob/temporal-1.9.0/charts/temporal/values.yaml).
+
+### Install OpenSandbox
+
+Run these commands once from the root of the Moyai checkout. They install the [OpenSandbox 1.3.1 chart](https://github.com/alibaba/OpenSandbox/blob/release-1.3.1/manifests/HELM-DEPLOYMENT.md) from its release tag and put the same generated API key in both Kubernetes namespaces that need it.
+
+```bash
+git clone --depth 1 --branch release-1.3.1 https://github.com/alibaba/OpenSandbox.git ../opensandbox-v1.3.1
+helm dependency build ../opensandbox-v1.3.1/manifests/charts/opensandbox
+
+kubectl create namespace opensandbox-system
+kubectl create namespace opensandbox
+kubectl create namespace moyai
+OPENSANDBOX_API_KEY=$(openssl rand -hex 32)
+printf '%s' "$OPENSANDBOX_API_KEY" | kubectl -n opensandbox-system create secret generic opensandbox-api-key --from-file=OPENSANDBOX_API_KEY=/dev/stdin
+printf '%s' "$OPENSANDBOX_API_KEY" | kubectl -n moyai create secret generic moyai-opensandbox --from-file=OPENSANDBOX_API_KEY=/dev/stdin
+unset OPENSANDBOX_API_KEY
+
+helm upgrade --install opensandbox ../opensandbox-v1.3.1/manifests/charts/opensandbox \
+  -n opensandbox-system --wait --timeout 10m -f - <<'EOF'
+base:
+  fastSandbox:
+    namespaces:
+      createSystem: false
+opensandbox-server:
+  server:
+    env:
+      - name: OPENSANDBOX_SERVER_API_KEY
+        valueFrom:
+          secretKeyRef:
+            name: opensandbox-api-key
+            key: OPENSANDBOX_API_KEY
+EOF
+```
+
+Moyai uses `opensandbox-server.opensandbox-system.svc.cluster.local:80` over HTTP. Use the default Kubernetes runtime and keep the OpenSandbox service internal. Moyai must be able to reach runner Pods in `opensandbox` on TCP port `8788`; runners must be able to reach Moyai's Service. OpenSandbox pulls the Moyai image and starts its runner automatically, so the sandbox Pods also need permission to pull the image you build below.
+
+### Install Moyai
+
+1. Create these Kubernetes Secrets in the `moyai` namespace:
 
    | Secret | Key | Value |
    | --- | --- | --- |
    | `moyai-db` | `DATABASE_URL` | PostgreSQL connection URL |
    | `moyai-session` | `MOYAI_SESSION_SECRET` | Persistent random value of at least 32 characters, for example from `openssl rand -hex 32` |
-   | `moyai-opensandbox` | `OPENSANDBOX_API_KEY` | OpenSandbox API key, if required |
 
-3. From the root of your Moyai checkout, build and push its image. Replace the registry with one that the Moyai Pod and OpenSandbox workers can pull from, and use your cluster's architecture. You can skip the build if you already have a published image from the same revision.
+2. From the root of your Moyai checkout, build and push its image. Replace the registry with one that the Moyai Pod and OpenSandbox workers can pull from, and use your cluster's architecture. You can skip the build if you already have a published image from the same revision.
 
    ```bash
    MOYAI_IMAGE_REPO=registry.example.com/moyai
@@ -24,19 +99,19 @@
    docker push "$MOYAI_IMAGE_REPO:$MOYAI_IMAGE_TAG"
    ```
 
-4. Save this as `moyai-values.yaml` and replace the example endpoints, Temporal namespace, and model. Remove `apiKeyExistingSecret` if OpenSandbox does not require a key.
+3. Save this as `moyai-values.yaml` and replace the example public URL, gateway URL, and model. The OpenSandbox and Temporal settings match the releases above.
 
    ```yaml
    publicUrl: https://moyai.example.com
    database:
      existingSecret: moyai-db
    opensandbox:
-     domain: opensandbox-server.opensandbox.svc.cluster.local:8080
+     domain: opensandbox-server.opensandbox-system.svc.cluster.local:80
      protocol: http
      apiKeyExistingSecret: moyai-opensandbox
    temporal:
      address: temporal-frontend.temporal.svc.cluster.local:7233
-     namespace: default
+     namespace: moyai
    auth:
      mode: accounts
      sessionSecretExistingSecret: moyai-session
@@ -45,7 +120,7 @@
      defaultModel: my-model
    ```
 
-5. Install the chart with that image. The same image runs the Moyai server and sandboxes. Set up HTTPS using your ingress or load balancer to route your public hostname to the `moyai` Service on port `8787` in the `moyai` namespace. Browsers and sandbox runners must both be able to reach that URL. Restrict visitor access until you create the first admin.
+4. Install the chart with that image. The same image runs the Moyai server and sandboxes. Set up HTTPS using your ingress or load balancer to route your public hostname to the `moyai` Service on port `8787` in the `moyai` namespace. Restrict visitor access until you create the first admin.
 
    ```bash
    helm upgrade --install moyai charts/moyai -n moyai -f moyai-values.yaml \
@@ -54,7 +129,7 @@
    kubectl -n moyai rollout status deployment/moyai
    ```
 
-6. Open your Moyai URL. On **Set up Moyai**, enter your name, email, and a password of at least 12 characters, then choose **Create admin account**. The setup screen closes once the first admin exists.
+5. Open your Moyai URL. On **Set up Moyai**, enter your name, email, and a password of at least 12 characters, then choose **Create admin account**. The setup screen closes once the first admin exists.
 
 ## 2. Connect Okta
 
