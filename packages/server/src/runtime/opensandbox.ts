@@ -282,6 +282,7 @@ export class OpenSandboxProvider implements SandboxProvider {
   private readonly adapterFactory: TracedSandboxFactory
   private readonly preparing = new Map<string, Promise<void>>()
   private readonly pools = new Map<string, BlueprintPool>()
+  private readonly cleanupQueue = new Set<BlueprintPool>()
   private readonly refillQueue = new Set<BlueprintPool>()
   private refillTask?: Promise<void>
   private readonly bindPublicKey?: string
@@ -348,13 +349,15 @@ export class OpenSandboxProvider implements SandboxProvider {
 
   private refillPool(pool: BlueprintPool): void {
     if (this.closed || Date.now() < pool.retryAt) return
+    this.cleanupQueue.add(pool)
     this.refillQueue.add(pool)
     this.dispatchRefills()
   }
 
   private dispatchRefills(): void {
     const limit = this.config.openSandboxWarmPoolMaxConcurrentCreates
-    if (this.closed || this.refillTask || !this.refillQueue.size || this.preparing.size >= limit) return
+    if (this.closed || this.refillTask) return
+    if (!this.cleanupQueue.size && (!this.refillQueue.size || this.preparing.size >= limit)) return
     this.refillTask = this.drainRefills(limit).finally(() => {
       this.refillTask = undefined
       this.dispatchRefills()
@@ -362,7 +365,20 @@ export class OpenSandboxProvider implements SandboxProvider {
   }
 
   private async drainRefills(limit: number): Promise<void> {
-    while (!this.closed && this.preparing.size < limit) {
+    while (!this.closed) {
+      const cleanup = this.cleanupQueue.values().next().value
+      if (cleanup) {
+        this.cleanupQueue.delete(cleanup)
+        if (Date.now() >= cleanup.retryAt) {
+          try {
+            await this.cleanPool(cleanup)
+          } catch (error) {
+            this.backoffPool(cleanup, error)
+          }
+        }
+        continue
+      }
+      if (this.preparing.size >= limit) return
       const pool = this.refillQueue.values().next().value
       if (!pool) return
       this.refillQueue.delete(pool)
@@ -382,24 +398,34 @@ export class OpenSandboxProvider implements SandboxProvider {
     console.warn(`OpenSandbox warm pool refill failed for ${pool.blueprint.id} (${pool.lastRefillError}); retrying with backoff.`)
   }
 
+  private poolBounds(pool: BlueprintPool) {
+    return {
+      min: pool.reserve ?? this.config.openSandboxWarmPoolMin,
+      max: pool.reserve ?? this.config.openSandboxWarmPoolMax!,
+    }
+  }
+
+  private async cleanPool(pool: BlueprintPool): Promise<void> {
+    const compatibility = await pool.compatibility
+    const slots = await pool.generationSlots
+    const expired = await slots.retire(false, undefined, [...this.preparing.keys()])
+    const surplus = await slots.trim(this.poolBounds(pool), compatibility)
+    const cleanup = new Map([...expired, ...surplus].map(entry => [entry.owner, entry]))
+    const retired = await Promise.allSettled([...cleanup.values()].map(entry => this.retire(entry, slots)))
+    if (retired.some(result => result.status === "rejected")) {
+      console.warn(`OpenSandbox idle cleanup failed for ${pool.blueprint.id}; retrying on the next refill.`)
+    }
+  }
+
   private async fill(pool: BlueprintPool): Promise<boolean> {
     const { blueprint } = pool
     const fillGeneration = pool.failureGeneration
     const compatibility = await pool.compatibility
     const slots = await pool.generationSlots
-    const target = pool.reserve ?? this.config.openSandboxWarmPoolMax!
-    const bounds = { min: pool.reserve ?? this.config.openSandboxWarmPoolMin, max: target }
-    const expired = await slots.retire(false, undefined, [...this.preparing.keys()])
-    const surplus = await slots.trim(bounds, compatibility)
-    const cleanup = new Map([...expired, ...surplus].map(entry => [entry.owner, entry]))
-    const retired = await Promise.allSettled([...cleanup.values()].map(entry => this.retire(entry, slots)))
-    if (retired.some(result => result.status === "rejected")) {
-      console.warn(`OpenSandbox idle cleanup failed for ${blueprint.id}; retrying on the next refill.`)
-    }
     // Keep an ambiguous create reserved until its server-side TTL has elapsed.
     const holdSeconds = blueprint.idleTimeoutSeconds + this.connectionConfig.requestTimeoutSeconds + 30
     if (this.closed || Date.now() < pool.retryAt) return false
-    const resolvedTarget = await slots.target(bounds)
+    const resolvedTarget = await slots.target(this.poolBounds(pool))
     const reserved = await slots.reserve(resolvedTarget, holdSeconds * 1000, compatibility)
     if (reserved) {
       if (this.closed || Date.now() < pool.retryAt) {
