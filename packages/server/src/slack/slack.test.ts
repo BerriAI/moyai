@@ -1830,7 +1830,7 @@ test("session commands show and change the model for the thread owner only", asy
   const sessionId = starts[0].sessionId
   assert.equal(await send(reply("1700.101", "/help", "U2")), slackCommandHelp)
   assert.equal(await send(reply("1700.102", "/help")), slackCommandHelp)
-  assert.match((await send(reply("1700.103", "/model", "U2")))!, /model `anthropic\/claude-fable-5`/)
+  assert.match((await send(reply("1700.103", "/model", "U2")))!, /model `anthropic\/claude-fable-5-2`/)
   assert.match((await send(reply("1700.104", "/model test/model-x")))!, /Only the session owner can change the agent or model/)
   assert.match((await send(reply("1700.105", "/model test/model-x", "U2")))!, /Switching to `test\/model-x`/)
   assert.equal((await store.getSession(sessionId))!.modelId, "test/model-x")

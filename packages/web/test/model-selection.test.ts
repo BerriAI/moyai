@@ -96,8 +96,8 @@ test("ranks direct first-party Claude models ahead of Bedrock regional variants"
     { id: "openai/whisper-1", provider: "openai" },
   ]
   const sorted = sortModels(models)
-  assert.equal(sorted[0]?.id, "anthropic/claude-fable-5")
-  assert.equal(modelForHarness(sorted, "claude-code"), "anthropic/claude-fable-5")
+  assert.equal(sorted[0]?.id, "anthropic/claude-fable-5-2")
+  assert.equal(modelForHarness(sorted, "claude-code"), "anthropic/claude-fable-5-2")
   assert.equal(modelForHarness(sorted, "codex"), "openai/gpt-6.2-sol")
   assert.ok(
     sorted.findIndex((m) => m.id === "anthropic/claude-fable-5-2") <

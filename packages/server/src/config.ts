@@ -74,7 +74,7 @@ const ConfigSchema = z.object({
   gatewayLoginRegistration: z.string().optional(),
   litellmApiKey: z.string().default(""),
   anthropicApiKey: z.string().optional(),
-  defaultModel: z.string().default("anthropic/claude-fable-5"),
+  defaultModel: z.string().default("anthropic/claude-fable-5-2"),
 
   // GitHub repository access (per-user OAuth App or single org GitHub App installation).
   githubOrganization: z.string().optional(),

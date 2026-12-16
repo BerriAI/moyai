@@ -421,6 +421,21 @@ function harnessInvocation(command: string): { executable: string; args: string[
   }
 }
 
+function claudeSubModelEnv(model: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const keys = [
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "ANTHROPIC_SMALL_FAST_MODEL",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL",
+  ] as const
+  const result: NodeJS.ProcessEnv = {}
+  for (const key of keys) {
+    if (!env[key]) result[key] = model
+  }
+  return result
+}
+
 function spawnEnvironment(
   harness: AcpTurn["harness"], computer: boolean, overrides: NodeJS.ProcessEnv, model: string,
   gateway: string, gatewayKey: string, anthropicBase: string, anthropicKey: string,
@@ -431,6 +446,7 @@ function spawnEnvironment(
     OPENAI_BASE_URL: gateway, ANTHROPIC_BASE_URL: anthropicBase,
     OPENAI_API_KEY: gatewayKey, CODEX_API_KEY: gatewayKey, ANTHROPIC_API_KEY: anthropicKey,
     OPENAI_MODEL: model, ANTHROPIC_MODEL: model, MOYAI_MODEL_ID: model,
+    ...(harness.id === "claude-code" ? claudeSubModelEnv(model, env) : {}),
     // A user sign-in can outlive Claude Code's default one-minute tool timeout.
     ...(computer && harness.id === "claude-code" && !overrides.MCP_TOOL_TIMEOUT && !process.env.MCP_TOOL_TIMEOUT
       ? { MCP_TOOL_TIMEOUT: "900000" } : {}),
@@ -518,9 +534,9 @@ function prewarmEnvironmentMismatch(prepared: NodeJS.ProcessEnv, expected: NodeJ
 }
 
 const PREWARM_MODELS = new Map([
-  ["claude-code", "anthropic/claude-sonnet-4-6"],
-  ["codex", "gpt-5.4"],
-  ["hermes", "gpt-5.4"],
+  ["claude-code", "anthropic/claude-fable-5-2"],
+  ["codex", "gpt-5.6-sol"],
+  ["hermes", "gpt-5.6-sol"],
 ])
 
 type LiveProcess = {
