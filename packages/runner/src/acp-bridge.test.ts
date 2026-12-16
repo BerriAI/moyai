@@ -1235,3 +1235,23 @@ test("normalizePlanEntries bounds entries, validates statuses, and redacts secre
     assert.deepEqual(entries[1], { content: "Unknown status falls back", status: "pending" })
   })
 })
+
+test("extracts redacted rawInput edit previews before diff content arrives", () => {
+  const secret = ["edit", randomUUID().replaceAll("-", "")].join("_")
+  withRedactedSecrets([secret], () => {
+    const started = normalizeToolActivity({
+      toolCallId: "edit-1",
+      kind: "edit",
+      rawInput: { file_path: "src/app.ts", old_string: `const k = "${secret}"`, new_string: "const k = env.KEY" },
+    })
+    assert.deepEqual(started, {
+      kind: "edit",
+      edits: [{ path: "src/app.ts", oldText: 'const k = "[REDACTED]"', newText: "const k = env.KEY" }],
+    })
+    const completed = normalizeToolActivity({
+      toolCallId: "edit-1",
+      content: [{ type: "diff", path: "src/app.ts", oldText: "old", newText: "final" }],
+    }, started)
+    assert.deepEqual(completed.edits, [{ path: "src/app.ts", oldText: "old", newText: "final" }])
+  })
+})

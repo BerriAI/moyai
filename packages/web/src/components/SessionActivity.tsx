@@ -1,9 +1,28 @@
-import { memo } from "react"
+import { memo, useLayoutEffect, useRef } from "react"
 import { Check, ChevronRight, Circle, CircleAlert, FileCode, LoaderCircle, Minus, Terminal } from "lucide-react"
 import type { PlanEntry } from "@moyai/shared"
 import type { ToolStep } from "./sessionTimeline"
 
 const number = new Intl.NumberFormat()
+
+function LiveOutputPre({ output, live, label = "Output" }: { output: string; live: boolean; label?: string }) {
+  const ref = useRef<HTMLPreElement>(null)
+  const follow = useRef(true)
+  useLayoutEffect(() => {
+    const el = ref.current
+    if (!el || !live || !follow.current) return
+    el.scrollTop = el.scrollHeight
+  }, [output, live])
+  return <pre
+    ref={ref}
+    tabIndex={0}
+    aria-label={label}
+    onScroll={event => {
+      const el = event.currentTarget
+      follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24
+    }}
+  >{output}</pre>
+}
 
 function EditPreview({ path, oldText, newText }: NonNullable<NonNullable<ToolStep["details"]>["edits"]>[number]) {
   const before = oldText ? oldText.split("\n") : []
@@ -55,7 +74,7 @@ const ToolCard = memo(function ToolCard({ step, running }: { step: ToolStep; run
     </div>}
     {details.output && details.output !== details.stderr && <div className="tool-preview">
       <div className="tool-caption">{outputLabel}</div>
-      <pre tabIndex={0} aria-label={outputLabel}>{details.output}</pre>
+      <LiveOutputPre output={details.output} live={running && state === "pending"} label={outputLabel} />
     </div>}
     {details.stderr && <div className="tool-preview">
       <div className="tool-caption">Standard error</div>
@@ -107,6 +126,12 @@ export const SessionActivity = memo(function SessionActivity({ tools, omitted, n
     if (thoughtNode) return thoughtNode
     return tokens ? <p className="session-activity">{tokens}</p> : null
   }
+  const liveTools = tools.filter(
+    tool =>
+      tool.state === "pending" &&
+      tool.details &&
+      (tool.details.command || tool.details.output || tool.details.stderr || tool.details.edits?.length),
+  )
   return <>
     {thoughtNode}
     <details className="session-activity">
@@ -124,5 +149,26 @@ export const SessionActivity = memo(function SessionActivity({ tools, omitted, n
         {notes.map((note, index) => <p key={index}>{note}</p>)}
       </div>
     </details>
+    {liveTools.length > 0 && <div className="live-tool-preview">
+      {liveTools.map(tool => {
+        const liveDetails = tool.details!
+        return <div key={tool.id} className="live-tool-item">
+          {liveDetails.command && <div className="tool-preview">
+            <div className="tool-caption"><Terminal size={14} aria-hidden />{liveDetails.command}</div>
+            {liveDetails.output && <LiveOutputPre key={`${tool.id}:output`} output={liveDetails.output} live />}
+            {liveDetails.stderr && <LiveOutputPre key={`${tool.id}:stderr`} output={liveDetails.stderr} live label="Error output" />}
+          </div>}
+          {!liveDetails.command && liveDetails.output && <div className="tool-preview">
+            <div className="tool-caption">Output</div>
+            <LiveOutputPre key={`${tool.id}:output`} output={liveDetails.output} live />
+          </div>}
+          {!liveDetails.command && liveDetails.stderr && <div className="tool-preview">
+            <div className="tool-caption">Error</div>
+            <LiveOutputPre key={`${tool.id}:stderr`} output={liveDetails.stderr} live label="Error output" />
+          </div>}
+          {liveDetails.edits?.map(edit => <EditPreview key={`${tool.id}:${edit.path}`} {...edit} />)}
+        </div>
+      })}
+    </div>}
   </>
 })

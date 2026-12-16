@@ -157,6 +157,8 @@ function terminalText(update: ToolCall | ToolCallUpdate, key: "terminal_output" 
   if (textField(value, "terminal_id") === update.toolCallId) return textField(value, "data")
 }
 
+const provisionalEdits = new WeakSet<ToolActivityDetails>()
+
 export function normalizeToolActivity(
   update: ToolCall | ToolCallUpdate,
   previous: ToolActivityDetails = {},
@@ -182,7 +184,11 @@ export function normalizeToolActivity(
   const canInferExecute = update.kind == null && !details.kind
   if (canInferExecute && (command?.trim() || stdout || stderr || delta || snapshot || terminalExitCode !== undefined)) details.kind = "execute"
   const blocks = Array.isArray(update.content) ? update.content : []
-  const edits = new Map(details.edits?.map(edit => [edit.path, edit]))
+  const hasDiffBlock = blocks.slice(0, MAX_TOOL_CONTENT_BLOCKS).some(
+    block => block && typeof block === "object" && block.type === "diff" && typeof block.path === "string" && block.path && typeof block.newText === "string",
+  )
+  const hadProvisional = provisionalEdits.has(previous)
+  const edits = new Map(hadProvisional && hasDiffBlock ? [] : details.edits?.map(edit => [edit.path, edit]))
   const output = new ToolActivityOutput()
   for (const block of blocks.slice(0, MAX_TOOL_CONTENT_BLOCKS)) {
     if (!block || typeof block !== "object") continue
@@ -208,7 +214,25 @@ export function normalizeToolActivity(
     }
   }
   if (details.kind === "edit" && blocks.length > MAX_TOOL_CONTENT_BLOCKS) details.editsTruncated = true
+  let isProvisional = hadProvisional && !hasDiffBlock
+  if (details.kind === "edit" && edits.size === 0) {
+    const rawPath = textField(update.rawInput, "file_path") ?? textField(update.rawInput, "path")
+    const rawNew = textField(update.rawInput, "new_string") ?? textField(update.rawInput, "content")
+    const rawOld = textField(update.rawInput, "old_string")
+    if (rawPath && rawNew !== undefined) {
+      const path = activityText(rawPath, limits.path)
+      if (path) {
+        edits.set(path, {
+          path,
+          oldText: rawOld !== undefined ? activityText(rawOld, limits.editText) : null,
+          newText: activityText(rawNew, limits.editText),
+        })
+        isProvisional = true
+      }
+    }
+  }
   if (edits.size) details.edits = [...edits.values()]
+  if (isProvisional) provisionalEdits.add(details)
   if (details.kind === "execute") {
     if (command?.trim()) details.command = activityText(command, limits.command)
     const final = update.status === "completed" || update.status === "failed"
