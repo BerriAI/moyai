@@ -10,6 +10,7 @@ import {
   RunnerStreamEventSchema,
   type Blueprint,
   type HarnessEntry,
+  type RunnerActivity,
   type RunnerStreamEvent,
   type Run,
   type Session,
@@ -32,7 +33,7 @@ import { PostgresStore, type DeliveredTurn, type SessionCommand, type Store } fr
 import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { currentTracestate, extractTraceContext, getTracer, injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
-import { bindSigningKey, leaseSeconds, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
+import { bindSigningKey, leaseSeconds, SandboxNotReady, StaleSandboxError, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
 import type { CheckpointStorage } from "./storage.js"
 import {
   CHECKPOINT_LEASE_RENEWAL_WINDOW_MS, checkpointAbandonedAfterMs, checkpointRunnerBudgetMs,
@@ -133,10 +134,16 @@ export const checkpointDispatcher = new Agent({ headersTimeout: 0, bodyTimeout: 
 
 const unavailable = "Runner result unavailable. Review the workspace and any external actions before retrying."
 const sandboxReclaimed = "The sandbox was reclaimed. The next turn will restore the last checkpoint if one exists."
+const admissionUnavailable = "The sandbox could not accept the turn. No prompt was submitted. Please retry."
+const maxAdmissionAttempts = 4
 
 function isDeletedSandbox(error: unknown): boolean {
   return error instanceof SandboxApiException && error.statusCode === 404 &&
     error.error.code !== "KUBERNETES::POD_IP_NOT_AVAILABLE"
+}
+
+function isUnusableSandbox(error: unknown): boolean {
+  return error instanceof StaleSandboxError || isDeletedSandbox(error)
 }
 
 const transcriptKinds: readonly SessionEventKind[] = [
@@ -290,11 +297,11 @@ export class SessionOrchestrator {
     private readonly github: GitHubAccess = new GitHubAccess(config, fetch, Date.now, store),
     private readonly workspaceTools?: WorkspaceTools,
   ) {
-    this.box = new SecretBox(config.sessionSecret)
     if (DEFAULT_BLUEPRINTS.some(blueprint => this.prepareCommands(blueprint).length > 0)) {
       this.preparationKey = bindSigningKey(config.runnerBindPrivateKey)
       if (!this.preparationKey) throw new Error("Workspace preparation requires MOYAI_RUNNER_BIND_PRIVATE_KEY.")
     }
+    this.box = new SecretBox(config.sessionSecret)
     if (config.temporalEnabled) {
       if (!(store instanceof PostgresStore)) {
         throw new Error("Temporal session execution requires DATABASE_URL. For single-process development, set MOYAI_TEMPORAL_ENABLED=false.")
@@ -870,7 +877,7 @@ export class SessionOrchestrator {
       }
       return false
     } catch (error) {
-      if (isDeletedSandbox(error)) return true
+      if (isUnusableSandbox(error)) return true
       throw error
     }
   }
@@ -1000,6 +1007,7 @@ export class SessionOrchestrator {
     let target: RunnerEndpoint
     let restoreUrl: string | null = null
     let restore = recovery?.restore ?? false
+    let freshlyBound = false
     let leaseRenewed = false
     if (recovery?.submitted) {
       if (run.sandboxId !== session.sandboxId || run.writerEpoch !== session.writerEpoch) {
@@ -1032,6 +1040,7 @@ export class SessionOrchestrator {
             })
             return bound!
           }))
+          freshlyBound = true
         } catch (error) {
           const current = await this.store.getSession(sessionId)
           if (current?.sandboxId !== allocated.sandboxId) {
@@ -1051,7 +1060,31 @@ export class SessionOrchestrator {
         restoreUrl = await this.storage.getDownloadUrl(session.latestCheckpointKey)
       }
     }
-    return { session, target, restoreUrl, leaseRenewed }
+    return { session, target, restoreUrl, freshlyBound, leaseRenewed }
+  }
+
+  private assertRunnerIdentity(session: Session, activity: RunnerActivity, freshlyBound: boolean) {
+    const matches = activity.sandboxId === undefined
+      ? (activity.sessionId === session.id && activity.writerEpoch === session.writerEpoch) ||
+        (freshlyBound && activity.sessionId === null && activity.writerEpoch === 0)
+      : activity.sandboxId === session.sandboxId
+    if (!matches || (activity.sessionId !== null && activity.sessionId !== session.id) ||
+        activity.writerEpoch > session.writerEpoch) {
+      throw new StaleSandboxError(session.sandboxId!, "its endpoint no longer serves this workspace")
+    }
+  }
+
+  private async clearStaleBinding(session: Session, run: Run, recovery?: Recovery) {
+    const clear = async (store: Store) => {
+      const current = await store.getSession(session.id)
+      if (!current || current.sandboxId !== session.sandboxId || current.writerEpoch !== session.writerEpoch) {
+        throw new LostOwnership()
+      }
+      const unbound = await store.updateSession(session.id, lostWorkspace(current))
+      await this.record(store, session.id, run.id, "sandbox_released", { sandboxId: session.sandboxId })
+      return unbound!
+    }
+    return recovery ? this.writeRun(run, recovery, clear) : this.store.withSession(session.id, clear)
   }
 
   private prepareCommands(blueprint: Blueprint): string[] {
@@ -1064,29 +1097,44 @@ export class SessionOrchestrator {
   ) {
     const { sessionId } = run
     const { userId, teamId, interactive } = actor
-    const { history, mentions, before, source } = await this.turnContext(run)
-    // Workspace turns carry a revocable identity. A private chat has its own
-    // authenticated actor and can always continue without an optional connector.
-    const workspace = await withPreSubmitSpan("build_request.slack_auth", async () => {
-      return this.workspaceTools?.(session, run, actor, source).catch(error => {
-        if (error instanceof WorkspaceAccessRevoked) throw error
-        return undefined
-      })
-    })
+    // Both promises are attached to a single Promise.all immediately so neither can
+    // float unhandled if the other rejects first. GitHub context overlaps with the
+    // DB reads in turnContext, shaving ~500–900 ms on warm turns.
+    const [{ history, mentions, before, source }, repositories] = await Promise.all([
+      withSpan("moyai.sandbox.turn_context",
+        { "moyai.session_id": sessionId, "moyai.run_id": run.id },
+        () => this.turnContext(run)),
+      withPreSubmitSpan("build_request.github_context", () => withSpan("moyai.github.workspace_context",
+        { "moyai.session_id": sessionId, "moyai.user_id": userId },
+        () => this.github.workspaceContext(session.userId))),
+    ])
     const steeringKey = source && !session.botId ? this.steeringKey(session, run.id) : undefined
     if (steeringKey) secrets.push(steeringKey)
     const allowTools = interactive && !session.botId
-    const access = await withPreSubmitSpan("build_request.gateway_access", () => this.gateway.runnerAccess(
-      userId, run.id, traceparent, allowTools, actor.loginRevision ?? undefined,
-      allowTools && mentions ? selectedSkills(mentions) : undefined,
-    ))
+    // Workspace tools, gateway access, and handoff are mutually independent after
+    // turnContext completes; run them concurrently to cut wall-clock time.
+    // Workspace turns carry a revocable identity. A private chat has its own
+    // authenticated actor and can always continue without an optional connector.
+    const [workspace, access, handoff] = await Promise.all([
+      withPreSubmitSpan("build_request.slack_auth", () =>
+        withSpan("moyai.sandbox.workspace_tools", { "moyai.session_id": sessionId }, async () => this.workspaceTools?.(session, run, actor, source).catch(error => {
+          if (error instanceof WorkspaceAccessRevoked) throw error
+          return undefined
+        }))),
+      withPreSubmitSpan("build_request.gateway_access", () =>
+        withSpan("moyai.gateway.runner_access", { "moyai.session_id": sessionId, "moyai.user_id": userId }, () => this.gateway.runnerAccess(
+          userId, run.id, traceparent, allowTools, actor.loginRevision ?? undefined,
+          allowTools && mentions ? selectedSkills(mentions) : undefined,
+        ))),
+      withSpan("moyai.sandbox.handoff", { "moyai.session_id": sessionId, "moyai.run_id": run.id }, () =>
+        this.buildHarnessHandoff(session, run, before)),
+    ])
     const harness = this.getHarness(run.harnessId)
     const attribution = this.gateway.buildAttributionHeaders({
       userId, teamId: this.gateway.login ? access.teamId : teamId,
       sessionId, runId: run.id, harnessId: harness.id, traceparent, tracestate: currentTracestate(),
     })
     if (workspace) secrets.push(workspace.slackToken)
-    const handoff = await this.buildHarnessHandoff(session, run, before)
     const connectors = new Set(mentions?.flatMap(item => item.kind === "connector" ? [item.name] : []))
     const selection = access.gatewayMcpToken && connectors.size
       ? "The user selected these LiteLLM connectors for this request: " + JSON.stringify([...connectors])
@@ -1094,7 +1142,6 @@ export class SessionOrchestrator {
       : undefined
     const reply = workspaceReply(source)
     const connectorHint = [selection, reply?.instructions, workspace?.instructions].filter(Boolean).join("\n\n")
-    const repositories = await withPreSubmitSpan("build_request.github_context", () => this.github.workspaceContext(session.userId))
     const commands = repositories.promptPrefix ? this.prepareCommands(blueprint) : []
     let workspacePreparation
     if (commands.length && this.preparationKey) {
@@ -1220,15 +1267,46 @@ export class SessionOrchestrator {
       }
 
       try {
-        const current = await this.store.getSession(sessionId)
+        let current = await this.store.getSession(sessionId)
         if (!current) return
-        sessionBeforeBinding = current
         const blueprint = this.getBlueprint(current.blueprintId)
         if (this.gateway.login && current.userId !== actor.userId) throw new Error("Session owner mismatch")
-        const { session, target, restoreUrl, leaseRenewed } = await this.bindWorkspace(
-          current, blueprint, run, span.spanContext().traceId, recovery,
-        )
-        boundSession = session
+        const openSandbox = Boolean(this.config.openSandboxDomain)
+        const checkAdmission = !submitted && Boolean(recovery || openSandbox)
+        let workspace: Awaited<ReturnType<SessionOrchestrator["bindWorkspace"]>>
+        let activity: RunnerActivity | undefined
+        for (let replacement = false; ; replacement = true) {
+          sessionBeforeBinding = current
+          boundSession = undefined
+          try {
+            workspace = await this.bindWorkspace(current, blueprint, run, span.spanContext().traceId, recovery)
+            boundSession = workspace.session
+            const { session, target, restoreUrl, freshlyBound } = workspace
+            if (openSandbox || checkAdmission || (!submitted && !restoreUrl && session.latestCheckpointKey)) {
+              activity = await withPreSubmitSpan("activity_probe",
+                () => this.sandboxes.checkActivity(target.endpoint, target.headers)).catch(error => {
+                if (checkAdmission) throw new RunnerBusy()
+                throw error
+              })
+              if (openSandbox) this.assertRunnerIdentity(session, activity, freshlyBound)
+              if (checkAdmission && (!(activity.canStartTurn ?? activity.canRelease) ||
+                  (openSandbox && !activity.turnAdmissionScope))) {
+                if (recovery && !(activity.canStartTurn ?? activity.canRelease) && activity.sessionId !== session.id) {
+                  await finish("failed", admissionUnavailable)
+                  return
+                }
+                throw new RunnerBusy(activity.reason ?? "Runner is still busy")
+              }
+            }
+            break
+          } catch (error) {
+            const candidate = boundSession ?? current
+            if (submitted || replacement || !candidate.sandboxId || !isUnusableSandbox(error)) throw error
+            recovery?.signal.throwIfAborted()
+            current = await this.clearStaleBinding(candidate, run, recovery)
+          }
+        }
+        const { session, target, restoreUrl, leaseRenewed } = workspace
         const sandboxId = session.sandboxId!
         span.setAttribute("moyai.sandbox.id", sandboxId)
         if (this.sandboxes.renew) {
@@ -1237,7 +1315,9 @@ export class SessionOrchestrator {
               clearInterval(renewal)
               return
             }
-            await this.sandboxes.renew!(sandboxId, leaseSeconds(blueprint))
+            await withSpan("moyai.sandbox.lease_renew",
+              { "moyai.session_id": sessionId, "moyai.sandbox.id": sandboxId },
+              () => this.sandboxes.renew!(sandboxId, leaseSeconds(blueprint)))
           }
           if (!leaseRenewed) await withPreSubmitSpan("lease_renew.initial", renew)
             .catch(() => console.warn(`Could not renew sandbox ${sandboxId}. Retrying on next interval.`))
@@ -1252,30 +1332,12 @@ export class SessionOrchestrator {
         let admissionScope = recovery?.turnAdmissionScope
         if (!recovery?.submitted) {
           let effectiveRestoreUrl = restoreUrl
-          const checkActivity = () => withPreSubmitSpan("activity_probe", () => this.sandboxes.checkActivity(endpoint, headers))
-          if (recovery) {
-            const activity = await checkActivity().catch(err => {
-              throw new RunnerBusy(err instanceof Error ? err.message : String(err))
-            })
-            if (!(activity.canStartTurn ?? activity.canRelease)) {
-              // Runner is busy because it belongs to a different session (or has an orphaned run
-              // with no session). Retrying won't help — fail the run immediately.
-              if (activity.sessionId !== run.sessionId) {
-                await finish("failed", `Runner is not available for this session. Please retry.`)
-                return
-              }
-              throw new RunnerBusy(activity.reason ?? "Runner is still busy")
-            }
-            admissionScope = activity.turnAdmissionScope
-            if (activity.needsRestore && !effectiveRestoreUrl && session.latestCheckpointKey) {
-              effectiveRestoreUrl = await this.storage.getDownloadUrl(session.latestCheckpointKey)
-            }
-          } else if (this.prepareCommands(blueprint).length || (!effectiveRestoreUrl && session.latestCheckpointKey)) {
-            const activity = await checkActivity()
-            if (this.prepareCommands(blueprint).length) admissionScope = activity.turnAdmissionScope
-            if (!effectiveRestoreUrl && session.latestCheckpointKey && activity.needsRestore) {
-              effectiveRestoreUrl = await this.storage.getDownloadUrl(session.latestCheckpointKey)
-            }
+          if (!activity && this.prepareCommands(blueprint).length) {
+            activity = await withPreSubmitSpan("activity_probe", () => this.sandboxes.checkActivity(endpoint, headers))
+          }
+          if (activity) admissionScope = activity.turnAdmissionScope
+          if (activity?.needsRestore && !effectiveRestoreUrl && session.latestCheckpointKey) {
+            effectiveRestoreUrl = await this.storage.getDownloadUrl(session.latestCheckpointKey)
           }
           turnBody = await withPreSubmitSpan("build_request",
             () => this.runnerRequest(session, run, blueprint, actor, traceparent, effectiveRestoreUrl, secrets, admissionScope))
@@ -1440,7 +1502,19 @@ export class SessionOrchestrator {
         )
       } catch (error) {
         if (error instanceof LostOwnership) return
-        if (error instanceof RunnerBusy) throw error
+        if (error instanceof RunnerBusy) {
+          if (recovery) {
+            const failures = await this.durable!.withSession(sessionId, async tx => {
+              if (recovery.signal.aborted) throw recovery.signal.reason
+              if (!await tx.ownsTurn(run.id, recovery.workerId)) return
+              return tx.recordAdmissionFailure(run.id)
+            })
+            if (failures === undefined) return
+            if (failures < maxAdmissionAttempts) throw error
+          }
+          await finish("failed", admissionUnavailable)
+          return
+        }
         if (error instanceof SandboxAllocationFailed) {
           await finish("failed", redactTokens(error.message, ...secrets), undefined, undefined, true).catch(cause => {
             if (!(cause instanceof LostOwnership)) throw cause
@@ -1448,9 +1522,13 @@ export class SessionOrchestrator {
           return
         }
         if (recovery?.signal.aborted) throw error
+        if (!submitted && error instanceof SandboxNotReady) {
+          await finish("failed", admissionUnavailable)
+          return
+        }
         const candidate = boundSession ?? sessionBeforeBinding
-        if (candidate?.sandboxId && isDeletedSandbox(error)) {
-          await finish("failed", sandboxReclaimed, undefined, candidate)
+        if (candidate?.sandboxId && isUnusableSandbox(error)) {
+          await finish("failed", submitted ? sandboxReclaimed : admissionUnavailable, undefined, candidate)
           return
         }
         if (submitted && error instanceof Error) {
@@ -2079,7 +2157,7 @@ export class SessionOrchestrator {
         await this.checkpointAndRelease(s.id)
         released += 1
       } catch (error) {
-        if (isDeletedSandbox(error)) {
+        if (isUnusableSandbox(error)) {
           if (await this.forgetDeletedSandbox(s).catch(() => false)) {
             await this.emitEvent(s.id, null, "sandbox_released", { sandboxId: s.sandboxId }).catch(() => {
               console.warn(`Could not publish sandbox release for session ${s.id}.`)
@@ -2087,6 +2165,7 @@ export class SessionOrchestrator {
           }
           continue
         }
+        if (error instanceof SandboxNotReady) continue
         if (blueprint) await this.sandboxes.renew?.(s.sandboxId, leaseSeconds(blueprint)).catch(() => {})
       }
     }
