@@ -239,7 +239,8 @@ export class OpenSandboxProvider implements SandboxProvider {
     const bounds = { min: this.config.openSandboxWarmPoolMin, max: this.config.openSandboxWarmPoolMax }
     const expired = await this.slots.retire(false, undefined, [...this.preparing.keys()])
     const surplus = await this.slots.trim(bounds, compatibility)
-    const retired = await Promise.allSettled([...expired, ...surplus].map(entry => this.retire(entry)))
+    const cleanup = new Map([...expired, ...surplus].map(entry => [entry.owner, entry]))
+    const retired = await Promise.allSettled([...cleanup.values()].map(entry => this.retire(entry)))
     if (retired.some(result => result.status === "rejected")) {
       console.warn("OpenSandbox idle cleanup failed; retrying on the next refill.")
     }

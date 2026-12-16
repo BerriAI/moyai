@@ -182,6 +182,22 @@ CREATE TABLE IF NOT EXISTS sandbox_warm_slots (
   sandbox_id TEXT,
   PRIMARY KEY (pool, slot)
 );
+CREATE TABLE IF NOT EXISTS sandbox_warm_generations (
+  pool TEXT NOT NULL,
+  compatibility TEXT NOT NULL,
+  generation BIGINT GENERATED ALWAYS AS IDENTITY,
+  last_seen_at TIMESTAMPTZ NOT NULL,
+  PRIMARY KEY (pool, compatibility)
+);
+CREATE TABLE IF NOT EXISTS sandbox_warm_cleanup (
+  pool TEXT NOT NULL,
+  owner TEXT NOT NULL,
+  slot INTEGER NOT NULL,
+  sandbox_id TEXT NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  retry_at TIMESTAMPTZ NOT NULL DEFAULT '-infinity',
+  PRIMARY KEY (pool, owner)
+);
 CREATE TABLE IF NOT EXISTS gateway_grants (
   user_id TEXT PRIMARY KEY,
   encrypted TEXT NOT NULL
