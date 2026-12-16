@@ -1688,6 +1688,7 @@ export class AcpBridge {
                 const hermesGatewayModel = req.harness.command === "hermes" && moyaiGateway &&
                   /^(?:anthropic\/)?claude-/.test(req.modelId) ? `custom:${req.modelId}` : undefined
                 const modelChanged = entry.prewarmModel !== undefined && entry.prewarmModel !== req.modelId
+                const retryModelSwitch = modelChanged || (req.harness.command === "hermes" && entry.prewarmModel !== undefined)
                 const modelInOptions = Boolean(
                   model?.type === "select" && model.options.some(option => "value" in option && option.value === req.modelId),
                 )
@@ -1710,13 +1711,13 @@ export class AcpBridge {
                         })
                       } else {
                         await agent.request("session/set_model", { sessionId, modelId: hermesGatewayModel ?? req.modelId }).catch(error => {
-                          if (modelChanged || hermesGatewayModel) throw error
+                          if (retryModelSwitch || hermesGatewayModel) throw error
                         })
                       }
                     })
                   } catch (error) {
                     // Retry with the requested model in the child environment if the adapter will not switch.
-                    if (modelChanged && attempt === 0 && !signal.aborted && !this.closed) return false
+                    if (retryModelSwitch && attempt === 0 && !signal.aborted && !this.closed) return false
                     throw error
                   }
                 }

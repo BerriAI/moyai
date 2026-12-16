@@ -102,7 +102,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
     if (report) {
       const file = join(process.env.HERMES_MANAGED_DIR || process.cwd(), "config.yaml")
       const seed = fs.existsSync(file) && JSON.parse(fs.readFileSync(file, "utf8")).model
-      const provider = report === "route mismatch" ? "custom:stale" : seed?.provider || "custom"
+      const provider = report.startsWith("route mismatch") ? "custom:stale" : seed?.provider || "custom"
       const model = report === "model mismatch" ? "anthropic/claude-sonnet-4-6" : "anthropic/claude-fable-5"
       const currentValue = provider + ":" + model
       configOptions = [{ id: "model", category: "model", type: "select", currentValue, options: [{ value: currentValue, name: currentValue }] }]
@@ -141,7 +141,8 @@ createInterface({ input: process.stdin }).on("line", async line => {
       send({ id, error: { code: -32603, message: "Internal error" } })
       return
     }
-    if (basename(process.argv[1]) === "hermes" && fs.existsSync(join(process.cwd(), "reject-hermes-model"))) {
+    if (basename(process.argv[1]) === "hermes" && (fs.existsSync(join(process.cwd(), "reject-hermes-model")) ||
+      (process.env.ACP_TEST_HERMES_MODEL === "route mismatch retry" && process.env.HERMES_MANAGED_DIR))) {
       send({ id, error: { code: -32602, message: "Hermes rejected model selection" } })
       return
     }
@@ -540,7 +541,7 @@ describe("ACP process reuse", () => {
     }
   })
 
-  for (const mode of ["match", "model mismatch", "route mismatch", "unowned route", "new MCP session"] as const) {
+  for (const mode of ["match", "model mismatch", "route mismatch", "unowned route", "new MCP session", "route mismatch retry"] as const) {
     it(`skips the Hermes model switch only for an adopted session on the exact seeded route (${mode})`, async t => {
       const bridge = new AcpBridge()
       t.after(() => bridge.close())
@@ -584,13 +585,22 @@ describe("ACP process reuse", () => {
         ...(mode === "new MCP session" && { gatewayMcpToken: "<MCP_TOKEN>" }),
       })
       const active = (await messages()).slice(before + idle.length)
-      assert.ok(active.every(line => line.pid === prepared.pid))
-      assert.deepEqual(active.map(line => line.method), [
-        "moyai/health",
-        ...(mode === "new MCP session" ? ["session/new"] : []),
-        ...(mode === "match" ? [] : ["session/set_model"]),
-        "session/prompt",
-      ])
+      if (mode === "route mismatch retry") {
+        const warm = active.filter(line => line.pid === prepared.pid)
+        const cold = active.filter(line => line.pid !== prepared.pid)
+        assert.deepEqual(warm.map(line => line.method), ["moyai/health", "session/set_model"])
+        assert.deepEqual(cold.map(line => line.method), ["initialize", "session/new", "session/set_model", "session/prompt"])
+        assert.equal(new Set(cold.map(line => line.pid)).size, 1)
+        assert.equal(cold.find(line => line.method === "session/set_model")?.model, `custom:${modelId}`)
+      } else {
+        assert.ok(active.every(line => line.pid === prepared.pid))
+        assert.deepEqual(active.map(line => line.method), [
+          "moyai/health",
+          ...(mode === "new MCP session" ? ["session/new"] : []),
+          ...(mode === "match" ? [] : ["session/set_model"]),
+          "session/prompt",
+        ])
+      }
       if (mode !== "match") assert.equal(active.find(line => line.method === "session/set_model")?.model, `custom:${modelId}`)
       await bridge.close()
       if (!operatorDir) await assert.rejects(readFile(join(prepared.managedDir!, "config.yaml")), { code: "ENOENT" })
