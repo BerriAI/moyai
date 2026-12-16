@@ -14,7 +14,7 @@ import { SessionBusy, SessionOrchestrator } from "../runtime/lifecycle.js"
 import { createSandboxProvider } from "../runtime/opensandbox.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
 import { SecretBox, WorkspaceError, type WorkspaceSessions } from "../workspace/messages.js"
-import { slackCommandHelp, type SlackWorkspaceSessions } from "./commands.js"
+import { slackCommandHelp, type SlackModelCatalog, type SlackWorkspaceSessions } from "./commands.js"
 import { deliverSlackReply, SlackWorkspace, type SlackOAuthToken, type SlackTarget } from "./workspace.js"
 
 const config = loadConfig({
@@ -80,6 +80,7 @@ async function setup(
   beforeStartTurn?: (prompt: string) => Promise<void>,
   setStatus = async (_token: string, _channel: string, _threadTs: string, _status: string) => {},
   workspaceConfig = config,
+  listModels?: SlackModelCatalog,
 ) {
   const store = new MemoryStore()
   const login = new GatewayLogin(config, store)
@@ -154,6 +155,8 @@ async function setup(
       delivered.push({ botToken, target, text })
     },
     setStatus,
+    undefined,
+    listModels,
   )
   const workspace = makeWorkspace()
   await workspace.saveApp(null, appCreds)
@@ -1739,8 +1742,8 @@ test("a turn without a reply tool sends one private notice and keeps its final t
   assert.match((await send(slackEvent("fallback")))!, /Open the session in Moyai/)
 })
 
-async function sharedThread(t: import("node:test").TestContext) {
-  const ctx = await setup()
+async function sharedThread(t: import("node:test").TestContext, listModels?: SlackModelCatalog) {
+  const ctx = await setup(undefined, undefined, undefined, config, listModels)
   const { store, workspace, signIn, login, send } = ctx
   t.after(() => workspace.close())
   await signIn("first")
@@ -1844,6 +1847,23 @@ test("session commands show and change the model for the thread owner only", asy
   assert.equal(starts[1].message?.text, "/compact now")
 })
 
+test("the signed Slack webhook routes a mention to the model command even if the message event arrives first", async t => {
+  const { delivered, reply, starts, workspace } = await sharedThread(t)
+  const app = Fastify()
+  registerSlackRoutes(app, config, workspace)
+  t.after(() => app.close())
+  delivered.length = 0
+
+  const mention = reply("1700.201", "/model", "U2")
+  await signedEvent(app, { ...mention, event_id: "Ev-message", event: { ...mention.event, type: "message" } })
+  await signedEvent(app, mention)
+  await signedEvent(app, mention)
+
+  assert.equal(starts.length, 1)
+  assert.equal(delivered.length, 1)
+  assert.match(delivered[0].text, /model `anthropic\/claude-fable-5`/)
+})
+
 test("the owner can switch the agent and the thread follows the linked session", async t => {
   const { starts, send, reply, store, turns } = await sharedThread(t)
   const source = (await store.getSession(starts[0].sessionId))!
@@ -1870,6 +1890,46 @@ test("the owner can switch the agent and the thread follows the linked session",
   assert.equal(starts.at(-1)?.sessionId, linked.id)
   turns.switchHarness = async () => { throw new SessionBusy() }
   assert.match((await send(reply("1700.108", "/agent claude-code", "U2")))!, /busy/)
+})
+
+test("an owner can switch model and harness from plain Slack replies", async t => {
+  const { delivered, reply, starts, store, turns, workspace } = await sharedThread(t, async (userId, revision) => {
+    assert.equal(userId, user.id)
+    assert.equal(revision, "first")
+    return ["anthropic/claude-haiku-4-5", "openai/gpt-5", "openai/gpt-5-mini"].map(id => ({ id, provider: "litellm" }))
+  })
+  const app = Fastify()
+  registerSlackRoutes(app, config, workspace)
+  t.after(() => app.close())
+  const source = (await store.getSession(starts[0].sessionId))!
+  const change = async (timestamp: string, text: string, sender = "U2") => {
+    await signedEvent(app, reply(timestamp, text, sender, "message"))
+    return delivered.at(-1)?.text
+  }
+  turns.switchHarness = async params => {
+    assert.equal(params.sessionId, source.id)
+    assert.equal(params.userId, source.userId)
+    return store.createSession({
+      ...source, id: `sess-${randomUUID()}`, harnessId: params.harnessId,
+      modelId: params.modelId ?? source.modelId, linkedFromSessionId: source.id,
+    })
+  }
+
+  await change("1700.201", "switch to haiku", "U3")
+  assert.equal((await store.getSession(source.id))!.modelId, source.modelId)
+  assert.match((await change("1700.202", "switch to haiku"))!, /Switching to `anthropic\/claude-haiku-4-5`/)
+  assert.equal((await store.getSession(source.id))!.modelId, "anthropic/claude-haiku-4-5")
+  assert.match((await change("1700.203", "change my model to gpt"))!, /Several models match/)
+  assert.equal((await store.getSession(source.id))!.modelId, "anthropic/claude-haiku-4-5")
+  assert.match((await change("1700.204", "Please switch the harness to Codex with model gpt-5."))!,
+    /Switched to Codex with model `openai\/gpt-5`.*continues there/)
+  const linked = (await store.listSessions()).find(session => session.linkedFromSessionId === source.id)!
+  assert.equal(linked.harnessId, "codex")
+  assert.equal(linked.modelId, "openai/gpt-5")
+  assert.equal(starts.length, 1)
+  await change("1700.205", "switch to the bugfix branch")
+  assert.equal(starts.at(-1)?.sessionId, linked.id)
+  assert.equal(starts.at(-1)?.message?.text, "switch to the bugfix branch")
 })
 
 test("organization steering tracks workspace membership, account state and policy replacement", async t => {

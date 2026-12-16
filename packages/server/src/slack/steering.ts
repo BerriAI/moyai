@@ -37,7 +37,7 @@ export class SlackSteering {
     private readonly messages: WorkspaceMessages,
     private readonly threads: SlackThreadEvents,
     private readonly client: (installation: string) => Promise<WebClient>,
-    private readonly sessionCommand?: (request: SlackRequest, sender: SenderProfile) => Promise<string>,
+    private readonly sessionCommand?: (request: SlackRequest, sender: SenderProfile, current?: Admission["current"]) => Promise<string | undefined>,
   ) {}
 
   private async read(id: string) {
@@ -123,7 +123,8 @@ export class SlackSteering {
     if (!thread || !threadTs) return command ? "Start a session in this thread first." : undefined
     if (isOwner(thread.owner, sender)) {
       if (steers) return this.change(request, workspaceId, sender, current)
-      if (command) return this.sessionCommand?.(request, sender)
+      const response = await this.sessionCommand?.(request, sender, current)
+      if (command || response !== undefined) return response
       return { owner: sender }
     }
     if (command) {

@@ -1,12 +1,14 @@
 import { DEFAULT_HARNESSES } from "@moyai/shared"
 import type { Store } from "../db/store.js"
+import type { LiteLLMGateway } from "../gateway/litellm.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import type { SenderProfile, WorkspaceMessages, WorkspaceSessions } from "../workspace/messages.js"
-import type { SlackCommand, SlackRequest } from "./inbox.js"
+import type { Admission, SlackCommand, SlackRequest } from "./inbox.js"
 import type { SlackThreadEvents } from "./thread.js"
 
 export type SlackWorkspaceSessions = WorkspaceSessions
   & Partial<Pick<SessionOrchestrator, "switchHarness" | "listHarnesses">>
+export type SlackModelCatalog = LiteLLMGateway["listModels"]
 
 export const slackCommandHelp = [
   "Commands for this thread:",
@@ -50,6 +52,27 @@ export function parseSlackCommand(rawText: string, botUserId: string): SlackComm
   return { action: "help" }
 }
 
+function chatSwitch(text: string) {
+  const match = /^(?:please\s+)?(?:switch|change)(?:\s+(?:(?:my|the|this)\s+)?(model|agent|harness))?\s+to\s+([^\n]+?)[.!]?$/i.exec(text)
+  if (!match) return
+  const [, kind, selection] = match
+  const [target, model, extra] = selection.split(/\s+with\s+(?:model\s+)?/i)
+  const unquote = (value: string) => value.trim().replace(/^`([^`]+)`$/, "$1")
+  if (extra !== undefined || (model !== undefined && !unquote(model))) return
+  return { kind: kind?.toLowerCase(), target: unquote(target), model: model && unquote(model) }
+}
+
+function matchingModels(ids: string[], target: string) {
+  const name = target.toLowerCase()
+  const exact = ids.filter(id => id.toLowerCase() === name)
+  if (exact.length) return exact
+  const byName = ids.filter(id => id.split("/").at(-1)?.toLowerCase() === name)
+  if (byName.length) return byName
+  return /^[a-z0-9]+$/.test(name)
+    ? ids.filter(id => id.split("/").at(-1)?.toLowerCase().split(/[^a-z0-9]+/).includes(name))
+    : []
+}
+
 // Executes a session command for the thread owner. Ownership was already
 // established by SlackSteering; the conversation binding scopes every change
 // to the session this sender owns in this thread.
@@ -60,6 +83,7 @@ export class SlackSessionCommands {
     private readonly threads: SlackThreadEvents,
     private readonly sessions: SlackWorkspaceSessions,
     private readonly sessionLink: (sessionId: string) => string | undefined,
+    private readonly listModels?: SlackModelCatalog,
   ) {}
 
   private harnesses() {
@@ -74,21 +98,50 @@ export class SlackSessionCommands {
     return this.harnesses().map(harness => `\`${harness.id}\``).join(", ")
   }
 
-  async run(request: SlackRequest, sender: SenderProfile): Promise<string> {
-    const { installation, channel, threadTs, command } = request
-    if (!command || (command.action !== "model" && command.action !== "agent") || !threadTs) return slackCommandHelp
+  private findHarness(wanted: string) {
+    return this.harnesses().find(harness =>
+      [harness.id, harness.slug, harness.name].some(name => name.toLowerCase() === wanted.toLowerCase()))
+  }
+
+  async run(request: SlackRequest, sender: SenderProfile, isCurrent?: Admission["current"]): Promise<string | undefined> {
+    const { installation, channel, threadTs } = request
+    let { command } = request
+    if (command && (command.action !== "model" && command.action !== "agent")) return slackCommandHelp
+    const chat = !command && chatSwitch(request.message.text)
+    if (!command && !chat) return
+    if (!threadTs) return
     const session = await this.messages.conversationSession(
       installation, sender.senderId, sender.account.userId, `${channel}:${threadTs}`,
     )
-    if (!session) return "Start a session in this thread first."
+    if (!session || session.teamId !== sender.account.teamId) {
+      return command || (chat && chat.kind) ? "Start a session in this thread first." : undefined
+    }
+    if (chat) {
+      const harness = chat.kind !== "model" && this.findHarness(chat.target)
+      if (!harness && (chat.kind === "agent" || chat.kind === "harness")) {
+        return `I don’t know the agent \`${chat.target}\`. Available agents: ${this.available()}.`
+      }
+      if (!harness && chat.model !== undefined) return
+      const wanted = harness ? chat.model : chat.target
+      let modelId: string | undefined
+      if (wanted) {
+        const models = await this.listModels?.(sender.account.userId, sender.account.revision)
+        const matches = matchingModels([...new Set(models?.map(model => model.id))], wanted)
+        if (matches.length > 1) return `Several models match \`${wanted}\`: ${matches.slice(0, 8).map(id => `\`${id}\``).join(", ")}. Use the exact model ID.`
+        if (!matches.length) return chat.kind || harness ? `I couldn’t find model \`${wanted}\` in your catalog.` : undefined
+        modelId = matches[0]
+      }
+      if (await isCurrent?.() === false ||
+        (await this.messages.profile(installation, sender.senderId))?.linkId !== sender.linkId) return
+      command = harness ? { action: "agent", harnessId: harness.id, modelId } : { action: "model", modelId }
+    }
+    if (!command) return
     const current = `This session runs ${this.harnessName(session.harnessId)} with model \`${session.modelId}\`.`
     if (command.action === "model") {
       return command.modelId ? this.setModel(session.id, session.modelId, command.modelId) : current
     }
     if (!command.harnessId) return `${current} Available agents: ${this.available()}.`
-    const wanted = command.harnessId.toLowerCase()
-    const target = this.harnesses().find(harness =>
-      harness.id.toLowerCase() === wanted || harness.slug.toLowerCase() === wanted || harness.name.toLowerCase() === wanted)
+    const target = this.findHarness(command.harnessId)
     if (!target) return `I don’t know the agent \`${command.harnessId}\`. Available agents: ${this.available()}.`
     if (target.id === session.harnessId) {
       if (command.modelId) return this.setModel(session.id, session.modelId, command.modelId)
