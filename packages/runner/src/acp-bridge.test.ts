@@ -34,7 +34,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
   fs.appendFileSync(process.env.ACP_TEST_LOG, JSON.stringify({
     pid: process.pid, command: basename(process.argv[1]), method, nativeId: params?.sessionId, processCwd: process.cwd(), setupCwd: params?.cwd,
     model: params?.value, mcpToolTimeout: process.env.MCP_TOOL_TIMEOUT,
-    mcpStartupWait: process.env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS,
+    mcpStartupWait: process.env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS, nodeEnv: process.env.NODE_ENV,
   }) + "\\n")
   const reply = result => send({ id, result })
   if (method === "initialize") {
@@ -229,7 +229,7 @@ describe("ACP process reuse", () => {
 
   async function messages() {
     return (await readFile(log, "utf8")).trim().split("\n")
-      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; mcpToolTimeout?: string; mcpStartupWait?: string })
+      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; mcpToolTimeout?: string; mcpStartupWait?: string; nodeEnv?: string })
   }
 
   function request() {
@@ -441,6 +441,52 @@ describe("ACP process reuse", () => {
     assert.equal((await messages()).at(-1)!.mcpStartupWait, "0")
     await turn(bridge, { ...req, env: { ...req.env, [key]: "500" } })
     assert.equal((await messages()).at(-1)!.mcpStartupWait, "500")
+  })
+
+  it("strips the runner's NODE_ENV from directly launched adapters unless the turn overrides it", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const previous = process.env.NODE_ENV
+    process.env.NODE_ENV = "production"
+    t.after(() => {
+      if (previous === undefined) delete process.env.NODE_ENV
+      else process.env.NODE_ENV = previous
+    })
+    const req = request()
+    await turn(bridge, req)
+    const direct = (await messages()).slice(-4)
+    assert.deepEqual(direct.map(line => line.method), ["initialize", "session/new", "session/set_model", "session/prompt"])
+    assert.ok(direct.every(line => line.nodeEnv === undefined))
+    await turn(bridge, { ...req, runId: "override", env: { ...req.env, NODE_ENV: "development" } })
+    const overridden = (await messages()).at(-1)!
+    assert.equal(overridden.method, "session/prompt")
+    assert.equal(overridden.nodeEnv, "development")
+  })
+
+  it("strips the runner's NODE_ENV from prepared adapters adopted by a warm launch", async t => {
+    const bridge = new AcpBridge({ maxProcesses: 2 })
+    t.after(() => bridge.close())
+    const previous = { NODE_ENV: process.env.NODE_ENV, ACP_TEST_LOG: process.env.ACP_TEST_LOG }
+    process.env.NODE_ENV = "production"
+    process.env.ACP_TEST_LOG = log
+    t.after(() => {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    })
+    const req = { ...request(), modelId: "claude-model", gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
+    const before = (await messages()).length
+    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(1000)), true)
+    const idle = (await messages()).slice(before)
+    assert.ok(idle.length > 0)
+    assert.ok(idle.every(line => line.nodeEnv === undefined))
+    const prepared = idle.filter(line => line.command === claude.command).at(-1)!
+    await turn(bridge, req)
+    const active = (await messages()).slice(before + idle.length)
+    assert.deepEqual(active.map(line => line.method), ["moyai/health", "session/new", "session/set_model", "session/prompt"])
+    assert.ok(active.every(line => line.pid === prepared.pid))
+    assert.ok(active.every(line => line.nodeEnv === undefined))
   })
 
   it("adopts the prepared Codex adapter and configures its provider with the first turn grant", async t => {

@@ -395,7 +395,11 @@ function spawnEnvironment(
   harness: AcpTurn["harness"], computer: boolean, overrides: NodeJS.ProcessEnv, model: string,
   gateway: string, gatewayKey: string, anthropicBase: string, anthropicKey: string,
 ): NodeJS.ProcessEnv {
-  const env = { ...process.env, ...overrides }
+  // The runner's own NODE_ENV (production in deployments) must not reach workloads,
+  // where it changes build and dependency behavior; only an explicit override sets it.
+  const inherited = { ...process.env }
+  delete inherited.NODE_ENV
+  const env = { ...inherited, ...overrides }
   return {
     ...env,
     OPENAI_BASE_URL: gateway, ANTHROPIC_BASE_URL: anthropicBase,
