@@ -96,6 +96,11 @@ createInterface({ input: process.stdin }).on("line", async line => {
     mcp = server.url
     reply({ attached: true, servers: mode === "partial" ? [] : params.mcpServers.map(server => server.name) })
   } else if (method === "session/resume" || method === "session/load") {
+    if (method === "session/resume" && params.cwd !== process.cwd() &&
+        fs.existsSync(join(process.cwd(), "reject-rebound-resume"))) {
+      send({ id, error: { code: -32603, message: "Cannot resume in a different checkout" } })
+      return
+    }
     if (params?.sessionId === "missing-native") {
       send({ id, error: { code: -32002, message: "Resource not found" } })
       return
@@ -1199,6 +1204,42 @@ describe("ACP process reuse", () => {
     assert.equal(setup?.processCwd, workspace)
     assert.equal(calls.some(line => line.method === "initialize"), false)
     assert.equal(calls.at(-1)?.pid, initial.pid)
+  })
+
+  it("restarts Claude in the checkout when the warm adapter rejects the rebound resume", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const workspace = await mkdtemp(join(root, "workspace-"))
+    const repo = join(workspace, "repositories", "example", "project")
+    await mkdir(repo, { recursive: true })
+    const req = { ...request(), gatewayBaseUrl: "https://gateway.example/api/internal/gateway/v1" }
+    const nativeSessionId = await turn(bridge, req, workspace)
+    assert.ok(nativeSessionId)
+    const initial = (await messages()).at(-1)!
+
+    execFileSync("git", ["init", "--quiet", repo])
+    await writeFile(join(workspace, "reject-rebound-resume"), "")
+    const offset = (await messages()).length
+    const events: RunnerStreamEvent[] = []
+    await bridge.runTurn({ ...req, runId: "after-clone", nativeSessionId }, workspace,
+      new AbortController().signal, event => events.push(event))
+    assert.equal(events.at(-1)?.type, "complete")
+
+    const calls = (await messages()).slice(offset)
+    const [warm, restarted] = calls.filter(line => line.method === "session/resume")
+    assert.equal(calls.filter(line => line.method === "session/resume").length, 2)
+    assert.equal(warm.pid, initial.pid)
+    assert.equal(warm.processCwd, workspace)
+    assert.notEqual(restarted.pid, initial.pid)
+    assert.equal(restarted.processCwd, repo)
+    for (const resume of [warm, restarted]) {
+      assert.equal(resume.nativeId, nativeSessionId)
+      assert.equal(resume.setupCwd, repo)
+    }
+    const prompts = calls.filter(line => line.method === "session/prompt")
+    assert.equal(prompts.length, 1)
+    assert.equal(prompts[0].pid, restarted.pid)
+    assert.equal(prompts[0].nativeId, nativeSessionId)
   })
 
   it("starts a new adapter after a clone when Claude supports only session load", async t => {
