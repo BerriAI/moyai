@@ -257,6 +257,8 @@ Invite Moyai to a channel and @mention it. Follow the private link to sign in an
 
 Only you can direct your session by default. Reply `@Moyai allow @teammate` or `@Moyai revoke @teammate` to change access in one thread. To let linked teammates in your channel steer by default, choose **Anyone in my organization** under **Who can steer my Slack threads**. They work in your session with your enabled tools. You keep control of approvals.
 
+A thread's session also takes slash commands in a mention. `@Moyai /model` shows the session's agent and model, `@Moyai /model <model-id>` uses another model from the next turn, and `@Moyai /agent <agent> [model-id]` switches the coding agent — the thread continues in a linked session. `@Moyai /help` lists the commands. Only the session owner can change the agent or model; other slash text still reaches the coding agent as a prompt.
+
 Moyai replies in the same thread or DM. To start a separate thread, tag a channel you and Moyai both belong to, for example `@Moyai post the summary in #releases`. Only the session owner can do this, and only in a workspace channel. If a teammate has steered the current turn, wait for it to finish first.
 
 Web chat stays private, even in a session you started in Slack. To share something, ask Moyai to post in a channel you and the bot both belong to. With LiteLLM sign-in, you can enable personal Gateway tools when you link Slack.
