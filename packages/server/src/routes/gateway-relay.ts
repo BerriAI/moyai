@@ -124,7 +124,12 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
         const authorization = request.headers.authorization
         const token = authorization?.startsWith("Bearer ") ? authorization.slice(7) : request.headers["x-api-key"]
         const access = typeof token === "string" && login.open<RunAccess>(relayPurpose(path), token)
-        if (!access || access.expires <= Date.now()) return reply.code(401).send({ error: "Invalid run credential" })
+        if (!access) return reply.code(401).send({ error: "Invalid run credential" })
+        if (access.expires <= Date.now()) {
+          // The run id comes from the authenticated credential and names no secret.
+          console.warn(`[moyai-gateway] expired run credential refused run=${access.runId} path=${path}`)
+          return reply.code(401).send({ error: "Run credential expired" })
+        }
         const run = await store.getRun(access.runId)
         const session = run && await store.getSession(run.sessionId)
         // An adapter may close its own MCP session just after the turn completes.
