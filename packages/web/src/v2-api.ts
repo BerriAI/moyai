@@ -57,6 +57,12 @@ export interface TriggerStatus {
 
 let signingOut = false
 
+class RequestError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message)
+  }
+}
+
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     ...init,
@@ -68,7 +74,7 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
   if (res.status === 401 && !signingOut) window.dispatchEvent(new Event("moyai-session-ended"))
   if (!res.ok) {
     const body = await res.json().catch(() => ({}))
-    throw new Error((body as { error?: string }).error ?? `Request failed (${res.status})`)
+    throw new RequestError((body as { error?: string }).error ?? `Request failed (${res.status})`, res.status)
   }
   return res.json() as Promise<T>
 }
@@ -132,8 +138,18 @@ export const api = {
     req<{ session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] }>(
       `/api/sessions/${encodeURIComponent(id)}${metadataOnly ? "?metadataOnly=true" : ""}`,
     ),
-  sessionGit: (id: string, signal?: AbortSignal) =>
-    req<SessionGitStatus>(`/api/sessions/${id}/git`, { signal }),
+  sessionGit: async (id: string, signal?: AbortSignal) => {
+    const load = () => req<SessionGitStatus>(`/api/sessions/${id}/git`, { signal })
+    try {
+      return await load()
+    } catch (error) {
+      if (!(error instanceof RequestError) || error.status !== 409) throw error
+      signal?.throwIfAborted()
+      await new Promise(resolve => setTimeout(resolve, 250))
+      signal?.throwIfAborted()
+      return load()
+    }
+  },
   openPullRequest: (id: string, input: OpenSessionPullRequest) =>
     req<{ url: string }>(`/api/sessions/${id}/pull-requests`, { method: "POST", body: JSON.stringify(input) }),
   createSession: (body: {

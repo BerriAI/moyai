@@ -762,7 +762,7 @@ export class SessionOrchestrator {
 
   async gitStatus(session: Session, path?: string): Promise<SessionGitStatus> {
     if (!session.sandboxId || !session.sandboxEndpoint || !["idle", "failed"].includes(session.status)) {
-      return { repositories: [], truncated: false }
+      throw new GitHubAccessError("The session workspace is not ready. Try again shortly.", 409)
     }
     const query = new URLSearchParams({ sessionId: session.id, writerEpoch: String(session.writerEpoch) })
     if (path !== undefined) query.set("path", path)

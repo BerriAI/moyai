@@ -1,7 +1,20 @@
 import assert from "node:assert/strict"
 import { it } from "node:test"
 import type { SessionGitRepository } from "@moyai/shared"
+import { api } from "../src/v2-api"
 import { matchesPullRequest, pullRequestAction, updateGitStatus, upstreamSummary } from "../src/components/sessionGitState"
+
+it("retries an unavailable checkout once without publishing an empty status", async t => {
+  const unavailable = () => Response.json({ error: "Workspace not ready" }, { status: 409 })
+  const empty = { repositories: [], truncated: false }
+  const fetch = t.mock.method(globalThis, "fetch", async () => unavailable())
+  fetch.mock.mockImplementationOnce(async () => Response.json(empty), 1)
+  assert.deepEqual(await api.sessionGit("session"), empty)
+  assert.equal(fetch.mock.callCount(), 2)
+
+  await assert.rejects(api.sessionGit("session"), /Workspace not ready/)
+  assert.equal(fetch.mock.callCount(), 4)
+})
 
 it("preserves the last successful status when a refresh fails and clears failure on retry", () => {
   const initial = { repositories: [], truncated: false, failed: false }
