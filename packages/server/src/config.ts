@@ -177,7 +177,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     publicUrl: env.MOYAI_PUBLIC_URL,
     internalUrl: env.MOYAI_INTERNAL_URL?.trim() || env.MOYAI_PUBLIC_URL || undefined,
     databaseUrl: env.DATABASE_URL,
-    databasePoolMax: env.MOYAI_DATABASE_POOL_MAX,
+    databasePoolMax: env.MOYAI_DATABASE_POOL_MAX?.trim() || undefined,
     temporalEnabled: env.MOYAI_TEMPORAL_ENABLED?.trim().toLowerCase(),
     temporalAddress: env.MOYAI_TEMPORAL_ADDRESS,
     temporalNamespace: env.MOYAI_TEMPORAL_NAMESPACE,
