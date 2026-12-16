@@ -982,7 +982,7 @@ export class SessionOrchestrator {
         await this.writeRun(run, recovery, store => store.updateSession(sessionId, { status: "allocating" }))
         let allocated: Awaited<ReturnType<SandboxProvider["allocate"]>>
         try {
-          allocated = await this.sandboxes.allocate(sessionId, blueprint)
+          allocated = await this.sandboxes.allocate(sessionId, blueprint, recovery?.signal)
         } catch (error) {
           throw new SandboxAllocationFailed(error)
         }
