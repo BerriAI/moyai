@@ -11,6 +11,7 @@ const postgresTarget = `$2::integer + LEAST($3::integer - $2::integer, (
 ))`
 
 export interface WarmSlots {
+  forGeneration?(compatibility: string): WarmSlots
   recordAllocation(limit: number): Promise<void>
   target(bounds: WarmPoolBounds): Promise<number>
   reserve(size: number, holdMs: number, compatibility?: string): Promise<{ slot: number; owner: string } | undefined>
@@ -26,6 +27,10 @@ export interface WarmSlots {
 export class PostgresWarmSlots implements WarmSlots {
   private readonly replica = randomUUID()
   constructor(private readonly db: pg.Pool, private readonly pool: string) {}
+
+  forGeneration(compatibility: string) {
+    return new PostgresWarmSlots(this.db, `${this.pool}/warm/${compatibility}`)
+  }
 
   async recordAllocation(limit: number) {
     if (limit <= 0) return

@@ -349,7 +349,7 @@ test("a silent start posts nothing until the result, including after recovery", 
   t.after(() => worker.close())
   await store.appendEvent(sessionId, runId, "tool_call", { callId: "1", name: "Read" })
   await worker.recover()
-  const link = `<${new URL(config.publicUrl).origin}/sessions/${sessionId}|[↗]>`
+  const link = `<${new URL(config.publicUrl).origin}/sessions/${sessionId}|[↗︎]>`
   assert.equal(sends.length, 0)
   await store.appendEvent(sessionId, runId, "assistant_segment", { text: "Running tests." })
   await worker.recover()
@@ -389,7 +389,7 @@ test("a completed question reaches the thread with a session link and no progres
   t.after(() => worker.close())
   await worker.recover()
   await worker.recover()
-  const link = `<${new URL(config.publicUrl).origin}/sessions/${sessionId}|[↗]>`
+  const link = `<${new URL(config.publicUrl).origin}/sessions/${sessionId}|[↗︎]>`
   assert.deepEqual(sends, ["Checking.", "Which branch should I use?"].map(text => ({
     channel: "C1", thread_ts: "1700.123", text: `${text} ${link}`, unfurl_links: false, unfurl_media: false,
   })))
@@ -794,7 +794,7 @@ test("signed file-only mentions and thread history expose references and support
   assert.equal(files.posts.length, 1)
   assert.equal(files.posts[0].channel_id, "C1")
   assert.equal(files.posts[0].thread_ts, "1700.123")
-  assert.equal(files.posts[0].initial_comment, `${caption.text} <${new URL(config.publicUrl).origin}/sessions/${turn.sessionId}|[↗]>`)
+  assert.equal(files.posts[0].initial_comment, `${caption.text} <${new URL(config.publicUrl).origin}/sessions/${turn.sessionId}|[↗︎]>`)
   controls.timeout = true
   assert.equal((await upload(2)).statusCode, 409)
   assert.equal((await upload(2)).statusCode, 409)
