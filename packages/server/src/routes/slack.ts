@@ -140,9 +140,11 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
     routes.get("/api/integrations/slack/threads/:id", async (request, reply) => {
       reply.header("cache-control", "no-store")
       const { id } = request.params as { id: string }
-      const query = z.object({ cursor: z.string().max(2048).optional() }).safeParse(request.query)
+      const query = z.object({
+        cursor: z.string().max(2048).optional(), oldest: z.string().regex(/^\d+(?:\.\d+)?$/).optional(),
+      }).safeParse(request.query)
       if (!query.success) throw new WorkspaceError("Invalid Slack cursor.")
-      return slack.sessionThread(getRequestUser(request, config)!, id, query.data.cursor)
+      return slack.sessionThread(getRequestUser(request, config)!, id, query.data.cursor, query.data.oldest)
     })
     routes.post("/api/integrations/slack/link", { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } }, async request => {
       const settings = await slack.current()

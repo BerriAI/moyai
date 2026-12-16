@@ -2,20 +2,44 @@ import React from "react"
 import { Slack } from "lucide-react"
 import type { Session, SessionEvent, SlackThreadPage } from "@moyai/shared"
 import { api } from "../v2-api"
+import { accessDenied, slackHistory } from "./slackHistory"
 import { slackTimeline, type SlackMessageView } from "./slackTimeline"
 
 export const SlackSessions = React.createContext<ReadonlySet<string>>(new Set())
 
 export function SlackOrigins({ sessions, children }: { sessions: Session[]; children: React.ReactNode }) {
   const [ids, setIds] = React.useState(new Set<string>())
-  const key = sessions.map(s => s.id).sort().join()
+  const key = React.useMemo(() => sessions.map(s => s.id).sort().join(), [sessions])
   React.useEffect(() => {
     if (!key) return
-    const controller = new AbortController()
-    void api.slackSessions(controller.signal).then(result => {
-      if (!controller.signal.aborted) setIds(new Set(result.sessions))
-    }).catch(() => {})
-    return () => controller.abort()
+    let request: AbortController | undefined
+    let timer: ReturnType<typeof setTimeout>
+    function sync() {
+      clearTimeout(timer)
+      request?.abort()
+      if (document.hidden) return
+      request = new AbortController()
+      const { signal } = request
+      void api.slackSessions(signal).then(result => {
+        if (signal.aborted) return
+        setIds(new Set(result.sessions))
+        // Unlinking from a Slack DM can happen outside this tab.
+        timer = setTimeout(sync, 60_000)
+      }).catch(error => {
+        if (signal.aborted) return
+        if (accessDenied(error)) setIds(new Set())
+        timer = setTimeout(sync, 5_000)
+      })
+    }
+    sync()
+    document.addEventListener("visibilitychange", sync)
+    window.addEventListener("moyai-slack-changed", sync)
+    return () => {
+      clearTimeout(timer)
+      request?.abort()
+      document.removeEventListener("visibilitychange", sync)
+      window.removeEventListener("moyai-slack-changed", sync)
+    }
   }, [key])
   return <SlackSessions.Provider value={ids}>{children}</SlackSessions.Provider>
 }
@@ -24,42 +48,43 @@ export function useSlackThread(sessionId: string, events: SessionEvent[]) {
   const connected = React.useContext(SlackSessions).has(sessionId)
   const [page, setPage] = React.useState<SlackThreadPage>()
   const [failed, setFailed] = React.useState(false)
-  const [attempt, retry] = React.useReducer(value => value + 1, 0)
-  const revision = connected ? events.filter(event => event.kind === "conversation_changed").at(-1)?.seq : undefined
+  const reader = React.useRef<ReturnType<typeof slackHistory> | undefined>(undefined)
+  const seen = React.useRef(0)
+  const retry = () => { void reader.current?.() }
 
   React.useEffect(() => {
     if (!connected) return
     const controller = new AbortController()
     const { signal } = controller
-    async function read() {
-      const seen = new Set<string>()
-      const data = await api.slackThread(sessionId, signal)
-      while (data.nextCursor && !signal.aborted) {
-        if (seen.has(data.nextCursor)) throw new Error("Repeated Slack cursor")
-        seen.add(data.nextCursor)
-        const next = await api.slackThread(sessionId, signal, data.nextCursor)
-        data.messages.push(...next.messages)
-        data.nextCursor = next.nextCursor
-      }
-      if (!signal.aborted) {
-        setPage(data)
-        setFailed(false)
-      }
-    }
-    const timer = setTimeout(() => void read().catch(() => {
-      if (!signal.aborted) {
-        setPage(undefined)
-        setFailed(true)
-      }
-    }), revision ? 200 : 0)
+    seen.current = events.at(-1)?.seq ?? 0
+    reader.current = slackHistory(
+      (cursor, oldest) => api.slackThread(sessionId, signal, cursor, oldest),
+      (data, error) => { setPage(data); setFailed(error) },
+      signal,
+    )
+    retry()
     const onVisible = () => { if (!document.hidden) retry() }
     document.addEventListener("visibilitychange", onVisible)
     return () => {
       controller.abort()
-      clearTimeout(timer)
+      reader.current = undefined
+      setPage(undefined)
+      setFailed(false)
       document.removeEventListener("visibilitychange", onVisible)
     }
-  }, [connected, sessionId, revision, attempt])
+  }, [connected, sessionId])
+
+  React.useEffect(() => {
+    if (!reader.current) return
+    let oldest: string | undefined
+    for (let i = events.length - 1; i >= 0 && events[i].seq > seen.current; i--) {
+      const { kind, payload } = events[i]
+      if (kind !== "conversation_changed" || typeof payload.ts !== "string" || payload.mirrored) continue
+      if (!oldest || Number(payload.ts) < Number(oldest)) oldest = payload.ts
+    }
+    seen.current = events.at(-1)?.seq ?? 0
+    if (oldest) void reader.current(oldest)
+  }, [events])
 
   const merged = React.useMemo(() => connected || events.some(event => event.payload.source)
     ? slackTimeline(events, connected ? page : undefined) : events, [connected, events, page])

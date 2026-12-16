@@ -145,6 +145,21 @@ describe("@moyai/server end-to-end lifecycle", () => {
       )
       assert.equal(assistantMsg.payload.text, "Hello from Moyai v2!")
 
+      const context = "Earlier thread messages"
+      const added = await server.orchestrator.startTurn({
+        sessionId: session.id, userId: session.userId, teamId: session.teamId,
+        prompt: `Follow up\n\n${context}`,
+        message: { text: "Follow up", source: { kind: "slack", ts: "1700.101", channel: "C1", senderId: "U1" } },
+      })
+      for (let i = 0; i < 40; i++) {
+        if ((await server.store.getRun(added.run.id))?.finishedAt) break
+        await new Promise(resolve => setTimeout(resolve, 50))
+      }
+      assert.equal((await server.store.getRun(added.run.id))?.status, "completed")
+      const visible = await server.app.inject({ url: `/api/sessions/${session.id}` })
+      assert.match(visible.body, /Follow up/)
+      assert.ok(!visible.body.includes(context))
+
       // 5. Checkpoint & release sandbox
       const cpRes = await server.app.inject({
         method: "POST",
@@ -182,6 +197,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
       }
       const handoffFile = await readFile(join(wsDir, ".moyai/handoff-context.md"), "utf8")
       assert.match(handoffFile, /Say hello/)
+      assert.ok(handoffFile.includes(context))
       assert.match(handoffFile, /Hello from Moyai v2!/)
       assert.match(handoffFile, /\.claude/)
       const turn1Prompt = capturedPrompts.at(-1)!
@@ -198,10 +214,11 @@ describe("@moyai/server end-to-end lifecycle", () => {
       assert.equal(linkedTurn2.statusCode, 202)
       for (let i = 0; i < 40; i++) {
         const cur = await server.store.getSession(linked.id)
-        if (cur?.status === "idle" && capturedPrompts.length >= 3) break
+        if (cur?.status === "idle" && capturedPrompts.length >= 4) break
         await new Promise((r) => setTimeout(r, 50))
       }
       assert.equal(capturedPrompts.at(-1)!.user, "Second turn without handoff")
+      assert.ok(capturedPrompts.at(-1)!.messages.some(m => m.role === "user" && m.content.includes(context)))
       assert.ok(
         capturedPrompts.at(-1)!.messages.some((m) => m.role === "assistant" && m.content.includes("Hello from Moyai v2!")),
         "turn 2 must receive prior assistant message for continuity",

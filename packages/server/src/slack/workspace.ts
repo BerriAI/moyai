@@ -305,8 +305,8 @@ export class SlackWorkspace {
     this.publicUrl = trimTrailingSlashes(config.publicUrl)
     this.eventsUrl = `${this.publicUrl}/hooks/slack/events`
     this.redirectUrl = `${this.publicUrl}/api/admin/integrations/slack/oauth/callback`
-    this.threads = new SlackThreadEvents(store, this.box)
     this.messages = new WorkspaceMessages({ id: "slack", name: "Slack" }, store, config, sessions, login, isActive)
+    this.threads = new SlackThreadEvents(store, this.box, this.messages)
   }
 
   private decode(raw: string | null) {
@@ -348,7 +348,7 @@ export class SlackWorkspace {
     }
   }
 
-  async readThread(session: Pick<Session, "id" | "userId" | "teamId">, cursor?: string): Promise<SlackThreadPage> {
+  async readThread(session: Pick<Session, "id" | "userId" | "teamId">, cursor?: string, oldest?: string): Promise<SlackThreadPage> {
     const thread = await this.threadFor(session)
     const settings = await this.current()
     if (!thread || !settings?.botUserId || thread.installation !== settings.installation) {
@@ -363,8 +363,8 @@ export class SlackWorkspace {
     if (!token) throw new WorkspaceError("Slack is disconnected.", 409)
     const client = new WebClient(token, slackClientOptions)
     await checkMembership(client, channel, senderId)
-    await this.threads.watch(installation, channel, threadTs, session.id)
-    const page = await replyPage(client, channel, threadTs, botUserId, cursor)
+    if (!cursor) await this.threads.watch(installation, channel, threadTs, session.id, senderId)
+    const page = await replyPage(client, channel, threadTs, botUserId, cursor, undefined, oldest)
     const authors = new Map<string, Promise<string>>()
     for (const message of page.messages) {
       const id = message.senderId
@@ -373,23 +373,34 @@ export class SlackWorkspace {
     }
     for (const message of page.messages) message.author = await authors.get(message.senderId) ?? message.author
     // A reconnect, unlink or team change during Slack I/O invalidates the result.
-    const current = await this.threadFor(session)
-    if (current?.installation !== installation || current.senderId !== senderId
-      || current.channel !== channel || current.threadTs !== threadTs) throw new WorkspaceError("Slack thread not found.", 404)
+    if ((await this.current())?.installation !== installation ||
+        !await this.messages.ownsConversation(installation, senderId, `${channel}:${threadTs}`, session)) {
+      throw new WorkspaceError("Slack thread not found.", 404)
+    }
     return { ...base, messages: page.messages, nextCursor: page.nextCursor }
   }
 
-  async sessionThread(owner: Pick<AuthUser, "id" | "teamId">, id: string, cursor?: string) {
+  async sessionThread(owner: Pick<AuthUser, "id" | "teamId">, id: string, cursor?: string, oldest?: string) {
     const session = await this.store.getSession(id)
     if (!session || session.userId !== owner.id || session.teamId !== owner.teamId) {
       throw new WorkspaceError("Slack thread not found.", 404)
     }
-    const page = await this.readThread(session, cursor)
-    if (!cursor) {
+    const page = await this.readThread(session, cursor, oldest).catch(error => {
+      if (error instanceof WorkspaceError) throw error
+      // Rate limits and transport failures can recover. Explicit access denials
+      // must clear any previously displayed shared messages.
+      const code = error?.data?.error
+      if (code && !["ratelimited", "internal_error", "service_unavailable", "request_timeout"].includes(code)) {
+        throw new WorkspaceError("Slack channel access is unavailable.", 403)
+      }
+      throw new WorkspaceError("Couldn’t load the Slack thread.", 502)
+    })
+    if (!cursor && !oldest) {
       const turns: Record<string, string> = {}
       const prefix = `${page.channel}:`
       for (const run of await this.store.listRuns(session.id)) {
-        if (run.operationKey.startsWith(prefix)) turns[run.operationKey.slice(prefix.length)] = run.id
+        const ts = run.operationKey.slice(prefix.length)
+        if (run.operationKey.startsWith(prefix) && /^\d+\.\d+$/.test(ts)) turns[ts] = run.id
       }
       page.turns = turns
     }
@@ -578,11 +589,11 @@ export class SlackWorkspace {
     return resolved!
   }
 
-  private async postMessage(expectedInstallation: string, target: PendingReply, text: string) {
+  private async postMessage(expectedInstallation: string, target: PendingReply, text: string, mirrored?: boolean) {
     const botToken = await this.activeBotToken(expectedInstallation)
     if (!botToken) return
     const ts = await this.deliver(botToken, target, text)
-    if (ts && target.sessionId && target.threadTs) {
+    if (mirrored && ts && target.sessionId && target.threadTs) {
       // A missing echo marker must never cause an already accepted reply to be resent.
       await this.store.appendEvent(target.sessionId, null, "conversation_changed", { ts, mirrored: true }).catch(() => {})
     }
@@ -691,12 +702,12 @@ export class SlackWorkspace {
       userId: "",
       createdAt: Date.now(),
     }
-    const reply = (text: string) => this.postMessage(settings.installation, target, text)
+    const reply = (text: string, mirrored?: boolean) => this.postMessage(settings.installation, target, text, mirrored)
     const context: WorkspaceContext = {
       source: { kind: "slack", channel, ts, senderId: userId },
       onSession: async id => {
         target.sessionId = id
-        if (threadTs && !direct) await this.threads.watch(settings.installation, channel, threadTs, id)
+        if (threadTs && !direct) await this.threads.watch(settings.installation, channel, threadTs, id, userId)
       },
       message: {
         id: `${channel}:${ts}`,
@@ -749,7 +760,7 @@ export class SlackWorkspace {
     if (!settings?.botToken || this.abort.signal.aborted) return
     await this.messages.resumePending(
       settings.installation,
-      (target, text) => this.postMessage(settings.installation, target, text),
+      (target, text, mirrored) => this.postMessage(settings.installation, target, text, mirrored),
       this.abort.signal,
     )
   }

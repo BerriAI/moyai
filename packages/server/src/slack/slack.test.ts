@@ -1648,6 +1648,7 @@ test("only a current owner, linked sender and channel member can page through a 
   unlink = true
   await assert.rejects(workspace.sessionThread(user, id), /not found/)
   assert.deepEqual(await workspace.sessionIds(user), [])
+  assert.equal(await workspace.isActiveThread(installation, "C1", root), false)
 })
 
 test("a late mention retains recent context across long history without exposing the execution suffix", async t => {
@@ -1669,4 +1670,17 @@ test("a late mention retains recent context across long history without exposing
   assert.match(starts[0].prompt, /page 6 result 9/)
   assert.match(starts[0].prompt, /"before":"10\d+"/)
   assert.doesNotMatch(starts[0].prompt, /page 0 result 0/)
+})
+
+test("only confirmed copies of assistant messages create a mirror marker", async t => {
+  const { send, signIn, link, workspace, starts, store, turns, login } = await setup()
+  const replica = new SlackWorkspace(store, config, turns, login, undefined, undefined, undefined,
+    async (_token, _target, text) => text === "answer" ? "1700.111" : "1700.112", undefined, async () => {})
+  t.after(async () => { await workspace.close(); await replica.close() })
+  await signIn("first")
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  await replica.handleEvent(slackEvent("run checks", "channel", "U2", { ts: "1700.100" }))
+  await replica.handleEvent(slackEvent("interrupt", "channel", "U2", { ts: "1700.101", threadTs: "1700.100" }))
+  const events = await store.listEvents(starts[0].sessionId)
+  assert.deepEqual(events.filter(e => e.payload.mirrored).map(e => e.payload.ts), ["1700.111"])
 })

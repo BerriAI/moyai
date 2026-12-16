@@ -38,6 +38,7 @@ export function slackTimeline(events: SessionEvent[], page?: SlackThreadPage) {
   }
   const local: SessionEvent[] = []
   for (const event of events) {
+    if (event.kind === "conversation_changed") continue
     if (event.kind !== "user_message") {
       local.push(event)
       continue
@@ -46,8 +47,8 @@ export function slackTimeline(events: SessionEvent[], page?: SlackThreadPage) {
     const ts = origin?.ts ?? (event.runId ? turns.get(event.runId) : undefined)
     const remote = ts ? messages.get(ts) : undefined
     const text = String(event.payload.text ?? "")
-    const legacy = !origin && page && remote && remote.senderId === page.senderId
-      && remote.text.replaceAll(`<@${page.botUserId}>`, "").trim() === authored(text)
+    const legacy = !origin && ts && page && (deleted.has(ts) || (remote && !remote.bot && remote.senderId === page.senderId
+      && (remote.edited || remote.text.replaceAll(`<@${page.botUserId}>`, "").trim() === authored(text))))
     if (!ts || (!origin && !legacy)) {
       local.push(event)
       continue
