@@ -681,9 +681,10 @@ describe("ACP process reuse", () => {
   })
 
   it("publishes prewarm readiness after Claude and Codex without waiting for Hermes", async t => {
-    const hermes = join(root, "hermes")
-    await writeFile(hermes, adapter, { mode: 0o700 })
-    t.after(() => rm(hermes))
+    const hermes = DEFAULT_HARNESSES.find(harness => harness.id === "hermes")!
+    const executable = join(root, hermes.command)
+    await writeFile(executable, adapter, { mode: 0o700 })
+    t.after(() => rm(executable))
     const env = { ACP_TEST_LOG: log, MOYAI_ACP_PREWARM: "true", ACP_TEST_SLOW_HERMES: "1" }
     for (const [key, value] of Object.entries(env)) {
       const previous = process.env[key]
@@ -704,6 +705,18 @@ describe("ACP process reuse", () => {
     const idle = (await messages()).slice(before)
     assert.equal(idle.filter(line => line.method === "session/new" && line.command !== "hermes").length, 2)
     assert.ok(!idle.some(line => line.method === "session/new" && line.command === "hermes"))
+
+    const starting = idle.find(line => line.command === hermes.command && line.method === "initialize")
+    assert.ok(starting, "Hermes is still initializing")
+    const req = { ...request(), harness: hermes, modelId: "gpt-5.4",
+      gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
+    const result = await app.inject({ method: "POST", url: "/turns", payload: req })
+    assert.equal(result.statusCode, 200, result.body)
+    assert.match(result.body, /"type":"complete"/)
+    assert.ok(result.body.includes(`native-${starting.pid}`))
+    const active = (await messages()).slice(before + idle.length).filter(line => line.command === hermes.command)
+    assert.deepEqual(active.map(line => line.method), ["session/new", "moyai/health", "session/set_model", "session/prompt"])
+    assert.ok(active.every(line => line.pid === starting.pid))
   })
 
   it("adopts the prepared Claude PID on a computer-capable runner without computer or image grants", async t => {
