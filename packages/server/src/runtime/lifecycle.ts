@@ -567,7 +567,7 @@ export class SessionOrchestrator {
   ) {
     const { sessionId } = run
     const { userId, teamId, interactive } = actor
-    const { history, mentions } = await this.turnContext(run)
+    const { events, history, mentions } = await this.turnContext(run)
     const allowTools = interactive && !session.botId
     const access = await this.gateway.runnerAccess(
       userId, run.id, traceparent, allowTools, actor.loginRevision ?? undefined,
@@ -578,7 +578,7 @@ export class SessionOrchestrator {
       userId, teamId: this.gateway.login ? access.teamId : teamId,
       sessionId, runId: run.id, harnessId: harness.id, traceparent, tracestate: currentTracestate(),
     })
-    const handoff = await this.buildHarnessHandoff(session, run)
+    const handoff = await this.buildHarnessHandoff(session, run, events)
     const connectors = new Set(mentions?.flatMap(item => item.kind === "connector" ? [item.name] : []))
     const connectorHint = access.gatewayMcpToken && connectors.size
       ? "The user selected these LiteLLM connectors for this request: " + JSON.stringify([...connectors])
@@ -850,7 +850,7 @@ export class SessionOrchestrator {
       if (event.kind === "user_message") history.push({ role: "user", content: await this.executionText(event) })
       if (event.kind === "assistant_message") history.push({ role: "assistant", content: event.payload.text })
     }
-    return { history, mentions }
+    return { events, history, mentions }
   }
 
   async deleteSession(sessionId: string) {
@@ -1190,7 +1190,7 @@ export class SessionOrchestrator {
   }
 
   /**
-   * On turn 1 of a session forked via switchHarness, writes the prior session's
+   * Until the first successful turn of a session forked via switchHarness, writes the prior session's
    * transcript into `.moyai/handoff-context.md` in the workspace (alongside the
    * prior harness's native state directory already restored from the checkpoint)
    * and wraps the prompt so the new harness reads that context before answering.
@@ -1198,12 +1198,13 @@ export class SessionOrchestrator {
   private async buildHarnessHandoff(
     session: Session,
     run: Run,
+    events: SessionEvent[],
   ): Promise<{ prompt: string; workspaceFiles: Record<string, string> }> {
     if (!session.linkedFromSessionId) {
       return { prompt: run.prompt, workspaceFiles: {} }
     }
     const runs = await this.store.listRuns(session.id)
-    if (runs.some(other => other.id !== run.id && other.status !== "queued")) {
+    if (runs.some(other => other.status === "completed")) {
       return { prompt: run.prompt, workspaceFiles: {} }
     }
 
@@ -1215,7 +1216,6 @@ export class SessionOrchestrator {
     const sourceHarness = this.harnesses.get(source.harnessId)
     const sourceHarnessName = sourceHarness?.name ?? source.harnessId
     const statePaths = sourceHarness?.nativeStatePaths ?? []
-    const sourceEvents = await this.store.listEvents(source.id)
 
     const transcriptLines: string[] = [
       `# Prior Session Handoff`,
@@ -1231,13 +1231,15 @@ export class SessionOrchestrator {
     ]
 
     let hasMessages = false
-    for (const evt of sourceEvents) {
+    for (const evt of events) {
+      if (evt.runId !== null) continue
       if (evt.kind === "user_message") {
         hasMessages = true
         transcriptLines.push(`### User`, ``, await this.executionText(evt), ``)
       } else if (evt.kind === "assistant_message") {
         hasMessages = true
-        transcriptLines.push(`### Assistant (${sourceHarnessName})`, ``, String(evt.payload.text ?? ""), ``)
+        const harnessName = evt.payload.harnessName ?? sourceHarnessName
+        transcriptLines.push(`### Assistant (${harnessName})`, ``, String(evt.payload.text ?? ""), ``)
       } else if (evt.kind === "tool_call") {
         hasMessages = true
         transcriptLines.push(`> Tool call: ${String(evt.payload.name ?? "tool")}`, ``)
