@@ -63,7 +63,7 @@ for (const [scenario, expected] of [
   const requests: string[] = []
   t.mock.method(globalThis, "fetch", async (url: string) => {
     requests.push(url)
-    if (url.endsWith("/interrupt")) return new Response(null, { status: 404 })
+    if (url.endsWith("/interrupt")) return Response.json({ ok: false })
     throw new TypeError("runner stream disconnected")
   })
   const { run } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Test" })
@@ -87,6 +87,8 @@ for (const [scenario, expected] of [
   assert.deepEqual(errors.map(event => event.payload.message), [failed?.error])
   assert.equal(status.mock.callCount(), staleOnReattach ? 3 : scenario === "confirmed on disconnect" ? 1 : 2)
   assert.equal(requests.filter(url => url === endpoint + "/turns").length, 1)
+  assert.equal(requests.filter(url => url === `${endpoint}/turns/${run.id}/interrupt`).length,
+    scenario === "unconfirmed exit 137" ? 1 : 0)
   if (staleOnReattach) {
     const current = await store.getSession(session.id)
     assert.equal(current?.sandboxId, null)
