@@ -93,6 +93,10 @@ createInterface({ input: process.stdin }).on("line", async line => {
     reply({ configOptions: [{ id: "model", category: "model", type: "select", currentValue: params.value,
       options: [{ value: params.value, name: params.value }] }] })
   } else if (method === "session/set_model") {
+    if (basename(process.argv[1]) === "hermes" && fs.existsSync(join(process.cwd(), "reject-hermes-model"))) {
+      send({ id, error: { code: -32602, message: "Hermes rejected model selection" } })
+      return
+    }
     reply({})
   } else if (method === "moyai/health") {
     const flag = join(process.cwd(), "hang-when-probed")
@@ -452,17 +456,29 @@ describe("ACP process reuse", () => {
       if (oldLog === undefined) delete process.env.ACP_TEST_LOG
       else process.env.ACP_TEST_LOG = oldLog
     })
-    for (const warm of [false, true]) {
+    const rejection = join(root, "reject-hermes-model")
+    t.after(() => rm(rejection, { force: true }))
+    for (const { warm, reject } of [
+      { warm: false, reject: false }, { warm: true, reject: false },
+      { warm: false, reject: true }, { warm: true, reject: true },
+    ]) {
+      if (reject) await writeFile(rejection, "")
       if (warm) assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(3000)), true)
       const before = (await messages()).length
       const req = { ...request(), harness: hermes, modelId: "anthropic/claude-fable-5",
         gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
-      await turn(bridge, req)
+      if (reject) {
+        await assert.rejects(
+          bridge.runTurn(req, root, new AbortController().signal, () => {}),
+          /Hermes rejected model selection/,
+        )
+      } else await turn(bridge, req)
       const active = (await messages()).slice(before)
       const selected = active.find(line => line.method === "session/set_model")!
       assert.equal(selected.model, "custom:anthropic/claude-fable-5")
       assert.equal(selected.customBase, selected.openAiBase)
-      assert.equal(active.some(line => line.method === "initialize"), !warm)
+      assert.equal(active[0].method === "initialize", !warm)
+      assert.equal(active.some(line => line.method === "session/prompt"), !reject)
     }
   })
 
