@@ -100,6 +100,7 @@ export interface SenderProfile {
 export interface ConversationRoute {
   owner: SenderProfile
   source?: Record<string, string>
+  configure?(): Promise<string | undefined>
   allowed?(): Promise<boolean>
   beforeSubmit?(runId: string): Promise<() => Promise<void>>
 }
@@ -550,6 +551,11 @@ export class WorkspaceMessages {
       claim = undefined
       await this.updateThreadStarts(threadStartKey, id, false).catch(() => {})
     }
+    const registerFollowUp = async () => {
+      if (waiter || typeof message.metadata.ts !== "string") return
+      waiter = randomUUID()
+      await this.updateFollowUp(queueKey, waiter, { timestamp: message.metadata.ts })
+    }
     try {
       if (context.followUpOnly) {
         const timestamp = message.metadata.ts
@@ -578,6 +584,24 @@ export class WorkspaceMessages {
       if (!route || typeof route === "string") return route
       const { owner } = route
       const { userId, teamId, revision } = owner.account
+      if (route.configure) {
+        await registerFollowUp()
+        await release()
+        const deadline = Date.now() + turnWaitMs
+        for (;;) {
+          if (signal.aborted || await context.isCurrentInstallation?.() === false) return
+          const admission = waiter ? await this.updateFollowUp(queueKey, waiter, "claim") : "admitted"
+          if (admission === "expired") return
+          if (admission === "admitted") break
+          if (Date.now() >= deadline) throw new SessionBusy()
+          await delay(1000, undefined, { signal }).catch(() => {})
+        }
+        if (signal.aborted || !await this.canDeliver(installation, owner.senderId, userId, revision)
+          || await this.profileId(installation, owner.senderId) !== owner.linkId
+          || await context.isCurrentInstallation?.() === false) return
+        const response = await route.configure()
+        if (response !== undefined) return response
+      }
       const conversationKey = `${this.channel.id}:conversation:${installation}:${owner.senderId}:${userId}:${context.conversation.id}`
       const binding = this.box.open<{ id: string }>(conversationKey, await this.store.getGatewayGrant(conversationKey))
       const { onQueued } = context
@@ -590,10 +614,7 @@ export class WorkspaceMessages {
       }
       if (await this.hasSeen(installation, message.id)) return
       if (existing && this.login && (await this.login.account(userId, revision)).user.teamId !== existing.teamId) return
-      if (existing && !waiter && typeof message.metadata.ts === "string") {
-        waiter = randomUUID()
-        await this.updateFollowUp(queueKey, waiter, { timestamp: message.metadata.ts })
-      }
+      if (existing) await registerFollowUp()
       if (context.followUpOnly) context.progress?.("queued")
       let session = existing
       if (!session) {
@@ -670,9 +691,13 @@ export class WorkspaceMessages {
         await delay(1000, undefined, { signal }).catch(() => {})
         if (signal.aborted || await context.isCurrentInstallation?.() === false
           || !await this.canDeliver(installation, owner.senderId, userId, revision)) return
-        const current = await this.store.getSession(session.id)
+        const current = await this.conversationSession(installation, owner.senderId, userId, context.conversation.id)
         if (!current || current.userId !== userId || current.teamId !== teamId) return
         if (this.login && (await this.login.account(userId, revision)).user.teamId !== current.teamId) return
+        if (current.id !== session.id) {
+          threadContext = undefined
+          await context.onSession?.(current.id, owner.senderId)
+        }
         session = current
       }
       await releaseAdmission()

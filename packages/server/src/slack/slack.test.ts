@@ -1932,6 +1932,54 @@ test("an owner can switch model and harness from plain Slack replies", async t =
   assert.equal(starts.at(-1)?.message?.text, "switch to the bugfix branch")
 })
 
+test("a pending model lookup does not let a later harness command overtake it", { timeout: 5000 }, async t => {
+  let startLookup!: () => void
+  let finishLookup!: () => void
+  const lookingUp = new Promise<void>(resolve => { startLookup = resolve })
+  const lookup = new Promise<void>(resolve => { finishLookup = resolve })
+  const { delivered, reply, starts, store, turns, workspace } = await sharedThread(t, async () => {
+    startLookup()
+    await lookup
+    return [{ id: "anthropic/claude-haiku-4-5", provider: "litellm" }]
+  })
+  const app = Fastify()
+  registerSlackRoutes(app, config, workspace)
+  t.after(() => app.close())
+  const sourceId = starts[0].sessionId
+  let switched!: () => void
+  const switching = new Promise<void>(resolve => { switched = resolve })
+  turns.switchHarness = async params => {
+    const source = (await store.getSession(params.sessionId))!
+    const linked = await store.createSession({
+      ...source, id: `sess-${randomUUID()}`, harnessId: params.harnessId, linkedFromSessionId: source.id,
+    })
+    switched()
+    return linked
+  }
+  try {
+    await signedEvent(app, reply("1700.201", "switch to haiku", "U2", "message"))
+    await lookingUp
+    await signedEvent(app, reply("1700.202", "/agent codex", "U2"))
+    assert.equal((await store.listSessions()).length, 1)
+  } finally {
+    finishLookup()
+  }
+  await switching
+  assert.match(delivered.at(-1)!.text, /Switching to `anthropic\/claude-haiku-4-5`/)
+  const linked = (await store.listSessions()).find(session => session.linkedFromSessionId === sourceId)!
+  assert.equal(linked.modelId, "anthropic/claude-haiku-4-5")
+  assert.equal(starts.length, 1)
+})
+
+test("ordinary switch instructions still reach the harness when model discovery fails", async t => {
+  const { delivered, reply, send, starts } = await sharedThread(t, async () => { throw new Error("Catalog unavailable") })
+  await send(reply("1700.201", "switch to release", "U2", "message"))
+  assert.equal(starts.at(-1)?.message?.text, "switch to release")
+  await send(reply("1700.202", "switch the model to haiku", "U2", "message"))
+  assert.equal(delivered.at(-1)?.text, "I couldn’t load your model catalog. Try again in a moment.")
+  assert.equal(starts.length, 2)
+})
+
 test("organization steering tracks workspace membership, account state and policy replacement", async t => {
   const { starts, workspace, controls, reply, send, installation, store } = await sharedThread(t)
   const preferences = (allowOrganization: boolean) => workspace.messages.setPreferences(installation, user, { allowOrganization })

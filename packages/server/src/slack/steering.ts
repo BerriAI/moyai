@@ -37,7 +37,8 @@ export class SlackSteering {
     private readonly messages: WorkspaceMessages,
     private readonly threads: SlackThreadEvents,
     private readonly client: (installation: string) => Promise<WebClient>,
-    private readonly sessionCommand?: (request: SlackRequest, sender: SenderProfile, current?: Admission["current"]) => Promise<string | undefined>,
+    private readonly sessionCommand?: (request: SlackRequest, sender: SenderProfile, current?: Admission["current"]) =>
+      ConversationRoute["configure"],
   ) {}
 
   private async read(id: string) {
@@ -117,15 +118,13 @@ export class SlackSteering {
 
   async route(request: SlackRequest, workspaceId: string, sender: SenderProfile, current?: Admission["current"]): Promise<ConversationRoute | string | undefined> {
     const { installation, isMention, command, threadTs, ts, channel } = request
-    if (command?.action === "help") return this.sessionCommand?.(request, sender)
+    if (command?.action === "help") return this.sessionCommand?.(request, sender)?.()
     const steers = command?.action === "allow" || command?.action === "revoke"
     const thread = await this.thread(request, sender)
     if (!thread || !threadTs) return command ? "Start a session in this thread first." : undefined
     if (isOwner(thread.owner, sender)) {
       if (steers) return this.change(request, workspaceId, sender, current)
-      const response = await this.sessionCommand?.(request, sender, current)
-      if (command || response !== undefined) return response
-      return { owner: sender }
+      return { owner: sender, configure: this.sessionCommand?.(request, sender, current) }
     }
     if (command) {
       return steers ? "Only the session owner can change who can steer."

@@ -62,6 +62,8 @@ function chatSwitch(text: string) {
   return { kind: kind?.toLowerCase(), target: unquote(target), model: model && unquote(model) }
 }
 
+type ChatSwitch = NonNullable<ReturnType<typeof chatSwitch>>
+
 function matchingModels(ids: string[], target: string) {
   const name = target.toLowerCase()
   const exact = ids.filter(id => id.toLowerCase() === name)
@@ -103,12 +105,17 @@ export class SlackSessionCommands {
       [harness.id, harness.slug, harness.name].some(name => name.toLowerCase() === wanted.toLowerCase()))
   }
 
-  async run(request: SlackRequest, sender: SenderProfile, isCurrent?: Admission["current"]): Promise<string | undefined> {
+  prepare(request: SlackRequest, sender: SenderProfile, isCurrent?: Admission["current"]) {
+    const chat = !request.command ? chatSwitch(request.message.text) : undefined
+    if (request.command || chat) return () => this.run(request, sender, chat, isCurrent)
+  }
+
+  private async run(
+    request: SlackRequest, sender: SenderProfile, chat?: ChatSwitch, isCurrent?: Admission["current"],
+  ): Promise<string | undefined> {
     const { installation, channel, threadTs } = request
     let { command } = request
     if (command && (command.action !== "model" && command.action !== "agent")) return slackCommandHelp
-    const chat = !command && chatSwitch(request.message.text)
-    if (!command && !chat) return
     if (!threadTs) return
     const session = await this.messages.conversationSession(
       installation, sender.senderId, sender.account.userId, `${channel}:${threadTs}`,
@@ -125,7 +132,13 @@ export class SlackSessionCommands {
       const wanted = harness ? chat.model : chat.target
       let modelId: string | undefined
       if (wanted) {
-        const models = await this.listModels?.(sender.account.userId, sender.account.revision)
+        if (!harness && !chat.kind && /\s/.test(wanted)) return
+        let models
+        try {
+          models = await this.listModels?.(sender.account.userId, sender.account.revision)
+        } catch {
+          return chat.kind || harness ? "I couldn’t load your model catalog. Try again in a moment." : undefined
+        }
         const matches = matchingModels([...new Set(models?.map(model => model.id))], wanted)
         if (matches.length > 1) return `Several models match \`${wanted}\`: ${matches.slice(0, 8).map(id => `\`${id}\``).join(", ")}. Use the exact model ID.`
         if (!matches.length) return chat.kind || harness ? `I couldn’t find model \`${wanted}\` in your catalog.` : undefined

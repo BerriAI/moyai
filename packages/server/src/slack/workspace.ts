@@ -352,7 +352,7 @@ export class SlackWorkspace {
     this.notices = new SlackNotices(store, this.box, this, this.notifyRequester.bind(this))
     const commands = new SlackSessionCommands(store, this.messages, this.threads, sessions, id => this.sessionLink(id), listModels)
     this.steering = new SlackSteering(store, this.box, this.messages, this.threads,
-      installation => this.botClient(installation), (request, sender, current) => commands.run(request, sender, current))
+      installation => this.botClient(installation), (request, sender, current) => commands.prepare(request, sender, current))
     this.inbox = new SlackInbox(store, this.box, this.abort.signal, async (request, admission) => {
       const settings = await this.current()
       if (settings?.botToken && settings.installation === request.installation) {
