@@ -82,6 +82,12 @@ describe("Moyai Helm chart sandbox image pre-pull", () => {
     assert.doesNotMatch(renderTemplate(undefined), /kind: DaemonSet/)
   })
 
+  it("renders the server without a DaemonSet when sandboxImagePrepull is absent", () => {
+    const rendered = renderTemplate(undefined, ["sandboxImagePrepull=null"])
+    assert.match(rendered, /kind: Deployment/)
+    assert.doesNotMatch(rendered, /kind: DaemonSet/)
+  })
+
   it("shares the sandbox reference for a server image fallback and a digest-pinned override", () => {
     const fallback = ["image.repository=registry.example.test/moyai", "image.tag=canary"]
     const override = `opensandbox.sandboxImage=registry.example.test/runner@sha256:${"a".repeat(64)}`
