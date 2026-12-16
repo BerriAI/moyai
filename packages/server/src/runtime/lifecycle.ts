@@ -47,6 +47,7 @@ import { delegationAccess } from "./delegation-access.js"
 import { steer, type Direction } from "./steering.js"
 import { taskFollowupPrefix } from "./tasks.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
+import { RUN_CREDENTIAL_TTL_MS } from "./turn-limits.js"
 
 interface NewSession {
   userId: string
@@ -958,7 +959,7 @@ export class SessionOrchestrator {
       if (session.status === "checkpointing" && Date.now() - Date.parse(session.updatedAt) < checkpointAbandonedAfterMs(this.storage, !!this.sandboxes.renew)) {
         throw new Error("Checkpoint in progress")
       }
-      const state = await tx.claimTurn(run.id, workerId)
+      const state = await tx.claimTurn(run.id, workerId, this.gateway.login ? Date.now() + RUN_CREDENTIAL_TTL_MS : undefined)
       if (!state) return
       if (!state.submitted) {
         await tx.updateRun(run.id, { status: "running" })
