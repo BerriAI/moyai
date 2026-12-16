@@ -49,15 +49,20 @@ function configValue(value: string): string {
  * Session Git defaults for one grant. Inherited global configuration still applies
  * beneath the grant: the granted identity replaces an identity baked into the image's
  * global configuration, while repository configuration, command-line configuration,
- * and ident environment variables still override the grant.
+ * and ident environment variables still override the grant. A managed include carries
+ * the per-turn identity separately so settings saved in the including file persist.
  */
-export function gitIdentityConfig(identity: GitIdentity | undefined, inheritedEnv: Record<string, string | undefined>): string {
+export function gitIdentityConfig(
+  identity: GitIdentity | undefined,
+  inheritedEnv: Record<string, string | undefined>,
+  managedInclude?: string,
+): string {
   const { GIT_CONFIG_GLOBAL, XDG_CONFIG_HOME, HOME } = inheritedEnv
   const inherited = GIT_CONFIG_GLOBAL ? [GIT_CONFIG_GLOBAL] : [
     ...(XDG_CONFIG_HOME ? [join(XDG_CONFIG_HOME, "git", "config")] : HOME ? [join(HOME, ".config", "git", "config")] : []),
     ...(HOME ? [join(HOME, ".gitconfig")] : []),
   ]
-  const includes = inherited.filter(path => !/[\p{Cc}]/u.test(path))
+  const includes = [...inherited, ...(managedInclude ? [managedInclude] : [])].filter(path => !/[\p{Cc}]/u.test(path))
   const lines = includes.length ? ["[include]", ...includes.map(path => `\tpath = ${configValue(path)}`)] : []
   if (identity) lines.push("[user]", `\tname = ${configValue(identity.name)}`, `\temail = ${configValue(identity.email)}`)
   return lines.join("\n") + "\n"
@@ -163,11 +168,15 @@ export class GitHubCredentialLease {
   private readonly file = join(this.dir, "credentials.json")
   private readonly hosts = join(this.dir, "hosts.yml")
   private readonly gitConfig = join(this.dir, "gitconfig")
+  private readonly identityConfig = join(this.dir, "identity.gitconfig")
   private inheritedEnv: Record<string, string | undefined> = process.env
 
   environment(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
     this.inheritedEnv = { GIT_CONFIG_GLOBAL: baseEnv.GIT_CONFIG_GLOBAL, XDG_CONFIG_HOME: baseEnv.XDG_CONFIG_HOME, HOME: baseEnv.HOME }
-    writeFileSync(this.gitConfig, gitIdentityConfig(undefined, this.inheritedEnv), { mode: 0o600 })
+    writeFileSync(this.identityConfig, gitIdentityConfig(undefined, {}), { mode: 0o600 })
+    // `git config --global` writes land in this file and persist for the whole session;
+    // only the managed identity include below is rewritten at turn boundaries.
+    writeFileSync(this.gitConfig, gitIdentityConfig(undefined, this.inheritedEnv, this.identityConfig), { mode: 0o600 })
     const env = withoutGitHubCredentials(baseEnv)
     env[scopedFileKey] = this.file
     env.GH_CONFIG_DIR = this.dir
@@ -199,15 +208,15 @@ export class GitHubCredentialLease {
         { mode: 0o600, flag: "wx" })
     }
     // Apply the identity only once the turn's credential grant succeeds; each turn replaces the previous one.
-    writeFileSync(this.gitConfig, gitIdentityConfig(gitIdentity(turnEnv), this.inheritedEnv), { mode: 0o600 })
+    writeFileSync(this.identityConfig, gitIdentityConfig(gitIdentity(turnEnv), {}), { mode: 0o600 })
   }
 
   end(): void {
     rmSync(this.file, { force: true })
     rmSync(this.hosts, { force: true })
     try {
-      // An idle lease keeps only the inherited configuration, never the previous grant's identity.
-      writeFileSync(this.gitConfig, gitIdentityConfig(undefined, this.inheritedEnv), { mode: 0o600 })
+      // An idle lease keeps inherited and session-saved configuration, never the previous grant's identity.
+      writeFileSync(this.identityConfig, gitIdentityConfig(undefined, {}), { mode: 0o600 })
     } catch {
       // A closed lease has nothing to restore.
     }

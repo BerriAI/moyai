@@ -285,6 +285,37 @@ describe("Sandbox Git identity", () => {
     }
   })
 
+  it("preserves Git settings saved during a warm ACP session across turn boundaries", async () => {
+    const { home, env: base } = await identityFreeHome()
+    await writeFile(join(home, ".gitconfig"), imageConfig)
+    const lease = new GitHubCredentialLease()
+    let repo: string | undefined
+    try {
+      const env = lease.environment(base)
+      repo = await initRepo(env)
+      const turnEnv = { GITHUB_TOKEN: token, MOYAI_GIT_COMMITTER: JSON.stringify(identity) }
+      lease.begin(turnEnv)
+      execFileSync("git", ["config", "--global", "core.editor", "session-editor"], { cwd: repo, env })
+      execFileSync("git", ["config", "--global", "user.email", "saved@example.test"], { cwd: repo, env })
+      lease.end()
+      lease.begin(turnEnv)
+      assert.equal(execFileSync("git", ["config", "--get", "core.editor"], { cwd: repo, env, encoding: "utf8" }).trim(),
+        "session-editor", "a setting saved during one turn is still saved in the next turn")
+      const saved = `${identity.name} <saved@example.test>`
+      assert.equal(commit(repo, env, "saved"), `${saved}|${saved}`,
+        "an identity saved explicitly during the session overrides the granted default")
+      lease.end()
+      assert.equal(execFileSync("git", ["config", "--get", "core.editor"], { cwd: repo, env, encoding: "utf8" }).trim(),
+        "session-editor", "ending a turn removes only the granted identity, not saved settings")
+      assert.equal(await readFile(join(home, ".gitconfig"), "utf8"), imageConfig,
+        "settings saved in the session never mutate the inherited global file")
+    } finally {
+      lease.close()
+      if (repo) await rm(repo, { recursive: true, force: true })
+      await rm(home, { recursive: true, force: true })
+    }
+  })
+
   it("keeps explicit XDG Git configuration in the inherited chain", async () => {
     const { home, env: base } = await identityFreeHome()
     const xdg = join(home, "xdg")
