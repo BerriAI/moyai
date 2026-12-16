@@ -847,7 +847,7 @@ export class AcpBridge {
           continue
         }
         if (current.busy) throw new Error("ACP session already has an active turn")
-        const canRebindCheckout = useGatewayRelay && req.harness.command === "claude-code-acp"
+        const canRebindCheckout = current.relay && req.harness.command === "claude-code-acp"
           && current.cwd === workspaceRoot && cwd !== workspaceRoot
           && Boolean(current.sessionId && current.capabilities?.sessionCapabilities?.resume)
         const invalidation = (current.cwd !== cwd && !canRebindCheckout) || current.fingerprint !== fingerprint ? "config_changed"
@@ -1474,7 +1474,7 @@ export class AcpBridge {
                 const preparedClaudeNeedsMcp = preparedSession && mcpServers.length > 0 &&
                   req.harness.command === "claude-code-acp"
                 let attachedMcp = false
-                if (preparedClaudeNeedsMcp && entry.relay && init._meta?.moyaiPreparedMcp === true) {
+                if (preparedClaudeNeedsMcp && entry.relay && init?._meta?.moyaiPreparedMcp === true) {
                   const names = mcpServers.map(server => server.name).sort()
                   const result = await withRunnerSpan("moyai.runner.acp.attach_prepared_mcp", {},
                     () => agent.request<{ attached: boolean; servers?: string[] }>("_moyai/attach_prepared_mcp", {
