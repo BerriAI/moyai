@@ -382,7 +382,7 @@ export class OpenSandboxProvider implements SandboxProvider {
       })
       this.preparing.set(reserved.owner, preparation)
     }
-    if (this.lastRefillError && !this.preparing.size && await this.slots.count(target, compatibility) >= target &&
+    if (this.lastRefillError && !this.preparing.size && await slots.count(target, compatibility) >= target &&
       fillGeneration === this.failureGeneration) {
       this.failures = 0
       this.lastRefillError = undefined
