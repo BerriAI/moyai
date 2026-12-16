@@ -2,15 +2,68 @@ import assert from "node:assert/strict"
 import { it } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import { Sandbox, SandboxApiException, SandboxManager } from "@alibaba-group/opensandbox"
+import { trace } from "@opentelemetry/api"
+import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { DEFAULT_BLUEPRINTS } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { PostgresStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { SessionOrchestrator } from "./lifecycle.js"
-import { OpenSandboxProvider } from "./opensandbox.js"
+import { OpenSandboxProvider, type SandboxProvider } from "./opensandbox.js"
 import { LocalWarmSlots } from "./warm-slots.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
+
+it("traces warm turn pre-submit stages before sending POST /turns", { skip: !databaseUrl }, async t => {
+  const exporter = new InMemorySpanExporter()
+  const tracing = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  tracing.register()
+  t.after(async () => { await tracing.shutdown(); trace.disable() })
+  const store = new PostgresStore(databaseUrl!)
+  await store.init()
+  const config = loadConfig({ DATABASE_URL: databaseUrl, MOYAI_TEMPORAL_ENABLED: "true" })
+  const sandboxId = "warm-sandbox"
+  const endpoint = "http://runner.test"
+  const sandboxes: SandboxProvider = {
+    allocate: async () => ({ sandboxId, endpoint, fromWarmPool: true, profile: "portable" }),
+    release: async () => {},
+    renew: async () => {},
+    checkActivity: async () => ({ activeTurns: 0, backgroundProcesses: 0, canRelease: true,
+      writerEpoch: 0, sessionId: null, turnAdmissionScope: "test-scope" }),
+    status: () => ({ provider: "opensandbox", profile: "portable", warmAvailable: 1, boundActive: 0, totalCapacity: 1 }),
+    close: async () => {},
+  }
+  const sessions = new SessionOrchestrator(config, store, sandboxes, {} as never, new LiteLLMGateway(config))
+  const session = await sessions.createSession({ userId: "warm-turn-trace-test" })
+  t.after(async () => { await store.deleteSession(session.id); await store.close() })
+  let atSubmit: string[] = []
+  const submit = t.mock.method(globalThis, "fetch", async (url: string, options?: RequestInit) => {
+    assert.equal(url, endpoint + "/turns")
+    assert.equal(options?.method, "POST")
+    atSubmit = exporter.getFinishedSpans().map(span => span.name)
+    return new Response(JSON.stringify({ type: "complete", text: "Warm turn worked" }) + "\n")
+  })
+  const { run } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Test" })
+  await sessions.recoverTurn({ id: run.id, runId: run.id, sessionId: session.id, kind: "turn" }, new AbortController().signal)
+  const completed = await store.getRun(run.id)
+  assert.equal(completed?.status, "completed", completed?.error ?? undefined)
+  assert.equal(submit.mock.callCount(), 1)
+  const spans = exporter.getFinishedSpans()
+  const runSpan = spans.find(span => span.name === "moyai.session.run")!
+  const requestSpan = spans.find(span => span.name === "moyai.session.build_request")
+  const stages = ["bind_persist", "lease_renew.initial", "activity_probe", "build_request", "submit_write",
+    "build_request.slack_auth", "build_request.gateway_access", "build_request.github_context"].map(name => "moyai.session." + name)
+  t.diagnostic(JSON.stringify({ traceId: runSpan.spanContext().traceId,
+    stages: spans.filter(span => stages.includes(span.name)).map(span =>
+      ({ name: span.name, ms: span.duration[0] * 1000 + span.duration[1] / 1e6 })) }))
+  for (const name of stages) {
+    const span = spans.find(span => span.name === name)
+    assert.ok(span, name)
+    assert.ok(atSubmit.includes(name), name + " must finish before POST /turns")
+    const parent = name.startsWith("moyai.session.build_request.") ? requestSpan! : runSpan
+    assert.equal(span.parentSpanId, parent.spanContext().spanId, name)
+  }
+})
 
 // Regression: a warm sandbox with an orphaned active run must be rejected at attach
 // time (not passed to executeRun where it would loop forever under Temporal retries).
