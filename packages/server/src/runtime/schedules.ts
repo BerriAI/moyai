@@ -21,13 +21,16 @@ export function scheduleExpressions(expression: string) {
   const pattern = new CronPattern(expression)
   const time = [field(pattern.second), field(pattern.minute), field(pattern.hour)].join(" ")
   const month = field(pattern.month, 1)
+  const [dayOfMonth, , dayOfWeek] = expression.trim().split(/\s+/).slice(-3)
+  // Croner resolves '?' at parse time; the activity parses it again at delivery.
+  if (pattern.lastDayOfMonth && (dayOfMonth?.includes("?") || dayOfWeek?.includes("?"))) {
+    return [`${time} * ${month} * *`]
+  }
   const weekday = field(pattern.dayOfWeek)
-  // Croner resolves a DOM '?' at parse time; the activity parses it again at delivery.
-  const dynamicDay = pattern.lastDayOfMonth && expression.trim().split(/\s+/).at(-3)?.includes("?")
   const days = pattern.lastDayOfMonth
     ? pattern.day.map((value, index) => index >= 27 ? 1 : value)
     : pattern.day
-  const day = dynamicDay ? "*" : field(days, 1)
+  const day = field(days, 1)
   if (!pattern.starDOM && !pattern.starDOW) {
     // Croner combines the day fields with OR. Temporal combines them with AND.
     return [`${time} * ${month} ${weekday} *`, `${time} ${day} ${month} * *`]

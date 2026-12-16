@@ -85,7 +85,7 @@ export const botsTable = pgTable("bots", {
   ownerId: text("owner_id").notNull(),
   harnessId: text("harness_id").notNull().default("claude-code"),
   blueprintId: text("blueprint_id").notNull().default("portable-default"),
-  modelId: text("model_id").notNull().default("gpt-6.2-sol"),
+  modelId: text("model_id").notNull().default("anthropic/claude-fable-5"),
   systemPrompt: text("system_prompt").notNull().default(""),
   maxChildSessions: integer("max_child_sessions").notNull().default(5),
   enabled: boolean("enabled").notNull().default(true),
@@ -295,7 +295,7 @@ CREATE TABLE IF NOT EXISTS bots (
   owner_id TEXT NOT NULL,
   harness_id TEXT NOT NULL DEFAULT 'claude-code',
   blueprint_id TEXT NOT NULL DEFAULT 'portable-default',
-  model_id TEXT NOT NULL DEFAULT 'gpt-6.2-sol',
+  model_id TEXT NOT NULL DEFAULT 'anthropic/claude-fable-5',
   system_prompt TEXT NOT NULL DEFAULT '',
   max_child_sessions INTEGER NOT NULL DEFAULT 5,
   enabled BOOLEAN NOT NULL DEFAULT TRUE,
@@ -305,6 +305,7 @@ CREATE TABLE IF NOT EXISTS bots (
 ALTER TABLE bots ADD COLUMN IF NOT EXISTS avatar_icon TEXT NOT NULL DEFAULT 'moyai';
 ALTER TABLE bots ADD COLUMN IF NOT EXISTS avatar_color TEXT NOT NULL DEFAULT 'original';
 ALTER TABLE bots ALTER COLUMN avatar_icon SET DEFAULT 'moyai', ALTER COLUMN avatar_color SET DEFAULT 'original';
+ALTER TABLE bots ALTER COLUMN model_id SET DEFAULT 'anthropic/claude-fable-5';
 CREATE TABLE IF NOT EXISTS automations (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,

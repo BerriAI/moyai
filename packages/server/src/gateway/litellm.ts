@@ -180,13 +180,13 @@ export class LiteLLMGateway {
 
   private fallbackModels(): ModelEntry[] {
     const defaults: ModelEntry[] = [
-      { id: "claude-fable", provider: "anthropic" },
+      { id: "anthropic/claude-fable-5", provider: "anthropic" },
       { id: "claude-opus-4-6", provider: "anthropic" },
       { id: "gpt-6.2-sol", provider: "openai" },
       { id: "gpt-6.3-astra", provider: "openai" },
     ]
     if (!defaults.some((m) => m.id === this.config.defaultModel)) {
-      defaults.unshift({ id: this.config.defaultModel, provider: "litellm" })
+      defaults.splice(1, 0, { id: this.config.defaultModel, provider: "litellm" })
     }
     return defaults
   }

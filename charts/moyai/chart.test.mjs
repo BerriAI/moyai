@@ -253,6 +253,11 @@ describe("Moyai Helm chart autoscaling", () => {
   })
 })
 describe("Moyai Helm chart gateway env wiring", () => {
+  it("defaults the model to Anthropic Fable 5 and supports overriding it", () => {
+    assert.match(renderDeployment(["auth.mode=accounts"]), /name: MOYAI_DEFAULT_MODEL\n\s+value: "anthropic\/claude-fable-5"/)
+    assert.match(renderDeployment(["auth.mode=accounts", "gateway.defaultModel=openai/gpt-5.4"]), /name: MOYAI_DEFAULT_MODEL\n\s+value: "openai\/gpt-5\.4"/)
+  })
+
   it("forwards SSO users to LITELLM_API_URL in accounts mode and keeps the key for password accounts", () => {
     const accountsWithGatewayAndSecret = renderDeployment([
       "auth.mode=accounts",
