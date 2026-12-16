@@ -10,17 +10,22 @@ import { createRunnerApp } from "./index.js"
 const http = { mcpCapabilities: { http: true } }
 const gatewayBaseUrl = "https://gateway.example.test/api/internal/gateway/v1"
 const delegation = { url: "https://app.example.test/api/internal/delegation/run-1", token: "example-delegation" }
+const sessionLookup = { url: "https://app.example.test/api/internal/session-lookup/run-1", token: "example-lookup" }
 const hindsight = { url: "https://memory.example.test/mcp/bank-1", token: "example-memory" }
 
 it("offers each authorized MCP independently and only over negotiated HTTP", () => {
-  const req = { gatewayBaseUrl, gatewayMcpToken: "example-relay", delegation, hindsight }
+  const req = { gatewayBaseUrl, gatewayMcpToken: "example-relay", delegation, sessionLookup, hindsight }
   assert.deepEqual(turnMcpServers(req), [])
   assert.deepEqual(turnMcpServers(req, { mcpCapabilities: { sse: true } }), [])
   assert.deepEqual(turnMcpServers({ gatewayBaseUrl }, http), [])
-  assert.deepEqual(turnMcpServers(req, http).map(s => s.name), ["litellm", "moyai", "hindsight"])
+  assert.deepEqual(turnMcpServers(req, http).map(s => s.name), ["litellm", "moyai", "sessions", "hindsight"])
   assert.deepEqual(turnMcpServers({ gatewayBaseUrl, hindsight }, http), [{
     name: "hindsight", type: "http", url: hindsight.url,
     headers: [{ name: "Authorization", value: "Bearer example-memory" }],
+  }])
+  assert.deepEqual(turnMcpServers({ gatewayBaseUrl, sessionLookup }, http), [{
+    name: "sessions", type: "http", url: sessionLookup.url,
+    headers: [{ name: "Authorization", value: "Bearer example-lookup" }],
   }])
 })
 
@@ -35,6 +40,10 @@ it("limits the gateway host exception to the delegation route", t => {
   assert.throws(() => turnMcpServers({ gatewayBaseUrl, hindsight }, http), /MOYAI_ALLOWED_GATEWAY_HOSTS/)
   assert.throws(() => turnMcpServers({ gatewayBaseUrl, delegation: hindsight }, http), /Invalid delegation/)
   assert.throws(() => turnMcpServers({ gatewayBaseUrl, delegation: { ...delegation, url: "file:///example" } }, http))
+  assert.equal(turnMcpServers({ gatewayBaseUrl, sessionLookup }, http)[0]?.name, "sessions")
+  assert.throws(() => turnMcpServers({ gatewayBaseUrl, sessionLookup: hindsight }, http), /Invalid session lookup/)
+  assert.throws(() => turnMcpServers({ gatewayBaseUrl, sessionLookup: delegation }, http), /Invalid session lookup/)
+  assert.throws(() => turnMcpServers({ gatewayBaseUrl, sessionLookup: { ...sessionLookup, url: "file:///example" } }, http))
 })
 
 it("passes fresh credentials to ACP new and load and redacts echoes before streaming", async t => {
@@ -109,6 +118,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
         env: { TEST_AUTH: "false", TEST_SECRET: environmentSecret, EXAMPLE_HTTP: method === "unsupported" ? "off" : "on" },
         additionalServers: { fake: { url: "https://wrong.example", token: "ignored" } },
         harness: DEFAULT_HARNESSES.find(h => h.id === "custom"),
+        sessionLookup: { ...sessionLookup, token: "example-lookup-" + method },
         gatewayBaseUrl, gatewayApiKey: "example-key", delegation: { ...delegation, token: "example-" + method },
         attribution: { "x-moyai-user-id": "sample", "x-moyai-session-id": sessionId, "x-moyai-run-id": runId, "x-moyai-harness-id": "custom" },
       },
@@ -124,6 +134,8 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
     assert.equal(unavailable.length, 0)
     assert.ok(response.body.includes(`session/${method} moyai Bearer [REDACTED]`))
     assert.ok(response.body.includes(`session/${method} slack Bearer [REDACTED] https://moyai.example/api/internal/slack`))
+    assert.ok(response.body.includes(`session/${method} sessions Bearer [REDACTED]`))
+    assert.ok(!response.body.includes("example-lookup-" + method))
     assert.ok(!response.body.includes("wrong.example"))
     assert.ok(!response.body.includes("example-slack-" + method))
     assert.ok(!response.body.includes("example-" + method))

@@ -127,6 +127,18 @@ export function registerAutomationRoutes(
   store: Store,
   scheduler: AutomationScheduler,
 ): void {
+  const save = (auto: Automation, revision?: string) => {
+    const botId = auto.botId
+    if (!botId) return store.upsertAutomation(auto, revision)
+    return store.withTaskLock(botId, revision ? auto.id : null, async tx => {
+      const bot = await tx.getBot(botId)
+      if (!bot || (auto.enabled && !bot.enabled)) {
+        throw Object.assign(new Error("Choose an available bot."), { statusCode: 400 })
+      }
+      return tx.upsertAutomation(auto, revision)
+    })
+  }
+
   app.get("/api/automations", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
@@ -165,10 +177,7 @@ export function registerAutomationRoutes(
     const auto = parsed.data
     const error = validateSchedule(auto)
     if (error) return reply.status(400).send({ error })
-    if (auto.enabled && auto.botId && !(await store.getBot(auto.botId))?.enabled) {
-      return reply.status(400).send({ error: "Choose an available bot." })
-    }
-    await store.upsertAutomation(auto)
+    await save(auto)
     if (auto.triggerType === "cron") scheduler.schedule(auto)
     return reply.status(201).send({ automation: auto })
   })
@@ -185,10 +194,7 @@ export function registerAutomationRoutes(
     const auto = { ...current, ...parsed.data, updatedAt: revision }
     const error = validateSchedule(auto)
     if (error) return reply.status(400).send({ error })
-    if (auto.enabled && auto.botId && !(await store.getBot(auto.botId))?.enabled) {
-      return reply.status(400).send({ error: "Choose an available bot." })
-    }
-    const saved = await store.upsertAutomation(auto, current.updatedAt)
+    const saved = await save(auto, current.updatedAt)
     if (!saved) return reply.status(409).send({ error: "Automation changed. Refresh and try again." })
     scheduler.schedule(saved)
     return { automation: saved }
