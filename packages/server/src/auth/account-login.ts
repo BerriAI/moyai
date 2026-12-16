@@ -84,19 +84,19 @@ export class AccountLogin implements DelegatedGatewayLogin {
   }
 
   readonly senderLogin: Pick<DelegatedGatewayLogin, "account" | "hasActiveGrant"> = {
-    account: (userId, revision) => this.account(userId, revision, "sender"),
-    hasActiveGrant: (userId, revision) => this.hasActiveGrant(userId, revision, "sender"),
+    account: (userId, revision, scope) => this.account(userId, revision, "sender", scope),
+    hasActiveGrant: (userId, revision, scope) => this.hasActiveGrant(userId, revision, "sender", scope),
   }
 
-  async account(userId: string, expectedRevision?: string, scope: "account" | "sender" = "account"): Promise<{ user: AuthUser; revision: string }> {
+  async account(userId: string, expectedRevision?: string, scope: "account" | "sender" = "account", providerScope?: "sender") {
     const local = await this.passwordAccount(userId, expectedRevision, scope)
     if (local) return local
-    const account = await (await this.login()).account(userId, expectedRevision)
+    const account = await (await this.login()).account(userId, expectedRevision, providerScope)
     await this.assertActive(account.user)
     return account
   }
 
-  async hasActiveGrant(userId: string, expectedRevision?: string, scope: "request" | "sender" = "request"): Promise<boolean> {
+  async hasActiveGrant(userId: string, expectedRevision?: string, scope: "request" | "sender" = "request", providerScope?: "sender"): Promise<boolean> {
     try {
       if (await this.passwordAccount(userId, expectedRevision, scope)) return true
     } catch (error) {
@@ -104,10 +104,10 @@ export class AccountLogin implements DelegatedGatewayLogin {
       throw error
     }
     const login = await this.provider.current()
-    return Boolean(login && await login.hasActiveGrant(userId, expectedRevision))
+    return Boolean(login && await login.hasActiveGrant(userId, expectedRevision, providerScope))
   }
 
-  async request(userId: string, path: string, init: RequestInit = {}, revision?: string, onUpstreamRequest?: () => void): Promise<Response> {
+  async request(userId: string, path: string, init: RequestInit = {}, revision?: string, onUpstreamRequest?: () => AbortSignal | void): Promise<Response> {
     const password = await this.passwordAccount(userId, revision)
     if (this.gateway) {
       const connection = await this.gateway.current()
@@ -134,8 +134,8 @@ export class AccountLogin implements DelegatedGatewayLogin {
     }
     const headers = new Headers(init.headers)
     headers.set("authorization", `Bearer ${this.config.litellmApiKey}`)
-    onUpstreamRequest?.()
-    return fetch(this.gatewayRoot + path, { ...init, headers, redirect: "error" })
+    const signal = onUpstreamRequest?.() ?? init.signal
+    return fetch(this.gatewayRoot + path, { ...init, headers, signal, redirect: "error" })
   }
 
   /** Sends a request with the signed-in user's own identity provider credential. Never uses a stored gateway credential. */

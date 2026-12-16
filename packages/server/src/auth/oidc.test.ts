@@ -6,6 +6,8 @@ import { MemoryStore } from "../db/store.js"
 import { createServer } from "../index.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { SignInRequired } from "../gateway/login.js"
+import { SecretBox, WorkspaceMessages } from "../workspace/messages.js"
+import { AccountLogin } from "./account-login.js"
 import { OidcLogin, type OidcOptions } from "./oidc.js"
 import { SsoConfiguration, type SsoInput } from "./sso.js"
 
@@ -178,6 +180,68 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     assert.equal(warn.mock.callCount(), 1)
   })
 
+  it("keeps Slack linked across same-account OIDC sign-in but not logout or expiry", async t => {
+    const key = makeKeyPair("ES256", "slack-test")
+    let now = Date.now()
+    let nonce: string | null = null
+    t.mock.method(Date, "now", () => now)
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      if (url === `${idpIssuer}/.well-known/openid-configuration`) return Response.json(discoveryDoc())
+      if (url === `${idpIssuer}/oauth2/jwks`) return Response.json({ keys: [key.jwk] })
+      assert.equal(url, `${idpIssuer}/oauth2/token`)
+      const iat = Math.floor(now / 1000)
+      return Response.json({ id_token: signJwt(key, {
+        iss: idpIssuer, sub: "slack-user", aud: clientId, nonce, iat, exp: iat + 3600, teams: ["team-a"],
+      }) })
+    })
+    const store = new MemoryStore()
+    const oidc = new OidcLogin({ ...oidcWithGatewayConfig, litellmApiUrl: undefined, teamClaim: "teams" }, store)
+    const login = new AccountLogin(accountsConfig, store, {
+      startPath: oidc.startPath, callbackPath: oidc.callbackPath, current: async () => oidc,
+    })
+    const signIn = async () => {
+      const { url, flow } = await oidc.begin()
+      const params = new URL(url).searchParams
+      nonce = params.get("nonce")
+      return oidc.finish(flow, params.get("state"), "code")
+    }
+    const original = await signIn()
+    const user = await oidc.identify(original)
+    const { revision } = await login.account(user.id)
+    const keyName = "slack:sender:test:U1"
+    const box = new SecretBox(accountsConfig.sessionSecret)
+    await store.updateGatewayGrant(keyName, async () => box.seal(keyName, {
+      linkId: "link", account: { userId: user.id, teamId: user.teamId, revision },
+    }))
+    const messages = new WorkspaceMessages({ id: "slack", name: "Slack" }, store, accountsConfig, {
+      createSession: async () => { throw new Error("Unexpected session") },
+      startTurn: async () => { throw new Error("Unexpected turn") },
+      watchEvents: () => { throw new Error("Unexpected event watch") },
+    }, login.senderLogin)
+    assert.equal((await messages.profile("test", "U1"))?.account.revision, revision)
+
+    const replacement = await signIn()
+    const latest = await login.account(user.id)
+    assert.notEqual(latest.revision, revision)
+    assert.equal((await messages.profile("test", "U1"))?.account.revision, latest.revision)
+    await assert.rejects(oidc.identify(original), SignInRequired)
+    assert.equal(await login.hasActiveGrant(user.id, revision), false)
+
+    await oidc.logout(replacement)
+    assert.equal(await messages.profile("test", "U1"), undefined)
+    await signIn()
+    assert.equal(await messages.profile("test", "U1"), undefined, "sign-in after logout must not revive a link")
+
+    const relinked = await login.account(user.id)
+    await store.updateGatewayGrant(keyName, async () => box.seal(keyName, {
+      linkId: "relinked", account: { userId: user.id, teamId: user.teamId, revision: relinked.revision },
+    }))
+    now += 8 * 86400 * 1000
+    assert.equal(await messages.profile("test", "U1"), undefined)
+    await signIn()
+    assert.equal(await messages.profile("test", "U1"), undefined, "sign-in after expiry must not revive a link")
+  })
+
   it("verifies RS256 and ES256 ID tokens, handles JWKS key rotation, and rejects bad claims", async (t) => {
     const rsaKey = makeKeyPair("RS256", "rsa-1")
     const ecKey = makeKeyPair("ES256", "ec-2")
@@ -261,6 +325,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
 
     let idpRefreshCount = 0
     const gatewayRequests: Array<{ url: string; auth: string | null; teamHeader: string | null }> = []
+    const metadataRequests: Array<string | null> = []
 
     const store = new MemoryStore()
     const login = new OidcLogin(oidcWithGatewayConfig, store)
@@ -322,6 +387,10 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
         assert.notEqual(url, `${gatewayUrl}/token`)
         assert.notEqual(url, `${gatewayUrl}/register`)
         const headers = new Headers(init?.headers)
+        if (url === `${gatewayUrl}/model/info`) {
+          metadataRequests.push(headers.get("authorization"))
+          return Response.json({ data: [{ model_name: "claude-opus-4-6", model_info: { mode: "chat" } }] })
+        }
         gatewayRequests.push({
           url,
           auth: headers.get("authorization"),
@@ -350,6 +419,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     assert.equal(idpRefreshCount, 1)
     assert.equal(gatewayRequests[1]?.auth, `Bearer ${accessJwt2}`)
     assert.equal(gatewayRequests[2]?.auth, `Bearer ${accessJwt2}`)
+    assert.deepEqual(metadataRequests, [`Bearer ${accessJwt1}`, `Bearer ${accessJwt2}`])
 
     // Advance again -> changed team claim in refreshed ID token invalidates the grant.
     now += 550_000

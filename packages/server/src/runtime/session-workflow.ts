@@ -3,6 +3,7 @@ import {
   defineSignal, isCancellation, patched, proxyActivities, setHandler, workflowInfo,
 } from "@temporalio/workflow"
 import type { SessionCommand } from "../db/store.js"
+import { MAX_TURN_DURATION_MS } from "./turn-limits.js"
 
 interface SessionActivities {
   executeTurn(command: SessionCommand): Promise<void>
@@ -13,7 +14,7 @@ interface SessionActivities {
 }
 
 const turnTimeouts = {
-  startToCloseTimeout: "24 hours",
+  startToCloseTimeout: MAX_TURN_DURATION_MS,
   heartbeatTimeout: "15 seconds",
 } as const
 const { executeTurn } = proxyActivities<SessionActivities>({

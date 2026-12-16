@@ -1,6 +1,96 @@
-import type { Approval, Run, SessionEvent } from "@moyai/shared"
+import type { Approval, Run, Session, SessionEvent } from "@moyai/shared"
 import { createSessionTimeline, type SessionTimeline } from "./components/sessionTimeline"
 import type { StreamState } from "./v2-api"
+
+export interface FinishedRunSettlement {
+  runId: string
+  sessionId: string
+  status: Extract<Run["status"], "interrupted">
+  finishedAt: string
+}
+
+/**
+ * The settlement an interruption event implies for its run. The server only
+ * emits this event after persisting the finished run, so the stale run and
+ * session a pending metadata fetch would still report can settle immediately.
+ */
+export function interruptedRunSettlement(evt: SessionEvent): FinishedRunSettlement | null {
+  if (evt.kind !== "status" || evt.payload.status !== "interrupted" || !evt.runId) return null
+  return { runId: evt.runId, sessionId: evt.sessionId, status: "interrupted", finishedAt: evt.createdAt }
+}
+
+/**
+ * Settlements are kept per run until the session view resets: refreshes fetched
+ * by other callers (Stop, a follow-up recovery, a load) can land long after the
+ * event, and a later terminal event never stands in for an earlier run's.
+ */
+export function recordInterruptedRun(
+  settlements: Map<string, FinishedRunSettlement>,
+  evt: SessionEvent,
+): FinishedRunSettlement | null {
+  const settlement = interruptedRunSettlement(evt)
+  if (settlement) settlements.set(settlement.runId, settlement)
+  return settlement
+}
+
+export function settleFinishedRun<R extends Pick<Run, "id" | "status" | "finishedAt">>(
+  runs: R[],
+  settlement: FinishedRunSettlement,
+): R[] {
+  if (!runs.some(run => run.id === settlement.runId && !run.finishedAt)) return runs
+  return runs.map(run => run.id === settlement.runId && !run.finishedAt
+    ? { ...run, status: settlement.status, finishedAt: settlement.finishedAt }
+    : run)
+}
+
+const liveRunStatuses: readonly Run["status"][] = ["queued", "running", "waiting_approval"]
+const settledSessionStatuses: readonly Session["status"][] = ["allocating", "running", "waiting_approval"]
+
+function hasLiveRun(
+  runs: readonly Pick<Run, "id" | "sessionId" | "status" | "finishedAt">[],
+  sessionId: string,
+  excludeRunId?: string,
+): boolean {
+  return runs.some(run => run.sessionId === sessionId && run.id !== excludeRunId &&
+    !run.finishedAt && liveRunStatuses.includes(run.status))
+}
+
+export function settleSessionStatus<S extends Pick<Session, "id" | "status">>(
+  session: S,
+  runs: readonly Pick<Run, "id" | "sessionId" | "status" | "finishedAt">[],
+  settlement: FinishedRunSettlement,
+): S {
+  if (!settledSessionStatuses.includes(session.status)) return session
+  return hasLiveRun(runs, session.id, settlement.runId) ? session : { ...session, status: "idle" }
+}
+
+/**
+ * A snapshot that raced an interruption can still report the run unfinished, or
+ * read the session row before the run finished and then omit the finished run
+ * entirely (a metadata refresh returns only unfinished runs). Applied unsettled,
+ * either shape would bring the stale spinner and Stop control back. Any run the
+ * snapshot shows live on its own keeps the session's controls.
+ */
+export function settleSessionSnapshot<
+  S extends Pick<Session, "id" | "status">,
+  R extends Pick<Run, "id" | "sessionId" | "status" | "finishedAt">,
+  D extends { session: S; runs: R[] },
+>(detail: D, settlements: ReadonlyMap<string, FinishedRunSettlement>): D {
+  let runs = detail.runs
+  let pending = false
+  for (const settlement of settlements.values()) {
+    if (settlement.sessionId !== detail.session.id) continue
+    pending = true
+    runs = settleFinishedRun(runs, settlement)
+  }
+  if (!pending) return detail
+  let session: S = detail.session
+  if (settledSessionStatuses.includes(session.status) && !hasLiveRun(runs, session.id)) {
+    session = { ...session, status: "idle" }
+  }
+  if (runs === detail.runs && session === detail.session) return detail
+  return { ...detail, runs, session }
+}
 
 export async function openCreatedSession<S extends { id: string }>(
   create: () => Promise<{ session: S; event?: SessionEvent | null; run?: Run | null }>,
