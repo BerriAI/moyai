@@ -333,6 +333,7 @@ describe("delegated LiteLLM sign-in", () => {
     let refused = false
     let invalid = false
     let late = false
+    let infoDeadline: AbortController | undefined
     t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
       if (url === issuer + "/token") return Response.json({ ...token, team_id: team })
       if (url === issuer + "/revoke") return new Response()
@@ -343,7 +344,11 @@ describe("delegated LiteLLM sign-in", () => {
         { model_name: "blocked", model_info: { mode: "image_generation", blocked: true } },
         { model_name: "hidden", model_info: { mode: "image_generation" } },
       ] })
-      if (url === issuer + "/v1/models") return Response.json({ data: [{ id: "chat" }, { id: "blocked" }, ...(direct ? [{ id: "art" }] : [])] })
+      if (url === issuer + "/v1/models") {
+        infoDeadline?.abort()
+        init.signal?.throwIfAborted()
+        return Response.json({ data: [{ id: "chat" }, { id: "blocked" }, ...(direct ? [{ id: "art" }] : [])] })
+      }
       const body = JSON.parse(String(init.body))
       calls.push({ path: url.slice(issuer.length), body, headers: new Headers(init.headers) })
       if (refused) return new Response("private details", { status: 403 })
@@ -409,7 +414,14 @@ describe("delegated LiteLLM sign-in", () => {
     direct = true
     for (const image_model of ["other", "chat", "blocked", "hidden"]) assert.equal((await relay({ image_model })).statusCode, 403)
     assert.equal(calls.length, 1)
+    // Let the first deadline expire while the catalog request is in flight.
+    const timeout = t.mock.method(AbortSignal, "timeout", () => {
+      const deadline = new AbortController()
+      infoDeadline ??= deadline
+      return deadline.signal
+    })
     assert.equal((await relay()).statusCode, 200)
+    timeout.mock.restore()
     assert.equal(calls[1].path, "/v1/images/generations")
     assert.deepEqual(calls[1].body, { model: "art", prompt: "A paper boat", response_format: "b64_json", drop_params: true })
     assert.equal((await store.getSession(session.id))!.modelId, "chat")

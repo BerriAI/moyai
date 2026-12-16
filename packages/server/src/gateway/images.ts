@@ -20,8 +20,8 @@ type Request = (path: string, init: RequestInit) => Promise<Response>
 // Look up capabilities only when the tool is called. Some gateways expose
 // Responses tools on the chat deployment without a separate image model.
 async function imageModel(request: Request, chat: string, requested?: string) {
-  const signal = AbortSignal.timeout(4000)
-  const deployments = await request("/model/info", { signal }).then(async response => {
+  const lookup = (path: string) => request(path, { signal: AbortSignal.timeout(4000) })
+  const deployments = await lookup("/model/info").then(async response => {
     if (!response.ok) {
       await response.body?.cancel()
       return []
@@ -42,7 +42,7 @@ async function imageModel(request: Request, chat: string, requested?: string) {
 
   // /model/info can contain deployments invisible to this identity. Intersect
   // with the caller's own list, preserving the order returned by the gateway.
-  const response = await request("/v1/models", { signal })
+  const response = await lookup("/v1/models")
   if (!response.ok) {
     await response.body?.cancel()
     throw denied()
