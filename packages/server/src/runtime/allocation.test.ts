@@ -45,6 +45,7 @@ for (const [scenario, expected] of [
   t.mock.method(provider, "renew", async () => {})
   t.mock.method(provider, "checkActivity", async () => ({
     activeTurns: 0, backgroundProcesses: 0, canRelease: true, writerEpoch: 0, sessionId: null,
+    turnAdmissionScope: "test-scope",
   }))
   const status = t.mock.method(SandboxManager.prototype, "getSandboxInfo", async (id: string) => {
     assert.equal(id, sandboxId)
