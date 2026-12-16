@@ -9,11 +9,11 @@ import { SignInRequired } from "../gateway/login.js"
 import type { AutomationScheduler } from "./automations.js"
 import { getRequestUser, isUserScopedAuth } from "../auth/auth.js"
 
-function hookVerificationRequired(config: AppConfig): boolean {
+export function hookVerificationRequired(config: AppConfig): boolean {
   return config.authMode !== "dev" || [config.githubOrganization, config.githubAppId, config.githubAppSlug, config.githubAppPrivateKey].some(Boolean)
 }
 
-function equalSecret(actual: string, expected: string): boolean {
+export function equalSecret(actual: string, expected: string): boolean {
   const actualBytes = Buffer.from(actual)
   const expectedBytes = Buffer.from(expected)
   return actualBytes.length === expectedBytes.length && timingSafeEqual(actualBytes, expectedBytes)
