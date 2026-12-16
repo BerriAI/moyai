@@ -439,6 +439,7 @@ const PREWARM_MODELS = new Map([
 type LiveProcess = {
   command: string
   cwd: string
+  owner?: { workspaceRoot: string; sessionId: string; writerEpoch: number }
   fingerprint: string
   directGatewayKey?: string
   connection: ClientConnection
@@ -695,6 +696,7 @@ export class AcpBridge {
     directGatewayKey: string | undefined,
     req: AcpTurn,
     cwd: string,
+    workspaceRoot: string,
     environment: (relay: AcpRelaySession | undefined, git: GitHubCredentialLease | undefined) => NodeJS.ProcessEnv,
     signal: AbortSignal,
     reportCache: (outcome: CacheOutcome) => void,
@@ -746,6 +748,7 @@ export class AcpBridge {
           this.prepared.delete(req.harness.id)
           clearTimeout(entry.idleTimer)
           entry.fingerprint = fingerprint
+          entry.owner = { workspaceRoot, sessionId: req.sessionId, writerEpoch: req.writerEpoch }
           entry.busy = true
           this.processes.set(key, entry)
           void entry.exited.then(() => { if (this.processes.get(key) === entry) this.processes.delete(key) })
@@ -763,6 +766,7 @@ export class AcpBridge {
       }
       const entry = this.spawnProcess(req.harness, cwd, environment, fingerprint, directGatewayKey,
         req.nativeSessionId, relayBase, leaseGit)
+      entry.owner = { workspaceRoot, sessionId: req.sessionId, writerEpoch: req.writerEpoch }
       this.processes.set(key, entry)
       reportCache("miss")
       void entry.exited.then(() => { if (this.processes.get(key) === entry) this.processes.delete(key) })
@@ -830,6 +834,10 @@ export class AcpBridge {
   ): Promise<void> {
     if (this.closed) throw new Error("ACP bridge is closed")
     const workspaceRoot = resolve(workspaceDir)
+    await Promise.all([...this.processes.values()]
+      .filter(entry => !entry.busy && entry.owner?.workspaceRoot === workspaceRoot
+        && entry.owner.sessionId === req.sessionId && entry.owner.writerEpoch < req.writerEpoch)
+      .map(entry => this.dispose(entry)))
     const key = JSON.stringify([workspaceRoot, req.sessionId, req.writerEpoch,
       req.attribution["x-moyai-user-id"], req.attribution["x-moyai-team-id"]])
     const cached = this.processes.get(key)
@@ -947,7 +955,7 @@ export class AcpBridge {
         ])).digest("hex")
         let nativeSessionId = req.nativeSessionId
         for (let attempt = 0; ; attempt++) {
-          const entry = await this.acquire(key, fingerprint, directGatewayKey, { ...req, nativeSessionId }, cwd,
+          const entry = await this.acquire(key, fingerprint, directGatewayKey, { ...req, nativeSessionId }, cwd, workspaceRoot,
             environment, signal, reportCache, useGatewayRelay, relayBase, leaseGit)
           entry.stderrTail = ""
           const relaySecret = entry.relay && new URL(entry.relay.url).pathname.slice(1)

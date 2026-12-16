@@ -806,6 +806,23 @@ describe("ACP process reuse", () => {
     assert.notEqual((await messages()).at(-1)!.pid, pid)
   })
 
+  it("closes the previous writer's idle adapter when a higher epoch starts without a restore", async t => {
+    const app = createRunnerApp({ workspaceDir: await mkdtemp(join(root, "workspace-")) })
+    t.after(() => app.close())
+    const req = request()
+    const first = await app.inject({ method: "POST", url: "/turns", payload: req })
+    assert.equal(first.statusCode, 200)
+    assert.match(first.body, /"type":"complete"/)
+    const pid = (await messages()).at(-1)!.pid
+    const second = await app.inject({ method: "POST", url: "/turns", payload: {
+      ...req, runId: "new-writer", writerEpoch: req.writerEpoch + 1,
+    } })
+    assert.equal(second.statusCode, 200)
+    assert.match(second.body, /"type":"complete"/)
+    assert.notEqual((await messages()).at(-1)!.pid, pid)
+    await waitForExit(pid)
+  })
+
   it("closes the live adapter before checkpointing and again on runner shutdown", async t => {
     const workspaceDir = await mkdtemp(join(root, "workspace-"))
     const app = createRunnerApp({ workspaceDir })
