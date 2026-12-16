@@ -6,6 +6,31 @@ import { PostgresStore } from "../db/store.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
+it("fills the next reserve without blocking or taking the serving generation's slots", { skip: !databaseUrl }, async t => {
+  const db = new pg.Pool({ connectionString: databaseUrl })
+  const store = new PostgresStore(db)
+  const pool = randomUUID()
+  t.after(async () => {
+    await db.query("DELETE FROM sandbox_warm_slots WHERE pool LIKE $1", [pool + "%"])
+    await store.close()
+  })
+  await store.init()
+  const a = store.warmSlots(pool).forGeneration!("old")
+  const b = store.warmSlots(pool).forGeneration!("next")
+  const anotherB = store.warmSlots(pool).forGeneration!("next")
+  const old = { ...(await a.reserve(1, 5000, "old"))!, sandboxId: "old-ready" }
+  assert.equal(await a.record(old), true)
+  assert.equal(await a.publish(old, 4000), true)
+  const next = { ...(await b.reserve(1, 5000, "next"))!, sandboxId: "next-ready" }
+  assert.equal(await b.record(next), true)
+  assert.equal(await anotherB.reserve(1, 5000, "next"), undefined)
+  assert.equal(await b.count(1, "next"), 0)
+  assert.equal(await a.count(1, "old"), 1)
+  assert.equal(await b.publish(next, 4000), true)
+  assert.deepEqual(await anotherB.take(1, "next"), next)
+  assert.deepEqual(await a.take(1, "old"), old)
+})
+
 it("enforces shared warm capacity and claims each sandbox at most once", { skip: !databaseUrl }, async t => {
   const db = new pg.Pool({ connectionString: databaseUrl, max: 4 })
   const store = new PostgresStore(db)

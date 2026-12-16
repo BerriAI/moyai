@@ -149,6 +149,10 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     : undefined
 
   const app = Fastify({ logger: false, return503OnClosing: false })
+  app.get("/readyz", async (_request, reply) => {
+    const ready = await sandboxes.ready?.().catch(() => false) ?? true
+    return reply.code(ready ? 200 : 503).send({ ready })
+  })
   if (config.otelEndpoint) {
     const stopMain = mainPool && observePostgresPool(mainPool, "main")
     const stopCheckpoint = checkpointPool && observePostgresPool(checkpointPool, "checkpoint")

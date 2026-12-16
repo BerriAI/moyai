@@ -1,13 +1,13 @@
 import { fileURLToPath } from "node:url"
 import { ApplicationFailure, Context } from "@temporalio/activity"
-import { Client, defaultPayloadConverter } from "@temporalio/client"
+import { Client, defaultPayloadConverter, WorkflowNotFoundError } from "@temporalio/client"
 import { NativeConnection, Worker } from "@temporalio/worker"
 import type { AppConfig } from "../config.js"
 import type { PostgresStore, SessionCommand } from "../db/store.js"
 import { RunnerDisconnected, type SessionOrchestrator } from "./lifecycle.js"
 import type { AutomationScheduler } from "../routes/automations.js"
 import { startScheduleRelay } from "./schedules.js"
-import { startOutbox } from "./outbox.js"
+import { startOutbox, startTurnReconciliation } from "./outbox.js"
 import { startWorkflowReconciliation } from "./workflow-reconciliation.js"
 import { sessionCommand, sessionWorkflow } from "./session-workflow.js"
 
@@ -74,27 +74,50 @@ export async function startSessionWorker(config: AppConfig, store: PostgresStore
     process.kill(process.pid, "SIGTERM")
   })
 
-  const stopOutbox = startOutbox(store, async command => {
+  const stopOutbox = startOutbox(store, async (command, allowWorkflowStart, seq) => {
     // The high-level client generates a fresh request ID on every call.
     // Keep it stable across a lost response or crash before DB acknowledgement.
-    const response = await connection.withDeadline(Date.now() + 3000, () => client.workflowService.signalWithStartWorkflowExecution({
+    const signal = {
       namespace, identity: client.workflow.options.identity,
       requestId: command.id,
-      workflowId: command.sessionId,
-      workflowType: { name: sessionWorkflow.name },
-      taskQueue: { name: taskQueue },
       signalName: sessionCommand.name,
-      signalInput: { payloads: [defaultPayloadConverter.toPayload(command)] },
-    }))
-    return response.runId ?? undefined
+    }
+    const input = { payloads: [defaultPayloadConverter.toPayload(command)] }
+    if (config.temporalCommandSequenceEnabled) input.payloads.push(defaultPayloadConverter.toPayload(seq))
+    return connection.withDeadline(Date.now() + 3000, async () => {
+      if (!allowWorkflowStart) {
+        const { runId } = await client.workflow.getHandle(command.sessionId).describe()
+        await client.workflowService.signalWorkflowExecution({
+          ...signal, workflowExecution: { workflowId: command.sessionId, runId }, input,
+        })
+        return runId
+      }
+      const response = await client.workflowService.signalWithStartWorkflowExecution({
+        ...signal,
+        workflowId: command.sessionId,
+        workflowType: { name: sessionWorkflow.name },
+        taskQueue: { name: taskQueue },
+        signalInput: input,
+      })
+      return response.runId ?? undefined
+    })
   })
   const stopReconciliation = startWorkflowReconciliation(
     store, sessions, client, fn => connection.withDeadline(Date.now() + 3_000, fn),
   )
+  const stopTurnReconciliation = startTurnReconciliation(store, async workflowId => {
+    try {
+      const execution = await connection.withDeadline(Date.now() + 3000, () => client.workflow.getHandle(workflowId).describe())
+      return execution.status.name !== "RUNNING"
+    } catch (error) {
+      if (error instanceof WorkflowNotFoundError) return true
+      throw error
+    }
+  })
   return async () => {
     const pending = stopOutbox()
     if (worker.getState() === "RUNNING") worker.shutdown()
-    await Promise.allSettled([pending, running, stopSchedules(), stopReconciliation()])
+    await Promise.allSettled([pending, running, stopSchedules(), stopReconciliation(), stopTurnReconciliation()])
     await connection.close()
   }
 }

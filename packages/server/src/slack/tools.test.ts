@@ -1,6 +1,5 @@
 import assert from "node:assert/strict"
 import { createHmac } from "node:crypto"
-import { buffer } from "node:stream/consumers"
 import { Readable } from "node:stream"
 import { test, type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
@@ -349,7 +348,7 @@ test("a silent start posts nothing until the result, including after recovery", 
   t.after(() => worker.close())
   await store.appendEvent(sessionId, runId, "tool_call", { callId: "1", name: "Read" })
   await worker.recover()
-  const link = `<${new URL(config.publicUrl).origin}/sessions/${sessionId}|[↗]>`
+  const link = `<${new URL(config.publicUrl).origin}/sessions/${sessionId}|[↗︎]>`
   assert.equal(sends.length, 0)
   await store.appendEvent(sessionId, runId, "assistant_segment", { text: "Running tests." })
   await worker.recover()
@@ -389,7 +388,7 @@ test("a completed question reaches the thread with a session link and no progres
   t.after(() => worker.close())
   await worker.recover()
   await worker.recover()
-  const link = `<${new URL(config.publicUrl).origin}/sessions/${sessionId}|[↗]>`
+  const link = `<${new URL(config.publicUrl).origin}/sessions/${sessionId}|[↗︎]>`
   assert.deepEqual(sends, ["Checking.", "Which branch should I use?"].map(text => ({
     channel: "C1", thread_ts: "1700.123", text: `${text} ${link}`, unfurl_links: false, unfurl_media: false,
   })))
@@ -754,7 +753,8 @@ test("signed file-only mentions and thread history expose references and support
     }
     assert.equal(url.href, "https://files.slack.com/upload/example")
     assert.equal(new Headers(init.headers).has("authorization"), false)
-    assert.equal((await buffer(init.body as Readable)).toString(), "demo")
+    // Exercise the same body checks as Node fetch, including partially consumed streams.
+    assert.equal(await new Request(url, init).text(), "demo")
     if (revoke) controls.member = false
     return new Response("ok")
   })
@@ -789,12 +789,13 @@ test("signed file-only mentions and thread history expose references and support
   }
   const caption = { text: "工具".repeat(4_000) }
   const sent = await upload(1, caption)
+  assert.equal(sent.statusCode, 200)
   assert.deepEqual(sent.json(), { channel: "C1", fileId: "F2" })
   assert.deepEqual((await upload(1, caption)).json(), sent.json())
   assert.equal(files.posts.length, 1)
   assert.equal(files.posts[0].channel_id, "C1")
   assert.equal(files.posts[0].thread_ts, "1700.123")
-  assert.equal(files.posts[0].initial_comment, `${caption.text} <${new URL(config.publicUrl).origin}/sessions/${turn.sessionId}|[↗]>`)
+  assert.equal(files.posts[0].initial_comment, `${caption.text} <${new URL(config.publicUrl).origin}/sessions/${turn.sessionId}|[↗︎]>`)
   controls.timeout = true
   assert.equal((await upload(2)).statusCode, 409)
   assert.equal((await upload(2)).statusCode, 409)
