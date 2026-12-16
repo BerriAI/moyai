@@ -1,5 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises"
-import { createHash } from "node:crypto"
+import { AsyncLocalStorage } from "node:async_hooks"
+import { createHash, randomUUID } from "node:crypto"
 import {
   ConnectionConfig,
   DefaultAdapterFactory,
@@ -13,6 +14,42 @@ import { injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
 import { LocalWarmSlots, type WarmSlot, type WarmSlots } from "./warm-slots.js"
 
 const WARM_POOL_DEMAND_WINDOW_MS = 60_000
+const CREATE_ID_LABEL = "moyai.create-id"
+
+function isConnectionRefused(error: unknown): boolean {
+  if (!(error instanceof Error)) return false
+  if ("code" in error && error.code === "ECONNREFUSED") return true
+  if (error instanceof AggregateError) return error.errors.length > 0 && error.errors.every(isConnectionRefused)
+  return isConnectionRefused(error.cause)
+}
+
+function isTransient(error: unknown): boolean {
+  if (!(error instanceof Error)) return false
+  if (error instanceof SandboxApiException && error.statusCode) {
+    return error.statusCode === 502 || error.statusCode === 503
+  }
+  if (error.name === "TimeoutError" || error.message === "fetch failed" ||
+    error.message.startsWith("Redirect chain timed out") ||
+    ("code" in error && ["ECONNREFUSED", "ECONNRESET", "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT"].includes(String(error.code)))) return true
+  return isTransient(error.cause)
+}
+
+function backoff(attempt: number, signal: AbortSignal) {
+  const cap = Math.min(2000, 200 * 2 ** Math.min(attempt, 4))
+  return delay(cap / 2 + Math.random() * cap / 2, undefined, { signal })
+}
+
+async function retryTransient<T>(operation: () => Promise<T>, signal: AbortSignal, retry = isTransient): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    signal.throwIfAborted()
+    try {
+      return await operation()
+    } catch (error) {
+      if (signal.aborted || !retry(error)) throw error
+      await backoff(attempt, signal)
+    }
+  }
+}
 
 class WarmPoolDemand {
   private readonly claims: number[] = []
@@ -33,17 +70,65 @@ class WarmPoolDemand {
 
 class TracedSandboxFactory extends DefaultAdapterFactory {
   readonly rejectedCreates = new WeakSet<SandboxApiException>()
+  readonly budget = new AsyncLocalStorage<AbortSignal>()
 
   override createLifecycleStack(options: Parameters<DefaultAdapterFactory["createLifecycleStack"]>[0]) {
-    const stack = super.createLifecycleStack(options)
+    const config = options.connectionConfig
+    const transport = config.fetch
+    const createUrl = `${options.lifecycleBaseUrl}/sandboxes`
+    const fetch: typeof globalThis.fetch = async (input, init) => {
+      const request = input instanceof Request ? input : undefined
+      const method = init?.method ?? request?.method
+      const url = request?.url ?? String(input)
+      const budget = this.budget.getStore()
+      if (!budget || method === "DELETE") return transport(input, init)
+      const requestSignal = init?.signal ?? request?.signal
+      const signal = requestSignal ? AbortSignal.any([requestSignal, budget]) : budget
+      if (method === "POST" && url === createUrl) {
+        // Only replay a refused connection to the original destination. A
+        // redirect, reset, or gateway error can leave the first POST committed.
+        return retryTransient(async () => {
+          const response = await transport(request?.clone() ?? input, { ...init, signal, redirect: "manual" })
+          if (response.status >= 300 && response.status < 400) {
+            await response.body?.cancel()
+            throw new Error("OpenSandbox create redirects are not supported")
+          }
+          return response
+        }, signal, isConnectionRefused)
+      }
+      return transport(input, { ...init, signal })
+    }
+    const stack = super.createLifecycleStack({
+      ...options,
+      connectionConfig: Object.create(config, { fetch: { value: fetch } }) as ConnectionConfig,
+    })
+    const getEndpoint = stack.sandboxes.getSandboxEndpoint.bind(stack.sandboxes)
+    stack.sandboxes.getSandboxEndpoint = (id, port, proxy, signal) => {
+      const budget = this.budget.getStore()
+      const call = () => getEndpoint(id, port, proxy, signal)
+      return budget ? retryTransient(call, budget, error => isTransient(error) ||
+        (error instanceof SandboxApiException && error.statusCode === 404 &&
+          error.error.code === "KUBERNETES::POD_IP_NOT_AVAILABLE")) : call()
+    }
     const create = stack.sandboxes.createSandbox.bind(stack.sandboxes)
     stack.sandboxes.createSandbox = (request, signal) =>
       withSpan("moyai.sandbox.control_plane_create", {}, async () => {
+        const createId = randomUUID()
+        const metadata = { [CREATE_ID_LABEL]: createId }
         try {
-          return await create(request, signal)
+          return await create({ ...request, metadata: { ...request.metadata, ...metadata } }, signal)
         } catch (error) {
           if (error instanceof SandboxApiException && [400, 401, 403, 422, 429].includes(error.statusCode ?? 0)) {
             this.rejectedCreates.add(error)
+          }
+          const budget = this.budget.getStore()
+          if (budget && !budget.aborted && isTransient(error) && !isConnectionRefused(error)) {
+            for (let attempt = 0; !budget.aborted; attempt++) {
+              const { items } = await retryTransient(() => stack.sandboxes.listSandboxes({ metadata }), budget)
+              const sandbox = items.find(item => item.metadata?.[CREATE_ID_LABEL] === createId)
+              if (sandbox) return sandbox
+              await backoff(attempt, budget)
+            }
           }
           throw error
         }
@@ -245,28 +330,37 @@ export class OpenSandboxProvider implements SandboxProvider {
     }
   }
 
+  private sandboxBudget(signal?: AbortSignal) {
+    const timeout = AbortSignal.timeout(this.config.openSandboxReadyTimeoutSeconds * 1000)
+    return signal ? AbortSignal.any([signal, timeout]) : timeout
+  }
+
   private create(blueprint: Blueprint, seconds: number, signal?: AbortSignal) {
-    return withSpan("moyai.sandbox.create", {}, () => Sandbox.create({
+    const budget = this.sandboxBudget(signal)
+    return withSpan("moyai.sandbox.create", {}, () => this.adapterFactory.budget.run(budget, () => Sandbox.create({
       ...this.creationSpec(blueprint),
       adapterFactory: this.adapterFactory,
       connectionConfig: this.connectionConfig,
       timeoutSeconds: seconds,
       readyTimeoutSeconds: this.config.openSandboxReadyTimeoutSeconds,
       skipHealthCheck: true,
-      signal,
-    }))
+      signal: budget,
+    })))
   }
 
   private async readyRunner(sandbox: Sandbox, signal?: AbortSignal) {
-    const runner = await withSpan("moyai.sandbox.runner_endpoint", {}, () => this.resolveRunner(sandbox))
-    await withSpan("moyai.sandbox.runner_ready", {}, () => this.waitForRunnerReady(runner, signal))
+    const budget = this.sandboxBudget(signal)
+    const runner = await withSpan("moyai.sandbox.runner_endpoint", {},
+      () => this.adapterFactory.budget.run(budget, () => this.resolveRunner(sandbox)))
+    await withSpan("moyai.sandbox.runner_ready", {}, () => this.waitForRunnerReady(runner, budget))
     return runner
   }
 
   private async createReady(blueprint: Blueprint, seconds: number) {
-    const sandbox = await this.create(blueprint, seconds)
+    const budget = this.sandboxBudget()
+    const sandbox = await this.create(blueprint, seconds, budget)
     try {
-      const runner = await this.readyRunner(sandbox)
+      const runner = await this.readyRunner(sandbox, budget)
       return { sandbox, runner }
     } catch (error) {
       await this.manager.killSandbox(sandbox.id, AbortSignal.timeout(5000)).catch(() => {})
@@ -277,17 +371,21 @@ export class OpenSandboxProvider implements SandboxProvider {
 
   private async probeRunner({ endpoint, headers }: RunnerEndpoint, signal?: AbortSignal) {
     const timeout = AbortSignal.timeout(2000)
+    let res: Response
     try {
-      const res = await fetch(`${endpoint}/health`, {
+      res = await fetch(`${endpoint}/health`, {
         headers: injectTraceHeaders(headers), redirect: "error",
         signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
       })
       await res.body?.cancel()
-      return res.ok
     } catch {
       signal?.throwIfAborted()
       return false
     }
+    if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
+      throw new Error(`Sandbox runner health check rejected: HTTP ${res.status}`)
+    }
+    return res.ok
   }
 
   private get prewarmsAcp(): boolean {
@@ -316,7 +414,7 @@ export class OpenSandboxProvider implements SandboxProvider {
     const timeout = AbortSignal.timeout(seconds * 1000)
     const budget = signal ? AbortSignal.any([timeout, signal]) : timeout
     try {
-      while (!(await this.probeRunner(runner, budget))) await delay(200, undefined, { signal: budget })
+      for (let attempt = 0; !(await this.probeRunner(runner, budget)); attempt++) await backoff(attempt, budget)
     } catch (error) {
       if (!timeout.aborted) throw error
       throw new Error(`Sandbox runner did not become healthy within ${seconds}s`)
@@ -384,12 +482,18 @@ export class OpenSandboxProvider implements SandboxProvider {
   }
 
   async connect(sandboxId: string): Promise<RunnerEndpoint> {
-    const sandbox = await Sandbox.connect({ sandboxId, connectionConfig: this.connectionConfig, skipHealthCheck: true })
-    try {
-      return await this.resolveRunner(sandbox)
-    } finally {
-      await sandbox.close()
-    }
+    const budget = this.sandboxBudget()
+    return this.adapterFactory.budget.run(budget, async () => {
+      const sandbox = await Sandbox.connect({
+        sandboxId, connectionConfig: this.connectionConfig, adapterFactory: this.adapterFactory,
+        skipHealthCheck: true, signal: budget,
+      })
+      try {
+        return await this.resolveRunner(sandbox)
+      } finally {
+        await sandbox.close()
+      }
+    })
   }
 
   async renew(sandboxId: string, seconds: number) {
