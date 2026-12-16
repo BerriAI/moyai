@@ -1455,6 +1455,54 @@ test("Slack opening switch mentions start a session normally", async t => {
   assert.notEqual(starts[0].sessionId, starts[1].sessionId)
 })
 
+test("Slack owner switch replies wait through a slow session creation", { timeout: 5000 }, async t => {
+  const { send, link, starts, signIn, turns, store, workspace, makeWorkspace, delivered } =
+    await setup(undefined, undefined, undefined, undefined, async () => [{ id: "anthropic/claude-haiku-5-5", provider: "litellm" }])
+  const replica = makeWorkspace()
+  const app = Fastify()
+  const secondApp = Fastify()
+  registerSlackRoutes(app, config, workspace)
+  registerSlackRoutes(secondApp, config, replica)
+  t.after(async () => {
+    await Promise.all([workspace.close(), replica.close(), app.close(), secondApp.close()])
+  })
+  await signIn("first")
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.now() })
+  let entered!: () => void
+  let resume!: () => void
+  const creating = new Promise<void>(resolve => { entered = resolve })
+  const gate = new Promise<void>(resolve => { resume = resolve })
+  const createSession = turns.createSession
+  t.mock.method(turns, "createSession", async (params: Parameters<typeof createSession>[0]) => {
+    entered()
+    await gate
+    return createSession(params)
+  })
+  const root = "1700.100"
+  try {
+    await signedEvent(app, slackEvent("start", "channel", "U2", { ts: root }))
+    await creating
+    await signedEvent(secondApp, slackEvent("switch to haiku", "channel", "U2", {
+      type: "message", ts: "1700.101", threadTs: root,
+    }))
+    for (let step = 0; step < 7; step++) {
+      t.mock.timers.tick(10_000)
+      await signIn("first")
+      await new Promise(resolve => setTimeout(resolve, 120))
+    }
+    assert.equal(starts.length, 0)
+  } finally {
+    resume()
+  }
+  for (let attempt = 0; attempt < 40 && !delivered.at(-1)?.text.includes("Switching to"); attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 50))
+  }
+  assert.match(delivered.at(-1)!.text, /Switching to `anthropic\/claude-haiku-5-5`/)
+  assert.equal(starts.length, 1)
+  assert.equal((await store.getSession(starts[0].sessionId))?.modelId, "anthropic/claude-haiku-5-5")
+})
+
 test("Slack replicas admit registered replies in timestamp order and discard expired waiters", async () => {
   let sawBusy!: () => void
   const busy = new Promise<void>(resolve => { sawBusy = resolve })

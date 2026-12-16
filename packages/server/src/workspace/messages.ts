@@ -463,11 +463,18 @@ export class WorkspaceMessages {
     })
   }
 
-  private async waitForThreadStart(key: string, signal: AbortSignal, progress?: WorkspaceContext["progress"]) {
-    const deadline = Date.now() + threadStartLeaseMs
+  private async waitForThreadStart(
+    key: string, signal: AbortSignal, progress: WorkspaceContext["progress"], renew: () => Promise<boolean>,
+  ) {
+    const deadline = Date.now() + turnWaitMs
+    let renewAt = Date.now() + threadStartLeaseMs / 3
     while (!signal.aborted && Date.now() < deadline) {
       const starts = this.box.open<Record<string, number>>(key, await this.store.getGatewayGrant(key))
-      if (!starts || Object.values(starts).every(expires => expires <= Date.now())) return
+      if (!starts || Object.values(starts).every(expires => expires <= Date.now())) return true
+      if (Date.now() >= renewAt) {
+        if (!await renew()) return false
+        renewAt = Date.now() + threadStartLeaseMs / 3
+      }
       progress?.("queued")
       progress = undefined
       await delay(100, undefined, { signal }).catch(() => {})
@@ -551,6 +558,7 @@ export class WorkspaceMessages {
     const queueKey = `${this.channel.id}:follow-ups:${installation}:${context.conversation.id}`
     let claim: string | undefined
     let waiter: string | undefined
+    let startHeartbeat: ReturnType<typeof setInterval> | undefined
     const releaseAdmission = async () => {
       if (!waiter) return
       const id = waiter
@@ -559,6 +567,7 @@ export class WorkspaceMessages {
     }
     const release = async () => {
       if (!claim) return
+      clearInterval(startHeartbeat)
       const id = claim
       claim = undefined
       await this.updateThreadStarts(threadStartKey, id, false).catch(() => {})
@@ -574,12 +583,23 @@ export class WorkspaceMessages {
         if (!prompt || typeof timestamp !== "string") return
         waiter = randomBytes(16).toString("hex")
         await this.updateFollowUp(queueKey, waiter, { timestamp })
-        await this.waitForThreadStart(threadStartKey, signal, context.progress)
+        const waiting = waiter
+        const ready = await this.waitForThreadStart(threadStartKey, signal, context.progress, async () => {
+          if (await context.isCurrentInstallation?.() === false) return false
+          await this.updateFollowUp(queueKey, waiting, "pause")
+          return true
+        })
+        if (!ready) return
         if (signal.aborted || await context.isCurrentInstallation?.() === false) return
       } else if (!direct && prompt) {
         // Publish before reading the sender link so a reply on another replica can wait for admission.
         claim = randomBytes(16).toString("hex")
         await this.updateThreadStarts(threadStartKey, claim, true)
+        const starting = claim
+        startHeartbeat = setInterval(async () => {
+          if (signal.aborted || await context.isCurrentInstallation?.().catch(() => false) === false || claim !== starting) return
+          await this.updateThreadStarts(threadStartKey, starting, true).catch(() => {})
+        }, threadStartLeaseMs / 3).unref()
       }
       if (!context.followUpOnly) context.progress?.("queued")
       // A replaced link must never inherit queued input. An unchanged link
