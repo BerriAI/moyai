@@ -254,7 +254,7 @@ export function SessionView({
             onSelectSession={onSelectSession} onDecideApproval={onDecideApproval} />
           <div className="composer-wrap">{composer}</div>
         </div>
-        {computer.open && <ComputerPanel key={session.writerEpoch} computer={computer} session={session} />}
+        {computer.open && <ComputerPanel key={`${session.id}:${session.writerEpoch}`} computer={computer} session={session} />}
       </div>
     </div>
   )

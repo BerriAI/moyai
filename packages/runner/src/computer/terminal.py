@@ -26,7 +26,16 @@ finally:
     # Each exit can reparent more children here. Reap them before the
     # runner removes the temporary home so no late writes recreate it.
     children = Path("/proc/thread-self/children")
-    while pids := children.read_text().split():
+    while True:
+        # /proc can omit children during concurrent exits. Only waitpid
+        # reporting ECHILD proves the supervisor has finished reaping.
+        try:
+            pid, _ = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            break
+        if pid:
+            continue
+        pids = children.read_text().split()
         for pid in pids:
             try:
                 os.kill(int(pid), signal.SIGKILL)
