@@ -1497,23 +1497,22 @@ export class SessionOrchestrator {
     for (const { kind, payload } of events) {
       const text = String(payload.text ?? payload.message ?? "")
       const name = String(payload.harnessName ?? sourceHarnessName)
+      if (kind === "assistant_delta") {
+        streaming ??= { name, text: "" }
+        streaming.text += text
+        continue
+      }
+      flushStreaming()
       switch (kind) {
-        case "assistant_delta":
-          streaming ??= { name, text: "" }
-          streaming.text += text
-          break
         case "assistant_message":
-          streaming = undefined
           entries.push(`### Assistant (${name})\n\n${text}\n`)
           break
         case "user_message":
-          flushStreaming()
           tools.clear()
           entries.push(`### User\n\n${text}\n`)
           break
         case "tool_call":
           if (tools.has(payload.callId)) break
-          flushStreaming()
           tools.set(payload.callId, String(payload.name ?? "tool"))
           entries.push(`> Tool call: ${tools.get(payload.callId)}\n`)
           break
@@ -1530,7 +1529,6 @@ export class SessionOrchestrator {
         case "status":
         case "error":
         case "harness_switched":
-          if (kind === "error" || payload.status === "interrupted") flushStreaming()
           if (text) entries.push(text + "\n")
           else if (kind === "harness_switched") entries.push("Agent switched\n")
           break

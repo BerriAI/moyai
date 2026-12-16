@@ -690,6 +690,18 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.doesNotMatch(handoff, /Unrelated decision after the switch/)
   })
 
+  it("hands off unfinished streamed replies before subsequent background tasks", async t => {
+    const { server, createSource, switchToCodex, send, workspaceFor } = await harnessSwitchFixture(t)
+    const sourceId = await createSource("Start the conversation")
+    await server.store.appendEvent(sourceId, "unfinished-run", "assistant_delta", { text: "Partial progress" })
+    await server.store.appendEvent(sourceId, "unfinished-run", "task_started", { taskId: "review", title: "Review changes" })
+    const linkedId = await switchToCodex(sourceId)
+    await send(linkedId, "Continue from the switch")
+
+    const handoff = await readFile(join(await workspaceFor(linkedId), ".moyai", "handoff-context.md"), "utf8")
+    assert.match(handoff, /Partial progress[\s\S]+### Background task: Review changes/)
+  })
+
   it("includes prior answers emitted after the current prompt was queued", async t => {
     for (const databaseUrl of [undefined, process.env.MOYAI_TEST_DATABASE_URL].filter((url, i) => i === 0 || url)) {
       await t.test(databaseUrl ? "Postgres" : "memory", async t => {
