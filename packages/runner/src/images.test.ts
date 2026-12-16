@@ -1,0 +1,92 @@
+import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
+import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { it } from "node:test"
+import Fastify from "fastify"
+import { Client } from "@modelcontextprotocol/sdk/client/index.js"
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
+import { DEFAULT_HARNESSES, RunnerTurnRequestSchema, type RunnerStreamEvent } from "@moyai/shared"
+import { turnMcpServers } from "./acp-bridge.js"
+import { registerImages } from "./images.js"
+
+it("gives HTTP adapters a turn-local image tool, a file path and no image bytes", async t => {
+  const workspace = await mkdtemp(join(tmpdir(), "moyai-images-"))
+  const app = Fastify()
+  const runner = Fastify()
+  const bytes = Buffer.from("test-only raster bytes")
+  let name = `image-${randomUUID()}.png`
+  let status = 200
+  let calls = 0
+  app.post("/api/internal/gateway/v1/images/generations", async (request, reply) => {
+    calls++
+    assert.equal(request.headers.authorization, "Bearer example-image")
+    assert.deepEqual(request.body, { prompt: "A paper boat", quality: "low" })
+    if (status !== 200) return reply.code(status).send("upstream detail")
+    return reply.type("image/png").header("x-moyai-image", name).send(bytes)
+  })
+  const root = await app.listen({ port: 0, host: "localhost" })
+  const images = registerImages(runner, workspace, root)
+  t.after(async () => {
+    images.end()
+    await Promise.all([runner.close(), app.close()])
+    await rm(workspace, { recursive: true, force: true })
+  })
+  await runner.listen({ port: 0, host: "localhost" })
+  const events: RunnerStreamEvent[] = []
+  const emit = (event: RunnerStreamEvent) => { events.push(event) }
+  const base = RunnerTurnRequestSchema.parse({
+    sessionId: "example", runId: "first", writerEpoch: 1, prompt: "Draw a paper boat",
+    harness: DEFAULT_HARNESSES[0], modelId: "test", gatewayApiKey: "example-model",
+    gatewayBaseUrl: root + "/api/internal/gateway/v1",
+    attribution: { "x-moyai-user-id": "sample", "x-moyai-session-id": "example", "x-moyai-run-id": "first", "x-moyai-harness-id": "codex" },
+  })
+  const controller = new AbortController()
+  const req = { ...base, gatewayImageToken: "example-image" }
+  const untrusted = { ...req, gatewayBaseUrl: "https://other.example.test/api/internal/gateway/v1" }
+  assert.equal(images.begin(untrusted, controller.signal, emit), undefined)
+  assert.equal(images.begin(base, controller.signal, emit), undefined)
+  const imageServer = images.begin(req, controller.signal, emit)!
+  assert.notEqual(imageServer.token, req.gatewayImageToken)
+  const additionalServers = { images: imageServer }
+  assert.deepEqual(turnMcpServers({ ...base, additionalServers }), [])
+  const http = { mcpCapabilities: { http: true } }
+  assert.deepEqual(turnMcpServers({ ...base, additionalServers }, http).map(s => s.name), ["images"])
+  assert.ok(!("additionalServers" in RunnerTurnRequestSchema.parse({ ...req, additionalServers })))
+  const client = new Client({ name: "example", version: "1" })
+  t.after(() => client.close())
+  const headers = { authorization: "Bearer " + imageServer.token }
+  await client.connect(new StreamableHTTPClientTransport(new URL(imageServer.url), { requestInit: { headers } }))
+  assert.deepEqual((await client.listTools()).tools.map(tool => tool.name), ["generate_image"])
+  assert.equal(calls, 0)
+  const generate = () => client.callTool({ name: "generate_image", arguments: { prompt: "A paper boat", quality: "low" } })
+  const result = await generate()
+  assert.equal(calls, 1)
+  assert.deepEqual(await readFile(join(workspace, name)), bytes)
+  assert.deepEqual(events, [{ type: "generated_image", name }])
+  assert.ok(JSON.stringify(result).includes(join(workspace, name)))
+  assert.ok(!JSON.stringify([result, events]).includes(bytes.toString("base64")))
+  assert.doesNotMatch(JSON.stringify(result), /example-image/)
+  const original = join(workspace, "original")
+  await writeFile(original, "do not replace")
+  name = `image-${randomUUID()}.png`
+  await symlink(original, join(workspace, name))
+  assert.equal((await generate()).isError, true)
+  assert.equal(await readFile(original, "utf8"), "do not replace")
+  name = "../original"
+  assert.equal((await generate()).isError, true)
+  assert.equal(events.length, 2)
+  status = 403
+  const denied = await generate()
+  assert.equal(denied.isError, true)
+  assert.doesNotMatch(JSON.stringify(denied), /upstream detail|example-image/)
+  assert.equal(calls, 4)
+  const probe = () => runner.inject({ method: "POST", url: "/images/mcp", headers, payload: {} })
+  controller.abort()
+  assert.equal((await probe()).statusCode, 403)
+  images.end()
+  const next = images.begin({ ...req, runId: "second" }, new AbortController().signal, emit)
+  assert.notEqual(next?.token, imageServer.token)
+  assert.equal((await probe()).statusCode, 403)
+})

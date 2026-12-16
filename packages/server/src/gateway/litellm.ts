@@ -34,6 +34,8 @@ export class LiteLLMGateway {
     return {
       gatewayBaseUrl: `${relayBase}/api/internal/gateway/v1`,
       gatewayApiKey: login.seal("run", access),
+      // Password accounts have no delegated subject. Never spend a deployment key on images.
+      gatewayImageToken: allowMcp && user.subject ? login.seal("run-images", { ...access, teamId: user.teamId }) : undefined,
       gatewayMcpToken: allowMcp ? login.seal("run-mcp", access) : undefined,
       skills: allowMcp ? { selected: skills ?? [], token: login.seal("run-skills", access) } : undefined,
       teamId: user.teamId,

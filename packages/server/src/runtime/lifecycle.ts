@@ -562,6 +562,7 @@ export class SessionOrchestrator {
     const repositories = await this.github.workspaceContext(session.userId)
     secrets.push(repositories.env.GH_TOKEN ?? "", ...(repositories.scopedSecrets ?? []), access.gatewayApiKey)
     if (access.gatewayMcpToken) secrets.push(access.gatewayMcpToken)
+    if (access.gatewayImageToken) secrets.push(access.gatewayImageToken)
     if (access.skills) secrets.push(access.skills.token)
     const botId = session.isBotChat || session.taskKey ? session.botId : null
     const bot = botId ? await this.store.getBot(botId) : null
@@ -577,6 +578,7 @@ export class SessionOrchestrator {
       prompt: [repositories.promptPrefix, bot?.systemPrompt, connectorHint, handoff.prompt].filter(Boolean).join("\n\n"),
       history, harness, modelId: run.modelId, nativeSessionId: session.nativeSessionId,
       gatewayBaseUrl: access.gatewayBaseUrl, gatewayApiKey: access.gatewayApiKey,
+      gatewayImageToken: access.gatewayImageToken,
       gatewayMcpToken: access.gatewayMcpToken, skills: access.skills, attribution, restoreUrl,
       workspaceFiles: { ...handoff.workspaceFiles, ...repositories.workspaceFiles },
       env: {
@@ -1123,6 +1125,7 @@ export class SessionOrchestrator {
         ev.kind === "assistant_message" ||
         ev.kind === "tool_call" ||
         ev.kind === "tool_result" ||
+        ev.kind === "generated_image" ||
         ev.kind === "error"
       ) {
         const payload =
@@ -1132,7 +1135,9 @@ export class SessionOrchestrator {
                 harnessId: ev.payload.harnessId ?? source.harnessId,
                 harnessName: ev.payload.harnessName ?? sourceHarnessName,
               }
-            : ev.payload
+            : ev.kind === "generated_image"
+              ? { ...ev.payload, sourceSession: ev.payload.sourceSession ?? source.id }
+              : ev.payload
         await this.emitEvent(linked.id, null, ev.kind, payload)
       }
     }

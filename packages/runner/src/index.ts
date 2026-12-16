@@ -16,6 +16,7 @@ import { ActivityTracker, StaleWriterError } from "./activity.js"
 import { TurnStream } from "./turn-stream.js"
 import { computerEvents } from "./computer/events.js"
 import { registerSkills } from "./skills.js"
+import { registerImages } from "./images.js"
 import { registerComputer } from "./computer/routes.js"
 import { AcpBridge } from "./acp-bridge.js"
 import { scopedGitHubTokens } from "./github-credentials.js"
@@ -61,6 +62,7 @@ const SECRET_ENV_KEY_RE = /(?:TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL|AUTH)/i
 function collectTurnSecrets(req: {
   gatewayApiKey?: string
   gatewayMcpToken?: string
+  gatewayImageToken?: string
   skills?: { token: string }
   computerKey?: string
   delegation?: { token?: string }
@@ -70,6 +72,7 @@ function collectTurnSecrets(req: {
   const secrets: string[] = []
   if (req.gatewayApiKey) secrets.push(req.gatewayApiKey)
   if (req.gatewayMcpToken) secrets.push(req.gatewayMcpToken)
+  if (req.gatewayImageToken) secrets.push(req.gatewayImageToken)
   if (req.skills) secrets.push(req.skills.token)
   if (req.computerKey) secrets.push(req.computerKey)
   if (req.delegation?.token) secrets.push(req.delegation.token)
@@ -100,6 +103,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const activity = new ActivityTracker()
   const bridge = new AcpBridge()
   const skills = registerSkills(app)
+  const images = registerImages(app, workspaceDir)
   const computer = (options.computer ?? process.env.MOYAI_COMPUTER_ENABLED === "true") ? registerComputer(app) : undefined
   let turn: TurnStream | undefined
   let restorePending = false
@@ -340,12 +344,16 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
             )
           }
           controller.signal.throwIfAborted()
+          const additionalServers: Record<string, { url: string; token: string }> = {}
           const prepared = await skills.begin(parsed, controller.signal)
           controller.signal.throwIfAborted()
+          const imageServer = images.begin(parsed, controller.signal, emit)
+          if (imageServer) additionalServers.images = imageServer
+          delete parsed.gatewayImageToken
           const local = computer?.begin(parsed, controller.signal)
-          const tokens = [local, prepared?.skillServer].flatMap(server => server ? [server.token] : [])
+          const tokens = [local, prepared?.skillServer, ...Object.values(additionalServers)].flatMap(server => server ? [server.token] : [])
           secrets.push(...tokens)
-          const turn = { ...parsed, ...prepared, skills: undefined, computer: local }
+          const turn = { ...parsed, ...prepared, skills: undefined, computer: local, additionalServers }
           await withRedactedSecrets(tokens, () =>
             bridge.runTurn(turn, workspaceDir, controller.signal, local ? computerEvents(emit) : emit)
               .catch(error => { throw redactRunnerError(error) }),
@@ -359,6 +367,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           message: redactRunnerText(err instanceof Error ? err.message : String(err), secrets),
         }
       })
+      .finally(() => images.end())
       .finally(async () => {
         await skills.end().catch(() => {
           stream.emit({ type: "status", message: "Could not remove temporary skill files." }, secrets)

@@ -36,7 +36,9 @@
 .message-content :is(ul, ol) { padding-inline-start: 1.5em; }
 .message-content li + li { margin-top: .3em; }
 .message-content a { color: var(--ui-accent); text-underline-offset: 3px; text-decoration: underline; }
-.message-content img { max-width: 100%; height: auto; border-radius: 8px; }
+.message-content img, .generated-image img { max-width: 100%; height: auto; border-radius: 8px; }
+.generated-image { margin: 0; width: fit-content; max-width: 100%; }
+.generated-image img { display: block; max-height: min(40vh, 380px); object-fit: contain; }
 .message-content pre { padding: 16px; border-radius: 12px; background: var(--ui-secondary); overflow-x: auto; white-space: pre; }
 .message-content :not(pre) > code { padding: .08em .25em; border-radius: 4px; background: var(--ui-secondary); }
 .message-content blockquote { margin-inline: 0; color: var(--ui-muted); padding-left: 16px; border-left: 2px solid var(--ui-border); }

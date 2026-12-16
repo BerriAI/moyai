@@ -1,7 +1,7 @@
 import React from "react"
 import ReactMarkdown from "react-markdown"
 import remarkGfm from "remark-gfm"
-import { ArrowDown, ArrowUpRight, Check, Copy, LoaderCircle } from "lucide-react"
+import { ArrowDown, ArrowUpRight, Check, Copy, Download, LoaderCircle } from "lucide-react"
 import type { Approval, ComputerMedia, HarnessEntry, Session, SessionEvent } from "@moyai/shared"
 import { captureLinks } from "./computerMedia"
 import { MessageText } from "./Mention"
@@ -34,6 +34,18 @@ const ResponseText = React.memo(function ResponseText({ text, sessionId, media }
     <ReactMarkdown remarkPlugins={[remarkGfm]} urlTransform={captureLinks(sessionId, media)}>{text}</ReactMarkdown>
   </div>
 })
+
+function GeneratedImage({ sessionId, name }: { sessionId: string; name: string }) {
+  const [failed, setFailed] = React.useState(false)
+  const url = `/api/sessions/${encodeURIComponent(sessionId)}/images/${name}`
+  if (failed) return <span className="management-muted">Image unavailable</span>
+  return <figure className="generated-image">
+    <a href={url} target="_blank" rel="noreferrer" aria-label="Open full-size image">
+      <img src={url} alt="Generated image" loading="lazy" onError={() => setFailed(true)} />
+    </a>
+    <a href={url} download={name} className="copy-response"><Download size={15} />Download</a>
+  </figure>
+}
 
 interface TranscriptProps {
   session: Session
@@ -84,6 +96,7 @@ export function Transcript({ session, sessions, events, approvals, harnesses, me
         {timeline.map(item => {
           if (item.kind === "activity") return <SessionActivity key={`activity-${item.id}`}
             notes={item.notes} tools={item.tools} reasoningTokens={item.reasoningTokens} running={running && !item.finished} />
+          if (item.kind === "image") return <GeneratedImage key={item.id} sessionId={item.sessionId} name={item.name} />
           const { event: { id, kind, payload }, text } = item
           if (kind === "task_started" || kind === "task_result") {
             const taskId = String(payload.taskId)

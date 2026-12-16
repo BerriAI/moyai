@@ -311,6 +311,10 @@ describe("delegated LiteLLM sign-in", () => {
       assert.deepEqual(result?.payload.usage, { thoughtTokens: 18 })
       assert.equal(result?.payload.text, options.interactive && !options.botId ? "[REDACTED]" : "done")
     }
+    assert.ok(turns[0].gatewayImageToken)
+    assert.notEqual(turns[0].gatewayImageToken, turns[0].gatewayMcpToken)
+    assert.equal(turns[1].gatewayImageToken, undefined)
+    assert.equal(turns[2].gatewayImageToken, undefined)
     assert.ok(turns[0].gatewayMcpToken)
     assert.ok(turns[0].computerKey)
     assert.deepEqual(turns[0].skills?.selected, [])
@@ -358,6 +362,136 @@ describe("delegated LiteLLM sign-in", () => {
     assert.equal(saved, revision)
     assert.notEqual((await signIn()).revision, revision)
     await assert.rejects(gateway.runnerAccess(actor, command.runId, "trace", interactive, saved), SignInRequired)
+  })
+
+  it("generates a private image using the pinned model or an authorized direct deployment", async t => {
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const { app, store } = server
+    const login = new GatewayLogin(config, store)
+    const sessions = delegated(login, store)
+    const gateway = new LiteLLMGateway(config, sessions)
+    const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIW2P4//8/AwAI/AL+KDvutwAAAABJRU5ErkJggg=="
+    const calls: Array<{ path: string; body: unknown; headers: Headers }> = []
+    let team = token.team_id
+    let hosted = true
+    let direct = false
+    let refused = false
+    let invalid = false
+    let late = false
+    let infoDeadline: AbortController | undefined
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      if (url === issuer + "/token") return Response.json({ ...token, team_id: team })
+      if (url === issuer + "/revoke") return new Response()
+      checkProof(init, url, token.access_token)
+      if (url === issuer + "/model/info") return Response.json({ data: [
+        { model_name: "chat", model_info: { supported_endpoints: hosted ? ["/v1/responses"] : [] } },
+        { model_name: "art", model_info: { mode: "image_generation" } },
+        { model_name: "blocked", model_info: { mode: "image_generation", blocked: true } },
+        { model_name: "hidden", model_info: { mode: "image_generation" } },
+      ] })
+      if (url === issuer + "/v1/models") {
+        infoDeadline?.abort()
+        init.signal?.throwIfAborted()
+        return Response.json({ data: [{ id: "chat" }, { id: "blocked" }, ...(direct ? [{ id: "art" }] : [])] })
+      }
+      const body = JSON.parse(String(init.body))
+      calls.push({ path: url.slice(issuer.length), body, headers: new Headers(init.headers) })
+      if (refused) return new Response("private details", { status: 403 })
+      if (invalid || (url.endsWith("/images/generations") && body.response_format !== "b64_json")) {
+        return Response.json({ data: [{ url: "https://example.test/image.png" }] })
+      }
+      if (late) await store.updateRun("one", { status: "interrupted" })
+      return Response.json(url.endsWith("/images/generations")
+        ? { data: [{ b64_json: png }] }
+        : { output: [{ type: "reasoning" }, { type: "image_generation_call", result: png }] })
+    })
+    const signIn = async () => {
+      const flow = await login.begin()
+      return login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code")
+    }
+    const cookie = await signIn()
+    const { id: userId } = await login.identify(cookie)
+    const session = await server.orchestrator.createSession({ userId, modelId: "chat" })
+    const run = await store.createRun({
+      id: "one", sessionId: session.id, operationKey: "one", status: "running", prompt: "image",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    const access = await gateway.runnerAccess(userId, run.id, "trace", true, undefined, [])
+    const key = access.gatewayImageToken!
+    const relay = (payload: object = {}, credential = key, path = "/images/generations") => app.inject({
+      method: "POST", url: "/api/internal/gateway/v1" + path, payload: { prompt: "A paper boat", ...payload },
+      headers: { authorization: "Bearer " + credential, "x-moyai-team-id": "wrong" },
+    })
+    for (const other of [access.gatewayApiKey, access.gatewayMcpToken!, access.skills!.token, sessions.seal("run-images", { expires: 0 })]) {
+      assert.equal((await relay({}, other)).statusCode, 401)
+    }
+    assert.equal((await relay({}, key, "/responses")).statusCode, 401)
+    assert.equal((await relay({ model: "other" })).statusCode, 400)
+    assert.equal((await relay({ tools: [] })).statusCode, 400)
+    assert.equal(calls.length, 0)
+    const image = await relay({ quality: "low" })
+    assert.equal(image.statusCode, 200)
+    assert.equal(image.headers["content-type"], "image/png")
+    assert.equal(image.rawPayload.toString("base64"), png)
+    const name = String(image.headers["x-moyai-image"])
+    const url = `/api/sessions/${session.id}/images/${name}`
+    assert.equal(calls[0].path, "/v1/responses")
+    assert.deepEqual(calls[0].body, {
+      model: "chat", input: "A paper boat", store: false, tools: [{ type: "image_generation", quality: "low" }],
+      tool_choice: { type: "image_generation" }, max_tool_calls: 1,
+    })
+    assert.equal(calls[0].headers.get("x-moyai-user-id"), userId)
+    assert.equal(calls[0].headers.get("x-moyai-team-id"), team)
+    assert.equal(calls[0].headers.get("x-moyai-run-id"), run.id)
+    const cookies = { [login.sessionCookie]: cookie }
+    const preview = await app.inject({ url, cookies })
+    assert.equal(preview.rawPayload.toString("base64"), png)
+    assert.equal(preview.headers["cache-control"], "private, no-store")
+    assert.equal(preview.headers["x-content-type-options"], "nosniff")
+    assert.equal((await app.inject({ url })).statusCode, 401)
+    assert.equal((await app.inject({ url, cookies, headers: { "sec-fetch-site": "cross-site" } })).statusCode, 404)
+    team = "another-team"
+    assert.equal((await app.inject({ url, cookies: { [login.sessionCookie]: await signIn() } })).statusCode, 404)
+
+    hosted = false
+    assert.equal((await relay()).statusCode, 403)
+    direct = true
+    for (const image_model of ["other", "chat", "blocked", "hidden"]) assert.equal((await relay({ image_model })).statusCode, 403)
+    assert.equal(calls.length, 1)
+    // Let the first deadline expire while the catalog request is in flight.
+    const timeout = t.mock.method(AbortSignal, "timeout", () => {
+      const deadline = new AbortController()
+      infoDeadline ??= deadline
+      return deadline.signal
+    })
+    assert.equal((await relay()).statusCode, 200)
+    timeout.mock.restore()
+    assert.equal(calls[1].path, "/v1/images/generations")
+    assert.deepEqual(calls[1].body, { model: "art", prompt: "A paper boat", response_format: "b64_json", drop_params: true })
+    assert.equal((await store.getSession(session.id))!.modelId, "chat")
+    invalid = true
+    assert.equal((await relay({ image_model: "art" })).statusCode, 502)
+    assert.equal(calls.length, 3)
+    invalid = false
+    hosted = true
+    refused = true
+    const denied = await relay()
+    assert.equal(denied.statusCode, 403)
+    assert.doesNotMatch(denied.body, /private details/)
+    assert.equal(calls.length, 4)
+    refused = false
+    late = true
+    assert.equal((await relay()).statusCode, 403)
+    assert.equal((await relay()).statusCode, 403)
+    assert.equal(calls.length, 5)
+    await store.updateRun("one", { status: "running" })
+    await login.logout(cookie)
+    assert.equal((await relay()).statusCode, 401)
+    assert.equal(calls.length, 5)
+    await store.deleteSession(session.id)
+    assert.equal(await store.getImage(session.id, name), undefined)
   })
 
   it("scopes HTTP MCP sessions to a chat run and signs each upstream request", async (t) => {

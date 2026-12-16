@@ -1,4 +1,4 @@
-import type { SessionEvent } from "@moyai/shared"
+import { GeneratedImageName, type SessionEvent } from "@moyai/shared"
 
 export interface ToolStep {
   name: string
@@ -16,7 +16,7 @@ interface Activity {
 }
 
 type Message = { kind: "message"; event: SessionEvent; text: string }
-type Entry = Activity | Message
+type Entry = Activity | Message | { kind: "image"; id: string; sessionId: string; name: string }
 interface Turn {
   activity?: Activity
   streaming?: Message
@@ -26,7 +26,7 @@ interface Turn {
 // ACP titles may contain commands or arguments. Only display short tool identifiers.
 export function toolLabel(title: unknown): string {
   if (typeof title !== "string") return "Tool"
-  const name = title.replace(/^(?:mcp__)?(?:litellm|skills|moyai)(?::\s*|__|\.|\s+)/i, "")
+  const name = title.replace(/^(?:mcp__)?(?:litellm|skills|images|moyai)(?::\s*|__|\.|\s+)/i, "")
   if (/^Computer · (browser|desktop|capture|request_handoff)$/.test(name)) return name.replace("_", " ")
   if (/^(run|exec|bash|shell|terminal)\b/i.test(name)) return "Run command"
   if (/^[a-z][a-z0-9]*(?:[_ -]{1,2}[a-z][a-z0-9]*){0,6}$/i.test(name) && name.length <= 52 && !/[a-z0-9]{20}/i.test(name)) {
@@ -68,6 +68,12 @@ export function sessionTimeline(events: SessionEvent[]) {
     if (!turn || (runId === null && kind === "user_message")) {
       turn = { tools: new Map() }
       turns.set(runId, turn)
+    }
+    if (kind === "generated_image") {
+      const name = GeneratedImageName.safeParse(payload.name)
+      const sessionId = typeof payload.sourceSession === "string" ? payload.sourceSession : event.sessionId
+      if (name.success) items.push({ kind: "image", id: event.id, sessionId, name: name.data })
+      continue
     }
     if (kind === "tool_call" || kind === "tool_result") {
       const key = String(payload.callId)

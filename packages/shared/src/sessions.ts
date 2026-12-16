@@ -81,6 +81,7 @@ export const SessionEventKindSchema = z.enum([
   "assistant_message",
   "tool_call",
   "tool_result",
+  "generated_image",
   "approval_request",
   "approval_decision",
   "sandbox_allocated",
