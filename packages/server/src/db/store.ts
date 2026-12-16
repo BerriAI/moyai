@@ -596,10 +596,10 @@ export class PostgresStore implements Store {
     return result.rows.length === 1
   }
 
-  async hasTurnRelayAccess(runId: string, now: number) {
-    const result = await this.db.execute(sql`SELECT 1 FROM runs
-      WHERE id = ${runId} AND relay_activity_expires_at > ${new Date(now).toISOString()}`)
-    return result.rows.length === 1
+  async getTurnRelayExpiry(runId: string): Promise<number> {
+    const result = await this.db.execute(sql`SELECT EXTRACT(EPOCH FROM relay_activity_expires_at) * 1000 AS expires
+      FROM runs WHERE id = ${runId}`)
+    return Number(result.rows[0]?.expires ?? 0)
   }
 
   async needRestore(runId: string) {
