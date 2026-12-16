@@ -119,7 +119,12 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     ? await (await import("./runtime/temporal.js")).startSessionWorker(config, store, orchestrator, scheduler)
     : undefined
 
-  const app = Fastify({ logger: false })
+  const app = Fastify({ logger: false, return503OnClosing: false })
+  let drainingHttp = false
+  app.addHook("onSend", async (_request, reply, payload) => {
+    if (drainingHttp) reply.header("connection", "close")
+    return payload
+  })
   app.addHook("onListen", async () => {
     sandboxes.warmup?.(orchestrator.getBlueprint())
   })
@@ -217,6 +222,25 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     })
   }
 
+  let closing: Promise<void> | undefined
+  async function close() {
+    drainingHttp = true
+    clearInterval(abandonedTimer)
+    orchestrator.stopIdleReaper()
+    scheduler.stopAll()
+    const timeout = setTimeout(() => app.server.closeAllConnections(), 45_000)
+    timeout.unref()
+    try {
+      await app.close()
+    } finally {
+      clearTimeout(timeout)
+    }
+    await stopWorker?.()
+    await sandboxes.close()
+    await store.close()
+    await shutdownTelemetry()
+  }
+
   return {
     app,
     config,
@@ -224,15 +248,8 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     sandboxes,
     orchestrator,
     scheduler,
-    async close() {
-      clearInterval(abandonedTimer)
-      orchestrator.stopIdleReaper()
-      scheduler.stopAll()
-      await app.close()
-      await stopWorker?.()
-      await sandboxes.close()
-      await store.close()
-      await shutdownTelemetry()
+    close() {
+      return closing ??= close()
     },
   }
 }
@@ -247,8 +264,13 @@ if (isMain) {
       `[moyai-server] v2 listening on http://${server.config.host}:${server.config.port} (profile=${server.config.runtimeProfile})`,
     )
     const stop = async () => {
-      await server.close()
-      process.exit(0)
+      try {
+        await server.close()
+        process.exit(process.exitCode ?? 0)
+      } catch (error) {
+        console.error("Moyai shutdown failed", error)
+        process.exit(1)
+      }
     }
     process.on("SIGINT", stop)
     process.on("SIGTERM", stop)

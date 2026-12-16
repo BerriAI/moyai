@@ -1,4 +1,5 @@
 import type { FastifyInstance } from "fastify"
+import type { ServerResponse } from "node:http"
 import {
   CreateSessionInputSchema,
   SendMessageInputSchema,
@@ -28,6 +29,12 @@ export function registerSessionRoutes(
   orchestrator: SessionOrchestrator,
   skills: SkillsHub,
 ): void {
+  const eventStreams = new Set<ServerResponse>()
+  let draining = false
+  app.addHook("preClose", async () => {
+    draining = true
+    for (const stream of eventStreams) stream.end()
+  })
   // All operations on a session, including replay, switching and approvals, use its owner's grant.
   app.addHook("preHandler", async (request, reply) => {
     const path = request.routeOptions.url
@@ -184,11 +191,16 @@ export function registerSessionRoutes(
     reply.raw.writeHead(200, {
       "content-type": "text/event-stream",
       "cache-control": "no-cache",
-      connection: "keep-alive",
+      connection: "close",
       "x-accel-buffering": "no",
     })
 
     reply.raw.flushHeaders()
+    if (draining) {
+      reply.raw.end()
+      return reply
+    }
+    eventStreams.add(reply.raw)
     const sendSse = (seq: number, data: unknown) => {
       if (!reply.raw.writableEnded) {
         reply.raw.write(`id: ${seq}\ndata: ${JSON.stringify(data)}\n\n`)
@@ -204,6 +216,7 @@ export function registerSessionRoutes(
     }, 15_000)
 
     reply.raw.on("close", () => {
+      eventStreams.delete(reply.raw)
       clearInterval(heartbeat)
       unsubscribe()
     })
