@@ -5,7 +5,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises
 import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
-import { after, before, describe, it, test } from "node:test"
+import { after, before, describe, it, test, type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import { strToU8, zipSync } from "fflate"
 import type { ToolCallUpdate } from "@agentclientprotocol/sdk/unstable"
@@ -55,6 +55,10 @@ createInterface({ input: process.stdin }).on("line", async line => {
     if (basename(process.argv[1]) === process.env.ACP_TEST_BLOCK_INITIALIZE) {
       const gate = join(process.cwd(), "initialize-ready")
       while (!fs.existsSync(gate)) await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    if (basename(process.argv[1]) === "hermes" && process.env.ACP_TEST_HERMES_INIT_BARRIER) {
+      const response = await fetch(process.env.ACP_TEST_HERMES_INIT_BARRIER)
+      await response.arrayBuffer()
     }
     const flag = join(process.cwd(), "fault")
     const fault = fs.existsSync(flag) && fs.readFileSync(flag, "utf8")
@@ -369,6 +373,21 @@ createInterface({ input: process.stdin }).on("line", async line => {
   }
 })
 `
+
+async function hermesInitializeBarrier(t: TestContext) {
+  let markReached!: () => void
+  let release!: () => void
+  const reached = new Promise<void>(resolve => { markReached = resolve })
+  const released = new Promise<void>(resolve => { release = resolve })
+  const server = createServer(async (_request, response) => {
+    markReached()
+    await released
+    response.end()
+  })
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+  t.after(() => { release(); server.closeAllConnections(); server.close() })
+  return { url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, reached, release }
+}
 
 describe("ACP process reuse", () => {
   let root: string
@@ -1403,6 +1422,78 @@ describe("ACP process reuse", () => {
       }
     })
     assert.equal(exitedBeforeNewSession, true)
+  })
+
+  it("publishes prewarm readiness after Claude and Codex without waiting for Hermes", { timeout: 25000 }, async t => {
+    const hermes = DEFAULT_HARNESSES.find(harness => harness.id === "hermes")!
+    const executable = join(root, hermes.command)
+    await writeFile(executable, adapter, { mode: 0o700 })
+    t.after(() => rm(executable))
+    const barrier = await hermesInitializeBarrier(t)
+    const env = { ACP_TEST_LOG: log, MOYAI_ACP_PREWARM: "true", ACP_TEST_HERMES_INIT_BARRIER: barrier.url }
+    for (const [key, value] of Object.entries(env)) {
+      const previous = process.env[key]
+      process.env[key] = value
+      t.after(() => {
+        if (previous === undefined) delete process.env[key]
+        else process.env[key] = previous
+      })
+    }
+    const app = createRunnerApp({ workspaceDir: await mkdtemp(join(root, "workspace-")) })
+    t.after(() => app.close())
+    const before = (await messages()).length
+    const response = await app.inject({ method: "POST", url: "/acp/prewarm" })
+    assert.equal(response.statusCode, 200, response.body)
+    assert.equal(response.json().prewarmed, true)
+    await barrier.reached
+    const idle = (await messages()).slice(before)
+    assert.equal(idle.filter(line => line.method === "session/new" && line.command !== "hermes").length, 2)
+    assert.ok(!idle.some(line => line.method === "session/new" && line.command === "hermes"))
+
+    const starting = idle.find(line => line.command === hermes.command && line.method === "initialize")
+    assert.ok(starting, "Hermes is still initializing")
+    const req = { ...request(), harness: hermes, modelId: "gpt-5.4",
+      gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
+    const turn = app.inject({ method: "POST", url: "/turns", payload: req })
+    barrier.release()
+    const result = await turn
+    assert.equal(result.statusCode, 200, result.body)
+    assert.match(result.body, /"type":"complete"/)
+    assert.ok(result.body.includes(`native-${starting.pid}`))
+    const active = (await messages()).slice(before + idle.length).filter(line => line.command === hermes.command)
+    assert.deepEqual(active.map(line => line.method), ["session/new", "moyai/health", "session/set_model", "session/prompt"])
+    assert.ok(active.every(line => line.pid === starting.pid))
+  })
+
+  it("adopts Hermes when background preparation outlives the prewarm request", { timeout: 25000 }, async t => {
+    const hermes = DEFAULT_HARNESSES.find(harness => harness.id === "hermes")!
+    const executable = join(root, hermes.command)
+    await writeFile(executable, adapter, { mode: 0o700 })
+    t.after(() => rm(executable))
+    const barrier = await hermesInitializeBarrier(t)
+    for (const [key, value] of Object.entries({ ACP_TEST_LOG: log, ACP_TEST_HERMES_INIT_BARRIER: barrier.url })) {
+      const previous = process.env[key]
+      process.env[key] = value
+      t.after(() => {
+        if (previous === undefined) delete process.env[key]
+        else process.env[key] = previous
+      })
+    }
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const before = (await messages()).length
+    const caller = new AbortController()
+    assert.equal(await bridge.prewarm(root, false, caller.signal, ["claude-code", "codex"]), true)
+    await barrier.reached
+    const idle = (await messages()).slice(before)
+    const starting = idle.find(line => line.command === hermes.command && line.method === "initialize")
+    assert.ok(starting)
+    assert.ok(!idle.some(line => line.command === hermes.command && line.method === "session/new"))
+    const pendingTurn = turn(bridge, { ...request(), harness: hermes, modelId: "gpt-5.4",
+      gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" })
+    caller.abort(new DOMException("Prewarm request timed out", "TimeoutError"))
+    barrier.release()
+    assert.equal(await pendingTurn, `native-${starting.pid}`)
   })
 
   it("adopts the prepared Claude PID on a computer-capable runner without computer or image grants", async t => {
