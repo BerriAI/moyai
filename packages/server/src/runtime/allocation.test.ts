@@ -83,12 +83,12 @@ for (const [scenario, expected] of [
   const failed = await store.getRun(run.id)
   assert.equal(failed?.status, "failed")
   assert.match(failed?.error ?? "", expected)
+  assert.equal(requests.filter(url => url === `${endpoint}/turns/${run.id}/interrupt`).length,
+    scenario === "unconfirmed exit 137" ? 1 : 0)
   const errors = (await store.listEvents(session.id)).filter(event => event.runId === run.id && event.kind === "error")
   assert.deepEqual(errors.map(event => event.payload.message), [failed?.error])
   assert.equal(status.mock.callCount(), staleOnReattach ? 3 : scenario === "confirmed on disconnect" ? 1 : 2)
   assert.equal(requests.filter(url => url === endpoint + "/turns").length, 1)
-  assert.equal(requests.filter(url => url === `${endpoint}/turns/${run.id}/interrupt`).length,
-    scenario === "unconfirmed exit 137" ? 1 : 0)
   if (staleOnReattach) {
     const current = await store.getSession(session.id)
     assert.equal(current?.sandboxId, null)
