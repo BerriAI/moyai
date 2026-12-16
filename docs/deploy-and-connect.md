@@ -8,6 +8,44 @@ Deploy the latest Moyai with Helm, then connect Okta, LiteLLM, GitHub, and Slack
 
 Moyai needs its own PostgreSQL database and a user that can create tables. Install Temporal and OpenSandbox as separate Helm releases before installing Moyai.
 
+### Install with the script
+
+[`scripts/install.sh`](../scripts/install.sh) runs the steps in this section: it creates the Secrets, then installs Temporal, OpenSandbox, and Moyai with the values shown below. It asks before changing the cluster and is safe to run again to upgrade or change settings. It needs `kubectl`, `helm`, `curl`, and `openssl`.
+
+To try Moyai with an in-cluster PostgreSQL and no ingress, then open it with the port-forward the script prints:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/BerriAI/moyai/main/scripts/install.sh | bash -s -- --with-postgres
+```
+
+The bundled PostgreSQL is one pod with one volume and no backups. For production, create the `moyai`, `temporal`, and `temporal_visibility` databases on your own PostgreSQL and pass the connection details. Secrets come from the environment, not from flags:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/BerriAI/moyai/main/scripts/install.sh
+DATABASE_URL='postgres://moyai:<password>@postgres.example.com:5432/moyai' \
+TEMPORAL_DB_PASSWORD='<password>' \
+bash install.sh \
+  --public-url https://moyai.example.com \
+  --temporal-db-addr postgres.example.com:5432 --temporal-db-user temporal \
+  --gateway-url https://gateway.example.com --default-model my-model
+```
+
+Each part can be placed or skipped on its own:
+
+| To | Pass |
+| --- | --- |
+| Choose namespaces | `--namespace`, `--temporal-namespace`, `--opensandbox-namespace`, `--sandbox-namespace` |
+| Pin versions | `--version`, `--temporal-chart-version`, `--opensandbox-version` |
+| Use a Temporal you already run | `--temporal-address HOST:PORT` |
+| Use an OpenSandbox you already run | `--opensandbox-domain HOST:PORT` with `OPENSANDBOX_API_KEY` set |
+| Install only some parts | `--components temporal,moyai` or `--skip opensandbox` |
+| Set replicas | `--replicas 2`, or `--min-replicas` and `--max-replicas` for autoscaling |
+| Add your own chart values | `--values FILE` or `--set KEY=VALUE` for Moyai; `--temporal-values FILE`; `--opensandbox-values FILE` |
+| Preview without changing anything | `--dry-run` |
+| Remove the Helm releases | `--uninstall` |
+
+OpenSandbox installs cluster-wide CRDs, so a cluster holds one install; the script stops if it finds another and asks for `--opensandbox-domain` instead. Run `bash install.sh --help` for every option. The rest of this section shows the same steps by hand.
+
 ### Install Temporal
 
 On your PostgreSQL server, create two more databases named `temporal` and `temporal_visibility`, both owned by the Temporal database user. Replace the PostgreSQL address and username below. The chart initializes the schemas and registers a Temporal namespace named `moyai`.

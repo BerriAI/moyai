@@ -2,7 +2,7 @@
 
 Self-hosted orchestration layer for coding agents (Claude Code, Codex, Hermes, and custom ACP harnesses) running inside isolated sandboxes on Kubernetes.
 
-**Installing Moyai?** [Deploy and connect Moyai](docs/deploy-and-connect.md) with Helm, Okta, LiteLLM, GitHub, and Slack. The guide also covers adding users and teams.
+**Installing Moyai?** [Deploy and connect Moyai](docs/deploy-and-connect.md) with Helm, Okta, LiteLLM, GitHub, and Slack. The guide also covers adding users and teams. To install everything in one step, use [`scripts/install.sh`](scripts/install.sh).
 
 ## Architecture
 
