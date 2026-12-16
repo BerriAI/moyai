@@ -238,6 +238,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     resetting = true
     try {
       // An idle sandbox has no turn grants yet. Keep the default spawn environment.
+      // Prefer reusable harnesses so prewarm() returns as soon as one is ready while
+      // Hermes continues preparing in the background (matches #1152 early-return path).
       const prewarmed = await bridge.prewarm(workspaceDir, false, AbortSignal.timeout(18_000), ["claude-code", "codex"])
       return { prewarmed }
     } finally {
@@ -616,6 +618,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
     // Claim the workspace before the first await, including checkpoint restore.
     const controller = activity.startRun(parsed.runId)
+    const resumePreparation = parsed.restoreUrl && process.env.MOYAI_ACP_PREWARM === "true" ? new AbortController() : undefined
     admissions.set(parsed.runId, "started")
     const pending = preparedMcp
     const reuseFiles = Boolean(pending && scope === turnAdmissionScope && matchesAttach(pending.binding, parsed) &&
@@ -716,6 +719,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           const preparationNotice = await prepareWorkspace(parsed, wsRoot, controller.signal, emit, options.preparationTimeoutMs)
           if (preparationNotice) parsed.prompt = `${preparationNotice}\n\nCurrent request:\n${parsed.prompt}`
           controller.signal.throwIfAborted()
+          const preparingResume = resumePreparation && !workspaceLost
+            ? bridge.prepareRestoredResume(parsed, workspaceDir, Boolean((computer && parsed.computerKey) || parsed.gatewayImageToken),
+              AbortSignal.any([controller.signal, resumePreparation.signal])).catch(() => {})
+            : undefined
           const additionalServers: Record<string, { url: string; token: string }> = {}
           const prepared = await skills.begin(parsed, controller.signal)
           if (slack) {
@@ -742,6 +749,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           const inputs = parsed.inputFiles ? await prepare(prepared?.prompt ?? parsed.prompt, parsed.inputFiles) : undefined
           const turn = { ...parsed, ...prepared, ...inputs, skills: undefined, computer: local, additionalServers, steering: input,
             ...(workspaceLost ? { nativeSessionId: null } : {}) }
+          if (preparingResume) await preparingResume
           await withRedactedSecrets(tokens, () =>
             bridge.runTurn(turn, workspaceDir, controller.signal, local ? computerEvents(emit) : emit, secret => secrets.push(secret))
               .catch(error => { throw redactRunnerError(error) }),
@@ -758,6 +766,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       .finally(() => images.end())
       .finally(() => waits.end())
       .finally(async () => {
+        if (resumePreparation) {
+          resumePreparation.abort()
+          await bridge.discardRestoredResume(parsed.runId)
+        }
         await input.disconnect()
         await skills.end().catch(() => {
           stream.emit({ type: "status", message: "Could not remove temporary skill files." }, secrets)

@@ -1152,6 +1152,20 @@ for (const change of ["owner correction", "teammate steering"] as const) {
   })
 }
 
+test("a Slack correction with tool admission enabled still steers its workspace turn", async t => {
+  const { start, sessions, store } = await fixture(t)
+  const { sessionId, runId } = await start()
+  const source = (await store.turnStart(sessionId, runId))!.source as Record<string, string>
+  const posts = t.mock.method(globalThis, "fetch", async () => Response.json({ outcome: "injected" }))
+  const admission = { ...actor, sessionId, interactive: true }
+  const text = "Use the original branch."
+
+  assert.equal(await sessions.steerTurn({
+    ...admission, operationKey: "correction", prompt: text, message: { source, text },
+  }), "injected")
+  assert.equal(posts.mock.callCount(), 1)
+})
+
 for (const outcome of ["injected", "uncertain", "pending"] as const) {
   test(`a live correction blocks new posts until the runner settles it (${outcome})`, async t => {
     const { start, call, controls, sends, sessions, store } = await fixture(t)

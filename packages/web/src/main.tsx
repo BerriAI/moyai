@@ -15,7 +15,7 @@ import { SkillsPanel } from "./components/Skills"
 import { SessionOpening } from "./components/SessionOpening"
 import { SessionView } from "./components/SessionView"
 import { activeOrQueuedRunId } from "./components/composerState"
-import { createSessionTimeline } from "./components/sessionTimeline"
+import { createSessionTimeline, selectCompactionStartedAt } from "./components/sessionTimeline"
 import {
   AutomationsPanel,
   BotsPanel,
@@ -23,11 +23,12 @@ import {
 } from "./components/Panels"
 import { ApiError, api, subscribeSessionEvents, subscribeSessions, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
 import {
-  applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, isTerminalRunEvent,
+  applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, interruptibleRunId, isTerminalRunEvent,
   openCreatedSession, openSessionTranscript, recordInterruptedRun, SessionTranscriptCache, sessionStatusSettled,
   settleFinishedRun, settleSessionSnapshot, settleSessionStatus, type FinishedRunSettlement,
 } from "./sessionTranscript"
 import { buildSessionUrl, parseSessionId } from "./sessionRoute"
+import { computeFollowUpRuns } from "./sessionQueue"
 import { draftSessionOptions, modelForHarness, selectDraftDefaults, selectDraftHarness, sortModels } from "./modelSelection"
 import { runStartupFetches } from "./startup"
 import { refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
@@ -407,7 +408,7 @@ function App({ account, onAccountChange }: {
           dismissApproval(evt.payload.approvalId)
         }
         // A queued turn can still look idle when the user message arrives.
-        // Refresh once the worker starts streaming deltas or using tools.
+        // Durable claims publish a status event; activity is a fallback for older servers.
         const firstActivity = (evt.kind === "tool_call" || evt.kind === "assistant_delta" || evt.kind === "thought_delta" || evt.kind === "plan") && evt.runId !== lastActiveRun
         if (firstActivity) lastActiveRun = evt.runId
         if (
@@ -595,6 +596,9 @@ function App({ account, onAccountChange }: {
             queued={runs.some(r => r.sessionId === activeSessionId && (r.status === "queued" || r.status === "running") && !r.finishedAt)}
             activeRunId={activeOrQueuedRunId(runs, activeSessionId)}
             queuesFollowUps={queuesFollowUps}
+            followUpRuns={activeSessionId ? computeFollowUpRuns(runs, activeSessionId, timeline.runQueueStates) : undefined}
+            runningRunId={interruptibleRunId(runs, activeSessionId)}
+            compactionStartedAt={activeSessionId ? selectCompactionStartedAt(timeline, activeSessionId) : undefined}
             streamState={streamState}
             onReconnectStream={() => { transcriptRef.current?.reconnect(); retryThread() }}
             onSelectSession={(id) => { navigateSession(id); void refreshSessions().catch(() => {}) }}
@@ -645,6 +649,14 @@ function App({ account, onAccountChange }: {
               await api.decideApproval(approvalId, approved)
               dismissApproval(approvalId)
             }}
+            onSendNow={queuesFollowUps ? async (activeRunId, queuedRunId) => {
+              if (!activeSessionId) return
+              try {
+                await api.sendNow(activeSessionId, activeRunId, queuedRunId)
+              } catch {
+                if (activeSessionIdRef.current === activeSessionId) setSessionError("Couldn’t send the queued message now.")
+              }
+            } : undefined}
           />
         </React.Activity>}
         {activeTab === "skills" && account?.skillsEnabled && <SkillsPanel onUse={addSkill} hubUrl={account.skillsHubUrl} />}

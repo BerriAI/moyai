@@ -2,7 +2,6 @@ import { createHash } from "node:crypto"
 import { INPUT_TRANSFER_TIMEOUT_MS, SteeringOutcome, type Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import { workspaceInputs, type SecretBox } from "../workspace/messages.js"
-import type { AuthoredMessage } from "./lifecycle.js"
 import type { RunnerEndpoint } from "./opensandbox.js"
 
 export interface Direction {
@@ -11,13 +10,18 @@ export interface Direction {
   sessionId: string
   operationKey: string
   prompt: string
-  message: AuthoredMessage
+  message: { text: string; source?: Record<string, string>; files?: { id: string; name?: string }[] }
+  /** Web follow-ups may steer turns without a workspace source. */
+  webFollowup?: boolean
+  expectedRunId?: string
   /** Limit the running turn's tools before its harness can act on new input. */
   beforeSubmit?(runId: string): Promise<() => Promise<void>>
 }
 
-type Attempt = { runId: string; digest: string }
+type Attempt = { runId: string; digest: string; inFlight?: number; uncertain?: boolean }
 const attemptPrefix = (sessionId: string) => `steer:${sessionId}:`
+export const steeringOperationId = (sessionId: string, operationKey: string) =>
+  attemptPrefix(sessionId) + createHash("sha256").update(operationKey).digest("hex")
 
 // Submission records an attempt before contacting the runner. Acceptance
 // commits the new user message and clears the attempt in one transaction.
@@ -38,36 +42,58 @@ export async function steer(
 ): Promise<SteeringOutcome> {
   const { sessionId, operationKey, message, prompt } = input
   const session = await store.getSession(sessionId)
-  if (!session || session.userId !== input.userId || session.teamId !== input.teamId || session.status === "archived"
-    || session.taskKey || session.automationId || session.parentSessionId || session.botId || session.isBotChat) return "uncertain"
+  if (!session || session.userId !== input.userId) return "uncertain"
   const hash = (value: string) => createHash("sha256").update(value).digest("hex")
-  const id = attemptPrefix(sessionId) + hash(operationKey)
+  const id = steeringOperationId(sessionId, operationKey)
   const previous = box.open<Attempt>(id, await store.getGatewayGrant(id))
   if (await store.hasWebhookDelivery(id)) return "injected"
+  if (session.teamId !== input.teamId || session.status === "archived" || session.taskKey || session.automationId || session.parentSessionId
+    || session.botId || session.isBotChat) return input.webFollowup && !previous ? "pending" : "uncertain"
   const turn = await store.openTurn(sessionId)
   const active = turn?.run
   if (previous && previous.runId !== active?.id) return "uncertain"
   if (!active) return session.status === "allocating" ? "pending" : "promptRequired"
-  // A private web turn in the same session has a different audience and
-  // potentially different permissions. Let it finish before the next turn.
-  const origin = turn?.source as Record<string, unknown> | undefined
-  if (active.status !== "running" || !origin || origin.kind !== message.source.kind || origin.linkId !== message.source.linkId
-    || origin.channel !== message.source.channel) return "pending"
+  if (active.status !== "running" || (input.expectedRunId && active.id !== input.expectedRunId)) {
+    return previous ? "uncertain" : "pending"
+  }
+  if (input.webFollowup) {
+    if (turn?.source) return previous ? "uncertain" : "pending"
+  } else {
+    const origin = turn?.source as Record<string, unknown> | undefined
+    if (!origin || origin.kind !== message.source?.kind || origin.linkId !== message.source?.linkId
+      || origin.channel !== message.source?.channel) return "pending"
+  }
   if (!session.sandboxId || !session.sandboxEndpoint || session.sandboxId !== active.sandboxId
     || session.writerEpoch !== active.writerEpoch) return "pending"
-  const target = await connect(session, active.id)
+  const target = await connect(session, active.id).catch(error => {
+    if (!input.webFollowup) throw error
+    return undefined
+  })
   if (!target) return previous ? "uncertain" : "pending"
-  const inputFiles = workspaceInputs(message.source, box)
+  const inputFiles = message.source ? workspaceInputs(message.source, box) : undefined
   const attempt = { runId: active.id, digest: hash(inputFiles ? JSON.stringify([prompt, inputFiles]) : prompt) }
   let admitted = false
+  let alreadyInjected = false
+  let alreadyQueued = false
   let retry = !!previous
-  await store.updateGatewayGrant(id, async raw => {
+  await store.updateGatewayGrant(id, async (raw, tx) => {
+    if (input.webFollowup) {
+      alreadyInjected = await tx.hasWebhookDelivery(id)
+      alreadyQueued = Boolean(await tx.findRunByOperationKey(sessionId, operationKey))
+      if (alreadyInjected || alreadyQueued) return raw
+    }
     const prior = box.open<Attempt>(id, raw)
     if (raw && (prior?.runId !== active.id || prior.digest !== attempt.digest)) return raw
     retry ||= !!raw
     admitted = true
+    if (input.webFollowup) {
+      const inFlight = prior?.inFlight ?? 0
+      return box.seal(id, { ...attempt, inFlight: inFlight + 1, uncertain: prior?.uncertain })
+    }
     return raw ?? box.seal(id, attempt)
   })
+  if (alreadyInjected) return "injected"
+  if (alreadyQueued) return "pending"
   if (!admitted) return "uncertain"
   const release = await input.beforeSubmit?.(active.id)
   const submit = async (): Promise<SteeringOutcome> => {
@@ -89,17 +115,28 @@ export async function steer(
     retry = true
     return submit().catch(() => "uncertain" as const)
   })
-  if (outcome === "uncertain") return outcome
-  if (outcome !== "injected") await release?.()
+  if (outcome === "uncertain" && !input.webFollowup) return outcome
+  if (outcome !== "injected" && outcome !== "uncertain") await release?.()
   await store.updateGatewayGrant(id, async (raw, tx) => {
     if (outcome === "injected" && await tx.recordWebhookDelivery(id, "steering")) {
       // Keep the exact accepted input (including attachment references) with
       // the event across harness switches. Only the authored text is public.
       await tx.appendEvent(sessionId, active.id, "user_message", {
-        ...message, userId: input.userId, steered: box.seal("steer:prompt", { prompt }),
+        text: message.text,
+        ...(message.source && { source: message.source }),
+        ...(message.files && { files: message.files }),
+        userId: input.userId,
+        steered: box.seal("steer:prompt", { prompt }),
       })
     }
-    return box.open<Attempt>(id, raw)?.runId === active.id ? null : raw
+    const prior = box.open<Attempt>(id, raw)
+    if (prior?.runId !== active.id) return raw
+    if (input.webFollowup && outcome !== "injected") {
+      const inFlight = (prior.inFlight ?? 1) - 1
+      const uncertain = prior.uncertain || outcome === "uncertain"
+      if (inFlight || uncertain) return box.seal(id, { ...attempt, inFlight, uncertain })
+    }
+    return null
   })
   if (outcome === "injected") notify()
   // The adapter can finish just before the host commits its terminal event.

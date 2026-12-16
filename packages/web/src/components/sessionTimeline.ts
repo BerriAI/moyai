@@ -169,6 +169,8 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
   let lastUserMessageId: string | undefined
   let completedTurn: string | undefined
   let tail: string | undefined
+  const compactions = new Map<string, { callId: string; startedAt: string; sessionId: string }>()
+  const runQueueStates = new Map<string, { sessionId: string; state: "queued" | "started" | "finished" }>()
 
   function insert(key: string, entry: Entry) {
     const prior = tail && items.get(tail)
@@ -249,6 +251,15 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       return false
     }
     const turnId = runId ?? (typeof payload.sourceRunId === "string" ? payload.sourceRunId : null)
+    const terminal = kind === "assistant_message" || kind === "error" ||
+      (kind === "status" && ["idle", "error", "interrupted"].includes(String(payload.status)))
+    const queueState = terminal ? "finished"
+      : kind === "status" && payload.status === "running" ? "started"
+      : kind === "status" && payload.status === "queued" ? "queued" : undefined
+    if (runId && queueState && runQueueStates.get(runId)?.state !== "finished") {
+      runQueueStates.set(runId, { sessionId: event.sessionId, state: queueState })
+    }
+    const clearedCompaction = turnId !== null && terminal && compactions.delete(turnId)
     // Older copied transcripts only have prompt boundaries.
     let turn = turns.get(turnId)
     if (!turn || (turnId === null && kind === "user_message")) {
@@ -265,6 +276,15 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     if (kind === "tool_call" || kind === "tool_result") {
       if (typeof payload.callId !== "string" || !payload.callId) return false
       const key = payload.callId
+      if (runId !== null && kind === "tool_call" && payload.name === "Compact conversation") {
+        if (compactions.get(runId)?.callId === key) return false
+        compactions.set(runId, { callId: key, startedAt: event.createdAt, sessionId: event.sessionId })
+        return true
+      }
+      if (runId !== null && kind === "tool_result" && key === compactions.get(runId)?.callId) {
+        compactions.delete(runId)
+        return true
+      }
       const step = turn.tools.get(key)?.step
       if (kind === "tool_result") {
         const details = toolDetails(payload.details)
@@ -378,7 +398,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       }
     } else if (kind === "status") {
       // Runner notices such as an unavailable adapter don't end the turn.
-      if (!text.trim()) return false
+      if (!text.trim()) return clearedCompaction || Boolean(runId && queueState)
     }
     if (kind === "user_message" && !payload.source && !payload.slack) lastUserMessageId = event.id
     insert(messageKey(event.id), { kind: "message", event, text })
@@ -394,12 +414,26 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       const { kind } = item.event
       return !(kind === "assistant_delta" || kind === "assistant_segment" || kind === "assistant_message") || /\S/.test(item.text)
     })
-    return { items: visible, files: [...paths], filesTruncated, lastUserMessageId, completedTurn }
+    return { items: visible, files: [...paths], filesTruncated, lastUserMessageId, completedTurn,
+      compactions: new Map(compactions), runQueueStates: new Map(runQueueStates) }
   }
   return { append, snapshot }
 }
 
 export type SessionTimeline = ReturnType<ReturnType<typeof createSessionTimeline>["snapshot"]>
+
+export function selectLiveActivity(last: SessionTimeline["items"][number] | undefined,
+  live: boolean, queued: boolean, compactionStartedAt?: string) {
+  return !compactionStartedAt && live && !queued && last?.kind === "activity" && !last.finished &&
+    (last.thinking || last.tools.some(tool => tool.state === "pending")) ? last : undefined
+}
+
+export function selectCompactionStartedAt(timeline: SessionTimeline, sessionId: string): string | undefined {
+  for (const compaction of timeline.compactions.values()) {
+    if (compaction.sessionId === sessionId) return compaction.startedAt
+  }
+  return undefined
+}
 
 // Text of the newest message the user sent from this UI, for composer recall.
 export function lastUserPrompt({ items, lastUserMessageId }: SessionTimeline): string | undefined {
