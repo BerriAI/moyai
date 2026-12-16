@@ -113,6 +113,10 @@ spec:
             {{- end }}
             - name: MOYAI_SANDBOX_IMAGE
               value: {{ .Values.opensandbox.sandboxImage | default $image | quote }}
+            {{- if .Values.opensandbox.readyTimeoutSeconds }}
+            - name: MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS
+              value: {{ .Values.opensandbox.readyTimeoutSeconds | quote }}
+            {{- end }}
             {{- with .Values.opensandbox.blueprintResources }}
             - name: MOYAI_BLUEPRINT_RESOURCES
               value: {{ . | mustToJson | quote }}

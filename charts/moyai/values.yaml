@@ -33,6 +33,8 @@ opensandbox:
   apiKeyExistingSecret: ""
   # Optional sandbox image ref override; empty uses image.repository:image.tag.
   sandboxImage: ""
+  # Seconds to wait for a new OpenSandbox workspace to become ready.
+  readyTimeoutSeconds: 180
   # Override CPU and/or memory for new OpenSandbox workspaces by blueprint ID.
   # Omitted fields inherit the built-in defaults. Static runner Pods are sized separately.
   blueprintResources: {}

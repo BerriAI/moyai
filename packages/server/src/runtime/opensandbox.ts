@@ -60,7 +60,7 @@ export class OpenSandboxProvider implements SandboxProvider {
       domain: config.openSandboxDomain,
       apiKey: config.openSandboxApiKey,
       protocol: config.openSandboxProtocol,
-      requestTimeoutSeconds: 90,
+      requestTimeoutSeconds: Math.max(90, config.openSandboxReadyTimeoutSeconds),
     })
     this.manager = SandboxManager.create({ connectionConfig: this.connectionConfig })
   }
@@ -94,12 +94,15 @@ export class OpenSandboxProvider implements SandboxProvider {
       maxIdle,
       warmupConcurrency: Math.min(Math.max(1, blueprint.warmPoolMin), maxIdle),
       idleTimeoutSeconds: blueprint.idleTimeoutSeconds,
+      acquireReadyTimeoutSeconds: this.config.openSandboxReadyTimeoutSeconds,
+      warmupReadyTimeoutSeconds: this.config.openSandboxReadyTimeoutSeconds,
       stateStore: new InMemoryPoolStateStore(),
       connectionConfig: this.connectionConfig,
       sandboxCreator: async ctx => {
         const sandbox = await Sandbox.create({
           ...ctx.creationSpec, connectionConfig: ctx.createConnectionConfig,
-          timeoutSeconds: ctx.idleTimeoutSeconds, skipHealthCheck: ctx.skipHealthCheck, signal: ctx.signal,
+          timeoutSeconds: ctx.idleTimeoutSeconds, readyTimeoutSeconds: ctx.readyTimeoutSeconds,
+          skipHealthCheck: ctx.skipHealthCheck, signal: ctx.signal,
         })
         if (ctx.reason === PooledSandboxCreateReason.DIRECT_CREATE) this.direct.add(sandbox)
         return sandbox
