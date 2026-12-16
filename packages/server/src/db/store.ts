@@ -144,6 +144,7 @@ export interface Store {
   // User directory. Changes that would leave no active admin throw DirectoryConflict.
   // createFirstAdmin promotes an existing row with the same id, and returns null once an admin exists.
   getUser(id: string): Promise<DirectoryUser | null>
+  findUserByGrant(grantId: string): Promise<DirectoryUser | null>
   findSignInAccount(email: string): Promise<DirectoryUser | null>
   listUsers(): Promise<DirectoryUser[]>
   ensureUser(user: DirectoryUser): Promise<DirectoryUser>
@@ -760,6 +761,11 @@ export class PostgresStore implements Store {
     return row ? mapUser(row) : null
   }
 
+  async findUserByGrant(grantId: string): Promise<DirectoryUser | null> {
+    const [row] = await this.db.select().from(usersTable).where(sql`${grantId} = ANY(${usersTable.grantIds})`).limit(1)
+    return row ? mapUser(row) : null
+  }
+
   async findSignInAccount(email: string): Promise<DirectoryUser | null> {
     const [row] = await this.db.select().from(usersTable)
       .where(and(sql`lower(${usersTable.email}) = ${email.toLowerCase()}`, isNotNull(usersTable.passwordHash)))
@@ -1103,6 +1109,11 @@ export class MemoryStore implements Store {
 
   async getUser(id: string): Promise<DirectoryUser | null> {
     const user = this.users.get(id)
+    return user ? { ...user } : null
+  }
+
+  async findUserByGrant(grantId: string): Promise<DirectoryUser | null> {
+    const user = [...this.users.values()].find(u => u.grantIds.includes(grantId))
     return user ? { ...user } : null
   }
 

@@ -76,7 +76,7 @@ interface LinkedAccount {
   userId: string
   teamId: string | null
   revision?: string
-  /** The person's directory key, checked before each turn so disabled or removed people lose Slack access. Older links fall back to `userId`. */
+  /** The person's directory key, checked before each turn so disabled or removed people lose Slack access. Older links fall back to `userId`, which the directory also matches by recorded sign-in IDs. */
   directoryId?: string
 }
 interface SenderLink {

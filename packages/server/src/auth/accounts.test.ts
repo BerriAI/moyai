@@ -3,6 +3,7 @@ import { generateKeyPairSync, sign } from "node:crypto"
 import { describe, it, type TestContext } from "node:test"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
+import { Accounts } from "./accounts.js"
 import { createServer } from "../index.js"
 
 const publicUrl = "https://moyai.example.test"
@@ -69,6 +70,15 @@ async function moyai(t: TestContext, options = config) {
 }
 
 describe("accounts, roles and settings", () => {
+  it("finds a person for background work by directory ID or by a team-scoped sign-in ID", async () => {
+    const accounts = new Accounts(config, new MemoryStore())
+    const identity = { id: "oidc-team-scoped", subject: "oidc-person", email: "bo@example.test", name: "Bo", role: "member" as const, teamId: "team-alpha" }
+    await accounts.recordSignIn(identity)
+    assert.deepEqual([await accounts.isActive("oidc-person"), await accounts.isActive("oidc-team-scoped"), await accounts.isActive("oidc-unknown")], [true, true, false])
+    await accounts.updateUser("oidc-person", { disabled: true })
+    assert.deepEqual([await accounts.isActive("oidc-person"), await accounts.isActive("oidc-team-scoped")], [false, false])
+  })
+
   it("keeps an admin who can sign in through SSO shutdown and identity provider changes", async (t) => {
     const idp = identityProvider(t)
     const { call, cookieFrom, store } = await moyai(t)

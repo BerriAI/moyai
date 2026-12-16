@@ -192,9 +192,9 @@ export class Accounts {
     await this.revokeGrants(removed)
   }
 
-  /** Whether a directory person may still use Moyai, for work that arrives without a browser session. */
+  /** Whether a directory person may still use Moyai, for work that arrives without a browser session. Accepts a directory ID or a team-scoped sign-in ID. */
   async isActive(id: string): Promise<boolean> {
-    const user = await this.store.getUser(id)
+    const user = (await this.store.getUser(id)) ?? (await this.store.findUserByGrant(id))
     return Boolean(user && !user.disabled)
   }
 
