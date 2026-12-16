@@ -42,7 +42,18 @@ createInterface({ input: process.stdin }).on("line", async line => {
       if (fault === "crash") process.exit(1)
       return
     }
-    reply({ protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} }, mcpCapabilities: { http: true } } })
+    reply({ protocolVersion: 1, agentCapabilities: {
+      sessionCapabilities: { resume: {} }, mcpCapabilities: { http: true },
+      ...(process.env.ACP_TEST_PROVIDERS === "1" ? { providers: {} } : {}),
+    } })
+  } else if (method === "providers/set") {
+    const models = await fetch(params.baseUrl + "/models", { headers: params.headers })
+    if (!models.ok) {
+      send({ id, error: { code: -32603, message: "Model catalog unavailable" } })
+      return
+    }
+    await models.json()
+    reply({})
   } else if (method === "session/new") {
     mcp = params.mcpServers.find(server => server.name === "litellm")?.url
     const configOptions = process.env.MOCK_CONFIG_OPTIONS === "1"
@@ -263,6 +274,48 @@ describe("ACP process reuse", () => {
     assert.deepEqual(active.map(line => line.method), ["moyai/health", "session/new", "session/set_model",
       "session/prompt", "moyai/health", "session/prompt"])
     assert.ok(active.every(line => line.pid === idle[0].pid))
+  })
+
+  it("adopts the prepared Codex adapter and configures its provider with the first turn grant", async t => {
+    const bridge = new AcpBridge({ maxProcesses: 1 })
+    t.after(() => bridge.close())
+    const requests: { url: string | undefined; authorization: string | undefined }[] = []
+    const upstream = createServer((req, res) => {
+      requests.push({ url: req.url, authorization: req.headers.authorization })
+      res.setHeader("content-type", "application/json")
+      res.end(JSON.stringify({ data: [{ id: "codex-model" }] }))
+    })
+    await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+    t.after(() => { upstream.closeAllConnections(); upstream.close() })
+    const gatewayBaseUrl = `http://127.0.0.1:${(upstream.address() as { port: number }).port}/api/internal/gateway/v1`
+    const env = { ACP_TEST_LOG: log, ACP_TEST_PROVIDERS: "1" }
+    const previous = Object.entries(env).map(([key, value]) => {
+      const saved = process.env[key]
+      process.env[key] = value
+      return [key, saved] as const
+    })
+    t.after(() => {
+      for (const [key, value] of previous) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    })
+    const req = { ...request(), env, harness: codex, modelId: "codex-model", gatewayBaseUrl, gatewayApiKey: randomUUID() }
+    const before = (await messages()).length
+    assert.equal(await bridge.prewarm(root, req.modelId, false, AbortSignal.timeout(1000)), true)
+    assert.deepEqual(requests, [])
+    const idle = (await messages()).slice(before)
+    assert.deepEqual(idle.map(line => line.method), ["initialize"])
+
+    await turn(bridge, req)
+    const active = (await messages()).slice(before + idle.length)
+    assert.deepEqual(active.map(line => line.method),
+      ["moyai/health", "providers/set", "session/new", "session/set_model", "session/prompt"])
+    assert.ok(active.every(line => line.pid === idle[0].pid))
+    assert.deepEqual(requests, [{
+      url: "/api/internal/gateway/v1/models",
+      authorization: `Bearer ${req.gatewayApiKey}`,
+    }])
   })
 
   it("starts cold when a prepared adapter dies idle or the harness changes", async t => {
