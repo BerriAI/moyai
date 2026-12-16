@@ -117,7 +117,7 @@ export function observePostgresPool(
   const waiting = poolMeter.createObservableGauge("moyai.postgres.pool.waiting", {
     description: "Requests currently queued for a PostgreSQL connection",
   })
-  const collect: Parameters<Meter["addBatchObservableCallback"]>[0] = result => {
+  const collect: Parameters<typeof poolMeter.addBatchObservableCallback>[0] = result => {
     result.observe(connections, pool.totalCount - pool.idleCount, { pool: name, state: "in_use" })
     result.observe(connections, pool.idleCount, { pool: name, state: "idle" })
     result.observe(waiting, pool.waitingCount, { pool: name })
