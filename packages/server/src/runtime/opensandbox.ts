@@ -309,8 +309,7 @@ export class OpenSandboxProvider implements SandboxProvider {
 
   private async fill(blueprint: Blueprint) {
     const fillGeneration = this.failureGeneration
-    const compatibility = await this.compatibility!
-    const slots = await this.warmSlots()
+    const [compatibility, slots] = await Promise.all([this.compatibility!, this.warmSlots()])
     const reserve = this.config.openSandboxReadyReserve
     const bounds = { min: reserve ?? this.config.openSandboxWarmPoolMin, max: reserve ?? this.config.openSandboxWarmPoolMax }
     const expired = await slots.retire(false, undefined, [...this.preparing.keys()])
