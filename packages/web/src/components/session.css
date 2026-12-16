@@ -1,4 +1,18 @@
 .loading-session { margin: 56px var(--ui-gutter); color: var(--ui-muted); animation: appear 120ms 140ms both; }
+.session-opening { animation: appear 120ms 140ms both; }
+.session-opening :is(.skeleton-row, .skeleton-composer) {
+  display: block; background: var(--ui-secondary); border-radius: 8px;
+  animation: skeleton-pulse 1.8s ease-in-out infinite;
+}
+@keyframes skeleton-pulse { 50% { opacity: .55; } }
+.session-opening .skeleton-row { height: 15px; }
+.session-opening .skeleton-paragraph { display: grid; gap: 10px; }
+.session-opening .skeleton-paragraph .skeleton-row:nth-child(2) { width: 88%; }
+.session-opening .skeleton-paragraph .skeleton-row:last-child { width: 56%; }
+.session-opening [data-shape="title"] { width: min(40%, 260px); height: 16px; margin-block: 4px; }
+.session-opening [data-shape="user"] { align-self: flex-end; width: min(46%, 320px); height: 42px; border-radius: 17px; }
+.session-opening [data-shape="activity"] { width: min(34%, 200px); height: 13px; }
+.session-opening .skeleton-composer { height: 112px; border-radius: 18px; }
 .conversation, .chat { display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0; }
 .topbar, .session-heading, .header-controls { display: flex; align-items: center; gap: 12px; }
 .topbar { justify-content: space-between; flex-wrap: wrap; gap: 6px 14px; padding: 14px 24px; }

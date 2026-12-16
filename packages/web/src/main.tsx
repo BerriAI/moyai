@@ -11,6 +11,7 @@ import { Sidebar, type NavTab } from "./components/Sidebar"
 import type { SettingsSection } from "./components/Settings"
 import { MoyaiBrand, SidebarToggle } from "./brand"
 import { SkillsPanel } from "./components/Skills"
+import { SessionOpening } from "./components/SessionOpening"
 import { SessionView } from "./components/SessionView"
 import { createSessionTimeline } from "./components/sessionTimeline"
 import {
@@ -472,7 +473,7 @@ function App({ account, onAccountChange }: {
           <div className="loading-session" role="alert">{sessionLoadError} <button onClick={() => setSessionLoadAttempt(n => n + 1)}>Retry</button></div>
         )}
         {activeTab === "sessions" && activeSessionId && !sessionLoadError && activeSession?.id !== activeSessionId && (
-          <div className="loading-session" role="status">Opening session…</div>
+          <SessionOpening />
         )}
         {(activeSession?.id ?? null) === activeSessionId &&
         <React.Activity mode={activeTab === "sessions" ? "visible" : "hidden"}>
