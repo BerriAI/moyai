@@ -103,46 +103,70 @@ export function settleQueuedTerminalRun<R extends Pick<Run, "id" | "status" | "f
 }
 
 /**
- * Applies run promotions from queued → running (from stream events) to stale snapshots
- * so the queue badge is removed immediately and cannot be restored by a stale refresh.
+ * Tracks runs that received a stream status:running event so their queue badge is removed
+ * immediately — before the metadata refresh arrives — and stale snapshots cannot restore it.
  *
- * A snapshot whose revision is ≤ the promotion's revision is stale — it was issued
- * before the event and may still report the run as queued. The promoted run is kept as
- * "running" so the badge stays gone.
+ * The suppression is lifted only by an authoritative ordered-status signal:
+ *   - A later status:queued stream event (server explicitly requeued the run, e.g. warm
+ *     capacity exhaustion) — the base lifecycle emits this durably per run.
+ *   - A stream reconnect (the client may have missed a requeue event during the gap).
+ *   - The run appearing as non-queued or finished in a snapshot (retired automatically).
  *
- * A snapshot whose revision is > the promotion's revision was issued after the event.
- * If it still shows the run as queued, the server legitimately requeued it (capacity
- * exhaustion, reconnect); the promotion is retired and the queue badge comes back.
+ * Revision numbers alone are NOT used to lift the suppression: a manufactured snapshot
+ * with a higher revision cannot restore the badge without one of the signals above.
  */
-export function settleRunningPromotion<R extends Pick<Run, "id" | "sessionId" | "status" | "finishedAt">>(
-  runs: R[],
-  promotions: Map<string, number>,
-  sessionId: string,
-  revision: number,
-): { runs: R[]; retired: string[] } {
-  if (!promotions.size) return { runs, retired: [] }
-  const retired: string[] = []
-  let changed = false
-  const result = runs.map(run => {
-    if (run.sessionId !== sessionId) return run
-    const promoRevision = promotions.get(run.id)
-    if (promoRevision === undefined) return run
-    if (run.finishedAt || run.status !== "queued") {
-      // Run has advanced (or finished) — retire once a later snapshot confirms
-      if (revision > promoRevision) retired.push(run.id)
-      return run
-    }
-    if (revision > promoRevision) {
-      // Fresh snapshot after the event still shows the run as queued: legitimate requeue
-      retired.push(run.id)
-      return run
-    }
-    // Stale snapshot: keep the run as running so the queue badge stays removed
-    changed = true
-    return { ...run, status: "running" as R["status"] }
-  })
-  return { runs: changed ? result as R[] : runs, retired }
+export function createQueueBadgeTracker(sessionId: string) {
+  const suppressed = new Set<string>()
+  return {
+    /** Apply a stream event: returns updated runs with the badge removed immediately. */
+    onEvent(runs: Run[], evt: SessionEvent): Run[] {
+      if (evt.sessionId !== sessionId || !evt.runId) return runs
+      const runId = evt.runId
+      if (evt.kind === "status" && evt.payload.status === "running") {
+        suppressed.add(runId)
+        return runs.map(r =>
+          r.id === runId && r.status === "queued" && !r.finishedAt
+            ? { ...r, status: "running" as const }
+            : r,
+        )
+      }
+      if (evt.kind === "status" && evt.payload.status === "queued" && suppressed.has(runId)) {
+        // Authoritative requeue signal from the server — lift the suppression
+        suppressed.delete(runId)
+      }
+      return runs
+    },
+
+    /**
+     * Merge a snapshot: suppress the badge for still-queued runs that were promoted,
+     * and retire suppressions for runs that have moved on (finished or no longer queued).
+     */
+    applySnapshot(runs: Run[]): { runs: Run[]; retired: string[] } {
+      if (!suppressed.size) return { runs, retired: [] }
+      const retired: string[] = []
+      let changed = false
+      const result = runs.map(run => {
+        if (run.sessionId !== sessionId || !suppressed.has(run.id)) return run
+        if (run.finishedAt || run.status !== "queued") {
+          retired.push(run.id)
+          return run
+        }
+        changed = true
+        return { ...run, status: "running" as const }
+      })
+      for (const id of retired) suppressed.delete(id)
+      return { runs: changed ? result : runs, retired }
+    },
+
+    /** Clear on reconnect: the client may have missed a status:queued event in the gap. */
+    onReconnect(): void { suppressed.clear() },
+
+    /** Clear on session navigation. */
+    reset(): void { suppressed.clear() },
+  }
 }
+
+export type QueueBadgeTracker = ReturnType<typeof createQueueBadgeTracker>
 
 const liveRunStatuses: readonly Run["status"][] = ["queued", "running", "waiting_approval"]
 const settledSessionStatuses: readonly Session["status"][] = ["allocating", "running", "waiting_approval"]
