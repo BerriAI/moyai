@@ -20,6 +20,7 @@ import {
 import { api, subscribeSessionEvents, type ModelItem, type StreamState } from "./v2-api"
 import { openSessionTranscript, SessionTranscriptCache } from "./sessionTranscript"
 import { buildSessionUrl, parseSessionId } from "./sessionRoute"
+import { modelForHarness, sortModels } from "./modelSelection"
 
 const Settings = React.lazy(() => import("./components/Settings"))
 const emptyTimeline = createSessionTimeline().snapshot()
@@ -100,10 +101,7 @@ function App({ account, onAccountChange, initialDraft }: {
   const transcriptCache = React.useMemo(() => new SessionTranscriptCache(), [accountId])
   const [sessionError, setSessionError] = React.useState("")
   const [modelError, setModelError] = React.useState("")
-  const modelFor = (harness: string) => {
-    if (harness === "claude-code") return models.find(m => /claude|fable|opus|sonnet/i.test(m.id))?.id
-    if (harness === "codex") return models.find(m => /sol|astra|gpt-|codex/i.test(m.id))?.id
-  }
+  const modelFor = (harness: string) => modelForHarness(models, harness)
   const setSelectedHarness = (harness: string) => {
     setSelectedHarnessState(harness)
     const model = modelFor(harness)
@@ -172,24 +170,7 @@ function App({ account, onAccountChange, initialDraft }: {
       api.harnesses().then((r) => setHarnesses(r.harnesses)).catch(failed),
       api.models().then((r) => {
         if (cancelled) return
-        const rankModel = (id: string): number => {
-          const lower = id.toLowerCase()
-          if (lower.includes("healthcare")) return 50
-          if (/fable/.test(lower)) return 0
-          if (/opus/.test(lower)) return 1
-          if (/^gpt-6\.2-sol$/.test(lower)) return 2
-          if (/sol/.test(lower)) return 3
-          if (/^gpt-6\.3-astra$/.test(lower)) return 4
-          if (/astra/.test(lower)) return 5
-          if (/sonnet/.test(lower)) return 6
-          if (/^(tts-|whisper|text-embedding|dall-e|gpt-image|gpt-audio|gpt-realtime|gpt-live|gpt-transcribe|omni-moderation|ft:)/.test(lower)) return 99
-          return 20
-        }
-        const sorted = [...r.models].sort((a, b) => {
-          const diff = rankModel(a.id) - rankModel(b.id)
-          if (diff !== 0) return diff
-          return b.id.localeCompare(a.id)
-        })
+        const sorted = sortModels(r.models)
         setModels(sorted)
         if (accountId && !sorted.length) {
           setSelectedModel("")
