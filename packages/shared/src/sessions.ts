@@ -49,6 +49,9 @@ export const SessionSchema = z.object({
   sandboxEndpoint: z.string().nullable().default(null),
   writerEpoch: z.number().int().min(0).default(0),
   latestCheckpointKey: z.string().nullable().default(null),
+  // Native session captured by latestCheckpointKey. Null or absent when unknown: a checkpoint
+  // published before this was recorded, or one inherited from another harness.
+  checkpointNativeSessionId: z.string().nullable().optional(),
   latestEventSeq: z.number().int().min(0).default(0),
   lastActiveAt: z.string(),
   createdAt: z.string(),

@@ -447,6 +447,125 @@ describe("OpenSandbox warm capacity", () => {
     assert.equal((await provider.status()).warmAvailable, 1)
   })
 
+  it("refills free slots while retrying a failed idle sandbox retirement", async t => {
+    t.mock.timers.enable({ apis: ["Date", "setInterval"] })
+    const slots = new LocalWarmSlots()
+    const freeSlot = (await slots.reserve(2, 120_000))!
+    const expired = { ...(await slots.reserve(2, 120_000))!, sandboxId: "expired" }
+    await slots.record(expired)
+    await slots.publish(expired, 1000)
+    await slots.free(freeSlot)
+    t.mock.timers.tick(1000)
+
+    const provider = new OpenSandboxProvider(loadConfig({
+      OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+      MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "2",
+    }), undefined, slots)
+    t.after(() => provider.close())
+    let killFails = true
+    const kill = t.mock.method(SandboxManager.prototype, "killSandbox", async (id: string) => {
+      if (id === expired.sandboxId && killFails) throw new Error("kill failed")
+    })
+    const warn = t.mock.method(console, "warn", () => {})
+    let created = 0
+    t.mock.method(Sandbox, "create", async () => ({
+      id: `warm-${++created}`, close: async () => {},
+      getEndpoint: async () => ({ endpoint: "http://runner.test" }),
+    }) as unknown as Sandbox)
+    t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 200 }))
+    const flush = () => new Promise(resolve => setImmediate(resolve))
+
+    provider.warmup(DEFAULT_BLUEPRINTS[0])
+    await flush()
+    assert.equal(kill.mock.calls[0]?.arguments[0], expired.sandboxId)
+    assert.equal((await provider.status()).warmAvailable, 1)
+    assert.ok(warn.mock.callCount() > 0)
+    assert.equal(await slots.reserve(2, 120_000), undefined)
+
+    killFails = false
+    t.mock.timers.tick(1000)
+    await flush()
+    assert.equal((await provider.status()).warmAvailable, 2)
+  })
+
+  for (const failure of ["connect", "probe", "renew", "all"] as const) {
+    it(`retries warm attachments after ${failure} failure within the claim limit`, async t => {
+      const provider = new OpenSandboxProvider(loadConfig({
+        OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+        MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "4",
+      }))
+      t.after(() => provider.close())
+      const sandbox = (id: string) => ({
+        id, close: async () => {},
+        getEndpoint: async () => ({ endpoint: `http://${id}.test` }),
+      }) as unknown as Sandbox
+      let created = 0
+      t.mock.method(Sandbox, "create", async () => sandbox(`warm-${++created}`))
+      const connect = t.mock.method(Sandbox, "connect", async ({ sandboxId }: { sandboxId: string }) => {
+        if (failure === "all" || (failure === "connect" && sandboxId === "warm-1")) throw new Error("connect failed")
+        return sandbox(sandboxId)
+      })
+      let allocating = false
+      t.mock.method(globalThis, "fetch", async (url: string) => new Response(null, {
+        status: failure === "probe" && allocating && url === "http://warm-1.test/health" ? 503 : 200,
+      }))
+      t.mock.method(SandboxManager.prototype, "renewSandbox", async (id: string) => {
+        if (failure === "renew" && id === "warm-1") throw new Error("renew failed")
+      })
+      const kill = t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
+      const blueprint = DEFAULT_BLUEPRINTS[0]
+
+      provider.warmup(blueprint)
+      await new Promise(resolve => setImmediate(resolve))
+      assert.equal((await provider.status()).warmAvailable, 4)
+      allocating = true
+      const result = await provider.allocate("session", blueprint)
+      const failed = failure === "all" ? ["warm-1", "warm-2", "warm-3"] : ["warm-1"]
+      assert.deepEqual(kill.mock.calls.map(call => call.arguments[0]), failed)
+      assert.deepEqual(connect.mock.calls.map(call => call.arguments[0].sandboxId),
+        failure === "all" ? failed : ["warm-1", "warm-2"])
+      assert.equal(result.fromWarmPool, failure !== "all")
+      if (failure !== "all") assert.equal(result.sandboxId, "warm-2")
+    })
+  }
+
+  it("preserves refill backoff while an ambiguous create holds the last reservation", async t => {
+    t.mock.timers.enable({ apis: ["Date", "setInterval"] })
+    const config = loadConfig({ OPENSANDBOX_DOMAIN: "opensandbox.example.internal", MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "1" })
+    const slots = new LocalWarmSlots()
+    const provider = new OpenSandboxProvider(config, undefined, slots)
+    t.after(() => provider.close())
+    const reserve = slots.reserve.bind(slots)
+    t.mock.method(slots, "reserve", (size: number, _holdMs: number, compatibility: string) =>
+      reserve(size, 1500, compatibility))
+    let attempts = 0
+    t.mock.method(Sandbox, "create", async () => {
+      if (++attempts <= 2) throw new Error("create outcome unknown")
+      return { id: "warm", close: async () => {}, getEndpoint: async () => ({ endpoint: "http://runner.test" }) } as unknown as Sandbox
+    })
+    t.mock.method(console, "warn", () => {})
+    t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
+    t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 200 }))
+    const flush = () => new Promise(resolve => setImmediate(resolve))
+    const tick = async () => {
+      t.mock.timers.tick(1000)
+      await flush()
+    }
+
+    provider.warmup(DEFAULT_BLUEPRINTS[0])
+    await flush()
+    assert.equal(attempts, 1)
+    await tick()
+    assert.equal(attempts, 1)
+    await tick()
+    assert.equal(attempts, 2)
+    await tick()
+    assert.equal(attempts, 2)
+    await tick()
+    assert.equal(attempts, 3)
+    assert.equal((await provider.status()).warmAvailable, 1)
+  })
+
   it("backs off failed refills and recovers without an allocation request", async t => {
     t.mock.timers.enable({ apis: ["Date", "setInterval"] })
     const config = loadConfig({ OPENSANDBOX_DOMAIN: "opensandbox.example.internal", MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "1" })

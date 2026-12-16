@@ -625,3 +625,22 @@ test("a shared opening alone cannot prove the last phase contains a prior update
     event("assistant_message", { text: "Saved. Three files changed.", segments: ["Saved. Three files changed."] }),
   ]), ["Saved.", "What changed?", "Saved. Three files changed."])
 })
+
+test("thinking is live only until the next assistant text, tool start, or terminal event", () => {
+  const timeline = createSessionTimeline()
+  const thinking = () => timeline.snapshot().items.filter(item => item.kind === "activity").at(-1)?.thinking
+  timeline.append(event("thought_delta", { text: "First thought" }))
+  assert.equal(thinking(), true)
+  timeline.append(event("tool_call", { callId: "run", name: "Run tests" }))
+  assert.equal(thinking(), false)
+  timeline.append(event("tool_result", { callId: "run", isError: false }))
+  assert.equal(thinking(), false)
+  timeline.append(event("thought_delta", { text: "Second thought" }))
+  assert.equal(thinking(), true)
+  timeline.append(event("assistant_delta", { text: "Answer" }))
+  assert.equal(thinking(), false)
+  timeline.append(event("thought_delta", { text: "Last thought" }))
+  assert.equal(thinking(), true)
+  timeline.append(event("assistant_message", { text: "Answer" }))
+  assert.equal(thinking(), false)
+})

@@ -22,7 +22,6 @@ import { GitHubSessionAccess } from "./GitHubAccess"
 const PromptInput = React.lazy(() => import("./PromptInput"))
 
 interface SessionViewProps {
-  initialDraft: string
   session: Session | null
   sessions: Session[]
   timeline: SessionTimeline
@@ -52,7 +51,6 @@ interface SessionViewProps {
 }
 
 export function SessionView({
-  initialDraft,
   session,
   sessions,
   timeline,
@@ -80,7 +78,7 @@ export function SessionView({
 }: SessionViewProps) {
   const harness = harnesses.find(h => h.id === session?.harnessId)
   const computer = useComputer(harness?.capabilities.supportsComputerUse && !session?.botId ? session : null)
-  const [draft, setDraft] = React.useState<MessageDraft>({ text: initialDraft, mentions: [] })
+  const [draft, setDraft] = React.useState<MessageDraft>({ text: "", mentions: [] })
   const prompt = draft.text
   const [submitting, setSubmitting] = React.useState(false)
   const [submissionError, setSubmissionError] = React.useState("")

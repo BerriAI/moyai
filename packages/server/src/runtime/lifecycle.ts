@@ -31,6 +31,7 @@ import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { currentTracestate, extractTraceContext, injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
 import { leaseSeconds, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
 import type { CheckpointStorage } from "./storage.js"
+import { checkpointAbandonedAfterMs, checkpointRunnerBudgetMs } from "./checkpoint-policy.js"
 import { GitHubAccess, GitHubAccessError } from "../github.js"
 import { SecretBox, WorkspaceAccessRevoked, workspaceDirection } from "../workspace/messages.js"
 import { workspaceReply } from "../workspace/reply.js"
@@ -587,6 +588,7 @@ export class SessionOrchestrator {
       sandboxEndpoint: null,
       writerEpoch: 0,
       latestCheckpointKey: null,
+      checkpointNativeSessionId: null,
       latestEventSeq: 0,
       lastActiveAt: now,
       createdAt: now,
@@ -731,9 +733,9 @@ export class SessionOrchestrator {
     const claim = await this.durable!.withSession(command.sessionId, async (tx, session) => {
       const run = await tx.getRun(command.runId)
       if (!run || run.finishedAt || run.sessionId !== session.id) return
-      // A worker may disappear during the upload. The runner request has a
-      // 90-second deadline, after which an abandoned checkpoint can be superseded.
-      if (session.status === "checkpointing" && Date.now() - Date.parse(session.updatedAt) < 120_000) {
+      // A worker may disappear during the upload. The runner request has a storage-derived
+      // deadline, after which an abandoned checkpoint can be superseded.
+      if (session.status === "checkpointing" && Date.now() - Date.parse(session.updatedAt) < checkpointAbandonedAfterMs(this.storage)) {
         throw new Error("Checkpoint in progress")
       }
       const state = await tx.claimTurn(run.id, workerId)
@@ -784,11 +786,7 @@ export class SessionOrchestrator {
       const current = await tx.getRun(run.id)
       if (!current || current.finishedAt) return
       if (reclaimed && currentSession.sandboxId === session.sandboxId && currentSession.writerEpoch === session.writerEpoch) {
-        await tx.updateSession(session.id, {
-          sandboxId: null,
-          sandboxEndpoint: null,
-          ...(!currentSession.latestCheckpointKey ? { nativeSessionId: null } : {}),
-        })
+        await tx.updateSession(session.id, lostWorkspace(currentSession))
         await this.record(tx, session.id, run.id, "sandbox_released", { sandboxId: session.sandboxId })
       }
       const reason = timedOut ? "The turn activity timed out" : "The turn activity was cancelled"
@@ -1056,7 +1054,8 @@ export class SessionOrchestrator {
       delegation, hindsight,
       computerKey: allowTools && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
       prompt: [repositories.promptPrefix, bot?.systemPrompt, connectorHint, handoff.prompt].filter(Boolean).join("\n\n"),
-      history, harness, modelId: run.modelId, nativeSessionId: session.nativeSessionId,
+      history, priorContext: handoff.priorContext,
+      harness, modelId: run.modelId, nativeSessionId: session.nativeSessionId,
       slackToken: workspace?.slackToken, steeringKey,
       streamMessages: reply?.streamMessages, replyServer: reply?.replyServer,
       gatewayBaseUrl: access.gatewayBaseUrl, gatewayApiKey: access.gatewayApiKey,
@@ -1134,12 +1133,8 @@ export class SessionOrchestrator {
           }
           if (reclaimed) {
             const session = await store.getSession(sessionId)
-            if (session?.sandboxId === reclaimed.sandboxId && session?.writerEpoch === reclaimed.writerEpoch) {
-              await store.updateSession(sessionId, {
-                sandboxId: null,
-                sandboxEndpoint: null,
-                nativeSessionId: null,
-              })
+            if (session && session.sandboxId === reclaimed.sandboxId && session.writerEpoch === reclaimed.writerEpoch) {
+              await store.updateSession(sessionId, lostWorkspace(session))
               await this.record(store, sessionId, run.id, "sandbox_released", { sandboxId: reclaimed.sandboxId })
             }
           }
@@ -1619,7 +1614,7 @@ export class SessionOrchestrator {
               current.sandboxId !== session.sandboxId || current.latestEventSeq !== session.latestEventSeq) {
             throw new Error("Session changed during checkpoint probe")
           }
-          await tx.updateSession(sessionId, { sandboxId: null, sandboxEndpoint: null, status: "paused" })
+          await tx.updateSession(sessionId, { ...lostWorkspace(current), status: "paused" })
         })
         await this.sandboxes.release(session.sandboxId, session.sandboxEndpoint, sessionId)
         await this.emitEvent(sessionId, null, "sandbox_released", { sandboxId: session.sandboxId })
@@ -1642,7 +1637,7 @@ export class SessionOrchestrator {
       })
       try {
         const res = await fetch(`${endpoint}/checkpoint`, {
-          method: "POST", signal: AbortSignal.timeout(90_000),
+          method: "POST", signal: AbortSignal.timeout(checkpointRunnerBudgetMs(this.storage)),
           headers: injectTraceHeaders({ ...headers, "content-type": "application/json" }), redirect: "error",
           body: JSON.stringify({
             sessionId: session.id,
@@ -1650,11 +1645,13 @@ export class SessionOrchestrator {
             uploadUrl,
             nativeStatePaths: harness.nativeStatePaths,
           }),
+        }).catch(err => {
+          if (fork) throw new Error("Could not switch agents: the runner did not complete the workspace checkpoint.", { cause: err })
+          throw err
         })
         if (!res.ok) {
-          throw new Error(
-            `Checkpoint failed (${res.status}): ${redactTokens(await res.text().catch(() => ""), uploadUrl)}`,
-          )
+          const detail = `Checkpoint failed (${res.status}): ${redactTokens(await res.text().catch(() => ""), uploadUrl)}`
+          throw new Error(fork ? `Could not switch agents: ${detail}` : detail)
         }
         moyaiMetrics.checkpointLatencyMs.record(Date.now() - started, {
           harness: harness.id,
@@ -1695,7 +1692,12 @@ export class SessionOrchestrator {
       if (current.status !== "checkpointing" || current.writerEpoch !== session.writerEpoch ||
           current.sandboxId !== session.sandboxId) throw new LostOwnership()
       if (publish) await publish(store, current)
-      await store.updateSession(session.id, patch, this.storage.requiresArchive)
+      // The archive holds this harness's native state as of now; record which session that is
+      // in the same write that publishes the key.
+      await store.updateSession(session.id, {
+        ...patch,
+        ...(patch.latestCheckpointKey ? { checkpointNativeSessionId: current.nativeSessionId } : {}),
+      }, this.storage.requiresArchive)
     }
     return this.store.withSession(session.id, finish)
   }
@@ -1734,7 +1736,10 @@ export class SessionOrchestrator {
     const publish = async (store: Store, current: Session, checkpointKey: string | null) => {
       await store.createSession(linked)
       if (checkpointKey) {
-        await store.updateSession(linked.id, { latestCheckpointKey: checkpointKey }, this.storage.requiresArchive)
+        // The archive's native state belongs to the source harness, so the fork cannot resume from it.
+        await store.updateSession(
+          linked.id, { latestCheckpointKey: checkpointKey, checkpointNativeSessionId: null }, this.storage.requiresArchive,
+        )
       }
       await store.copyTranscript(current, linked.id, transcriptKinds, sourceHarnessName)
       await store.appendEvent(linked.id, null, "status", {
@@ -1783,7 +1788,7 @@ export class SessionOrchestrator {
     session: Session,
     run: Run,
     before: number,
-  ): Promise<{ prompt: string; workspaceFiles: Record<string, string> }> {
+  ): Promise<{ prompt: string; workspaceFiles: Record<string, string>; priorContext?: "handoff" }> {
     if (!session.linkedFromSessionId) {
       return { prompt: run.prompt, workspaceFiles: {} }
     }
@@ -1905,6 +1910,8 @@ export class SessionOrchestrator {
 
     return {
       prompt: injectedPrompt,
+      // The transcript is inline above; the runner must not prepend the history as well.
+      priorContext: "handoff",
       workspaceFiles: {
         [handoffPath]: header + omission + tail.text,
       },
@@ -1934,8 +1941,7 @@ export class SessionOrchestrator {
         ? await store.hasUnfinishedRun(current.id)
         : (await store.listRuns(current.id)).some(run => !run.finishedAt)) return false
       await store.updateSession(current.id, {
-        sandboxId: null,
-        sandboxEndpoint: null,
+        ...lostWorkspace(current),
         status: current.latestCheckpointKey ? "paused" : "failed",
       })
       return true
@@ -1971,6 +1977,19 @@ export class SessionOrchestrator {
       }
     }
     return released
+  }
+}
+
+/**
+ * Unbinds a workspace that was lost without a fresh checkpoint. The next turn restores the latest
+ * checkpoint, so only the native session that checkpoint captured can be resumed. Null starts a
+ * new native session, to which the runner replays the conversation history.
+ */
+function lostWorkspace(session: Session): Pick<Session, "sandboxId" | "sandboxEndpoint" | "nativeSessionId"> {
+  return {
+    sandboxId: null,
+    sandboxEndpoint: null,
+    nativeSessionId: session.latestCheckpointKey ? session.checkpointNativeSessionId ?? null : null,
   }
 }
 
