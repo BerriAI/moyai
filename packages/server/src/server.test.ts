@@ -23,7 +23,9 @@ import {
 } from "./runtime/lifecycle.js"
 import { createSandboxProvider, type SandboxProvider } from "./runtime/opensandbox.js"
 import { CHECKPOINT_TRANSFER_TIMEOUT_MS } from "./runtime/checkpoint-postgres.js"
-import { CHECKPOINT_RECOVERY_MARGIN_MS, checkpointRunnerBudgetMs } from "./runtime/checkpoint-policy.js"
+import {
+  CHECKPOINT_LEASE_RENEWAL_WINDOW_MS, CHECKPOINT_RECOVERY_MARGIN_MS, checkpointAbandonedAfterMs, checkpointRunnerBudgetMs,
+} from "./runtime/checkpoint-policy.js"
 import type { CheckpointStorage } from "./runtime/storage.js"
 import { runnerBindKeys } from "./runtime/runner-bind.fixture.js"
 
@@ -1510,6 +1512,67 @@ describe("@moyai/server end-to-end lifecycle", () => {
     await assert.rejects(server.orchestrator.checkpointAndRelease(sourceId))
     assert.equal(renewals, 1)
     assert.equal(checkpoints, 0)
+  })
+
+  it("bounds a wedged lease renewal and keeps recovery from superseding a live checkpoint", { timeout: 5000 }, async t => {
+    let checkpoints = 0
+    const { server, createSource } = await harnessSwitchFixture(t, async () => { checkpoints++ })
+    const sourceId = await createSource("Start on Claude Code")
+    const orchestrator = server.orchestrator as unknown as {
+      storage: CheckpointStorage
+      durable?: unknown
+      sandboxes: { renew?: (sandboxId: string, seconds: number, signal?: AbortSignal) => Promise<void> }
+    }
+    const storage = { ...orchestrator.storage, checkpointTransferTimeoutMs: CHECKPOINT_TRANSFER_TIMEOUT_MS }
+    orchestrator.storage = storage
+    let renewSignal: AbortSignal | undefined
+    let markRenewalStarted!: () => void
+    const renewalStarted = new Promise<void>(resolve => { markRenewalStarted = resolve })
+    orchestrator.sandboxes.renew = (_id, _seconds, signal) => {
+      renewSignal = signal
+      markRenewalStarted()
+      return new Promise(() => {})
+    }
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
+
+    const checkpoint = assert.rejects(server.orchestrator.checkpointAndRelease(sourceId), /renewing the sandbox lease/)
+    await Promise.race([renewalStarted, checkpoint.then(() => assert.fail("checkpoint finished before renewal"))])
+    assert.ok(renewSignal, "renewal started")
+    const startedAt = Date.now()
+    t.mock.timers.tick(CHECKPOINT_LEASE_RENEWAL_WINDOW_MS)
+    await checkpoint
+    assert.ok(renewSignal.aborted)
+    assert.equal(checkpoints, 0, "no runner request after a wedged renewal")
+    assert.equal((await server.store.getSession(sourceId))?.status, "idle")
+
+    // Recovery: a checkpoint whose renewal used the whole window and whose POST is still in flight.
+    const session = { id: sourceId, status: "checkpointing", sandboxId: "sb", updatedAt: new Date(startedAt).toISOString() }
+    const run = { id: "run-1", sessionId: sourceId, finishedAt: null }
+    let claims = 0
+    orchestrator.durable = {
+      hasCommand: async () => true,
+      withSession: async (_id: string, fn: (tx: unknown, s: unknown) => Promise<unknown>) => fn({
+        getRun: async () => run,
+        claimTurn: async () => { claims++; return undefined },
+      }, session),
+    }
+    const command = { id: run.id, sessionId: sourceId, runId: run.id, kind: "turn" as const }
+    const signal = new AbortController().signal
+    const budget = checkpointRunnerBudgetMs(storage)
+    t.mock.timers.tick(budget + CHECKPOINT_RECOVERY_MARGIN_MS - 1)
+    await assert.rejects(server.orchestrator.recoverTurn(command, signal), /Checkpoint in progress/)
+    assert.equal(claims, 0)
+    t.mock.timers.tick(1)
+    await server.orchestrator.recoverTurn(command, signal)
+    assert.equal(claims, 1, "recovery may supersede only after renewal window + POST budget + margin")
+
+    // Providers without lease renewal get no extra window.
+    assert.equal(checkpointAbandonedAfterMs(storage), budget + CHECKPOINT_RECOVERY_MARGIN_MS)
+    assert.equal(checkpointAbandonedAfterMs(storage, true), budget + CHECKPOINT_RECOVERY_MARGIN_MS + CHECKPOINT_LEASE_RENEWAL_WINDOW_MS)
+    delete orchestrator.sandboxes.renew
+    session.updatedAt = new Date(Date.now() - budget - CHECKPOINT_RECOVERY_MARGIN_MS).toISOString()
+    await server.orchestrator.recoverTurn(command, signal)
+    assert.equal(claims, 2)
   })
 
   it("sends the runner checkpoint request through a dispatcher without undici header/body timeouts", async t => {

@@ -72,6 +72,32 @@ describe("OpenSandbox ready timeout configuration", () => {
   })
 })
 
+it("cancels the OpenSandbox checkpoint lease renewal request", { timeout: 5000 }, async t => {
+  let received!: () => void
+  const requested = new Promise<void>(resolve => { received = resolve })
+  let disconnected!: () => void
+  const closed = new Promise<void>(resolve => { disconnected = resolve })
+  const api = createServer((req, res) => {
+    assert.match(req.url ?? "", /\/sandboxes\/sandbox-1\/renew-expiration$/)
+    res.once("close", disconnected)
+    received()
+  })
+  api.listen(0, "127.0.0.1")
+  await once(api, "listening")
+  t.after(() => { api.close(); api.closeAllConnections() })
+  const address = api.address()
+  assert.ok(address && typeof address !== "string")
+  const provider = new OpenSandboxProvider(loadConfig({ OPENSANDBOX_DOMAIN: `127.0.0.1:${address.port}` }))
+  t.after(() => provider.close())
+
+  const abort = new AbortController()
+  const renewal = assert.rejects(provider.renew("sandbox-1", 450, abort.signal))
+  await requested
+  abort.abort()
+  await renewal
+  await closed
+})
+
 it("provisions relay and S3 origins when binding a static runner", async t => {
   const { privateKey, publicKey } = runnerBindKeys()
   const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-bind-test-"))
