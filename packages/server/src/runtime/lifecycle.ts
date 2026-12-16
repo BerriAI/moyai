@@ -983,24 +983,34 @@ export class SessionOrchestrator {
 
   async failDisconnectedTurn(command: SessionCommand, workerId: string) {
     if (!this.durable || !await this.durable.hasCommand(command)) return
-    const session = await this.durable.withSession(command.sessionId, async (tx, current) => {
+    const binding = await this.durable.withSession(command.sessionId, async (tx, current) => {
       if (!await tx.ownsTurn(command.runId, workerId)) return
       const run = await tx.getRun(command.runId)
       if (!run || run.finishedAt || run.sessionId !== command.sessionId) return
-      return current
+      return { session: current, run }
     })
-    if (!session) return
-    // The lost turn may still be executing inside the runner. Require the fence to be
-    // acknowledged (or the sandbox to be gone) before recording the failure, so a later
-    // turn is not refused admission by a workspace still working on this one. An
-    // unacknowledged fence fails the activity, which retries the whole recovery.
-    if (session.sandboxId && session.sandboxEndpoint) await this.fenceRunner(session, command.runId)
+    if (!binding) return
+    const { session, run } = binding
+    const sameBinding = run.sandboxId === session.sandboxId && run.writerEpoch === session.writerEpoch
+    const failure = sameBinding ? await this.diagnoseRunnerLoss(session) : undefined
+    if (sameBinding && !failure && session.sandboxId && session.sandboxEndpoint) await this.fenceRunner(session, command.runId)
     await this.durable.withSession(command.sessionId, async tx => {
       if (!await tx.ownsTurn(command.runId, workerId)) return
       const run = await tx.getRun(command.runId)
       if (!run || run.finishedAt || run.sessionId !== command.sessionId) return
-      await this.finishRun(tx, run, "failed", unavailable, { submitted: true })
+      await this.finishRun(tx, run, "failed", failure ?? unavailable, { submitted: true })
     })
+  }
+
+  private async diagnoseRunnerLoss(session: Session | undefined, signal?: AbortSignal): Promise<string | undefined> {
+    if (!session?.sandboxId || !this.sandboxes.diagnoseFailure) return undefined
+    const diagnosis = await this.sandboxes.diagnoseFailure(session.sandboxId, signal).catch(() => undefined)
+    signal?.throwIfAborted()
+    if (diagnosis?.kind !== "oom") return undefined
+    const configured = this.blueprints.get(session.blueprintId)?.memoryLimit
+    const limit = diagnosis.memoryLimit ? ` (${diagnosis.memoryLimit} limit)`
+      : configured ? ` (configured limit: ${configured})` : ""
+    return `Sandbox ran out of memory${limit}; the process was killed.`
   }
 
   async failInterruptedTurn(command: SessionCommand, timedOut: boolean) {
@@ -1773,8 +1783,9 @@ export class SessionOrchestrator {
               }
               // The runner has discarded the cursor or reservation. Never replay it elsewhere.
               if (response.status === 409 || response.status === 415) {
-                turnSpan.setStatus({ code: SpanStatusCode.ERROR, message: unavailable })
-                if (await finish("failed", unavailable)) await this.interruptRunner(session, run.id)
+                const failure = await this.diagnoseRunnerLoss(session, signal)
+                turnSpan.setStatus({ code: SpanStatusCode.ERROR, message: failure ?? unavailable })
+                if (await finish("failed", failure ?? unavailable) && !failure) await this.interruptRunner(session, run.id)
                 return
               }
             }
@@ -1874,6 +1885,15 @@ export class SessionOrchestrator {
         )
       } catch (error) {
         if (cancelPreparedMcp) {
+          if (submitted && !recovery?.signal.aborted && !(error instanceof LostOwnership)) {
+            const failure = await this.diagnoseRunnerLoss(boundSession, recovery?.signal)
+            if (failure) {
+              await finish("failed", failure, undefined, boundSession).catch(cause => {
+                if (!(cause instanceof LostOwnership)) throw cause
+              })
+              return
+            }
+          }
           const disposed = await cancelPreparedMcp()
           if (!disposed) {
             await finish("failed", "Could not discard prepared MCP session.", undefined, boundSession, true)
@@ -1910,8 +1930,11 @@ export class SessionOrchestrator {
           return
         }
         const candidate = boundSession ?? sessionBeforeBinding
+        const binding = boundSession ?? (candidate && run.sandboxId === candidate.sandboxId && run.writerEpoch === candidate.writerEpoch
+          ? candidate : undefined)
         if (candidate?.sandboxId && isUnusableSandbox(error)) {
-          await finish("failed", submitted ? sandboxReclaimed : admissionUnavailable, undefined, candidate)
+          const failure = submitted ? await this.diagnoseRunnerLoss(binding, recovery?.signal) : undefined
+          await finish("failed", failure ?? (submitted ? sandboxReclaimed : admissionUnavailable), undefined, candidate)
           return
         }
         if (submitted && error instanceof Error) {
@@ -1920,7 +1943,16 @@ export class SessionOrchestrator {
             span.setAttribute("moyai.runner.disconnect.cause_code", cause.code)
           }
         }
-        if (recovery && submitted) throw new RunnerDisconnected(recovery.workerId)
+        if (submitted) {
+          const failure = await this.diagnoseRunnerLoss(binding, recovery?.signal)
+          if (failure) {
+            await finish("failed", failure).catch(cause => {
+              if (!(cause instanceof LostOwnership)) throw cause
+            })
+            return
+          }
+          if (recovery) throw new RunnerDisconnected(recovery.workerId)
+        }
         if (await finish("failed", redactTokens(error instanceof Error ? error.message : String(error), ...secrets)) && submitted && boundSession) {
           await this.interruptRunner(boundSession, run.id)
         }
