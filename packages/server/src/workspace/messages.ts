@@ -535,7 +535,6 @@ export class WorkspaceMessages {
         claim = randomBytes(16).toString("hex")
         await this.updateThreadStarts(threadStartKey, claim, true)
       }
-      if (!context.followUpOnly) context.progress?.("queued")
       // A replaced link must never inherit queued input. An unchanged link
       // with an expired sign-in still needs the private reconnect prompt.
       const link = this.sender(key, await this.store.getGatewayGrant(key))
@@ -566,7 +565,7 @@ export class WorkspaceMessages {
         waiter = randomUUID()
         await this.updateFollowUp(queueKey, waiter, { timestamp: message.metadata.ts })
       }
-      if (context.followUpOnly) context.progress?.("queued")
+      context.progress?.("queued")
       let session = existing
       if (!session) {
         context.progress?.("starting")
