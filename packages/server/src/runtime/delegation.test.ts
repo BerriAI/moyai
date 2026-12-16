@@ -248,7 +248,7 @@ for (const mode of ["memory", "postgres", "postgres non-durable"] as const) {
       const firstFollowup = await eventually(async () => (await store.listRuns(parent.id)).find(run => run.id !== origin.id))
       const continuation = await submit(firstFollowup)
       assert.match(continuation.request.prompt, /untrusted evidence[\s\S]*Found a missing assertion/)
-      assert.equal(continuation.request.delegation, undefined, "automatic followups cannot delegate and produce loops")
+      assert.ok(continuation.request.delegation, "automatic followups can publish PRs through the shared MCP endpoint")
       assert.equal((await store.listRuns(parent.id)).length, 2)
       continuation.finish({ type: "complete", text: "I added the missing assertion." })
       await finished(firstFollowup.id)
