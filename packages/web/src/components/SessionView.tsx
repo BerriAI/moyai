@@ -211,7 +211,8 @@ export function SessionView({
       <header className="topbar">
         <div className="session-heading">
           <h1 title={session.title}>{session.title}</h1>
-          <SessionStatus status={isQueued ? "queued" : session.status} />
+          {(!running || session.status === "waiting_approval" || (computer.expanded && computer.open)) &&
+            <SessionStatus status={isQueued ? "queued" : session.status} />}
           {streamState === "reconnecting" && (
             <span className="stream-status" data-state="reconnecting" role="status">
               <LoaderCircle size={13} className="spinning" aria-hidden />
@@ -250,7 +251,7 @@ export function SessionView({
       </header>
       <div className={`workspace${computer.expanded && computer.open ? " computer-expanded" : ""}`}>
         <div className="chat">
-          <Transcript session={session} sessions={sessions} timeline={timeline} approvals={approvals}
+          <Transcript key={session.id} session={session} sessions={sessions} timeline={timeline} approvals={approvals}
             harnesses={harnesses} media={computer.state?.media} running={running} queued={isQueued}
             onSelectSession={onSelectSession} onDecideApproval={onDecideApproval} />
           <div className="composer-wrap">{composer}</div>
