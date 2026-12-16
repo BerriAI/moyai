@@ -12,6 +12,7 @@ import { registerSlackRoutes } from "../routes/slack.js"
 import { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { createSandboxProvider } from "../runtime/opensandbox.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
+import { SecretBox } from "../workspace/messages.js"
 import { SlackTools } from "./access.js"
 import { registerSlackTools } from "./tools.js"
 import { SlackWorkspace } from "./workspace.js"
@@ -32,6 +33,9 @@ async function fixture(t: TestContext) {
   }))
   const sends: Record<string, unknown>[] = []
   const controls = {
+    channels: new Map<string, Record<string, unknown>>(),
+    afterHistory: undefined as (() => void) | undefined,
+    reads: [] as string[],
     tooLong: false, reject: false, timeout: false, missingScope: false,
     member: true, unavailable: false, unlinkOnRead: false, leaveOnRead: false,
   }
@@ -82,13 +86,21 @@ async function fixture(t: TestContext) {
   t.mock.method(WebClient.prototype, "apiCall", async (method: string, args: Record<string, unknown>) => {
     if (controls.unavailable) throw new Error("private Slack diagnostic")
     switch (method) {
-      case "users.conversations": return { ok: true, channels: [{ id: "C1", name: "dev" }, { id: "C2", name: "private" }] }
+      case "users.conversations": return { ok: true, channels: [
+        { id: "C1", name: "dev" }, { id: "C2", name: "private" }, ...controls.channels.values(),
+      ] }
       case "conversations.info": return { ok: true, channel: {
-        id: args.channel, is_member: args.channel !== "C3", is_mpim: args.channel === "G1", is_channel: true,
+        id: args.channel, name: args.channel === "C1" ? "dev" : undefined, is_member: args.channel !== "C3", is_mpim: args.channel === "G1", is_channel: true,
+        context_team_id: "T1", is_archived: false, is_private: args.channel === "C4", is_shared: false, is_ext_shared: false,
+        ...controls.channels.get(String(args.channel)),
       } }
       case "conversations.members": return args.cursor
         ? { ok: true, members: controls.member && args.channel !== "C2" ? ["U2"] : [] }
         : { ok: true, members: ["U1"], response_metadata: { next_cursor: "next" } }
+      case "conversations.history":
+        controls.reads.push(String(args.channel))
+        controls.afterHistory?.()
+        return { ok: true, messages: [{ ts: "1700.202", user: "U3", text: "Search evidence" }] }
       case "conversations.replies":
         if (controls.unlinkOnRead) await dm("unlink")
         if (controls.leaveOnRead) controls.member = false
@@ -272,6 +284,90 @@ test("an unavailable Slack integration cannot prevent a private turn", async t =
   assert.equal((await start(false)).slackToken, undefined)
   await complete()
   assert.deepEqual(sends, [])
+})
+
+test("a signed channel turn can discover and read shared public channels but can only post to its origin", async t => {
+  const { start, call, controls, sends, complete } = await fixture(t)
+  controls.channels.set("C4", { id: "C4", name: "private", is_private: true })
+  controls.channels.set("C5", { id: "C5", name: "release" })
+  controls.channels.set("C6", { id: "C6", name: "partner", is_ext_shared: true })
+  await start()
+  const listed = await call(1, "list_channels", {})
+  assert.deepEqual(JSON.parse(listed.content[0].text).channels, [{ id: "C1", name: "dev" }, { id: "C5", name: "release" }])
+  const target = { channel: "C5", threadTs: "1700.202" }
+  assert.match((await call(2, "search_messages", { channel: target.channel, query: "evidence" })).content[0].text, /Search evidence/)
+  assert.match((await call(3, "read_thread", target)).content[0].text, /Thread context/)
+  assert.ok((await call(4, "send_message", { ...target, text: "wrong destination" })).isError)
+  assert.deepEqual(sends, [])
+  await complete()
+})
+
+test("cross-channel reads require known local channels and current membership on both sides", async t => {
+  const { start, call, controls, complete } = await fixture(t)
+  await start()
+  const query = { channel: "C5", query: "evidence" }
+  for (const id of ["C1", "C5"]) {
+    for (const change of [
+      { is_archived: true }, { is_member: false }, { is_ext_shared: true }, { is_shared: true },
+      { is_pending_ext_shared: true }, { context_team_id: "T2" }, { context_team_id: undefined },
+      { shared_team_ids: ["T1", "T2"] }, { is_private: undefined }, { is_ext_shared: undefined },
+    ]) {
+      controls.channels.set(id, change)
+      assert.ok((await call(1, "search_messages", query)).isError)
+      assert.ok((await call(2, "read_thread", { channel: "C5", threadTs: "1700.202" })).isError)
+    }
+    controls.channels.clear()
+  }
+  for (const channel of ["C2", "C3", "C4", "G1"]) {
+    assert.ok((await call(3, "search_messages", { ...query, channel })).isError)
+  }
+  assert.deepEqual(controls.reads, [])
+  controls.channels.set("C1", { is_private: true })
+  assert.match((await call(4, "search_messages", query)).content[0].text, /Search evidence/)
+  controls.afterHistory = () => controls.channels.set("C1", { is_ext_shared: true })
+  const revoked = await call(5, "search_messages", query)
+  assert.ok(revoked.isError)
+  assert.doesNotMatch(revoked.content[0].text, /Search evidence/)
+  assert.match((await call(6, "read_thread", {})).content[0].text, /Thread context/)
+  controls.channels.set("C5", { id: "C5", name: "release" })
+  const listed = await call(7, "list_channels", {})
+  assert.deepEqual(JSON.parse(listed.content[0].text).channels, [{ id: "C1", name: "dev" }])
+  await complete()
+})
+
+test("private web requests can still find and read shared private channels", async t => {
+  const { start, call, controls, complete } = await fixture(t)
+  controls.channels.set("C4", { id: "C4", name: "incident", is_private: true })
+  await start(false)
+  const page = await call(1, "list_channels", { query: "INC" })
+  assert.deepEqual(JSON.parse(page.content[0].text).channels, [{ id: "C4", name: "incident" }])
+  assert.match((await call(2, "search_messages", { channel: "C4", query: "evidence" })).content[0].text, /Search evidence/)
+  await complete()
+})
+
+test("an additional requester in a sealed turn must also belong to the channel", async t => {
+  const { start, rpc, controls, complete } = await fixture(t)
+  const turn = await start()
+  const box = new SecretBox(config.sessionSecret)
+  const grant = box.open<object>("slack:run", turn.slackToken)
+  assert.ok(grant)
+  const authorization = box.seal("slack:run", { ...grant, participant: { senderId: "U3" } })
+  const result = await rpc(1, "search_messages", { channel: "C5", query: "evidence" }, authorization)
+  assert.ok(result.statusCode === 403 || result.json().result.isError)
+  assert.deepEqual(controls.reads, [])
+  await complete()
+})
+
+test("search reuses the active turn and both members’ channel access", async t => {
+  const { start, call, controls, complete } = await fixture(t)
+  await start()
+  const query = { query: "evidence" }
+  const page = await call(1, "search_messages", query)
+  assert.match(page.content[0].text, /Search evidence/)
+  assert.ok((await call(2, "search_messages", { ...query, channel: "C4" })).isError)
+  controls.member = false
+  assert.ok((await call(3, "search_messages", query)).isError)
+  await complete()
 })
 
 function recovery(t: TestContext, store: MemoryStore, sessions: SessionOrchestrator) {

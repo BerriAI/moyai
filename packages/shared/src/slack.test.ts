@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { reviewSlackManifest, slackCredentialFormState } from "./slack.js"
+import { reviewSlackManifest, slackCredentialFormState, slackMessageUrl, slackVisibleText } from "./slack.js"
 
 const urls = {
   eventsUrl: "https://moyai.example.test/hooks/slack/events",
@@ -76,4 +76,15 @@ test("new apps get the same OAuth + Events API requirements and malformed sectio
   assert.ok(reviewSlackManifest(updated, urls).checks.every(check => check.ok))
   assert.throws(() => reviewSlackManifest({}), /display_information/)
   assert.throws(() => reviewSlackManifest({ ...app, oauth_config: { scopes: { bot: "chat:write" } } }), /oauth_config.scopes.bot/)
+})
+
+test("Slack permalinks identify the thread only for replies with a known root", () => {
+  assert.equal(slackMessageUrl("C1", "10.1"), "https://slack.com/archives/C1/p101")
+  assert.equal(slackMessageUrl("C1", "10.1", "10.1"), slackMessageUrl("C1", "10.1"))
+  assert.equal(slackMessageUrl("C1", "10.2", "10.1"), "https://slack.com/archives/C1/p102?thread_ts=10.1&cid=C1")
+})
+
+test("unfinished Slack markup cannot absorb the next link or channel", () => {
+  const text = "<https://example.org/start <https://example.org/next|R&amp;D> <#C1|open <#C2|release>"
+  assert.equal(slackVisibleText(text), "<https://example.org/start R&D <#C1|open #release")
 })

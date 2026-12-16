@@ -69,12 +69,15 @@ export class SlackThreadEvents {
   }
 }
 
-export async function checkMembership(client: WebClient, channel: string, senderId: string) {
+export async function checkMembership(client: WebClient, channel: string, ...senderIds: [string, ...string[]]) {
+  const missing = new Set(senderIds)
   let cursor: string | undefined
   const seen = new Set<string>()
   do {
     const page = await client.conversations.members({ channel, cursor, limit: 200 })
-    if (page.ok && page.members?.includes(senderId)) return
+    if (!page.ok) break
+    for (const id of page.members ?? []) missing.delete(id)
+    if (!missing.size) return
     cursor = page.response_metadata?.next_cursor
     if (!cursor || seen.has(cursor)) break
     seen.add(cursor)
@@ -123,6 +126,8 @@ export async function replyPage(
   return { messages, ...pageInfo(result) }
 }
 
+// Return partial history and a continuation before one slow scan monopolizes a turn.
+export const historyReadMs = 6_000
 const historyMaxChars = 12_000
 const historyMaxMessageChars = 2_000
 
@@ -136,7 +141,7 @@ export async function slackThreadContext(
   let chars = 0
   let cursor: string | undefined
   let partial = false
-  const deadline = Date.now() + 6_000
+  const deadline = Date.now() + historyReadMs
   try {
     do {
       const page = await replyPage(client, channel, threadTs, botUserId, cursor, messageTs)

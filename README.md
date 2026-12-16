@@ -231,6 +231,8 @@ Invite Moyai to a channel and @mention it. Follow the private link to sign in an
 
 Moyai can read a thread or send a message as the bot in channels you both belong to. From Slack it replies in the original conversation when useful. In a web chat, ask it to post to a specific channel or thread. The final chat response stays private. Review approvals in Moyai. With LiteLLM sign-in, the DM code flow lets you opt into personal Gateway MCP tools in DMs.
 
+Ask Moyai to find a phrase or filename in a channel or thread. From a workspace channel, it can also search public channels in that workspace that you and the bot both belong to. From a DM or web chat, you can also search private channels you share with the bot. Slack Connect requests stay in the original channel. Moyai does not index your workspace or search DMs.
+
 For an existing app, open **Settings → Slack → Manage**. Add the `message.channels` and `message.groups` events and the `channels:history`, `groups:history`, `channels:read` and `groups:read` bot scopes, then reinstall the app.
 
 If a mention starts a session in an existing thread, Moyai includes a bounded excerpt of earlier thread messages in the first prompt. If Slack does not let the bot read the thread, Moyai starts with the mention alone.

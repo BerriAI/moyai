@@ -9,7 +9,7 @@ function event(ts: number, kind: SessionEvent["kind"], payload: SessionEvent["pa
 }
 
 const page: SlackThreadPage = {
-  senderId: "U2", botUserId: "U1", channel: "C1",
+  senderId: "U2", botUserId: "U1", channel: "C1", threadTs: "10",
   messages: [
     { ts: "12", senderId: "U2", author: "Sam", text: "<@U1> check" },
     { ts: "10", senderId: "U3", author: "Jo", text: "before" },
@@ -34,6 +34,9 @@ test("merge historical and live Slack messages by timestamp while keeping web tu
   assert.deepEqual(merged.map(e => e.payload.text).filter(Boolean), ["corrected", "failed", "check", "during", "answer", "answer", "web"])
   const authors = merged.map(e => (e.payload.slack as { author: string } | undefined)?.author).filter(Boolean)
   assert.deepEqual(authors, ["Jo", "CI", "You", "U4", "Moyai"])
+  for (const { payload } of merged) {
+    if (payload.slack) assert.equal((payload.slack as { threadTs?: string }).threadTs, page.threadTs)
+  }
   assert.equal(merged.at(-1), events.at(-1))
   assert.deepEqual(slackTimeline(events, page), merged)
   const changes = [event(19, "conversation_changed", { ts: "10", deleted: true }),
