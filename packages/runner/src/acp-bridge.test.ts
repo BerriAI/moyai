@@ -51,6 +51,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
       if (fault === "crash") process.exit(1)
       return
     }
+    if (process.env.ACP_TEST_SLOW_MS) await new Promise(resolve => setTimeout(resolve, Number(process.env.ACP_TEST_SLOW_MS)))
     reply({ protocolVersion: 1, agentCapabilities: {
       sessionCapabilities: {
         ...(process.env.ACP_TEST_LOAD_ONLY === "1" ? {} : { resume: {} }),
@@ -1193,6 +1194,45 @@ describe("ACP process reuse", () => {
     const acp = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.acp")!
     assert.equal(acp.attributes["moyai.acp.cache.outcome"], "prewarmed",
       "prepared adapter must survive past the user-bound idle window for the full warm-slot lifetime")
+    assert.equal(acp.attributes["moyai.acp.prewarm.rejection"], undefined)
+  })
+
+  it("retention window starts when each adapter finishes preparation, not at prewarm invocation", async t => {
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    // #1152 compatibility: prewarm() may return before all adapters finish setup (background
+    // Hermes preparation). The preparedIdleMs timer must start when THAT adapter completes
+    // prepare(), not at prewarm() invocation or when sibling adapters settle.
+    //
+    // maxProcesses:1 restricts preparation to a single adapter (claude-code-acp / the stub)
+    // so the real hermes binary — which is in PATH but would stall — is excluded.
+    // ACP_TEST_SLOW_MS=200 makes initialize take ~200 ms, so total setup ≈ 230 ms. After
+    // prewarm() returns we wait 450 ms (total ~650 ms from invocation). If the timer had
+    // started at invocation, the adapter would expire at 500 ms and the claim at ~650 ms
+    // would miss. With the timer starting at prepare() completion, the window runs for
+    // 500 ms from ~230 ms, expiring at ~730 ms — well past the claim time.
+    const bridge = new AcpBridge({ idleMs: 50, preparedIdleMs: 500, maxProcesses: 1 })
+    const prevLog = process.env.ACP_TEST_LOG
+    const prevSlow = process.env.ACP_TEST_SLOW_MS
+    process.env.ACP_TEST_LOG = log
+    process.env.ACP_TEST_SLOW_MS = "200"
+    t.after(async () => {
+      if (prevLog === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = prevLog
+      if (prevSlow === undefined) delete process.env.ACP_TEST_SLOW_MS
+      else process.env.ACP_TEST_SLOW_MS = prevSlow
+      await bridge.close()
+      await provider.shutdown()
+      trace.disable()
+    })
+    const req = { ...request(), modelId: "claude-model", gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
+    await bridge.prewarm(root, false, AbortSignal.timeout(10_000))
+    await delay(450)
+    await turn(bridge, req)
+    const acp = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.acp")!
+    assert.equal(acp.attributes["moyai.acp.cache.outcome"], "prewarmed",
+      "retention window must begin at prepare() completion, not at prewarm() invocation")
     assert.equal(acp.attributes["moyai.acp.prewarm.rejection"], undefined)
   })
 
