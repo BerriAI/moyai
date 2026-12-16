@@ -34,6 +34,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
   fs.appendFileSync(process.env.ACP_TEST_LOG, JSON.stringify({
     pid: process.pid, command: basename(process.argv[1]), method, nativeId: params?.sessionId, processCwd: process.cwd(), setupCwd: params?.cwd,
     model: params?.value, mcpToolTimeout: process.env.MCP_TOOL_TIMEOUT,
+    mcpStartupWait: process.env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS,
   }) + "\\n")
   const reply = result => send({ id, result })
   if (method === "initialize") {
@@ -205,7 +206,7 @@ describe("ACP process reuse", () => {
 
   async function messages() {
     return (await readFile(log, "utf8")).trim().split("\n")
-      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; mcpToolTimeout?: string })
+      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; mcpToolTimeout?: string; mcpStartupWait?: string })
   }
 
   function request() {
@@ -383,6 +384,23 @@ describe("ACP process reuse", () => {
       ["moyai/health", "session/new", "session/set_config_option", "session/prompt"])
     assert.equal(active[2].model, req.modelId)
     assert.ok(active.every(line => line.pid === idle.filter(line => line.command === claude.command).at(-1)!.pid))
+  })
+
+  it("defaults relayed Claude startup to no MCP wait and honors an explicit override", async t => {
+    const bridge = new AcpBridge({ maxProcesses: 1 })
+    t.after(() => bridge.close())
+    const key = "CLAUDE_CODE_MCP_STARTUP_WAIT_MS"
+    const previous = process.env[key]
+    t.after(() => {
+      if (previous === undefined) delete process.env[key]
+      else process.env[key] = previous
+    })
+    delete process.env[key]
+    const req = { ...request(), modelId: "claude-model", gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
+    await turn(bridge, req)
+    assert.equal((await messages()).at(-1)!.mcpStartupWait, "0")
+    await turn(bridge, { ...req, env: { ...req.env, [key]: "500" } })
+    assert.equal((await messages()).at(-1)!.mcpStartupWait, "500")
   })
 
   it("adopts the prepared Codex adapter and configures its provider with the first turn grant", async t => {
