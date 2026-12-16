@@ -699,6 +699,60 @@ for (const scenario of ["live", "restarted", "teammate"] as const) {
   })
 }
 
+for (const scenario of ["live", "restarted"] as const) {
+  test(`a reply refused by the membership guard stays out of Slack and records one reason (${scenario})`, async t => {
+    const { start, complete, workspace, controls, store, sessions, notices, sends } = await fixture(t)
+    const warns: unknown[][] = []
+    t.mock.method(console, "warn", (...args: unknown[]) => { warns.push(args) })
+    controls.stream = [{ type: "message", text: "Hi!" }, { type: "complete", text: "Hi!" }]
+    // The signed mention is accepted and the run completes, but Slack never
+    // lists the requester among the channel members when the reply goes out.
+    controls.member = false
+    const { runId, sessionId } = await start()
+    if (scenario === "live") {
+      await complete()
+      await workspace.recover()
+    } else {
+      await workspace.close()
+      await complete()
+      const replica = new SlackWorkspace(store, config, sessions, undefined, undefined, undefined, undefined,
+        async () => { assert.fail("Unexpected public delivery") },
+        async () => { assert.fail("Unexpected private notice") })
+      t.after(() => replica.close())
+      await replica.recover()
+      await replica.recover()
+    }
+    assert.deepEqual(notices, [])
+    assert.deepEqual(sends, [])
+    const refusals = (await store.listEvents(sessionId)).filter(e => e.kind === "status" && e.payload.code === "reply_refused")
+    assert.equal(refusals.length, 1)
+    assert.equal(refusals[0].runId, runId)
+    assert.equal(refusals[0].payload.reason, "channel_access")
+    assert.match(String(refusals[0].payload.message), /withheld/)
+    assert.doesNotMatch(JSON.stringify(refusals[0].payload), /Hi!|C1|U2/)
+    const logged = warns.filter(args => args[0] === "Slack reply delivery refused")
+    assert.equal(logged.length, 1)
+    assert.deepEqual(logged[0][1], { sessionId, runId, reason: "channel_access" })
+    assert.doesNotMatch(JSON.stringify(logged), /Hi!|C1|U2/)
+  })
+}
+
+test("a reply after the requester relinks is withheld with its reason recorded", async t => {
+  const { start, complete, workspace, controls, store, link, notices, sends } = await fixture(t)
+  controls.stream = [{ type: "complete", text: "Result" }]
+  const { runId, sessionId } = await start()
+  await link() // Rotates the requester's linkId while the turn is running.
+  await complete()
+  await workspace.recover()
+  assert.deepEqual(notices, [])
+  assert.deepEqual(sends, [])
+  const refusals = (await store.listEvents(sessionId)).filter(e => e.kind === "status" && e.payload.code === "reply_refused")
+  assert.equal(refusals.length, 1)
+  assert.equal(refusals[0].runId, runId)
+  assert.equal(refusals[0].payload.reason, "sender_unlinked")
+  assert.doesNotMatch(JSON.stringify(refusals[0].payload), /Result|C1|U2/)
+})
+
 test("a signed DM saves only attachment references without fetching private DM history", async t => {
   const attachment = { id: "F2", name: "review.pdf", url_private: "https://files.example.com/private" }
   const { start, complete, workspace } = await fixture(t, attachment, "dm")

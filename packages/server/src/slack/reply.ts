@@ -7,6 +7,14 @@ import { DeliveryError, deliverOnce } from "./delivery.js"
 import { checkMembership } from "./thread.js"
 import type { SlackTarget, SlackWorkspace } from "./workspace.js"
 
+export type ReplyRefusal =
+  | "thread_changed"
+  | "participant_unauthorized"
+  | "session_changed"
+  | "conversation_unlinked"
+  | "channel_access"
+  | "sender_unlinked"
+
 export interface Destination {
   target: SlackTarget
   installation: string
@@ -15,21 +23,39 @@ export interface Destination {
   /** Absent on older turns whose output must stay private. */
   nativeReply?: boolean
   issue?: "missing_scope" | "unavailable"
+  refusal?: ReplyRefusal
   through?: number
   pendingDirection?: number
   legacyOffset?: number
 }
 
+// A refusal stays silent in Slack: an unverified audience must not learn that
+// a reply was withheld. Record it for the session owner and operators instead.
+export async function recordReplyRefusal(
+  store: Store, session: Pick<Session, "id">, runId: string, watch: Destination, reason: ReplyRefusal,
+) {
+  if (watch.refusal) return
+  watch.refusal = reason
+  // Identifiers only: no message text, Slack channel or sender IDs.
+  console.warn("Slack reply delivery refused", { sessionId: session.id, runId, reason })
+  await store.appendEvent(session.id, runId, "status", {
+    message: "A Slack reply was withheld because delivery could not be authorized. The full answer stays in this session.",
+    code: "reply_refused",
+    reason,
+  })
+}
+
 // Recheck the audience before each post. A live direction can reach the
 // adapter before its event is committed, so include in-flight grants too.
-async function canPost(
+// Returns the refusal reason, or undefined when posting is allowed.
+async function postRefusal(
   store: Store, workspace: SlackWorkspace, session: Session, run: Run, watch: Destination,
   source: Record<string, string>,
-) {
+): Promise<ReplyRefusal | undefined> {
   const { target, installation, linkId } = watch
   const thread = await workspace.threadFor(session)
   if (!thread || thread.installation !== installation || thread.senderId !== target.senderId ||
-    thread.channel !== target.channel || thread.threadTs !== target.threadTs) return false
+    thread.channel !== target.channel || thread.threadTs !== target.threadTs) return "thread_changed"
   if (source.delivery !== "dm") {
     const bot = await workspace.botClient(installation)
     try {
@@ -45,14 +71,17 @@ async function canPost(
     const checked = new Set<string>()
     if (source.ownerId) speakers.push(source)
     for (const speaker of speakers) {
-      if (!speaker || !await workspace.steering.authorized(installation, thread.workspaceId, session, speaker, checked)) return false
+      if (!speaker || !await workspace.steering.authorized(installation, thread.workspaceId, session, speaker, checked)) {
+        return "participant_unauthorized"
+      }
     }
   }
   const latest = await store.getSession(session.id)
-  if (!latest || latest.status === "archived" || latest.userId !== session.userId || latest.teamId !== session.teamId) return false
+  if (!latest || latest.status === "archived" || latest.userId !== session.userId || latest.teamId !== session.teamId) return "session_changed"
   const current = await workspace.messages.linkedSender(installation, latest, target.senderId)
   const conversation = target.threadTs ? `${target.channel}:${target.threadTs}` : target.channel
-  return current?.linkId === linkId && workspace.messages.ownsConversation(installation, target.senderId, conversation, latest)
+  if (current?.linkId === linkId && await workspace.messages.ownsConversation(installation, target.senderId, conversation, latest)) return
+  return "conversation_unlinked"
 }
 
 // A correction can arrive halfway through a message. Wait for the first
@@ -101,7 +130,11 @@ export async function replyInPlace(
     const { seq, index, text } = message
     if (index !== undefined && index < (watch.legacyOffset ?? 0)) continue
     try {
-      if (!await canPost(store, workspace, session, run, watch, source)) return
+      const refused = await postRefusal(store, workspace, session, run, watch, source)
+      if (refused) {
+        await recordReplyRefusal(store, session, run.id, watch, refused)
+        return
+      }
       // Fetch credentials before claiming a delivery. A failed refresh
       // cannot have sent anything, so the next worker can safely retry.
       const post = await workspace.prepareReply(installation, session.id)
@@ -118,6 +151,8 @@ export async function replyInPlace(
       if (error instanceof WebAPIPlatformError && error.data.error === "missing_scope") {
         watch.issue = "missing_scope"
       } else if (error instanceof WorkspaceError && error.statusCode === 403) {
+        // checkMembership could not place the requester in the channel.
+        await recordReplyRefusal(store, session, run.id, watch, "channel_access")
         return
       } else if (error instanceof DeliveryError) {
         watch.issue = "unavailable"
