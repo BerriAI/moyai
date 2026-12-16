@@ -16,6 +16,7 @@ const BotUpdateSchema = BotSchema.pick({
   avatarColor: true,
   systemPrompt: true,
   harnessId: true,
+  blueprintId: true,
   modelId: true,
   maxChildSessions: true,
   enabled: true,
@@ -31,7 +32,7 @@ export function registerBotRoutes(
   app: FastifyInstance,
   config: AppConfig,
   store: Store,
-  orchestrator: Pick<SessionOrchestrator, "createSession" | "startTask">,
+  orchestrator: Pick<SessionOrchestrator, "createSession" | "startTask" | "getBlueprint">,
 ): void {
   app.get("/api/bots", async (request, reply) => {
     const user = getRequestUser(request, config)
@@ -63,6 +64,11 @@ export function registerBotRoutes(
     })
     if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues[0]?.message ?? "Invalid bot settings." })
     const bot = parsed.data
+    try {
+      orchestrator.getBlueprint(bot.blueprintId)
+    } catch {
+      return reply.status(400).send({ error: `Unknown sandbox '${bot.blueprintId}'.` })
+    }
     await store.upsertBot(bot)
     return reply.status(201).send({ bot })
   })
@@ -76,6 +82,13 @@ export function registerBotRoutes(
     const parsed = BotUpdateSchema.safeParse(request.body ?? {})
     if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues[0]?.message ?? "Invalid bot settings." })
     const bot = BotSchema.parse({ ...existing, ...parsed.data, updatedAt: new Date().toISOString() })
+    if (parsed.data.blueprintId !== undefined) {
+      try {
+        orchestrator.getBlueprint(bot.blueprintId)
+      } catch {
+        return reply.status(400).send({ error: `Unknown sandbox '${bot.blueprintId}'.` })
+      }
+    }
     await store.upsertBot(bot)
     return { bot }
   })

@@ -1,4 +1,5 @@
 export * from "./catalog.js"
+export * from "./sandbox-plugins.js"
 export * from "./sessions.js"
 export * from "./session-git.js"
 export * from "./skills.js"

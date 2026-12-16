@@ -36,6 +36,7 @@ import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { currentTracestate, extractTraceContext, getTracer, injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
 import { bindSigningKey, leaseSeconds, SandboxNotReady, StaleSandboxError, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
+import { SandboxRegistry } from "./sandbox-registry.js"
 import type { CheckpointStorage } from "./storage.js"
 import {
   CHECKPOINT_LEASE_RENEWAL_WINDOW_MS, checkpointAbandonedAfterMs, checkpointRunnerBudgetMs,
@@ -313,6 +314,7 @@ export class SessionOrchestrator {
     DEFAULT_HARNESSES.map((h) => [h.id, h]),
   )
   private readonly blueprints = new Map<string, Blueprint>()
+  readonly sandboxRegistry: SandboxRegistry
   private readonly sessionWatches = new Map<string, SessionListWatchState>()
   private reaperTimer: NodeJS.Timeout | null = null
   private readonly eventWatches = new Map<string, EventWatchState>()
@@ -326,7 +328,9 @@ export class SessionOrchestrator {
     private readonly gateway: LiteLLMGateway,
     private readonly github: GitHubAccess = new GitHubAccess(config, fetch, Date.now, store),
     private readonly workspaceTools?: WorkspaceTools,
+    sandboxRegistry?: SandboxRegistry,
   ) {
+    this.sandboxRegistry = sandboxRegistry ?? new SandboxRegistry(store)
     if (DEFAULT_BLUEPRINTS.some(blueprint => this.prepareCommands(blueprint).length > 0)) {
       this.preparationKey = bindSigningKey(config.runnerBindPrivateKey)
       if (!this.preparationKey) throw new Error("Workspace preparation requires MOYAI_RUNNER_BIND_PRIVATE_KEY.")
@@ -362,12 +366,16 @@ export class SessionOrchestrator {
     return h
   }
 
-  listBlueprints(): Blueprint[] {
-    return [...this.blueprints.values()]
+  listBlueprints(teamId?: string | null): Blueprint[] {
+    const byId = new Map<string, Blueprint>(this.blueprints)
+    for (const blueprint of this.sandboxRegistry.listBlueprints(teamId !== undefined ? { teamId } : {})) {
+      byId.set(blueprint.id, blueprint)
+    }
+    return [...byId.values()]
   }
 
   getBlueprint(id = "portable-default"): Blueprint {
-    const b = this.blueprints.get(id)
+    const b = this.sandboxRegistry.getBlueprint(id) ?? this.blueprints.get(id)
     if (!b) throw new Error(`Unknown blueprint '${id}'`)
     return b
   }
@@ -1820,6 +1828,9 @@ export class SessionOrchestrator {
                   }
                 }
                 await finish("completed", text, { usage: event.usage, segments })
+                if (blueprint.cleanupMode === "after_turn") {
+                  await this.checkpointAndRelease(sessionId).catch(() => {})
+                }
                 return
               }
               if (event.type === "interrupted") {

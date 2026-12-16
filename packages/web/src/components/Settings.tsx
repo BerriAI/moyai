@@ -1,6 +1,6 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { Check, Github, Slack, KeyRound, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
+import { Box, Check, Github, Slack, KeyRound, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
 import type { GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SsoSettingsView, TeamView, UserRole } from "@moyai/shared"
 import { preferredHarness } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -12,11 +12,12 @@ import { SidebarPane } from "./Sidebar"
 import { SearchSelect } from "./SearchSelect"
 import { GitHubAccess } from "./GitHubAccess"
 import { SlackAccess } from "./SlackAccount"
+import { SandboxesSettings } from "./SandboxesSettings"
 import "./settings.css"
 
 const WorkspaceIntegrations = React.lazy(() => import("./WorkspaceIntegrations"))
 
-export type SettingsSection = "profile" | "team" | "roles" | "members" | "sso" | "slack" | "github" | "gateway" | "session-defaults"
+export type SettingsSection = "profile" | "team" | "roles" | "members" | "sso" | "slack" | "github" | "gateway" | "session-defaults" | "sandboxes"
 
 const ROLE_LABEL: Record<UserRole, string> = { admin: "Admin", member: "Member" }
 const roles = (["member", "admin"] as const).map(value => ({ value, label: ROLE_LABEL[value] }))
@@ -44,6 +45,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     ...(account?.mode === "accounts" ? [["sso", "Single sign-on", KeyRound] as [SettingsSection, string, LucideIcon]] : []),
     ...(account?.mode === "accounts" ? [["gateway", "AI Gateway", Server] as [SettingsSection, string, LucideIcon]] : []),
     ...(directory ? [["session-defaults", "Session defaults", SlidersHorizontal] as [SettingsSection, string, LucideIcon]] : []),
+    ["sandboxes", "Sandboxes", Box],
     ["slack", "Slack", Slack],
     ["github", "GitHub", Github],
   ]
@@ -76,6 +78,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
           <GatewaySettings onSave={onGatewayChange} signedInWithSso={account.signIn === "sso"} />}
         {active === "session-defaults" && admin && <SessionDefaultsSettings harnesses={harnesses} models={models}
           modelsError={modelsError} onSave={onSessionDefaultsChange} />}
+        {active === "sandboxes" && admin && <SandboxesSettings />}
         {active === "slack" && (admin
           ? <React.Suspense fallback={<p role="status">Loading Slack settings…</p>}>
               <WorkspaceIntegrations allowToolChoice={account?.gatewaySignIn} />

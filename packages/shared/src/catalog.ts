@@ -47,6 +47,31 @@ export const BlueprintSchema = z.object({
   repoUrl: z.string().nullable().default(null),
   prepareCommands: PrepareCommands.default([]),
   env: z.record(z.string()).default({}),
+  entrypoint: z.array(z.string().min(1)).optional(),
+  security: z.object({
+    runAsRoot: z.boolean().default(false),
+    allowSudo: z.boolean().default(false),
+    allowPrivilegeEscalation: z.boolean().default(false),
+    readOnlyRootFilesystem: z.boolean().default(false),
+  }).optional(),
+  placement: z.object({
+    runtimeClassName: z.string().optional(),
+    nodePool: z.string().optional(),
+    nodeSelector: z.record(z.string()).default({}),
+    tolerations: z.array(z.object({
+      key: z.string(),
+      operator: z.enum(["Exists", "Equal"]).default("Equal"),
+      value: z.string().optional(),
+      effect: z.enum(["NoSchedule", "PreferNoSchedule", "NoExecute"]).optional(),
+    })).default([]),
+  }).optional(),
+  network: z.object({
+    mode: z.enum(["default", "restricted", "airgapped"]).default("default"),
+    egressAllowlist: z.array(z.string()).default([]),
+  }).optional(),
+  cleanupMode: z.enum(["idle_timeout", "after_turn"]).optional(),
+  pluginSource: z.enum(["builtin", "custom"]).optional(),
+  computerUseEnabled: z.boolean().optional(),
 })
 export type Blueprint = z.infer<typeof BlueprintSchema>
 

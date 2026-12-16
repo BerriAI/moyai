@@ -18,6 +18,7 @@ import { assertCheckpointStorage, createCheckpointStorage, type CheckpointStorag
 import { createCheckpointPool, PostgresCheckpointStore, registerPostgresCheckpointRelay } from "./runtime/checkpoint-postgres.js"
 import { checkpointSecret, verifyCheckpointSignature } from "./runtime/checkpoint-auth.js"
 import { createSandboxProvider, type SandboxProvider } from "./runtime/opensandbox.js"
+import { SandboxRegistry } from "./runtime/sandbox-registry.js"
 import { SessionOrchestrator } from "./runtime/lifecycle.js"
 import { GatewayLogin, type SessionLogin } from "./gateway/login.js"
 import { Accounts } from "./auth/accounts.js"
@@ -32,6 +33,7 @@ import { registerComputerRoutes } from "./routes/computer.js"
 import { registerSessionRoutes } from "./routes/sessions.js"
 import { registerAuthenticatedRateLimits } from "./rate-limits.js"
 import { registerCatalogRoutes } from "./routes/catalog.js"
+import { registerSandboxRoutes } from "./routes/sandboxes.js"
 import { registerDelegation } from "./routes/delegation.js"
 import { registerBotRoutes } from "./routes/bots.js"
 import { AutomationScheduler, registerAutomationRoutes } from "./routes/automations.js"
@@ -117,12 +119,15 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     ? store.warmSlots(config.internalUrl)
     : undefined
   const sandboxes = deps.sandboxes ?? createSandboxProvider(config, countBound, warmSlots)
+  const sandboxRegistry = new SandboxRegistry(store)
+  await sandboxRegistry.load()
   const gateway = new LiteLLMGateway(config, gatewayLogin, gatewaySettings)
   const github = deps.github ?? new GitHubAccess(config, fetch, Date.now, store)
   let tools: SlackTools | undefined
   const orchestrator = new SessionOrchestrator(
     config, store, sandboxes, storage, gateway, github,
     async (...args) => tools?.forTurn(...args),
+    sandboxRegistry,
   )
   const slack = config.databaseUrl
     ? new SlackWorkspace(
@@ -209,6 +214,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate)
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
+  registerSandboxRoutes(app, config, sandboxRegistry, sandboxes)
   registerBotRoutes(app, config, store, orchestrator)
   registerDelegation(app, config, store, orchestrator)
   registerAutomationRoutes(app, config, store, scheduler)
