@@ -434,6 +434,68 @@ createInterface({ input: process.stdin }).on("line", line => {
     assert.equal(attempts, 3)
   })
 
+  // The three stderr lines of the original production failure (Tempo trace
+  // aa06f16768f2974c1aa005b0fcdac91d): benign socket-ignored warnings for Hermes's
+  // gateway sockets, then the .hermes directory changing while tar dumps its contents.
+  // Reproduced verbatim against real GNU tar 1.34 (sockets alone exit 0; the directory
+  // change raises exit status to 1).
+  const hermesTraceStderr = [
+    "tar: ./.hermes/gateway.sock: socket ignored",
+    "tar: ./.hermes/state/gateway.loop-tick.243.sock: socket ignored",
+    "tar: ./.hermes: file changed as we read it",
+  ]
+
+  it("retries when benign socket warnings accompany a directory changed-while-read warning", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-tar-hermes-dir-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    const restored = join(root, "restored")
+    await mkdir(join(src, ".hermes", "state"), { recursive: true })
+    await writeFile(join(src, ".hermes", "state", "session.json"), "{}")
+    const mixedTar = [
+      "#!/bin/sh",
+      'bin=$(dirname "$0")',
+      'if [ "$1" = -czf ]; then',
+      '  count=$(($(cat "$bin/attempts" 2>/dev/null || echo 0) + 1))',
+      '  echo "$count" > "$bin/attempts"',
+      '  if [ "$count" -le 2 ]; then',
+      '    echo "unfaithful snapshot, not a gzip archive" > "$2"',
+      ...hermesTraceStderr.map(line => `    echo "${line}" >&2`),
+      "    exit 1",
+      "  fi",
+      "fi",
+      'PATH=${PATH#*:} exec tar "$@"',
+    ].join("\n")
+    const { attempts } = await withStubTar(t, mixedTar, () => bundleAndExtract(src, restored))
+    assert.equal(attempts, 3)
+    assert.equal(await readFile(join(restored, ".hermes", "state", "session.json"), "utf8"), "{}")
+  })
+
+  it("does not retry exit status 1 without the changed-while-read diagnostic", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-tar-status-only-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    await mkdir(src)
+    await writeFile(join(src, "volatile"), "contents")
+    const unrelatedTar = [
+      "#!/bin/sh",
+      'bin=$(dirname "$0")',
+      'if [ "$1" = -czf ]; then',
+      '  count=$(($(cat "$bin/attempts" 2>/dev/null || echo 0) + 1))',
+      '  echo "$count" > "$bin/attempts"',
+      ...hermesTraceStderr.slice(0, 2).map(line => `  echo "${line}" >&2`),
+      "  exit 1",
+      "fi",
+      'PATH=${PATH#*:} exec tar "$@"',
+    ].join("\n")
+    const { attempts } = await withStubTar(t, unrelatedTar, () =>
+      assert.rejects(
+        createWorkspaceBundle(src, [], async () => assert.fail("unexpected archive")),
+        { code: 1, message: /socket ignored/ },
+      ))
+    assert.equal(attempts, 1)
+  })
+
   it("does not retry checkpoint archive failures other than changed-while-read", async t => {
     const root = await mkdtemp(join(tmpdir(), "moyai-tar-fatal-"))
     t.after(() => rm(root, { recursive: true, force: true }))
