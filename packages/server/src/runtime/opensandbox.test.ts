@@ -1133,6 +1133,37 @@ it("claims a warm sandbox while another blueprint is still unready", { timeout: 
   assert.equal(await provider.ready(), false)
 })
 
+it("retires expired idle sandboxes while another blueprint holds every create permit", async t => {
+  const [portable, fast] = DEFAULT_BLUEPRINTS
+  const fastSlots = new LocalWarmSlots()
+  const expired = { ...(await fastSlots.reserve(2, 120_000))!, sandboxId: "expired-fast" }
+  await fastSlots.record(expired)
+  await fastSlots.publish(expired, 0)
+  const provider = new OpenSandboxProvider(loadConfig({
+    ...reserveEnvironment, MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES: "1",
+  }), undefined, blueprintId => blueprintId === fast.id ? fastSlots : new LocalWarmSlots())
+  let release!: () => void
+  let started!: () => void
+  const heldCreate = new Promise<void>(resolve => { release = resolve })
+  const createStarted = new Promise<void>(resolve => { started = resolve })
+  t.after(async () => { release(); await provider.close() })
+  const create = t.mock.method(Sandbox, "create", async () => {
+    started()
+    await heldCreate
+    return fakeRolloutSandbox("warming-portable")
+  })
+  const kill = t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
+  const trim = t.mock.method(fastSlots, "trim")
+  t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 200 }))
+  provider.warmup(portable)
+  await createStarted
+  provider.warmup(fast)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(kill.mock.calls.map(call => call.arguments[0]), [expired.sandboxId])
+  assert.equal(trim.mock.callCount(), 1)
+  assert.equal(create.mock.callCount(), 1)
+})
+
 const rolloutDatabaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
 function rolloutCleanup(t: TestContext, db: pg.Pool, store: PostgresStore, pool: string, release?: () => void, namespaced = false) {
