@@ -1,5 +1,8 @@
 {{- $prepull := .Values.sandboxImagePrepull | default dict }}
 {{- $prepullName := printf "%s-sandbox-prepull" (include "moyai.fullname" . | trunc 47 | trimSuffix "-") }}
+{{- /* Any explicit placement fully replaces the built-in default, so non-Karpenter
+       installs never inherit pieces of it through Helm map merging. */}}
+{{- $explicitPlacement := or $prepull.nodeSelector $prepull.affinity $prepull.tolerations }}
 {{- if $prepull.enabled }}
 apiVersion: apps/v1
 kind: DaemonSet
@@ -32,14 +35,25 @@ spec:
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- if not $explicitPlacement }}
+      # Enabled without explicit placement: default to the reference
+      # opensandbox-sandboxes NodePool for sandbox nodes.
+      nodeSelector:
+        karpenter.sh/nodepool: opensandbox-sandboxes
+      {{- end }}
       {{- with $prepull.affinity }}
       affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- if or $prepull.tolerations $prepull.startupTaintKey }}
+      {{- if or $prepull.tolerations $prepull.startupTaintKey (not $explicitPlacement) }}
       tolerations:
         {{- with $prepull.tolerations }}
         {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- if not $explicitPlacement }}
+        - key: workload.litellm.ai/opensandbox
+          operator: Exists
+          effect: NoSchedule
         {{- end }}
         {{- with $prepull.startupTaintKey }}
         - key: {{ . | quote }}
@@ -87,6 +101,7 @@ spec:
         {{- if $prepull.startupTaintKey }}
         # Runs on the runner image itself, so the kubelet cannot start it — and the
         # startup taint cannot come off — before every image above is cached locally.
+        # It also waits for the node to report Ready before removing the taint.
         - name: remove-startup-taint
           image: {{ include "moyai.sandboxImage" . | quote }}
           imagePullPolicy: IfNotPresent
@@ -127,7 +142,16 @@ spec:
               const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
               const main = async () => {
                 for (let attempt = 0; attempt < 60; attempt++) {
-                  const taints = (await call("GET")).spec.taints || []
+                  const current = await call("GET")
+                  const ready = (current.status.conditions || []).some(
+                    (condition) => condition.type === "Ready" && condition.status === "True",
+                  )
+                  if (!ready) {
+                    console.log("waiting for node " + node + " to report Ready")
+                    await sleep(2000)
+                    continue
+                  }
+                  const taints = current.spec.taints || []
                   const index = taints.findIndex((taint) => taint.key === key)
                   if (index < 0) return console.log("startup taint " + key + " absent on " + node)
                   const patch = JSON.stringify([

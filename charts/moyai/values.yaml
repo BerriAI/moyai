@@ -88,7 +88,11 @@ sandboxImagePrepull:
   enabled: false
   # Existing registry Secrets in the release namespace, as a list of name mappings.
   imagePullSecrets: []
-  # Set placement to match sandbox Pods, not the Moyai server.
+  # Set placement to match sandbox Pods, not the Moyai server. When enabled with no
+  # nodeSelector, affinity, or tolerations, the DaemonSet defaults to the reference
+  # sandbox NodePool: nodeSelector karpenter.sh/nodepool=opensandbox-sandboxes with a
+  # toleration for workload.litellm.ai/opensandbox. Setting any of the three replaces
+  # that default entirely, so non-Karpenter installs never inherit pieces of it.
   nodeSelector: {}
   affinity: {}
   tolerations: []

@@ -113,6 +113,33 @@ describe("Moyai Helm chart sandbox image pre-pull", () => {
     assert.match(after, /name: pause\n\s+image: registry\.k8s\.io\/pause:/)
   })
 
+  it("defaults placement to the reference sandbox NodePool when enabled bare", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [enabled])
+    assert.match(rendered, /nodeSelector:\n\s+karpenter\.sh\/nodepool: opensandbox-sandboxes/)
+    assert.match(rendered, /tolerations:\n\s+- key: workload\.litellm\.ai\/opensandbox\n\s+operator: Exists\n\s+effect: NoSchedule/)
+  })
+
+  it("replaces the default placement entirely once any placement value is set", () => {
+    const sets = [
+      ["sandboxImagePrepull.nodeSelector.pool=sandboxes"],
+      ["sandboxImagePrepull.tolerations[0].key=sandbox", "sandboxImagePrepull.tolerations[0].operator=Exists"],
+    ]
+    for (const set of sets) {
+      const rendered = renderTemplate("sandbox-image-prepull", [enabled, ...set])
+      assert.doesNotMatch(rendered, /karpenter\.sh\/nodepool|workload\.litellm\.ai\/opensandbox/)
+    }
+  })
+
+  it("appends the startup taint toleration to the default placement", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [enabled, "sandboxImagePrepull.startupTaintKey=example.com/sandbox-prepull"])
+    assert.match(rendered, /tolerations:\n\s+- key: workload\.litellm\.ai\/opensandbox\n\s+operator: Exists\n\s+effect: NoSchedule\n\s+- key: "example\.com\/sandbox-prepull"/)
+  })
+
+  it("waits for node readiness before removing the startup taint", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [enabled, "sandboxImagePrepull.startupTaintKey=example.com/sandbox-prepull"])
+    assert.match(rendered, /condition\.type === "Ready" && condition\.status === "True"/)
+  })
+
   it("configures sandbox-node placement and keeps the pre-pull pods out of the server selector", () => {
     const daemonSet = renderTemplate("sandbox-image-prepull", [
       enabled,
@@ -153,7 +180,7 @@ describe("Moyai Helm chart sandbox image pre-pull", () => {
     assert.match(rendered, new RegExp(`- name: remove-startup-taint\\n\\s+image: "${override.split("=")[1]}"\\n\\s+imagePullPolicy: IfNotPresent`))
     assert.ok(rendered.indexOf("name: sandbox-image") < rendered.indexOf("name: remove-startup-taint"))
     // The DaemonSet tolerates the taint it removes and names the key for the helper.
-    assert.match(rendered, /tolerations:\n\s+- key: "example\.com\/sandbox-prepull"\n\s+operator: Exists\n\s+effect: NoSchedule/)
+    assert.match(rendered, /- key: "example\.com\/sandbox-prepull"\n\s+operator: Exists\n\s+effect: NoSchedule/)
     assert.match(rendered, /name: STARTUP_TAINT_KEY\n\s+value: "example\.com\/sandbox-prepull"/)
     assert.match(rendered, /name: NODE_NAME\n\s+valueFrom:\n\s+fieldRef:\n\s+fieldPath: spec\.nodeName/)
     // Credentials: projected token only, bound to get/patch on nodes.
