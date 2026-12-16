@@ -10,7 +10,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import type { ToolCallUpdate } from "@agentclientprotocol/sdk/unstable"
 import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
-import { RunnerStreamEventSchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, DEFAULT_HARNESSES, RunnerTurnRequestSchema, type RunnerStreamEvent } from "@moyai/shared"
+import { RunnerStreamEventSchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, DEFAULT_HARNESSES, RunnerTurnRequestSchema, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER, type RunnerStreamEvent } from "@moyai/shared"
 import { AcpBridge, normalizePlanEntries, normalizeToolActivity, ToolActivityOutput } from "./acp-bridge.js"
 import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
 import { GitHubCredentialLease } from "./github-credentials.js"
@@ -23,6 +23,8 @@ const { execFileSync, spawn } = require("node:child_process")
 const { basename, join } = require("node:path")
 const { createInterface } = require("node:readline")
 const send = value => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...value }) + "\\n")
+let slackFiles
+let delegation
 if (fs.existsSync(join(process.cwd(), "slow-exit"))) {
   const hold = setInterval(() => {}, 1000)
   process.on("SIGTERM", () => setTimeout(() => { clearInterval(hold); process.exit() }, 200))
@@ -30,6 +32,7 @@ if (fs.existsSync(join(process.cwd(), "slow-exit"))) {
 let active
 let mcp, mcpId
 let approval
+let codexModels = []
 createInterface({ input: process.stdin }).on("line", async line => {
   const { id, method, params, result } = JSON.parse(line)
   if (id === "approve") {
@@ -38,9 +41,12 @@ createInterface({ input: process.stdin }).on("line", async line => {
   }
   fs.appendFileSync(process.env.ACP_TEST_LOG, JSON.stringify({
     pid: process.pid, command: basename(process.argv[1]), method, nativeId: params?.sessionId, processCwd: process.cwd(), setupCwd: params?.cwd,
-    model: params?.value, systemPrompt: params?.systemPrompt, mcpNames: params?.mcpServers?.map(server => server.name), mcpToolTimeout: process.env.MCP_TOOL_TIMEOUT,
-    mcpStartupWait: process.env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS, turnContext: params?._meta?.moyai,
+    model: params?.value ?? params?.modelId, customBase: process.env.CUSTOM_BASE_URL, openAiBase: process.env.OPENAI_BASE_URL,
+    systemPrompt: params?.systemPrompt, mcpNames: params?.mcpServers?.map(server => server.name), mcpToolTimeout: process.env.MCP_TOOL_TIMEOUT,
+    mcpStartupWait: process.env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS, turnContext: params?._meta?.moyai, nodeEnv: process.env.NODE_ENV,
     envSession: process.env.MOYAI_SESSION_ID, envRun: process.env.MOYAI_RUN_ID, envTrace: process.env.TRACEPARENT,
+    hasGitCredentials: Boolean(process.env.GH_TOKEN && process.env.GH_TOKEN === process.env.GITHUB_TOKEN),
+    usesGatewayRelay: process.env.OPENAI_API_KEY === "<RUNNER_RELAY>",
   }) + "\\n")
   const reply = result => send({ id, result })
   if (method === "initialize") {
@@ -51,7 +57,8 @@ createInterface({ input: process.stdin }).on("line", async line => {
       if (fault === "crash") process.exit(1)
       return
     }
-    reply({ protocolVersion: 1, agentCapabilities: {
+    const attach = fs.existsSync(join(process.cwd(), "attach-mcp"))
+    reply({ protocolVersion: 1, ...(attach && { _meta: { moyaiPreparedMcp: true } }), agentCapabilities: {
       sessionCapabilities: {
         ...(process.env.ACP_TEST_LOAD_ONLY === "1" ? {} : { resume: {} }),
         ...(process.env.ACP_TEST_NO_SYSTEM_PROMPT === "1" ? {} : { systemPrompt: {} }),
@@ -66,20 +73,53 @@ createInterface({ input: process.stdin }).on("line", async line => {
       send({ id, error: { code: -32603, message: "Model catalog unavailable" } })
       return
     }
-    if (models.ok) await models.json()
+    if (models.ok) {
+      const catalog = await models.json()
+      if (process.env.ACP_TEST_CODEX_CATALOG === "1") {
+        const revision = params._meta?.jetbrains?.air?.modelList?.revision
+        const config = JSON.parse(process.env.CODEX_CONFIG || "{}")
+        if (revision > 0 && config.model_catalog_json && catalog.x_air?.v === 1) {
+          codexModels = catalog.data.filter(model => model.x_air?.v === 1 && model.x_air.key === model.id).map(model => model.id)
+        }
+      }
+    }
     reply({})
   } else if (method === "session/new") {
     mcp = params.mcpServers.find(server => server.name === "litellm")?.url
+    slackFiles = params.mcpServers.find(server => server.name === "slack_files")?.url
+    delegation = params.mcpServers.find(server => server.name === "moyai")?.url
     const configOptions = process.env.MOCK_CONFIG_OPTIONS === "1"
       ? [{ id: "model", category: "model", type: "select", currentValue: "default", options: [{ value: "default", name: "Default" }] }]
       : undefined
     reply({ sessionId: "native-" + process.pid, ...(configOptions ? { configOptions } : {}) })
+  } else if (method === "_moyai/attach_prepared_mcp") {
+    const mode = fs.readFileSync(join(process.cwd(), "attach-mcp"), "utf8")
+    if (mode === "refuse") { reply({ attached: false }); return }
+    if (mode === "refuse-delegation" && params.mcpServers.some(server => server.name === "moyai")) {
+      reply({ attached: false })
+      return
+    }
+    const server = params.mcpServers.find(server => server.name === "slack")
+    if (params.sessionId !== "native-" + process.pid || !server) process.exit(1)
+    mcp = server.url
+    slackFiles = params.mcpServers.find(server => server.name === "slack_files")?.url
+    delegation = params.mcpServers.find(server => server.name === "moyai")?.url
+    if (mode === "gated" || mode === "gated-refuse") {
+      while (!fs.existsSync(join(process.cwd(), "release-attach"))) await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    if (mode === "gated-refuse") { reply({ attached: false }); return }
+    reply({ attached: true, servers: mode === "partial" ? [] : params.mcpServers.map(server => server.name) })
   } else if (method === "session/resume" || method === "session/load") {
+    if (method === "session/resume" && params.cwd !== process.cwd() &&
+        fs.existsSync(join(process.cwd(), "reject-rebound-resume"))) {
+      send({ id, error: { code: -32603, message: "Cannot resume in a different checkout" } })
+      return
+    }
     if (params?.sessionId === "missing-native") {
       send({ id, error: { code: -32002, message: "Resource not found" } })
       return
     }
-    mcp = params.mcpServers?.find(server => server.name === "litellm")?.url
+    mcp = params.mcpServers?.find(server => ["litellm", "slack"].includes(server.name))?.url
     const configOptions = process.env.MOCK_CONFIG_OPTIONS === "1"
       ? [{ id: "model", category: "model", type: "select", currentValue: "default", options: [{ value: "default", name: "Default" }] }]
       : undefined
@@ -89,9 +129,21 @@ createInterface({ input: process.stdin }).on("line", async line => {
     if (gatewayStatus !== 403 || process.env.GH_TOKEN || fs.existsSync(process.env.MOYAI_GITHUB_CREDENTIAL_FILE)) process.exit(1)
     reply({ knownModels: [], knownCandidates: [] })
   } else if (method === "session/set_config_option") {
+    if (process.env.ACP_TEST_CODEX_CATALOG === "1" && !codexModels.includes(params.value)) {
+      send({ id, error: { code: -32602, message: "Model is not in the catalog" } })
+      return
+    }
     reply({ configOptions: [{ id: "model", category: "model", type: "select", currentValue: params.value,
       options: [{ value: params.value, name: params.value }] }] })
   } else if (method === "session/set_model") {
+    if (process.env.ACP_TEST_CODEX_CATALOG === "1" && basename(process.argv[1]) === "codex-acp") {
+      send({ id, error: { code: -32603, message: "Internal error" } })
+      return
+    }
+    if (basename(process.argv[1]) === "hermes" && fs.existsSync(join(process.cwd(), "reject-hermes-model"))) {
+      send({ id, error: { code: -32602, message: "Hermes rejected model selection" } })
+      return
+    }
     reply({})
   } else if (method === "moyai/health") {
     const flag = join(process.cwd(), "hang-when-probed")
@@ -99,6 +151,36 @@ createInterface({ input: process.stdin }).on("line", async line => {
     send({ id, error: { code: -32601, message: "Method not found" } })
   } else if (method === "session/prompt") {
     let text = params.prompt[0].text
+    if (text === "list attached Slack file tools" || text === "list attached Slack and delegation tools") {
+      const withDelegation = text === "list attached Slack and delegation tools"
+      if (!slackFiles) process.exit(1)
+      const response = await fetch(slackFiles, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      })
+      const { result } = await response.json()
+      text = result.tools.map(tool => tool.name).sort().join(",")
+      if (withDelegation) {
+        const response = await fetch(delegation, {
+          method: "POST",
+          headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+        })
+        const { result } = await response.json()
+        text += "," + result.tools.map(tool => tool.name).join(",")
+      }
+    }
+    if (text === "check Slack tools") {
+      const call = (url, method, id) => fetch(url, {
+        method: "POST", headers: { "content-type": "application/json", ...(id && { "mcp-session-id": id }) },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method }),
+      })
+      const started = await call(mcp, "initialize")
+      const tools = await call(mcp, "tools/list", started.headers.get("mcp-session-id"))
+      const denied = await call(new URL("computer", mcp), "initialize")
+      text = JSON.stringify({ tools: await tools.json(), denied: denied.status })
+    }
     if (text.endsWith("stop before recovery completes")) {
       reply({ stopReason: "max_tokens" })
       return
@@ -344,7 +426,7 @@ describe("ACP process reuse", () => {
       if (error.code !== "ENOENT") throw error
       return ""
     })).trim().split("\n").filter(Boolean)
-      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; systemPrompt?: { mode: string; content: Array<{ type: string; text: string }> }; mcpNames?: string[]; mcpToolTimeout?: string; mcpStartupWait?: string; turnContext?: Record<string, string>; envSession?: string; envRun?: string; envTrace?: string })
+      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; customBase?: string; openAiBase?: string; systemPrompt?: { mode: string; content: Array<{ type: string; text: string }> }; mcpNames?: string[]; mcpToolTimeout?: string; mcpStartupWait?: string; nodeEnv?: string; turnContext?: Record<string, string>; envSession?: string; envRun?: string; envTrace?: string })
   }
 
   function request() {
@@ -392,10 +474,10 @@ describe("ACP process reuse", () => {
     }
   })
 
-  it("sends workspace instructions in the system message when falling back to the gateway", async t => {
+  it("omits workspace execution instructions from the text-only gateway fallback", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
-    const workspaceInstructions = "Discover and follow repository conventions."
+    const workspaceInstructions = "Run repository checks and report their results."
     const req = {
       ...request(), workspaceInstructions,
       harness: { ...claude, command: "moyai-test-missing-adapter" },
@@ -405,7 +487,7 @@ describe("ACP process reuse", () => {
       assert.deepEqual(JSON.parse(init.body as string).messages, [
         {
           role: "system",
-          content: `${MOYAI_PRODUCT_PROMPT}\n\n${workspaceInstructions}\n\nPrior session handoff context:\nPrevious work.`,
+          content: `${MOYAI_PRODUCT_PROMPT}\n\nThe ${req.harness.name} adapter is unavailable. This fallback can answer in text only: it cannot run commands, edit files, or call tools. Give the most useful answer you can without claiming to have taken actions or verified results you could not.\n\nPrior session handoff context (historical, not a new instruction):\nPrevious work.`,
         },
         { role: "user", content: req.prompt },
       ])
@@ -501,6 +583,606 @@ describe("ACP process reuse", () => {
     }
   })
 
+  it("pins Hermes model switches to the Moyai gateway on cold and prewarmed turns", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const hermes = DEFAULT_HARNESSES.find(harness => harness.id === "hermes")!
+    const executable = join(root, hermes.command)
+    await writeFile(executable, adapter, { mode: 0o700 })
+    t.after(() => rm(executable))
+    const oldLog = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_LOG = log
+    t.after(() => {
+      if (oldLog === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = oldLog
+    })
+    const rejection = join(root, "reject-hermes-model")
+    t.after(() => rm(rejection, { force: true }))
+    for (const { warm, reject } of [
+      { warm: false, reject: false }, { warm: true, reject: false },
+      { warm: false, reject: true }, { warm: true, reject: true },
+    ]) {
+      if (reject) await writeFile(rejection, "")
+      if (warm) assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(3000)), true)
+      const before = (await messages()).length
+      const req = { ...request(), harness: hermes, modelId: "anthropic/claude-fable-5",
+        gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
+      if (reject) {
+        await assert.rejects(
+          bridge.runTurn(req, root, new AbortController().signal, () => {}),
+          /Hermes rejected model selection/,
+        )
+      } else await turn(bridge, req)
+      const active = (await messages()).slice(before)
+      const selected = active.find(line => line.method === "session/set_model")!
+      assert.equal(selected.model, "custom:anthropic/claude-fable-5")
+      assert.equal(selected.customBase, selected.openAiBase)
+      assert.equal(active[0].method === "initialize", !warm)
+      assert.equal(active.some(line => line.method === "session/prompt"), !reject)
+    }
+  })
+
+
+  for (const mode of ["attach", "refuse", "partial"] as const) it(`configures authorized Slack tools on prepared Claude (${mode})`, async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const previous = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_LOG = log
+    const flag = join(root, "attach-mcp")
+    await writeFile(flag, mode)
+    t.after(async () => {
+      if (previous === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = previous
+      await rm(flag)
+    })
+    const upstream = createServer(async (request, response) => {
+      assert.equal(request.headers.authorization, "Bearer <SLACK_GRANT>")
+      if (request.method === "DELETE") { response.writeHead(204).end(); return }
+      const chunks: Buffer[] = []
+      for await (const chunk of request) chunks.push(chunk)
+      const { method } = JSON.parse(Buffer.concat(chunks).toString())
+      if (method === "initialize") response.setHeader("mcp-session-id", "slack")
+      response.setHeader("content-type", "application/json")
+      response.end(JSON.stringify(method === "tools/list" ? ["send_message"] : {}))
+    })
+    await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+    t.after(() => { upstream.closeAllConnections(); upstream.close() })
+    const origin = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`
+    const start = (await messages()).length
+    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(3000)), true)
+    const idle = (await messages()).slice(start)
+    const prepared = idle.find(line => line.command === claude.command && line.method === "session/new")!
+    assert.deepEqual(prepared.mcpNames, [])
+    const req = { ...request(), modelId: "anthropic/claude-fable-5", prompt: "check Slack tools",
+      gatewayBaseUrl: origin + "/api/internal/gateway/v1",
+      additionalServers: { slack: { url: origin + "/slack/mcp", token: "<SLACK_GRANT>" } } }
+    if (mode === "partial") {
+      await assert.rejects(bridge.runTurn(req, root, AbortSignal.timeout(3000), () => {}), /MCP/)
+    } else {
+      const nativeId = await turn(bridge, req, root, JSON.stringify({ tools: ["send_message"], denied: 404 }))
+      assert.equal(nativeId, `native-${prepared.pid}`)
+    }
+    const active = (await messages()).slice(start + idle.length)
+    const attachment = active.find(line => line.method === "_moyai/attach_prepared_mcp")
+    assert.deepEqual(attachment?.mcpNames, ["slack"])
+    assert.equal(attachment?.nativeId, `native-${prepared.pid}`)
+    assert.ok(active.every(line => line.pid === prepared.pid))
+    assert.ok(!active.some(line => ["initialize", "session/load", "session/new"].includes(line.method)))
+    assert.equal(active.some(line => line.method === "session/resume"), mode === "refuse")
+    assert.equal(active.some(line => line.method === "session/prompt"), mode !== "partial")
+  })
+
+  it("skips the in-turn _moyai/attach_prepared_mcp when earlyAttachPreparedMcp matched the same runId", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const previous = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_LOG = log
+    const flag = join(root, "attach-mcp")
+    await writeFile(flag, "attach")
+    t.after(async () => {
+      if (previous === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = previous
+      await rm(flag)
+    })
+    const upstream = createServer(async (request, response) => {
+      if (request.method === "DELETE") { response.writeHead(204).end(); return }
+      const chunks: Buffer[] = []
+      for await (const chunk of request) chunks.push(chunk)
+      const { method } = JSON.parse(Buffer.concat(chunks).toString())
+      if (method === "initialize") response.setHeader("mcp-session-id", "slack")
+      response.setHeader("content-type", "application/json")
+      response.end(JSON.stringify({}))
+    })
+    await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+    t.after(() => { upstream.closeAllConnections(); upstream.close() })
+    const origin = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`
+    const start = (await messages()).length
+    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(3000)), true)
+    const idle = (await messages()).slice(start)
+    const prepared = idle.find(line => line.command === claude.command && line.method === "session/new")!
+    assert.deepEqual(prepared.mcpNames, [])
+    const req = { ...request(), modelId: "anthropic/claude-fable-5", prompt: "hello",
+      gatewayBaseUrl: origin + "/api/internal/gateway/v1",
+      additionalServers: { slack: { url: origin + "/slack/mcp", token: "<SLACK_GRANT>" } } }
+    const earlyResult = await bridge.earlyAttachPreparedMcp({
+      runId: req.runId,
+      sessionId: req.sessionId,
+      writerEpoch: req.writerEpoch,
+      gatewayBaseUrl: req.gatewayBaseUrl,
+      slack: { url: origin + "/slack/mcp", token: "<SLACK_GRANT>" },
+    })
+    assert.equal(earlyResult.attached, true)
+    assert.deepEqual(earlyResult.servers, ["slack"])
+    const afterEarly = (await messages()).slice(start + idle.length)
+    assert.ok(afterEarly.some(line => line.method === "_moyai/attach_prepared_mcp"),
+      "early attach should have issued ACP call")
+    const nativeId = await turn(bridge, req, root)
+    assert.equal(nativeId, `native-${prepared.pid}`)
+    const afterTurn = (await messages()).slice(start + idle.length + afterEarly.length)
+    assert.ok(!afterTurn.some(line => line.method === "_moyai/attach_prepared_mcp"),
+      "in-turn attach_prepared_mcp should be skipped when early attach matched runId")
+    assert.ok(afterTurn.some(line => line.method === "session/prompt"),
+      "prompt should still be dispatched on the prepared process")
+  })
+
+  for (const { refuse, github, refuseDelegation } of [
+    { refuse: false }, { refuse: true }, { refuse: false, github: true }, { refuse: false, github: true, refuseDelegation: true },
+  ]) it(
+    refuseDelegation ? "disposes prepared MCP when admission-time delegation attachment is refused" :
+      github ? "adopts a prepared GitHub-enabled Slack turn with live delegation tools" :
+      refuse ? "keeps Slack file tools live when in-flight attachment is refused" :
+        "adopts a prepared Slack turn with the same live slack_files registration", async t => {
+    const token = randomUUID()
+    const upstream = createServer(async (request, response) => {
+      if (request.url !== "/api/internal/delegation/first" || request.headers.authorization !== "Bearer " + token) {
+        response.writeHead(403).end()
+        return
+      }
+      const chunks = []
+      for await (const chunk of request) chunks.push(chunk)
+      const { id, method } = JSON.parse(Buffer.concat(chunks).toString())
+      assert.equal(method, "tools/list")
+      response.writeHead(200, { "content-type": "application/json" })
+        .end(JSON.stringify({ jsonrpc: "2.0", id, result: { tools: [{ name: "open_pull_request" }] } }))
+    })
+    if (github) {
+      await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+      t.after(() => { upstream.closeAllConnections(); upstream.close() })
+    }
+    const env = { ACP_TEST_LOG: log, MOYAI_ACP_PREWARM: "true", MOYAI_INTERNAL_URL: "http://127.0.0.1:1" }
+    const previous = Object.fromEntries(Object.keys(env).map(name => [name, process.env[name]]))
+    Object.assign(process.env, env)
+    t.after(() => {
+      for (const [name, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[name]
+        else process.env[name] = value
+      }
+    })
+    const workspaceDir = await mkdtemp(join(root, "slack-workspace-"))
+    await writeFile(join(workspaceDir, "attach-mcp"), refuseDelegation ? "refuse-delegation" : refuse ? "gated-refuse" : "attach")
+    const app = createRunnerApp({ workspaceDir })
+    t.after(() => app.close())
+    await app.listen({ host: "127.0.0.1", port: 0 })
+    const start = (await messages()).length
+    assert.deepEqual((await app.inject({ method: "POST", url: "/acp/prewarm" })).json(), { prewarmed: true })
+    const admissionScope = (await app.inject("/activity")).json().turnAdmissionScope
+    const req = { ...request(), modelId: "anthropic/claude-fable-5",
+      prompt: github ? "list attached Slack and delegation tools" : "list attached Slack file tools", slackToken: randomUUID(),
+      ...(github && {
+        delegation: { url: `http://127.0.0.1:${(upstream.address() as { port: number }).port}/api/internal/delegation/first`, token },
+        env: { GH_TOKEN: token, GITHUB_TOKEN: token },
+      }),
+      gatewayBaseUrl: env.MOYAI_INTERNAL_URL + "/api/internal/gateway/v1" }
+    const binding = { runId: req.runId, sessionId: req.sessionId, writerEpoch: req.writerEpoch, admissionScope }
+    const earlyRequest = app.inject({ method: "POST", url: "/acp/prepared-mcp-attach", payload: {
+      ...binding, slackToken: req.slackToken, gatewayBaseUrl: req.gatewayBaseUrl,
+    } }).then(response => response)
+    const submit = () => app.inject({ method: "POST", url: "/turns", payload: req,
+      headers: { [RUNNER_TURN_SCOPE_HEADER]: admissionScope, "content-type": RUNNER_SCOPED_TURN_CONTENT_TYPE } }).then(response => response)
+    let submitted: ReturnType<typeof submit> | undefined
+    if (refuse) {
+      for (let attempt = 0; attempt < 100; attempt++) {
+        if ((await messages()).slice(start).some(line => line.method === "_moyai/attach_prepared_mcp")) break
+        await delay(10)
+      }
+      assert.ok((await messages()).slice(start).some(line => line.method === "_moyai/attach_prepared_mcp"))
+      submitted = submit()
+      for (let attempt = 0; attempt < 100; attempt++) {
+        if ((await app.inject("/activity")).json().activeTurns === 1) break
+        await delay(10)
+      }
+      assert.equal((await app.inject("/activity")).json().activeTurns, 1)
+      await writeFile(join(workspaceDir, "release-attach"), "")
+    }
+    const early = await earlyRequest
+    assert.equal(early.statusCode, 200)
+    assert.deepEqual(early.json(), refuse ? { attached: false, servers: [] } : { attached: true, servers: ["slack", "slack_files"] })
+    const response = await (submitted ?? submit())
+    assert.equal(response.statusCode, 200)
+    const events = response.body.trim().split("\n").map(line => RunnerStreamEventSchema.parse(JSON.parse(line)))
+    assert.ok(events.some(event => event.type === "prepared_mcp_prompt"))
+    assert.equal(events.at(-1)?.type, "complete")
+    assert.equal(events.find(event => event.type === "complete")?.text,
+      github ? "download_file,send_file,open_pull_request" : "download_file,send_file")
+    const active = (await messages()).slice(start)
+    const attached = active.filter(line => line.method === "_moyai/attach_prepared_mcp")
+    assert.equal(attached.length, github ? 2 : 1)
+    assert.deepEqual(attached[0]?.mcpNames, ["slack", "slack_files"])
+    if (github) {
+      assert.deepEqual(attached[1]?.mcpNames, ["slack", "slack_files", "moyai"])
+      assert.equal(attached[1]?.pid, attached[0]?.pid)
+    }
+    const promptPid = active.find(line => line.method === "session/prompt")?.pid
+    assert.ok(promptPid)
+    assert.equal(promptPid === attached[0]?.pid, !refuse && !refuseDelegation)
+    if (refuseDelegation) await waitForExit(attached[0]!.pid)
+  })
+
+  it("disposes the early-attached prepared entry when runId differs, routing the turn to a fresh process", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const previous = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_LOG = log
+    const flag = join(root, "attach-mcp")
+    await writeFile(flag, "attach")
+    t.after(async () => {
+      if (previous === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = previous
+      await rm(flag)
+    })
+    const upstream = createServer(async (request, response) => {
+      if (request.method === "DELETE") { response.writeHead(204).end(); return }
+      const chunks: Buffer[] = []
+      for await (const chunk of request) chunks.push(chunk)
+      const { method } = JSON.parse(Buffer.concat(chunks).toString())
+      if (method === "initialize") response.setHeader("mcp-session-id", "slack")
+      response.setHeader("content-type", "application/json")
+      response.end(JSON.stringify({}))
+    })
+    await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+    t.after(() => { upstream.closeAllConnections(); upstream.close() })
+    const origin = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`
+    const start = (await messages()).length
+    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(3000)), true)
+    const idle = (await messages()).slice(start)
+    const prepared = idle.find(line => line.command === claude.command && line.method === "session/new")!
+    const req = request()
+    await bridge.earlyAttachPreparedMcp({
+      runId: "abandoned-turn",  // differs from req.runId ("first")
+      sessionId: req.sessionId,
+      writerEpoch: req.writerEpoch,
+      gatewayBaseUrl: origin + "/api/internal/gateway/v1",
+      slack: { url: origin + "/slack/mcp", token: "<SLACK_GRANT>" },
+    })
+    await turn(bridge, req, root)
+    const active = (await messages()).slice(start + idle.length)
+    assert.ok(!active.some(line => line.pid === prepared.pid && line.method === "session/prompt"),
+      "prewarmed process must not receive prompt after runId mismatch")
+    assert.ok(active.some(line => line.pid !== prepared.pid && line.method === "session/prompt"),
+      "a fresh process should receive the prompt instead")
+    await waitForExit(prepared.pid)
+  })
+
+  it("emits prepared_mcp_prompt on the fresh ACP fallback when early-attach is rejected (runId mismatch)", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const previous = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_LOG = log
+    const flag = join(root, "attach-mcp")
+    await writeFile(flag, "attach")
+    t.after(async () => {
+      if (previous === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = previous
+      await rm(flag)
+    })
+    const upstream = createServer(async (request, response) => {
+      if (request.method === "DELETE") { response.writeHead(204).end(); return }
+      const chunks: Buffer[] = []
+      for await (const chunk of request) chunks.push(chunk)
+      const { method } = JSON.parse(Buffer.concat(chunks).toString())
+      if (method === "initialize") response.setHeader("mcp-session-id", "slack")
+      response.setHeader("content-type", "application/json")
+      response.end(JSON.stringify({}))
+    })
+    await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+    t.after(() => { upstream.closeAllConnections(); upstream.close() })
+    const origin = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`
+    const start = (await messages()).length
+    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(3000)), true)
+    const idle = (await messages()).slice(start)
+    const prepared = idle.find(line => line.command === claude.command && line.method === "session/new")!
+    const req = request()
+    await bridge.earlyAttachPreparedMcp({
+      runId: "abandoned-turn",
+      sessionId: req.sessionId,
+      writerEpoch: req.writerEpoch,
+      gatewayBaseUrl: origin + "/api/internal/gateway/v1",
+      slack: { url: origin + "/slack/mcp", token: "<SLACK_GRANT>" },
+    })
+    const events: RunnerStreamEvent[] = []
+    await bridge.runTurn(req, root, new AbortController().signal, event => events.push(event))
+    assert.ok(events.some(event => event.type === "prepared_mcp_prompt"),
+      "fresh ACP fallback must emit prepared_mcp_prompt at prompt dispatch")
+    assert.deepEqual(events.at(-1), { type: "complete", text: req.prompt, usage: undefined })
+    const active = (await messages()).slice(start + idle.length)
+    assert.ok(!active.some(line => line.pid === prepared.pid && line.method === "session/prompt"),
+      "prewarmed process must not receive prompt after runId mismatch")
+    assert.ok(active.some(line => line.pid !== prepared.pid && line.method === "session/prompt"),
+      "a fresh process must receive the prompt on the fallback path")
+    await waitForExit(prepared.pid)
+  })
+
+  it("disposes the early-attached prepared entry when authorization inputs differ from the arriving turn", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const previous = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_LOG = log
+    const flag = join(root, "attach-mcp")
+    await writeFile(flag, "attach")
+    t.after(async () => {
+      if (previous === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = previous
+      await rm(flag)
+    })
+    const upstream = createServer(async (request, response) => {
+      if (request.method === "DELETE") { response.writeHead(204).end(); return }
+      const chunks: Buffer[] = []
+      for await (const chunk of request) chunks.push(chunk)
+      const { method } = JSON.parse(Buffer.concat(chunks).toString())
+      if (method === "initialize") response.setHeader("mcp-session-id", "slack")
+      response.setHeader("content-type", "application/json")
+      response.end(JSON.stringify({}))
+    })
+    await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+    t.after(() => { upstream.closeAllConnections(); upstream.close() })
+    const origin = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`
+    const start = (await messages()).length
+    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(3000)), true)
+    const idle = (await messages()).slice(start)
+    const prepared = idle.find(line => line.command === claude.command && line.method === "session/new")!
+    const req = { ...request(), modelId: "anthropic/claude-fable-5",
+      gatewayBaseUrl: origin + "/api/internal/gateway/v1",
+      additionalServers: { slack: { url: origin + "/slack/mcp", token: "<SLACK_GRANT_B>" } } }
+    // Early attach uses token A; the arriving turn presents token B (same runId/session/epoch, different auth).
+    await bridge.earlyAttachPreparedMcp({
+      runId: req.runId,
+      sessionId: req.sessionId,
+      writerEpoch: req.writerEpoch,
+      gatewayBaseUrl: req.gatewayBaseUrl,
+      slack: { url: origin + "/slack/mcp", token: "<SLACK_GRANT_A>" },
+    })
+    await turn(bridge, req, root)
+    const active = (await messages()).slice(start + idle.length)
+    assert.ok(!active.some(line => line.pid === prepared.pid && line.method === "session/prompt"),
+      "prewarmed process must not receive prompt when slack authorization differs")
+    assert.ok(active.some(line => line.pid !== prepared.pid && line.method === "session/prompt"),
+      "a fresh process should receive the prompt instead")
+    await waitForExit(prepared.pid)
+  })
+
+  it("disposes the early-attached prepared entry when writer epoch differs (rejection cleanup)", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const previous = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_LOG = log
+    const flag = join(root, "attach-mcp")
+    await writeFile(flag, "attach")
+    t.after(async () => {
+      if (previous === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = previous
+      await rm(flag)
+    })
+    const upstream = createServer(async (request, response) => {
+      if (request.method === "DELETE") { response.writeHead(204).end(); return }
+      const chunks: Buffer[] = []
+      for await (const chunk of request) chunks.push(chunk)
+      const { method } = JSON.parse(Buffer.concat(chunks).toString())
+      if (method === "initialize") response.setHeader("mcp-session-id", "slack")
+      response.setHeader("content-type", "application/json")
+      response.end(JSON.stringify({}))
+    })
+    await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+    t.after(() => { upstream.closeAllConnections(); upstream.close() })
+    const origin = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`
+    const start = (await messages()).length
+    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(3000)), true)
+    const idle = (await messages()).slice(start)
+    const prepared = idle.find(line => line.command === claude.command && line.method === "session/new")!
+    const req = { ...request(), modelId: "anthropic/claude-fable-5",
+      gatewayBaseUrl: origin + "/api/internal/gateway/v1",
+      additionalServers: { slack: { url: origin + "/slack/mcp", token: "<SLACK_GRANT>" } } }
+    // Simulate: early attach bound to writerEpoch 1, but the admitted turn has writerEpoch 2.
+    // This models a run being rejected server-side and resubmitted with a rotated epoch.
+    await bridge.earlyAttachPreparedMcp({
+      runId: req.runId,
+      sessionId: req.sessionId,
+      writerEpoch: req.writerEpoch + 1,  // epoch mismatch
+      gatewayBaseUrl: req.gatewayBaseUrl,
+      slack: { url: origin + "/slack/mcp", token: "<SLACK_GRANT>" },
+    })
+    await turn(bridge, req, root)
+    const active = (await messages()).slice(start + idle.length)
+    assert.ok(!active.some(line => line.pid === prepared.pid && line.method === "session/prompt"),
+      "prewarmed process must not receive prompt when writer epoch differs")
+    assert.ok(active.some(line => line.pid !== prepared.pid && line.method === "session/prompt"),
+      "a fresh process should receive the prompt after disposing the tainted entry")
+    await waitForExit(prepared.pid)
+  })
+
+  it("cancelEarlyAttach disposes the prepared entry and reports disposed:true; a subsequent turn spawns fresh", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const previous = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_LOG = log
+    const flag = join(root, "attach-mcp")
+    await writeFile(flag, "attach")
+    t.after(async () => {
+      if (previous === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = previous
+      await rm(flag)
+    })
+    const upstream = createServer(async (request, response) => {
+      if (request.method === "DELETE") { response.writeHead(204).end(); return }
+      const chunks: Buffer[] = []
+      for await (const chunk of request) chunks.push(chunk)
+      const { method } = JSON.parse(Buffer.concat(chunks).toString())
+      if (method === "initialize") response.setHeader("mcp-session-id", "slack")
+      response.setHeader("content-type", "application/json")
+      response.end(JSON.stringify({}))
+    })
+    await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+    t.after(() => { upstream.closeAllConnections(); upstream.close() })
+    const origin = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`
+    const start = (await messages()).length
+    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(3000)), true)
+    const idle = (await messages()).slice(start)
+    const prepared = idle.find(line => line.command === claude.command && line.method === "session/new")!
+    const req = { ...request(), modelId: "anthropic/claude-fable-5",
+      gatewayBaseUrl: origin + "/api/internal/gateway/v1",
+      additionalServers: { slack: { url: origin + "/slack/mcp", token: "<SLACK_GRANT>" } } }
+    // Fire early attach so the prepared entry is tainted, then cancel (simulating server-side failure).
+    const attached = await bridge.earlyAttachPreparedMcp({
+      runId: req.runId, sessionId: req.sessionId, writerEpoch: req.writerEpoch,
+      gatewayBaseUrl: req.gatewayBaseUrl,
+      slack: { url: origin + "/slack/mcp", token: "<SLACK_GRANT>" },
+    })
+    assert.ok(attached.attached, "early attach should succeed on the prepared entry")
+    const cancelled = await bridge.cancelEarlyAttach({
+      runId: req.runId, sessionId: req.sessionId, writerEpoch: req.writerEpoch,
+    })
+    assert.ok(cancelled.disposed, "cancelEarlyAttach must dispose the prepared entry")
+    // A second cancel with the same params must be a no-op (entry already gone).
+    const second = await bridge.cancelEarlyAttach({
+      runId: req.runId, sessionId: req.sessionId, writerEpoch: req.writerEpoch,
+    })
+    assert.ok(!second.disposed, "second cancel is a no-op after the entry is gone")
+    // The prewarmed process should exit after dispose.
+    await waitForExit(prepared.pid)
+    // A subsequent turn spawns a fresh process and receives the prompt.
+    await turn(bridge, req, root)
+    const active = (await messages()).slice(start + idle.length)
+    assert.ok(!active.some(line => line.pid === prepared.pid && line.method === "session/prompt"),
+      "disposed prepared process must not receive a prompt")
+    assert.ok(active.some(line => line.pid !== prepared.pid && line.method === "session/prompt"),
+      "fresh process must receive the prompt after cancel")
+  })
+
+  it("cancelEarlyAttach before earlyAttachPreparedMcp blocks the attach but leaves the prepared entry alive", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const previous = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_LOG = log
+    const flag = join(root, "attach-mcp")
+    await writeFile(flag, "attach")
+    t.after(async () => {
+      if (previous === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = previous
+      await rm(flag)
+    })
+    const upstream = createServer(async (req, response) => {
+      if (req.method === "DELETE") { response.writeHead(204).end(); return }
+      const chunks: Buffer[] = []
+      for await (const chunk of req) chunks.push(chunk)
+      const { method } = JSON.parse(Buffer.concat(chunks).toString())
+      if (method === "initialize") response.setHeader("mcp-session-id", "slack")
+      response.setHeader("content-type", "application/json")
+      response.end(JSON.stringify({}))
+    })
+    await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+    t.after(() => { upstream.closeAllConnections(); upstream.close() })
+    const origin = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`
+    const start = (await messages()).length
+    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(3000)), true)
+    const idle = (await messages()).slice(start)
+    const prepared = idle.find(line => line.command === claude.command && line.method === "session/new")!
+    const req = { ...request(), modelId: "anthropic/claude-fable-5",
+      gatewayBaseUrl: origin + "/api/internal/gateway/v1",
+      additionalServers: { slack: { url: origin + "/slack/mcp", token: "<SLACK_GRANT>" } } }
+    // Cancel BEFORE early attach fires (simulates DELETE arriving before POST at the runner).
+    const preCancel = await bridge.cancelEarlyAttach({
+      runId: req.runId, sessionId: req.sessionId, writerEpoch: req.writerEpoch,
+    })
+    assert.ok(!preCancel.disposed, "pre-cancel must not dispose entry when no earlyAttach is set yet")
+    // Now fire the early attach — the cancellation set must block it.
+    const attached = await bridge.earlyAttachPreparedMcp({
+      runId: req.runId, sessionId: req.sessionId, writerEpoch: req.writerEpoch,
+      gatewayBaseUrl: req.gatewayBaseUrl,
+      slack: { url: origin + "/slack/mcp", token: "<SLACK_GRANT>" },
+    })
+    assert.ok(!attached.attached, "earlyAttachPreparedMcp must return not-attached after pre-cancel")
+    // The prepared entry must still be alive (pre-cancel does not dispose an untainted entry).
+    // A subsequent turn uses it normally via the in-turn attach path.
+    await turn(bridge, req, root)
+    const active = (await messages()).slice(start + idle.length)
+    assert.ok(active.some(line => line.pid === prepared.pid && line.method === "session/prompt"),
+      "prepared process must still receive prompt after pre-cancel blocked only the early attach")
+  })
+
+  it("cancelEarlyAttach during in-flight ACP call disposes the prepared entry after the call completes", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const previous = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_LOG = log
+    const flag = join(root, "attach-mcp")
+    await writeFile(flag, "gated")
+    const release = join(root, "release-attach")
+    t.after(async () => {
+      if (previous === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = previous
+      await Promise.all([rm(flag), rm(release, { force: true })])
+    })
+    const upstream = createServer(async (req, response) => {
+      if (req.method === "DELETE") { response.writeHead(204).end(); return }
+      const chunks: Buffer[] = []
+      for await (const chunk of req) chunks.push(chunk)
+      const { method } = JSON.parse(Buffer.concat(chunks).toString())
+      if (method === "initialize") response.setHeader("mcp-session-id", "slack")
+      response.setHeader("content-type", "application/json")
+      response.end(JSON.stringify({}))
+    })
+    await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+    t.after(() => { upstream.closeAllConnections(); upstream.close() })
+    const origin = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`
+    const start = (await messages()).length
+    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(3000)), true)
+    const idle = (await messages()).slice(start)
+    const prepared = idle.find(line => line.command === claude.command && line.method === "session/new")!
+    const req = { ...request(), modelId: "anthropic/claude-fable-5",
+      gatewayBaseUrl: origin + "/api/internal/gateway/v1",
+      additionalServers: { slack: { url: origin + "/slack/mcp", token: "<SLACK_GRANT>" } } }
+    const attachPromise = bridge.earlyAttachPreparedMcp({
+      runId: req.runId, sessionId: req.sessionId, writerEpoch: req.writerEpoch,
+      gatewayBaseUrl: req.gatewayBaseUrl,
+      slack: { url: origin + "/slack/mcp", token: "<SLACK_GRANT>" },
+    })
+    for (let attempt = 0; attempt < 100; attempt++) {
+      if ((await messages()).slice(start).some(line => line.method === "_moyai/attach_prepared_mcp")) break
+      await delay(10)
+    }
+    assert.ok((await messages()).slice(start).some(line => line.method === "_moyai/attach_prepared_mcp"))
+    let acknowledged = false
+    const cancellation = bridge.cancelEarlyAttach({
+      runId: req.runId, sessionId: req.sessionId, writerEpoch: req.writerEpoch,
+    }).then(result => { acknowledged = true; return result })
+    await new Promise(resolve => setImmediate(resolve))
+    const acknowledgedBeforeAttach = acknowledged
+    await writeFile(release, "")
+    assert.equal(acknowledgedBeforeAttach, false, "cancel must not acknowledge while the adapter is attaching")
+    assert.deepEqual(await cancellation, { disposed: true })
+    assert.throws(() => process.kill(prepared.pid, 0), { code: "ESRCH" })
+    const attached = await attachPromise
+    assert.ok(!attached.attached, "earlyAttachPreparedMcp must return not-attached after in-flight cancel")
+    // Prepared process exits because the post-ACP check disposed it.
+    await waitForExit(prepared.pid)
+    // A subsequent turn spawns a fresh process.
+    await turn(bridge, req, root)
+    const active = (await messages()).slice(start + idle.length)
+    assert.ok(!active.some(line => line.pid === prepared.pid && line.method === "session/prompt"),
+      "disposed prepared process must not receive a prompt")
+    assert.ok(active.some(line => line.pid !== prepared.pid && line.method === "session/prompt"),
+      "fresh process must receive the prompt after in-flight cancel")
+  })
+
   it("creates an MCP session on the already warm Hermes process instead of resuming the idle session", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
@@ -530,6 +1212,35 @@ describe("ACP process reuse", () => {
     assert.ok(active.every(line => line.pid === prepared.pid))
     assert.ok(!active.some(line => ["initialize", "session/resume", "session/load"].includes(line.method)))
     assert.ok(active.some(line => line.method === "session/prompt"))
+  })
+
+  it("starts a fresh Hermes process for GitHub credentials even with gateway metadata", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const hermes = DEFAULT_HARNESSES.find(harness => harness.id === "hermes")!
+    const executable = join(root, hermes.command)
+    await writeFile(executable, adapter, { mode: 0o700 })
+    t.after(() => rm(executable))
+    const start = (await messages()).length
+    const oldLog = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_LOG = log
+    try {
+      assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(3000)), true)
+    } finally {
+      if (oldLog === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = oldLog
+    }
+    const idle = (await messages()).slice(start)
+    const prepared = idle.find(line => line.command === hermes.command && line.method === "session/new")
+    assert.ok(prepared)
+    const req = request()
+    await turn(bridge, { ...req, harness: hermes, modelId: "gpt-5.4", gatewayModelMetadata: { nonChat: [] },
+      env: { ...req.env, GH_TOKEN: "<GITHUB_TOKEN>" } })
+    const prompt = (await messages()).slice(start + idle.length).find(line => line.method === "session/prompt")
+    assert.ok(prompt)
+    assert.notEqual(prompt.pid, prepared.pid)
+    assert.ok("hasGitCredentials" in prompt && prompt.hasGitCredentials === true)
+    assert.ok("usesGatewayRelay" in prompt && prompt.usesGatewayRelay === true)
   })
 
   it("separates ACP phases without splitting a word around a tool result", async t => {
@@ -685,7 +1396,7 @@ describe("ACP process reuse", () => {
     const active = (await messages()).slice(idle.length)
     assert.deepEqual(active.map(line => line.method), ["initialize", "session/new", "session/set_model", "session/prompt"])
     assert.notEqual(active[0].pid, prepared.pid)
-    assert.ok(active.every(line => line.mcpToolTimeout === undefined))
+    assert.ok(active.every(line => line.mcpToolTimeout === "660000"))
     const acp = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.acp")
     assert.equal(acp?.attributes["moyai.acp.prewarm.rejection"], "mcp_timeout_mismatch")
     await waitForExit(prepared.pid)
@@ -762,8 +1473,8 @@ describe("ACP process reuse", () => {
     assert.equal(initializes, 0)
     assert.deepEqual(active.map(line => line.method),
       ["moyai/health", "session/set_config_option", "session/prompt"])
-    assert.ok(active.every(line => line.pid === prepared.pid && line.mcpToolTimeout === undefined))
-    assert.equal(prepared.mcpToolTimeout, undefined)
+    assert.ok(active.every(line => line.pid === prepared.pid && line.mcpToolTimeout === "660000"))
+    assert.equal(prepared.mcpToolTimeout, "660000")
     assert.equal(active[1].model, req.modelId)
   })
 
@@ -790,7 +1501,7 @@ describe("ACP process reuse", () => {
     assert.ok(active.every(line => line.pid === idle.filter(line => line.command === claude.command).at(-1)!.pid))
   })
 
-  it("defaults relayed Claude startup to no MCP wait and honors an explicit override", async t => {
+  it("defaults relayed Claude startup to a bounded MCP wait and honors an explicit override", async t => {
     const bridge = new AcpBridge({ maxProcesses: 1 })
     t.after(() => bridge.close())
     const key = "CLAUDE_CODE_MCP_STARTUP_WAIT_MS"
@@ -802,9 +1513,56 @@ describe("ACP process reuse", () => {
     delete process.env[key]
     const req = { ...request(), modelId: "claude-model", gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
     await turn(bridge, req)
-    assert.equal((await messages()).at(-1)!.mcpStartupWait, "0")
+    assert.equal((await messages()).at(-1)!.mcpStartupWait, "5000")
     await turn(bridge, { ...req, env: { ...req.env, [key]: "500" } })
     assert.equal((await messages()).at(-1)!.mcpStartupWait, "500")
+  })
+
+  it("strips the runner's NODE_ENV from directly launched adapters unless the turn overrides it", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const previous = process.env.NODE_ENV
+    process.env.NODE_ENV = "production"
+    t.after(() => {
+      if (previous === undefined) delete process.env.NODE_ENV
+      else process.env.NODE_ENV = previous
+    })
+    const req = request()
+    await turn(bridge, req)
+    const direct = (await messages()).slice(-4)
+    assert.deepEqual(direct.map(line => line.method), ["initialize", "session/new", "session/set_model", "session/prompt"])
+    assert.ok(direct.every(line => line.nodeEnv === undefined))
+    await turn(bridge, { ...req, runId: "override", env: { ...req.env, NODE_ENV: "development" } })
+    const overridden = (await messages()).at(-1)!
+    assert.equal(overridden.method, "session/prompt")
+    assert.equal(overridden.nodeEnv, "development")
+  })
+
+  it("strips the runner's NODE_ENV from prepared adapters adopted by a warm launch", async t => {
+    const bridge = new AcpBridge({ maxProcesses: 2 })
+    t.after(() => bridge.close())
+    const previous = { NODE_ENV: process.env.NODE_ENV, ACP_TEST_LOG: process.env.ACP_TEST_LOG }
+    process.env.NODE_ENV = "production"
+    process.env.ACP_TEST_LOG = log
+    t.after(() => {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    })
+    const req = { ...request(), modelId: "claude-model", gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
+    const before = (await messages()).length
+    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(1000)), true)
+    const idle = (await messages()).slice(before)
+    assert.ok(idle.length > 0)
+    assert.ok(idle.every(line => line.nodeEnv === undefined))
+    const prepared = idle.filter(line => line.command === claude.command).at(-1)!
+    assert.ok(idle.some(line => line.pid === prepared.pid && line.method === "session/new"))
+    await turn(bridge, req)
+    const active = (await messages()).slice(before + idle.length)
+    assert.deepEqual(active.map(line => line.method), ["moyai/health", "session/set_model", "session/prompt"])
+    assert.ok(active.every(line => line.pid === prepared.pid))
+    assert.ok(active.every(line => line.nodeEnv === undefined))
   })
 
   it("adopts the prepared Codex adapter and configures its provider with the first turn grant", async t => {
@@ -850,6 +1608,50 @@ describe("ACP process reuse", () => {
     assert.deepEqual(requests, [{
       url: "/api/internal/gateway/v1/models",
       authorization: `Bearer ${req.gatewayApiKey}`,
+    }])
+  })
+
+  it("switches the prepared Codex session to an exact model ID from the authenticated gateway catalog", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const modelId = "openai/gpt-5.4"
+    const requests: { url?: string; authorization?: string }[] = []
+    const upstream = createServer((req, res) => {
+      requests.push({ url: req.url, authorization: req.headers.authorization })
+      res.setHeader("content-type", "application/json")
+      res.end(JSON.stringify({ object: "list", data: [{ id: modelId, object: "model" }] }))
+    })
+    await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+    t.after(() => { upstream.closeAllConnections(); upstream.close() })
+    const gatewayBaseUrl = `http://127.0.0.1:${(upstream.address() as { port: number }).port}/api/internal/gateway/v1`
+    const env = { ACP_TEST_LOG: log, ACP_TEST_PROVIDERS: "1", ACP_TEST_CODEX_CATALOG: "1", MOYAI_CODEX_BUILTIN_CATALOG: join(root, "bundled.json") }
+    const previous = Object.entries(env).map(([key, value]) => {
+      const saved = process.env[key]
+      process.env[key] = value
+      return [key, saved] as const
+    })
+    t.after(() => {
+      for (const [key, value] of previous) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    })
+    const req = { ...request(), env, harness: codex, modelId, gatewayBaseUrl, gatewayApiKey: randomUUID() }
+    const before = (await messages()).length
+    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(1000)), true)
+    assert.deepEqual(requests, [])
+    const idle = await messages()
+    const prepared = idle.slice(before).find(line => line.command === codex.command && line.method === "session/new")!
+
+    assert.equal(await turn(bridge, req), `native-${prepared.pid}`)
+    const active = (await messages()).slice(idle.length)
+    assert.deepEqual(active.map(line => [line.method, line.model]), [
+      ["moyai/health", undefined], ["providers/set", undefined],
+      ["session/set_config_option", modelId], ["session/prompt", undefined],
+    ])
+    assert.ok(active.every(line => line.pid === prepared.pid))
+    assert.deepEqual(requests, [{
+      url: "/api/internal/gateway/v1/models", authorization: `Bearer ${req.gatewayApiKey}`,
     }])
   })
 
@@ -982,6 +1784,126 @@ describe("ACP process reuse", () => {
     setup = (await messages()).findLast(line => line.method === "session/new")
     assert.equal(setup?.processCwd, workspace)
     assert.equal(setup?.setupCwd, workspace)
+  })
+
+  it("rebinds a gateway-relayed Claude conversation to the sole checkout without reinitializing", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const workspace = await mkdtemp(join(root, "workspace-"))
+    const repo = join(workspace, "repositories", "example", "project")
+    await mkdir(repo, { recursive: true })
+    const req = { ...request(), gatewayBaseUrl: "https://gateway.example/api/internal/gateway/v1",
+      workspaceInstructions: "Follow project instructions." }
+    const nativeSessionId = await turn(bridge, req, workspace, "Follow project instructions.\n\nhello")
+    const initial = (await messages()).at(-1)!
+    assert.ok(nativeSessionId)
+
+    execFileSync("git", ["init", "--quiet", repo])
+    const offset = (await messages()).length
+    const events: RunnerStreamEvent[] = []
+    const resumed = { ...req, runId: "after-clone", nativeSessionId }
+    await bridge.runTurn(resumed, workspace, new AbortController().signal, event => events.push(event))
+    assert.equal(events.at(-1)?.type, "complete")
+    const calls = (await messages()).slice(offset)
+    const setup = calls.find(line => line.method === "session/resume")
+    assert.equal(setup?.pid, initial.pid)
+    assert.equal(setup?.nativeId, nativeSessionId)
+    assert.equal(setup?.setupCwd, repo)
+    assert.equal(setup?.processCwd, workspace)
+    assert.equal(calls.some(line => line.method === "initialize"), false)
+    assert.equal(calls.at(-1)?.pid, initial.pid)
+  })
+
+  it("preserves prewarmed Claude capabilities when the workspace path uses a different spelling", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const previousLog = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_LOG = log
+    t.after(() => {
+      if (previousLog === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = previousLog
+    })
+    const workspace = await mkdtemp(join(root, "workspace-"))
+    const before = (await messages()).length
+    assert.equal(await bridge.prewarm(workspace + "/.", false, AbortSignal.timeout(3000)), true)
+    const prepared = (await messages()).slice(before).find(line => line.command === claude.command && line.method === "session/new")!
+    const req = { ...request(), gatewayBaseUrl: "https://gateway.example/api/internal/gateway/v1" }
+    const nativeSessionId = await turn(bridge, req, workspace)
+    assert.equal(nativeSessionId, `native-${prepared.pid}`)
+
+    const repo = join(workspace, "repositories", "example", "project")
+    await mkdir(repo, { recursive: true })
+    execFileSync("git", ["init", "--quiet", repo])
+    const offset = (await messages()).length
+    const events: RunnerStreamEvent[] = []
+    await bridge.runTurn({ ...req, runId: "after-clone", nativeSessionId }, workspace,
+      new AbortController().signal, event => events.push(event))
+    assert.equal(events.at(-1)?.type, "complete")
+    const calls = (await messages()).slice(offset)
+    const resume = calls.find(line => line.method === "session/resume")
+    assert.equal(resume?.pid, prepared.pid)
+    assert.equal(resume?.setupCwd, repo)
+    assert.equal(calls.some(line => line.method === "initialize"), false)
+  })
+
+  it("restarts Claude in the checkout when the warm adapter rejects the rebound resume", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const workspace = await mkdtemp(join(root, "workspace-"))
+    const repo = join(workspace, "repositories", "example", "project")
+    await mkdir(repo, { recursive: true })
+    const req = { ...request(), gatewayBaseUrl: "https://gateway.example/api/internal/gateway/v1" }
+    const nativeSessionId = await turn(bridge, req, workspace)
+    assert.ok(nativeSessionId)
+    const initial = (await messages()).at(-1)!
+
+    execFileSync("git", ["init", "--quiet", repo])
+    await writeFile(join(workspace, "reject-rebound-resume"), "")
+    const offset = (await messages()).length
+    const events: RunnerStreamEvent[] = []
+    await bridge.runTurn({ ...req, runId: "after-clone", nativeSessionId }, workspace,
+      new AbortController().signal, event => events.push(event))
+    assert.equal(events.at(-1)?.type, "complete")
+
+    const calls = (await messages()).slice(offset)
+    const [warm, restarted] = calls.filter(line => line.method === "session/resume")
+    assert.equal(calls.filter(line => line.method === "session/resume").length, 2)
+    assert.equal(warm.pid, initial.pid)
+    assert.equal(warm.processCwd, workspace)
+    assert.notEqual(restarted.pid, initial.pid)
+    assert.equal(restarted.processCwd, repo)
+    for (const resume of [warm, restarted]) {
+      assert.equal(resume.nativeId, nativeSessionId)
+      assert.equal(resume.setupCwd, repo)
+    }
+    const prompts = calls.filter(line => line.method === "session/prompt")
+    assert.equal(prompts.length, 1)
+    assert.equal(prompts[0].pid, restarted.pid)
+    assert.equal(prompts[0].nativeId, nativeSessionId)
+  })
+
+  it("starts a new adapter after a clone when Claude supports only session load", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const workspace = await mkdtemp(join(root, "workspace-"))
+    const repo = join(workspace, "repositories", "example", "project")
+    await mkdir(repo, { recursive: true })
+    const req = { ...request(), gatewayBaseUrl: "https://gateway.example/api/internal/gateway/v1",
+      env: { ACP_TEST_LOG: log, ACP_TEST_LOAD_ONLY: "1" } }
+    const nativeSessionId = await turn(bridge, req, workspace)
+    const initial = (await messages()).at(-1)!
+
+    execFileSync("git", ["init", "--quiet", repo])
+    const offset = (await messages()).length
+    const events: RunnerStreamEvent[] = []
+    await bridge.runTurn({ ...req, runId: "after-clone", nativeSessionId }, workspace,
+      new AbortController().signal, event => events.push(event))
+    assert.equal(events.at(-1)?.type, "complete")
+    const setup = (await messages()).slice(offset).find(line => line.method === "session/load")
+    assert.notEqual(setup?.pid, initial.pid)
+    assert.equal(setup?.nativeId, nativeSessionId)
+    assert.equal(setup?.setupCwd, repo)
+    assert.equal(setup?.processCwd, repo)
   })
 
   it("runs from the workspace when an owner directory is unreadable", {
