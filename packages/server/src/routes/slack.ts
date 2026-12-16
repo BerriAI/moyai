@@ -11,8 +11,8 @@ const revision = z.string().uuid()
 const appCredentials = z.object({
   revision: revision.nullable(),
   clientId: z.string().trim().min(1).max(256),
-  clientSecret: z.string().trim().min(1).max(4096),
-  signingSecret: z.string().trim().min(1).max(4096),
+  clientSecret: z.string().trim().max(4096).optional(),
+  signingSecret: z.string().trim().max(4096).optional(),
 }).strict()
 const link = z.object({ code: z.string().trim().regex(/^[A-Z0-9]{2,32}\.[a-f0-9]{32}$/), allowTools: z.boolean() }).strict()
 const profileLink = z.object({ token: z.string().max(1024).regex(/^[\w-]+\.[\w-]+$/) }).strict()

@@ -20,6 +20,7 @@ const progressText: Record<WorkspaceProgress, string> = {
   running: "is working…",
   tool: "is using tools…",
 }
+const statusPriority = [progressText.tool, progressText.running, progressText.starting, progressText.queued]
 
 export interface SlackAppCredentials {
   clientId: string
@@ -271,16 +272,25 @@ export class SlackWorkspace {
 
   async status(): Promise<SlackStatus> {
     const settings = await this.current()
-    const base = { eventsUrl: this.eventsUrl, redirectUrl: this.redirectUrl }
+    const credentials = settings ?? this.providedApp
+    const base = {
+      eventsUrl: this.eventsUrl, redirectUrl: this.redirectUrl,
+      clientId: credentials?.clientId,
+      clientSecretSet: Boolean(credentials?.clientSecret),
+      signingSecretSet: Boolean(credentials?.signingSecret),
+      deploymentCredentials: Boolean(this.providedApp && credentials
+        && credentials.clientId === this.providedApp.clientId
+        && credentials.clientSecret === this.providedApp.clientSecret
+        && credentials.signingSecret === this.providedApp.signingSecret),
+    }
     if (!settings) return this.providedApp
       ? { revision: null, ...base, state: "pending" }
       : { revision: null, ...base, state: "disconnected" }
     if (!settings.botToken) {
-      return { revision: settings.revision, clientId: settings.clientId, ...base, state: "pending" }
+      return { revision: settings.revision, ...base, state: "pending" }
     }
     return {
       revision: settings.revision,
-      clientId: settings.clientId,
       workspace: settings.workspace,
       bot: settings.bot,
       ...base,
@@ -288,7 +298,7 @@ export class SlackWorkspace {
     }
   }
 
-  async saveApp(revision: string | null, app: SlackAppCredentials | null): Promise<SlackStatus> {
+  async saveApp(revision: string | null, app: Pick<SlackAppCredentials, "clientId"> & Partial<Omit<SlackAppCredentials, "clientId">> | null): Promise<SlackStatus> {
     if (app) assertWorkspaceEncryptionSecret(this.sessionSecret)
     await this.store.updateGatewayGrant(settingsKey, async raw => {
       const previous = this.decode(raw)
@@ -299,9 +309,18 @@ export class SlackWorkspace {
       if (previous && previous.clientId !== app.clientId) {
         throw new WorkspaceError("Disconnect the current Slack app before connecting a different one.", 409)
       }
+      const effective = previous ?? this.providedApp
+      const existing = effective?.clientId === app.clientId ? effective : undefined
+      const clientSecret = app.clientSecret || existing?.clientSecret
+      const signingSecret = app.signingSecret || existing?.signingSecret
+      if (!clientSecret || !signingSecret) {
+        throw new WorkspaceError("Enter the Client Secret and Signing Secret from your Slack app.")
+      }
       const next: SlackSettings = {
         ...previous,
-        ...app,
+        clientId: app.clientId,
+        clientSecret,
+        signingSecret,
         installation: previous?.installation ?? randomUUID(),
         revision: randomUUID(),
       }
@@ -440,20 +459,21 @@ export class SlackWorkspace {
   }
 
   private async updateThreadStatus(
-    installation: string, channel: string, threadTs: string, messageTs: string, status: string,
+    installation: string, channel: string, threadTs: string, handlerId: string, status: string,
   ) {
     const key = `slack:thread-status:${installation}:${channel}:${threadTs}`
     await this.store.updateGatewayGrant(key, async raw => {
       const entries = activeStatuses(this.box.open<ThreadStatuses>(key, raw))
-      if (status) entries[messageTs] = { status, expiresAt: Date.now() + statusLeaseMs }
-      else delete entries[messageTs]
+      if (status) entries[handlerId] = { status, expiresAt: Date.now() + statusLeaseMs }
+      else delete entries[handlerId]
       return Object.keys(entries).length ? this.box.seal(key, entries) : null
     })
     const token = await this.activeBotToken(installation)
     if (!token) return
     const readStatus = async () => {
       const entries = activeStatuses(this.box.open<ThreadStatuses>(key, await this.store.getGatewayGrant(key)))
-      return Object.values(entries)[0]?.status ?? ""
+      const statuses = Object.values(entries).map(entry => entry.status)
+      return statusPriority.find(status => statuses.includes(status)) ?? ""
     }
     let next = await readStatus()
     for (;;) {
@@ -520,12 +540,10 @@ export class SlackWorkspace {
     const threadTs = eventThreadTs ?? (!direct ? ts : undefined)
     const conversationId = threadTs ? `${channel}:${threadTs}` : channel
     const text = stripBotMention(rawText, settings.botUserId)
-    let ownsProgress: boolean | undefined
-    const activity = threadTs && (isMention || isChannelReply) ? threadProgress(async status => {
-      ownsProgress ??= await this.store.recordWebhookDelivery(`slack:status:${settings.installation}:${channel}:${ts}`, "slack")
-      if (!ownsProgress) return
-      await this.updateThreadStatus(settings.installation, channel, threadTs, ts, status)
-    }) : undefined
+    const handlerId = randomUUID()
+    const activity = threadTs && (isMention || isChannelReply)
+      ? threadProgress(status => this.updateThreadStatus(settings.installation, channel, threadTs, handlerId, status))
+      : undefined
     const target: PendingReply = {
       runId: "",
       sessionId: "",
