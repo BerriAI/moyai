@@ -56,9 +56,11 @@ test("simultaneous startup failures report the model error and recent sessions w
 test("an accepted recent sessions refresh clears only the list warning", async () => {
   const sessionError = "Couldn’t refresh this session."
   let recentSessionsError = RECENT_SESSIONS_ERROR
+  const recentSessionsGeneration = { current: 0 }
   let sessions = ["old"]
   await refreshRecentSessions(
     async () => ({ sessions: ["new"] }),
+    recentSessionsGeneration,
     () => true,
     (fresh) => { sessions = fresh },
     (message) => { recentSessionsError = message },
@@ -68,10 +70,74 @@ test("an accepted recent sessions refresh clears only the list warning", async (
   assert.equal(sessionAlertMessage(sessionError, recentSessionsError), sessionError)
 })
 
+test("an older recent sessions success does not clear a newer warning", async () => {
+  let resolveOlder!: (value: { sessions: string[] }) => void
+  let rejectNewer!: (reason?: unknown) => void
+  const recentSessionsGeneration = { current: 0 }
+  let recentSessionsError = ""
+  let sessions = ["old"]
+
+  const older = refreshRecentSessions(
+    () => new Promise<{ sessions: string[] }>((resolve) => { resolveOlder = resolve }),
+    recentSessionsGeneration,
+    () => true,
+    (fresh) => { sessions = fresh },
+    (message) => { recentSessionsError = message },
+  )
+  const newer = refreshRecentSessions(
+    () => new Promise<{ sessions: string[] }>((_, reject) => { rejectNewer = reject }),
+    recentSessionsGeneration,
+    () => true,
+    (fresh) => { sessions = fresh },
+    (message) => { recentSessionsError = message },
+  ).catch(() => {})
+
+  rejectNewer(new Error("network error"))
+  await newer
+  resolveOlder({ sessions: ["new"] })
+  await older
+
+  assert.deepEqual(sessions, ["old"])
+  assert.equal(recentSessionsError, RECENT_SESSIONS_ERROR)
+})
+
+test("an older recent sessions failure does not replace a newer successful refresh", async () => {
+  let rejectOlder!: (reason?: unknown) => void
+  let resolveNewer!: (value: { sessions: string[] }) => void
+  const recentSessionsGeneration = { current: 0 }
+  let recentSessionsError = RECENT_SESSIONS_ERROR
+  let sessions = ["old"]
+
+  const older = refreshRecentSessions(
+    () => new Promise<{ sessions: string[] }>((_, reject) => { rejectOlder = reject }),
+    recentSessionsGeneration,
+    () => true,
+    (fresh) => { sessions = fresh },
+    (message) => { recentSessionsError = message },
+  ).catch(() => {})
+  const newer = refreshRecentSessions(
+    () => new Promise<{ sessions: string[] }>((resolve) => { resolveNewer = resolve }),
+    recentSessionsGeneration,
+    () => true,
+    (fresh) => { sessions = fresh },
+    (message) => { recentSessionsError = message },
+  )
+
+  resolveNewer({ sessions: ["new"] })
+  await newer
+  rejectOlder(new Error("network error"))
+  await older
+
+  assert.deepEqual(sessions, ["new"])
+  assert.equal(recentSessionsError, "")
+})
+
 test("a cancelled recent sessions refresh preserves the existing warning and list", async () => {
   let accept = true
+  const recentSessionsGeneration = { current: 0 }
   const pending = refreshRecentSessions(
     async () => ({ sessions: ["new"] }),
+    recentSessionsGeneration,
     () => accept,
     () => assert.fail("cancelled refresh applied its list"),
     () => assert.fail("cancelled refresh cleared the warning"),
@@ -84,6 +150,7 @@ test("a detail-only revision increment does not drop the pending recent sessions
   let resolveDetail!: () => void
   let resolveList!: (value: { sessions: string[] }) => void
   const sessionRefreshRef = { current: 0 }
+  const recentSessionsGeneration = { current: 0 }
   let recentSessionsError = RECENT_SESSIONS_ERROR
   let sessions = ["old"]
 
@@ -97,6 +164,7 @@ test("a detail-only revision increment does not drop the pending recent sessions
     },
     (accept) => refreshRecentSessions(
       () => new Promise<{ sessions: string[] }>((resolve) => { resolveList = resolve }),
+      recentSessionsGeneration,
       accept,
       (fresh) => { sessions = fresh },
       (message) => { recentSessionsError = message },

@@ -4,16 +4,33 @@ export function sessionAlertMessage(sessionError: string, recentSessionsError: s
   return sessionError || recentSessionsError
 }
 
+function isCurrentRecentSessionsRequest(
+  generation: number,
+  recentSessionsGeneration: { current: number },
+  accept: () => boolean,
+) {
+  return accept() && generation === recentSessionsGeneration.current
+}
+
 export async function refreshRecentSessions<T>(
   listSessions: () => Promise<{ sessions: T }>,
+  recentSessionsGeneration: { current: number },
   accept: () => boolean,
   setSessions: (sessions: T) => void,
   setRecentSessionsError: (message: string) => void,
 ) {
-  const { sessions } = await listSessions()
-  if (!accept()) return
-  setSessions(sessions)
-  setRecentSessionsError("")
+  const generation = ++recentSessionsGeneration.current
+  try {
+    const { sessions } = await listSessions()
+    if (!isCurrentRecentSessionsRequest(generation, recentSessionsGeneration, accept)) return
+    setSessions(sessions)
+    setRecentSessionsError("")
+  } catch (error) {
+    if (isCurrentRecentSessionsRequest(generation, recentSessionsGeneration, accept)) {
+      setRecentSessionsError(RECENT_SESSIONS_ERROR)
+    }
+    throw error
+  }
 }
 
 export async function refreshSessionDetailAndList(
