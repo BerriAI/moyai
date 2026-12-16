@@ -1072,8 +1072,9 @@ describe("ACP process reuse", () => {
     const events: RunnerStreamEvent[] = []
     await bridge.runTurn({ ...request(), prompt: "unfinished progress" }, root, new AbortController().signal,
       event => events.push(event))
-    const updates = events.filter(event => event.type === "tool_call" && event.callId === "prog-1")
-    assert.deepEqual(updates.at(-1)?.details, {
+    const update = events.findLast(event => event.type === "tool_call" && event.callId === "prog-1")
+    assert.ok(update?.type === "tool_call")
+    assert.deepEqual(update.details, {
       kind: "execute", command: "npm test", output: "partial output", stderr: "diagnostic tail",
     })
     assert.equal(events.at(-1)?.type, "complete")
