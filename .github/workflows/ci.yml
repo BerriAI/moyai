@@ -41,8 +41,12 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci --no-audit --no-fund
-      - name: Typecheck workspaces before building
-        run: npm run typecheck --workspaces
+      - name: Typecheck each workspace from clean build outputs
+        run: |
+          for workspace in shared runner server web; do
+            npm exec -- tsc -b --clean
+            npm run typecheck --workspace "@moyai/$workspace"
+          done
       - run: npm run build
       - name: Run tests
         env:
