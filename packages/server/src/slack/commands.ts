@@ -202,9 +202,9 @@ export class SlackSessionCommands {
     }
     if (chat) {
       const resolved = await this.resolveChatSwitch(chat, sender, session.modelId)
-      if (!resolved || typeof resolved === "string") return resolved
       if (await isCurrent?.() === false ||
         (await this.messages.profile(installation, sender.senderId))?.linkId !== sender.linkId) return null
+      if (!resolved || typeof resolved === "string") return resolved
       command = resolved
     }
     if (!command) return

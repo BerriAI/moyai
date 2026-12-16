@@ -2273,7 +2273,8 @@ test("an owner can switch model and harness from plain Slack replies", async t =
   assert.equal((await store.getSession(linked.id))?.modelId, "openai/gpt-5")
 })
 
-test("a deleted Slack switch reply does not start a turn after its catalog lookup", { timeout: 5000 }, async t => {
+for (const outcome of ["match", "miss", "error"]) test(
+  `a deleted Slack switch reply does not start a turn after a catalog ${outcome}`, { timeout: 5000 }, async t => {
   let entered!: () => void
   let resume!: () => void
   const resolving = new Promise<void>(resolve => { entered = resolve })
@@ -2281,6 +2282,7 @@ test("a deleted Slack switch reply does not start a turn after its catalog looku
   const { reply, starts, store, workspace, delivered } = await sharedThread(t, async () => {
     entered()
     await gate
+    if (outcome === "error") throw new Error("Model catalog unavailable")
     return [{ id: "anthropic/claude-haiku-5-5", provider: "litellm" }]
   })
   const app = Fastify()
@@ -2294,7 +2296,7 @@ test("a deleted Slack switch reply does not start a turn after its catalog looku
     completed(response)
     return response
   })
-  const request = reply("1700.201", "switch to haiku", "U2", "message")
+  const request = reply("1700.201", outcome === "match" ? "switch to haiku" : "switch to release", "U2", "message")
   const deletion = {
     ...request, event_id: randomUUID(),
     event: { ...request.event, subtype: "message_deleted", previous_message: request.event },
