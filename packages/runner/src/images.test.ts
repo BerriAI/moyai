@@ -108,6 +108,7 @@ it("gives HTTP adapters a turn-local image tool, a file path and no image bytes"
   await truncate(source, GATEWAY_REQUEST_BYTES)
   assert.equal((await edit(source)).isError, true)
   assert.equal(calls, 5)
+  referenceBase64 = undefined
   status = 502
   const failed = await generate()
   assert.equal(failed.isError, true)
