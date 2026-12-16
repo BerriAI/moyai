@@ -29,6 +29,7 @@ import { computerEvents } from "./computer/events.js"
 import { slackServer } from "./slack.js"
 import { registerSkills } from "./skills.js"
 import { registerImages } from "./images.js"
+import { registerBackgroundWait } from "./background-wait.js"
 import { registerComputer } from "./computer/routes.js"
 import { prepareInputs, type ReadCapture } from "./attachments.js"
 import { registerSlackFiles, slackInputs } from "./slack-files.js"
@@ -148,6 +149,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const bridge = new AcpBridge()
   const skills = registerSkills(app)
   const images = registerImages(app, workspaceDir)
+  const waits = registerBackgroundWait(app, workspaceDir)
   const computer = options._computer !== undefined
     ? options._computer
     : (options.computer ?? process.env.MOYAI_COMPUTER_ENABLED === "true") ? registerComputer(app) : undefined
@@ -160,9 +162,22 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const admissions = new Map<string, "started" | "interrupted">()
   const decisions = new Map<string, boolean>()
   const sandboxShutdown = new Error("Sandbox runner is shutting down")
+  type AttachBinding = { runId: string; sessionId: string; writerEpoch: number }
+  let preparedMcp: { binding: AttachBinding; slackToken: string; files: ReturnType<typeof attachments.begin>;
+    attached: Promise<{ attached: boolean; servers: string[] }>;
+    expiry: ReturnType<typeof setTimeout>; cancel: AbortController } | undefined
+  const matchesAttach = (a: AttachBinding, b: AttachBinding) =>
+    a.runId === b.runId && a.sessionId === b.sessionId && a.writerEpoch === b.writerEpoch
+  const dropPreparedMcp = async (pending: NonNullable<typeof preparedMcp>) => {
+    clearTimeout(pending.expiry)
+    pending.cancel.abort()
+    try { return await bridge.cancelEarlyAttach(pending.binding) }
+    finally { if (preparedMcp === pending) preparedMcp = undefined }
+  }
 
   app.addHook("preClose", async () => {
     if (turn) activity.interruptRun(turn.runId, sandboxShutdown)
+    if (preparedMcp) await dropPreparedMcp(preparedMcp)
     await bridge.close()
   })
 
@@ -191,6 +206,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       turnAdmissionScope,
       ...(publicKey && { supportsWorkspacePreparation: true }),
       ...(isRestorePending() ? { needsRestore: true } : {}),
+      ...(process.env.MOYAI_ACP_PREWARM === "true" && { supportsPreparedMcpAttach: true }),
       // A viewer keeps this sandbox alive without blocking the next chat turn.
       ...(computer?.busy && state.canRelease ? { canRelease: false, canStartTurn: true, reason: "The desktop is in use" } : {}),
     }
@@ -220,6 +236,83 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     } finally {
       resetting = false
     }
+  })
+
+  app.post("/acp/prepared-mcp-attach", async (request, reply) => {
+    const state = activity.getActivity()
+    if (resetting || preparedMcp || !state.canRelease || isRestorePending()) {
+      return { attached: false, servers: [] }
+    }
+    const body = request.body as {
+      runId?: unknown; sessionId?: unknown; writerEpoch?: unknown
+      gatewayBaseUrl?: unknown; gatewayMcpToken?: unknown; slackToken?: unknown
+      admissionScope?: unknown
+    } | null | undefined
+    if (!body || typeof body.runId !== "string" || !body.runId
+        || typeof body.sessionId !== "string" || !body.sessionId
+        || typeof body.writerEpoch !== "number" || !Number.isSafeInteger(body.writerEpoch)
+        || typeof body.gatewayBaseUrl !== "string" || !body.gatewayBaseUrl) {
+      return reply.status(400).send({ error: "Invalid request" })
+    }
+    // Admission scope is required: fence to the reservation scope established by the server's
+    // activity probe. If the runner has reset since then, or the scope is missing, refuse.
+    if (body.admissionScope !== turnAdmissionScope || admissions.has(body.runId) ||
+        (state.sessionId !== null && state.sessionId !== body.sessionId) || state.writerEpoch > body.writerEpoch) {
+      return { attached: false, servers: [] }
+    }
+    if (typeof body.slackToken !== "string" || !body.slackToken) {
+      return reply.status(400).send({ error: "Invalid Slack grant" })
+    }
+    const slack = slackServer(body.slackToken)
+    if (!slack) return { attached: false, servers: [] }
+    const binding = { runId: body.runId, sessionId: body.sessionId, writerEpoch: body.writerEpoch }
+    const cancel = new AbortController()
+    const files = attachments.begin(slack, cancel.signal)
+    const pending = {
+      binding, slackToken: body.slackToken, files, cancel,
+      attached: bridge.earlyAttachPreparedMcp({
+        ...binding,
+        gatewayBaseUrl: body.gatewayBaseUrl,
+        gatewayMcpToken: typeof body.gatewayMcpToken === "string" ? body.gatewayMcpToken : undefined,
+        slack, slackFiles: files,
+      }),
+      expiry: setTimeout(() => { void dropPreparedMcp(pending) }, 30_000).unref(),
+    }
+    preparedMcp = pending
+    try {
+      const result = await pending.attached
+      if (!result.attached && preparedMcp === pending) await dropPreparedMcp(pending)
+      return result
+    } catch (error) {
+      if (preparedMcp === pending) await dropPreparedMcp(pending)
+      throw error
+    }
+  })
+
+  app.delete("/acp/prepared-mcp-attach", async (request, reply) => {
+    const body = request.body as {
+      runId?: unknown; sessionId?: unknown; writerEpoch?: unknown; admissionScope?: unknown
+    } | null | undefined
+    if (!body || typeof body.runId !== "string" || !body.runId
+        || typeof body.sessionId !== "string" || !body.sessionId
+        || typeof body.writerEpoch !== "number" || !Number.isSafeInteger(body.writerEpoch)) {
+      return reply.status(400).send({ error: "Invalid request" })
+    }
+    // Require scope on DELETE: a cancel from the wrong server must not dispose a live entry.
+    if (typeof body.admissionScope !== "string" || body.admissionScope !== turnAdmissionScope) {
+      return reply.status(409).send({ error: "Runner turn admission scope changed" })
+    }
+    const binding = { runId: body.runId, sessionId: body.sessionId, writerEpoch: body.writerEpoch }
+    if ((preparedMcp?.binding.runId === binding.runId && !matchesAttach(preparedMcp.binding, binding)) ||
+        (turn?.runId === binding.runId && (turn.sessionId !== binding.sessionId || turn.epoch !== binding.writerEpoch))) {
+      return reply.status(409).send({ error: "Prepared turn binding changed" })
+    }
+    if (!admissions.has(binding.runId)) admissions.set(binding.runId, "interrupted")
+    if (turn?.runId === binding.runId && turn.sessionId === binding.sessionId && turn.epoch === binding.writerEpoch) {
+      activity.interruptRun(binding.runId)
+    }
+    return preparedMcp && matchesAttach(preparedMcp.binding, binding)
+      ? dropPreparedMcp(preparedMcp) : bridge.cancelEarlyAttach(binding)
   })
 
   let pushing = false
@@ -334,6 +427,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     turnAdmissionScope = randomUUID()
     resetting = true
     try {
+      if (preparedMcp) await dropPreparedMcp(preparedMcp)
       await bridge.clear()
       await computer?.reset()
       turn = undefined
@@ -362,6 +456,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     activity.assertEpoch(parsed.sessionId, parsed.writerEpoch)
     resetting = true
     try {
+      if (preparedMcp) await dropPreparedMcp(preparedMcp)
       await bridge.clear()
       await rm(join(workspaceDir, workspacePreparationState), { recursive: true, force: true })
       const bytes = await withRunnerSpan(
@@ -396,6 +491,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     activity.assertEpoch(parsed.sessionId, parsed.writerEpoch)
     resetting = true
     try {
+      if (preparedMcp) await dropPreparedMcp(preparedMcp)
       await bridge.clear()
       const bytes = await withRunnerSpan(
         "moyai.runner.checkpoint",
@@ -422,6 +518,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     const { runId } = request.params as { runId: string }
     if (!admissions.has(runId)) admissions.set(runId, "interrupted")
     const interrupted = activity.interruptRun(runId)
+    if (preparedMcp?.binding.runId === runId) {
+      await dropPreparedMcp(preparedMcp)
+      return reply.send({ ok: true })
+    }
     if (!interrupted && turn?.runId === runId) {
       const result = turn.completedResult()
       if (result !== undefined) return reply.send({ ok: false, result, nativeSessionId: turn.nativeSessionId() })
@@ -508,6 +608,14 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     // Claim the workspace before the first await, including checkpoint restore.
     const controller = activity.startRun(parsed.runId)
     admissions.set(parsed.runId, "started")
+    const pending = preparedMcp
+    const reuseFiles = Boolean(pending && scope === turnAdmissionScope && matchesAttach(pending.binding, parsed) &&
+      !pending.cancel.signal.aborted && pending.slackToken === parsed.slackToken && !parsed.restoreUrl &&
+      parsed.harness.id === "claude-code" && !parsed.nativeSessionId)
+    if (reuseFiles && pending) {
+      clearTimeout(pending.expiry)
+      controller.signal.addEventListener("abort", () => pending.cancel.abort(), { once: true })
+    }
     decisions.clear()
     const stream = new TurnStream(parsed.runId, parsed.sessionId, parsed.writerEpoch)
     const slack = slackServer(parsed.slackToken)
@@ -538,6 +646,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
         },
         async () => {
           let workspaceLost = false
+          if (pending && !reuseFiles) await dropPreparedMcp(pending)
           if (parsed.restoreUrl) {
             await bridge.clear()
             await withRunnerSpan(
@@ -604,13 +713,22 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           const prepared = await skills.begin(parsed, controller.signal)
           if (slack) {
             additionalServers.slack = slack
-            const files = attachments.begin(slack, controller.signal)
+            let files
+            if (reuseFiles && pending) {
+              const attached = await pending.attached.then(result => result.attached, () => false)
+              if (attached && !pending.cancel.signal.aborted) files = pending.files
+              else await dropPreparedMcp(pending)
+            }
+            controller.signal.throwIfAborted()
+            files ??= attachments.begin(slack, controller.signal)
             if (files) additionalServers.slack_files = files
           }
           controller.signal.throwIfAborted()
           const imageServer = images.begin(parsed, controller.signal, emit)
           if (imageServer) additionalServers.images = imageServer
           delete parsed.gatewayImageToken
+          const waitServer = waits.begin(controller.signal)
+          if (waitServer) additionalServers.wait = waitServer
           const local = computer?.begin(parsed, controller.signal)
           const tokens = [local, prepared?.skillServer, ...Object.values(additionalServers)].flatMap(server => server ? [server.token] : [])
           secrets.push(...tokens)
@@ -631,11 +749,13 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
         }
       })
       .finally(() => images.end())
+      .finally(() => waits.end())
       .finally(async () => {
         await input.disconnect()
         await skills.end().catch(() => {
           stream.emit({ type: "status", message: "Could not remove temporary skill files." }, secrets)
         })
+        if (pending && preparedMcp === pending) await dropPreparedMcp(pending)
         attachments.end()
         await computer?.end().catch(() => {
           stream.emit({ type: "status", message: "Could not finish the screen recording." }, secrets)
