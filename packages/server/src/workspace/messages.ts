@@ -68,6 +68,25 @@ export class SecretBox {
 export type WorkspaceProgress = "queued" | "starting" | "running" | "tool"
 export type TurnNotice = "message" | "completed" | "failed" | "interrupted" | "timeout" | "reply_unavailable" | { approvalId: string }
 
+function toolProgress({ name, details }: SessionEvent["payload"]) {
+  const kind = details && typeof details === "object" && "kind" in details ? details.kind : undefined
+  const tool = typeof name === "string" ? name.toLowerCase().split(/[^a-z0-9_]/, 1)[0] : ""
+  if (kind === "execute" || /^(bash|shell|terminal|exec_command)$/.test(tool)) return "Running command…"
+  if (kind === "edit" || /^(edit|write|apply_patch|multiedit)$/.test(tool)) return "Editing files…"
+  if (/^(read|read_file|view)$/.test(tool)) return "Reading files…"
+  if (/^(search|grep|glob|rg|ls|list_files)$/.test(tool)) return "Searching codebase…"
+  return "Using tools…"
+}
+
+function statusProgress(payload: SessionEvent["payload"]) {
+  if (payload.code || payload.status === "interrupted" || typeof payload.message !== "string") return
+  const text = payload.message.trim()
+  // Status text is already redacted by the runner. Do not forward diagnostics,
+  // serialized data, commands, or opaque identifiers into the Slack thread.
+  if (text.length <= 60 && /^[\p{L}]{1,20}(?: [\p{L}]{1,20})*[.!…]?$/u.test(text)
+    && !/\b(?:error|fail(?:ed|ure)?|could not|secret|token|password|credential|bearer)\b/i.test(text)) return text
+}
+
 export interface SenderProfile {
   senderId: string
   linkId: string
@@ -112,12 +131,12 @@ export interface WorkspaceContext {
   route?(sender: SenderProfile): Promise<ConversationRoute | string | undefined>
   linkId?: string | null
   admitted?(): Promise<void>
-  progress?(phase: WorkspaceProgress): void
+  progress?(phase: WorkspaceProgress, detail?: string): void
   isCurrentInstallation?(): Promise<boolean>
   offerProfileLink?(): Promise<void>
   loadThreadContext?(): Promise<string | undefined>
   onQueued?(store: Store, runId: string, cursor: number, ownerId: string, linkId: string): Promise<void>
-  notifyTurn?(runId: string, notice: TurnNotice): Promise<void>
+  notifyTurn?(runId: string, notice: TurnNotice | "started"): Promise<void>
 }
 
 export type WorkspaceSessions = Pick<SessionOrchestrator, "createSession" | "startTurn" | "watchEvents">
@@ -624,6 +643,7 @@ export class WorkspaceMessages {
       const { run, deduplicated } = started
       await context.admitted?.()
       if (deduplicated) return
+      if (!signal.aborted) await context.notifyTurn?.(run.id, "started").catch(() => {})
       await this.markSeen(installation, message.id).catch(() => {})
       const notice = await this.watchRun(context, session.id, run.id, session.latestEventSeq)
       if (notice && !signal.aborted) await context.notifyTurn?.(run.id, notice).catch(() => {})
@@ -656,7 +676,6 @@ export class WorkspaceMessages {
     })
     const abort = () => finish(context.signal.aborted ? undefined : "timeout")
     let replyUnavailable = false
-    let startedOutput = false
     let pending = Promise.resolve()
     const notify = (notice: TurnNotice) => {
       pending = pending.then(async () => {
@@ -665,13 +684,14 @@ export class WorkspaceMessages {
     }
     const receive = (event: SessionEvent) => {
       if (event.runId !== runId || signal.aborted) return
-      if (event.kind === "tool_call") context.progress?.("tool")
-      if (event.kind === "sandbox_allocated" || event.kind === "sandbox_resumed" ||
-        event.kind === "tool_result" || event.kind === "assistant_delta") context.progress?.("running")
-      if (event.kind === "status" && event.payload.code === "reply_unavailable") replyUnavailable = true
-      if (event.kind === "assistant_segment" || (!startedOutput && event.kind === "tool_call")) {
-        startedOutput = true
-        notify("message")
+      if (event.kind === "tool_call") context.progress?.("tool", toolProgress(event.payload))
+      if (event.kind === "sandbox_allocated" || event.kind === "sandbox_resumed") context.progress?.("running", "Workspace ready…")
+      if (event.kind === "assistant_delta") context.progress?.("running", "Writing response…")
+      if (event.kind === "assistant_segment") notify("message")
+      if (event.kind === "status") {
+        if (event.payload.code === "reply_unavailable") replyUnavailable = true
+        const detail = statusProgress(event.payload)
+        if (detail) context.progress?.("running", detail)
       }
       if (event.kind === "assistant_message") finish(replyUnavailable ? "reply_unavailable" : "completed")
       if (event.kind === "error") finish("failed")

@@ -74,7 +74,6 @@ export class SlackNotices {
         if (current?.lease?.id !== id) return raw
         if (sent && typeof notice === "string" && notice !== "message") return null
         if (sent && notice !== "message") current.sent = [...current.sent ?? [], kind]
-        current.working = claimed.working
         current.through = claimed.through
         current.pendingDirection = claimed.pendingDirection
         current.issue = claimed.issue

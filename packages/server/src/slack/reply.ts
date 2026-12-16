@@ -15,7 +15,6 @@ export interface Destination {
   /** Absent on older turns whose output must stay private. */
   nativeReply?: boolean
   issue?: "missing_scope" | "unavailable"
-  working?: boolean
   through?: number
   pendingDirection?: number
   legacyOffset?: number
@@ -91,12 +90,7 @@ export async function replyInPlace(
   const messages = workspaceOutput(events, watch.through !== undefined)
     .filter(message => typeof message.text === "string" && message.text.trim())
   const replies = repliesToDirections(events, watch.pendingDirection)
-  const needsOpening = !watch.working && watch.through === undefined
-  // Slack's typing indicator can't carry a link. On a direct request that
-  // starts silently with a tool, make the working message the opening.
-  const tool = needsOpening && !messages.length && source.intent !== "reply"
-    && !events.some(event => event.kind === "assistant_message") && events.find(event => event.kind === "tool_call")
-  if (tool) messages.push({ seq: tool.seq, index: undefined, text: "Working…", final: false })
+  const needsOpening = watch.through === undefined && watch.legacyOffset === undefined
   for (const message of messages) {
     if (!message.final && replies.get(message.seq) !== "answered" && !(needsOpening && message === messages[0])) continue
     const { seq, index, text } = message
@@ -126,8 +120,7 @@ export async function replyInPlace(
         throw error
       }
     }
-    if (tool) watch.working = true
-    else if (index === undefined) {
+    if (index === undefined) {
       // A direction can precede the delivery cursor when the opening was
       // already streaming. Preserve it until a later message answers it.
       watch.pendingDirection = replies.get(seq) === "pending" ? seq : undefined
