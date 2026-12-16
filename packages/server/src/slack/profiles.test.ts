@@ -18,11 +18,15 @@ test("profiles persist per account and respect the limit", async () => {
     assert.equal(await profiles.save("inst", "user", `p${index}`, { harnessId: "codex", modelId: "m" }), undefined)
   }
   assert.match((await profiles.save("inst", "user", "over", { harnessId: "codex", modelId: "m" }))!, /Delete one first/)
+  assert.match((await profiles.save("inst", "user", "constructor", { harnessId: "codex", modelId: "m" }))!, /Delete one first/)
   // Overwriting an existing name is allowed at the limit.
   assert.equal(await profiles.save("inst", "user", "fast", { harnessId: "hermes", modelId: "m3" }), undefined)
   assert.equal(await profiles.remove("inst", "user", "missing"), false)
   assert.equal(await profiles.remove("inst", "user", "fast"), true)
   assert.equal((await profiles.all("inst", "user")).fast, undefined)
+  assert.equal(await profiles.remove("inst", "user", "constructor"), false)
+  assert.equal(await profiles.save("inst", "user", "constructor", { harnessId: "codex", modelId: "m" }), undefined)
+  assert.equal(await profiles.remove("inst", "user", "constructor"), true)
 })
 
 const logo = (id: string) => `https://moyai.example/harness-logos/${id}.png`

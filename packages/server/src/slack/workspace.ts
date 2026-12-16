@@ -834,11 +834,13 @@ export class SlackWorkspace {
     if (!sender) return respond("Link your Slack profile to Moyai first, then mention me in this thread.")
     const session = await this.messages.conversationSession(
       settings.installation, click.userId, sender.account.userId, `${click.channel}:${click.threadTs}`)
-    if (!session) return respond("Only the session owner can use these controls in their own thread.")
+    if (!session || session.teamId !== sender.account.teamId) {
+      return respond("Only the session owner can use these controls in their own thread.")
+    }
     const request = { installation: settings.installation, channel: click.channel, threadTs: click.threadTs }
     if (click.kind === "profile") {
       if (!click.name) return respond("Pick a profile from the dropdown first, then tap Save.")
-      const profile = (await this.profiles.all(settings.installation, sender.account.userId))[click.name]
+      const profile = await this.profiles.get(settings.installation, sender.account.userId, click.name)
       if (!profile) return respond(`No profile named \`${click.name}\` anymore. Send \`/profile\` for a fresh list.`)
       return respond(await this.commands.applyProfile(request, click.userId, session, profile, sender.account.revision))
     }

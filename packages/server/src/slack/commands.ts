@@ -333,12 +333,12 @@ export class SlackSessionCommands {
         ? `Deleted profile \`${command.name}\`.`
         : `No profile named \`${command.name}\`.`
     }
-    const profiles = await this.profiles.all(installation, userId)
     if (command.op === "apply") {
-      const profile = profiles[command.name]
+      const profile = await this.profiles.get(installation, userId, command.name)
       if (!profile) return `No profile named \`${command.name}\`. Send \`/profile\` to see yours.`
       return this.applyProfile(request, sender.senderId, session, profile, sender.account.revision)
     }
+    const profiles = await this.profiles.all(installation, userId)
     return profileListReply(threadTs, { harnessId: session.harnessId, modelId: session.modelId }, profiles, name, this.logo)
   }
 

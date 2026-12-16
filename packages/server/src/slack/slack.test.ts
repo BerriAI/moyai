@@ -2617,6 +2617,32 @@ test("a failed signed Save remains pending and is recovered without Slack redeli
   assert.equal((await store.getSession(source.id))?.modelId, "test/recovered-model")
 })
 
+test("a picker cannot change an old thread after the owner relinks on another team", async t => {
+  const { workspace, send, login, store, starts, root, installation } = await sharedThread(t)
+  const original = (await store.getSession(starts[0].sessionId))!
+  const moved = { ...user, teamId: "new-team" }
+  await store.updateGatewayGrant(user.id, async () => login.seal(`grant:${user.id}`, {
+    user: moved, revision: "moved", expires: Date.now() + 60_000, renewAt: Date.now() + 60_000,
+  }))
+  const code = (await send(slackEvent("link", "im", "U2")))!.split("`")[1]
+  await workspace.messages.link(installation, code, moved, false)
+  assert.equal((await workspace.messages.profile(installation, "U2"))?.account.teamId, moved.teamId)
+  const block = `moyai_pick_model:${root}`
+  await workspace.handleInteraction({
+    type: "block_actions", team: { id: "T1" }, user: { id: "U2" }, channel: { id: "C1" },
+    actions: [{ block_id: block, action_id: "save", action_ts: "1701.001" }],
+    state: { values: { [block]: { pick_model: { selected_option: { value: "test/other" } } } } },
+  })
+  assert.equal((await store.getSession(original.id))!.modelId, original.modelId)
+})
+
+test("a profile named constructor is available only after the owner saves it", async t => {
+  const { send, reply } = await sharedThread(t)
+  assert.match((await send(reply("1700.101", "/profile constructor", "U2")))!, /No profile named/)
+  assert.match((await send(reply("1700.102", "/profile save constructor", "U2")))!, /Saved `constructor`/)
+  assert.match((await send(reply("1700.103", "/profile constructor", "U2")))!, /Already using/)
+})
+
 test("a profile Save tap applies the saved agent and model for the owner only", async t => {
   const { send, reply, store, starts, turns, workspace, responses, root } = await sharedThread(t)
   const app = Fastify()
