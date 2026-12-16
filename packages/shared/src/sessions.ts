@@ -75,6 +75,7 @@ export type Run = z.infer<typeof RunSchema>
 
 export const SessionEventKindSchema = z.enum([
   "user_message",
+  "conversation_changed",
   "task_started",
   "task_result",
   "assistant_delta",

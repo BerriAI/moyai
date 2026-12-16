@@ -6,6 +6,7 @@ import "./style.css"
 import { initializeAppearance } from "./appearance"
 import { GatewaySignIn, type AccountUpdate, type GatewayAccount } from "./components/GatewaySignIn"
 import { readSlackProfileLink, SlackProfileLink } from "./components/SlackProfileLink"
+import { SlackOrigins } from "./components/SlackThread"
 import { Sidebar, type NavTab } from "./components/Sidebar"
 import type { SettingsSection } from "./components/Settings"
 import { MoyaiBrand, SidebarToggle } from "./brand"
@@ -244,7 +245,7 @@ function App({ account, onAccountChange, initialDraft }: {
   }
 
   return (
-    <div className="app">
+    <SlackOrigins sessions={sessions}><div className="app">
       <Sidebar
         account={account}
         collapsed={activeTab === "settings" ? settingsCollapsed : sessionsCollapsed}
@@ -365,7 +366,7 @@ function App({ account, onAccountChange, initialDraft }: {
           </React.Suspense>
         )}
       </main>
-    </div>
+    </div></SlackOrigins>
   )
 }
 

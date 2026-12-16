@@ -1,7 +1,7 @@
 import React from "react"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import {
-  Bot, BookOpen, Clock3, House, Link2, LogOut, Moon, Plug, Search, Settings as SettingsIcon, SquarePen, Sun, Trash2,
+  Bot, BookOpen, Clock3, House, Link2, LogOut, Moon, Plug, Search, Settings as SettingsIcon, Slack, SquarePen, Sun, Trash2,
 } from "lucide-react"
 import type { Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -11,6 +11,7 @@ import type { GatewayAccount } from "./GatewaySignIn"
 import { currentAppearance, setAppearance, subscribeAppearance } from "../appearance"
 import { ManagementDialog } from "./ManagementUI"
 import { SessionStatus, sessionStatus } from "./SessionStatus"
+import { SlackSessions } from "./SlackThread"
 import "./sidebar.css"
 
 const destinations = [
@@ -102,6 +103,7 @@ export function Sidebar({
   sessions, activeSessionId, onSelectSession, onDeleteSession,
 }: SidebarProps) {
   const [search, setSearch] = React.useState("")
+  const slack = React.useContext(SlackSessions)
   const [deleting, setDeleting] = React.useState<Session>()
   const [busy, setBusy] = React.useState(false)
   const term = search.trim().toLowerCase()
@@ -166,7 +168,8 @@ export function Sidebar({
             <button className="sidebar-session-link" onClick={() => open(session.id)}
               aria-current={activeTab === "sessions" && activeSessionId === session.id ? "page" : undefined}
               title={`${session.title} · ${sessionStatus[session.status]}`}>
-              <span className="session-title">{session.title}</span>
+              {slack.has(session.id) && <Slack size={15} aria-label="Slack" />}
+              <span className="session-title">{slack.has(session.id) ? session.title.replace(/^Slack · /, "") : session.title}</span>
               {session.linkedFromSessionId && <Link2 size={13} aria-label="Linked session" />}
               <SessionStatus status={session.status} compact />
             </button>

@@ -7,6 +7,8 @@ import { captureLinks } from "./computerMedia"
 import { MessageText } from "./Mention"
 import { ApprovalRequest } from "./ApprovalRequest"
 import { SessionActivity } from "./SessionActivity"
+import { SlackMessage, useSlackThread } from "./SlackThread"
+import type { SlackMessageView } from "./slackTimeline"
 import { sessionTimeline } from "./sessionTimeline"
 import { ErrorNotice } from "./ManagementUI"
 
@@ -60,7 +62,8 @@ interface TranscriptProps {
 }
 
 export function Transcript({ session, sessions, events, approvals, harnesses, media, running, onSelectSession, onDecideApproval }: TranscriptProps) {
-  const timeline = React.useMemo(() => sessionTimeline(events), [events])
+  const { merged, failed, retry } = useSlackThread(session.id, events)
+  const timeline = React.useMemo(() => sessionTimeline(merged), [merged])
   const viewport = React.useRef<HTMLDivElement>(null)
   const follow = React.useRef(true)
   const lastEventId = React.useRef<string | undefined>(undefined)
@@ -78,10 +81,10 @@ export function Transcript({ session, sessions, events, approvals, harnesses, me
 
   React.useLayoutEffect(() => {
     const latest = events.at(-1)
-    const sent = latest?.kind === "user_message" && latest.id !== lastEventId.current
+    const sent = latest?.kind === "user_message" && !latest.payload.source && latest.id !== lastEventId.current
     lastEventId.current = latest?.id
     if (follow.current || sent) jump()
-  }, [events, approvals, running])
+  }, [events, merged, approvals, running])
 
   return <div className="transcript-wrap">
     <div className="transcript" role="region" aria-label="Conversation" tabIndex={0} ref={viewport}
@@ -93,6 +96,7 @@ export function Transcript({ session, sessions, events, approvals, harnesses, me
       <div className="transcript-body" onLoadCapture={event => {
         if (follow.current && event.target instanceof HTMLImageElement) jump()
       }}>
+        {failed && <p role="status" className="management-muted">Slack history unavailable. <button onClick={retry}>Retry</button></p>}
         {timeline.map(item => {
           if (item.kind === "activity") return <SessionActivity key={`activity-${item.id}`}
             notes={item.notes} tools={item.tools} reasoningTokens={item.reasoningTokens} running={running && !item.finished} />
@@ -108,6 +112,7 @@ export function Transcript({ session, sessions, events, approvals, harnesses, me
               {text && <ResponseText text={text} sessionId={session.id} media={media} />}
             </article>
           }
+          if (kind === "user_message" && payload.slack) return <SlackMessage key={id} message={payload.slack as SlackMessageView} />
           if (kind === "user_message") return <article key={id} className="message user-message" aria-label="You">
             <MessageText text={text} mentions={payload.mentions} />
           </article>

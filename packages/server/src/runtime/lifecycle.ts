@@ -43,6 +43,8 @@ interface NewSession {
 }
 
 interface TurnInput {
+  /** The authored message can differ from the execution prompt on a workspace turn. */
+  message?: { text: string; source: Record<string, string> }
   mentions?: Mention[]
   interactive?: boolean
   loginRevision?: string
@@ -349,7 +351,8 @@ export class SessionOrchestrator {
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
     })
     const event = await store.appendEvent(session.id, run.id, "user_message", {
-      text: params.prompt, userId: params.userId, ...(params.mentions && { mentions: params.mentions }),
+      ...(params.message ?? { text: params.prompt }), userId: params.userId, ...(params.mentions && { mentions: params.mentions }),
+      ...(params.message && params.message.text !== params.prompt && { contextRunId: run.id }),
     })
     const actor: TurnActor = {
       userId: params.userId, teamId: params.teamId ?? session.teamId,
@@ -795,6 +798,18 @@ export class SessionOrchestrator {
     }, { parentContext })
   }
 
+  // A harness switch copies events without their original run IDs. Keep the
+  // execution prompt in its run and follow this server-authored reference for
+  // model history only. The browser always receives the authored text.
+  private async executionText(event: SessionEvent) {
+    const id = event.payload.contextRunId
+    if (typeof id === "string") {
+      const run = await this.store.getRun(id)
+      if (run) return run.prompt
+    }
+    return String(event.payload.text ?? "")
+  }
+
   private async turnContext(run: Run) {
     let mentions: Mention[] | undefined
     const history: Array<{ role: "user" | "assistant"; content: string }> = []
@@ -810,7 +825,7 @@ export class SessionOrchestrator {
     }
     for (const event of events) {
       if (!prior.has(event.runId) || typeof event.payload.text !== "string") continue
-      if (event.kind === "user_message") history.push({ role: "user", content: event.payload.text })
+      if (event.kind === "user_message") history.push({ role: "user", content: await this.executionText(event) })
       if (event.kind === "assistant_message") history.push({ role: "assistant", content: event.payload.text })
     }
     return { history, mentions }
@@ -1197,7 +1212,7 @@ export class SessionOrchestrator {
     for (const evt of sourceEvents) {
       if (evt.kind === "user_message") {
         hasMessages = true
-        transcriptLines.push(`### User`, ``, String(evt.payload.text ?? ""), ``)
+        transcriptLines.push(`### User`, ``, await this.executionText(evt), ``)
       } else if (evt.kind === "assistant_message") {
         hasMessages = true
         transcriptLines.push(`### Assistant (${sourceHarnessName})`, ``, String(evt.payload.text ?? ""), ``)

@@ -21,6 +21,11 @@
 }
 .jump-to-latest:hover { background: var(--ui-secondary); }
 .message { font-size: 15px; line-height: 1.68; min-width: 0; }
+.slack-message { white-space: pre-wrap; }
+.slack-message a { display: flex; align-items: center; gap: 6px; width: fit-content; margin-bottom: 3px; font-size: 12px; color: var(--ui-muted); }
+.slack-message a:hover { color: var(--ui-accent); }
+.slack-message a strong { font-weight: 550; }
+.slack-message a svg { flex: none; }
 .user-message {
   align-self: flex-end; max-width: 82%; white-space: pre-wrap; padding: 11px 17px;
   background: var(--ui-secondary); border-radius: 17px; line-height: 1.55;
