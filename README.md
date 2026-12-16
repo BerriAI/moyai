@@ -153,9 +153,26 @@ opensandbox:
 ```
 
 Specify CPU in cores or millicores (`500m`) and memory with a unit (`512Mi`, `16Gi`).
-Omitted fields inherit the blueprint defaults of `1` and `4Gi` for `portable-default`,
-or `2` and `4Gi` for `fast-sandbox-kvm`. After the rollout, check `cpuLimit` and `memoryLimit`
-with `GET /api/blueprints`. Existing sandboxes pick up the new size on their next allocation.
+Omitted fields inherit the blueprint defaults of `1` CPU and `4Gi` for `portable-default`,
+or `2` CPUs and `4Gi` for `fast-sandbox-kvm`. After the rollout, check `cpuLimit`, `cpuRequest`
+and `memoryLimit` with `GET /api/blueprints`. Existing sandboxes pick up the new size on their
+next allocation.
+
+Kubernetes schedules on CPU requests and throttles at CPU limits. By default `portable-default`
+still requests `500m` and can burst up to `1` CPU when node capacity is available. Memory always
+requests its full limit, and `fast-sandbox-kvm` requests its full CPU limit by default.
+Setting `cpu` keeps the legacy sizing: the sandbox then reserves the explicit limit you set.
+Add `cpuRequest` (at most `cpu`) to reserve less than the limit and keep bursting:
+
+```yaml
+opensandbox:
+  blueprintResources:
+    portable-default:
+      cpu: "2"
+      cpuRequest: 500m
+```
+
+A memory-only override keeps the default `500m` CPU request for `portable-default`.
 
 The chart's top-level `resources` sets the Moyai server size. If you use
 `opensandbox.staticEndpoints`, set resources on the runner Pods directly.

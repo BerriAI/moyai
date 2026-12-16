@@ -2,7 +2,7 @@ import { z } from "zod"
 import { DEFAULT_BLUEPRINTS, McpEndpointSchema, RuntimeProfileSchema } from "@moyai/shared"
 import { gatewayRoot, signInEndpoint } from "./gateway/url.js"
 
-const CpuLimit = z.union([z.number(), z.string()])
+const CpuQuantity = z.union([z.number(), z.string()])
   .transform(String)
   .pipe(z.string().regex(/^\d+(?:m|\.\d{1,3})?$/, "Use CPU cores or millicores, e.g. 4 or 500m"))
   .refine(value => parseFloat(value) > 0, "CPU must be positive")
@@ -13,7 +13,7 @@ const MemoryLimit = z.string()
 
 const BlueprintResourcesSchema = z.record(
   z.string().refine(id => DEFAULT_BLUEPRINTS.some(b => b.id === id), "Unknown blueprint ID"),
-  z.object({ cpu: CpuLimit.optional(), memory: MemoryLimit.optional() }).strict(),
+  z.object({ cpu: CpuQuantity.optional(), cpuRequest: CpuQuantity.optional(), memory: MemoryLimit.optional() }).strict(),
 )
 
 const HindsightEndpoint = McpEndpointSchema.extend({

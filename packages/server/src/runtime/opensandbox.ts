@@ -380,6 +380,11 @@ export class OpenSandboxProvider implements SandboxProvider {
       image: this.config.sandboxImage || blueprint.imageRef,
       entrypoint: ["node", "/app/packages/runner/dist/index.js"],
       resource: { cpu: blueprint.cpuLimit, memory: blueprint.memoryLimit },
+      // The server uses explicit requests as the entire map, so a CPU request
+      // must carry the memory request too. Absent, requests fall back to limits.
+      ...(blueprint.cpuRequest !== undefined && {
+        resourceRequests: { cpu: blueprint.cpuRequest, memory: blueprint.memoryLimit },
+      }),
       metadata: {
         "moyai.blueprint": blueprint.id,
         "moyai.profile": blueprint.runtimeProfile,

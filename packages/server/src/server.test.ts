@@ -583,7 +583,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(await started, "portable-default")
   })
 
-  it("sends the default portable memory and CPU with an OpenSandbox create request", async t => {
+  async function sandboxCreatePayload(t: TestContext, blueprintResources?: object, blueprintId?: string) {
     const requests: Request[] = []
     t.mock.method(globalThis, "fetch", async (...args: Parameters<typeof fetch>) => {
       const request = new Request(...args)
@@ -599,14 +599,44 @@ describe("@moyai/server end-to-end lifecycle", () => {
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
       MOYAI_OPENSANDBOX_WARM_POOL_MIN: "0",
       MOYAI_OPENSANDBOX_WARM_POOL_MAX: "0",
+      ...(blueprintResources ? { MOYAI_BLUEPRINT_RESOURCES: JSON.stringify(blueprintResources) } : {}),
     })
     const server = await createServer({ config })
     t.after(() => server.close())
-    const blueprint = server.orchestrator.getBlueprint()
+    const blueprint = server.orchestrator.getBlueprint(blueprintId)
     await assert.rejects(server.sandboxes.allocate("sess-default", blueprint), /test sandbox unavailable/)
     assert.equal(requests.length, 1)
-    const payload = await requests[0].json() as { resourceLimits: unknown }
+    return await requests[0].json() as Record<string, unknown>
+  }
+
+  it("sends the default portable memory and CPU with an OpenSandbox create request", async t => {
+    const payload = await sandboxCreatePayload(t)
     assert.deepEqual(payload.resourceLimits, { cpu: "1", memory: "4Gi" })
+    assert.deepEqual(payload.resourceRequests, { cpu: "500m", memory: "4Gi" })
+  })
+
+  it("leaves resourceRequests absent for blueprints without a CPU request", async t => {
+    const payload = await sandboxCreatePayload(t, undefined, "fast-sandbox-kvm")
+    assert.deepEqual(payload.resourceLimits, { cpu: "2", memory: "4Gi" })
+    assert.equal("resourceRequests" in payload, false)
+  })
+
+  it("keeps a legacy cpu-only override requesting its explicit limit by omitting resourceRequests", async t => {
+    const payload = await sandboxCreatePayload(t, { "portable-default": { cpu: 2 } })
+    assert.deepEqual(payload.resourceLimits, { cpu: "2", memory: "4Gi" })
+    assert.equal("resourceRequests" in payload, false)
+  })
+
+  it("keeps the default portable CPU request under a memory-only override", async t => {
+    const payload = await sandboxCreatePayload(t, { "portable-default": { memory: "32Gi" } })
+    assert.deepEqual(payload.resourceLimits, { cpu: "1", memory: "32Gi" })
+    assert.deepEqual(payload.resourceRequests, { cpu: "500m", memory: "32Gi" })
+  })
+
+  it("sends an explicit cpuRequest override alongside an overridden limit", async t => {
+    const payload = await sandboxCreatePayload(t, { "portable-default": { cpu: 4, cpuRequest: "1" } })
+    assert.deepEqual(payload.resourceLimits, { cpu: "4", memory: "4Gi" })
+    assert.deepEqual(payload.resourceRequests, { cpu: "1", memory: "4Gi" })
   })
 
   it("defaults to Temporal and requires Postgres for session recovery", async () => {
@@ -632,9 +662,25 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const portable = server.orchestrator.getBlueprint("portable-default")
     const kvm = server.orchestrator.getBlueprint("fast-sandbox-kvm")
     assert.equal(portable.cpuLimit, "4")
+    assert.equal(portable.cpuRequest, undefined)
     assert.equal(portable.memoryLimit, "32Gi")
     assert.equal(kvm.cpuLimit, "2")
+    assert.equal(kvm.cpuRequest, undefined)
     assert.equal(kvm.memoryLimit, "16Gi")
+  })
+
+  it("applies an explicit cpuRequest override to the blueprint", async t => {
+    const config = loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
+      MOYAI_TEMPORAL_ENABLED: "false",
+      MOYAI_BLUEPRINT_RESOURCES: JSON.stringify({ "portable-default": { cpuRequest: "250m" } }),
+    })
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const portable = server.orchestrator.getBlueprint("portable-default")
+    assert.equal(portable.cpuLimit, "1")
+    assert.equal(portable.cpuRequest, "250m")
+    assert.equal(portable.memoryLimit, "4Gi")
   })
 
   it("runs a turn on a warm sandbox, deduplicates by operationKey, checkpoints/releases, resumes, and switches harness", async t => {
