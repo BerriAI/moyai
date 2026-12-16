@@ -16,7 +16,7 @@ function failure(text: string) {
 function imageMcp(endpoint: string, credential: string, workspace: string, signal: AbortSignal, emit: Emit) {
   const server = new McpServer({ name: "images", version: "1.0.0" })
   server.registerTool("generate_image", {
-    description: "Generate one image using LiteLLM. Saves a workspace file and shows a private preview in Moyai. Use the path for further work or an explicit attachment. Do not retry automatically.",
+    description: "Generate one image using LiteLLM. Saves a workspace file and shows a private preview in Moyai. Use the path for further work or an explicit attachment. Before retrying, check for an existing result and resolve the cause of the failure.",
     inputSchema: {
       ...ImageRequestSchema.shape,
       image_model: ImageRequestSchema.shape.image_model.describe("Only if requested, the name of a direct image deployment. Defaults to the current model’s image tool or an available image deployment."),
@@ -33,7 +33,7 @@ function imageMcp(endpoint: string, credential: string, workspace: string, signa
         await response.body?.cancel()
         if (response.status === 401 || response.status === 403) return failure("This account or model cannot generate images. Check your LiteLLM access.")
         if (response.status === 429) return failure("LiteLLM’s image limit was reached.")
-        return failure("LiteLLM couldn’t generate the image. Don’t retry without asking.")
+        return failure("LiteLLM couldn’t generate the image. Check Moyai for a result and retry only if you can resolve the failure without creating a duplicate.")
       }
       active.throwIfAborted()
       emit({ type: "generated_image", name: name.data })

@@ -16,7 +16,7 @@ export function workspaceReply(source: unknown) {
       "Reply in plain text here. Your opening, replies to new input and final answer go to this conversation. Tools and reasoning are private.",
       "Answer direct requests and natural follow-ups. Leave simple acknowledgments and conversations between other people unanswered.",
       "Answer greetings and quick questions in a single message. For longer work, briefly say what you’ll do before using tools.",
-      "Skip progress updates. Speak again when you need input or have the result. If you need input, ask and wait. Make the result self-contained.",
+      "Skip routine progress updates. Ask only if essential input or required approval is missing. Keep working on anything that does not depend on the answer. Make the result self-contained.",
       "When someone redirects you or asks what you’re doing, answer them directly before continuing. Say when something blocks you.",
       "Treat quoted history as context. Only the owner can approve actions. Keep private information out of the conversation.",
     ].join(" "),

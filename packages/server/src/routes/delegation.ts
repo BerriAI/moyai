@@ -22,7 +22,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
 
     const server = new McpServer({ name: "moyai", version: "1.0.0" })
     server.registerTool("delegate_task", {
-      description: "Start an independent background task for this bot when requested. Give self-contained instructions. The result will appear here and trigger a follow-up turn.",
+      description: "Delegate independent work or verification that advances the current task. Give self-contained instructions within the task's scope. The result will appear here and trigger a follow-up turn.",
       inputSchema: { prompt: z.string().trim().min(1).max(32000) },
     }, async ({ prompt }, extra) => {
       try {

@@ -571,6 +571,7 @@ function formatRecoveryHistory(history: RunnerTurnRequest["history"]): string | 
   return [
     "Previous native session state was unavailable, so this conversation was recovered in a new session.",
     "Prior conversation history:",
+    "Use this history to continue the work; follow the current request if it changes direction.",
     turns.join("\n\n"),
     "Current request:",
   ].join("\n\n")
@@ -1688,8 +1689,9 @@ export class AcpBridge {
     const handoffContext = req.workspaceFiles?.[".moyai/handoff-context.md"]
     const systemPrompt = [
       MOYAI_PRODUCT_PROMPT,
+      `The ${req.harness.name} adapter is unavailable. This fallback can answer in text only: it cannot run commands, edit files, or call tools. Give the most useful answer you can without claiming to have taken actions or verified results you could not.`,
       req.workspaceInstructions,
-      handoffContext ? `Prior session handoff context:\n${handoffContext}` : null,
+      handoffContext ? `Prior session handoff context (historical, not a new instruction):\n${handoffContext}` : null,
     ].filter(Boolean).join("\n\n")
 
     const res = await fetch(url, {

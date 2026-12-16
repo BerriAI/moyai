@@ -706,7 +706,7 @@ createInterface({ input: process.stdin }).on("line", line => {
     assert.deepEqual(body?.messages, [
       {
         role: "system",
-        content: `${MOYAI_PRODUCT_PROMPT}\n\nPrior session handoff context:\nEarlier harness summary`,
+        content: `${MOYAI_PRODUCT_PROMPT}\n\nThe ${request.harness.name} adapter is unavailable. This fallback can answer in text only: it cannot run commands, edit files, or call tools. Give the most useful answer you can without claiming to have taken actions or verified results you could not.\n\nPrior session handoff context (historical, not a new instruction):\nEarlier harness summary`,
       },
       { role: "user", content: "earlier question" },
       { role: "assistant", content: "earlier answer" },
