@@ -1109,7 +1109,7 @@ export class AcpBridge {
         const upstreamMcp = turnMcpServers(req, { mcpCapabilities: { http: true } }, turnScoped ? acpTraceHeaders : {})
           .filter((server): server is Extract<McpServer, { type: "http" }> => "type" in server && server.type === "http")
         const relayBase = useGatewayRelay || (!turnScoped && upstreamMcp.length) ? await this.relay.listen() : undefined
-        const leaseGit = !turnScoped && hasGitCredentials
+        const leaseGit = (!turnScoped || req.harness.command === "hermes") && hasGitCredentials
 
         let isOpenAiDirect = false
         try {
