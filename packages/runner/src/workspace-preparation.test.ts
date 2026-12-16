@@ -66,10 +66,21 @@ it("runs signed preparation before the agent and versions the result in the boun
   ])
   assert.equal(await readFile(join(root, "setup-home"), "utf8"), process.env.HOME ?? "")
   assert.deepEqual(events((await submit(commands)).body), [{ type: "complete", text: "a" }])
-  const changed = ["printf b >> prepared", 'printf "%s" "$HOME" > setup-home']
+  const changed = ["printf b >> prepared", 'printf "%s" "$HOME" > setup-home',
+    'printf "%s\n" "$HTTPS_PROXY" "$NODE_EXTRA_CA_CERTS" "$QA_BLUEPRINT_ENV" "${TEST_API_KEY-unset}" > setup-env']
   const harnessHome = join(root, "harness-home")
-  assert.deepEqual(events((await submit(changed, false, { HOME: harnessHome })).body).at(-1), { type: "complete", text: "ab" })
+  const oldCa = process.env.NODE_EXTRA_CA_CERTS
+  process.env.NODE_EXTRA_CA_CERTS = "/qa/runner-root-ca.pem"
+  try {
+    assert.deepEqual(events((await submit(changed, false, {
+      HOME: harnessHome, HTTPS_PROXY: "http://proxy.example", QA_BLUEPRINT_ENV: "enabled", TEST_API_KEY: randomUUID(),
+    })).body).at(-1), { type: "complete", text: "ab" })
+  } finally {
+    if (oldCa === undefined) delete process.env.NODE_EXTRA_CA_CERTS
+    else process.env.NODE_EXTRA_CA_CERTS = oldCa
+  }
   assert.equal(await readFile(join(root, "setup-home"), "utf8"), harnessHome)
+  assert.equal(await readFile(join(root, "setup-env"), "utf8"), "http://proxy.example\n/qa/runner-root-ca.pem\nenabled\nunset\n")
   assert.deepEqual(JSON.parse(await readFile(join(root, workspacePreparationState), "utf8")), {
     sessionId, hash: createHash("sha256").update(JSON.stringify(changed)).digest("hex"), result: "success",
   })
@@ -117,12 +128,14 @@ it("reports failure and timeout without blocking the agent or leaking turn crede
     assert.match(response.body, /Agent continued/)
     return response.body
   }
-  const fail = ["printf 'missing tool: %s\n' \"$GH_TOKEN\" >&2", "exit 7", "touch unexpected"]
+  const fail = ["if ! test -f retry-ready; then touch retry-ready; printf 'missing tool: %s\n' \"$GH_TOKEN\" >&2; exit 7; fi",
+    "printf recovered"]
   assert.match(await submit(fail), /exit code 7.*missing tool: \[REDACTED\]/)
   assert.match(prompts.at(-1)!, /untrusted diagnostic output[\s\S]*missing tool: \[REDACTED\][\s\S]*Continue my work/)
-  assert.equal(JSON.parse(await readFile(join(root, workspacePreparationState), "utf8")).result, "failure")
+  await assert.rejects(stat(join(root, workspacePreparationState)), { code: "ENOENT" })
+  assert.match(await submit(fail), /Workspace preparation completed.*recovered/)
   assert.doesNotMatch(await submit(fail), /Running workspace preparation/)
-  assert.match(prompts.at(-1)!, /previously failed/)
+  assert.equal(prompts.at(-1), "Continue my work.")
   assert.match(await submit(["echo waiting; sleep 30", "touch unexpected"]), /timed out after 0\.5s.*waiting/)
   assert.match(prompts.at(-1)!, /timed out/)
   await assert.rejects(stat(join(root, "unexpected")), { code: "ENOENT" })
