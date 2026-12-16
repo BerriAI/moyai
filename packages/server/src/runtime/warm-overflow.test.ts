@@ -44,7 +44,8 @@ it("keeps an overflowing turn queued and recoverable until a compatible ready ru
     id: sandboxId, close: async () => {},
     getEndpoint: async () => ({ endpoint: "http://runner.test" }),
   }) as unknown as Sandbox)
-  t.mock.method(SandboxManager.prototype, "getSandboxInfo", async id => ({ id, status: { state: "Running" } } as Awaited<ReturnType<SandboxManager["getSandboxInfo"]>>))
+  t.mock.method(SandboxManager.prototype, "getSandboxInfo", async (id: string) =>
+    ({ id, status: { state: "Running" } } as Awaited<ReturnType<SandboxManager["getSandboxInfo"]>>))
   t.mock.method(SandboxManager.prototype, "renewSandbox", async () => {})
   t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
   t.mock.method(globalThis, "fetch", async (url: string, options?: RequestInit) => {
