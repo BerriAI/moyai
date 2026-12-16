@@ -23,6 +23,8 @@ import { getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, withRedact
 import type { TurnSteering } from "./steering.js"
 
 const REUSABLE_HARNESS_COMMANDS = new Set(["claude-agent-acp", "claude-code-acp", "codex-acp"])
+// Can use gateway relay, even when turn-scoped, to enable prewarm and credential injection
+const RELAY_CAPABLE_HARNESSES = new Set([...REUSABLE_HARNESS_COMMANDS, "hermes", "moyai-custom-acp"])
 const ACP_HEALTH_TIMEOUT_MS = 750
 
 const TRUNCATED = "\n[… truncated]"
@@ -469,6 +471,8 @@ type CacheOutcome = "miss" | "hit" | "prewarmed" | "config_changed" | "credentia
 const PREWARM_MODELS = new Map([
   ["claude-code", "anthropic/claude-sonnet-4-6"],
   ["codex", "gpt-5.4"],
+  ["hermes", "anthropic/claude-sonnet-4-6"],
+  ["custom", "anthropic/claude-sonnet-4-6"],
 ])
 
 type LiveProcess = {
@@ -677,16 +681,18 @@ export class AcpBridge {
   }
 
   async prewarm(workspaceDir: string, computer: boolean, signal: AbortSignal): Promise<boolean> {
-    if (this.closed || this.processes.size || this.prepared.size || this.maxProcesses < PREWARM_MODELS.size) return false
+    if (this.closed || this.processes.size || this.prepared.size) return false
     const candidates = DEFAULT_HARNESSES.filter(harness => PREWARM_MODELS.has(harness.id))
     const available = await Promise.all(candidates.map(harness => isCommandAvailable(harness.command)))
+    const toPrewarm = candidates.filter((_, index) => available[index]).slice(0, this.maxProcesses)
+    if (!toPrewarm.length) return false
     const cwd = await repositoryCwd(workspaceDir)
     const relayBase = await this.relay.listen()
     signal.throwIfAborted()
     if (this.closed || this.processes.size || this.prepared.size) return false
-    const results = await Promise.allSettled(candidates
-      .filter((_, index) => available[index])
-      .map(harness => this.prepare(harness, PREWARM_MODELS.get(harness.id)!, cwd, computer, signal, relayBase)))
+    const results = await Promise.allSettled(
+      toPrewarm.map(harness => this.prepare(harness, PREWARM_MODELS.get(harness.id)!, cwd, computer, signal, relayBase))
+    )
     return results.some(result => result.status === "fulfilled" && result.value)
   }
 
@@ -711,6 +717,17 @@ export class AcpBridge {
       // Codex discovers the gateway catalog in providers/set, which needs the turn's grant.
       if (harness.id === "claude-code") {
         await entry.connection.agent.request("_providers/models", { candidateModels: [model] }).catch(() => {})
+      }
+      // Pre-create a session for harnesses that do not need providers/set first and support resume.
+      // This lets us skip session/new at claim time, using session/resume to inject real MCP servers.
+      const caps = entry.initialized.agentCapabilities ?? {}
+      if (!caps.providers && caps.sessionCapabilities?.resume) {
+        try {
+          const created = await entry.connection.agent.request<{ sessionId: string }>(methods.agent.session.new, { cwd, mcpServers: [] })
+          if (typeof created?.sessionId === "string") entry.sessionId = created.sessionId
+        } catch {
+          // Pre-warming session/new is optional; session creation falls back to claim time.
+        }
       }
       setup.throwIfAborted()
       entry.connection.signal.throwIfAborted()
@@ -938,7 +955,11 @@ export class AcpBridge {
         }
         if (turnScoped) reportCache("turn_scoped")
         const gatewayBase = stripTrailingSlashes(req.gatewayBaseUrl)
-        const useGatewayRelay = !turnScoped && gatewayBase.endsWith("/api/internal/gateway/v1")
+        // Turn-scoped relay-capable harnesses (hermes, custom) use the relay only when a prewarmed
+        // slot is available; reusable harnesses always use the relay on internal gateway turns.
+        const hasPreparedSlot = turnScoped && this.prepared.has(req.harness.id)
+        const useGatewayRelay = RELAY_CAPABLE_HARNESSES.has(req.harness.command)
+          && (!turnScoped || hasPreparedSlot) && gatewayBase.endsWith("/api/internal/gateway/v1")
         if (useGatewayRelay) assertHttpUrl(gatewayBase)
         const traceHeaders = (): Record<string, string> => {
           const headers = injectRunnerTraceHeaders()
@@ -949,8 +970,8 @@ export class AcpBridge {
         const acpTraceHeaders = traceHeaders()
         const upstreamMcp = turnMcpServers(req, { mcpCapabilities: { http: true } }, turnScoped ? acpTraceHeaders : {})
           .filter((server): server is Extract<McpServer, { type: "http" }> => "type" in server && server.type === "http")
-        const relayBase = !turnScoped && (useGatewayRelay || upstreamMcp.length) ? await this.relay.listen() : undefined
-        const leaseGit = !turnScoped && hasGitHubCredentials(req.env)
+        const relayBase = useGatewayRelay || (!turnScoped && upstreamMcp.length) ? await this.relay.listen() : undefined
+        const leaseGit = (!turnScoped || useGatewayRelay) && hasGitHubCredentials(req.env)
 
         let isOpenAiDirect = false
         try {
