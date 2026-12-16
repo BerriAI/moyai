@@ -1521,6 +1521,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(failed.status, "failed")
     assert.match(failed.error ?? "", /Handoff prompt failed/)
     assert.match(submissions[1]?.prompt ?? "", /\[Moyai Harness Handoff\][\s\S]*Source question[\s\S]*Source answer[\s\S]*Continue on Codex/)
+    assert.match(submissions[1]?.prompt ?? "", /follow the current request if it changes direction/)
     assert.equal(submissions[1]?.priorContext, "handoff")
     assert.equal(submissions[1]?.nativeSessionId, null)
     assert.ok(submissions[1]?.history.length, "the copied transcript is also sent as history, which the marker tells the runner to skip")

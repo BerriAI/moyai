@@ -567,7 +567,10 @@ describe("organization GitHub App access", () => {
       assert.match(request.prompt, /open or update a PR by default/)
       assert.ok(!request.prompt.includes(request.env.GH_TOKEN!))
       assert.match(request.workspaceInstructions ?? "", /AGENTS\.md, CLAUDE\.md/)
+      assert.match(request.workspaceInstructions ?? "", /use them to do the work rather than giving the user commands to run/)
       assert.match(request.workspaceInstructions ?? "", /install dependencies and run checks/)
+      assert.match(request.workspaceInstructions ?? "", /smallest reproduction that proves it before heavy environment setup/)
+      assert.match(request.workspaceInstructions ?? "", /Do not repeat a timed-out install unless the approach changes/)
       assert.match(request.workspaceInstructions ?? "", /Answer like a teammate/)
       assert.match(request.prompt, /Review checkout behavior$/)
     }
