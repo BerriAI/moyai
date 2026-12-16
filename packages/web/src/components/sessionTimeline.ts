@@ -1,15 +1,21 @@
-import type { SessionEvent } from "@moyai/shared"
+import { TOOL_ACTIVITY_LIMITS, ToolActivityDetailsSchema, type SessionEvent, type ToolActivityDetails } from "@moyai/shared"
 
 export interface ToolStep {
+  id: string
   name: string
   state: "pending" | "done" | "failed"
+  details?: ToolActivityDetails
 }
+
+export const MAX_TOOL_CARDS = 200
+const MAX_CHANGED_FILES = 100
 
 interface Activity {
   kind: "activity"
   id: string
   runId: string | null
   tools: ToolStep[]
+  omitted: number
   notes: string[]
   reasoningTokens?: number
   finished: boolean
@@ -18,25 +24,28 @@ interface Activity {
 type Message = { kind: "message"; event: SessionEvent; text: string }
 type Entry = Activity | Message
 interface Turn {
-  activity?: Activity
+  activityId?: string
   streaming?: Message
   tools: Map<string, ToolStep>
 }
 
 // ACP titles may contain commands or arguments. Only display short tool identifiers.
-export function toolLabel(title: unknown): string {
-  if (typeof title !== "string") return "Tool"
+export function toolLabel(title: unknown, details?: ToolActivityDetails): string {
+  if (details?.kind === "execute" || details?.command) return "Run command"
+  const fallback = details?.kind === "edit" ? "Edit file" : "Tool"
+  if (typeof title !== "string") return fallback
   const name = title.replace(/^(?:mcp__)?(?:litellm|skills|moyai)(?::\s*|__|\.|\s+)/i, "")
   if (/^Computer · (browser|desktop|capture|request_handoff)$/.test(name)) return name.replace("_", " ")
-  if (/^(run|exec|bash|shell|terminal)\b/i.test(name)) return "Run command"
+  if (/^(run|exec|bash|shell|terminal)(?=$|[\s_:(-])/i.test(name)) return "Run command"
   if (/^[a-z][a-z0-9]*(?:[_ -]{1,2}[a-z][a-z0-9]*){0,6}$/i.test(name) && name.length <= 52 && !/[a-z0-9]{20}/i.test(name)) {
     const label = name.replace(/[_-]+/g, " ")
     return label.charAt(0).toUpperCase() + label.slice(1)
   }
-  if (/^(read|opened)\b/i.test(name)) return "Read file"
-  if (/^(edit|write|patch)\b/i.test(name)) return "Edit file"
-  if (/^(search|find|grep)\b/i.test(name)) return "Search"
-  return "Tool"
+  if (/^(read|opened|cat|head|tail)\b/i.test(name)) return "Read file"
+  if (/^(list|ls)\b/i.test(name)) return "List files"
+  if (/^(edit|write|patch|apply_patch)\b/i.test(name)) return "Edit file"
+  if (/^(search|find|grep|rg)\b/i.test(name)) return "Search"
+  return fallback
 }
 
 function reasoningTokens(usage: unknown) {
@@ -45,23 +54,49 @@ function reasoningTokens(usage: unknown) {
   return typeof n === "number" && Number.isSafeInteger(n) && n > 0 ? n : undefined
 }
 
-// One disclosure per run. A result updates its call in place, including when calls overlap.
-export function sessionTimeline(events: SessionEvent[]) {
-  const items: Entry[] = []
+function toolDetails(value: unknown) {
+  if (!value || typeof value !== "object") return undefined
+  if ("edits" in value && Array.isArray(value.edits) && value.edits.length > TOOL_ACTIVITY_LIMITS.edits) return undefined
+  const result = ToolActivityDetailsSchema.safeParse(value)
+  return result.success ? result.data : undefined
+}
+
+const messageKey = (id: string) => `message:${id}`
+const activityKey = (id: string) => `activity:${id}`
+
+export function createSessionTimeline(events: SessionEvent[] = []) {
+  const items = new Map<string, Entry>()
   const turns = new Map<string | null, Turn>()
-  const replaced = new Set<Message>()
-  const finishedTasks = new Set(events.filter(e => e.kind === "task_result").map(e => e.payload.taskId))
+  const cards = new Map<string, { turn: Turn; callId: string }>()
+  const paths = new Set<string>()
+  let filesTruncated = false
+  const pendingTasks = new Map<unknown, string>()
+  const finishedTasks = new Set<unknown>()
+  let lastUserMessageId: string | undefined
 
   function activity(turn: Turn, event: SessionEvent): Activity {
-    if (turn.activity) return turn.activity
-    const entry: Activity = { kind: "activity", id: event.id, runId: event.runId, tools: [], notes: [], finished: event.runId === null }
-    turn.activity = entry
-    items.push(entry)
-    return entry
+    const current = turn.activityId ? items.get(activityKey(turn.activityId)) as Activity : undefined
+    return current ?? { kind: "activity", id: event.id, runId: event.runId, tools: [], notes: [], omitted: 0, finished: event.runId === null }
   }
 
-  for (const event of events) {
+  function setActivity(turn: Turn, entry: Activity) {
+    turn.activityId = entry.id
+    items.set(activityKey(entry.id), entry)
+  }
+
+  function append(event: SessionEvent) {
     const { kind, payload, runId } = event
+    if (kind === "task_result") {
+      finishedTasks.add(payload.taskId)
+      const pending = pendingTasks.get(payload.taskId)
+      if (pending) items.delete(messageKey(pending))
+      pendingTasks.delete(payload.taskId)
+    } else if (kind === "task_started") {
+      if (finishedTasks.has(payload.taskId)) return false
+      pendingTasks.set(payload.taskId, event.id)
+    } else if (!["user_message", "tool_call", "tool_result", "assistant_delta", "assistant_message", "error", "status", "harness_switched"].includes(kind)) {
+      return false
+    }
     // Switching agents copies the transcript without run IDs. Each copied
     // prompt starts another historical turn, even if tool IDs are reused.
     let turn = turns.get(runId)
@@ -70,60 +105,104 @@ export function sessionTimeline(events: SessionEvent[]) {
       turns.set(runId, turn)
     }
     if (kind === "tool_call" || kind === "tool_result") {
-      const key = String(payload.callId)
+      if (typeof payload.callId !== "string" || !payload.callId) return false
+      const key = payload.callId
       const step = turn.tools.get(key)
       if (kind === "tool_result") {
-        if (step) step.state = payload.isError ? "failed" : "done"
-      } else if (!step) {
+        const details = toolDetails(payload.details)
+        let filesChanged = false
+        if (payload.isError === false && details?.edits) {
+          for (const { path } of details.edits) {
+            if (paths.has(path)) continue
+            if (paths.size < MAX_CHANGED_FILES) {
+              paths.add(path)
+              filesChanged = true
+            } else if (!filesTruncated) {
+              filesTruncated = true
+              filesChanged = true
+            }
+          }
+          if (details.editsTruncated && !filesTruncated) {
+            filesTruncated = true
+            filesChanged = true
+          }
+        }
+        if (step) {
+          const entry = activity(turn, event)
+          const combined = details ? { ...step.details, ...details } : step.details
+          const name = combined?.kind === "execute" || combined?.command || step.name === "Tool"
+            ? toolLabel(undefined, combined) : step.name
+          const next: ToolStep = { ...step, name, state: payload.isError ? "failed" : "done",
+            details: combined }
+          turn.tools.set(key, next)
+          setActivity(turn, { ...entry, tools: entry.tools.map(tool => tool === step ? next : tool) })
+          return true
+        }
+        return filesChanged
+      } else if (!step && !cards.has(event.id)) {
+        if (cards.size >= MAX_TOOL_CARDS) {
+          const oldestId = cards.keys().next().value!
+          const oldest = cards.get(oldestId)!
+          cards.delete(oldestId)
+          oldest.turn.tools.delete(oldest.callId)
+          const entry = activity(oldest.turn, event)
+          setActivity(oldest.turn, { ...entry, omitted: entry.omitted + 1,
+            tools: entry.tools.filter(tool => tool.id !== oldestId) })
+        }
         const entry = activity(turn, event)
-        const next: ToolStep = { name: toolLabel(payload.name), state: "pending" }
-        entry.tools.push(next)
+        const details = toolDetails(payload.details)
+        const next: ToolStep = { id: event.id, name: toolLabel(payload.name, details), state: "pending", details }
+        cards.set(next.id, { turn, callId: key })
         turn.tools.set(key, next)
         // Only a new call starts another step. Results can arrive mid-answer.
-        if (turn.streaming) {
-          entry.notes.push(turn.streaming.text)
-          replaced.add(turn.streaming)
-          turn.streaming = undefined
-        }
+        const streaming = turn.streaming
+        if (streaming) items.delete(messageKey(streaming.event.id))
+        turn.streaming = undefined
+        setActivity(turn, { ...entry, tools: [...entry.tools, next],
+          notes: streaming ? [...entry.notes, streaming.text] : entry.notes })
+        return true
       }
-      continue
+      return false
     }
     let text = String(payload.text ?? payload.message ?? "")
     if (kind === "assistant_delta") {
       const current = turn.streaming
-      if (current) current.text += text
-      else {
-        const message: Message = { kind: "message", event, text }
-        turn.streaming = message
-        items.push(message)
-      }
-      continue
+      const message: Message = current ? { ...current, text: current.text + text } : { kind: "message", event, text }
+      turn.streaming = message
+      items.set(messageKey(message.event.id), message)
+      return true
     } else if (kind === "assistant_message" || kind === "error" || (kind === "status" && payload.status === "interrupted")) {
       const count = reasoningTokens(payload.usage)
-      const entry = count ? activity(turn, event) : turn.activity
-      if (entry) {
-        entry.reasoningTokens = count
-        entry.finished = true
-      }
+      const entry = count || turn.activityId ? activity(turn, event) : undefined
+      let notes = entry?.notes ?? []
       const delta = turn.streaming
       if (kind === "assistant_message") {
-        if (delta) replaced.add(delta)
+        if (delta) items.delete(messageKey(delta.event.id))
         // Some adapters concatenate progress with the answer. Only separate
         // them when we can reconstruct the final message character for character.
         if (entry && entry.notes.length) {
           const progress = entry.notes.join("")
           if (delta?.text.trim() && progress + delta.text === text) text = delta.text
-          else if (text.startsWith(progress)) entry.notes = []
+          else if (text.startsWith(progress)) notes = []
         }
       }
+      if (entry) setActivity(turn, { ...entry, notes, reasoningTokens: count, finished: true })
       turns.delete(runId)
     } else if (kind === "status") {
       // Runner notices such as an unavailable adapter don't end the turn.
-      if (!text.trim()) continue
-    } else if (kind === "task_started") {
-      if (finishedTasks.has(payload.taskId)) continue
-    } else if (kind !== "user_message" && kind !== "task_result" && kind !== "harness_switched") continue
-    items.push({ kind: "message", event, text })
+      if (!text.trim()) return false
+    }
+    if (kind === "user_message") lastUserMessageId = event.id
+    items.set(messageKey(event.id), { kind: "message", event, text })
+    return true
   }
-  return items.filter(item => item.kind !== "message" || !replaced.has(item))
+
+  for (const event of events) append(event)
+  return { append, snapshot: () => ({ items: [...items.values()], files: [...paths], filesTruncated, lastUserMessageId }) }
+}
+
+export type SessionTimeline = ReturnType<ReturnType<typeof createSessionTimeline>["snapshot"]>
+
+export function sessionTimeline(events: SessionEvent[]) {
+  return createSessionTimeline(events).snapshot().items
 }

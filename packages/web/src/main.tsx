@@ -1,6 +1,6 @@
 import React from "react"
 import { createRoot } from "react-dom/client"
-import { preferredHarness, type Approval, type HarnessEntry, type Session, type SessionEvent, type Mention, type SkillRef } from "@moyai/shared"
+import { preferredHarness, type Approval, type HarnessEntry, type Session, type Mention, type SkillRef } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
 import { initializeAppearance } from "./appearance"
@@ -11,6 +11,7 @@ import type { SettingsSection } from "./components/Settings"
 import { MoyaiBrand, SidebarToggle } from "./brand"
 import { SkillsPanel } from "./components/Skills"
 import { SessionView } from "./components/SessionView"
+import { createSessionTimeline } from "./components/sessionTimeline"
 import {
   AutomationsPanel,
   BotsPanel,
@@ -19,6 +20,7 @@ import {
 import { api, subscribeSessionEvents, type ModelItem } from "./v2-api"
 
 const Settings = React.lazy(() => import("./components/Settings"))
+const emptyTimeline = createSessionTimeline().snapshot()
 
 function App({ account, onAccountChange, initialDraft }: {
   account?: GatewayAccount; onAccountChange: AccountUpdate; initialDraft: string
@@ -59,7 +61,7 @@ function App({ account, onAccountChange, initialDraft }: {
     setChat({ id: selected && !selected.botId ? selected.id : null, pendingSkill: skill })
     setActiveTab("sessions")
   }
-  const [events, setEvents] = React.useState<SessionEvent[]>([])
+  const [timeline, setTimeline] = React.useState(emptyTimeline)
   const [approvals, setApprovals] = React.useState<Approval[]>([])
   // A session refresh started before a decision may still list it as pending.
   const decidedApprovals = React.useRef(new Set<string>())
@@ -157,7 +159,7 @@ function App({ account, onAccountChange, initialDraft }: {
     decidedApprovals.current.clear()
     if (!activeSessionId) {
       setActiveSession(null)
-      setEvents([])
+      setTimeline(emptyTimeline)
       setApprovals([])
       return
     }
@@ -165,6 +167,7 @@ function App({ account, onAccountChange, initialDraft }: {
     setSessionError("")
     let unsub: (() => void) | null = null
     let cancelled = false
+    let frame: number | undefined
 
     void api.getSession(activeSessionId).then((detail) => {
       if (cancelled) return
@@ -173,13 +176,21 @@ function App({ account, onAccountChange, initialDraft }: {
         setSelectedHarnessState(detail.session.harnessId)
         setSelectedModel(detail.session.modelId)
       }
-      setEvents(detail.events)
+      const current = createSessionTimeline(detail.events)
+      setTimeline(current.snapshot())
       setApprovals(detail.approvals.filter(a => !decidedApprovals.current.has(a.id)))
       let lastToolRun: string | null = null
       let refresh = 0
-      const cursor = detail.events.at(-1)?.seq ?? 0
+      let cursor = detail.events.at(-1)?.seq ?? 0
       unsub = subscribeSessionEvents(activeSessionId, cursor, (evt) => {
-        setEvents((prev) => (prev.some((p) => p.seq === evt.seq) ? prev : [...prev, evt]))
+        if (cancelled || evt.seq <= cursor) return
+        cursor = evt.seq
+        if (current.append(evt) && frame === undefined) {
+          frame = requestAnimationFrame(() => {
+            frame = undefined
+            setTimeline(current.snapshot())
+          })
+        }
         if (evt.kind === "approval_decision" && typeof evt.payload.approvalId === "string") {
           dismissApproval(evt.payload.approvalId)
         }
@@ -202,7 +213,7 @@ function App({ account, onAccountChange, initialDraft }: {
           evt.kind === "error"
         ) {
           const revision = ++refresh
-          void api.getSession(activeSessionId).then((fresh) => {
+          void api.getSession(activeSessionId, true).then((fresh) => {
             if (cancelled || revision !== refresh) return
             setActiveSession(fresh.session)
             setApprovals(fresh.approvals.filter(a => !decidedApprovals.current.has(a.id)))
@@ -223,6 +234,7 @@ function App({ account, onAccountChange, initialDraft }: {
 
     return () => {
       cancelled = true
+      if (frame !== undefined) cancelAnimationFrame(frame)
       unsub?.()
     }
   }, [activeSessionId, dismissApproval, refreshSessions])
@@ -283,7 +295,7 @@ function App({ account, onAccountChange, initialDraft }: {
             initialDraft={activeSessionId ? "" : signInDraft}
             session={activeSession}
             sessions={sessions}
-            events={events}
+            timeline={timeline}
             approvals={approvals}
             harnesses={harnesses}
             models={models}
@@ -311,7 +323,7 @@ function App({ account, onAccountChange, initialDraft }: {
                 setSessionError("Could not pause this session. Stop any active work and close Computer in other tabs.")
                 return
               }
-              const fresh = await api.getSession(activeSessionId)
+              const fresh = await api.getSession(activeSessionId, true)
               setActiveSession(fresh.session)
               await refreshSessions()
             }}

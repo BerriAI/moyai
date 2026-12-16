@@ -58,6 +58,11 @@ export interface RunnerOptions {
 
 const SECRET_ENV_KEY_RE = /(?:TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL|AUTH)/i
 
+function isEnvironmentSecret(key: string, value: string | undefined): value is string {
+  return SECRET_ENV_KEY_RE.test(key) && typeof value === "string"
+    && value.length >= 4 && !/^(true|false)$/i.test(value)
+}
+
 function collectTurnSecrets(req: {
   gatewayApiKey?: string
   gatewayMcpToken?: string
@@ -74,10 +79,13 @@ function collectTurnSecrets(req: {
   if (req.computerKey) secrets.push(req.computerKey)
   if (req.delegation?.token) secrets.push(req.delegation.token)
   if (req.hindsight?.token) secrets.push(req.hindsight.token)
+  for (const [key, value] of Object.entries(process.env)) {
+    if (isEnvironmentSecret(key, value)) secrets.push(value)
+  }
   if (req.env) {
     secrets.push(...scopedGitHubTokens(req.env.MOYAI_GITHUB_REPO_TOKENS))
     for (const [key, value] of Object.entries(req.env)) {
-      if (SECRET_ENV_KEY_RE.test(key) && value) {
+      if (isEnvironmentSecret(key, value)) {
         secrets.push(value)
       }
     }

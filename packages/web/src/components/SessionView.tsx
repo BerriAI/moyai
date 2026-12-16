@@ -1,12 +1,13 @@
 import React from "react"
-import { ArrowUp, AtSign, BookOpen, Layers, LoaderCircle, PauseCircle, Square } from "lucide-react"
-import type { Approval, HarnessEntry, Mention, Session, SessionEvent, SkillRef } from "@moyai/shared"
+import { ArrowUp, AtSign, BookOpen, FileCode, Layers, LoaderCircle, PauseCircle, Square } from "lucide-react"
+import type { Approval, HarnessEntry, Mention, Session, SkillRef } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { ComputerButton, ComputerPanel } from "./ComputerPanel"
 import { ErrorNotice, errorMessage } from "./ManagementUI"
 import { Transcript } from "./Transcript"
 import { SearchSelect } from "./SearchSelect"
 import { SessionStatus } from "./SessionStatus"
+import type { SessionTimeline } from "./sessionTimeline"
 import { SlackAccess } from "./SlackAccount"
 import type { PromptEditor } from "./PromptInput"
 import { useComputer } from "./useComputer"
@@ -23,7 +24,7 @@ interface SessionViewProps {
   initialDraft: string
   session: Session | null
   sessions: Session[]
-  events: SessionEvent[]
+  timeline: SessionTimeline
   approvals: Approval[]
   harnesses: HarnessEntry[]
   models: ModelItem[]
@@ -50,7 +51,7 @@ export function SessionView({
   initialDraft,
   session,
   sessions,
-  events,
+  timeline,
   approvals,
   harnesses,
   models,
@@ -178,6 +179,7 @@ export function SessionView({
     </form>
   </>
 
+  const { files, filesTruncated } = timeline
   if (!session) return (
     <section className="home">
       <div className="home-content">
@@ -205,6 +207,13 @@ export function SessionView({
         <div className="header-controls">
           {parent && session.taskKey &&
             <Button variant="ghost" size="sm" onClick={() => onSelectSession(parent.id)}>Back to chat</Button>}
+          {files.length > 0 && <details key={session.id} className="changed-files session-activity">
+            <summary><FileCode size={15} aria-hidden />{files.length}{filesTruncated && "+"} changed {files.length === 1 && !filesTruncated ? "file" : "files"}</summary>
+            <ul aria-label="Changed files">
+              {files.map(path => <li key={path}><code>{path}</code></li>)}
+              {filesTruncated && <li>Additional files omitted.</li>}
+            </ul>
+          </details>}
           <ComputerButton computer={computer} />
           {session.sandboxId && session.status === "idle" &&
             <Button variant="ghost" size="sm" disabled={desktopBusy || busy}
@@ -216,7 +225,7 @@ export function SessionView({
       </header>
       <div className={`workspace${computer.expanded && computer.open ? " computer-expanded" : ""}`}>
         <div className="chat">
-          <Transcript session={session} sessions={sessions} events={events} approvals={approvals}
+          <Transcript session={session} sessions={sessions} timeline={timeline} approvals={approvals}
             harnesses={harnesses} media={computer.state?.media} running={running}
             onSelectSession={onSelectSession} onDecideApproval={onDecideApproval} />
           <div className="composer-wrap">{composer}</div>

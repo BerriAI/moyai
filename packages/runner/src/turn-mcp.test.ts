@@ -41,11 +41,19 @@ it("passes fresh credentials to ACP new and load and redacts echoes before strea
   const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-turn-mcp-"))
   const app = createRunnerApp({ workspaceDir })
   const path = process.env.PATH
+  const previousAuthFlag = process.env.MOYAI_TEST_AUTH_FLAG
+  const previousTokenFlag = process.env.MOYAI_TEST_TOKEN_FLAG
   t.after(async () => {
     process.env.PATH = path
+    if (previousAuthFlag === undefined) delete process.env.MOYAI_TEST_AUTH_FLAG
+    else process.env.MOYAI_TEST_AUTH_FLAG = previousAuthFlag
+    if (previousTokenFlag === undefined) delete process.env.MOYAI_TEST_TOKEN_FLAG
+    else process.env.MOYAI_TEST_TOKEN_FLAG = previousTokenFlag
     await app.close()
     await rm(workspaceDir, { recursive: true, force: true })
   })
+  process.env.MOYAI_TEST_AUTH_FLAG = "true"
+  process.env.MOYAI_TEST_TOKEN_FLAG = "1"
   await writeFile(join(workspaceDir, "moyai-custom-acp"), `#!${process.execPath}
 const send = message => console.log(JSON.stringify({ jsonrpc: "2.0", ...message }))
 let observed
@@ -62,6 +70,9 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
   if (method === "session/prompt") {
     const update = { sessionUpdate: "agent_message_chunk", content: { type: "text", text: observed } }
     send({ method: "session/update", params: { sessionId: params.sessionId, update } })
+    send({ method: "session/update", params: { sessionId: params.sessionId, update: {
+      sessionUpdate: "agent_message_chunk", content: { type: "text", text: " true 1 false " + process.env.TEST_SECRET },
+    } } })
     return send({ id, result: { stopReason: "end_turn", usage: {
       totalTokens: 25, inputTokens: 15, outputTokens: 10, thoughtTokens: 6, cachedReadTokens: 0,
       cachedWriteTokens: null, _meta: { opaque: "adapter data" },
@@ -71,6 +82,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
 })`, { mode: 0o700 })
   process.env.PATH = workspaceDir + delimiter + path
   const sessionId = "test-session"
+  const environmentSecret = ["private", "environment", "value"].join("-")
   for (const method of ["new", "load"]) {
     const runId = "run-" + method
     const response = await app.inject({
@@ -79,12 +91,15 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
         nativeSessionId: method === "new" ? null : "example-session",
         harness: DEFAULT_HARNESSES.find(h => h.id === "custom"),
         gatewayBaseUrl, gatewayApiKey: "example-key", delegation: { ...delegation, token: "example-" + method },
+        env: { TEST_AUTH: "false", TEST_SECRET: environmentSecret },
         attribution: { "x-moyai-user-id": "sample", "x-moyai-session-id": sessionId, "x-moyai-run-id": runId, "x-moyai-harness-id": "custom" },
       },
     })
     assert.equal(response.statusCode, 200)
     assert.ok(response.body.includes(`session/${method} moyai Bearer [REDACTED]`))
     assert.ok(!response.body.includes("example-" + method))
+    assert.ok(response.body.includes(" true 1 false [REDACTED]"))
+    assert.ok(!response.body.includes(environmentSecret))
     const complete = response.body.trim().split("\n").map(line => JSON.parse(line)).find(event => event.type === "complete")
     assert.deepEqual(complete.usage, { thoughtTokens: 6 })
   }

@@ -1207,10 +1207,7 @@ export class SessionOrchestrator {
         transcriptLines.push(`### Assistant (${sourceHarnessName})`, ``, String(evt.payload.text ?? ""), ``)
       } else if (evt.kind === "tool_call") {
         hasMessages = true
-        transcriptLines.push(
-          `> Tool call \`${String(evt.payload.name ?? "tool")}\`: \`${JSON.stringify(evt.payload.input ?? {})}\``,
-          ``,
-        )
+        transcriptLines.push(`> Tool call: ${String(evt.payload.name ?? "tool")}`, ``)
       }
     }
 
