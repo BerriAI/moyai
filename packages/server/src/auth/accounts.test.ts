@@ -156,7 +156,9 @@ describe("accounts, roles and settings", () => {
     const resaved = await call("PUT", "/api/admin/sso", admin, { issuer: idpIssuer, clientId: "moyai-web" })
     assert.equal(resaved.statusCode, 200)
     assert.equal((await call("GET", "/api/auth/config")).json().ssoSignIn, true)
-    assert.equal((await call("GET", "/api/models", admin)).statusCode, 502)
+    const models = await call("GET", "/api/models", admin)
+    assert.equal(models.statusCode, 403)
+    assert.match(models.json().error, /single sign-on/i)
     assert.equal((await call("GET", "/api/me", admin)).statusCode, 200)
   })
 
@@ -371,6 +373,20 @@ describe("accounts, roles and settings", () => {
     assert.notEqual(changed?.value.revision, before?.value.revision)
     assert.equal(changed?.value.original, undefined)
     assert.equal(changed?.value.token, undefined)
+  })
+
+  it("tells a password administrator to use single sign-on when the gateway exchanges tokens, without the service key", async (t) => {
+    const idp = identityProvider(t)
+    const { call, cookieFrom } = await moyai(t)
+    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
+    const changed = await call("PUT", "/api/admin/integrations/gateway", admin, { url: nextGatewayUrl, method: "token-exchange" })
+    assert.equal(changed.statusCode, 200)
+    const login = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
+    const models = await call("GET", "/api/models", login)
+    assert.equal(models.statusCode, 403)
+    assert.match(models.json().error, /single sign-on/i)
+    assert.deepEqual(idp.gatewayRequests, [])
+    assert.ok(!idp.gatewayAuth.includes(`Bearer ${deploymentKey}`))
   })
 
   it("seeds an accounts-only LITELLM_API_BASE and key as a service account, and rejects unsafe gateway roots", async (t) => {
