@@ -367,6 +367,9 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       const result = turn.completedResult()
       if (result !== undefined) return reply.send({ ok: false, result, nativeSessionId: turn.nativeSessionId() })
     }
+    // The ack is a fence: callers persist retryable failures on it and the user's
+    // retry turn must be admissible, so it cannot precede the workspace release.
+    if (interrupted) await activity.whenReleased(runId)
     return reply.send({ ok: interrupted })
   })
 
