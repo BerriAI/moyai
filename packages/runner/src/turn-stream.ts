@@ -5,28 +5,39 @@ import { StaleWriterError } from "./activity.js"
 // Postgres holds committed output. Retain a bounded tail only for the interval
 // between a worker's last commit and a replacement attaching to this process.
 const MAX_REPLAY_BYTES = 8 * 1024 * 1024
+const KEEPALIVE_MS = 20_000
 
 export class TurnStream {
   private readonly lines: string[] = []
   private dropped = 0
   private bytes = 0
-  private response?: ServerResponse
+  private response?: { stream: ServerResponse; keepalive: NodeJS.Timeout }
   private finished = false
 
-  constructor(readonly runId: string, readonly sessionId: string, readonly epoch: number) {}
+  constructor(
+    readonly runId: string,
+    readonly sessionId: string,
+    readonly epoch: number,
+    private readonly keepaliveMs = KEEPALIVE_MS,
+  ) {}
 
   attach(response: ServerResponse, after: number) {
     if (!Number.isSafeInteger(after) || after < this.dropped || after > this.dropped + this.lines.length) {
       throw new StaleWriterError("Runner replay cursor unavailable. Review the workspace before continuing.")
     }
-    this.response?.end()
+    this.endResponse()
     response.writeHead(200, { "content-type": "application/x-ndjson", "cache-control": "no-cache" })
     response.flushHeaders()
     for (let i = after - this.dropped; i < this.lines.length; i++) response.write(this.lines[i])
     if (this.finished) return response.end()
-    this.response = response
-    response.on("close", () => {
-      if (this.response === response) this.response = undefined
+    const keepalive = setInterval(() => {
+      if (!response.destroyed && !response.writableEnded && !response.writableNeedDrain) response.write("\n")
+    }, this.keepaliveMs).unref()
+    const attached = { stream: response, keepalive }
+    this.response = attached
+    response.once("close", () => {
+      clearInterval(keepalive)
+      if (this.response === attached) this.response = undefined
     })
   }
 
@@ -42,12 +53,20 @@ export class TurnStream {
       this.bytes -= Buffer.byteLength(this.lines.shift()!)
       this.dropped++
     }
-    this.response?.write(line)
+    this.response?.stream.write(line)
+    this.response?.keepalive.refresh()
   }
 
   finish() {
     this.finished = true
-    this.response?.end()
+    this.endResponse()
+  }
+
+  private endResponse() {
+    const attached = this.response
+    if (!attached) return
     this.response = undefined
+    clearInterval(attached.keepalive)
+    attached.stream.end()
   }
 }

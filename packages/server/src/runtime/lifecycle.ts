@@ -1150,6 +1150,12 @@ export class SessionOrchestrator {
           await finish("failed", sandboxReclaimed, undefined, candidate)
           return
         }
+        if (submitted && error instanceof Error) {
+          const { cause } = error
+          if (cause instanceof Error && "code" in cause && typeof cause.code === "string") {
+            span.setAttribute("moyai.runner.disconnect.cause_code", cause.code)
+          }
+        }
         if (recovery && submitted) throw new RunnerDisconnected(recovery.workerId)
         if (await finish("failed", redactTokens(error instanceof Error ? error.message : String(error), ...secrets)) && submitted && boundSession) {
           await this.interruptRunner(boundSession, run.id)
