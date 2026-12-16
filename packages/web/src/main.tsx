@@ -219,6 +219,7 @@ function App({ account, onAccountChange, initialDraft }: {
     let lastActiveRun: string | null = null
     let wasReconnecting = false
     let expectFinishedRunId: string | null = null
+    let expectFinishedRevision = 0
     let terminalRetriesLeft = 0
     let terminalRetryTimer: ReturnType<typeof setTimeout> | undefined
     const scheduleTerminalRetry = () => {
@@ -241,17 +242,21 @@ function App({ account, onAccountChange, initialDraft }: {
           setActiveSession(fresh.session)
           setRuns(fresh.runs)
           setApprovals(fresh.approvals.filter(a => !decidedApprovals.current.has(a.id)))
-          if (expectFinishedRunId && fresh.runs.some(r => r.id === expectFinishedRunId && Boolean(r.finishedAt))) {
+          if (
+            expectFinishedRunId &&
+            revision > expectFinishedRevision &&
+            !fresh.runs.some(r => r.id === expectFinishedRunId && !r.finishedAt)
+          ) {
             expectFinishedRunId = null
             terminalRetriesLeft = 0
             clearTimeout(terminalRetryTimer)
             terminalRetryTimer = undefined
           }
         })
-        if (expectFinishedRunId) scheduleTerminalRetry()
+        if (expectFinishedRunId && revision > expectFinishedRevision) scheduleTerminalRetry()
       }).catch(() => {
         if (!cancelled && revision === sessionRefreshRef.current) setSessionError("Couldn’t refresh this session.")
-        if (expectFinishedRunId) scheduleTerminalRetry()
+        if (expectFinishedRunId && revision > expectFinishedRevision) scheduleTerminalRetry()
       }), refreshSessions().catch(() => {
         if (!cancelled && revision === sessionRefreshRef.current) setSessionError("Couldn’t update recent sessions.")
       })])
@@ -306,6 +311,7 @@ function App({ account, onAccountChange, initialDraft }: {
             (evt.kind === "status" && (evt.payload.status === "idle" || evt.payload.status === "error" || evt.payload.status === "interrupted"))
           if (isTerminal && evt.runId) {
             expectFinishedRunId = evt.runId
+            expectFinishedRevision = sessionRefreshRef.current
             terminalRetriesLeft = 2
             clearTimeout(terminalRetryTimer)
             terminalRetryTimer = undefined
