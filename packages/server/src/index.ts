@@ -158,9 +158,9 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
           await delay(200, undefined, { signal: workerStartup.signal, ref: false }).catch(() => {})
         }
         if (!workerStartup.signal.aborted) stopWorker = await start()
-      })().catch(() => {
+      })().catch(error => {
         if (workerStartup.signal.aborted) return
-        console.error("Temporal session worker failed to start")
+        console.error("Temporal session worker failed to start", error)
         process.exitCode = 1
         process.kill(process.pid, "SIGTERM")
       })
