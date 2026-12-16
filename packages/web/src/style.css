@@ -3,6 +3,8 @@
 
 @layer base {
   *, ::before, ::after { box-sizing: border-box; border: 0 solid var(--ui-border); }
+  /* Overscroll at the root pans the whole shell, moving the sidebar off-screen. */
+  html, body { overscroll-behavior: none; }
   body {
     margin: 0;
     color: var(--ui-foreground);
