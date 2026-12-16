@@ -261,6 +261,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
 
     let idpRefreshCount = 0
     const gatewayRequests: Array<{ url: string; auth: string | null; teamHeader: string | null }> = []
+    const metadataRequests: Array<string | null> = []
 
     const store = new MemoryStore()
     const login = new OidcLogin(oidcWithGatewayConfig, store)
@@ -322,6 +323,10 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
         assert.notEqual(url, `${gatewayUrl}/token`)
         assert.notEqual(url, `${gatewayUrl}/register`)
         const headers = new Headers(init?.headers)
+        if (url === `${gatewayUrl}/model/info`) {
+          metadataRequests.push(headers.get("authorization"))
+          return Response.json({ data: [{ model_name: "claude-opus-4-6", model_info: { mode: "chat" } }] })
+        }
         gatewayRequests.push({
           url,
           auth: headers.get("authorization"),
@@ -350,6 +355,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     assert.equal(idpRefreshCount, 1)
     assert.equal(gatewayRequests[1]?.auth, `Bearer ${accessJwt2}`)
     assert.equal(gatewayRequests[2]?.auth, `Bearer ${accessJwt2}`)
+    assert.deepEqual(metadataRequests, [`Bearer ${accessJwt1}`, `Bearer ${accessJwt2}`])
 
     // Advance again -> changed team claim in refreshed ID token invalidates the grant.
     now += 550_000

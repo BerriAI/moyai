@@ -569,11 +569,14 @@ export class PostgresStore implements Store {
     }
   }
 
-  async claimTurn(runId: string, workerId: string) {
+  async claimTurn(runId: string, workerId: string, relayExpiresAt?: number) {
     const result = await this.db.execute(sql`UPDATE session_commands SET worker_id = ${workerId}
       WHERE id = ${runId} AND kind = 'turn'
       RETURNING user_id AS "userId", team_id AS "teamId", interactive, login_revision AS "loginRevision",
         submitted, restore, turn_admission_scope AS "turnAdmissionScope", runner_cursor AS cursor, traceparent, tracestate`)
+    if (result.rows.length && relayExpiresAt !== undefined) {
+      await this.db.execute(sql`UPDATE runs SET relay_activity_expires_at = ${new Date(relayExpiresAt).toISOString()} WHERE id = ${runId}`)
+    }
     return result.rows[0] as {
       userId: string
       teamId: string | null
@@ -593,6 +596,12 @@ export class PostgresStore implements Store {
     return result.rows.length === 1
   }
 
+  async getTurnRelayExpiry(runId: string): Promise<number> {
+    const result = await this.db.execute(sql`SELECT EXTRACT(EPOCH FROM relay_activity_expires_at) * 1000 AS expires
+      FROM runs WHERE id = ${runId}`)
+    return Number(result.rows[0]?.expires ?? 0)
+  }
+
   async needRestore(runId: string) {
     await this.db.execute(sql`UPDATE session_commands SET restore = true WHERE id = ${runId}`)
   }
@@ -601,6 +610,12 @@ export class PostgresStore implements Store {
     await this.db.execute(sql`UPDATE session_commands
       SET submitted = true, turn_admission_scope = ${turnAdmissionScope}, restore = ${restore}
       WHERE id = ${runId}`)
+  }
+
+  async recordAdmissionFailure(runId: string): Promise<number> {
+    const result = await this.db.execute(sql`UPDATE session_commands SET admission_failures = admission_failures + 1
+      WHERE id = ${runId} RETURNING admission_failures`)
+    return Number(result.rows[0]!.admission_failures)
   }
 
   async advanceCursor(runId: string) {

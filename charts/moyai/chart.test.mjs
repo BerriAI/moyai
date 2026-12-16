@@ -1,6 +1,10 @@
 import assert from "node:assert/strict"
 import { execFile, execFileSync } from "node:child_process"
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { createServer } from "node:http"
+import { createServer as createTlsServer } from "node:https"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { describe, it } from "node:test"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
@@ -113,6 +117,33 @@ describe("Moyai Helm chart sandbox image pre-pull", () => {
     assert.match(after, /name: pause\n\s+image: registry\.k8s\.io\/pause:/)
   })
 
+  it("defaults placement to the reference sandbox NodePool when enabled bare", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [enabled])
+    assert.match(rendered, /nodeSelector:\n\s+karpenter\.sh\/nodepool: opensandbox-sandboxes/)
+    assert.match(rendered, /tolerations:\n\s+- key: workload\.litellm\.ai\/opensandbox\n\s+operator: Exists\n\s+effect: NoSchedule/)
+  })
+
+  it("replaces the default placement entirely once any placement value is set", () => {
+    const sets = [
+      ["sandboxImagePrepull.nodeSelector.pool=sandboxes"],
+      ["sandboxImagePrepull.tolerations[0].key=sandbox", "sandboxImagePrepull.tolerations[0].operator=Exists"],
+    ]
+    for (const set of sets) {
+      const rendered = renderTemplate("sandbox-image-prepull", [enabled, ...set])
+      assert.doesNotMatch(rendered, /karpenter\.sh\/nodepool|workload\.litellm\.ai\/opensandbox/)
+    }
+  })
+
+  it("appends the startup taint toleration to the default placement", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [enabled, "sandboxImagePrepull.startupTaintKey=example.com/sandbox-prepull"])
+    assert.match(rendered, /tolerations:\n\s+- key: workload\.litellm\.ai\/opensandbox\n\s+operator: Exists\n\s+effect: NoSchedule\n\s+- key: "example\.com\/sandbox-prepull"/)
+  })
+
+  it("waits for node readiness before removing the startup taint", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [enabled, "sandboxImagePrepull.startupTaintKey=example.com/sandbox-prepull"])
+    assert.match(rendered, /condition\.type === "Ready" && condition\.status === "True"/)
+  })
+
   it("configures sandbox-node placement and keeps the pre-pull pods out of the server selector", () => {
     const daemonSet = renderTemplate("sandbox-image-prepull", [
       enabled,
@@ -138,6 +169,50 @@ describe("Moyai Helm chart sandbox image pre-pull", () => {
     assert.doesNotMatch(renderTemplate("sandbox-image-prepull", [enabled]), /imagePullSecrets:/)
     const daemonSet = renderTemplate("sandbox-image-prepull", [enabled, "sandboxImagePrepull.imagePullSecrets[0].name=registry-credentials"])
     assert.match(daemonSet, /imagePullSecrets:\n\s+- name: registry-credentials/)
+  })
+
+  it("renders no node credentials or taint helper without a startup taint key", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [enabled])
+    assert.doesNotMatch(rendered, /remove-startup-taint|kind: ServiceAccount|kind: ClusterRole|serviceAccountName:/)
+  })
+
+  it("gates nodes on the startup taint using the runner image as the pull proof", () => {
+    const gate = "sandboxImagePrepull.startupTaintKey=example.com/sandbox-prepull"
+    const override = `opensandbox.sandboxImage=registry.example.test/runner@sha256:${"b".repeat(64)}`
+    const rendered = renderTemplate("sandbox-image-prepull", [enabled, gate, override])
+    // The untaint step runs on the exact runner reference, after the pre-pull step.
+    assert.match(rendered, new RegExp(`- name: remove-startup-taint\\n\\s+image: "${override.split("=")[1]}"\\n\\s+imagePullPolicy: IfNotPresent`))
+    assert.ok(rendered.indexOf("name: sandbox-image") < rendered.indexOf("name: remove-startup-taint"))
+    // The DaemonSet tolerates the taint it removes and names the key for the helper.
+    assert.match(rendered, /- key: "example\.com\/sandbox-prepull"\n\s+operator: Exists\n\s+effect: NoSchedule/)
+    assert.match(rendered, /name: STARTUP_TAINT_KEY\n\s+value: "example\.com\/sandbox-prepull"/)
+    assert.match(rendered, /name: NODE_NAME\n\s+valueFrom:\n\s+fieldRef:\n\s+fieldPath: spec\.nodeName/)
+    // Credentials: projected token only, bound to get/patch on nodes.
+    assert.match(rendered, /serviceAccountName: moyai-sandbox-prepull\n\s+automountServiceAccountToken: false/)
+    assert.match(rendered, /kind: ClusterRole[\s\S]+resources: \["nodes"\]\n\s+verbs: \["get", "patch"\]/)
+    assert.match(rendered, /kind: ClusterRoleBinding[\s\S]+- kind: ServiceAccount\n\s+name: moyai-sandbox-prepull/)
+    assert.match(rendered, /projected:\n\s+sources:\n\s+- serviceAccountToken:/)
+  })
+
+  it("keeps operator tolerations alongside the startup taint toleration", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [
+      enabled,
+      "sandboxImagePrepull.startupTaintKey=example.com/sandbox-prepull",
+      "sandboxImagePrepull.tolerations[0].key=sandbox",
+      "sandboxImagePrepull.tolerations[0].operator=Exists",
+    ])
+    assert.match(rendered, /tolerations:\n\s+- key: sandbox\n\s+operator: Exists\n\s+- key: "example\.com\/sandbox-prepull"/)
+  })
+
+  it("caches extra images before the runner image and the taint removal", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [
+      enabled,
+      "sandboxImagePrepull.startupTaintKey=example.com/sandbox-prepull",
+      `sandboxImagePrepull.extraImages[0]=registry.example.test/runner@sha256:${"c".repeat(64)}`,
+    ])
+    assert.match(rendered, new RegExp(`- name: extra-image-0\\n\\s+image: "registry.example.test/runner@sha256:${"c".repeat(64)}"\\n\\s+imagePullPolicy: IfNotPresent\\n\\s+command: \\["/bin/true"\\]`))
+    assert.ok(rendered.indexOf("name: extra-image-0") < rendered.indexOf("name: sandbox-image"))
+    assert.ok(rendered.indexOf("name: sandbox-image") < rendered.indexOf("name: remove-startup-taint"))
   })
 })
 
@@ -358,5 +433,158 @@ describe("Moyai Helm chart checkpoint storage", () => {
     assert.throws(() => renderDeployment(["storage.backend=local", "autoscaling.enabled=true"]), /cannot be used with autoscaling.maxReplicas > 1/)
     assert.throws(() => renderDeployment(["storage.backend=s3"]), /requires storage\.s3Bucket/)
     assert.throws(() => renderDeployment(["storage.backend=disk"]), /(must be postgres, s3 or local|backend)/)
+  })
+})
+
+describe("remove-startup-taint helper behavior", () => {
+  // The helper is plain JavaScript embedded verbatim in the template (no Go
+  // templating inside the block scalar), so it can be extracted and executed
+  // against a mock TLS Kubernetes API without rendering the chart.
+  const template = readFileSync(join(chartDir, "templates", "sandbox-image-prepull.yaml"), "utf8")
+  const lines = template.split("\n")
+  const container = lines.findIndex((line) => line.includes("- name: remove-startup-taint"))
+  const start = lines.findIndex((line, i) => i > container && line.trim() === "- |")
+  const end = lines.findIndex((line, i) => i > start && line.trim() === "env:")
+  const extracted = lines.slice(start + 1, end).map((line) => line.slice(14)).join("\n")
+  assert.match(extracted, /^const fs = require\("fs"\)/, "expected the embedded helper script after the block scalar")
+
+  const credentials = mkdtempSync(join(tmpdir(), "sandbox-prepull-api-"))
+  execFileSync("openssl", [
+    "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+    "-keyout", join(credentials, "key.pem"), "-out", join(credentials, "ca.crt"),
+    "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+  ], { stdio: "ignore" })
+  writeFileSync(join(credentials, "token"), "test-token\n")
+  const script = extracted.replace("/var/run/sandbox-prepull-api", credentials)
+  const tls = { key: readFileSync(join(credentials, "key.pem")), cert: readFileSync(join(credentials, "ca.crt")) }
+
+  const TAINT = "example.com/sandbox-prepull"
+  const OTHER = { key: "example.com/sandboxes", value: "true", effect: "NoSchedule" }
+
+  // One mock API per test: `respond` sees each request plus its parsed body and
+  // returns [status, responseObject]; `requests` records the full exchange.
+  function serve(respond) {
+    const requests = []
+    const server = createTlsServer(tls, (request, response) => {
+      let body = ""
+      request.on("data", (chunk) => { body += chunk })
+      request.on("end", () => {
+        const record = { method: request.method, url: request.url, auth: request.headers.authorization, type: request.headers["content-type"], body }
+        requests.push(record)
+        const [status, payload] = respond(record, requests)
+        response.statusCode = status
+        response.end(JSON.stringify(payload))
+      })
+    })
+    return new Promise((resolve) => server.listen(0, "localhost", () => resolve({
+      port: server.address().port,
+      requests,
+      close: () => new Promise((done) => server.close(done)),
+    })))
+  }
+
+  function runHelper(port) {
+    return new Promise((resolve) => {
+      execFile(process.execPath, ["-e", script], {
+        encoding: "utf8",
+        timeout: 30_000,
+        env: {
+          ...process.env,
+          NODE_NAME: "test-node",
+          STARTUP_TAINT_KEY: TAINT,
+          KUBERNETES_SERVICE_HOST: "localhost",
+          KUBERNETES_SERVICE_PORT_HTTPS: String(port),
+        },
+      }, (error, stdout, stderr) => resolve({ code: error ? error.code : 0, stdout, stderr }))
+    })
+  }
+
+  const node = (taints, ready) => ({ spec: { taints }, status: { conditions: [{ type: "Ready", status: ready ? "True" : "False" }] } })
+
+  it("waits for Ready, then removes only its own taint", async () => {
+    let taints = [OTHER, { key: TAINT, value: "true", effect: "NoSchedule" }]
+    let polls = 0
+    const api = await serve((request) => {
+      if (request.method === "GET") return [200, node(taints, ++polls > 2)]
+      taints = taints.filter((taint) => taint.key !== TAINT)
+      return [200, node(taints, true)]
+    })
+    try {
+      const result = await runHelper(api.port)
+      assert.equal(result.code, 0, result.stderr)
+      const methods = api.requests.map((request) => request.method)
+      assert.equal(methods.indexOf("PATCH"), -1 + methods.length, "patched only after the Ready polls: " + methods)
+      assert.ok(polls > 2, "kept polling while the node was NotReady")
+      const patch = api.requests.at(-1)
+      assert.equal(patch.auth, "Bearer test-token")
+      assert.equal(patch.type, "application/json-patch+json")
+      assert.deepEqual(JSON.parse(patch.body), [
+        { op: "test", path: "/spec/taints/1/key", value: TAINT },
+        { op: "remove", path: "/spec/taints/1" },
+      ])
+      assert.deepEqual(taints, [OTHER], "unrelated taints survive")
+    } finally { await api.close() }
+  })
+
+  it("re-reads the taint list after a conflicting write and retries the patch", async () => {
+    let taints = [{ key: TAINT, value: "true", effect: "NoSchedule" }]
+    let patches = 0
+    const api = await serve((request) => {
+      if (request.method === "GET") return [200, node(taints, true)]
+      if (++patches === 1) return [409, { kind: "Status", reason: "Conflict" }]
+      taints = []
+      return [200, node(taints, true)]
+    })
+    try {
+      const result = await runHelper(api.port)
+      assert.equal(result.code, 0, result.stderr)
+      assert.deepEqual(api.requests.map((request) => request.method), ["GET", "PATCH", "GET", "PATCH"])
+      assert.deepEqual(taints, [])
+    } finally { await api.close() }
+  })
+
+  it("no-ops when the startup taint is already absent", async () => {
+    const api = await serve((request) => [200, node([OTHER], true)])
+    try {
+      const result = await runHelper(api.port)
+      assert.equal(result.code, 0, result.stderr)
+      assert.match(result.stdout, /absent/)
+      assert.ok(api.requests.every((request) => request.method === "GET"), "never patched")
+    } finally { await api.close() }
+  })
+
+  it("fails closed when the API rejects the patch", async () => {
+    const taints = [{ key: TAINT, value: "true", effect: "NoSchedule" }]
+    const api = await serve((request) => request.method === "GET" ? [200, node(taints, true)] : [403, { kind: "Status", reason: "Forbidden" }])
+    try {
+      const result = await runHelper(api.port)
+      assert.notEqual(result.code, 0, "a rejected patch must fail the init container so the node stays gated")
+      assert.equal(taints.length, 1, "taint untouched")
+    } finally { await api.close() }
+  })
+})
+
+describe("Moyai Helm chart sandbox test services", () => {
+  const sets = [
+    "testServices.existingSecret=moyai-test-services",
+    "testServices.blueprints={fast-sandbox-kvm}",
+    "testServices.bots={bot-qa}",
+  ]
+
+  it("stays absent by default and requires explicit blueprint and QA bot opt-ins", () => {
+    assert.doesNotMatch(renderDeployment([]), /MOYAI_SANDBOX_TEST/)
+    assert.throws(() => renderDeployment(["testServices.existingSecret=moyai-test-services"]),
+      /testServices\.blueprints and testServices\.bots/)
+    assert.throws(() => renderDeployment(sets.slice(0, 2)), /testServices\.bots/)
+    assert.throws(() => renderDeployment([sets[0], sets[2]]), /testServices\.blueprints/)
+  })
+
+  it("references the existing Secret for both test service values without plaintext", () => {
+    const deployment = renderDeployment(sets)
+    assert.match(deployment, /name: MOYAI_SANDBOX_TEST_SERVICES_BLUEPRINTS\n\s+value: "fast-sandbox-kvm"/)
+    assert.match(deployment, /name: MOYAI_SANDBOX_TEST_SERVICES_BOTS\n\s+value: "bot-qa"/)
+    assert.match(deployment, /name: MOYAI_SANDBOX_TEST_DATABASE_URL\n\s+valueFrom:\n\s+secretKeyRef:\n\s+name: "moyai-test-services"\n\s+key: "MOYAI_TEST_DATABASE_URL"\n\s+optional: true/)
+    assert.match(deployment, /name: MOYAI_SANDBOX_TEST_TEMPORAL_ADDRESS\n\s+valueFrom:\n\s+secretKeyRef:\n\s+name: "moyai-test-services"\n\s+key: "MOYAI_TEST_TEMPORAL_ADDRESS"\n\s+optional: true/)
+    assert.doesNotMatch(deployment, /name: MOYAI_SANDBOX_TEST_DATABASE_URL\n\s+value:/)
   })
 })

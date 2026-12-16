@@ -198,6 +198,10 @@ spec:
             - name: MOYAI_BLUEPRINT_RESOURCES
               value: {{ . | mustToJson | quote }}
             {{- end }}
+            {{- with .Values.opensandbox.blueprintPrepareCommands }}
+            - name: MOYAI_BLUEPRINT_PREPARE_COMMANDS
+              value: {{ . | mustToJson | quote }}
+            {{- end }}
             {{- if .Values.opensandbox.staticEndpoints }}
             - name: MOYAI_SANDBOX_ENDPOINTS
               value: {{ .Values.opensandbox.staticEndpoints | quote }}
@@ -236,6 +240,27 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.hindsight.existingSecret | quote }}
                   key: MOYAI_HINDSIGHT_MCP
+            {{- end }}
+            {{- if .Values.testServices.existingSecret }}
+            {{- if or (not .Values.testServices.blueprints) (not .Values.testServices.bots) }}
+            {{- fail "testServices.existingSecret requires testServices.blueprints and testServices.bots to opt in sandbox blueprint and QA bot IDs" }}
+            {{- end }}
+            - name: MOYAI_SANDBOX_TEST_SERVICES_BLUEPRINTS
+              value: {{ join "," .Values.testServices.blueprints | quote }}
+            - name: MOYAI_SANDBOX_TEST_SERVICES_BOTS
+              value: {{ join "," .Values.testServices.bots | quote }}
+            - name: MOYAI_SANDBOX_TEST_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.testServices.existingSecret | quote }}
+                  key: {{ .Values.testServices.databaseUrlSecretKey | quote }}
+                  optional: true
+            - name: MOYAI_SANDBOX_TEST_TEMPORAL_ADDRESS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.testServices.existingSecret | quote }}
+                  key: {{ .Values.testServices.temporalAddressSecretKey | quote }}
+                  optional: true
             {{- end }}
             {{- if .Values.github.organization }}
             - name: GITHUB_ORGANIZATION

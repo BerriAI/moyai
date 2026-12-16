@@ -80,6 +80,53 @@ describe("gateway model discovery diagnostics", () => {
   })
 })
 
+describe("gateway model metadata", () => {
+  it("filters only known non-chat models and caches conservative deployment capabilities", async t => {
+    const count = t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+      const path = new URL(String(input)).pathname
+      if (path === "/v1/models") return Response.json({ data: ["chat", "search", "unknown", "mixed"].map(id => ({ id })) })
+      assert.equal(path, "/model/info")
+      return Response.json({ data: [
+        { model_name: "chat", model_info: { mode: "chat", supports_reasoning: true, max_output_tokens: 8192 } },
+        { model_name: "chat", model_info: { mode: "responses", supports_reasoning: true, max_output_tokens: 4096 } },
+        { model_name: "search", model_info: { mode: "embedding" } },
+        { model_name: "mixed", model_info: { mode: "image_generation" } },
+        { model_name: "mixed", model_info: { supported_endpoints: ["/v1/messages"], max_tokens: 64000 } },
+        { model_name: "hidden", model_info: { mode: "chat" } },
+      ] })
+    })
+    const gateway = new LiteLLMGateway(config)
+    const [models, policy] = await Promise.all([gateway.listModels(), gateway.modelPolicy("chat")])
+    assert.deepEqual(models.map(model => model.id), ["chat", "unknown", "mixed"])
+    assert.deepEqual(policy, { reasoningEffort: "medium", maxOutputTokens: 4096 })
+    assert.equal(await gateway.modelPolicy("mixed"), undefined)
+    assert.deepEqual(await gateway.directModelMetadata("chat"), { nonChat: ["search"], policy })
+    assert.equal(count.mock.calls.filter(call => String(call.arguments[0]).endsWith("/model/info")).length, 1)
+  })
+
+  it("scopes metadata by caller and sign-in revision and preserves the list if metadata is unavailable", async () => {
+    const metadataCalls: string[] = []
+    const login = {
+      account: async () => ({ revision: "current" }),
+      request: async (userId: string, path: string, _init: RequestInit, revision?: string) => {
+        if (path === "/v1/models") return Response.json({ data: [{ id: "shared" }] })
+        metadataCalls.push(`${userId}:${revision}`)
+        if (revision === "old") return new Response("Not found", { status: 404 })
+        return Response.json({ data: [{ model_name: "shared", model_info: {
+          mode: userId === "user-a" ? "embedding" : "chat", supports_reasoning: false, max_output_tokens: 1024,
+        } }] })
+      },
+    } as unknown as DelegatedGatewayLogin
+    const gateway = new LiteLLMGateway(config, login)
+    assert.deepEqual(await gateway.listModels("user-a"), [])
+    assert.deepEqual((await gateway.listModels("user-b")).map(model => model.id), ["shared"])
+    assert.deepEqual(await gateway.modelPolicy("shared", "user-b", "current"), { maxOutputTokens: 1024, reasoningEffort: undefined })
+    assert.deepEqual((await gateway.listModels("user-a", "old")).map(model => model.id), ["shared"])
+    assert.equal(await gateway.modelPolicy("shared", "user-a", "old"), undefined)
+    assert.deepEqual(metadataCalls, ["user-a:current", "user-b:current", "user-a:old"])
+  })
+})
+
 describe("gateway MCP registry", () => {
   it("distinguishes an empty registry from a failed request", async (t) => {
     t.mock.method(globalThis, "fetch", async () => Response.json([]))

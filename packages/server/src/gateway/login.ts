@@ -62,7 +62,7 @@ export interface DelegatedGatewayLogin extends SessionLogin {
   account(userId: string, expectedRevision?: string): Promise<{ user: AuthUser; revision: string }>
   /** Whether a saved sign-in is still valid, without renewing it. */
   hasActiveGrant(userId: string, expectedRevision?: string): Promise<boolean>
-  request(userId: string, path: string, init?: RequestInit, revision?: string, onUpstreamRequest?: () => void): Promise<Response>
+  request(userId: string, path: string, init?: RequestInit, revision?: string, onUpstreamRequest?: () => AbortSignal | void): Promise<Response>
 }
 
 export class SignInRequired extends Error {
@@ -282,14 +282,14 @@ export class GatewayLogin implements DelegatedGatewayLogin {
     return Boolean(current?.user.subject && current.expires > Date.now() && (!expectedRevision || current.revision === expectedRevision))
   }
 
-  async request(userId: string, path: string, init: RequestInit = {}, revision?: string, onUpstreamRequest?: () => void) {
+  async request(userId: string, path: string, init: RequestInit = {}, revision?: string, onUpstreamRequest?: () => AbortSignal | void) {
     const grant = await this.grant(userId, revision)
     const headers = new Headers(init.headers)
     const token = grant.accessToken
     headers.set("authorization", `${grant.bound ? "DPoP" : "Bearer"} ${token}`)
     if (grant.bound) headers.set("dpop", dpopProof(grant.privateKey, init.method ?? "GET", this.issuer + path.split("?")[0], token))
-    onUpstreamRequest?.()
-    return fetch(this.root + path, { ...init, headers, redirect: "error" })
+    const signal = onUpstreamRequest?.() ?? init.signal
+    return fetch(this.root + path, { ...init, headers, signal, redirect: "error" })
   }
 
   private async revoke(grant: Grant) {
