@@ -2182,71 +2182,6 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.match(String(warn.mock.calls[0]?.arguments[0]), /Could not publish sandbox release/)
   })
 
-  it("preserves a replacement binding during deleted-sandbox cleanup without Temporal", { skip: !databaseUrl, timeout: 5000 }, async t => {
-    const store = new PostgresStore(databaseUrl!)
-    await store.init()
-    const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "false" })
-    const provider: SandboxProvider = {
-      connect: async () => { throw new SandboxApiException({ statusCode: 404 }) },
-      allocate: async () => assert.fail("unexpected allocation"),
-      checkActivity: async () => assert.fail("unexpected activity probe"),
-      release: async () => assert.fail("unexpected release"),
-      status: () => assert.fail("unexpected pool status"),
-      close: async () => {},
-    }
-    const orchestrator = new SessionOrchestrator(config, store, provider, {} as never, {} as never)
-    const session = await orchestrator.createSession({ userId: "reaper-test" })
-    t.after(async () => {
-      try { await store.deleteSession(session.id) } finally { await store.close() }
-    })
-    const previous = await store.updateSession(session.id, {
-      sandboxId: "deleted-sandbox",
-      sandboxEndpoint: "http://previous.invalid",
-      lastActiveAt: new Date(0).toISOString(),
-    })
-    assert.ok(previous)
-    t.mock.method(store, "listSessions", async () => [previous])
-
-    let updated!: () => void
-    let commit!: () => void
-    let cleanupStarted!: () => void
-    const bindingUpdated = new Promise<void>(resolve => { updated = resolve })
-    const allowCommit = new Promise<void>(resolve => { commit = resolve })
-    const cleanup = new Promise<void>(resolve => { cleanupStarted = resolve })
-    const replacement = store.withSession(session.id, async tx => {
-      await tx.updateSession(session.id, {
-        sandboxId: "replacement",
-        sandboxEndpoint: "http://replacement.invalid",
-        writerEpoch: previous.writerEpoch + 1,
-        status: "running",
-      })
-      updated()
-      await allowCommit
-    })
-    const withSession = store.withSession.bind(store)
-    const updateSession = store.updateSession.bind(store)
-    t.mock.method(store, "withSession", (...args: Parameters<typeof withSession>) => {
-      cleanupStarted()
-      return withSession(...args)
-    })
-    t.mock.method(store, "updateSession", (...args: Parameters<typeof updateSession>) => {
-      cleanupStarted()
-      return updateSession(...args)
-    })
-    await bindingUpdated
-    const reaping = orchestrator.reapIdleSessions()
-    try {
-      await Promise.race([cleanup, reaping.then(() => assert.fail("cleanup did not attempt to lock or update the row"))])
-    } finally {
-      commit()
-      await Promise.all([replacement, reaping])
-    }
-    const final = await store.getSession(session.id)
-    assert.equal(final?.sandboxId, "replacement")
-    assert.equal(final?.sandboxEndpoint, "http://replacement.invalid")
-    assert.equal(final?.status, "running")
-  })
-
   it("streams live session list updates over SSE on GET /api/sessions/stream", async t => {
     const server = await createServer({
       config: loadConfig({
@@ -2314,6 +2249,72 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const res = await server.app.inject({ method: "GET", url: "/api/sessions/stream" })
     assert.equal(res.statusCode, 401)
   })
+
+  it("preserves a replacement binding during deleted-sandbox cleanup without Temporal", { skip: !databaseUrl, timeout: 5000 }, async t => {
+    const store = new PostgresStore(databaseUrl!)
+    await store.init()
+    const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "false" })
+    const provider: SandboxProvider = {
+      connect: async () => { throw new SandboxApiException({ statusCode: 404 }) },
+      allocate: async () => assert.fail("unexpected allocation"),
+      checkActivity: async () => assert.fail("unexpected activity probe"),
+      release: async () => assert.fail("unexpected release"),
+      status: () => assert.fail("unexpected pool status"),
+      close: async () => {},
+    }
+    const orchestrator = new SessionOrchestrator(config, store, provider, {} as never, {} as never)
+    const session = await orchestrator.createSession({ userId: "reaper-test" })
+    t.after(async () => {
+      try { await store.deleteSession(session.id) } finally { await store.close() }
+    })
+    const previous = await store.updateSession(session.id, {
+      sandboxId: "deleted-sandbox",
+      sandboxEndpoint: "http://previous.invalid",
+      lastActiveAt: new Date(0).toISOString(),
+    })
+    assert.ok(previous)
+    t.mock.method(store, "listSessions", async () => [previous])
+
+    let updated!: () => void
+    let commit!: () => void
+    let cleanupStarted!: () => void
+    const bindingUpdated = new Promise<void>(resolve => { updated = resolve })
+    const allowCommit = new Promise<void>(resolve => { commit = resolve })
+    const cleanup = new Promise<void>(resolve => { cleanupStarted = resolve })
+    const replacement = store.withSession(session.id, async tx => {
+      await tx.updateSession(session.id, {
+        sandboxId: "replacement",
+        sandboxEndpoint: "http://replacement.invalid",
+        writerEpoch: previous.writerEpoch + 1,
+        status: "running",
+      })
+      updated()
+      await allowCommit
+    })
+    const withSession = store.withSession.bind(store)
+    const updateSession = store.updateSession.bind(store)
+    t.mock.method(store, "withSession", (...args: Parameters<typeof withSession>) => {
+      cleanupStarted()
+      return withSession(...args)
+    })
+    t.mock.method(store, "updateSession", (...args: Parameters<typeof updateSession>) => {
+      cleanupStarted()
+      return updateSession(...args)
+    })
+    await bindingUpdated
+    const reaping = orchestrator.reapIdleSessions()
+    try {
+      await Promise.race([cleanup, reaping.then(() => assert.fail("cleanup did not attempt to lock or update the row"))])
+    } finally {
+      commit()
+      await Promise.all([replacement, reaping])
+    }
+    const final = await store.getSession(session.id)
+    assert.equal(final?.sandboxId, "replacement")
+    assert.equal(final?.sandboxEndpoint, "http://replacement.invalid")
+    assert.equal(final?.status, "running")
+  })
+
 })
 
 describe("stale approval expiry", () => {

@@ -296,9 +296,9 @@ export class SessionOrchestrator {
     DEFAULT_HARNESSES.map((h) => [h.id, h]),
   )
   private readonly blueprints = new Map<string, Blueprint>()
+  private readonly sessionWatches = new Map<string, SessionListWatchState>()
   private reaperTimer: NodeJS.Timeout | null = null
   private readonly eventWatches = new Map<string, EventWatchState>()
-  private readonly sessionWatches = new Map<string, SessionListWatchState>()
 
   constructor(
     private readonly config: AppConfig,
