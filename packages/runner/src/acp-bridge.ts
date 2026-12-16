@@ -260,8 +260,12 @@ function spawnEnvironment(
 function relaySpawnEnvironment(
   harness: AcpTurn["harness"], computer: boolean, overrides: NodeJS.ProcessEnv, model: string, gateway: string,
 ): NodeJS.ProcessEnv {
-  return spawnEnvironment(harness, computer, overrides, model, gateway, "<RUNNER_RELAY>",
+  const env = spawnEnvironment(harness, computer, overrides, model, gateway, "<RUNNER_RELAY>",
     gateway.slice(0, -3), "<RUNNER_RELAY>")
+  if (harness.id === "claude-code" && env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS === undefined) {
+    env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS = "0"
+  }
+  return env
 }
 
 export function turnMcpServers(
