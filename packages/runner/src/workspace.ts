@@ -27,6 +27,10 @@ export const SECRET_EXCLUDE_PATTERNS = [
 ]
 
 const ambiguousNames = ["*credentials*", "*secret*"]
+const hardExcludes = [...SECRET_EXCLUDE_PATTERNS, ".codex/.tmp"]
+const hardExcludeMatchers = hardExcludes.map(pattern => new RegExp(
+  "(?:^|/)" + pattern.split("*").map(text => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[^/]*") + "(?:/|$)",
+))
 const gitPaths = [":(glob)**/.env.example", ...ambiguousNames.flatMap(name => [`:(glob)**/${name}`, `:(glob)**/${name}/**`])]
 const pathOutput = { maxBuffer: 16 * 1024 * 1024, encoding: "buffer" } as const
 
@@ -102,13 +106,16 @@ async function trackedWorkspacePaths(workspaceDir: string): Promise<Buffer> {
     }
     for (const file of files) {
       const parts = file.split("/")
-      if (parts.some((part, i) => part.startsWith(".env.") && (part !== ".env.example" || i !== parts.length - 1))) continue
       if (parts.some(part => !part || part === "." || part === ".." || part === ".git")) continue
       const path = join(cwd, file)
+      const target = relative(root, path)
+      const targetParts = target.split("/")
+      if (targetParts.some((part, i) => part.startsWith(".env.") && (part !== ".env.example" || i !== targetParts.length - 1))) continue
+      if (hardExcludeMatchers.some(pattern => pattern.test(target))) continue
       const bytes = Buffer.from(path, "latin1")
       try {
         if ((await lstat(bytes)).isFile() && bytes.equals(await realpath(bytes, { encoding: "buffer" }))) {
-          tracked.add(`./${relative(root, path)}`)
+          tracked.add(`./${target}`)
         }
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code
@@ -127,7 +134,7 @@ export async function createWorkspaceBundle(
   const scratch = await mkdtemp(join(tmpdir(), "moyai-checkpoint-"))
   const outPath = join(scratch, "workspace.tar.gz")
   // Codex refreshes its plugin cache in the background, even between turns.
-  const excludeArgs = [...SECRET_EXCLUDE_PATTERNS, ".codex/.tmp"].flatMap((p) => ["--exclude", p])
+  const excludeArgs = hardExcludes.flatMap((p) => ["--exclude", p])
   const targets = [".", ...extraPaths.filter((p) => p && !p.startsWith("/") && !p.includes(".."))]
   try {
     const tracked = await trackedWorkspacePaths(workspaceDir)
