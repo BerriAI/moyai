@@ -1,10 +1,11 @@
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, randomUUID } from "node:crypto"
 import { setTimeout as delay } from "node:timers/promises"
-import { preferredHarness, type SessionEvent } from "@moyai/shared"
+import type { InputFiles, SessionEvent } from "@moyai/shared"
 import type { AuthUser } from "../auth/auth.js"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { SignInRequired, type GatewayLogin } from "../gateway/login.js"
+import { resolveSessionDefaults } from "../session-defaults.js"
 
 /** Resolves the Moyai account behind a linked sender, whether it signs in with a password or through LiteLLM. */
 export type SenderLogin = Pick<GatewayLogin, "account" | "hasActiveGrant">
@@ -67,6 +68,25 @@ export class SecretBox {
 export type WorkspaceProgress = "queued" | "starting" | "running" | "tool"
 export type TurnNotice = "message" | "completed" | "failed" | "interrupted" | "timeout" | "reply_unavailable" | { approvalId: string }
 
+function toolProgress({ name, details }: SessionEvent["payload"]) {
+  const kind = details && typeof details === "object" && "kind" in details ? details.kind : undefined
+  const tool = typeof name === "string" ? name.toLowerCase().split(/[^a-z0-9_]/, 1)[0] : ""
+  if (kind === "execute" || /^(bash|shell|terminal|exec_command)$/.test(tool)) return "Running command…"
+  if (kind === "edit" || /^(edit|write|apply_patch|multiedit)$/.test(tool)) return "Editing files…"
+  if (/^(read|read_file|view)$/.test(tool)) return "Reading files…"
+  if (/^(search|grep|glob|rg|ls|list_files)$/.test(tool)) return "Searching codebase…"
+  return "Using tools…"
+}
+
+function statusProgress(payload: SessionEvent["payload"]) {
+  if (payload.code || payload.status === "interrupted" || typeof payload.message !== "string") return
+  const text = payload.message.trim()
+  // Status text is already redacted by the runner. Do not forward diagnostics,
+  // serialized data, commands, or opaque identifiers into the Slack thread.
+  if (text.length <= 60 && /^[\p{L}]{1,20}(?: [\p{L}]{1,20})*[.!…]?$/u.test(text)
+    && !/\b(?:error|fail(?:ed|ure)?|could not|secret|token|password|credential|bearer)\b/i.test(text)) return text
+}
+
 export interface SenderProfile {
   senderId: string
   linkId: string
@@ -93,6 +113,13 @@ export function workspaceDirection(source: Record<string, string>, text: string)
   return `${label} from authorized teammate ${senderId}. The session owner is ${ownerId}.\n${text}`
 }
 
+// Keep channel file identities out of the public event payload. The web
+// projection reads fresh, authorized references from the conversation.
+export function workspaceInputs(source: unknown, box: SecretBox) {
+  if (!source || typeof source !== "object" || !("inputs" in source) || typeof source.inputs !== "string") return
+  return box.open<InputFiles>("workspace:inputs", source.inputs) ?? undefined
+}
+
 // Normalized workspace message context passed to Moyai.
 export interface WorkspaceContext {
   sender: { id: string }
@@ -100,6 +127,7 @@ export interface WorkspaceContext {
     id: string
     text: string
     reference?: string
+    inputs?: InputFiles
     files?: AuthoredMessage["files"]
     metadata: Readonly<Record<string, unknown>>
   }
@@ -111,12 +139,12 @@ export interface WorkspaceContext {
   route?(sender: SenderProfile): Promise<ConversationRoute | string | undefined>
   linkId?: string | null
   admitted?(): Promise<void>
-  progress?(phase: WorkspaceProgress): void
+  progress?(phase: WorkspaceProgress, detail?: string): void
   isCurrentInstallation?(): Promise<boolean>
   offerProfileLink?(): Promise<void>
   loadThreadContext?(): Promise<string | undefined>
   onQueued?(store: Store, runId: string, cursor: number, ownerId: string, linkId: string): Promise<void>
-  notifyTurn?(runId: string, notice: TurnNotice): Promise<void>
+  notifyTurn?(runId: string, notice: TurnNotice | "started"): Promise<void>
 }
 
 export type WorkspaceSessions = Pick<SessionOrchestrator, "createSession" | "startTurn" | "watchEvents">
@@ -539,14 +567,19 @@ export class WorkspaceMessages {
         await this.updateFollowUp(queueKey, waiter, { timestamp: message.metadata.ts })
       }
       if (context.followUpOnly) context.progress?.("queued")
-      if (!existing) context.progress?.("starting")
-      let session = existing ?? await this.sessions.createSession({
-        userId, teamId: teamId ?? undefined, title: `${this.channel.name} · ${prompt.slice(0, 48)}`, harnessId: preferredHarness(this.defaultModel),
-        conversation: {
-          key: conversationKey,
-          loginRevision: revision,
-        },
-      })
+      let session = existing
+      if (!session) {
+        context.progress?.("starting")
+        const defaults = await resolveSessionDefaults(this.store, { defaultModel: this.defaultModel })
+        session = await this.sessions.createSession({
+          userId, teamId: teamId ?? undefined, title: `${this.channel.name} · ${prompt.slice(0, 48)}`,
+          ...defaults,
+          conversation: {
+            key: conversationKey,
+            loginRevision: revision,
+          },
+        })
+      }
       let threadContext: string | undefined
       await context.onSession?.(session.id, owner.senderId)
       // A receiver can exit after creating the conversation but before
@@ -578,7 +611,8 @@ export class WorkspaceMessages {
               || await this.profileId(installation, owner.senderId) !== owner.linkId
               || !await this.canDeliver(installation, owner.senderId, userId, revision)
               || await context.isCurrentInstallation?.() === false || signal.aborted) return
-            const source = context.source && { ...context.source, ...route.source, linkId: owner.linkId }
+            const source = context.source && { ...context.source, ...route.source, linkId: owner.linkId,
+              ...(message.inputs && { inputs: this.box.seal("workspace:inputs", message.inputs) }) }
             const text = source && route.source ? workspaceDirection(source, prompt) : prompt
             const authored = source && { text: prompt, source, ...(message.files && { files: message.files }) }
             const turn = {
@@ -618,6 +652,7 @@ export class WorkspaceMessages {
       const { run, deduplicated } = started
       await context.admitted?.()
       if (deduplicated) return
+      if (!signal.aborted) await context.notifyTurn?.(run.id, "started").catch(() => {})
       await this.markSeen(installation, message.id).catch(() => {})
       const notice = await this.watchRun(context, session.id, run.id, session.latestEventSeq)
       if (notice && !signal.aborted) await context.notifyTurn?.(run.id, notice).catch(() => {})
@@ -658,11 +693,15 @@ export class WorkspaceMessages {
     }
     const receive = (event: SessionEvent) => {
       if (event.runId !== runId || signal.aborted) return
-      if (event.kind === "tool_call") context.progress?.("tool")
-      if (event.kind === "sandbox_allocated" || event.kind === "sandbox_resumed" ||
-        event.kind === "tool_result" || event.kind === "assistant_delta") context.progress?.("running")
-      if (event.kind === "status" && event.payload.code === "reply_unavailable") replyUnavailable = true
+      if (event.kind === "tool_call") context.progress?.("tool", toolProgress(event.payload))
+      if (event.kind === "sandbox_allocated" || event.kind === "sandbox_resumed") context.progress?.("running", "Workspace ready…")
+      if (event.kind === "assistant_delta") context.progress?.("running", "Writing response…")
       if (event.kind === "assistant_segment") notify("message")
+      if (event.kind === "status") {
+        if (event.payload.code === "reply_unavailable") replyUnavailable = true
+        const detail = statusProgress(event.payload)
+        if (detail) context.progress?.("running", detail)
+      }
       if (event.kind === "assistant_message") finish(replyUnavailable ? "reply_unavailable" : "completed")
       if (event.kind === "error") finish("failed")
       if (event.kind === "status" && event.payload.status === "interrupted") finish("interrupted")

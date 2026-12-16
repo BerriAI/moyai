@@ -122,6 +122,13 @@ spec:
               {{- end }}
             - name: MOYAI_INTERNAL_URL
               value: "http://{{ include "moyai.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}"
+            {{- if .Values.runnerBind.existingSecret }}
+            - name: MOYAI_RUNNER_BIND_PRIVATE_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.runnerBind.existingSecret | quote }}
+                  key: {{ required "runnerBind.secretKey is required with runnerBind.existingSecret" .Values.runnerBind.secretKey | quote }}
+            {{- end }}
             - name: MOYAI_RUNTIME_PROFILE
               value: {{ .Values.runtimeProfile | quote }}
             - name: MOYAI_HTTP_DRAIN_SECONDS
@@ -195,6 +202,10 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.opensandbox.apiKeyExistingSecret }}
                   key: OPENSANDBOX_API_KEY
+            {{- end }}
+            {{- with .Values.database.poolMax }}
+            - name: MOYAI_DATABASE_POOL_MAX
+              value: {{ . | quote }}
             {{- end }}
             {{- if .Values.database.existingSecret }}
             - name: DATABASE_URL

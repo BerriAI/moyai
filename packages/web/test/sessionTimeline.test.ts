@@ -153,7 +153,12 @@ test("keeps a commandless read label when the result adds execution diagnostics"
   assert.equal(toolLabel("Read missing.txt", activity.tools[0].details), "Read file")
 })
 
-test("progress folds when a new tool starts and the final answer appears once", () => {
+function rows(events: SessionEvent[]) {
+  return sessionTimeline(events).map(item => item.kind === "activity"
+    ? item.tools.map(step => step.name) : item.kind === "message" ? item.text : item.name)
+}
+
+test("progress stays between the tools that prompted it and the answer appears once", () => {
   const events = [
     event("assistant_delta", { text: "Checking." }),
     event("tool_call", { name: "Read", callId: "a" }),
@@ -161,38 +166,32 @@ test("progress folds when a new tool starts and the final answer appears once", 
     event("assistant_delta", { text: "Testing." }),
     event("tool_call", { name: "Run", callId: "b" }),
   ]
-  const [progress, ...rest] = sessionTimeline(events)
-  assert.ok(progress.kind === "activity")
-  assert.deepEqual(progress.notes, ["Checking.", "Testing."])
-  assert.deepEqual(rest, [])
+  const progress = ["Checking.", ["Read"], "Testing.", ["Run command"]]
+  assert.deepEqual(rows(events), progress)
   events.push(event("tool_result", { callId: "b" }), event("assistant_delta", { text: "All " }), event("assistant_delta", { text: "clear." }))
   const live = sessionTimeline(events)
-  assert.equal(live.length, 2)
-  assert.ok(live[1].kind === "message" && live[1].text === "All clear.")
+  assert.deepEqual(rows(events), [...progress, "All clear."])
   events.push(event("assistant_message", { text: "Checking.Testing.All clear.", usage: { thoughtTokens: 516, totalTokens: 15540 } }))
   const complete = sessionTimeline(events)
-  assert.equal(complete.length, 2)
-  assert.ok(complete[0].kind === "activity" && complete[0].finished)
-  assert.equal(complete[0].reasoningTokens, 516)
-  assert.ok(complete[1].kind === "message" && complete[1].text === "All clear.")
+  assert.deepEqual(rows(events), [...progress, "All clear."])
+  assert.ok(complete[1].kind === "activity" && complete[1].finished)
+  assert.ok(complete[3].kind === "activity" && complete[3].finished && complete[3].reasoningTokens === 516)
+  const final = complete[4]
+  assert.ok(final.kind === "message" && final.event.kind === "assistant_message")
+  assert.ok(live[4].kind === "message" && final.event.id === live[4].event.id)
 })
 
 test("paragraph-separated progress is not duplicated when a turn ends on a tool", () => {
-  const text = "Step 1.\n\nStep 2."
-  const [activity, message] = sessionTimeline([
+  assert.deepEqual(rows([
     event("assistant_delta", { text: "Step 1." }),
     event("tool_call", { name: "Read", callId: "a" }),
     event("assistant_delta", { text: "Step 2." }),
     event("tool_call", { name: "Run", callId: "b" }),
-    event("assistant_message", { text }),
-  ])
-  assert.ok(activity.kind === "activity")
-  assert.deepEqual(activity.notes, [])
-  assert.ok(message.kind === "message")
-  assert.equal(message.text, text)
+    event("assistant_message", { text: "Step 1.\n\nStep 2." }),
+  ]), ["Step 1.", ["Read"], "Step 2.", ["Run command"]])
 })
 
-test("late results and duplicate calls leave the streamed answer visible", () => {
+test("late results and duplicate calls update only their original group during streaming", () => {
   const events = [
     event("assistant_delta", { text: "Checking." }),
     event("tool_call", { name: "Read", callId: "a" }),
@@ -202,31 +201,64 @@ test("late results and duplicate calls leave the streamed answer visible", () =>
     event("tool_result", { callId: "a" }),
     event("tool_call", { name: "Read", callId: "a" }),
     event("assistant_delta", { text: " is ready." }),
+    event("assistant_message", { text: "Checking.The answer is ready." }),
   ]
-  for (const end of [6, 7, 8]) {
-    const live = sessionTimeline(events.slice(0, end))
-    assert.equal(live.length, 2)
-    assert.ok(live[0].kind === "activity" && live[0].tools.length === 2)
-    assert.deepEqual(live[0].notes, ["Checking."])
-    assert.ok(live[1].kind === "message")
-    assert.equal(live[1].text, end < 8 ? "The answer" : "The answer is ready.")
+  for (const end of [6, 7, 8, 9]) {
+    assert.deepEqual(rows(events.slice(0, end)), ["Checking.", ["Read", "Search"], end < 8 ? "The answer" : "The answer is ready."])
   }
-  const complete = sessionTimeline([...events, event("assistant_message", { text: "Checking.The answer is ready." })])
-  assert.equal(complete.length, 2)
-  assert.ok(complete[0].kind === "activity" && complete[0].finished)
-  assert.deepEqual(complete[0].notes, ["Checking."])
-  assert.ok(complete[1].kind === "message" && complete[1].text === "The answer is ready.")
 })
 
-test("an independently composed final answer wins, even with incomplete deltas", () => {
-  const result = sessionTimeline([
+test("steers interrupt groups, with live updates and results paired across both boundaries", () => {
+  const timeline = createSessionTimeline()
+  const events = [event("user_message", { text: "Check the layout." })]
+  for (let i = 0; i < 39; i++) {
+    if (i === 15) events.push(event("user_message", { text: "Three screenshots" }))
+    if (i === 23) events.push(event("user_message", { text: "What are you doing?" }))
+    if (i % 5 === 0 || i === 23) {
+      const text = `Update ${i}`
+      events.push(event("assistant_delta", { text }), event("assistant_segment", { text }))
+    }
+    events.push(event("tool_call", { name: "Edit", callId: String(i) }))
+  }
+  events.push(event("tool_call", { name: "Edit", callId: "0", details: { path: "first.ts" } }))
+  for (let i = 38; i >= 0; i--) events.push(event("tool_result", { callId: String(i), isError: i < 5 }))
+  events.push(event("status", { status: "interrupted", message: "Stopped" }))
+  for (const evt of events) timeline.append(evt)
+  const { items } = timeline.snapshot()
+  assert.deepEqual(items, sessionTimeline(events))
+  const groups = items.filter(item => item.kind === "activity")
+  assert.ok(groups.every(group => group.finished))
+  const tools = groups.flatMap(group => group.tools)
+  assert.equal(tools.length, 39)
+  assert.equal(tools.filter(step => step.state === "failed").length, 5)
+  assert.equal(tools[0].details?.path, "first.ts")
+  assert.deepEqual(items.map(item => item.kind === "message" ? item.text : item.kind === "activity" ? item.tools.length : ""), [
+    "Check the layout.", "Update 0", 5, "Update 5", 5, "Update 10", 5, "Three screenshots", "Update 15", 5,
+    "Update 20", 3, "What are you doing?", "Update 23", 2, "Update 25", 5, "Update 30", 5, "Update 35", 4, "Stopped",
+  ])
+})
+
+test("a correction during a delta is not moved or echoed by a late segment or completion", () => {
+  const events = [
+    event("assistant_delta", { text: "Started." }),
+    event("user_message", { text: "Use the other file." }),
+    event("assistant_delta", { text: " Switching now." }),
+    event("assistant_segment", { text: "Started. Switching now." }),
+    event("assistant_delta", { text: "Done." }),
+    event("assistant_segment", { text: "Done." }),
+    event("assistant_message", { text: "Done.", segments: ["Started. Switching now.", "Done."] }),
+  ]
+  assert.deepEqual(rows(events), ["Started.", "Use the other file.", " Switching now.", "Done."])
+})
+
+test("an independently composed final answer replaces incomplete deltas", () => {
+  const result = rows([
     event("assistant_delta", { text: "Checking." }),
     event("tool_call", { name: "Test", callId: "a" }),
     event("assistant_delta", { text: "A partial " }),
     event("assistant_message", { text: "Checking. A complete answer." }),
   ])
-  assert.ok(result[1].kind === "message" && result[1].text === "Checking. A complete answer.")
-  assert.equal(result.length, 2)
+  assert.deepEqual(result, ["Checking.", ["Test"], "A complete answer."])
 })
 
 test("runner notices stay visible without ending a turn or exposing result data", () => {
@@ -287,13 +319,10 @@ test("switched agent history separates copied turns with null run IDs and reused
 test("keeps reasoning counts alongside the answer when there are no tool calls", () => {
   const answer = event("assistant_message", { text: "Hello", usage: { thoughtTokens: 15 } })
   const result = sessionTimeline([event("assistant_delta", { text: "Hello" }), answer])
-  assert.deepEqual(result.map(item => item.kind), ["activity", "message"])
-  const [activity, message] = result
-  assert.ok(activity.kind === "activity" && message.kind === "message")
-  assert.equal(activity.reasoningTokens, 15)
-  assert.equal(activity.finished, true)
-  assert.deepEqual(activity.tools, [])
-  assert.equal(message.event.id, answer.id)
+  assert.equal(result.length, 1)
+  const [message] = result
+  assert.ok(message.kind === "message")
+  assert.equal(message.reasoningTokens, 15)
   assert.equal(message.text, "Hello")
 })
 
@@ -306,6 +335,7 @@ test("switched history keeps a streamed reply and its tool activity together acr
     event("tool_result", { sourceRunId: "first", callId: "read" }, null),
     event("assistant_message", { sourceRunId: "first", text: "First reply" }, null),
   ])
+  assert.ok(result[3].kind === "message" && result[3].text === "Queued prompt")
   const replies = result.flatMap(item =>
     item.kind === "message" && item.event.kind.startsWith("assistant_") ? [[item.event.kind, item.text]] : [])
   assert.deepEqual(replies, [["assistant_message", "First reply"]])
@@ -321,7 +351,7 @@ test("missing or invalid reasoning counts create no disclosure", () => {
   }
 })
 
-test("copied ACP phases restore the activity notes and the final answer without deltas", () => {
+test("copied ACP phases restore standalone progress and the final answer without deltas", () => {
   const result = sessionTimeline([
     event("user_message", { text: "Rename the file" }, null),
     event("tool_call", { callId: "a", name: "Run" }, null),
@@ -331,10 +361,10 @@ test("copied ACP phases restore the activity notes and the final answer without 
       segments: ["Running tests.", "Renamed the file."],
     }, null),
   ])
-  assert.equal(result.length, 3)
+  assert.equal(result.length, 4)
   assert.ok(result[1].kind === "activity" && result[1].finished)
-  assert.deepEqual(result[1].notes, ["Running tests."])
-  assert.ok(result[2].kind === "message" && result[2].text === "Renamed the file.")
+  assert.ok(result[2].kind === "message" && result[2].text === "Running tests.")
+  assert.ok(result[3].kind === "message" && result[3].text === "Renamed the file.")
 })
 
 test("empty or malformed segment metadata leaves a legacy answer intact", () => {
@@ -344,8 +374,38 @@ test("empty or malformed segment metadata leaves a legacy answer intact", () => 
   }
 })
 
+test("keeps Codex commentary visible when no tool call created an activity card", () => {
+  const result = sessionTimeline([
+    event("assistant_delta", { text: "Checking.CLONE_PROBE_OK" }),
+    event("assistant_message", { text: "CLONE_PROBE_OK", segments: ["Checking.", "CLONE_PROBE_OK"] }),
+  ])
+  assert.equal(result.length, 2)
+  assert.ok(result[0].kind === "message" && result[0].text === "Checking.")
+  assert.ok(result[1].kind === "message" && result[1].text === "CLONE_PROBE_OK")
+})
+
+test("does not promote Codex progress to an answer when the final segment is empty", () => {
+  const [message, answer] = sessionTimeline([
+    event("assistant_message", { text: "", segments: ["Checking.", ""] }),
+  ])
+  assert.ok(message.kind === "message" && message.text === "Checking." && message.event.kind !== "assistant_message")
+  assert.equal(answer, undefined)
+})
+
+test("ACP phases stay next to their tools even when a steer splits another phase", () => {
+  assert.deepEqual(rows([
+    event("assistant_delta", { text: "Opening.Progress." }),
+    event("tool_call", { name: "Read", callId: "a" }),
+    event("assistant_delta", { text: "First" }),
+    event("user_message", { text: "Question?" }),
+    event("assistant_delta", { text: " second." }),
+    event("assistant_message", { text: "First second.", segments: ["Opening.", "Progress.", "First second."] }),
+  ]), ["Opening.", "Progress.", ["Read"], "First", "Question?", " second."])
+})
+
 test("use short tool names and keep arguments out of the title", () => {
   assert.equal(toolLabel("mcp__litellm__list_issues"), "List issues")
+  assert.equal(toolLabel("mcp__slack_files__download_file"), "Slack download file")
   assert.equal(toolLabel("Read /tmp/example.txt"), "Read file")
   assert.equal(toolLabel("Run echo example"), "Run command")
   assert.equal(toolLabel("exec_command({\"cmd\":\"cat /tmp/missing.txt\"})"), "Run command")
@@ -455,4 +515,145 @@ test("thought_delta accumulates bounded thought text and plan replaces latest st
   const act2 = snap.items.find(i => i.kind === "activity")
   assert.ok(act2 && act2.kind === "activity")
   assert.equal(act2.plan?.[1].status, "completed")
+})
+
+test("only the tail can report active thinking across tool, user and answer boundaries", () => {
+  const timeline = createSessionTimeline()
+  const live = () => timeline.snapshot().items.filter(item => item.kind === "activity" && item.thinking).length
+  for (const boundary of [
+    event("tool_call", { callId: "run", name: "Run" }),
+    event("user_message", { text: "What are you checking?" }),
+    event("assistant_delta", { text: "The transcript." }),
+    event("assistant_message", { text: "The transcript." }),
+  ]) {
+    timeline.append(event("thought_delta", { text: "Inspect order." }))
+    assert.equal(live(), 1)
+    timeline.append(boundary)
+    assert.equal(live(), 0)
+  }
+})
+
+test("empty phases do not move the final answer above a tool", () => {
+  const events = [
+    event("assistant_delta", { text: "Checking." }),
+    event("tool_call", { callId: "a", name: "Read" }),
+    event("assistant_delta", { text: "\n" }),
+    event("tool_call", { callId: "b", name: "Run" }),
+    event("assistant_delta", { text: "Done." }),
+    event("assistant_message", { text: "Done.", segments: ["Checking.", "Done."] }),
+  ]
+  assert.deepEqual(rows(events), ["Checking.", ["Read"], ["Run command"], "Done."])
+})
+
+test("a corrected terminal answer never replaces text above a direction", () => {
+  const events = [
+    event("assistant_delta", { text: "Preparing." }),
+    event("user_message", { text: "Use the other view." }),
+  ]
+  for (const partial of [[], [event("assistant_delta", { text: "The other vi" })]]) {
+    for (const segments of [undefined, ["The other view works."], ["Preparing.", "The other view works."]]) {
+      assert.deepEqual(rows([...events, ...partial, event("assistant_message", { text: "The other view works.", segments })]),
+        ["Preparing.", "Use the other view.", "The other view works."])
+    }
+  }
+})
+
+test("an empty final phase marks prior text as complete", () => {
+  const [row] = sessionTimeline([
+    event("assistant_delta", { text: "Reviewing." }),
+    event("assistant_message", { text: "", segments: ["Reviewing.", ""] }),
+  ])
+  assert.ok(row.kind === "message" && row.event.kind === "assistant_segment")
+})
+
+test("split replies retain spaces across two directions without displaying blank rows", () => {
+  assert.deepEqual(rows([
+    event("assistant_delta", { text: "Looking." }),
+    event("tool_call", { name: "Read", callId: "a" }),
+    event("assistant_delta", { text: "Hello" }),
+    event("user_message", { text: "First" }),
+    event("assistant_delta", { text: " " }),
+    event("user_message", { text: "Second" }),
+    event("assistant_delta", { text: "world" }),
+    event("assistant_message", { text: "Hello world", segments: ["Looking.", "Hello world"] }),
+  ]), ["Looking.", ["Read"], "Hello", "First", "Second", "world"])
+})
+
+test("a blank tail cannot hide a corrected final answer or cross a boundary", () => {
+  for (const direction of [false, true]) {
+    const events = [
+      event("assistant_delta", { text: "Partial" }),
+      event("assistant_segment", { text: "Partial" }),
+      ...(direction ? [event("user_message", { text: "Correction" })] : []),
+      event("assistant_delta", { text: " " }),
+      event("assistant_message", { text: "Complete" }),
+    ]
+    assert.deepEqual(rows(events), direction ? ["Partial", "Correction", "Complete"] : ["Complete"])
+  }
+})
+
+test("an incomplete continuation cannot repeat the start of its phase after a direction", () => {
+  for (const segments of [["Checking.", "Hello world!"], ["Hello world!"], undefined]) {
+    const events = [
+      event("assistant_delta", { text: "Checking." }),
+      event("tool_call", { name: "Read", callId: "a" }),
+      event("assistant_delta", { text: "Hello" }),
+      event("user_message", { text: "Finish" }),
+      event("assistant_delta", { text: " wo" }),
+      event("assistant_message", { text: "Hello world!", segments }),
+    ]
+    assert.deepEqual(rows(events), ["Checking.", ["Read"], "Hello", "Finish", " world!"])
+  }
+})
+
+test("a final answer can start with the same sentence as an earlier update", () => {
+  for (const segments of [undefined, ["Checking. All clear."], ["Checking.", "Checking. All clear."]]) {
+    assert.deepEqual(rows([
+      event("assistant_delta", { text: "Checking." }),
+      event("tool_call", { name: "Read", callId: "a" }),
+      event("assistant_delta", { text: "Checking. All" }),
+      event("assistant_message", { text: "Checking. All clear.", segments }),
+    ]), ["Checking.", ["Read"], "Checking. All clear."])
+  }
+})
+
+test("a shared opening alone cannot prove the last phase contains a prior update", () => {
+  assert.deepEqual(rows([
+    event("assistant_delta", { text: "Saved." }),
+    event("user_message", { text: "What changed?" }),
+    event("assistant_delta", { text: "Old draft" }),
+    event("assistant_message", { text: "Saved. Three files changed.", segments: ["Saved. Three files changed."] }),
+  ]), ["Saved.", "What changed?", "Saved. Three files changed."])
+})
+
+test("thinking is live only until the next assistant text, tool start, or terminal event", () => {
+  const timeline = createSessionTimeline()
+  const thinking = () => timeline.snapshot().items.filter(item => item.kind === "activity").at(-1)?.thinking
+  timeline.append(event("thought_delta", { text: "First thought" }))
+  assert.equal(thinking(), true)
+  timeline.append(event("tool_call", { callId: "run", name: "Run tests" }))
+  assert.equal(thinking(), false)
+  timeline.append(event("tool_result", { callId: "run", isError: false }))
+  assert.equal(thinking(), false)
+  timeline.append(event("thought_delta", { text: "Second thought" }))
+  assert.equal(thinking(), true)
+  timeline.append(event("assistant_delta", { text: "Answer" }))
+  assert.equal(thinking(), false)
+  timeline.append(event("thought_delta", { text: "Last thought" }))
+  assert.equal(thinking(), true)
+  timeline.append(event("assistant_message", { text: "Answer" }))
+  assert.equal(thinking(), false)
+})
+
+test("invisible assistant whitespace never replaces the live indicator", () => {
+  const timeline = createSessionTimeline()
+  timeline.append(event("assistant_delta", { text: "\n" }))
+  assert.deepEqual(timeline.snapshot().items, [])
+  timeline.append(event("tool_call", { callId: "run", name: "Run" }))
+  timeline.append(event("assistant_delta", { text: " " }))
+  const last = timeline.snapshot().items.at(-1)
+  assert.ok(last?.kind === "activity" && last.tools[0]?.state === "pending")
+  timeline.append(event("assistant_delta", { text: "Done." }))
+  const answer = timeline.snapshot().items.at(-1)
+  assert.ok(answer?.kind === "message" && answer.text === " Done.")
 })

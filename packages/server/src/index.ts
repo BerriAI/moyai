@@ -9,10 +9,10 @@ import fastifyCookie from "@fastify/cookie"
 import fastifyCors from "@fastify/cors"
 import fastifyRateLimit from "@fastify/rate-limit"
 import websocket from "@fastify/websocket"
-import fastifyStatic from "@fastify/static"
+import pg from "pg"
 import { ZodError } from "zod"
 import { loadConfig, type AppConfig } from "./config.js"
-import { initTelemetry, registerHttpTelemetry, shutdownTelemetry } from "./telemetry.js"
+import { initTelemetry, observePostgresPool, registerHttpTelemetry, shutdownTelemetry } from "./telemetry.js"
 import { MemoryStore, PostgresStore, type Store } from "./db/store.js"
 import { assertCheckpointStorage, createCheckpointStorage, type CheckpointStorage } from "./runtime/storage.js"
 import { createCheckpointPool, PostgresCheckpointStore, registerPostgresCheckpointRelay } from "./runtime/checkpoint-postgres.js"
@@ -30,6 +30,7 @@ import { registerAuthRoutes } from "./routes/auth.js"
 import { registerSettingsRoutes } from "./routes/settings.js"
 import { registerComputerRoutes } from "./routes/computer.js"
 import { registerSessionRoutes } from "./routes/sessions.js"
+import { registerAuthenticatedRateLimits } from "./rate-limits.js"
 import { registerCatalogRoutes } from "./routes/catalog.js"
 import { registerDelegation } from "./routes/delegation.js"
 import { registerBotRoutes } from "./routes/bots.js"
@@ -42,6 +43,7 @@ import { registerSlackTools } from "./slack/tools.js"
 import { SlackWorkspace } from "./slack/workspace.js"
 import { GitHubAccess } from "./github.js"
 import { registerGitHubHook, registerGitHubRoutes } from "./routes/github.js"
+import { registerStaticWeb } from "./static-web.js"
 import {
   applicationOrigin, createAuthenticator, registerProxyApiAuthentication, registerProxyOriginProtection, usesDirectory, validateDeploymentAuth,
 } from "./auth/auth.js"
@@ -73,8 +75,11 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   if (config.authMode === "accounts" && !deps.store && !config.databaseUrl) {
     throw new Error("MOYAI_AUTH_MODE=accounts requires DATABASE_URL so accounts and settings survive restarts.")
   }
-  const store =
-    deps.store ?? (config.databaseUrl ? new PostgresStore(config.databaseUrl) : new MemoryStore())
+  const mainPool = !deps.store && config.databaseUrl ? new pg.Pool({
+    connectionString: config.databaseUrl,
+    max: config.databasePoolMax,
+  }) : undefined
+  const store = deps.store ?? (mainPool ? new PostgresStore(mainPool) : new MemoryStore())
   const gatewaySettings = config.authMode === "accounts" ? new GatewaySettings(config, store) : undefined
   const sso = gatewaySettings ? new SsoConfiguration(config, store, gatewaySettings) : undefined
   const accounts = usesDirectory(config) ? new Accounts(config, store, sso) : undefined
@@ -128,8 +133,9 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     : undefined
   if (slack) tools = new SlackTools(store, config.sessionSecret, slack)
   const scheduler = new AutomationScheduler(store, orchestrator, config.temporalEnabled)
-  const checkpoints = checkpointBackend === "postgres"
-    ? new PostgresCheckpointStore(createCheckpointPool(config.databaseUrl!))
+  const checkpointPool = checkpointBackend === "postgres" ? createCheckpointPool(config.databaseUrl!) : undefined
+  const checkpoints = checkpointPool
+    ? new PostgresCheckpointStore(checkpointPool, { maxBytes: config.checkpointMaxBytes })
     : undefined
   let abandonedTimer: ReturnType<typeof setInterval> | undefined
   if (!config.temporalEnabled && store instanceof PostgresStore) {
@@ -143,6 +149,14 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     : undefined
 
   const app = Fastify({ logger: false, return503OnClosing: false })
+  if (config.otelEndpoint) {
+    const stopMain = mainPool && observePostgresPool(mainPool, "main")
+    const stopCheckpoint = checkpointPool && observePostgresPool(checkpointPool, "checkpoint")
+    app.addHook("onClose", async () => {
+      stopMain?.()
+      stopCheckpoint?.()
+    })
+  }
   let drainingHttp = false
   app.addHook("onSend", async (_request, reply, payload) => {
     if (drainingHttp) reply.header("connection", "close")
@@ -157,7 +171,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
       ? (request) => extractGatewayRelayTraceparent(request, gatewayLogin)
       : undefined,
   })
-  await app.register(fastifyRateLimit, { max: 600, timeWindow: "1 minute" })
+  await app.register(fastifyRateLimit, { global: false, max: 600, timeWindow: "1 minute" })
   await app.register(fastifyCookie)
   await app.register(websocket, { options: { maxPayload: 1024 * 1024 } })
   const upgradeSockets = new Set<Duplex>()
@@ -171,7 +185,9 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   })
   await app.register(fastifyCors, { origin: config.authMode === "proxy" || sessionLogin ? applicationOrigin(config) : true, credentials: true })
   registerProxyOriginProtection(app, config)
-  registerProxyApiAuthentication(app, config, authenticate, sessionLogin)
+  const limitAnonymous = app.rateLimit()
+  registerProxyApiAuthentication(app, config, authenticate, sessionLogin, limitAnonymous)
+  registerAuthenticatedRateLimits(app, config, store, limitAnonymous)
 
   app.setErrorHandler((err, _req, reply) => {
     if (err instanceof ZodError) {
@@ -183,11 +199,11 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   })
 
   registerAuthRoutes(app, config, { login: sessionLogin, accounts, sso, skillsEnabled: Boolean(gatewayLogin), gatewaySettings })
-  if (accounts) registerSettingsRoutes(app, config, accounts, sso, gatewaySettings, gatewayLogin)
+  if (accounts) registerSettingsRoutes(app, config, accounts, store, sso, gatewaySettings, gatewayLogin)
   if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
   registerSessionRoutes(app, config, store, orchestrator, gateway.skills)
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
-  registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config)
+  registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
   registerBotRoutes(app, config, store, orchestrator)
   registerDelegation(app, config, store, orchestrator)
   registerAutomationRoutes(app, config, store, scheduler)
@@ -241,9 +257,16 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
         return reply.status(401).send({ error: "A valid, unexpired checkpoint transfer signature is required." })
       }
       const full = safeCheckpointPath(req.params.key)
-      if (!existsSync(full)) return reply.status(404).send({ error: "Checkpoint not found" })
-      const buf = await readFile(full)
-      return reply.type("application/gzip").send(buf)
+      try {
+        const buf = await readFile(full)
+        return reply.type("application/gzip").send(buf)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+          return reply.status(404).send({ error: "Checkpoint not found" })
+        }
+        req.log.error({ err: error }, "Could not read checkpoint")
+        return reply.status(500).send({ error: "Could not read checkpoint" })
+      }
     })
   }
 
@@ -251,13 +274,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const __dirname = dirname(fileURLToPath(import.meta.url))
   const staticDir = config.staticDir ?? resolve(__dirname, "../../web/dist")
   if (existsSync(staticDir)) {
-    await app.register(fastifyStatic, { root: staticDir, prefix: "/" })
-    app.setNotFoundHandler((req, reply) => {
-      if (req.url.startsWith("/api/") || req.url.startsWith("/hooks/")) {
-        return reply.status(404).send({ error: "Not found" })
-      }
-      return reply.sendFile("index.html")
-    })
+    await registerStaticWeb(app, staticDir)
   }
 
   let closing: Promise<void> | undefined

@@ -195,8 +195,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       const gitConfig = await readFile(join(root, ".git", "config"), "utf8")
       assert.ok(!gitConfig.includes(token))
       assert.match(gitConfig, /url = https:\/\/github.com\/example\/repository.git/)
-      const checkpoint = await createWorkspaceBundle(root)
-      await extractWorkspaceBundle(restored, checkpoint)
+      await createWorkspaceBundle(root, [], checkpoint => extractWorkspaceBundle(restored, checkpoint))
       assert.equal(await readFile(join(restored, ".git", "config"), "utf8"), gitConfig)
       await assert.rejects(access(join(restored, "stored-credentials")))
     } finally {

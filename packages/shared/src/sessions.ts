@@ -49,6 +49,9 @@ export const SessionSchema = z.object({
   sandboxEndpoint: z.string().nullable().default(null),
   writerEpoch: z.number().int().min(0).default(0),
   latestCheckpointKey: z.string().nullable().default(null),
+  // Native session captured by latestCheckpointKey. Null or absent when unknown: a checkpoint
+  // published before this was recorded, or one inherited from another harness.
+  checkpointNativeSessionId: z.string().nullable().optional(),
   latestEventSeq: z.number().int().min(0).default(0),
   lastActiveAt: z.string(),
   createdAt: z.string(),
@@ -127,7 +130,7 @@ export const CreateSessionInputSchema = z.object({
   title: z.string().min(1).max(200).optional(),
   prompt: z.string().optional(),
   mentions: Mentions.optional(),
-  harnessId: z.string().default("claude-code"),
+  harnessId: z.string().optional(),
   blueprintId: z.string().default("portable-default"),
   modelId: z.string().optional(),
   folderId: z.string().nullable().optional(),

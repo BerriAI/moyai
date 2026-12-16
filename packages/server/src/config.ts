@@ -40,6 +40,7 @@ const ConfigSchema = z.object({
   publicUrl: z.string().default("http://localhost:8787"),
   internalUrl: z.string().default("http://localhost:8787"),
   databaseUrl: z.string().trim().optional(),
+  databasePoolMax: z.coerce.number().int().min(2).default(10),
   temporalEnabled: z.enum(["true", "false"]).default("true").transform(value => value === "true"),
   temporalAddress: z.string().trim().min(1).default("127.0.0.1:7233"),
   temporalNamespace: z.string().trim().min(1).default("default"),
@@ -49,6 +50,7 @@ const ConfigSchema = z.object({
   // OpenSandbox control plane
   openSandboxDomain: z.string().optional(),
   openSandboxApiKey: z.string().optional(),
+  runnerBindPrivateKey: z.string().optional(),
   openSandboxProtocol: z.enum(["http", "https"]).default("http"),
   openSandboxReadyTimeoutSeconds: z.coerce.number().int().positive().default(180),
   openSandboxWarmPoolMin: z.coerce.number().int().min(0).max(10).default(2),
@@ -96,6 +98,7 @@ const ConfigSchema = z.object({
   s3Endpoint: z.string().optional(),
   // postgres (default without S3), s3 (default with MOYAI_S3_BUCKET) or local (development only).
   checkpointStorage: z.enum(["postgres", "s3", "local"]).optional(),
+  checkpointMaxBytes: z.coerce.number().int().positive().max(1024 ** 3).optional(),
   localCheckpointDir: z.string().default("/tmp/moyai-checkpoints"),
 
   // Proxy mode verifies a shared secret from the deployment's identity-aware access proxy.
@@ -176,6 +179,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     publicUrl: env.MOYAI_PUBLIC_URL,
     internalUrl: env.MOYAI_INTERNAL_URL?.trim() || env.MOYAI_PUBLIC_URL || undefined,
     databaseUrl: env.DATABASE_URL,
+    databasePoolMax: env.MOYAI_DATABASE_POOL_MAX?.trim() || undefined,
     temporalEnabled: env.MOYAI_TEMPORAL_ENABLED?.trim().toLowerCase(),
     temporalAddress: env.MOYAI_TEMPORAL_ADDRESS,
     temporalNamespace: env.MOYAI_TEMPORAL_NAMESPACE,
@@ -183,6 +187,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     runtimeProfile: env.MOYAI_RUNTIME_PROFILE,
     openSandboxDomain: env.OPENSANDBOX_DOMAIN,
     openSandboxApiKey: env.OPENSANDBOX_API_KEY,
+    runnerBindPrivateKey: env.MOYAI_RUNNER_BIND_PRIVATE_KEY,
     openSandboxProtocol: env.OPENSANDBOX_PROTOCOL,
     openSandboxReadyTimeoutSeconds: env.MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS || undefined,
     openSandboxWarmPoolMin: warmPoolMin || legacyWarmPoolSize || undefined,
@@ -218,6 +223,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     s3Region: env.AWS_REGION ?? env.MOYAI_S3_REGION,
     s3Endpoint: env.MOYAI_S3_ENDPOINT,
     checkpointStorage: env.MOYAI_CHECKPOINT_STORAGE?.trim() || undefined,
+    checkpointMaxBytes: env.MOYAI_CHECKPOINT_MAX_BYTES?.trim() || undefined,
     localCheckpointDir: env.MOYAI_LOCAL_CHECKPOINT_DIR,
     authMode: env.MOYAI_AUTH_MODE,
     authProxySecret: env.MOYAI_AUTH_PROXY_SECRET,

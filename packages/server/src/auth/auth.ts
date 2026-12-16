@@ -87,6 +87,7 @@ export function registerProxyOriginProtection(app: FastifyInstance, config: AppC
 
 export function registerProxyApiAuthentication(
   app: FastifyInstance, config: AppConfig, authenticate: Authenticator, login?: SessionLogin,
+  limitAnonymous?: (request: FastifyRequest, reply: FastifyReply) => Promise<unknown>,
 ): void {
   if (!usesDirectory(config)) return
   app.addHook("onRequest", async (request, reply) => {
@@ -95,7 +96,10 @@ export function registerProxyApiAuthentication(
     if (["GET", "HEAD"].includes(request.method) && ["/api/health", "/api/auth/config"].includes(path)) return
     // These relay handlers authenticate a signature bound to the key, method, and expiry.
     if (path.startsWith("/api/internal/checkpoints/")) return
-    if (request.method === "POST" && ["/api/internal/slack", "/api/internal/slack/download", "/api/internal/slack/upload"].includes(path)) return
+    // Slack relays check the current run grant, including during input staging.
+    if (request.method === "POST" && [
+      "/api/internal/slack", "/api/internal/slack/download", "/api/internal/slack/upload", "/api/internal/slack/attachments",
+    ].includes(path)) return
     // The delegation MCP server authenticates a single active bot turn.
     if (path === "/api/internal/delegation/:runId") return
     // Model and MCP relays authenticate a run capability separately from browser sessions.
@@ -104,7 +108,10 @@ export function registerProxyApiAuthentication(
     reply.header("cache-control", "no-store")
     const user = await authenticate(request)
     if (user) verifiedUsers.set(request, user)
-    else return reply.status(401).send({ error: "Not authenticated" })
+    else {
+      await limitAnonymous?.(request, reply)
+      if (!reply.sent) return reply.status(401).send({ error: "Not authenticated" })
+    }
   })
 }
 

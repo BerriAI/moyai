@@ -141,6 +141,9 @@ export class PullRequestReviewLoop {
   /** Pull requests with a live wake watcher, keyed by lowercased `repository#prNumber`. */
   private readonly watchers = new Set<string>()
 
+  /** Watcher keys asked to restart while their watcher was still running. */
+  private readonly pendingWatcherRechecks = new Set<string>()
+
   constructor(
     private readonly store: Store,
     private readonly github: PullRequestGateway,
@@ -359,12 +362,23 @@ export class PullRequestReviewLoop {
   // queued on a loop that went clean still delivers; only a closed pull request drops it.
   private async deliverWhenIdle(repository: string, prNumber: number): Promise<void> {
     const watcher = `${repository.toLowerCase()}#${prNumber}`
-    if (this.watchers.has(watcher)) return
+    if (this.watchers.has(watcher)) {
+      // A restart request (e.g. a reopen racing a stale closed lookup) must survive the
+      // active watcher's exit: record it so the release below rechecks the row.
+      this.pendingWatcherRechecks.add(watcher)
+      return
+    }
     this.watchers.add(watcher)
     try {
       await this.watchPendingWake(repository, prNumber)
     } finally {
       this.watchers.delete(watcher)
+      if (this.pendingWatcherRechecks.delete(watcher)) {
+        const row = await this.store.getSessionPullRequest(repository, prNumber)
+        if (row?.pendingPrompt && row.pendingOperationKey && row.status !== "closed") {
+          void this.deliverWhenIdle(repository, prNumber).catch(() => {})
+        }
+      }
     }
   }
 

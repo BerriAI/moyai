@@ -465,6 +465,37 @@ describe("pull request review loop", () => {
     } finally { await app.close() }
   })
 
+  it("restarts the watcher when a reopen races a stale closed lookup still in flight", async () => {
+    const { app, store, session, loop, turns, state, setDetails } = await fixture()
+    try {
+      await loop.trackPullRequest(session, input, prUrl)
+      state.failTurns = Number.MAX_SAFE_INTEGER
+      await deliver(app, "issue_comment", issueComment("cursor[bot]", "Bug: races the reopen"), { id: "d-race-reopen" })
+      // Park the watcher inside a lookup that will come back stale-closed.
+      let releaseStale!: () => void
+      let releaseNext!: () => void
+      state.detailsGate = new Promise<void>(resolve => { releaseStale = resolve })
+      const callsBefore = state.detailsCalls
+      await until(() => state.detailsCalls > callsBefore)
+      setDetails({ state: "closed" })
+      state.failTurns = 0
+      // The reopen's re-arm hits the still-running watcher; it must be recorded, not dropped.
+      await deliver(app, "pull_request", prEvent("reopened"))
+      state.detailsGate = new Promise<void>(resolve => { releaseNext = resolve })
+      releaseStale()
+      // The parked lookup returns closed and the watcher exits, but the recorded recheck
+      // respawns one: a second lookup proves the saved wake was not stranded.
+      await until(() => state.detailsCalls > callsBefore + 1)
+      assert.deepEqual<typeof turns>(turns, [])
+      setDetails({ state: "open" })
+      state.detailsGate = null
+      releaseNext()
+      await until(() => turns.length === 1)
+      assert.match(turns[0].prompt, /races the reopen/)
+      assert.equal((await store.getSessionPullRequest(repository, prNumber))?.pendingPrompt, null)
+    } finally { await app.close() }
+  })
+
   it("runs a single wake watcher per pull request", async () => {
     const { app, store, session, loop, turns, state } = await fixture()
     try {

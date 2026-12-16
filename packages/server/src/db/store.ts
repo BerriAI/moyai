@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto"
 import pg from "pg"
+import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./attachments.js"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
 import { and, asc, desc, eq, getTableColumns, gt, isNotNull, isNull, lte, ne, sql } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
@@ -117,6 +118,7 @@ function canChangeApproval(
 }
 
 export interface Store {
+  readonly attachments: AttachmentStore
   withSession<T>(id: string, fn: (store: Store, session: Session) => Promise<T>): Promise<T>
   hasUnfinishedRun(sessionId: string): Promise<boolean>
   getGatewayGrant(userId: string): Promise<string | null>
@@ -167,6 +169,7 @@ export interface Store {
   copyTranscript(source: Session, targetId: string, kinds: readonly SessionEventKind[], harnessName: string): Promise<void>
   latestSwitch(sessionId: string): Promise<SessionEvent["payload"] | undefined>
   turnStart(sessionId: string, runId: string): Promise<{ seq: number; mentions: unknown; source?: unknown } | undefined>
+  latestUserMessage(sessionId: string, runId: string): Promise<{ text: string; source?: unknown } | undefined>
   recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff"): Promise<TranscriptContext>
 
   // Approvals
@@ -242,6 +245,8 @@ export type SessionCommand = {
   kind: "turn" | "approval" | "interrupt"
 }
 
+export type DeliveredTurn = SessionCommand & { workflowRunId: string | null }
+
 const SESSION_EVENTS_CHANNEL = "moyai_session_events"
 const SESSION_COMMANDS_CHANNEL = "moyai_session_commands"
 const LISTENER_MIN_BACKOFF_MS = 500
@@ -249,6 +254,7 @@ const LISTENER_MAX_BACKOFF_MS = 10_000
 const LISTENER_PROBE_TIMEOUT_MS = 2_000
 
 export class PostgresStore implements Store {
+  readonly attachments: PostgresAttachments
   private pool: pg.Pool
   private db: NodePgDatabase<Record<string, unknown>>
   private readonly eventListeners = new Map<string, Set<() => void>>()
@@ -264,6 +270,7 @@ export class PostgresStore implements Store {
   constructor(connection: string | pg.Pool, db?: NodePgDatabase<Record<string, unknown>>) {
     this.pool = typeof connection === "string" ? new pg.Pool({ connectionString: connection, max: 10 }) : connection
     this.db = db ?? drizzle(this.pool)
+    this.attachments = new PostgresAttachments(this.pool)
   }
 
   warmSlots(pool: string) {
@@ -346,7 +353,39 @@ export class PostgresStore implements Store {
     return Number(result.rows[0].count)
   }
 
-  async dispatchCommand(command: SessionCommand, send: (command: SessionCommand) => Promise<void>) {
+  async spendRequestBudget(subject: string, bucket: string, max: number, now?: Date): Promise<number | null> {
+    const at = now?.toISOString() ?? null
+    const { rows } = await this.db.execute(sql`
+      WITH tick AS (
+        SELECT date_trunc('minute', COALESCE(${at}::timestamptz, statement_timestamp())) AS window_start
+      ), spent AS (
+        INSERT INTO request_budgets (subject, bucket, window_start, used)
+        SELECT ${subject}, ${bucket}, window_start, 1 FROM tick
+        ON CONFLICT (subject, bucket) DO UPDATE SET
+          used = CASE WHEN request_budgets.window_start < excluded.window_start THEN 1 ELSE request_budgets.used + 1 END,
+          window_start = excluded.window_start
+        WHERE request_budgets.window_start < excluded.window_start
+          OR (request_budgets.window_start = excluded.window_start AND request_budgets.used < ${max})
+        RETURNING 1
+      )
+      SELECT CASE WHEN EXISTS (SELECT 1 FROM spent) THEN NULL
+        ELSE greatest(1, ceil(extract(epoch FROM window_start + interval '1 minute' - COALESCE(${at}::timestamptz, clock_timestamp()))))::int
+        END AS retry_after FROM tick
+    `)
+    return rows[0].retry_after as number | null
+  }
+
+  async pruneRequestBudgets(): Promise<void> {
+    await this.db.execute(sql`
+      DELETE FROM request_budgets WHERE (subject, bucket) IN (
+        SELECT subject, bucket FROM request_budgets
+        WHERE window_start < now() - interval '10 minutes'
+        ORDER BY window_start LIMIT 1000 FOR UPDATE SKIP LOCKED
+      )
+    `)
+  }
+
+  async dispatchCommand(command: SessionCommand, send: (command: SessionCommand) => Promise<string | void>) {
     return this.db.transaction(async tx => {
       const result = await tx.execute(sql`SELECT c.id FROM session_commands c
         WHERE c.id = ${command.id} AND NOT c.delivered AND NOT EXISTS (
@@ -354,10 +393,58 @@ export class PostgresStore implements Store {
           WHERE earlier.session_id = c.session_id AND NOT earlier.delivered AND earlier.seq < c.seq
         ) FOR UPDATE OF c SKIP LOCKED`)
       if (!result.rows.length) return false
-      await send(command)
-      await tx.execute(sql`UPDATE session_commands SET delivered = true WHERE id = ${command.id}`)
+      const workflowRunId = await send(command)
+      await tx.execute(sql`UPDATE session_commands SET delivered = true, workflow_run_id = ${workflowRunId ?? null} WHERE id = ${command.id}`)
       return true
     })
+  }
+
+  async leaseDeliveredTurns(limit: number): Promise<DeliveredTurn[]> {
+    const { rows } = await this.db.execute(sql`
+      WITH candidates AS (
+        SELECT id FROM session_commands
+        WHERE delivered AND kind = 'turn' AND (reconcile_after IS NULL OR reconcile_after <= now())
+        ORDER BY reconcile_after NULLS FIRST, seq LIMIT ${limit}
+        FOR UPDATE SKIP LOCKED
+      )
+      UPDATE session_commands c SET reconcile_after = now() + interval '30 seconds'
+      FROM candidates WHERE c.id = candidates.id
+      RETURNING c.id, c.session_id AS "sessionId", c.run_id AS "runId", c.kind, c.workflow_run_id AS "workflowRunId"
+    `)
+    return rows as DeliveredTurn[]
+  }
+
+  async advanceDeliveredTurnWorkflow(command: DeliveredTurn, successorRunId: string): Promise<boolean> {
+    const { rows } = await this.db.execute(sql`
+      UPDATE session_commands SET workflow_run_id = ${successorRunId}
+      WHERE id = ${command.id} AND delivered AND kind = 'turn'
+        AND workflow_run_id IS NOT DISTINCT FROM ${command.workflowRunId}
+      RETURNING id
+    `)
+    return rows.length > 0
+  }
+
+  async reconcileSessionStatusFromNewestRun(sessionId: string) {
+    await this.db.execute(sql`
+      WITH latest AS (
+        SELECT r.status FROM runs r
+        WHERE r.session_id = ${sessionId}
+        ORDER BY r.started_at DESC, (
+          SELECT min(e.seq) FROM session_events e
+          WHERE e.session_id = r.session_id AND e.run_id = r.id AND e.kind = 'user_message'
+        ) DESC NULLS LAST, r.id DESC
+        LIMIT 1
+      )
+      UPDATE sessions
+      SET status = CASE WHEN latest.status = 'failed' THEN 'failed' ELSE 'idle' END,
+      updated_at = now()
+      FROM latest
+      WHERE sessions.id = ${sessionId}
+        AND sessions.status IN ('allocating', 'running', 'waiting_approval')
+        AND NOT EXISTS (
+          SELECT 1 FROM runs WHERE session_id = ${sessionId} AND finished_at IS NULL
+        )
+    `)
   }
 
   async hasUnfinishedRun(sessionId: string) {
@@ -577,6 +664,11 @@ export class PostgresStore implements Store {
         // a session subscription; fail the probe so watchEvents keeps 500ms polling.
         const probe = `__probe__:${randomUUID()}`
         const probeArrived = await new Promise<boolean>((resolve) => {
+          // The probe is opportunistic: do not queue behind application queries.
+          if (!this.pool.idleCount && this.pool.totalCount >= (this.pool.options.max ?? 10)) {
+            resolve(false)
+            return
+          }
           const finish = (ok: boolean) => {
             clearTimeout(timer)
             activeClient.off("notification", onProbe)
@@ -912,6 +1004,15 @@ export class PostgresStore implements Store {
     return result.rows[0]
   }
 
+  async latestUserMessage(sessionId: string, runId: string) {
+    const result = await this.db.execute<{ text: string; source?: unknown }>(sql`
+      SELECT payload->>'text' AS text, payload->'source' AS source FROM session_events
+      WHERE session_id = ${sessionId} AND run_id = ${runId} AND kind = 'user_message'
+      ORDER BY seq DESC LIMIT 1
+    `)
+    return result.rows[0]
+  }
+
   async recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff") {
     // Only model history and handoff follow the server-authored context reference.
     // Include the expanded prompt in the budget, without exposing it in copied events.
@@ -923,12 +1024,13 @@ export class PostgresStore implements Store {
             THEN payload->'source' END AS speaker,
           CASE WHEN kind = 'user_message' THEN payload->'steered' END AS steered, jsonb_strip_nulls(jsonb_build_object(
           ${sql.join(fields.map(field => field === "text"
-            ? sql`'text', COALESCE((SELECT prompt FROM runs WHERE id = event.payload->>'contextRunId'
-              AND event.kind = 'user_message'), event.payload->>'text')`
+            ? sql`'text', coalesce(context.prompt, payload->>'text')`
             : sql`${field}::text, payload->>${field}::text`), sql`, `)}
         )) AS fields
         FROM session_events event
-        WHERE session_id = ${sessionId}
+        LEFT JOIN runs context
+          ON event.kind = 'user_message' AND context.id = event.payload->>'contextRunId'
+        WHERE event.session_id = ${sessionId}
           AND NOT (kind = 'user_message' AND payload ? 'contextRunId' AND payload ? 'source'
             AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.id = event.payload->>'contextRunId' AND (
               r.status = 'completed' OR EXISTS (SELECT 1 FROM session_events s WHERE s.run_id = r.id
@@ -1397,6 +1499,7 @@ export class PostgresStore implements Store {
 }
 
 export class MemoryStore implements Store {
+  readonly attachments = new MemoryAttachments()
   private grants = new Map<string, string>()
   private grantUpdates = new Map<string, Promise<void>>()
 
@@ -1509,6 +1612,7 @@ export class MemoryStore implements Store {
   async deleteSession(id: string): Promise<boolean> {
     this.events.delete(id)
     this.images.delete(id)
+    this.attachments.delete(id)
     return this.sessions.delete(id)
   }
   async saveImage(sessionId: string, name: string, bytes: Buffer) {
@@ -1644,6 +1748,11 @@ export class MemoryStore implements Store {
     if (event) return { seq: event.seq, mentions: event.payload.mentions, source: event.payload.source }
   }
 
+  async latestUserMessage(sessionId: string, runId: string) {
+    const event = this.events.get(sessionId)?.findLast(e => e.runId === runId && e.kind === "user_message")
+    if (typeof event?.payload.text === "string") return { text: event.payload.text, source: event.payload.source }
+  }
+
   async recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff") {
     const events = this.events.get(sessionId) ?? []
     const visible = new Set(kinds)
@@ -1678,11 +1787,11 @@ export class MemoryStore implements Store {
       }
       let chars = 0
       for (const field of fields) {
-        if (payload[field] == null) continue
-        const contextRun = kind === "user_message" && field === "text" && typeof payload.contextRunId === "string"
-          ? this.runs.get(payload.contextRunId)
-          : undefined
-        const value = String(contextRun?.prompt ?? payload[field])
+        const raw = field === "text" && kind === "user_message" && typeof payload.contextRunId === "string"
+          ? this.runs.get(payload.contextRunId)?.prompt ?? payload.text
+          : payload[field]
+        if (raw == null) continue
+        const value = String(raw)
         const remaining = budget - chars
         if (remaining > 0) projected[field] = value.length > remaining ? value.slice(-remaining) : value
         chars += value.length
