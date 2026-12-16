@@ -683,6 +683,15 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(portable.memoryLimit, "4Gi")
   })
 
+  it("rejects CPU requests above the blueprint's effective limit", () => {
+    const parse = (cpuRequest: string, cpu?: number) => loadConfig({
+      MOYAI_BLUEPRINT_RESOURCES: JSON.stringify({ "portable-default": { cpu, cpuRequest } }),
+    })
+    assert.throws(() => parse("1001m"), /CPU request must not exceed the CPU limit/)
+    assert.throws(() => parse("501m", 0.5), /CPU request must not exceed the CPU limit/)
+    assert.equal(parse("1001m", 1.001).blueprintResources?.["portable-default"]?.cpuRequest, "1001m")
+  })
+
   it("runs a turn on a warm sandbox, deduplicates by operationKey, checkpoints/releases, resumes, and switches harness", async t => {
     t.mock.method(WebClient.prototype, "apiCall", async () => assert.fail("No Slack requests expected"))
     const tmpDir = await mkdtemp(join(tmpdir(), "moyai-e2e-"))
