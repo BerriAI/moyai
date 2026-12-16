@@ -19,6 +19,31 @@ import {
 } from "./runtime/lifecycle.js"
 import { createSandboxProvider, type SandboxProvider } from "./runtime/opensandbox.js"
 
+it("distinguishes a workspace finishing a turn from an available workspace with no repositories", async t => {
+  const runner = createHttpServer((_req, res) => {
+    res.writeHead(200, { "content-type": "application/json" })
+    res.end(JSON.stringify({ repositories: [], truncated: false }))
+  })
+  await new Promise<void>(resolve => runner.listen(0, "127.0.0.1", resolve))
+  t.after(() => new Promise<void>(resolve => runner.close(() => resolve())))
+  const address = runner.address()
+  assert.ok(address && typeof address !== "string")
+  const endpoint = `http://127.0.0.1:${address.port}`
+  const server = await createServer({
+    config: loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SANDBOX_ENDPOINTS: endpoint }),
+  })
+  t.after(() => server.close())
+  const session = await server.orchestrator.createSession({ userId: "user-dev", harnessId: "codex" })
+  await server.store.updateSession(session.id, { sandboxId: "workspace", sandboxEndpoint: endpoint, status: "running" })
+  const url = `/api/sessions/${session.id}/git`
+  const unavailable = await server.app.inject({ url })
+  assert.equal(unavailable.statusCode, 409, unavailable.body)
+  await server.store.updateSession(session.id, { status: "idle" })
+  const empty = await server.app.inject({ url })
+  assert.equal(empty.statusCode, 200, empty.body)
+  assert.deepEqual(empty.json(), { repositories: [], truncated: false })
+})
+
 async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise<void>, databaseUrl?: string, gatewayApiKey?: string) {
   const directory = await mkdtemp(join(tmpdir(), "moyai-switch-"))
   const runners = ["source", "target"].map(name => {

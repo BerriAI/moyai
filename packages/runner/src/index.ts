@@ -8,10 +8,12 @@ import fastifyRateLimit from "@fastify/rate-limit"
 import {
   RunnerApprovalDecisionSchema,
   RunnerCheckpointRequestSchema,
+  RunnerGitPush,
   RunnerRestoreRequestSchema,
   RunnerTurnRequestSchema,
   RUNNER_SCOPED_TURN_CONTENT_TYPE,
   RUNNER_TURN_SCOPE_HEADER,
+  SessionGitBinding,
   type RunnerStreamEvent,
 } from "@moyai/shared"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
@@ -22,6 +24,7 @@ import { registerImages } from "./images.js"
 import { registerComputer } from "./computer/routes.js"
 import { AcpBridge } from "./acp-bridge.js"
 import { scopedGitHubTokens } from "./github-credentials.js"
+import { GitPushError, pushWorkspaceBranch, workspaceRepositories } from "./session-git.js"
 import {
   initRunnerTelemetry,
   redactRunnerError,
@@ -181,6 +184,49 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     }
   })
 
+  let pushing = false
+  const ownsGitWorkspace = (sessionId: string, writerEpoch: number) => {
+    const state = activity.getActivity()
+    return !resetting && !isRestorePending() && state.sessionId === sessionId && state.writerEpoch === writerEpoch
+  }
+
+  app.get("/git", async (request, reply) => {
+    const query = request.query as { sessionId?: string; writerEpoch?: string; path?: unknown }
+    const parsed = SessionGitBinding.safeParse({ ...query, writerEpoch: Number(query.writerEpoch) })
+    if (!parsed.success) return reply.status(400).send({ error: "Invalid workspace binding." })
+    if (query.path !== undefined && typeof query.path !== "string") return reply.status(400).send({ error: "Invalid checkout path." })
+    const { sessionId, writerEpoch } = parsed.data
+    if (!ownsGitWorkspace(sessionId, writerEpoch)) throw new StaleWriterError("The workspace changed. Try again.")
+    const status = await workspaceRepositories(resolve(workspaceDir), query.path)
+    if (!ownsGitWorkspace(sessionId, writerEpoch)) throw new StaleWriterError("The workspace changed. Try again.")
+    if (query.path !== undefined && status.truncated) {
+      return reply.status(503).send({ error: "Couldn't read the checkout's Git status; try again." })
+    }
+    return status
+  })
+
+  app.post("/git/push", async (request, reply) => {
+    const parsed = RunnerGitPush.safeParse(request.body)
+    if (!parsed.success) return reply.status(400).send({ error: "Invalid branch push request." })
+    if (!ownsGitWorkspace(parsed.data.sessionId, parsed.data.writerEpoch) ||
+        !activity.getActivity().canRelease || computer?.busy) {
+      throw new StaleWriterError("Wait for the session to finish working before opening a pull request.")
+    }
+    pushing = true
+    const operation = "git-push"
+    activity.startRun(operation)
+    try {
+      await pushWorkspaceBranch(resolve(workspaceDir), parsed.data)
+      return { ok: true }
+    } catch (error) {
+      if (error instanceof GitPushError) return reply.status(error.statusCode).send({ error: error.message })
+      return reply.status(502).send({ error: "The workspace branch could not be pushed." })
+    } finally {
+      pushing = false
+      activity.finishRun(operation)
+    }
+  })
+
   app.post("/reset", async (request, reply) => {
     const { bind, release } = (request.body ?? {}) as { bind?: string; release?: string }
     const owner = activity.getActivity().sessionId
@@ -212,6 +258,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   })
 
   app.post("/restore", async (request, reply) => {
+    if (pushing) throw new StaleWriterError("A branch push is in progress.")
     const parsed = RunnerRestoreRequestSchema.parse(request.body)
     if (resetting || !activity.getActivity().canRelease) throw new StaleWriterError("Workspace busy")
     activity.assertEpoch(parsed.sessionId, parsed.writerEpoch)
@@ -243,6 +290,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   })
 
   app.post("/checkpoint", async (request, reply) => {
+    if (pushing) throw new StaleWriterError("The workspace is busy.")
     const parsed = RunnerCheckpointRequestSchema.parse(request.body)
     if (resetting || !activity.getActivity().canRelease) throw new StaleWriterError("Workspace busy")
     if (computer?.busy) throw new StaleWriterError("The desktop is in use")

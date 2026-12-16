@@ -1,0 +1,55 @@
+import assert from "node:assert/strict"
+import { it } from "node:test"
+import type { SessionGitRepository } from "@moyai/shared"
+import { api } from "../src/v2-api"
+import { matchesPullRequest, pullRequestAction, updateGitStatus, upstreamSummary } from "../src/components/sessionGitState"
+
+it("retries an unavailable checkout once without publishing an empty status", async t => {
+  const unavailable = () => Response.json({ error: "Workspace not ready" }, { status: 409 })
+  const empty = { repositories: [], truncated: false }
+  const fetch = t.mock.method(globalThis, "fetch", async () => unavailable())
+  fetch.mock.mockImplementationOnce(async () => Response.json(empty), 1)
+  assert.deepEqual(await api.sessionGit("session"), empty)
+  assert.equal(fetch.mock.callCount(), 2)
+
+  await assert.rejects(api.sessionGit("session"), /Workspace not ready/)
+  assert.equal(fetch.mock.callCount(), 4)
+})
+
+it("preserves the last successful status when a refresh fails and clears failure on retry", () => {
+  const initial = { repositories: [], truncated: false, failed: false }
+  const repo: SessionGitRepository = {
+    path: ".", repository: "example/project", branch: "main", dirty: false, ahead: null, upstream: null, lastCommit: null,
+  }
+  assert.deepEqual(updateGitStatus(initial, null), { ...initial, failed: true })
+  const status = updateGitStatus(initial, { repositories: [repo], truncated: true })
+  const failed = updateGitStatus(status, null)
+  assert.deepEqual(failed, { repositories: [repo], truncated: true, failed: true })
+  assert.deepEqual(updateGitStatus(failed, { repositories: [], truncated: false }), initial)
+})
+
+it("distinguishes a missing upstream from a known ahead count", () => {
+  assert.equal(upstreamSummary({ upstream: "origin/main", ahead: null } as SessionGitRepository), "Upstream gone: origin/main")
+  assert.equal(upstreamSummary({ upstream: "origin/main", ahead: 0 } as SessionGitRepository), "0 commits ahead of origin/main")
+  assert.equal(upstreamSummary({ upstream: null, ahead: null } as SessionGitRepository), undefined)
+})
+
+it("keeps the PR link and offers an update only when the same checkout has a different commit", () => {
+  const repo: SessionGitRepository = {
+    path: "project", repository: "example/project", branch: "feature/docs", dirty: false, ahead: 1, upstream: "origin/main",
+    lastCommit: { id: "a".repeat(40), subject: "Improve docs", body: "" },
+  }
+  const opened = {
+    path: repo.path, repository: repo.repository, branch: repo.branch,
+    commit: repo.lastCommit!.id, url: "https://github.com/example/project/pull/1",
+  }
+  assert.equal(pullRequestAction(repo), "Open PR")
+  assert.equal(pullRequestAction({ ...repo, dirty: true }, opened), null)
+  const updated = { ...repo, lastCommit: { ...repo.lastCommit!, id: "b".repeat(40) } }
+  assert.equal(matchesPullRequest(updated, opened), true)
+  assert.equal(pullRequestAction(updated, opened), "Update PR")
+  for (const changed of [{ branch: "other" }, { repository: "example/other" }, { path: "other" }, { lastCommit: null }]) {
+    assert.equal(matchesPullRequest({ ...repo, ...changed }, opened), false)
+    assert.equal(pullRequestAction({ ...repo, ...changed }, opened), "Open PR")
+  }
+})

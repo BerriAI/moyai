@@ -8,6 +8,7 @@ import { Transcript } from "./Transcript"
 import { SearchSelect } from "./SearchSelect"
 import { SessionStatus } from "./SessionStatus"
 import type { SessionTimeline } from "./sessionTimeline"
+import { SessionGit } from "./SessionGit"
 import { SlackAccess } from "./SlackAccount"
 import type { PromptEditor } from "./PromptInput"
 import { useComputer } from "./useComputer"
@@ -235,6 +236,9 @@ export function SessionView({
               {filesTruncated && <li>Additional files omitted.</li>}
             </ul>
           </details>}
+          {!session.isBotChat && <SessionGit key={`git-${session.id}`} session={session}
+            completedTurn={timeline.completedTurn}
+            busy={running || busy || Boolean(desktopBusy)} />}
           <ComputerButton computer={computer} />
           {session.sandboxId && session.status === "idle" &&
             <Button variant="ghost" size="sm" disabled={desktopBusy || busy}

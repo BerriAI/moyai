@@ -74,6 +74,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
   const pendingTasks = new Map<unknown, string>()
   const finishedTasks = new Set<unknown>()
   let lastUserMessageId: string | undefined
+  let completedTurn: string | undefined
 
   function activity(turn: Turn, event: SessionEvent): Activity {
     const current = turn.activityId ? items.get(activityKey(turn.activityId)) as Activity : undefined
@@ -188,6 +189,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       items.set(messageKey(message.event.id), message)
       return true
     } else if (kind === "assistant_message" || kind === "error" || (kind === "status" && payload.status === "interrupted")) {
+      if (runId !== null) completedTurn = event.id
       const count = reasoningTokens(payload.usage)
       const entry = count || turn.activityId ? activity(turn, event) : undefined
       let notes = entry?.notes ?? []
@@ -220,7 +222,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
   }
 
   for (const event of events) append(event)
-  return { append, snapshot: () => ({ items: [...items.values()], files: [...paths], filesTruncated, lastUserMessageId }) }
+  return { append, snapshot: () => ({ items: [...items.values()], files: [...paths], filesTruncated, lastUserMessageId, completedTurn }) }
 }
 
 export type SessionTimeline = ReturnType<ReturnType<typeof createSessionTimeline>["snapshot"]>
