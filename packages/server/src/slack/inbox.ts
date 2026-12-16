@@ -7,6 +7,7 @@ export type SlackCommand =
   | { action: "model"; modelId?: string }
   | { action: "agent"; harnessId?: string; modelId?: string }
   | { action: "feedback"; expectations: string }
+  | { action: "profile"; op: "list" } | { action: "profile"; op: "apply" | "save" | "delete"; name: string }
   | { action: "help" }
 
 export interface SlackRequest {

@@ -70,6 +70,38 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
       }
       return { ok: true }
     })
+    // Signed interactivity webhook (block_actions). Slack posts a form whose
+    // `payload` field is JSON and expects an acknowledgement within 3s.
+    events.addContentTypeParser<Buffer>("application/x-www-form-urlencoded", { parseAs: "buffer" }, (request, body, done) => {
+      rawBodies.set(request, body)
+      try {
+        done(null, Object.fromEntries(new URLSearchParams(body.toString("utf8"))))
+      } catch (error) {
+        done(error as Error)
+      }
+    })
+    // block_actions payloads echo the full source message (up to 100 dropdown
+    // options) URL-encoded, so they run far larger than Events API bodies.
+    events.post("/hooks/slack/interactive", { bodyLimit: 1_048_576 }, async (request, reply) => {
+      if (!slack) return reply.code(401).send({ error: "Slack integration is not configured." })
+      const verified = await slack.verifySignature(request.headers, rawBodies.get(request))
+      if (!verified) return reply.code(401).send({ error: "Invalid Slack signature." })
+      const body = request.body
+      if (verified.settings?.botToken && isRecord(body) && typeof body.payload === "string") {
+        let payload: unknown
+        try {
+          payload = JSON.parse(body.payload)
+        } catch {
+          return { ok: true }
+        }
+        try {
+          await slack.acceptInteraction(payload, verified.settings)
+        } catch {
+          return reply.code(503).send({ error: "Could not accept Slack interaction." })
+        }
+      }
+      return { ok: true }
+    })
   })
 
   app.register(async routes => {
