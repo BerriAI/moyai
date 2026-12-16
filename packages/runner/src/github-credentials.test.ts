@@ -6,7 +6,7 @@ import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import { DEFAULT_HARNESSES, RunnerTurnRequestSchema, type RunnerStreamEvent } from "@moyai/shared"
 import { AcpBridge } from "./acp-bridge.js"
-import { withGitHubCredentialFile, withGitHubCredentials } from "./github-credentials.js"
+import { GitHubCredentialLease, withGitHubCredentialFile, withGitHubCredentials, withoutGitHubCredentials } from "./github-credentials.js"
 import { createWorkspaceBundle, extractWorkspaceBundle } from "./workspace.js"
 
 const token = "github-installation-test-token-not-a-secret"
@@ -42,8 +42,8 @@ describe("GitHub credentials for a harness turn", () => {
     const turnEnv = {
       MOYAI_GITHUB_REPO_TOKENS: JSON.stringify({ "approved/first": token, "other-approved/second": otherToken }),
     }
-    await withGitHubCredentialFile(turnEnv, file => {
-      const env = withGitHubCredentials(isolatedEnv, turnEnv, file)
+    await withGitHubCredentialFile(turnEnv, files => {
+      const env = withGitHubCredentials(isolatedEnv, turnEnv, files)
       const fill = (path: string) => execFileSync("git", ["credential", "fill"], {
         env, input: `protocol=https\nhost=github.com\npath=${path}\n\n`, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"],
       })
@@ -62,11 +62,11 @@ describe("GitHub credentials for a harness turn", () => {
     )) }
     assert.ok(Buffer.byteLength(turnEnv.MOYAI_GITHUB_REPO_TOKENS) > 128 * 1024)
     let credentialFile: string | undefined
-    await withGitHubCredentialFile(turnEnv, async file => {
-      assert.ok(file)
-      credentialFile = file
-      assert.equal((await stat(file)).mode & 0o777, 0o600)
-      const env = withGitHubCredentials({ ...isolatedEnv, ...turnEnv }, turnEnv, file)
+    await withGitHubCredentialFile(turnEnv, async files => {
+      assert.ok(files?.credentials)
+      credentialFile = files.credentials
+      assert.equal((await stat(files.credentials)).mode & 0o777, 0o600)
+      const env = withGitHubCredentials({ ...isolatedEnv, ...turnEnv }, turnEnv, files)
       assert.equal(env.MOYAI_GITHUB_REPO_TOKENS, undefined)
       const result = execFileSync("git", ["credential", "fill"], {
         env, input: "protocol=https\nhost=github.com\npath=approved/repository-3999.git\n\n", encoding: "utf8",
@@ -203,5 +203,106 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       await rm(root, { recursive: true, force: true })
       await rm(restored, { recursive: true, force: true })
     }
+  })
+})
+
+describe("Sandbox Git identity", () => {
+  const identity = { name: "moyai-test[bot]", email: "424242+moyai-test[bot]@users.noreply.github.com" }
+  const grantedIdent = `${identity.name} <${identity.email}>`
+  const imageConfig = "[user]\n\tname = Image Default\n\temail = image@example.test\n[core]\n\tautocrlf = false\n"
+
+  async function identityFreeHome() {
+    const home = await mkdtemp(join(tmpdir(), "moyai-identity-home-"))
+    const env: NodeJS.ProcessEnv = { ...isolatedEnv, HOME: home }
+    for (const key of ["GIT_CONFIG_GLOBAL", "XDG_CONFIG_HOME", "EMAIL",
+      "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"]) delete env[key]
+    return { home, env }
+  }
+
+  async function initRepo(env: NodeJS.ProcessEnv) {
+    const repo = await mkdtemp(join(tmpdir(), "moyai-identity-repo-"))
+    execFileSync("git", ["init", "--quiet"], { cwd: repo, env })
+    return repo
+  }
+
+  function commit(repo: string, env: NodeJS.ProcessEnv, message: string) {
+    execFileSync("git", ["commit", "--allow-empty", "-m", message], { cwd: repo, env, stdio: ["pipe", "pipe", "pipe"] })
+    return execFileSync("git", ["log", "-1", "--format=%an <%ae>|%cn <%ce>"], { cwd: repo, env, encoding: "utf8" }).trim()
+  }
+
+  it("commits in a leased ACP session as the granted identity without mutating global configuration", async () => {
+    const { home, env: base } = await identityFreeHome()
+    await writeFile(join(home, ".gitconfig"), imageConfig)
+    const lease = new GitHubCredentialLease()
+    let repo: string | undefined
+    try {
+      const env = lease.environment(base)
+      lease.begin({ GITHUB_TOKEN: token, MOYAI_GIT_COMMITTER: JSON.stringify(identity) })
+      repo = await initRepo(env)
+      assert.equal(commit(repo, env, "granted"), `${grantedIdent}|${grantedIdent}`)
+      assert.equal(execFileSync("git", ["config", "--get", "core.autocrlf"], { cwd: repo, env, encoding: "utf8" }).trim(), "false",
+        "image-wide Git settings still apply beneath the granted identity")
+      execFileSync("git", ["config", "user.name", "Explicit Override"], { cwd: repo, env })
+      execFileSync("git", ["config", "user.email", "explicit@example.test"], { cwd: repo, env })
+      assert.equal(commit(repo, env, "override"), "Explicit Override <explicit@example.test>|Explicit Override <explicit@example.test>",
+        "an explicit repository identity wins over the granted default")
+      assert.equal(await readFile(join(home, ".gitconfig"), "utf8"), imageConfig, "the grant never mutates global configuration")
+      lease.end()
+      lease.begin({ GITHUB_TOKEN: token })
+      execFileSync("git", ["config", "--unset", "user.name"], { cwd: repo, env })
+      execFileSync("git", ["config", "--unset", "user.email"], { cwd: repo, env })
+      assert.equal(commit(repo, env, "image"), "Image Default <image@example.test>|Image Default <image@example.test>",
+        "a turn without an identity grant does not keep the previous turn's identity")
+    } finally {
+      lease.close()
+      if (repo) await rm(repo, { recursive: true, force: true })
+      await rm(home, { recursive: true, force: true })
+    }
+  })
+
+  it("writes the identity for a turn-scoped harness and discards it with the turn", async () => {
+    const { home, env: base } = await identityFreeHome()
+    const turnEnv = { GITHUB_TOKEN: token, MOYAI_GIT_COMMITTER: JSON.stringify(identity) }
+    let gitConfigFile: string | undefined
+    let repo: string | undefined
+    try {
+      await withGitHubCredentialFile(turnEnv, async files => {
+        assert.ok(files?.gitConfig, "expected a turn-scoped Git identity file")
+        gitConfigFile = files.gitConfig
+        const env = withGitHubCredentials({ ...base, ...turnEnv }, turnEnv, files)
+        assert.equal(env.MOYAI_GIT_COMMITTER, undefined)
+        repo = await initRepo(env)
+        assert.equal(commit(repo, env, "granted"), `${grantedIdent}|${grantedIdent}`)
+      })
+      await assert.rejects(access(gitConfigFile!), { code: "ENOENT" })
+    } finally {
+      if (repo) await rm(repo, { recursive: true, force: true })
+      await rm(home, { recursive: true, force: true })
+    }
+  })
+
+  it("ignores a malformed identity grant instead of configuring Git", async () => {
+    const { home, env: base } = await identityFreeHome()
+    const lease = new GitHubCredentialLease()
+    let repo: string | undefined
+    try {
+      const env = lease.environment(base)
+      repo = await initRepo(env)
+      for (const value of ["{", JSON.stringify({ name: "a\nb", email: "a@example.test" }),
+        JSON.stringify({ name: "a <b>", email: "a@example.test" }), JSON.stringify({ name: "ok", email: "not an email" })]) {
+        lease.begin({ GITHUB_TOKEN: token, MOYAI_GIT_COMMITTER: value })
+        assert.throws(() => commit(repo!, env, "invalid"))
+      }
+    } finally {
+      lease.close()
+      if (repo) await rm(repo, { recursive: true, force: true })
+      await rm(home, { recursive: true, force: true })
+    }
+  })
+
+  it("keeps the identity grant out of recycled runner environments", () => {
+    const env = withoutGitHubCredentials({ ...isolatedEnv, MOYAI_GIT_COMMITTER: JSON.stringify(identity), GITHUB_TOKEN: token })
+    assert.equal(env.MOYAI_GIT_COMMITTER, undefined)
+    assert.equal(env.GITHUB_TOKEN, undefined)
   })
 })

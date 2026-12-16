@@ -5,6 +5,10 @@ import { join } from "node:path"
 
 const scopedTokensKey = "MOYAI_GITHUB_REPO_TOKENS"
 const scopedFileKey = "MOYAI_GITHUB_CREDENTIAL_FILE"
+const identityKey = "MOYAI_GIT_COMMITTER"
+
+export type GitIdentity = { name: string; email: string }
+export type GitHubTurnFiles = { credentials?: string; gitConfig?: string }
 
 export function hasGitHubCredentials(env: Record<string, string>): boolean {
   return Boolean(env[scopedTokensKey] || env.GITHUB_TOKEN || env.GH_TOKEN)
@@ -16,7 +20,42 @@ export function withoutGitHubCredentials<T extends NodeJS.ProcessEnv>(baseEnv: T
   delete env.GH_TOKEN
   delete env[scopedTokensKey]
   delete env[scopedFileKey]
+  delete env[identityKey]
   return env
+}
+
+export function gitIdentity(turnEnv: Record<string, string | undefined>): GitIdentity | undefined {
+  const raw = turnEnv[identityKey]
+  if (!raw) return
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    return
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return
+  const { name, email } = parsed as Record<string, unknown>
+  if (typeof name !== "string" || typeof email !== "string") return
+  if (name !== name.trim() || !name || name.length > 255 || /[<>\p{Cc}]/u.test(name)) return
+  if (email.length > 320 || !/^[A-Za-z0-9._+\[\]-]+@[A-Za-z0-9.-]+$/.test(email)) return
+  return { name, email }
+}
+
+function configValue(value: string): string {
+  return `"${value.replace(/\\/g, "\\\\").replace(/"/g, "\\\"")}"`
+}
+
+/**
+ * Session Git defaults for one grant. Inherited global configuration still applies,
+ * and an explicit identity there, in the repository, or in the environment wins.
+ */
+export function gitIdentityConfig(identity: GitIdentity | undefined, inheritedEnv: Record<string, string | undefined>): string {
+  const inherited = inheritedEnv.GIT_CONFIG_GLOBAL ? [inheritedEnv.GIT_CONFIG_GLOBAL]
+    : inheritedEnv.HOME ? [join(inheritedEnv.HOME, ".config", "git", "config"), join(inheritedEnv.HOME, ".gitconfig")] : []
+  const includes = inherited.filter(path => !/[\p{Cc}]/u.test(path))
+  const lines = includes.length ? ["[include]", ...includes.map(path => `\tpath = ${configValue(path)}`)] : []
+  if (identity) lines.push("[user]", `\tname = ${configValue(identity.name)}`, `\temail = ${configValue(identity.email)}`)
+  return lines.join("\n") + "\n"
 }
 
 function configureCredentialHelper(env: NodeJS.ProcessEnv, command: string, useHttpPath: boolean): void {
@@ -54,16 +93,24 @@ export function scopedGitHubTokens(serialized?: string): string[] {
 
 export async function withGitHubCredentialFile<T>(
   turnEnv: Record<string, string>,
-  run: (file?: string) => Promise<T>,
+  run: (files?: GitHubTurnFiles) => Promise<T>,
 ): Promise<T> {
   const scoped = turnEnv[scopedTokensKey]
-  if (!scoped) return run()
-  if (scopedGitHubTokens(scoped).length === 0) throw new Error("Invalid GitHub installation credentials")
+  const identity = gitIdentity(turnEnv)
+  if (!scoped && !identity) return run()
+  if (scoped && scopedGitHubTokens(scoped).length === 0) throw new Error("Invalid GitHub installation credentials")
   const dir = await mkdtemp(join(tmpdir(), "moyai-github-"))
   try {
-    const file = join(dir, "credentials.json")
-    await writeFile(file, scoped, { mode: 0o600 })
-    return await run(file)
+    const files: GitHubTurnFiles = {}
+    if (scoped) {
+      files.credentials = join(dir, "credentials.json")
+      await writeFile(files.credentials, scoped, { mode: 0o600 })
+    }
+    if (identity) {
+      files.gitConfig = join(dir, "gitconfig")
+      await writeFile(files.gitConfig, gitIdentityConfig(identity, { ...process.env, ...turnEnv }), { mode: 0o600 })
+    }
+    return await run(files)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -76,20 +123,21 @@ export async function withGitHubCredentialFile<T>(
 export function withGitHubCredentials(
   baseEnv: NodeJS.ProcessEnv,
   turnEnv: Record<string, string>,
-  scopedFile?: string,
+  files?: GitHubTurnFiles,
 ): NodeJS.ProcessEnv {
   const env = withoutGitHubCredentials(baseEnv)
+  if (files?.gitConfig) env.GIT_CONFIG_GLOBAL = files.gitConfig
   const scoped = turnEnv[scopedTokensKey]
   const token = scoped ? "" : turnEnv.GITHUB_TOKEN || turnEnv.GH_TOKEN
   // A recycled runner must not inherit credentials from its own environment.
   if (!token && !scoped) return env
   const scopedTokens = scopedGitHubTokens(scoped)
-  if (scoped && (!scopedFile || scopedTokens.length === 0)) throw new Error("Invalid GitHub installation credentials")
+  if (scoped && (!files?.credentials || scopedTokens.length === 0)) throw new Error("Invalid GitHub installation credentials")
   if ([token, ...scopedTokens].some(value => typeof value !== "string" || /[\r\n]/.test(value))) {
     throw new Error("Invalid GitHub installation credential")
   }
 
-  if (scopedFile) env[scopedFileKey] = scopedFile
+  if (files?.credentials) env[scopedFileKey] = files.credentials
   const cliToken = token || (scopedTokens.length === 1 ? scopedTokens[0] : undefined)
   if (cliToken) env.GITHUB_TOKEN = env.GH_TOKEN = cliToken
   const helper = scoped ? `!f() { if [ "$1" = get ]; then node -e '
@@ -109,11 +157,16 @@ export class GitHubCredentialLease {
   private readonly dir = mkdtempSync(join(tmpdir(), "moyai-github-"))
   private readonly file = join(this.dir, "credentials.json")
   private readonly hosts = join(this.dir, "hosts.yml")
+  private readonly gitConfig = join(this.dir, "gitconfig")
+  private inheritedEnv: Record<string, string | undefined> = process.env
 
   environment(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+    this.inheritedEnv = { GIT_CONFIG_GLOBAL: baseEnv.GIT_CONFIG_GLOBAL, HOME: baseEnv.HOME }
+    writeFileSync(this.gitConfig, gitIdentityConfig(undefined, this.inheritedEnv), { mode: 0o600 })
     const env = withoutGitHubCredentials(baseEnv)
     env[scopedFileKey] = this.file
     env.GH_CONFIG_DIR = this.dir
+    env.GIT_CONFIG_GLOBAL = this.gitConfig
     configureCredentialHelper(env, `!f() { if [ "$1" = get ]; then node -e '
       const input = require("node:fs").readFileSync(0, "utf8");
       const path = input.match(/^path=(.*)$/m)?.[1]?.replace(/[.]git$/i, "").toLowerCase();
@@ -134,6 +187,8 @@ export class GitHubCredentialLease {
     if (scoped && tokens.length === 0) throw new Error("Invalid GitHub installation credentials")
     if ([token, ...tokens].some(value => /[\r\n]/.test(value))) throw new Error("Invalid GitHub installation credential")
     const repositories = scoped ? JSON.parse(scoped) : {}
+    // Each turn's grant replaces the previous identity so a recycled session never keeps a stale one.
+    writeFileSync(this.gitConfig, gitIdentityConfig(gitIdentity(turnEnv), this.inheritedEnv), { mode: 0o600 })
     writeFileSync(this.file, JSON.stringify({ token, repositories }), { mode: 0o600, flag: "wx" })
     const cli = token || (tokens.length === 1 ? tokens[0] : undefined)
     if (cli) {

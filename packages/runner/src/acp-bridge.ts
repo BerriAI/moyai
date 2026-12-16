@@ -18,7 +18,7 @@ import {
 } from "@moyai/shared"
 import { computerToolName } from "./computer/events.js"
 import { AcpRelay, type AcpRelaySession } from "./acp-relay.js"
-import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, withGitHubCredentials, withoutGitHubCredentials } from "./github-credentials.js"
+import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, withGitHubCredentials, withoutGitHubCredentials, type GitHubTurnFiles } from "./github-credentials.js"
 import { getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
 import type { TurnSteering } from "./steering.js"
 
@@ -881,7 +881,7 @@ export class AcpBridge {
       if (REUSABLE_HARNESS_COMMANDS.has(req.harness.command)) {
         await this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, addSecret)
       } else {
-        await withGitHubCredentialFile(req.env, file => this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, addSecret, file))
+        await withGitHubCredentialFile(req.env, files => this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, addSecret, files))
       }
       return
     }
@@ -917,7 +917,7 @@ export class AcpBridge {
     signal: AbortSignal,
     emit: (event: RunnerStreamEvent) => void,
     addSecret?: (secret: string) => void,
-    githubCredentialFile?: string,
+    githubFiles?: GitHubTurnFiles,
   ): Promise<void> {
     await withRunnerSpan(
       "moyai.runner.acp",
@@ -978,7 +978,7 @@ export class AcpBridge {
             ...(turnScoped && acpTraceHeaders.traceparent ? { TRACEPARENT: acpTraceHeaders.traceparent } : {}),
             ...(turnScoped && acpTraceHeaders.tracestate ? { TRACESTATE: acpTraceHeaders.tracestate } : {}),
           }
-          return git ? git.environment(env) : withGitHubCredentials(env, req.env, githubCredentialFile)
+          return git ? git.environment(env) : withGitHubCredentials(env, req.env, githubFiles)
         }
 
         const directGatewayKey = useGatewayRelay ? undefined : req.gatewayApiKey
