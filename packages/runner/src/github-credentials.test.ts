@@ -185,7 +185,7 @@ describe("GitHub credentials for a harness turn", () => {
     await assert.rejects(access(credentialFile!), { code: "ENOENT" })
   })
 
-  it("refreshes ephemeral Git authentication in the actual ACP harness on native session resume", async () => {
+  it("refreshes ephemeral Git authentication in the actual ACP harness on native session resume", async t => {
     const root = await mkdtemp(join(tmpdir(), "moyai-github-acp-"))
     const originalPath = process.env.PATH
     try {
@@ -225,6 +225,15 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   }
   else if (request.method === "session/prompt") {
     try {
+      if (process.env.MOYAI_RUN_ID.startsWith("refresh-endpoint-")) {
+        let refreshed = false
+        try {
+          const credentials = execFileSync("git", ["credential", "fill"], { input: "protocol=https\\nhost=github.com\\npath=example/repo\\n\\n", encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] })
+          refreshed = credentials.includes("-refreshed")
+        } catch {}
+        if (refreshed !== (process.env.MOYAI_RUN_ID === "refresh-endpoint-configured")) throw new Error("Unexpected credential refresh result")
+        return finish(request.id)
+      }
       if (!authenticated || selectedModel !== process.env.MOYAI_MODEL_ID || selectedModel !== process.env.OPENAI_MODEL || selectedModel !== process.env.ANTHROPIC_MODEL) throw new Error("Missing ACP authentication or model selection")
       const credentials = execFileSync("git", ["credential", "fill"], { input: "protocol=https\\nhost=github.com\\n\\n", encoding: "utf8" })
       if (!process.env.GITHUB_TOKEN || process.env.GH_TOKEN !== process.env.GITHUB_TOKEN || !credentials.includes("password=" + process.env.GITHUB_TOKEN)) throw new Error("Missing GitHub credential")
@@ -258,6 +267,32 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       assert.ok(!JSON.stringify(resumedEvents).includes(token))
       assert.ok(!JSON.stringify(resumedEvents).includes("Prior replay"))
 
+      const { MOYAI_INTERNAL_URL: originalInternal, MOYAI_PUBLIC_URL: originalPublic } = process.env
+      const requests: string[] = []
+      const fetch = t.mock.method(globalThis, "fetch", async (input: URL) => {
+        requests.push(input.href)
+        return Response.json({ token: token + "-refreshed", expiresAt: Date.now() + 60_000 })
+      })
+      try {
+        const refresh = {
+          ...request,
+          gitHubRefresh: { capability: "<CAPABILITY>", expiresAt: Date.now() - 1, repositories: ["example/repo"] },
+        }
+        delete process.env.MOYAI_INTERNAL_URL
+        delete process.env.MOYAI_PUBLIC_URL
+        await new AcpBridge().runTurn({ ...refresh, runId: "refresh-endpoint-unconfigured" }, root, new AbortController().signal, () => {})
+        assert.deepEqual(requests, [], "an unconfigured runner must not request refresh")
+        process.env.MOYAI_INTERNAL_URL = "https://moyai.example"
+        await new AcpBridge().runTurn({ ...refresh, runId: "refresh-endpoint-configured" }, root, new AbortController().signal, () => {})
+        assert.deepEqual(requests, ["https://moyai.example/api/internal/github/credential"])
+      } finally {
+        fetch.mock.restore()
+        if (originalInternal === undefined) delete process.env.MOYAI_INTERNAL_URL
+        else process.env.MOYAI_INTERNAL_URL = originalInternal
+        if (originalPublic === undefined) delete process.env.MOYAI_PUBLIC_URL
+        else process.env.MOYAI_PUBLIC_URL = originalPublic
+      }
+
       const permissionBridge = new AcpBridge()
       let approvals = 0
       await permissionBridge.runTurn({ ...request, runId: "permission-once" }, root, new AbortController().signal, (event) => {
@@ -289,6 +324,13 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       else process.env.PATH = originalPath
       await rm(root, { recursive: true, force: true })
     }
+  })
+
+  it("accepts Git refresh grants without an endpoint and ignores a supplied endpoint", () => {
+    const grant = { capability: "<CAPABILITY>", expiresAt: Date.now(), repositories: ["example/repo"] }
+    const schema = RunnerTurnRequestSchema.shape.gitHubRefresh
+    assert.deepEqual(schema.parse(grant), grant)
+    assert.deepEqual(schema.parse({ ...grant, url: "https://moyai.example/api/internal/github/credential" }), grant)
   })
 
   it("keeps credentials out of repository config, credential stores, and checkpoints", async () => {

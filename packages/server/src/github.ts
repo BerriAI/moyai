@@ -697,7 +697,6 @@ export class GitHubAccess {
   turnRefresh(binding: TurnBinding, grant: RefreshGrant) {
     if (!Object.keys(grant.scopes).length) return undefined
     return {
-      url: new URL("/api/internal/github/credential", this.config.internalUrl).href,
       capability: this.turnCredentials.seal(refreshPurpose, { ...binding, scopes: grant.scopes, expires: this.now() + RUN_CREDENTIAL_TTL_MS }),
       expiresAt: grant.expiresAt,
       repositories: Object.keys(grant.scopes),

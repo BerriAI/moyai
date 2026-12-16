@@ -21,6 +21,7 @@ import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
 import { BACKGROUND_WAIT_INSTRUCTIONS, BACKGROUND_WAIT_TRANSPORT_TIMEOUT_MS } from "./background-wait.js"
 import { AcpRelay, type AcpRelaySession } from "./acp-relay.js"
 import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, withGitHubCredentials, withoutGitHubCredentials, type GitHubTurnFiles } from "./github-credentials.js"
+import { configuredServer } from "./relay.js"
 import { addRedactedSecret, getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
 import type { InputImage } from "./attachments.js"
 import type { TurnSteering } from "./steering.js"
@@ -1558,14 +1559,14 @@ export class AcpBridge {
                 ...(req.gatewayModelMetadata && { modelMetadata: { ...req.gatewayModelMetadata, selected: req.modelId } }),
               } : undefined, upstreamMcp, acpTraceHeaders, signal, resetPromptTimeout)
               const refresh = req.gitHubRefresh
+              const server = refresh && configuredServer()
+              const refreshUrl = server && new URL("/api/internal/github/credential", server)
               await entry.git?.begin(req.env, refresh && {
                 expiresAt: refresh.expiresAt,
                 repositories: refresh.repositories,
                 refresh: async repository => {
-                  const url = assertHttpUrl(refresh.url, { allowlist: false })
-                  const server = process.env.MOYAI_INTERNAL_URL || process.env.MOYAI_PUBLIC_URL
-                  if (server && url.href !== new URL("/api/internal/github/credential", server).href) return null
-                  const response = await fetch(url, {
+                  if (!refreshUrl) return null
+                  const response = await fetch(refreshUrl, {
                     method: "POST", headers: { "content-type": "application/json" },
                     body: JSON.stringify({ capability: refresh.capability, repository }),
                     signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]), redirect: "error",
