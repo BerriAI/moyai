@@ -1,5 +1,7 @@
 import assert from "node:assert/strict"
-import { describe, it } from "node:test"
+import { after, before, describe, it } from "node:test"
+import { trace } from "@opentelemetry/api"
+import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import Fastify from "fastify"
 import { loadConfig } from "../config.js"
 import type { Store } from "../db/store.js"
@@ -11,6 +13,72 @@ import { LiteLLMGateway } from "./litellm.js"
 import type { DelegatedGatewayLogin } from "./login.js"
 
 const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", LITELLM_API_BASE: "https://gateway.example/v1", LITELLM_API_KEY: "private-test-key" })
+
+describe("gateway model discovery diagnostics", () => {
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  before(() => { provider.register() })
+  after(async () => {
+    await provider.shutdown()
+    trace.disable()
+  })
+
+  it("records the source, class and status without exposing the cause to clients or telemetry", async (t) => {
+    const warn = t.mock.method(console, "warn", () => {})
+    for (const scenario of [
+      { source: "local", type: "Error", status: 503 },
+      { source: "upstream", type: "HTTPError", status: 429 },
+      { source: "upstream", type: "TypeError", status: undefined },
+    ]) {
+      const detail = "sensitive diagnostic detail"
+      const login = {
+        request: async (_userId: string, _path: string, _init: RequestInit, _revision?: string, onUpstreamRequest?: () => void) => {
+          if (scenario.source === "local") throw Object.assign(new Error(detail), { statusCode: 503 })
+          onUpstreamRequest?.()
+          if (scenario.status) return new Response(detail, { status: scenario.status })
+          throw new TypeError(detail)
+        },
+      } as unknown as DelegatedGatewayLogin
+      await assert.rejects(new LiteLLMGateway(config, login).listModels("user-1"), {
+        message: "Could not load your LiteLLM models.", statusCode: 502,
+      })
+      const span = exporter.getFinishedSpans().at(-1)
+      assert.equal(span?.name, "moyai.gateway.list_models")
+      assert.equal(span.attributes["moyai.gateway.error_source"], scenario.source)
+      assert.equal(span.attributes["error.type"], scenario.type)
+      assert.equal(span.attributes["moyai.gateway.error_status"], scenario.status)
+      assert.doesNotMatch(JSON.stringify(span.events), /sensitive diagnostic detail/)
+      const log = warn.mock.calls.at(-1)?.arguments
+      assert.deepEqual(log?.[1], { source: scenario.source, type: scenario.type, status: scenario.status })
+    }
+  })
+
+  it("attributes a model lookup deadline exceeded before dispatch to local work", async (t) => {
+    const controller = new AbortController()
+    t.mock.method(AbortSignal, "timeout", () => controller.signal)
+    const fetch = t.mock.method(globalThis, "fetch", async (_url: string | URL | Request, init?: RequestInit) => {
+      init?.signal?.throwIfAborted()
+      return Response.json({ data: [] })
+    })
+    const warn = t.mock.method(console, "warn", () => {})
+    const login = {
+      async request(_userId: string, _path: string, init: RequestInit, _revision?: string, onUpstreamRequest?: () => void) {
+        await Promise.resolve()
+        controller.abort(new DOMException("Lookup deadline exceeded", "TimeoutError"))
+        onUpstreamRequest?.()
+        return globalThis.fetch("https://gateway.example/v1/models", init)
+      },
+    } as unknown as DelegatedGatewayLogin
+    await assert.rejects(new LiteLLMGateway(config, login).listModels("user-1"), {
+      message: "Could not load your LiteLLM models.", statusCode: 502,
+    })
+    const span = exporter.getFinishedSpans().at(-1)
+    assert.equal(span?.attributes["moyai.gateway.error_source"], "local")
+    assert.equal(span?.attributes["error.type"], "TimeoutError")
+    assert.deepEqual(warn.mock.calls.at(-1)?.arguments[1], { source: "local", type: "TimeoutError", status: undefined })
+    assert.equal(fetch.mock.callCount(), 0)
+  })
+})
 
 describe("gateway MCP registry", () => {
   it("distinguishes an empty registry from a failed request", async (t) => {
