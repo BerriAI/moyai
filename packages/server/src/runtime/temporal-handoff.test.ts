@@ -818,7 +818,7 @@ it("replays a delivered Stop with the unsubmitted turn from a closed workflow", 
   assert.deepEqual(commands, [run.id, stopId])
 })
 
-async function replaySignalRetryAfterContinueAsNew(t: TestContext, deduplicate: boolean) {
+async function replaySignalRetryAfterContinueAsNew(t: TestContext, deduplicate: boolean, sequenceOnRetry = false) {
   const { address, startTemporal } = await disposableTemporal(t, "--dynamic-config-value", "limit.historyCount.suggestContinueAsNew=20")
   await startTemporal()
   const connection = await Connection.connect({ address })
@@ -845,11 +845,14 @@ async function replaySignalRetryAfterContinueAsNew(t: TestContext, deduplicate: 
   })
   const client = new Client({ connection })
   const handle = client.workflow.getHandle(workflowId)
+  let sequenceEnabled = !sequenceOnRetry
   const signal = (turn: SessionCommand, seq: string) => ({
     namespace: "default",
     requestId: turn.id,
     signalName: "sessionCommand",
-    input: { payloads: [defaultPayloadConverter.toPayload(turn), defaultPayloadConverter.toPayload(seq)] },
+    input: { payloads: sequenceEnabled
+      ? [defaultPayloadConverter.toPayload(turn), defaultPayloadConverter.toPayload(seq)]
+      : [defaultPayloadConverter.toPayload(turn)] },
   })
   try {
     await worker.runUntil(async () => {
@@ -859,10 +862,14 @@ async function replaySignalRetryAfterContinueAsNew(t: TestContext, deduplicate: 
           ...first, signalInput, workflowId, taskQueue: { name: taskQueue }, workflowType: { name: "sessionWorkflow" },
         })
         await until(async () => executed.includes("first") ? true : undefined, 5_000)
-        const second = signal(command("second"), "2")
-        await client.workflowService.signalWorkflowExecution({
-          ...second, workflowExecution: { workflowId, runId: original },
-        })
+        const sendSecond = async () => {
+          await client.workflowService.signalWorkflowExecution({
+            ...signal(command("second"), "2"), workflowExecution: { workflowId, runId: original },
+          })
+          if (sequenceOnRetry) throw new Error("Lost acknowledgement after Temporal accepted the signal")
+        }
+        if (sequenceOnRetry) await assert.rejects(sendSecond, /Lost acknowledgement/)
+        else await sendSecond()
         for (let i = 0; i < 20; i++) {
           await client.workflowService.signalWorkflowExecution({
             ...signal({ ...command(`filler-${i}`), sessionId: "other-session" }, "3"),
@@ -874,8 +881,9 @@ async function replaySignalRetryAfterContinueAsNew(t: TestContext, deduplicate: 
           const { runId } = await handle.describe()
           return runId === original ? undefined : runId
         }, 10_000)
+        sequenceEnabled = true
         await client.workflowService.signalWorkflowExecution({
-          ...second, workflowExecution: { workflowId, runId: successor },
+          ...signal(command("second"), "2"), workflowExecution: { workflowId, runId: successor },
         })
         await client.workflowService.signalWorkflowExecution({
           ...signal(command("third"), "3"), workflowExecution: { workflowId, runId: successor },
@@ -908,6 +916,12 @@ it("does not execute a queued command twice when its signal is retried after con
 
 it("replays a history that scheduled a duplicate before the deduplication patch", { skip: !enabled, timeout: 45_000 },
   t => replaySignalRetryAfterContinueAsNew(t, false))
+
+it("deduplicates a sequenced retry of a legacy signal across continue-as-new", { skip: !enabled, timeout: 45_000 },
+  t => replaySignalRetryAfterContinueAsNew(t, true, true))
+
+it("replays a history that accepted a sequenced retry of a legacy signal before the patch", { skip: !enabled, timeout: 45_000 },
+  t => replaySignalRetryAfterContinueAsNew(t, false, true))
 
 it("a running worker reconnects and executes turns after Temporal restarts", { skip: !enabled, timeout: 60_000 }, async t => {
   const { address, startTemporal } = await disposableTemporal(t)

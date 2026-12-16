@@ -72,14 +72,17 @@ async function runTurn(command: SessionCommand, scope: CancellationScope, stoppe
 
 // One workflow per session. The agent may be waiting on a permission while the
 // turn activity is in flight, so control signals must bypass the turn queue.
-export async function sessionWorkflow(queue: SessionCommand[] = [], lastCommandSeq?: string): Promise<void> {
+export async function sessionWorkflow(queue: SessionCommand[] = [], lastCommandSeq?: string, lastUnsequencedCommandId?: string): Promise<void> {
   let active: { runId: string; scope: CancellationScope; stopped: boolean } | undefined
   setHandler(sessionCommand, async (command, seq) => {
     if (command.sessionId !== workflowInfo().workflowId) return
     if (seq !== undefined) {
       if (lastCommandSeq === undefined || BigInt(seq) > BigInt(lastCommandSeq)) lastCommandSeq = seq
       else if (patched("deduplicate-session-commands")) return
+      if (command.id === lastUnsequencedCommandId && patched("deduplicate-unsequenced-session-command")) return
     }
+    // Dispatch cannot advance past an unacknowledged command for this session.
+    lastUnsequencedCommandId = seq === undefined ? command.id : undefined
     if (command.kind === "turn") queue.push(command)
     else {
       const finalized = await deliverControl(command)
@@ -92,6 +95,9 @@ export async function sessionWorkflow(queue: SessionCommand[] = [], lastCommandS
   for (;;) {
     if (workflowInfo().continueAsNewSuggested) {
       await condition(allHandlersFinished)
+      if (lastUnsequencedCommandId !== undefined) {
+        return continueAsNew<typeof sessionWorkflow>(queue, lastCommandSeq, lastUnsequencedCommandId)
+      }
       return lastCommandSeq === undefined
         ? continueAsNew<typeof sessionWorkflow>(queue)
         : continueAsNew<typeof sessionWorkflow>(queue, lastCommandSeq)
