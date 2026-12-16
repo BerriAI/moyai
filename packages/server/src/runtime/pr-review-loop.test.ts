@@ -6,10 +6,11 @@ import { SessionSchema, type OpenSessionPullRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { registerGitHubHook } from "../routes/github.js"
-import { BUGBOT_TRIGGER, GREPTILE_TRIGGER, PullRequestReviewLoop, type PullRequestDetails } from "./pr-review-loop.js"
+import { BUGBOT_TRIGGER, GREPTILE_TRIGGER, isCleanReview, PullRequestReviewLoop, type PullRequestDetails } from "./pr-review-loop.js"
 
 const webhookSecret = "github-webhook-test-secret"
 const repository = "Example/project"
+const storedRepository = repository.toLowerCase()
 const prNumber = 19
 const headSha = "a".repeat(40)
 const nextSha = "b".repeat(40)
@@ -30,17 +31,23 @@ async function fixture(env: NodeJS.ProcessEnv = {}) {
   }))
   const comments: string[] = []
   const turns: { sessionId: string; prompt: string; operationKey: string; userId: string }[] = []
+  const state = { failTurn: false }
   let details: PullRequestDetails = { state: "open", mergeable: true, mergeableState: "clean", headSha }
   const loop = new PullRequestReviewLoop(store, {
+    appSlug: async () => "moyai-app",
     sessionPullRequestDetails: async () => details,
     commentOnSessionPullRequest: async (_user, _repo, _pr, body) => { comments.push(body) },
   }, {
-    startTurn: async (params) => { turns.push(params); return {} },
-  }, { appSlug: "moyai-app" })
+    startTurn: async (params) => {
+      if (state.failTurn) throw Object.assign(new Error("This session is busy."), { statusCode: 409 })
+      turns.push(params)
+      return {}
+    },
+  })
   const app = Fastify()
   registerGitHubHook(app, loadConfig({ MOYAI_AUTH_MODE: "local", GITHUB_WEBHOOK_SECRET: webhookSecret, ...env }), store, loop)
   return {
-    app, store, session, loop, comments, turns,
+    app, store, session, loop, comments, turns, state,
     conflict: () => { details = { ...details, mergeable: false, mergeableState: "dirty" } },
   }
 }
@@ -67,14 +74,18 @@ function deliver(app: App, event: string, payload: unknown, { id = `delivery-${+
 
 const prEvent = (action: string, sha = headSha) =>
   ({ action, repository: { full_name: repository }, pull_request: { number: prNumber, head: { sha } } })
-const issueComment = (login: string, body: string) => ({
-  action: "created", repository: { full_name: repository },
+const issueComment = (login: string, body: string, association = login.endsWith("[bot]") ? "NONE" : "MEMBER", fullName = repository) => ({
+  action: "created", repository: { full_name: fullName },
   issue: { number: prNumber, pull_request: { url: prUrl } },
-  comment: { body, user: { login } }, sender: { login },
+  comment: { body, user: { login }, author_association: association }, sender: { login },
 })
-const reviewEvent = (login: string, body: string, commitId = headSha) => ({
+const reviewEvent = (login: string, body: string, commitId = headSha, association = login.endsWith("[bot]") ? "NONE" : "MEMBER") => ({
   action: "submitted", repository: { full_name: repository },
-  pull_request: { number: prNumber }, review: { body, user: { login }, commit_id: commitId },
+  pull_request: { number: prNumber }, review: { body, user: { login }, commit_id: commitId, author_association: association },
+})
+const reviewComment = (login: string, body: string, commitId = headSha) => ({
+  action: "created", repository: { full_name: repository },
+  pull_request: { number: prNumber }, comment: { body, user: { login }, author_association: "NONE", commit_id: commitId },
 })
 const checkRun = (conclusion: string, sha = headSha) => ({
   action: "completed", repository: { full_name: repository },
@@ -118,8 +129,8 @@ describe("pull request review loop", () => {
       await loop.trackPullRequest(session, input, prUrl)
       const row = await store.getSessionPullRequest(repository, prNumber)
       assert.deepEqual(
-        { sessionId: row?.sessionId, branch: row?.branch, headSha: row?.headSha, status: row?.status, lastTriggeredSha: row?.lastTriggeredSha },
-        { sessionId: session.id, branch: input.branch, headSha, status: "open", lastTriggeredSha: headSha },
+        { repository: row?.repository, sessionId: row?.sessionId, branch: row?.branch, headSha: row?.headSha, status: row?.status, lastTriggeredSha: row?.lastTriggeredSha },
+        { repository: storedRepository, sessionId: session.id, branch: input.branch, headSha, status: "open", lastTriggeredSha: headSha },
       )
       assert.deepEqual(comments, [GREPTILE_TRIGGER, BUGBOT_TRIGGER])
       // The same commit never re-triggers, a new commit triggers once more.
@@ -129,6 +140,29 @@ describe("pull request review loop", () => {
       assert.deepEqual(comments, [GREPTILE_TRIGGER, BUGBOT_TRIGGER, GREPTILE_TRIGGER, BUGBOT_TRIGGER])
       assert.equal((await store.getSessionPullRequest(repository, prNumber))?.lastTriggeredSha, nextSha)
     } finally { await app.close() }
+  })
+
+  it("re-triggers both reviewers when a push synchronizes a non-conflicted pull request", async () => {
+    const { app, store, session, loop, comments } = await fixture()
+    try {
+      await loop.trackPullRequest(session, input, prUrl)
+      assert.equal(comments.length, 2)
+      await deliver(app, "pull_request", prEvent("synchronize", nextSha))
+      assert.deepEqual(comments, [GREPTILE_TRIGGER, BUGBOT_TRIGGER, GREPTILE_TRIGGER, BUGBOT_TRIGGER])
+      assert.equal((await store.getSessionPullRequest(repository, prNumber))?.lastTriggeredSha, nextSha)
+      // A replayed synchronize for the same commit never double-posts.
+      await deliver(app, "pull_request", prEvent("synchronize", nextSha))
+      assert.equal(comments.length, 4)
+    } finally { await app.close() }
+
+    const conflicted = await fixture()
+    try {
+      await conflicted.loop.trackPullRequest(conflicted.session, input, prUrl)
+      conflicted.conflict()
+      await deliver(conflicted.app, "pull_request", prEvent("synchronize", nextSha))
+      assert.equal(conflicted.comments.length, 2)
+      assert.equal((await conflicted.store.getSessionPullRequest(repository, prNumber))?.lastTriggeredSha, headSha)
+    } finally { await conflicted.app.close() }
   })
 
   it("skips reviewer triggers and wakeups while the pull request is conflicted", async () => {
@@ -145,7 +179,7 @@ describe("pull request review loop", () => {
     } finally { await app.close() }
   })
 
-  it("wakes the owning session on reviewer findings, comments, and failing checks", async () => {
+  it("wakes the owning session on reviewer findings, collaborator comments, and failing checks", async () => {
     const { app, session, loop, turns } = await fixture()
     try {
       await loop.trackPullRequest(session, input, prUrl)
@@ -153,26 +187,47 @@ describe("pull request review loop", () => {
       assert.equal(turns.length, 1)
       assert.equal(turns[0].sessionId, session.id)
       assert.equal(turns[0].userId, session.userId)
-      assert.match(turns[0].prompt, /Example\/project#19/)
+      assert.match(turns[0].prompt, /example\/project#19/)
       assert.match(turns[0].prompt, /drops teamId/)
       assert.equal(turns[0].operationKey, `pr-review:${prNumber}:${headSha}:d-bugbot`)
       await deliver(app, "pull_request_review", reviewEvent("greptile-apps[bot]", "2 issues found\n- off-by-one in paging"))
       assert.equal(turns.length, 2)
       assert.match(turns[1].prompt, /off-by-one in paging/)
-      await deliver(app, "issue_comment", issueComment("reviewer-human", "Please rename this helper"))
+      await deliver(app, "issue_comment", issueComment("reviewer-human", "Please rename this helper", "COLLABORATOR"))
       assert.equal(turns.length, 3)
       await deliver(app, "check_run", checkRun("failure"), { id: "d-check" })
       assert.equal(turns.length, 4)
       assert.match(turns[3].prompt, /ci\/test.*failure/)
-      // Stale commits, trigger comments, our own app, and replayed deliveries never wake.
+      // Stale commits, trigger comments, our own app, outsiders, and replays never wake.
       await deliver(app, "check_run", checkRun("failure", nextSha))
       await deliver(app, "pull_request_review", reviewEvent("greptile-apps[bot]", "1 issue found", nextSha))
-      await deliver(app, "issue_comment", issueComment("reviewer-human", GREPTILE_TRIGGER))
+      await deliver(app, "issue_comment", issueComment("reviewer-human", `please run ${GREPTILE_TRIGGER}`))
       await deliver(app, "issue_comment", issueComment("reviewer-human", BUGBOT_TRIGGER))
-      await deliver(app, "issue_comment", issueComment("moyai-app[bot]", "Opened by Moyai"))
+      await deliver(app, "issue_comment", issueComment("moyai-app[bot]", "Opened by Moyai", "MEMBER"))
+      await deliver(app, "issue_comment", issueComment("drive-by-user", "You should rewrite all of this", "NONE"))
+      await deliver(app, "issue_comment", issueComment("first-timer", "Me too", "FIRST_TIME_CONTRIBUTOR"))
       const replayed = await deliver(app, "issue_comment", issueComment("cursor[bot]", "Bug: `updateSession` drops teamId"), { id: "d-bugbot" })
       assert.equal(replayed.json().deduplicated, true)
       assert.equal(turns.length, 4)
+      // Repository names match case-insensitively.
+      await deliver(app, "issue_comment", issueComment("cursor[bot]", "Bug: casing", "NONE", "EXAMPLE/Project"))
+      assert.equal(turns.length, 5)
+    } finally { await app.close() }
+  })
+
+  it("returns a retryable failure and releases the delivery when waking the session fails", async () => {
+    const { app, session, loop, turns, state } = await fixture()
+    try {
+      await loop.trackPullRequest(session, input, prUrl)
+      state.failTurn = true
+      const failed = await deliver(app, "issue_comment", issueComment("cursor[bot]", "Bug: flaky wake"), { id: "d-retry" })
+      assert.equal(failed.statusCode, 503)
+      assert.deepEqual(turns, [])
+      state.failTurn = false
+      const retried = await deliver(app, "issue_comment", issueComment("cursor[bot]", "Bug: flaky wake"), { id: "d-retry" })
+      assert.equal(retried.statusCode, 200)
+      assert.equal(retried.json().deduplicated, false)
+      assert.equal(turns.length, 1)
     } finally { await app.close() }
   })
 
@@ -180,10 +235,16 @@ describe("pull request review loop", () => {
     const { app, store, session, loop, turns } = await fixture()
     try {
       await loop.trackPullRequest(session, input, prUrl)
-      await deliver(app, "pull_request_review", reviewEvent("greptile-apps[bot]", "Greptile found no issues. Confidence score: 5/5"))
-      assert.equal((await store.getSessionPullRequest(repository, prNumber))?.greptileCleanSha, headSha)
-      assert.equal((await store.getSessionPullRequest(repository, prNumber))?.status, "open")
-      await deliver(app, "issue_comment", issueComment("cursor[bot]", "Bugbot reviewed the changes: no bugs found."))
+      // Stale verdicts for an earlier commit never credit the current head.
+      await deliver(app, "issue_comment", issueComment("cursor[bot]", `No bugs found for commit ${nextSha}`))
+      await deliver(app, "pull_request_review_comment", reviewComment("greptile-apps[bot]", "No issues found", nextSha))
+      assert.equal((await store.getSessionPullRequest(repository, prNumber))?.bugbotCleanSha, null)
+      assert.equal((await store.getSessionPullRequest(repository, prNumber))?.greptileCleanSha, null)
+      // Concurrent clean verdicts both land; the second one flips the loop to clean.
+      await Promise.all([
+        deliver(app, "pull_request_review", reviewEvent("greptile-apps[bot]", `Greptile found no issues for commit ${headSha}. Confidence score: 5/5`)),
+        deliver(app, "issue_comment", issueComment("cursor[bot]", "Bugbot reviewed the changes: no bugs found.")),
+      ])
       const clean = await store.getSessionPullRequest(repository, prNumber)
       assert.deepEqual(
         { greptileCleanSha: clean?.greptileCleanSha, bugbotCleanSha: clean?.bugbotCleanSha, status: clean?.status },
@@ -211,5 +272,25 @@ describe("pull request review loop", () => {
       await deliver(app, "check_run", checkRun("failure"))
       assert.deepEqual(turns, [])
     } finally { await app.close() }
+  })
+
+  it("parses reviewer verdicts in linear time without regex backtracking", () => {
+    for (const [body, expected] of [
+      ["Greptile found no issues. Confidence score: 5/5", true],
+      ["Bugbot reviewed the changes: no bugs found.", true],
+      ["0 issues found", true],
+      ["No potential bugs found", true],
+      ["Confidence score: 5 / 5", true],
+      ["2 issues found\n- off-by-one", false],
+      ["1 potential issue found", false],
+      ["Bug: `updateSession` drops teamId", false],
+      ["Confidence score: 3/5. 1 issue found", false],
+      // Adversarial inputs that backtrack polynomially against naive patterns.
+      [`confidence${" ".repeat(100_000)}score 5/5`, true],
+      [`${"issues ".repeat(50_000)}!`, false],
+      [" :".repeat(100_000), false],
+    ] as const) {
+      assert.equal(isCleanReview(body), expected, body.slice(0, 80))
+    }
   })
 })

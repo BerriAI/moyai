@@ -242,6 +242,14 @@ export class GitHubAccess {
     if (pr) return { ...prUrl(pr.number), baseBranch: pr.base.ref, commit: pr.head.sha }
   }
 
+  /** The connected GitHub App's slug, whether configured by environment or in Admin Settings. */
+  async appSlug(): Promise<string | null> {
+    const configured = this.config.githubAppSlug?.trim()
+    if (configured) return configured
+    const app = this.connections.app(await this.connections.settings())
+    return app?.slug ?? null
+  }
+
   async sessionPullRequestDetails(userId: string, repository: string, prNumber: number) {
     const { repoPath, token } = await this.sessionPullRequestAccess(userId, repository, false)
     const response = await this.request(`${repoPath}/pulls/${prNumber}`, token)

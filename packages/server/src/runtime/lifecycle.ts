@@ -258,7 +258,7 @@ export class SessionOrchestrator {
     private readonly workspaceTools?: WorkspaceTools,
   ) {
     this.box = new SecretBox(config.sessionSecret)
-    this.pullRequestReviews = new PullRequestReviewLoop(store, this.github, this, { appSlug: config.githubAppSlug })
+    this.pullRequestReviews = new PullRequestReviewLoop(store, this.github, this)
     if (config.temporalEnabled) {
       if (!(store instanceof PostgresStore)) {
         throw new Error("Temporal session execution requires DATABASE_URL. For single-process development, set MOYAI_TEMPORAL_ENABLED=false.")

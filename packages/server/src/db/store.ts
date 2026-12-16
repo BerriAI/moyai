@@ -187,11 +187,17 @@ export interface Store {
   deleteConnection(id: string): Promise<boolean>
   recordWebhookDelivery(deliveryId: string, provider: string): Promise<boolean>
   hasWebhookDelivery(deliveryId: string): Promise<boolean>
+  /** Release a claimed delivery whose processing failed, so the sender's retry is accepted. */
+  deleteWebhookDelivery(deliveryId: string): Promise<void>
 
-  // Pull requests opened by sessions, keyed by (repository, prNumber)
+  // Pull requests opened by sessions, keyed by (lowercased repository, prNumber)
   upsertSessionPullRequest(pr: Omit<SessionPullRequest, "updatedAt">): Promise<SessionPullRequest>
   getSessionPullRequest(repository: string, prNumber: number): Promise<SessionPullRequest | null>
   updateSessionPullRequest(repository: string, prNumber: number, patch: SessionPullRequestPatch): Promise<SessionPullRequest | null>
+  /** Atomically credit a reviewer's clean verdict for headSha; marks the loop clean when both match. */
+  markPullRequestReviewerClean(repository: string, prNumber: number, headSha: string, reviewer: "greptile" | "bugbot"): Promise<SessionPullRequest | null>
+  /** Atomically claim the reviewer triggers for headSha; false when already claimed or the head moved. */
+  claimPullRequestTrigger(repository: string, prNumber: number, headSha: string): Promise<boolean>
 
   // User directory. Changes that would leave no active admin throw DirectoryConflict.
   // createFirstAdmin promotes an existing row with the same id, and returns null once an admin exists.
@@ -1162,10 +1168,14 @@ export class PostgresStore implements Store {
     return !!row
   }
 
+  async deleteWebhookDelivery(deliveryId: string): Promise<void> {
+    await this.db.delete(webhookDeliveriesTable).where(eq(webhookDeliveriesTable.deliveryId, deliveryId))
+  }
+
   async upsertSessionPullRequest(pr: Omit<SessionPullRequest, "updatedAt">): Promise<SessionPullRequest> {
     const [row] = await this.db
       .insert(sessionPullRequestsTable)
-      .values(pr)
+      .values({ ...pr, repository: pr.repository.toLowerCase() })
       .onConflictDoUpdate({
         target: [sessionPullRequestsTable.repository, sessionPullRequestsTable.prNumber],
         set: {
@@ -1185,16 +1195,40 @@ export class PostgresStore implements Store {
 
   async getSessionPullRequest(repository: string, prNumber: number): Promise<SessionPullRequest | null> {
     const [row] = await this.db.select().from(sessionPullRequestsTable)
-      .where(and(eq(sessionPullRequestsTable.repository, repository), eq(sessionPullRequestsTable.prNumber, prNumber)))
+      .where(and(eq(sessionPullRequestsTable.repository, repository.toLowerCase()), eq(sessionPullRequestsTable.prNumber, prNumber)))
     return row ? mapSessionPullRequest(row) : null
   }
 
   async updateSessionPullRequest(repository: string, prNumber: number, patch: SessionPullRequestPatch): Promise<SessionPullRequest | null> {
     const [row] = await this.db.update(sessionPullRequestsTable)
       .set({ ...patch, updatedAt: new Date() })
-      .where(and(eq(sessionPullRequestsTable.repository, repository), eq(sessionPullRequestsTable.prNumber, prNumber)))
+      .where(and(eq(sessionPullRequestsTable.repository, repository.toLowerCase()), eq(sessionPullRequestsTable.prNumber, prNumber)))
       .returning()
     return row ? mapSessionPullRequest(row) : null
+  }
+
+  async markPullRequestReviewerClean(repository: string, prNumber: number, headSha: string, reviewer: "greptile" | "bugbot"): Promise<SessionPullRequest | null> {
+    // One statement, so concurrent Greptile and Bugbot verdicts both see the other's column.
+    const other = reviewer === "greptile" ? sql.raw("bugbot_clean_sha") : sql.raw("greptile_clean_sha")
+    const result = await this.db.execute(sql`UPDATE session_pull_requests
+      SET ${sql.raw(reviewer === "greptile" ? "greptile_clean_sha" : "bugbot_clean_sha")} = ${headSha},
+          status = CASE WHEN status = 'open' AND ${other} = ${headSha} THEN 'clean' ELSE status END,
+          updated_at = now()
+      WHERE repository = ${repository.toLowerCase()} AND pr_number = ${prNumber} AND head_sha = ${headSha}
+      RETURNING repository, pr_number AS "prNumber", session_id AS "sessionId", branch, head_sha AS "headSha",
+        greptile_clean_sha AS "greptileCleanSha", bugbot_clean_sha AS "bugbotCleanSha",
+        last_triggered_sha AS "lastTriggeredSha", status, updated_at AS "updatedAt"`)
+    const row = result.rows[0] as (Omit<SessionPullRequest, "updatedAt"> & { updatedAt: Date }) | undefined
+    return row ? { ...row, status: row.status as SessionPullRequest["status"], updatedAt: toIso(row.updatedAt) } : null
+  }
+
+  async claimPullRequestTrigger(repository: string, prNumber: number, headSha: string): Promise<boolean> {
+    const result = await this.db.execute(sql`UPDATE session_pull_requests
+      SET last_triggered_sha = ${headSha}, updated_at = now()
+      WHERE repository = ${repository.toLowerCase()} AND pr_number = ${prNumber}
+        AND head_sha = ${headSha} AND last_triggered_sha IS DISTINCT FROM ${headSha}
+      RETURNING pr_number`)
+    return result.rows.length > 0
   }
 
   async getUser(id: string): Promise<DirectoryUser | null> {
@@ -1690,24 +1724,49 @@ export class MemoryStore implements Store {
   async hasWebhookDelivery(deliveryId: string) {
     return this.webhooks.has(deliveryId)
   }
+  async deleteWebhookDelivery(deliveryId: string): Promise<void> {
+    this.webhooks.delete(deliveryId)
+  }
 
   private pullRequests = new Map<string, SessionPullRequest>()
 
   async upsertSessionPullRequest(pr: Omit<SessionPullRequest, "updatedAt">): Promise<SessionPullRequest> {
-    const saved: SessionPullRequest = { ...pr, updatedAt: new Date().toISOString() }
-    this.pullRequests.set(`${pr.repository}#${pr.prNumber}`, saved)
+    const repository = pr.repository.toLowerCase()
+    const saved: SessionPullRequest = { ...pr, repository, updatedAt: new Date().toISOString() }
+    this.pullRequests.set(`${repository}#${pr.prNumber}`, saved)
     return { ...saved }
   }
   async getSessionPullRequest(repository: string, prNumber: number): Promise<SessionPullRequest | null> {
-    const pr = this.pullRequests.get(`${repository}#${prNumber}`)
+    const pr = this.pullRequests.get(`${repository.toLowerCase()}#${prNumber}`)
     return pr ? { ...pr } : null
   }
   async updateSessionPullRequest(repository: string, prNumber: number, patch: SessionPullRequestPatch): Promise<SessionPullRequest | null> {
-    const existing = this.pullRequests.get(`${repository}#${prNumber}`)
+    const key = `${repository.toLowerCase()}#${prNumber}`
+    const existing = this.pullRequests.get(key)
     if (!existing) return null
     const next: SessionPullRequest = { ...existing, ...patch, updatedAt: new Date().toISOString() }
-    this.pullRequests.set(`${repository}#${prNumber}`, next)
+    this.pullRequests.set(key, next)
     return { ...next }
+  }
+  async markPullRequestReviewerClean(repository: string, prNumber: number, headSha: string, reviewer: "greptile" | "bugbot"): Promise<SessionPullRequest | null> {
+    const key = `${repository.toLowerCase()}#${prNumber}`
+    const existing = this.pullRequests.get(key)
+    if (!existing || existing.headSha !== headSha) return null
+    const next: SessionPullRequest = {
+      ...existing,
+      [reviewer === "greptile" ? "greptileCleanSha" : "bugbotCleanSha"]: headSha,
+      updatedAt: new Date().toISOString(),
+    }
+    if (next.status === "open" && next.greptileCleanSha === headSha && next.bugbotCleanSha === headSha) next.status = "clean"
+    this.pullRequests.set(key, next)
+    return { ...next }
+  }
+  async claimPullRequestTrigger(repository: string, prNumber: number, headSha: string): Promise<boolean> {
+    const key = `${repository.toLowerCase()}#${prNumber}`
+    const existing = this.pullRequests.get(key)
+    if (!existing || existing.headSha !== headSha || existing.lastTriggeredSha === headSha) return false
+    this.pullRequests.set(key, { ...existing, lastTriggeredSha: headSha, updatedAt: new Date().toISOString() })
+    return true
   }
 
   private users = new Map<string, DirectoryUser>()

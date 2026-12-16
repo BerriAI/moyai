@@ -6,6 +6,8 @@ export const GREPTILE_TRIGGER = "@greptileai"
 export const BUGBOT_TRIGGER = "bugbot run"
 const GREPTILE_AUTHOR = "greptile-apps[bot]"
 const BUGBOT_AUTHOR = "cursor[bot]"
+// Repository collaborators may steer the owning session; outside commenters may not.
+const TRUSTED_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"])
 const FAILING_CONCLUSIONS = new Set(["failure", "timed_out", "startup_failure"])
 const DETAIL_CHAR_LIMIT = 4_000
 
@@ -18,6 +20,7 @@ export interface PullRequestDetails {
 
 /** The GitHub operations the loop needs, implemented by GitHubAccess. */
 export interface PullRequestGateway {
+  appSlug(): Promise<string | null>
   sessionPullRequestDetails(userId: string, repository: string, prNumber: number): Promise<PullRequestDetails>
   commentOnSessionPullRequest(userId: string, repository: string, prNumber: number, body: string): Promise<void>
 }
@@ -46,8 +49,18 @@ const CommentEvent = z.object({
   action: z.string(),
   repository: repositorySchema,
   sender: actorSchema.optional(),
-  comment: z.object({ body: z.string().default(""), user: actorSchema }).optional(),
-  review: z.object({ body: z.string().nullable().default(""), user: actorSchema, commit_id: z.string().optional() }).optional(),
+  comment: z.object({
+    body: z.string().default(""),
+    user: actorSchema,
+    author_association: z.string().optional(),
+    commit_id: z.string().optional(),
+  }).optional(),
+  review: z.object({
+    body: z.string().nullable().default(""),
+    user: actorSchema,
+    author_association: z.string().optional(),
+    commit_id: z.string().optional(),
+  }).optional(),
   issue: z.object({ number: prNumberSchema, pull_request: z.object({}).passthrough().optional() }).optional(),
   pull_request: z.object({ number: prNumberSchema }).optional(),
 })
@@ -67,12 +80,33 @@ const CheckEvent = z.object({
   check_suite: checkSchema.optional(),
 })
 
-/** Both reviewers announce a clean pass in prose; anything else counts as findings. */
+/**
+ * Both reviewers announce a clean pass in prose; anything else counts as findings.
+ * Scans whitespace-split tokens so adversarial comment bodies cannot cause regex backtracking.
+ */
 export function isCleanReview(body: string): boolean {
-  const counted = /(\d+)\s+(?:potential\s+)?(?:issues?|bugs?)\s+found/i.exec(body)
-  if (counted) return Number(counted[1]) === 0
-  if (/\bno\s+(?:potential\s+)?(?:issues?|bugs?)\s+found\b/i.test(body)) return true
-  return /confidence(?:\s+score)?\s*[:=]?\s*5\s*\/\s*5/i.test(body)
+  const words = body.toLowerCase().split(/[^0-9a-z/]+/)
+  let confident = false
+  for (let i = 0; i < words.length; i++) {
+    const word = words[i]
+    if (word === "found" && i >= 2 && ["issue", "issues", "bug", "bugs"].includes(words[i - 1])) {
+      const count = words[i - 2] === "potential" && i >= 3 ? words[i - 3] : words[i - 2]
+      if (count === "no" || count === "0") return true
+      if (/^[0-9]+$/.test(count)) return false
+    }
+    if (word === "confidence") {
+      const score = words[i + 1] === "score" ? i + 2 : i + 1
+      if (words[score] === "5/5" || (words[score] === "5" && words[score + 1] === "/" && words[score + 2] === "5")) {
+        confident = true
+      }
+    }
+  }
+  return confident
+}
+
+// Reviewer summaries link the commit they reviewed, e.g. …/commit/<sha> or "for commit <sha>".
+function reviewedSha(body: string): string | null {
+  return /commit[/ ]([0-9a-f]{40})/i.exec(body)?.[1]?.toLowerCase() ?? null
 }
 
 function excerpt(text: string): string {
@@ -91,7 +125,6 @@ export class PullRequestReviewLoop {
     private readonly store: Store,
     private readonly github: PullRequestGateway,
     private readonly sessions: SessionWaker,
-    private readonly options: { appSlug?: string } = {},
   ) {}
 
   /** Record a pull request a session opened or updated, then trigger both reviewers once per commit. */
@@ -133,15 +166,16 @@ export class PullRequestReviewLoop {
   private async triggerReviews(userId: string, row: SessionPullRequest): Promise<void> {
     if (row.status !== "open" || row.lastTriggeredSha === row.headSha) return
     if (await this.conflicted(userId, row)) return
+    // Claim the commit before posting so a concurrent or retried delivery never double-posts.
+    if (!await this.store.claimPullRequestTrigger(row.repository, row.prNumber, row.headSha)) return
     await this.github.commentOnSessionPullRequest(userId, row.repository, row.prNumber, GREPTILE_TRIGGER)
     await this.github.commentOnSessionPullRequest(userId, row.repository, row.prNumber, BUGBOT_TRIGGER)
-    await this.store.updateSessionPullRequest(row.repository, row.prNumber, { lastTriggeredSha: row.headSha })
   }
 
-  // An unreadable pull request also pauses the loop; the next push or event retries.
+  // Errors propagate so a transient GitHub failure fails the delivery and is retried.
   private async conflicted(userId: string, row: SessionPullRequest): Promise<boolean> {
-    const details = await this.github.sessionPullRequestDetails(userId, row.repository, row.prNumber).catch(() => null)
-    return !details || details.mergeable === false || details.mergeableState === "dirty"
+    const details = await this.github.sessionPullRequestDetails(userId, row.repository, row.prNumber)
+    return details.mergeable === false || details.mergeableState === "dirty"
   }
 
   private async onPullRequest(payload: Record<string, unknown>): Promise<{ handled: boolean }> {
@@ -156,12 +190,17 @@ export class PullRequestReviewLoop {
     }
     if (action === "synchronize" || action === "reopened") {
       const headSha = pull_request.head.sha
-      await this.store.updateSessionPullRequest(row.repository, row.prNumber, {
+      const updated = await this.store.updateSessionPullRequest(row.repository, row.prNumber, {
         headSha,
         status: "open",
         greptileCleanSha: row.greptileCleanSha === headSha ? row.greptileCleanSha : null,
         bugbotCleanSha: row.bugbotCleanSha === headSha ? row.bugbotCleanSha : null,
       })
+      // The owning agent's own pushes arrive here, so each new commit re-requests both reviewers.
+      if (action === "synchronize" && updated) {
+        const session = await this.store.getSession(updated.sessionId)
+        if (session) await this.triggerReviews(session.userId, updated)
+      }
       return { handled: true }
     }
     return { handled: false }
@@ -178,30 +217,29 @@ export class PullRequestReviewLoop {
     const author = comment?.user.login ?? review?.user.login ?? parsed.data.sender?.login
     const body = comment?.body ?? review?.body ?? ""
     if (!author || !body?.trim()) return { handled: false }
-    // Ignore our own app and the comments that trigger the reviewers.
-    const trigger = body.trim().toLowerCase()
-    if (trigger === GREPTILE_TRIGGER || trigger === BUGBOT_TRIGGER) return { handled: false }
-    if (this.options.appSlug && author === `${this.options.appSlug}[bot]`) return { handled: false }
-    // A review of an earlier commit is stale; verdicts always apply to the tracked head.
-    if (review?.commit_id && review.commit_id !== row.headSha) return { handled: false }
+    // A comment pinned to an earlier commit is stale; verdicts always apply to the tracked head.
+    const commitId = comment?.commit_id ?? review?.commit_id
+    if (commitId && commitId !== row.headSha) return { handled: false }
     if (author === GREPTILE_AUTHOR || author === BUGBOT_AUTHOR) {
-      const reviewer = author === GREPTILE_AUTHOR ? "Greptile" : "Cursor Bugbot"
+      const reviewed = reviewedSha(body)
+      if (reviewed && reviewed !== row.headSha.toLowerCase()) return { handled: false }
+      const reviewer = author === GREPTILE_AUTHOR ? "greptile" : "bugbot"
       if (isCleanReview(body)) {
-        await this.recordCleanReview(row, author === GREPTILE_AUTHOR ? "greptileCleanSha" : "bugbotCleanSha")
+        await this.store.markPullRequestReviewerClean(row.repository, row.prNumber, row.headSha, reviewer)
         return { handled: true, woke: false }
       }
-      return { handled: true, woke: await this.wake(row, eventId, `${reviewer} reported findings:\n${excerpt(body)}`) }
+      const name = reviewer === "greptile" ? "Greptile" : "Cursor Bugbot"
+      return { handled: true, woke: await this.wake(row, eventId, `${name} reported findings:\n${excerpt(body)}`) }
     }
+    // Only repository collaborators may steer the owning session; outside commenters are ignored.
+    const association = comment?.author_association ?? review?.author_association
+    if (!TRUSTED_ASSOCIATIONS.has(association ?? "")) return { handled: false }
+    // Ignore our own app and anything carrying the reviewer trigger commands, including our own.
+    const lowered = body.toLowerCase()
+    if (lowered.includes(GREPTILE_TRIGGER) || lowered.includes(BUGBOT_TRIGGER)) return { handled: false }
+    const appSlug = await this.github.appSlug().catch(() => null)
+    if (appSlug && author === `${appSlug}[bot]`) return { handled: false }
     return { handled: true, woke: await this.wake(row, eventId, `${author} commented:\n${excerpt(body)}`) }
-  }
-
-  private async recordCleanReview(row: SessionPullRequest, field: "greptileCleanSha" | "bugbotCleanSha"): Promise<void> {
-    const next = { ...row, [field]: row.headSha }
-    const clean = next.greptileCleanSha === next.headSha && next.bugbotCleanSha === next.headSha
-    await this.store.updateSessionPullRequest(row.repository, row.prNumber, {
-      [field]: row.headSha,
-      ...(clean ? { status: "clean" as const } : {}),
-    })
   }
 
   private async onCheck(event: string, payload: Record<string, unknown>, eventId: string): Promise<{ handled: boolean; woke?: boolean }> {
@@ -222,6 +260,7 @@ export class PullRequestReviewLoop {
     return { handled: woke, woke }
   }
 
+  // A busy session or a transient failure throws, failing the delivery so GitHub retries it.
   private async wake(row: SessionPullRequest, eventId: string, detail: string): Promise<boolean> {
     if (row.status !== "open") return false
     const session = await this.store.getSession(row.sessionId)
@@ -230,21 +269,16 @@ export class PullRequestReviewLoop {
     const prompt = [
       `GitHub reported activity on your pull request ${row.repository}#${row.prNumber} (branch ${row.branch}, commit ${row.headSha}).`,
       detail,
-      "Address what is actionable in the existing checkout: fix the findings, commit, and push the update through the Moyai pull request flow for this branch. Reply on the pull request instead when no change is needed.",
+      "Address what is actionable in the existing checkout: fix the findings, commit, and push the update through the Moyai pull request flow for this branch.",
+      `Do not post pull request comments from this session and never write ${GREPTILE_TRIGGER} or "${BUGBOT_TRIGGER}": Moyai re-requests both reviewers automatically on your next push, and your own replies would wake this session again. When a finding needs no change, explain that in your turn summary instead.`,
     ].join("\n\n")
-    try {
-      await this.sessions.startTurn({
-        sessionId: session.id,
-        userId: session.userId,
-        teamId: session.teamId,
-        prompt,
-        operationKey: `pr-review:${row.prNumber}:${row.headSha}:${eventId}`,
-      })
-    } catch (error) {
-      // A busy session already has a turn in flight; it sees the review state on its next push.
-      if ((error as { statusCode?: number }).statusCode === 409) return false
-      throw error
-    }
+    await this.sessions.startTurn({
+      sessionId: session.id,
+      userId: session.userId,
+      teamId: session.teamId,
+      prompt,
+      operationKey: `pr-review:${row.prNumber}:${row.headSha}:${eventId}`,
+    })
     return true
   }
 }

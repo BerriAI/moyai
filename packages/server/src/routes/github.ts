@@ -148,11 +148,18 @@ export function registerGitHubHook(app: FastifyInstance, config: AppConfig, stor
         return reply.status(400).send({ error: "Expected a GitHub webhook event with a JSON object payload." })
       }
       const deliveryId = String(request.headers["x-github-delivery"] ?? randomUUID())
-      if (!await store.recordWebhookDelivery(`github:${deliveryId}`, "github")) {
+      const deliveryKey = `github:${deliveryId}`
+      if (!await store.recordWebhookDelivery(deliveryKey, "github")) {
         return reply.status(200).send({ ok: true, deduplicated: true, deliveryId })
       }
-      const result = await reviews.handleWebhook(event, body as Record<string, unknown>, deliveryId)
-      return { ok: true, deduplicated: false, deliveryId, ...result }
+      try {
+        const result = await reviews.handleWebhook(event, body as Record<string, unknown>, deliveryId)
+        return { ok: true, deduplicated: false, deliveryId, ...result }
+      } catch {
+        // Release the claim so GitHub's retry of this delivery is processed, not deduplicated.
+        await store.deleteWebhookDelivery(deliveryKey).catch(() => {})
+        return reply.status(503).send({ error: "The webhook could not be processed. GitHub retries the delivery." })
+      }
     })
   })
 }
