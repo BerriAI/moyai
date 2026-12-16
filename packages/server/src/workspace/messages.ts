@@ -619,6 +619,9 @@ export class WorkspaceMessages {
       if (error instanceof WatchError) return
       if (error instanceof SignInRequired) return context.followUpOnly ? undefined : instruction
       if (error instanceof SessionBusy) return error.message
+      // An inbox owns this event until admission succeeds. Let it retry
+      // transient failures rather than acknowledging an unsaved turn.
+      if (context.admitted && (!(error instanceof WorkspaceError) || error.statusCode >= 500)) throw error
       if (!signal.aborted) return "I couldn’t finish this task. Check the session in Moyai."
     } finally {
       await releaseAdmission()

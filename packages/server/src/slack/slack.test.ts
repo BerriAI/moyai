@@ -1806,6 +1806,39 @@ test("a signed deletion on another replica withdraws a pending grant before Slac
   assert.equal(starts.length, 1)
 })
 
+for (const stage of ["createSession", "startTurn"] as const) {
+  test(`the Slack inbox retries a failed ${stage} once on another replica`, async t => {
+    const { workspace, store, turns, starts, signIn, link, send, delivered, makeWorkspace } = await setup()
+    const replica = makeWorkspace()
+    const app = Fastify()
+    t.after(async () => { await workspace.close(); await replica.close(); await app.close() })
+    registerSlackRoutes(app, config, workspace)
+    await signIn("first")
+    await link((await send(slackEvent("link")))!.split("`")[1], false)
+    delivered.length = 0
+    const failure = t.mock.method(turns, stage, async () => { throw new Error("temporary database failure") })
+    const body = JSON.stringify(slackEvent("start", "channel", "U2", { ts: "1700.101" }))
+    const post = () => app.inject({ method: "POST", url: "/hooks/slack/events",
+      headers: signSlackBody(appCreds.signingSecret, body), payload: body })
+    assert.equal((await post()).statusCode, 200)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(failure.mock.callCount(), 1)
+    failure.mock.restore()
+    assert.equal((await store.listGatewayGrants("slack:incoming:")).length, 1)
+    assert.equal(starts.length, 0)
+    assert.deepEqual(delivered, [])
+    const afterLease = Date.now() + 61_000
+    t.mock.method(Date, "now", () => afterLease)
+    await signIn("first") // Keep the same linked account active past the inbox lease.
+    await Promise.all([replica.recover(), workspace.recover()])
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal((await post()).statusCode, 200)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(starts.map(turn => turn.prompt), ["start"])
+    assert.equal((await store.listGatewayGrants("slack:incoming:")).length, 0)
+  })
+}
+
 test("a restart after binding but before the first run recovers the thread once", async t => {
   const { send, link, starts, signIn, store, workspace, turns } = await setup()
   t.after(() => workspace.close())
