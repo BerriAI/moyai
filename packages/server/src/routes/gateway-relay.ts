@@ -2,7 +2,7 @@ import { Readable } from "node:stream"
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace } from "@opentelemetry/api"
 import { z } from "zod"
-import { GATEWAY_REQUEST_BYTES, ImageRequestSchema, SkillName, SkillRefSchema } from "@moyai/shared"
+import { applyModelPolicy, GATEWAY_REQUEST_BYTES, ImageRequestSchema, SkillName, SkillRefSchema } from "@moyai/shared"
 import { generateImage } from "../gateway/images.js"
 import type { Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
@@ -263,6 +263,13 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
             }
             headers.set("mcp-session-id", id)
           }
+          // Some adapters disconnect immediately after sending DELETE. Give the
+          // gateway a bounded chance to release that session even on disconnect.
+          const abort = new AbortController()
+          if (!closing) {
+            reply.raw.once("close", () => abort.abort())
+            if (reply.raw.destroyed) abort.abort()
+          }
           let body: string | undefined
           if (!closing) {
             if (!request.body || typeof request.body !== "object" || Array.isArray(request.body)) {
@@ -272,12 +279,15 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
             }
             headers.set("content-type", "application/json")
             // Pin inference to the selected model. MCP messages are JSON-RPC.
-            body = JSON.stringify(mcp ? request.body : { ...request.body, model: run.modelId })
+            const policy = mcp || path === "/v1/messages/count_tokens" ? undefined
+              : await context.with(relayCtx, () => gateway.modelPolicy(run.modelId, access.userId, access.revision))
+            body = JSON.stringify(mcp ? request.body
+              : applyModelPolicy(path.slice("/v1/".length), { ...request.body, model: run.modelId }, policy))
           }
-          // Some adapters disconnect immediately after sending DELETE. Give the
-          // gateway a bounded chance to release that session even on disconnect.
-          const abort = new AbortController()
-          if (!closing) reply.raw.once("close", () => abort.abort())
+          if (abort.signal.aborted) {
+            endSpan()
+            return reply
+          }
           const response = await context.with(relayCtx, () =>
             login.request(access.userId, path, {
               method: request.method, headers, body, signal: closing ? AbortSignal.timeout(4000) : abort.signal,
