@@ -194,8 +194,9 @@ automatically cloned.
 
 The list has a two-minute total timeout and stops on command failure. The session
 shows bounded setup output; do not print secrets. A failed setup does not stop the
-agent. A live workspace attempts each changed command list once; a newly restored
-workspace runs setup again because checkpoints can omit installed dependencies.
+agent. A live workspace skips a command list after it succeeds and retries failed
+setup on later turns. A newly restored workspace runs setup again because
+checkpoints can omit installed dependencies.
 
 ### Recover turns after a worker restart
 
