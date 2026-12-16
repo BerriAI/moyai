@@ -97,7 +97,7 @@ function App({ account, onAccountChange, initialDraft }: {
   const [gatewayRevision, setGatewayRevision] = React.useState<string | null>(null)
 
   const [selectedHarness, setSelectedHarnessState] = React.useState("claude-code")
-  const [selectedModel, setSelectedModel] = React.useState(account ? "" : "claude-opus-4-6")
+  const [selectedModel, setSelectedModel] = React.useState(account ? "" : "anthropic/claude-fable-5")
   const accountId = account?.id
   const transcriptCache = React.useMemo(() => new SessionTranscriptCache(), [accountId])
   const [sessionError, setSessionError] = React.useState("")

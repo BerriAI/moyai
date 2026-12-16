@@ -846,7 +846,10 @@ export class PostgresStore implements Store {
     const result = await this.db.execute<TranscriptEntry & { truncated: boolean }>(sql`
       WITH projected AS (
         SELECT kind, seq, payload->'isError' AS is_error, jsonb_strip_nulls(jsonb_build_object(
-          ${sql.join(fields.map(field => sql`${field}::text, payload->>${field}::text`), sql`, `)}
+          ${sql.join(fields.map(field => field === "text"
+            ? sql`'text', COALESCE((SELECT prompt FROM runs WHERE id = event.payload->>'contextRunId'
+              AND event.kind = 'user_message'), event.payload->>'text')`
+            : sql`${field}::text, payload->>${field}::text`), sql`, `)}
         )) AS fields
         FROM session_events event
         WHERE session_id = ${sessionId}
@@ -1457,7 +1460,10 @@ export class MemoryStore implements Store {
       let chars = 0
       for (const field of fields) {
         if (payload[field] == null) continue
-        const value = String(payload[field])
+        const contextRun = kind === "user_message" && field === "text" && typeof payload.contextRunId === "string"
+          ? this.runs.get(payload.contextRunId)
+          : undefined
+        const value = String(contextRun?.prompt ?? payload[field])
         const remaining = budget - chars
         if (remaining > 0) projected[field] = value.length > remaining ? value.slice(-remaining) : value
         chars += value.length
