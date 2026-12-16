@@ -1,5 +1,6 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
 import { mkdir, mkdtemp, writeFile, readFile, rm, access } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -134,6 +135,33 @@ describe("@moyai/runner", () => {
     assert.equal((await reset({ bind: "session" })).statusCode, 200)
     assert.equal((await reset({ release: "session" })).statusCode, 200)
     assert.equal((await app.inject(replay + "0")).statusCode, 404)
+  })
+
+  it("restores tracked env examples from nested repositories without restoring local env files", async t => {
+    const source = await mkdtemp(join(tmpdir(), "moyai-env-src-"))
+    const restored = await mkdtemp(join(tmpdir(), "moyai-env-dst-"))
+    t.after(async () => {
+      await rm(source, { recursive: true, force: true })
+      await rm(restored, { recursive: true, force: true })
+    })
+    const repository = "repositories/team/demo repo"
+    const checkout = join(source, repository)
+    const template = join("subproject", ".env.example")
+    await mkdir(join(checkout, "subproject"), { recursive: true })
+    execFileSync("git", ["init", "--quiet"], { cwd: checkout })
+    await writeFile(join(checkout, template), "DEMO_VALUE=default\n")
+    await writeFile(join(checkout, ".env.production"), "LOCAL_VALUE=not-for-checkpoints\n")
+    execFileSync("git", ["add", "--", template, ".env.production"], { cwd: checkout })
+    await writeFile(join(checkout, template), "DEMO_VALUE=edited\n")
+    await writeFile(join(checkout, ".env.example"), "UNTRACKED_VALUE=not-for-checkpoints\n")
+    await writeFile(join(checkout, ".env.local"), "LOCAL_VALUE=not-for-checkpoints\n")
+
+    await extractWorkspaceBundle(restored, await createWorkspaceBundle(source))
+
+    assert.equal(await readFile(join(restored, repository, template), "utf8"), "DEMO_VALUE=edited\n")
+    for (const file of [".env.example", ".env.local", ".env.production"]) {
+      await assert.rejects(() => access(join(restored, repository, file)), { code: "ENOENT" })
+    }
   })
 
   it("serves health and activity endpoints", async () => {
