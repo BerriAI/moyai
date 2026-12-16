@@ -7,7 +7,7 @@ import { it } from "node:test"
 import { promisify } from "node:util"
 import { SESSION_GIT_TIMEOUTS } from "@moyai/shared"
 import { createRunnerApp } from "./index.js"
-import { parseGitStatus, pushWorkspaceBranch, withIsolatedGitObjects, workspaceRepositories } from "./session-git.js"
+import { parseGitStatus, pushWorkspaceBranch, withIsolatedGitObjects, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
 
 it("reads porcelain branch and worktree status, including detached HEAD", () => {
   assert.deepEqual(parseGitStatus([
@@ -169,4 +169,164 @@ esac
     path: ".", repository: "example/project", branch: "feature/docs", dirty: false, ahead: null, upstream: null,
     lastCommit: { id: git("rev-parse", "HEAD"), subject: "Update docs", body: "" },
   }] })
+})
+
+it("downloads a session file patch byte-exact past the 8 KiB transcript preview, bound to the writer epoch", async t => {
+  const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-git-patch-"))
+  const app = createRunnerApp({ workspaceDir })
+  t.after(async () => {
+    await app.close()
+    await rm(workspaceDir, { recursive: true, force: true })
+  })
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" }
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: workspaceDir, stdio: "pipe", env })
+  git("init", "-b", "main")
+  git("remote", "add", "origin", "https://github.com/example/project.git")
+  await mkdir(join(workspaceDir, "src"))
+  await writeFile(join(workspaceDir, "src", "notes.txt"), "start\n")
+  await writeFile(join(workspaceDir, "src", "stable.txt"), "unchanged\n")
+  git("add", "src/notes.txt", "src/stable.txt")
+  git("-c", "user.name=Moyai Test", "-c", "user.email=test@example.com", "commit", "-m", "Add notes")
+  // Latin-1 bytes are invalid UTF-8, so any text-decoding hop would corrupt the patch.
+  const edited = Buffer.from(Array.from({ length: 400 }, (_, i) => `line ${i} caf\xe9 ${"x".repeat(24)}\n`).join(""), "latin1")
+  await writeFile(join(workspaceDir, "src", "notes.txt"), edited)
+  const diffFlags = ["--no-ext-diff", "--no-textconv", "--no-color", "--no-renames"]
+  const expected = git("diff", ...diffFlags, "HEAD", "--", "src/notes.txt")
+  assert.ok(expected.byteLength > 8192, `expected a patch above the preview size, got ${expected.byteLength} bytes`)
+
+  const bind = await app.inject({ method: "POST", url: "/checkpoint", payload: {
+    sessionId: "session", writerEpoch: 1, uploadUrl: "http://127.0.0.1:1/checkpoint",
+  } })
+  assert.notEqual(bind.statusCode, 200)
+  const url = (params: Record<string, string> = {}) => "/git/patch?" + new URLSearchParams({
+    sessionId: "session", writerEpoch: "1", path: ".", file: "src/notes.txt", ...params,
+  })
+  const ok = await app.inject(url())
+  assert.equal(ok.statusCode, 200, ok.body)
+  assert.deepEqual(Buffer.from((ok.json() as { patch: string }).patch, "base64"), expected)
+
+  assert.equal((await app.inject(url({ writerEpoch: "2" }))).statusCode, 409)
+  for (const file of ["../escape.txt", "/etc/passwd", "src\\notes.txt", "src/../src/notes.txt", ".", ""]) {
+    assert.equal((await app.inject(url({ file }))).statusCode, 400, `file ${JSON.stringify(file)}`)
+  }
+  assert.equal((await app.inject(url({ path: ".." }))).statusCode, 409)
+
+  const empty = await app.inject(url({ file: "src/stable.txt" }))
+  assert.equal(empty.statusCode, 404, empty.body)
+  assert.match((empty.json() as { error: string }).error, /no changes/i)
+
+  await writeFile(join(workspaceDir, "src", "new.txt"), "created by the session\n")
+  let fromNothing: Buffer | undefined
+  try {
+    execFileSync("git", ["diff", ...diffFlags, "--no-index", "--", "/dev/null", "src/new.txt"], { cwd: workspaceDir, stdio: "pipe", env })
+  } catch (error) {
+    fromNothing = (error as { stdout?: Buffer }).stdout
+  }
+  assert.ok(fromNothing?.byteLength)
+  const untracked = await app.inject(url({ file: "src/new.txt" }))
+  assert.equal(untracked.statusCode, 200, untracked.body)
+  assert.deepEqual(Buffer.from((untracked.json() as { patch: string }).patch, "base64"), fromNothing)
+
+  await writeFile(join(workspaceDir, "src", "notes.txt"), "huge ".repeat(260_000))
+  const oversize = await app.inject(url())
+  assert.equal(oversize.statusCode, 413, oversize.body)
+  assert.match((oversize.json() as { error: string }).error, /1 MiB/)
+})
+
+it("downloads a staged file patch from a checkout that has no commits yet", async t => {
+  const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-git-unborn-"))
+  const app = createRunnerApp({ workspaceDir })
+  t.after(async () => {
+    await app.close()
+    await rm(workspaceDir, { recursive: true, force: true })
+  })
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" }
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: workspaceDir, stdio: "pipe", env })
+  git("init", "-b", "main")
+  git("remote", "add", "origin", "https://github.com/example/project.git")
+  await writeFile(join(workspaceDir, "staged.txt"), "first file\n")
+  git("add", "staged.txt")
+  const emptyTree = git("hash-object", "-t", "tree", "/dev/null").toString().trim()
+  const expected = git("diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", emptyTree, "--", "staged.txt")
+  assert.ok(expected.byteLength)
+  const bind = await app.inject({ method: "POST", url: "/checkpoint", payload: {
+    sessionId: "session", writerEpoch: 1, uploadUrl: "http://127.0.0.1:1/checkpoint",
+  } })
+  assert.notEqual(bind.statusCode, 200)
+  const response = await app.inject("/git/patch?" + new URLSearchParams({
+    sessionId: "session", writerEpoch: "1", path: ".", file: "staged.txt",
+  }))
+  assert.equal(response.statusCode, 200, response.body)
+  assert.deepEqual(Buffer.from((response.json() as { patch: string }).patch, "base64"), expected)
+})
+
+it("fails explicitly instead of serving an empty-tree patch when the HEAD lookup fails transiently", async t => {
+  const root = await mkdtemp(join(tmpdir(), "moyai-git-headfail-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const cwd = join(root, "checkout")
+  await mkdir(cwd)
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" }
+  const git = (...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe", env })
+  git("init", "-b", "main")
+  git("remote", "add", "origin", "https://github.com/example/project.git")
+  await writeFile(join(cwd, "notes.txt"), "committed\n")
+  git("add", "notes.txt")
+  git("-c", "user.name=Moyai Test", "-c", "user.email=test@example.com", "commit", "-m", "Add notes")
+  await writeFile(join(cwd, "notes.txt"), "edited\n")
+  await symlink(execFileSync("which", ["git"]).toString().trim(), join(root, "real-git"))
+  await writeFile(join(root, "git"), `#!/bin/sh
+case " $* " in
+  *" rev-parse --quiet --verify HEAD "*) echo "fatal: transient failure" >&2; exit 128 ;;
+  *) exec "$(dirname "$0")/real-git" "$@" ;;
+esac
+`, { mode: 0o700 })
+  const { stdout } = await promisify(execFile)(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+    const { workspaceFilePatch } = await import(${JSON.stringify(new URL("./session-git.ts", import.meta.url).href)})
+    const result = await workspaceFilePatch(process.argv[1], ".", "notes.txt").then(
+      patch => ({ patch: patch.toString("base64") }),
+      error => ({ statusCode: error.statusCode, message: error.message }),
+    )
+    console.log(JSON.stringify(result))
+  `, cwd], { env: { ...process.env, PATH: `${root}:${process.env.PATH}` } })
+  assert.deepEqual(JSON.parse(stdout), { statusCode: 503, message: "Couldn't read the file's changes; try again." })
+})
+
+it("reads a patch without using checkout filter configuration", async t => {
+  const cwd = await mkdtemp(join(tmpdir(), "moyai-git-patch-filter-"))
+  t.after(() => rm(cwd, { recursive: true, force: true }))
+  const git = (...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" })
+  git("init", "-b", "main")
+  git("remote", "add", "origin", "https://github.com/example/project.git")
+  await writeFile(join(cwd, "notes.txt"), "committed\n")
+  git("add", "notes.txt")
+  git("-c", "user.name=Moyai Test", "-c", "user.email=test@example.com", "commit", "-m", "Add notes")
+  await writeFile(join(cwd, "notes.txt"), "edited\n")
+  const expected = git("diff", "HEAD", "--", "notes.txt")
+  await writeFile(join(cwd, ".gitattributes"), "notes.txt filter=fixture\n")
+  git("config", "--local", "filter.fixture.required", "true")
+
+  assert.deepEqual(await workspaceFilePatch(cwd, ".", "notes.txt"), expected)
+})
+
+it("reports a transient origin lookup failure as retryable", async t => {
+  const root = await mkdtemp(join(tmpdir(), "moyai-git-originfail-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const cwd = join(root, "checkout")
+  await mkdir(cwd)
+  execFileSync("git", ["init", "-b", "main"], { cwd, stdio: "pipe" })
+  await assert.rejects(workspaceFilePatch(cwd, ".", "notes.txt"), { statusCode: 409 })
+  execFileSync("git", ["remote", "add", "origin", "https://github.com/example/project.git"], { cwd, stdio: "pipe" })
+  await symlink(execFileSync("which", ["git"]).toString().trim(), join(root, "real-git"))
+  await writeFile(join(root, "git"), `#!/bin/sh
+case " $* " in
+  *" config --local --get remote.origin.url "*) exit 128 ;;
+  *) exec "$(dirname "$0")/real-git" "$@" ;;
+esac
+`, { mode: 0o700 })
+  const { stdout } = await promisify(execFile)(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+    const { workspaceFilePatch } = await import(${JSON.stringify(new URL("./session-git.ts", import.meta.url).href)})
+    await workspaceFilePatch(process.argv[1], ".", "notes.txt").catch(error => console.log(error.statusCode))
+  `, cwd], { env: { ...process.env, PATH: `${root}:${process.env.PATH}` } })
+
+  assert.equal(stdout.trim(), "503")
 })
