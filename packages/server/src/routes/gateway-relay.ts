@@ -7,6 +7,7 @@ import { generateImage, ImageError } from "../gateway/images.js"
 import { PostgresStore, type Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import type { DelegatedGatewayLogin, LoginRef } from "../gateway/login.js"
+import { mcpTimingContext, startMcpUpstreamTiming } from "../gateway/mcp-timing.js"
 import { extractTraceContext, getTracer, injectTraceHeaders } from "../telemetry.js"
 import { observeAnthropicSse } from "./sse-timing.js"
 
@@ -22,7 +23,9 @@ const skillsPath = "/v1/skills"
 const MAX_UPSTREAM_ERROR_BYTES = 4096
 const MAX_ERROR_MESSAGE_CHARS = 300
 
-async function readBoundedText(body: ReadableStream<Uint8Array> | null, limit: number): Promise<string> {
+async function readBoundedText(
+  body: ReadableStream<Uint8Array> | null, limit: number, onLimit?: (outcome: "limit_reached" | "truncated") => void,
+): Promise<string> {
   if (!body) return ""
   const reader = body.getReader()
   const chunks: Uint8Array[] = []
@@ -31,9 +34,16 @@ async function readBoundedText(body: ReadableStream<Uint8Array> | null, limit: n
     while (total < limit) {
       const { value, done } = await reader.read()
       if (done || !value) break
+      if (value.byteLength === 0) continue
       const remaining = limit - total
-      chunks.push(value.byteLength > remaining ? value.subarray(0, remaining) : value)
+      if (value.byteLength > remaining) {
+        if (remaining > 0) chunks.push(Buffer.from(value.subarray(0, remaining)))
+        onLimit?.("truncated")
+        break
+      }
+      chunks.push(value)
       total += value.byteLength
+      if (total === limit) onLimit?.("limit_reached")
     }
   } catch {
     // Ignore read errors on upstream error bodies.
@@ -190,7 +200,9 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
           },
           parentCtx,
         )
-        const relayCtx = trace.setSpan(parentCtx, relaySpan)
+        const clientCtx = trace.setSpan(parentCtx, relaySpan)
+        const relayCtx = mcp ? mcpTimingContext(clientCtx) : clientCtx
+        let upstream: ReturnType<typeof startMcpUpstreamTiming> | undefined
         let spanEnded = false
         const endSpan = (err?: unknown) => {
           if (spanEnded) return
@@ -300,12 +312,15 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
           const response = await context.with(relayCtx, () =>
             login.request(access.userId, path, {
               method: request.method, headers, body, signal: closing ? AbortSignal.timeout(4000) : abort.signal,
-            }, access.revision),
+            }, access.revision, mcp ? () => { upstream = startMcpUpstreamTiming(relayCtx) } : undefined),
           )
+          const responseBody = response.body && upstream ? upstream.observe(response.body) : response.body
+          if (!responseBody) upstream?.end("empty")
           relaySpan.setAttribute("http.response.status_code", response.status)
-          if (!response.ok || (!mcp && !response.body)) {
-            const rawError = response.ok ? "" : await readBoundedText(response.body, MAX_UPSTREAM_ERROR_BYTES)
-            if (response.ok) await response.body?.cancel()
+          if (!response.ok || (!mcp && !responseBody)) {
+            const rawError = response.ok ? "" : await readBoundedText(responseBody, MAX_UPSTREAM_ERROR_BYTES,
+              upstream && (outcome => upstream?.end(outcome)))
+            if (response.ok) await responseBody?.cancel()
             const kind = mcp ? "MCP" : "model"
             const status = response.ok ? 502 : response.status
             const parsed = sanitizeGatewayError(rawError)
@@ -338,13 +353,13 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
               reply.header("mcp-session-id", sameSession ? mcpSession : login.seal(purpose, { id }))
             }
           }
-          if (!response.body) {
+          if (!responseBody) {
             relaySpan.setStatus({ code: SpanStatusCode.OK })
             endSpan()
             return reply.send()
           }
           const type = response.headers.get("content-type")?.startsWith("text/event-stream") ? "text/event-stream" : "application/json"
-          const source = Readable.fromWeb(response.body)
+          const source = Readable.fromWeb(responseBody)
           const stream = path === "/v1/messages" && type === "text/event-stream"
             ? observeAnthropicSse(source, relaySpan)
             : source
@@ -356,6 +371,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
           stream.once("close", () => endSpan())
           return reply.type(type).header("x-accel-buffering", "no").send(stream)
         } catch (err) {
+          upstream?.end("error")
           if (err instanceof ImageError) reply.header("x-moyai-image-error", err.reason)
           endSpan(err)
           throw err

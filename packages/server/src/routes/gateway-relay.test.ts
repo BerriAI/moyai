@@ -1,8 +1,8 @@
 import assert from "node:assert/strict"
 import { once } from "node:events"
 import { Readable } from "node:stream"
-import { after, before, describe, it } from "node:test"
-import { trace } from "@opentelemetry/api"
+import { after, before, describe, it, type TestContext } from "node:test"
+import { SpanStatusCode, trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
@@ -373,4 +373,200 @@ describe("gateway-relay SSE stream timing", () => {
     const relaySpan = exporter.getFinishedSpans().find(s => s.name === "moyai.gateway.model_request")
     assert.equal(relaySpan, undefined)
   })
+
+  async function requestMcp(t: TestContext, reply: () => Response) {
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const { app, store } = server
+    const login = new GatewayLogin(config, store)
+    const gateway = new LiteLLMGateway(config, delegated(login, store))
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      if (url === `${issuer}/token`) return Response.json(token)
+      assert.equal(url, `${issuer}/mcp`)
+      return reply()
+    })
+    const { url, flow } = await login.begin()
+    const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
+    const user = await login.identify(cookie)
+    const session = await server.orchestrator.createSession({ userId: user.id })
+    const run = await store.createRun({
+      id: "mcp-timing-run", sessionId: session.id, operationKey: "mcp-timing", status: "running", prompt: "stream",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    const access = await gateway.runnerAccess(user.id, run.id, "mcp-traceparent", true)
+    exporter.reset()
+    return app.inject({
+      method: "POST", url: "/api/internal/gateway/mcp",
+      headers: { authorization: `Bearer ${access.gatewayMcpToken}` },
+      payload: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+    })
+  }
+
+  it("parents delegated lookup, DPoP, and upstream first-byte and EOF spans to the MCP request", { timeout: 5000 }, async (t) => {
+    function gate() {
+      let resolve!: () => void
+      const promise = new Promise<void>(done => { resolve = done })
+      return { promise, resolve }
+    }
+    const firstRead = gate()
+    const secondRead = gate()
+    const sendFirst = gate()
+    const sendEof = gate()
+    const payload = '{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}'
+    try {
+      let sent = false
+      const response = requestMcp(t, () => new Response(new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          if (!sent) {
+            firstRead.resolve()
+            await sendFirst.promise
+            sent = true
+            controller.enqueue(new TextEncoder().encode(payload))
+          } else {
+            secondRead.resolve()
+            await sendEof.promise
+            controller.close()
+          }
+        },
+      }, { highWaterMark: 0 }), { headers: { "content-type": "application/json" } }))
+      const checkpoint = async (read: Promise<void>) =>
+        Promise.race([read, response.then(() => assert.fail("response ended before the expected upstream read"))])
+      const finished = () => exporter.getFinishedSpans().filter(span => span.name.startsWith("moyai.gateway.mcp_"))
+      await checkpoint(firstRead.promise)
+      const beforeFirst = finished()
+      sendFirst.resolve()
+      await checkpoint(secondRead.promise)
+      const beforeEof = finished()
+      sendEof.resolve()
+      const result = await response
+
+      assert.equal(result.statusCode, 200)
+      assert.equal(result.body, payload)
+      assert.deepEqual(beforeFirst.map(span => span.name).sort(), [
+        "moyai.gateway.mcp_dpop", "moyai.gateway.mcp_grant", "moyai.gateway.mcp_grant",
+      ])
+      assert.deepEqual(beforeEof.filter(span => !beforeFirst.includes(span)).map(span => span.name), [
+        "moyai.gateway.mcp_upstream_first_byte",
+      ])
+      const spans = finished()
+      const parent = spans.find(span => span.name === "moyai.gateway.mcp_request")
+      assert.ok(parent)
+      const complete = spans.find(span => span.name === "moyai.gateway.mcp_upstream_complete")
+      assert.ok(complete)
+      assert.deepEqual(complete.attributes, { "moyai.gateway.outcome": "complete" })
+      for (const span of spans.filter(span => span !== parent)) {
+        assert.equal(span.parentSpanId, parent.spanContext().spanId)
+        assert.equal(span.spanContext().traceId, parent.spanContext().traceId)
+        assert.deepEqual(span.events, [])
+        const attributes: Record<string, string> = span.name === "moyai.gateway.mcp_upstream_first_byte" ? { "moyai.gateway.outcome": "first_byte" }
+          : span === complete ? { "moyai.gateway.outcome": "complete" } : {}
+        assert.deepEqual(span.attributes, attributes)
+      }
+    } finally {
+      sendFirst.resolve()
+      sendEof.resolve()
+    }
+  })
+
+  it("finishes MCP upstream timing without a first byte for a bodyless response", async (t) => {
+    const response = await requestMcp(t, () => new Response(null, { status: 204 }))
+    assert.equal(response.statusCode, 204)
+    const spans = exporter.getFinishedSpans()
+    for (const phase of ["first_byte", "complete"]) {
+      const span = spans.find(span => span.name === `moyai.gateway.mcp_upstream_${phase}`)
+      assert.ok(span)
+      assert.deepEqual(span.attributes, { "moyai.gateway.outcome": "empty" })
+    }
+  })
+
+  it("distinguishes enforcing the MCP error body limit from upstream cancellation", async (t) => {
+    let cancelled = false
+    const response = await requestMcp(t, () => new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(4097).fill(120))
+      },
+      cancel() {
+        cancelled = true
+      },
+    }), { status: 502 }))
+    assert.equal(response.statusCode, 502)
+    assert.deepEqual(response.json(), { error: "LiteLLM could not complete this MCP request." })
+    assert.equal(cancelled, true)
+    const spans = exporter.getFinishedSpans()
+    const firstByte = spans.find(span => span.name === "moyai.gateway.mcp_upstream_first_byte")
+    assert.equal(firstByte?.attributes["moyai.gateway.outcome"], "first_byte")
+    const complete = spans.find(span => span.name === "moyai.gateway.mcp_upstream_complete")
+    assert.equal(complete?.attributes["moyai.gateway.outcome"], "truncated")
+    assert.equal(complete?.status.code, SpanStatusCode.OK)
+  })
+
+  it("returns the MCP error without reading again when the upstream stalls at the cap", { timeout: 5000 }, async (t) => {
+    let stalled: ReadableStreamDefaultController<Uint8Array> | undefined
+    let nextRead!: () => void
+    const readPastLimit = new Promise<void>(resolve => { nextRead = resolve })
+    let cancelled = false
+    const response = requestMcp(t, () => new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(4096).fill(120))
+      },
+      pull(controller) {
+        stalled = controller
+        nextRead()
+      },
+      cancel() {
+        cancelled = true
+      },
+    }, { highWaterMark: 0 }), { status: 502 }))
+    try {
+      const result = await Promise.race([
+        response,
+        readPastLimit.then(() => assert.fail("relay waited for more data after reaching the error body cap")),
+      ])
+      assert.equal(result.statusCode, 502)
+      assert.deepEqual(result.json(), { error: "LiteLLM could not complete this MCP request." })
+      assert.equal(cancelled, true)
+      const complete = exporter.getFinishedSpans().find(span => span.name === "moyai.gateway.mcp_upstream_complete")
+      assert.equal(complete?.attributes["moyai.gateway.outcome"], "limit_reached")
+      assert.equal(complete?.status.code, SpanStatusCode.OK)
+    } finally {
+      if (stalled) {
+        stalled.close()
+        await response
+      }
+    }
+  })
+
+  for (const bytes of [4095, 4096, 4097]) {
+    it(`records the MCP error body outcome for ${bytes} bytes across reads`, async (t) => {
+      let reads = 0
+      let cancelled = false
+      const response = await requestMcp(t, () => new Response(new ReadableStream<Uint8Array>({
+        pull(controller) {
+          switch (++reads) {
+            case 1:
+              controller.enqueue(new Uint8Array(Math.min(bytes, 4096)).fill(120))
+              if (bytes === 4096) controller.close()
+              break
+            case 2: controller.enqueue(new Uint8Array(0)); break
+            case 3:
+              if (bytes < 4096) controller.close()
+              else controller.enqueue(Uint8Array.of(120))
+              break
+            default: assert.fail("read past the first excess byte")
+          }
+        },
+        cancel() {
+          cancelled = true
+        },
+      }, { highWaterMark: 0 }), { status: 502 }))
+      assert.equal(response.statusCode, 502)
+      assert.deepEqual(response.json(), { error: "LiteLLM could not complete this MCP request." })
+      const complete = exporter.getFinishedSpans().find(span => span.name === "moyai.gateway.mcp_upstream_complete")
+      assert.equal(complete?.attributes["moyai.gateway.outcome"], bytes < 4096 ? "complete" : "limit_reached")
+      assert.equal(complete?.status.code, SpanStatusCode.OK)
+      assert.equal(reads, bytes < 4096 ? 3 : 1)
+      assert.equal(cancelled, bytes === 4097)
+    })
+  }
 })
