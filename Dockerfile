@@ -53,6 +53,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
       fonts-liberation fonts-noto-color-emoji fonts-noto-cjk \
       dbus-x11 at-spi2-core python3-gi gir1.2-atspi-2.0 python3-pyatspi \
       xdotool xclip mousepad
+COPY packages/runner/patch-claude-acp.mjs /opt/moyai/patch-claude-acp.mjs
 RUN --mount=type=cache,target=/root/.npm \
     npm install -g --no-audit --no-fund \
       @agentclientprotocol/claude-agent-acp@0.118.0 \
@@ -60,6 +61,7 @@ RUN --mount=type=cache,target=/root/.npm \
       @anthropic-ai/claude-code@2.1.348 \
       @openai/codex@0.178.0 \
       open-computer-use@1.1.7 && \
+    node /opt/moyai/patch-claude-acp.mjs "$(npm root -g)/@agentclientprotocol/claude-agent-acp" && \
     ln -sf /usr/local/bin/claude-agent-acp /usr/local/bin/claude-code-acp
 # Do not prompt to save a person's credentials in a shared session.
 RUN mkdir -p /etc/chromium/policies/managed && printf '%s\n' \
