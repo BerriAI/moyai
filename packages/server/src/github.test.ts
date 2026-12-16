@@ -339,11 +339,12 @@ describe("self-service GitHub access", () => {
     for (const response of afterRefresh) assert.deepEqual(response.json().repositories.map((repo: { fullName: string }) => repo.fullName), ["Example/repo-1"])
     assert.equal(refreshes, 1)
     const appTokenCount = appTokens.length
-    const { env, scopedSecrets, workspaceFiles } = await restarted.github.workspaceContext(memberId)
+    const { env, scopedSecrets, workspaceFiles, promptPrefix } = await restarted.github.workspaceContext(memberId)
     const { MOYAI_GIT_COMMITTER: linkedIdentity, ...linkedCredentials } = env
     assert.deepEqual(linkedCredentials, { GH_TOKEN: refreshedToken, GITHUB_TOKEN: refreshedToken })
     assert.deepEqual(JSON.parse(linkedIdentity!), { name: "octocat", email: "583231+octocat@users.noreply.github.com" },
       "a linked session commits as the linked GitHub user")
+    assert.match(promptPrefix, /granted Git author and committer identity, octocat <583231\+octocat@users\.noreply\.github\.com>/)
     assert.equal(scopedSecrets, undefined)
     assert.ok(!JSON.stringify(workspaceFiles).includes(refreshedToken))
     assert.equal(appTokens.length, appTokenCount)
@@ -397,7 +398,7 @@ describe("self-service GitHub access", () => {
   })
 })
 
-function githubFixture(options: { missing?: boolean; suspended?: boolean; wrongOrg?: boolean; count?: number } = {}) {
+function githubFixture(options: { missing?: boolean; suspended?: boolean; wrongOrg?: boolean; count?: number; missingIdentity?: boolean } = {}) {
   const calls: Array<{ url: string; authorization: string; body?: string }> = []
   let tokens = 0
   const github = new GitHubAccess(config, async (input, init) => {
@@ -418,7 +419,9 @@ function githubFixture(options: { missing?: boolean; suspended?: boolean; wrongO
       const count = options.count ?? 2
       return json({ total_count: count, repositories: Array.from({ length: count }, (_, index) => repository(index + 1)).slice((page - 1) * 100, page * 100) })
     }
-    if (url.endsWith("/users/moyai-test%5Bbot%5D")) return json({ id: 424242, login: "moyai-test[bot]", type: "Bot" })
+    if (url.endsWith("/users/moyai-test%5Bbot%5D")) return options.missingIdentity
+      ? new Response(null, { status: 404 })
+      : json({ id: 424242, login: "moyai-test[bot]", type: "Bot" })
     throw new Error(`Unexpected GitHub path ${url}`)
   }, () => now)
   return { github, calls }
@@ -508,6 +511,17 @@ describe("organization GitHub App access", () => {
     assert.match(promptPrefix, /Do not push for read-only work/)
     assert.match(promptPrefix, /git credential fill with the catalog HTTPS clone URL/)
     assert.match(promptPrefix, /final reply, include the PR URL and any rendered preview URL/)
+  })
+
+  it("instructs the agent to use the granted commit identity and only falls back when no identity was granted", async () => {
+    const granted = await githubFixture().github.workspaceContext()
+    assert.match(granted.promptPrefix, /granted Git author and committer identity, moyai-test\[bot\] <424242\+moyai-test\[bot\]@users\.noreply\.github\.com>/)
+    assert.match(granted.promptPrefix, /settings override it, use per-command overrides/)
+    assert.doesNotMatch(granted.promptPrefix, /Keep any configured Git author identity|Moyai <moyai@/)
+
+    const fallback = await githubFixture({ missingIdentity: true }).github.workspaceContext()
+    assert.equal(fallback.env.MOYAI_GIT_COMMITTER, undefined)
+    assert.match(fallback.promptPrefix, /Keep any configured Git author identity\. If none is configured, use Moyai <moyai@users\.noreply\.github\.com>/)
   })
 
   it("returns actionable errors without echoing response bodies or credentials", async () => {
