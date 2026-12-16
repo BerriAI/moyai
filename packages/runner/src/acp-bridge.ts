@@ -1273,7 +1273,7 @@ export class AcpBridge {
           const modelBaseUrl = useGatewayRelay ? entry.relay!.gatewayUrl : req.gatewayBaseUrl
           const modelApiKey = useGatewayRelay ? "<RUNNER_RELAY>" : req.gatewayApiKey
           const agent = entry.connection.agent
-          const rebindingCheckout = entry.cwd !== cwd
+          const rebindingCheckout = Boolean(entry.capabilities && entry.sessionId) && resolve(entry.cwd) !== resolve(cwd)
           let promptSent = false
           let reusable = false
           const segments: string[] = []

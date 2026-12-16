@@ -14,7 +14,6 @@ interface SessionActivities {
 }
 
 const turnTimeouts = {
-  // Runner relay credentials are minted per admission; RUN_CREDENTIAL_TTL_MS must cover this window.
   startToCloseTimeout: MAX_TURN_DURATION_MS,
   heartbeatTimeout: "15 seconds",
 } as const

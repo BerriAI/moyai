@@ -4,7 +4,7 @@ import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace } from "@o
 import { z } from "zod"
 import { applyModelPolicy, GATEWAY_REQUEST_BYTES, ImageRequestSchema, SkillName, SkillRefSchema } from "@moyai/shared"
 import { generateImage } from "../gateway/images.js"
-import type { Store } from "../db/store.js"
+import { PostgresStore, type Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import type { DelegatedGatewayLogin, LoginRef } from "../gateway/login.js"
 import { extractTraceContext, getTracer, injectTraceHeaders } from "../telemetry.js"
@@ -124,7 +124,9 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
         const token = authorization?.startsWith("Bearer ") ? authorization.slice(7) : request.headers["x-api-key"]
         const access = typeof token === "string" && login.open<RunAccess>(relayPurpose(path), token)
         if (!access) return reply.code(401).send({ error: "Invalid run credential" })
-        if (access.expires <= Date.now()) {
+        const now = Date.now()
+        if (access.expires <= now && !(typeof access.runId === "string" && store instanceof PostgresStore
+          && await store.hasTurnRelayAccess(access.runId, now))) {
           // The run id comes from the authenticated credential and names no secret.
           console.warn(`[moyai-gateway] expired run credential refused run=${access.runId} path=${path}`)
           return reply.code(401).send({ error: "Run credential expired" })
