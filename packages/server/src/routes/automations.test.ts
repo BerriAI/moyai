@@ -71,6 +71,20 @@ describe("automation management", () => {
     assert.deepEqual(candidates, ["0 0 9 * * * *"])
   })
 
+  it("keeps future Croner matches when L is combined with a dynamic day of week", async t => {
+    t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 1, 10, 12) })
+    const context = setup()
+    t.after(context.close)
+    const auto = automation({ cronExpression: "0 0 9 L * ?" })
+    await context.store.upsertAutomation(auto)
+    const candidates = scheduleExpressions(auto.cronExpression!)
+    const delivery = new Date(2026, 1, 11, 9)
+    t.mock.timers.setTime(delivery.getTime())
+    await context.scheduler.fire(auto.id, timestamp, "tick", delivery)
+    assert.equal(context.calls.length, 1)
+    assert.deepEqual(candidates, ["0 0 9 * * * *"])
+  })
+
   it("rejects stale schedule deliveries after edits, pauses or deletion", async t => {
     const context = setup()
     t.after(context.close)
