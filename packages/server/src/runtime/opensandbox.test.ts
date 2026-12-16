@@ -383,14 +383,17 @@ describe("OpenSandbox warm capacity", () => {
     assert.equal((await provider.status()).warmRefillError, "readiness_timeout")
   })
 
-  it("clears the refill error when another replica has filled the reserve", async t => {
+  it("clears the refill error when another replica has filled the generation reserve", async t => {
     const slots = new LocalWarmSlots()
+    const unscopedSlots = new class extends LocalWarmSlots {
+      override forGeneration() { return slots }
+    }()
     const reserve = 17
     const provider = new OpenSandboxProvider(loadConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
       MOYAI_OPENSANDBOX_READY_RESERVE: String(reserve),
       MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES: "1",
-    }), undefined, slots)
+    }), undefined, unscopedSlots)
     t.after(() => provider.close())
     t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
     const reserveSlot = LocalWarmSlots.prototype.reserve.bind(slots)
@@ -412,6 +415,7 @@ describe("OpenSandbox warm capacity", () => {
     assert.equal((await provider.status()).warmRefillError, "prepare_failed")
     await publish()
     assert.equal(await provider.ready(), true)
+    assert.equal(await unscopedSlots.count(reserve), 0)
     while ((await provider.status()).warmRefillError && Date.now() < stop) await delay(10)
     assert.equal((await provider.status()).warmRefillError, undefined)
     assert.equal(create.mock.callCount(), 0)
