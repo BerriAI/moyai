@@ -5,7 +5,7 @@ import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { SessionBusy, type SessionOrchestrator } from "../runtime/lifecycle.js"
 import type { SenderProfile, WorkspaceMessages, WorkspaceReply, WorkspaceSessions } from "../workspace/messages.js"
 import type { Admission, SlackCommand, SlackRequest } from "./inbox.js"
-import { profileLine, profileListReply, profileNamePattern, type SessionProfile, type SlackProfiles } from "./profiles.js"
+import { profileLine, profileListReply, profileNamePattern, switchPickerReply, type SessionProfile, type SlackProfiles } from "./profiles.js"
 import type { SlackThreadEvents } from "./thread.js"
 
 export type SlackWorkspaceSessions = WorkspaceSessions
@@ -18,6 +18,7 @@ export const slackCommandHelp = [
   "• `@Moyai /model <model-id>` — use another model from the next turn",
   "• `@Moyai /agent` — show the agent and the ones available",
   "• `@Moyai /agent <agent> [model-id]` — switch the coding agent; the thread continues in a linked session",
+  "• `@Moyai /switch` — agent buttons and a model dropdown to set each directly",
   "• `@Moyai /switch <agent> <model-id>` — set the agent and model together in one command",
   "• `@Moyai /profile` — your saved agent × model profiles as one-tap buttons",
   "• `@Moyai /profile save <name>`, `/profile <name>`, `/profile delete <name>` — save, apply, or delete a profile",
@@ -54,7 +55,10 @@ export function parseSlackCommand(rawText: string, botUserId: string): SlackComm
     if ((action === "agent" || action === "harness") && args.length <= 2) {
       return { action: "agent", harnessId: args[0], modelId: args[1] }
     }
-    if (action === "switch" && args.length === 2) return { action: "agent", harnessId: args[0], modelId: args[1] }
+    if (action === "switch") {
+      if (!args.length) return { action: "picker" }
+      if (args.length <= 2) return { action: "agent", harnessId: args[0], modelId: args[1] }
+    }
     if (action === "profile" || action === "profiles") {
       if (!args.length) return { action: "profile", op: "list" }
       const op = args.length === 2 ? profileOps[args[0].toLowerCase()] : undefined
@@ -209,7 +213,8 @@ export class SlackSessionCommands {
   ): Promise<string | WorkspaceReply | null | undefined> {
     const { installation, threadTs } = request
     let { command } = request
-    if (command && command.action !== "model" && command.action !== "agent" && command.action !== "profile") {
+    if (command && command.action !== "model" && command.action !== "agent"
+      && command.action !== "profile" && command.action !== "picker") {
       return slackCommandHelp
     }
     if (!threadTs) return
@@ -224,6 +229,7 @@ export class SlackSessionCommands {
       command = resolved
     }
     if (!command) return
+    if (command.action === "picker") return this.switchPicker(threadTs, sender, session)
     if (command.action === "profile") return this.profile(request, sender, session, command)
     const current = `This session runs ${this.harnessName(session.harnessId)} with model \`${session.modelId}\`.`
     if (command.action === "model") {
@@ -263,6 +269,39 @@ export class SlackSessionCommands {
     if (rebound) await this.threads.watch(installation, channel, threadTs, linked.id, senderId)
     const suffix = rebound ? " This thread now continues there." : ` Follow it in Moyai; this thread stays on the previous session.`
     return `Switched to ${target.name} with model \`${linked.modelId}\` in a linked session${withLink(this.sessionLink(linked.id))}.${suffix}`
+  }
+
+  /** Renders the direct controls: one button per agent, one dropdown for the model. */
+  private async switchPicker(threadTs: string | undefined, sender: SenderProfile, session: Session): Promise<string | WorkspaceReply> {
+    if (!threadTs) return "Switching agents isn’t available here."
+    let models: string[] = []
+    try {
+      const catalog = await this.listModels?.(sender.account.userId, sender.account.revision)
+      models = [...new Set(catalog?.map(model => model.id))].sort((a, b) => a.localeCompare(b, "en"))
+    } catch {
+      // The picker still renders agent buttons without the model catalog.
+    }
+    return switchPickerReply(
+      threadTs,
+      { harnessId: session.harnessId, modelId: session.modelId },
+      this.harnesses().map(({ id, name }) => ({ id, name })),
+      models,
+      id => this.harnessName(id),
+    )
+  }
+
+  /** Applies an agent button or model dropdown pick for the thread owner. */
+  async applyPick(
+    request: Pick<SlackRequest, "installation" | "channel" | "threadTs">,
+    senderId: string, session: Session, pick: { harnessId: string } | { modelId: string },
+  ): Promise<string> {
+    if ("modelId" in pick) return this.setModel(session.id, session.modelId, pick.modelId)
+    const target = this.findHarness(pick.harnessId)
+    if (!target) return `I don’t know the agent \`${pick.harnessId}\`. Available agents: ${this.available()}.`
+    if (target.id === session.harnessId) {
+      return `Already running ${target.name} with model \`${session.modelId}\`. Tap a different agent or pick a model.`
+    }
+    return this.switchTo(request, senderId, session, target, undefined)
   }
 
   /** Applies a saved profile for the thread owner; shared by the command and the one-tap buttons. */

@@ -36,7 +36,8 @@ test("switch and profile mentions parse into session commands", () => {
     parseSlackCommand("<@U1> /switch codex openai/gpt-5", bot),
     { action: "agent", harnessId: "codex", modelId: "openai/gpt-5" },
   )
-  assert.deepEqual(parseSlackCommand("<@U1> /switch codex", bot), { action: "help" })
+  assert.deepEqual(parseSlackCommand("<@U1> /switch", bot), { action: "picker" })
+  assert.deepEqual(parseSlackCommand("<@U1> /switch codex", bot), { action: "agent", harnessId: "codex", modelId: undefined })
   assert.deepEqual(parseSlackCommand("<@U1> /switch a b c", bot), { action: "help" })
   assert.deepEqual(parseSlackCommand("<@U1> /profile", bot), { action: "profile", op: "list" })
   assert.deepEqual(parseSlackCommand("<@U1> /profiles", bot), { action: "profile", op: "list" })

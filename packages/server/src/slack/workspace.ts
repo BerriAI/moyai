@@ -5,7 +5,7 @@ import { slackifyMarkdown } from "slackify-markdown"
 import { SlackNotices } from "./notices.js"
 import { SlackInbox, type Admission, type SlackRequest } from "./inbox.js"
 import { parseSlackCommand, SlackSessionCommands, type SlackModelCatalog, type SlackWorkspaceSessions } from "./commands.js"
-import { parseProfileClick, SlackProfiles } from "./profiles.js"
+import { parseSlackClick, SlackProfiles } from "./profiles.js"
 import { SlackSteering } from "./steering.js"
 import { checkMembership, replyPage, slackFiles, SlackThreadEvents, slackThreadContext, type SlackThread } from "./thread.js"
 import type { AuthUser } from "../auth/auth.js"
@@ -797,15 +797,16 @@ export class SlackWorkspace {
   }
 
   /**
-   * Applies a signed block_actions click on a profile button. The clicker must
-   * be a linked sender whose own conversation binding covers this thread, so a
-   * teammate's tap can never change someone else's session.
+   * Applies a signed block_actions click on a profile button, an agent button
+   * or the model dropdown. The clicker must be a linked sender whose own
+   * conversation binding covers this thread, so a teammate's tap can never
+   * change someone else's session.
    */
   async handleInteraction(payload: unknown, verified?: SlackSettings): Promise<void> {
     const settings = await this.current()
     if (!settings?.botToken || !settings.workspaceId) return
     if (verified && (verified.installation !== settings.installation || verified.signingSecret !== settings.signingSecret)) return
-    const click = parseProfileClick(payload)
+    const click = parseSlackClick(payload)
     if (!click || click.teamId !== settings.workspaceId) return
     // Apply each click once even if Slack redelivers the interaction.
     if (!await this.store.recordWebhookDelivery(click.deliveryKey, "slack")) return
@@ -816,13 +817,15 @@ export class SlackWorkspace {
     if (!sender) return respond("Link your Slack profile to Moyai first, then mention me in this thread.")
     const session = await this.messages.conversationSession(
       settings.installation, click.userId, sender.account.userId, `${click.channel}:${click.threadTs}`)
-    if (!session) return respond("Only the session owner can use these buttons in their own thread.")
-    const profile = (await this.profiles.all(settings.installation, sender.account.userId))[click.name]
-    if (!profile) return respond(`No profile named \`${click.name}\` anymore. Send \`@Moyai /profile\` for a fresh list.`)
-    const result = await this.commands.applyProfile(
-      { installation: settings.installation, channel: click.channel, threadTs: click.threadTs },
-      click.userId, session, profile)
-    await respond(result)
+    if (!session) return respond("Only the session owner can use these controls in their own thread.")
+    const request = { installation: settings.installation, channel: click.channel, threadTs: click.threadTs }
+    if (click.kind === "profile") {
+      const profile = (await this.profiles.all(settings.installation, sender.account.userId))[click.name]
+      if (!profile) return respond(`No profile named \`${click.name}\` anymore. Send \`@Moyai /profile\` for a fresh list.`)
+      return respond(await this.commands.applyProfile(request, click.userId, session, profile))
+    }
+    const pick = click.kind === "agent" ? { harnessId: click.harnessId } : { modelId: click.modelId }
+    await respond(await this.commands.applyPick(request, click.userId, session, pick))
   }
 
   async handleEvent(payload: unknown, verified?: SlackSettings): Promise<void> {

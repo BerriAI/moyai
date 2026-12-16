@@ -10,8 +10,17 @@ export interface SessionProfile {
 export const profileLimit = 10
 export const profileNamePattern = /^[a-z0-9][a-z0-9_-]{0,23}$/
 export const profileActionBlock = "moyai_profile"
+export const pickAgentBlock = "moyai_pick"
+export const pickModelBlock = "moyai_pick_model"
 const profileActionId = /^apply_profile_\d{1,2}$/
+const pickAgentActionId = /^pick_agent_\d{1,2}$/
+const harnessIdPattern = /^[a-z0-9][a-z0-9_-]{0,63}$/i
+const modelIdPattern = /^[^\s<>`]{1,512}$/
 const slackTs = /^\d+\.\d+$/
+// Slack caps select menus at 100 options and option values at 150 characters.
+const selectOptionLimit = 100
+const selectValueMax = 150
+const selectTextMax = 75
 
 const harnessEmojis: Record<string, string> = {
   "claude-code": "🧠",
@@ -109,25 +118,85 @@ export function profileListReply(
   return { text, blocks }
 }
 
-export interface ProfileClick {
+/** Direct control: one button per agent and a model dropdown for the thread owner. */
+export function switchPickerReply(
+  threadTs: string,
+  current: SessionProfile,
+  harnesses: Array<{ id: string; name: string }>,
+  models: string[],
+  harnessName: (id: string) => string,
+): WorkspaceReply {
+  const text = [
+    `Now running ${profileLine("", current, harnessName)}.`,
+    `Agents: ${harnesses.map(harness => `${harnessEmoji(harness.id)} \`${harness.id}\``).join(", ")}.`,
+    "Tap an agent or pick a model below — it applies from the next turn.",
+  ].join("\n")
+  const options = models
+    .filter(id => id.length <= selectValueMax)
+    .slice(0, selectOptionLimit)
+    .map(id => ({
+      text: { type: "plain_text", text: id.length > selectTextMax ? `…${id.slice(-selectTextMax + 1)}` : id },
+      value: id,
+    }))
+  const active = options.find(option => option.value === current.modelId)
+  const blocks: unknown[] = [
+    { type: "section", text: { type: "mrkdwn", text: `Now running ${profileLine("", current, harnessName)}.` } },
+    {
+      type: "actions",
+      block_id: `${pickAgentBlock}:${threadTs}`,
+      elements: harnesses.slice(0, 25).map((harness, index) => ({
+        type: "button",
+        action_id: `pick_agent_${index}`,
+        value: harness.id,
+        text: { type: "plain_text", text: `${harnessEmoji(harness.id)} ${harness.name}`, emoji: true },
+        ...(harness.id === current.harnessId ? { style: "primary" } : {}),
+      })),
+    },
+  ]
+  if (options.length) {
+    blocks.push({
+      type: "actions",
+      block_id: `${pickModelBlock}:${threadTs}`,
+      elements: [{
+        type: "static_select",
+        action_id: "pick_model",
+        placeholder: { type: "plain_text", text: "Switch model…" },
+        options,
+        ...(active ? { initial_option: active } : {}),
+      }],
+    })
+  }
+  blocks.push({
+    type: "context",
+    elements: [{ type: "mrkdwn", text: "One tap applies from the next turn. `@Moyai /switch <agent> <model-id>` sets both at once." }],
+  })
+  return { text, blocks }
+}
+
+interface ClickBase {
   teamId: string
   userId: string
   channel: string
   threadTs: string
-  name: string
   responseUrl?: string
   deliveryKey: string
 }
+
+export type SlackClick = ClickBase & (
+  | { kind: "profile"; name: string }
+  | { kind: "agent"; harnessId: string }
+  | { kind: "model"; modelId: string }
+)
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value)
 }
 
 /**
- * Accepts only a signed block_actions click on a profile button this server
+ * Accepts only a signed block_actions click on a button or select this server
  * rendered. Everything else, including other Slack interactions, is ignored.
  */
-export function parseProfileClick(payload: unknown): ProfileClick | undefined {
+export function parseSlackClick(payload: unknown): SlackClick | undefined {
   if (!isRecord(payload) || payload.type !== "block_actions") return
   const teamId = isRecord(payload.team) ? payload.team.id : undefined
   const userId = isRecord(payload.user) ? payload.user.id : undefined
@@ -139,11 +208,9 @@ export function parseProfileClick(payload: unknown): ProfileClick | undefined {
     || typeof userId !== "string" || !/^[A-Z0-9]{1,24}$/.test(userId)
     || typeof channel !== "string" || !/^[CGD][A-Z0-9]{1,24}$/.test(channel) || !action) return
   const [block, threadTs, extra] = typeof action.block_id === "string" ? action.block_id.split(":") : []
-  if (block !== profileActionBlock || extra !== undefined || !slackTs.test(threadTs ?? "")) return
-  if (typeof action.action_id !== "string" || !profileActionId.test(action.action_id)) return
+  if (extra !== undefined || !slackTs.test(threadTs ?? "")) return
+  if (typeof action.action_id !== "string") return
   if (typeof action.action_ts !== "string" || !slackTs.test(action.action_ts)) return
-  const name = typeof action.value === "string" ? action.value.toLowerCase() : ""
-  if (!profileNamePattern.test(name)) return
   let responseUrl: string | undefined
   if (typeof payload.response_url === "string") {
     try {
@@ -153,8 +220,25 @@ export function parseProfileClick(payload: unknown): ProfileClick | undefined {
       // A malformed response URL only disables the confirmation message.
     }
   }
-  return {
-    teamId, userId, channel, threadTs, name, responseUrl,
+  const base: ClickBase = {
+    teamId, userId, channel, threadTs, responseUrl,
     deliveryKey: `slack:interactive:${channel}:${userId}:${action.action_ts}`,
   }
+  if (block === profileActionBlock && profileActionId.test(action.action_id)) {
+    const name = typeof action.value === "string" ? action.value.toLowerCase() : ""
+    if (profileNamePattern.test(name)) return { ...base, kind: "profile", name }
+    return
+  }
+  if (block === pickAgentBlock && pickAgentActionId.test(action.action_id)) {
+    const harnessId = typeof action.value === "string" ? action.value : ""
+    if (harnessIdPattern.test(harnessId)) return { ...base, kind: "agent", harnessId }
+    return
+  }
+  if (block === pickModelBlock && action.action_id === "pick_model") {
+    const modelId = isRecord(action.selected_option) && typeof action.selected_option.value === "string"
+      ? action.selected_option.value
+      : ""
+    if (modelIdPattern.test(modelId)) return { ...base, kind: "model", modelId }
+  }
+  return
 }

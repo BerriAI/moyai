@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import { MemoryStore } from "../db/store.js"
 import { SecretBox } from "../workspace/messages.js"
-import { parseProfileClick, profileLimit, profileListReply, SlackProfiles } from "./profiles.js"
+import { parseSlackClick, profileLimit, profileListReply, SlackProfiles, switchPickerReply } from "./profiles.js"
 
 const box = new SecretBox("test-only-session-secret-32-characters")
 
@@ -43,7 +43,30 @@ test("the profile list renders one-tap buttons with the active profile highlight
   assert.equal((profileListReply("1700.100", { harnessId: "codex", modelId: "m1" }, {}, id => id).blocks as unknown[]).length, 2)
 })
 
-test("only a well-formed profile click on this server's buttons is accepted", () => {
+test("the switch picker renders one control for the agent and one for the model", () => {
+  const harnesses = [{ id: "claude-code", name: "Claude Code" }, { id: "codex", name: "Codex" }]
+  const reply = switchPickerReply("1700.100", { harnessId: "codex", modelId: "m1" }, harnesses, ["m1", "m2"], id => id)
+  const blocks = reply.blocks as Array<Record<string, any>>
+  const agents = blocks.find(block => block.block_id === "moyai_pick:1700.100")!
+  assert.deepEqual(agents.elements.map((e: any) => [e.action_id, e.value, e.text.text, e.style]), [
+    ["pick_agent_0", "claude-code", "🧠 Claude Code", undefined],
+    ["pick_agent_1", "codex", "🌀 Codex", "primary"],
+  ])
+  const models = blocks.find(block => block.block_id === "moyai_pick_model:1700.100")!
+  const select = models.elements[0]
+  assert.equal(select.action_id, "pick_model")
+  assert.deepEqual(select.options.map((option: any) => option.value), ["m1", "m2"])
+  assert.equal(select.initial_option.value, "m1")
+  // Without a model catalog the agent buttons still render.
+  const bare = switchPickerReply("1700.100", { harnessId: "codex", modelId: "m1" }, harnesses, [], id => id)
+  assert.equal((bare.blocks as Array<Record<string, unknown>>).some(block => block.block_id === "moyai_pick_model:1700.100"), false)
+  // Oversized ids cannot exceed Slack's option-value limit.
+  const long = switchPickerReply("1700.100", { harnessId: "codex", modelId: "m1" }, harnesses, ["x".repeat(151), "m1"], id => id)
+  const longSelect = (long.blocks as Array<Record<string, any>>).find(block => block.block_id === "moyai_pick_model:1700.100")!
+  assert.deepEqual(longSelect.elements[0].options.map((option: any) => option.value), ["m1"])
+})
+
+test("only a well-formed click on this server's controls is accepted", () => {
   const payload = {
     type: "block_actions",
     team: { id: "T1" },
@@ -52,23 +75,41 @@ test("only a well-formed profile click on this server's buttons is accepted", ()
     response_url: "https://hooks.slack.com/actions/T1/1/x",
     actions: [{ block_id: "moyai_profile:1700.100", action_id: "apply_profile_0", value: "Fast", action_ts: "1701.001" }],
   }
-  assert.deepEqual(parseProfileClick(payload), {
-    teamId: "T1", userId: "U2", channel: "C1", threadTs: "1700.100", name: "fast",
+  assert.deepEqual(parseSlackClick(payload), {
+    kind: "profile", teamId: "T1", userId: "U2", channel: "C1", threadTs: "1700.100", name: "fast",
     responseUrl: "https://hooks.slack.com/actions/T1/1/x",
     deliveryKey: "slack:interactive:C1:U2:1701.001",
   })
-  assert.equal(parseProfileClick(undefined), undefined)
-  assert.equal(parseProfileClick({ ...payload, type: "view_submission" }), undefined)
-  assert.equal(parseProfileClick({ ...payload, actions: [...payload.actions, ...payload.actions] }), undefined)
-  assert.equal(parseProfileClick({ ...payload, actions: [{ ...payload.actions[0], block_id: "other:1700.100" }] }), undefined)
-  assert.equal(parseProfileClick({ ...payload, actions: [{ ...payload.actions[0], block_id: "moyai_profile:evil" }] }), undefined)
-  assert.equal(parseProfileClick({ ...payload, actions: [{ ...payload.actions[0], block_id: "moyai_profile:1.1:2" }] }), undefined)
-  assert.equal(parseProfileClick({ ...payload, actions: [{ ...payload.actions[0], action_id: "apply_profile_x" }] }), undefined)
-  assert.equal(parseProfileClick({ ...payload, actions: [{ ...payload.actions[0], value: "not a name!" }] }), undefined)
-  assert.equal(parseProfileClick({ ...payload, actions: [{ ...payload.actions[0], action_ts: "now" }] }), undefined)
-  assert.equal(parseProfileClick({ ...payload, channel: { id: "evil" } }), undefined)
-  assert.equal(parseProfileClick({ ...payload, user: { id: "<script>" } }), undefined)
+  const agent = { ...payload, actions: [{ block_id: "moyai_pick:1700.100", action_id: "pick_agent_1", value: "codex", action_ts: "1701.002" }] }
+  assert.deepEqual(parseSlackClick(agent), {
+    kind: "agent", teamId: "T1", userId: "U2", channel: "C1", threadTs: "1700.100", harnessId: "codex",
+    responseUrl: "https://hooks.slack.com/actions/T1/1/x",
+    deliveryKey: "slack:interactive:C1:U2:1701.002",
+  })
+  const model = { ...payload, actions: [{
+    block_id: "moyai_pick_model:1700.100", action_id: "pick_model",
+    selected_option: { value: "openai/gpt-5" }, action_ts: "1701.003",
+  }] }
+  assert.deepEqual(parseSlackClick(model), {
+    kind: "model", teamId: "T1", userId: "U2", channel: "C1", threadTs: "1700.100", modelId: "openai/gpt-5",
+    responseUrl: "https://hooks.slack.com/actions/T1/1/x",
+    deliveryKey: "slack:interactive:C1:U2:1701.003",
+  })
+  assert.equal(parseSlackClick(undefined), undefined)
+  assert.equal(parseSlackClick({ ...payload, type: "view_submission" }), undefined)
+  assert.equal(parseSlackClick({ ...payload, actions: [...payload.actions, ...payload.actions] }), undefined)
+  assert.equal(parseSlackClick({ ...payload, actions: [{ ...payload.actions[0], block_id: "other:1700.100" }] }), undefined)
+  assert.equal(parseSlackClick({ ...payload, actions: [{ ...payload.actions[0], block_id: "moyai_profile:evil" }] }), undefined)
+  assert.equal(parseSlackClick({ ...payload, actions: [{ ...payload.actions[0], block_id: "moyai_profile:1.1:2" }] }), undefined)
+  assert.equal(parseSlackClick({ ...payload, actions: [{ ...payload.actions[0], action_id: "apply_profile_x" }] }), undefined)
+  assert.equal(parseSlackClick({ ...payload, actions: [{ ...payload.actions[0], value: "not a name!" }] }), undefined)
+  assert.equal(parseSlackClick({ ...payload, actions: [{ ...payload.actions[0], action_ts: "now" }] }), undefined)
+  assert.equal(parseSlackClick({ ...payload, channel: { id: "evil" } }), undefined)
+  assert.equal(parseSlackClick({ ...payload, user: { id: "<script>" } }), undefined)
+  assert.equal(parseSlackClick({ ...agent, actions: [{ ...agent.actions[0], value: "-bad id" }] }), undefined)
+  assert.equal(parseSlackClick({ ...model, actions: [{ ...model.actions[0], selected_option: { value: "has <angle>" } }] }), undefined)
+  assert.equal(parseSlackClick({ ...model, actions: [{ ...model.actions[0], selected_option: { value: "x".repeat(513) } }] }), undefined)
   // A non-Slack response URL is dropped while the click still applies.
-  assert.equal(parseProfileClick({ ...payload, response_url: "https://evil.example/x" })?.responseUrl, undefined)
-  assert.equal(parseProfileClick({ ...payload, response_url: "http://hooks.slack.com/x" })?.responseUrl, undefined)
+  assert.equal(parseSlackClick({ ...payload, response_url: "https://evil.example/x" })?.responseUrl, undefined)
+  assert.equal(parseSlackClick({ ...payload, response_url: "http://hooks.slack.com/x" })?.responseUrl, undefined)
 })

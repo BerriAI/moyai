@@ -2245,7 +2245,7 @@ test("the owner can switch the agent and the thread follows the linked session",
 test("the owner saves, lists, applies and deletes agent × model profiles", async t => {
   const { send, reply, store, starts, turns, delivered, root } = await sharedThread(t)
   const source = (await store.getSession(starts[0].sessionId))!
-  assert.equal(await send(reply("1700.101", "/switch codex", "U2")), slackCommandHelp)
+  assert.match((await send(reply("1700.101", "/switch codex", "U2")))!, /Switching agents isn’t available here/)
   assert.match((await send(reply("1700.102", "/profile save fast", "U3")))!, /Only the session owner/)
   assert.match((await send(reply("1700.103", "/profile save fast", "U2")))!, /Saved `fast` → 🧠 Claude Code · `anthropic\/claude-fable-5`/)
   assert.match((await send(reply("1700.104", "/profile", "U2")))!, /Now running 🧠 Claude Code/)
@@ -2269,6 +2269,50 @@ test("the owner saves, lists, applies and deletes agent × model profiles", asyn
   assert.match((await send(reply("1700.107", "/profile save beast", "U2")))!, /Saved `beast` → 🌀 Codex · `test\/model-y`/)
   assert.match((await send(reply("1700.108", "/profile delete fast", "U2")))!, /Deleted profile `fast`/)
   assert.match((await send(reply("1700.109", "/profile fast", "U2")))!, /No profile named `fast`/)
+  assert.equal(starts.length, 1)
+})
+
+test("the /switch picker offers an agent control and a model control that apply directly", async t => {
+  const { send, reply, store, starts, turns, workspace, responses, delivered, root } = await sharedThread(t,
+    async () => ["anthropic/claude-fable-5", "openai/gpt-5"].map(id => ({ id, provider: "litellm" })))
+  const source = (await store.getSession(starts[0].sessionId))!
+  assert.match((await send(reply("1700.101", "/switch", "U2")))!, /Now running 🧠 Claude Code/)
+  const blocks = delivered.at(-1)!.blocks as Array<Record<string, unknown>>
+  const agents = blocks.find(block => block.block_id === `moyai_pick:${root}`)!
+  const buttons = agents.elements as Array<{ value: string; style?: string }>
+  assert.deepEqual(buttons.map(button => button.value), ["claude-code", "codex", "hermes", "custom"])
+  assert.equal(buttons[0].style, "primary")
+  const models = blocks.find(block => block.block_id === `moyai_pick_model:${root}`)!
+  const select = (models.elements as Array<{ action_id: string; options: Array<{ value: string }>; initial_option: { value: string } }>)[0]
+  assert.equal(select.action_id, "pick_model")
+  assert.deepEqual(select.options.map(option => option.value), ["anthropic/claude-fable-5", "openai/gpt-5"])
+  assert.equal(select.initial_option.value, "anthropic/claude-fable-5")
+  const pick = (actionTs: string, action: Record<string, unknown>) => ({
+    type: "block_actions",
+    team: { id: "T1" },
+    user: { id: "U2" },
+    channel: { id: "C1" },
+    response_url: "https://hooks.slack.com/actions/T1/9/z",
+    actions: [{ action_ts: actionTs, ...action }],
+  })
+  await workspace.handleInteraction(pick("1701.001", {
+    block_id: `moyai_pick_model:${root}`, action_id: "pick_model", selected_option: { value: "openai/gpt-5" },
+  }))
+  assert.match(responses.at(-1)!.text, /Switching to `openai\/gpt-5`/)
+  assert.equal((await store.getSession(source.id))!.modelId, "openai/gpt-5")
+  turns.switchHarness = async params => store.createSession({
+    ...source, id: `sess-${randomUUID()}`, harnessId: params.harnessId,
+    modelId: params.modelId ?? "openai/gpt-5", linkedFromSessionId: source.id,
+  })
+  await workspace.handleInteraction(pick("1701.002", {
+    block_id: `moyai_pick:${root}`, action_id: "pick_agent_1", value: "codex",
+  }))
+  assert.match(responses.at(-1)!.text, /Switched to Codex with model `openai\/gpt-5`.*continues there/)
+  // The thread now follows the linked session, so the same tap reports no change.
+  await workspace.handleInteraction(pick("1701.003", {
+    block_id: `moyai_pick:${root}`, action_id: "pick_agent_1", value: "codex",
+  }))
+  assert.match(responses.at(-1)!.text, /Already running Codex/)
   assert.equal(starts.length, 1)
 })
 
