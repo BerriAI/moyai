@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
 import { setTimeout as delay } from "node:timers/promises"
 import { it } from "node:test"
 import pg from "pg"
@@ -6,6 +7,39 @@ import { loadConfig } from "../config.js"
 import { PostgresStore, type SessionCommand } from "../db/store.js"
 import { SessionOrchestrator } from "./lifecycle.js"
 import { startOutbox } from "./outbox.js"
+
+// These tests count LISTEN/NOTIFY wakes. Parallel test files share the configured
+// database and its notification channels, so every observation must run against an
+// isolated database or concurrent commits elsewhere inflate the counters.
+async function isolatedDatabase(databaseUrl: string) {
+  const database = `moyai_outbox_${randomUUID().replaceAll("-", "")}`
+  const admin = new pg.Pool({ connectionString: databaseUrl })
+  try {
+    await admin.query(`CREATE DATABASE "${database}"`)
+  } catch (error) {
+    await admin.end()
+    throw error
+  }
+  // Call after every pool into the database is closed. Closed client sockets can
+  // take a moment to disappear server-side, so wait for them instead of forcing
+  // them off, which would race their teardown with a termination error.
+  const drop = async () => {
+    try {
+      for (let i = 0; i < 100; i++) {
+        const { rows } = await admin.query(
+          "SELECT count(*)::int AS open FROM pg_stat_activity WHERE datname = $1", [database])
+        if (rows[0].open === 0) break
+        await delay(50)
+      }
+      await admin.query(`DROP DATABASE "${database}"`)
+    } finally {
+      await admin.end()
+    }
+  }
+  const isolatedUrl = new URL(databaseUrl)
+  isolatedUrl.pathname = `/${database}`
+  return { url: isolatedUrl.toString(), drop }
+}
 
 it("falls back to polling after a lost wakeup and drains queued commands in order", async () => {
   const queue: SessionCommand[] = []
@@ -39,9 +73,16 @@ it("falls back to polling after a lost wakeup and drains queued commands in orde
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 it("shares one listener for both channels and reconnects after losing it", { skip: !databaseUrl }, async t => {
-  const pool = new pg.Pool({ connectionString: databaseUrl, max: 2 })
+  const { url, drop } = await isolatedDatabase(databaseUrl!)
+  const pool = new pg.Pool({ connectionString: url, max: 2 })
   const store = new PostgresStore(pool)
-  t.after(() => store.close())
+  t.after(async () => {
+    try {
+      await store.close()
+    } finally {
+      await drop()
+    }
+  })
   let listenerPid = 0
   let checkouts = 0
   pool.on("acquire", client => {
@@ -64,18 +105,21 @@ it("shares one listener for both channels and reconnects after losing it", { ski
 })
 
 it("wakes two replicas on commit, claims once, and never skips an earlier command", { skip: !databaseUrl }, async t => {
-  const writer = new PostgresStore(databaseUrl!)
-  const replicaA = new PostgresStore(databaseUrl!)
-  const replicaB = new PostgresStore(databaseUrl!)
-  t.after(() => Promise.all([writer.close(), replicaA.close(), replicaB.close()]))
+  const { url, drop } = await isolatedDatabase(databaseUrl!)
+  const writer = new PostgresStore(url)
+  const replicaA = new PostgresStore(url)
+  const replicaB = new PostgresStore(url)
+  t.after(async () => {
+    try {
+      await Promise.all([writer.close(), replicaA.close(), replicaB.close()])
+    } finally {
+      await drop()
+    }
+  })
   await writer.init()
-  const config = loadConfig({ DATABASE_URL: databaseUrl, MOYAI_TEMPORAL_ENABLED: "false" })
+  const config = loadConfig({ DATABASE_URL: url, MOYAI_TEMPORAL_ENABLED: "false" })
   const sessions = new SessionOrchestrator(config, writer, {} as never, {} as never, {} as never)
   const session = await sessions.createSession({ userId: "outbox", title: "outbox" })
-  t.after(async () => {
-    const cleanup = new PostgresStore(databaseUrl!)
-    try { await cleanup.deleteSession(session.id) } finally { await cleanup.close() }
-  })
   const first = { id: `${session.id}-1`, sessionId: session.id, runId: `${session.id}-run`, kind: "turn" } as const
   const second = { ...first, id: `${session.id}-2`, kind: "interrupt" } as const
   let notified = 0
