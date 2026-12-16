@@ -86,6 +86,64 @@ export function settleFinishedRun<R extends Pick<Run, "id" | "status" | "finishe
     : run)
 }
 
+/**
+ * When a terminal event (non-interrupted) arrives for a run still showing as queued,
+ * mark it finished immediately so the queue badge disappears before the snapshot lands.
+ * Only touches runs with status "queued" — running or already-finished runs are ignored.
+ */
+export function settleQueuedTerminalRun<R extends Pick<Run, "id" | "status" | "finishedAt">>(
+  runs: R[],
+  runId: string,
+  finishedAt: string,
+): R[] {
+  if (!runs.some(r => r.id === runId && r.status === "queued" && !r.finishedAt)) return runs
+  return runs.map(r => r.id === runId && r.status === "queued" && !r.finishedAt
+    ? { ...r, finishedAt }
+    : r)
+}
+
+/**
+ * Applies run promotions from queued → running (from stream events) to stale snapshots
+ * so the queue badge is removed immediately and cannot be restored by a stale refresh.
+ *
+ * A snapshot whose revision is ≤ the promotion's revision is stale — it was issued
+ * before the event and may still report the run as queued. The promoted run is kept as
+ * "running" so the badge stays gone.
+ *
+ * A snapshot whose revision is > the promotion's revision was issued after the event.
+ * If it still shows the run as queued, the server legitimately requeued it (capacity
+ * exhaustion, reconnect); the promotion is retired and the queue badge comes back.
+ */
+export function settleRunningPromotion<R extends Pick<Run, "id" | "sessionId" | "status" | "finishedAt">>(
+  runs: R[],
+  promotions: Map<string, number>,
+  sessionId: string,
+  revision: number,
+): { runs: R[]; retired: string[] } {
+  if (!promotions.size) return { runs, retired: [] }
+  const retired: string[] = []
+  let changed = false
+  const result = runs.map(run => {
+    if (run.sessionId !== sessionId) return run
+    const promoRevision = promotions.get(run.id)
+    if (promoRevision === undefined) return run
+    if (run.finishedAt || run.status !== "queued") {
+      // Run has advanced (or finished) — retire once a later snapshot confirms
+      if (revision > promoRevision) retired.push(run.id)
+      return run
+    }
+    if (revision > promoRevision) {
+      // Fresh snapshot after the event still shows the run as queued: legitimate requeue
+      retired.push(run.id)
+      return run
+    }
+    // Stale snapshot: keep the run as running so the queue badge stays removed
+    changed = true
+    return { ...run, status: "running" as R["status"] }
+  })
+  return { runs: changed ? result as R[] : runs, retired }
+}
+
 const liveRunStatuses: readonly Run["status"][] = ["queued", "running", "waiting_approval"]
 const settledSessionStatuses: readonly Session["status"][] = ["allocating", "running", "waiting_approval"]
 
@@ -145,6 +203,7 @@ export function settleSessionSnapshot<
     if (settlement.sessionId !== detail.session.id) continue
     if (!newest || settlement.seq > newest.seq) newest = settlement
     if (settlement.status === "interrupted") runs = settleFinishedRun(runs, settlement)
+    else if (settlement.status === null) runs = settleQueuedTerminalRun(runs, settlement.runId, settlement.finishedAt)
     const unfinished = detail.runs.some(run => run.id === settlement.runId && !run.finishedAt)
     if (revision > settlement.revision && !unfinished) acknowledged.push(settlement.runId)
   }

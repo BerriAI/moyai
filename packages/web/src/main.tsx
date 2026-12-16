@@ -22,7 +22,8 @@ import { ApiError, api, subscribeSessionEvents, subscribeSessions, type ModelIte
 import {
   applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, isTerminalRunEvent,
   openCreatedSession, openSessionTranscript, recordInterruptedRun, SessionTranscriptCache, sessionStatusSettled,
-  settleFinishedRun, settleSessionSnapshot, settleSessionStatus, type FinishedRunSettlement,
+  settleFinishedRun, settleQueuedTerminalRun, settleRunningPromotion, settleSessionSnapshot, settleSessionStatus,
+  type FinishedRunSettlement,
 } from "./sessionTranscript"
 import { buildSessionUrl, parseSessionId } from "./sessionRoute"
 import { computeFollowUpRuns } from "./sessionQueue"
@@ -171,8 +172,14 @@ function App({ account, onAccountChange }: {
   // acknowledges them or the session view resets. Every snapshot funnels
   // through here so no fetch path can apply one unsettled.
   const settledRuns = React.useRef(new Map<string, FinishedRunSettlement>())
+  // Runs promoted from queued → running by a stream event, kept until a later-issued
+  // snapshot confirms the transition or shows a legitimate requeue.
+  const promotedRuns = React.useRef(new Map<string, number>())
   const applySessionState = React.useCallback((fresh: { session: Session; runs: Run[]; approvals: Approval[] }, revision = 0) => {
-    const detail = settleSessionSnapshot(fresh, settledRuns.current, revision)
+    let detail = settleSessionSnapshot(fresh, settledRuns.current, revision)
+    const { runs: promotedRunsResult, retired } = settleRunningPromotion(detail.runs, promotedRuns.current, detail.session.id, revision)
+    for (const id of retired) promotedRuns.current.delete(id)
+    if (promotedRunsResult !== detail.runs) detail = { ...detail, runs: promotedRunsResult }
     setActiveSession(detail.session)
     initializeSessionChoice(initializedSessionSelection, detail.session, setSessionChoice)
     setRuns(detail.runs)
@@ -317,6 +324,7 @@ function App({ account, onAccountChange }: {
     appliedSessionRevision.current = ++sessionRefreshRef.current
     decidedApprovals.current.clear()
     settledRuns.current.clear()
+    promotedRuns.current.clear()
     transcriptRef.current = null
     setSessionLoadError("")
     if (!activeSessionId) {
@@ -421,6 +429,18 @@ function App({ account, onAccountChange }: {
           evt.kind === "approval_request" ||
           evt.kind === "error"
         ) {
+          // A status:running event means the run left the queue; remove its badge
+          // immediately without waiting for the metadata refresh, and record the
+          // promotion so stale snapshots cannot restore the queued badge.
+          if (evt.kind === "status" && evt.payload.status === "running" && evt.runId) {
+            const runId = evt.runId
+            promotedRuns.current.set(runId, sessionRefreshRef.current)
+            setRuns(current => current.map(r =>
+              r.id === runId && r.sessionId === evt.sessionId && r.status === "queued" && !r.finishedAt
+                ? { ...r, status: "running" }
+                : r,
+            ))
+          }
           if (isTerminalRunEvent(evt) && evt.runId) {
             expectFinishedRunId = evt.runId
             expectFinishedRevision = sessionRefreshRef.current
@@ -433,6 +453,10 @@ function App({ account, onAccountChange }: {
               setActiveSession(current => current?.id === evt.sessionId
                 ? settleSessionStatus(current, runsRef.current, settlement)
                 : current)
+            } else {
+              // Non-interrupted terminal: also clear the badge for any run still showing as queued
+              const runId = evt.runId
+              setRuns(current => settleQueuedTerminalRun(current, runId, evt.createdAt))
             }
           }
           void syncSession()

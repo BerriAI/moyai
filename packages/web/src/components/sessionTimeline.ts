@@ -417,3 +417,23 @@ export type SessionTimeline = ReturnType<ReturnType<typeof createSessionTimeline
 export function sessionTimeline(events: SessionEvent[]) {
   return createSessionTimeline(events).snapshot().items
 }
+
+type TimelineActivity = Extract<SessionTimeline["items"][number], { kind: "activity" }>
+
+/**
+ * Returns the timeline's last item as the "live" activity when the session is
+ * actively running (not queued or compacting). The compaction banner and the
+ * live-activity spinner are mutually exclusive: when compactionStartedAt is set,
+ * the banner owns the live-state slot and the activity's spinner is suppressed.
+ */
+export function selectLiveActivity(
+  items: SessionTimeline["items"],
+  live: boolean,
+  queued: boolean,
+  compactionStartedAt: string | undefined,
+): TimelineActivity | undefined {
+  if (!live || queued || compactionStartedAt) return undefined
+  const last = items.at(-1)
+  if (last?.kind !== "activity" || last.finished) return undefined
+  return (last.thinking || last.tools.some(tool => tool.state === "pending")) ? last as TimelineActivity : undefined
+}

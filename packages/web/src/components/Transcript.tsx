@@ -9,7 +9,7 @@ import { ApprovalRequest } from "./ApprovalRequest"
 import { SessionActivity } from "./SessionActivity"
 import { SlackMessage } from "./SlackThread"
 import type { SlackMessageView } from "./slackTimeline"
-import type { SessionTimeline } from "./sessionTimeline"
+import { selectLiveActivity, type SessionTimeline } from "./sessionTimeline"
 import { ErrorNotice } from "./ManagementUI"
 
 function CopyResponse({ text }: { text: string }) {
@@ -92,8 +92,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   const pending = approvals.filter(a => a.status === "pending")
   const last = items.at(-1)
   const live = running && !pending.length
-  const active = live && !queued && last?.kind === "activity" && !last.finished &&
-    (last.thinking || last.tools.some(tool => tool.state === "pending")) ? last : undefined
+  const active = selectLiveActivity(items, live, queued, compactionStartedAt)
   const streaming = last?.kind === "message" && last.event.kind === "assistant_delta"
 
   function jump() {
