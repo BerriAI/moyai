@@ -10,6 +10,7 @@ import fastifyCors from "@fastify/cors"
 import fastifyRateLimit from "@fastify/rate-limit"
 import websocket from "@fastify/websocket"
 import fastifyStatic from "@fastify/static"
+import pg from "pg"
 import { ZodError } from "zod"
 import { loadConfig, type AppConfig } from "./config.js"
 import { initTelemetry, registerHttpTelemetry, shutdownTelemetry } from "./telemetry.js"
@@ -73,8 +74,10 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   if (config.authMode === "accounts" && !deps.store && !config.databaseUrl) {
     throw new Error("MOYAI_AUTH_MODE=accounts requires DATABASE_URL so accounts and settings survive restarts.")
   }
-  const store =
-    deps.store ?? (config.databaseUrl ? new PostgresStore(config.databaseUrl) : new MemoryStore())
+  const store = deps.store ?? (config.databaseUrl ? new PostgresStore(new pg.Pool({
+    connectionString: config.databaseUrl,
+    max: config.databasePoolMax,
+  })) : new MemoryStore())
   const gatewaySettings = config.authMode === "accounts" ? new GatewaySettings(config, store) : undefined
   const sso = gatewaySettings ? new SsoConfiguration(config, store, gatewaySettings) : undefined
   const accounts = usesDirectory(config) ? new Accounts(config, store, sso) : undefined

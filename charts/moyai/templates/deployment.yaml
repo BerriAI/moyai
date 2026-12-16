@@ -203,6 +203,8 @@ spec:
                   name: {{ .Values.opensandbox.apiKeyExistingSecret }}
                   key: OPENSANDBOX_API_KEY
             {{- end }}
+            - name: MOYAI_DATABASE_POOL_MAX
+              value: {{ .Values.database.poolMax | quote }}
             {{- if .Values.database.existingSecret }}
             - name: DATABASE_URL
               valueFrom:
