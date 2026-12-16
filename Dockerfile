@@ -45,30 +45,48 @@ RUN --mount=type=cache,target=/root/.npm \
 COPY packages ./packages
 RUN npm run build
 
-FROM node AS moyai
-COPY --from=hermes /opt/hermes-python /opt/hermes-python
-COPY --from=hermes /opt/hermes /opt/hermes
-COPY --from=hermes /opt/hermes-src /opt/hermes-src
-ENV PATH="/opt/hermes/bin:${PATH}"
-# The agent and browser share one headful X display. Start it on demand, never at image build time.
-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
-    rm -f /etc/apt/apt.conf.d/docker-clean && \
-    apt-get update && \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      git gh curl ca-certificates tar gzip ripgrep \
-      xvfb xauth x11-utils x11vnc openbox chromium ffmpeg \
-      fonts-liberation fonts-noto-color-emoji fonts-noto-cjk \
-      dbus-x11 at-spi2-core python3-gi gir1.2-atspi-2.0 python3-pyatspi \
-      xdotool xclip mousepad
+FROM node AS sandbox-tools
+COPY packages/runner/claude-acp-0.118.0.patch packages/runner/src/claude-acp-prepared-mcp.mjs /opt/moyai/
 RUN --mount=type=cache,target=/root/.npm \
+    apt-get update && apt-get install -y --no-install-recommends ca-certificates patch && \
     npm install -g --no-audit --no-fund \
       @agentclientprotocol/claude-agent-acp@0.118.0 \
       @agentclientprotocol/codex-acp@2.16.0 \
       @anthropic-ai/claude-code@2.1.348 \
       @openai/codex@0.178.0 \
       open-computer-use@1.1.7 && \
-    ln -sf /usr/local/bin/claude-agent-acp /usr/local/bin/claude-code-acp
+    adapter="$(npm root -g)/@agentclientprotocol/claude-agent-acp" && \
+    patch -d "$adapter" -p1 --forward --fuzz=0 < /opt/moyai/claude-acp-0.118.0.patch && \
+    cp /opt/moyai/claude-acp-prepared-mcp.mjs "$adapter/dist/v1/moyai-prepared-mcp.mjs" && \
+    ln -sf /usr/local/bin/claude-agent-acp /usr/local/bin/claude-code-acp && \
+    rm -rf /var/lib/apt/lists/*
+RUN codex debug models --bundled > /opt/codex-bundled-models.json
+ENV MOYAI_CODEX_BUILTIN_CATALOG=/opt/codex-bundled-models.json
+
+FROM sandbox-tools AS moyai
+COPY --from=hermes /opt/hermes-python /opt/hermes-python
+COPY --from=hermes /opt/hermes /opt/hermes
+COPY --from=hermes /opt/hermes-src /opt/hermes-src
+ENV PATH="/opt/hermes/bin:${PATH}"
+# Sandbox agents get pip only by bootstrapping a repo-local venv: the default
+# python3 ships without pip, and ensurepip installs it from the wheel bundled
+# with the uv-managed CPython without touching the network. Fail the build if
+# a uv or Python bump drops that wheel.
+RUN python3 -m venv /tmp/venv-smoke && \
+    /tmp/venv-smoke/bin/python3 -m pip --version && \
+    rm -rf /tmp/venv-smoke
+# The agent and browser share one headful X display. Start it on demand, never at image build time.
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean && \
+    apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      git gh jq curl ca-certificates tar gzip unzip rsync ripgrep \
+      openssh-client build-essential python3-pip python3-venv \
+      xvfb xauth x11-utils x11vnc openbox chromium ffmpeg \
+      fonts-liberation fonts-noto-color-emoji fonts-noto-cjk \
+      dbus-x11 at-spi2-core python3-gi gir1.2-atspi-2.0 python3-pyatspi \
+      xdotool xclip mousepad
 # Do not prompt to save a person's credentials in a shared session.
 RUN mkdir -p /etc/chromium/policies/managed && printf '%s\n' \
     '{"PasswordManagerEnabled":false,"AutofillCreditCardEnabled":false,"AutofillAddressEnabled":false}' \
@@ -76,7 +94,7 @@ RUN mkdir -p /etc/chromium/policies/managed && printf '%s\n' \
 
 WORKDIR /app
 RUN mkdir -p /workspace && chown 1000:1000 /workspace
-ENV NODE_ENV=production MOYAI_STATIC_DIR=/app/packages/web/dist MOYAI_COMPUTER_ENABLED=true
+ENV MOYAI_STATIC_DIR=/app/packages/web/dist MOYAI_COMPUTER_ENABLED=true
 COPY --from=prod-deps /app/package.json /app/package-lock.json ./
 COPY --from=prod-deps /app/packages/shared/package.json ./packages/shared/
 COPY --from=prod-deps /app/packages/runner/package.json ./packages/runner/
@@ -89,4 +107,4 @@ COPY --from=builder /app/packages/server/dist ./packages/server/dist
 COPY --from=builder /app/packages/web/dist ./packages/web/dist
 USER 1000:1000
 EXPOSE 8787 8788
-CMD ["node", "/app/packages/server/dist/index.js"]
+CMD ["env", "NODE_ENV=production", "node", "/app/packages/server/dist/index.js"]
