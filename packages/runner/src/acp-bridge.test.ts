@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { randomUUID } from "node:crypto"
+import { generateKeyPairSync, randomUUID, sign } from "node:crypto"
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { createServer } from "node:http"
 import { tmpdir } from "node:os"
@@ -11,7 +11,7 @@ import { strToU8, zipSync } from "fflate"
 import type { ToolCallUpdate } from "@agentclientprotocol/sdk/unstable"
 import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
-import { RunnerStreamEventSchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, DEFAULT_HARNESSES, RunnerTurnRequestSchema, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER, type RunnerStreamEvent } from "@moyai/shared"
+import { RunnerStreamEventSchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, DEFAULT_HARNESSES, RunnerTurnRequestSchema, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER, workspacePreparationPayload, type RunnerStreamEvent } from "@moyai/shared"
 import { AcpBridge, normalizePlanEntries, normalizeToolActivity, ToolActivityOutput } from "./acp-bridge.js"
 import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
 import { GitHubCredentialLease } from "./github-credentials.js"
@@ -34,6 +34,7 @@ let active
 let mcp, mcpId
 let approval
 let codexModels = []
+let codingWorkspace
 createInterface({ input: process.stdin }).on("line", async line => {
   const { id, method, params, result } = JSON.parse(line)
   if (id === "approve") {
@@ -91,6 +92,11 @@ createInterface({ input: process.stdin }).on("line", async line => {
     }
     reply({})
   } else if (method === "session/new") {
+    if (basename(process.argv[1]) === "hermes" && process.env.ACP_TEST_HERMES_WORKSPACE === "1") {
+      const manifest = join(params.cwd, "package.json")
+      codingWorkspace = fs.existsSync(manifest)
+      while (!fs.existsSync(manifest)) await new Promise(resolve => setTimeout(resolve, 15))
+    }
     if (process.env.ACP_TEST_NO_PREPARED_SESSION === "1") {
       send({ id, error: { code: -32603, message: "Could not prepare session" } })
       return
@@ -185,6 +191,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
       const denied = await call(new URL("computer", mcp), "initialize")
       text = JSON.stringify({ tools: await tools.json(), denied: denied.status })
     }
+    if (codingWorkspace !== undefined) text = codingWorkspace ? "coding workspace" : "general workspace"
     if (text.endsWith("stop before recovery completes")) {
       reply({ stopReason: "max_tokens" })
       return
@@ -1580,6 +1587,59 @@ describe("ACP process reuse", () => {
     await waitForExit(starting.pid)
     assert.ok(!(await messages()).some(line => line.pid === starting.pid && line.method === "session/new"))
   })
+
+  for (const mutation of ["workspace files", "preparation commands"]) {
+    it(`opens a fresh Hermes session after ${mutation} change the workspace`, async t => {
+      const hermes = DEFAULT_HARNESSES.find(harness => harness.id === "hermes")!
+      const executable = join(root, hermes.command)
+      await writeFile(executable, adapter, { mode: 0o700 })
+      t.after(() => rm(executable))
+      const env = { ACP_TEST_LOG: log, MOYAI_ACP_PREWARM: "true", ACP_TEST_HERMES_WORKSPACE: "1" }
+      for (const [key, value] of Object.entries(env)) {
+        const previous = process.env[key]
+        process.env[key] = value
+        t.after(() => {
+          if (previous === undefined) delete process.env[key]
+          else process.env[key] = previous
+        })
+      }
+      const { privateKey, publicKey } = generateKeyPairSync("ed25519")
+      const app = createRunnerApp({
+        workspaceDir: await mkdtemp(join(root, "workspace-")),
+        bindPublicKey: publicKey.export({ type: "spki", format: "pem" }).toString(),
+      })
+      t.after(() => app.close())
+      const before = (await messages()).length
+      const warm = await app.inject({ method: "POST", url: "/acp/prewarm" })
+      assert.equal(warm.json().prewarmed, true)
+      let preparing
+      for (let i = 0; i < 100 && !preparing; i++) {
+        preparing = (await messages()).slice(before).find(line => line.command === hermes.command && line.method === "session/new")
+        if (!preparing) await delay(20)
+      }
+      assert.ok(preparing, "Hermes session/new has started")
+
+      const req = { ...request(), env, harness: hermes, modelId: "gpt-5.4",
+        gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
+      const scope = (await app.inject("/activity")).json().turnAdmissionScope as string
+      const commands = ["printf '{}' > package.json"]
+      const expiresAt = Date.now() + 10_000
+      const signature = sign(null, workspacePreparationPayload(req, scope, commands, expiresAt), privateKey).toString("base64url")
+      const result = await app.inject({
+        method: "POST", url: "/turns",
+        headers: { [RUNNER_TURN_SCOPE_HEADER]: scope, "content-type": RUNNER_SCOPED_TURN_CONTENT_TYPE },
+        payload: JSON.stringify(mutation === "workspace files" ? { ...req, workspaceFiles: { "package.json": "{}" } }
+          : { ...req, workspacePreparation: { commands, expiresAt, signature } }),
+      })
+      assert.equal(result.statusCode, 200, result.body)
+      const completed = result.body.trim().split("\n").map(line => JSON.parse(line) as RunnerStreamEvent)
+        .find(event => event.type === "complete")
+      assert.equal(completed?.text, "coding workspace")
+      const active = (await messages()).slice(before).filter(line => line.command === hermes.command)
+      assert.equal(active.filter(line => line.method === "session/new").length, 2)
+      assert.ok(active.every(line => line.pid === preparing.pid))
+    })
+  }
 
   it("adopts the prepared Claude PID on a computer-capable runner without computer or image grants", async t => {
     const env = { ACP_TEST_LOG: log, MOCK_CONFIG_OPTIONS: "1", MOYAI_ACP_PREWARM: "true" }
