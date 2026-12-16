@@ -23,9 +23,12 @@ const StoredSso = z.object({
 type StoredSso = z.infer<typeof StoredSso>
 
 /** Admins who only sign in through the current identity provider would be locked out. */
+async function hasPasswordAdmin(store: Store) {
+  return (await store.listUsers()).some(user => user.role === "admin" && !user.disabled && user.passwordHash)
+}
+
 async function requirePasswordAdmin(store: Store, message: string) {
-  const users = await store.listUsers()
-  if (!users.some(user => user.role === "admin" && !user.disabled && user.passwordHash)) throw new AccountError(message, 409)
+  if (!(await hasPasswordAdmin(store))) throw new AccountError(message, 409)
 }
 
 function parseStored(value: unknown): StoredSso | null {
@@ -128,9 +131,10 @@ export class SsoConfiguration {
   /**
    * Applies the deployment's SSO settings once per distinct set of values, so edits made in Settings (including
    * turning SSO off) stand until the deployment's values change. Settings whose issuer fails discovery are not
-   * saved, which leaves first-run setup open and lets a corrected value apply on the next start.
+   * saved, which leaves first-run setup open and lets a corrected value apply on the next start. Like Settings,
+   * switching to another issuer needs an admin who signs in with a password.
    */
-  async seed(input: SsoSeed): Promise<"applied" | "unchanged" | "unreachable"> {
+  async seed(input: SsoSeed): Promise<"applied" | "unchanged" | "unreachable" | "needs-password-admin"> {
     const fingerprint = createHmac("sha256", this.key).update(JSON.stringify(input)).digest("base64url")
     const seeded = async (store: Store) => (await store.getSetting(SEED_KEY))?.value.fingerprint === fingerprint
     if (await seeded(this.store)) return "unchanged"
@@ -148,9 +152,10 @@ export class SsoConfiguration {
     } catch {
       return "unreachable"
     }
-    const applied = await this.store.withDirectoryLock(async store => {
-      if (await seeded(store)) return false
+    const result = await this.store.withDirectoryLock(async store => {
+      if (await seeded(store)) return "unchanged" as const
       const previous = parseStored((await store.getSetting(SETTING_KEY))?.value)
+      if (previous && previous.issuer !== settings.issuer && !(await hasPasswordAdmin(store))) return "needs-password-admin" as const
       const sameClient = previous?.issuer === settings.issuer && previous.clientId === settings.clientId
       await store.putSetting(SETTING_KEY, {
         ...settings,
@@ -158,10 +163,10 @@ export class SsoConfiguration {
         connectionId: sameClient && previous.connectionId ? previous.connectionId : settings.connectionId,
       } satisfies StoredSso)
       await store.putSetting(SEED_KEY, { fingerprint })
-      return true
+      return "applied" as const
     })
     this.cached = undefined
-    return applied ? "applied" : "unchanged"
+    return result
   }
 
   /** Admins who only sign in with SSO would be locked out, so a password admin must remain. */

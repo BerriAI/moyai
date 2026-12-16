@@ -378,5 +378,18 @@ describe("accounts, roles and settings", () => {
 
     assert.equal(await sso.seed({ ...seed, teamClaim: "teams" }), "applied")
     assert.deepEqual([(await sso.view()).configured, (await sso.view()).teamClaim], [true, "teams"])
+
+    const otherIssuer = "https://idp-next.example.test"
+    t.mock.method(globalThis, "fetch", async (url: string) => Response.json({
+      issuer: otherIssuer, authorization_endpoint: `${otherIssuer}/authorize`, token_endpoint: `${otherIssuer}/token`,
+      jwks_uri: `${otherIssuer}/jwks`, code_challenge_methods_supported: ["S256"],
+    }, { status: url === `${otherIssuer}/.well-known/openid-configuration` ? 200 : 404 }))
+    const accounts = new Accounts(config, store, sso)
+    await accounts.recordSignIn({ id: "oidc-sso-admin", subject: "oidc-sso-admin", email: "sam@example.test", name: "Sam", role: "member", teamId: null })
+    assert.equal(await sso.seed({ ...seed, issuer: otherIssuer }), "needs-password-admin")
+    assert.equal((await sso.view()).issuer, idpIssuer)
+    await store.updateUser("oidc-sso-admin", { passwordHash: "hash" })
+    assert.equal(await sso.seed({ ...seed, issuer: otherIssuer }), "applied")
+    assert.equal((await sso.view()).issuer, otherIssuer)
   })
 })
