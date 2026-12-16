@@ -7,6 +7,7 @@ import {
   Sandbox,
   SandboxManager,
   SandboxApiException,
+  type SandboxInfo,
 } from "@alibaba-group/opensandbox"
 import type { Blueprint, RunnerActivity, RuntimeProfile } from "@moyai/shared"
 import { RUNNER_RESET_TTL_MS, RunnerResetSchema, type RunnerReset } from "@moyai/shared"
@@ -56,6 +57,14 @@ function isTransient(error: unknown): boolean {
 }
 
 const quotaMessage = /exceeded quota|quota exceeded|resourcequota/i
+
+const oomStatus = /\boom[\s_-]?kill(?:ed|er)?\b|\bout of memory\b/i
+const memoryLimitMetadata = "moyai.memory-limit"
+
+export interface SandboxFailureDiagnosis {
+  kind: "oom"
+  memoryLimit?: string
+}
 
 class SandboxQuotaRejected extends Error {}
 
@@ -217,6 +226,8 @@ export interface SandboxProvider {
   release(sandboxId: string, endpoint?: string, sessionId?: string): Promise<void>
   connect?(sandboxId: string): Promise<RunnerEndpoint>
   renew?(sandboxId: string, seconds: number, signal?: AbortSignal): Promise<void>
+  /** Bounded, best-effort control-plane diagnosis of why a sandbox stopped serving its runner. */
+  diagnoseFailure?(sandboxId: string, signal?: AbortSignal): Promise<SandboxFailureDiagnosis | undefined>
   checkActivity(endpoint: string, headers?: Record<string, string>): Promise<RunnerActivity>
   status(): PoolStatus | Promise<PoolStatus>
   close(): Promise<void>
@@ -399,6 +410,7 @@ export class OpenSandboxProvider implements SandboxProvider {
       metadata: {
         "moyai.blueprint": blueprint.id,
         "moyai.profile": blueprint.runtimeProfile,
+        [memoryLimitMetadata]: blueprint.memoryLimit,
       },
       env: {
         PORT: String(this.config.sandboxRunnerPort),
@@ -492,12 +504,16 @@ export class OpenSandboxProvider implements SandboxProvider {
         const response = await fetch(`${endpoint}/acp/prewarm`, {
           method: "POST", headers: injectTraceHeaders(headers), signal, redirect: "error",
         })
-        const result = response.ok ? await response.json() as { prewarmed?: boolean } : undefined
-        if (!response.ok) await response.body?.cancel()
-        span.setAttribute("moyai.acp.prewarmed", result?.prewarmed === true)
-      } catch {
-        this.shutdown.signal.throwIfAborted()
+        if (!response.ok) {
+          await response.body?.cancel()
+          throw new Error(`Sandbox ACP prewarm failed: HTTP ${response.status}`)
+        }
+        const result = await response.json() as { prewarmed?: boolean } | null
+        if (result?.prewarmed !== true) throw new Error("Sandbox ACP prewarm did not prepare a session")
+        span.setAttribute("moyai.acp.prewarmed", true)
+      } catch (error) {
         span.setAttribute("moyai.acp.prewarmed", false)
+        throw error
       }
     })
   }
@@ -643,6 +659,23 @@ export class OpenSandboxProvider implements SandboxProvider {
       return
     }
     await this.manager.renewSandbox(sandboxId, seconds)
+  }
+
+  async diagnoseFailure(sandboxId: string, signal?: AbortSignal): Promise<SandboxFailureDiagnosis | undefined> {
+    const deadline = AbortSignal.timeout(5_000)
+    const budget = signal ? AbortSignal.any([signal, deadline]) : deadline
+    if (budget.aborted) return undefined
+    let info: SandboxInfo
+    try {
+      info = await abortable(this.adapterFactory.budget.run(budget, () => this.manager.getSandboxInfo(sandboxId)), budget)
+    } catch {
+      return undefined
+    }
+    const status = info?.status
+    if (!status || !["Failed", "Terminated", "Error"].includes(status.state)
+        || !(oomStatus.test(status.reason ?? "") || oomStatus.test(status.message ?? ""))) return undefined
+    const memoryLimit = info.metadata?.[memoryLimitMetadata]
+    return { kind: "oom", ...(memoryLimit && { memoryLimit }) }
   }
 
   async release(sandboxId: string) {

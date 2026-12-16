@@ -262,9 +262,9 @@ describe("@moyai/runner OTel trace propagation", () => {
     }
   })
 
-  it("redacts each scoped GitHub token from runner HTTP turn errors and spans", async t => {
+  it("redacts session lookup and scoped GitHub tokens from runner HTTP turn errors and spans", async t => {
     const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-runner-scoped-"))
-    const tokens = Array.from({ length: 2 }, () => randomBytes(24).toString("base64url"))
+    const tokens = Array.from({ length: 3 }, () => randomBytes(24).toString("base64url"))
     const gateway = createServer((_req, res) => {
       res.writeHead(500)
       res.end(tokens.join(" and "))
@@ -287,14 +287,15 @@ describe("@moyai/runner OTel trace propagation", () => {
         modelId: "gpt-4o", gatewayBaseUrl: `http://127.0.0.1:${address.port}`, gatewayApiKey: "test-local-key",
         attribution: { "x-moyai-user-id": "user-1", "x-moyai-session-id": "sess-scoped",
           "x-moyai-run-id": "run-scoped", "x-moyai-harness-id": "direct-test" },
+        sessionLookup: { url: "https://moyai.example.test/api/internal/session-lookup/run-scoped", token: tokens[2] },
         env: { MOYAI_GITHUB_REPO_TOKENS: JSON.stringify({ "approved/first": tokens[0], "approved/second": tokens[1] }) },
       },
     })
     assert.equal(response.statusCode, 200)
-    assert.match(response.body, /\[REDACTED\] and \[REDACTED\]/)
+    for (const token of tokens) assert.ok(!response.body.includes(token))
     const span = exporter.getFinishedSpans().find(item => item.name === "moyai.runner.gateway_direct")
     assert.ok(span)
-    assert.match(span.status.message ?? "", /\[REDACTED\] and \[REDACTED\]/)
+    assert.match(span.status.message ?? "", /\[REDACTED\] and \[REDACTED\] and \[REDACTED\]/)
     for (const token of tokens) assert.ok(!JSON.stringify(span.events).includes(token))
   })
 
