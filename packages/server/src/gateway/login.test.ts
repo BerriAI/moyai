@@ -709,6 +709,7 @@ describe("delegated LiteLLM Skills Hub", () => {
     const get = (path: string) => server.app.inject({ url: "/api/skills" + path, cookies: { [login.sessionCookie]: session } })
     const me = await server.app.inject({ url: "/api/me", cookies: { [login.sessionCookie]: session } })
     assert.equal(me.json().skillsEnabled, true)
+    assert.equal(me.json().gatewaySignIn, true)
     assert.equal(me.json().skillsHubUrl, issuer + "/ui/skills")
     assert.equal((await server.app.inject({ url: "/api/skills" })).statusCode, 401)
     const list = await get("?query=team+%26+ops&offset=2")
