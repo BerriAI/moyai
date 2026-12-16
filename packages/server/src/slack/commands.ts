@@ -13,15 +13,15 @@ export type SlackWorkspaceSessions = WorkspaceSessions
 export type SlackModelCatalog = LiteLLMGateway["listModels"]
 
 export const slackCommandHelp = [
-  "Commands for this thread:",
-  "• `@Moyai /model` — show this session’s agent and model, with a dropdown to pick another model",
-  "• `@Moyai /model <model-id>` — use another model from the next turn",
-  "• `@Moyai /agent` — one button per agent, tap to switch (alias `/harness`)",
-  "• `@Moyai /agent <agent> [model-id]` — switch the coding agent; the thread continues in a linked session",
-  "• `@Moyai /profile` — your saved agent × model profiles as one-tap buttons",
-  "• `@Moyai /profile save <name>`, `/profile <name>`, `/profile delete <name>` — save, apply, or delete a profile",
-  "• `@Moyai /allow @teammate` and `@Moyai /revoke @teammate` — change who can steer",
-  "• `@Moyai /help` — show this list",
+  "Commands for this thread (send them bare, like `/model`, or tagged, like `@Moyai /model`):",
+  "• `/model` — show this session’s agent and model, with a dropdown and a Save button to pick another model",
+  "• `/model <model-id>` — use another model from the next turn",
+  "• `/agent` — pick an agent from a dropdown and tap Save to switch (alias `/harness`)",
+  "• `/agent <agent> [model-id]` — switch the coding agent; the thread continues in a linked session",
+  "• `/profile` — your saved agent × model profiles, with a dropdown and a Save button to apply one",
+  "• `/profile save <name>`, `/profile <name>`, `/profile delete <name>` — save, apply, or delete a profile",
+  "• `/allow @teammate` and `/revoke @teammate` — change who can steer",
+  "• `/help` — show this list",
 ].join("\n")
 
 const commandKeywords = new Set<string>(SLACK_COMMAND_KEYWORDS)
@@ -31,15 +31,19 @@ const profileOps = new Map<string, "save" | "delete">([
 const modelIdMax = 512
 
 /**
- * Parses a thread mention into a session command. Only the keywords above are
- * intercepted, so a slash prompt meant for the coding agent still becomes a
- * turn; a malformed known command replies with usage instead of starting one.
+ * Parses a thread mention or a bare slash reply into a session command. Only
+ * the keywords above are intercepted, so a slash prompt meant for the coding
+ * agent still becomes a turn; a malformed known command replies with usage
+ * instead of starting one.
  */
 export function parseSlackCommand(rawText: string, botUserId: string): SlackCommand | undefined {
-  const mention = /^<@([A-Z0-9]+)>\s+(\S[\s\S]*)$/.exec(rawText.trim())
-  if (!mention || mention[1] !== botUserId) return
-  const [keyword, ...rest] = mention[2].trim().split(/\s+/)
+  const trimmed = rawText.trim()
+  const mention = /^<@([A-Z0-9]+)>\s+(\S[\s\S]*)$/.exec(trimmed)
+  if (mention && mention[1] !== botUserId) return
+  const [keyword, ...rest] = (mention ? mention[2].trim() : trimmed).split(/\s+/)
   const slash = keyword.startsWith("/")
+  // Without the mention, only an explicit slash form is a command.
+  if (!mention && !slash) return
   const action = (slash ? keyword.slice(1) : keyword).toLowerCase()
   if (!commandKeywords.has(action)) return
   if (action === "allow" || action === "revoke") {
@@ -298,7 +302,7 @@ export class SlackSessionCommands {
     return this.switchTo(request, senderId, session, target, undefined)
   }
 
-  /** Applies a saved profile for the thread owner; shared by the command and the one-tap buttons. */
+  /** Applies a saved profile for the thread owner; shared by the command and the picker's Save button. */
   async applyProfile(
     request: Pick<SlackRequest, "installation" | "channel" | "threadTs">,
     senderId: string, session: Session, profile: SessionProfile,
@@ -321,7 +325,7 @@ export class SlackSessionCommands {
       const saved: SessionProfile = { harnessId: session.harnessId, modelId: session.modelId }
       const refusal = await this.profiles.save(installation, userId, command.name, saved)
       return refusal ?? `Saved \`${command.name}\` → ${profileLine("", saved, name)}. ` +
-        `Apply it anytime with \`@Moyai /profile ${command.name}\` or a tap in \`@Moyai /profile\`.`
+        `Apply it anytime with \`/profile ${command.name}\` or from the \`/profile\` list.`
     }
     if (command.op === "delete") {
       return await this.profiles.remove(installation, userId, command.name)
@@ -331,7 +335,7 @@ export class SlackSessionCommands {
     const profiles = await this.profiles.all(installation, userId)
     if (command.op === "apply") {
       const profile = profiles[command.name]
-      if (!profile) return `No profile named \`${command.name}\`. Send \`@Moyai /profile\` to see yours.`
+      if (!profile) return `No profile named \`${command.name}\`. Send \`/profile\` to see yours.`
       return this.applyProfile(request, sender.senderId, session, profile)
     }
     return profileListReply(threadTs, { harnessId: session.harnessId, modelId: session.modelId }, profiles, name, this.logo)
@@ -342,7 +346,7 @@ export class SlackSessionCommands {
     if (modelId === currentModelId) return `Already using \`${modelId}\`.`
     const updated = await this.store.updateSession(sessionId, { modelId })
     if (!updated) return "Start a session in this thread first."
-    return `Switching to \`${modelId}\` from the next turn. If the model id is wrong, the turn will fail — send \`@Moyai /model\` to check.`
+    return `Switching to \`${modelId}\` from the next turn. If the model id is wrong, the turn will fail — send \`/model\` to check.`
   }
 }
 

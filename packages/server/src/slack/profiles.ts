@@ -12,8 +12,6 @@ export const profileNamePattern = /^[a-z0-9][a-z0-9_-]{0,23}$/
 export const profileActionBlock = "moyai_profile"
 export const pickAgentBlock = "moyai_pick"
 export const pickModelBlock = "moyai_pick_model"
-const profileActionId = /^apply_profile_\d{1,2}$/
-const pickAgentActionId = /^pick_agent_\d{1,2}$/
 const harnessIdPattern = /^[a-z0-9][a-z0-9_-]{0,63}$/i
 const modelIdPattern = /^[^\s<>`]{1,512}$/
 const slackTs = /^\d+\.\d+$/
@@ -54,7 +52,7 @@ export class SlackProfiles {
     await this.store.updateGatewayGrant(key, async raw => {
       const profiles = this.box.open<Record<string, SessionProfile>>(key, raw) ?? {}
       if (!(name in profiles) && Object.keys(profiles).length >= profileLimit) {
-        refusal = `You already have ${profileLimit} profiles. Delete one first with \`@Moyai /profile delete <name>\`.`
+        refusal = `You already have ${profileLimit} profiles. Delete one first with \`/profile delete <name>\`.`
         return raw
       }
       profiles[name] = profile
@@ -82,6 +80,15 @@ export function profileLine(name: string, profile: SessionProfile, harnessName: 
     (name ? ` (\`${name}\`)` : "")
 }
 
+interface SelectOption {
+  text: { type: "plain_text"; text: string }
+  value: string
+}
+
+function plainText(text: string) {
+  return { type: "plain_text" as const, text: text.length > selectTextMax ? `…${text.slice(-selectTextMax + 1)}` : text }
+}
+
 function logoElement(logo: HarnessLogo, harnessId: string, harnessName: (id: string) => string) {
   return { type: "image", image_url: logo(harnessId), alt_text: harnessName(harnessId) }
 }
@@ -94,6 +101,20 @@ function nowRunning(current: SessionProfile, harnessName: (id: string) => string
   }
 }
 
+const saveButton = {
+  type: "button",
+  action_id: "save",
+  style: "primary",
+  text: { type: "plain_text", text: "Save" },
+}
+
+function picker(blockId: string, select: Record<string, unknown>, hint: string): unknown[] {
+  return [
+    { type: "actions", block_id: blockId, elements: [select, saveButton] },
+    { type: "context", elements: [{ type: "mrkdwn", text: hint }] },
+  ]
+}
+
 export function profileListReply(
   threadTs: string,
   current: SessionProfile,
@@ -104,41 +125,44 @@ export function profileListReply(
   const names = Object.keys(profiles).sort((a, b) => a.localeCompare(b, "en"))
   const summary = `Now running ${profileLine("", current, harnessName)}.`
   const hint = names.length
-    ? "One tap sets both the agent and the model from the next turn."
-    : "Save the current setup with `@Moyai /profile save <name>`, then switch back to it with one tap."
+    ? "Pick a profile, then tap Save — it sets the agent and the model from the next turn."
+    : "Save the current setup with `/profile save <name>`, then bring it back from this list."
   const text = [
     summary,
     ...names.map(name => `• ${profileLine(name, profiles[name], harnessName)}`),
     hint,
   ].join("\n")
-  const blocks: unknown[] = [nowRunning(current, harnessName, logo)]
-  if (names.length) {
-    blocks.push(...names.map(name => ({
+  if (!names.length) {
+    return { text, blocks: [
+      nowRunning(current, harnessName, logo),
+      { type: "context", elements: [{ type: "mrkdwn", text: hint }] },
+    ] }
+  }
+  const options = names.map(name => ({ text: plainText(name), value: name }))
+  const active = names.findIndex(name =>
+    profiles[name].harnessId === current.harnessId && profiles[name].modelId === current.modelId)
+  const select = {
+    type: "static_select",
+    action_id: "pick_profile",
+    placeholder: { type: "plain_text", text: "Pick a profile…" },
+    options,
+    ...(active >= 0 ? { initial_option: options[active] } : {}),
+  }
+  const blocks = [
+    nowRunning(current, harnessName, logo),
+    ...names.map(name => ({
       type: "context",
       elements: [
         logoElement(logo, profiles[name].harnessId, harnessName),
         { type: "mrkdwn", text: profileLine(name, profiles[name], harnessName) },
       ],
-    })))
-    blocks.push({
-      type: "actions",
-      block_id: `${profileActionBlock}:${threadTs}`,
-      elements: names.map((name, index) => ({
-        type: "button",
-        action_id: `apply_profile_${index}`,
-        value: name,
-        text: { type: "plain_text", text: name },
-        ...(profiles[name].harnessId === current.harnessId && profiles[name].modelId === current.modelId
-          ? { style: "primary" }
-          : {}),
-      })),
-    })
-  }
-  blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: hint }] })
+    })),
+    ...picker(`${profileActionBlock}:${threadTs}`, select, hint),
+  ]
   return { text, blocks }
 }
 
-/** The agent control: one button per agent; the tapped agent takes over the thread in a linked session. */
+/** The agent control: a dropdown of agents; Save switches the thread to a linked session. */
 export function agentPickerReply(
   text: string,
   threadTs: string,
@@ -147,34 +171,23 @@ export function agentPickerReply(
   harnessName: (id: string) => string,
   logo: HarnessLogo,
 ): WorkspaceReply {
-  const shown = harnesses.slice(0, 25)
-  const blocks: unknown[] = [
+  const options = harnesses.slice(0, selectOptionLimit).map(harness => ({ text: plainText(harness.name), value: harness.id }))
+  const active = options.find(option => option.value === current.harnessId)
+  const select = {
+    type: "static_select",
+    action_id: "pick_agent",
+    placeholder: { type: "plain_text", text: "Pick an agent…" },
+    options,
+    ...(active ? { initial_option: active } : {}),
+  }
+  const hint = "Pick an agent, then tap Save — the thread continues in a linked session."
+  return { text, blocks: [
     nowRunning(current, harnessName, logo),
-    // Buttons cannot carry images, so the real logos ride in a context row above them.
-    ...(shown.length * 2 <= 10 ? [{
-      type: "context",
-      elements: shown.flatMap(harness => [
-        logoElement(logo, harness.id, harnessName),
-        { type: "mrkdwn", text: `*${harness.name}*` },
-      ]),
-    }] : []),
-    {
-      type: "actions",
-      block_id: `${pickAgentBlock}:${threadTs}`,
-      elements: shown.map((harness, index) => ({
-        type: "button",
-        action_id: `pick_agent_${index}`,
-        value: harness.id,
-        text: { type: "plain_text", text: harness.name },
-        ...(harness.id === current.harnessId ? { style: "primary" } : {}),
-      })),
-    },
-    { type: "context", elements: [{ type: "mrkdwn", text: "Tap an agent to switch — the thread continues in a linked session." }] },
-  ]
-  return { text, blocks }
+    ...picker(`${pickAgentBlock}:${threadTs}`, select, hint),
+  ] }
 }
 
-/** The model control: a dropdown of the owner's catalog; a pick applies from the next turn. */
+/** The model control: the owner's catalog grouped by provider; Save applies from the next turn. */
 export function modelPickerReply(
   text: string,
   threadTs: string,
@@ -183,31 +196,28 @@ export function modelPickerReply(
   harnessName: (id: string) => string,
   logo: HarnessLogo,
 ): WorkspaceReply {
-  const options = models
-    .filter(id => id.length <= selectValueMax)
-    .slice(0, selectOptionLimit)
-    .map(id => ({
-      text: { type: "plain_text", text: id.length > selectTextMax ? `…${id.slice(-selectTextMax + 1)}` : id },
-      value: id,
-    }))
-  if (!options.length) return { text }
-  const active = options.find(option => option.value === current.modelId)
-  const blocks: unknown[] = [
+  const groups = new Map<string, SelectOption[]>()
+  let active: SelectOption | undefined
+  for (const id of models.filter(id => id.length <= selectValueMax).slice(0, selectOptionLimit)) {
+    const slash = id.indexOf("/")
+    const provider = slash > 0 ? id.slice(0, slash) : "models"
+    const option = { text: plainText(slash > 0 ? id.slice(slash + 1) : id), value: id }
+    if (id === current.modelId) active = option
+    groups.set(provider, [...groups.get(provider) ?? [], option])
+  }
+  if (!groups.size) return { text }
+  const select = {
+    type: "static_select",
+    action_id: "pick_model",
+    placeholder: { type: "plain_text", text: "Pick a model…" },
+    option_groups: [...groups].map(([provider, options]) => ({ label: plainText(provider), options })),
+    ...(active ? { initial_option: active } : {}),
+  }
+  const hint = "Pick a model, then tap Save — it applies from the next turn."
+  return { text, blocks: [
     nowRunning(current, harnessName, logo),
-    {
-      type: "actions",
-      block_id: `${pickModelBlock}:${threadTs}`,
-      elements: [{
-        type: "static_select",
-        action_id: "pick_model",
-        placeholder: { type: "plain_text", text: "Switch model…" },
-        options,
-        ...(active ? { initial_option: active } : {}),
-      }],
-    },
-    { type: "context", elements: [{ type: "mrkdwn", text: "A pick applies from the next turn." }] },
-  ]
-  return { text, blocks }
+    ...picker(`${pickModelBlock}:${threadTs}`, select, hint),
+  ] }
 }
 
 interface ClickBase {
@@ -219,19 +229,27 @@ interface ClickBase {
   deliveryKey: string
 }
 
+/** A Save tap; the value is absent when nothing is picked in the dropdown yet. */
 export type SlackClick = ClickBase & (
-  | { kind: "profile"; name: string }
-  | { kind: "agent"; harnessId: string }
-  | { kind: "model"; modelId: string }
+  | { kind: "profile"; name?: string }
+  | { kind: "agent"; harnessId?: string }
+  | { kind: "model"; modelId?: string }
 )
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value)
 }
 
+const pickers = {
+  [profileActionBlock]: { kind: "profile", select: "pick_profile" },
+  [pickAgentBlock]: { kind: "agent", select: "pick_agent" },
+  [pickModelBlock]: { kind: "model", select: "pick_model" },
+} as const
+
 /**
- * Accepts only a signed block_actions click on a button or select this server
- * rendered. Everything else, including other Slack interactions, is ignored.
+ * Accepts only a signed block_actions Save tap on a picker this server
+ * rendered, reading the staged dropdown pick from the message state.
+ * Everything else, including the dropdown's own events, is ignored.
  */
 export function parseSlackClick(payload: unknown): SlackClick | undefined {
   if (!isRecord(payload) || payload.type !== "block_actions") return
@@ -246,7 +264,10 @@ export function parseSlackClick(payload: unknown): SlackClick | undefined {
     || typeof channel !== "string" || !/^[CGD][A-Z0-9]{1,24}$/.test(channel) || !action) return
   const [block, threadTs, extra] = typeof action.block_id === "string" ? action.block_id.split(":") : []
   if (extra !== undefined || !slackTs.test(threadTs ?? "")) return
-  if (typeof action.action_id !== "string") return
+  const control = block === profileActionBlock || block === pickAgentBlock || block === pickModelBlock
+    ? pickers[block]
+    : undefined
+  if (!control || action.action_id !== "save") return
   if (typeof action.action_ts !== "string" || !slackTs.test(action.action_ts)) return
   let responseUrl: string | undefined
   if (typeof payload.response_url === "string") {
@@ -261,21 +282,20 @@ export function parseSlackClick(payload: unknown): SlackClick | undefined {
     teamId, userId, channel, threadTs, responseUrl,
     deliveryKey: `slack:interactive:${channel}:${userId}:${action.action_ts}`,
   }
-  if (block === profileActionBlock && profileActionId.test(action.action_id)) {
-    const name = typeof action.value === "string" ? action.value.toLowerCase() : ""
-    if (profileNamePattern.test(name)) return { ...base, kind: "profile", name }
-    return
+  const values = isRecord(payload.state) && isRecord(payload.state.values) ? payload.state.values : undefined
+  const rawBlockState = values?.[action.block_id as string]
+  const rawElement = isRecord(rawBlockState) ? rawBlockState[control.select] : undefined
+  const selection = isRecord(rawElement) ? rawElement.selected_option : undefined
+  const picked = isRecord(selection) && typeof selection.value === "string" ? selection.value : undefined
+  if (control.kind === "profile") {
+    if (picked === undefined) return { ...base, kind: "profile" }
+    const name = picked.toLowerCase()
+    return profileNamePattern.test(name) ? { ...base, kind: "profile", name } : undefined
   }
-  if (block === pickAgentBlock && pickAgentActionId.test(action.action_id)) {
-    const harnessId = typeof action.value === "string" ? action.value : ""
-    if (harnessIdPattern.test(harnessId)) return { ...base, kind: "agent", harnessId }
-    return
+  if (control.kind === "agent") {
+    if (picked === undefined) return { ...base, kind: "agent" }
+    return harnessIdPattern.test(picked) ? { ...base, kind: "agent", harnessId: picked } : undefined
   }
-  if (block === pickModelBlock && action.action_id === "pick_model") {
-    const modelId = isRecord(action.selected_option) && typeof action.selected_option.value === "string"
-      ? action.selected_option.value
-      : ""
-    if (modelIdPattern.test(modelId)) return { ...base, kind: "model", modelId }
-  }
-  return
+  if (picked === undefined) return { ...base, kind: "model" }
+  return modelIdPattern.test(picked) ? { ...base, kind: "model", modelId: picked } : undefined
 }

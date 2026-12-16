@@ -801,10 +801,10 @@ export class SlackWorkspace {
   }
 
   /**
-   * Applies a signed block_actions click on a profile button, an agent button
-   * or the model dropdown. The clicker must be a linked sender whose own
-   * conversation binding covers this thread, so a teammate's tap can never
-   * change someone else's session.
+   * Applies a signed block_actions Save tap on the profile, agent or model
+   * picker. The clicker must be a linked sender whose own conversation
+   * binding covers this thread, so a teammate's tap can never change
+   * someone else's session.
    */
   async handleInteraction(payload: unknown, verified?: SlackSettings): Promise<void> {
     const key = await this.receiveInteraction(payload, verified)
@@ -837,12 +837,17 @@ export class SlackWorkspace {
     if (!session) return respond("Only the session owner can use these controls in their own thread.")
     const request = { installation: settings.installation, channel: click.channel, threadTs: click.threadTs }
     if (click.kind === "profile") {
+      if (!click.name) return respond("Pick a profile from the dropdown first, then tap Save.")
       const profile = (await this.profiles.all(settings.installation, sender.account.userId))[click.name]
-      if (!profile) return respond(`No profile named \`${click.name}\` anymore. Send \`@Moyai /profile\` for a fresh list.`)
+      if (!profile) return respond(`No profile named \`${click.name}\` anymore. Send \`/profile\` for a fresh list.`)
       return respond(await this.commands.applyProfile(request, click.userId, session, profile))
     }
-    const pick = click.kind === "agent" ? { harnessId: click.harnessId } : { modelId: click.modelId }
-    return respond(await this.commands.applyPick(request, click.userId, session, pick))
+    if (click.kind === "agent") {
+      if (!click.harnessId) return respond("Pick an agent from the dropdown first, then tap Save.")
+      return respond(await this.commands.applyPick(request, click.userId, session, { harnessId: click.harnessId }))
+    }
+    if (!click.modelId) return respond("Pick a model from the dropdown first, then tap Save.")
+    return respond(await this.commands.applyPick(request, click.userId, session, { modelId: click.modelId }))
   }
 
   async handleEvent(payload: unknown, verified?: SlackSettings): Promise<void> {
@@ -877,7 +882,8 @@ export class SlackWorkspace {
     const text = stripBotMention(rawText, settings.botUserId) || (files.length ? "Shared a file" : "")
     const request: SlackRequest = {
       installation: settings.installation, channel, ts, threadTs, userId, isMention, direct, isChannelReply,
-      command: !direct && isMention ? parseSlackCommand(rawText, settings.botUserId) : undefined,
+      // A linked thread accepts commands bare ("/model") or tagged ("@Moyai /model").
+      command: !direct ? parseSlackCommand(rawText, settings.botUserId) : undefined,
       message: {
         id: `${channel}:${ts}`,
         text,

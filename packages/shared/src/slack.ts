@@ -83,7 +83,7 @@ export interface SlackStatus {
   signingSecretSet: boolean
   deploymentCredentials: boolean
   eventsUrl: string
-  /** Absent from servers predating one-tap profile buttons. */
+  /** Absent from servers predating the Slack picker controls. */
   interactiveUrl?: string
   redirectUrl: string
   state: "disconnected" | "pending" | "running" | "error"
@@ -155,15 +155,15 @@ export function slackVisibleText(text: string, botUserId?: string) {
 export const SLACK_COMMAND_KEYWORDS = ["model", "agent", "harness", "profile", "profiles", "help", "commands", "allow", "revoke"] as const
 
 export const SLACK_COMMANDS_SUMMARY =
-  "Slack thread commands require tagging @Moyai first: " +
-  "`@Moyai /model` (show current agent and model), " +
-  "`@Moyai /model <model-id>` (switch model from the next turn), " +
-  "`@Moyai /agent` (show current and available agents; alias `/harness`), " +
-  "`@Moyai /agent <agent> [model-id]` (switch coding agent into a linked session; alias `/harness`), " +
-  "`@Moyai /profile` (saved agent × model profiles as one-tap buttons; alias `/profiles`), " +
-  "`@Moyai /profile save <name>`, `@Moyai /profile <name>`, and `@Moyai /profile delete <name>` (save, apply, or delete a profile), " +
-  "`@Moyai /allow @teammate` and `@Moyai /revoke @teammate` (change who can steer), and " +
-  "`@Moyai /help` (list commands; alias `/commands`). " +
+  "Slack thread commands work as a thread reply, sent bare (`/model`) or tagged (`@Moyai /model`): " +
+  "`/model` (show current agent and model, with a dropdown plus Save button), " +
+  "`/model <model-id>` (switch model from the next turn), " +
+  "`/agent` (pick an agent from a dropdown and tap Save to switch; alias `/harness`), " +
+  "`/agent <agent> [model-id]` (switch coding agent into a linked session; alias `/harness`), " +
+  "`/profile` (saved agent × model profiles, applied with a dropdown plus Save button; alias `/profiles`), " +
+  "`/profile save <name>`, `/profile <name>`, and `/profile delete <name>` (save, apply, or delete a profile), " +
+  "`/allow @teammate` and `/revoke @teammate` (change who can steer), and " +
+  "`/help` (list commands; alias `/commands`). " +
   "Only the session owner can change the model, agent, or steering access; the owner can also switch models or agents in plain English (for example, `@Moyai switch model to <model>` or `@Moyai use <agent>`), and send `link` or `unlink` in a DM to manage Slack profile linking."
 
 export function slackMessageUrl(channel: string, ts: string, threadTs?: string) {
