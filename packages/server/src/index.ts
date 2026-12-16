@@ -87,6 +87,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   }
   const authenticate = createAuthenticator(config, accounts, sessionLogin)
   await store.init()
+  if (sso && config.ssoSeed) await sso.seed(config.ssoSeed)
 
   const storage = deps.storage ?? createCheckpointStorage(config)
   const countBound = async () => store instanceof PostgresStore

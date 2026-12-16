@@ -73,3 +73,25 @@ describe("Moyai Helm chart gateway env wiring", () => {
     assert.match(litellmWithSecret, /name: LITELLM_API_KEY\b/)
   })
 })
+
+describe("Moyai Helm chart single sign-on", () => {
+  it("passes single sign-on settings to accounts mode only", () => {
+    const sso = [
+      "auth.sso.issuer=https://example.okta.com",
+      "auth.sso.clientId=moyai-web",
+      "auth.sso.clientSecretExistingSecret=okta-client",
+      "auth.sso.clientSecretKey=MOYAI_OIDC_CLIENT_SECRET",
+      "auth.sso.teamClaim=teams",
+    ]
+    const accounts = renderDeployment(["auth.mode=accounts", ...sso])
+    assert.match(accounts, /name: MOYAI_SSO_ISSUER\n\s+value: "https:\/\/example\.okta\.com"/)
+    assert.match(accounts, /name: MOYAI_SSO_CLIENT_ID\n\s+value: "moyai-web"/)
+    assert.match(accounts, /name: MOYAI_SSO_CLIENT_SECRET\n\s+valueFrom:\n\s+secretKeyRef:\n\s+name: "okta-client"\n\s+key: "MOYAI_OIDC_CLIENT_SECRET"/)
+    assert.match(accounts, /name: MOYAI_SSO_TEAM_CLAIM\n\s+value: "teams"/)
+    assert.doesNotMatch(accounts, /MOYAI_SSO_SCOPES|MOYAI_SSO_AUDIENCE/)
+
+    assert.doesNotMatch(renderDeployment(["auth.mode=accounts"]), /MOYAI_SSO_/)
+    assert.doesNotMatch(renderDeployment(["auth.mode=litellm", `gateway.apiBase=${gatewayUrl}`, ...sso]), /MOYAI_SSO_/)
+    assert.throws(() => renderDeployment(["auth.mode=accounts", "auth.sso.issuer=https://example.okta.com"]), /requires auth\.sso\.clientId/)
+  })
+})

@@ -195,6 +195,31 @@ spec:
                   name: {{ .Values.auth.proxy.existingSecret | quote }}
                   key: {{ .Values.auth.proxy.secretKey | quote }}
             {{- end }}
+            {{- if and (eq .Values.auth.mode "accounts") .Values.auth.sso.issuer }}
+            - name: MOYAI_SSO_ISSUER
+              value: {{ .Values.auth.sso.issuer | quote }}
+            - name: MOYAI_SSO_CLIENT_ID
+              value: {{ required "auth.sso.issuer requires auth.sso.clientId" .Values.auth.sso.clientId | quote }}
+            {{- if .Values.auth.sso.clientSecretExistingSecret }}
+            - name: MOYAI_SSO_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.sso.clientSecretExistingSecret | quote }}
+                  key: {{ .Values.auth.sso.clientSecretKey | quote }}
+            {{- end }}
+            {{- with .Values.auth.sso.scopes }}
+            - name: MOYAI_SSO_SCOPES
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.auth.sso.teamClaim }}
+            - name: MOYAI_SSO_TEAM_CLAIM
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.auth.sso.audience }}
+            - name: MOYAI_SSO_AUDIENCE
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
             {{- if .Values.auth.sessionSecretExistingSecret }}
             - name: MOYAI_SESSION_SECRET
               valueFrom:

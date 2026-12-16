@@ -1,7 +1,7 @@
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes, randomUUID } from "node:crypto"
 import { z } from "zod"
 import type { SsoSettingsView } from "@moyai/shared"
-import type { AppConfig } from "../config.js"
+import type { AppConfig, SsoSeed } from "../config.js"
 import type { Store } from "../db/store.js"
 import { signInEndpoint } from "../gateway/url.js"
 import { DEFAULT_SCOPES, DEFAULT_TEAM_CLAIM, OidcLogin } from "./oidc.js"
@@ -122,6 +122,23 @@ export class SsoConfiguration {
     })
     this.cached = undefined
     return this.view()
+  }
+
+  /** Saves the deployment's SSO settings when none are saved, so changes made in Settings stand. */
+  async seed(input: SsoSeed): Promise<void> {
+    await this.store.withDirectoryLock(async store => {
+      if (await store.getSetting(SETTING_KEY)) return
+      await store.putSetting(SETTING_KEY, {
+        issuer: input.issuer,
+        clientId: input.clientId,
+        clientSecret: this.encrypt(input.clientSecret ?? null),
+        scopes: input.scopes || DEFAULT_SCOPES,
+        teamClaim: input.teamClaim || DEFAULT_TEAM_CLAIM,
+        audience: input.audience || null,
+        connectionId: randomUUID(),
+      } satisfies StoredSso)
+    })
+    this.cached = undefined
   }
 
   /** Admins who only sign in with SSO would be locked out, so a password admin must remain. */

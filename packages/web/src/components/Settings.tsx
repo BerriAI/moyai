@@ -350,7 +350,7 @@ function SsoSettings() {
         removeClientSecret: form.get("removeClientSecret") === "on",
         teamClaim: text("teamClaim"), scopes: text("scopes"), audience: text("audience"),
       }))
-      setSaved("Single sign-on is ready. People can now choose Sign in with SSO.")
+      setSaved("Single sign-on is ready. People who open Moyai now go straight to your identity provider.")
     } catch (err) { setSaveError(errorMessage(err)) } finally { setBusy(false) }
   }
 

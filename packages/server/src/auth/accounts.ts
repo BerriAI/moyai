@@ -84,11 +84,14 @@ export class Accounts {
     return { path: "/", httpOnly: true, sameSite: "lax" as const, secure: this.secure, maxAge: SESSION_SECONDS }
   }
 
+  /** With single sign-on ready and no admin yet, the first person to sign in becomes admin instead. */
   async setupRequired(): Promise<boolean> {
-    return !(await this.store.hasActiveAdmin())
+    if (await this.store.hasActiveAdmin()) return false
+    return !(this.config.authMode === "accounts" && await this.sso?.signInAvailable(this.store))
   }
 
   async setup(input: { name: string; email: string; password: string }): Promise<DirectoryUser> {
+    if (!(await this.setupRequired())) throw new AccountError("Moyai is already set up. Sign in instead.", 409)
     const admin = await this.store.createFirstAdmin(await this.newUser({ ...input, role: "admin", teamId: null }))
     if (!admin) throw new AccountError("Moyai is already set up. Sign in instead.", 409)
     return admin
@@ -130,7 +133,7 @@ export class Accounts {
   }
 
   async recordSignIn(identity: AuthUser): Promise<void> {
-    const user = await this.store.ensureUser(this.member(identity))
+    const user = (await this.store.getUser(directoryId(identity))) ?? await this.provision(identity)
     if (user.disabled) {
       await this.store.updateGatewayGrant(identity.id, async () => null)
       throw new AccountError("Your Moyai account is disabled. Ask an admin to restore access.", 403)
@@ -253,6 +256,23 @@ export class Accounts {
       createdAt: new Date().toISOString(),
       lastSignInAt: null,
     }
+  }
+
+  /**
+   * Adds someone signing in with SSO for the first time. They join as admin when their email belongs to an admin's
+   * password account or when no admin exists yet, and as a member otherwise.
+   */
+  private async provision(identity: AuthUser): Promise<DirectoryUser> {
+    const member = this.member(identity)
+    if (this.config.authMode !== "accounts") return this.store.ensureUser(member)
+    if (await this.adminEmail(identity.email)) return this.store.ensureUser({ ...member, role: "admin" })
+    return (await this.store.createFirstAdmin({ ...member, role: "admin" })) ?? this.store.ensureUser(member)
+  }
+
+  private async adminEmail(email: string): Promise<boolean> {
+    const normalized = email.trim().toLowerCase()
+    return (await this.store.listUsers()).some(user =>
+      user.passwordHash && isActiveAdmin(user) && user.email.toLowerCase() === normalized)
   }
 
   private member(identity: AuthUser): DirectoryUser {
