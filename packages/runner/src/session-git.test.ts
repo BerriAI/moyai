@@ -69,7 +69,9 @@ it("reads an actual checkout and rejects a stale push before contacting GitHub",
   }), /The checkout changed/)
   const checkout = { sessionId: "session", writerEpoch: 1, repository: expected.repository, branch: expected.branch,
     commit: expected.lastCommit.id, token: "unused" }
-  for (const invalidPath of ["../project", "/repositories/example/project", "repositories/link/project"]) {
+  await symlink(tmpdir(), join(root, "outside"))
+  for (const invalidPath of ["../project", "/repositories/example/project", "repositories/link/project",
+    "outside", "repositories/../repositories/example/project", "%2e%2e/project", "repositories\\example\\project"]) {
     assert.deepEqual(await workspaceRepositories(root, invalidPath), { repositories: [], truncated: false })
     await assert.rejects(pushWorkspaceBranch(root, { ...checkout, path: invalidPath }), /The checkout changed/)
   }
@@ -79,6 +81,35 @@ it("reads an actual checkout and rejects a stale push before contacting GitHub",
   assert.deepEqual(await workspaceRepositories(root, path), { repositories: [expected], truncated: false })
   git("remote", "set-url", "origin", "https://example.com/example/project.git")
   assert.deepEqual(await workspaceRepositories(root, path), { repositories: [], truncated: false })
+})
+
+it("keeps a scoped Git read on its checked directory if the checkout name is replaced", { skip: process.platform !== "linux" }, async t => {
+  const root = await mkdtemp(join(tmpdir(), "moyai-git-pinned-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const cwd = join(root, "checkout")
+  await mkdir(cwd)
+  const git = (...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" }).toString().trim()
+  git("init", "-b", "feature/docs")
+  git("remote", "add", "origin", "https://github.com/example/project.git")
+  git("-c", "user.name=Moyai Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "Update docs")
+  const id = git("rev-parse", "HEAD")
+  await symlink(execFileSync("which", ["git"]).toString().trim(), join(root, "real-git"))
+  await writeFile(join(root, "git"), `#!/bin/sh
+set -eu
+dir="$(dirname "$0")"
+case " $* " in
+  *" config "*) mv "$dir/checkout" "$dir/original"; mkdir "$dir/checkout" ;;
+esac
+exec "$dir/real-git" "$@"
+`, { mode: 0o700 })
+  const { stdout } = await promisify(execFile)(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+    const { workspaceRepositories } = await import(${JSON.stringify(new URL("./session-git.ts", import.meta.url).href)})
+    console.log(JSON.stringify(await workspaceRepositories(process.argv[1], "checkout")))
+  `, root], { env: { ...process.env, PATH: `${root}:${process.env.PATH}` } })
+  assert.deepEqual(JSON.parse(stdout), { truncated: false, repositories: [{
+    path: "checkout", repository: "example/project", branch: "feature/docs", dirty: false, ahead: null, upstream: null,
+    lastCommit: { id, subject: "Update docs", body: "" },
+  }] })
 })
 
 it("allows both checkout inspection and isolated Git setup before the runner push deadline", () => {

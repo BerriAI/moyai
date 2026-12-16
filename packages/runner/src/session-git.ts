@@ -1,7 +1,8 @@
 import { execFile } from "node:child_process"
-import { copyFile, lstat, mkdtemp, opendir, realpath, rm } from "node:fs/promises"
+import { constants } from "node:fs"
+import { copyFile, lstat, mkdtemp, open, opendir, realpath, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join, relative } from "node:path"
+import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import { promisify } from "node:util"
 import { GitHubRepoName, SESSION_GIT_TIMEOUTS, type RunnerGitPush, type SessionGitRepository, type SessionGitStatus } from "@moyai/shared"
 import type { z } from "zod"
@@ -69,7 +70,7 @@ async function repositoryIdentity(cwd: string, signal: AbortSignal) {
   return githubRepo(await git(cwd, ["config", "--local", "--get", "remote.origin.url"], gitEnv, undefined, signal).catch(() => ""))
 }
 
-async function inspectRepo(root: string, cwd: string, signal: AbortSignal): Promise<SessionGitRepository | null> {
+async function inspectRepo(path: string, cwd: string, signal: AbortSignal): Promise<SessionGitRepository | null> {
   if (signal.aborted) return null
   const readGit = (args: string[]) => git(cwd, args, gitEnv, undefined, signal)
   const repository = await repositoryIdentity(cwd, signal)
@@ -91,25 +92,42 @@ async function inspectRepo(root: string, cwd: string, signal: AbortSignal): Prom
     }
   }
   return {
-    path: relative(root, cwd) || ".", repository, ...status,
+    path, repository, ...status,
     lastCommit: id ? { id, subject: subject.slice(0, 256), body: body.trim().slice(0, 8_000) } : null,
   }
 }
 
-async function checkoutPath(root: string, path: string) {
-  if (path === ".") return root
-  if (path.split("/").some(part => !part || part === "." || part === "..")) return
-  const cwd = join(root, path)
-  const [actualRoot, actualCwd] = await Promise.all([realpath(root), realpath(cwd)]).catch(() => [])
-  if (actualRoot && actualCwd === join(actualRoot, path)) return cwd
+async function withCheckout<T>(root: string, path: string, use: (cwd: string) => Promise<T>): Promise<T | undefined> {
+  const actualRoot = await realpath(root).catch(() => undefined)
+  if (!actualRoot) return
+  const prefix = actualRoot.endsWith(sep) ? actualRoot : actualRoot + sep
+  let cwd = actualRoot
+  if (path !== ".") {
+    if (isAbsolute(path) || path.includes("\\") || path.split("/").some(part => !part || part === "." || part === "..")) return
+    const candidate = resolve(actualRoot, path)
+    if (!candidate.startsWith(prefix)) return
+    const actualCwd = await realpath(candidate).catch(() => undefined)
+    if (!actualCwd || !actualCwd.startsWith(prefix) || actualCwd !== candidate) return
+    cwd = actualCwd
+  }
+  if (process.platform !== "linux") return use(cwd)
+  const directory = await open(cwd, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW).catch(() => undefined)
+  if (!directory) return
+  try {
+    // Pin the verified directory for lstat and child processes even if its original path changes.
+    const pinned = `/proc/${process.pid}/fd/${directory.fd}`
+    if (await realpath(pinned).catch(() => undefined) !== cwd) return
+    return await use(pinned)
+  } finally {
+    await directory.close()
+  }
 }
 
 export async function workspaceRepositories(root: string, path?: string): Promise<SessionGitStatus> {
   const signal = AbortSignal.timeout(SESSION_GIT_TIMEOUTS.scanMs)
   if (path !== undefined) {
-    const cwd = await checkoutPath(root, path)
     try {
-      const repo = cwd ? await inspectRepo(root, cwd, signal) : null
+      const repo = await withCheckout(root, path, cwd => inspectRepo(path, cwd, signal))
       return repo ? { repositories: [repo], truncated: false } : { repositories: [], truncated: signal.aborted }
     } catch {
       return { repositories: [], truncated: true }
@@ -142,7 +160,7 @@ export async function workspaceRepositories(root: string, path?: string): Promis
       truncated = true
       break
     }
-    const batch = await Promise.all(candidates.slice(i, Math.min(i + 8, limit)).map(cwd => inspectRepo(root, cwd, signal).catch(() => {
+    const batch = await Promise.all(candidates.slice(i, Math.min(i + 8, limit)).map(cwd => inspectRepo(relative(root, cwd) || ".", cwd, signal).catch(() => {
       truncated = true
       return null
     })))
@@ -174,16 +192,20 @@ export async function withIsolatedGitObjects(cwd: string, push: (bare: string, e
 }
 
 export async function pushWorkspaceBranch(root: string, input: z.infer<typeof RunnerGitPush>) {
-  const cwd = await checkoutPath(root, input.path)
+  const pushed = await withCheckout(root, input.path, cwd => pushCheckout(cwd, input))
+  if (!pushed) throw new GitPushError("The checkout changed. Refresh the Git status and try again.", 409)
+}
+
+async function pushCheckout(cwd: string, input: z.infer<typeof RunnerGitPush>) {
   const signal = AbortSignal.timeout(SESSION_GIT_TIMEOUTS.scanMs)
-  const repository = cwd && await repositoryIdentity(cwd, signal)
-  const [branch, commit] = cwd && repository?.toLowerCase() === input.repository.toLowerCase()
+  const repository = await repositoryIdentity(cwd, signal)
+  const [branch, commit] = repository?.toLowerCase() === input.repository.toLowerCase()
     ? await Promise.all([
       git(cwd, ["symbolic-ref", "--quiet", "HEAD"], gitEnv, undefined, signal),
       git(cwd, ["rev-parse", "--verify", "HEAD^{commit}"], gitEnv, undefined, signal),
     ]).catch(() => [])
     : []
-  if (!cwd || branch?.trimEnd() !== `refs/heads/${input.branch}` || commit?.trimEnd() !== input.commit) {
+  if (branch?.trimEnd() !== `refs/heads/${input.branch}` || commit?.trimEnd() !== input.commit) {
     throw new GitPushError("The checkout changed. Refresh the Git status and try again.", 409)
   }
   // Keep credentials away from workspace Git config, remotes, helpers and hooks.
@@ -209,4 +231,5 @@ export async function pushWorkspaceBranch(root: string, input: z.infer<typeof Ru
       throw new GitPushError("Could not push the branch to GitHub. Try again shortly.", 502)
     })
   })
+  return true
 }
