@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import { after, before, describe, it, test } from "node:test"
@@ -12,12 +13,13 @@ import { withRedactedSecrets } from "./telemetry.js"
 
 const adapter = `#!${process.execPath}
 const fs = require("node:fs")
-const { spawn } = require("node:child_process")
+const { execFileSync, spawn } = require("node:child_process")
 const { join } = require("node:path")
 const { createInterface } = require("node:readline")
 const send = value => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...value }) + "\\n")
 let active
-createInterface({ input: process.stdin }).on("line", line => {
+let mcp, mcpId
+createInterface({ input: process.stdin }).on("line", async line => {
   const { id, method, params } = JSON.parse(line)
   fs.appendFileSync(process.env.ACP_TEST_LOG, JSON.stringify({ pid: process.pid, method, nativeId: params?.sessionId }) + "\\n")
   const reply = result => send({ id, result })
@@ -29,13 +31,37 @@ createInterface({ input: process.stdin }).on("line", line => {
       if (fault === "crash") process.exit(1)
       return
     }
-    reply({ protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } })
+    reply({ protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} }, mcpCapabilities: { http: true } } })
   } else if (method === "session/new") {
+    mcp = params.mcpServers.find(server => server.name === "litellm")?.url
     reply({ sessionId: "native-" + process.pid })
   } else if (method === "session/resume" || method === "session/set_model") {
     reply({})
   } else if (method === "session/prompt") {
-    const text = params.prompt[0].text
+    let text = params.prompt[0].text
+    if (text === "proxy") {
+      const request = (method, sessionId) => fetch(mcp, {
+        method: "POST",
+        headers: { "content-type": "application/json", ...(sessionId && { "mcp-session-id": sessionId }) },
+        body: JSON.stringify({ jsonrpc: "2.0", method }),
+      })
+      if (!mcpId) {
+        const initialized = await request("initialize")
+        mcpId = initialized.headers.get("mcp-session-id")
+        await initialized.text()
+        await (await request("notifications/initialized", mcpId)).text()
+      }
+      const tools = await request("tools/list", mcpId)
+      const model = await fetch(process.env.OPENAI_BASE_URL + "/models")
+      const git = fs.readFileSync(process.env.MOYAI_GITHUB_CREDENTIAL_FILE, "utf8")
+      const credential = execFileSync("git", ["credential", "fill"], {
+        input: "protocol=https\\nhost=github.com\\npath=sample/repo.git\\n\\n", encoding: "utf8",
+      })
+      text = JSON.stringify({ mcp, gateway: process.env.OPENAI_BASE_URL, tools: await tools.text(),
+        model: await model.text(), git: JSON.parse(git).token, gitFile: process.env.MOYAI_GITHUB_CREDENTIAL_FILE,
+        credential,
+        childEnv: process.env.GH_TOKEN ?? null })
+    }
     if (text === "background") {
       const helper = spawn(process.execPath, ["-e", 'setTimeout(() => require("node:fs").writeFileSync("background", "ran"), 400)'], { stdio: "ignore" })
       helper.unref()
@@ -201,15 +227,72 @@ describe("ACP process reuse", () => {
     assert.notEqual((await messages()).at(-1)!.pid, pid)
   })
 
-  it("does not retain an adapter with run-scoped MCP authorization", async t => {
-    const bridge = new AcpBridge()
+  it("reuses the process while gateway, stateful MCP and GitHub grants rotate", async t => {
+    const bridge = new AcpBridge({ maxProcesses: 1 })
     t.after(() => bridge.close())
-    const req = { ...request(), gatewayMcpToken: "<RUN_MCP_TOKEN>" }
-    const nativeSessionId = await turn(bridge, req)
+    const calls: { auth: string | undefined; trace: string | undefined; method: string }[] = []
+    const upstream = createServer(async (request, reply) => {
+      const auth = request.headers.authorization
+      const trace = request.headers.traceparent
+      if (request.url?.endsWith("/models")) {
+        calls.push({ auth, trace, method: "models" })
+        reply.end(auth)
+        return
+      }
+      const chunks: Buffer[] = []
+      for await (const chunk of request) chunks.push(chunk)
+      const method = JSON.parse(Buffer.concat(chunks).toString()).method
+      calls.push({ auth, trace, method })
+      const sessionId = "upstream-session:" + auth
+      if (method === "initialize") reply.setHeader("mcp-session-id", sessionId)
+      else if (request.headers["mcp-session-id"] !== sessionId) {
+        reply.writeHead(403).end()
+        return
+      }
+      reply.end(auth)
+    })
+    await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+    t.after(() => { upstream.closeAllConnections(); upstream.close() })
+    const origin = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`
+    const req = { ...request(), gatewayBaseUrl: origin + "/api/internal/gateway/v1", prompt: "proxy" }
+    async function run(n: number, nativeSessionId: string | null) {
+      const events: RunnerStreamEvent[] = []
+      const traceparent = `00-${String(n).repeat(32)}-${String(n).repeat(16)}-01`
+      const gatewayApiKey = `<GATEWAY_${n}>`
+      const gatewayMcpToken = `<MCP_${n}>`
+      const git = `<GIT_${n}>`
+      await bridge.runTurn({ ...req, nativeSessionId, runId: `run-${n}`, gatewayApiKey, gatewayMcpToken,
+        env: { ...req.env, GH_TOKEN: git }, attribution: { ...req.attribution, traceparent },
+      }, root, new AbortController().signal, event => events.push(event))
+      const complete = events.find(event => event.type === "complete")
+      assert.ok(complete)
+      const output = JSON.parse(complete.text)
+      assert.equal(output.model, `Bearer ${gatewayApiKey}`)
+      assert.equal(output.tools, `Bearer ${gatewayMcpToken}`)
+      assert.equal(output.git, git)
+      assert.match(output.credential, new RegExp("password=" + git))
+      assert.equal(output.childEnv, null)
+      assert.deepEqual(calls.splice(0), [
+        ...["initialize", "notifications/initialized", "tools/list"].map(method => ({
+          auth: `Bearer ${gatewayMcpToken}`, trace: traceparent, method,
+        })),
+        { auth: `Bearer ${gatewayApiKey}`, trace: traceparent, method: "models" },
+      ])
+      await assert.rejects(readFile(output.gitFile), { code: "ENOENT" })
+      assert.equal((await fetch(output.gateway + "/models")).status, 403)
+      assert.equal((await fetch(output.mcp)).status, 403)
+      return { output, nativeId: events.find(event => event.type === "native_session")?.nativeSessionId }
+    }
+    const first = await run(1, null)
+    assert.ok(first.nativeId)
     const pid = (await messages()).at(-1)!.pid
-    await waitForExit(pid)
-    await turn(bridge, { ...req, runId: "another-run", nativeSessionId })
-    assert.notEqual((await messages()).at(-1)!.pid, pid)
+    const second = await run(2, first.nativeId)
+    assert.equal(second.output.gateway, first.output.gateway)
+    assert.equal(second.output.mcp, first.output.mcp)
+    assert.equal(second.output.gitFile, first.output.gitFile)
+    assert.equal((await messages()).at(-1)!.pid, pid)
+    await turn(bridge, request())
+    assert.equal((await fetch(first.output.gateway + "/models")).status, 404)
   })
 
   it("closes the live adapter before checkpointing and again on runner shutdown", async t => {

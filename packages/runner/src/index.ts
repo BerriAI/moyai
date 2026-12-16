@@ -371,7 +371,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           secrets.push(...tokens)
           const turn = { ...parsed, ...prepared, skills: undefined, computer: local }
           await withRedactedSecrets(tokens, () =>
-            bridge.runTurn(turn, workspaceDir, controller.signal, local ? computerEvents(emit) : emit)
+            bridge.runTurn(turn, workspaceDir, controller.signal, local ? computerEvents(emit) : emit, secret => secrets.push(secret))
               .catch(error => { throw redactRunnerError(error) }),
           )
         },
