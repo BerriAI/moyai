@@ -548,7 +548,14 @@ describe("SessionOrchestrator.watchEvents push catch-up", () => {
     const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL!
     const writer = new PostgresStore(databaseUrl)
     const reader = new PostgresStore(databaseUrl)
-    t.after(() => Promise.all([writer.close(), reader.close()]))
+    let createdId: string | null = null
+    t.after(async () => {
+      try {
+        if (createdId) await writer.deleteSession(createdId)
+      } finally {
+        await Promise.all([writer.close(), reader.close()])
+      }
+    })
     await writer.init()
     const config = loadConfig({ DATABASE_URL: databaseUrl, MOYAI_TEMPORAL_ENABLED: "false" })
     const writerOrch = new SessionOrchestrator(config, writer, {} as never, {} as never, {} as never)
@@ -573,10 +580,33 @@ describe("SessionOrchestrator.watchEvents push catch-up", () => {
 
     const t0 = performance.now()
     const created = await writerOrch.createSession({ userId, title: "Slack · cross-replica" })
-    t.after(async () => { await writer.deleteSession(created.id) })
+    createdId = created.id
     await createdSeen
     const elapsedMs = performance.now() - t0
     assert.equal(snapshots.at(-1)?.[0], created.id)
     assert.ok(elapsedMs < 250, `expected LISTEN/NOTIFY session list push under 250ms, got ${elapsedMs.toFixed(2)}ms`)
+  })
+
+  it("retries Postgres listener reconnect when only session list subscribers are active", async () => {
+    let connectAttempts = 0
+    const fakePool = {
+      options: { max: 4 },
+      connect: async () => {
+        connectAttempts += 1
+        throw new Error("transient connect error")
+      },
+      query: async () => ({ rows: [], rowCount: 0 }),
+      end: async () => {},
+    } as unknown as pg.Pool
+
+    const store = new PostgresStore(fakePool)
+    const unsub = store.subscribeSessions("alice", () => {})
+    try {
+      for (let i = 0; i < 60 && connectAttempts < 2; i++) await delay(20)
+      assert.ok(connectAttempts >= 2, `expected listener reconnect retry for session list subscriber, got ${connectAttempts} attempts`)
+    } finally {
+      unsub()
+      await store.close()
+    }
   })
 })

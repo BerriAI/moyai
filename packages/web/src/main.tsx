@@ -186,14 +186,17 @@ function App({ account, onAccountChange, initialDraft }: {
   const openSlackSettings = account?.role === "admin" ? () => openSettings("slack") : undefined
   const openGitHubSettings = () => openSettings("github")
 
+  const sessionListVersionRef = React.useRef(0)
   const refreshSessions = React.useCallback(async () => {
+    const version = sessionListVersionRef.current
     const res = await api.listSessions()
+    if (sessionListVersionRef.current !== version) return
+    sessionListVersionRef.current += 1
     setSessions(res.sessions)
   }, [])
 
   React.useEffect(() => {
     let cancelled = false
-    let streamDelivered = false
     setModelError("")
     const failed = (error: unknown) => {
       if (!cancelled) setModelError(error instanceof Error ? error.message : String(error))
@@ -216,18 +219,18 @@ function App({ account, onAccountChange, initialDraft }: {
         setModels([])
         failed(error)
       }),
-      api.listSessions().then((res) => {
-        if (!cancelled && !streamDelivered) setSessions(res.sessions)
-      }).catch(failed),
+      refreshSessions().catch(failed),
     ])
     const unsubscribeSessions = typeof EventSource === "undefined"
       ? undefined
       : subscribeSessions((nextSessions) => {
-          streamDelivered = true
-          if (!cancelled) setSessions(nextSessions)
+          if (cancelled) return
+          sessionListVersionRef.current += 1
+          setSessions(nextSessions)
         })
     return () => {
       cancelled = true
+      sessionListVersionRef.current += 1
       unsubscribeSessions?.()
     }
   }, [refreshSessions, accountId, gatewayRevision])

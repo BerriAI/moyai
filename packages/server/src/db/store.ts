@@ -666,13 +666,17 @@ export class PostgresStore implements Store {
     })()
   }
 
+  private hasListeners(): boolean {
+    return this.eventListeners.size > 0 || this.sessionListListeners.size > 0 || this.commandListeners.size > 0
+  }
+
   private scheduleListenerReconnect(): void {
-    if (this.closed || this.listenerReconnectTimer || (!this.eventListeners.size && !this.commandListeners.size)) return
+    if (this.closed || this.listenerReconnectTimer || !this.hasListeners()) return
     const delay = this.listenerBackoffMs
     this.listenerBackoffMs = Math.min(LISTENER_MAX_BACKOFF_MS, this.listenerBackoffMs * 2)
     this.listenerReconnectTimer = setTimeout(() => {
       this.listenerReconnectTimer = null
-      if (!this.closed && (this.eventListeners.size || this.commandListeners.size)) this.ensureEventListener()
+      if (!this.closed && this.hasListeners()) this.ensureEventListener()
     }, delay)
     this.listenerReconnectTimer.unref()
   }
