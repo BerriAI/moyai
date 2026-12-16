@@ -112,6 +112,8 @@ function App({ account, onAccountChange }: {
     setApprovals(current => current.filter(a => a.id !== id))
   }, [])
   const [harnesses, setHarnesses] = React.useState<HarnessEntry[]>([])
+  // An older server omits the capability; assume turns cannot queue.
+  const [queuesFollowUps, setQueuesFollowUps] = React.useState(false)
   const [models, setModels] = React.useState<ModelItem[]>([])
   const [gatewayRevision, setGatewayRevision] = React.useState<string | null>(null)
 
@@ -211,6 +213,7 @@ function App({ account, onAccountChange }: {
       api.harnesses().then(r => {
         if (cancelled) return
         setHarnesses(r.harnesses)
+        setQueuesFollowUps(r.queuesFollowUps === true)
         setDefaults(r.defaults)
       }).catch(failed),
       api.models().then((r) => {
@@ -492,6 +495,7 @@ function App({ account, onAccountChange }: {
             selectedHarness={selectedHarness}
             selectedModel={selectedModel}
             queued={runs.some(r => r.sessionId === activeSessionId && (r.status === "queued" || r.status === "running") && !r.finishedAt)}
+            queuesFollowUps={queuesFollowUps}
             streamState={streamState}
             onReconnectStream={() => { transcriptRef.current?.reconnect(); retryThread() }}
             onSelectSession={(id) => { navigateSession(id); void refreshSessions().catch(() => {}) }}

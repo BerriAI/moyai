@@ -305,6 +305,15 @@ export class SessionOrchestrator {
     this.bus.setMaxListeners(500)
   }
 
+  /**
+   * Whether follow-up turns queue durably behind the active run. Without
+   * durable execution there is no workflow to serialize queued runs, so
+   * enqueueTurn refuses a session with an unfinished run (SessionBusy).
+   */
+  get queuesFollowUps(): boolean {
+    return Boolean(this.durable)
+  }
+
   listHarnesses(): HarnessEntry[] {
     return [...this.harnesses.values()]
   }
