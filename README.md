@@ -107,7 +107,21 @@ When `temporal.address` is set, Moyai starts its Temporal worker alongside the A
 
 The chart defaults to one server replica. Its PodDisruptionBudget blocks voluntary eviction of that replica, so a node drain must wait rather than take Moyai offline. The budget does not protect against a node failure or forced termination.
 
+The chart requires Kubernetes 1.30 or later for the `preStop.sleep` lifecycle hook. On Kubernetes 1.30 through 1.33, the `PodLifecycleSleepAction` feature gate must remain enabled (the default).
+
 For a drainable installation, set `replicaCount: 2` with shared PostgreSQL, external Temporal, shared S3 checkpoint storage and the same session signing secret across replicas. Use OpenSandbox rather than the process-local static endpoint pool. The scheduler requires space on two eligible nodes and prefers separate zones; check that both replicas are Ready on different nodes before draining either node.
+
+With those same requirements, set `autoscaling.enabled: true` to let the HorizontalPodAutoscaler use CPU and memory metrics. The default range is 2–5 pods; adjust `autoscaling.minReplicas` and `autoscaling.maxReplicas` for your cluster. The cluster must provide `metrics.k8s.io`, and both CPU and memory resource requests must be set. The disruption budget and placement rules follow the minimum replica count. Leave capacity for one extra pod during upgrades.
+
+Use Helm with cluster access for autoscaling upgrades. Helm keeps the live Deployment replica count within the HPA bounds. On a fresh install or an offline render, Helm uses `replicaCount` within those same bounds.
+
+For an ALB that registers pod IPs, have the cluster operator label the namespace **before creating pods**. Use `eks.amazonaws.com/pod-readiness-gate-inject=enabled` for EKS Auto Mode or `elbv2.k8s.aws/pod-readiness-gate-inject=enabled` for the self-managed AWS Load Balancer Controller. The namespace is not managed by the chart.
+
+Set `ingress.enabled: true` with `ingress.host` for a chart-managed ALB. If the target group binding does not exist yet, first install with `replicaCount: 0` and autoscaling disabled. Wait for the controller to create the IP target group binding for the Service, then upgrade with the intended replica settings. On existing installs with an externally managed ALB, keep it external and configure the same IP target type, `/api/health` health check and deregistration delay there. Verify that new pods have a target health readiness gate before retiring existing pods.
+
+Keep `rollout.preStopSeconds` longer than the target group's deregistration delay. `rollout.drainSeconds` sets the maximum wait for active HTTP requests (45 seconds by default) via `MOYAI_HTTP_DRAIN_SECONDS`. The chart requires `rollout.terminationGracePeriodSeconds` to cover both delays plus at least 10 seconds for worker and resource cleanup. Increase the grace period if cleanup takes longer. Session event streams reconnect using their last received cursor.
+
+For a chart-managed ALB, extra target group attributes in `ingress.annotations` are preserved, but `ingress.alb.deregistrationDelaySeconds` always sets the deregistration delay.
 
 The chart uses one Moyai image for the server and for OpenSandbox runners. The Deployment starts `node /app/packages/server/dist/index.js`; OpenSandbox starts `node /app/packages/runner/dist/index.js`. By default, the runner follows the server's `image.repository` and `image.tag`. Set `opensandbox.sandboxImage` only if you need a custom sandbox image. If you manage static runner Pods yourself, use the same image with the runner command and set `HOME=/workspace`.
 

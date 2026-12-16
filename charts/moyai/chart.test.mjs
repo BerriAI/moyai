@@ -1,15 +1,17 @@
 import assert from "node:assert/strict"
-import { execFileSync } from "node:child_process"
+import { execFile, execFileSync } from "node:child_process"
+import { createServer } from "node:http"
 import { describe, it } from "node:test"
 import { fileURLToPath } from "node:url"
+import { promisify } from "node:util"
 
 const chartDir = fileURLToPath(new URL(".", import.meta.url))
 const gatewayUrl = "https://gateway.example.test"
 
-function renderTemplate(template, sets = []) {
+function renderTemplate(template, sets = [], flags = []) {
   return execFileSync(
     "helm",
-    ["template", "moyai", chartDir, ...(template ? ["--show-only", `templates/${template}.yaml`] : []), ...sets.flatMap((s) => ["--set", s])],
+    ["template", "moyai", chartDir, ...(template ? ["--show-only", `templates/${template}.yaml`] : []), ...sets.flatMap((s) => ["--set", s]), ...flags],
     { encoding: "utf8" },
   )
 }
@@ -122,6 +124,128 @@ describe("Moyai Helm chart sandbox image pre-pull", () => {
   })
 })
 
+describe("Moyai Helm chart rolling availability", () => {
+  it("requires a Kubernetes version that enables lifecycle sleep by default", () => {
+    assert.throws(() => renderTemplate("deployment", [], ["--kube-version", "1.29.9"]), /incompatible with Kubernetes/)
+    assert.match(renderTemplate("deployment", [], ["--kube-version", "v1.30.0-eks-test"]), /preStop:\s+sleep:/)
+  })
+
+  it("keeps the old replica serving while its replacement starts and allows time to drain", () => {
+    const deployment = renderDeployment([])
+    assert.match(deployment, /type: RollingUpdate\s+rollingUpdate:\s+maxSurge: 1\s+maxUnavailable: 0/)
+    assert.match(deployment, /minReadySeconds: 10/)
+    assert.match(deployment, /terminationGracePeriodSeconds: 100/)
+    assert.match(deployment, /preStop:\s+sleep:\s+seconds: 35/)
+    assert.match(deployment, /startupProbe:\s+httpGet:\s+path: \/api\/health/)
+  })
+
+  it("routes an opt-in IP ALB to the service with a consistent drain budget", () => {
+    assert.doesNotMatch(renderTemplate(undefined), /kind: Ingress/)
+    const sets = ["ingress.enabled=true", "ingress.host=moyai.example.test"]
+    const ingress = renderTemplate("ingress", sets)
+    assert.match(ingress, /target-type: ip/)
+    assert.match(ingress, /healthcheck-path: \/api\/health/)
+    assert.match(ingress, /healthcheck-interval-seconds: "10"/)
+    assert.match(ingress, /target-group-attributes: deregistration_delay.timeout_seconds=30/)
+    assert.match(ingress, /service:\s+name: moyai\s+port:\s+name: http/)
+    assert.throws(() => renderTemplate("ingress", [...sets, "rollout.preStopSeconds=30"]), /preStopSeconds must exceed/)
+  })
+
+  it("passes the configured HTTP drain timeout and reserves time for cleanup", () => {
+    const sets = ["rollout.preStopSeconds=35", "rollout.drainSeconds=20"]
+    assert.match(renderDeployment([...sets, "rollout.terminationGracePeriodSeconds=65"]), /name: MOYAI_HTTP_DRAIN_SECONDS\s+value: "20"/)
+    assert.throws(() => renderDeployment([...sets, "rollout.terminationGracePeriodSeconds=64"]), /10 seconds for cleanup/)
+  })
+
+  it("preserves operator target group attributes and enforces the configured deregistration delay", () => {
+    const annotation = "ingress.annotations.alb\\.ingress\\.kubernetes\\.io/target-group-attributes"
+    const ingress = renderTemplate("ingress", [
+      "ingress.enabled=true",
+      "ingress.host=moyai.example.test",
+      "ingress.alb.deregistrationDelaySeconds=20",
+    ], ["--set-string", `${annotation}=stickiness.enabled=true\\, deregistration_delay.timeout_seconds=90\\,load_balancing.algorithm.type=least_outstanding_requests`])
+    const attributes = ingress.match(/target-group-attributes: (.+)/)?.[1].split(",")
+    assert.deepEqual(new Set(attributes), new Set([
+      "stickiness.enabled=true",
+      "load_balancing.algorithm.type=least_outstanding_requests",
+      "deregistration_delay.timeout_seconds=20",
+    ]))
+  })
+})
+
+describe("Moyai Helm chart autoscaling", () => {
+  it("lets the HPA manage replicas and uses its minimum for placement and eviction protection", () => {
+    assert.doesNotMatch(renderTemplate(undefined), /kind: HorizontalPodAutoscaler/)
+    const sets = ["autoscaling.enabled=true", "autoscaling.minReplicas=3", "replicaCount=0"]
+    const hpa = renderTemplate("hpa", sets)
+    assert.match(hpa, /apiVersion: autoscaling\/v2/)
+    assert.match(hpa, /minReplicas: 3\s+maxReplicas: 5/)
+    assert.match(hpa, /name: cpu\s+target:\s+type: Utilization\s+averageUtilization: 70/)
+    assert.match(hpa, /name: memory\s+target:\s+type: Utilization\s+averageUtilization: 80/)
+    assert.match(hpa, /scaleDown:\s+stabilizationWindowSeconds: 300/)
+    const deployment = renderDeployment(sets)
+    assert.match(deployment, /\breplicas: 3\n/)
+    assert.match(deployment, /topologySpreadConstraints:/)
+    assert.match(renderTemplate("poddisruptionbudget", sets), /minAvailable: 2/)
+  })
+
+  it("renders the configured replica count when it exceeds the HPA minimum and no live Deployment is available", () => {
+    const deployment = renderDeployment(["autoscaling.enabled=true", "autoscaling.minReplicas=2", "replicaCount=4"])
+    assert.match(deployment, /\breplicas: 4\n/)
+  })
+
+  it("caps replicas at the HPA maximum when no live Deployment is available", () => {
+    const deployment = renderDeployment(["autoscaling.enabled=true", "autoscaling.maxReplicas=5", "replicaCount=7"])
+    assert.match(deployment, /\breplicas: 5\n/)
+  })
+
+  it("preserves an in-range live replica count and brings out-of-range counts within HPA bounds", async (t) => {
+    let replicas
+    const groups = { apps: "v1", policy: "v1", autoscaling: "v2" }
+    const resources = (groupVersion, kinds) => ({
+      groupVersion,
+      resources: Object.entries(kinds).map(([name, kind]) => ({ name, kind, namespaced: true })),
+    })
+    const server = createServer((request, response) => {
+      const payload = {
+        "/version": { gitVersion: "v1.36.0" },
+        "/api": { versions: ["v1"] },
+        "/apis": { groups: Object.entries(groups).map(([name, version]) => ({ name, versions: [{ groupVersion: `${name}/${version}`, version }] })) },
+        "/api/v1": resources("v1", { serviceaccounts: "ServiceAccount", services: "Service" }),
+        "/apis/apps/v1": resources("apps/v1", { deployments: "Deployment" }),
+        "/apis/policy/v1": resources("policy/v1", { poddisruptionbudgets: "PodDisruptionBudget" }),
+        "/apis/autoscaling/v2": resources("autoscaling/v2", { horizontalpodautoscalers: "HorizontalPodAutoscaler" }),
+        "/apis/apps/v1/namespaces/default/deployments/moyai": {
+          apiVersion: "apps/v1", kind: "Deployment",
+          metadata: {
+            name: "moyai", namespace: "default",
+            labels: { "app.kubernetes.io/managed-by": "Helm" },
+            annotations: { "meta.helm.sh/release-name": "moyai", "meta.helm.sh/release-namespace": "default" },
+          },
+          spec: { replicas },
+        },
+      }[new URL(request.url, "http://localhost").pathname]
+      response.writeHead(payload ? 200 : 404, { "Content-Type": "application/json" })
+      response.end(JSON.stringify(payload ?? {}))
+    })
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
+    t.after(() => new Promise((resolve) => server.close(resolve)))
+    for (const [live, expected] of [[0, 2], [3, 3], [7, 5]]) {
+      replicas = live
+      const { stdout } = await promisify(execFile)("helm", [
+        "template", "moyai", chartDir, "--show-only", "templates/deployment.yaml",
+        "--dry-run=server", "--disable-openapi-validation", "--namespace", "default", "--kubeconfig", "/dev/null",
+        "--kube-apiserver", `http://127.0.0.1:${server.address().port}`,
+        "--set", "autoscaling.enabled=true,autoscaling.minReplicas=2,autoscaling.maxReplicas=5",
+      ])
+      assert.match(stdout, new RegExp(`^  replicas: ${expected}$`, "m"), `live replica count: ${live}`)
+    }
+  })
+
+  it("rejects missing resource requests", () => {
+    assert.throws(() => renderTemplate("hpa", ["autoscaling.enabled=true", "resources.requests.cpu=null"]), /requires resources.requests.cpu and resources.requests.memory/)
+  })
+})
 describe("Moyai Helm chart gateway env wiring", () => {
   it("forwards SSO users to LITELLM_API_URL in accounts mode and keeps the key for password accounts", () => {
     const accountsWithGatewayAndSecret = renderDeployment([

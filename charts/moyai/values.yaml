@@ -1,5 +1,19 @@
 replicaCount: 1
 
+rollout:
+  minReadySeconds: 10
+  preStopSeconds: 35
+  terminationGracePeriodSeconds: 100
+  drainSeconds: 45
+
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 5
+  targetCPUUtilizationPercentage: 70
+  targetMemoryUtilizationPercentage: 80
+  scaleDownStabilizationSeconds: 300
+
 # Moyai server pod placement and extra labels.
 nodeSelector: {}
 podLabels: {}
@@ -15,6 +29,17 @@ image:
 service:
   type: ClusterIP
   port: 8787
+
+ingress:
+  enabled: false
+  className: alb
+  host: ""
+  annotations: {}
+  alb:
+    healthcheckIntervalSeconds: 10
+    healthyThresholdCount: 2
+    unhealthyThresholdCount: 2
+    deregistrationDelaySeconds: 30
 
 serviceAccount:
   create: true

@@ -35,6 +35,7 @@ export const DEFAULT_SESSION_SECRET = "moyai-dev-session-secret"
 
 const ConfigSchema = z.object({
   port: z.coerce.number().int().default(8787),
+  httpDrainSeconds: z.coerce.number().int().min(1).max(2147483).default(45),
   host: z.string().default("0.0.0.0"),
   publicUrl: z.string().default("http://localhost:8787"),
   internalUrl: z.string().default("http://localhost:8787"),
@@ -167,6 +168,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   }
   return ConfigSchema.parse({
     port: env.PORT,
+    httpDrainSeconds: env.MOYAI_HTTP_DRAIN_SECONDS,
     host: env.HOST,
     publicUrl: env.MOYAI_PUBLIC_URL,
     internalUrl: env.MOYAI_INTERNAL_URL?.trim() || env.MOYAI_PUBLIC_URL || undefined,

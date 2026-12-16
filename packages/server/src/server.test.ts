@@ -164,6 +164,66 @@ describe("@moyai/server end-to-end lifecycle", () => {
     }
   })
 
+  it("drains active HTTP requests and ends session event streams on shutdown", async () => {
+    const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "false" })
+    const server = await createServer({ config })
+    let start!: () => void
+    let release!: () => void
+    const started = new Promise<void>(resolve => { start = resolve })
+    const released = new Promise<void>(resolve => { release = resolve })
+    server.app.get("/slow", async () => {
+      start()
+      await released
+      return { ok: true }
+    })
+
+    const session = await server.app.inject({
+      method: "POST", url: "/api/sessions", payload: { harnessId: "claude-code" },
+    })
+    assert.equal(session.statusCode, 201, session.body)
+    const { id } = session.json().session
+
+    const address = await server.app.listen({ host: "127.0.0.1", port: 0 })
+    const timeout = AbortSignal.timeout(5000)
+    const events = await fetch(`${address}/api/sessions/${id}/events`, { signal: timeout })
+    assert.equal(events.status, 200)
+    const response = fetch(`${address}/slow`, { signal: timeout })
+    await started
+    const closing = server.close()
+    try {
+      await events.text()
+    } finally {
+      release()
+      await closing
+    }
+    assert.deepEqual(await (await response).json(), { ok: true })
+  })
+
+  it("closes unfinished HTTP connections after the configured drain timeout", async t => {
+    const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "false", MOYAI_HTTP_DRAIN_SECONDS: "1" })
+    const server = await createServer({ config })
+    let start!: () => void
+    let release!: () => void
+    const started = new Promise<void>(resolve => { start = resolve })
+    const released = new Promise<void>(resolve => { release = resolve })
+    t.after(async () => {
+      release()
+      await server.close()
+    })
+    server.app.get("/slow", async () => {
+      start()
+      await released
+      return { ok: true }
+    })
+    const address = await server.app.listen({ host: "127.0.0.1", port: 0 })
+    const disconnected = assert.rejects(fetch(`${address}/slow`, { signal: AbortSignal.timeout(5000) }), TypeError)
+    await started
+    const closing = server.close()
+    await disconnected
+    release()
+    await closing
+  })
+
   it("starts prewarming the default blueprint before listening without waiting for the runner", { timeout: 2_000 }, async t => {
     let start!: (image: unknown) => void
     const started = new Promise(resolve => { start = resolve })
