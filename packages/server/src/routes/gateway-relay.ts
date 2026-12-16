@@ -8,6 +8,7 @@ import type { Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import type { DelegatedGatewayLogin, LoginRef } from "../gateway/login.js"
 import { extractTraceContext, getTracer, injectTraceHeaders } from "../telemetry.js"
+import { observeAnthropicSse } from "./sse-timing.js"
 
 interface RunAccess extends LoginRef {
   teamId?: string | null
@@ -325,7 +326,10 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
             return reply.send()
           }
           const type = response.headers.get("content-type")?.startsWith("text/event-stream") ? "text/event-stream" : "application/json"
-          const stream = Readable.fromWeb(response.body)
+          const source = Readable.fromWeb(response.body)
+          const stream = path === "/v1/messages" && type === "text/event-stream"
+            ? observeAnthropicSse(source, relaySpan)
+            : source
           stream.once("end", () => {
             relaySpan.setStatus({ code: SpanStatusCode.OK })
             endSpan()

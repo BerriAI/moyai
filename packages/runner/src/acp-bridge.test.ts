@@ -1644,6 +1644,105 @@ describe("ACP process reuse", () => {
   })
 })
 
+describe("ACP prompt span timing events", () => {
+  let timingRoot: string
+  let timingLog: string
+  let timingCount = 0
+  const timingOriginalPath = process.env.PATH
+  const [timingClaude] = DEFAULT_HARNESSES
+  let timingExporter: InMemorySpanExporter
+  let timingProvider: NodeTracerProvider
+
+  before(async () => {
+    timingRoot = await mkdtemp(join(tmpdir(), "moyai-acp-timing-"))
+    timingLog = join(timingRoot, "timing-rpc.log")
+    for (const harness of DEFAULT_HARNESSES) {
+      await writeFile(join(timingRoot, harness.command), adapter, { mode: 0o700 })
+    }
+    process.env.PATH = [timingRoot, timingOriginalPath].filter(Boolean).join(delimiter)
+    timingExporter = new InMemorySpanExporter()
+    timingProvider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(timingExporter)] })
+    timingProvider.register()
+  })
+
+  after(async () => {
+    if (timingOriginalPath === undefined) delete process.env.PATH
+    else process.env.PATH = timingOriginalPath
+    await rm(timingRoot, { recursive: true, force: true })
+    await timingProvider.shutdown()
+    trace.disable()
+  })
+
+  function timingRequest(prompt: string) {
+    const sessionId = `timing-${++timingCount}`
+    return RunnerTurnRequestSchema.parse({
+      sessionId, runId: "first", writerEpoch: 1, prompt, harness: timingClaude, modelId: "model",
+      gatewayBaseUrl: "https://gateway.example/v1", gatewayApiKey: "<API_KEY>",
+      attribution: { "x-moyai-user-id": "owner", "x-moyai-session-id": sessionId,
+        "x-moyai-run-id": "first", "x-moyai-harness-id": timingClaude.id },
+      env: { ACP_TEST_LOG: timingLog },
+    })
+  }
+
+  it("emits first_thought, first_message, first_token, and first_text in order on a thought+message turn", async () => {
+    const bridge = new AcpBridge()
+    try {
+      timingExporter.reset()
+      // thought-plan: sends two agent_thought_chunk updates, then falls through to chunk(prompt)
+      await bridge.runTurn(timingRequest("thought-plan:probe"), timingRoot, new AbortController().signal, () => {})
+      const spans = timingExporter.getFinishedSpans()
+      const prompt = spans.find(s => s.name === "moyai.runner.acp.prompt")
+      assert.ok(prompt, "moyai.runner.acp.prompt span must exist")
+      const names = prompt.events.map(e => e.name)
+      for (const name of ["first_thought", "first_message", "first_token", "first_text"]) {
+        assert.ok(names.includes(name), `${name} must appear in prompt span events`)
+        assert.equal(names.filter(n => n === name).length, 1, `${name} must fire exactly once`)
+      }
+      const idx = (name: string) => prompt.events.findIndex(e => e.name === name)
+      assert.ok(idx("first_thought") < idx("first_message"), "first_thought must precede first_message")
+      assert.ok(idx("first_message") < idx("first_token"), "first_message must precede first_token")
+      assert.ok(idx("first_token") < idx("first_text"), "first_token must precede first_text")
+    } finally {
+      await bridge.close()
+    }
+  })
+
+  it("emits first_message, first_token, first_text but not first_thought on a plain message turn", async () => {
+    const bridge = new AcpBridge()
+    try {
+      timingExporter.reset()
+      await bridge.runTurn(timingRequest("telemetry-plain"), timingRoot, new AbortController().signal, () => {})
+      const prompt = timingExporter.getFinishedSpans().find(s => s.name === "moyai.runner.acp.prompt")
+      assert.ok(prompt, "moyai.runner.acp.prompt span must exist")
+      const names = prompt.events.map(e => e.name)
+      assert.ok(names.includes("first_message"), "first_message must fire")
+      assert.ok(names.includes("first_token"), "first_token must fire for backward compatibility")
+      assert.ok(names.includes("first_text"), "first_text must fire")
+      assert.ok(!names.includes("first_thought"), "first_thought must not fire when no thought was sent")
+    } finally {
+      await bridge.close()
+    }
+  })
+
+  it("emits only first_thought when turn completes with a thought but no message chunk", async () => {
+    const bridge = new AcpBridge()
+    try {
+      timingExporter.reset()
+      // thought-exit:complete sends one thought chunk then immediately replies end_turn, no message chunks
+      await bridge.runTurn(timingRequest("thought-exit:complete"), timingRoot, new AbortController().signal, () => {})
+      const prompt = timingExporter.getFinishedSpans().find(s => s.name === "moyai.runner.acp.prompt")
+      assert.ok(prompt, "moyai.runner.acp.prompt span must exist")
+      const names = prompt.events.map(e => e.name)
+      assert.ok(names.includes("first_thought"), "first_thought must fire for a thought-only turn")
+      assert.ok(!names.includes("first_message"), "first_message must not fire when no message chunk was received")
+      assert.ok(!names.includes("first_token"), "first_token must not fire when no message chunk was received")
+      assert.ok(!names.includes("first_text"), "first_text must not fire when no message chunk was received")
+    } finally {
+      await bridge.close()
+    }
+  })
+})
+
 test("normalizes command input and console output split across ACP updates", async () => {
   const secret = ["sensitive", "example"].join("-")
   await withRedactedSecrets([secret], async () => {
