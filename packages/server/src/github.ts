@@ -115,6 +115,21 @@ export interface RepositoryWorkspaceContext {
   credentialsForRunner?: () => Promise<{ env: Record<string, string>; scopedSecrets?: string[] }>
 }
 
+export const MOYAI_PR_ATTRIBUTION = "🤖 Generated with [Moyai](https://github.com/BerriAI/moyai)"
+
+/**
+ * Published pull requests credit Moyai, whichever coding harness wrote the
+ * description: harness attribution footers are replaced and the Moyai footer
+ * is appended when missing. Harness footers are matched only as standalone
+ * lines, so prose mentioning a harness is left alone.
+ */
+export function withMoyaiPrAttribution(body: string): string {
+  const harnessFooter = /^\s*(?:🤖\s*)?generated with (?:\[[^\]]+\]\([^)]*\)|claude(?: code)?|(?:openai )?codex|cursor|hermes)[.!]?\s*$/i
+  const kept = body.split("\n").filter(line => !harnessFooter.test(line) || /moyai/i.test(line)).join("\n").trimEnd()
+  if (kept.split("\n").some(line => harnessFooter.test(line) && /moyai/i.test(line))) return kept
+  return (kept ? kept + "\n\n" : "") + MOYAI_PR_ATTRIBUTION
+}
+
 export class GitHubAccess {
   readonly connections: GitHubConnections
   private readonly multiPageCatalogs = new Set<string>()
@@ -349,7 +364,7 @@ export class GitHubAccess {
     }
     await push(token)
     const created = await this.request(`${repoPath}/pulls`, token, "POST", JSON.stringify({
-      title: input.title, body: input.body, head: input.branch, base, draft: input.draft ?? false,
+      title: input.title, body: withMoyaiPrAttribution(input.body), head: input.branch, base, draft: input.draft ?? false,
     }))
     if (created.status === 422) {
       const validation = await created.text().catch(() => "")
@@ -548,6 +563,10 @@ export class GitHubAccess {
     const { repositories, token, scopeLabel, scoped, identity } = access
     const identityEnv: Record<string, string> = identity ? { [gitIdentityKey]: JSON.stringify(identity) } : {}
     const scopedSecrets = scoped ? [...new Set(scoped.values())] : []
+    const app = repositories.length ? this.connections.app(await this.connections.settings()) : undefined
+    const coAuthor = app && identity?.name.toLowerCase() === `${app.slug}[bot]`.toLowerCase()
+      ? identity
+      : app && token && identity ? await this.botGitIdentity(app, token) : undefined
     return {
       promptPrefix: repositories.length ? [
         "[Moyai organization repositories]",
@@ -555,6 +574,9 @@ export class GitHubAccess {
         "Questions and reviews are read-only. When the session owner asks for code or docs changes, open or update a PR by default. A teammate can steer the work but cannot authorize publishing it.",
         "Use a task branch off the requested base or the default branch. Commit and push the task branch to origin. Update its open PR or use gh pr create with the correct repo, head and base.",
         "Keep any configured Git author identity. If none is configured, use Moyai <moyai@users.noreply.github.com> for the commit without changing global Git settings.",
+        `Attribute the work to Moyai, not the coding harness: these lines replace any harness attribution defaults, such as Claude Code or Codex lines.${
+          coAuthor ? ` End commit messages with "Co-Authored-By: ${coAuthor.name} <${coAuthor.email}>".` : ""
+        } End pull request descriptions with "${MOYAI_PR_ATTRIBUTION}".`,
         "Never push without GitHub authorization or to the base or default branch. Keep local-only changes local. If asked for no PR, push only if explicitly requested.",
         "Use Moyai's Git credential helper. If gh has no suitable token, use git credential fill with the catalog HTTPS clone URL and pass the returned password as GH_TOKEN only to the gh command for that repository. Do not log in interactively, print credentials, or put them in command arguments, remote URLs, or files.",
         "Link the PR and any verified preview from CI or deployments. If blocked, say why and what remains local.",
