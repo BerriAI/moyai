@@ -14,13 +14,22 @@ const appCredentials = z.object({
   clientSecret: z.string().trim().max(4096).optional(),
   signingSecret: z.string().trim().max(4096).optional(),
 }).strict()
-const link = z.object({ code: z.string().trim().regex(/^[A-Z0-9]{2,32}\.[a-f0-9]{32}$/), allowTools: z.boolean() }).strict()
-const profileLink = z.object({ token: z.string().max(1024).regex(/^[\w-]+\.[\w-]+$/) }).strict()
+const link = z.object({
+  code: z.string().trim().regex(/^[A-Z0-9]{2,32}\.[a-f0-9]{32}$/),
+  allowTools: z.boolean(), allowChannelTools: z.boolean().optional(),
+}).strict()
+const preferences = z.object({
+  allowChannelTools: z.boolean().optional(),
+  allowOrganization: z.boolean().optional(),
+}).strict()
+const profileLink = z.object({
+  token: z.string().max(1024).regex(/^[\w-]+\.[\w-]+$/), allowTools: z.boolean().optional(),
+}).strict()
 
 function readProfileLink(body: unknown) {
   const parsed = profileLink.safeParse(body)
   if (!parsed.success) throw invalidProfileLink()
-  return parsed.data.token
+  return parsed.data
 }
 
 function trimTrailingSlashes(value: string): string {
@@ -56,7 +65,7 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
       }
       if (verified.settings?.botToken && isRecord(body) && body.type === "event_callback") {
         await slack.observeEvent(body, verified.settings)
-        void slack.handleEvent(body, verified.settings).catch(() => {})
+        await slack.handleEvent(body, verified.settings)
       }
       return { ok: true }
     })
@@ -134,8 +143,19 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
     routes.get("/api/integrations/slack", async request => {
       const settings = await slack.current()
       if (!settings?.botToken) return { available: true, bot: null, workspace: null, linked: false }
-      const linked = await slack.messages.isLinked(settings.installation, getRequestUser(request, config)!.id)
-      return { available: true, bot: settings.bot ?? null, workspace: settings.workspace ?? null, linked }
+      const user = getRequestUser(request, config)!
+      const profile = await slack.messages.linkedSender(settings.installation, { userId: user.id, teamId: user.teamId })
+      const linked = !!profile || await slack.messages.isLinked(settings.installation, user.id)
+      return { available: true, bot: settings.bot ?? null, workspace: settings.workspace ?? null, linked,
+        allowChannelTools: profile?.allowChannelTools, allowOrganization: profile?.allowOrganization }
+    })
+    routes.patch("/api/integrations/slack/preferences", async request => {
+      const settings = await slack.current()
+      if (!settings?.botToken) throw new WorkspaceError("Connect a Slack workspace first.")
+      const parsed = preferences.safeParse(request.body)
+      if (!parsed.success) throw new WorkspaceError("Check your Slack preferences.")
+      await slack.messages.setPreferences(settings.installation, getRequestUser(request, config)!, parsed.data)
+      return { ok: true }
     })
     routes.get("/api/integrations/slack/threads/:id", async (request, reply) => {
       reply.header("cache-control", "no-store")
@@ -151,14 +171,16 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
       if (!settings?.botToken) throw new WorkspaceError("Connect a Slack workspace first.")
       const parsed = link.safeParse(request.body)
       if (!parsed.success) throw new WorkspaceError("Paste the private code from your Slack DM.")
-      await slack.messages.link(settings.installation, parsed.data.code, getRequestUser(request, config)!, parsed.data.allowTools)
+      const { code, allowTools, allowChannelTools } = parsed.data
+      await slack.messages.link(settings.installation, code, getRequestUser(request, config)!, allowTools, allowChannelTools)
       return { ok: true }
     })
     routes.post("/api/integrations/slack/profile-link/preview", { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } }, async request => {
-      return slack.confirmProfileLink(readProfileLink(request.body))
+      return slack.confirmProfileLink(readProfileLink(request.body).token)
     })
     routes.post("/api/integrations/slack/profile-link", { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } }, async request => {
-      await slack.confirmProfileLink(readProfileLink(request.body), getRequestUser(request, config)!)
+      const { token, allowTools } = readProfileLink(request.body)
+      await slack.confirmProfileLink(token, getRequestUser(request, config)!, allowTools)
       return { ok: true }
     })
   })

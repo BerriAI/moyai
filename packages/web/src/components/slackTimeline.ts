@@ -37,6 +37,7 @@ export function slackTimeline(events: SessionEvent[], page?: SlackThreadPage) {
     if (event.kind === "conversation_changed" && event.payload.mirrored) messages.delete(String(event.payload.ts))
   }
   const local: SessionEvent[] = []
+  const turnTimes: number[] = []
   for (const event of events) {
     if (event.kind === "conversation_changed") continue
     if (event.kind !== "user_message") {
@@ -53,6 +54,7 @@ export function slackTimeline(events: SessionEvent[], page?: SlackThreadPage) {
       local.push(event)
       continue
     }
+    turnTimes.push(Number(ts))
     messages.delete(ts)
     const senderId = origin?.senderId ?? page!.senderId
     const mine = page?.senderId === senderId
@@ -61,6 +63,7 @@ export function slackTimeline(events: SessionEvent[], page?: SlackThreadPage) {
       channel: origin?.channel ?? page!.channel, senderId, ts, mine, edited: remote?.edited,
       author: mine ? "You" : senderId, text: visibleText(body, page?.botUserId),
     }
+    if (!mine && remote?.senderId === senderId && remote.author !== "You") slack.author = remote.author
     if (!deleted.has(ts)) {
       const direct = mine && page?.channel === slack.channel && slack.channel.startsWith("D")
       const files = direct ? event.payload.files : remote?.files
@@ -85,9 +88,12 @@ export function slackTimeline(events: SessionEvent[], page?: SlackThreadPage) {
         seq: 0, createdAt: new Date(Number(message.ts) * 1000).toISOString(), payload: { text: slack.text, slack } })
     }
   }
+  // The worker may see a Slack turn late. A local event must not pull
+  // later Slack replies ahead of that turn, even after a restart.
+  let turn = 0
   for (const event of local) {
-    const origin = event.payload.slack as SlackMessageView | undefined
-    insertBefore(origin ? Number(origin.ts) : Date.parse(event.createdAt) / 1000)
+    insertBefore(event.payload.slack ? turnTimes[turn++]
+      : Math.min(Date.parse(event.createdAt) / 1000, turnTimes[turn] ?? Infinity))
     result.push(event)
   }
   insertBefore(Infinity)

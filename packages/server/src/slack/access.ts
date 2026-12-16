@@ -4,7 +4,7 @@ import type { Session } from "@moyai/shared"
 import { z } from "zod"
 import type { Store } from "../db/store.js"
 import type { WorkspaceTools } from "../runtime/lifecycle.js"
-import { SecretBox, WorkspaceError } from "../workspace/messages.js"
+import { SecretBox, WorkspaceAccessRevoked, WorkspaceError } from "../workspace/messages.js"
 import { checkMembership } from "./thread.js"
 import type { SlackWorkspace } from "./workspace.js"
 
@@ -28,6 +28,7 @@ interface Grant {
   binding: SlackBinding
   origin?: Target
   fromSlack: boolean
+  participant?: Record<string, string>
 }
 
 type Receipt = { channel: string; ts?: string; fileId?: string }
@@ -35,7 +36,7 @@ type Delivery = { digest: string; receipt?: Receipt }
 const purpose = "slack:run"
 const sourceSchema = z.object({
   kind: z.literal("slack"), senderId: z.string(), channel: z.string(), linkId: z.string(),
-})
+}).catchall(z.string())
 const denied = () => new WorkspaceError("Slack access is no longer available for this turn.", 403)
 const originOnly = () => new WorkspaceError("Reply in the originating Slack conversation.", 403)
 const unknownDelivery = () => new WorkspaceError("Delivery is unconfirmed. Check Slack before sending again.", 409)
@@ -53,7 +54,7 @@ export class SlackTools {
 
   // An authenticated web request or a verified workspace event is required.
   // The prompt, user-chosen session title and operation key are never authority.
-  readonly forTurn: WorkspaceTools = async (session, run, actor, source) => {
+  private async authorize(...[session, run, actor, source]: Parameters<WorkspaceTools>): Promise<Grant | undefined> {
     if (!personalChat(session) || !session.sandboxId
       || session.userId !== actor.userId || session.teamId !== actor.teamId || run.sessionId !== session.id) return
     const sender = sourceSchema.safeParse(source)
@@ -65,17 +66,30 @@ export class SlackTools {
     if (origin && origin.installation !== installation) return
     const profile = await this.workspace.messages.linkedSender(installation, session, origin?.senderId)
     if (!profile || (actor.loginRevision && profile.loginRevision !== actor.loginRevision)) return
-    if (sender.success && (!origin || sender.data.channel !== origin.channel || sender.data.senderId !== origin.senderId
-      || sender.data.linkId !== profile.linkId)) return
+    const participant = sender.success && sender.data.senderId !== origin?.senderId ? sender.data : undefined
+    if (sender.success && (!origin || sender.data.channel !== origin.channel || sender.data.linkId !== profile.linkId)) return
+    if (sender.success && actor.interactive && !origin?.channel.startsWith("D") && !profile.allowChannelTools) return
+    if (participant && (!origin || participant.ownerId !== origin.senderId || !origin.threadTs
+      || participant.threadTs !== origin.threadTs || origin.channel.startsWith("D")
+      || !await this.workspace.steering.authorized(installation, workspaceId, session, participant))) return
     const binding = { ...profile, installation, workspaceId, botUserId, userId: session.userId, teamId: session.teamId }
-    const grant: Grant = {
+    return {
       binding, sessionId: session.id, runId: run.id, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
       origin: origin ? { channel: origin.channel, threadTs: origin.threadTs } : undefined,
-      fromSlack: sender.success,
+      fromSlack: sender.success, participant,
     }
+  }
+
+  readonly forTurn: WorkspaceTools = async (session, run, actor, source) => {
+    const grant = await this.authorize(session, run, actor, source).catch(() => undefined)
+    if (!grant) {
+      if (source !== undefined) throw new WorkspaceAccessRevoked()
+      return
+    }
+    const { origin, binding } = grant
     const conversation = origin?.channel.startsWith("D") ? "a direct message" : "a shared channel thread"
-    const instructions = sender.success
-      ? `This request came from Slack (${conversation}). To answer here as Moyai, use Slack send_message without channel or threadTs. Your final text stays private in Moyai. Work silently when no reply is needed.`
+    const instructions = grant.fromSlack
+      ? `This request came from Slack (${conversation}). Session owner: ${binding.senderId}. Authorized teammates can direct this task. Only the owner can approve actions or share private data. To reply here, use Slack send_message. Final text stays private in Moyai. Work silently when no reply is needed.`
       : "This is a private Moyai chat. Slack is connected as Moyai. Use Slack list_channels to resolve channel names and read_thread for thread context. Only use send_message when asked to post."
     return {
       slackToken: this.box.seal(purpose, grant),
@@ -88,22 +102,27 @@ export class SlackTools {
     const grant = this.box.open<Grant>(purpose, authorization.slice(7))
     if (!grant) return null
     const access = new SlackToolAccess(this.store, this.box, this.workspace, grant)
-    await access.validate()
+    await access.validate({ refreshAudience: true })
     return access
   }
 }
 
 export class SlackToolAccess {
+  private readonly participants = new Set<string>()
+
   constructor(
     private store: Store, private box: SecretBox, private workspace: SlackWorkspace, private grant: Grant,
-  ) {}
+  ) {
+    if (grant.participant) this.participants.add(grant.participant.senderId)
+  }
 
   get binding() { return this.grant.binding }
   get runId() { return this.grant.runId }
   get origin() { return this.grant.origin }
   get fromSlack() { return this.grant.fromSlack }
+  get requesterIds(): [string, ...string[]] { return [this.binding.senderId, ...this.participants] }
 
-  async validate() {
+  async validate({ refreshAudience = false } = {}) {
     const { sessionId, writerEpoch, sandboxId } = this.grant
     const { installation, userId, teamId, botUserId, workspaceId, senderId, linkId, loginRevision } = this.binding
     const [run, session, current] = await Promise.all([
@@ -117,10 +136,24 @@ export class SlackToolAccess {
       || current.workspaceId !== workspaceId || current.botUserId !== botUserId) throw denied()
     const profile = await this.workspace.messages.linkedSender(installation, session, senderId)
     if (!profile || profile.linkId !== linkId || profile.loginRevision !== loginRevision) throw denied()
+    if (this.fromSlack && this.origin && !this.origin.channel.startsWith("D")) {
+      const speakers = await this.workspace.steering.participants(this.runId)
+      if (this.grant.participant) speakers.push(this.grant.participant)
+      for (const speaker of speakers) {
+        if (!speaker || !await this.workspace.steering.authorized(installation, workspaceId, session, speaker, this.checked)) throw denied()
+        // A new membership pass can include late arrivals. A pass already
+        // in flight cannot vouch for someone who joined during Slack I/O.
+        if (!refreshAudience && !this.participants.has(speaker.senderId)) throw denied()
+        this.participants.add(speaker.senderId)
+      }
+    }
   }
 
+  // A single HTTP request can validate its grant several times across Slack I/O.
+  private readonly checked = new Set<string>()
+
   async clients() {
-    await this.validate()
+    await this.validate({ refreshAudience: true })
     return { bot: await this.workspace.botClient(this.binding.installation) }
   }
 

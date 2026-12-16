@@ -1,0 +1,168 @@
+import { randomUUID } from "node:crypto"
+import type { WebClient } from "@slack/web-api"
+import type { Session } from "@moyai/shared"
+import type { Store } from "../db/store.js"
+import type { ConversationRoute, SecretBox, SenderProfile, WorkspaceMessages } from "../workspace/messages.js"
+import type { SlackRequest } from "./inbox.js"
+import { checkMembership, type SlackThreadEvents } from "./thread.js"
+
+type Owner = { senderId: string; userId: string; teamId: string | null }
+type Access = { ts: string; id?: string; linkId?: string; ownerLinkId?: string; policyId?: string }
+interface Thread {
+  owner: Owner
+  access: Record<string, Access>
+}
+
+function key(installation: string, channel: string, ts: string) {
+  return `slack:steering:${installation}:${channel}:${ts}`
+}
+
+function isOwner(owner: Owner, sender: SenderProfile) {
+  return owner.senderId === sender.senderId && owner.userId === sender.account.userId && owner.teamId === sender.account.teamId
+}
+
+function permission(thread: Thread, owner: SenderProfile, participant: SenderProfile, ts: string) {
+  if (owner.allowOrganization) return owner.policyId
+  const entry = thread.access[participant.senderId]
+  if (entry?.ownerLinkId === owner.linkId && entry.policyId === owner.policyId
+    && entry.linkId === participant.linkId && Number(entry.ts) < Number(ts)) return entry.id
+}
+
+// A grant authorizes input to one thread. It never creates a conversation
+// binding for the teammate or changes the session's credential principal.
+export class SlackSteering {
+  constructor(
+    private readonly store: Store,
+    private readonly box: SecretBox,
+    private readonly messages: WorkspaceMessages,
+    private readonly threads: SlackThreadEvents,
+    private readonly client: (installation: string) => Promise<WebClient>,
+  ) {}
+
+  private async read(id: string) {
+    return this.box.open<Thread>(id, await this.store.getGatewayGrant(id))
+  }
+
+  private async thread(request: SlackRequest, sender: SenderProfile) {
+    const { installation, channel, threadTs, isMention, command } = request
+    if (!threadTs) return
+    const id = key(installation, channel, threadTs)
+    let thread = await this.read(id)
+    if (thread) return thread
+    const existing = await this.threads.owner(installation, channel, threadTs)
+    if (!existing && (!isMention || command || !request.message.text.trim())) return
+    // Serialize competing first mentions across replicas before creating a
+    // private session. Never silently hand an existing thread to a new author.
+    await this.store.updateGatewayGrant(id, async raw => {
+      if (raw) {
+        thread = this.box.open<Thread>(id, raw)
+        return raw
+      }
+      const { userId, teamId } = sender.account
+      thread = { owner: existing ?? { senderId: sender.senderId, userId, teamId }, access: {} }
+      return this.box.seal(id, thread)
+    })
+    return thread
+  }
+
+  private async members(installation: string, workspaceId: string, channel: string, owner: string, participant: string) {
+    const bot = await this.client(installation)
+    // An event's team_id names the receiving installation. Slack Connect
+    // can deliver messages here from someone in another organization.
+    const { user } = await bot.users.info({ user: participant })
+    if (!user || user.id !== participant || user.team_id !== workspaceId || user.deleted || user.is_stranger
+      || user.is_restricted || user.is_ultra_restricted || user.is_bot || user.is_app_user) return false
+    await checkMembership(bot, channel, owner, participant)
+    return true
+  }
+
+  private async change(request: SlackRequest, workspaceId: string, sender: SenderProfile, current?: () => Promise<boolean>) {
+    const { installation, channel, threadTs, ts, command } = request
+    if (!threadTs || !command) return
+    const { target, action } = command
+    if (target === sender.senderId) return "You already own this session."
+    if (sender.allowOrganization) return "Anyone in your organization can steer. Switch to Only me in Slack settings to limit access."
+    const other = action === "allow" ? await this.messages.profile(installation, target) : undefined
+    if (action === "allow" && (!other || !await this.members(installation, workspaceId, channel, sender.senderId, target).catch(() => false))) {
+      return "Choose a teammate in this channel who has linked Slack to Moyai."
+    }
+    // Slack I/O can overlap a withdrawal, unlink, or a change in policy.
+    const latest = await this.messages.profile(installation, sender.senderId)
+    if (latest?.linkId !== sender.linkId || latest.policyId !== sender.policyId || await current?.() === false) return
+    const id = key(installation, channel, threadTs)
+    let changed = false
+    await this.store.updateGatewayGrant(id, async raw => {
+      const thread = this.box.open<Thread>(id, raw)
+      if (!thread || !isOwner(thread.owner, sender) || Number(thread.access[target]?.ts) >= Number(ts)) return raw
+      thread.access[target] = other
+        ? { ts, id: randomUUID(), linkId: other.linkId, ownerLinkId: sender.linkId, policyId: sender.policyId }
+        : { ts }
+      changed = true
+      return this.box.seal(id, thread)
+    })
+    if (!changed) return
+    return other
+      ? `<@${target}> can now steer this thread using your session. Reply with \`@Moyai revoke @teammate\` to remove access.`
+      : `<@${target}> can no longer steer this thread.`
+  }
+
+  async route(request: SlackRequest, workspaceId: string, sender: SenderProfile, current?: () => Promise<boolean>): Promise<ConversationRoute | string | undefined> {
+    const thread = await this.thread(request, sender)
+    const { installation, isMention, command, threadTs, ts, channel } = request
+    if (!thread || !threadTs) return command ? "Start a session in this thread first." : undefined
+    if (isOwner(thread.owner, sender)) {
+      if (command) return this.change(request, workspaceId, sender, current)
+      return { owner: sender }
+    }
+    if (command) return "Only the session owner can change who can steer."
+    const owner = await this.messages.profile(installation, thread.owner.senderId)
+    if (!owner || !isOwner(thread.owner, owner)) return isMention ? "The owner needs to reconnect this session." : undefined
+    const permissionId = permission(thread, owner, sender, ts)
+    if (!permissionId) {
+      if (isMention) return `You can’t steer <@${owner.senderId}>’s session. Ask them to reply with \`@Moyai allow @yourname\` in this thread.`
+      return
+    }
+    const source = { ownerId: owner.senderId, participantLinkId: sender.linkId, permissionId, threadTs }
+    const participant = { ...source, channel, ts, senderId: sender.senderId, linkId: owner.linkId }
+    return {
+      owner, source,
+      allowed: () => this.authorized(installation, workspaceId, owner.account, participant),
+      beforeSubmit: runId => this.join(runId, participant),
+    }
+  }
+
+  // A live steer does not rotate the runner's turn token. Narrow its Slack
+  // audience first, even if the adapter response is lost. Run cleanup owns
+  // these records along with the other Slack turn receipts.
+  private async join(runId: string, participant: Record<string, string>) {
+    const id = `slack:turn:${runId}:participant:${participant.ts}`
+    await this.store.updateGatewayGrant(id, async raw => raw ?? this.box.seal(id, participant))
+    return () => this.store.updateGatewayGrant(id, async () => null)
+  }
+
+  async participants(runId: string) {
+    const rows = await this.store.listGatewayGrants(`slack:turn:${runId}:participant:`)
+    return rows.map(row => this.box.open<Record<string, string>>(row.key, row.encrypted))
+  }
+
+  async authorized(
+    installation: string, workspaceId: string, session: Pick<Session, "userId" | "teamId">, source: Record<string, string>,
+    checked?: Set<string>,
+  ) {
+    const { channel, threadTs, ownerId, senderId, ts } = source
+    if (!ownerId || !threadTs || !senderId || !channel || !ts) return false
+    if (!checked?.has(senderId)) {
+      if (!await this.members(installation, workspaceId, channel, ownerId, senderId).catch(() => false)) return false
+      checked?.add(senderId)
+    }
+    const [owner, participant, thread] = await Promise.all([
+      this.messages.profile(installation, ownerId), this.messages.profile(installation, senderId),
+      this.read(key(installation, channel, threadTs)),
+    ])
+    if (!owner || !participant || !thread || !isOwner(thread.owner, owner)
+      || session.userId !== owner.account.userId || session.teamId !== owner.account.teamId
+      || owner.linkId !== source.linkId || participant.linkId !== source.participantLinkId
+      || !source.permissionId || permission(thread, owner, participant, ts) !== source.permissionId) return false
+    return true
+  }
+}

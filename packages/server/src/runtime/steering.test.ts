@@ -1,0 +1,143 @@
+import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
+import { test } from "node:test"
+import { setTimeout as delay } from "node:timers/promises"
+import { RunSchema, SessionSchema, type RunnerTurnRequest } from "@moyai/shared"
+import { loadConfig } from "../config.js"
+import { MemoryStore } from "../db/store.js"
+import { LiteLLMGateway } from "../gateway/litellm.js"
+import { SecretBox, WorkspaceAccessRevoked } from "../workspace/messages.js"
+import { SessionOrchestrator } from "./lifecycle.js"
+import { createSandboxProvider } from "./opensandbox.js"
+import { createCheckpointStorage } from "./storage.js"
+import { steer, type Direction } from "./steering.js"
+
+test("history and harness handoff keep stopped work but exclude directions rejected before submission", async t => {
+  const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SESSION_SECRET: randomUUID() })
+  const store = new MemoryStore()
+  const sandboxes = createSandboxProvider(config)
+  t.after(() => sandboxes.close())
+  t.mock.method(sandboxes, "allocate", async () => ({
+    endpoint: "https://runner.example.test", sandboxId: "sandbox", fromWarmPool: false, profile: "portable",
+  }))
+  const turns: RunnerTurnRequest[] = []
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    if (_url.endsWith("/activity")) return Response.json({ canRelease: true })
+    if (_url.endsWith("/checkpoint") || _url.endsWith("/reset")) return Response.json({ ok: true })
+    if (_url.endsWith("/steer")) return Response.json({ outcome: "injected" })
+    const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
+    turns.push(turn)
+    if (turns.length === 1) {
+      await sessions.steerTurn({
+        sessionId: turn.sessionId, userId, teamId: null, operationKey: "reply",
+        message: { text: "review it", source }, prompt: "attachment F123\nreview it",
+      })
+    }
+    const event = turns.length === 1 ? { type: "interrupted" } : { type: "complete", text: "done" }
+    return new Response(JSON.stringify(event) + "\n")
+  })
+  const sessions = new SessionOrchestrator(
+    config, store, sandboxes, createCheckpointStorage(config), new LiteLLMGateway(config), undefined,
+    async (_session, run) => {
+      if (run.prompt === "revoked") throw new WorkspaceAccessRevoked()
+      return undefined
+    },
+  )
+  const userId = "owner"
+  const session = await sessions.createSession({ userId, harnessId: "codex" })
+  const source = { kind: "slack", senderId: "U1" }
+  async function run(sessionId: string, prompt: string, status: string) {
+    const { run } = await sessions.startTurn({ sessionId, userId, prompt, message: { text: prompt, source } })
+    for (let i = 0; i < 100 && !(await store.getRun(run.id))?.finishedAt; i++) await delay(5)
+    assert.equal((await store.getRun(run.id))?.status, status)
+  }
+  await run(session.id, "started work", "interrupted")
+  assert.ok(!JSON.stringify(await store.listEvents(session.id)).includes("F123"))
+  await run(session.id, "revoked", "failed")
+  const next = await sessions.switchHarness({ sessionId: session.id, userId, harnessId: "claude-code" })
+  await run(next.id, "continue", "completed")
+  assert.equal(turns.length, 2)
+  assert.deepEqual(turns[1].history, [
+    { role: "user", content: "started work" }, { role: "user", content: "attachment F123\nreview it" },
+  ])
+  const handoff = turns[1].workspaceFiles[".moyai/handoff-context.md"]
+  assert.match(handoff, /started work/)
+  assert.match(handoff, /attachment F123/)
+  assert.doesNotMatch(handoff, /revoked/)
+})
+
+async function fixture(privateTurn = false) {
+  const store = new MemoryStore()
+  const box = new SecretBox(randomUUID())
+  const now = new Date().toISOString()
+  const session = await store.createSession(SessionSchema.parse({
+    id: "session", userId: "owner", title: "Session", harnessId: "codex", modelId: "test", blueprintId: "test",
+    sandboxId: "sandbox", sandboxEndpoint: "https://runner.example", writerEpoch: 2, status: "running",
+    createdAt: now, updatedAt: now, lastActiveAt: now,
+  }))
+  const run = await store.createRun(RunSchema.parse({
+    ...session, sessionId: session.id, id: "run", operationKey: "original", prompt: "before", startedAt: now,
+  }))
+  const source = { kind: "slack", channel: "C1", linkId: "link", senderId: "U1" }
+  await store.appendEvent(session.id, run.id, "user_message", { text: run.prompt, source: privateTurn ? undefined : source })
+  const input: Direction = {
+    sessionId: session.id, userId: session.userId, teamId: null, operationKey: "correction",
+    prompt: "updated request", message: { text: "correction", source },
+  }
+  const send = (change: Partial<Direction> = {}) => steer(store, box, { ...input, ...change },
+    async () => ({ endpoint: session.sandboxEndpoint! }), () => {})
+  return { store, run, session, send, input }
+}
+
+test("accepted live input is recorded exactly once, even after the run finishes", async t => {
+  const { store, run, send } = await fixture()
+  const posts = t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    assert.deepEqual(JSON.parse(String(init.body)), {
+      sessionId: run.sessionId, writerEpoch: run.writerEpoch, operationKey: "correction", text: "updated request",
+    })
+    return Response.json({ outcome: "injected" })
+  })
+  assert.equal(await send(), "injected")
+  await store.updateRun(run.id, { status: "completed", finishedAt: new Date().toISOString() })
+  assert.equal(await send(), "injected")
+  assert.equal(await send({ operationKey: "new" }), "promptRequired")
+  assert.equal(posts.mock.callCount(), 1)
+  assert.deepEqual((await store.listEvents(run.sessionId)).map(e => e.payload.text), ["before", "correction"])
+})
+
+test("an idle adapter cannot start another prompt until the active run finishes", async t => {
+  const { store, run, send } = await fixture()
+  const posts = t.mock.method(globalThis, "fetch", async () => Response.json({ outcome: "promptRequired" }))
+  assert.equal(await send(), "pending")
+  await store.updateRun(run.id, { status: "completed", finishedAt: new Date().toISOString() })
+  assert.equal(await send(), "promptRequired")
+  assert.equal(posts.mock.callCount(), 1)
+})
+
+test("a lost response followed by a different runner cannot start a second prompt", async t => {
+  const { store, run, send } = await fixture()
+  let attempts = 0
+  t.mock.method(globalThis, "fetch", async () => {
+    if (++attempts === 1) throw new Error("Connection closed")
+    return new Response(null, { status: 404 })
+  })
+  assert.equal(await send(), "uncertain")
+  assert.equal(await send({ prompt: "different" }), "uncertain")
+  await store.updateRun(run.id, { status: "completed", finishedAt: new Date().toISOString() })
+  assert.equal(await send(), "uncertain")
+  assert.equal(attempts, 2)
+  assert.equal((await store.listEvents(run.sessionId)).length, 1)
+})
+
+test("a private run, replaced identity, changed audience or stale writer cannot be steered", async t => {
+  const posts = t.mock.method(globalThis, "fetch", async () => Response.json({ outcome: "injected" }))
+  assert.equal(await (await fixture(true)).send(), "pending")
+  const { store, run, send, input } = await fixture()
+  assert.equal(await send({ userId: "someone else" }), "uncertain")
+  for (const key of ["channel", "linkId"]) {
+    assert.equal(await send({ message: { text: "updated", source: { ...input.message.source, [key]: "replacement" } } }), "pending")
+  }
+  await store.updateRun(run.id, { writerEpoch: 1 })
+  assert.equal(await send(), "pending")
+  assert.equal(posts.mock.callCount(), 0)
+})

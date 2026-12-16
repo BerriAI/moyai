@@ -20,6 +20,7 @@ import { computerToolName } from "./computer/events.js"
 import { AcpRelay, type AcpRelaySession } from "./acp-relay.js"
 import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, withGitHubCredentials, withoutGitHubCredentials } from "./github-credentials.js"
 import { getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
+import type { TurnSteering } from "./steering.js"
 
 const REUSABLE_HARNESS_COMMANDS = new Set(["claude-agent-acp", "claude-code-acp", "codex-acp"])
 const ACP_HEALTH_TIMEOUT_MS = 750
@@ -319,6 +320,7 @@ export function gatewayMcpServers(
 // Only the runner can supply these endpoints, after parsing the wire request.
 type LocalServer = { url: string; token: string }
 type AcpTurn = RunnerTurnRequest & {
+  steering?: TurnSteering
   computer?: LocalServer
   skillServer?: LocalServer & { instructions: string }
   additionalServers?: Record<string, LocalServer>
@@ -427,6 +429,7 @@ type LiveProcess = {
   busy: boolean
   sessionId: string | null
   initialized?: InitializeResponse
+  supportsSteering?: boolean
   prewarmModel?: string
   capabilities?: AgentCapabilities
   handlers?: TurnHandlers
@@ -1304,6 +1307,8 @@ export class AcpBridge {
                   }
                 }
                 entry.capabilities = caps
+                const steering = init._meta?.steering
+                entry.supportsSteering = Boolean(steering && typeof steering === "object" && "supported" in steering && steering.supported === true)
                 entry.initialized = undefined
                 entry.prewarmModel = undefined
                 entry.sessionId = sessionId
@@ -1343,10 +1348,20 @@ export class AcpBridge {
                     recoveredFromMissingNativeSession ? formatRecoveryHistory(req.history) : null,
                     req.prompt,
                   ].filter(Boolean).join("\n\n")
-                  return agent.request<PromptResponse>(methods.agent.session.prompt, {
+                  const result = agent.request<PromptResponse>(methods.agent.session.prompt, {
                     sessionId: sessionId!,
                     prompt: [{ type: "text", text: prompt }],
                   })
+                  const supported = entry.supportsSteering
+                  // Keep the host in charge if the prompt ended during delivery.
+                  // An adapter-started background turn would outlive its grants.
+                  if (supported) req.steering?.connect(async text => {
+                    signal.throwIfAborted()
+                    return agent.request<{ outcome: string }>("_session/steering", {
+                      sessionId, prompt: [{ type: "text", text }], _meta: { steering: { idleBehavior: "promptRequired" } },
+                    })
+                  })
+                  try { return await result } finally { await req.steering?.disconnect() }
                 },
               )
               reusable = true
