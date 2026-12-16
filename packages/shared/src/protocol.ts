@@ -3,6 +3,12 @@ import { SkillSelection } from "./skills.js"
 import { HarnessEntrySchema } from "./catalog.js"
 
 export const RUNNER_RESET_TTL_MS = 15_000
+/** Deadline the PostgreSQL checkpoint relay enforces on a single upload or download transfer. */
+export const CHECKPOINT_TRANSFER_TIMEOUT_MS = 5 * 60_000
+/** Slack the runner's upload keeps past the relay deadline so the relay, not the client, reports the timeout. */
+export const CHECKPOINT_UPLOAD_MARGIN_MS = 15_000
+/** Runner-side budget for the checkpoint PUT: slightly longer than the relay's own transfer deadline. */
+export const CHECKPOINT_UPLOAD_TIMEOUT_MS = CHECKPOINT_TRANSFER_TIMEOUT_MS + CHECKPOINT_UPLOAD_MARGIN_MS
 export const RunnerResetSchema = z.object({
   challenge: z.string().uuid(),
   nonce: z.string().uuid(),

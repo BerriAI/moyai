@@ -2,6 +2,7 @@ import { createHmac, randomBytes, randomUUID } from "node:crypto"
 import { EventEmitter } from "node:events"
 import { SpanKind, SpanStatusCode } from "@opentelemetry/api"
 import { SandboxApiException } from "@alibaba-group/opensandbox"
+import { Agent } from "undici"
 import {
   DEFAULT_BLUEPRINTS,
   DEFAULT_HARNESSES,
@@ -31,7 +32,7 @@ import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { currentTracestate, extractTraceContext, injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
 import { leaseSeconds, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
 import type { CheckpointStorage } from "./storage.js"
-import { checkpointAbandonedAfterMs, checkpointRunnerBudgetMs } from "./checkpoint-policy.js"
+import { CHECKPOINT_RECOVERY_MARGIN_MS, checkpointAbandonedAfterMs, checkpointRunnerBudgetMs } from "./checkpoint-policy.js"
 import { GitHubAccess, GitHubAccessError } from "../github.js"
 import { SecretBox, WorkspaceAccessRevoked, workspaceDirection } from "../workspace/messages.js"
 import { workspaceReply } from "../workspace/reply.js"
@@ -107,6 +108,9 @@ export class RunnerDisconnected extends Error {
     super("Runner stream disconnected")
   }
 }
+
+// The runner responds only after bundling and upload. The AbortSignal bounds the whole request.
+export const checkpointDispatcher = new Agent({ headersTimeout: 0, bodyTimeout: 0 })
 
 const unavailable = "Runner result unavailable. Review the workspace and any external actions before retrying."
 const sandboxReclaimed = "The sandbox was reclaimed. The next turn will restore the last checkpoint if one exists."
@@ -1642,8 +1646,18 @@ export class SessionOrchestrator {
         return current.status
       })
       try {
-        const res = await fetch(`${endpoint}/checkpoint`, {
-          method: "POST", signal: AbortSignal.timeout(checkpointRunnerBudgetMs(this.storage)),
+        const budgetMs = checkpointRunnerBudgetMs(this.storage)
+        if (this.sandboxes.renew) {
+          // Cover the whole request plus the recovery margin so normal lease expiry cannot reap the
+          // sandbox mid-checkpoint. Never shorten the regular lease.
+          const seconds = Math.max(
+            leaseSeconds(this.getBlueprint(session.blueprintId)),
+            Math.ceil((budgetMs + CHECKPOINT_RECOVERY_MARGIN_MS) / 1000),
+          )
+          await this.sandboxes.renew(session.sandboxId, seconds)
+        }
+        const options = {
+          method: "POST", signal: AbortSignal.timeout(budgetMs), dispatcher: checkpointDispatcher,
           headers: injectTraceHeaders({ ...headers, "content-type": "application/json" }), redirect: "error",
           body: JSON.stringify({
             sessionId: session.id,
@@ -1651,7 +1665,8 @@ export class SessionOrchestrator {
             uploadUrl,
             nativeStatePaths: harness.nativeStatePaths,
           }),
-        }).catch(err => {
+        } satisfies RequestInit & { dispatcher: Agent }
+        const res = await fetch(`${endpoint}/checkpoint`, options).catch(err => {
           if (fork) throw new Error("Could not switch agents: the runner did not complete the workspace checkpoint.", { cause: err })
           throw err
         })

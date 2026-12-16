@@ -17,12 +17,13 @@ import { LiteLLMGateway } from "./gateway/litellm.js"
 import { createServer, type MoyaiServer } from "./index.js"
 import {
   SessionOrchestrator,
+  checkpointDispatcher,
   formatInlineHandoffTranscript,
   formatSwitchedSessionTitle,
 } from "./runtime/lifecycle.js"
 import { createSandboxProvider, type SandboxProvider } from "./runtime/opensandbox.js"
 import { CHECKPOINT_TRANSFER_TIMEOUT_MS } from "./runtime/checkpoint-postgres.js"
-import { checkpointRunnerBudgetMs } from "./runtime/checkpoint-policy.js"
+import { CHECKPOINT_RECOVERY_MARGIN_MS, checkpointRunnerBudgetMs } from "./runtime/checkpoint-policy.js"
 import type { CheckpointStorage } from "./runtime/storage.js"
 import { runnerBindKeys } from "./runtime/runner-bind.fixture.js"
 
@@ -1320,6 +1321,86 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const budget = checkpointRunnerBudgetMs(relay)
     assert.ok(budget > CHECKPOINT_TRANSFER_TIMEOUT_MS, "the caller outlasts the relay's own transfer deadline")
     assert.ok(deadlines.includes(budget), `runner request used ${deadlines.join(", ")} instead of ${budget}`)
+  })
+
+  it("renews a renewable sandbox lease past the checkpoint budget before the runner request", async t => {
+    const order: string[] = []
+    const { server, createSource } = await harnessSwitchFixture(t, async () => { order.push("checkpoint") })
+    const sourceId = await createSource("Start on Claude Code")
+    const getBlueprint = server.orchestrator.getBlueprint.bind(server.orchestrator)
+    t.mock.method(server.orchestrator, "getBlueprint", (id?: string) => ({ ...getBlueprint(id), idleTimeoutSeconds: 60 }))
+    const orchestrator = server.orchestrator as unknown as {
+      storage: CheckpointStorage
+      sandboxes: { renew?: (sandboxId: string, seconds: number) => Promise<void> }
+    }
+    const relay: CheckpointStorage = { ...orchestrator.storage, checkpointTransferTimeoutMs: CHECKPOINT_TRANSFER_TIMEOUT_MS }
+    orchestrator.storage = relay
+    const renewals: { sandboxId: string; seconds: number }[] = []
+    orchestrator.sandboxes.renew = async (sandboxId, seconds) => {
+      assert.equal((await server.store.getSession(sourceId))?.status, "checkpointing")
+      order.push("renew")
+      renewals.push({ sandboxId, seconds })
+    }
+    const before = await server.store.getSession(sourceId)
+
+    await server.orchestrator.checkpointAndRelease(sourceId)
+
+    assert.deepEqual(order, ["renew", "checkpoint"])
+    assert.equal(renewals.length, 1)
+    assert.equal(renewals[0]!.sandboxId, before?.sandboxId)
+    assert.ok(
+      renewals[0]!.seconds * 1000 >= checkpointRunnerBudgetMs(relay) + CHECKPOINT_RECOVERY_MARGIN_MS,
+      `renewed for ${renewals[0]!.seconds}s`,
+    )
+  })
+
+  it("rolls back when the checkpoint lease renewal fails and does not renew rejected admission", async t => {
+    let checkpoints = 0
+    const { server, createSource } = await harnessSwitchFixture(t, async () => { checkpoints++ })
+    const sourceId = await createSource("Start on Claude Code")
+    const orchestrator = server.orchestrator as unknown as {
+      sandboxes: { renew?: (sandboxId: string, seconds: number) => Promise<void> }
+    }
+    let renewals = 0
+    let fail = true
+    orchestrator.sandboxes.renew = async () => {
+      renewals++
+      if (fail) throw new Error("renew failed")
+    }
+
+    await assert.rejects(server.orchestrator.checkpointAndRelease(sourceId), /renew failed/)
+    assert.equal(renewals, 1)
+    assert.equal(checkpoints, 0)
+    assert.equal((await server.store.getSession(sourceId))?.status, "idle")
+
+    fail = false
+    await server.store.updateSession(sourceId, { status: "running" })
+    await assert.rejects(server.orchestrator.checkpointAndRelease(sourceId))
+    assert.equal(renewals, 1)
+    assert.equal(checkpoints, 0)
+  })
+
+  it("sends the runner checkpoint request through a dispatcher without undici header/body timeouts", async t => {
+    const { server, createSource } = await harnessSwitchFixture(t)
+    const sourceId = await createSource("Start on Claude Code")
+    const requests: Array<{ url: string, init?: RequestInit & { dispatcher?: unknown } }> = []
+    const realFetch = globalThis.fetch
+    t.mock.method(globalThis, "fetch", (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      requests.push({ url: String(input), init })
+      return realFetch(input, init)
+    })
+
+    await server.orchestrator.checkpointAndRelease(sourceId)
+
+    const checkpoint = requests.find(r => r.url.endsWith("/checkpoint"))
+    assert.ok(checkpoint, "runner /checkpoint was called")
+    assert.equal(checkpoint.init?.dispatcher, checkpointDispatcher)
+    assert.equal(checkpoint.init?.redirect, "error")
+    const sym = Object.getOwnPropertySymbols(checkpointDispatcher).find(s => s.description === "options")
+    assert.ok(sym, "undici agent options are inspectable")
+    const opts = (checkpointDispatcher as unknown as Record<symbol, { headersTimeout?: number, bodyTimeout?: number }>)[sym]
+    assert.equal(opts.headersTimeout, 0)
+    assert.equal(opts.bodyTimeout, 0)
   })
 
   it("publishes a checkpointed workspace exactly once when the switch client disconnects", async t => {
