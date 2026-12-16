@@ -22,6 +22,7 @@ it("upserts session pull requests, preserving same-head claims and clearing them
   const base = {
     repository, prNumber: 19, sessionId: "sess-upsert", branch: "feature/docs", headSha,
     greptileCleanSha: null, bugbotCleanSha: null, greptileTriggeredSha: null, bugbotTriggeredSha: null,
+    pendingPrompt: null, pendingOperationKey: null,
     status: "open" as const,
   }
   const inserted = await store.upsertSessionPullRequest(base)

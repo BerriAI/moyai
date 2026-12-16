@@ -13,6 +13,7 @@ const FAILING_CONCLUSIONS = new Set(["failure", "timed_out", "startup_failure"])
 const DETAIL_CHAR_LIMIT = 4_000
 // GitHub only redelivers webhooks on request, so transient failures retry in-process first.
 const RETRY_DELAYS_MS = [250, 1_000]
+const IDLE_POLL_MS = 2_000
 
 export interface PullRequestDetails {
   state: "open" | "closed"
@@ -140,7 +141,7 @@ export class PullRequestReviewLoop {
     private readonly store: Store,
     private readonly github: PullRequestGateway,
     private readonly sessions: SessionWaker,
-    private readonly options: { retryDelaysMs?: readonly number[] } = {},
+    private readonly options: { retryDelaysMs?: readonly number[]; idlePollMs?: number } = {},
   ) {}
 
   // Bounded retries for transient failures (busy sessions, flaky GitHub reads). The last
@@ -172,6 +173,8 @@ export class PullRequestReviewLoop {
       bugbotCleanSha: existing?.bugbotCleanSha === headSha ? headSha : null,
       greptileTriggeredSha: existing && existing.headSha === headSha ? existing.greptileTriggeredSha : null,
       bugbotTriggeredSha: existing && existing.headSha === headSha ? existing.bugbotTriggeredSha : null,
+      pendingPrompt: existing && existing.headSha === headSha ? existing.pendingPrompt : null,
+      pendingOperationKey: existing && existing.headSha === headSha ? existing.pendingOperationKey : null,
       status: existing?.greptileCleanSha === headSha && existing?.bugbotCleanSha === headSha ? "clean" : "open",
     })
     await this.triggerReviews(session.userId, row)
@@ -237,6 +240,8 @@ export class PullRequestReviewLoop {
         status: "open",
         greptileCleanSha: row.greptileCleanSha === headSha ? row.greptileCleanSha : null,
         bugbotCleanSha: row.bugbotCleanSha === headSha ? row.bugbotCleanSha : null,
+        pendingPrompt: row.headSha === headSha ? row.pendingPrompt : null,
+        pendingOperationKey: row.headSha === headSha ? row.pendingOperationKey : null,
       })
       // The owning agent's own pushes arrive here, so each new commit re-requests both reviewers.
       if (action === "synchronize" && updated) {
@@ -267,6 +272,9 @@ export class PullRequestReviewLoop {
       if (reviewed && reviewed !== row.headSha.toLowerCase()) return { handled: false }
       const reviewer = author === GREPTILE_AUTHOR ? "greptile" : "bugbot"
       if (isCleanReview(body)) {
+        // Only a verdict that names the head commit (the review's commit_id or an explicit
+        // SHA in the body) earns credit: an unattributed pass may describe an older commit.
+        if (commitId !== row.headSha && reviewed !== row.headSha) return { handled: false }
         await this.store.markPullRequestReviewerClean(row.repository, row.prNumber, row.headSha, reviewer)
         return { handled: true, woke: false }
       }
@@ -302,7 +310,8 @@ export class PullRequestReviewLoop {
     return { handled: woke, woke }
   }
 
-  // A busy session or a transient failure throws, failing the delivery so GitHub retries it.
+  // A transient failure throws, failing the delivery so GitHub retries it. A busy session
+  // queues the wake durably instead, delivered as soon as its active turn completes.
   private async wake(row: SessionPullRequest, eventId: string, detail: string): Promise<boolean> {
     if (row.status !== "open") return false
     const session = await this.store.getSession(row.sessionId)
@@ -314,13 +323,45 @@ export class PullRequestReviewLoop {
       "Address what is actionable in the existing checkout: fix the findings, commit, and push the update through the Moyai pull request flow for this branch.",
       `Do not post pull request comments from this session and never write ${GREPTILE_TRIGGER} or "${BUGBOT_TRIGGER}": Moyai re-requests both reviewers automatically on your next push, and your own replies would wake this session again. When a finding needs no change, explain that in your turn summary instead.`,
     ].join("\n\n")
-    await this.withRetries(() => this.sessions.startTurn({
-      sessionId: session.id,
-      userId: session.userId,
-      teamId: session.teamId,
-      prompt,
-      operationKey: `pr-review:${row.prNumber}:${row.headSha}:${eventId}`,
-    }))
+    const operationKey = `pr-review:${row.prNumber}:${row.headSha}:${eventId}`
+    try {
+      await this.withRetries(() => this.sessions.startTurn({
+        sessionId: session.id, userId: session.userId, teamId: session.teamId, prompt, operationKey,
+      }))
+    } catch (error) {
+      if ((error as { statusCode?: number }).statusCode !== 409) throw error
+      // The newest wake wins; once delivered, the session sees the pull request's full state.
+      await this.store.updateSessionPullRequest(row.repository, row.prNumber, {
+        pendingPrompt: prompt, pendingOperationKey: operationKey,
+      })
+      void this.deliverWhenIdle(row.repository, row.prNumber).catch(() => {})
+    }
     return true
+  }
+
+  // A new push clears the queued wake with its head commit, and startTurn deduplicates
+  // by operation key, so polling until the turn finishes can only deliver it once.
+  private async deliverWhenIdle(repository: string, prNumber: number): Promise<void> {
+    for (;;) {
+      await sleep(this.options.idlePollMs ?? IDLE_POLL_MS, undefined, { ref: false })
+      const row = await this.store.getSessionPullRequest(repository, prNumber)
+      if (!row?.pendingPrompt || !row.pendingOperationKey || row.status !== "open") return
+      const session = await this.store.getSession(row.sessionId)
+      if (!session) return
+      if (await this.store.hasUnfinishedRun(row.sessionId)) continue
+      try {
+        await this.sessions.startTurn({
+          sessionId: session.id, userId: session.userId, teamId: session.teamId,
+          prompt: row.pendingPrompt, operationKey: row.pendingOperationKey,
+        })
+      } catch (error) {
+        if ((error as { statusCode?: number }).statusCode === 409) continue
+        throw error
+      }
+      await this.store.updateSessionPullRequest(repository, prNumber, {
+        pendingPrompt: null, pendingOperationKey: null,
+      })
+      return
+    }
   }
 }

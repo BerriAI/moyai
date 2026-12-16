@@ -135,6 +135,8 @@ export const sessionPullRequestsTable = pgTable(
     bugbotCleanSha: text("bugbot_clean_sha"),
     greptileTriggeredSha: text("greptile_triggered_sha"),
     bugbotTriggeredSha: text("bugbot_triggered_sha"),
+    pendingPrompt: text("pending_prompt"),
+    pendingOperationKey: text("pending_operation_key"),
     status: text("status").notNull().default("open"),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
@@ -391,6 +393,8 @@ CREATE TABLE IF NOT EXISTS session_pull_requests (
   bugbot_clean_sha TEXT,
   greptile_triggered_sha TEXT,
   bugbot_triggered_sha TEXT,
+  pending_prompt TEXT,
+  pending_operation_key TEXT,
   status TEXT NOT NULL DEFAULT 'open',
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   PRIMARY KEY (repository, pr_number)

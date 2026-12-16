@@ -70,6 +70,9 @@ export interface SessionPullRequest {
   bugbotCleanSha: string | null
   greptileTriggeredSha: string | null
   bugbotTriggeredSha: string | null
+  /** A wake the owning session could not take while busy, delivered once its turn finishes. */
+  pendingPrompt: string | null
+  pendingOperationKey: string | null
   status: "open" | "clean" | "closed"
   updatedAt: string
 }
@@ -1196,6 +1199,8 @@ export class PostgresStore implements Store {
           bugbotCleanSha: keep(sql.raw("bugbot_clean_sha")),
           greptileTriggeredSha: keep(sql.raw("greptile_triggered_sha")),
           bugbotTriggeredSha: keep(sql.raw("bugbot_triggered_sha")),
+          pendingPrompt: keep(sql.raw("pending_prompt")),
+          pendingOperationKey: keep(sql.raw("pending_operation_key")),
           status: sql`CASE WHEN ${sameHead} AND ${sessionPullRequestsTable.status} = 'clean' THEN 'clean' ELSE excluded.status END`,
           updatedAt: new Date(),
         },
@@ -1229,6 +1234,7 @@ export class PostgresStore implements Store {
       RETURNING repository, pr_number AS "prNumber", session_id AS "sessionId", branch, head_sha AS "headSha",
         greptile_clean_sha AS "greptileCleanSha", bugbot_clean_sha AS "bugbotCleanSha",
         greptile_triggered_sha AS "greptileTriggeredSha", bugbot_triggered_sha AS "bugbotTriggeredSha",
+        pending_prompt AS "pendingPrompt", pending_operation_key AS "pendingOperationKey",
         status, updated_at AS "updatedAt"`)
     const row = result.rows[0] as (Omit<SessionPullRequest, "updatedAt"> & { updatedAt: Date }) | undefined
     return row ? { ...row, status: row.status as SessionPullRequest["status"], updatedAt: toIso(row.updatedAt) } : null
@@ -1767,6 +1773,8 @@ export class MemoryStore implements Store {
       bugbotCleanSha: current?.bugbotCleanSha ?? pr.bugbotCleanSha,
       greptileTriggeredSha: current?.greptileTriggeredSha ?? pr.greptileTriggeredSha,
       bugbotTriggeredSha: current?.bugbotTriggeredSha ?? pr.bugbotTriggeredSha,
+      pendingPrompt: current?.pendingPrompt ?? pr.pendingPrompt,
+      pendingOperationKey: current?.pendingOperationKey ?? pr.pendingOperationKey,
       status: current?.status === "clean" ? "clean" : pr.status,
       updatedAt: new Date().toISOString(),
     }

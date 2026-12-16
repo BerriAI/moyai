@@ -32,7 +32,7 @@ async function fixture(env: NodeJS.ProcessEnv = {}) {
   }))
   const comments: string[] = []
   const turns: { sessionId: string; prompt: string; operationKey: string; userId: string }[] = []
-  const state = { failTurns: 0, failDetails: 0, failComment: null as string | null }
+  const state = { failTurns: 0, hardFailTurns: 0, failDetails: 0, failComment: null as string | null }
   let details: PullRequestDetails = { state: "open", mergeable: true, mergeableState: "clean", headSha }
   const loop = new PullRequestReviewLoop(store, {
     appSlug: async () => "moyai-app",
@@ -50,10 +50,14 @@ async function fixture(env: NodeJS.ProcessEnv = {}) {
         state.failTurns--
         throw Object.assign(new Error("This session is busy."), { statusCode: 409 })
       }
+      if (state.hardFailTurns > 0) {
+        state.hardFailTurns--
+        throw new Error("Turn admission failed.")
+      }
       turns.push(params)
       return {}
     },
-  }, { retryDelaysMs: [1, 1] })
+  }, { retryDelaysMs: [1, 1], idlePollMs: 5 })
   const app = Fastify()
   registerGitHubHook(app, loadConfig({ MOYAI_AUTH_MODE: "local", GITHUB_WEBHOOK_SECRET: webhookSecret, ...env }), store, loop)
   return {
@@ -175,6 +179,7 @@ describe("pull request review loop", () => {
       const base = {
         repository, prNumber, sessionId: "sess-pr", branch: input.branch, headSha,
         greptileCleanSha: null, bugbotCleanSha: null, greptileTriggeredSha: null, bugbotTriggeredSha: null,
+        pendingPrompt: null, pendingOperationKey: null,
         status: "open" as const,
       }
       await store.upsertSessionPullRequest(base)
@@ -283,11 +288,11 @@ describe("pull request review loop", () => {
     const { app, session, loop, turns, state } = await fixture()
     try {
       await loop.trackPullRequest(session, input, prUrl)
-      state.failTurns = 3
+      state.hardFailTurns = 3
       const failed = await deliver(app, "issue_comment", issueComment("cursor[bot]", "Bug: flaky wake"), { id: "d-retry" })
       assert.equal(failed.statusCode, 503)
       assert.deepEqual(turns, [])
-      state.failTurns = 0
+      state.hardFailTurns = 0
       const retried = await deliver(app, "issue_comment", issueComment("cursor[bot]", "Bug: flaky wake"), { id: "d-retry" })
       assert.equal(retried.statusCode, 200)
       assert.equal(retried.json().deduplicated, false)
@@ -295,19 +300,44 @@ describe("pull request review loop", () => {
     } finally { await app.close() }
   })
 
+  it("queues a finding durably while the session is busy and delivers it once the turn finishes", async () => {
+    const { app, store, session, loop, turns, state } = await fixture()
+    try {
+      await loop.trackPullRequest(session, input, prUrl)
+      state.failTurns = Number.MAX_SAFE_INTEGER
+      const busy = await deliver(app, "issue_comment", issueComment("cursor[bot]", "Bug: lost while busy"), { id: "d-busy" })
+      assert.equal(busy.statusCode, 200)
+      assert.deepEqual(turns, [])
+      const queued = await store.getSessionPullRequest(repository, prNumber)
+      assert.match(queued?.pendingPrompt ?? "", /lost while busy/)
+      assert.equal(queued?.pendingOperationKey, `pr-review:${prNumber}:${headSha}:d-busy`)
+      // The turn finishes: the idle watcher delivers the queued wake and clears it.
+      state.failTurns = 0
+      for (let i = 0; i < 400 && turns.length === 0; i++) await new Promise(resolve => setTimeout(resolve, 10))
+      assert.equal(turns.length, 1)
+      assert.match(turns[0].prompt, /lost while busy/)
+      assert.equal(turns[0].operationKey, `pr-review:${prNumber}:${headSha}:d-busy`)
+      const flushed = await store.getSessionPullRequest(repository, prNumber)
+      assert.equal(flushed?.pendingPrompt, null)
+      assert.equal(flushed?.pendingOperationKey, null)
+    } finally { await app.close() }
+  })
+
   it("stops the loop once Greptile and Bugbot are both clean on the same commit", async () => {
     const { app, store, session, loop, turns } = await fixture()
     try {
       await loop.trackPullRequest(session, input, prUrl)
-      // Stale verdicts for an earlier commit never credit the current head.
+      // Stale verdicts for an earlier commit, and verdicts that name no commit at all,
+      // never credit the current head.
       await deliver(app, "issue_comment", issueComment("cursor[bot]", `No bugs found for commit ${nextSha}`))
       await deliver(app, "pull_request_review_comment", reviewComment("greptile-apps[bot]", "No issues found", nextSha))
+      await deliver(app, "issue_comment", issueComment("cursor[bot]", "Bugbot reviewed the changes: no bugs found."))
       assert.equal((await store.getSessionPullRequest(repository, prNumber))?.bugbotCleanSha, null)
       assert.equal((await store.getSessionPullRequest(repository, prNumber))?.greptileCleanSha, null)
       // Concurrent clean verdicts both land; the second one flips the loop to clean.
       await Promise.all([
         deliver(app, "pull_request_review", reviewEvent("greptile-apps[bot]", `Greptile found no issues for commit ${headSha}. Confidence score: 5/5`)),
-        deliver(app, "issue_comment", issueComment("cursor[bot]", "Bugbot reviewed the changes: no bugs found.")),
+        deliver(app, "issue_comment", issueComment("cursor[bot]", `Bugbot reviewed commit ${headSha}: no bugs found.`)),
       ])
       const clean = await store.getSessionPullRequest(repository, prNumber)
       assert.deepEqual(
