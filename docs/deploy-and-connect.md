@@ -46,6 +46,8 @@ Each part can be placed or skipped on its own:
 
 OpenSandbox installs cluster-wide CRDs, so a cluster holds one install; the script stops if it finds another and asks for `--opensandbox-domain` instead. Run `bash install.sh --help` for every option. The rest of this section shows the same steps by hand.
 
+Once Moyai is running, single sign-on, the LiteLLM gateway, GitHub, and Slack are all connected from **Settings**, as sections 2 to 5 describe. GitHub and Slack call Moyai back on its public URL, so before connecting them on a port-forward install, run the script again with `--public-url` and route that hostname to Moyai.
+
 ### Install Temporal
 
 On your PostgreSQL server, create two more databases named `temporal` and `temporal_visibility`, both owned by the Temporal database user. Replace the PostgreSQL address and username below. The chart initializes the schemas and registers a Temporal namespace named `moyai`.
@@ -235,11 +237,13 @@ Moyai applies these settings on startup when the Helm settings change. On a fres
 
 ## 3. Connect LiteLLM for models and MCP tools
 
-1. Point `gateway.apiBase` at your LiteLLM gateway. In LiteLLM, [enable JWT authentication](https://docs.litellm.ai/docs/proxy/token_auth) for the Okta issuer and audience, then [map the JWT's user and team claims](https://docs.litellm.ai/docs/proxy/jwt_user_team_auth). Moyai forwards the Okta access JWT directly to the gateway and renews it through Okta.
-2. Give the team access to the models and [register and grant access to MCP servers](https://docs.litellm.ai/docs/mcp) in LiteLLM. Use a model the team can access for `gateway.defaultModel`.
-3. Sign in to Moyai through Okta. Check the model picker in a new chat, then open **Integrations → Connectors** to verify the MCP servers. Try a tool in an interactive chat with a harness that supports HTTP MCP. Bot chats and automations do not get these interactive MCP credentials.
+1. As a Moyai admin, open **Settings → AI Gateway** and enter your LiteLLM **Gateway URL**. Choose an **Authentication method**, then **Save changes**:
+   - **Service account token**: paste a scoped LiteLLM key. Everyone, including password users, uses that key's gateway permissions. Choose **Test saved connection** to check it.
+   - **Token exchange**: Moyai forwards each user's Okta access JWT to the gateway and renews it through Okta. Set up single sign-on first. In LiteLLM, [enable JWT authentication](https://docs.litellm.ai/docs/proxy/token_auth) for the Okta issuer and audience, then [map the JWT's user and team claims](https://docs.litellm.ai/docs/proxy/jwt_user_team_auth). Sign in with SSO to test; password accounts cannot use this method.
+2. Give the team access to the models and [register and grant access to MCP servers](https://docs.litellm.ai/docs/mcp) in LiteLLM. Choose a model the team can access under **Settings → Session defaults**, or set `gateway.defaultModel` at install time.
+3. Sign in to Moyai. Check the model picker in a new chat, then open **Integrations → Connectors** to verify the MCP servers. Try a tool in an interactive chat with a harness that supports HTTP MCP. Bot chats and automations do not get these interactive MCP credentials.
 
-SSO users do not need a shared gateway key. To give password users access to models and MCP tools, create a Kubernetes Secret with a scoped `LITELLM_API_KEY` and set `gateway.existingSecret` to its name. LiteLLM applies that key's permissions to gateway requests from password users.
+To set the gateway at install time instead, set `gateway.apiBase` (`--gateway-url` with the install script). For a shared key, create a Kubernetes Secret with a scoped `LITELLM_API_KEY` and set `gateway.existingSecret` to its name; the script does this when `LITELLM_API_KEY` is set in its environment.
 
 ## 4. Connect GitHub
 
