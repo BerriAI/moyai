@@ -26,7 +26,12 @@ export function ConnectorSetupDialog({ catalog, initial, close, refresh, select,
   const [audience, setAudience] = React.useState<ConnectorSetup["audience"]>(
     initial?.startsWith("share-") && catalog.teams.length && catalog.action === "configure" ? "teams" : "personal")
   const [selected, setSelected] = React.useState<string[]>(catalog.teams.length === 1 ? [catalog.teams[0].id] : [])
-  const [requestId] = React.useState(() => crypto.randomUUID())
+  // Keep an ID only for unchanged retries. Never retain the token to compare attempts.
+  const requestId = React.useRef<string | undefined>(undefined)
+  function resetAttempt() {
+    requestId.current = undefined
+    setError("")
+  }
   const [region, setRegion] = React.useState<"us" | "eu">("us")
   const [writes, setWrites] = React.useState(false)
   const [busy, setBusy] = React.useState(false)
@@ -44,6 +49,7 @@ export function ConnectorSetupDialog({ catalog, initial, close, refresh, select,
     if (!provider || busy || catalog.action === "none") return
     const form = event.currentTarget
     const data = new FormData(form)
+    if (shared) requestId.current ??= crypto.randomUUID()
     setBusy(true)
     setError("")
     try {
@@ -51,7 +57,7 @@ export function ConnectorSetupDialog({ catalog, initial, close, refresh, select,
         provider, action: catalog.action, audience, teams: data.getAll("team").map(String),
         region,
         read_only: !writes,
-        ...(shared ? { request_id: requestId, token: String(data.get("token") || "").trim() } : {}),
+        ...(shared ? { request_id: requestId.current, token: String(data.get("token") || "").trim() } : {}),
       })
       form.reset()
       setResult(receipt)
@@ -67,7 +73,8 @@ export function ConnectorSetupDialog({ catalog, initial, close, refresh, select,
     if (connectorLabel(server.name) !== name || server.state === "external") return false
     const variant = connectorVariant(server.name)
     if (request) return !variant || variant.region === region
-    return variant && !variant.shared && variant.region === region && variant.readOnly === !writes
+    if (!variant) return /_personal(?:_[a-f0-9]{12})?$/.test(server.name)
+    return !variant.shared && variant.region === region && variant.readOnly === !writes
   })
   const pending = provider && catalog.pending.some(key => connectorLabel(key) === name &&
     (connectorVariant(key)?.region ?? region) === region)
@@ -81,7 +88,7 @@ export function ConnectorSetupDialog({ catalog, initial, close, refresh, select,
       {result.status === "sharing_failed" && dashboard &&
         <Button asChild><a href={dashboard} target="_blank" rel="noreferrer">Check access in LiteLLM</a></Button>}
     </> : provider ? <>
-      <Button variant="ghost" disabled={busy} onClick={() => { setProvider(undefined); setAudience("personal"); setRegion("us"); setWrites(false); setError("") }}>Back</Button>
+      <Button variant="ghost" disabled={busy} onClick={() => { setProvider(undefined); setAudience("personal"); setRegion("us"); setWrites(false); resetAttempt() }}>Back</Button>
       {duplicate ? <Button onClick={() => { close(); select(duplicate) }}>View connector</Button>
         : !(pending && request) && <Button form={formId} disabled={busy || (audience === "teams" && !selected.some(id => catalog.teams.some(t => t.id === id)))}>{busy ? "Saving…" : submitLabel}</Button>}
     </> : dashboard && <Button variant="ghost" asChild><a href={dashboard} target="_blank" rel="noreferrer">More connectors in LiteLLM</a></Button>}>
@@ -96,7 +103,7 @@ export function ConnectorSetupDialog({ catalog, initial, close, refresh, select,
           : !shared ? "Finish signing in through LiteLLM, then return to Moyai."
           : created ? "Access was granted. Type @ in chat to use this connector."
           : "Saved. Refresh Integrations to check availability."}
-      </p> : <form id={formId} onSubmit={submit} className="integration-details">
+      </p> : <form id={formId} onSubmit={submit} onChangeCapture={resetAttempt} className="integration-details">
       {!request && <Field label="Available to">
         <select className="management-input" value={audience} disabled={busy}
           onChange={event => setAudience(event.target.value as ConnectorSetup["audience"])}>
@@ -115,7 +122,7 @@ export function ConnectorSetupDialog({ catalog, initial, close, refresh, select,
         </div>}
       {duplicate ? <p>{name} is already configured. Open the existing connector to check its status.</p>
         : pending && request ? <p role="status">Pending admin approval</p> : <>
-        {audience === "teams" && <fieldset className="connector-teams"><legend>Teams with access</legend>
+        {audience === "teams" && <fieldset className="connector-teams" disabled={busy}><legend>Teams with access</legend>
           {catalog.teams.map(team => <label className="management-check" key={team.id}>
             <input type="checkbox" name="team" value={team.id} checked={selected.includes(team.id)}
               onChange={event => setSelected(event.target.checked ? [...selected, team.id] : selected.filter(id => id !== team.id))} />{team.name}
@@ -124,7 +131,7 @@ export function ConnectorSetupDialog({ catalog, initial, close, refresh, select,
         {shared ? <Field label={name + " API token"} hint={provider === "pylon"
           ? "Everyone acts as this account. Use a dedicated Pylon account with the MCP Access role."
           : "Everyone acts as this account. Use a dedicated account with limited permissions."}>
-          <input type="password" autoComplete="off" name="token" required maxLength={4096} />
+          <input type="password" autoComplete="off" name="token" required disabled={busy} maxLength={4096} />
         </Field> : <p className="management-muted">{request
           ? "An admin will review your request. If approved, sign in with your own account."
           : "Only your account will be connected. You’ll sign in through LiteLLM."}</p>}
