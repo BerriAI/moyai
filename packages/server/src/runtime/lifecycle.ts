@@ -173,12 +173,26 @@ export class SessionOrchestrator {
         reading = false
       }
     }
-    const poll = this.durable || this.store instanceof PostgresStore ? setInterval(catchUp, 500) : undefined
+    const unsubscribePush = this.store.subscribeEvents?.(sessionId, () => { void catchUp() })
+    const needsFallbackPoll = Boolean(this.durable || this.store instanceof PostgresStore || unsubscribePush)
+    let pollTimer: NodeJS.Timeout | null = null
+    const schedulePoll = () => {
+      if (closed || !needsFallbackPoll) return
+      const delay = this.store.isEventPushConnected?.() ? 5_000 : 500
+      pollTimer = setTimeout(() => {
+        pollTimer = null
+        void catchUp().finally(schedulePoll)
+      }, delay)
+    }
     this.bus.on(channel, catchUp)
-    void catchUp()
+    void catchUp().finally(schedulePoll)
     return () => {
       closed = true
-      clearInterval(poll)
+      if (pollTimer) {
+        clearTimeout(pollTimer)
+        pollTimer = null
+      }
+      unsubscribePush?.()
       this.bus.off(channel, catchUp)
     }
   }
