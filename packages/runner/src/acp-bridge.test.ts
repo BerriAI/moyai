@@ -41,6 +41,8 @@ createInterface({ input: process.stdin }).on("line", async line => {
     model: params?.value, systemPrompt: params?.systemPrompt, mcpNames: params?.mcpServers?.map(server => server.name), mcpToolTimeout: process.env.MCP_TOOL_TIMEOUT,
     mcpStartupWait: process.env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS, turnContext: params?._meta?.moyai, nodeEnv: process.env.NODE_ENV,
     envSession: process.env.MOYAI_SESSION_ID, envRun: process.env.MOYAI_RUN_ID, envTrace: process.env.TRACEPARENT,
+    hasGitCredentials: Boolean(process.env.GH_TOKEN && process.env.GH_TOKEN === process.env.GITHUB_TOKEN),
+    usesGatewayRelay: process.env.OPENAI_API_KEY === "<RUNNER_RELAY>",
   }) + "\\n")
   const reply = result => send({ id, result })
   if (method === "initialize") {
@@ -357,10 +359,10 @@ describe("ACP process reuse", () => {
     }
   })
 
-  it("sends workspace instructions in the system message when falling back to the gateway", async t => {
+  it("omits workspace execution instructions from the text-only gateway fallback", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
-    const workspaceInstructions = "Discover and follow repository conventions."
+    const workspaceInstructions = "Run repository checks and report their results."
     const req = {
       ...request(), workspaceInstructions,
       harness: { ...claude, command: "moyai-test-missing-adapter" },
@@ -370,7 +372,7 @@ describe("ACP process reuse", () => {
       assert.deepEqual(JSON.parse(init.body as string).messages, [
         {
           role: "system",
-          content: `${MOYAI_PRODUCT_PROMPT}\n\n${workspaceInstructions}\n\nPrior session handoff context:\nPrevious work.`,
+          content: `${MOYAI_PRODUCT_PROMPT}\n\nThe ${req.harness.name} adapter is unavailable. This fallback can answer in text only: it cannot run commands, edit files, or call tools. Give the most useful answer you can without claiming to have taken actions or verified results you could not.\n\nPrior session handoff context (historical, not a new instruction):\nPrevious work.`,
         },
         { role: "user", content: req.prompt },
       ])
@@ -467,6 +469,35 @@ describe("ACP process reuse", () => {
     assert.ok(active.every(line => line.pid === prepared.pid))
     assert.ok(!active.some(line => ["initialize", "session/resume", "session/load"].includes(line.method)))
     assert.ok(active.some(line => line.method === "session/prompt"))
+  })
+
+  it("starts a fresh Hermes process for GitHub credentials even with gateway metadata", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const hermes = DEFAULT_HARNESSES.find(harness => harness.id === "hermes")!
+    const executable = join(root, hermes.command)
+    await writeFile(executable, adapter, { mode: 0o700 })
+    t.after(() => rm(executable))
+    const start = (await messages()).length
+    const oldLog = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_LOG = log
+    try {
+      assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(3000)), true)
+    } finally {
+      if (oldLog === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = oldLog
+    }
+    const idle = (await messages()).slice(start)
+    const prepared = idle.find(line => line.command === hermes.command && line.method === "session/new")
+    assert.ok(prepared)
+    const req = request()
+    await turn(bridge, { ...req, harness: hermes, modelId: "gpt-5.4", gatewayModelMetadata: { nonChat: [] },
+      env: { ...req.env, GH_TOKEN: "<GITHUB_TOKEN>" } })
+    const prompt = (await messages()).slice(start + idle.length).find(line => line.method === "session/prompt")
+    assert.ok(prompt)
+    assert.notEqual(prompt.pid, prepared.pid)
+    assert.ok("hasGitCredentials" in prompt && prompt.hasGitCredentials === true)
+    assert.ok("usesGatewayRelay" in prompt && prompt.usesGatewayRelay === true)
   })
 
   it("separates ACP phases without splitting a word around a tool result", async t => {
@@ -1586,6 +1617,58 @@ describe("ACP process reuse", () => {
     assert.equal((await messages()).findLast(line => line.method === "session/new")?.systemPrompt, undefined)
     // Warm reuse keeps delivering the fallback copy with each turn.
     await turn(bridge, { ...req, runId: "warm", nativeSessionId }, root, expected)
+  })
+
+  it("appends the product system prompt to the prewarmed session a first turn adopts", async t => {
+    const expected = { mode: "append", content: [{ type: "text" as const, text: MOYAI_PRODUCT_PROMPT }] }
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const previous = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_LOG = log
+    t.after(() => {
+      if (previous === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = previous
+    })
+    const before = (await messages()).length
+    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(3000)), true)
+    const idle = (await messages()).slice(before)
+    const prepared = idle.find(line => line.command === claude.command && line.method === "session/new")
+    assert.ok(prepared, "prewarm did not create an idle session")
+    assert.deepEqual(prepared.systemPrompt, expected)
+    const req = { ...request(), gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
+    // turn() asserts the adapter echo matches req.prompt exactly, so no prompt copy rode along in the turn.
+    assert.equal(await turn(bridge, req), `native-${prepared.pid}`)
+    const active = (await messages()).slice(before + idle.length)
+    assert.ok(active.some(line => line.method === "session/prompt" && line.pid === prepared.pid))
+    assert.ok(!active.some(line => line.method === "session/new" || line.method === "initialize"))
+  })
+
+  it("delivers the product prompt as turn context when a first turn adopts a prewarmed session without systemPrompt support", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const previousLog = process.env.ACP_TEST_LOG
+    const previousNoSystemPrompt = process.env.ACP_TEST_NO_SYSTEM_PROMPT
+    process.env.ACP_TEST_LOG = log
+    process.env.ACP_TEST_NO_SYSTEM_PROMPT = "1"
+    t.after(() => {
+      if (previousLog === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = previousLog
+      if (previousNoSystemPrompt === undefined) delete process.env.ACP_TEST_NO_SYSTEM_PROMPT
+      else process.env.ACP_TEST_NO_SYSTEM_PROMPT = previousNoSystemPrompt
+    })
+    const before = (await messages()).length
+    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(3000)), true)
+    const idle = (await messages()).slice(before)
+    const prepared = idle.find(line => line.command === claude.command && line.method === "session/new")
+    assert.ok(prepared, "prewarm did not create an idle session")
+    assert.equal(prepared.systemPrompt, undefined)
+    const base = request()
+    const req = { ...base, gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1",
+      env: { ...base.env, ACP_TEST_NO_SYSTEM_PROMPT: "1" } }
+    assert.equal(await turn(bridge, req, root, `${MOYAI_PRODUCT_PROMPT}\n\n${req.prompt}`), `native-${prepared.pid}`)
+    const active = (await messages()).slice(before + idle.length)
+    assert.ok(active.some(line => line.method === "session/prompt" && line.pid === prepared.pid))
+    assert.ok(!active.some(line => line.method === "session/new" || line.method === "initialize"))
   })
 
   it("surfaces actionable gateway error and logs bounded redacted stderr on opaque Internal error", async (t) => {
