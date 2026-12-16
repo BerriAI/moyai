@@ -103,7 +103,59 @@ const transcriptKinds: readonly SessionEventKind[] = [
 ]
 const conversationKinds: readonly SessionEventKind[] = ["user_message", "assistant_message"]
 const contextCharLimit = 64_000
+const inlineHandoffCharLimit = 16_000
 const handoffTruncation = "[Earlier transcript content omitted for length.]"
+
+export function formatSwitchedSessionTitle(
+  sourceTitle: string,
+  targetHarnessId: string,
+  knownHarnessIds: Iterable<string>,
+): string {
+  const ids = new Set<string>([targetHarnessId])
+  for (const id of knownHarnessIds) ids.add(id)
+  let base = sourceTitle.trim()
+  while (base.length > 0) {
+    const match = /(?:^|\s+)\(([^()]+)\)$/.exec(base)
+    if (!match || !ids.has(match[1])) break
+    base = base.slice(0, match.index).trimEnd()
+  }
+  return base ? `${base} (${targetHarnessId})` : `(${targetHarnessId})`
+}
+
+function sliceTailSafe(text: string, maxUnits: number): string {
+  if (maxUnits <= 0) return ""
+  if (text.length <= maxUnits) return text
+  const start = text.length - maxUnits
+  const code = text.charCodeAt(start)
+  return code >= 0xdc00 && code <= 0xdfff ? text.slice(start + 1) : text.slice(start)
+}
+
+export function formatInlineHandoffTranscript(
+  entries: readonly string[],
+  handoffPath: string,
+  charLimit = inlineHandoffCharLimit,
+  earlierTruncated = false,
+): string {
+  if (entries.length === 0) return "(No prior conversation messages recorded.)"
+  const omission = `[Earlier transcript omitted; read \`${handoffPath}\` for the full history.]\n\n`
+  const full = entries.join("\n").trim()
+  if (!earlierTruncated && full.length <= charLimit) return full
+  const budget = Math.max(0, charLimit - omission.length)
+  if (full.length <= budget) return `${omission}${full}`
+  let start = entries.length
+  let remaining = budget
+  while (start > 0) {
+    const entry = entries[start - 1]
+    const cost = entry.length + (start < entries.length ? 1 : 0)
+    if (cost > remaining) break
+    remaining -= cost
+    start--
+  }
+  if (start === entries.length) {
+    return `${omission}${sliceTailSafe(entries[entries.length - 1], budget)}`.trim()
+  }
+  return `${omission}${entries.slice(start).join("\n")}`.trim()
+}
 
 export class SessionBusy extends Error {
   readonly statusCode = 409
@@ -1397,7 +1449,7 @@ export class SessionOrchestrator {
     const linked = this.newSession({
       userId: params.userId,
       teamId: account ? account.user.teamId : source.teamId,
-      title: `${source.title} (${params.harnessId})`,
+      title: formatSwitchedSessionTitle(source.title, params.harnessId, [...this.harnesses.keys(), source.harnessId]),
       harnessId: params.harnessId,
       blueprintId: params.blueprintId ?? source.blueprintId,
       modelId: params.modelId ?? source.modelId,
@@ -1476,7 +1528,7 @@ export class SessionOrchestrator {
     const transcriptLines: string[] = [
       `# Prior Session Handoff`,
       ``,
-      `- **Source Session:** ${source.title} (\`${source.id}\`)`,
+      `- **Source Session ID:** \`${source.id}\``,
       `- **Previous Harness:** ${sourceHarnessName} (\`${source.harnessId}\`)`,
       ...(statePaths.length > 0
         ? [`- **Previous Harness State Paths in Workspace:** ${statePaths.map((p) => `\`${p}\``).join(", ")}`]
@@ -1551,11 +1603,15 @@ export class SessionOrchestrator {
         ? ` and the previous harness's state directory (${statePaths.map((p) => `\`${p}\``).join(", ")}) is preserved in the workspace`
         : ""
 
+    const inlineTranscript = formatInlineHandoffTranscript(entries, handoffPath, inlineHandoffCharLimit, truncated)
+
     const injectedPrompt = [
       `[Moyai Harness Handoff]`,
-      `This session was switched from a previous ${sourceHarnessName} session ("${source.title.slice(0, 200)}", id: ${source.id}).`,
-      `The prior conversation transcript has been written to \`${handoffPath}\` at the workspace root${stateNote}.`,
-      `Read \`${handoffPath}\` from the workspace root (and inspect the previous harness state directory if needed) to carry over context before answering the user's request below.`,
+      `This session was switched from a previous ${sourceHarnessName} session (id: ${source.id}).`,
+      `The full prior conversation transcript is saved at \`${handoffPath}\` at the workspace root${stateNote}.`,
+      ``,
+      `Prior conversation:`,
+      inlineTranscript,
       ``,
       `User request:`,
       run.prompt,

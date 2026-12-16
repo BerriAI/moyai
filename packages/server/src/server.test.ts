@@ -12,7 +12,11 @@ import { loadConfig } from "./config.js"
 import { createServer, type MoyaiServer } from "./index.js"
 import { PostgresStore } from "./db/store.js"
 import { LiteLLMGateway } from "./gateway/litellm.js"
-import { SessionOrchestrator } from "./runtime/lifecycle.js"
+import {
+  SessionOrchestrator,
+  formatInlineHandoffTranscript,
+  formatSwitchedSessionTitle,
+} from "./runtime/lifecycle.js"
 import { createSandboxProvider } from "./runtime/opensandbox.js"
 
 async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise<void>, databaseUrl?: string) {
@@ -1037,6 +1041,98 @@ describe("@moyai/server end-to-end lifecycle", () => {
     })
     assert.equal(result.statusCode, 201, result.body)
     assert.equal(result.json().session.latestCheckpointKey, null)
+  })
+
+  it("carries full prior context inline on harness switch without leaking the truncated 64-char session title", async t => {
+    const { prompts, workspaceFor, createSource, send, switchToCodex } = await harnessSwitchFixture(t)
+    const fullPrompt = "Please inspect and summarize the public repository BerriAI/litellm-lens-example in three bullets."
+    const sourceId = await createSource(fullPrompt)
+    const linkedId = await switchToCodex(sourceId)
+    await send(linkedId, "Without using tools, which repository was requested?")
+
+    const injectedPrompt = prompts.at(-1) ?? ""
+    const handoffFile = await readFile(join(await workspaceFor(linkedId), ".moyai", "handoff-context.md"), "utf8")
+    assert.match(injectedPrompt, /BerriAI\/litellm-lens-example/)
+    assert.doesNotMatch(injectedPrompt, /BerriAI\/litel(?![lm])/)
+    assert.match(handoffFile, /BerriAI\/litellm-lens-example/)
+    assert.doesNotMatch(handoffFile, /BerriAI\/litel(?![lm])/)
+  })
+
+  it("replaces previous harness suffixes instead of stacking them across repeated switches", async t => {
+    const { server } = await harnessSwitchFixture(t)
+    const created = await server.app.inject({
+      method: "POST",
+      url: "/api/sessions",
+      payload: { harnessId: "claude-code", title: "Fix parser (draft)" },
+    })
+    assert.equal(created.statusCode, 201)
+    const s0 = created.json().session as { id: string; title: string }
+    assert.equal(s0.title, "Fix parser (draft)")
+
+    const sw1 = await server.app.inject({
+      method: "POST",
+      url: `/api/sessions/${s0.id}/switch-harness`,
+      payload: { harnessId: "codex" },
+    })
+    assert.equal(sw1.statusCode, 201)
+    const s1 = sw1.json().session as { id: string; title: string }
+    assert.equal(s1.title, "Fix parser (draft) (codex)")
+
+    const sw2 = await server.app.inject({
+      method: "POST",
+      url: `/api/sessions/${s1.id}/switch-harness`,
+      payload: { harnessId: "claude-code" },
+    })
+    assert.equal(sw2.statusCode, 201)
+    const s2 = sw2.json().session as { id: string; title: string }
+    assert.equal(s2.title, "Fix parser (draft) (claude-code)")
+
+    const sw3 = await server.app.inject({
+      method: "POST",
+      url: `/api/sessions/${s2.id}/switch-harness`,
+      payload: { harnessId: "codex" },
+    })
+    assert.equal(sw3.statusCode, 201)
+    const s3 = sw3.json().session as { id: string; title: string }
+    assert.equal(s3.title, "Fix parser (draft) (codex)")
+
+    const legacy = await server.app.inject({
+      method: "POST",
+      url: "/api/sessions",
+      payload: { harnessId: "claude-code", title: "Legacy task (codex) (claude-code)" },
+    })
+    assert.equal(legacy.statusCode, 201)
+    const legacySw = await server.app.inject({
+      method: "POST",
+      url: `/api/sessions/${legacy.json().session.id}/switch-harness`,
+      payload: { harnessId: "codex" },
+    })
+    assert.equal(legacySw.statusCode, 201)
+    assert.equal(legacySw.json().session.title, "Legacy task (codex)")
+  })
+
+  it("bounds inline handoff transcripts to recent context without splitting surrogate pairs", () => {
+    const path = ".moyai/handoff-context.md"
+    assert.equal(formatInlineHandoffTranscript([], path), "(No prior conversation messages recorded.)")
+    assert.equal(
+      formatInlineHandoffTranscript(["### User\n\nfirst\n", "### Assistant\n\nsecond\n"], path, 1000),
+      "### User\n\nfirst\n\n### Assistant\n\nsecond",
+    )
+    const bounded = formatInlineHandoffTranscript(
+      ["### User\n\n" + "a".repeat(200) + "\n", "### Assistant\n\nrecent answer\n"],
+      path,
+      140,
+    )
+    assert.match(bounded, /Earlier transcript omitted/)
+    assert.match(bounded, /\.moyai\/handoff-context\.md/)
+    assert.match(bounded, /recent answer/)
+    assert.doesNotMatch(bounded, /a{50}/)
+
+    const emojiEntry = `${"x".repeat(50)}\u{1F600}tail`
+    const tailBounded = formatInlineHandoffTranscript([emojiEntry], path, 95)
+    assert.match(tailBounded, /tail$/)
+    assert.equal(tailBounded.includes("\uFFFD"), false)
+    assert.equal(formatSwitchedSessionTitle("(codex)", "claude-code", ["codex", "claude-code"]), "(claude-code)")
   })
 
   it("does not retry checkpointing a deleted OpenSandbox on every idle reaper tick", async t => {
