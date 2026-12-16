@@ -1,3 +1,4 @@
+import { looksLikeAutoRouterModel } from "@moyai/shared"
 import type { SessionDefaults } from "./v2-api"
 
 const NON_CHAT_MODEL = /(?:^|\/)(?:tts-|whisper|text-embedding|dall-e|gpt-image|gpt-audio|gpt-realtime|gpt-live|gpt-transcribe|omni-moderation|ft:|sora-|container$)/i
@@ -17,10 +18,11 @@ function providerPenalty(provider: string, base: string): number {
   return 15
 }
 
-export function rankModel(id: string): number {
+export function rankModel(id: string, isAutoRouter?: boolean): number {
   const lower = id.toLowerCase()
   const { provider, base } = splitModelId(lower)
   if (NON_CHAT_MODEL.test(lower) || NON_CHAT_MODEL.test(base)) return 99
+  if (isAutoRouter || looksLikeAutoRouterModel(id)) return -30
   if (SPECIALIZED_MODEL.test(lower)) return 50
   if (lower === "anthropic/claude-fable-5") return -21
   if (/(?:^|\.)claude-fable-5(?:$|[-.:])/.test(base)) return -20 + providerPenalty(provider, base)
@@ -35,9 +37,9 @@ export function rankModel(id: string): number {
   return family + providerPenalty(provider, base)
 }
 
-export function sortModels<T extends { id: string }>(models: readonly T[]): T[] {
+export function sortModels<T extends { id: string; isAutoRouter?: boolean }>(models: readonly T[]): T[] {
   return [...models].sort((a, b) => {
-    const diff = rankModel(a.id) - rankModel(b.id)
+    const diff = rankModel(a.id, a.isAutoRouter) - rankModel(b.id, b.isAutoRouter)
     if (diff !== 0) return diff
     const aLatest = /-latest$/i.test(a.id) ? 1 : 0
     const bLatest = /-latest$/i.test(b.id) ? 1 : 0
@@ -46,9 +48,15 @@ export function sortModels<T extends { id: string }>(models: readonly T[]): T[] 
   })
 }
 
-export function modelForHarness<T extends { id: string }>(models: readonly T[], harness: string): string | undefined {
-  if (harness === "claude-code") return models.find(m => /claude|fable|opus|sonnet/i.test(m.id))?.id
-  if (harness === "codex") return models.find(m => /sol|astra|gpt-|codex/i.test(m.id))?.id
+export function modelForHarness<T extends { id: string; isAutoRouter?: boolean }>(
+  models: readonly T[], harness: string,
+): string | undefined {
+  // An auto router serves either harness, so it backstops a catalog without a family match.
+  const isAutoRouter = (model: T) => model.isAutoRouter || looksLikeAutoRouterModel(model.id)
+  const directModel = (family: RegExp) => models.find(m => !isAutoRouter(m) && family.test(m.id))?.id
+  const autoRouter = () => models.find(isAutoRouter)?.id
+  if (harness === "claude-code") return directModel(/claude|fable|opus|sonnet/i) ?? autoRouter()
+  if (harness === "codex") return directModel(/sol|astra|gpt-|codex/i) ?? autoRouter()
   return undefined
 }
 
