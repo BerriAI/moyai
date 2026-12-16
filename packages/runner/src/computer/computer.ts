@@ -90,6 +90,7 @@ export class Computer {
     const { result } = await this.serial(async () => {
       signal.throwIfAborted()
       if (this.handoff) busy("A handoff is already in progress.")
+      if (this.owner && this.owner.display !== this.display) busy("Wait for the subscription session to end.")
       const { capture } = await this.open()
       await capture.pause()
       if (signal.aborted) {
@@ -130,12 +131,13 @@ export class Computer {
       await view.stop()
     } finally {
       this.owner = undefined
+      this.observeFirst = true
+      if (!this.closed) {
+        await this.display?.run("xdotool", "mouseup", "1", "mouseup", "2", "mouseup", "3",
+          "keyup", "Control_L", "keyup", "Shift_L", "keyup", "Alt_L", "keyup", "Super_L").catch(() => {})
+        if (!this.handoff) await this.capture?.endPause("resume")
+      }
     }
-    this.observeFirst = true
-    if (this.closed) return
-    await this.display?.run("xdotool", "mouseup", "1", "mouseup", "2", "mouseup", "3",
-      "keyup", "Control_L", "keyup", "Shift_L", "keyup", "Alt_L", "keyup", "Super_L").catch(() => {})
-    if (!this.handoff) await this.capture?.endPause("resume")
   }
 
   connect(socket: WebSocket, clientId: string, mode: "view" | "control" | "claude" | "codex") {
@@ -146,25 +148,31 @@ export class Computer {
       if (subscription && this.handoff) busy("Finish the handoff first.")
       const { display, capture } = await this.open()
       if (socket.readyState !== socket.OPEN) return
-      if (control) {
-        await capture.pause()
-        await Promise.all([...this.viewers].map(v => this.disconnect(v)))
-      }
       // A subscription screen never becomes the agent's display or capture source.
       let screen = display
       let stopStream: () => Promise<void>
       try {
+        if (control) {
+          await capture.pause()
+          await Promise.all([...this.viewers].map(v => this.disconnect(v)))
+        }
         if (subscription) screen = await Display.start({ command: mode, workspace: this.workspace })
         if (socket.readyState !== socket.OPEN) throw new Error("Viewer disconnected")
         stopStream = await streamDesktop(screen, socket, control)
       } catch (error) {
-        if (screen !== display) await screen.close()
-        if (control && !this.handoff) await capture.endPause("resume")
+        try {
+          if (screen !== display) await screen.close()
+        } finally {
+          if (control && !this.handoff) await capture.endPause("resume")
+        }
         throw error
       }
       const stop = async () => {
-        await stopStream()
-        if (screen !== display) await screen.close()
+        try {
+          await stopStream()
+        } finally {
+          if (screen !== display) await screen.close()
+        }
       }
       const view = { clientId, socket, stop, display: screen }
       this.viewers.add(view)

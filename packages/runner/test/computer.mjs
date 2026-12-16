@@ -171,11 +171,45 @@ it("operates a shared browser and editor, pauses for handoff and discards a recy
       const visible = () => promisify(execFile)("xdotool", ["search", "--onlyvisible", "--class", "XTerm"], { env })
         .then(result => result.stdout.trim(), () => "")
       await eventually(visible, Boolean)
+      const handoff = await call("request_handoff", { reason: "Check the order" })
+      assert.equal(handoff.isError, true)
+      assert.match(handoff.content[0].text, /subscription session/)
+      assert.equal((await state()).request, null)
       assert.equal((await command({ action: "screenshot" })).statusCode, 409)
       assert.equal((await command({ action: "paste", text: "test", clientId: randomUUID() })).statusCode, 409)
       owner.terminate()
       await eventually(state, s => !s.controlled)
       assert.deepEqual(await profiles(), before)
+      assert.match(await browser("snapshot"), /Demo/)
+    })
+  }
+
+  for (const phase of ["startup", "disconnect"]) {
+    await t.test("capture resumes despite failed subscription cleanup during " + phase, async t => {
+      const resume = t.mock.method(Capture.prototype, "endPause")
+      const start = Display.start
+      t.mock.method(Display, "start", async options => {
+        if (phase === "startup") {
+          if (owner.readyState === WebSocket.CONNECTING) await once(owner, "open")
+          owner.terminate()
+        }
+        const screen = await start(options)
+        const close = screen.close.bind(screen)
+        screen.close = async () => {
+          await close()
+          throw new Error("Profile cleanup failed")
+        }
+        return screen
+      })
+      const stream = base.replace(/^http/, "ws") + "/computer/stream?mode=claude&epoch=1&clientId=" + clientId
+      const owner = new WebSocket(stream, { headers })
+      if (phase === "disconnect") {
+        await once(owner, "message")
+        owner.terminate()
+      }
+      await eventually(() => resume.mock.callCount(), count => count === 1)
+      assert.deepEqual(resume.mock.calls[0].arguments, ["resume"])
+      assert.equal((await state()).controlled, false)
       assert.match(await browser("snapshot"), /Demo/)
     })
   }
@@ -189,6 +223,9 @@ it("operates a shared browser and editor, pauses for handoff and discards a recy
     assert.equal((await command({ action: "screenshot" })).statusCode, 409)
     assert.equal((await call("capture", { action: "inspect" })).isError, true)
     const stream = `${base.replace(/^http/, "ws")}/computer/stream?mode=control&epoch=1&clientId=`
+    const subscription = new WebSocket(stream.replace("mode=control", "mode=codex") + clientId, { headers })
+    assert.equal((await once(subscription, "close"))[0], 1008)
+    assert.equal((await state()).request.id, request.id)
     const owner = new WebSocket(stream + clientId, { headers })
     const [hello] = await once(owner, "message")
     assert.match(hello.toString(), /^RFB /)
