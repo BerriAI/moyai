@@ -1,4 +1,9 @@
 import { z } from "zod"
+import type { SessionStatus } from "./sessions.js"
+
+export function canUseSessionGit(status: SessionStatus) {
+  return status === "idle" || status === "failed" || status === "running" || status === "waiting_approval"
+}
 
 const gitCommandMs = 5_000
 const scanMs = 7_000
@@ -56,7 +61,6 @@ export const SessionGitBinding = z.object({ sessionId: z.string().min(1), writer
 export const RunnerGitPush = SessionGitBinding.merge(selection).extend({
   token: z.string().min(1),
   // When present, the push comes from an active run via the open_pull_request MCP tool.
-  // The runner allows it without canRelease; absent means the browser/idle path (requires canRelease).
   runId: z.string().optional(),
 })
 

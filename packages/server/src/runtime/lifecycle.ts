@@ -18,6 +18,7 @@ import {
   type Session,
   type OpenSessionPullRequest,
   SESSION_GIT_PATCH_LIMITS,
+  canUseSessionGit,
   SESSION_GIT_TIMEOUTS,
   SessionGitFilePatch,
   SessionGitStatus,
@@ -49,7 +50,6 @@ import { PullRequestReviewLoop } from "./pr-review-loop.js"
 import { admitTask, chatSettings, reportTask, taskError, taskKey, type TaskRequest } from "./tasks.js"
 import { delegationAccess, sessionLookupAccess } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
-import { taskFollowupPrefix } from "./tasks.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 import { RUN_CREDENTIAL_TTL_MS } from "./turn-limits.js"
 
@@ -1241,7 +1241,7 @@ export class SessionOrchestrator {
   }
 
   async gitStatus(session: Session, path?: string): Promise<SessionGitStatus> {
-    if (!session.sandboxId || !session.sandboxEndpoint || !["idle", "failed"].includes(session.status)) {
+    if (!session.sandboxId || !session.sandboxEndpoint || !canUseSessionGit(session.status)) {
       throw new GitHubAccessError("The session workspace is not ready. Try again shortly.", 409)
     }
     const query = new URLSearchParams({ sessionId: session.id, writerEpoch: String(session.writerEpoch) })
@@ -1251,10 +1251,10 @@ export class SessionOrchestrator {
     if (!parsed.success) throw new GitHubAccessError("The session workspace returned invalid Git status.")
     if (path !== undefined) return parsed.data
     const repositories = await Promise.all(parsed.data.repositories.map(async repo => {
-      const openPullRequest = repo.branch && repo.lastCommit
-        ? await this.github.sessionPullRequest(session.userId, repo.repository, repo.branch).catch(() => undefined)
+      const status = repo.branch && repo.lastCommit
+        ? await this.github.sessionPullRequestStatus(session.userId, repo.repository, repo.branch).catch(() => undefined)
         : undefined
-      return { ...repo, openPullRequest }
+      return { ...repo, defaultBranch: status?.defaultBranch, openPullRequest: status?.openPullRequest }
     }))
     return { ...parsed.data, repositories }
   }
@@ -1282,7 +1282,7 @@ export class SessionOrchestrator {
     const opened = await this.github.openSessionPullRequest(session.userId, input, async token => {
       const current = await this.store.getSession(session.id)
       if (!current || current.sandboxId !== session.sandboxId || current.writerEpoch !== session.writerEpoch ||
-          !["idle", "failed"].includes(current.status)) {
+          !canUseSessionGit(current.status)) {
         throw new SessionBusy()
       }
       await this.gitRequest(session, "/git/push", {
@@ -1311,7 +1311,7 @@ export class SessionOrchestrator {
     if (!run.sandboxId || run.sandboxId !== session.sandboxId || run.writerEpoch !== session.writerEpoch) {
       throw new GitHubAccessError("Session workspace has changed. Commit on the current branch and try again.", 409)
     }
-    return this.github.openSessionPullRequest(session.userId, { ...input, updateExisting: true }, async token => {
+    const opened = await this.github.openSessionPullRequest(session.userId, { ...input, updateExisting: true }, async token => {
       const current = await this.store.getSession(session.id)
       if (!current || current.sandboxId !== session.sandboxId || current.writerEpoch !== session.writerEpoch) {
         throw new GitHubAccessError("Session workspace changed before push. Try again.", 409)
@@ -1325,6 +1325,8 @@ export class SessionOrchestrator {
         }),
       })
     })
+    await this.pullRequestReviews.trackPullRequest(session, input, opened.url).catch(() => {})
+    return opened
   }
 
   private async assertTurnOwnership(
@@ -1555,8 +1557,7 @@ export class SessionOrchestrator {
     // The endpoint still gates delegate_task behind the bot-chat check.
     const delegation = delegationAccess(this.config, run.id)
     secrets.push(delegation.token)
-    const delegationPayload = !run.operationKey.startsWith(taskFollowupPrefix)
-      && ((session.isBotChat && bot?.maxChildSessions) || repositories.promptPrefix) ? delegation : undefined
+    const delegationPayload = (session.isBotChat && bot?.maxChildSessions) || repositories.promptPrefix ? delegation : undefined
     // Interactive turns can look up the owner's other sessions: the same scope the owner already sees.
     const sessionLookup = allowTools ? sessionLookupAccess(this.config, run.id) : undefined
     if (sessionLookup) secrets.push(sessionLookup.token)
