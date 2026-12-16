@@ -1,6 +1,9 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { SessionEvent } from "@moyai/shared"
+import { createElement } from "react"
+import { renderToStaticMarkup } from "react-dom/server"
+import { SessionActivity } from "../src/components/SessionActivity"
 import { createSessionTimeline, MAX_TOOL_CARDS, sessionTimeline, toolLabel } from "../src/components/sessionTimeline"
 import { subscribeSessionEvents, type StreamState } from "../src/v2-api"
 
@@ -51,6 +54,26 @@ test("incrementally pairs normalized details without leaking legacy payloads", (
   assert.doesNotMatch(JSON.stringify(final), /legacy payload/)
   assert.ok(pending.items[0].kind === "activity")
   assert.equal(pending.items[0].tools[0].state, "pending")
+})
+
+test("renders an edit window for a change after 4 KB and does not claim clipped previews are unchanged", () => {
+  const prefix = "unchanged line\n".repeat(300) + "context before\n"
+  const window = (change: string) => (prefix + change + "\ncontext after").split("\n").slice(-3).join("\n")
+  const [activity] = sessionTimeline([
+    event("tool_call", { callId: "edit", name: "Edit" }),
+    event("tool_result", { callId: "edit", isError: false, details: { kind: "edit", edits: [
+      { path: "changed.txt", oldText: window("old value"), newText: window("new value"), truncated: true },
+      { path: "clipped.txt", oldText: "same fragment", newText: "same fragment", truncated: true },
+    ] } }),
+  ])
+  assert.ok(activity.kind === "activity")
+  const html = renderToStaticMarkup(createElement(SessionActivity, { ...activity, running: false }))
+  assert.match(html, /context before/)
+  assert.match(html, /data-change="-">- old value/)
+  assert.match(html, /data-change="\+">\+ new value/)
+  assert.match(html, /context after/)
+  assert.equal(html.match(/Edit preview truncated\./g)?.length, 2)
+  assert.doesNotMatch(html, /No text changes/)
 })
 
 test("caps recent cards and changed-file paths across turns, skipping failed and malformed edits", () => {
