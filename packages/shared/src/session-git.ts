@@ -36,6 +36,8 @@ export type OpenSessionPullRequest = z.infer<typeof OpenSessionPullRequest>
 
 export const SessionGitRepository = selection.pick({ path: true, repository: true }).extend({
   branch: z.string().nullable(),
+  // Advisory hint from the agent-writable workspace catalog; the server re-checks the default branch before opening a pull request.
+  defaultBranch: z.string().min(1).max(255).optional(),
   dirty: z.boolean(),
   ahead: z.number().int().nonnegative().nullable(),
   upstream: z.string().nullable(),
@@ -57,3 +59,10 @@ export const RunnerGitPush = SessionGitBinding.merge(selection).extend({
   // The runner allows it without canRelease; absent means the browser/idle path (requires canRelease).
   runId: z.string().optional(),
 })
+
+/** Full file patches stay well above the 8 KiB transcript previews but bounded in memory. */
+export const SESSION_GIT_PATCH_LIMITS = { maxBytes: 1024 * 1024 }
+export const SessionGitFilePatch = z.object({
+  patch: z.string().max(Math.ceil(SESSION_GIT_PATCH_LIMITS.maxBytes / 3) * 4 + 4).regex(/^[A-Za-z0-9+/]+={0,2}$/),
+})
+export type SessionGitFilePatch = z.infer<typeof SessionGitFilePatch>
