@@ -1,9 +1,10 @@
 import assert from "node:assert/strict"
-import { execFileSync } from "node:child_process"
+import { execFile, execFileSync } from "node:child_process"
 import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { it } from "node:test"
+import { promisify } from "node:util"
 import { SESSION_GIT_TIMEOUTS } from "@moyai/shared"
 import { createRunnerApp } from "./index.js"
 import { parseGitStatus, pushWorkspaceBranch, withIsolatedGitObjects, workspaceRepositories } from "./session-git.js"
@@ -108,4 +109,33 @@ it("returns a retryable error without Git diagnostics when a selected checkout c
   const checkout = await app.inject(query + "&path=.")
   assert.equal(checkout.statusCode, 503)
   assert.deepEqual(checkout.json(), { error: "Couldn't read the checkout's Git status; try again." })
+})
+
+it("keeps a usable selected checkout when optional upstream discovery exhausts the deadline", async t => {
+  const root = await mkdtemp(join(tmpdir(), "moyai-git-upstream-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const cwd = join(root, "checkout")
+  const git = (...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" }).toString().trim()
+  await mkdir(cwd)
+  git("init", "-b", "feature/docs")
+  git("remote", "add", "origin", "https://github.com/example/project.git")
+  git("-c", "user.name=Moyai Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "Update docs")
+  const realGit = execFileSync("which", ["git"]).toString().trim()
+  await symlink(realGit, join(root, "real-git"))
+  const shim = join(root, "git")
+  await writeFile(shim, `#!/bin/sh
+case " $* " in
+  *" symbolic-ref "*) sleep 4; printf 'origin/main\\n' ;;
+  *" rev-list "*) exec sleep 5 ;;
+  *) exec "$(dirname "$0")/real-git" "$@" ;;
+esac
+`, { mode: 0o700 })
+  const { stdout } = await promisify(execFile)(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+    const { workspaceRepositories } = await import(${JSON.stringify(new URL("./session-git.ts", import.meta.url).href)})
+    console.log(JSON.stringify(await workspaceRepositories(process.argv[1], ".")))
+  `, cwd], { env: { ...process.env, PATH: `${root}:${process.env.PATH}` } })
+  assert.deepEqual(JSON.parse(stdout), { truncated: false, repositories: [{
+    path: ".", repository: "example/project", branch: "feature/docs", dirty: false, ahead: null, upstream: null,
+    lastCommit: { id: git("rev-parse", "HEAD"), subject: "Update docs", body: "" },
+  }] })
 })

@@ -110,7 +110,7 @@ export async function workspaceRepositories(root: string, path?: string): Promis
     const cwd = await checkoutPath(root, path)
     try {
       const repo = cwd ? await inspectRepo(root, cwd, signal) : null
-      return { repositories: repo ? [repo] : [], truncated: signal.aborted }
+      return repo ? { repositories: [repo], truncated: false } : { repositories: [], truncated: signal.aborted }
     } catch {
       return { repositories: [], truncated: true }
     }
