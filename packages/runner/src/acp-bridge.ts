@@ -670,6 +670,7 @@ export class AcpBridge {
   private readonly relay = new AcpRelay()
   private readonly maxProcesses: number
   private readonly idleMs: number
+  private readonly preparedIdleMs: number
   private readonly setupTimeoutMs: number
   private readonly promptTimeoutMs: number
   private readonly maxPromptDurationMs: number
@@ -679,6 +680,7 @@ export class AcpBridge {
   constructor(options: {
     maxProcesses?: number
     idleMs?: number
+    preparedIdleMs?: number
     setupTimeoutMs?: number
     promptTimeoutMs?: number
     maxPromptDurationMs?: number
@@ -686,6 +688,7 @@ export class AcpBridge {
   } = {}) {
     this.maxProcesses = positiveInteger(options.maxProcesses ?? process.env.MOYAI_ACP_MAX_PROCESSES, PREWARM_MODELS.size)
     this.idleMs = positiveInteger(options.idleMs ?? process.env.MOYAI_ACP_IDLE_MS, 5 * 60_000)
+    this.preparedIdleMs = positiveInteger(options.preparedIdleMs ?? process.env.MOYAI_ACP_PREPARED_IDLE_MS, (900 - 60) * 1000)
     this.setupTimeoutMs = positiveInteger(options.setupTimeoutMs ?? process.env.MOYAI_ACP_SETUP_TIMEOUT_MS, 20_000)
     this.promptTimeoutMs = positiveInteger(options.promptTimeoutMs ?? process.env.MOYAI_ACP_PROMPT_TIMEOUT_MS, DEFAULT_PROMPT_TIMEOUT_MS)
     const defaultMaxDuration = Math.max(DEFAULT_MAX_PROMPT_DURATION_MS, this.promptTimeoutMs)
@@ -796,7 +799,7 @@ export class AcpBridge {
       setup.throwIfAborted()
       entry.connection.signal.throwIfAborted()
       entry.busy = false
-      entry.idleTimer = setTimeout(dispose, this.idleMs).unref()
+      entry.idleTimer = setTimeout(dispose, this.preparedIdleMs).unref()
       return true
     } catch {
       await expire()

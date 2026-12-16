@@ -1167,6 +1167,35 @@ describe("ACP process reuse", () => {
     assert.notEqual((await messages()).at(-1)!.pid, pid)
   })
 
+  it("keeps a prepared adapter alive past the user-bound idle window until the warm-slot lifetime expires", async t => {
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    // idleMs governs user-bound adapters after a completed turn; preparedIdleMs governs
+    // the prewarm slot. Before the fix, prepare() used idleMs for both, so the prepared
+    // adapter expired after 50 ms even though the warm-slot window (300 ms) had not elapsed,
+    // causing cache.outcome=miss and prewarm.rejection=absent at claim time.
+    const bridge = new AcpBridge({ idleMs: 50, preparedIdleMs: 2000 })
+    const prevLog = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_LOG = log
+    t.after(async () => {
+      if (prevLog === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = prevLog
+      await bridge.close()
+      await provider.shutdown()
+      trace.disable()
+    })
+    const req = { ...request(), modelId: "claude-model", gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
+    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(1000)), true)
+    // Claim arrives past idleMs (50 ms) but within preparedIdleMs (300 ms).
+    await delay(100)
+    await turn(bridge, req)
+    const acp = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.acp")!
+    assert.equal(acp.attributes["moyai.acp.cache.outcome"], "prewarmed",
+      "prepared adapter must survive past the user-bound idle window for the full warm-slot lifetime")
+    assert.equal(acp.attributes["moyai.acp.prewarm.rejection"], undefined)
+  })
+
   it("reuses the process while gateway, stateful MCP and GitHub grants rotate", async t => {
     const bridge = new AcpBridge({ maxProcesses: 2 })
     t.after(() => bridge.close())
