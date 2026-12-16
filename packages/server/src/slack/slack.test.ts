@@ -3053,3 +3053,14 @@ test("a restart after binding but before the first run recovers the thread once"
   assert.doesNotMatch(starts[0].prompt, /resolve what|request refers to|\nU2/)
   assert.equal(starts[1].prompt, "continue")
 })
+
+test("feedback reports identify a thread owner's expired sign-in to a linked teammate", async t => {
+  const { login, send, reply, store } = await sharedThread(t)
+  const account = login.account.bind(login)
+  t.mock.method(login, "account", async (...args: Parameters<typeof account>) => {
+    if (args[0] === user.id) throw new SignInRequired()
+    return account(...args)
+  })
+  assert.match((await send(reply("1701.101", "/feedback expected a fix", "U3")))!, /owner needs to reconnect/)
+  assert.deepEqual(await store.listSessionFeedback(), [])
+})

@@ -84,23 +84,44 @@ if [ -z "\${LITELLM_PROXY_API_BASE:-}" ] || [ -z "\${LITELLM_PROXY_API_KEY:-}" ]
 fi
 python3 /tests/judge.py /tests/expectations.md > /logs/verifier/reward.txt
 `
-  const judge = `"""Minimal LLM judge: did the trial meet the reporter's expectations?
+  const judge = `"""Did the trial meet the reporter's expectations?
 
-Reads expectations and judges the agent's recorded outcome (the workspace
-diff when run after a trial, or the reference trajectory in trace-only mode),
-then prints 1 or 0 for Harbor's reward.txt.
+A trial uses its own Harbor trajectory. To include tracked workspace changes,
+set MOYAI_TRIAL_BASE to the starting commit in the verifier environment.
+Only MOYAI_JUDGE_MODE=reference grades the session that produced this task.
 """
 import json
 import os
+import re
 import subprocess
 import sys
 import urllib.request
 
 expectations = open(sys.argv[1], encoding="utf-8").read()
-outcome = subprocess.run(["git", "-C", "/workspace", "diff", "HEAD"], capture_output=True, text=True).stdout
-if not outcome.strip():
-    reference = "/tests/trajectory.json"
-    outcome = open(reference, encoding="utf-8").read() if os.path.exists(reference) else "(no outcome captured)"
+mode = os.environ.get("MOYAI_JUDGE_MODE", "trial")
+if mode == "reference":
+    with open("/tests/trajectory.json", encoding="utf-8") as trace:
+        outcome = trace.read()
+elif mode == "trial":
+    evidence = []
+    trial = "/logs/agent/trajectory.json"
+    if os.path.isfile(trial):
+        with open(trial, encoding="utf-8") as trace:
+            evidence.append(trace.read())
+    base = os.environ.get("MOYAI_TRIAL_BASE")
+    if base:
+        if not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", base):
+            raise ValueError("MOYAI_TRIAL_BASE must be a full commit ID")
+        evidence.append(subprocess.run(
+            ["git", "-C", "/workspace", "diff", "--no-ext-diff", base, "--"],
+            check=True, capture_output=True, text=True,
+        ).stdout)
+    outcome = "\\n\\n".join(evidence)
+    if not outcome.strip():
+        print(0)
+        sys.exit(0)
+else:
+    raise ValueError("Unknown judge mode")
 
 request = urllib.request.Request(
     os.environ["LITELLM_PROXY_API_BASE"].rstrip("/") + "/chat/completions",

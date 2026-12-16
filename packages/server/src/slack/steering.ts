@@ -158,7 +158,7 @@ export class SlackSteering {
     }
     if (command?.action === "feedback") {
       // Anyone linked in the thread can report; the session itself is untouched.
-      const owner = await this.messages.profile(installation, thread.owner.senderId)
+      const owner = await this.otherProfile(installation, thread.owner.senderId)
       if (!owner || !isOwner(thread.owner, owner)) return "The owner needs to reconnect this session."
       const session = await this.messages.conversationSession(
         installation, owner.senderId, owner.account.userId, `${channel}:${threadTs}`,

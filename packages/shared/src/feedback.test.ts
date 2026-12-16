@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { renderAtifTrajectory, stripFeedbackQuotes } from "./feedback.js"
+import { feedbackCommand, renderAtifTrajectory, stripFeedbackQuotes } from "./feedback.js"
 import type { SessionEvent } from "./sessions.js"
 
 const session = { id: "sess-1", title: "Fix the flaky test", harnessId: "claude-code", modelId: "anthropic/claude-fable-5" }
@@ -71,4 +71,36 @@ test("stripFeedbackQuotes removes one layer of matching quotes", () => {
   assert.equal(stripFeedbackQuotes("it should pass"), "it should pass")
   assert.equal(stripFeedbackQuotes('say "hi" first'), 'say "hi" first')
   assert.equal(stripFeedbackQuotes('  padded  '), "padded")
+})
+
+test("runner tool updates retain the command and final output under one call", () => {
+  const { steps } = renderAtifTrajectory(session, [
+    event("tool_call", { callId: "c", name: "shell", input: {}, details: { command: "pytest" } }),
+    event("tool_call", { callId: "c", name: "shell", input: {}, details: { output: "starting" } }),
+    event("tool_result", { callId: "c", output: "", details: { output: "done", exitCode: 0 } }),
+  ], feedback)
+  assert.equal(steps[0].tool_calls?.length, 1)
+  assert.equal(steps[0].tool_calls?.[0].arguments.command, "pytest")
+  assert.equal(steps[0].observation?.results[0].content, "done")
+  assert.equal(steps[0].observation?.results[0].extra?.exitCode, 0)
+})
+
+test("partial answers survive snapshots and errors without duplicating final text", () => {
+  const stream = [
+    event("assistant_delta", { text: "Checking" }),
+    event("assistant_segment", { text: "Checking" }),
+    event("assistant_delta", { text: "Al" }),
+    event("assistant_delta", { text: "most" }),
+  ]
+  const render = (...tail: SessionEvent[]) => renderAtifTrajectory(session, [...stream, ...tail], feedback).steps
+  assert.equal(render()[0].message, "Checking\n\nAlmost")
+  assert.equal(render(event("error", { message: "Interrupted" }))[0].message, "Checking\n\nAlmost")
+  assert.deepEqual(render(event("assistant_message", { text: "Done" })).map(step => step.message), ["Done"])
+})
+
+test("the composer recognizes feedback before delegating a background task", () => {
+  assert.equal(feedbackCommand(" /feedback “wrong result” "), "wrong result")
+  assert.equal(feedbackCommand("/feedback"), "")
+  assert.equal(feedbackCommand("/feedback-loop"), undefined)
+  assert.equal(feedbackCommand("review /feedback"), undefined)
 })

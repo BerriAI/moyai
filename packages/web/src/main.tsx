@@ -1,6 +1,6 @@
 import React from "react"
 import { createRoot } from "react-dom/client"
-import { FEEDBACK_EXPECTATIONS_MAX, stripFeedbackQuotes } from "@moyai/shared"
+import { FEEDBACK_EXPECTATIONS_MAX, feedbackCommand } from "@moyai/shared"
 import type { Approval, HarnessEntry, Run, Session, SessionEvent, Mention, SkillRef } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
@@ -477,11 +477,10 @@ function App({ account, onAccountChange }: {
 
   const handleSubmitPrompt = async (prompt: string, mentions?: Mention[]) => {
     // /feedback files a report about this session instead of starting a turn.
-    const feedback = /^\/feedback(?:\s+([\s\S]+))?$/.exec(prompt.trim())
-    if (feedback) {
+    const expectations = feedbackCommand(prompt)
+    if (expectations !== undefined) {
       setFeedbackNotice("")
       if (!activeSessionId) throw new Error("Open the session that went wrong, then send /feedback there.")
-      const expectations = stripFeedbackQuotes(feedback[1] ?? "")
       if (!expectations) throw new Error("Tell us what you expected after /feedback.")
       if (expectations.length > FEEDBACK_EXPECTATIONS_MAX) {
         throw new Error(`Keep feedback to ${FEEDBACK_EXPECTATIONS_MAX} characters or fewer.`)

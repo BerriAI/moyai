@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { joinTextSegments } from "./protocol.js"
 import type { Session, SessionEvent } from "./sessions.js"
 
 export const FeedbackStatusSchema = z.enum(["new", "triaged", "exported", "resolved"])
@@ -37,6 +38,11 @@ export type SessionFeedbackSummary = Omit<SessionFeedback, "trajectory">
 
 export function summarizeFeedback({ trajectory: _trajectory, ...summary }: SessionFeedback): SessionFeedbackSummary {
   return summary
+}
+
+export function feedbackCommand(prompt: string): string | undefined {
+  const match = /^\/feedback(?:\s+([\s\S]+))?$/.exec(prompt.trim())
+  return match ? stripFeedbackQuotes(match[1] ?? "") : undefined
 }
 
 export function stripFeedbackQuotes(text: string): string {
@@ -110,11 +116,11 @@ function tokenMetrics(usage: Record<string, unknown>): AtifStepMetrics | undefin
 
 const text = (value: unknown) => typeof value === "string" ? value : value === undefined ? "" : JSON.stringify(value)
 
-/**
- * Renders a session's persisted events as an ATIF v1.8 trajectory. Streaming
- * kinds (deltas, plans) are skipped: the final user/assistant/tool events carry
- * the consolidated turn. Pass only the events up to the feedback point.
- */
+function record(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {}
+}
+
+/** Preserve partial output until a completed run supplies its consolidated response. */
 export function renderAtifTrajectory(
   session: Pick<Session, "id" | "title" | "harnessId" | "modelId">,
   events: readonly SessionEvent[],
@@ -123,6 +129,9 @@ export function renderAtifTrajectory(
   const steps: AtifStep[] = []
   let agentStep: AtifStep | null = null
   let reasoning = ""
+  let partial = ""
+  const segments: string[] = []
+  const calls = new Map<string, AtifToolCall>()
   const open = (timestamp: string): AtifStep => {
     if (!agentStep) {
       agentStep = { step_id: 0, source: "agent", message: "", timestamp }
@@ -132,8 +141,12 @@ export function renderAtifTrajectory(
   }
   const flush = () => {
     if (agentStep && reasoning) agentStep.reasoning_content = reasoning
+    if (agentStep && !agentStep.message) agentStep.message = joinTextSegments([...segments, partial])
     agentStep = null
     reasoning = ""
+    partial = ""
+    segments.length = 0
+    calls.clear()
   }
   for (const event of events) {
     const payload = event.payload
@@ -149,25 +162,46 @@ export function renderAtifTrajectory(
         open(event.createdAt)
         reasoning += text(payload.text)
         break
+      case "assistant_delta":
+        open(event.createdAt)
+        partial += text(payload.text ?? payload.message)
+        break
+      case "assistant_segment": {
+        open(event.createdAt)
+        // A segment closes its deltas and can also arrive without deltas.
+        const segment = text(payload.text ?? payload.message) || partial
+        if (segment && (partial || segments.at(-1) !== segment)) segments.push(segment)
+        partial = ""
+        break
+      }
       case "tool_call": {
         const step = open(event.createdAt)
-        const args = payload.input
-        step.tool_calls = [...(step.tool_calls ?? []), {
-          tool_call_id: text(payload.callId),
-          function_name: text(payload.name),
-          arguments: args && typeof args === "object" && !Array.isArray(args) ? args as Record<string, unknown> : {},
-        }]
+        const id = text(payload.callId)
+        const details = record(payload.details)
+        const previous = calls.get(id)
+        if (previous) {
+          Object.assign(previous.arguments, details, record(payload.input))
+          break
+        }
+        const call = {
+          tool_call_id: id, function_name: text(payload.name),
+          arguments: { ...details, ...record(payload.input) },
+        }
+        calls.set(id, call)
+        step.tool_calls ??= []
+        step.tool_calls.push(call)
         break
       }
       case "tool_result": {
         const step = open(event.createdAt)
-        const results = step.observation?.results ?? []
-        results.push({
+        const details = record(payload.details)
+        const extra = { ...details, ...(payload.isError === true && { is_error: true }) }
+        step.observation ??= { results: [] }
+        step.observation.results.push({
           source_call_id: text(payload.callId),
-          content: text(payload.output),
-          ...(payload.isError === true && { extra: { is_error: true } }),
+          content: text(payload.output) || text(details.output ?? details.stderr),
+          ...(Object.keys(extra).length > 0 && { extra }),
         })
-        step.observation = { results }
         break
       }
       case "assistant_message": {
