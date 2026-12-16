@@ -293,6 +293,59 @@ describe("OpenSandbox warm capacity", () => {
     assert.equal(await provider.ready(), false)
   })
 
+  it("reports the runner health deadline as a readiness timeout", async t => {
+    const provider = new OpenSandboxProvider(loadConfig({
+      OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+      MOYAI_OPENSANDBOX_READY_RESERVE: "17",
+      MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: "1",
+      MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES: "1",
+    }))
+    t.after(() => provider.close())
+    t.mock.method(Sandbox, "create", async () => ({
+      id: "unhealthy", close: async () => {}, getEndpoint: async () => ({ endpoint: "http://runner.test" }),
+    }) as unknown as Sandbox)
+    t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
+    t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 503 }))
+    provider.warmup(DEFAULT_BLUEPRINTS[0])
+    const stop = Date.now() + 2500
+    while (!(await provider.status()).warmRefillError && Date.now() < stop) await delay(10)
+    assert.equal((await provider.status()).warmRefillError, "readiness_timeout")
+  })
+
+  it("clears the refill error when another replica has filled the reserve", async t => {
+    const slots = new LocalWarmSlots()
+    const reserve = 17
+    const provider = new OpenSandboxProvider(loadConfig({
+      OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+      MOYAI_OPENSANDBOX_READY_RESERVE: String(reserve),
+      MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES: "1",
+    }), undefined, slots)
+    t.after(() => provider.close())
+    t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
+    const reserveSlot = LocalWarmSlots.prototype.reserve.bind(slots)
+    let publish!: () => Promise<void>
+    t.mock.method(slots, "reserve", async (size: number, holdMs: number, compatibility: string) => {
+      publish = async () => {
+        for (let i = 0; i < size; i++) {
+          const entry = { ...(await reserveSlot(size, holdMs, compatibility))!, sandboxId: `ready-${i}` }
+          assert.equal(await slots.record(entry), true)
+          assert.equal(await slots.publish(entry, 5000), true)
+        }
+      }
+      if (await slots.count(size, compatibility) < size) throw new Error("slot store unavailable")
+    })
+    const create = t.mock.method(Sandbox, "create", async () => assert.fail("unexpected sandbox create"))
+    provider.warmup(DEFAULT_BLUEPRINTS[0])
+    const stop = Date.now() + 3500
+    while (!(await provider.status()).warmRefillError && Date.now() < stop) await delay(10)
+    assert.equal((await provider.status()).warmRefillError, "prepare_failed")
+    await publish()
+    assert.equal(await provider.ready(), true)
+    while ((await provider.status()).warmRefillError && Date.now() < stop) await delay(10)
+    assert.equal((await provider.status()).warmRefillError, undefined)
+    assert.equal(create.mock.callCount(), 0)
+  })
+
   it("defaults to two, permits disabling, and rejects unbounded capacity", () => {
     assert.equal(loadConfig({}).openSandboxWarmPoolMin, 2)
     assert.equal(loadConfig({}).openSandboxWarmPoolMax, 10)

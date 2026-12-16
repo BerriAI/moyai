@@ -12,6 +12,7 @@ import { brotliCompressSync, brotliDecompressSync, gzipSync, gunzipSync } from "
 import pg from "pg"
 import { createRunnerApp } from "@moyai/runner"
 import { Sandbox, SandboxApiException } from "@alibaba-group/opensandbox"
+import { NativeConnection } from "@temporalio/worker"
 import { loadConfig } from "./config.js"
 import { PostgresStore } from "./db/store.js"
 import { LiteLLMGateway } from "./gateway/litellm.js"
@@ -29,6 +30,36 @@ import {
 } from "./runtime/checkpoint-policy.js"
 import type { CheckpointStorage } from "./runtime/storage.js"
 import { runnerBindKeys } from "./runtime/runner-bind.fixture.js"
+
+it("serves readiness without connecting the Temporal worker until the reserve is ready", async t => {
+  const config = loadConfig({
+    MOYAI_CHECKPOINT_STORAGE: "local",
+    MOYAI_AUTH_MODE: "dev",
+    OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+    MOYAI_OPENSANDBOX_READY_RESERVE: "17",
+  })
+  const store = new PostgresStore("postgresql://localhost/postgres")
+  t.mock.method(store, "init", async () => {})
+  const connect = t.mock.method(NativeConnection, "connect", async () => assert.fail("worker started before the reserve"))
+  const sandboxes: SandboxProvider = {
+    connect: async () => assert.fail("unexpected sandbox connection"),
+    allocate: async () => assert.fail("unexpected allocation"),
+    checkActivity: async () => assert.fail("unexpected activity probe"),
+    release: async () => assert.fail("unexpected release"),
+    status: () => assert.fail("unexpected pool status"),
+    close: async () => {},
+    ready: async () => false,
+  }
+  const server = await createServer({ config, store, sandboxes })
+  try {
+    const response = await server.app.inject({ url: "/readyz" })
+    assert.equal(response.statusCode, 503)
+    assert.deepEqual(response.json(), { ready: false })
+  } finally {
+    await server.close()
+  }
+  assert.equal(connect.mock.callCount(), 0)
+})
 
 describe("built web delivery", () => {
   async function fixture(t: TestContext) {
