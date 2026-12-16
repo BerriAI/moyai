@@ -1248,7 +1248,7 @@ setInterval(() => {}, 1000)
     await app.close()
   })
 
-  it("allows same-active-run push while blocking the browser idle-required path", async t => {
+  it("allows browser and agent pushes during a turn and rejects stale callers", async t => {
     const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-push-guard-"))
     let runStarted!: () => void
     const turnReachedGateway = new Promise<void>(r => { runStarted = r })
@@ -1284,15 +1284,16 @@ setInterval(() => {}, 1000)
     })
     await turnReachedGateway  // turn is in-flight → canRelease is false
 
-    // Browser/idle path (no runId): busy guard fires.
-    const busy = await app.inject({ method: "POST", url: "/git/push", payload: push })
-    assert.equal(busy.statusCode, 409)
-    assert.match(busy.json().error, /finish working/)
+    const stale = await app.inject({ method: "POST", url: "/git/push", payload: { ...push, writerEpoch: 2 } })
+    assert.equal(stale.statusCode, 409)
+    assert.match(stale.json().error, /workspace.*changed/i)
 
-    // Same-active-run path (runId present): bypasses busy guard, fails at checkout level.
-    const withRun = await app.inject({ method: "POST", url: "/git/push", payload: { ...push, runId } })
-    assert.equal(withRun.statusCode, 409)
-    assert.match(withRun.json().error, /checkout changed/i)  // past the busy guard, failed at git
+    // The empty workspace should reach checkout validation for both callers.
+    for (const payload of [push, { ...push, runId }]) {
+      const response = await app.inject({ method: "POST", url: "/git/push", payload })
+      assert.equal(response.statusCode, 409)
+      assert.match(response.json().error, /checkout changed/i)
+    }
 
     // Interrupt the turn — controller is aborted but finishRun hasn't run yet.
     await app.inject({ method: "POST", url: `/turns/${runId}/interrupt` })

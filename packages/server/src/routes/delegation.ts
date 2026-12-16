@@ -15,7 +15,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
     const { runId } = request.params
     if (!validDelegation(config, runId, request.headers.authorization)) return reply.code(401).send()
     const run = await store.getRun(runId)
-    if (!run || run.finishedAt || run.operationKey.startsWith(taskFollowupPrefix) ||
+    if (!run || run.finishedAt ||
         !["running", "waiting_approval"].includes(run.status)) return reply.code(403).send()
     const parent = await store.getSession(run.sessionId)
     if (!parent) return reply.code(403).send()
@@ -49,7 +49,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
     })
 
     // Available only to bot chats with sub-task delegation configured.
-    if (parent.isBotChat && parent.botId) {
+    if (parent.isBotChat && parent.botId && !run.operationKey.startsWith(taskFollowupPrefix)) {
       const bot = await store.getBot(parent.botId)
       if (bot?.enabled && bot.maxChildSessions) {
         server.registerTool("delegate_task", {
