@@ -83,6 +83,40 @@ it("reads an actual checkout and rejects a stale push before contacting GitHub",
   assert.deepEqual(await workspaceRepositories(root, path), { repositories: [], truncated: false })
 })
 
+it("labels checkouts with default branches from the workspace repository catalog", async t => {
+  const root = await mkdtemp(join(tmpdir(), "moyai-git-catalog-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const checkout = async (path: string, repository: string, branch: string) => {
+    const cwd = join(root, path)
+    await mkdir(cwd, { recursive: true })
+    const git = (...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" }).toString().trim()
+    git("init", "-b", branch)
+    git("remote", "add", "origin", `https://github.com/${repository}.git`)
+    git("-c", "user.name=Moyai Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "Update docs")
+    return { path, repository, branch, dirty: false, ahead: null, upstream: null,
+      lastCommit: { id: git("rev-parse", "HEAD"), subject: "Update docs", body: "" } }
+  }
+  const other = await checkout("repositories/example/other", "example/other", "main")
+  const project = await checkout("repositories/example/project", "example/project", "develop")
+  await mkdir(join(root, ".moyai"))
+  await writeFile(join(root, ".moyai", "repositories.json"), JSON.stringify({
+    organization: "Example",
+    repositories: [
+      { id: "1", fullName: "Example/Project", defaultBranch: "develop", archived: false },
+      { fullName: "not a repository name", defaultBranch: "main" },
+      { fullName: "example/other" },
+      "junk",
+    ],
+  }))
+  assert.deepEqual(await workspaceRepositories(root), {
+    repositories: [other, { ...project, defaultBranch: "develop" }], truncated: false,
+  })
+  assert.deepEqual(await workspaceRepositories(root, project.path), {
+    repositories: [{ ...project, defaultBranch: "develop" }], truncated: false,
+  })
+  assert.deepEqual(await workspaceRepositories(root, other.path), { repositories: [other], truncated: false })
+})
+
 it("keeps a scoped Git read on its checked directory if the checkout name is replaced", { skip: process.platform !== "linux" }, async t => {
   const root = await mkdtemp(join(tmpdir(), "moyai-git-pinned-"))
   t.after(() => rm(root, { recursive: true, force: true }))
