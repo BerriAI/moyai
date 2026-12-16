@@ -61,6 +61,15 @@ export class SecretBox {
 
 export type WorkspaceProgress = "queued" | "starting" | "running" | "tool"
 
+/** Progress notes the agent wrote between tool calls stay in Moyai; chat receives only the closing answer. */
+function finalAnswer(payload: Readonly<Record<string, unknown>>) {
+  const segments = Array.isArray(payload.segments)
+    ? payload.segments.filter((segment): segment is string => typeof segment === "string" && Boolean(segment.trim()))
+    : []
+  const text = segments.at(-1) ?? (typeof payload.text === "string" ? payload.text : "")
+  return text.trim() ? text : "Task completed."
+}
+
 // Normalized workspace message context passed to Moyai.
 export interface WorkspaceContext {
   sender: { id: string }
@@ -593,7 +602,7 @@ export class WorkspaceMessages {
       if (event.kind === "tool_call") context.progress?.("tool")
       if (event.kind === "sandbox_allocated" || event.kind === "sandbox_resumed" ||
         event.kind === "tool_result" || event.kind === "assistant_delta") context.progress?.("running")
-      if (event.kind === "assistant_message") finish(String(event.payload.text || "Task completed."))
+      if (event.kind === "assistant_message") finish(finalAnswer(event.payload))
       if (event.kind === "error") finish("The task failed. Open the session in Moyai for details.")
       if (event.kind === "status" && event.payload.status === "interrupted") finish("The task was interrupted in Moyai.")
       if (event.kind === "approval_request") {

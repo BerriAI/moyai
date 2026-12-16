@@ -1130,6 +1130,32 @@ test("Slack updates thread status from run events and a duplicate does not clear
   }
 })
 
+test("Slack replies with the closing answer and leaves progress notes in Moyai", { timeout: 5000 }, async t => {
+  const { store, turns, send, link, signIn, starts, workspace } = await setup()
+  let receive!: Parameters<WorkspaceSessions["watchEvents"]>[2]
+  t.mock.method(turns, "watchEvents", (_sessionId: string, _after: number, listener: typeof receive) => {
+    receive = listener
+    return () => {}
+  })
+  try {
+    await signIn("first")
+    await link((await send(slackEvent("link")))!.split("`")[1], false)
+    const handling = send(slackEvent("what prs do i have open", "channel", "U2", { ts: "1700.400" }))
+    await new Promise<void>(resolve => setImmediate(resolve))
+    const { sessionId } = starts[0]
+    const runId = (await store.listEvents(sessionId, 0)).find(event => event.kind === "status" && event.runId !== "unrelated")!.runId!
+    const segments = [
+      "I'm checking the repository catalog first.",
+      "`gh` is not installed here, so I'm using the GitHub API.",
+      "You have **3 open PRs** in BerriAI/moyai.",
+    ]
+    receive(await store.appendEvent(sessionId, runId, "assistant_message", { text: segments.join("\n\n"), segments }))
+    assert.equal(await handling, "You have **3 open PRs** in BerriAI/moyai.")
+  } finally {
+    await workspace.close()
+  }
+})
+
 test("a Slack delivery that sets status first cannot clear the duplicate that watches the run", { timeout: 5000 }, async t => {
   const statuses: string[] = []
   const { store, turns, send, link, signIn, starts, workspace, makeWorkspace } = await setup(undefined, undefined,
