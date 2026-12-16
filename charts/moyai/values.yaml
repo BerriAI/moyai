@@ -72,6 +72,7 @@ opensandbox:
   # Override CPU and/or memory for new OpenSandbox workspaces by blueprint ID.
   # Omitted fields inherit the built-in defaults. Static runner Pods are sized separately.
   blueprintResources: {}
+  blueprintPrepareCommands: {}
   #   portable-default:
   #     cpu: "4"
   #     memory: 32Gi

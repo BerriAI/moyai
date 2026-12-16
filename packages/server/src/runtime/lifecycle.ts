@@ -1,4 +1,4 @@
-import { createHmac, randomBytes, randomUUID } from "node:crypto"
+import { createHmac, randomBytes, randomUUID, sign } from "node:crypto"
 import { EventEmitter } from "node:events"
 import { SpanKind, SpanStatusCode } from "@opentelemetry/api"
 import { SandboxApiException } from "@alibaba-group/opensandbox"
@@ -23,6 +23,8 @@ import {
   RUNNER_SCOPED_TURN_CONTENT_TYPE,
   RUNNER_TURN_INTERRUPTED_HEADER,
   RUNNER_TURN_SCOPE_HEADER,
+  WORKSPACE_PREPARATION_TTL_MS,
+  workspacePreparationPayload,
   type Mention,
 } from "@moyai/shared"
 import { selectedSkills } from "../gateway/skills.js"
@@ -31,7 +33,7 @@ import { PostgresStore, type DeliveredTurn, type SessionCommand, type Store } fr
 import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { currentTracestate, extractTraceContext, getTracer, injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
-import { leaseSeconds, SandboxNotReady, StaleSandboxError, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
+import { bindSigningKey, leaseSeconds, SandboxNotReady, StaleSandboxError, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
 import type { CheckpointStorage } from "./storage.js"
 import {
   CHECKPOINT_LEASE_RENEWAL_WINDOW_MS, checkpointAbandonedAfterMs, checkpointRunnerBudgetMs,
@@ -300,6 +302,7 @@ interface SessionListWatchState {
 }
 
 export class SessionOrchestrator {
+  private readonly preparationKey?: ReturnType<typeof bindSigningKey>
   private readonly durable?: PostgresStore
   private readonly box: SecretBox
   private readonly bus = new EventEmitter()
@@ -321,6 +324,10 @@ export class SessionOrchestrator {
     private readonly github: GitHubAccess = new GitHubAccess(config, fetch, Date.now, store),
     private readonly workspaceTools?: WorkspaceTools,
   ) {
+    if (DEFAULT_BLUEPRINTS.some(blueprint => this.prepareCommands(blueprint).length > 0)) {
+      this.preparationKey = bindSigningKey(config.runnerBindPrivateKey)
+      if (!this.preparationKey) throw new Error("Workspace preparation requires MOYAI_RUNNER_BIND_PRIVATE_KEY.")
+    }
     this.box = new SecretBox(config.sessionSecret)
     this.pullRequestReviews = new PullRequestReviewLoop(store, this.github, this)
     if (config.temporalEnabled) {
@@ -1296,9 +1303,14 @@ export class SessionOrchestrator {
     })
   }
 
+  private prepareCommands(blueprint: Blueprint): string[] {
+    return this.config.blueprintPrepareCommands?.[blueprint.id] ?? blueprint.prepareCommands
+  }
+
   private async runnerRequest(
     session: Session, run: Run, blueprint: Blueprint, actor: TurnActor,
-    traceparent: string, restoreUrl: string | null, secrets: string[],
+    traceparent: string, restoreUrl: string | null, secrets: string[], admissionScope?: string | null,
+    prepareAdmission?: () => Promise<{ admissionScope?: string | null; restoreUrl: string | null }>,
   ) {
     const { sessionId } = run
     const { userId, teamId, interactive } = actor
@@ -1347,6 +1359,15 @@ export class SessionOrchestrator {
       : undefined
     const reply = workspaceReply(source)
     const connectorHint = [selection, reply?.instructions, workspace?.instructions].filter(Boolean).join("\n\n")
+    const commands = repositories.promptPrefix ? this.prepareCommands(blueprint) : []
+    let workspacePreparation
+    if (commands.length && this.preparationKey) {
+      if (prepareAdmission) ({ admissionScope, restoreUrl } = await prepareAdmission())
+      if (!admissionScope) throw new Error("The sandbox does not support scoped workspace preparation.")
+      const expiresAt = Date.now() + WORKSPACE_PREPARATION_TTL_MS
+      const payload = workspacePreparationPayload({ sessionId, runId: run.id, writerEpoch: session.writerEpoch }, admissionScope, commands, expiresAt)
+      workspacePreparation = { commands, expiresAt, signature: sign(null, payload, this.preparationKey).toString("base64url") }
+    }
     secrets.push(repositories.env.GH_TOKEN ?? "", ...(repositories.scopedSecrets ?? []), access.gatewayApiKey)
     if (access.gatewayMcpToken) secrets.push(access.gatewayMcpToken)
     if (access.gatewayImageToken) secrets.push(access.gatewayImageToken)
@@ -1359,8 +1380,9 @@ export class SessionOrchestrator {
     if (delegation) secrets.push(delegation.token)
     const hindsight = botId ? this.config.hindsightMcp?.[session.userId]?.[botId] : undefined
     if (hindsight) secrets.push(hindsight.token)
-    return JSON.stringify({
+    const body = JSON.stringify({
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
+      workspacePreparation,
       delegation, hindsight,
       computerKey: allowTools && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
       workspaceInstructions,
@@ -1378,6 +1400,7 @@ export class SessionOrchestrator {
         ...(!this.gateway.login && this.config.anthropicApiKey ? { ANTHROPIC_API_KEY: this.config.anthropicApiKey } : {}),
       },
     })
+    return { body, admissionScope, restoreUrl }
   }
 
   private async finishRun(
@@ -1560,17 +1583,24 @@ export class SessionOrchestrator {
         let turnBody: string | undefined
         let admissionScope = recovery?.turnAdmissionScope
         if (!recovery?.submitted) {
-          let effectiveRestoreUrl = restoreUrl
-          if (checkAdmission) admissionScope = activity?.turnAdmissionScope
-          if (activity?.needsRestore && !effectiveRestoreUrl && session.latestCheckpointKey) {
-            effectiveRestoreUrl = await this.storage.getDownloadUrl(session.latestCheckpointKey)
-          }
-          turnBody = await withPreSubmitSpan("build_request",
-            () => this.runnerRequest(session, run, blueprint, actor, traceparent, effectiveRestoreUrl, secrets))
+          const restoreForActivity = (current?: RunnerActivity) =>
+            current?.needsRestore && !restoreUrl && session.latestCheckpointKey
+              ? this.storage.getDownloadUrl(session.latestCheckpointKey)
+              : restoreUrl
+          if (activity) admissionScope = activity.turnAdmissionScope
+          const effectiveRestoreUrl = await restoreForActivity(activity)
+          const request = await withPreSubmitSpan("build_request",
+            () => this.runnerRequest(session, run, blueprint, actor, traceparent, effectiveRestoreUrl, secrets, admissionScope,
+              activity ? undefined : async () => {
+                const preparationActivity = await withPreSubmitSpan("activity_probe", () => this.sandboxes.checkActivity(endpoint, headers))
+                return { admissionScope: preparationActivity.turnAdmissionScope, restoreUrl: await restoreForActivity(preparationActivity) }
+              }))
+          turnBody = request.body
+          admissionScope = request.admissionScope
           if (recovery) {
             await withPreSubmitSpan("submit_write", () => this.writeRun(run, recovery, async store => {
               if (store instanceof PostgresStore) {
-                await store.markSubmitted(run.id, admissionScope ?? null, Boolean(effectiveRestoreUrl))
+                await store.markSubmitted(run.id, admissionScope ?? null, Boolean(request.restoreUrl))
               }
             }))
           }
@@ -1613,8 +1643,8 @@ export class SessionOrchestrator {
                 const download = recovery.restore && session.latestCheckpointKey
                   ? await this.storage.getDownloadUrl(session.latestCheckpointKey)
                   : null
-                const body = await withPreSubmitSpan("build_request",
-                  () => this.runnerRequest(session, run, blueprint, actor, traceparent, download, secrets))
+                const { body } = await withPreSubmitSpan("build_request",
+                  () => this.runnerRequest(session, run, blueprint, actor, traceparent, download, secrets, admissionScope))
                 await this.durable!.withSession(sessionId, tx => this.assertTurnOwnership(tx, run.id, recovery))
                 response = await postTurn(body)
               }
