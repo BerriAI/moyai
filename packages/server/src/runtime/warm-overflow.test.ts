@@ -8,9 +8,49 @@ import { loadConfig } from "../config.js"
 import { PostgresStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { SessionOrchestrator, WarmCapacityWait } from "./lifecycle.js"
-import { OpenSandboxProvider } from "./opensandbox.js"
+import { OpenSandboxProvider, StaleSandboxError, WarmPoolExhausted, type SandboxProvider } from "./opensandbox.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
+
+for (const staleBinding of [false, true]) {
+  it(staleBinding ? "releases allocation state after stopping a parked replacement" :
+    "stops the parked workflow head rather than the newer queued prompt", { skip: !databaseUrl }, async t => {
+    const store = new PostgresStore(databaseUrl!)
+    const config = loadConfig({
+      DATABASE_URL: databaseUrl, MOYAI_TEMPORAL_ENABLED: "true", MOYAI_CHECKPOINT_STORAGE: "local",
+    })
+    const provider: SandboxProvider = {
+      allocate: async () => { throw new WarmPoolExhausted("no capacity") },
+      connect: async sandboxId => { throw new StaleSandboxError(sandboxId, "gone") },
+      release: async () => {},
+      checkActivity: async () => { throw new Error("No runner available") },
+      status: () => ({ provider: "opensandbox", profile: "portable", warmAvailable: 0, boundActive: 0, totalCapacity: 0 }),
+      close: async () => {},
+    }
+    const sessions = new SessionOrchestrator(config, store, provider, {} as never, new LiteLLMGateway(config))
+    await store.init()
+    const session = await sessions.createSession({ userId: "warm-interrupt-test" })
+    t.after(async () => {
+      try { await store.deleteSession(session.id) } finally { await store.close() }
+    })
+    if (staleBinding) await store.updateSession(session.id, {
+      sandboxId: "old-sandbox", sandboxEndpoint: "https://runner.example.test", writerEpoch: 1,
+    })
+    const input = { sessionId: session.id, userId: session.userId }
+    const { run: first } = await sessions.startTurn({ ...input, prompt: "Parked turn" })
+    const command = { id: first.id, runId: first.id, sessionId: session.id, kind: "turn" as const }
+    await assert.rejects(sessions.recoverTurn(command, new AbortController().signal), WarmCapacityWait)
+    assert.equal((await store.getSession(session.id))?.sandboxId, null)
+    assert.equal((await store.getSession(session.id))?.status, "allocating")
+    const later = staleBinding ? undefined : await sessions.startTurn({ ...input, prompt: "Later prompt" })
+
+    assert.equal(await sessions.interruptSession(session.id), true)
+    assert.equal((await store.getRun(first.id))?.status, "interrupted")
+    assert.equal((await store.getSession(session.id))?.status, "idle")
+    assert.equal(await store.hasCommand(command), false)
+    if (later) assert.equal((await store.getRun(later.run.id))?.status, "queued")
+  })
+}
 
 it("keeps an overflowing turn queued and recoverable until a compatible ready runner appears", { skip: !databaseUrl }, async t => {
   const db = new pg.Pool({ connectionString: databaseUrl, max: 4 })

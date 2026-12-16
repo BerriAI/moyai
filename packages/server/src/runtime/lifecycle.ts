@@ -1984,18 +1984,14 @@ export class SessionOrchestrator {
   async interruptSession(sessionId: string): Promise<boolean> {
     const session = await this.store.getSession(sessionId)
     if (!session) return false
-    const runs = await this.store.listRuns(sessionId)
-    const active = runs.find((r) => r.status === "running" || r.status === "waiting_approval")
-      ?? runs.find((r) => r.status === "queued")
-    if (!active) return false
     if (this.durable) {
       return this.durable.withSession(sessionId, async (tx, current) => {
-        const run = await tx.getRun(active.id)
-        if (!run || run.finishedAt) return false
+        const run = (await tx.openTurn(sessionId))?.run
+        if (!run) return false
         if (run.status === "queued") {
           // A turn parked while waiting for warm capacity left the session
           // allocating with no runner bound; release that status with the run.
-          const parkedAllocating = current.status === "allocating" && !run.sandboxId
+          const parkedAllocating = current.status === "allocating" && !current.sandboxId
           await this.finishRun(tx, run, "interrupted", "Run interrupted by user", { preserveSessionStatus: !parkedAllocating })
           return true
         }
@@ -2012,6 +2008,10 @@ export class SessionOrchestrator {
       })
     }
     if (!session.sandboxEndpoint) return false
+    const runs = await this.store.listRuns(sessionId)
+    const active = runs.find((r) => r.status === "running" || r.status === "waiting_approval")
+      ?? runs.find((r) => r.status === "queued")
+    if (!active) return false
     const { endpoint, headers } = await this.runner(session)
     const res = await fetch(`${endpoint}/turns/${active.id}/interrupt`, {
       method: "POST",
