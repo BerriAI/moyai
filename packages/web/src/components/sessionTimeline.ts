@@ -91,16 +91,22 @@ function appendBoundedThought(current: string, delta: string): string {
 
 // Older adapters return the concatenated transcript, newer ones return
 // individual phases or just the final answer. Only strip a confirmed prefix.
-function finalParts(event: SessionEvent, turn: Turn) {
+function finalParts(event: SessionEvent, messages: Message[], atTail: boolean) {
   const { text, segments } = event.payload
-  const existing = turn.messages.map(message => message.text)
+  const existing = messages.map(message => message.text)
   const parts = Array.isArray(segments)
     ? segments.filter((part): part is string => typeof part === "string" && Boolean(part.trim()))
     : []
-  if (parts.length) return parts
+  // A terminal correction can only replace the text at the insertion point.
+  // Prior rows might have a tool or a user direction between them and it.
+  const prefix = atTail ? existing.slice(0, -1) : existing
+  if (parts.length) {
+    if (parts.join("") === existing.join("") || (parts.length > prefix.length && prefix.every((part, i) => parts[i] === part))) return parts
+    const last = parts.at(-1)!
+    return last === existing.at(-1) ? existing : [...prefix, last]
+  }
   if (typeof text !== "string" || !text.trim() || text === existing.at(-1) ||
     text === existing.join("") || text === joinTextSegments(existing)) return existing
-  const prefix = existing.slice(0, turn.segmentStart)
   for (const prior of [joinTextSegments(prefix), prefix.join("")]) {
     if (prior && text.startsWith(prior) && /^\s/.test(text.slice(prior.length))) {
       return [...prefix, text.slice(prior.length).trimStart()]
@@ -179,25 +185,30 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
   }
 
   function finishMessages(turn: Turn, event: SessionEvent, reasoningTokens?: number) {
-    const slots = messageSlots(finalParts(event, turn), turn.messages)
+    const messages = turn.messages.filter(message => {
+      if (message.text.trim()) return true
+      items.delete(messageKey(message.event.id))
+      return false
+    })
+    const atTail = messages.length > 0 && tail === messageKey(messages.at(-1)!.event.id)
+    const slots = messageSlots(finalParts(event, messages, atTail), messages)
     const { segments } = event.payload
     const hasAnswer = Boolean(event.payload.text) || (Array.isArray(segments) && Boolean(segments.at(-1)))
     for (const [index, parts] of slots.entries()) {
-      const previous = turn.messages[index]
+      const previous = messages[index]
       const last = hasAnswer && index === slots.length - 1
-      if (!last && parts.length === 1 && previous?.text === parts[0]) continue
+      if (!last && parts.length === 1 && previous?.text === parts[0] && previous.event.kind === "assistant_segment") continue
       const id = previous?.event.id ?? (last ? event.id : `${event.id}-part-${index}`)
-      const messages = parts.map((text, part): Message => {
+      const pieces = parts.map((text, part): Message => {
         const final = last && part === parts.length - 1
         return { kind: "message", text,
           event: { ...(final ? event : previous?.event ?? event), id: part ? `${id}-${part}` : id,
             kind: final ? "assistant_message" : "assistant_segment" },
           reasoningTokens: final ? reasoningTokens : undefined }
       })
-      if (previous) items.set(messageKey(id), messages)
-      else insert(messageKey(id), messages[0])
+      if (previous) items.set(messageKey(id), pieces)
+      else insert(messageKey(id), pieces[0])
     }
-    for (const extra of turn.messages.slice(slots.length)) items.delete(messageKey(extra.event.id))
     turn.messages = []
   }
 

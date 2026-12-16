@@ -532,3 +532,36 @@ test("only the tail can report active thinking across tool, user and answer boun
     assert.equal(live(), 0)
   }
 })
+
+test("empty phases do not move the final answer above a tool", () => {
+  const events = [
+    event("assistant_delta", { text: "Checking." }),
+    event("tool_call", { callId: "a", name: "Read" }),
+    event("assistant_delta", { text: "\n" }),
+    event("tool_call", { callId: "b", name: "Run" }),
+    event("assistant_delta", { text: "Done." }),
+    event("assistant_message", { text: "Done.", segments: ["Checking.", "Done."] }),
+  ]
+  assert.deepEqual(rows(events), ["Checking.", ["Read"], ["Run command"], "Done."])
+})
+
+test("a corrected terminal answer never replaces text above a direction", () => {
+  const events = [
+    event("assistant_delta", { text: "Preparing." }),
+    event("user_message", { text: "Use the other view." }),
+  ]
+  for (const partial of [[], [event("assistant_delta", { text: "The other vi" })]]) {
+    for (const segments of [undefined, ["The other view works."], ["Preparing.", "The other view works."]]) {
+      assert.deepEqual(rows([...events, ...partial, event("assistant_message", { text: "The other view works.", segments })]),
+        ["Preparing.", "Use the other view.", "The other view works."])
+    }
+  }
+})
+
+test("an empty final phase marks prior text as complete", () => {
+  const [row] = sessionTimeline([
+    event("assistant_delta", { text: "Reviewing." }),
+    event("assistant_message", { text: "", segments: ["Reviewing.", ""] }),
+  ])
+  assert.ok(row.kind === "message" && row.event.kind === "assistant_segment")
+})
