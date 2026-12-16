@@ -35,14 +35,22 @@ export async function recordReplyRefusal(
   store: Store, session: Pick<Session, "id">, runId: string, watch: Destination, reason: ReplyRefusal,
 ) {
   if (watch.refusal) return
+  const appended = await store.withSession(session.id, async tx => {
+    // Each run has one destination. Serialize the check and append across workers.
+    const events = await tx.listEvents(session.id, watch.cursor)
+    if (events.some(event => event.runId === runId && event.kind === "status" && event.payload.code === "reply_refused")) {
+      return false
+    }
+    await tx.appendEvent(session.id, runId, "status", {
+      message: "A Slack reply was withheld because delivery could not be authorized. The full answer stays in this session.",
+      code: "reply_refused",
+      reason,
+    })
+    return true
+  })
   watch.refusal = reason
   // Identifiers only: no message text, Slack channel or sender IDs.
-  console.warn("Slack reply delivery refused", { sessionId: session.id, runId, reason })
-  await store.appendEvent(session.id, runId, "status", {
-    message: "A Slack reply was withheld because delivery could not be authorized. The full answer stays in this session.",
-    code: "reply_refused",
-    reason,
-  })
+  if (appended) console.warn("Slack reply delivery refused", { sessionId: session.id, runId, reason })
 }
 
 // Recheck the audience before each post. A live direction can reach the
