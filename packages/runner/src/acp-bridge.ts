@@ -29,6 +29,20 @@ const PRODUCT_SYSTEM_PROMPT: SystemPrompt = {
   content: [{ type: "text", text: MOYAI_PRODUCT_PROMPT }],
 }
 
+function productSystemPromptField(
+  capabilities: AgentCapabilities | undefined,
+  extraSystemPrompt?: string,
+): { systemPrompt?: SystemPrompt } {
+  if (!capabilities?.sessionCapabilities?.systemPrompt) return {}
+  if (!extraSystemPrompt) return { systemPrompt: PRODUCT_SYSTEM_PROMPT }
+  return {
+    systemPrompt: {
+      mode: "append",
+      content: [{ type: "text", text: [MOYAI_PRODUCT_PROMPT, extraSystemPrompt].filter(Boolean).join("\n\n") }],
+    },
+  }
+}
+
 const REUSABLE_HARNESS_COMMANDS = new Set(["claude-agent-acp", "claude-code-acp", "codex-acp"])
 const ACP_HEALTH_TIMEOUT_MS = 750
 
@@ -518,7 +532,7 @@ function prewarmEnvironmentMismatch(prepared: NodeJS.ProcessEnv, expected: NodeJ
 }
 
 const PREWARM_MODELS = new Map([
-  ["claude-code", "anthropic/claude-sonnet-4-6"],
+  ["claude-code", "anthropic/claude-fable-5"],
   ["codex", "gpt-5.4"],
   ["hermes", "gpt-5.4"],
 ])
@@ -784,7 +798,9 @@ export class AcpBridge {
         if (harness.command === "codex-acp" && entry.initialized?.agentCapabilities?.providers) {
           await configureCodexProvider(entry.connection.agent, entry.relay!.gatewayUrl, "<RUNNER_RELAY>")
         }
-        return entry.connection.agent.request<NewSessionResponse>(methods.agent.session.new, { cwd, mcpServers: [] })
+        return entry.connection.agent.request<NewSessionResponse>(methods.agent.session.new, {
+          cwd, mcpServers: [], ...productSystemPromptField(entry.initialized?.agentCapabilities),
+        })
       }
       entry.preparedSession = await prepareSession().catch(() => undefined)
       setup.throwIfAborted()
@@ -1419,11 +1435,9 @@ export class AcpBridge {
                   }
                 }
                 const mcpServers = !caps.mcpCapabilities?.http ? [] : entry.relay?.localMcp(upstreamMcp) ?? upstreamMcp
-                const systemPromptText = [MOYAI_PRODUCT_PROMPT, req.systemPrompt].filter(Boolean).join("\n\n")
-                const systemPrompt: SystemPrompt = { mode: "append", content: [{ type: "text", text: systemPromptText }] }
                 const setup = {
                   cwd, mcpServers,
-                  ...(caps.sessionCapabilities?.systemPrompt ? { systemPrompt } : {}),
+                  ...productSystemPromptField(caps, req.systemPrompt),
                 }
                 let options: SessionConfigOption[] | null | undefined
                 let resumedSession = Boolean(sessionId)
