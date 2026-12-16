@@ -645,6 +645,12 @@ export class PostgresStore implements Store {
       WHERE id = ${runId}`)
   }
 
+  async recordAdmissionFailure(runId: string): Promise<number> {
+    const result = await this.db.execute(sql`UPDATE session_commands SET admission_failures = admission_failures + 1
+      WHERE id = ${runId} RETURNING admission_failures`)
+    return Number(result.rows[0]!.admission_failures)
+  }
+
   async advanceCursor(runId: string) {
     await this.db.execute(sql`UPDATE session_commands SET runner_cursor = runner_cursor + 1 WHERE id = ${runId}`)
   }
