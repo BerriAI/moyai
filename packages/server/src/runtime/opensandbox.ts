@@ -534,12 +534,16 @@ export class OpenSandboxProvider implements SandboxProvider {
         const response = await fetch(`${endpoint}/acp/prewarm`, {
           method: "POST", headers: injectTraceHeaders(headers), signal, redirect: "error",
         })
-        const result = response.ok ? await response.json() as { prewarmed?: boolean } : undefined
-        if (!response.ok) await response.body?.cancel()
-        span.setAttribute("moyai.acp.prewarmed", result?.prewarmed === true)
-      } catch {
-        this.shutdown.signal.throwIfAborted()
+        if (!response.ok) {
+          await response.body?.cancel()
+          throw new Error(`Sandbox ACP prewarm failed: HTTP ${response.status}`)
+        }
+        const result = await response.json() as { prewarmed?: boolean } | null
+        if (result?.prewarmed !== true) throw new Error("Sandbox ACP prewarm did not prepare a session")
+        span.setAttribute("moyai.acp.prewarmed", true)
+      } catch (error) {
         span.setAttribute("moyai.acp.prewarmed", false)
+        throw error
       }
     })
   }

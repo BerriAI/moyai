@@ -666,7 +666,13 @@ function signalHarness(child: ChildProcessWithoutNullStreams, signal: NodeJS.Sig
 export class AcpBridge {
   private pendingApprovals = new Map<string, ApprovalResolver>()
   private readonly processes = new Map<string, LiveProcess>()
-  private readonly prepared = new Map<string, { entry: LiveProcess; harness: AcpTurn["harness"]; workspace: string; env: NodeJS.ProcessEnv }>()
+  private readonly prepared = new Map<string, {
+    entry: LiveProcess
+    harness: AcpTurn["harness"]
+    workspace: string
+    env: NodeJS.ProcessEnv
+    ready: Promise<void>
+  }>()
   private readonly fingerprintKey = randomBytes(32)
   private readonly relay = new AcpRelay()
   private readonly maxProcesses: number
@@ -747,7 +753,7 @@ export class AcpBridge {
     return init
   }
 
-  async prewarm(workspaceDir: string, computer: boolean, signal: AbortSignal): Promise<boolean> {
+  async prewarm(workspaceDir: string, computer: boolean, signal: AbortSignal, waitFor?: readonly string[]): Promise<boolean> {
     if (this.closed || this.processes.size || this.prepared.size) return false
     const candidates = DEFAULT_HARNESSES.filter(harness => PREWARM_MODELS.has(harness.id))
     const available = await Promise.all(candidates.map(harness => isCommandAvailable(harness.command)))
@@ -755,22 +761,39 @@ export class AcpBridge {
     const relayBase = await this.relay.listen()
     signal.throwIfAborted()
     if (this.closed || this.processes.size || this.prepared.size) return false
-    const results = await Promise.allSettled(candidates
-      .filter((_, index) => available[index])
-      .slice(0, this.maxProcesses)
-      .map(harness => this.prepare(harness, PREWARM_MODELS.get(harness.id)!, cwd, resolve(workspaceDir), computer, signal, relayBase)))
-    return results.some(result => result.status === "fulfilled" && result.value)
+    const preparation = new AbortController()
+    const onAbort = () => preparation.abort(signal.reason)
+    signal.addEventListener("abort", onAbort, { once: true })
+    try {
+      const preparations = candidates
+        .filter((_, index) => available[index])
+        .slice(0, this.maxProcesses)
+        .map(harness => ({
+          id: harness.id,
+          ready: this.prepare(harness, PREWARM_MODELS.get(harness.id)!, cwd, resolve(workspaceDir), computer, preparation.signal, relayBase, waitFor !== undefined)
+            .catch(() => false),
+        }))
+      if (waitFor) {
+        const preferred = await Promise.all(preparations.filter(({ id }) => waitFor.includes(id)).map(({ ready }) => ready))
+        if (preferred.some(Boolean)) return true
+      }
+      return (await Promise.all(preparations.map(({ ready }) => ready))).some(Boolean)
+    } finally {
+      signal.removeEventListener("abort", onAbort)
+    }
   }
 
-  private async prepare(harness: AcpTurn["harness"], model: string, cwd: string, workspaceRoot: string, computer: boolean,
-    signal: AbortSignal, relayBase: string): Promise<boolean> {
+  private async prepare(harness: AcpTurn["harness"], model: string, cwd: string, workspaceRoot: string, computer: boolean, signal: AbortSignal,
+    relayBase: string, requireSession: boolean): Promise<boolean> {
     let env!: NodeJS.ProcessEnv
     const entry = this.spawnProcess(harness, cwd, (relay, git) => {
       env = withoutGitHubCredentials(relaySpawnEnvironment(harness, computer, {}, model, relay!.gatewayUrl))
       return git!.environment(env)
     }, "", undefined, null, relayBase, workspaceRoot)
     entry.prewarmModel = model
-    const prepared = { entry, harness, workspace: resolve(cwd), env }
+    let finish!: () => void
+    const ready = new Promise<void>(resolve => { finish = resolve })
+    const prepared = { entry, harness, workspace: resolve(cwd), env, ready }
     this.prepared.set(harness.id, prepared)
     const expire = () => {
       if (this.prepared.get(harness.id) === prepared) return this.dispose(entry)
@@ -795,6 +818,10 @@ export class AcpBridge {
         })
       }
       entry.preparedSession = await prepareSession().catch(() => undefined)
+      if (requireSession && !entry.preparedSession?.sessionId) {
+        await expire()
+        return false
+      }
       setup.throwIfAborted()
       entry.connection.signal.throwIfAborted()
       entry.busy = false
@@ -805,6 +832,7 @@ export class AcpBridge {
       return false
     } finally {
       setup.removeEventListener("abort", dispose)
+      finish()
     }
   }
 
@@ -823,6 +851,7 @@ export class AcpBridge {
     relayBase?: string,
     leaseGit = false,
   ): Promise<LiveProcess> {
+    const waitForPreparation = AbortSignal.any([signal, AbortSignal.timeout(this.setupTimeoutMs)])
     for (;;) {
       signal.throwIfAborted()
       if (this.closed) throw new Error("ACP bridge is closed")
@@ -854,7 +883,7 @@ export class AcpBridge {
       if (prepared) {
         const { entry } = prepared
         const rejection = entry.disposal || entry.connection.signal.aborted || entry.child.exitCode !== null || entry.child.signalCode !== null
-          ? "dead" : entry.busy ? "not_ready"
+          ? "dead"
           : !canClaimPrewarm ? "relay_ineligible" : req.nativeSessionId ? "resume_ineligible"
           : prepared.workspace !== resolve(cwd) ? "workspace_mismatch"
           : JSON.stringify(prepared.harness) !== JSON.stringify(req.harness) ? "harness_mismatch"
@@ -862,6 +891,23 @@ export class AcpBridge {
             req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, entry.prewarmModel!, entry.relay!.gatewayUrl,
           )))
         if (!rejection) {
+          if (entry.busy) {
+            const abort = () => this.dispose(entry)
+            const abortPreparation = () => void abort()
+            waitForPreparation.addEventListener("abort", abortPreparation, { once: true })
+            try {
+              if (waitForPreparation.aborted) await abort()
+              await prepared.ready
+            } finally {
+              waitForPreparation.removeEventListener("abort", abortPreparation)
+            }
+            signal.throwIfAborted()
+            if (waitForPreparation.aborted) {
+              reportPrewarmRejection("not_ready")
+              throw new Error(`ACP adapter '${req.harness.command}' timed out during setup`)
+            }
+            continue
+          }
           this.prepared.delete(req.harness.id)
           clearTimeout(entry.idleTimer)
           entry.fingerprint = fingerprint

@@ -46,6 +46,9 @@ createInterface({ input: process.stdin }).on("line", async line => {
   }) + "\\n")
   const reply = result => send({ id, result })
   if (method === "initialize") {
+    if (basename(process.argv[1]) === "hermes" && process.env.ACP_TEST_SLOW_HERMES === "1") {
+      await new Promise(resolve => setTimeout(resolve, 1200))
+    }
     const flag = join(process.cwd(), "fault")
     const fault = fs.existsSync(flag) && fs.readFileSync(flag, "utf8")
     if (fault) {
@@ -71,6 +74,10 @@ createInterface({ input: process.stdin }).on("line", async line => {
     if (models.ok) await models.json()
     reply({})
   } else if (method === "session/new") {
+    if (process.env.ACP_TEST_NO_PREPARED_SESSION === "1") {
+      send({ id, error: { code: -32603, message: "Could not prepare session" } })
+      return
+    }
     mcp = params.mcpServers.find(server => server.name === "litellm")?.url
     const configOptions = process.env.MOCK_CONFIG_OPTIONS === "1"
       ? [{ id: "model", category: "model", type: "select", currentValue: "default", options: [{ value: "default", name: "Default" }] }]
@@ -686,6 +693,89 @@ describe("ACP process reuse", () => {
       }
     })
     assert.equal(exitedBeforeNewSession, true)
+  })
+
+  it("does not report prewarm readiness when adapters initialize but cannot create a session", async t => {
+    const previous = process.env.ACP_TEST_NO_PREPARED_SESSION
+    const previousLog = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_NO_PREPARED_SESSION = "1"
+    process.env.ACP_TEST_LOG = log
+    t.after(() => {
+      if (previous === undefined) delete process.env.ACP_TEST_NO_PREPARED_SESSION
+      else process.env.ACP_TEST_NO_PREPARED_SESSION = previous
+      if (previousLog === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = previousLog
+    })
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(3000), ["claude-code", "codex"]), false)
+  })
+
+  it("publishes prewarm readiness after Claude and Codex without waiting for Hermes", async t => {
+    const hermes = DEFAULT_HARNESSES.find(harness => harness.id === "hermes")!
+    const executable = join(root, hermes.command)
+    await writeFile(executable, adapter, { mode: 0o700 })
+    t.after(() => rm(executable))
+    const env = { ACP_TEST_LOG: log, MOYAI_ACP_PREWARM: "true", ACP_TEST_SLOW_HERMES: "1" }
+    for (const [key, value] of Object.entries(env)) {
+      const previous = process.env[key]
+      process.env[key] = value
+      t.after(() => {
+        if (previous === undefined) delete process.env[key]
+        else process.env[key] = previous
+      })
+    }
+    const app = createRunnerApp({ workspaceDir: await mkdtemp(join(root, "workspace-")) })
+    t.after(() => app.close())
+    const before = (await messages()).length
+    const start = performance.now()
+    const response = await app.inject({ method: "POST", url: "/acp/prewarm" })
+    t.diagnostic(`prewarm HTTP response: ${Math.round(performance.now() - start)}ms`)
+    assert.equal(response.statusCode, 200, response.body)
+    assert.equal(response.json().prewarmed, true)
+    const idle = (await messages()).slice(before)
+    assert.equal(idle.filter(line => line.method === "session/new" && line.command !== "hermes").length, 2)
+    assert.ok(!idle.some(line => line.method === "session/new" && line.command === "hermes"))
+
+    const starting = idle.find(line => line.command === hermes.command && line.method === "initialize")
+    assert.ok(starting, "Hermes is still initializing")
+    const req = { ...request(), harness: hermes, modelId: "gpt-5.4",
+      gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
+    const result = await app.inject({ method: "POST", url: "/turns", payload: req })
+    assert.equal(result.statusCode, 200, result.body)
+    assert.match(result.body, /"type":"complete"/)
+    assert.ok(result.body.includes(`native-${starting.pid}`))
+    const active = (await messages()).slice(before + idle.length).filter(line => line.command === hermes.command)
+    assert.deepEqual(active.map(line => line.method), ["session/new", "moyai/health", "session/set_model", "session/prompt"])
+    assert.ok(active.every(line => line.pid === starting.pid))
+  })
+
+  it("adopts Hermes when background preparation outlives the prewarm request", async t => {
+    const hermes = DEFAULT_HARNESSES.find(harness => harness.id === "hermes")!
+    const executable = join(root, hermes.command)
+    await writeFile(executable, adapter, { mode: 0o700 })
+    t.after(() => rm(executable))
+    for (const [key, value] of Object.entries({ ACP_TEST_LOG: log, ACP_TEST_SLOW_HERMES: "1" })) {
+      const previous = process.env[key]
+      process.env[key] = value
+      t.after(() => {
+        if (previous === undefined) delete process.env[key]
+        else process.env[key] = previous
+      })
+    }
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const before = (await messages()).length
+    const caller = new AbortController()
+    assert.equal(await bridge.prewarm(root, false, caller.signal, ["claude-code", "codex"]), true)
+    const idle = (await messages()).slice(before)
+    const starting = idle.find(line => line.command === hermes.command && line.method === "initialize")
+    assert.ok(starting)
+    assert.ok(!idle.some(line => line.command === hermes.command && line.method === "session/new"))
+    const pendingTurn = turn(bridge, { ...request(), harness: hermes, modelId: "gpt-5.4",
+      gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" })
+    caller.abort(new DOMException("Prewarm request timed out", "TimeoutError"))
+    assert.equal(await pendingTurn, `native-${starting.pid}`)
   })
 
   it("adopts the prepared Claude PID on a computer-capable runner without computer or image grants", async t => {

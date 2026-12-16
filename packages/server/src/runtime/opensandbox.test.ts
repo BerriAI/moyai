@@ -260,6 +260,48 @@ describe("OpenSandbox rollout recovery", () => {
 })
 
 describe("OpenSandbox warm capacity", () => {
+  it("does not publish or hand out a runner until ACP prewarm reports a prepared session", async t => {
+    const slots = new LocalWarmSlots()
+    const provider = new OpenSandboxProvider(loadConfig({
+      OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+      MOYAI_OPENSANDBOX_READY_RESERVE: "17",
+      MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES: "1",
+      MOYAI_AUTH_MODE: "accounts",
+    }), undefined, slots)
+    const sandbox = {
+      id: "warm", close: async () => {}, getEndpoint: async () => ({ endpoint: "http://runner.test" }),
+    } as unknown as Sandbox
+    t.mock.method(Sandbox, "create", async () => sandbox)
+    const connect = t.mock.method(Sandbox, "connect", async () => sandbox)
+    t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
+    let releasePrewarm!: () => void
+    const pending = new Promise<void>(resolve => { releasePrewarm = resolve })
+    let started!: () => void
+    const called = new Promise<void>(resolve => { started = resolve })
+    t.after(async () => { releasePrewarm(); await provider.close() })
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      if (!url.endsWith("/acp/prewarm")) return new Response(null, { status: 200 })
+      started()
+      await pending
+      return Response.json({ prewarmed: false })
+    })
+    provider.warmup(DEFAULT_BLUEPRINTS[0])
+    await called
+    const claimSignal = new AbortController()
+    const claim = provider.allocate("waiting-for-prewarm", DEFAULT_BLUEPRINTS[0], claimSignal.signal)
+    const aborted = assert.rejects(claim, { name: "AbortError" })
+    assert.equal(await provider.ready(), false)
+    assert.equal((await provider.status()).warmAvailable, 0)
+    releasePrewarm()
+    const deadline = Date.now() + 500
+    while (!(await provider.status()).warmRefillError && !(await provider.status()).warmAvailable && Date.now() < deadline) await delay(5)
+    claimSignal.abort()
+    await aborted
+    assert.equal(await provider.ready(), false)
+    assert.equal((await provider.status()).warmAvailable, 0)
+    assert.equal(connect.mock.callCount(), 0)
+  })
+
   it("waits for a 17-runner ready reserve, and waits for refill rather than cold-creating on overflow", async t => {
     const provider = new OpenSandboxProvider(loadConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
@@ -416,7 +458,7 @@ describe("OpenSandbox warm capacity", () => {
     const kill = t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
     const fetch = t.mock.method(globalThis, "fetch", async (url: string) =>
       url.endsWith("/activity") ? Response.json(idleActivity)
-        : new Response(null, { status: url.endsWith("/acp/prewarm") ? 503 : 200 }))
+        : url.endsWith("/acp/prewarm") ? Response.json({ prewarmed: true }) : new Response(null, { status: 200 }))
 
     async function ready() {
       const end = Date.now() + 500
