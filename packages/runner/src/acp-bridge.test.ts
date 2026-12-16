@@ -329,6 +329,10 @@ describe("ACP process reuse", () => {
     assert.equal((await messages()).at(-1)!.pid, pid)
     const approval = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.approval")
     assert.equal(approval?.attributes["moyai.tool.name"], "[REDACTED]")
+    await turn(bridge, { ...req, runId: "new-model", nativeSessionId, modelId: "other" })
+    const cacheOutcomes = exporter.getFinishedSpans().filter(span => span.name === "moyai.runner.acp")
+      .map(span => span.attributes["moyai.acp.cache.outcome"])
+    assert.deepEqual(cacheOutcomes, ["miss", "hit", "config_changed"])
   })
 
   it("cancels a prompt, keeps a responsive process, and never replays a dispatched prompt", async t => {

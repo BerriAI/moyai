@@ -213,6 +213,8 @@ type TurnHandlers = {
   permission: (params: RequestPermissionRequest) => Promise<RequestPermissionResponse>
 }
 
+type CacheOutcome = "miss" | "hit" | "config_changed" | "credential_changed" | "session_changed" | "disconnected" | "health_failed" | "turn_scoped"
+
 type LiveProcess = {
   command: string
   fingerprint: string
@@ -343,6 +345,7 @@ export class AcpBridge {
     workspaceDir: string,
     environment: (relay: AcpRelaySession | undefined, git: GitHubCredentialLease | undefined) => NodeJS.ProcessEnv,
     signal: AbortSignal,
+    reportCache: (outcome: CacheOutcome) => void,
     relayBase?: string,
     leaseGit = false,
   ): Promise<LiveProcess> {
@@ -356,9 +359,13 @@ export class AcpBridge {
           continue
         }
         if (current.busy) throw new Error("ACP session already has an active turn")
-        if (current.fingerprint !== fingerprint || current.directGatewayKey !== directGatewayKey ||
-            current.sessionId !== req.nativeSessionId ||
-            current.connection.signal.aborted || current.child.exitCode !== null || current.child.signalCode !== null) {
+        const invalidation = current.fingerprint !== fingerprint ? "config_changed"
+          : current.directGatewayKey !== directGatewayKey ? "credential_changed"
+          : current.sessionId !== req.nativeSessionId ? "session_changed"
+          : current.connection.signal.aborted || current.child.exitCode !== null || current.child.signalCode !== null
+            ? "disconnected" : undefined
+        if (invalidation) {
+          reportCache(invalidation)
           await this.dispose(current)
           continue
         }
@@ -366,6 +373,7 @@ export class AcpBridge {
         current.busy = true
         this.processes.delete(key)
         this.processes.set(key, current)
+        reportCache("hit")
         return current
       }
       if (this.processes.size >= this.maxProcesses) {
@@ -399,6 +407,7 @@ export class AcpBridge {
         .connect(ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout)))
       entry = { command: req.harness.command, fingerprint, directGatewayKey, child, exited, connection, busy: true, sessionId: req.nativeSessionId, relay, git }
       this.processes.set(key, entry)
+      reportCache("miss")
       child.once("error", () => void this.dispose(entry))
       void exited.then(() => {
         if (this.processes.get(key) === entry) this.processes.delete(key)
@@ -479,8 +488,15 @@ export class AcpBridge {
         "moyai.harness.command": req.harness.command,
         "moyai.model_id": req.modelId,
       },
-      async () => {
+      async (span) => {
         const turnScoped = !REUSABLE_HARNESS_COMMANDS.has(req.harness.command)
+        let cacheOutcome: CacheOutcome | undefined = turnScoped ? "turn_scoped" : undefined
+        const reportCache = (outcome: CacheOutcome) => {
+          if (cacheOutcome && outcome === "miss") return
+          cacheOutcome = outcome
+          span.setAttribute("moyai.acp.cache.outcome", outcome)
+        }
+        if (turnScoped) reportCache("turn_scoped")
         const gatewayBase = stripTrailingSlashes(req.gatewayBaseUrl)
         const useGatewayRelay = !turnScoped && gatewayBase.endsWith("/api/internal/gateway/v1")
         if (useGatewayRelay) assertHttpUrl(gatewayBase)
@@ -549,7 +565,8 @@ export class AcpBridge {
         ])).digest("hex")
         let nativeSessionId = req.nativeSessionId
         for (let attempt = 0; ; attempt++) {
-          const entry = await this.acquire(key, fingerprint, directGatewayKey, { ...req, nativeSessionId }, cwd, environment, signal, relayBase, leaseGit)
+          const entry = await this.acquire(key, fingerprint, directGatewayKey, { ...req, nativeSessionId }, cwd,
+            environment, signal, reportCache, relayBase, leaseGit)
           const relaySecret = entry.relay && new URL(entry.relay.url).pathname.slice(1)
           if (relaySecret) addSecret?.(relaySecret)
           const modelBaseUrl = useGatewayRelay ? entry.relay!.gatewayUrl : req.gatewayBaseUrl
@@ -727,7 +744,10 @@ export class AcpBridge {
               if (sessionId && entry.capabilities) {
                 // A JSON-RPC method-not-found response also proves the transport is responsive.
                 await agent.request("moyai/health", {}).catch((error: unknown) => {
-                  if ((error as { code?: number } | null)?.code !== -32601) throw error
+                  if ((error as { code?: number } | null)?.code !== -32601) {
+                    reportCache("health_failed")
+                    throw error
+                  }
                 })
               } else {
                 const init = await withRunnerSpan(
