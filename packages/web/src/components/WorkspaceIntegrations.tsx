@@ -88,7 +88,7 @@ function SlackDialog({ status, disconnect, onSaved, onClose, onInstall, installi
   const [error, setError] = React.useState("")
   const fields = slackCredentialFormState(status)
   const { editing } = fields
-  const urls = { eventsUrl: status.eventsUrl, redirectUrl: status.redirectUrl }
+  const urls = { eventsUrl: status.eventsUrl, redirectUrl: status.redirectUrl, userRedirectUrl: status.userRedirectUrl }
   const template = reviewSlackManifest({ display_information: { name: "Moyai" } }, urls).updated
   const createUrl = `https://api.slack.com/apps?new_app=1&manifest_json=${encodeURIComponent(JSON.stringify(template))}`
 

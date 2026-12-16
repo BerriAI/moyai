@@ -180,7 +180,11 @@ Moyai verifies incoming Slack events and stores the app credentials and OAuth to
 
 Moyai shows Slack's native working indicator in the thread while preparing and running a reply. It uses the existing `chat:write` bot scope and does not require the assistant split view.
 
-Invite the bot to a channel and @mention it. If you haven't linked your account, Moyai sends you a private Slack reply with a link. Open it, sign in if prompted, confirm the Slack user and workspace, then @mention the bot again to start a session. You can also send `link` in a DM to the bot and paste the five-minute code into **Integrations → Link Slack**. Moyai replies in the same thread, and the linked account that started the session can continue by replying without another mention. Existing apps need `message.channels` and `message.groups` events and the corresponding `channels:history` and `groups:history` bot scopes; see **Manage** for the app settings, then reinstall in Slack. When LiteLLM sign-in is enabled, the DM code flow also lets you opt in to personal Gateway MCP tools in DMs. Review approvals in Moyai. Send `unlink` in a DM to remove the link.
+Open **Integrations → Link Slack → Continue in Slack**. Approve access to your Slack channels in the workspace where the bot is installed. Check the linked account in **Integrations**. To disconnect just your account, choose **Manage → Unlink** or send `unlink` in a DM to the bot.
+
+Invite the bot to a channel and @mention it to start a session. If you only need to link your profile, follow the private link after a mention or send `link` to the bot in a DM and enter the five-minute code under **Link Slack → Link profile only with a DM code**. These options do not grant channel access. You can enable personal Gateway MCP tools in direct messages when linking. Review approvals in Moyai.
+
+For existing Slack apps, open **Settings → Slack → Manage → Existing app and URL verification**. Add the user redirect URL, user scopes and event subscriptions from the app settings to your Slack manifest, then reinstall in Slack. Existing profile links keep working.
 
 If a mention starts a session in an existing thread, Moyai includes a bounded excerpt of earlier thread messages in the first prompt. If Slack does not let the bot read the thread, Moyai starts with the mention alone.
 

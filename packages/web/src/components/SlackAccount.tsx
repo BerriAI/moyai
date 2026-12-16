@@ -13,6 +13,13 @@ interface SlackAccessProps {
 export function SlackAccess({ onSetup, allowToolChoice, compact }: SlackAccessProps) {
   const [slack, setSlack] = React.useState<Awaited<ReturnType<typeof api.slackBot>>>()
   const [failed, setFailed] = React.useState(false)
+  const [oauthFailed] = React.useState(() => new URLSearchParams(window.location.search).get("slack_account") === "failed")
+  React.useEffect(() => {
+    const url = new URL(window.location.href)
+    if (!url.searchParams.has("slack_account")) return
+    url.searchParams.delete("slack_account")
+    window.history.replaceState(window.history.state, "", url)
+  }, [])
   const [retry, refresh] = React.useReducer(n => n + 1, 0)
   React.useEffect(() => {
     let active = true
@@ -22,8 +29,11 @@ export function SlackAccess({ onSetup, allowToolChoice, compact }: SlackAccessPr
     return () => { active = false }
   }, [retry])
 
-  if (slack?.bot && slack.workspace) return <SlackAccount key={`${slack.workspace}:${slack.bot}`}
-    bot={slack.bot} workspace={slack.workspace} initiallyLinked={slack.linked} allowToolChoice={allowToolChoice} compact={compact} />
+  if (slack?.bot && slack.workspace) return <SlackAccount
+    key={`${slack.workspace}:${slack.bot}:${slack.account?.revision}`}
+    bot={slack.bot} workspace={slack.workspace} linked={slack.linked} account={slack.account}
+    allowToolChoice={allowToolChoice} compact={compact} oauthFailed={oauthFailed && retry === 0}
+    onChange={() => { setSlack(undefined); refresh() }} />
   if (slack?.available === false) return null
   if (compact) return slack && onSetup ? <button onClick={onSetup}><Slack size={16} />Connect Slack</button> : null
 
@@ -39,28 +49,47 @@ export function SlackAccess({ onSetup, allowToolChoice, compact }: SlackAccessPr
   </section>
 }
 
-function SlackAccount({ bot, workspace, initiallyLinked, allowToolChoice, compact }: SlackAccessProps & { bot: string; workspace: string; initiallyLinked: boolean }) {
-  const [open, setOpen] = React.useState(false)
-  const [linked, setLinked] = React.useState(initiallyLinked)
+function SlackAccount({ bot, workspace, linked, account, allowToolChoice, compact, onChange, oauthFailed }: SlackAccessProps & {
+  bot: string; workspace: string; linked: boolean; oauthFailed: boolean; onChange: () => void
+  account?: Awaited<ReturnType<typeof api.slackBot>>["account"]
+}) {
+  const [open, setOpen] = React.useState(oauthFailed)
+  const [allowTools, setAllowTools] = React.useState(account?.allowTools ?? false)
   const [busy, setBusy] = React.useState(false)
-  const [error, setError] = React.useState("")
-  const formId = React.useId()
+  const [error, setError] = React.useState(oauthFailed ? "Couldn’t link Slack. Check your workspace or use a DM code." : "")
+  const name = account?.displayName ? `@${account.displayName}` : account?.senderId
+  const status = !account ? `Message @${bot} to start a session.`
+    : !linked ? `Reconnect ${name} to use Slack.`
+      : account.authorized ? `${name} · Channel access enabled` : `${name} · Profile linked`
 
-  async function link(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault()
+  async function run(action: () => Promise<void>) {
     if (busy) return
-    const form = new FormData(event.currentTarget)
     setBusy(true)
     setError("")
-    try {
-      await api.linkSlack(String(form.get("code")), Boolean(allowToolChoice && form.has("allowTools")))
-      setOpen(false)
-      setLinked(true)
-    } catch (err) { setError(errorMessage(err)) }
+    try { await action() }
+    catch (err) { setError(errorMessage(err)) }
     finally { setBusy(false) }
   }
 
   const start = () => { setError(""); setOpen(true) }
+  const authorize = () => run(async () => {
+    const { url } = await api.authorizeSlack(Boolean(allowToolChoice && allowTools))
+    window.location.assign(url)
+  })
+  const unlink = () => run(async () => {
+    if (!account) return
+    await api.unlinkSlack(account.senderId, account.revision)
+    onChange()
+  })
+  function link(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const code = new FormData(event.currentTarget).get("code")
+    void run(async () => {
+      await api.linkSlack(String(code), Boolean(allowToolChoice && allowTools))
+      onChange()
+    })
+  }
+
   return <>
     {compact
       ? <button onClick={start}><Slack size={16} />{linked ? "Slack linked" : "Link Slack"}</button>
@@ -68,19 +97,33 @@ function SlackAccount({ bot, workspace, initiallyLinked, allowToolChoice, compac
           <Slack size={21} />
           <div className="management-row-copy">
             <h2>Slack · {workspace}</h2>
-            <p role="status">{linked ? "Account linked. " : ""}Message @{bot} to start a session.</p>
+            <p role="status">{status}</p>
           </div>
-          <Button variant="outline" onClick={start}>{linked ? "Link another account" : "Link Slack"}</Button>
+          <Button variant="outline" onClick={start}>{linked ? "Manage" : account ? "Reconnect" : "Link Slack"}</Button>
         </section>}
-    <ManagementDialog open={open} onOpenChange={value => { if (!busy) setOpen(value) }} title="Link Slack"
-      description={`Send “link” in a direct message to @${bot} in ${workspace}. Enter the code from your own DM to start sessions as you.`}
-      footer={<Button form={formId} type="submit" disabled={busy}>{busy ? "Linking…" : "Link account"}</Button>}>
-      <form className="management-form" id={formId} onSubmit={link}>
-        <Field label="Private code"><input required type="password" name="code" autoComplete="off" /></Field>
-        {allowToolChoice && <label className="management-check"><input type="checkbox" name="allowTools" /> Allow my Gateway MCP tools in direct messages</label>}
-        <p className="management-muted">Send “unlink” in a DM to remove access.</p>
+    <ManagementDialog open={open} onOpenChange={value => { if (!busy) setOpen(value) }}
+      title={account ? `${name} · ${workspace}` : `Link Slack · ${workspace}`}
+      description={`Allow Moyai to read channels you belong to. Messages come from @${bot}.`}
+      footer={<>
+        {account && <Button variant="ghost" disabled={busy} onClick={unlink}>Unlink</Button>}
+        <Button disabled={busy} onClick={authorize}>{account?.authorized ? "Reconnect in Slack" : "Continue in Slack"}</Button>
+      </>}>
+      <div className="management-form">
+        {allowToolChoice && <label className="management-check">
+          <input type="checkbox" checked={allowTools} onChange={event => setAllowTools(event.target.checked)} />
+          Allow my Gateway MCP tools in direct messages
+        </label>}
+        {!account?.authorized && <details className="management-details">
+          <summary>Link profile only with a DM code</summary>
+          <form className="management-form" onSubmit={link}>
+            <Field label={`Send “link” to @${bot} and paste your private code.`}>
+              <input required type="password" name="code" autoComplete="off" />
+            </Field>
+            <Button variant="outline" type="submit" disabled={busy}>Link profile</Button>
+          </form>
+        </details>}
         {error && <ErrorNotice>{error}</ErrorNotice>}
-      </form>
+      </div>
     </ManagementDialog>
   </>
 }

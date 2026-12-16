@@ -1,7 +1,8 @@
 import { z } from "zod"
 
 export const slackBotScopes = ["app_mentions:read", "chat:write", "im:history", "channels:history", "groups:history", "users:read"]
-export const slackBotEvents = ["app_mention", "message.im", "message.channels", "message.groups"]
+export const slackBotEvents = ["app_mention", "message.im", "message.channels", "message.groups", "tokens_revoked"]
+export const slackUserScopes = ["channels:read", "groups:read", "channels:history", "groups:history"]
 const strings = z.array(z.string()).default([])
 
 // Only inspect the fields Moyai uses. Preserve other app features and permissions on export.
@@ -16,7 +17,7 @@ const manifest = z.object({
   }).passthrough().default({}),
   oauth_config: z.object({
     redirect_urls: strings,
-    scopes: z.object({ bot: strings }).passthrough().default({}),
+    scopes: z.object({ bot: strings, user: strings }).passthrough().default({}),
   }).passthrough().default({}),
   settings: z.object({
     socket_mode_enabled: z.boolean().optional(),
@@ -29,6 +30,7 @@ const manifest = z.object({
 export interface SlackManifestUrls {
   eventsUrl?: string
   redirectUrl?: string
+  userRedirectUrl?: string
 }
 
 export function reviewSlackManifest(input: unknown, urls: SlackManifestUrls = {}) {
@@ -39,14 +41,17 @@ export function reviewSlackManifest(input: unknown, urls: SlackManifestUrls = {}
   const home = features.app_home
   const events = settings.event_subscriptions
   const scopes = oauth_config.scopes.bot
+  const userScopes = oauth_config.scopes.user
   const redirectUrls = oauth_config.redirect_urls
   const checks = [
     { label: "Bot user", ok: Boolean(features.bot_user) },
     { label: "Direct messages", ok: home.messages_tab_enabled === true && home.messages_tab_read_only_enabled === false },
     ...slackBotScopes.map(scope => ({ label: scope, ok: scopes.includes(scope) })),
+    ...slackUserScopes.map(scope => ({ label: `User · ${scope}`, ok: userScopes.includes(scope) })),
     ...slackBotEvents.map(event => ({ label: event, ok: events.bot_events.includes(event) })),
     { label: "Events API URL", ok: urls.eventsUrl ? events.request_url === urls.eventsUrl : Boolean(events.request_url) },
     { label: "OAuth redirect URL", ok: urls.redirectUrl ? redirectUrls.includes(urls.redirectUrl) : redirectUrls.length > 0 },
+    ...(urls.userRedirectUrl ? [{ label: "User OAuth redirect URL", ok: redirectUrls.includes(urls.userRedirectUrl) }] : []),
     { label: "HTTP Events API", ok: settings.socket_mode_enabled !== true },
   ]
   const replacesEventsUrl = Boolean(urls.eventsUrl && events.request_url && events.request_url !== urls.eventsUrl)
@@ -56,6 +61,8 @@ export function reviewSlackManifest(input: unknown, urls: SlackManifestUrls = {}
   settings.socket_mode_enabled = false
   if (urls.eventsUrl) events.request_url = urls.eventsUrl
   if (urls.redirectUrl && !redirectUrls.includes(urls.redirectUrl)) redirectUrls.push(urls.redirectUrl)
+  if (urls.userRedirectUrl && !redirectUrls.includes(urls.userRedirectUrl)) redirectUrls.push(urls.userRedirectUrl)
+  userScopes.push(...slackUserScopes.filter(scope => !userScopes.includes(scope)))
   scopes.push(...slackBotScopes.filter(scope => !scopes.includes(scope)))
   events.bot_events.push(...slackBotEvents.filter(event => !events.bot_events.includes(event)))
   return { checks, replacesEventsUrl, updated }
@@ -71,6 +78,7 @@ export interface SlackStatus {
   deploymentCredentials: boolean
   eventsUrl: string
   redirectUrl: string
+  userRedirectUrl: string
   state: "disconnected" | "pending" | "running" | "error"
   error?: string
 }

@@ -2,6 +2,7 @@ import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypt
 import { WebClient } from "@slack/web-api"
 import { slackBotScopes, type SlackProfileLinkPreview, type SlackStatus } from "@moyai/shared"
 import { slackifyMarkdown } from "slackify-markdown"
+import { accountCallback, revokeSlackAuthorization, SlackAccounts, slackClientOptions } from "./accounts.js"
 import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
@@ -142,7 +143,6 @@ async function lookupSlackUser(
   }
 }
 
-const slackClientOptions = { timeout: 10_000, retryConfig: { retries: 0 }, rejectRateLimitedCalls: true }
 const historyPageSize = 15
 const historyMaxPages = 3
 const historyMaxChars = 12_000
@@ -319,6 +319,7 @@ function threadProgress(write: (status: string) => Promise<void>) {
 
 export class SlackWorkspace {
   readonly messages: WorkspaceMessages
+  readonly accounts: SlackAccounts
   readonly eventsUrl: string
   readonly redirectUrl: string
   private readonly box: SecretBox
@@ -348,7 +349,11 @@ export class SlackWorkspace {
     this.publicUrl = trimTrailingSlashes(config.publicUrl)
     this.eventsUrl = `${this.publicUrl}/hooks/slack/events`
     this.redirectUrl = `${this.publicUrl}/api/admin/integrations/slack/oauth/callback`
-    this.messages = new WorkspaceMessages({ id: "slack", name: "Slack" }, store, config, sessions, login, isActive)
+    this.messages = new WorkspaceMessages({ id: "slack", name: "Slack" }, store, config, sessions, login, isActive, revokeSlackAuthorization)
+    this.accounts = new SlackAccounts(
+      store, this.box, this.messages, () => this.current(),
+      installation => this.activeBotToken(installation), this.publicUrl + accountCallback,
+    )
   }
 
   private decode(raw: string | null) {
@@ -365,7 +370,7 @@ export class SlackWorkspace {
     const settings = await this.current()
     const credentials = settings ?? this.providedApp
     const base = {
-      eventsUrl: this.eventsUrl, redirectUrl: this.redirectUrl,
+      eventsUrl: this.eventsUrl, redirectUrl: this.redirectUrl, userRedirectUrl: this.accounts.redirectUrl,
       clientId: credentials?.clientId,
       clientSecretSet: Boolean(credentials?.clientSecret),
       signingSecretSet: Boolean(credentials?.signingSecret),
@@ -391,12 +396,16 @@ export class SlackWorkspace {
 
   async saveApp(revision: string | null, app: Pick<SlackAppCredentials, "clientId"> & Partial<Omit<SlackAppCredentials, "clientId">> | null): Promise<SlackStatus> {
     if (app) assertWorkspaceEncryptionSecret(this.sessionSecret)
+    let disconnected: string | undefined
     await this.store.updateGatewayGrant(settingsKey, async raw => {
       const previous = this.decode(raw)
       if ((previous?.revision ?? null) !== revision) {
         throw new WorkspaceError("Slack settings changed. Refresh and try again.", 409)
       }
-      if (!app) return null
+      if (!app) {
+        disconnected = previous?.installation
+        return null
+      }
       if (previous && previous.clientId !== app.clientId) {
         throw new WorkspaceError("Disconnect the current Slack app before connecting a different one.", 409)
       }
@@ -417,6 +426,7 @@ export class SlackWorkspace {
       }
       return this.box.seal(settingsKey, next)
     })
+    if (disconnected) await this.accounts.disconnect(disconnected)
     return this.status()
   }
 
@@ -618,6 +628,12 @@ export class SlackWorkspace {
     if (payload.team_id !== settings.workspaceId) return
     const event = payload.event
     const eventType = event.type
+    if (eventType === "tokens_revoked" && isRecord(event.tokens) && Array.isArray(event.tokens.oauth)) {
+      for (const sender of event.tokens.oauth) {
+        if (typeof sender === "string") await this.accounts.revoked(settings.installation, sender)
+      }
+      return
+    }
     const channelType = typeof event.channel_type === "string" ? event.channel_type : undefined
     const isMention = eventType === "app_mention"
     const isDirectMessage = eventType === "message" && channelType === "im"

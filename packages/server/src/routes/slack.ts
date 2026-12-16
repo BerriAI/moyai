@@ -3,10 +3,12 @@ import { z } from "zod"
 import { getRequestUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import { SignInRequired } from "../gateway/login.js"
+import { accountCallback } from "../slack/accounts.js"
 import type { SlackWorkspace } from "../slack/workspace.js"
 import { invalidProfileLink, WorkspaceError } from "../workspace/messages.js"
 
 const oauthStateCookie = "moyai_slack_oauth_state"
+const accountCookie = "moyai_slack_account_state"
 const revision = z.string().uuid()
 const appCredentials = z.object({
   revision: revision.nullable(),
@@ -130,8 +132,37 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
     routes.get("/api/integrations/slack", async request => {
       const settings = await slack.current()
       if (!settings?.botToken) return { available: true, bot: null, workspace: null, linked: false }
-      const linked = await slack.messages.isLinked(settings.installation, getRequestUser(request, config)!.id)
-      return { available: true, bot: settings.bot ?? null, workspace: settings.workspace ?? null, linked }
+      const status = await slack.accounts.status(settings.installation, getRequestUser(request, config)!)
+      return { available: true, bot: settings.bot ?? null, workspace: settings.workspace ?? null, ...status }
+    })
+    routes.post("/api/integrations/slack/oauth/start", { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } }, async (request, reply) => {
+      const options = z.object({ allowTools: z.boolean().default(false) }).strict().safeParse(request.body ?? {})
+      if (!options.success) throw new WorkspaceError("Check your Slack account settings.")
+      const { url, stateCookie } = await slack.accounts.start(getRequestUser(request, config)!, options.data.allowTools)
+      reply.setCookie(accountCookie, stateCookie, {
+        httpOnly: true, sameSite: "lax", secure: secureCookie, path: accountCallback, maxAge: 600,
+      })
+      return { url }
+    })
+    routes.get(accountCallback, async (request, reply) => {
+      reply.clearCookie(accountCookie, { path: accountCallback })
+      reply.header("referrer-policy", "no-referrer")
+      const parsed = z.object({ code: z.string().min(1), state: z.string().min(1) }).safeParse(request.query)
+      const failed = `${baseUrl}/?slack_account=failed`
+      if (!parsed.success) return reply.redirect(failed)
+      try {
+        const { code, state } = parsed.data
+        await slack.accounts.complete(getRequestUser(request, config)!, code, state, request.cookies[accountCookie])
+        return reply.redirect(`${baseUrl}/?slack_account=linked`)
+      } catch {
+        return reply.redirect(failed)
+      }
+    })
+    routes.delete("/api/integrations/slack/link", async request => {
+      const parsed = z.object({ senderId: z.string().regex(/^[A-Z0-9]{2,32}$/), revision: z.string().min(1) }).strict().safeParse(request.body)
+      if (!parsed.success) throw new WorkspaceError("Refresh your Slack account and try again.")
+      await slack.accounts.unlink(getRequestUser(request, config)!, parsed.data.senderId, parsed.data.revision)
+      return { ok: true }
     })
     routes.post("/api/integrations/slack/link", { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } }, async request => {
       const settings = await slack.current()

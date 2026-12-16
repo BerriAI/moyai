@@ -184,7 +184,14 @@ export const api = {
     req<{ url: string }>("/api/admin/integrations/slack/oauth/start", { method: "POST" }),
   disconnectSlack: (revision: string) =>
     req<SlackStatus>("/api/admin/integrations/slack", { method: "DELETE", body: JSON.stringify({ revision }) }),
-  slackBot: () => req<{ available: boolean; bot: string | null; workspace: string | null; linked: boolean }>("/api/integrations/slack"),
+  slackBot: () => req<{
+    available: boolean; bot: string | null; workspace: string | null; linked: boolean
+    account?: { senderId: string; revision: string; displayName?: string; allowTools: boolean; authorized: boolean }
+  }>("/api/integrations/slack"),
+  authorizeSlack: (allowTools: boolean) =>
+    req<{ url: string }>("/api/integrations/slack/oauth/start", { method: "POST", body: JSON.stringify({ allowTools }) }),
+  unlinkSlack: (senderId: string, revision: string) =>
+    req("/api/integrations/slack/link", { method: "DELETE", body: JSON.stringify({ senderId, revision }) }),
   linkSlack: (code: string, allowTools: boolean) =>
     req("/api/integrations/slack/link", { method: "POST", body: JSON.stringify({ code, allowTools }) }),
   previewSlackProfileLink: (token: string) =>

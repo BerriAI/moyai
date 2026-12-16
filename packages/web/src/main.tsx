@@ -37,7 +37,8 @@ function App({ account, onAccountChange, initialDraft }: {
     return account?.role === "admin" && (params.has("slack") || params.has("slack_error"))
   }, [account])
   const [activeTab, setActiveTab] = React.useState<NavTab>(() =>
-    githubReturn.result || githubReturn.error || slackReturn ? "settings" : "sessions")
+    new URLSearchParams(window.location.search).has("slack_account") ? "integrations"
+      : githubReturn.result || githubReturn.error || slackReturn ? "settings" : "sessions")
   const [settingsSection, setSettingsSection] = React.useState<SettingsSection>(() =>
     githubReturn.result || githubReturn.error ? "github" : slackReturn ? "slack" : "profile")
   React.useEffect(() => {

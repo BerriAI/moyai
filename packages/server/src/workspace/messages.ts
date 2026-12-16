@@ -1,9 +1,10 @@
-import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:crypto"
+import { createCipheriv, createDecipheriv, hkdfSync, randomBytes, randomUUID } from "node:crypto"
 import { setTimeout as delay } from "node:timers/promises"
 import { preferredHarness, type SessionEvent } from "@moyai/shared"
 import type { AuthUser } from "../auth/auth.js"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
+import { SenderLinks, type LinkedAccount, type SenderAuthorization, type SenderLink } from "./senders.js"
 import { SignInRequired, type GatewayLogin } from "../gateway/login.js"
 
 /** Resolves the Moyai account behind a linked sender, whether it signs in with a password or through LiteLLM. */
@@ -76,21 +77,6 @@ export interface WorkspaceContext {
 }
 
 export type WorkspaceSessions = Pick<SessionOrchestrator, "createSession" | "startTurn" | "watchEvents">
-interface LinkedAccount {
-  userId: string
-  teamId: string | null
-  revision?: string
-  /** The person's directory key, checked before each turn so disabled or removed people lose Slack access. Older links fall back to `userId`, which the directory also matches by recorded sign-in IDs. */
-  directoryId?: string
-}
-interface SenderLink {
-  code?: string
-  expires?: number
-  account?: LinkedAccount
-  allowTools?: boolean
-  profileLink?: { nonce: string; expiresAt: number }
-}
-
 interface FollowUpQueue {
   waiters: Record<string, { timestamp: string; expiresAt: number }>
   admitting?: string
@@ -116,6 +102,7 @@ const followUpLeaseMs = 60_000
 const turnWaitMs = 60 * 60_000
 
 export class WorkspaceMessages {
+  readonly links: SenderLinks
   private readonly box: SecretBox
   private readonly sessionSecret: string
   private readonly publicUrl: string
@@ -129,9 +116,11 @@ export class WorkspaceMessages {
     private readonly sessions: WorkspaceSessions,
     private readonly login?: SenderLogin,
     private readonly isActive?: (directoryId: string) => Promise<boolean>,
+    revoke?: (authorization: SenderAuthorization) => Promise<void>,
   ) {
     this.sessionSecret = config.sessionSecret
     this.box = new SecretBox(config.sessionSecret)
+    this.links = new SenderLinks(channel.id, store, this.box, revoke)
     this.publicUrl = stripTrailingSlashes(config.publicUrl)
     this.defaultModel = config.defaultModel
   }
@@ -141,14 +130,12 @@ export class WorkspaceMessages {
   async link(installation: string, code: string, user: Pick<AuthUser, "id" | "teamId" | "subject">, allowTools: boolean) {
     assertWorkspaceEncryptionSecret(this.sessionSecret)
     const [sender] = code.split(".")
-    const key = `${this.channel.id}:sender:${installation}:${sender}`
     const account = await this.resolveAccount(user)
-    await this.store.updateGatewayGrant(key, async raw => {
-      const pending = this.box.open<SenderLink>(key, raw)
+    await this.links.update(installation, sender, async pending => {
       if (pending?.code !== code || !pending.expires || pending.expires <= Date.now()) {
         throw new WorkspaceError("Invalid or expired code. Send link to the bot in a new DM.")
       }
-      return this.box.seal(key, { account, allowTools: Boolean(this.login && allowTools) })
+      return { linkId: randomUUID(), account, allowTools: Boolean(this.login && allowTools) }
     })
   }
 
@@ -162,29 +149,28 @@ export class WorkspaceMessages {
     return false
   }
 
-  private async resolveAccount(user: Pick<AuthUser, "id" | "teamId" | "subject">): Promise<LinkedAccount> {
-    const revision = this.login ? (await this.login.account(user.id)).revision : undefined
-    return { userId: user.id, teamId: user.teamId, revision, directoryId: user.subject ?? user.id }
+  async resolveAccount(user: Pick<AuthUser, "id" | "teamId" | "subject">): Promise<LinkedAccount> {
+    const login = await this.login?.account(user.id)
+    if (login && (login.user.id !== user.id || login.user.teamId !== user.teamId)) throw new SignInRequired()
+    return { userId: user.id, teamId: user.teamId, revision: login?.revision, directoryId: user.subject ?? user.id }
   }
 
-  private async accountActive(account: LinkedAccount) {
+  async accountActive(account: LinkedAccount) {
     if (this.isActive && !(await this.isActive(account.directoryId ?? account.userId))) return false
     return !this.login || !account.revision || this.login.hasActiveGrant(account.userId, account.revision)
   }
 
   async issueProfileLink(installation: string, sender: string, expiresAt: number) {
     assertWorkspaceEncryptionSecret(this.sessionSecret)
-    const key = `${this.channel.id}:sender:${installation}:${sender}`
     let pending: NonNullable<SenderLink["profileLink"]> | undefined
-    await this.store.updateGatewayGrant(key, async raw => {
-      const current = this.box.open<SenderLink>(key, raw)
-      if (current?.account && (!this.login || current.account.revision) && await this.accountActive(current.account)) return raw
+    await this.links.update(installation, sender, async current => {
+      if (current?.account && (!this.login || current.account.revision) && await this.accountActive(current.account)) return current
       if (current?.profileLink && current.profileLink.expiresAt > Date.now()) {
         pending = current.profileLink
-        return raw
+        return current
       }
       pending = { nonce: randomBytes(24).toString("base64url"), expiresAt }
-      return this.box.seal(key, { ...current, profileLink: pending })
+      return { ...current, profileLink: pending }
     })
     return pending
   }
@@ -194,20 +180,19 @@ export class WorkspaceMessages {
     user?: Pick<AuthUser, "id" | "teamId">,
   ) {
     const key = `${this.channel.id}:sender:${installation}:${sender}`
-    const check = (raw: string | null) => {
-      const pending = this.box.open<SenderLink>(key, raw)?.profileLink
+    const check = (pending: SenderLink["profileLink"]) => {
       if (!pending || pending.nonce !== nonce || pending.expiresAt <= Date.now()) {
         throw invalidProfileLink()
       }
     }
     if (!user) {
-      check(await this.store.getGatewayGrant(key))
+      check(this.box.open<SenderLink>(key, await this.store.getGatewayGrant(key))?.profileLink)
       return
     }
     const account = await this.resolveAccount(user)
-    await this.store.updateGatewayGrant(key, async raw => {
-      check(raw)
-      return this.box.seal(key, { account, allowTools: false })
+    await this.links.update(installation, sender, async current => {
+      check(current?.profileLink)
+      return { linkId: randomUUID(), account, allowTools: false }
     })
   }
 
@@ -407,16 +392,13 @@ export class WorkspaceMessages {
     const prompt = message.text.trim()
     if (direct && prompt.toLowerCase() === "unlink") {
       if (!await dedupe()) return
-      await this.store.updateGatewayGrant(key, async () => null)
+      await this.links.update(installation, sender.id, async () => null)
       return `Your ${this.channel.name} account is unlinked.`
     }
     if (direct && prompt.toLowerCase() === "link") {
       if (!await dedupe()) return
       const code = `${sender.id}.${randomBytes(16).toString("hex")}`
-      await this.store.updateGatewayGrant(key, async raw => {
-        const current = this.box.open<SenderLink>(key, raw)
-        return this.box.seal(key, { ...current, code, expires: Date.now() + 300_000 })
-      })
+      await this.links.update(installation, sender.id, async current => ({ ...current, code, expires: Date.now() + 300_000 }))
       return `Open ${this.publicUrl} → Integrations → Link ${this.channel.name}. Paste this private code within five minutes: \`${code}\``
     }
     const instruction = "Send me `link` in a direct message to connect your Moyai account."
