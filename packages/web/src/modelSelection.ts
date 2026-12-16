@@ -20,6 +20,8 @@ export function rankModel(id: string): number {
   const { provider, base } = splitModelId(lower)
   if (NON_CHAT_MODEL.test(lower) || NON_CHAT_MODEL.test(base)) return 99
   if (SPECIALIZED_MODEL.test(lower)) return 50
+  if (lower === "anthropic/claude-fable-5") return -21
+  if (/(?:^|\.)claude-fable-5(?:$|[-.:])/.test(base)) return -20 + providerPenalty(provider, base)
   let family = 20
   if (/fable/.test(base)) family = 0
   else if (/opus/.test(base)) family = 1

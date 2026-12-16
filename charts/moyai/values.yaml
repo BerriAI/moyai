@@ -116,7 +116,7 @@ gateway:
   # Required for auth.mode=litellm, e.g. https://gateway.example.com.
   # Other modes use the in-cluster gateway when this is empty.
   apiBase: ""
-  defaultModel: "gpt-6.2-sol"
+  defaultModel: "anthropic/claude-fable-5"
   # Existing Kubernetes Secret with key LITELLM_API_KEY
   existingSecret: ""
 
