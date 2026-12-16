@@ -302,6 +302,41 @@ test("a live correction gets its own reply, skipping narration already in flight
   assert.deepEqual(notices, ["Checking.", "I’m checking the order of events.", "Fixed."])
 })
 
+for (const during of ["opening", "whitespace"] as const) {
+  test(`an interruption during ${during} does not hide the response after recovery`, async t => {
+    const { store, start, workspace, sessions, notices, complete, controls } = await fixture(t)
+    const { runId, sessionId } = await start()
+    await workspace.close()
+    const worker = new SlackWorkspace(store, config, sessions, undefined, undefined, undefined, undefined,
+      async (_token, _target, text) => { notices.push(text) })
+    t.after(() => worker.close())
+    const emit = (kind: "assistant_delta" | "assistant_segment" | "user_message", text: string) =>
+      store.appendEvent(sessionId, runId, kind, { text, ...(kind === "user_message" && { steered: "accepted" }) })
+    if (during === "whitespace") {
+      await emit("assistant_segment", "Checking.")
+      await worker.recover()
+      await emit("assistant_delta", "  \n")
+      await store.appendEvent(sessionId, runId, "tool_call", { name: "Read", callId: "1" })
+    } else {
+      await emit("assistant_delta", "Checking.")
+    }
+    await emit("user_message", "What are you doing?")
+    if (during === "opening") await emit("assistant_segment", "Checking.")
+    await worker.recover()
+    assert.deepEqual(notices, ["Checking."])
+    await emit("assistant_delta", "I’m checking the layout.")
+    await emit("assistant_segment", "I’m checking the layout.")
+    await emit("assistant_segment", "Running tests.")
+    await worker.recover()
+    await worker.recover()
+    assert.deepEqual(notices, ["Checking.", "I’m checking the layout."])
+    controls.stream = [{ type: "message", text: "Fixed." }, { type: "complete", text: "Fixed." }]
+    await complete()
+    await worker.recover()
+    assert.deepEqual(notices, ["Checking.", "I’m checking the layout.", "Fixed."])
+  })
+}
+
 test("a silent start gets one linked working message and recovery still delivers the result", async t => {
   const { store, start, workspace, sessions, complete, controls, sends } = await fixture(t)
   const { runId, sessionId } = await start()

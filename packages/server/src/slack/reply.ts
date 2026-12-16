@@ -17,6 +17,7 @@ export interface Destination {
   issue?: "missing_scope" | "unavailable"
   working?: boolean
   through?: number
+  pendingDirection?: number
   legacyOffset?: number
 }
 
@@ -57,17 +58,18 @@ async function canPost(
 
 // A correction can arrive halfway through a message. Wait for the first
 // reply that actually started after it, including on replay.
-function repliesToDirections(events: SessionEvent[]) {
-  const replies = new Set<number>()
-  let direction = 0
+function repliesToDirections(events: SessionEvent[], direction = 0) {
+  const replies = new Map<number, "pending" | "answered">
   let started: number | undefined
   for (const event of events) {
     if (event.kind === "user_message" && event.payload.steered) direction = event.seq
-    if (event.kind === "assistant_delta") started ??= event.seq
+    // The runner omits empty segments, so whitespace alone cannot start a reply.
+    if (event.kind === "assistant_delta" && typeof event.payload.text === "string" && event.payload.text.trim()) started ??= event.seq
     if (event.kind !== "assistant_segment") continue
-    if (direction && (started ?? event.seq) > direction) {
-      replies.add(event.seq)
-      direction = 0
+    if (direction) {
+      const answered = (started ?? event.seq) > direction
+      replies.set(event.seq, answered ? "answered" : "pending")
+      if (answered) direction = 0
     }
     started = undefined
   }
@@ -88,7 +90,7 @@ export async function replyInPlace(
   // be a question) from another progress update. Approvals travel separately.
   const messages = workspaceOutput(events, watch.through !== undefined)
     .filter(message => typeof message.text === "string" && message.text.trim())
-  const replies = repliesToDirections(events)
+  const replies = repliesToDirections(events, watch.pendingDirection)
   const needsOpening = !watch.working && watch.through === undefined
   // Slack's typing indicator can't carry a link. On a direct request that
   // starts silently with a tool, make the working message the opening.
@@ -96,7 +98,7 @@ export async function replyInPlace(
     && !events.some(event => event.kind === "assistant_message") && events.find(event => event.kind === "tool_call")
   if (tool) messages.push({ seq: tool.seq, index: undefined, text: "Working…", final: false })
   for (const message of messages) {
-    if (!message.final && !replies.has(message.seq) && !(needsOpening && message === messages[0])) continue
+    if (!message.final && replies.get(message.seq) !== "answered" && !(needsOpening && message === messages[0])) continue
     const { seq, index, text } = message
     if (index !== undefined && index < (watch.legacyOffset ?? 0)) continue
     try {
@@ -125,7 +127,11 @@ export async function replyInPlace(
       }
     }
     if (tool) watch.working = true
-    else if (index === undefined) watch.through = seq
-    else watch.legacyOffset = index + 1
+    else if (index === undefined) {
+      // A direction can precede the delivery cursor when the opening was
+      // already streaming. Preserve it until a later message answers it.
+      watch.pendingDirection = replies.get(seq) === "pending" ? seq : undefined
+      watch.through = seq
+    } else watch.legacyOffset = index + 1
   }
 }

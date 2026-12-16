@@ -76,6 +76,7 @@ export class SlackNotices {
         if (sent && notice !== "message") current.sent = [...current.sent ?? [], kind]
         current.working = claimed.working
         current.through = claimed.through
+        current.pendingDirection = claimed.pendingDirection
         current.issue = claimed.issue
         current.legacyOffset = claimed.legacyOffset
         current.retryAt = claimed.retryAt
