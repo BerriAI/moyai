@@ -18,12 +18,14 @@ it("gives HTTP adapters a turn-local image tool, a file path and no image bytes"
   const bytes = Buffer.from("test-only raster bytes")
   let name = `image-${randomUUID()}.png`
   let status = 200
+  let failureReason: string | undefined
   let calls = 0
   let referenceBase64: string | undefined
   app.post("/api/internal/gateway/v1/images/generations", async (request, reply) => {
     calls++
     assert.equal(request.headers.authorization, "Bearer example-image")
     assert.deepEqual(request.body, { prompt: "A paper boat", quality: "low", ...(referenceBase64 && { referenceBase64 }) })
+    if (failureReason) reply.header("x-moyai-image-error", failureReason)
     if (status !== 200) return reply.code(status).send("upstream detail")
     return reply.type("image/png").header("x-moyai-image", name).send(bytes)
   })
@@ -108,6 +110,14 @@ it("gives HTTP adapters a turn-local image tool, a file path and no image bytes"
   await truncate(source, GATEWAY_REQUEST_BYTES)
   assert.equal((await edit(source)).isError, true)
   assert.equal(calls, 5)
+  referenceBase64 = undefined
+  status = 502
+  failureReason = "no_image"
+  const failed = JSON.stringify(await generate())
+  assert.match(failed, /HTTP 502.*Responses endpoint returned no image/)
+  assert.doesNotMatch(failed, /upstream detail/)
+  failureReason = "private-detail"
+  assert.doesNotMatch(JSON.stringify(await generate()), /private-detail|upstream detail/)
   const probe = () => runner.inject({ method: "POST", url: "/images/mcp", headers, payload: {} })
   controller.abort()
   assert.equal((await probe()).statusCode, 403)
