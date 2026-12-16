@@ -259,3 +259,34 @@ it("downloads a staged file patch from a checkout that has no commits yet", asyn
   assert.equal(response.statusCode, 200, response.body)
   assert.deepEqual(Buffer.from((response.json() as { patch: string }).patch, "base64"), expected)
 })
+
+it("fails explicitly instead of serving an empty-tree patch when the HEAD lookup fails transiently", async t => {
+  const root = await mkdtemp(join(tmpdir(), "moyai-git-headfail-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const cwd = join(root, "checkout")
+  await mkdir(cwd)
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" }
+  const git = (...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe", env })
+  git("init", "-b", "main")
+  git("remote", "add", "origin", "https://github.com/example/project.git")
+  await writeFile(join(cwd, "notes.txt"), "committed\n")
+  git("add", "notes.txt")
+  git("-c", "user.name=Moyai Test", "-c", "user.email=test@example.com", "commit", "-m", "Add notes")
+  await writeFile(join(cwd, "notes.txt"), "edited\n")
+  await symlink(execFileSync("which", ["git"]).toString().trim(), join(root, "real-git"))
+  await writeFile(join(root, "git"), `#!/bin/sh
+case " $* " in
+  *" rev-parse --quiet --verify HEAD "*) echo "fatal: transient failure" >&2; exit 128 ;;
+  *) exec "$(dirname "$0")/real-git" "$@" ;;
+esac
+`, { mode: 0o700 })
+  const { stdout } = await promisify(execFile)(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+    const { workspaceFilePatch } = await import(${JSON.stringify(new URL("./session-git.ts", import.meta.url).href)})
+    const result = await workspaceFilePatch(process.argv[1], ".", "notes.txt").then(
+      patch => ({ patch: patch.toString("base64") }),
+      error => ({ statusCode: error.statusCode, message: error.message }),
+    )
+    console.log(JSON.stringify(result))
+  `, cwd], { env: { ...process.env, PATH: `${root}:${process.env.PATH}` } })
+  assert.deepEqual(JSON.parse(stdout), { statusCode: 503, message: "Couldn't read the file's changes; try again." })
+})

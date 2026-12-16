@@ -197,8 +197,11 @@ async function fileDiff(cwd: string, file: string, signal: AbortSignal): Promise
     }
   }
   // An unborn HEAD (no commits yet) still has stageable changes; diff those against the empty tree.
-  const base = await read(["rev-parse", "--quiet", "--verify", "HEAD"]).then(() => "HEAD", () => undefined)
-    ?? (await read(["hash-object", "-t", "tree", "/dev/null"])).toString("latin1").trim()
+  // `--quiet --verify` exits 1 only for an unverifiable ref; other failures must stay errors.
+  const base = await read(["rev-parse", "--quiet", "--verify", "HEAD"]).then(() => "HEAD", error => {
+    if ((error as { code?: unknown }).code !== 1) throw error
+    return undefined
+  }) ?? (await read(["hash-object", "-t", "tree", "/dev/null"])).toString("latin1").trim()
   // Repo-local Git config stays untrusted: no external diff drivers, textconv or rename detection.
   const tracked = await read(["diff", ...PATCH_DIFF_FLAGS, base, "--", `:(literal)${file}`])
   if (tracked.length) return tracked
