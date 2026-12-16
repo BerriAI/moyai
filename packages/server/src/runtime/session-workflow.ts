@@ -77,8 +77,8 @@ export async function sessionWorkflow(queue: SessionCommand[] = [], lastCommandS
   setHandler(sessionCommand, async (command, seq) => {
     if (command.sessionId !== workflowInfo().workflowId) return
     if (seq !== undefined) {
-      if (lastCommandSeq !== undefined && BigInt(seq) <= BigInt(lastCommandSeq)) return
-      lastCommandSeq = seq
+      if (lastCommandSeq === undefined || BigInt(seq) > BigInt(lastCommandSeq)) lastCommandSeq = seq
+      else if (patched("deduplicate-session-commands")) return
     }
     if (command.kind === "turn") queue.push(command)
     else {

@@ -152,6 +152,8 @@ spec:
               value: {{ $namespace | quote }}
             - name: MOYAI_TEMPORAL_TASK_QUEUE
               value: {{ $temporal.taskQueue | default (printf "%s-%s-sessions" .Release.Namespace (include "moyai.fullname" .)) | quote }}
+            - name: MOYAI_TEMPORAL_COMMAND_SEQUENCE_ENABLED
+              value: {{ $temporal.commandSequenceEnabled | default false | quote }}
             {{- else }}
             - name: MOYAI_TEMPORAL_ENABLED
               value: "false"

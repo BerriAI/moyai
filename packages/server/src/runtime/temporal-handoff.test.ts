@@ -120,7 +120,7 @@ async function fixture(t: TestContext, holdFirstExecution = false, loseFirstResu
     await rm(workspaceDir, { recursive: true, force: true })
   })
 
-  async function replica(crashBeforeAdmission = false) {
+  async function replica(crashBeforeAdmission = false, commandSequenceEnabled = false) {
     const runnerUrl = await (runnerAddress ??= runner.listen({ host: "127.0.0.1", port: 0 }))
     const child = fork(fileURLToPath(new URL("./temporal-replica.fixture.ts", import.meta.url)), {
       execArgv: ["--import", "tsx"],
@@ -129,6 +129,7 @@ async function fixture(t: TestContext, holdFirstExecution = false, loseFirstResu
         MOYAI_TEST_DATABASE_URL: connectionString,
         MOYAI_TEST_TASK_QUEUE: queue,
         MOYAI_TEST_TEMPORAL_ADDRESS: address,
+        MOYAI_TEMPORAL_COMMAND_SEQUENCE_ENABLED: commandSequenceEnabled ? "true" : undefined,
         MOYAI_TEST_RUNNER_URL: runnerUrl,
         MOYAI_RUNNER_BIND_PRIVATE_KEY: privateKey,
         MOYAI_TEST_GATEWAY_URL: `http://127.0.0.1:${gatewayPort}/v1`,
@@ -722,7 +723,7 @@ it("replays a closed workflow's unsubmitted turn before a newer turn", { skip: !
   await client.workflow.getHandle(session.id, original.runId).terminate()
   assert.equal((await handle.describe()).status.name, "TERMINATED")
   await pool.query("UPDATE session_commands SET delivered_at = now() WHERE id = $1", [first.id])
-  const b = await replica()
+  const b = await replica(false, true)
   const response = await fetch(`${b.url}/api/sessions/${session.id}/messages`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -737,8 +738,10 @@ it("replays a closed workflow's unsubmitted turn before a newer turn", { skip: !
     const history = await client.workflow.getHandle(session.id, replacement.runId).fetchHistory()
     const signal = history.events?.find(event =>
       event.workflowExecutionSignaledEventAttributes?.signalName === "sessionCommand")
-    const payload = signal?.workflowExecutionSignaledEventAttributes?.input?.payloads?.[0]
-    return payload && defaultPayloadConverter.fromPayload<SessionCommand>(payload)
+    const payloads = signal?.workflowExecutionSignaledEventAttributes?.input?.payloads
+    if (!payloads?.[0]) return
+    assert.equal(payloads.length, 2)
+    return defaultPayloadConverter.fromPayload<SessionCommand>(payloads[0])
   }, 20_000)
   assert.equal(firstSignal.runId, first.id, "the replacement workflow must receive the original turn first")
   const replacement = await handle.describe()
@@ -815,7 +818,7 @@ it("replays a delivered Stop with the unsubmitted turn from a closed workflow", 
   assert.deepEqual(commands, [run.id, stopId])
 })
 
-it("does not execute a queued command twice when its signal is retried after continue-as-new", { skip: !enabled, timeout: 45_000 }, async t => {
+async function replaySignalRetryAfterContinueAsNew(t: TestContext, deduplicate: boolean) {
   const { address, startTemporal } = await disposableTemporal(t, "--dynamic-config-value", "limit.historyCount.suggestContinueAsNew=20")
   await startTemporal()
   const connection = await Connection.connect({ address })
@@ -826,10 +829,12 @@ it("does not execute a queued command twice when its signal is retried after con
   const taskQueue = `test-${randomUUID()}`
   const workflowId = `sess-${randomUUID()}`
   const command = (id: string): SessionCommand => ({ id, sessionId: workflowId, runId: id, kind: "turn" })
+  const workflowsPath = fileURLToPath(new URL("./session-workflow.ts", import.meta.url))
   const worker = await Worker.create({
     connection: native,
     taskQueue,
-    workflowsPath: fileURLToPath(new URL("./session-workflow.ts", import.meta.url)),
+    workflowsPath,
+    patchActivationCallback: deduplicate ? undefined : () => false,
     activities: {
       async executeTurn(turn: SessionCommand) {
         executed.push(turn.id)
@@ -877,7 +882,15 @@ it("does not execute a queued command twice when its signal is retried after con
         })
         finishedSecond.resolve()
         await until(async () => executed.includes("third") ? true : undefined, 10_000)
-        assert.deepEqual(executed, ["first", "second", "third"])
+        assert.deepEqual(executed, deduplicate ? ["first", "second", "third"] : ["first", "second", "second", "third"])
+        const successorHandle = client.workflow.getHandle(workflowId, successor)
+        const history = await until(async () => {
+          const history = await successorHandle.fetchHistory()
+          if (history.events?.some(event => event.timerStartedEventAttributes || event.workflowExecutionContinuedAsNewEventAttributes)) {
+            return history
+          }
+        }, 10_000)
+        await Worker.runReplayHistory({ workflowsPath }, history, workflowId)
       } finally {
         finishedFirst.resolve()
         finishedSecond.resolve()
@@ -888,7 +901,13 @@ it("does not execute a queued command twice when its signal is retried after con
     await connection.close()
     await native.close()
   }
-})
+}
+
+it("does not execute a queued command twice when its signal is retried after continue-as-new", { skip: !enabled, timeout: 45_000 },
+  t => replaySignalRetryAfterContinueAsNew(t, true))
+
+it("replays a history that scheduled a duplicate before the deduplication patch", { skip: !enabled, timeout: 45_000 },
+  t => replaySignalRetryAfterContinueAsNew(t, false))
 
 it("a running worker reconnects and executes turns after Temporal restarts", { skip: !enabled, timeout: 60_000 }, async t => {
   const { address, startTemporal } = await disposableTemporal(t)
@@ -959,9 +978,9 @@ it("two replicas share turn and interrupt signals in order and stream the commit
     const commands = (history.events ?? []).flatMap(event => {
       const attributes = event.workflowExecutionSignaledEventAttributes
       const payload = attributes?.input?.payloads?.[0]
-      return attributes?.signalName === "sessionCommand" && payload
-        ? [defaultPayloadConverter.fromPayload<SessionCommand>(payload)]
-        : []
+      if (attributes?.signalName !== "sessionCommand" || !payload) return []
+      assert.equal(attributes.input?.payloads?.length, 1)
+      return [defaultPayloadConverter.fromPayload<SessionCommand>(payload)]
     })
     assert.deepEqual(commands, [
       { id: run.id, sessionId: session.id, runId: run.id, kind: "turn" },

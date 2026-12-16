@@ -82,7 +82,8 @@ export async function startSessionWorker(config: AppConfig, store: PostgresStore
       requestId: command.id,
       signalName: sessionCommand.name,
     }
-    const input = { payloads: [defaultPayloadConverter.toPayload(command), defaultPayloadConverter.toPayload(seq)] }
+    const input = { payloads: [defaultPayloadConverter.toPayload(command)] }
+    if (config.temporalCommandSequenceEnabled) input.payloads.push(defaultPayloadConverter.toPayload(seq))
     return connection.withDeadline(Date.now() + 3000, async () => {
       if (!allowWorkflowStart) {
         const { runId } = await client.workflow.getHandle(command.sessionId).describe()
