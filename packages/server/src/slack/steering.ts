@@ -3,6 +3,7 @@ import { WebAPIPlatformError, type WebClient } from "@slack/web-api"
 import type { Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import { WorkspaceError, type ConversationRoute, type SecretBox, type SenderProfile, type WorkspaceMessages } from "../workspace/messages.js"
+import type { SlackSessionCommands } from "./commands.js"
 import type { Admission, SlackRequest } from "./inbox.js"
 import { checkMembership, type SlackThreadEvents } from "./thread.js"
 
@@ -37,7 +38,7 @@ export class SlackSteering {
     private readonly messages: WorkspaceMessages,
     private readonly threads: SlackThreadEvents,
     private readonly client: (installation: string) => Promise<WebClient>,
-    private readonly sessionCommand?: (request: SlackRequest, sender: SenderProfile) => Promise<string>,
+    private readonly sessionCommands: SlackSessionCommands,
   ) {}
 
   private async read(id: string) {
@@ -117,16 +118,16 @@ export class SlackSteering {
 
   async route(request: SlackRequest, workspaceId: string, sender: SenderProfile, current?: Admission["current"]): Promise<ConversationRoute | string | undefined> {
     const { installation, isMention, command, threadTs, ts, channel } = request
-    if (command?.action === "help") return this.sessionCommand?.(request, sender)
+    if (command?.action === "help") return this.sessionCommands.prepare(request, sender)?.()
+    const chatCommand = !command && this.sessionCommands.isChatCommand(request.message.text)
     const steers = command?.action === "allow" || command?.action === "revoke"
     const thread = await this.thread(request, sender)
     if (!thread || !threadTs) return command ? "Start a session in this thread first." : undefined
     if (isOwner(thread.owner, sender)) {
       if (steers) return this.change(request, workspaceId, sender, current)
-      if (command) return this.sessionCommand?.(request, sender)
-      return { owner: sender }
+      return { owner: sender, configure: this.sessionCommands.prepare(request, sender, current) }
     }
-    if (command) {
+    if (command || chatCommand) {
       return steers ? "Only the session owner can change who can steer."
         : "Only the session owner can change the agent or model."
     }

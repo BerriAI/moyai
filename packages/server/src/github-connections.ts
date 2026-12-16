@@ -36,6 +36,10 @@ const api = "https://api.github.com"
 const oauth = "https://github.com/login/oauth"
 const callbackPath = "/api/github/oauth/callback"
 
+export function needsTokenRefresh(expires: number | undefined, now: number): boolean {
+  return expires !== undefined && expires <= now + 30_000
+}
+
 export class GitHubAccessError extends Error {
   constructor(message: string, readonly statusCode = 502) {
     super(message)
@@ -238,14 +242,14 @@ export class GitHubConnections {
   async token(userId: string | undefined, client: OAuthClient | null): Promise<Link | null> {
     const existing = await this.link(userId, client)
     if (!existing || !userId || !client) return null
-    if (!existing.expires || existing.expires > this.now() + 30_000) return existing
+    if (!needsTokenRefresh(existing.expires, this.now())) return existing
     const key = linkKey(userId)
     let result: Link | null = null
     let expired = false
     await this.store.updateGatewayGrant(key, async raw => {
       const current = this.decode<Link>(key, raw)
       if (!current || current.clientId !== client.id) return raw
-      if (!current.expires || current.expires > this.now() + 30_000) {
+      if (!needsTokenRefresh(current.expires, this.now())) {
         result = current
         return raw
       }
