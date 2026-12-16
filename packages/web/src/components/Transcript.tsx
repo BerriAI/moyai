@@ -78,7 +78,9 @@ export function Transcript({ session, sessions, events, approvals, harnesses, me
         follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < 48
         setShowJump(!follow.current)
       }}>
-      <div className="transcript-body">
+      <div className="transcript-body" onLoadCapture={event => {
+        if (follow.current && event.target instanceof HTMLImageElement) jump()
+      }}>
         {timeline.map(item => {
           if (item.kind === "activity") return <SessionActivity key={`activity-${item.id}`}
             notes={item.notes} tools={item.tools} reasoningTokens={item.reasoningTokens} running={running && !item.finished} />

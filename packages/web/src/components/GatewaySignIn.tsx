@@ -91,14 +91,20 @@ export function GatewaySignIn({ children }: {
   }, [])
 
   React.useEffect(() => {
+    void load().catch(() => setStatus("error"))
+  }, [load])
+
+  React.useEffect(() => {
+    // Login attempts can also return 401. Only an active session can expire.
+    if (status !== "ready") return
     const onSessionEnded = () => {
-      setStatus(current => current === "ready" ? "login" : current)
+      setAccount(undefined)
       setDraft("")
+      setStatus("login")
     }
     window.addEventListener("moyai-session-ended", onSessionEnded)
-    void load().catch(() => setStatus("error"))
     return () => window.removeEventListener("moyai-session-ended", onSessionEnded)
-  }, [load])
+  }, [status])
 
   async function run(action: () => Promise<unknown>) {
     setBusy(true)
