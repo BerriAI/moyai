@@ -220,10 +220,11 @@ export function formatSlackReply(text: string) {
 }
 
 export async function deliverSlackReply(botToken: string, target: SlackTarget, text: string): Promise<string | void> {
-  const sent = await new WebClient(botToken, { timeout: 10_000, retryConfig: { retries: 0 } }).chat.postMessage({
+  const sent = await new WebClient(botToken, slackClientOptions).chat.postMessage({
     channel: target.channel,
     ...(target.threadTs ? { thread_ts: target.threadTs } : {}),
     text: formatSlackReply(text),
+    unfurl_links: false, unfurl_media: false,
   })
   return sent.ts
 }
@@ -685,6 +686,12 @@ export class SlackWorkspace {
     return { ...base, ...(await lookupSlackUser(botToken, data.slackUserId)) }
   }
 
+  async prepareReply(installation: string) {
+    const token = await this.activeBotToken(installation)
+    if (!token) throw new WorkspaceError("Slack is disconnected.", 409)
+    return (target: SlackTarget, text: string) => this.deliver(token, target, text)
+  }
+
   private async notifyRequester(installation: string, target: SlackTarget, text: string) {
     const token = await this.activeBotToken(installation)
     if (!token) throw new WorkspaceError("Slack is disconnected.", 409)
@@ -717,8 +724,7 @@ export class SlackWorkspace {
     const rawText = typeof event.text === "string" ? event.text : ""
     if (!userId || userId === settings.botUserId || !channel || !ts) return
     if (isChannelReply && rawText.includes(`<@${settings.botUserId}>`)) return
-    // A reply addressed to another participant is context for the thread.
-    if (isChannelReply && /^\s*(?:<@[A-Z0-9]+>|!aside\b|\(aside\))/i.test(rawText)) return
+    if (isChannelReply && /^\s*(?:!aside\b|\(aside\))/i.test(rawText)) return
     const direct = channelType === "im"
     const eventThreadTs = typeof event.thread_ts === "string" ? event.thread_ts : undefined
     const threadTs = eventThreadTs ?? (!direct ? ts : undefined)
@@ -761,19 +767,22 @@ export class SlackWorkspace {
     const { channel, ts, threadTs, userId, direct, isMention, isChannelReply, message } = request
     const conversationId = threadTs ? `${channel}:${threadTs}` : channel
     const handlerId = randomUUID()
-    const activity = threadTs && !request.command && (isMention || isChannelReply)
+    const activity = threadTs && !request.command && isMention
       ? threadProgress(status => this.updateThreadStatus(settings.installation, channel, threadTs, handlerId, status))
       : undefined
     const target: SlackTarget = { channel, threadTs, senderId: userId }
     // Account links, approval requests and failure notices belong only to the requester.
     const reply = (text: string) => this.notifyRequester(settings.installation, target, text)
     const context: WorkspaceContext = {
-      source: { kind: "slack", channel, ts, senderId: userId, ...(isChannelReply && { intent: "reply" }) },
+      source: {
+        kind: "slack", channel, ts, senderId: userId, delivery: direct ? "dm" : "thread", botUserId: settings.botUserId!,
+        ...(isChannelReply && { intent: "reply" }),
+      },
       linkId: admission?.linkId,
       admitted: admission?.admitted,
       route: !direct && threadTs ? sender => this.steering.route(request, settings.workspaceId!, sender, admission?.current) : undefined,
       onQueued: (tx, runId, cursor, ownerId, linkId) => this.notices.watch(tx, runId, {
-        installation: settings.installation, target: { ...target, senderId: ownerId }, linkId, cursor,
+        installation: settings.installation, target: { ...target, senderId: ownerId }, linkId, cursor, nativeReply: true,
       }),
       notifyTurn: (runId, notice) => this.notices.notify(runId, notice),
       onSession: async (id, ownerId) => {

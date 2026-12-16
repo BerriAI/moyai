@@ -31,6 +31,7 @@ import { leaseSeconds, type RunnerEndpoint, type SandboxProvider } from "./opens
 import type { CheckpointStorage } from "./storage.js"
 import { GitHubAccess, GitHubAccessError } from "../github.js"
 import { SecretBox, WorkspaceAccessRevoked, workspaceDirection } from "../workspace/messages.js"
+import { workspaceReply } from "../workspace/reply.js"
 import { admitTask, chatSettings, reportTask, taskError, taskKey, type TaskRequest } from "./tasks.js"
 import { delegationAccess } from "./delegation-access.js"
 import { steer, type Direction } from "./steering.js"
@@ -954,8 +955,6 @@ export class SessionOrchestrator {
       userId, teamId: this.gateway.login ? access.teamId : teamId,
       sessionId, runId: run.id, harnessId: harness.id, traceparent, tracestate: currentTracestate(),
     })
-    const replyServer = source && typeof source === "object" && "kind" in source && typeof source.kind === "string"
-      ? source.kind : undefined
     if (workspace) secrets.push(workspace.slackToken)
     const handoff = await this.buildHarnessHandoff(session, run, before)
     const connectors = new Set(mentions?.flatMap(item => item.kind === "connector" ? [item.name] : []))
@@ -963,7 +962,8 @@ export class SessionOrchestrator {
       ? "The user selected these LiteLLM connectors for this request: " + JSON.stringify([...connectors])
         + ". Use their MCP tools for the requested data. If unavailable, say so."
       : undefined
-    const connectorHint = [selection, workspace?.instructions].filter(Boolean).join("\n\n")
+    const reply = workspaceReply(source)
+    const connectorHint = [selection, reply?.instructions, workspace?.instructions].filter(Boolean).join("\n\n")
     const repositories = await this.github.workspaceContext(session.userId)
     secrets.push(repositories.env.GH_TOKEN ?? "", ...(repositories.scopedSecrets ?? []), access.gatewayApiKey)
     if (access.gatewayMcpToken) secrets.push(access.gatewayMcpToken)
@@ -982,7 +982,8 @@ export class SessionOrchestrator {
       computerKey: allowTools && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
       prompt: [repositories.promptPrefix, bot?.systemPrompt, connectorHint, handoff.prompt].filter(Boolean).join("\n\n"),
       history, harness, modelId: run.modelId, nativeSessionId: session.nativeSessionId,
-      slackToken: workspace?.slackToken, replyServer, steeringKey,
+      slackToken: workspace?.slackToken, steeringKey,
+      streamMessages: reply?.streamMessages, replyServer: reply?.replyServer,
       gatewayBaseUrl: access.gatewayBaseUrl, gatewayApiKey: access.gatewayApiKey,
       gatewayImageToken: access.gatewayImageToken,
       gatewayMcpToken: access.gatewayMcpToken, skills: access.skills, attribution, restoreUrl,
@@ -1238,7 +1239,9 @@ export class SessionOrchestrator {
                 const { type, ...payload } = event
                 if (type === "native_session") {
                   await store.updateSession(sessionId, { nativeSessionId: event.nativeSessionId })
-                } else if (type !== "message") {
+                } else if (type === "message") {
+                  await this.record(store, sessionId, run.id, "assistant_segment", payload)
+                } else {
                   if (event.type === "approval_request") {
                     await store.createApproval({
                       id: event.approvalId, sessionId, runId: run.id, toolName: event.toolName,

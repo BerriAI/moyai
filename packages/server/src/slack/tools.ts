@@ -47,7 +47,7 @@ function slackServer(access: SlackToolAccess) {
     return { messages, nextCursor, partial }
   }))
   server.registerTool("send_message", {
-    description: "Post a message as Moyai. For Slack requests omit channel and threadTs to reply in place. Only share what belongs in this conversation.",
+    description: "Post explicitly as Moyai. Plain text already reaches the current Slack conversation. Avoid posting the same message twice.",
     inputSchema: { ...target, text: z.string().trim().min(1) },
   }, async ({ text, ...target }, extra) => result(async () => {
     const { bot, channel, threadTs } = await access.resolve(target)

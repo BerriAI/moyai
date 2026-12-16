@@ -65,7 +65,7 @@ export class SecretBox {
 }
 
 export type WorkspaceProgress = "queued" | "starting" | "running" | "tool"
-export type TurnNotice = "completed" | "failed" | "interrupted" | "timeout" | "reply_unavailable" | { approvalId: string }
+export type TurnNotice = "message" | "completed" | "failed" | "interrupted" | "timeout" | "reply_unavailable" | { approvalId: string }
 
 export interface SenderProfile {
   senderId: string
@@ -641,17 +641,24 @@ export class WorkspaceMessages {
     })
     const abort = () => finish(context.signal.aborted ? undefined : "timeout")
     let replyUnavailable = false
+    let pending = Promise.resolve()
+    const notify = (notice: TurnNotice) => {
+      pending = pending.then(async () => {
+        if (!context.signal.aborted) await context.notifyTurn?.(runId, notice)
+      }).catch(() => {})
+    }
     const receive = (event: SessionEvent) => {
       if (event.runId !== runId || signal.aborted) return
       if (event.kind === "tool_call") context.progress?.("tool")
       if (event.kind === "sandbox_allocated" || event.kind === "sandbox_resumed" ||
         event.kind === "tool_result" || event.kind === "assistant_delta") context.progress?.("running")
       if (event.kind === "status" && event.payload.code === "reply_unavailable") replyUnavailable = true
+      if (event.kind === "assistant_segment") notify("message")
       if (event.kind === "assistant_message") finish(replyUnavailable ? "reply_unavailable" : "completed")
       if (event.kind === "error") finish("failed")
       if (event.kind === "status" && event.payload.status === "interrupted") finish("interrupted")
       if (event.kind === "approval_request" && typeof event.payload.approvalId === "string") {
-        void context.notifyTurn?.(runId, { approvalId: event.payload.approvalId }).catch(() => {})
+        notify({ approvalId: event.payload.approvalId })
       }
     }
     const unsubscribe = this.sessions.watchEvents(sessionId, cursor, receive, error => {
@@ -660,7 +667,9 @@ export class WorkspaceMessages {
     signal.addEventListener("abort", abort)
     try {
       if (signal.aborted) return
-      return await result
+      const notice = await result
+      await pending
+      return notice
     } finally {
       unsubscribe()
       signal.removeEventListener("abort", abort)

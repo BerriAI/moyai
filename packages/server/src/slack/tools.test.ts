@@ -6,7 +6,7 @@ import { test, type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import Fastify from "fastify"
 import { WebAPIPlatformError, WebAPIRateLimitedError, WebClient } from "@slack/web-api"
-import { ApprovalSchema, type RunnerTurnRequest } from "@moyai/shared"
+import { ApprovalSchema, type RunnerStreamEvent, type RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
@@ -16,6 +16,7 @@ import { createSandboxProvider } from "../runtime/opensandbox.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
 import { SlackTools } from "./access.js"
 import { registerSlackFiles } from "./files.js"
+import { workspaceReply } from "../workspace/reply.js"
 import { threadMessage } from "./thread.js"
 import { registerSlackTools } from "./tools.js"
 import { SlackWorkspace } from "./workspace.js"
@@ -40,6 +41,8 @@ async function fixture(
   const controls = {
     tooLong: false, reject: false, timeout: false, missingScope: false,
     member: true, unavailable: false, unlinkOnRead: false, leaveOnRead: false,
+    stream: [] as RunnerStreamEvent[], question: "check", offlineTools: false,
+    body: undefined as ReadableStream<Uint8Array> | undefined,
   }
   const notices: string[] = []
   const turns: RunnerTurnRequest[] = []
@@ -49,13 +52,15 @@ async function fixture(
     assert.equal(url, "https://runner.example/turns")
     const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
     turns.push(turn)
+    if (controls.body) return new Response(controls.body)
     await done
-    return new Response(JSON.stringify({ type: "complete", text: "Private result " + turn.slackToken }) + "\n")
+    const events = controls.stream.length ? controls.stream : [{ type: "complete", text: "" }]
+    return new Response(events.map(event => JSON.stringify(event) + "\n").join(""))
   })
   const sessions = new SessionOrchestrator(
     config, store, sandboxes, createCheckpointStorage(config), new LiteLLMGateway(config), undefined,
     async (...args) => {
-      if (controls.unavailable) throw new Error("MCP unavailable")
+      if (controls.unavailable || controls.offlineTools) throw new Error("MCP unavailable")
       return tools.forTurn(...args)
     },
   )
@@ -63,7 +68,7 @@ async function fixture(
     store, config, sessions, undefined,
     async () => ({ workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Moyai" }),
     async () => ({ botToken: "example-bot" }), undefined,
-    async (_token, _target, text) => { notices.push(text) },
+    async (_token, _target, text) => { notices.push(text); return "1800.100" },
     async () => {}, async () => {},
   )
   const tools: SlackTools = new SlackTools(store, config.sessionSecret, workspace)
@@ -127,7 +132,7 @@ async function fixture(
         ...(origin === "dm" ? { type: "message", channel_type: "im", channel: "D1" }
           : { type: "app_mention", channel_type: "channel", channel: "C1" }),
         user: "U2", ts: "1700.123",
-        ...(attachment ? { subtype: "file_share", files: [attachment] } : { text: "<@U1> check" }),
+        ...(attachment ? { subtype: "file_share", files: [attachment] } : { text: "<@U1> " + controls.question }),
       } })
       const timestamp = String(Math.floor(Date.now() / 1000))
       const sig = createHmac("sha256", appCredentials.signingSecret).update(`v0:${timestamp}:${payload}`).digest("hex")
@@ -172,6 +177,211 @@ test("file-only history retains visible names even when Slack omits a file ID", 
   assert.equal(linked?.text, "")
   assert.deepEqual(linked?.files, [{ id: "F1", name: file.name }])
 })
+
+test("older runners replay separate messages once, including after a worker restart", async t => {
+  const { store, start, complete, workspace, sessions, controls, notices } = await fixture(t)
+  controls.question = "what prs do i have open"
+  controls.stream = [
+    { type: "delta", text: "Checking the catalog." },
+    { type: "tool_call", callId: "1", name: "catalog", input: {} },
+    { type: "tool_result", callId: "1", output: "private details", isError: false },
+    { type: "delta", text: "Retrying." },
+    { type: "tool_call", callId: "2", name: "search", input: {} },
+    { type: "tool_result", callId: "2", output: "private results", isError: false },
+    { type: "delta", text: "You have " }, { type: "delta", text: "92 open PRs." },
+    { type: "complete", text: "Checking the catalog.Retrying.You have 92 open PRs." },
+  ]
+  const { sessionId } = await start()
+  await workspace.close()
+  await complete()
+  assert.equal(notices.length, 0)
+  const replica = () => new SlackWorkspace(store, config, sessions, undefined, undefined, undefined, undefined,
+    async (_token, target, text) => {
+      assert.deepEqual(target, { channel: "C1", threadTs: "1700.123", senderId: "U2" })
+      notices.push(text)
+      return "1800.100"
+    })
+  const a = replica(), b = replica()
+  t.after(async () => { await a.close(); await b.close() })
+  await Promise.all([a.recover(), b.recover()])
+  await a.recover()
+  assert.deepEqual(notices, ["Checking the catalog.", "Retrying.", "You have 92 open PRs."])
+  const events = await store.listEvents(sessionId)
+  assert.ok(events.some(e => e.kind === "assistant_message" && String(e.payload.text).includes("Retrying.")))
+  assert.deepEqual(events.filter(e => e.payload.mirrored).map(e => e.payload.ts), Array(3).fill("1800.100"))
+})
+
+test("each complete message goes out during the turn, even when two have the same text", async t => {
+  const { store, controls, start, complete, workspace, notices } = await fixture(t)
+  let stream!: ReadableStreamDefaultController<Uint8Array>
+  controls.body = new ReadableStream({ start(controller) { stream = controller } })
+  const emit = (event: RunnerStreamEvent) => stream.enqueue(Buffer.from(JSON.stringify(event) + "\n"))
+  const { runId } = await start()
+  emit({ type: "delta", text: "Looking" })
+  emit({ type: "delta", text: " now." })
+  emit({ type: "message", text: "Looking now." })
+  emit({ type: "tool_call", callId: "read", name: "private tool", input: {} })
+  for (let i = 0; !notices.length && i < 100; i++) await delay(5)
+  assert.equal((await store.getRun(runId))?.status, "running")
+  assert.deepEqual(notices, ["Looking now."])
+  await workspace.recover()
+  emit({ type: "tool_result", callId: "read", output: "private results", isError: false })
+  emit({ type: "message", text: "Looking now." })
+  emit({ type: "message", text: "Done." })
+  emit({ type: "complete", text: "Looking now.Looking now.Done." })
+  stream.close()
+  await complete()
+  await workspace.recover()
+  assert.deepEqual(notices, ["Looking now.", "Looking now.", "Done."])
+})
+
+test("queued turns keep their original delivery contract", () => {
+  assert.equal(workspaceReply(undefined), undefined)
+  const pending = workspaceReply({ kind: "slack", senderId: "U2" })
+  assert.equal(pending?.streamMessages, undefined)
+  assert.equal(pending?.replyServer, "slack")
+  assert.match(pending!.instructions, /send_message/)
+})
+
+for (const outcome of ["rate limit", "ambiguous", "too long"] as const) {
+  test(`native delivery handles a ${outcome} response across restart`, async t => {
+    const { store, controls, start, complete, workspace, sessions } = await fixture(t)
+    controls.stream = [{ type: "complete", text: "Results" }]
+    await start()
+    await workspace.close()
+    await complete()
+    const posts: string[] = [], privateNotices: string[] = []
+    let attempts = 0
+    const worker = new SlackWorkspace(store, config, sessions, undefined, undefined, undefined, undefined,
+      async (_token, _target, text) => {
+        attempts++
+        if (attempts === 1 && outcome === "rate limit") throw new WebAPIRateLimitedError(0)
+        if (outcome === "too long") throw new WebAPIPlatformError({ ok: false, error: "msg_too_long" })
+        posts.push(text)
+        if (outcome === "ambiguous") throw new Error("lost network response")
+        return "1800.100"
+      },
+      async (_token, _target, text) => { privateNotices.push(text) },
+    )
+    t.after(() => worker.close())
+    await worker.recover()
+    await worker.recover()
+    await worker.recover()
+    assert.equal(attempts, outcome === "rate limit" ? 2 : 1)
+    assert.deepEqual(posts, outcome === "too long" ? [] : ["Results"])
+    assert.equal(privateNotices.length, outcome === "rate limit" ? 0 : 1)
+    assert.deepEqual(await store.listGatewayGrants("slack:turn:"), [])
+  })
+}
+
+for (const failure of ["too long", "uncertain", "missing scope"] as const) {
+  test(`a ${failure} update cannot stall later replies or spam failure notices`, async t => {
+    const { store, start, workspace, sessions, complete, controls } = await fixture(t)
+    controls.stream = [{ type: "complete", text: "First.Second." }]
+    const { sessionId, runId } = await start()
+    await workspace.close()
+    const attempts: string[] = [], notices: string[] = []
+    const replica = new SlackWorkspace(store, config, sessions, undefined, undefined, undefined, undefined,
+      async (_token, _target, text) => {
+        attempts.push(text)
+        if (text === "First.") {
+          if (failure === "uncertain") throw new Error("lost response")
+          throw new WebAPIPlatformError({ ok: false, error: failure === "too long" ? "msg_too_long" : "missing_scope" })
+        }
+        return "1800.102"
+      },
+      async (_token, _target, text) => { notices.push(text) },
+    )
+    t.after(() => replica.close())
+    await store.appendEvent(sessionId, runId, "assistant_segment", { text: "First." })
+    await replica.recover()
+    await replica.recover()
+    assert.deepEqual(attempts, ["First."])
+    assert.deepEqual(notices, [])
+    await store.appendEvent(sessionId, runId, "assistant_segment", { text: "Second." })
+    await replica.recover()
+    assert.deepEqual(attempts, ["First.", "Second."])
+    assert.deepEqual(notices, [])
+    await complete()
+    await replica.recover()
+    await replica.recover()
+    assert.deepEqual(attempts, ["First.", "Second."])
+    assert.equal(notices.length, 1)
+    assert.match(notices[0], failure === "missing scope" ? /reinstall/ : /confirm delivery/)
+  })
+}
+
+test("a failure before sending a message leaves no claim and recovery can retry", async t => {
+  const { store, start, workspace, sessions, complete, controls } = await fixture(t)
+  controls.stream = [{ type: "complete", text: "Results" }]
+  const { runId } = await start()
+  await workspace.close()
+  await complete()
+  const attempts: string[] = []
+  const replica = new SlackWorkspace(store, config, sessions, undefined, undefined, undefined, undefined,
+    async (_token, _target, text) => { attempts.push(text) })
+  t.after(() => replica.close())
+  const prepare = t.mock.method(replica, "prepareReply", async () => { throw new Error("refresh unavailable") })
+  await replica.recover()
+  assert.deepEqual(await store.listGatewayGrants(`slack:turn:${runId}:native:`), [])
+  prepare.mock.restore()
+  await replica.recover()
+  await replica.recover()
+  assert.deepEqual(attempts, ["Results"])
+})
+
+test("a legacy completion can resume at its second message after rate limiting", async t => {
+  const { store, start, workspace, sessions, complete, controls } = await fixture(t)
+  controls.stream = [{ type: "complete", text: "One. Two.", segments: ["One.", "Two."] }]
+  await start()
+  await workspace.close()
+  await complete()
+  const attempts: string[] = []
+  const replica = new SlackWorkspace(store, config, sessions, undefined, undefined, undefined, undefined,
+    async (_token, _target, text) => {
+      attempts.push(text)
+      if (attempts.length === 2) throw new WebAPIRateLimitedError(0)
+    })
+  t.after(() => replica.close())
+  await replica.recover()
+  await replica.recover()
+  assert.deepEqual(attempts, ["One.", "Two.", "Two."])
+})
+
+for (const origin of ["channel", "dm"] as const) {
+  test(`a signed ${origin} request can answer without a Slack MCP`, async t => {
+    const { start, complete, controls, workspace, notices } = await fixture(t, undefined, origin)
+    controls.offlineTools = true
+    controls.stream = [{ type: "complete", text: "Hello." }]
+    const turn = await start()
+    assert.equal(turn.slackToken, undefined)
+    assert.equal(turn.streamMessages, true)
+    assert.match(turn.prompt, /Every plain-text message/)
+    assert.match(turn.prompt, origin === "dm" ? /direct message/ : /shared thread/)
+    await complete()
+    await workspace.recover()
+    assert.deepEqual(notices, ["Hello."])
+  })
+}
+
+for (const reason of ["silence", "left", "relinked", "web", "unconfirmed", "rejected"] as const) {
+  test(`native delivery handles ${reason} without duplicate or misplaced replies`, async t => {
+    const { start, complete, controls, workspace, link, call, sends, notices } = await fixture(t)
+    controls.stream = [{ type: "complete", text: reason === "silence" ? "  " : "Result" }]
+    await start(reason !== "web")
+    if (reason === "left") controls.member = false
+    if (reason === "relinked") await link()
+    if (reason === "unconfirmed" || reason === "rejected") {
+      controls.timeout = reason === "unconfirmed"
+      controls.reject = reason === "rejected"
+      assert.ok((await call(1, "send_message", { text: "sent" })).isError)
+    }
+    await complete()
+    await workspace.recover()
+    assert.deepEqual(notices, reason === "rejected" || reason === "unconfirmed" ? ["Result"] : [])
+    assert.equal(sends.length, reason === "unconfirmed" ? 1 : 0)
+  })
+}
 
 test("a signed DM saves only attachment references without fetching private DM history", async t => {
   const attachment = { id: "F2", name: "review.pdf", url_private: "https://files.example.com/private" }
@@ -229,7 +439,7 @@ test("Slack downloads verify every redirect and never send credentials to delive
   assert.deepEqual(calls.at(-1), ["files.slack.com", false])
 })
 
-test("signed file-only mentions and thread history expose references, and only explicit sends publish", async t => {
+test("signed file-only mentions and thread history expose references and support explicit uploads", async t => {
   const attachment = { id: "F1", name: "plot.png", url_private: "https://files.slack.com/files-pri/example/plot.png" }
   const { start, complete, app, files, controls, call, sends } = await fixture(t, attachment)
   const turn = await start()
@@ -321,12 +531,13 @@ test("signed file-only mentions and thread history expose references, and only e
   assert.equal(sends.length, 0)
 })
 
-test("a signed mention binds one thread, replay across servers posts once and private output stays private", async t => {
-  const { store, start, complete, workspace, call, rpc, sends, notices } = await fixture(t)
+test("explicit sends replay once and never suppress a later assistant message", async t => {
+  const { store, start, complete, workspace, call, rpc, sends, notices, controls } = await fixture(t)
   const turn = await start()
   assert.ok(turn.slackToken)
-  assert.equal(turn.replyServer, "slack")
-  assert.match(turn.prompt, /came from Slack/)
+  assert.equal(turn.replyServer, undefined)
+  assert.match(turn.prompt, /Every plain-text message/)
+  controls.stream = [{ type: "complete", text: "Results " + turn.slackToken }]
   assert.equal((await rpc(1, "read_thread", {}, "wrong")).statusCode, 403)
   assert.match((await call(1, "read_thread", {})).content[0].text, /Thread context/)
   assert.match((await call(8, "read_thread", { threadTs: "1700.999" })).content[0].text, /1700.999/)
@@ -349,7 +560,8 @@ test("a signed mention binds one thread, replay across servers posts once and pr
   const events = await complete()
   assert.equal(JSON.stringify(events).includes(turn.slackToken), false)
   assert.equal(sends.length, 2)
-  assert.deepEqual(notices, [])
+  await workspace.recover()
+  assert.deepEqual(notices, ["Results [REDACTED]"])
   assert.equal((await rpc(6, "send_message", message)).statusCode, 403)
 })
 
@@ -514,7 +726,7 @@ for (const status of ["failed", "interrupted", "completed"] as const) {
     await Promise.all([worker.recover(), other.recover()])
     await worker.recover()
     assert.equal(privateNotices.length, 1)
-    assert.match(privateNotices[0], status === "completed" ? /couldn’t reply/ : new RegExp(status))
+    assert.match(privateNotices[0], status === "completed" ? /couldn’t confirm delivery/ : new RegExp(status))
     assert.doesNotMatch(privateNotices[0], /Private/)
     assert.deepEqual(sends, [])
     assert.deepEqual(await store.listGatewayGrants("slack:turn:"), [])
@@ -522,7 +734,8 @@ for (const status of ["failed", "interrupted", "completed"] as const) {
 }
 
 test("after restart, a slow run notifies once and a normal completion stays silent", async t => {
-  const { store, start, workspace, sessions, complete } = await fixture(t)
+  const { store, start, workspace, sessions, complete, controls } = await fixture(t)
+  controls.stream = [{ type: "complete", text: "" }]
   const { runId, sessionId } = await start()
   await workspace.close()
   const { worker, other, privateNotices } = recovery(t, store, sessions)

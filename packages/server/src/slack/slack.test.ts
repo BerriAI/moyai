@@ -184,6 +184,7 @@ test("outbound Slack messages render agent Markdown as mrkdwn", async t => {
   assert.deepEqual(payload, {
     channel: "C1",
     thread_ts: "1700.100",
+    unfurl_links: false, unfurl_media: false,
     text: [
       "*Report*",
       "",
@@ -203,7 +204,7 @@ test("outbound Slack messages render agent Markdown as mrkdwn", async t => {
   const malformedLink = "[example](https://example.com/%zz)"
   await deliverSlackReply("bot-oauth-token", target, malformedLink)
   const fallback = (calls.mock.calls[1].arguments as unknown[])[1]
-  assert.deepEqual(fallback, { channel: "C1", thread_ts: "1700.100", text: malformedLink })
+  assert.deepEqual(fallback, { channel: "C1", thread_ts: "1700.100", text: malformedLink, unfurl_links: false, unfurl_media: false })
 })
 
 test("only a linked sender's opted-in DM can request interactive Gateway tools", async () => {
@@ -1003,14 +1004,10 @@ test("a different Slack replica acknowledges a plain reply while waiting for the
     }))
     await new Promise<void>(resolve => setImmediate(resolve))
     assert.equal(starts.length, 0)
-    assert.deepEqual(statuses, [
-      { threadTs: root, status: "is getting ready…" },
-      { threadTs: root, status: "is getting ready…" },
-    ])
+    assert.deepEqual(statuses, [{ threadTs: root, status: "is getting ready…" }])
     resumeStart()
     await mention
-    assert.ok(!statuses.some(({ status }) => status === ""))
-    assert.deepEqual(statuses.at(-1), { threadTs: root, status: "is getting ready…" })
+    assert.deepEqual(statuses.at(-1), { threadTs: root, status: "" })
     resumeFollowUp()
     await followUp
 
@@ -1071,7 +1068,7 @@ test("a late Slack status clear re-publishes the status of a new follow-up", { t
     const initial = workspace.handleEvent(slackEvent("start", "channel", "U2", { ts: root }))
     await clearStarted
     const followUp = replica.handleEvent(slackEvent("continue", "channel", "U2", {
-      type: "message", threadTs: root, ts: "1700.101",
+      threadTs: root, ts: "1700.101",
     }))
     await new Promise<void>(resolve => setImmediate(resolve))
     releaseClear()
@@ -1196,7 +1193,7 @@ test("a Slack delivery that sets status first cannot clear the duplicate that wa
   }
 })
 
-test("a queued Slack follow-up registered first does not mask the active run's progress", { timeout: 5000 }, async t => {
+test("an unmentioned reply neither signals activity nor masks the active run's progress", { timeout: 5000 }, async t => {
   const statuses: string[] = []
   const { store, turns, send, link, signIn, starts, workspace, makeWorkspace } = await setup(undefined, undefined,
     async (_token, _channel, _threadTs, status) => { statuses.push(status) },
@@ -1246,7 +1243,7 @@ test("a queued Slack follow-up registered first does not mask the active run's p
       type: "message", threadTs: root, ts: "1700.341",
     }))
     await new Promise<void>(resolve => setImmediate(resolve))
-    assert.deepEqual(statuses, ["is getting ready…"])
+    assert.deepEqual(statuses, [])
     releaseStatus()
     releaseSender()
     await new Promise<void>(resolve => setImmediate(resolve))
@@ -1514,7 +1511,7 @@ test("signed thread edits, deletions and bot posts survive retries and replica c
   assert.ok(await replica.isActiveThread(origin!.installation, "C1", root))
   const { linkId, ...source } = starts[0].message!.source
   assert.ok(linkId)
-  assert.deepEqual(source, { kind: "slack", ts: root, channel: "C1", senderId: "U2" })
+  assert.deepEqual(source, { kind: "slack", ts: root, channel: "C1", senderId: "U2", delivery: "thread", botUserId: "U1" })
   assert.equal(starts[0].message!.text, "run checks")
   const post = async (event: Record<string, unknown>, eventId: string, team = "T1") => {
     const body = JSON.stringify({ type: "event_callback", event_id: eventId, team_id: team,
