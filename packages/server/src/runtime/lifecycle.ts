@@ -30,9 +30,11 @@ import { currentTracestate, extractTraceContext, injectTraceHeaders, moyaiMetric
 import { leaseSeconds, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
 import type { CheckpointStorage } from "./storage.js"
 import { GitHubAccess, GitHubAccessError } from "../github.js"
-import { SecretBox } from "../workspace/messages.js"
+import { SecretBox, WorkspaceAccessRevoked, workspaceDirection } from "../workspace/messages.js"
+import { workspaceReply } from "../workspace/reply.js"
 import { admitTask, chatSettings, reportTask, taskError, taskKey, type TaskRequest } from "./tasks.js"
 import { delegationAccess } from "./delegation-access.js"
+import { steer, type Direction } from "./steering.js"
 
 interface NewSession {
   userId: string
@@ -120,6 +122,16 @@ const handoffKinds: readonly SessionEventKind[] = [
   "task_started", "task_result", "status", "error", "harness_switched",
 ]
 const conversationKinds: readonly SessionEventKind[] = ["user_message", "assistant_message"]
+
+function projectedText(payload: SessionEvent["payload"], box: SecretBox) {
+  const text = String(payload.text ?? payload.message ?? "")
+  if (typeof payload.steered === "string" && payload.speaker) {
+    const original = box.open<{ prompt: string }>("steer:prompt", payload.steered)
+    if (original) return original.prompt
+  }
+  return payload.speaker ? workspaceDirection(payload.speaker as Record<string, string>, text) : text
+}
+
 const contextCharLimit = 64_000
 const inlineHandoffCharLimit = 16_000
 const handoffTruncation = "[Earlier transcript content omitted for length.]"
@@ -650,7 +662,7 @@ export class SessionOrchestrator {
     })
     const event = await store.appendEvent(session.id, run.id, "user_message", {
       ...(params.message ?? { text: params.prompt }), userId: params.userId, ...(params.mentions && { mentions: params.mentions }),
-      ...(params.message && params.message.text !== params.prompt && { contextRunId: run.id }),
+      ...(params.message && { contextRunId: run.id }),
     })
     await params.onQueued?.(store, run.id, event.seq)
     const actor: TurnActor = {
@@ -729,7 +741,7 @@ export class SessionOrchestrator {
       if (!await tx.ownsTurn(command.runId, workerId)) return
       const run = await tx.getRun(command.runId)
       if (!run || run.finishedAt || run.sessionId !== command.sessionId) return
-      await this.finishRun(tx, run, "failed", unavailable)
+      await this.finishRun(tx, run, "failed", unavailable, { submitted: true })
     })
   }
 
@@ -765,6 +777,23 @@ export class SessionOrchestrator {
     if (!key || !session.sandboxId || !session.sandboxEndpoint || session.status === "checkpointing") return
     const { endpoint, headers } = await this.runner(session)
     return { endpoint, headers: { ...headers, "x-moyai-computer": key } }
+  }
+
+  private steeringKey(session: Session, runId: string) {
+    const secret = this.config.sessionSecret
+    if (!secret || secret.length < 32) return
+    return createHmac("sha256", secret).update(JSON.stringify([
+      "steering", session.id, session.sandboxId, session.writerEpoch, runId,
+    ])).digest("base64url")
+  }
+
+  async steerTurn(input: Direction) {
+    return steer(this.store, this.box, input, async (session, runId) => {
+      const key = this.steeringKey(session, runId)
+      if (!key) return
+      const { endpoint, headers } = await this.runner(session)
+      return { endpoint, headers: { ...headers, "x-moyai-steering": key } }
+    }, () => this.bus.emit(`session:${input.sessionId}`))
   }
 
   private async runner(session: Session): Promise<RunnerEndpoint> {
@@ -908,6 +937,14 @@ export class SessionOrchestrator {
     const { sessionId } = run
     const { userId, teamId, interactive } = actor
     const { history, mentions, before, source } = await this.turnContext(run)
+    // Workspace turns carry a revocable identity. A private chat has its own
+    // authenticated actor and can always continue without an optional connector.
+    const workspace = await this.workspaceTools?.(session, run, actor, source).catch(error => {
+      if (error instanceof WorkspaceAccessRevoked) throw error
+      return undefined
+    })
+    const steeringKey = source && !session.botId ? this.steeringKey(session, run.id) : undefined
+    if (steeringKey) secrets.push(steeringKey)
     const allowTools = interactive && !session.botId
     const access = await this.gateway.runnerAccess(
       userId, run.id, traceparent, allowTools, actor.loginRevision ?? undefined,
@@ -918,9 +955,6 @@ export class SessionOrchestrator {
       userId, teamId: this.gateway.login ? access.teamId : teamId,
       sessionId, runId: run.id, harnessId: harness.id, traceparent, tracestate: currentTracestate(),
     })
-    const workspace = await this.workspaceTools?.(session, run, actor, source).catch(() => undefined)
-    const replyServer = source && typeof source === "object" && "kind" in source && typeof source.kind === "string"
-      ? source.kind : undefined
     if (workspace) secrets.push(workspace.slackToken)
     const handoff = await this.buildHarnessHandoff(session, run, before)
     const connectors = new Set(mentions?.flatMap(item => item.kind === "connector" ? [item.name] : []))
@@ -928,7 +962,8 @@ export class SessionOrchestrator {
       ? "The user selected these LiteLLM connectors for this request: " + JSON.stringify([...connectors])
         + ". Use their MCP tools for the requested data. If unavailable, say so."
       : undefined
-    const connectorHint = [selection, workspace?.instructions].filter(Boolean).join("\n\n")
+    const reply = workspaceReply(source)
+    const connectorHint = [selection, reply?.instructions, workspace?.instructions].filter(Boolean).join("\n\n")
     const repositories = await this.github.workspaceContext(session.userId)
     secrets.push(repositories.env.GH_TOKEN ?? "", ...(repositories.scopedSecrets ?? []), access.gatewayApiKey)
     if (access.gatewayMcpToken) secrets.push(access.gatewayMcpToken)
@@ -947,7 +982,8 @@ export class SessionOrchestrator {
       computerKey: allowTools && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
       prompt: [repositories.promptPrefix, bot?.systemPrompt, connectorHint, handoff.prompt].filter(Boolean).join("\n\n"),
       history, harness, modelId: run.modelId, nativeSessionId: session.nativeSessionId,
-      slackToken: workspace?.slackToken, replyServer,
+      slackToken: workspace?.slackToken, steeringKey,
+      streamMessages: reply?.streamMessages, replyServer: reply?.replyServer,
       gatewayBaseUrl: access.gatewayBaseUrl, gatewayApiKey: access.gatewayApiKey,
       gatewayImageToken: access.gatewayImageToken,
       gatewayMcpToken: access.gatewayMcpToken, skills: access.skills, attribution, restoreUrl,
@@ -961,7 +997,9 @@ export class SessionOrchestrator {
 
   private async finishRun(
     store: Store, run: Run, status: "completed" | "interrupted" | "failed", text: string,
-    { preserveSessionStatus, usage, segments }: { preserveSessionStatus?: boolean; usage?: Record<string, number>; segments?: string[] } = {},
+    { preserveSessionStatus, usage, submitted, segments }: {
+      preserveSessionStatus?: boolean; usage?: Record<string, number>; submitted?: boolean; segments?: string[]
+    } = {},
   ) {
     const { sessionId } = run
     const failed = status === "failed"
@@ -969,7 +1007,7 @@ export class SessionOrchestrator {
     if (status === "completed") await this.record(store, sessionId, run.id, "assistant_message", {
       text, ...(usage ? { usage } : {}), ...(segments && segments.length > 1 ? { segments } : {}),
     })
-    else await this.record(store, sessionId, run.id, failed ? "error" : "status", { message: text, status })
+    else await this.record(store, sessionId, run.id, failed ? "error" : "status", { message: text, status, ...(submitted && { submitted }) })
     await store.updateRun(run.id, { status, error: failed ? text : null, finishedAt: new Date().toISOString() })
     if (!preserveSessionStatus) await store.updateSession(sessionId, { status: failed ? "failed" : "idle" })
     const report = await reportTask(store, run, status, text)
@@ -1024,7 +1062,7 @@ export class SessionOrchestrator {
               await this.record(store, sessionId, run.id, "sandbox_released", { sandboxId: reclaimed.sandboxId })
             }
           }
-          await this.finishRun(store, current, status, text, completion)
+          await this.finishRun(store, current, status, text, { ...completion, submitted })
           return true
         }, allowCancelledAllocationFailure)
         if (finished && status === "failed") {
@@ -1201,7 +1239,9 @@ export class SessionOrchestrator {
                 const { type, ...payload } = event
                 if (type === "native_session") {
                   await store.updateSession(sessionId, { nativeSessionId: event.nativeSessionId })
-                } else if (type !== "message") {
+                } else if (type === "message") {
+                  await this.record(store, sessionId, run.id, "assistant_segment", payload)
+                } else {
                   if (event.type === "approval_request") {
                     await store.createApproval({
                       id: event.approvalId, sessionId, runId: run.id, toolName: event.toolName,
@@ -1262,7 +1302,8 @@ export class SessionOrchestrator {
       const { kind, payload } = events[i]
       if (typeof payload.text !== "string") continue
       if (remaining <= 0) break
-      const content = payload.text.length > remaining ? payload.text.slice(-remaining) : payload.text
+      const text = projectedText(payload, this.box)
+      const content = text.length > remaining ? text.slice(-remaining) : text
       remaining -= content.length
       history.push({ role: kind === "user_message" ? "user" : "assistant", content })
     }
@@ -1659,7 +1700,7 @@ export class SessionOrchestrator {
       streaming = undefined
     }
     for (const { kind, payload } of events) {
-      const text = String(payload.text ?? payload.message ?? "")
+      const text = projectedText(payload, this.box)
       const name = String(payload.harnessName ?? sourceHarnessName)
       if (kind === "assistant_delta") {
         streaming ??= { name, text: "" }

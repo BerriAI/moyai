@@ -1,0 +1,112 @@
+import { randomUUID } from "node:crypto"
+import type { Store } from "../db/store.js"
+import type { SecretBox, WorkspaceContext } from "../workspace/messages.js"
+
+export interface SlackRequest {
+  installation: string
+  channel: string
+  threadTs?: string
+  ts: string
+  userId: string
+  direct: boolean
+  isMention: boolean
+  isChannelReply: boolean
+  command?: { action: "allow" | "revoke"; target: string }
+  message: WorkspaceContext["message"]
+}
+
+interface Ticket {
+  request: SlackRequest
+  linkId: string | null
+  owner: string
+  until: number
+}
+export interface Admission {
+  linkId: string | null
+  current(): Promise<boolean>
+  admitted(): Promise<void>
+}
+const leaseMs = 60_000
+const prefix = "slack:incoming:"
+
+// This inbox spans only the gap between acknowledging Slack and committing
+// the session turn. The run's operation key covers a crash at that boundary.
+export class SlackInbox {
+  constructor(
+    private readonly store: Store,
+    private readonly box: SecretBox,
+    private readonly signal: AbortSignal,
+    private readonly dispatch: (request: SlackRequest, admission: Admission) => Promise<void>,
+  ) {}
+
+  async receive(request: SlackRequest, linkId: string | null) {
+    const key = prefix + request.installation + ":" + request.message.id
+    const ticket: Ticket = { request, linkId, owner: randomUUID(), until: Date.now() + leaseMs }
+    let received = false
+    await this.store.updateGatewayGrant(key, async (raw, tx) => {
+      if (raw || !await tx.recordWebhookDelivery(key, "slack")) return raw
+      received = true
+      return this.box.seal(key, ticket)
+    })
+    if (received) this.process(key, ticket)
+  }
+
+  async starting(installation: string, channel: string, threadTs: string) {
+    const pending = await this.store.listGatewayGrants(`${prefix}${installation}:${channel}:`)
+    return pending.some(row => {
+      const request = this.box.open<Ticket>(row.key, row.encrypted)?.request
+      return request?.isMention && request.threadTs === threadTs
+    })
+  }
+
+  async cancel(installation: string, channel: string, ts: string) {
+    const key = `${prefix}${installation}:${channel}:${ts}`
+    await this.store.updateGatewayGrant(key, async (_raw, tx) => {
+      // Out-of-order delivery must not revive the previous text.
+      await tx.recordWebhookDelivery(key, "slack")
+      return null
+    })
+  }
+
+  async recover() {
+    for (const { key, encrypted } of await this.store.listGatewayGrants(prefix)) {
+      if (this.signal.aborted) return
+      const ticket = this.box.open<Ticket>(key, encrypted)
+      if (!ticket || ticket.until > Date.now()) continue
+      let claimed = false
+      await this.store.updateGatewayGrant(key, async raw => {
+        if (raw !== encrypted) return raw
+        ticket.owner = randomUUID()
+        ticket.until = Date.now() + leaseMs
+        claimed = true
+        return this.box.seal(key, ticket)
+      })
+      if (claimed) this.process(key, ticket)
+    }
+  }
+
+  private process(key: string, ticket: Ticket) {
+    let done = false
+    const owns = (raw: string | null) => this.box.open<Ticket>(key, raw)?.owner === ticket.owner
+    const current = async () => {
+      if (this.signal.aborted || done) return false
+      if (ticket.until - Date.now() > leaseMs / 2) return owns(await this.store.getGatewayGrant(key))
+      let renewed = false
+      await this.store.updateGatewayGrant(key, async raw => {
+        if (!owns(raw)) return raw
+        ticket.until = Date.now() + leaseMs
+        renewed = true
+        return this.box.seal(key, ticket)
+      })
+      return renewed
+    }
+    const admitted = async () => {
+      if (done) return
+      await this.store.updateGatewayGrant(key, async raw => owns(raw) ? null : raw)
+      done = true
+    }
+    void this.dispatch(ticket.request, { linkId: ticket.linkId, current, admitted })
+      .then(() => this.signal.aborted ? undefined : admitted())
+      .catch(() => { /* A failed handoff is retried after the claim expires. */ })
+  }
+}

@@ -18,7 +18,7 @@ import { getRequestUser } from "../auth/auth.js"
 // A web retry can replay a workspace run. Both responses must show only the
 // authored text, keeping any additional execution context inside the runner.
 function visibleRuns(runs: Run[], events: SessionEvent[]) {
-  const authored = new Map(events.filter(e => e.kind === "user_message" && e.payload.source)
+  const authored = new Map(events.filter(e => e.kind === "user_message" && e.payload.source && !e.payload.steered)
     .map(e => [e.runId, String(e.payload.text)]))
   return runs.map(run => ({ ...run, prompt: authored.get(run.id) ?? run.prompt }))
 }
