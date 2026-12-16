@@ -19,7 +19,7 @@ import {
   IntegrationsPanel,
 } from "./components/Panels"
 import { ApiError, api, subscribeSessionEvents, type ModelItem, type StreamState } from "./v2-api"
-import { applySessionRevision, coalesceSessionRefresh, openCreatedSession, openSessionTranscript, SessionTranscriptCache } from "./sessionTranscript"
+import { applySessionRevision, applySubmittedRun, coalesceSessionRefresh, openCreatedSession, openSessionTranscript, SessionTranscriptCache } from "./sessionTranscript"
 import { buildSessionUrl, parseSessionId } from "./sessionRoute"
 import { modelForHarness, sortModels } from "./modelSelection"
 
@@ -329,13 +329,27 @@ function App({ account, onAccountChange, initialDraft }: {
       void refreshSessions().catch(() => setSessionError("Couldn’t update recent sessions."))
     } else {
       const sessionId = activeSessionId
-      const revision = ++sessionRefreshRef.current
-      const res = await api.sendMessage(sessionId, prompt, activeSession?.isBotChat ? undefined : selectedModel, mentions)
-      if (activeSessionIdRef.current === sessionId) {
-        applySessionRevision(revision, appliedSessionRevision, () => {
-          setRuns(prev => (prev.some(r => r.id === res.run.id) ? prev : [...prev, res.run]))
-        })
-      }
+      await applySubmittedRun(
+        async () => (await api.sendMessage(sessionId, prompt, activeSession?.isBotChat ? undefined : selectedModel, mentions)).run,
+        sessionRefreshRef,
+        appliedSessionRevision,
+        () => activeSessionIdRef.current === sessionId,
+        run => setRuns(prev => prev.some(r => r.id === run.id) ? prev : [...prev, run]),
+        async () => {
+          const revision = ++sessionRefreshRef.current
+          const fresh = await api.getSession(sessionId, true).catch(() => null)
+          if (activeSessionIdRef.current !== sessionId) return
+          if (!fresh) {
+            if (revision === sessionRefreshRef.current) setSessionError("Couldn’t refresh this session.")
+            return
+          }
+          applySessionRevision(revision, appliedSessionRevision, () => {
+            setActiveSession(fresh.session)
+            setRuns(fresh.runs)
+            setApprovals(fresh.approvals.filter(a => !decidedApprovals.current.has(a.id)))
+          })
+        },
+      )
     }
   }
 

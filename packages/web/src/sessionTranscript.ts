@@ -155,6 +155,25 @@ export function applySessionRevision(revision: number, applied: { current: numbe
   apply()
 }
 
+export async function applySubmittedRun(
+  send: () => Promise<Run>,
+  issued: { current: number },
+  applied: { current: number },
+  isCurrent: () => boolean,
+  addRun: (run: Run) => void,
+  refresh: () => Promise<void>,
+) {
+  const revision = ++issued.current
+  const run = await send()
+  if (!isCurrent()) return
+  if (issued.current !== revision) {
+    // A snapshot taken during the send may predate the run or omit it because it finished.
+    await refresh()
+    return
+  }
+  applySessionRevision(++issued.current, applied, () => addRun(run))
+}
+
 export function coalesceSessionRefresh(refresh: () => Promise<void>, isClosed: () => boolean) {
   let inFlight = false
   let pending = false

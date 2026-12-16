@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { Run, SessionEvent } from "@moyai/shared"
-import { applySessionRevision, coalesceSessionRefresh, openCreatedSession, openSessionTranscript, SessionTranscriptCache } from "../src/sessionTranscript"
+import { applySessionRevision, applySubmittedRun, coalesceSessionRefresh, openCreatedSession, openSessionTranscript, SessionTranscriptCache } from "../src/sessionTranscript"
 import type { SessionTimeline } from "../src/components/sessionTimeline"
 
 interface Detail { session: { id: string }; events: SessionEvent[]; runs: Run[]; approvals: never[] }
@@ -101,6 +101,33 @@ test("an older successful refresh can apply when a newer request fails", async (
   await earlier
   assert.equal(state, "earlier successful snapshot")
   assert.equal(applied.current, 1)
+})
+
+test("a pre-commit refresh cannot hide an active run or bring back a finished one", async () => {
+  const run: Run = {
+    id: "run-new", sessionId: "A", operationKey: "queued", status: "queued", prompt: "Follow-up",
+    harnessId: "claude-code", modelId: "model", sandboxId: null, writerEpoch: 0, traceId: null,
+    error: null, startedAt: new Date(0).toISOString(), finishedAt: null,
+  }
+  for (const current of [[run], []]) {
+    const issued = { current: 0 }
+    const applied = { current: 0 }
+    let runs: Run[] = []
+    let resolveSend!: (run: Run) => void
+    const pending = applySubmittedRun(
+      () => new Promise(resolve => { resolveSend = resolve }),
+      issued,
+      applied,
+      () => true,
+      stale => { assert.fail(`Unexpected stale send response: ${stale.id}`) },
+      async () => { applySessionRevision(++issued.current, applied, () => { runs = current }) },
+    )
+    applySessionRevision(++issued.current, applied, () => { runs = [] })
+    resolveSend(run)
+    await pending
+    assert.deepEqual(runs, current)
+    assert.equal(applied.current, 3)
+  }
 })
 
 test("requests a metadata refresh when a full transcript already has a message for a missing run", async () => {
