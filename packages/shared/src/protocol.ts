@@ -157,7 +157,6 @@ export const RunnerActivitySchema = z.object({
   canStartTurn: z.boolean().optional(),
   turnAdmissionScope: z.string().uuid().optional(),
   supportsWorkspacePreparation: z.boolean().optional(),
-  supportsPreparedMcpAttach: z.boolean().optional(),
 })
 export type RunnerActivity = z.infer<typeof RunnerActivitySchema>
 
@@ -197,7 +196,6 @@ export const ToolActivityDetailsSchema = z.object({
 export type ToolActivityDetails = z.infer<typeof ToolActivityDetailsSchema>
 
 export const RunnerStreamEventSchema = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("prepared_mcp_prompt") }),
   z.object({ type: z.literal("native_session"), nativeSessionId: z.string() }),
   z.object({ type: z.literal("delta"), text: z.string() }),
   z.object({ type: z.literal("generated_image"), name: GeneratedImageName }),

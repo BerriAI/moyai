@@ -113,11 +113,7 @@ export function registerSlackFiles(app: FastifyInstance, workspace: string, capt
       const done = new AbortController()
       const signal = AbortSignal.any([abort, done.signal])
       const token = randomBytes(32).toString("hex")
-      const registration = { done, signal, token, server: () => fileMcp(slack.url, slack.token, workspace, signal, capture) }
-      current = registration
-      signal.addEventListener("abort", () => {
-        if (current === registration) current = undefined
-      }, { once: true })
+      current = { done, signal, token, server: () => fileMcp(slack.url, slack.token, workspace, signal, capture) }
       return { url: `http://localhost:${address.port}/slack-files/mcp`, token }
     },
     end() {
