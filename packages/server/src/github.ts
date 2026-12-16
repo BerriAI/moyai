@@ -242,6 +242,34 @@ export class GitHubAccess {
     if (pr) return { ...prUrl(pr.number), baseBranch: pr.base.ref, commit: pr.head.sha }
   }
 
+  async sessionPullRequestDetails(userId: string, repository: string, prNumber: number) {
+    const { repoPath, token } = await this.sessionPullRequestAccess(userId, repository, false)
+    const response = await this.request(`${repoPath}/pulls/${prNumber}`, token)
+    if (!response.ok) throw pullRequestError(response.status)
+    const parsed = z.object({
+      number: z.number().int().positive(),
+      state: z.enum(["open", "closed"]),
+      mergeable: z.boolean().nullable(),
+      mergeable_state: z.string().default("unknown"),
+      head: z.object({ sha: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/) }),
+    }).safeParse(await this.readJson(response))
+    if (!parsed.success || parsed.data.number !== prNumber) {
+      throw new GitHubAccessError("GitHub returned invalid pull request details.")
+    }
+    return {
+      state: parsed.data.state,
+      mergeable: parsed.data.mergeable,
+      mergeableState: parsed.data.mergeable_state,
+      headSha: parsed.data.head.sha,
+    }
+  }
+
+  async commentOnSessionPullRequest(userId: string, repository: string, prNumber: number, body: string): Promise<void> {
+    const { repoPath, token } = await this.sessionPullRequestAccess(userId, repository, true)
+    const response = await this.request(`${repoPath}/issues/${prNumber}/comments`, token, "POST", JSON.stringify({ body }))
+    if (!response.ok) throw pullRequestError(response.status)
+  }
+
   async openSessionPullRequest(userId: string, input: OpenSessionPullRequest, push: (token: string) => Promise<void>) {
     const { link, repoPath, token, prUrl } = await this.sessionPullRequestAccess(userId, input.repository, true)
     const response = await this.request(repoPath, token)

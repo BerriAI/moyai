@@ -1,4 +1,4 @@
-import { pgTable, text, integer, boolean, jsonb, timestamp, uniqueIndex } from "drizzle-orm/pg-core"
+import { pgTable, text, integer, boolean, jsonb, timestamp, uniqueIndex, primaryKey } from "drizzle-orm/pg-core"
 import type { Bot, UserRole } from "@moyai/shared"
 
 export const sessionsTable = pgTable("sessions", {
@@ -122,6 +122,23 @@ export const connectionsTable = pgTable("connections", {
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 })
+
+export const sessionPullRequestsTable = pgTable(
+  "session_pull_requests",
+  {
+    repository: text("repository").notNull(),
+    prNumber: integer("pr_number").notNull(),
+    sessionId: text("session_id").notNull(),
+    branch: text("branch").notNull(),
+    headSha: text("head_sha").notNull(),
+    greptileCleanSha: text("greptile_clean_sha"),
+    bugbotCleanSha: text("bugbot_clean_sha"),
+    lastTriggeredSha: text("last_triggered_sha"),
+    status: text("status").notNull().default("open"),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.repository, t.prNumber] })],
+)
 
 export const webhookDeliveriesTable = pgTable("webhook_deliveries", {
   deliveryId: text("delivery_id").primaryKey(),
@@ -363,4 +380,18 @@ CREATE TABLE IF NOT EXISTS webhook_deliveries (
   provider TEXT NOT NULL,
   received_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+CREATE TABLE IF NOT EXISTS session_pull_requests (
+  repository TEXT NOT NULL,
+  pr_number INTEGER NOT NULL,
+  session_id TEXT NOT NULL,
+  branch TEXT NOT NULL,
+  head_sha TEXT NOT NULL,
+  greptile_clean_sha TEXT,
+  bugbot_clean_sha TEXT,
+  last_triggered_sha TEXT,
+  status TEXT NOT NULL DEFAULT 'open',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (repository, pr_number)
+);
+CREATE INDEX IF NOT EXISTS session_pull_requests_session ON session_pull_requests (session_id);
 `

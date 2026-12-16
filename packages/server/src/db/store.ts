@@ -22,6 +22,7 @@ import {
   connectionsTable,
   runsTable,
   sessionEventsTable,
+  sessionPullRequestsTable,
   sessionsTable,
   usersTable,
   appSettingsTable,
@@ -57,6 +58,22 @@ export interface StoredSetting {
   value: Record<string, unknown>
   updatedAt: string
 }
+
+/** A pull request a session opened, tracked until Greptile and Bugbot are clean on its head commit. */
+export interface SessionPullRequest {
+  repository: string
+  prNumber: number
+  sessionId: string
+  branch: string
+  headSha: string
+  greptileCleanSha: string | null
+  bugbotCleanSha: string | null
+  lastTriggeredSha: string | null
+  status: "open" | "clean" | "closed"
+  updatedAt: string
+}
+
+export type SessionPullRequestPatch = Partial<Omit<SessionPullRequest, "repository" | "prNumber" | "updatedAt">>
 
 export class CheckpointArchiveGone extends Error {
   statusCode = 409
@@ -170,6 +187,11 @@ export interface Store {
   deleteConnection(id: string): Promise<boolean>
   recordWebhookDelivery(deliveryId: string, provider: string): Promise<boolean>
   hasWebhookDelivery(deliveryId: string): Promise<boolean>
+
+  // Pull requests opened by sessions, keyed by (repository, prNumber)
+  upsertSessionPullRequest(pr: Omit<SessionPullRequest, "updatedAt">): Promise<SessionPullRequest>
+  getSessionPullRequest(repository: string, prNumber: number): Promise<SessionPullRequest | null>
+  updateSessionPullRequest(repository: string, prNumber: number, patch: SessionPullRequestPatch): Promise<SessionPullRequest | null>
 
   // User directory. Changes that would leave no active admin throw DirectoryConflict.
   // createFirstAdmin promotes an existing row with the same id, and returns null once an admin exists.
@@ -1140,6 +1162,41 @@ export class PostgresStore implements Store {
     return !!row
   }
 
+  async upsertSessionPullRequest(pr: Omit<SessionPullRequest, "updatedAt">): Promise<SessionPullRequest> {
+    const [row] = await this.db
+      .insert(sessionPullRequestsTable)
+      .values(pr)
+      .onConflictDoUpdate({
+        target: [sessionPullRequestsTable.repository, sessionPullRequestsTable.prNumber],
+        set: {
+          sessionId: pr.sessionId,
+          branch: pr.branch,
+          headSha: pr.headSha,
+          greptileCleanSha: pr.greptileCleanSha,
+          bugbotCleanSha: pr.bugbotCleanSha,
+          lastTriggeredSha: pr.lastTriggeredSha,
+          status: pr.status,
+          updatedAt: new Date(),
+        },
+      })
+      .returning()
+    return mapSessionPullRequest(row)
+  }
+
+  async getSessionPullRequest(repository: string, prNumber: number): Promise<SessionPullRequest | null> {
+    const [row] = await this.db.select().from(sessionPullRequestsTable)
+      .where(and(eq(sessionPullRequestsTable.repository, repository), eq(sessionPullRequestsTable.prNumber, prNumber)))
+    return row ? mapSessionPullRequest(row) : null
+  }
+
+  async updateSessionPullRequest(repository: string, prNumber: number, patch: SessionPullRequestPatch): Promise<SessionPullRequest | null> {
+    const [row] = await this.db.update(sessionPullRequestsTable)
+      .set({ ...patch, updatedAt: new Date() })
+      .where(and(eq(sessionPullRequestsTable.repository, repository), eq(sessionPullRequestsTable.prNumber, prNumber)))
+      .returning()
+    return row ? mapSessionPullRequest(row) : null
+  }
+
   async getUser(id: string): Promise<DirectoryUser | null> {
     const [row] = await this.db.select().from(usersTable).where(eq(usersTable.id, id))
     return row ? mapUser(row) : null
@@ -1634,6 +1691,25 @@ export class MemoryStore implements Store {
     return this.webhooks.has(deliveryId)
   }
 
+  private pullRequests = new Map<string, SessionPullRequest>()
+
+  async upsertSessionPullRequest(pr: Omit<SessionPullRequest, "updatedAt">): Promise<SessionPullRequest> {
+    const saved: SessionPullRequest = { ...pr, updatedAt: new Date().toISOString() }
+    this.pullRequests.set(`${pr.repository}#${pr.prNumber}`, saved)
+    return { ...saved }
+  }
+  async getSessionPullRequest(repository: string, prNumber: number): Promise<SessionPullRequest | null> {
+    const pr = this.pullRequests.get(`${repository}#${prNumber}`)
+    return pr ? { ...pr } : null
+  }
+  async updateSessionPullRequest(repository: string, prNumber: number, patch: SessionPullRequestPatch): Promise<SessionPullRequest | null> {
+    const existing = this.pullRequests.get(`${repository}#${prNumber}`)
+    if (!existing) return null
+    const next: SessionPullRequest = { ...existing, ...patch, updatedAt: new Date().toISOString() }
+    this.pullRequests.set(`${repository}#${prNumber}`, next)
+    return { ...next }
+  }
+
   private users = new Map<string, DirectoryUser>()
   private settings = new Map<string, StoredSetting>()
 
@@ -1765,6 +1841,14 @@ function mapAutomation(r: typeof automationsTable.$inferSelect): Automation {
     webhookProvider: r.webhookProvider as Automation["webhookProvider"],
     lastRunAt: r.lastRunAt ? toIso(r.lastRunAt) : null,
     createdAt: toIso(r.createdAt),
+    updatedAt: toIso(r.updatedAt),
+  }
+}
+
+function mapSessionPullRequest(r: typeof sessionPullRequestsTable.$inferSelect): SessionPullRequest {
+  return {
+    ...r,
+    status: r.status as SessionPullRequest["status"],
     updatedAt: toIso(r.updatedAt),
   }
 }

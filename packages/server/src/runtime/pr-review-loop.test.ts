@@ -1,0 +1,215 @@
+import assert from "node:assert/strict"
+import { createHmac } from "node:crypto"
+import { describe, it } from "node:test"
+import Fastify from "fastify"
+import { SessionSchema, type OpenSessionPullRequest } from "@moyai/shared"
+import { loadConfig } from "../config.js"
+import { MemoryStore } from "../db/store.js"
+import { registerGitHubHook } from "../routes/github.js"
+import { BUGBOT_TRIGGER, GREPTILE_TRIGGER, PullRequestReviewLoop, type PullRequestDetails } from "./pr-review-loop.js"
+
+const webhookSecret = "github-webhook-test-secret"
+const repository = "Example/project"
+const prNumber = 19
+const headSha = "a".repeat(40)
+const nextSha = "b".repeat(40)
+const prUrl = `https://github.com/Example/project/pull/${prNumber}`
+const timestamp = "2026-01-01T00:00:00.000Z"
+
+const input: OpenSessionPullRequest = {
+  path: "repositories/Example/project", repository, branch: "feature/docs",
+  commit: headSha, title: "Improve docs", body: "Describe the workflow.",
+}
+
+async function fixture(env: NodeJS.ProcessEnv = {}) {
+  const store = new MemoryStore()
+  const session = await store.createSession(SessionSchema.parse({
+    id: "sess-pr", title: "PR session", userId: "user-pr", harnessId: "claude-code",
+    blueprintId: "portable-default", modelId: "anthropic/claude-fable-5",
+    lastActiveAt: timestamp, createdAt: timestamp, updatedAt: timestamp,
+  }))
+  const comments: string[] = []
+  const turns: { sessionId: string; prompt: string; operationKey: string; userId: string }[] = []
+  let details: PullRequestDetails = { state: "open", mergeable: true, mergeableState: "clean", headSha }
+  const loop = new PullRequestReviewLoop(store, {
+    sessionPullRequestDetails: async () => details,
+    commentOnSessionPullRequest: async (_user, _repo, _pr, body) => { comments.push(body) },
+  }, {
+    startTurn: async (params) => { turns.push(params); return {} },
+  }, { appSlug: "moyai-app" })
+  const app = Fastify()
+  registerGitHubHook(app, loadConfig({ MOYAI_AUTH_MODE: "local", GITHUB_WEBHOOK_SECRET: webhookSecret, ...env }), store, loop)
+  return {
+    app, store, session, loop, comments, turns,
+    conflict: () => { details = { ...details, mergeable: false, mergeableState: "dirty" } },
+  }
+}
+
+type App = Awaited<ReturnType<typeof fixture>>["app"]
+
+let deliverySeq = 0
+function deliver(app: App, event: string, payload: unknown, { id = `delivery-${++deliverySeq}`, signature }: { id?: string; signature?: string | null } = {}) {
+  const body = JSON.stringify(payload)
+  return app.inject({
+    method: "POST",
+    url: "/hooks/github",
+    headers: {
+      "content-type": "application/json",
+      "x-github-event": event,
+      "x-github-delivery": id,
+      ...(signature === null ? {} : {
+        "x-hub-signature-256": signature ?? `sha256=${createHmac("sha256", webhookSecret).update(body).digest("hex")}`,
+      }),
+    },
+    payload: body,
+  })
+}
+
+const prEvent = (action: string, sha = headSha) =>
+  ({ action, repository: { full_name: repository }, pull_request: { number: prNumber, head: { sha } } })
+const issueComment = (login: string, body: string) => ({
+  action: "created", repository: { full_name: repository },
+  issue: { number: prNumber, pull_request: { url: prUrl } },
+  comment: { body, user: { login } }, sender: { login },
+})
+const reviewEvent = (login: string, body: string, commitId = headSha) => ({
+  action: "submitted", repository: { full_name: repository },
+  pull_request: { number: prNumber }, review: { body, user: { login }, commit_id: commitId },
+})
+const checkRun = (conclusion: string, sha = headSha) => ({
+  action: "completed", repository: { full_name: repository },
+  check_run: { name: "ci/test", head_sha: sha, conclusion, pull_requests: [{ number: prNumber }] },
+})
+
+describe("pull request review loop", () => {
+  it("verifies the exact GitHub signature and fails closed without a secret outside dev", async () => {
+    const { app, session, loop, turns } = await fixture()
+    try {
+      await loop.trackPullRequest(session, input, prUrl)
+      const finding = issueComment("cursor[bot]", "Bug: potential null dereference")
+      for (const signature of [null, `sha256=${"0".repeat(64)}`, "sha256=not-hex", `sha256=${createHmac("sha256", "wrong-secret").update(JSON.stringify(finding)).digest("hex")}`]) {
+        const response = await deliver(app, "issue_comment", finding, { signature })
+        assert.equal(response.statusCode, 401)
+      }
+      assert.deepEqual(turns, [])
+      const accepted = await deliver(app, "issue_comment", finding)
+      assert.equal(accepted.statusCode, 200)
+      assert.equal(turns.length, 1)
+    } finally { await app.close() }
+
+    const unconfigured = await fixture({ GITHUB_WEBHOOK_SECRET: undefined })
+    try {
+      const response = await deliver(unconfigured.app, "pull_request", prEvent("closed"), { signature: null })
+      assert.equal(response.statusCode, 503)
+    } finally { await unconfigured.app.close() }
+
+    const dev = await fixture({ MOYAI_AUTH_MODE: "dev", GITHUB_WEBHOOK_SECRET: undefined })
+    try {
+      await dev.loop.trackPullRequest(dev.session, input, prUrl)
+      const response = await deliver(dev.app, "pull_request", prEvent("closed"), { signature: null })
+      assert.equal(response.statusCode, 200)
+      assert.equal((await dev.store.getSessionPullRequest(repository, prNumber))?.status, "closed")
+    } finally { await dev.app.close() }
+  })
+
+  it("tracks an opened pull request and triggers both reviewers once per commit", async () => {
+    const { app, store, session, loop, comments } = await fixture()
+    try {
+      await loop.trackPullRequest(session, input, prUrl)
+      const row = await store.getSessionPullRequest(repository, prNumber)
+      assert.deepEqual(
+        { sessionId: row?.sessionId, branch: row?.branch, headSha: row?.headSha, status: row?.status, lastTriggeredSha: row?.lastTriggeredSha },
+        { sessionId: session.id, branch: input.branch, headSha, status: "open", lastTriggeredSha: headSha },
+      )
+      assert.deepEqual(comments, [GREPTILE_TRIGGER, BUGBOT_TRIGGER])
+      // The same commit never re-triggers, a new commit triggers once more.
+      await loop.trackPullRequest(session, input, prUrl)
+      assert.deepEqual(comments, [GREPTILE_TRIGGER, BUGBOT_TRIGGER])
+      await loop.trackPullRequest(session, { ...input, commit: nextSha }, prUrl)
+      assert.deepEqual(comments, [GREPTILE_TRIGGER, BUGBOT_TRIGGER, GREPTILE_TRIGGER, BUGBOT_TRIGGER])
+      assert.equal((await store.getSessionPullRequest(repository, prNumber))?.lastTriggeredSha, nextSha)
+    } finally { await app.close() }
+  })
+
+  it("skips reviewer triggers and wakeups while the pull request is conflicted", async () => {
+    const { app, store, session, loop, comments, turns, conflict } = await fixture()
+    try {
+      conflict()
+      await loop.trackPullRequest(session, input, prUrl)
+      assert.deepEqual(comments, [])
+      assert.equal((await store.getSessionPullRequest(repository, prNumber))?.lastTriggeredSha, null)
+      const response = await deliver(app, "issue_comment", issueComment("cursor[bot]", "Bug: broken rebase"))
+      assert.equal(response.statusCode, 200)
+      assert.equal(response.json().woke, false)
+      assert.deepEqual(turns, [])
+    } finally { await app.close() }
+  })
+
+  it("wakes the owning session on reviewer findings, comments, and failing checks", async () => {
+    const { app, session, loop, turns } = await fixture()
+    try {
+      await loop.trackPullRequest(session, input, prUrl)
+      await deliver(app, "issue_comment", issueComment("cursor[bot]", "Bug: `updateSession` drops teamId"), { id: "d-bugbot" })
+      assert.equal(turns.length, 1)
+      assert.equal(turns[0].sessionId, session.id)
+      assert.equal(turns[0].userId, session.userId)
+      assert.match(turns[0].prompt, /Example\/project#19/)
+      assert.match(turns[0].prompt, /drops teamId/)
+      assert.equal(turns[0].operationKey, `pr-review:${prNumber}:${headSha}:d-bugbot`)
+      await deliver(app, "pull_request_review", reviewEvent("greptile-apps[bot]", "2 issues found\n- off-by-one in paging"))
+      assert.equal(turns.length, 2)
+      assert.match(turns[1].prompt, /off-by-one in paging/)
+      await deliver(app, "issue_comment", issueComment("reviewer-human", "Please rename this helper"))
+      assert.equal(turns.length, 3)
+      await deliver(app, "check_run", checkRun("failure"), { id: "d-check" })
+      assert.equal(turns.length, 4)
+      assert.match(turns[3].prompt, /ci\/test.*failure/)
+      // Stale commits, trigger comments, our own app, and replayed deliveries never wake.
+      await deliver(app, "check_run", checkRun("failure", nextSha))
+      await deliver(app, "pull_request_review", reviewEvent("greptile-apps[bot]", "1 issue found", nextSha))
+      await deliver(app, "issue_comment", issueComment("reviewer-human", GREPTILE_TRIGGER))
+      await deliver(app, "issue_comment", issueComment("reviewer-human", BUGBOT_TRIGGER))
+      await deliver(app, "issue_comment", issueComment("moyai-app[bot]", "Opened by Moyai"))
+      const replayed = await deliver(app, "issue_comment", issueComment("cursor[bot]", "Bug: `updateSession` drops teamId"), { id: "d-bugbot" })
+      assert.equal(replayed.json().deduplicated, true)
+      assert.equal(turns.length, 4)
+    } finally { await app.close() }
+  })
+
+  it("stops the loop once Greptile and Bugbot are both clean on the same commit", async () => {
+    const { app, store, session, loop, turns } = await fixture()
+    try {
+      await loop.trackPullRequest(session, input, prUrl)
+      await deliver(app, "pull_request_review", reviewEvent("greptile-apps[bot]", "Greptile found no issues. Confidence score: 5/5"))
+      assert.equal((await store.getSessionPullRequest(repository, prNumber))?.greptileCleanSha, headSha)
+      assert.equal((await store.getSessionPullRequest(repository, prNumber))?.status, "open")
+      await deliver(app, "issue_comment", issueComment("cursor[bot]", "Bugbot reviewed the changes: no bugs found."))
+      const clean = await store.getSessionPullRequest(repository, prNumber)
+      assert.deepEqual(
+        { greptileCleanSha: clean?.greptileCleanSha, bugbotCleanSha: clean?.bugbotCleanSha, status: clean?.status },
+        { greptileCleanSha: headSha, bugbotCleanSha: headSha, status: "clean" },
+      )
+      await deliver(app, "issue_comment", issueComment("reviewer-human", "One more thought"))
+      assert.deepEqual(turns, [])
+      // A new push reopens the loop and clears the stale verdicts.
+      await deliver(app, "pull_request", prEvent("synchronize", nextSha))
+      const reopened = await store.getSessionPullRequest(repository, prNumber)
+      assert.deepEqual(
+        { headSha: reopened?.headSha, greptileCleanSha: reopened?.greptileCleanSha, bugbotCleanSha: reopened?.bugbotCleanSha, status: reopened?.status },
+        { headSha: nextSha, greptileCleanSha: null, bugbotCleanSha: null, status: "open" },
+      )
+    } finally { await app.close() }
+  })
+
+  it("marks the loop closed when the pull request closes and ignores later events", async () => {
+    const { app, store, session, loop, turns } = await fixture()
+    try {
+      await loop.trackPullRequest(session, input, prUrl)
+      await deliver(app, "pull_request", prEvent("closed"))
+      assert.equal((await store.getSessionPullRequest(repository, prNumber))?.status, "closed")
+      await deliver(app, "issue_comment", issueComment("cursor[bot]", "Bug: found after merge"))
+      await deliver(app, "check_run", checkRun("failure"))
+      assert.deepEqual(turns, [])
+    } finally { await app.close() }
+  })
+})
