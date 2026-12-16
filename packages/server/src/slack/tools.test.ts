@@ -250,6 +250,7 @@ test("only the opening goes out live, then the result, even across recovery", as
   controls.body = new ReadableStream({ start(controller) { stream = controller } })
   const emit = (event: RunnerStreamEvent) => stream.enqueue(Buffer.from(JSON.stringify(event) + "\n"))
   const { runId, sessionId } = await start()
+  await start() // Redelivery of the same signed Slack event.
   emit({ type: "delta", text: "Looking" })
   emit({ type: "delta", text: " now." })
   emit({ type: "message", text: "Looking now." })
@@ -349,6 +350,7 @@ test("a silent start posts nothing until the result, including after recovery", 
   assert.equal(sends.length, 0)
   await store.appendEvent(sessionId, runId, "assistant_segment", { text: "Running tests." })
   await worker.recover()
+  assert.equal(sends.length, 0)
   controls.stream = [{ type: "message", text: "Done." }, { type: "complete", text: "Running tests. Done." }]
   await complete()
   await worker.recover()
@@ -391,7 +393,7 @@ test("a completed question reaches the thread with a session link and no progres
   assert.equal(events.find(e => e.kind === "assistant_message")?.payload.text, "Checking. Running tests. Which branch should I use?")
 })
 
-test("a turn ending on a tool does not promote the last progress message to an answer", async t => {
+test("a turn ending on a tool posts the joined terminal answer instead of the last progress message", async t => {
   const { controls, start, complete, workspace, notices } = await fixture(t)
   controls.stream = [
     { type: "message", text: "Checking." },
@@ -403,7 +405,7 @@ test("a turn ending on a tool does not promote the last progress message to an a
   await start()
   await complete()
   await workspace.recover()
-  assert.deepEqual(notices, ["Checking."])
+  assert.deepEqual(notices, ["Checking.", "Checking. Running tests."])
 })
 
 test("queued turns keep their original delivery contract", () => {
@@ -567,7 +569,7 @@ for (const removed of [false, true]) {
 
 test("a legacy completion resumes at the original final index after rate limiting", async t => {
   const { store, start, workspace, sessions, complete, controls } = await fixture(t)
-  controls.stream = [{ type: "complete", text: "One. Progress. Two.", segments: ["One.", "Progress.", "Two."] }]
+  controls.stream = [{ type: "complete", text: "One. Progress. Two.", segments: ["One.", "Progress.", "Two.", " "] }]
   await start()
   await workspace.close()
   await complete()
