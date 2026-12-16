@@ -22,6 +22,10 @@ const { execFileSync, spawn } = require("node:child_process")
 const { basename, join } = require("node:path")
 const { createInterface } = require("node:readline")
 const send = value => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...value }) + "\\n")
+if (fs.existsSync(join(process.cwd(), "slow-exit"))) {
+  const hold = setInterval(() => {}, 1000)
+  process.on("SIGTERM", () => setTimeout(() => { clearInterval(hold); process.exit() }, 200))
+}
 let active
 let mcp, mcpId
 let approval
@@ -34,7 +38,8 @@ createInterface({ input: process.stdin }).on("line", async line => {
   fs.appendFileSync(process.env.ACP_TEST_LOG, JSON.stringify({
     pid: process.pid, command: basename(process.argv[1]), method, nativeId: params?.sessionId, processCwd: process.cwd(), setupCwd: params?.cwd,
     model: params?.value, mcpToolTimeout: process.env.MCP_TOOL_TIMEOUT,
-    mcpStartupWait: process.env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS,
+    mcpStartupWait: process.env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS, turnContext: params?._meta?.moyai,
+    envSession: process.env.MOYAI_SESSION_ID, envRun: process.env.MOYAI_RUN_ID, envTrace: process.env.TRACEPARENT,
   }) + "\\n")
   const reply = result => send({ id, result })
   if (method === "initialize") {
@@ -51,11 +56,11 @@ createInterface({ input: process.stdin }).on("line", async line => {
     } })
   } else if (method === "providers/set") {
     const models = await fetch(params.baseUrl + "/models", { headers: params.headers })
-    if (!models.ok) {
+    if (!models.ok && models.status !== 403) {
       send({ id, error: { code: -32603, message: "Model catalog unavailable" } })
       return
     }
-    await models.json()
+    if (models.ok) await models.json()
     reply({})
   } else if (method === "session/new") {
     mcp = params.mcpServers.find(server => server.name === "litellm")?.url
@@ -68,6 +73,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
       send({ id, error: { code: -32002, message: "Resource not found" } })
       return
     }
+    mcp = params.mcpServers?.find(server => server.name === "litellm")?.url
     const configOptions = process.env.MOCK_CONFIG_OPTIONS === "1"
       ? [{ id: "model", category: "model", type: "select", currentValue: "default", options: [{ value: "default", name: "Default" }] }]
       : undefined
@@ -293,8 +299,11 @@ describe("ACP process reuse", () => {
   })
 
   async function messages() {
-    return (await readFile(log, "utf8")).trim().split("\n")
-      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; mcpToolTimeout?: string; mcpStartupWait?: string })
+    return (await readFile(log, "utf8").catch(error => {
+      if (error.code !== "ENOENT") throw error
+      return ""
+    })).trim().split("\n").filter(Boolean)
+      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; mcpToolTimeout?: string; mcpStartupWait?: string; turnContext?: Record<string, string>; envSession?: string; envRun?: string; envTrace?: string })
   }
 
   function request() {
@@ -338,7 +347,7 @@ describe("ACP process reuse", () => {
     await assert.rejects(readFile(logPath), { code: "ENOENT" })
   })
 
-  it("creates an idle ACP session for every installed harness and adopts it without session/new", async t => {
+  it("adopts idle Claude, Codex and Hermes sessions and preserves custom process attribution", async t => {
     const bridge = new AcpBridge({ maxProcesses: 4 })
     t.after(() => bridge.close())
     for (const harness of DEFAULT_HARNESSES.slice(2)) {
@@ -352,20 +361,33 @@ describe("ACP process reuse", () => {
       if (previous === undefined) delete process.env.ACP_TEST_LOG
       else process.env.ACP_TEST_LOG = previous
     })
+    const traceparent = `00-${"1".repeat(32)}-${"2".repeat(16)}-01`
     for (const harness of DEFAULT_HARNESSES) {
       await bridge.clear()
       const before = (await messages().catch(() => [])).length
       assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(3000)), true)
       const idle = (await messages()).slice(before)
       const prepared = idle.find(line => line.command === harness.command && line.method === "session/new")
-      assert.ok(prepared, `${harness.id} did not create an idle session`)
       const base = request()
-      const native = await turn(bridge, { ...base, harness, modelId: "requested-model",
-        gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" })
-      assert.equal(native, `native-${prepared.pid}`)
+      const req = { ...base, harness, modelId: "requested-model", gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1",
+        attribution: { ...base.attribution, traceparent } }
+      const native = await turn(bridge, req)
       const active = (await messages()).slice(before + idle.length)
+      const prompt = active.find(line => line.method === "session/prompt")!
+      if (harness.id === "custom") {
+        assert.equal(prepared, undefined)
+        assert.equal(prompt.envSession, req.sessionId)
+        assert.equal(prompt.envRun, req.runId)
+        assert.equal(prompt.envTrace, traceparent)
+        continue
+      }
+      assert.ok(prepared, `${harness.id} did not create an idle session`)
+      assert.equal(native, `native-${prepared.pid}`)
       assert.ok(active.every(line => line.pid === prepared.pid))
       assert.ok(!active.some(line => line.method === "session/new" || line.method === "initialize"))
+      if (harness.id === "hermes") {
+        assert.deepEqual(prompt.turnContext, { sessionId: req.sessionId, runId: req.runId, traceparent })
+      }
     }
   })
 
@@ -500,6 +522,35 @@ describe("ACP process reuse", () => {
     await waitForExit(prepared.pid)
   })
 
+  it("waits for a prepared child to exit before spawning at process capacity", async t => {
+    const bridge = new AcpBridge({ maxProcesses: 1 })
+    t.after(() => bridge.close())
+    const previous = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_LOG = log
+    t.after(() => {
+      if (previous === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = previous
+    })
+    const flag = join(root, "slow-exit")
+    await writeFile(flag, "")
+    try {
+      assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(1000)), true)
+    } finally {
+      await rm(flag)
+    }
+    const pid = (await messages()).at(-1)!.pid
+    let exitedBeforeNewSession = false
+    const req = { ...request(), harness: codex }
+    await bridge.runTurn(req, root, new AbortController().signal, event => {
+      if (event.type !== "native_session") return
+      try { process.kill(pid, 0) } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error
+        exitedBeforeNewSession = true
+      }
+    })
+    assert.equal(exitedBeforeNewSession, true)
+  })
+
   it("configures a different first-turn model on the same prepared Claude adapter before prompting", async t => {
     const bridge = new AcpBridge({ maxProcesses: 2 })
     t.after(() => bridge.close())
@@ -570,14 +621,14 @@ describe("ACP process reuse", () => {
     assert.deepEqual(requests, [])
     const idle = (await messages()).slice(before)
     const preparedCodex = idle.filter(line => line.command === codex.command)
-    assert.deepEqual(preparedCodex.map(line => line.method), ["initialize"])
+    assert.deepEqual(preparedCodex.map(line => line.method), ["initialize", "providers/set", "session/new"])
     const preparedClaude = idle.filter(line => line.command === claude.command)
     assert.deepEqual(preparedClaude.map(line => line.method), ["initialize", "_providers/models", "session/new"])
 
-    await turn(bridge, req)
+    assert.equal(await turn(bridge, req), `native-${preparedCodex[0].pid}`)
     const active = (await messages()).slice(before + idle.length)
     assert.deepEqual(active.map(line => line.method),
-      ["moyai/health", "providers/set", "session/new", "session/set_model", "session/prompt"])
+      ["moyai/health", "providers/set", "session/set_model", "session/prompt"])
     assert.ok(active.every(line => line.pid === preparedCodex[0].pid))
     await waitForExit(preparedClaude[0].pid)
     assert.deepEqual(requests, [{
@@ -1032,7 +1083,10 @@ describe("ACP process reuse", () => {
       return { output, nativeId: events.find(event => event.type === "native_session")?.nativeSessionId }
     }
     const first = await run(1, null)
-    assert.ok(first.nativeId)
+    assert.equal(first.nativeId, `native-${preparedPid}`)
+    const claudeMessages = (await messages()).filter(line => line.pid === preparedPid)
+    assert.equal(claudeMessages.filter(line => line.method === "session/new").length, 1)
+    assert.equal(claudeMessages.find(line => line.method === "session/resume")?.nativeId, first.nativeId)
     const pid = (await messages()).at(-1)!.pid
     assert.equal(pid, preparedPid)
     const second = await run(2, first.nativeId)

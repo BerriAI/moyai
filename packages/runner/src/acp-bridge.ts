@@ -442,6 +442,17 @@ function relaySpawnEnvironment(
   return env
 }
 
+function configureCodexProvider(
+  agent: LiveProcess["connection"]["agent"], baseUrl: string, apiKey: string, traceHeaders: Record<string, string> = {},
+) {
+  const headers = { ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}), ...traceHeaders }
+  return withRunnerSpan("moyai.runner.acp.providers_set", { "moyai.harness_id": "codex" }, () =>
+    agent.request(methods.agent.providers.set, {
+      providerId: "openai", apiType: "openai", baseUrl: stripTrailingSlashes(baseUrl),
+      ...(Object.keys(headers).length > 0 ? { headers } : {}),
+    }))
+}
+
 export function turnMcpServers(
   req: Pick<AcpTurn, "gatewayMcpToken" | "gatewayBaseUrl" | "delegation" | "hindsight" | "computer" | "skillServer" | "additionalServers">,
   capabilities?: AgentCapabilities,
@@ -494,7 +505,6 @@ const PREWARM_MODELS = new Map([
   ["claude-code", "anthropic/claude-sonnet-4-6"],
   ["codex", "gpt-5.4"],
   ["hermes", "gpt-5.4"],
-  ["custom", "gpt-5.4"],
 ])
 
 type LiveProcess = {
@@ -749,15 +759,18 @@ export class AcpBridge {
     try {
       setup.throwIfAborted()
       entry.initialized = await this.initialize(entry, harness.id)
-      // Codex discovers the gateway catalog in providers/set, which needs the turn's grant.
       if (harness.id === "claude-code") {
         await entry.connection.agent.request("_providers/models", { candidateModels: [model] }).catch(() => {})
       }
-      if (harness.id !== "codex" || !entry.initialized.agentCapabilities?.providers) {
-        entry.preparedSession = await entry.connection.agent.request<NewSessionResponse>(
-          methods.agent.session.new, { cwd, mcpServers: [] },
-        ).catch(() => undefined)
+      const prepareSession = async () => {
+        // An idle relay refuses discovery without a grant. Codex permits a 4xx and keeps
+        // the same app-server when the route and headers are unchanged at claim.
+        if (harness.command === "codex-acp" && entry.initialized?.agentCapabilities?.providers) {
+          await configureCodexProvider(entry.connection.agent, entry.relay!.gatewayUrl, "<RUNNER_RELAY>")
+        }
+        return entry.connection.agent.request<NewSessionResponse>(methods.agent.session.new, { cwd, mcpServers: [] })
       }
+      entry.preparedSession = await prepareSession().catch(() => undefined)
       setup.throwIfAborted()
       entry.connection.signal.throwIfAborted()
       entry.busy = false
@@ -812,9 +825,6 @@ export class AcpBridge {
         reportCache("hit")
         return current
       }
-      for (const [id, { entry }] of this.prepared) {
-        if (id !== req.harness.id) void this.dispose(entry)
-      }
       const prepared = this.prepared.get(req.harness.id)
       if (prepared) {
         const { entry } = prepared
@@ -830,6 +840,7 @@ export class AcpBridge {
           entry.owner = { workspaceRoot, sessionId: req.sessionId, writerEpoch: req.writerEpoch }
           entry.busy = true
           this.processes.set(key, entry)
+          for (const { entry: unused } of this.prepared.values()) void this.dispose(unused)
           void entry.exited.then(() => { if (this.processes.get(key) === entry) this.processes.delete(key) })
           reportCache("prewarmed")
           return entry
@@ -837,8 +848,9 @@ export class AcpBridge {
         await this.dispose(entry)
         continue
       }
-      if (this.processes.size >= this.maxProcesses) {
-        const oldestIdle = [...this.processes.values()].find(entry => !entry.busy || entry.disposal)
+      if (this.prepared.size + this.processes.size >= this.maxProcesses) {
+        const oldestIdle = this.prepared.values().next().value?.entry ??
+          [...this.processes.values()].find(entry => !entry.busy || entry.disposal)
         if (!oldestIdle) throw new Error("ACP process capacity reached")
         await this.dispose(oldestIdle)
         continue
@@ -847,6 +859,7 @@ export class AcpBridge {
         req.nativeSessionId, relayBase, leaseGit)
       entry.owner = { workspaceRoot, sessionId: req.sessionId, writerEpoch: req.writerEpoch }
       this.processes.set(key, entry)
+      for (const { entry: unused } of this.prepared.values()) void this.dispose(unused)
       reportCache("miss")
       void entry.exited.then(() => { if (this.processes.get(key) === entry) this.processes.delete(key) })
       return entry
@@ -983,7 +996,7 @@ export class AcpBridge {
         if (turnScoped) reportCache("turn_scoped")
         const gatewayBase = stripTrailingSlashes(req.gatewayBaseUrl)
         const useGatewayRelay = gatewayBase.endsWith("/api/internal/gateway/v1") &&
-          (!turnScoped || (!hasGitHubCredentials(req.env) && this.prepared.has(req.harness.id)))
+          (!turnScoped || (req.harness.command === "hermes" && !hasGitHubCredentials(req.env) && this.prepared.has(req.harness.id)))
         if (useGatewayRelay) assertHttpUrl(gatewayBase)
         const traceHeaders = (): Record<string, string> => {
           const headers = injectRunnerTraceHeaders()
@@ -1363,18 +1376,7 @@ export class AcpBridge {
                 const init = entry.initialized ?? await this.initialize(entry, req.harness.id)
                 const caps = init.agentCapabilities ?? {}
                 if (req.harness.command === "codex-acp" && caps?.providers && !isOpenAiDirect) {
-                  const providerHeaders: Record<string, string> = {
-                    ...(modelApiKey ? { Authorization: `Bearer ${modelApiKey}` } : {}),
-                    ...(turnScoped ? acpTraceHeaders : {}),
-                  }
-                  await withRunnerSpan(
-                    "moyai.runner.acp.providers_set",
-                    { "moyai.harness_id": req.harness.id },
-                    () => agent.request(methods.agent.providers.set, {
-                      providerId: "openai", apiType: "openai", baseUrl: stripTrailingSlashes(modelBaseUrl),
-                      ...(Object.keys(providerHeaders).length > 0 ? { headers: providerHeaders } : {}),
-                    }),
-                  )
+                  await configureCodexProvider(agent, modelBaseUrl, modelApiKey, turnScoped ? acpTraceHeaders : {})
                 } else {
                   const auth = init.authMethods?.find(m => ["api-key", "openai-api-key", "codex-api-key"].includes(m.id))
                   if (auth && modelApiKey) {
@@ -1402,7 +1404,12 @@ export class AcpBridge {
                   options = created.configOptions
                   resumedSession = false
                 }
-                if (sessionId) {
+                const preparedSession = !sessionId && !req.history.length ? entry.preparedSession : undefined
+                const canRestore = caps.sessionCapabilities?.resume || caps.loadSession
+                // Codex cannot add MCP servers to a thread until it has a persisted turn.
+                const reconfigurePrepared = preparedSession && mcpServers.length > 0 && !isCodex && canRestore
+                if (sessionId || reconfigurePrepared) {
+                  sessionId ??= preparedSession!.sessionId
                   try {
                     if (caps?.sessionCapabilities?.resume) {
                       const resumed = await withRunnerSpan(
@@ -1426,9 +1433,9 @@ export class AcpBridge {
                     await createNewSession()
                     recoveringNativeSession = !promptHasContext
                   }
-                } else if (entry.preparedSession && !mcpServers.length && !req.history.length) {
-                  sessionId = entry.preparedSession.sessionId
-                  options = entry.preparedSession.configOptions
+                } else if (preparedSession && !mcpServers.length) {
+                  sessionId = preparedSession.sessionId
+                  options = preparedSession.configOptions
                 } else {
                   await createNewSession()
                   recoveringNativeSession = !promptHasContext && req.history.length > 0
@@ -1515,6 +1522,9 @@ export class AcpBridge {
                   const result = agent.request<PromptResponse>(methods.agent.session.prompt, {
                     sessionId: sessionId!,
                     prompt: blocks(prompt, req.inputImages),
+                    ...(req.harness.command === "hermes" && entry.relay && {
+                      _meta: { moyai: { sessionId: req.sessionId, runId: req.runId, ...traceHeaders() } },
+                    }),
                   })
                   const supported = entry.supportsSteering
                   // Keep the host in charge if the prompt ended during delivery.
