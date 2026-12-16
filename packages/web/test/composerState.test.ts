@@ -2,7 +2,8 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { acceptsSubmission, composerBlocked, composerControls } from "../src/components/composerState"
 
-const idle = { running: false, busy: false, submitting: false, checkpointing: false }
+const idle = { running: false, busy: false, submitting: false, checkpointing: false, queuesFollowUps: true }
+const noQueue = { ...idle, queuesFollowUps: false }
 
 test("accepts a follow-up while a turn is running so it queues on the server", () => {
   assert.equal(acceptsSubmission("also update the docs", { ...idle, running: true }), true)
@@ -38,6 +39,28 @@ test("keeps Stop usable while a queued follow-up is still sending", () => {
   const controls = composerControls("hi", { ...idle, running: true, submitting: true })
   assert.deepEqual(controls.stop, { visible: true, disabled: false })
   assert.deepEqual(controls.send, { visible: true, disabled: true })
+})
+
+test("refuses a foreground follow-up while running when the server cannot queue turns", () => {
+  assert.equal(acceptsSubmission("also update the docs", { ...noQueue, running: true }), false)
+})
+
+test("replaces Send with Stop while running when the server cannot queue turns", () => {
+  const controls = composerControls("draft", { ...noQueue, running: true })
+  assert.deepEqual(controls.stop, { visible: true, disabled: false })
+  assert.equal(controls.send.visible, false)
+})
+
+test("still delegates a bot background run while a turn runs without queuing", () => {
+  assert.equal(acceptsSubmission("long task", { ...noQueue, running: true }, true), true)
+  assert.equal(acceptsSubmission("long task", { ...noQueue, running: true, submitting: true }, true), false)
+})
+
+test("composer without queuing behaves normally while idle", () => {
+  assert.equal(acceptsSubmission("hello", noQueue), true)
+  const controls = composerControls("hello", noQueue)
+  assert.equal(controls.stop.visible, false)
+  assert.deepEqual(controls.send, { visible: true, disabled: false })
 })
 
 test("blocked reflects in-flight work but never the running turn", () => {

@@ -34,6 +34,7 @@ interface SessionViewProps {
   selectedHarness: string
   selectedModel: string
   queued?: boolean
+  queuesFollowUps?: boolean
   streamState?: StreamState
   onReconnectStream?: () => void
   onSelectSession: (id: string) => void
@@ -64,6 +65,7 @@ export function SessionView({
   selectedHarness,
   selectedModel,
   queued = false,
+  queuesFollowUps = false,
   streamState = "open",
   onReconnectStream,
   onSelectSession,
@@ -93,7 +95,7 @@ export function SessionView({
   const running = activeStatus || isQueued
   const desktopBusy = computer.open || computer.state?.recording || computer.state?.controlled
   const [busy, setBusy] = React.useState(false)
-  const flags = { running, busy, submitting, checkpointing: session?.status === "checkpointing" }
+  const flags = { running, busy, submitting, checkpointing: session?.status === "checkpointing", queuesFollowUps }
   const blocked = composerBlocked(flags)
   const controls = composerControls(prompt, flags)
   const awaitingModels = draftAwaitingModels(Boolean(session), modelsLoading)
@@ -122,7 +124,7 @@ export function SessionView({
   const submit = async (e?: React.FormEvent, background = false) => {
     e?.preventDefault()
     const trimmed = prompt.trim()
-    if (awaitingModels || !acceptsSubmission(prompt, flags)) return
+    if (awaitingModels || !acceptsSubmission(prompt, flags, background)) return
     setSubmitting(true)
     setSubmissionError("")
     try {
@@ -185,12 +187,13 @@ export function SessionView({
         {controls.stop.visible &&
           <button type="button" className="composer-stop" aria-label="Stop task" title="Stop task" disabled={controls.stop.disabled}
             onClick={() => void perform(onInterrupt)}><Square size={15} fill="currentColor" /></button>}
-        <button type="submit" className="composer-send"
-          aria-label={awaitingModels ? "Loading models…" : submitting ? "Sending…" : "Send message"}
-          title={awaitingModels ? "Loading models…" : "Send message (Enter)"}
-          disabled={awaitingModels || controls.send.disabled}>
-          {submitting || awaitingModels ? <LoaderCircle size={19} className="spinning" /> : <ArrowUp size={20} />}
-        </button>
+        {controls.send.visible &&
+          <button type="submit" className="composer-send"
+            aria-label={awaitingModels ? "Loading models…" : submitting ? "Sending…" : "Send message"}
+            title={awaitingModels ? "Loading models…" : "Send message (Enter)"}
+            disabled={awaitingModels || controls.send.disabled}>
+            {submitting || awaitingModels ? <LoaderCircle size={19} className="spinning" /> : <ArrowUp size={20} />}
+          </button>}
       </div>
     </form>
   </>
