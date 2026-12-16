@@ -257,7 +257,7 @@ function App({ account, onAccountChange, initialDraft }: {
         }
         // A queued turn can still look idle when the user message arrives.
         // Refresh once the worker starts streaming deltas or using tools.
-        const firstActivity = (evt.kind === "tool_call" || evt.kind === "assistant_delta") && evt.runId !== lastActiveRun
+        const firstActivity = (evt.kind === "tool_call" || evt.kind === "assistant_delta" || evt.kind === "thought_delta" || evt.kind === "plan") && evt.runId !== lastActiveRun
         if (firstActivity) lastActiveRun = evt.runId
         if (
           firstActivity ||

@@ -93,6 +93,16 @@ export const RunnerApprovalDecisionSchema = z.object({
 export type RunnerApprovalDecision = z.infer<typeof RunnerApprovalDecisionSchema>
 
 export const TOOL_ACTIVITY_LIMITS = { command: 2048, output: 8192, path: 512, editText: 4096, edits: 8 } as const
+export const THOUGHT_STREAM_LIMITS = { maxBytes: 8192 } as const
+export const PLAN_LIMITS = { entries: 32, content: 256 } as const
+
+export const PlanEntrySchema = z.object({
+  content: z.string().min(1).max(PLAN_LIMITS.content),
+  status: z.enum(["pending", "in_progress", "completed"]),
+  priority: z.enum(["high", "medium", "low"]).optional(),
+})
+export type PlanEntry = z.infer<typeof PlanEntrySchema>
+
 export const ToolActivityDetailsSchema = z.object({
   kind: z.enum(["execute", "edit"]).optional(),
   command: z.string().max(TOOL_ACTIVITY_LIMITS.command).optional(),
@@ -113,6 +123,8 @@ export const RunnerStreamEventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("native_session"), nativeSessionId: z.string() }),
   z.object({ type: z.literal("delta"), text: z.string() }),
   z.object({ type: z.literal("generated_image"), name: GeneratedImageName }),
+  z.object({ type: z.literal("thought_delta"), text: z.string().max(THOUGHT_STREAM_LIMITS.maxBytes) }),
+  z.object({ type: z.literal("plan"), entries: z.array(PlanEntrySchema).max(PLAN_LIMITS.entries) }),
   z.object({ type: z.literal("message"), text: z.string() }),
   z.object({ type: z.literal("tool_call"), callId: z.string(), name: z.string(), input: z.record(z.unknown()), details: ToolActivityDetailsSchema.optional() }),
   z.object({ type: z.literal("tool_result"), callId: z.string(), output: z.string(), isError: z.boolean().default(false), details: ToolActivityDetailsSchema.optional() }),

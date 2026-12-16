@@ -11,7 +11,7 @@ import type { ToolCallUpdate } from "@agentclientprotocol/sdk/unstable"
 import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { RunnerStreamEventSchema, TOOL_ACTIVITY_LIMITS, DEFAULT_HARNESSES, RunnerTurnRequestSchema, type RunnerStreamEvent } from "@moyai/shared"
-import { AcpBridge, normalizeToolActivity, ToolActivityOutput } from "./acp-bridge.js"
+import { AcpBridge, normalizePlanEntries, normalizeToolActivity, ToolActivityOutput } from "./acp-bridge.js"
 import { GitHubCredentialLease } from "./github-credentials.js"
 import { createRunnerApp } from "./index.js"
 import { withRedactedSecrets } from "./telemetry.js"
@@ -148,6 +148,22 @@ createInterface({ input: process.stdin }).on("line", async line => {
       send({ method: "session/update", params: { sessionId: params.sessionId, update: {
         sessionUpdate: "tool_call_update", toolCallId: "prog-1", status: "completed",
         rawOutput: { stdout: "running suite 1\\nall passed\\n" },
+      } } })
+    }
+    if (text.startsWith("thought-plan:")) {
+      const secret = text.slice("thought-plan:".length)
+      const split = Math.floor(secret.length / 2)
+      send({ method: "session/update", params: { sessionId: params.sessionId, update: {
+        sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Checking token " + secret.slice(0, split) },
+      } } })
+      send({ method: "session/update", params: { sessionId: params.sessionId, update: {
+        sessionUpdate: "agent_thought_chunk", content: { type: "text", text: secret.slice(split) + "\\nReady to edit.\\n" },
+      } } })
+      send({ method: "session/update", params: { sessionId: params.sessionId, update: {
+        sessionUpdate: "plan", entries: [
+          { content: "Inspect " + secret, status: "completed", priority: "high" },
+          { content: "Apply fix", status: "in_progress", priority: "medium" },
+        ],
       } } })
     }
     if (text === "background") {
@@ -597,6 +613,31 @@ describe("ACP process reuse", () => {
     const setup = (await messages()).findLast(line => line.method === "session/new")
     assert.equal(setup?.processCwd, workspace)
     assert.equal(setup?.setupCwd, workspace)
+  })
+
+  it("streams redacted agent_thought_chunk and plan updates", async t => {
+    const bridge = new AcpBridge({ toolUpdateIntervalMs: 0 })
+    t.after(() => bridge.close())
+    const secret = ["tok", randomUUID().replaceAll("-", "")].join("_")
+    const events: RunnerStreamEvent[] = []
+    await withRedactedSecrets([secret], () => bridge.runTurn(
+      { ...request(), runId: "thought-plan", prompt: "thought-plan:" + secret },
+      root,
+      new AbortController().signal,
+      event => events.push(event),
+    ))
+    const thoughts = events.filter((e): e is Extract<RunnerStreamEvent, { type: "thought_delta" }> => e.type === "thought_delta")
+    assert.ok(thoughts.length >= 1)
+    const combined = thoughts.map(e => e.text).join("")
+    assert.ok(!combined.includes(secret))
+    assert.ok(combined.includes("Checking token [REDACTED]"))
+    assert.ok(combined.includes("Ready to edit."))
+    const plans = events.filter((e): e is Extract<RunnerStreamEvent, { type: "plan" }> => e.type === "plan")
+    assert.equal(plans.length, 1)
+    assert.deepEqual(plans[0].entries, [
+      { content: "Inspect [REDACTED]", status: "completed", priority: "high" },
+      { content: "Apply fix", status: "in_progress", priority: "medium" },
+    ])
   })
 
   it("cancels a prompt, keeps a responsive process, and never replays a dispatched prompt", async t => {
@@ -1176,5 +1217,21 @@ test("extracts live terminal output without leaking split secrets or corrupting 
       _meta: { terminal_output_delta: { terminal_id: "sh-4", data: "\u001b[38;5;196ma\u001b[0m".repeat(1200) + "\n" } },
     }, start, new ToolActivityOutput())
     assert.ok(clipped.output?.endsWith("\n[… truncated]"))
+  })
+})
+
+test("normalizePlanEntries bounds entries, validates statuses, and redacts secrets", () => {
+  const secret = ["plan", randomUUID().replaceAll("-", "")].join("_")
+  withRedactedSecrets([secret], () => {
+    const entries = normalizePlanEntries([
+      null,
+      { content: "   ", status: "pending" },
+      { content: `Step ${secret}`, status: "in_progress", priority: "high" },
+      { content: "Unknown status falls back", status: "weird" },
+      ...Array.from({ length: 40 }, (_, i) => ({ content: `Step ${i}`, status: "pending" })),
+    ])
+    assert.equal(entries.length, 32)
+    assert.deepEqual(entries[0], { content: "Step [REDACTED]", status: "in_progress", priority: "high" })
+    assert.deepEqual(entries[1], { content: "Unknown status falls back", status: "pending" })
   })
 })

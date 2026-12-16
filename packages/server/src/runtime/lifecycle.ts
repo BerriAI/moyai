@@ -103,7 +103,7 @@ function isDeletedSandbox(error: unknown): boolean {
 }
 
 const transcriptKinds: readonly SessionEventKind[] = [
-  "user_message", "assistant_delta", "assistant_message", "tool_call", "tool_result",
+  "user_message", "assistant_delta", "thought_delta", "plan", "assistant_message", "tool_call", "tool_result",
   "task_started", "task_result", "status", "error", "harness_switched",
 ]
 const conversationKinds: readonly SessionEventKind[] = ["user_message", "assistant_message"]

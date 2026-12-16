@@ -92,6 +92,20 @@
 .tool-preview { margin: 0 0 9px; border-radius: 7px; overflow: hidden; background: var(--ui-secondary); color: var(--ui-foreground); }
 .tool-caption { padding: 7px 10px; border-bottom: 1px solid var(--ui-border); color: var(--ui-muted); }
 .tool-preview pre { padding: 8px 10px; margin: 0; max-height: 220px; overflow: auto; scrollbar-width: thin; font-size: 12px; line-height: 1.6; }
+.thought-disclosure { color: var(--ui-muted); font-size: 13px; margin-bottom: 6px; }
+.thought-disclosure summary { display: flex; align-items: center; gap: 8px; width: fit-content; min-height: 28px; font-weight: 450; list-style: none; cursor: pointer; }
+.thought-disclosure summary::-webkit-details-marker { display: none; }
+.thought-disclosure summary:hover, .thought-disclosure[open] > summary { color: var(--ui-foreground); }
+.thought-disclosure[open] > summary > svg:last-child { transform: rotate(90deg); }
+.thought-body {
+  margin: 6px 0 8px; padding: 8px 10px; border-left: 2px solid var(--ui-border);
+  white-space: pre-wrap; max-height: 200px; overflow: auto; scrollbar-width: thin;
+  font-family: inherit; font-size: 12.5px; line-height: 1.55; color: var(--ui-muted);
+}
+.plan-list { display: grid; gap: 6px; list-style: none; margin: 8px 0 12px; padding: 8px 10px; border: 1px solid var(--ui-border); border-radius: 9px; }
+.plan-list li { display: flex; align-items: flex-start; gap: 8px; font-size: 12.5px; line-height: 1.45; color: var(--ui-foreground); }
+.plan-list li[data-status="completed"] { color: var(--ui-muted); text-decoration: line-through; }
+.plan-list li svg { flex: none; margin-top: 2px; }
 .changed-files { position: relative; }
 .changed-files[open] > summary > svg:last-child { transform: none; }
 .changed-files ul {

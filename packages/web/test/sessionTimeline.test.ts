@@ -388,3 +388,35 @@ test("incremental tool_call updates merge live details into the pending card wit
   assert.equal(act2.tools[0].state, "done")
   assert.equal(act2.tools[0].details?.output, "step 1\ndone\n")
 })
+
+test("thought_delta accumulates bounded thought text and plan replaces latest steps", () => {
+  const timeline = createSessionTimeline()
+  assert.equal(timeline.append(event("thought_delta", { text: "Inspecting files.\n" })), true)
+  assert.equal(timeline.append(event("thought_delta", { text: "Running tests.\n" })), true)
+  assert.equal(timeline.append(event("plan", {
+    entries: [
+      { content: "Read code", status: "completed" },
+      { content: "Write fix", status: "in_progress" },
+    ],
+  })), true)
+
+  let snap = timeline.snapshot()
+  const act1 = snap.items.find(i => i.kind === "activity")
+  assert.ok(act1 && act1.kind === "activity")
+  assert.equal(act1.thought, "Inspecting files.\nRunning tests.\n")
+  assert.deepEqual(act1.plan, [
+    { content: "Read code", status: "completed" },
+    { content: "Write fix", status: "in_progress" },
+  ])
+
+  assert.equal(timeline.append(event("plan", {
+    entries: [
+      { content: "Read code", status: "completed" },
+      { content: "Write fix", status: "completed" },
+    ],
+  })), true)
+  snap = timeline.snapshot()
+  const act2 = snap.items.find(i => i.kind === "activity")
+  assert.ok(act2 && act2.kind === "activity")
+  assert.equal(act2.plan?.[1].status, "completed")
+})
