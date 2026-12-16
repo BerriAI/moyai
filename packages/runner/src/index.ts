@@ -86,9 +86,11 @@ function collectTurnSecrets(req: {
   delegation?: { token?: string }
   hindsight?: { token?: string }
   env?: Record<string, string>
+  gitHubRefresh?: { capability: string }
 }): string[] {
   const secrets: string[] = []
   if (req.gatewayApiKey) secrets.push(req.gatewayApiKey)
+  if (req.gitHubRefresh) secrets.push(req.gitHubRefresh.capability)
   if (req.gatewayMcpToken) secrets.push(req.gatewayMcpToken)
   if (req.gatewayImageToken) secrets.push(req.gatewayImageToken)
   if (req.skills) secrets.push(req.skills.token)

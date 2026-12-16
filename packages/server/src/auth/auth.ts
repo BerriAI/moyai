@@ -102,6 +102,7 @@ export function registerProxyApiAuthentication(
     ].includes(path)) return
     // The delegation MCP server authenticates a single active bot turn.
     if (path === "/api/internal/delegation/:runId") return
+    if (request.method === "POST" && path === "/api/internal/github/credential") return
     // Model and MCP relays authenticate a run capability separately from browser sessions.
     if (isUserScopedAuth(config) && path.startsWith("/api/internal/gateway/")) return
     if (request.method === "POST" && (PUBLIC_POST_PATHS.has(path) || path === login?.startPath) && config.authMode !== "proxy") return

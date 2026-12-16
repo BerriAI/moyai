@@ -1,11 +1,13 @@
 import { createPrivateKey, randomBytes, sign } from "node:crypto"
 import { z } from "zod"
 import type { GitHubRepository, GitHubStatus, OpenSessionPullRequest } from "@moyai/shared"
-import type { AppConfig } from "./config.js"
+import { DEFAULT_SESSION_SECRET, type AppConfig } from "./config.js"
 import { MemoryStore, type Store } from "./db/store.js"
 import { GitHubAccessError, GitHubConnections, needsTokenRefresh, type AppKey, type Install } from "./github-connections.js"
 import type { AuthUser } from "./auth/auth.js"
 import { withSpan } from "./telemetry.js"
+import { SecretBox } from "./workspace/messages.js"
+import { RUN_CREDENTIAL_TTL_MS } from "./runtime/turn-limits.js"
 
 export { GitHubAccessError } from "./github-connections.js"
 
@@ -72,6 +74,21 @@ function noreplyIdentity(account: z.infer<typeof GitHubAccountSchema>): GitIdent
 }
 type InstallationToken = { token: string; expires: number }
 type InstallationScope = { permissions: Record<string, string> }
+type RefreshScope = { appId: string; installationId: number; repositoryId: number; authorization: string; permissions: Record<string, string> }
+type TurnBinding = { runId: string; sessionId: string; userId: string; writerEpoch: number; sandboxId: string }
+type RefreshGrant = { expiresAt: number; scopes: Record<string, RefreshScope> }
+const refreshPurpose = "github-installation-turn"
+const developmentSecret = randomBytes(32).toString("base64url")
+
+function refreshGrant(app: AppKey, grants: { installation: Installation; issued: InstallationToken; repositories: GitHubRepository[] }[]): RefreshGrant {
+  const scopes = Object.fromEntries(grants.flatMap(({ installation, repositories }) => repositories.map(repo => [
+    repo.fullName.toLowerCase(), {
+      appId: app.id, installationId: installation.id, repositoryId: Number(repo.id),
+      authorization: installationAuthorization(installation), permissions: installationScope(installation).permissions,
+    },
+  ])))
+  return { expiresAt: Math.min(...grants.map(grant => grant.issued.expires)), scopes }
+}
 
 function installationScope(installation: Installation): InstallationScope {
   const contents = permission(installation.permissions.contents)
@@ -112,7 +129,7 @@ export interface RepositoryWorkspaceContext {
   workspaceFiles: Record<string, string>
   env: Record<string, string>
   scopedSecrets?: string[]
-  credentialsForRunner?: () => Promise<{ env: Record<string, string>; scopedSecrets?: string[] }>
+  credentialsForRunner?: () => Promise<{ env: Record<string, string>; scopedSecrets?: string[]; refreshGrant?: RefreshGrant }>
 }
 
 export const MOYAI_PR_ATTRIBUTION = "🤖 Generated with [Moyai](https://github.com/BerriAI/moyai)"
@@ -135,14 +152,17 @@ export class GitHubAccess {
   private readonly multiPageCatalogs = new Set<string>()
   private readonly installationTokens = new Map<string, { token: string; expires: number }>()
   private legacyInstallationId?: number
+  private readonly turnCredentials: SecretBox
 
   constructor(
     private readonly config: AppConfig,
     private readonly fetcher: typeof fetch = fetch,
     private readonly now: () => number = Date.now,
-    store: Store = new MemoryStore(),
+    private readonly store: Store = new MemoryStore(),
   ) {
     this.connections = new GitHubConnections(config, store, fetcher, now)
+    this.turnCredentials = new SecretBox(config.sessionSecret !== DEFAULT_SESSION_SECRET && config.sessionSecret.length >= 32
+      ? config.sessionSecret : developmentSecret)
   }
 
   get appConfigured(): boolean {
@@ -517,15 +537,16 @@ export class GitHubAccess {
         }
         const issued = requireContents ? await this.workspaceInstallationToken(app, installation) : undefined
         const token = issued?.token ?? await this.createInstallationToken(app, installation.id)
+        const repositories = await this.installationRepositories(token, installation, requireContents)
         return {
           token, scopeLabel: this.organization,
-          repositories: await this.installationRepositories(token, installation, requireContents),
+          repositories,
           identity: includeIdentity ? ((await speculativeBot) ?? await this.botGitIdentity(app, token)) : undefined,
           authorization: JSON.stringify(["legacy", app.id, installationAuthorization(installation)]),
           validateLocal: () => validateLocal(),
           credentialsForRunner: issued ? async () => {
             const fresh = await this.refreshWorkspaceInstallationToken(app, installation, issued)
-            return { env: githubEnv(fresh.token) }
+            return { env: githubEnv(fresh.token), refreshGrant: refreshGrant(app, [{ installation, issued: fresh, repositories }]) }
           } : undefined,
         }
       }
@@ -576,7 +597,8 @@ export class GitHubAccess {
           if (needsTokenRefresh(issued.expires, this.now())) throw this.expiringInstallationToken()
           for (const repo of grant.repositories) credentials.set(repo.fullName.toLowerCase(), issued.token)
         }
-        return { env: githubEnv("", credentials), scopedSecrets: [...new Set(credentials.values())] }
+        return { env: githubEnv("", credentials), scopedSecrets: [...new Set(credentials.values())],
+          refreshGrant: refreshGrant(app, workspaceGrants.map((grant, index) => ({ ...grant, issued: fresh[index]! }))) }
       } : undefined,
     }
   }
@@ -665,11 +687,56 @@ export class GitHubAccess {
             env: githubEnv(current.token, current.scoped),
             scopedSecrets: current.scoped ? [...new Set(current.scoped.values())] : undefined,
           }
-          return { env: { ...credentials.env, ...identityEnv }, scopedSecrets: credentials.scopedSecrets }
+          return { ...credentials, env: { ...credentials.env, ...identityEnv } }
         },
       } : {}),
       ...(scopedSecrets.length ? { scopedSecrets } : {}),
     }
+  }
+
+  turnRefresh(binding: TurnBinding, grant: RefreshGrant) {
+    if (!Object.keys(grant.scopes).length) return undefined
+    return {
+      url: new URL("/api/internal/github/credential", this.config.internalUrl).href,
+      capability: this.turnCredentials.seal(refreshPurpose, { ...binding, scopes: grant.scopes, expires: this.now() + RUN_CREDENTIAL_TTL_MS }),
+      expiresAt: grant.expiresAt,
+      repositories: Object.keys(grant.scopes),
+    }
+  }
+
+  async refreshTurnCredential(capability: string, repository: string) {
+    const access = this.turnCredentials.open<TurnBinding & { scopes: Record<string, RefreshScope>; expires: number }>(refreshPurpose, capability)
+    if (!access || access.expires <= this.now() || !Object.hasOwn(access.scopes, repository)) return null
+    const scope = access.scopes[repository]!
+    const active = async () => {
+      const run = await this.store.getRun(access.runId)
+      const session = run && await this.store.getSession(run.sessionId)
+      const user = await this.store.getUser(access.userId)
+      return run?.status === "running" && !run.finishedAt && run.sessionId === access.sessionId &&
+        run.writerEpoch === access.writerEpoch && run.sandboxId === access.sandboxId &&
+        session?.writerEpoch === access.writerEpoch && session.sandboxId === access.sandboxId && session.userId === access.userId &&
+        !user?.disabled && access.expires > this.now()
+    }
+    if (!await active()) return null
+    const currentApp = async () => {
+      const settings = await this.connections.settings()
+      const app = this.connections.app(settings)
+      if (app?.id !== scope.appId || (!this.connections.legacyApp && !settings?.installations.some(item => item.id === scope.installationId))
+        || await this.connections.link(access.userId, this.connections.client(settings))) return null
+      return app
+    }
+    const app = await currentApp()
+    if (!app) return null
+    const installed = await this.request(`/repos/${repository}/installation`, this.appJwt(app))
+    const parsed = installed.ok ? InstallationSchema.safeParse(await this.readJson(installed)) : null
+    if (!parsed?.success || parsed.data.suspended_at || String(parsed.data.app_id) !== app.id ||
+        installationAuthorization(parsed.data) !== scope.authorization) return null
+    const credential = await this.mintInstallationToken(app, scope.installationId, {
+      repository_ids: [scope.repositoryId], permissions: scope.permissions,
+    })
+    const checked = await this.repositoriesForToken(credential.token, "/installation/repositories", parsed.data.account.login)
+    if (checked.length !== 1 || checked[0]?.fullName.toLowerCase() !== repository || Number(checked[0].id) !== scope.repositoryId) return null
+    return (await currentApp())?.pem === app.pem && await active() ? { token: credential.token, expiresAt: credential.expires } : null
   }
 
   private changedRunnerAuthorization(): GitHubAccessError {

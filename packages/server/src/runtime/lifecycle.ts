@@ -1420,8 +1420,13 @@ export class SessionOrchestrator {
     if (hindsight) secrets.push(hindsight.token)
     const testServices = this.testServiceEnv(blueprint.id, bot, session.userId)
     if (testServices?.MOYAI_TEST_DATABASE_URL) secrets.push(testServices.MOYAI_TEST_DATABASE_URL)
-    const { env: githubEnv, scopedSecrets } = repositories.credentialsForRunner ? await repositories.credentialsForRunner() : repositories
+    const credentials = repositories.credentialsForRunner ? await repositories.credentialsForRunner() : repositories
+    const { env: githubEnv, scopedSecrets } = credentials
+    const gitHubRefresh = "refreshGrant" in credentials && credentials.refreshGrant && session.sandboxId
+      ? this.github.turnRefresh({ sessionId, runId: run.id, userId: session.userId, writerEpoch: session.writerEpoch, sandboxId: session.sandboxId }, credentials.refreshGrant)
+      : undefined
     secrets.push(githubEnv.GH_TOKEN ?? "", ...(scopedSecrets ?? []))
+    if (gitHubRefresh) secrets.push(gitHubRefresh.capability)
     const body = JSON.stringify({
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
       workspacePreparation,
@@ -1434,6 +1439,7 @@ export class SessionOrchestrator {
       slackToken: workspace?.slackToken, steeringKey, inputFiles: workspaceInputs(source, this.box),
       streamMessages: reply?.streamMessages, replyServer: reply?.replyServer,
       gatewayBaseUrl: access.gatewayBaseUrl, gatewayApiKey: access.gatewayApiKey,
+      gitHubRefresh,
       gatewayModelMetadata,
       gatewayImageToken: access.gatewayImageToken,
       gatewayMcpToken: access.gatewayMcpToken, skills: access.skills, attribution, restoreUrl,

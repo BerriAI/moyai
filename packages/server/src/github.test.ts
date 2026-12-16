@@ -465,7 +465,7 @@ describe("self-service GitHub access", () => {
 
 function githubFixture(options: { missing?: boolean; suspended?: boolean; wrongOrg?: boolean; count?: number;
   installationId?: number; rejectCatalog?: number; rejectPage2?: number; clock?: number;
-  pageGate?: Promise<void>; pageStarts?: number[]; missingIdentity?: boolean } = {}) {
+  pageGate?: Promise<void>; pageStarts?: number[]; missingIdentity?: boolean } = {}, store?: MemoryStore) {
   const calls: Array<{ url: string; authorization: string; body?: string }> = []
   let tokens = 0
   const github = new GitHubAccess(config, async (input, init) => {
@@ -473,7 +473,7 @@ function githubFixture(options: { missing?: boolean; suspended?: boolean; wrongO
     const authorization = new Headers(init?.headers).get("authorization") ?? ""
     calls.push({ url, authorization, body: init?.body as string | undefined })
     assert.equal(init?.redirect, "error")
-    if (url.endsWith("/orgs/Example/installation")) {
+    if (url.endsWith("/orgs/Example/installation") || url.endsWith("/repos/example/repo-1/installation")) {
       if (options.missing) return json({}, 404)
       return json({ ...installation, id: options.installationId ?? 17, ...(options.suspended ? { suspended_at: "2026-12-13T00:00:00Z" } : {}), ...(options.wrongOrg ? { account: { login: "Unrelated", type: "Organization" } } : {}) })
     }
@@ -496,11 +496,59 @@ function githubFixture(options: { missing?: boolean; suspended?: boolean; wrongO
       ? new Response(null, { status: 404 })
       : json({ id: 424242, login: "moyai-test[bot]", type: "Bot" })
     throw new Error(`Unexpected GitHub path ${url}`)
-  }, () => options.clock ?? now)
+  }, () => options.clock ?? now, store)
   return { github, calls }
 }
 
 describe("organization GitHub App access", () => {
+  it("denies a revoked installation during an active turn without minting a replacement", async t => {
+    const store = new MemoryStore()
+    const options = { count: 1, suspended: false }
+    const { github, calls } = githubFixture(options, store)
+    const app = Fastify()
+    t.after(() => app.close())
+    registerGitHubRoutes(app, config, github)
+    const sandboxes = {
+      async allocate() { return { sandboxId: "bound-sandbox", endpoint: "http://fixture-runner", fromWarmPool: true, profile: "portable" as const } },
+      async release() {}, async close() {},
+      async checkActivity() { return { activeTurns: 0, backgroundProcesses: 0, canRelease: true, writerEpoch: 0, sessionId: null } },
+      status() { return { provider: "warm-endpoints" as const, profile: "portable" as const, warmAvailable: 1, boundActive: 0, totalCapacity: 1 } },
+    }
+    const storage = { async getUploadUrl() { return "file:///unused" }, async getDownloadUrl() { return "file:///unused" } }
+    const orchestrator = new SessionOrchestrator(config, store, sandboxes, storage, new LiteLLMGateway(config), github)
+    const session = await orchestrator.createSession({ userId: "user-test" })
+    let report!: () => void
+    let reject!: (reason: unknown) => void
+    const exercised = new Promise<void>((resolve, fail) => { report = resolve; reject = fail })
+    let result: { active: number; denied: number; minted: number; scope: unknown } | undefined
+    t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+      if (!String(_url).startsWith("http://fixture-runner/")) return json({ data: [] })
+      try {
+        const body = JSON.parse(String(init.body))
+        const refresh = () => app.inject({ method: "POST", url: "/api/internal/github/credential",
+          payload: { capability: body.gitHubRefresh?.capability ?? "<CAPABILITY>", repository: "example/repo-1" } })
+        const active = await refresh()
+        const count = calls.filter(call => call.url.endsWith("/access_tokens")).length
+        options.suspended = true
+        const denied = await refresh()
+        result = { active: active.statusCode, denied: denied.statusCode,
+          minted: calls.filter(call => call.url.endsWith("/access_tokens")).length - count,
+          scope: JSON.parse(calls.findLast(call => call.url.endsWith("/access_tokens"))?.body ?? "null") }
+      } catch (error) {
+        reject(error)
+      } finally {
+        report()
+      }
+      return new Response(JSON.stringify({ type: "complete", text: "Done." }) + "\n")
+    })
+    await orchestrator.startTurn({ sessionId: session.id, userId: "user-test", prompt: "Work here" })
+    await exercised
+    assert.equal(result?.denied, 403, "a revoked grant must deny refresh")
+    assert.equal(result.active, 200, "an active grant must allow refresh")
+    assert.equal(result.minted, 0)
+    assert.deepEqual(result.scope, { repository_ids: [1], permissions: { contents: "write", pull_requests: "write" } })
+  })
+
   it("posts the exact review command and finds only matching comments from the configured actor", async () => {
     const bodies: string[] = []
     const github = new GitHubAccess(config, async (input, init) => {
