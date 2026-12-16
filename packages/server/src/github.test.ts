@@ -546,6 +546,8 @@ describe("organization GitHub App access", () => {
         const headers = new Headers(init.headers)
         assert.equal(headers.get("content-type"), RUNNER_SCOPED_TURN_CONTENT_TYPE)
         assert.equal(headers.get(RUNNER_TURN_SCOPE_HEADER), scope)
+      } else {
+        assert.equal(new Headers(init.headers).get(RUNNER_TURN_SCOPE_HEADER), null)
       }
       return new Response([
         JSON.stringify({ type: "status", message: "Workspace preparation completed.\nsetup" }),
@@ -553,10 +555,14 @@ describe("organization GitHub App access", () => {
         "",
       ].join("\n"))
     })
+    let probes = 0
     const sandboxes = {
       async allocate() { return { sandboxId: "bound-sandbox", endpoint: "http://fixture-runner", fromWarmPool: true, profile: "portable" as const } },
       async release() {}, async close() {},
-      async checkActivity() { return { activeTurns: 0, backgroundProcesses: 0, canRelease: true, writerEpoch: 0, sessionId: null, turnAdmissionScope: scope } },
+      async checkActivity() {
+        assert.equal(++probes, 1, "An unauthorized static turn must not probe preparation admission")
+        return { activeTurns: 0, backgroundProcesses: 0, canRelease: true, writerEpoch: 0, sessionId: null, turnAdmissionScope: scope }
+      },
       status() { return { provider: "warm-endpoints" as const, profile: "portable" as const, warmAvailable: 1, boundActive: 0, totalCapacity: 1 } },
     }
     const storage = { async getUploadUrl() { return "file:///unused" }, async getDownloadUrl() { return "file:///unused" } }
@@ -576,6 +582,7 @@ describe("organization GitHub App access", () => {
     assert.ok(verify(null, workspacePreparationPayload(authorized, scope, commands, preparation.expiresAt),
       runnerKeys.publicKey, Buffer.from(preparation.signature, "base64url")))
     assert.equal(unauthorized.workspacePreparation, undefined)
+    assert.equal(probes, 1)
   })
 
   it("passes the full catalog and refreshed credentials to warm turns without persisting tokens", async t => {

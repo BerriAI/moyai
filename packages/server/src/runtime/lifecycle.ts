@@ -1105,6 +1105,7 @@ export class SessionOrchestrator {
   private async runnerRequest(
     session: Session, run: Run, blueprint: Blueprint, actor: TurnActor,
     traceparent: string, restoreUrl: string | null, secrets: string[], admissionScope?: string | null,
+    prepareAdmission?: () => Promise<{ admissionScope?: string | null; restoreUrl: string | null }>,
   ) {
     const { sessionId } = run
     const { userId, teamId, interactive } = actor
@@ -1156,6 +1157,7 @@ export class SessionOrchestrator {
     const commands = repositories.promptPrefix ? this.prepareCommands(blueprint) : []
     let workspacePreparation
     if (commands.length && this.preparationKey) {
+      if (prepareAdmission) ({ admissionScope, restoreUrl } = await prepareAdmission())
       if (!admissionScope) throw new Error("The sandbox does not support scoped workspace preparation.")
       const expiresAt = Date.now() + WORKSPACE_PREPARATION_TTL_MS
       const payload = workspacePreparationPayload({ sessionId, runId: run.id, writerEpoch: session.writerEpoch }, admissionScope, commands, expiresAt)
@@ -1172,7 +1174,7 @@ export class SessionOrchestrator {
     if (delegation) secrets.push(delegation.token)
     const hindsight = botId ? this.config.hindsightMcp?.[session.userId]?.[botId] : undefined
     if (hindsight) secrets.push(hindsight.token)
-    return JSON.stringify({
+    const body = JSON.stringify({
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
       workspacePreparation,
       delegation, hindsight,
@@ -1192,6 +1194,7 @@ export class SessionOrchestrator {
         ...(!this.gateway.login && this.config.anthropicApiKey ? { ANTHROPIC_API_KEY: this.config.anthropicApiKey } : {}),
       },
     })
+    return { body, admissionScope, restoreUrl }
   }
 
   private async finishRun(
@@ -1349,20 +1352,24 @@ export class SessionOrchestrator {
         let turnBody: string | undefined
         let admissionScope = recovery?.turnAdmissionScope
         if (!recovery?.submitted) {
-          let effectiveRestoreUrl = restoreUrl
-          if (!activity && this.prepareCommands(blueprint).length) {
-            activity = await withPreSubmitSpan("activity_probe", () => this.sandboxes.checkActivity(endpoint, headers))
-          }
+          const restoreForActivity = (current?: RunnerActivity) =>
+            current?.needsRestore && !restoreUrl && session.latestCheckpointKey
+              ? this.storage.getDownloadUrl(session.latestCheckpointKey)
+              : restoreUrl
           if (activity) admissionScope = activity.turnAdmissionScope
-          if (activity?.needsRestore && !effectiveRestoreUrl && session.latestCheckpointKey) {
-            effectiveRestoreUrl = await this.storage.getDownloadUrl(session.latestCheckpointKey)
-          }
-          turnBody = await withPreSubmitSpan("build_request",
-            () => this.runnerRequest(session, run, blueprint, actor, traceparent, effectiveRestoreUrl, secrets, admissionScope))
+          const effectiveRestoreUrl = await restoreForActivity(activity)
+          const request = await withPreSubmitSpan("build_request",
+            () => this.runnerRequest(session, run, blueprint, actor, traceparent, effectiveRestoreUrl, secrets, admissionScope,
+              activity ? undefined : async () => {
+                const preparationActivity = await withPreSubmitSpan("activity_probe", () => this.sandboxes.checkActivity(endpoint, headers))
+                return { admissionScope: preparationActivity.turnAdmissionScope, restoreUrl: await restoreForActivity(preparationActivity) }
+              }))
+          turnBody = request.body
+          admissionScope = request.admissionScope
           if (recovery) {
             await withPreSubmitSpan("submit_write", () => this.writeRun(run, recovery, async store => {
               if (store instanceof PostgresStore) {
-                await store.markSubmitted(run.id, admissionScope ?? null, Boolean(effectiveRestoreUrl))
+                await store.markSubmitted(run.id, admissionScope ?? null, Boolean(request.restoreUrl))
               }
             }))
           }
@@ -1405,7 +1412,7 @@ export class SessionOrchestrator {
                 const download = recovery.restore && session.latestCheckpointKey
                   ? await this.storage.getDownloadUrl(session.latestCheckpointKey)
                   : null
-                const body = await withPreSubmitSpan("build_request",
+                const { body } = await withPreSubmitSpan("build_request",
                   () => this.runnerRequest(session, run, blueprint, actor, traceparent, download, secrets, admissionScope))
                 await this.durable!.withSession(sessionId, tx => this.assertTurnOwnership(tx, run.id, recovery))
                 response = await postTurn(body)
