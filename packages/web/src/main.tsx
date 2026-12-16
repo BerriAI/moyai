@@ -230,14 +230,35 @@ function App({ account, onAccountChange }: {
       },
       () => {},
     )
+    let retryTimer: number | undefined
+    let retryDelayMs = 1_000
+    const clearRetry = () => {
+      if (retryTimer !== undefined) {
+        window.clearTimeout(retryTimer)
+        retryTimer = undefined
+      }
+    }
+    const syncSessionsFromStream = () => {
+      if (cancelled) return
+      clearRetry()
+      const startedGeneration = recentSessionsGeneration.current + 1
+      void refreshSessions(() => !cancelled).then(
+        () => { retryDelayMs = 1_000 },
+        (error) => {
+          if (cancelled || recentSessionsGeneration.current !== startedGeneration) return
+          if (error instanceof ApiError && (error.status === 401 || error.status === 403)) return
+          const delay = retryDelayMs
+          retryDelayMs = Math.min(retryDelayMs * 2, 10_000)
+          retryTimer = window.setTimeout(syncSessionsFromStream, delay)
+        },
+      )
+    }
     const unsubscribeSessions = typeof EventSource === "undefined"
       ? undefined
-      : subscribeSessions(() => {
-          if (cancelled) return
-          void refreshSessions(() => !cancelled).catch(() => {})
-        })
+      : subscribeSessions(syncSessionsFromStream)
     return () => {
       cancelled = true
+      clearRetry()
       unsubscribeSessions?.()
     }
   }, [refreshSessions, accountId, gatewayRevision])
