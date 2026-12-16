@@ -10,9 +10,10 @@ import { createRunnerApp } from "@moyai/runner"
 import { Sandbox, SandboxApiException } from "@alibaba-group/opensandbox"
 import { loadConfig } from "./config.js"
 import { PostgresStore } from "./db/store.js"
+import { LiteLLMGateway } from "./gateway/litellm.js"
 import { createServer } from "./index.js"
 import { SessionOrchestrator } from "./runtime/lifecycle.js"
-import type { SandboxProvider } from "./runtime/opensandbox.js"
+import { createSandboxProvider, type SandboxProvider } from "./runtime/opensandbox.js"
 
 async function harnessSwitchFixture(t: TestContext, gatewayApiKey?: string) {
   const directory = await mkdtemp(join(tmpdir(), "moyai-switch-"))
@@ -592,6 +593,130 @@ describe("@moyai/server end-to-end lifecycle", () => {
       assert.equal(answer?.payload.text, "Step 1.\n\nStep 2.")
       assert.equal(answer?.payload.segments, undefined)
     }
+  })
+
+  it("fails a reclaimed turn and restores its checkpoint on the next turn", async t => {
+    const restoreUrl = "https://checkpoints.example/previous.tar.gz"
+    const submissions: Array<{ restoreUrl: string | null }> = []
+    const runner = createHttpServer(async (req, res) => {
+      if (req.url === "/activity") {
+        res.end(JSON.stringify({ canRelease: true }))
+        return
+      }
+      if (req.url === "/reset") {
+        req.resume()
+        res.end("{}")
+        return
+      }
+      const chunks: Buffer[] = []
+      for await (const chunk of req) chunks.push(Buffer.from(chunk))
+      submissions.push(JSON.parse(Buffer.concat(chunks).toString("utf8")))
+      res.end(JSON.stringify(submissions.length === 1
+        ? { type: "interrupted", reason: "sandbox_shutdown" }
+        : { type: "complete", text: "Restored" }) + "\n")
+    })
+    await new Promise<void>(resolve => runner.listen(0, "127.0.0.1", resolve))
+    t.after(() => new Promise<void>(resolve => runner.close(() => resolve())))
+    const address = runner.address()
+    assert.ok(address && typeof address !== "string")
+    const endpoint = `http://127.0.0.1:${address.port}`
+    const server = await createServer({
+      config: loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SANDBOX_ENDPOINTS: endpoint }),
+      storage: {
+        async getUploadUrl() { throw new Error("Unexpected upload") },
+        async getDownloadUrl(key) {
+          assert.equal(key, "previous.tar.gz")
+          return restoreUrl
+        },
+      },
+    })
+    t.after(() => server.close())
+    const session = await server.orchestrator.createSession({ userId: "user-dev", harnessId: "codex" })
+    await server.store.updateSession(session.id, {
+      sandboxId: "reclaimed", sandboxEndpoint: endpoint, latestCheckpointKey: "previous.tar.gz", writerEpoch: 1,
+    })
+    async function turn(content: string) {
+      const response = await server.app.inject({ method: "POST", url: `/api/sessions/${session.id}/messages`, payload: { content } })
+      assert.equal(response.statusCode, 202, response.body)
+      for (let i = 0; i < 100; i++) {
+        const run = await server.store.getRun(response.json().run.id)
+        if (run?.finishedAt) return run
+        await delay(20)
+      }
+      assert.fail("Turn did not finish")
+    }
+    const failed = await turn("Work before eviction")
+    assert.equal(failed.status, "failed")
+    assert.match(failed.error ?? "", /sandbox was reclaimed/i)
+    assert.equal((await server.store.getSession(session.id))?.sandboxId, null)
+    const error = (await server.store.listEvents(session.id)).find(event => event.kind === "error" && event.runId === failed.id)
+    assert.equal(error?.payload.message, failed.error)
+    assert.equal((await turn("Continue after eviction")).status, "completed")
+    assert.equal(submissions[1]?.restoreUrl, restoreUrl)
+  })
+
+  it("does not replay a submitted turn on a replacement runner", { skip: !process.env.MOYAI_TEST_DATABASE_URL }, async t => {
+    const requests: string[] = []
+    const restoreUrl = "https://checkpoints.example/evicted.tar.gz"
+    const runner = createHttpServer(async (req, res) => {
+      requests.push(`${req.method} ${req.url}`)
+      if (req.url === "/activity") {
+        res.end(JSON.stringify({ canRelease: true, sessionId: null, writerEpoch: 0, turnAdmissionScope: "replacement" }))
+      } else if (req.url === "/reset") {
+        req.resume()
+        res.end("{}")
+      } else if (req.method === "GET" && req.url?.includes("/events?")) {
+        res.writeHead(409).end()
+      } else if (req.url === "/turns") {
+        const chunks: Buffer[] = []
+        for await (const chunk of req) chunks.push(Buffer.from(chunk))
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8"))
+        res.end(JSON.stringify(body.restoreUrl === restoreUrl
+          ? { type: "complete", text: "Restored" }
+          : { type: "error", message: "Checkpoint not restored" }) + "\n")
+      } else {
+        res.writeHead(500).end()
+      }
+    })
+    await new Promise<void>(resolve => runner.listen(0, "127.0.0.1", resolve))
+    t.after(() => new Promise<void>(resolve => runner.close(() => resolve())))
+    const address = runner.address()
+    assert.ok(address && typeof address !== "string")
+    const endpoint = `http://127.0.0.1:${address.port}`
+    const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "true", MOYAI_SANDBOX_ENDPOINTS: endpoint })
+    const store = new PostgresStore(process.env.MOYAI_TEST_DATABASE_URL!)
+    await store.init()
+    const sandboxes = createSandboxProvider(config, async () => 0)
+    const orchestrator = new SessionOrchestrator(config, store, sandboxes, {
+      async getUploadUrl() { throw new Error("Unexpected upload") },
+      async getDownloadUrl(key) {
+        assert.equal(key, "evicted.tar.gz")
+        return restoreUrl
+      },
+    }, new LiteLLMGateway(config))
+    const userId = "user-dev"
+    const { id: sessionId } = await orchestrator.createSession({ userId, harnessId: "codex" })
+    t.after(async () => {
+      await store.deleteSession(sessionId)
+      await Promise.all([store.close(), sandboxes.close()])
+    })
+    await store.updateSession(sessionId, {
+      sandboxId: "replaced", sandboxEndpoint: endpoint, latestCheckpointKey: "evicted.tar.gz", writerEpoch: 1,
+    })
+    const { run } = await orchestrator.startTurn({ sessionId, userId, prompt: "Already submitted" })
+    await store.markSubmitted(run.id, "original", false)
+    const signal = new AbortController().signal
+    await orchestrator.recoverTurn({ id: run.id, sessionId, runId: run.id, kind: "turn" }, signal)
+    assert.deepEqual(requests, [
+      `GET /turns/${run.id}/events?sessionId=${sessionId}&epoch=1&after=0`, "GET /activity",
+    ])
+    assert.match((await store.getRun(run.id))?.error ?? "", /sandbox was reclaimed/i)
+    assert.equal((await store.getSession(sessionId))?.sandboxId, null)
+
+    const { run: next } = await orchestrator.startTurn({ sessionId, userId, prompt: "Continue after eviction" })
+    await orchestrator.recoverTurn({ id: next.id, sessionId, runId: next.id, kind: "turn" }, signal)
+    assert.equal((await store.getRun(next.id))?.status, "completed")
+    assert.equal((await store.getSession(sessionId))?.writerEpoch, 2)
   })
 
   it("does not retry checkpointing a deleted OpenSandbox on every idle reaper tick", async t => {

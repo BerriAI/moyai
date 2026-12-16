@@ -117,9 +117,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   let restorePending = false
   const started = new Set<string>()
   const decisions = new Map<string, boolean>()
+  const sandboxShutdown = new Error("Sandbox runner is shutting down")
 
   app.addHook("preClose", async () => {
-    if (turn) activity.interruptRun(turn.runId)
+    if (turn) activity.interruptRun(turn.runId, sandboxShutdown)
     await bridge.close()
   })
 
@@ -419,7 +420,9 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           stream.emit({ type: "status", message: "Could not finish the screen recording." }, secrets)
         })
         activity.finishRun(parsed.runId)
-        if (controller.signal.aborted) terminal = { type: "interrupted" }
+        if (controller.signal.aborted) {
+          terminal = { type: "interrupted", ...(controller.signal.reason === sandboxShutdown ? { reason: "sandbox_shutdown" } : {}) }
+        }
         stream.emit(terminal ?? { type: "error", message: "Adapter exited without a result" }, secrets)
         stream.finish()
       })
