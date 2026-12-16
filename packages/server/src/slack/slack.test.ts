@@ -824,6 +824,70 @@ test("a Slack status error does not prevent replying to a mention", async () => 
   }
 })
 
+test("a late Slack status clear re-publishes the status of a new follow-up", { timeout: 5000 }, async () => {
+  let releaseClear!: () => void
+  let clearing!: () => void
+  let resumeFollowUp!: () => void
+  const clearPaused = new Promise<void>(resolve => { releaseClear = resolve })
+  const clearStarted = new Promise<void>(resolve => { clearing = resolve })
+  const followUpPaused = new Promise<void>(resolve => { resumeFollowUp = resolve })
+  const statuses: string[] = []
+  let pauseClear = true
+  const { send, link, signIn, workspace, makeWorkspace } = await setup(undefined,
+    async prompt => { if (prompt === "continue") await followUpPaused },
+    async (_token, _channel, _threadTs, status) => {
+      if (!status && pauseClear) {
+        pauseClear = false
+        clearing()
+        await clearPaused
+      }
+      statuses.push(status)
+    },
+  )
+  const replica = makeWorkspace()
+  try {
+    await signIn("first")
+    await link((await send(slackEvent("link")))!.split("`")[1], false)
+    const root = "1700.100"
+    const initial = workspace.handleEvent(slackEvent("start", "channel", "U2", { ts: root }))
+    await clearStarted
+    const followUp = replica.handleEvent(slackEvent("continue", "channel", "U2", {
+      type: "message", threadTs: root, ts: "1700.101",
+    }))
+    await new Promise<void>(resolve => setImmediate(resolve))
+    releaseClear()
+    await initial
+    assert.deepEqual(statuses.slice(-2), ["", "is getting ready…"])
+    resumeFollowUp()
+    await followUp
+    assert.equal(statuses.at(-1), "")
+  } finally {
+    releaseClear()
+    resumeFollowUp()
+    await Promise.all([workspace.close(), replica.close()])
+  }
+})
+
+test("a Slack watch error clears status without posting a reply", async t => {
+  const statuses: string[] = []
+  const { turns, send, link, signIn, workspace } = await setup(undefined, undefined,
+    async (_token, _channel, _threadTs, status) => { statuses.push(status) },
+  )
+  t.mock.method(turns, "watchEvents", (...args: Parameters<WorkspaceSessions["watchEvents"]>) => {
+    args[3](new Error("watch disconnected"))
+    return () => {}
+  })
+  try {
+    await signIn("first")
+    await link((await send(slackEvent("link")))!.split("`")[1], false)
+    assert.equal(await send(slackEvent("start", "channel")), undefined)
+    assert.equal(statuses[0], "is getting ready…")
+    assert.equal(statuses.at(-1), "")
+  } finally {
+    await workspace.close()
+  }
+})
+
 test("Slack updates thread status from run events and a duplicate does not clear it", { timeout: 5000 }, async t => {
   const statuses: string[] = []
   const { store, turns, send, link, signIn, starts, workspace, makeWorkspace } = await setup(undefined, undefined,
