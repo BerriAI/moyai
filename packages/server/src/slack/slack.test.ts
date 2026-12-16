@@ -222,11 +222,13 @@ test("only a linked sender's opted-in DM can request interactive Gateway tools",
   assert.equal(starts[0].sessionId, starts[1].sessionId)
   assert.notEqual(starts[0].sessionId, starts[2].sessionId)
   await signIn("replacement")
+  assert.equal(await workspace.messages.isLinked(installation, user.id), false)
   const gateway = new LiteLLMGateway(config, login)
   await assert.rejects(gateway.runnerAccess(user.id, "run", "trace", true, starts[0].loginRevision), SignInRequired)
   assert.match((await send(slackEvent("stale")))!, /direct message/)
   const nextCode = (await send(slackEvent("link")))!.split("`")[1]
   await link(nextCode, false)
+  assert.equal(await workspace.messages.isLinked(installation, user.id), true)
   await send(slackEvent("no tools"))
   assert.equal(starts.at(-1)?.interactive, false)
   await send(slackEvent("unlink"))
