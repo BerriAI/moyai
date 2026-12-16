@@ -6,12 +6,13 @@ import { WorkspaceError, type SecretBox } from "../workspace/messages.js"
 export type Receipt = { channel: string; ts?: string; fileId?: string }
 type Delivery = { digest: string; receipt?: Receipt }
 export class DeliveryError extends WorkspaceError {}
+export class UnpublishedDeliveryError extends WorkspaceError {}
 const unknownDelivery = () => new DeliveryError("Delivery is unconfirmed. Check Slack before sending again.", 409)
 
 export const digestOf = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex")
 
 export function definitelyRejected(error: unknown) {
-  return (error instanceof WorkspaceError && error.statusCode === 403) ||
+  return error instanceof UnpublishedDeliveryError || (error instanceof WorkspaceError && error.statusCode === 403) ||
     error instanceof WebAPIRateLimitedError || (error instanceof WebAPIPlatformError
       && !["internal_error", "fatal_error", "request_timeout", "service_unavailable", "timeout"].includes(error.data.error))
 }
