@@ -482,6 +482,7 @@ describe("organization GitHub App access", () => {
     const { promptPrefix } = await githubFixture().github.workspaceContext()
     assert.match(promptPrefix, /changing an authorized repository.*without waiting for a separate request/)
     assert.match(promptPrefix, /commit on the task branch, push it to origin, and open a PR with gh pr create/)
+    assert.match(promptPrefix, /materially change that PR's scope, refresh its title and body with gh pr edit so they stay accurate, preserving any PR template sections rather than opening a new PR/)
     assert.match(promptPrefix, /Do not push without GitHub authorization for the repository/)
     assert.match(promptPrefix, /if asked not to open a PR, also leave the branch local/)
     assert.match(promptPrefix, /Do not push for read-only work/)
