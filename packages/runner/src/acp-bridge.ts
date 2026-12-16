@@ -586,6 +586,7 @@ type LiveProcess = {
   exited: Promise<void>
   disposal?: Promise<void>
   idleTimer?: NodeJS.Timeout
+  preparedSessionInvalidated?: boolean
   busy: boolean
   sessionId: string | null
   initialized?: InitializeResponse
@@ -783,6 +784,13 @@ export class AcpBridge {
     this.cancelledAttaches.clear()
     await this.clear()
     await this.relay.close()
+  }
+
+  invalidatePreparedHermesSession(): void {
+    const entry = this.prepared.get("hermes")?.entry
+    if (!entry) return
+    entry.preparedSessionInvalidated = true
+    entry.preparedSession = undefined
   }
 
   private cancelKey(p: { runId: string; sessionId: string; writerEpoch: number }): string {
@@ -1006,9 +1014,10 @@ export class AcpBridge {
             cwd, mcpServers: [], ...productSystemPromptField(entry.initialized?.agentCapabilities),
           })
         }
-        entry.preparedSession = await prepareSession().catch(() => undefined)
+        const session = entry.preparedSessionInvalidated ? undefined : await prepareSession().catch(() => undefined)
+        if (!entry.preparedSessionInvalidated) entry.preparedSession = session
       }
-      if (requireSession && !entry.preparedSession?.sessionId) {
+      if (requireSession && !entry.preparedSessionInvalidated && !entry.preparedSession?.sessionId) {
         await expire()
         return false
       }
