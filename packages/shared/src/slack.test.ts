@@ -19,7 +19,7 @@ test("manifest review keeps app-specific features, scopes, events and configures
   assert.deepEqual(updated.features.bot_user, existing.features.bot_user)
   assert.deepEqual(updated.features.shortcuts, existing.features.shortcuts)
   assert.deepEqual(updated.oauth_config.scopes.user, ["search:read"])
-  assert.deepEqual(updated.oauth_config.scopes.bot, ["files:read", "chat:write", "app_mentions:read", "im:history", "channels:history", "groups:history"])
+  assert.deepEqual(updated.oauth_config.scopes.bot, ["files:read", "chat:write", "app_mentions:read", "im:history", "channels:history", "groups:history", "reactions:write"])
   assert.deepEqual(updated.oauth_config.redirect_urls, [urls.redirectUrl])
   assert.deepEqual(updated.settings.event_subscriptions, {
     request_url: urls.eventsUrl,

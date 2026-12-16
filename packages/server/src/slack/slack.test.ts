@@ -68,6 +68,7 @@ async function installOAuth(workspace: SlackWorkspace, adminId = "admin-1") {
 async function setup(
   oauthToken: SlackOAuthToken = { botToken: "bot-oauth-token" },
   beforeStartTurn?: (prompt: string) => Promise<void>,
+  react = async (_token: string, _action: "add" | "remove", _channel: string, _timestamp: string) => {},
 ) {
   const store = new MemoryStore()
   const login = new GatewayLogin(config, store)
@@ -131,6 +132,7 @@ async function setup(
       delivered.push({ botToken, target, text })
     },
     async () => { throw new Error("Ephemeral delivery unavailable") },
+    react,
   )
   const workspace = makeWorkspace()
   await workspace.saveApp(null, appCreds)
@@ -337,6 +339,7 @@ test("operator-provided credentials start Slack OAuth directly and the callback 
     assert.equal(authorize.origin + authorize.pathname, "https://slack.com/oauth/v2/authorize")
     assert.equal(authorize.searchParams.get("client_id"), appCreds.clientId)
     assert.ok(authorize.searchParams.get("scope")!.split(",").includes("channels:history"))
+    assert.ok(authorize.searchParams.get("scope")!.split(",").includes("reactions:write"))
     const state = authorize.searchParams.get("state")!
     const cookie = String(start.headers["set-cookie"]).split(";")[0]
     const callback = new URL(workspace.redirectUrl).pathname
@@ -409,6 +412,8 @@ test("signed HTTP Events API verifies signatures, answers url_verification, and 
     async () => ({ botToken: "oauth-bot-token" }),
     undefined,
     async (_botToken, target, text) => { delivered.push({ channel: target.channel, text }) },
+    undefined,
+    async () => {},
   )
   const app = Fastify({ logger: false })
   await app.register(fastifyCookie)
@@ -491,8 +496,15 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
     const previousCalls = calls.mock.callCount()
     await workspace.handleEvent(mention)
     await workspace.handleEvent(mention)
-    assert.equal(calls.mock.callCount(), previousCalls + 1)
-    const [method, body] = calls.mock.calls.at(-1)!.arguments
+    const newCalls = calls.mock.calls.slice(previousCalls).map(call => call.arguments)
+    assert.deepEqual(newCalls.map(([method]) => method), ["reactions.add", "chat.postEphemeral", "reactions.remove"])
+    for (const index of [0, 2]) {
+      const [, reaction] = newCalls[index]
+      assert.equal(reaction?.channel, "C1")
+      assert.equal(reaction?.timestamp, mention.event.ts)
+      assert.equal(reaction?.name, "eyes")
+    }
+    const [method, body] = newCalls[1]
     assert.equal(method, "chat.postEphemeral")
     assert.equal(body?.user, sender)
     assert.equal(body?.channel, "C1")
@@ -514,7 +526,7 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
     await installOAuth(workspace)
     const token = await offer("U2", "1700.100")
     const invalidLink = { error: "This Slack link is invalid or expired. Mention Moyai again for a new one." }
-    assert.equal(calls.mock.callCount(), 1)
+    assert.equal(calls.mock.calls.filter(call => call.arguments[0] === "chat.postEphemeral").length, 1)
     assert.equal((await post(unauthenticated, preview, token)).statusCode, 401)
     assert.equal((await post(unauthenticated, redeem, token)).statusCode, 401)
     for (const route of [preview, redeem]) {
@@ -626,6 +638,8 @@ test("resumes and delivers pending Slack replies after a server restart without 
     async (_botToken, target, text) => {
       delivered.push({ channel: target.channel, threadTs: target.threadTs, text })
     },
+    undefined,
+    async () => {},
   )
   const first = makeWorkspace()
   try {
@@ -731,8 +745,11 @@ test("user-authored Slack broadcast and file-share replies continue the thread, 
   }
 })
 
-test("a different Slack replica waits for the starting mention before routing a plain reply", async t => {
-  const { store, send, link, starts, delivered, signIn, workspace, makeWorkspace } = await setup()
+test("a different Slack replica acknowledges a plain reply while waiting for the starting mention", async t => {
+  const reactions: string[] = []
+  const { store, send, link, starts, delivered, signIn, workspace, makeWorkspace } = await setup(undefined, undefined,
+    async (_token, action, _channel, timestamp) => { reactions.push(`${action}:${timestamp}`) },
+  )
   const replica = makeWorkspace()
   let resumeStart!: () => void
   const paused = new Promise<void>(resolve => { resumeStart = resolve })
@@ -756,20 +773,41 @@ test("a different Slack replica waits for the starting mention before routing a 
     const root = "1700.100"
     const mention = workspace.handleEvent(slackEvent("start", "channel", "U2", { ts: root }))
     await readingSender
+    await replica.handleEvent(slackEvent("unrelated", "channel", "U2", {
+      type: "message", threadTs: "1700.200", ts: "1700.201",
+    }))
     const followUp = replica.handleEvent(slackEvent("continue", "channel", "U2", {
       type: "message", threadTs: root, ts: "1700.101",
     }))
     await new Promise<void>(resolve => setImmediate(resolve))
     assert.equal(starts.length, 0)
+    assert.deepEqual(reactions, ["add:1700.100", "add:1700.101"])
     resumeStart()
     await Promise.all([mention, followUp])
 
     assert.deepEqual(starts.map(turn => turn.prompt), ["start", "continue"])
     assert.equal(starts[0].sessionId, starts[1].sessionId)
     assert.deepEqual(delivered.slice(-2).map(({ target }) => target.threadTs), [root, root])
+    assert.deepEqual(reactions.slice(2).sort(), ["remove:1700.100", "remove:1700.101"])
   } finally {
     resumeStart()
     await Promise.all([workspace.close(), replica.close()])
+  }
+})
+
+test("a Slack reaction error does not prevent replying to a mention", async () => {
+  const actions: string[] = []
+  const { send, link, signIn, workspace } = await setup(undefined, undefined, async (_token, action) => {
+    actions.push(action)
+    throw new Error("missing_scope")
+  })
+  try {
+    await signIn("first")
+    await link((await send(slackEvent("link")))!.split("`")[1], false)
+    assert.equal(await send(slackEvent("start", "channel")), "answer")
+    assert.deepEqual(actions, ["add"])
+  } finally {
+    await workspace.close()
   }
 })
 
@@ -957,6 +995,8 @@ test("rotating Slack app credentials during an in-flight turn still delivers the
     async () => ({ botToken: "oauth-bot-token" }),
     undefined,
     async (_botToken, _target, text) => { delivered.push(text) },
+    undefined,
+    async () => {},
   )
   try {
     await workspace.saveApp(null, appCreds)
@@ -1022,6 +1062,8 @@ test("failed reply delivery keeps the pending entry so recovery retries it", asy
       }
       delivered.push(text)
     },
+    undefined,
+    async () => {},
   )
   try {
     await workspace.saveApp(null, appCreds)

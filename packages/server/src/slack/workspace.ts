@@ -171,6 +171,11 @@ function stripBotMention(text: string, botUserId: string): string {
   return text.replaceAll(`<@${botUserId}>`, "").trim()
 }
 
+async function reactToSlackMessage(botToken: string, action: "add" | "remove", channel: string, timestamp: string) {
+  const client = new WebClient(botToken, { ...slackClientOptions, timeout: 3_000 })
+  await client.reactions[action]({ channel, timestamp, name: "eyes" })
+}
+
 export class SlackWorkspace {
   readonly messages: WorkspaceMessages
   readonly eventsUrl: string
@@ -193,6 +198,7 @@ export class SlackWorkspace {
     private readonly refreshToken = refreshOAuthToken,
     private readonly deliver = deliverSlackReply,
     private readonly deliverEphemeral = deliverEphemeralReply,
+    private readonly react = reactToSlackMessage,
   ) {
     this.sessionSecret = config.sessionSecret
     this.providedApp = config.slackApp
@@ -439,6 +445,20 @@ export class SlackWorkspace {
     const threadTs = eventThreadTs ?? (!direct ? ts : undefined)
     const conversationId = threadTs ? `${channel}:${threadTs}` : channel
     const text = stripBotMention(rawText, settings.botUserId)
+    let attemptedAck = false
+    let acknowledged = false
+    const acknowledge = async () => {
+      if (attemptedAck || this.abort.signal.aborted) return
+      attemptedAck = true
+      try {
+        const token = await this.activeBotToken(settings.installation)
+        if (!token || !await this.store.recordWebhookDelivery(`slack:ack:${settings.installation}:${channel}:${ts}`, "slack")) return
+        await this.react(token, "add", channel, ts)
+        acknowledged = true
+      } catch {
+        // Reactions are best effort, including for apps not yet reinstalled with reactions:write.
+      }
+    }
     const target: PendingReply = {
       runId: "",
       sessionId: "",
@@ -466,6 +486,7 @@ export class SlackWorkspace {
       signal: this.abort.signal,
       followUpOnly: isChannelReply,
       reportProgress: !direct,
+      acknowledge: isMention || isChannelReply ? acknowledge : undefined,
       isCurrentInstallation: async () => {
         const current = await this.current()
         return Boolean(current?.botToken && current.installation === settings.installation)
@@ -477,9 +498,17 @@ export class SlackWorkspace {
         : undefined,
       reply: replyText => this.postMessage(settings.installation, target, replyText),
     }
-    const response = await this.messages.handle(settings.installation, context, direct)
-    if (response) {
-      await this.postMessage(settings.installation, target, response)
+    try {
+      const response = await this.messages.handle(settings.installation, context, direct)
+      if (response) {
+        await this.postMessage(settings.installation, target, response)
+      }
+    } finally {
+      if (acknowledged) {
+        await this.activeBotToken(settings.installation).then(token =>
+          token ? this.react(token, "remove", channel, ts) : undefined,
+        ).catch(() => {})
+      }
     }
   }
 

@@ -64,6 +64,7 @@ export interface WorkspaceContext {
   signal: AbortSignal
   followUpOnly?: boolean
   reportProgress?: boolean
+  acknowledge?(): Promise<void>
   isCurrentInstallation?(): Promise<boolean>
   offerProfileLink?(): Promise<void>
   reply(text: string): Promise<unknown>
@@ -223,11 +224,13 @@ export class WorkspaceMessages {
     })
   }
 
-  private async waitForThreadStart(key: string, signal: AbortSignal) {
+  private async waitForThreadStart(key: string, signal: AbortSignal, acknowledge?: () => Promise<void>) {
     const deadline = Date.now() + threadStartLeaseMs
     while (!signal.aborted && Date.now() < deadline) {
       const starts = this.box.open<Record<string, number>>(key, await this.store.getGatewayGrant(key))
       if (!starts || Object.values(starts).every(expires => expires <= Date.now())) return
+      await acknowledge?.()
+      acknowledge = undefined
       await delay(100, undefined, { signal }).catch(() => {})
     }
   }
@@ -415,13 +418,14 @@ export class WorkspaceMessages {
         if (!prompt || typeof timestamp !== "string") return
         waiter = randomBytes(16).toString("hex")
         await this.updateFollowUp(queueKey, waiter, { timestamp })
-        await this.waitForThreadStart(threadStartKey, signal)
+        await this.waitForThreadStart(threadStartKey, signal, context.acknowledge)
         if (signal.aborted || await context.isCurrentInstallation?.() === false) return
       } else if (!direct && prompt) {
         // Publish before reading the sender link so a reply on another replica can wait for admission.
         claim = randomBytes(16).toString("hex")
         await this.updateThreadStarts(threadStartKey, claim, true)
       }
+      if (!context.followUpOnly) await context.acknowledge?.()
       const link = this.box.open<SenderLink>(key, await this.store.getGatewayGrant(key))
       if (!link?.account || (this.login && !link.account.revision)) {
         if (context.followUpOnly || !await dedupe()) return
@@ -441,6 +445,7 @@ export class WorkspaceMessages {
       }
       if (await this.hasSeen(installation, message.id)) return
       if (existing && this.login && (await this.login.account(userId, revision)).user.teamId !== existing.teamId) return
+      if (context.followUpOnly) await context.acknowledge?.()
       let session = existing ?? await this.sessions.createSession({
         userId, teamId: teamId ?? undefined, title: `${this.channel.name} · ${prompt.slice(0, 48)}`, harnessId: preferredHarness(this.defaultModel),
         conversation: {
