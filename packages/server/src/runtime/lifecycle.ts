@@ -99,6 +99,35 @@ export class SessionBusy extends Error {
   constructor() { super("This session is busy. Check its progress or pending approvals in Moyai.") }
 }
 
+const WATCH_EVENTS_PAGE_SIZE = 100
+
+export function isEventCursor(value: number): boolean {
+  return Number.isInteger(value) && value >= 0 && value <= 2_147_483_647
+}
+
+interface EventWatcher {
+  cursor: number
+  closed: boolean
+  receive: (event: SessionEvent) => void
+  onError: (error: unknown) => void
+}
+
+interface EventWatchState {
+  sessionId: string
+  viewers: Set<EventWatcher>
+  frontier: number
+  initialCursor: number
+  dirty: boolean
+  reading: boolean
+  replaying: boolean
+  replayDirty: boolean
+  closed: boolean
+  pollTimer: NodeJS.Timeout | null
+  needsFallbackPoll: boolean
+  wake: () => void
+  unsubscribePush?: () => void
+}
+
 export class SessionOrchestrator {
   private readonly durable?: PostgresStore
   private readonly box: SecretBox
@@ -108,6 +137,7 @@ export class SessionOrchestrator {
   )
   private readonly blueprints = new Map<string, Blueprint>()
   private reaperTimer: NodeJS.Timeout | null = null
+  private readonly eventWatches = new Map<string, EventWatchState>()
 
   constructor(
     private readonly config: AppConfig,
@@ -163,56 +193,204 @@ export class SessionOrchestrator {
     receive: (event: SessionEvent) => void,
     onError: (error: unknown) => void,
   ): () => void {
-    const channel = `session:${sessionId}`
-    let reading = false
-    let dirty = false
-    let closed = false
-    const catchUp = async () => {
-      dirty = true
-      if (reading || closed) return
-      reading = true
-      try {
-        while (dirty && !closed) {
-          dirty = false
-          for (const event of await this.store.listEvents(sessionId, afterSeq)) {
-            if (closed) return
-            receive(event)
-            afterSeq = event.seq
-          }
-        }
-      } catch (error) {
-        if (!closed) onError(error)
-      } finally {
-        reading = false
-      }
-    }
-    let pollTimer: NodeJS.Timeout | null = null
-    let needsFallbackPoll = false
-    const schedulePoll = () => {
-      if (closed || !needsFallbackPoll) return
-      const delay = this.store.isEventPushConnected?.() ? 5_000 : 500
-      pollTimer = setTimeout(() => {
-        pollTimer = null
-        void catchUp().finally(schedulePoll)
-      }, delay)
-    }
-    const unsubscribePush = this.store.subscribeEvents?.(sessionId, () => { void catchUp() }, () => {
-      if (!pollTimer) return
-      clearTimeout(pollTimer)
-      pollTimer = null
-      schedulePoll()
-    })
-    needsFallbackPoll = Boolean(this.durable || this.store instanceof PostgresStore || unsubscribePush)
-    this.bus.on(channel, catchUp)
-    void catchUp().finally(schedulePoll)
+    if (!isEventCursor(afterSeq)) throw new RangeError("Event cursor must be a non-negative 32-bit integer")
+    const state = this.getEventWatch(sessionId, afterSeq)
+    const watcher: EventWatcher = { cursor: afterSeq, closed: false, receive, onError }
+    state.viewers.add(watcher)
+    if (!state.reading) this.startReplayWatchers(state)
+    state.wake()
     return () => {
-      closed = true
-      if (pollTimer) {
-        clearTimeout(pollTimer)
-        pollTimer = null
+      if (watcher.closed) return
+      watcher.closed = true
+      state.viewers.delete(watcher)
+      if (!state.viewers.size) {
+        this.closeEventWatch(state)
+        return
       }
-      unsubscribePush?.()
-      this.bus.off(channel, catchUp)
+    }
+  }
+
+  private getEventWatch(sessionId: string, afterSeq: number): EventWatchState {
+    const existing = this.eventWatches.get(sessionId)
+    if (existing) return existing
+    let state!: EventWatchState
+    const wake = () => { this.wakeEventWatch(state) }
+    state = {
+      sessionId,
+      viewers: new Set(),
+      frontier: 0,
+      initialCursor: afterSeq,
+      dirty: false,
+      reading: false,
+      replaying: false,
+      replayDirty: false,
+      closed: false,
+      pollTimer: null,
+      needsFallbackPoll: false,
+      wake,
+    }
+    state.unsubscribePush = this.store.subscribeEvents?.(sessionId, wake, () => {
+      if (!state.pollTimer) return
+      clearTimeout(state.pollTimer)
+      state.pollTimer = null
+      this.scheduleEventWatchPoll(state)
+    })
+    state.needsFallbackPoll = Boolean(this.durable || this.store instanceof PostgresStore || state.unsubscribePush)
+    this.bus.on(`session:${sessionId}`, wake)
+    this.eventWatches.set(sessionId, state)
+    return state
+  }
+
+  private closeEventWatch(state: EventWatchState): void {
+    if (state.closed) return
+    state.closed = true
+    if (state.pollTimer) {
+      clearTimeout(state.pollTimer)
+      state.pollTimer = null
+    }
+    state.unsubscribePush?.()
+    this.bus.off(`session:${state.sessionId}`, state.wake)
+    this.eventWatches.delete(state.sessionId)
+  }
+
+  private failEventWatch(state: EventWatchState, error: unknown): void {
+    const watchers = [...state.viewers]
+    state.viewers.clear()
+    this.closeEventWatch(state)
+    for (const watcher of watchers) {
+      watcher.closed = true
+      try {
+        watcher.onError(error)
+      } catch {}
+    }
+  }
+
+  private failEventWatcher(state: EventWatchState, watcher: EventWatcher, error: unknown): void {
+    if (watcher.closed) return
+    watcher.closed = true
+    state.viewers.delete(watcher)
+    try {
+      watcher.onError(error)
+    } catch {}
+    if (!state.viewers.size) {
+      this.closeEventWatch(state)
+      return
+    }
+  }
+
+  private oldestEventCursor(state: EventWatchState): number {
+    let cursor = state.frontier
+    for (const watcher of state.viewers) {
+      cursor = Math.min(cursor, watcher.cursor)
+    }
+    return cursor
+  }
+
+  private scheduleEventWatchPoll(state: EventWatchState): void {
+    if (state.closed || state.pollTimer || !state.needsFallbackPoll || !state.viewers.size) return
+    const delay = this.store.isEventPushConnected?.() ? 5_000 : 500
+    state.pollTimer = setTimeout(() => {
+      state.pollTimer = null
+      state.wake()
+    }, delay)
+    state.pollTimer.unref()
+  }
+
+  private wakeEventWatch(state: EventWatchState): void {
+    if (state.closed) return
+    state.dirty = true
+    if (state.pollTimer) {
+      clearTimeout(state.pollTimer)
+      state.pollTimer = null
+    }
+    if (state.reading) return
+    state.reading = true
+    void this.drainEventWatch(state)
+  }
+
+  private async drainEventWatch(state: EventWatchState): Promise<void> {
+    try {
+      if (state.initialCursor > 0) {
+        const session = await this.store.getSession(state.sessionId)
+        state.frontier = Math.min(state.initialCursor, session?.latestEventSeq ?? 0)
+        state.initialCursor = 0
+      }
+      while (state.dirty && !state.closed && state.viewers.size) {
+        state.dirty = false
+        const events = await this.store.listEvents(state.sessionId, state.frontier, WATCH_EVENTS_PAGE_SIZE)
+        if (state.closed || !state.viewers.size) return
+        for (const event of events) {
+          state.frontier = event.seq
+          this.deliverWatchedEvent(state, event)
+        }
+        if (state.closed || !state.viewers.size) return
+        this.startReplayWatchers(state)
+        if (events.length === WATCH_EVENTS_PAGE_SIZE) state.dirty = true
+      }
+    } catch (error) {
+      this.failEventWatch(state, error)
+    } finally {
+      state.reading = false
+      if (state.closed) return
+      if (!state.viewers.size) {
+        this.closeEventWatch(state)
+        return
+      }
+      this.scheduleEventWatchPoll(state)
+      if (state.dirty) {
+        this.wakeEventWatch(state)
+        return
+      }
+      this.startReplayWatchers(state)
+    }
+  }
+
+  private startReplayWatchers(state: EventWatchState): void {
+    if (state.closed || this.oldestEventCursor(state) >= state.frontier) return
+    state.replayDirty = true
+    if (state.replaying) return
+    state.replaying = true
+    void this.replayEventWatchers(state)
+  }
+
+  private async replayEventWatchers(state: EventWatchState): Promise<void> {
+    try {
+      while (!state.closed && state.replayDirty) {
+        state.replayDirty = false
+        const cursor = this.oldestEventCursor(state)
+        const frontier = state.frontier
+        if (cursor >= frontier) return
+        const events = await this.store.listEvents(state.sessionId, cursor, WATCH_EVENTS_PAGE_SIZE, frontier)
+        if (state.closed) return
+        for (const event of events) this.deliverWatchedEvent(state, event)
+        if (events.length === WATCH_EVENTS_PAGE_SIZE ||
+          (events.length && state.frontier > frontier) ||
+          this.oldestEventCursor(state) < cursor) {
+          state.replayDirty = true
+        }
+      }
+    } catch (error) {
+      for (const watcher of [...state.viewers]) {
+        if (watcher.cursor < state.frontier) this.failEventWatcher(state, watcher, error)
+      }
+    } finally {
+      state.replaying = false
+    }
+  }
+
+  private deliverWatchedEvent(state: EventWatchState, event: SessionEvent): void {
+    for (const watcher of [...state.viewers]) {
+      if (watcher.closed || watcher.cursor !== event.seq - 1) continue
+      this.deliverEventToWatcher(state, watcher, event)
+    }
+  }
+
+  private deliverEventToWatcher(state: EventWatchState, watcher: EventWatcher, event: SessionEvent): void {
+    try {
+      watcher.receive(event)
+      watcher.cursor = event.seq
+    } catch (error) {
+      this.failEventWatcher(state, watcher, error)
     }
   }
 
