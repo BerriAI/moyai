@@ -12,7 +12,8 @@ import pg from "pg"
 import { createRunnerApp } from "@moyai/runner"
 import { Sandbox, SandboxApiException } from "@alibaba-group/opensandbox"
 import { loadConfig } from "./config.js"
-import { PostgresStore } from "./db/store.js"
+import { MemoryStore, PostgresStore } from "./db/store.js"
+import { GitHubAccess } from "./github.js"
 import { LiteLLMGateway } from "./gateway/litellm.js"
 import { createServer, type MoyaiServer } from "./index.js"
 import {
@@ -1691,4 +1692,52 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(final?.sandboxEndpoint, "http://replacement.invalid")
     assert.equal(final?.status, "running")
   })
+
+it("consumes workspaceContext rejection when turnContext rejects concurrently", async t => {
+  // Regression for the floating-promise bug: workspaceContext starts before turnContext
+  // is awaited, so if turnContext rejects before we reach the Promise.all that includes
+  // repositoriesPromise, the GitHub rejection would surface as an unhandledRejection.
+  // The fix joins both into a single Promise.all immediately.
+  const unhandled: Error[] = []
+  const listener = (err: Error) => unhandled.push(err as Error)
+  process.on("unhandledRejection", listener)
+  t.after(() => process.off("unhandledRejection", listener))
+
+  const githubError = new Error("github-unreachable")
+  const store = new MemoryStore()
+  const orchestrator = new SessionOrchestrator(
+    loadConfig({ MOYAI_TEMPORAL_ENABLED: "false" }),
+    store,
+    {} as never,  // sandboxes (not reached)
+    {} as never,  // storage (not reached)
+    {} as never,  // gateway (not reached)
+    { workspaceContext: () => new Promise<never>((_, rej) => setImmediate(() => rej(githubError))) } as unknown as GitHubAccess,
+  )
+
+  // Make turnContext reject synchronously — simulates DB being unavailable while
+  // workspaceContext is still in flight (the race window the bug was about).
+  ;(orchestrator as unknown as Record<string, unknown>).turnContext = async () => { throw new Error("db-down") }
+
+  const session = await orchestrator.createSession({ userId: "u-test", harnessId: "codex" })
+  t.after(() => store.deleteSession(session.id))
+
+  await assert.rejects(
+    () => (orchestrator as unknown as { runnerRequest(...a: unknown[]): Promise<unknown> })
+      .runnerRequest(
+        session,
+        { id: "run-test", sessionId: session.id },
+        {},
+        { userId: "u-test", teamId: null, interactive: false },
+        "00-0000000000000000000000000000000-0000000000000000-00",
+        null,
+        [],
+      ),
+    /db-down/,
+  )
+
+  // Drain the event loop so the deferred github rejection has time to settle.
+  await new Promise(resolve => setImmediate(resolve))
+
+  assert.equal(unhandled.length, 0, "workspaceContext rejection must be consumed by Promise.all, not leaked")
+})
 })

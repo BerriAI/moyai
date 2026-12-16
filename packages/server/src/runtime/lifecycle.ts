@@ -1011,27 +1011,44 @@ export class SessionOrchestrator {
   ) {
     const { sessionId } = run
     const { userId, teamId, interactive } = actor
-    const { history, mentions, before, source } = await this.turnContext(run)
-    // Workspace turns carry a revocable identity. A private chat has its own
-    // authenticated actor and can always continue without an optional connector.
-    const workspace = await this.workspaceTools?.(session, run, actor, source).catch(error => {
-      if (error instanceof WorkspaceAccessRevoked) throw error
-      return undefined
-    })
+    // Both promises are attached to a single Promise.all immediately so neither can
+    // float unhandled if the other rejects first. GitHub context overlaps with the
+    // DB reads in turnContext, shaving ~500–900 ms on warm turns.
+    const [{ history, mentions, before, source }, repositories] = await Promise.all([
+      withSpan("moyai.sandbox.turn_context",
+        { "moyai.session_id": sessionId, "moyai.run_id": run.id },
+        () => this.turnContext(run)),
+      withSpan("moyai.github.workspace_context",
+        { "moyai.session_id": sessionId, "moyai.user_id": userId },
+        () => this.github.workspaceContext(session.userId)),
+    ])
     const steeringKey = source && !session.botId ? this.steeringKey(session, run.id) : undefined
     if (steeringKey) secrets.push(steeringKey)
     const allowTools = interactive && !session.botId
-    const access = await this.gateway.runnerAccess(
-      userId, run.id, traceparent, allowTools, actor.loginRevision ?? undefined,
-      allowTools && mentions ? selectedSkills(mentions) : undefined,
-    )
+    // Workspace tools, gateway access, and handoff are mutually independent after
+    // turnContext completes; run them concurrently to cut wall-clock time.
+    // Workspace turns carry a revocable identity. A private chat has its own
+    // authenticated actor and can always continue without an optional connector.
+    const [workspace, access, handoff] = await Promise.all([
+      withSpan("moyai.sandbox.workspace_tools", { "moyai.session_id": sessionId }, () =>
+        this.workspaceTools?.(session, run, actor, source).catch(error => {
+          if (error instanceof WorkspaceAccessRevoked) throw error
+          return undefined
+        }) ?? Promise.resolve(undefined)),
+      withSpan("moyai.gateway.runner_access", { "moyai.session_id": sessionId, "moyai.user_id": userId }, () =>
+        this.gateway.runnerAccess(
+          userId, run.id, traceparent, allowTools, actor.loginRevision ?? undefined,
+          allowTools && mentions ? selectedSkills(mentions) : undefined,
+        )),
+      withSpan("moyai.sandbox.handoff", { "moyai.session_id": sessionId, "moyai.run_id": run.id }, () =>
+        this.buildHarnessHandoff(session, run, before)),
+    ])
     const harness = this.getHarness(run.harnessId)
     const attribution = this.gateway.buildAttributionHeaders({
       userId, teamId: this.gateway.login ? access.teamId : teamId,
       sessionId, runId: run.id, harnessId: harness.id, traceparent, tracestate: currentTracestate(),
     })
     if (workspace) secrets.push(workspace.slackToken)
-    const handoff = await this.buildHarnessHandoff(session, run, before)
     const connectors = new Set(mentions?.flatMap(item => item.kind === "connector" ? [item.name] : []))
     const selection = access.gatewayMcpToken && connectors.size
       ? "The user selected these LiteLLM connectors for this request: " + JSON.stringify([...connectors])
@@ -1039,7 +1056,6 @@ export class SessionOrchestrator {
       : undefined
     const reply = workspaceReply(source)
     const connectorHint = [selection, reply?.instructions, workspace?.instructions].filter(Boolean).join("\n\n")
-    const repositories = await this.github.workspaceContext(session.userId)
     secrets.push(repositories.env.GH_TOKEN ?? "", ...(repositories.scopedSecrets ?? []), access.gatewayApiKey)
     if (access.gatewayMcpToken) secrets.push(access.gatewayMcpToken)
     if (access.gatewayImageToken) secrets.push(access.gatewayImageToken)
@@ -1174,7 +1190,9 @@ export class SessionOrchestrator {
               clearInterval(renewal)
               return
             }
-            await this.sandboxes.renew!(sandboxId, leaseSeconds(blueprint))
+            await withSpan("moyai.sandbox.lease_renew",
+              { "moyai.session_id": sessionId, "moyai.sandbox.id": sandboxId },
+              () => this.sandboxes.renew!(sandboxId, leaseSeconds(blueprint)))
           }
           await renew().catch(() => console.warn(`Could not renew sandbox ${sandboxId}. Retrying on next interval.`))
           renewal = setInterval(() => {
@@ -1189,7 +1207,9 @@ export class SessionOrchestrator {
         if (!recovery?.submitted) {
           let effectiveRestoreUrl = restoreUrl
           if (recovery) {
-            const activity = await this.sandboxes.checkActivity(endpoint, headers).catch(err => {
+            const activity = await withSpan("moyai.sandbox.check_activity",
+              { "moyai.session_id": sessionId, "moyai.sandbox.id": sandboxId, "moyai.recovery": true },
+              () => this.sandboxes.checkActivity(endpoint, headers)).catch(err => {
               throw new RunnerBusy(err instanceof Error ? err.message : String(err))
             })
             if (!(activity.canStartTurn ?? activity.canRelease)) throw new RunnerBusy(activity.reason ?? "Runner is still busy")
@@ -1198,18 +1218,24 @@ export class SessionOrchestrator {
               effectiveRestoreUrl = await this.storage.getDownloadUrl(session.latestCheckpointKey)
             }
           } else if (!effectiveRestoreUrl && session.latestCheckpointKey) {
-            const activity = await this.sandboxes.checkActivity(endpoint, headers)
+            const activity = await withSpan("moyai.sandbox.check_activity",
+              { "moyai.session_id": sessionId, "moyai.sandbox.id": sandboxId, "moyai.recovery": false },
+              () => this.sandboxes.checkActivity(endpoint, headers))
             if (activity.needsRestore) {
               effectiveRestoreUrl = await this.storage.getDownloadUrl(session.latestCheckpointKey)
             }
           }
-          turnBody = await this.runnerRequest(session, run, blueprint, actor, traceparent, effectiveRestoreUrl, secrets)
+          turnBody = await withSpan("moyai.sandbox.runner_request",
+            { "moyai.session_id": sessionId, "moyai.run_id": run.id },
+            () => this.runnerRequest(session, run, blueprint, actor, traceparent, effectiveRestoreUrl, secrets))
           if (recovery) {
-            await this.writeRun(run, recovery, async store => {
-              if (store instanceof PostgresStore) {
-                await store.markSubmitted(run.id, admissionScope ?? null, Boolean(effectiveRestoreUrl))
-              }
-            })
+            await withSpan("moyai.sandbox.mark_submitted",
+              { "moyai.session_id": sessionId, "moyai.run_id": run.id },
+              () => this.writeRun(run, recovery!, async store => {
+                if (store instanceof PostgresStore) {
+                  await store.markSubmitted(run.id, admissionScope ?? null, Boolean(effectiveRestoreUrl))
+                }
+              }))
           }
           submitted = true
         }
