@@ -560,6 +560,7 @@ export class GitHubAccess {
         "Never push without GitHub authorization or to the base or default branch. Keep local-only changes local. If asked for no PR, push only if explicitly requested.",
         "Use Moyai's Git credential helper. If gh has no suitable token, use git credential fill with the catalog HTTPS clone URL and pass the returned password as GH_TOKEN only to the gh command for that repository. Do not log in interactively, print credentials, or put them in command arguments, remote URLs, or files.",
         "Link the PR and any verified preview from CI or deployments. If blocked, say why and what remains local.",
+        "When authorized follow-up commits materially change that PR's scope, refresh its title and body with gh api --method PATCH repos/<owner>/<repo>/pulls/<number> -f title=... -f body=..., preserving any PR template sections. Do not use gh pr edit for this: it can fail on the deprecated GitHub Projects (classic) GraphQL lookup.",
         "[/Moyai organization repositories]",
       ].map(line => identity && line.startsWith("Keep any configured Git author identity.")
         ? `Use the granted Git author and committer identity, ${identity.name} <${identity.email}>, for commits. It takes precedence over saved Git identity settings for this turn; do not set a competing identity or change persistent Git settings.`
