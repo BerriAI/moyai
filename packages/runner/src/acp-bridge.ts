@@ -702,10 +702,10 @@ export class AcpBridge {
     toolUpdateIntervalMs?: number
   } = {}) {
     this.maxProcesses = positiveInteger(options.maxProcesses ?? process.env.MOYAI_ACP_MAX_PROCESSES, PREWARM_MODELS.size)
-  const idleMs = options.idleMs ?? process.env.MOYAI_ACP_IDLE_MS
-  this.idleMs = positiveInteger(idleMs, 5 * 60_000)
-  this.relayIdleMs = positiveInteger(idleMs, 15 * 60_000)
-  this.preparedIdleMs = positiveInteger(options.preparedIdleMs ?? process.env.MOYAI_ACP_PREPARED_IDLE_MS, (900 - 60) * 1000)
+    const idleMs = options.idleMs ?? process.env.MOYAI_ACP_IDLE_MS
+    this.idleMs = positiveInteger(idleMs, 5 * 60_000)
+    this.relayIdleMs = positiveInteger(idleMs, 15 * 60_000)
+    this.preparedIdleMs = positiveInteger(options.preparedIdleMs ?? process.env.MOYAI_ACP_PREPARED_IDLE_MS, (900 - 60) * 1000)
     this.setupTimeoutMs = positiveInteger(options.setupTimeoutMs ?? process.env.MOYAI_ACP_SETUP_TIMEOUT_MS, 20_000)
     this.promptTimeoutMs = positiveInteger(options.promptTimeoutMs ?? process.env.MOYAI_ACP_PROMPT_TIMEOUT_MS, DEFAULT_PROMPT_TIMEOUT_MS)
     const defaultMaxDuration = Math.max(DEFAULT_MAX_PROMPT_DURATION_MS, this.promptTimeoutMs)
