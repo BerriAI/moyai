@@ -1001,6 +1001,7 @@ export class SessionOrchestrator {
     let restoreUrl: string | null = null
     let restore = recovery?.restore ?? false
     let freshlyBound = false
+    let leaseRenewed = false
     if (recovery?.submitted) {
       if (run.sandboxId !== session.sandboxId || run.writerEpoch !== session.writerEpoch) {
         throw new Error("Workspace ownership changed")
@@ -1017,6 +1018,7 @@ export class SessionOrchestrator {
           throw new SandboxAllocationFailed(error)
         }
         target = allocated
+        leaseRenewed = allocated.leaseRenewed ?? false
         try {
           session = await withPreSubmitSpan("bind_persist", () => this.writeRun(run, recovery, async store => {
             const writerEpoch = await store.incrementWriterEpoch(sessionId)
@@ -1051,7 +1053,7 @@ export class SessionOrchestrator {
         restoreUrl = await this.storage.getDownloadUrl(session.latestCheckpointKey)
       }
     }
-    return { session, target, restoreUrl, freshlyBound }
+    return { session, target, restoreUrl, freshlyBound, leaseRenewed }
   }
 
   private assertRunnerIdentity(session: Session, activity: RunnerActivity, freshlyBound: boolean) {
@@ -1091,9 +1093,9 @@ export class SessionOrchestrator {
       withSpan("moyai.sandbox.turn_context",
         { "moyai.session_id": sessionId, "moyai.run_id": run.id },
         () => this.turnContext(run)),
-      withSpan("moyai.github.workspace_context",
+      withPreSubmitSpan("build_request.github_context", () => withSpan("moyai.github.workspace_context",
         { "moyai.session_id": sessionId, "moyai.user_id": userId },
-        () => withPreSubmitSpan("build_request.github_context", () => this.github.workspaceContext(session.userId))),
+        () => this.github.workspaceContext(session.userId))),
     ])
     const steeringKey = source && !session.botId ? this.steeringKey(session, run.id) : undefined
     if (steeringKey) secrets.push(steeringKey)
@@ -1103,13 +1105,13 @@ export class SessionOrchestrator {
     // Workspace turns carry a revocable identity. A private chat has its own
     // authenticated actor and can always continue without an optional connector.
     const [workspace, access, handoff] = await Promise.all([
-      withSpan("moyai.sandbox.workspace_tools", { "moyai.session_id": sessionId }, () =>
-        withPreSubmitSpan("build_request.slack_auth", async () => this.workspaceTools?.(session, run, actor, source).catch(error => {
+      withPreSubmitSpan("build_request.slack_auth", () =>
+        withSpan("moyai.sandbox.workspace_tools", { "moyai.session_id": sessionId }, async () => this.workspaceTools?.(session, run, actor, source).catch(error => {
           if (error instanceof WorkspaceAccessRevoked) throw error
           return undefined
         }))),
-      withSpan("moyai.gateway.runner_access", { "moyai.session_id": sessionId, "moyai.user_id": userId }, () =>
-        withPreSubmitSpan("build_request.gateway_access", () => this.gateway.runnerAccess(
+      withPreSubmitSpan("build_request.gateway_access", () =>
+        withSpan("moyai.gateway.runner_access", { "moyai.session_id": sessionId, "moyai.user_id": userId }, () => this.gateway.runnerAccess(
           userId, run.id, traceparent, allowTools, actor.loginRevision ?? undefined,
           allowTools && mentions ? selectedSkills(mentions) : undefined,
         ))),
@@ -1284,7 +1286,7 @@ export class SessionOrchestrator {
             current = await this.clearStaleBinding(candidate, run, recovery)
           }
         }
-        const { session, target, restoreUrl } = workspace
+        const { session, target, restoreUrl, leaseRenewed } = workspace
         const sandboxId = session.sandboxId!
         span.setAttribute("moyai.sandbox.id", sandboxId)
         if (this.sandboxes.renew) {
@@ -1297,7 +1299,7 @@ export class SessionOrchestrator {
               { "moyai.session_id": sessionId, "moyai.sandbox.id": sandboxId },
               () => this.sandboxes.renew!(sandboxId, leaseSeconds(blueprint)))
           }
-          await withPreSubmitSpan("lease_renew.initial", renew)
+          if (!leaseRenewed) await withPreSubmitSpan("lease_renew.initial", renew)
             .catch(() => console.warn(`Could not renew sandbox ${sandboxId}. Retrying on next interval.`))
           renewal = setInterval(() => {
             void renew().catch(() => console.warn(`Could not renew sandbox ${sandboxId}. Retrying on next interval.`))

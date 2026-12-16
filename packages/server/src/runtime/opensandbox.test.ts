@@ -368,6 +368,7 @@ describe("OpenSandbox warm capacity", () => {
       ["http://runner.test/health", "http://runner.test/acp/prewarm"])
     const first = await provider.allocate("session-first", blueprint)
     assert.equal(first.fromWarmPool, true)
+    assert.equal(first.leaseRenewed, true)
     assert.equal(first.sandboxId, "sandbox-1")
     assert.equal(renew.mock.callCount(), 1)
     await ready()
