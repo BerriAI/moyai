@@ -7,6 +7,7 @@ import { SkillsHub } from "./skills.js"
 import { stripTrailingSlashes } from "./url.js"
 import type { GatewaySettings } from "./settings.js"
 import type { AppConfig } from "../config.js"
+import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
 import { injectTraceHeaders, withSpan } from "../telemetry.js"
 
 export interface ModelEntry {
@@ -103,7 +104,7 @@ export class LiteLLMGateway {
     const { revision, user } = await withSpan("moyai.gateway.login_account",
       { "moyai.user_id": userId },
       () => login.account(userId, loginRevision))
-    const access = { userId, revision, runId, traceparent, expires: Date.now() + 3600000 }
+    const access = { userId, revision, runId, traceparent, expires: Date.now() + RUN_CREDENTIAL_TTL_MS }
     const relayBase = stripTrailingSlashes(this.config.internalUrl || login.publicUrl)
     return {
       gatewayBaseUrl: `${relayBase}/api/internal/gateway/v1`,
