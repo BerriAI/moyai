@@ -1,7 +1,6 @@
 import { SecretBox } from "./workspace/messages.js"
 import { WebClient } from "@slack/web-api"
 import Fastify from "fastify"
-import { MemoryStore } from "./db/store.js"
 import { describe, it, type TestContext } from "node:test"
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
@@ -16,7 +15,8 @@ import { createRunnerApp } from "@moyai/runner"
 import type { RunnerTurnRequest } from "@moyai/shared"
 import { Sandbox, SandboxApiException } from "@alibaba-group/opensandbox"
 import { loadConfig } from "./config.js"
-import { PostgresStore } from "./db/store.js"
+import { MemoryStore, PostgresStore } from "./db/store.js"
+import { GitHubAccess } from "./github.js"
 import { LiteLLMGateway } from "./gateway/litellm.js"
 import { createServer, type MoyaiServer } from "./index.js"
 import { registerSessionRoutes } from "./routes/sessions.js"
@@ -143,7 +143,23 @@ describe("built web delivery", () => {
       const response = await server.app.inject({ url: path, headers: { "accept-encoding": "br, gzip" } })
       assert.equal(response.statusCode, 404)
       assert.equal(response.headers["content-encoding"], undefined)
+      assert.equal(response.headers["cache-control"], "no-store")
     }
+  })
+
+  it("marks missing asset chunks no-store so CDNs never cache rollout 404s", async t => {
+    const { server } = await fixture(t)
+    const missing = await server.app.inject({
+      url: "/assets/missing-chunk.js", headers: { "accept-encoding": "br, gzip" },
+    })
+    assert.equal(missing.statusCode, 404)
+    assert.equal(missing.headers["cache-control"], "no-store")
+    const missingCss = await server.app.inject({ url: "/assets/missing-chunk.css" })
+    assert.equal(missingCss.statusCode, 404)
+    assert.equal(missingCss.headers["cache-control"], "no-store")
+    const html = await server.app.inject({ url: "/index.html" })
+    assert.equal(html.statusCode, 200)
+    assert.equal(html.headers["cache-control"], "no-cache")
   })
 
   it("does not apply static caching or compression to API responses and live event streams", async t => {
@@ -359,6 +375,25 @@ async function scriptedRunnerFixture(t: TestContext, streams: Record<string, unk
 }
 
 describe("@moyai/server end-to-end lifecycle", () => {
+  it("reserves delegation continuation keys on both client message routes", async t => {
+    const server = await createServer({
+      config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
+    })
+    t.after(() => server.close())
+    const operationKey = "delegation-result:child-run"
+    const create = await server.app.inject({
+      method: "POST", url: "/api/sessions", payload: { prompt: "Check the tests", operationKey },
+    })
+    assert.equal(create.statusCode, 400)
+    assert.deepEqual((await server.app.inject("/api/sessions")).json().sessions, [])
+    const session = (await server.app.inject({ method: "POST", url: "/api/sessions" })).json().session
+    const send = await server.app.inject({
+      method: "POST", url: `/api/sessions/${session.id}/messages`, payload: { content: "Check the tests", operationKey },
+    })
+    assert.equal(send.statusCode, 400)
+    assert.deepEqual(await server.store.listRuns(session.id), [])
+  })
+
   it("defaults new sessions to Claude Code with Fable 5 when no harness or model is supplied", async t => {
     const server = await createServer({
       config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
@@ -654,6 +689,13 @@ describe("@moyai/server end-to-end lifecycle", () => {
       messages: Array<{ role: string; content: string }>
     }> = []
     const gatewayServer = createHttpServer(async (req, res) => {
+      if (req.url === "/model/info") {
+        res.writeHead(200, { "content-type": "application/json" })
+        res.end(JSON.stringify({ data: [{
+          model_name: "claude-sonnet-4", model_info: { mode: "chat", supports_reasoning: true, max_output_tokens: 4096 },
+        }] }))
+        return
+      }
       if (req.url?.endsWith("/models")) {
         res.writeHead(200, { "content-type": "application/json" })
         res.end(JSON.stringify({ data: [{ id: "claude-sonnet-4", owned_by: "anthropic" }] }))
@@ -672,6 +714,13 @@ describe("@moyai/server end-to-end lifecycle", () => {
       for await (const chunk of req) chunks.push(Buffer.from(chunk))
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
         messages?: Array<{ role: string; content: string }>
+        model?: string
+        reasoning_effort?: string
+        max_completion_tokens?: number
+      }
+      if (body.model === "claude-sonnet-4") {
+        assert.equal(body.reasoning_effort, "medium")
+        assert.equal(body.max_completion_tokens, 4096)
       }
       capturedPrompts.push({
         runId,
@@ -1825,9 +1874,10 @@ describe("@moyai/server end-to-end lifecycle", () => {
 
     await orchestrator.failInterruptedTurn({ id: run.id, sessionId, runId: run.id, kind: "turn" }, false)
     assert.deepEqual(connects, ["reclaimed"])
-    const failed = await store.getRun(run.id)
-    assert.equal(failed?.status, "failed")
-    assert.match(failed?.error ?? "", /turn activity was cancelled/i)
+    const interrupted = await store.getRun(run.id)
+    assert.equal(interrupted?.status, "interrupted")
+    const event = (await store.listEvents(sessionId)).find(event => event.runId === run.id && event.payload.status === "interrupted")
+    assert.match(String(event?.payload.message ?? ""), /turn activity was cancelled/i)
     const reclaimed = await store.getSession(sessionId)
     assert.equal(reclaimed?.sandboxId, null)
     assert.equal(reclaimed?.sandboxEndpoint, null)
@@ -2024,10 +2074,10 @@ describe("@moyai/server end-to-end lifecycle", () => {
 
   it("does not retry checkpointing a deleted OpenSandbox on every idle reaper tick", async t => {
     const sandboxId = "deleted-sandbox"
-    const endpointLookups: string[] = []
+    const sandboxLookups: string[] = []
     const opensandbox = createHttpServer((req, res) => {
-      if (req.method === "GET" && req.url?.includes(`/sandboxes/${sandboxId}/endpoints/`)) {
-        endpointLookups.push(req.url)
+      if (req.method === "GET" && req.url?.includes(`/sandboxes/${sandboxId}`)) {
+        sandboxLookups.push(req.url)
       }
       res.writeHead(404, { "content-type": "application/json" })
       res.end(JSON.stringify({ code: "SANDBOX_NOT_FOUND", message: `Sandbox '${sandboxId}' not found` }))
@@ -2061,10 +2111,10 @@ describe("@moyai/server end-to-end lifecycle", () => {
     }, { times: 1 })
     await server.orchestrator.reapIdleSessions()
     assert.equal(listing.mock.callCount(), 1)
-    assert.equal(endpointLookups.length, 1, "the first tick must observe the missing sandbox")
+    assert.deepEqual(sandboxLookups, [`/v1/sandboxes/${sandboxId}`], "the first tick must observe the missing sandbox")
     assert.equal((await server.store.getSession(session.id))?.sandboxId, null, "an unrelated event must not prevent cleanup")
     await server.orchestrator.reapIdleSessions()
-    assert.equal(endpointLookups.length, 1, "the second tick must not reconnect to the missing sandbox")
+    assert.equal(sandboxLookups.length, 1, "the second tick must not reconnect to the missing sandbox")
     const reaped = await server.store.getSession(session.id)
     assert.equal(reaped?.sandboxId, null)
     assert.equal(reaped?.latestCheckpointKey, checkpointKey)
@@ -2180,11 +2230,12 @@ describe("@moyai/server end-to-end lifecycle", () => {
   })
 
   it("keeps reaping other deleted sandboxes when publishing a release fails", async t => {
+    const released: string[] = []
     const provider: SandboxProvider = {
       connect: async () => { throw new SandboxApiException({ statusCode: 404 }) },
       allocate: async () => assert.fail("unexpected allocation"),
       checkActivity: async () => assert.fail("unexpected activity probe"),
-      release: async () => assert.fail("unexpected release"),
+      release: async sandboxId => { released.push(sandboxId) },
       status: () => assert.fail("unexpected pool status"),
       close: async () => {},
     }
@@ -2207,6 +2258,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
     for (const session of sessions) assert.equal((await server.store.getSession(session.id))?.sandboxId, null)
     assert.equal((await server.store.listEvents(sessions[1].id)).at(-1)?.kind, "sandbox_released")
     assert.match(String(warn.mock.calls[0]?.arguments[0]), /Could not publish sandbox release/)
+    assert.deepEqual(released, [])
   })
 
   it("streams live session list updates over SSE on GET /api/sessions/stream", async t => {
@@ -2466,6 +2518,61 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(final?.sandboxEndpoint, "http://replacement.invalid")
     assert.equal(final?.status, "running")
   })
+
+it("consumes workspaceContext rejection when turnContext rejects concurrently", async t => {
+  // Regression for the floating-promise bug: workspaceContext starts before turnContext
+  // is awaited, so if turnContext rejects before we reach the Promise.all that includes
+  // repositoriesPromise, the GitHub rejection would surface as an unhandledRejection.
+  // The fix joins both into a single Promise.all immediately.
+  const unhandled: Error[] = []
+  const listener = (err: Error) => unhandled.push(err as Error)
+  process.on("unhandledRejection", listener)
+  t.after(() => process.off("unhandledRejection", listener))
+
+  const githubError = new Error("github-unreachable")
+  const workspaceContext = t.mock.fn(() => new Promise<never>((_, rej) => setImmediate(() => rej(githubError))))
+  const store = new MemoryStore()
+  const orchestrator = new SessionOrchestrator(
+    loadConfig({ MOYAI_TEMPORAL_ENABLED: "false" }),
+    store,
+    {} as never,  // sandboxes (not reached)
+    {} as never,  // storage (not reached)
+    {} as never,  // gateway (not reached)
+    { workspaceContext } as unknown as GitHubAccess,
+  )
+
+  // Make turnContext reject synchronously — simulates DB being unavailable while
+  // workspaceContext is still in flight (the race window the bug was about).
+  ;(orchestrator as unknown as Record<string, unknown>).turnContext = async () => { throw new Error("db-down") }
+
+  const session = await orchestrator.createSession({ userId: "u-test", harnessId: "codex" })
+  t.after(() => store.deleteSession(session.id))
+  const actor = { userId: "u-test", teamId: null, interactive: false }
+  const internal = orchestrator as unknown as {
+    prepareGitHubContext(session: unknown, actor: unknown): Promise<unknown>
+    runnerRequest(...a: unknown[]): Promise<unknown>
+  }
+
+  await assert.rejects(
+    () => internal.runnerRequest(
+      session,
+      { id: "run-test", sessionId: session.id },
+      {},
+      actor,
+      "00-0000000000000000000000000000000-0000000000000000-00",
+      null,
+      [],
+      internal.prepareGitHubContext(session, actor),
+    ),
+    /db-down/,
+  )
+
+  // Drain the event loop so the deferred github rejection has time to settle.
+  await new Promise(resolve => setImmediate(resolve))
+
+  assert.equal(workspaceContext.mock.callCount(), 1)
+  assert.equal(unhandled.length, 0, "workspaceContext rejection must be consumed by Promise.all, not leaked")
+})
 })
 
 describe("stale approval expiry", () => {
