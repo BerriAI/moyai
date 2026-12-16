@@ -182,6 +182,8 @@ Moyai shows Slack's native working indicator in the thread while preparing and r
 
 Invite the bot to a channel and @mention it. If you haven't linked your account, Moyai sends you a private Slack reply with a link. Open it, sign in if prompted, confirm the Slack user and workspace, then @mention the bot again to start a session. You can also send `link` in a DM to the bot and paste the five-minute code into **Integrations → Link Slack**. Moyai replies in the same thread, and the linked account that started the session can continue by replying without another mention. Existing apps need `message.channels` and `message.groups` events and the corresponding `channels:history` and `groups:history` bot scopes; see **Manage** for the app settings, then reinstall in Slack. When LiteLLM sign-in is enabled, the DM code flow also lets you opt in to personal Gateway MCP tools in DMs. Review approvals in Moyai. Send `unlink` in a DM to remove the link.
 
+If a mention starts a session in an existing thread, Moyai includes a bounded excerpt of earlier thread messages in the first prompt. If Slack does not let the bot read the thread, Moyai starts with the mention alone.
+
 For deployment operators: the Slack callback needs Moyai's public HTTPS URL, and Slack must be able to POST to `/hooks/slack/events` without interactive proxy authentication. PostgreSQL and a persistent `MOYAI_SESSION_SECRET` are required for encrypted storage. To supply an app ahead of time, optionally set `SLACK_CLIENT_ID`, `SLACK_CLIENT_SECRET`, and `SLACK_SIGNING_SECRET` on the server. No Slack environment variables are needed when setting up an app in Moyai.
 
 ## Accounts, roles, and single sign-on

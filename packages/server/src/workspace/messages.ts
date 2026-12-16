@@ -71,6 +71,7 @@ export interface WorkspaceContext {
   progress?(phase: WorkspaceProgress): void
   isCurrentInstallation?(): Promise<boolean>
   offerProfileLink?(): Promise<void>
+  loadThreadContext?(): Promise<string | undefined>
   reply(text: string): Promise<unknown>
 }
 
@@ -467,6 +468,16 @@ export class WorkspaceMessages {
           loginRevision: revision,
         },
       })
+      let threadContext: string | undefined
+      if (!existing && session.latestEventSeq === 0 && context.loadThreadContext) {
+        threadContext = await context.loadThreadContext().catch(() => undefined)
+        if (signal.aborted || await context.isCurrentInstallation?.() === false
+          || !await this.canDeliver(installation, sender.id, userId, revision)) return
+        const current = await this.store.getSession(session.id)
+        if (!current || current.userId !== userId || current.teamId !== session.teamId) return
+        session = current
+        if (session.latestEventSeq > 0) threadContext = undefined
+      }
       const deadline = Date.now() + turnWaitMs
       let started: Awaited<ReturnType<WorkspaceSessions["startTurn"]>>
       for (;;) {
@@ -479,7 +490,8 @@ export class WorkspaceMessages {
           try {
             if (session.status === "checkpointing" || session.status === "waiting_approval") throw new SessionBusy()
             started = await this.sessions.startTurn({
-              userId, sessionId: session.id, teamId: session.teamId, prompt, operationKey: message.id,
+              userId, sessionId: session.id, teamId: session.teamId,
+              prompt: threadContext ? `${prompt}\n\n${threadContext}` : prompt, operationKey: message.id,
               interactive: Boolean(this.login && direct && link.allowTools === true), loginRevision: revision,
             })
             break
