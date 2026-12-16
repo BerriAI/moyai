@@ -47,7 +47,7 @@ async function fixture(
     member: true, unavailable: false, unlinkOnRead: false, leaveOnRead: false,
     stream: [] as RunnerStreamEvent[], question: "check", offlineTools: false,
     body: undefined as ReadableStream<Uint8Array> | undefined,
-    teammate: false, lookup: async () => {},
+    teammate: false, lookup: async () => {}, missingMembershipScope: false,
   }
   const notices: string[] = []
   const turns: RunnerTurnRequest[] = []
@@ -124,9 +124,11 @@ async function fixture(
         context_team_id: "T1", is_archived: false, is_private: args.channel === "C4", is_shared: false, is_ext_shared: false,
         ...controls.channels.get(String(args.channel)),
       } }
-      case "conversations.members": return args.cursor
-        ? { ok: true, members: controls.member && args.channel !== "C2" ? ["U2"] : [] }
-        : { ok: true, members: controls.teammate ? ["U1", "U3"] : ["U1"], response_metadata: { next_cursor: "next" } }
+      case "conversations.members":
+        if (controls.missingMembershipScope) throw new WebAPIPlatformError({ ok: false, error: "missing_scope" })
+        return args.cursor
+          ? { ok: true, members: controls.member && args.channel !== "C2" ? ["U2"] : [] }
+          : { ok: true, members: controls.teammate ? ["U1", "U3"] : ["U1"], response_metadata: { next_cursor: "next" } }
       case "conversations.history":
         controls.reads.push(String(args.channel))
         controls.afterHistory?.()
@@ -473,6 +475,45 @@ for (const reason of ["silence", "left", "relinked", "web", "unconfirmed", "reje
     await workspace.recover()
     assert.deepEqual(notices, reason === "rejected" || reason === "unconfirmed" ? ["Result"] : [])
     assert.equal(sends.length, reason === "unconfirmed" ? 1 : 0)
+  })
+}
+
+for (const scenario of ["live", "restarted", "teammate"] as const) {
+  test(`a signed mention without channel read access keeps replies in place (${scenario})`, async t => {
+    const { start, complete, workspace, controls, join, store, sessions, notices, rpc } = await fixture(t)
+    controls.question = "hi"
+    controls.stream = [{ type: "complete", text: "Hi!" }]
+    const { runId, sessionId } = await start()
+    if (scenario === "teammate") await join(runId)
+    controls.missingMembershipScope = true
+    const read = await rpc(1, "read_thread", {})
+    assert.ok(read.statusCode === 403 || read.json().result.isError)
+    if (scenario === "live") {
+      await complete()
+      await workspace.recover()
+      assert.deepEqual(notices, ["Hi!"])
+      return
+    }
+
+    await workspace.close()
+    await complete()
+    const posts: string[] = []
+    const replica = new SlackWorkspace(store, config, sessions, undefined, undefined, undefined, undefined,
+      async (_token, target, text) => {
+        assert.deepEqual(target, { channel: "C1", threadTs: "1700.123", senderId: "U2" })
+        posts.push(text)
+        return "1800.100"
+      },
+      async (_token, _target, text) => { notices.push(text) },
+    )
+    t.after(() => replica.close())
+    const installation = (await replica.current())!.installation
+    assert.ok(await replica.messages.isLinked(installation, actor.userId))
+    assert.equal((await replica.threadFor((await store.getSession(sessionId))!))?.senderId, "U2")
+    await replica.recover()
+    await replica.recover()
+    assert.deepEqual(posts, scenario === "teammate" ? [] : ["Hi!"])
+    assert.equal(notices.length, scenario === "teammate" ? 1 : 0)
   })
 }
 
