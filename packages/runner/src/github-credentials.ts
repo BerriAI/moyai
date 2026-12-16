@@ -8,7 +8,7 @@ const scopedFileKey = "MOYAI_GITHUB_CREDENTIAL_FILE"
 const identityKey = "MOYAI_GIT_COMMITTER"
 
 export type GitIdentity = { name: string; email: string }
-export type GitHubTurnFiles = { credentials?: string; gitConfig?: string }
+export type GitHubTurnFiles = { credentials?: string; gitConfig?: string; gitDefaults?: SessionGitDefaults }
 
 export function hasGitHubCredentials(env: Record<string, string>): boolean {
   return Boolean(env[scopedTokensKey] || env.GITHUB_TOKEN || env.GH_TOKEN)
@@ -49,58 +49,55 @@ function configValue(value: string): string {
  * Session Git defaults for one grant. Inherited global configuration still applies
  * beneath the grant: the granted identity replaces an identity baked into the image's
  * global configuration, while repository configuration, command-line configuration,
- * and ident environment variables still override the grant. A managed include carries
- * the per-turn identity separately so settings saved in the including file persist.
+ * and ident environment variables still override the grant.
  */
 export function gitIdentityConfig(
   identity: GitIdentity | undefined,
   inheritedEnv: Record<string, string | undefined>,
-  managedInclude?: string,
 ): string {
   const { GIT_CONFIG_GLOBAL, XDG_CONFIG_HOME, HOME } = inheritedEnv
   const inherited = GIT_CONFIG_GLOBAL ? [GIT_CONFIG_GLOBAL] : [
     ...(XDG_CONFIG_HOME ? [join(XDG_CONFIG_HOME, "git", "config")] : HOME ? [join(HOME, ".config", "git", "config")] : []),
     ...(HOME ? [join(HOME, ".gitconfig")] : []),
   ]
-  const includes = [...inherited, ...(managedInclude ? [managedInclude] : [])].filter(path => !/[\p{Cc}]/u.test(path))
+  const includes = inherited.filter(path => !/[\p{Cc}]/u.test(path))
   const lines = includes.length ? ["[include]", ...includes.map(path => `\tpath = ${configValue(path)}`)] : []
   if (identity) lines.push("[user]", `\tname = ${configValue(identity.name)}`, `\temail = ${configValue(identity.email)}`)
   return lines.join("\n") + "\n"
 }
 
 /**
- * Session-stable Git defaults. The file GIT_CONFIG_GLOBAL points at is written once,
- * so `git config --global` writes made by the harness persist across turns; only the
- * managed identity include is rewritten at turn boundaries.
+ * Git reads temporary defaults at system scope, below the writable workspace-global
+ * file and repository settings. Only the workspace-global file is checkpointed.
  */
-export class SessionGitDefaults {
+class SessionGitDefaults {
   private readonly dir = mkdtempSync(join(tmpdir(), "moyai-git-"))
-  private readonly gitConfig = join(this.dir, "gitconfig")
-  private readonly identityConfig = join(this.dir, "identity.gitconfig")
-  private configured = false
+  private readonly defaultsConfig = join(this.dir, "gitconfig")
+  private inheritedConfig = ""
 
-  configure(inheritedEnv: Record<string, string | undefined>): string {
-    if (!this.configured) {
-      this.configured = true
-      try {
-        writeFileSync(this.identityConfig, gitIdentityConfig(undefined, {}), { mode: 0o600, flag: "wx" })
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
-      }
-      writeFileSync(this.gitConfig, gitIdentityConfig(undefined, inheritedEnv, this.identityConfig), { mode: 0o600 })
-    }
-    return this.gitConfig
+  constructor(private readonly workspaceRoot: string) {}
+
+  environment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+    const noSystem = env.GIT_CONFIG_NOSYSTEM
+    const system = noSystem && !/^(?:false|no|off|0)$/i.test(noSystem) ? undefined : env.GIT_CONFIG_SYSTEM || "/etc/gitconfig"
+    this.inheritedConfig = (system && !/[\p{Cc}]/u.test(system) ? `[include]\n\tpath = ${configValue(system)}\n` : "") +
+      gitIdentityConfig(undefined, env)
+    this.end()
+    delete env.GIT_CONFIG_NOSYSTEM
+    env.GIT_CONFIG_SYSTEM = this.defaultsConfig
+    env.GIT_CONFIG_GLOBAL = join(this.workspaceRoot, ".moyai-gitconfig")
+    return env
   }
 
   begin(turnEnv: Record<string, string>): void {
     // Apply the turn's granted identity; each turn replaces the previous one.
-    writeFileSync(this.identityConfig, gitIdentityConfig(gitIdentity(turnEnv), {}), { mode: 0o600 })
+    writeFileSync(this.defaultsConfig, this.inheritedConfig + gitIdentityConfig(gitIdentity(turnEnv), {}), { mode: 0o600 })
   }
 
   end(): void {
     try {
       // Idle sessions keep inherited and session-saved configuration, never the previous grant's identity.
-      writeFileSync(this.identityConfig, gitIdentityConfig(undefined, {}), { mode: 0o600 })
+      if (this.inheritedConfig) writeFileSync(this.defaultsConfig, this.inheritedConfig, { mode: 0o600 })
     } catch {
       // A closed session has nothing to restore.
     }
@@ -109,26 +106,6 @@ export class SessionGitDefaults {
   close(): void {
     rmSync(this.dir, { recursive: true, force: true })
   }
-}
-
-// Turn-scoped harness processes die with their turn, so their saved Git settings
-// live in per-session defaults owned by the runner process instead.
-const turnScopedDefaults = new Map<string, SessionGitDefaults>()
-
-function sessionGitDefaults(sessionKey: string): SessionGitDefaults {
-  let defaults = turnScopedDefaults.get(sessionKey)
-  if (defaults) {
-    turnScopedDefaults.delete(sessionKey)
-  } else {
-    for (const [oldest, evicted] of turnScopedDefaults) {
-      if (turnScopedDefaults.size < 32) break
-      evicted.close()
-      turnScopedDefaults.delete(oldest)
-    }
-    defaults = new SessionGitDefaults()
-  }
-  turnScopedDefaults.set(sessionKey, defaults)
-  return defaults
 }
 
 function configureCredentialHelper(env: NodeJS.ProcessEnv, command: string, useHttpPath: boolean): void {
@@ -167,14 +144,14 @@ export function scopedGitHubTokens(serialized?: string): string[] {
 export async function withGitHubCredentialFile<T>(
   turnEnv: Record<string, string>,
   run: (files?: GitHubTurnFiles) => Promise<T>,
-  sessionKey?: string,
+  workspaceRoot?: string,
 ): Promise<T> {
   const scoped = turnEnv[scopedTokensKey]
   const identity = gitIdentity(turnEnv)
-  if (!scoped && !identity) return run()
+  if (!scoped && !identity && workspaceRoot === undefined) return run()
   if (scoped && scopedGitHubTokens(scoped).length === 0) throw new Error("Invalid GitHub installation credentials")
   const dir = await mkdtemp(join(tmpdir(), "moyai-github-"))
-  const defaults = identity && sessionKey !== undefined ? sessionGitDefaults(sessionKey) : undefined
+  const defaults = workspaceRoot !== undefined ? new SessionGitDefaults(workspaceRoot) : undefined
   try {
     const files: GitHubTurnFiles = {}
     if (scoped) {
@@ -182,15 +159,14 @@ export async function withGitHubCredentialFile<T>(
       await writeFile(files.credentials, scoped, { mode: 0o600 })
     }
     if (defaults) {
-      files.gitConfig = defaults.configure({ ...process.env, ...turnEnv })
-      defaults.begin(turnEnv)
+      files.gitDefaults = defaults
     } else if (identity) {
       files.gitConfig = join(dir, "gitconfig")
       await writeFile(files.gitConfig, gitIdentityConfig(identity, { ...process.env, ...turnEnv }), { mode: 0o600 })
     }
     return await run(files)
   } finally {
-    defaults?.end()
+    defaults?.close()
     await rm(dir, { recursive: true, force: true })
   }
 }
@@ -206,6 +182,10 @@ export function withGitHubCredentials(
 ): NodeJS.ProcessEnv {
   const env = withoutGitHubCredentials(baseEnv)
   if (files?.gitConfig) env.GIT_CONFIG_GLOBAL = files.gitConfig
+  if (files?.gitDefaults) {
+    files.gitDefaults.environment(env)
+    files.gitDefaults.begin(turnEnv)
+  }
   const scoped = turnEnv[scopedTokensKey]
   const token = scoped ? "" : turnEnv.GITHUB_TOKEN || turnEnv.GH_TOKEN
   // A recycled runner must not inherit credentials from its own environment.
@@ -236,15 +216,17 @@ export class GitHubCredentialLease {
   private readonly dir = mkdtempSync(join(tmpdir(), "moyai-github-"))
   private readonly file = join(this.dir, "credentials.json")
   private readonly hosts = join(this.dir, "hosts.yml")
-  private readonly defaults = new SessionGitDefaults()
+  private readonly defaults: SessionGitDefaults
+
+  constructor(workspaceRoot: string) {
+    this.defaults = new SessionGitDefaults(workspaceRoot)
+  }
 
   environment(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
     const env = withoutGitHubCredentials(baseEnv)
     env[scopedFileKey] = this.file
     env.GH_CONFIG_DIR = this.dir
-    env.GIT_CONFIG_GLOBAL = this.defaults.configure({
-      GIT_CONFIG_GLOBAL: baseEnv.GIT_CONFIG_GLOBAL, XDG_CONFIG_HOME: baseEnv.XDG_CONFIG_HOME, HOME: baseEnv.HOME,
-    })
+    this.defaults.environment(env)
     configureCredentialHelper(env, `!f() { if [ "$1" = get ]; then node -e '
       const input = require("node:fs").readFileSync(0, "utf8");
       const path = input.match(/^path=(.*)$/m)?.[1]?.replace(/[.]git$/i, "").toLowerCase();
