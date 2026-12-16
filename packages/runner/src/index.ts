@@ -435,6 +435,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
     // Claim the workspace before the first await, including checkpoint restore.
     const controller = activity.startRun(parsed.runId)
+    const resumePreparation = parsed.restoreUrl && process.env.MOYAI_ACP_PREWARM === "true" ? new AbortController() : undefined
     admissions.set(parsed.runId, "started")
     decisions.clear()
     const stream = new TurnStream(parsed.runId, parsed.sessionId, parsed.writerEpoch)
@@ -525,6 +526,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
             )
           }
           controller.signal.throwIfAborted()
+          const preparingResume = resumePreparation && !workspaceLost
+            ? bridge.prepareRestoredResume(parsed, workspaceDir, Boolean((computer && parsed.computerKey) || parsed.gatewayImageToken),
+              AbortSignal.any([controller.signal, resumePreparation.signal])).catch(() => {})
+            : undefined
           const additionalServers: Record<string, { url: string; token: string }> = {}
           const prepared = await skills.begin(parsed, controller.signal)
           if (slack) {
@@ -542,6 +547,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           const inputs = parsed.inputFiles ? await prepare(prepared?.prompt ?? parsed.prompt, parsed.inputFiles) : undefined
           const turn = { ...parsed, ...prepared, ...inputs, skills: undefined, computer: local, additionalServers, steering: input,
             ...(workspaceLost ? { nativeSessionId: null } : {}) }
+          if (preparingResume) await preparingResume
           await withRedactedSecrets(tokens, () =>
             bridge.runTurn(turn, workspaceDir, controller.signal, local ? computerEvents(emit) : emit, secret => secrets.push(secret))
               .catch(error => { throw redactRunnerError(error) }),
@@ -557,6 +563,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       })
       .finally(() => images.end())
       .finally(async () => {
+        if (resumePreparation) {
+          resumePreparation.abort()
+          await bridge.discardRestoredResume(parsed.runId)
+        }
         await input.disconnect()
         await skills.end().catch(() => {
           stream.emit({ type: "status", message: "Could not remove temporary skill files." }, secrets)
