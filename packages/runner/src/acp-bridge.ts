@@ -588,6 +588,11 @@ type LiveProcess = {
   redactStderr?: (text: string) => string
 }
 
+function canUsePrewarm(req: AcpTurn): boolean {
+  return REUSABLE_HARNESS_COMMANDS.has(req.harness.command)
+    || (req.harness.command === "hermes" && !hasGitHubCredentials(req.env))
+}
+
 const MAX_STDERR_BYTES = 8 * 1024
 const MAX_ERROR_DETAIL_CHARS = 300
 
@@ -706,9 +711,11 @@ export class AcpBridge {
     entry: LiveProcess
     harness: AcpTurn["harness"]
     workspace: string
+    workspaceRoot: string
     env: NodeJS.ProcessEnv
     ready: Promise<void>
     restore?: RestoredTurn
+    claim?: AcpTurn
   }>()
   private readonly fingerprintKey = randomBytes(32)
   private readonly relay = new AcpRelay()
@@ -855,18 +862,22 @@ export class AcpBridge {
     entry.prewarmModel = model
     let finish!: () => void
     const ready = new Promise<void>(resolve => { finish = resolve })
-    const prepared = { entry, harness, workspace: resolve(cwd), env, ready, restore: restore && {
-      runId: restore.runId, sessionId: restore.sessionId, writerEpoch: restore.writerEpoch, modelId: restore.modelId,
-    } }
+    const prepared: NonNullable<ReturnType<typeof this.prepared.get>> = {
+      entry, harness, workspace: resolve(cwd), workspaceRoot, env, ready, restore: restore && {
+        runId: restore.runId, sessionId: restore.sessionId, writerEpoch: restore.writerEpoch, modelId: restore.modelId,
+      },
+    }
     this.prepared.set(harness.id, prepared)
     const expire = () => {
       if (this.prepared.get(harness.id) === prepared) return this.dispose(entry)
     }
-    const setup = AbortSignal.any([signal, AbortSignal.timeout(this.setupTimeoutMs)])
+    const setup = AbortSignal.timeout(this.setupTimeoutMs)
     const dispose = () => void expire()
+    const onPrewarmAbort = () => { if (!prepared.claim) dispose() }
+    signal.addEventListener("abort", onPrewarmAbort, { once: true })
     setup.addEventListener("abort", dispose, { once: true })
     try {
-      setup.throwIfAborted()
+      signal.throwIfAborted()
       entry.initialized = await this.initialize(entry, harness.id)
       if (restore) {
         const capabilities = entry.initialized.agentCapabilities
@@ -897,13 +908,14 @@ export class AcpBridge {
       setup.throwIfAborted()
       entry.connection.signal.throwIfAborted()
       entry.busy = false
-      entry.idleTimer = setTimeout(dispose, this.preparedIdleMs).unref()
+      if (!prepared.claim) entry.idleTimer = setTimeout(dispose, this.preparedIdleMs).unref()
       return true
     } catch {
       await expire()
       return false
     } finally {
       setup.removeEventListener("abort", dispose)
+      signal.removeEventListener("abort", onPrewarmAbort)
       finish()
     }
   }
@@ -913,6 +925,7 @@ export class AcpBridge {
     fingerprint: string,
     directGatewayKey: string | undefined,
     req: AcpTurn,
+    nativeSessionId: string | null,
     cwd: string,
     workspaceRoot: string,
     environment: (relay: AcpRelaySession | undefined, git: GitHubCredentialLease | undefined) => NodeJS.ProcessEnv,
@@ -939,7 +952,7 @@ export class AcpBridge {
           && Boolean(current.sessionId && current.capabilities?.sessionCapabilities?.resume)
         const invalidation = (current.cwd !== cwd && !canRebindCheckout) || current.fingerprint !== fingerprint ? "config_changed"
           : current.directGatewayKey !== directGatewayKey ? "credential_changed"
-          : current.sessionId !== req.nativeSessionId ? "session_changed"
+          : current.sessionId !== nativeSessionId ? "session_changed"
           : current.connection.signal.aborted || current.child.exitCode !== null || current.child.signalCode !== null
             ? "disconnected" : undefined
         if (invalidation) {
@@ -955,13 +968,13 @@ export class AcpBridge {
         return current
       }
       const prepared = this.prepared.get(req.harness.id)
-      if (prepared) {
+      if (prepared && (!prepared.claim || prepared.claim === req)) {
         const { entry } = prepared
         const restore = prepared.restore
         const resumeMatches = restore
-          ? entry.sessionId === req.nativeSessionId && restore.runId === req.runId && restore.sessionId === req.sessionId
+          ? entry.sessionId === nativeSessionId && restore.runId === req.runId && restore.sessionId === req.sessionId
             && restore.writerEpoch === req.writerEpoch && restore.modelId === req.modelId
-          : !req.nativeSessionId
+          : !nativeSessionId
         const rejection = entry.disposal || entry.connection.signal.aborted || entry.child.exitCode !== null || entry.child.signalCode !== null
           ? "dead"
           : !canClaimPrewarm ? "relay_ineligible" : !resumeMatches ? "resume_ineligible"
@@ -994,7 +1007,7 @@ export class AcpBridge {
           entry.owner = { workspaceRoot, sessionId: req.sessionId, writerEpoch: req.writerEpoch }
           entry.busy = true
           this.processes.set(key, entry)
-          for (const { entry: unused } of this.prepared.values()) void this.dispose(unused)
+          for (const { entry: unused, claim } of this.prepared.values()) if (!claim) void this.dispose(unused)
           void entry.exited.then(() => { if (this.processes.get(key) === entry) this.processes.delete(key) })
           reportCache("prewarmed")
           return entry
@@ -1004,17 +1017,17 @@ export class AcpBridge {
         continue
       }
       if (this.prepared.size + this.processes.size >= this.maxProcesses) {
-        const oldestIdle = this.prepared.values().next().value?.entry ??
+        const oldestIdle = [...this.prepared.values()].find(({ claim }) => !claim)?.entry ??
           [...this.processes.values()].find(entry => !entry.busy || entry.disposal)
         if (!oldestIdle) throw new Error("ACP process capacity reached")
         await this.dispose(oldestIdle)
         continue
       }
       const entry = this.spawnProcess(req.harness, cwd, environment, fingerprint, directGatewayKey,
-        req.nativeSessionId, relayBase, leaseGit ? workspaceRoot : undefined)
+        nativeSessionId, relayBase, leaseGit ? workspaceRoot : undefined)
       entry.owner = { workspaceRoot, sessionId: req.sessionId, writerEpoch: req.writerEpoch }
       this.processes.set(key, entry)
-      for (const { entry: unused } of this.prepared.values()) void this.dispose(unused)
+      for (const { entry: unused, claim } of this.prepared.values()) if (!claim) void this.dispose(unused)
       reportCache("miss")
       reportPrewarmRejection("absent")
       void entry.exited.then(() => { if (this.processes.get(key) === entry) this.processes.delete(key) })
@@ -1081,7 +1094,29 @@ export class AcpBridge {
     addSecret?: (secret: string) => void,
   ): Promise<void> {
     if (this.closed) throw new Error("ACP bridge is closed")
+    signal.throwIfAborted()
     const workspaceRoot = resolve(workspaceDir)
+    const prepared = this.prepared.get(req.harness.id)
+    if (prepared && !prepared.restore && !prepared.claim && !prepared.entry.disposal && prepared.entry.busy
+      && prepared.workspaceRoot === workspaceRoot && !req.nativeSessionId && canUsePrewarm(req)
+      && JSON.stringify(prepared.harness) === JSON.stringify(req.harness)
+      && (req.gatewayModelMetadata || stripTrailingSlashes(req.gatewayBaseUrl).endsWith("/api/internal/gateway/v1"))) {
+      prepared.claim = req
+    }
+    try {
+      await this.dispatchTurn(req, workspaceRoot, signal, emit, addSecret)
+    } finally {
+      if (prepared?.claim === req && this.prepared.get(req.harness.id) === prepared) await this.dispose(prepared.entry)
+    }
+  }
+
+  private async dispatchTurn(
+    req: AcpTurn,
+    workspaceRoot: string,
+    signal: AbortSignal,
+    emit: (event: RunnerStreamEvent) => void,
+    addSecret?: (secret: string) => void,
+  ): Promise<void> {
     await Promise.all([...this.processes.values()]
       .filter(entry => !entry.busy && entry.owner?.workspaceRoot === workspaceRoot
         && entry.owner.sessionId === req.sessionId && entry.owner.writerEpoch < req.writerEpoch)
@@ -1099,7 +1134,7 @@ export class AcpBridge {
       return
     }
     if (cached && !cached.busy) await this.dispose(cached)
-    await Promise.all([...this.prepared.values()].map(({ entry }) => this.dispose(entry)))
+    await Promise.all([...this.prepared.values()].filter(({ claim }) => !claim || claim === req).map(({ entry }) => this.dispose(entry)))
     emit({
       type: "status",
       code: req.replyServer ? "reply_unavailable" : undefined,
@@ -1153,7 +1188,7 @@ export class AcpBridge {
         const gatewayBase = stripTrailingSlashes(req.gatewayBaseUrl)
         const moyaiGateway = gatewayBase.endsWith("/api/internal/gateway/v1")
         const hasGitCredentials = hasGitHubCredentials(req.env)
-        const prewarmEligible = !turnScoped || (req.harness.command === "hermes" && !hasGitCredentials)
+        const prewarmEligible = canUsePrewarm(req)
         const useGatewayRelay = Boolean(req.gatewayModelMetadata) || (moyaiGateway &&
           (!turnScoped || (prewarmEligible && this.prepared.has(req.harness.id))))
         if (useGatewayRelay) assertHttpUrl(gatewayBase)
@@ -1213,7 +1248,7 @@ export class AcpBridge {
           span.setAttribute("moyai.acp.prewarm.rejection", reason)
         }
         for (let attempt = 0; ; attempt++) {
-          const entry = await this.acquire(key, fingerprint, directGatewayKey, { ...req, nativeSessionId }, cwd, workspaceRoot,
+          const entry = await this.acquire(key, fingerprint, directGatewayKey, req, nativeSessionId, cwd, workspaceRoot,
             environment, signal, reportCache, reportPrewarmRejection, useGatewayRelay && prewarmEligible, relayBase, leaseGit)
           entry.stderrTail = ""
           const relaySecret = entry.relay && new URL(entry.relay.url).pathname.slice(1)
