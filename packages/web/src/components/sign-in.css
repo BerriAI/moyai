@@ -1,0 +1,33 @@
+.center, .sign-in { display: flex; min-height: 100dvh; padding: clamp(20px, 4vw, 54px); }
+.center { align-items: center; justify-content: center; }
+.login { width: min(100%, 448px); }
+.login, .login-form { display: grid; gap: 20px; }
+.login .moyai-brand { margin-bottom: 12px; }
+.login-heading p { margin-top: 8px; }
+.login [data-slot=button] { min-height: 44px; }
+.sign-in { flex-direction: column; gap: 60px; }
+.sign-in-draft { width: min(100%, 970px); margin: auto; padding-bottom: min(14vh, 144px); }
+.sign-in-draft h1 { font-size: clamp(32px, 4.1vw, 54px); margin-bottom: 36px; }
+.sign-in-draft .management-error { margin-bottom: 14px; }
+.sign-in .composer { --inset: 24px; --input-size: 19px; --input-min: clamp(136px, 17vh, 188px); border-radius: 22px; }
+.sign-in-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap-reverse; margin-top: 10px; }
+.sign-in-actions button:first-child:not(:only-child) { color: var(--ui-muted); }
+.sign-in-actions button:last-child { min-height: 48px; border-radius: 12px; margin-left: auto; gap: 16px; padding-inline: 20px; }
+@media (max-width: 600px) {
+  .sign-in .composer { --inset: 12px; --input-size: 17px; --input-min: 150px; border-radius: 18px; }
+  .sign-in-draft h1 { font-size: clamp(25px, 7vw, 36px); margin-bottom: 24px; }
+  .sign-in-actions button { width: 100%; }
+}
+
+.slack-confirm { overflow-wrap: anywhere; }
+.slack-identity, .slack-confirm-actions, .slack-name { display: flex; align-items: center; }
+.slack-identity { gap: 14px; margin-block: 6px; }
+.slack-portrait { flex: none; display: grid; place-items: center; }
+.slack-portrait, .slack-portrait :is(img, .initials) { width: 48px; height: 48px; border-radius: 50%; }
+.slack-portrait img { object-fit: cover; }
+.slack-portrait .initials { font-size: 16px; }
+.slack-name { column-gap: 8px; flex-wrap: wrap; margin-bottom: 2px; }
+.slack-name strong { font-size: 16px; }
+.slack-name span { color: var(--ui-muted); }
+.slack-identity code { font-size: 12px; }
+.slack-confirm-actions { justify-content: flex-end; gap: 8px; }

@@ -1,8 +1,8 @@
 import React from "react"
-import { User } from "lucide-react"
+import { Slack } from "lucide-react"
 import type { SlackProfileLinkPreview } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
-import { MoyaiBrand } from "../brand"
+import { Initials, MoyaiBrand } from "../brand"
 import { api } from "../v2-api"
 import { ErrorNotice, errorMessage } from "./ManagementUI"
 
@@ -24,46 +24,27 @@ function clearSlackProfileLink() {
   try { sessionStorage.removeItem(storageKey) } catch {}
 }
 
-function profileInitials(name?: string) {
-  if (!name) return ""
-  const parts = name.trim().split(/\s+/).filter(Boolean)
-  if (!parts.length) return ""
-  return parts.length === 1
-    ? parts[0].slice(0, 2).toUpperCase()
-    : `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase()
-}
-
-function SlackProfileCard({ profile }: { profile: SlackProfileLinkPreview }) {
-  const [avatarFailed, setAvatarFailed] = React.useState(false)
-  React.useEffect(() => { setAvatarFailed(false) }, [profile.avatarUrl])
-  const showAvatar = Boolean(profile.avatarUrl && !avatarFailed)
-  const initials = profileInitials(profile.displayName ?? profile.handle)
-  const primaryLabel = profile.displayName ?? profile.slackUserId
-  const metaHandle = profile.handle && profile.handle !== profile.displayName ? `@${profile.handle}` : undefined
-
-  return <div className="slack-profile-card">
-    <div className="slack-profile-avatar" aria-hidden="true">
-      {showAvatar
-        ? <img src={profile.avatarUrl} alt="" referrerPolicy="no-referrer" onError={() => setAvatarFailed(true)} />
-        : initials ? <span>{initials}</span> : <User size={20} strokeWidth={1.75} />}
+function SlackIdentity({ profile }: { profile: SlackProfileLinkPreview }) {
+  const [failedAvatar, setFailedAvatar] = React.useState<string>()
+  const { avatarUrl, displayName, handle, slackUserId, workspace } = profile
+  const name = displayName || handle
+  return <div className="slack-identity">
+    <div className="slack-portrait" aria-hidden="true">
+      {avatarUrl && failedAvatar !== avatarUrl
+        ? <img src={avatarUrl} alt="" referrerPolicy="no-referrer" onError={() => setFailedAvatar(avatarUrl)} />
+        : name ? <Initials name={name} /> : <Slack size={24} />}
     </div>
-    <div className="slack-profile-meta">
-      <strong className={profile.displayName ? "slack-profile-name" : "slack-profile-name slack-profile-id"}>
-        {primaryLabel}
-      </strong>
-      <div className="slack-profile-sub">
-        {profile.displayName ? <>
-          {metaHandle && <span>{metaHandle}</span>}
-          {metaHandle && <span aria-hidden="true">·</span>}
-          <code className="slack-profile-id">{profile.slackUserId}</code>
-        </> : <span>Slack member ID</span>}
+    <div>
+      <div className="slack-name">
+        <strong>{displayName || (handle ? `@${handle}` : workspace)}</strong>
+        {handle && displayName && handle !== displayName && <span>@{handle}</span>}
       </div>
-      <div className="slack-profile-workspace">{profile.workspace}</div>
+      <small>{name ? `${workspace} · ` : "Slack member ID "}<code>{slackUserId}</code></small>
     </div>
   </div>
 }
 
-export function SlackProfileLink({ token, onDone }: { token: string; onDone: () => void }) {
+export function SlackProfileLink({ token, account, onDone }: { token: string; account?: string; onDone: () => void }) {
   const [profile, setProfile] = React.useState<SlackProfileLinkPreview>()
   const [busy, setBusy] = React.useState(false)
   const [linked, setLinked] = React.useState(false)
@@ -80,6 +61,7 @@ export function SlackProfileLink({ token, onDone }: { token: string; onDone: () 
   }, [token])
 
   async function link() {
+    if (busy) return
     setBusy(true)
     setError("")
     try {
@@ -99,20 +81,24 @@ export function SlackProfileLink({ token, onDone }: { token: string; onDone: () 
   }
 
   return <main className="center">
-    <section className="login">
+    <section className="login slack-confirm">
       <MoyaiBrand />
       <h1>{linked ? "Slack profile linked" : "Link Slack profile"}</h1>
       {linked
-        ? <p role="status">Mention the bot again in Slack to start your session.</p>
+        ? <p role="status">Mention the bot again in Slack to start a session.</p>
         : profile
           ? <>
-            <SlackProfileCard profile={profile} />
-            <p className="muted">Link this Slack profile in <strong>{profile.workspace}</strong> to your Moyai account?</p>
+            <SlackIdentity profile={profile} />
+            <p>Link this profile to {account ? <strong>{account}</strong> : "your Moyai account"}?</p>
           </>
           : !error && <p role="status">Checking your Slack link…</p>}
       {error && <ErrorNotice>{error}</ErrorNotice>}
-      {!linked && profile && <Button onClick={() => void link()} disabled={busy}>{busy ? "Linking…" : "Link"}</Button>}
-      <Button variant="outline" onClick={dismiss} disabled={busy}>{linked ? "Return to Moyai" : "Cancel"}</Button>
+      <div className="slack-confirm-actions">
+        <Button variant={linked ? "default" : "ghost"} onClick={dismiss} disabled={busy}>
+          {linked ? "Return to Moyai" : "Cancel"}
+        </Button>
+        {!linked && profile && <Button onClick={() => void link()} disabled={busy}>{busy ? "Linking…" : "Link profile"}</Button>}
+      </div>
     </section>
   </main>
 }

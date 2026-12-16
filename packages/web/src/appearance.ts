@@ -3,9 +3,15 @@ export type Appearance = "light" | "dark"
 const storageKey = "moyai-appearance"
 const changeEvent = "moyai:appearance-change"
 
+function systemAppearance(): Appearance {
+  return matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"
+}
+
 function savedAppearance(): Appearance {
-  try { return localStorage.getItem(storageKey) === "light" ? "light" : "dark" }
-  catch { return "dark" }
+  try {
+    const saved = localStorage.getItem(storageKey)
+    return saved === "dark" || saved === "light" ? saved : systemAppearance()
+  } catch { return systemAppearance() }
 }
 
 export function currentAppearance(): Appearance {
@@ -19,7 +25,7 @@ function applyAppearance(appearance: Appearance) {
   root.style.colorScheme = appearance
   document.querySelector('meta[name="color-scheme"]')?.setAttribute("content", appearance)
   const canvas = getComputedStyle(root).getPropertyValue("--ui-canvas").trim()
-  document.querySelector('meta[name="theme-color"]')?.setAttribute("content", canvas || (appearance === "light" ? "#ffffff" : "#111111"))
+  document.querySelector('meta[name="theme-color"]')?.setAttribute("content", canvas || (appearance === "light" ? "#ffffff" : "#191a1d"))
 }
 
 export function initializeAppearance() {
@@ -36,7 +42,7 @@ export function subscribeAppearance(onChange: () => void) {
   const onStorage = (event: StorageEvent) => {
     if (event.key !== storageKey && event.key !== null) return
     try { if (event.storageArea !== localStorage) return } catch { return }
-    applyAppearance(event.newValue === "light" ? "light" : "dark")
+    applyAppearance(savedAppearance())
     onChange()
   }
   window.addEventListener(changeEvent, onChange)

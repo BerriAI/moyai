@@ -62,7 +62,10 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
   if (method === "session/prompt") {
     const update = { sessionUpdate: "agent_message_chunk", content: { type: "text", text: observed } }
     send({ method: "session/update", params: { sessionId: params.sessionId, update } })
-    return send({ id, result: { stopReason: "end_turn" } })
+    return send({ id, result: { stopReason: "end_turn", usage: {
+      totalTokens: 25, inputTokens: 15, outputTokens: 10, thoughtTokens: 6, cachedReadTokens: 0,
+      cachedWriteTokens: null, _meta: { opaque: "adapter data" },
+    } } })
   }
   send({ id, result: {} })
 })`, { mode: 0o700 })
@@ -82,5 +85,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
     assert.equal(response.statusCode, 200)
     assert.ok(response.body.includes(`session/${method} moyai Bearer [REDACTED]`))
     assert.ok(!response.body.includes("example-" + method))
+    const complete = response.body.trim().split("\n").map(line => JSON.parse(line)).find(event => event.type === "complete")
+    assert.deepEqual(complete.usage, { thoughtTokens: 6 })
   }
 })

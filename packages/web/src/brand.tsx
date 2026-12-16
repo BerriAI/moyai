@@ -1,16 +1,23 @@
-import React from "react"
 import { PanelLeftClose, PanelLeftOpen } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import markWhite from "./assets/moyai-mark-white.svg"
 import markBlue from "./assets/moyai-mark-blue.svg"
 import "./brand.css"
 
-export function MoyaiBrand({ onClick, compact = false }: { onClick?: React.MouseEventHandler<HTMLAnchorElement>; compact?: boolean }) {
-  return <a href="#" className={`moyai-brand ${compact ? "moyai-brand-compact" : ""}`} aria-label={compact ? "Moyai home" : undefined} title={compact ? "Moyai" : undefined} onClick={onClick}>
-    <img className="moyai-brand-mark moyai-brand-mark-dark" src={markWhite} width={20} height={20} alt="" />
-    <img className="moyai-brand-mark moyai-brand-mark-light" src={markBlue} width={20} height={20} alt="" />
-    <span className="moyai-brand-name">Moyai <small>by LiteLLM</small></span>
-  </a>
+export function MoyaiBrand({ onClick, compact }: { onClick?: () => void; compact?: boolean }) {
+  const brand = <>
+    <img className="moyai-brand-mark-dark" src={markWhite} width={23} height={23} alt="" />
+    <img className="moyai-brand-mark-light" src={markBlue} width={23} height={23} alt="" />
+    {!compact && "Moyai"}
+  </>
+  return onClick
+    ? <button type="button" className="moyai-brand" aria-label="Moyai home" onClick={onClick}>{brand}</button>
+    : <span className="moyai-brand">{brand}</span>
+}
+
+export function Initials({ name }: { name: string }) {
+  const initials = name.trim().split(/\s+/).slice(0, 2).map(word => word[0]?.toUpperCase()).join("")
+  return <span className="initials" aria-hidden="true">{initials || "?"}</span>
 }
 
 export function SidebarToggle({ collapsed, onToggle }: { collapsed: boolean; onToggle: () => void }) {

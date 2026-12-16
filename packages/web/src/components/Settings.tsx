@@ -1,12 +1,14 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { Check, Github, Hash, KeyRound, Minus, MoreHorizontal, Plus, ShieldCheck, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
+import { Check, Github, Slack, KeyRound, Minus, MoreHorizontal, Plus, ShieldCheck, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
 import type { MoyaiUser, SsoSettingsView, TeamView, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import type { AccountUpdate, GatewayAccount } from "./GatewaySignIn"
-import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
-import { CopyValue } from "./IntegrationsPanel"
+import { CopyValue, EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
+import { Initials } from "../brand"
+import { SidebarPane } from "./Sidebar"
+import { SearchSelect } from "./SearchSelect"
 import { GitHubAccess } from "./GitHubAccess"
 import "./settings.css"
 
@@ -15,10 +17,13 @@ const WorkspaceIntegrations = React.lazy(() => import("./WorkspaceIntegrations")
 export type SettingsSection = "profile" | "team" | "roles" | "members" | "sso" | "slack" | "github"
 
 const ROLE_LABEL: Record<UserRole, string> = { admin: "Admin", member: "Member" }
+const roles = (["member", "admin"] as const).map(value => ({ value, label: ROLE_LABEL[value] }))
 
-export default function Settings({ account, onAccountChange, section, onSelectSection, githubReturn, onGitHubReturnHandled }: {
+export default function Settings({ account, onAccountChange, section, onSelectSection, collapsed, onCollapse, githubReturn, onGitHubReturnHandled }: {
   account?: GatewayAccount
   onAccountChange: AccountUpdate
+  collapsed: boolean
+  onCollapse: () => void
   section: SettingsSection
   onSelectSection: (section: SettingsSection) => void
   githubReturn: { result: string | null; error: string | null }
@@ -30,28 +35,27 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
   const organization: Array<[SettingsSection, string, LucideIcon]> = [
     ...(directory ? [["members", "Users", UsersRound] as [SettingsSection, string, LucideIcon]] : []),
     ...(account?.mode === "accounts" ? [["sso", "Single sign-on", KeyRound] as [SettingsSection, string, LucideIcon]] : []),
-    ["slack", "Slack", Hash],
+    ["slack", "Slack", Slack],
     ["github", "GitHub", Github],
   ]
   const groups: Array<{ label: string; items: Array<[SettingsSection, string, LucideIcon]> }> = [
     { label: "Account", items: admin ? [["profile", "Profile", UserRound]] : [["profile", "Profile", UserRound], ["github", "GitHub", Github]] },
-    ...(directory ? [{ label: "Team", items: [["team", "Members", Users], ["roles", "Roles & permissions", ShieldCheck]] as Array<[SettingsSection, string, LucideIcon]> }] : []),
+    ...(directory ? [{ label: "Team", items: [["team", "Team members", Users], ["roles", "Roles & permissions", ShieldCheck]] as Array<[SettingsSection, string, LucideIcon]> }] : []),
     ...(admin ? [{ label: "Organization", items: organization }] : []),
   ]
   const visible = groups.flatMap(group => group.items.map(([id]) => id))
   const active = visible.includes(section) ? section : "profile"
-  return <div className="management-panel settings-panel">
-    <div className="settings-layout">
-      <nav className="settings-nav" aria-label="Settings">
-        <h1>Settings</h1>
-        {groups.map(group => <div key={group.label} className="settings-nav-group">
-          <span>{group.label}</span>
-          {group.items.map(([id, label, Icon]) => <button key={id} type="button" aria-current={active === id ? "page" : undefined} onClick={() => onSelectSection(id)}>
-            <Icon size={15} />{label}
-          </button>)}
-        </div>)}
-      </nav>
-      <div className="settings-content">
+  return <div className="settings-layout">
+    <SidebarPane title="Settings" className={collapsed ? "settings-nav collapsed" : "settings-nav"} onCollapse={onCollapse}>
+      {groups.map(group => <div key={group.label} className="settings-nav-group" role="group" aria-label={group.label}>
+        {groups.length > 1 && <h3>{group.label}</h3>}
+        {group.items.map(([id, label, Icon]) => <button key={id} className="sidebar-link" type="button" aria-current={active === id ? "page" : undefined} onClick={() => onSelectSection(id)}>
+          <Icon size={16} />{label}
+        </button>)}
+      </div>)}
+    </SidebarPane>
+    <div className="management-panel" key={active}>
+      <div className="panel-content settings-content">
         {active === "profile" && <ProfileSettings account={account} onAccountChange={onAccountChange} />}
         {active === "team" && <TeamSettings />}
         {active === "roles" && <RolesSettings />}
@@ -59,7 +63,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
         {active === "sso" && admin && <SsoSettings />}
         {active === "slack" && admin && <React.Suspense fallback={<p role="status">Loading Slack settings…</p>}><WorkspaceIntegrations /></React.Suspense>}
         {active === "github" && <section className="settings-section">
-          <PanelHeader title="GitHub" description={admin ? "Connect your existing GitHub App and manage repository access." : "Link your GitHub account and view the repositories your agents can access."} />
+          <PanelHeader title="GitHub" />
           <GitHubAccess admin={admin} result={githubReturn.result} returnError={githubReturn.error} onReturnHandled={onGitHubReturnHandled} />
         </section>}
       </div>
@@ -67,14 +71,10 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
   </div>
 }
 
-function initials(name: string) {
-  return name.split(/\s+/).filter(Boolean).slice(0, 2).map(part => part[0]?.toUpperCase()).join("") || "?"
-}
-
 function Person({ user, you }: { user: Pick<MoyaiUser, "name" | "email">; you?: boolean }) {
   return <div className="settings-person">
-    <span className="settings-avatar" aria-hidden="true">{initials(user.name)}</span>
-    <span><strong>{user.name}{you && <em> (you)</em>}</strong><small>{user.email}</small></span>
+    <Initials name={user.name} />
+    <span><strong>{user.name}{you && <em> You</em>}</strong><small>{user.email}</small></span>
   </div>
 }
 
@@ -114,24 +114,26 @@ function ProfileSettings({ account, onAccountChange }: { account?: GatewayAccoun
     } catch (err) { setError(errorMessage(err)) } finally { setBusy(false) }
   }
   return <section className="settings-section">
-    <PanelHeader title="Profile" description={password ? "Your name and sign-in details for Moyai." : "Your identity provider manages your name, email, and team."} />
-    <form className="settings-card" onSubmit={save}>
-      <div className="settings-card-body settings-form-grid">
-        <Field label="Full name"><input className="management-input" value={name} onChange={event => setName(event.target.value)} disabled={!password} required maxLength={160} /></Field>
-        <Field label="Email"><input className="management-input" value={account?.email ?? ""} disabled /></Field>
-        <Field label="Team" hint="The LiteLLM team your models and tools come from."><input className="management-input" value={account?.teamId ?? "No team"} disabled /></Field>
-        <Field label="Role"><input className="management-input" value={account ? ROLE_LABEL[account.role] : ""} disabled /></Field>
+    <PanelHeader title="Profile" />
+    <form className="profile-form" onSubmit={save}>
+      <div className="profile-summary">
+        <Initials name={account?.name || ""} />
+        <div><h2>{account?.name}</h2><p className="management-muted">{account?.email}</p></div>
       </div>
+      {password && <Field label="Full name"><input value={name} onChange={event => setName(event.target.value)}
+        required maxLength={160} /></Field>}
+      <dl className="profile-details">
+        <div><dt>Team</dt><dd>{account?.teamId || "No team"}</dd></div>
+        <div><dt>Role</dt><dd>{account && ROLE_LABEL[account.role]}</dd></div>
+        <div><dt>Sign-in</dt><dd>{password ? "Password" : "Single sign-on"}</dd></div>
+      </dl>
+      {error && <ErrorNotice>{error}</ErrorNotice>}
       {password && <footer className="settings-card-footer">
+        <Button type="button" variant="outline" onClick={() => setPasswordOpen(true)}>Change password</Button>
         <span role="status" className="management-muted">{saved}</span>
-        {error && <ErrorNotice>{error}</ErrorNotice>}
         <Button type="submit" disabled={busy || !name.trim() || name === account?.name}>{busy ? "Saving…" : "Save"}</Button>
       </footer>}
     </form>
-    <div className="settings-card settings-row-card">
-      <div><h2>Sign-in method</h2><p>{password ? "You sign in with your email and a password." : "You sign in with single sign-on."}</p></div>
-      {password && <Button variant="outline" onClick={() => setPasswordOpen(true)}>Change password</Button>}
-    </div>
     {passwordOpen && <PasswordDialog onClose={() => setPasswordOpen(false)} />}
   </section>
 }
@@ -160,17 +162,25 @@ function PasswordDialog({ onClose }: { onClose: () => void }) {
 }
 
 function TeamSettings() {
-  const { data: team, error } = useLoad<TeamView>(api.team)
+  const { data: team, error, refresh } = useLoad<TeamView>(api.team)
+  const [search, setSearch] = React.useState("")
+  const shown = team?.members.filter(member =>
+    `${member.name} ${member.email} ${member.role}`.toLowerCase().includes(search.trim().toLowerCase())) ?? []
   return <section className="settings-section">
-    <PanelHeader eyebrow="LiteLLM team" title={team?.id ?? "Team"}
-      description="People who share your LiteLLM team, its models, and its tools." />
-    {error && <ErrorNotice>{error}</ErrorNotice>}
-    {team && !team.id && <EmptyState icon={Users} title="You’re not on a team yet"
-      description="Your team comes from your identity provider’s group claim. For password accounts, an admin sets it under Users." />}
-    {team?.id && <div className="settings-card">
+    <PanelHeader title="Team members">{team?.id && <span className="management-muted">{team.id}</span>}</PanelHeader>
+    {error && <ErrorNotice>{error}<Button variant="ghost" onClick={refresh}>Retry</Button></ErrorNotice>}
+    {!team && !error && <p role="status">Loading team…</p>}
+    {team && !team.id && <EmptyState icon={Users} title="No team assigned"
+      description="Ask an admin to check your team or SSO group." />}
+    {team?.id && <div className="management-toolbar">
+      <SearchField value={search} onChange={setSearch} placeholder="Search team members" />
+      <span className="management-count">{shown.length} {shown.length === 1 ? "member" : "members"}</span>
+    </div>}
+    {team?.id && !shown.length && <p className="management-muted">No matching team members.</p>}
+    {team?.id && shown.length > 0 && <div className="settings-card">
       <table className="settings-table">
         <thead><tr><th>Name</th><th>Role</th><th>Sign-in</th><th>Last active</th></tr></thead>
-        <tbody>{team.members.map(member => <tr key={member.id}>
+        <tbody>{shown.map(member => <tr key={member.id}>
           <td><Person user={member} /></td>
           <td><span className={`settings-role settings-role-${member.role}`}>{ROLE_LABEL[member.role]}</span></td>
           <td><SignInLabel user={member} /></td>
@@ -194,7 +204,7 @@ const PERMISSIONS: Array<[string, boolean]> = [
 
 function RolesSettings() {
   return <section className="settings-section">
-    <PanelHeader title="Roles & permissions" description="Each person has one role. People who sign in with SSO for the first time join as members, or as admin when Moyai has none yet. Admins can change anyone’s role." />
+    <PanelHeader title="Roles & permissions" description="New SSO users join as members. If there’s no admin, the first user becomes one." />
     <div className="settings-card">
       <table className="settings-table settings-permissions">
         <thead><tr><th>Permission</th><th>Admin</th><th>Member</th></tr></thead>
@@ -229,7 +239,7 @@ function UsersSettings({ currentUserId, passwordAccounts }: { currentUserId?: st
   }
 
   return <section className="settings-section">
-    <PanelHeader title="Users" description="Everyone who can sign in to Moyai. People who sign in with SSO are added automatically to their LiteLLM team.">
+    <PanelHeader title="Users" description="SSO adds people to their LiteLLM team automatically.">
       {passwordAccounts && <Button onClick={() => setDialog({ kind: "add" })}><Plus size={14} /> Add user</Button>}
     </PanelHeader>
     {(error || actionError) && <ErrorNotice>{error || actionError}</ErrorNotice>}
@@ -244,11 +254,8 @@ function UsersSettings({ currentUserId, passwordAccounts }: { currentUserId?: st
           <td><Person user={user} you={user.id === currentUserId} /></td>
           <td className="settings-mono-cell">{user.teamId ?? <span className="settings-muted-cell">None</span>}</td>
           <td>
-            <select className="settings-role-select" aria-label={`Role for ${user.name}`} value={user.role}
-              onChange={event => void change(user, { role: event.target.value as UserRole })}>
-              <option value="admin">Admin</option>
-              <option value="member">Member</option>
-            </select>
+            <SearchSelect<UserRole> compact label={`Role for ${user.name}`} value={user.role}
+              options={roles} onChange={role => void change(user, { role })} />
           </td>
           <td><SignInLabel user={user} /></td>
           <td className="settings-muted-cell">{user.disabled ? <span className="settings-tag settings-tag-danger">Disabled</span> : lastActive(user)}</td>
@@ -256,7 +263,7 @@ function UsersSettings({ currentUserId, passwordAccounts }: { currentUserId?: st
             <DropdownMenu.Root>
               <DropdownMenu.Trigger asChild><Button variant="ghost" size="icon" aria-label={`Actions for ${user.name}`}><MoreHorizontal size={16} /></Button></DropdownMenu.Trigger>
               <DropdownMenu.Portal>
-                <DropdownMenu.Content className="settings-menu" align="end" sideOffset={4}>
+                <DropdownMenu.Content className="menu settings-menu" align="end" sideOffset={4}>
                   <DropdownMenu.Item className="settings-menu-item" onSelect={() => setDialog({ kind: "edit", user })}>Edit details</DropdownMenu.Item>
                   <DropdownMenu.Item className="settings-menu-item" onSelect={() => void change(user, { disabled: !user.disabled })}>
                     {user.disabled ? "Restore access" : "Disable access"}
@@ -281,6 +288,7 @@ function UserEditor({ user, passwordAccounts, onClose, onSaved }: { user?: Moyai
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
   const sso = user?.signIn === "sso"
+  const [role, setRole] = React.useState<UserRole>(user?.role ?? "member")
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const form = new FormData(event.currentTarget)
@@ -290,20 +298,19 @@ function UserEditor({ user, passwordAccounts, onClose, onSaved }: { user?: Moyai
       if (user) {
         await api.updateUser(user.id, {
           name: text("name"),
-          role: text("role") as UserRole,
+          role,
           ...(sso ? {} : { teamId: text("teamId") || null }),
           ...(text("password") ? { password: String(form.get("password")) } : {}),
         })
       } else {
-        await api.createUser({ name: text("name"), email: text("email"), role: text("role") as UserRole, teamId: text("teamId") || null, password: String(form.get("password")) })
+        await api.createUser({ name: text("name"), email: text("email"), role, teamId: text("teamId") || null, password: String(form.get("password")) })
       }
       onSaved()
     } catch (err) { setError(errorMessage(err)) } finally { setBusy(false) }
   }
   return <ManagementDialog open onOpenChange={open => { if (!open && !busy) onClose() }}
     title={user ? `Edit ${user.name}` : "Add user"}
-    description={user ? sso ? "This person signs in with SSO, so their identity provider manages their email and team." : "Update their details or set a new password."
-      : "Create a password account. People in your identity provider can also sign in with SSO without being added here."}
+    description={sso ? "SSO manages email and team." : undefined}
     footer={<><Button variant="outline" disabled={busy} onClick={onClose}>Cancel</Button><Button type="submit" form="user-editor" disabled={busy}>{busy ? "Saving…" : user ? "Save changes" : "Add user"}</Button></>}>
     <form id="user-editor" className="management-form" onSubmit={submit}>
       <Field label="Full name"><input name="name" defaultValue={user?.name} required maxLength={160} autoFocus /></Field>
@@ -312,7 +319,7 @@ function UserEditor({ user, passwordAccounts, onClose, onSaved }: { user?: Moyai
         <input name="teamId" list="settings-teams" defaultValue={user?.teamId ?? ""} disabled={sso} maxLength={255} placeholder="e.g. team-platform" />
       </Field>
       <Field label="Role">
-        <select name="role" defaultValue={user?.role ?? "member"}><option value="member">Member</option><option value="admin">Admin</option></select>
+        <SearchSelect<UserRole> label="Role" options={roles} value={role} onChange={setRole} />
       </Field>
       {!sso && passwordAccounts && <Field label={user ? "New password" : "Password"} hint={user ? "Leave blank to keep the current password. Setting one signs them out everywhere." : "At least 12 characters. Share it with them securely."}>
         <input name="password" type="password" autoComplete="new-password" required={!user} minLength={12} maxLength={256} />
@@ -368,7 +375,7 @@ function SsoSettings() {
   }
 
   return <section className="settings-section">
-    <PanelHeader title="Single sign-on" description="Let people sign in with your identity provider, such as Okta, Microsoft Entra ID, or Google Workspace. Their group claim decides their LiteLLM team.">
+    <PanelHeader title="Single sign-on">
       {settings?.configured && <span className="management-status active">Enabled</span>}
     </PanelHeader>
     {error && <ErrorNotice>{error}</ErrorNotice>}
@@ -379,24 +386,23 @@ function SsoSettings() {
     {settings && (settings.configured || editing) && <>
       <div className="settings-card">
         <div className="settings-card-body">
-          <h2>1. Create an OIDC app in your identity provider</h2>
-          <p className="management-muted">Use the authorization code flow and add this sign-in redirect URI.</p>
+          <p className="management-muted">Use the authorization code flow in your OIDC app.</p>
           <CopyValue label="Sign-in redirect URI" value={settings.callbackUrl} />
         </div>
       </div>
       <form className="settings-card" onSubmit={save} key={settings.updatedAt ?? "new"}>
         <div className="settings-card-body">
-          <h2>2. Connect it to Moyai</h2>
           {saveError && <ErrorNotice>{saveError}</ErrorNotice>}
           <div className="settings-form-grid">
-            <Field label="Issuer URL" hint="For Okta, this is your org URL or authorization server, such as https://example.okta.com.">
-              <input className="management-input" name="issuer" type="url" required defaultValue={settings.issuer} placeholder="https://example.okta.com" />
+            <Field label="Issuer URL">
+              <input className="management-input" name="issuer" type="url" required defaultValue={settings.issuer} />
             </Field>
             <Field label="Client ID"><input className="management-input" name="clientId" required defaultValue={settings.clientId} autoComplete="off" /></Field>
-            <Field label="Client secret" hint={settings.hasClientSecret ? "Saved. Leave blank to keep it." : "Leave blank for a public client that uses PKCE only."}>
+            <div><Field label="Client secret" hint={settings.hasClientSecret ? "Saved. Leave blank to keep it." : "Leave blank for a public client that uses PKCE only."}>
               <input className="management-input" name="clientSecret" type="password" autoComplete="off" placeholder={settings.hasClientSecret ? "••••••••••••" : ""} />
-              {settings.hasClientSecret && <label className="settings-checkbox"><input type="checkbox" name="removeClientSecret" /> Remove the saved secret</label>}
             </Field>
+              {settings.hasClientSecret && <label className="management-check"><input type="checkbox" name="removeClientSecret" /> Remove the saved secret</label>}
+            </div>
             <Field label="Team claim" hint="The ID token claim that holds the LiteLLM team ID.">
               <input className="management-input" name="teamClaim" defaultValue={settings.teamClaim} required />
             </Field>

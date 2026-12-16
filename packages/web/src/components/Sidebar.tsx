@@ -1,27 +1,27 @@
 import React from "react"
+import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import {
-  Bot as BotIcon,
-  BookOpen,
-  Clock,
-  Link2,
-  LogOut,
-  Home,
-  Plus,
-  Moon,
-  Plug,
-  Settings,
-  Sun,
-  Trash2,
+  Bot, BookOpen, Clock3, House, Link2, LogOut, Moon, Plug, Search, Settings as SettingsIcon, SquarePen, Sun, Trash2,
 } from "lucide-react"
 import type { Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
-import { MoyaiBrand, SidebarToggle } from "../brand"
+import { Initials, MoyaiBrand, SidebarToggle } from "../brand"
 import { api } from "../v2-api"
 import type { GatewayAccount } from "./GatewaySignIn"
-import { currentAppearance, setAppearance } from "../appearance"
+import { currentAppearance, setAppearance, subscribeAppearance } from "../appearance"
+import { ManagementDialog } from "./ManagementUI"
+import { SessionStatus, sessionStatus } from "./SessionStatus"
 import "./sidebar.css"
 
-export type NavTab = "sessions" | "bots" | "automations" | "integrations" | "skills" | "settings"
+const destinations = [
+  ["sessions", "Home", House],
+  ["bots", "Bots", Bot],
+  ["automations", "Automations", Clock3],
+  ["skills", "Skills", BookOpen],
+  ["integrations", "Integrations", Plug],
+] as const
+
+export type NavTab = "sessions" | "settings" | typeof destinations[number][0]
 
 interface SidebarProps {
   account?: GatewayAccount
@@ -34,202 +34,168 @@ interface SidebarProps {
   sessions: Session[]
   activeSessionId: string | null
   onSelectSession: (id: string | null) => void
-  onDeleteSession: (id: string) => void
+  onDeleteSession: (id: string) => Promise<void>
 }
 
-const STATUS_COLOR: Record<string, string> = {
-  running: "bg-emerald-400 animate-pulse",
-  allocating: "bg-amber-400 animate-pulse",
-  waiting_approval: "bg-amber-500",
-  checkpointing: "bg-sky-400 animate-pulse",
-  paused: "bg-zinc-500",
-  idle: "bg-emerald-500/70",
-  failed: "bg-red-500",
+function AppearanceButton() {
+  const theme = React.useSyncExternalStore(subscribeAppearance, currentAppearance)
+  const dark = theme === "dark"
+  return <RailButton label={dark ? "Light mode" : "Dark mode"} onClick={() => setAppearance(dark ? "light" : "dark")}>
+    {dark ? <Sun size={18} /> : <Moon size={18} />}
+  </RailButton>
 }
 
-const STATUS_LABEL: Record<Session["status"], string> = {
-  idle: "Ready",
-  allocating: "Starting",
-  running: "Running",
-  waiting_approval: "Needs approval",
-  checkpointing: "Saving checkpoint",
-  paused: "Paused",
-  failed: "Failed",
-  archived: "Archived",
+function AccountMenu({ account }: { account: GatewayAccount }) {
+  const [failed, setFailed] = React.useState(false)
+
+  async function signOut() {
+    try {
+      await api.logout()
+      location.replace("/?signin=signed_out")
+    } catch { setFailed(true) }
+  }
+  return <>
+    {failed && <p role="alert">Couldn’t sign out. Try again.</p>}
+    <DropdownMenu.Root>
+      <DropdownMenu.Trigger className="account-menu" aria-label={`Account, ${account.name}`}>
+        <Initials name={account.name} />
+      </DropdownMenu.Trigger>
+      <DropdownMenu.Portal>
+        <DropdownMenu.Content className="menu account-actions" side="top" sideOffset={6} align="start" collisionPadding={10}>
+          <DropdownMenu.Label className="account-name">
+            {account.name}{account.teamId && <small>{account.teamId}</small>}
+          </DropdownMenu.Label>
+          {account.canSignOut && <DropdownMenu.Item onSelect={() => void signOut()}><LogOut size={16} />Sign out</DropdownMenu.Item>}
+        </DropdownMenu.Content>
+      </DropdownMenu.Portal>
+    </DropdownMenu.Root>
+  </>
+}
+
+function RailButton({ label, active, onClick, children }: {
+  label: string; active?: boolean; onClick: () => void; children: React.ReactNode
+}) {
+  return <Tooltip.Root>
+    <Tooltip.Trigger asChild>
+      <button className="rail-button" onClick={onClick} aria-label={label} aria-current={active ? "page" : undefined}>
+        {children}<span>{label}</span>
+      </button>
+    </Tooltip.Trigger>
+    <Tooltip.Portal><Tooltip.Content className="rail-tooltip" side="right" sideOffset={8}>{label}</Tooltip.Content></Tooltip.Portal>
+  </Tooltip.Root>
+}
+
+export function SidebarPane({ title, className, onCollapse, children }: {
+  title: string; className: string; onCollapse?: () => void; children: React.ReactNode
+}) {
+  return <nav aria-label={title} className={`sidebar-pane ${className}`}>
+    {onCollapse && <header>
+      <h2>{title}</h2>
+      <SidebarToggle collapsed={false} onToggle={onCollapse} />
+    </header>}
+    {children}
+  </nav>
 }
 
 export function Sidebar({
-  account,
-  collapsed,
-  onToggle,
-  mobileOpen,
-  onCloseMobile,
-  activeTab,
-  onSelectTab,
-  sessions,
-  activeSessionId,
-  onSelectSession,
-  onDeleteSession,
+  account, collapsed, onToggle, mobileOpen, onCloseMobile, activeTab, onSelectTab,
+  sessions, activeSessionId, onSelectSession, onDeleteSession,
 }: SidebarProps) {
-  const [logoutFailed, setLogoutFailed] = React.useState(false)
-  const [theme, setTheme] = React.useState(currentAppearance())
-  const sidebarRef = React.useRef<HTMLElement>(null)
+  const [search, setSearch] = React.useState("")
+  const [deleting, setDeleting] = React.useState<Session>()
+  const [busy, setBusy] = React.useState(false)
+  const term = search.trim().toLowerCase()
+  const results = sessions.filter(session => session.title.toLowerCase().includes(term))
 
-  React.useEffect(() => {
-    if (!mobileOpen) return
-    const previousFocus = document.activeElement as HTMLElement | null
-    const sidebar = sidebarRef.current
-    const controls = () => Array.from(sidebar?.querySelectorAll<HTMLElement>("a[href], button:not(:disabled)") ?? [])
-      .filter((element) => element.getClientRects().length > 0)
-    controls()[0]?.focus()
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault()
-        onCloseMobile()
-      }
-      if (event.key === "Tab") {
-        const items = controls()
-        const first = items[0]
-        const last = items.at(-1)
-        if (event.shiftKey && document.activeElement === first) {
-          event.preventDefault()
-          last?.focus()
-        } else if (!event.shiftKey && document.activeElement === last) {
-          event.preventDefault()
-          first?.focus()
-        }
-      }
-    }
-    document.addEventListener("keydown", handleKeyDown)
-    return () => {
-      document.removeEventListener("keydown", handleKeyDown)
-      previousFocus?.focus()
-    }
-  }, [mobileOpen, onCloseMobile])
-
-  const toggleTheme = () => {
-    const next = theme === "dark" ? "light" : "dark"
-    setAppearance(next)
-    setTheme(next)
+  function open(id: string | null) {
+    setSearch("")
+    onSelectSession(id)
+    onSelectTab("sessions")
   }
 
-  return (
-    <>
-      {mobileOpen && <button className="sidebar-scrim" aria-label="Close navigation" onClick={onCloseMobile} tabIndex={-1} />}
-      <aside ref={sidebarRef} className={`sidebar${mobileOpen ? " open" : ""}`} aria-label="Sidebar" role={mobileOpen ? "dialog" : undefined} aria-modal={mobileOpen || undefined}>
-        <div className="sidebar-rail">
+  async function remove() {
+    if (!deleting || busy) return
+    setBusy(true)
+    try { await onDeleteSession(deleting.id) }
+    finally { setBusy(false); setDeleting(undefined) }
+  }
+
+  const showList = mobileOpen || (activeTab === "sessions" && !collapsed)
+  const navigation = <>
+    <Tooltip.Provider delayDuration={260}>
+      <div className="sidebar-rail">
         <div className="sidebar-brand-row">
-          <MoyaiBrand compact
-            onClick={(e) => {
-              e.preventDefault()
-              onSelectTab("sessions")
-              onSelectSession(null)
-            }}
-          />
-
+          <MoyaiBrand compact={!mobileOpen} onClick={() => open(null)} />
+          {mobileOpen && <SidebarToggle collapsed={false} onToggle={onCloseMobile} />}
         </div>
-
-        <nav className="rail-destinations" aria-label="Main navigation">
-          {(
-            [
-              ["sessions", "Home", Home],
-              ["bots", "Bots", BotIcon],
-              ["automations", "Automations", Clock],
-              ["integrations", "Integrations", Plug],
-              ...(account?.skillsEnabled ? [["skills", "Skills", BookOpen] as const] : []),
-              ...(account ? [["settings", "Settings", Settings] as const] : []),
-            ] as const
-          ).map(([id, label, Icon]) => (
-            <Button
-              key={id}
-              variant="ghost"
-              type="button"
-              onClick={() => { onSelectTab(id); if (id === "sessions") onSelectSession(null) }}
-              aria-label={label}
-              title={label}
-              className="rail-button"
-              aria-current={activeTab === id ? "page" : undefined}
-            >
+        <nav aria-label="Main navigation">
+          {destinations.map(([id, label, Icon]) => (id !== "skills" || account?.skillsEnabled) &&
+            <RailButton key={id} label={label} active={activeTab === id}
+              onClick={() => id === "sessions" ? open(null) : onSelectTab(id)}>
               <Icon size={18} />
-            </Button>
-          ))}
+            </RailButton>)}
+          {!mobileOpen && collapsed && (activeTab === "sessions" || activeTab === "settings") && <SidebarToggle collapsed onToggle={onToggle} />}
         </nav>
-
-        <div className="sidebar-rail-footer">
-          {account?.canSignOut && <Button variant="ghost" size="icon" aria-label="Sign out" title="Sign out" onClick={async () => {
-            try {
-              await api.logout()
-              location.replace("/?signin=signed_out")
-            } catch {
-              setLogoutFailed(true)
-            }
-          }}><LogOut size={18} /></Button>}
-          {logoutFailed && <div className="action-toast" role="alert">Could not sign out. Please retry.</div>}
-          <div className="rail-expand"><SidebarToggle collapsed onToggle={() => { onSelectTab("sessions"); if (collapsed) onToggle() }} /></div>
-          <Button variant="ghost" size="icon" onClick={toggleTheme} aria-label="Toggle theme" title="Toggle theme">
-            {theme === "dark" ? <Sun size={18} /> : <Moon size={18} />}
-          </Button>
-        </div>
-        </div>
-        <div className="sidebar-pane">
-          <header className="sidebar-pane-header"><h2 id="recent-sessions-heading">Sessions</h2>
-            <div className="desktop-sidebar-close"><SidebarToggle collapsed={false} onToggle={onToggle} /></div>
-            <div className="mobile-sidebar-close"><SidebarToggle collapsed={false} onToggle={onCloseMobile} /></div>
-          </header>
-          <Button className="sidebar-new-session" variant="ghost" onClick={() => { onSelectTab("sessions"); onSelectSession(null) }}><Plus size={16} />New session</Button>
-        <div className="session-list" aria-labelledby="recent-sessions-heading">
-          {sessions.length === 0 ? (
-            <div className="empty-rail muted">No sessions yet</div>
-          ) : (
-            <div>
-              {sessions.map((s) => (
-                <div
-                  key={s.id}
-                  className={`sidebar-session ${
-                    activeTab === "sessions" && activeSessionId === s.id ? "selected" : ""
-                  }`}
-                >
-                  <button
-                    type="button"
-                    className="sidebar-session-link"
-                    aria-current={activeTab === "sessions" && activeSessionId === s.id ? "page" : undefined}
-                    title={s.title}
-                    onClick={() => {
-                      onSelectTab("sessions")
-                      onSelectSession(s.id)
-                    }}
-                  >
-                    <span
-                      aria-hidden="true"
-                      className={`sidebar-status-dot ${STATUS_COLOR[s.status] ?? "bg-zinc-400"}`}
-                    />
-                    <span className="sidebar-session-copy">
-                      <span className="session-title">{s.title}</span>
-                      <span className="sidebar-session-status">{STATUS_LABEL[s.status]}</span>
-                    </span>
-                    {s.linkedFromSessionId && <Link2 size={11} aria-label="Linked session" />}
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={`Delete session: ${s.title}`}
-                    onClick={() => onDeleteSession(s.id)}
-                    className="sidebar-session-delete"
-                  >
-                    <Trash2 size={12} />
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-        {account && <div className="account">
-          <div className="min-w-0">
-            <div className="truncate" title={account.name}>{account.name}</div>
-            {account.teamId && <div className="truncate muted" title={account.teamId}>{account.teamId}</div>}
+        <footer>
+          <AppearanceButton />
+          {account && <RailButton label="Settings" active={activeTab === "settings"} onClick={() => onSelectTab("settings")}>
+            <SettingsIcon size={18} />
+          </RailButton>}
+          {account && <AccountMenu account={account} />}
+        </footer>
+      </div>
+    </Tooltip.Provider>
+    {showList && <SidebarPane title="Sessions" className="recent-sessions" onCollapse={mobileOpen ? undefined : onToggle}>
+      <button className="sidebar-link" onClick={() => open(null)}
+        aria-current={activeTab === "sessions" && !activeSessionId ? "page" : undefined}>
+        <SquarePen size={16} />New session
+      </button>
+      <label className="sidebar-link sidebar-search">
+        <Search size={17} />
+        <input type="search" aria-label="Search sessions" placeholder="Search" value={search}
+          onChange={event => setSearch(event.target.value)}
+          onKeyDown={event => {
+            if (event.nativeEvent.isComposing) return
+            if (event.key === "Enter" && results.length) open(results[0].id)
+          }} />
+      </label>
+      <div className="session-list">
+        {!results.length && <p role="status">{term ? "No matching sessions" : "No sessions yet"}</p>}
+        {results.map(session => (
+          <div key={session.id} className="sidebar-session">
+            <button className="sidebar-session-link" onClick={() => open(session.id)}
+              aria-current={activeTab === "sessions" && activeSessionId === session.id ? "page" : undefined}
+              title={`${session.title} · ${sessionStatus[session.status]}`}>
+              <span className="session-title">{session.title}</span>
+              {session.linkedFromSessionId && <Link2 size={13} aria-label="Linked session" />}
+              <SessionStatus status={session.status} compact />
+            </button>
+            <button className="sidebar-session-delete" aria-label={`Delete session: ${session.title}`}
+              onClick={() => setDeleting(session)}><Trash2 size={14} /></button>
           </div>
-        </div>}
-        </div>
-      </aside>
-    </>
-  )
+        ))}
+      </div>
+    </SidebarPane>}
+    <ManagementDialog open={!!deleting} onOpenChange={next => { if (!next && !busy) setDeleting(undefined) }}
+      title="Delete session?" footer={<>
+        <Button autoFocus variant="ghost" onClick={() => setDeleting(undefined)} disabled={busy}>Cancel</Button>
+        <Button variant="destructive" disabled={busy} onClick={() => void remove()}>{busy ? "Deleting…" : "Delete session"}</Button>
+      </>}>
+      <p>“{deleting?.title}” will be removed from your sessions.</p>
+    </ManagementDialog>
+  </>
+
+  if (mobileOpen) return <Dialog.Root open onOpenChange={open => { if (!open) onCloseMobile() }}>
+    <Dialog.Portal>
+      <Dialog.Overlay className="sidebar-scrim" />
+      <Dialog.Content className="sidebar mobile-sidebar" aria-describedby={undefined}
+        onEscapeKeyDown={event => { if (search) { event.preventDefault(); setSearch("") } }}>
+        <Dialog.Title className="sr-only">Navigation</Dialog.Title>
+        {navigation}
+      </Dialog.Content>
+    </Dialog.Portal>
+  </Dialog.Root>
+  return <aside className="sidebar" aria-label="Sidebar">
+    {navigation}
+  </aside>
 }

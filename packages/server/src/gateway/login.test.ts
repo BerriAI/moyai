@@ -291,7 +291,7 @@ describe("delegated LiteLLM sign-in", () => {
       assert.equal(url, "https://runner.example.test/turns")
       const request = JSON.parse(String(init.body)) as RunnerTurnRequest
       turns.push(request)
-      return new Response(JSON.stringify({ type: "complete", text: request.gatewayMcpToken ?? "done" }) + "\n")
+      return new Response(JSON.stringify({ type: "complete", text: request.gatewayMcpToken ?? "done", usage: { thoughtTokens: 18 } }) + "\n")
     })
     const flow = await login.begin()
     const cookie = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code")
@@ -305,6 +305,7 @@ describe("delegated LiteLLM sign-in", () => {
       }
       assert.equal((await store.getRun(run.id))?.status, "completed")
       const result = (await store.listEvents(session.id)).find(event => event.kind === "assistant_message")
+      assert.deepEqual(result?.payload.usage, { thoughtTokens: 18 })
       assert.equal(result?.payload.text, options.interactive && !options.botId ? "[REDACTED]" : "done")
     }
     assert.ok(turns[0].gatewayMcpToken)
