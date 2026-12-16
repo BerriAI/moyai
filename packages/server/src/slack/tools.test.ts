@@ -337,7 +337,7 @@ for (const during of ["opening", "whitespace"] as const) {
   })
 }
 
-test("a silent start gets one linked working message and recovery still delivers the result", async t => {
+test("a silent start posts nothing until the result, including after recovery", async t => {
   const { store, start, workspace, sessions, complete, controls, sends } = await fixture(t)
   const { runId, sessionId } = await start()
   await workspace.close()
@@ -346,13 +346,27 @@ test("a silent start gets one linked working message and recovery still delivers
   await store.appendEvent(sessionId, runId, "tool_call", { callId: "1", name: "Read" })
   await worker.recover()
   const link = `<${new URL(config.publicUrl).origin}/sessions/${sessionId}|[↗]>`
-  assert.deepEqual(sends.map(s => s.text), [`Working… ${link}`])
+  assert.equal(sends.length, 0)
   await store.appendEvent(sessionId, runId, "assistant_segment", { text: "Running tests." })
   await worker.recover()
   controls.stream = [{ type: "message", text: "Done." }, { type: "complete", text: "Running tests. Done." }]
   await complete()
   await worker.recover()
-  assert.deepEqual(sends.map(s => s.text), [`Working… ${link}`, `Done. ${link}`])
+  assert.deepEqual(sends.map(s => s.text), [`Done. ${link}`])
+})
+
+test("a signed greeting gets just the model’s answer, including after recovery", async t => {
+  const { start, complete, controls, workspace, notices } = await fixture(t)
+  controls.question = "hey"
+  controls.stream = [{ type: "message", text: "Hey!" }, { type: "complete", text: "Hey!" }]
+  const turn = await start()
+  assert.match(turn.prompt, /Answer greetings and quick questions in a single message/)
+  assert.match(turn.prompt, /For longer work, briefly say what you’ll do before using tools/)
+  await workspace.recover()
+  assert.deepEqual(notices, [])
+  await complete()
+  await workspace.recover()
+  assert.deepEqual(notices, ["Hey!"])
 })
 
 test("a completed question reaches the thread with a session link and no progress or previews", async t => {
