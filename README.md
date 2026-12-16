@@ -237,7 +237,7 @@ Open **Settings → Slack → Connect Slack**. If your deployment already has a 
 
 Moyai verifies incoming Slack events and stores the app credentials and OAuth tokens encrypted in PostgreSQL. If Slack asks you to verify the request URL, retry under **Event Subscriptions** after saving the credentials in Moyai. **Disconnect** removes the stored installation and stops delivery.
 
-Mention Moyai or send a DM. Each message Moyai writes goes to that conversation as it works. Tool calls and reasoning stay in Moyai. You can ask follow-ups without another mention.
+Mention Moyai or send a DM. For longer tasks, Moyai acknowledges the request and replies when it needs your input or has a result. Click `[↗]` on a reply to follow the work in Moyai. You can ask follow-ups without another mention.
 
 To share files, attach a screenshot and ask Moyai to review it or ask for a demo recording in the thread. For an existing Slack app, an admin can add the `files:read` and `files:write` bot scopes under **OAuth & Permissions** and reinstall the app. Text still works without these scopes.
 

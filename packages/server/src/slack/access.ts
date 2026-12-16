@@ -268,7 +268,8 @@ export class SlackToolAccess {
     const same = channel === this.origin?.channel && threadTs === this.origin.threadTs
     if (!same && (channel.startsWith("D") || (this.fromSlack && action === "send"))) throw originOnly()
     const bot = same && channel.startsWith("D") ? (await this.clients()).bot : await this.channel(channel)
-    return { bot, channel, threadTs }
+    const sessionLink = same && this.fromSlack ? this.workspace.sessionLink(this.grant.sessionId) : undefined
+    return { bot, channel, threadTs, sessionLink }
   }
 
   // Commit the attempt before crossing the network. If Slack accepts a post
