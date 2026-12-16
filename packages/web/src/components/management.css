@@ -52,7 +52,7 @@
   position: fixed; z-index: 1001; top: 50%; left: 50%; transform: translate(-50%, -50%);
   width: min(560px, calc(100vw - 32px)); max-height: calc(100dvh - 48px);
   display: flex; flex-direction: column; border-radius: 18px;
-  background: var(--ui-background); box-shadow: var(--ui-shadow);
+  background: var(--ui-canvas); box-shadow: var(--ui-shadow);
   overflow: hidden; overflow-wrap: anywhere;
 }
 .management-dialog-wide { width: min(820px, calc(100vw - 32px)); }

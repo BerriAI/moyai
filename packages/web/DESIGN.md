@@ -31,6 +31,10 @@ Start from [Skills](src/components/Skills.tsx) for a collection and [Settings](s
 3. Use `SearchSelect` for choices that can grow. Keep short action menus direct. Support typing, arrow keys, Enter and Escape. Return focus when a dialog closes.
 4. Show progress at the action, preserve input after failures and offer a recovery path. Confirm destructive changes and name the item affected.
 
+## Bot portraits
+
+Use [BotAvatar](src/components/BotAvatar.tsx) anywhere a bot appears. Draw each character as a transparent SVG with a silhouette that reads at 32px. Use 64px for the preview. Start custom bots with the Moyai rock. Show the selected portrait beside the name, with the built-in choices and color swatches below. Choose Original to restore the preset colors. Keep task settings separate.
+
 ## Chat
 
 Keep the prompt and response readable during long runs. Group tool outcomes in one closed disclosure per turn. Show the reasoning count only when reported. Keep arguments, raw results and token accounting out of the transcript. Put proposed changes and commands in the approval request so the user can review them before acting.

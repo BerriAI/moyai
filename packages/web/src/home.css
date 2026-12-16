@@ -35,11 +35,10 @@
   min-height: 58px; border-radius: 10px; font-size: 14px;
 }
 .home-bot:enabled:hover, .home-bot:focus-visible { background: var(--ui-secondary); }
-.home-bot .bot-avatar { background: transparent; width: 22px; height: 22px; }
 .home-bot > span:nth-child(2) { flex: 1; display: grid; gap: 1px; min-width: 0; }
 .home-bot strong, .home-bot small { text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
-.home-bot > svg { opacity: 0; color: var(--ui-muted); transition: opacity 140ms, transform 140ms; }
-.home-bot:is(:hover, :focus-visible, :disabled) > svg { opacity: 1; transform: translate(2px, -2px); }
+.home-bot > .lucide { opacity: 0; color: var(--ui-muted); transition: opacity 140ms, transform 140ms; }
+.home-bot:is(:hover, :focus-visible, :disabled) > .lucide { opacity: 1; transform: translate(2px, -2px); }
 @container home (max-width: 600px) {
   .home-content { display: block; flex: none; margin-block: auto; }
   .home-bots { grid-template-columns: minmax(0, 1fr); }

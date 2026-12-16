@@ -1,16 +1,10 @@
-.bot-avatar { flex: none; width: 28px; height: 28px; color: var(--bot-color); display: inline-grid; place-items: center; }
-.bot-color-violet { --bot-color: #ad91e7; }
-.bot-color-blue { --bot-color: #79a9e7; }
-.bot-color-teal { --bot-color: #6bbba9; }
-.bot-color-amber { --bot-color: #d8b269; }
-.bot-color-rose { --bot-color: #d68fa5; }
-.bot-color-slate { --bot-color: #9da6b5; }
-html[data-theme="light"] .bot-color-violet { --bot-color: #7750ad; }
-html[data-theme="light"] .bot-color-blue { --bot-color: #386dad; }
-html[data-theme="light"] .bot-color-teal { --bot-color: #287a68; }
-html[data-theme="light"] .bot-color-amber { --bot-color: #906515; }
-html[data-theme="light"] .bot-color-rose { --bot-color: #a94868; }
-html[data-theme="light"] .bot-color-slate { --bot-color: #637083; }
+[data-bot-color="violet"] { --tint: #b7a4eb; }
+[data-bot-color="blue"] { --tint: #91bdf0; }
+[data-bot-color="teal"] { --tint: #76c9b1; }
+[data-bot-color="amber"] { --tint: #f4b366; }
+[data-bot-color="rose"] { --tint: #f3a2b9; }
+[data-bot-color="slate"] { --tint: #a5b0c2; }
+.bot-avatar { width: 32px; height: 32px; pointer-events: none; }
 .bot-template-picker { display: grid; gap: 16px; }
 .bot-template-picker .management-search { width: 100%; }
 .bot-template {
@@ -18,20 +12,49 @@ html[data-theme="light"] .bot-color-slate { --bot-color: #637083; }
   padding: 12px 10px; border-radius: var(--ui-radius); text-align: left;
 }
 .bot-template:hover { background: var(--ui-secondary); }
-.bot-template > svg { color: var(--ui-muted); margin-left: auto; }
+.bot-template > .lucide { color: var(--ui-muted); margin-left: auto; }
 .bot-instructions-preview { white-space: pre-wrap; overflow-wrap: anywhere; }
-.bot-appearance { display: grid; gap: 10px; margin-bottom: 16px; }
-.bot-icon-options, .bot-color-options { display: flex; gap: 5px; flex-wrap: wrap; }
-.bot-appearance button {
-  width: var(--ui-control-height); height: var(--ui-control-height);
-  display: grid; place-items: center; position: relative; border-radius: 8px;
+.bot-identity { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 16px; }
+.bot-identity .bot-avatar { width: 64px; height: 64px; }
+.bot-appearance { display: grid; gap: 8px; }
+.bot-portraits { display: grid; grid-template-columns: repeat(12, 1fr); gap: 2px; }
+.bot-colors {
+  display: grid; grid-template-columns: 76px repeat(6, minmax(0, var(--ui-control-height)));
+  justify-content: start; gap: 2px;
 }
-.bot-appearance button:hover { background: var(--ui-hover); }
-.bot-appearance button[aria-pressed=true] { background: var(--ui-selection); }
-.bot-color-options button > span { width: 20px; height: 20px; border-radius: 50%; background: var(--bot-color); }
-.bot-color-options svg { position: absolute; color: var(--ui-canvas); }
+.bot-appearance label {
+  position: relative; place-items: center; min-height: var(--ui-control-height);
+  border-radius: var(--ui-radius); cursor: pointer; transition: background-color 140ms;
+}
+.bot-appearance input { position: absolute; inset: 0; margin: 0; opacity: 0; cursor: pointer; }
+.bot-appearance label:hover { background: var(--ui-hover); }
+.bot-appearance label:has(:focus-visible) { outline: 2px solid var(--ui-accent); outline-offset: 1px; }
+.bot-portraits label { min-height: 42px; }
+.bot-portraits label:has(:checked) { background: var(--ui-selection); box-shadow: inset 0 0 0 1.5px var(--ui-accent); }
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  .bot-portraits .bot-avatar { transition: transform 120ms; }
+  .bot-portraits label:hover .bot-avatar { transform: translateY(-2px); }
+}
+.bot-colors span { display: flex; align-items: center; justify-content: center; }
+.bot-colors span[data-bot-color="original"] { gap: 5px; color: var(--ui-muted); font-size: 13px; }
+.bot-colors span:not([data-bot-color="original"]) { width: 22px; height: 22px; border-radius: 50%; background: var(--tint); color: #202128; }
+.bot-colors label:has(:checked) span[data-bot-color="original"] { color: var(--ui-foreground); }
+.bot-colors .lucide { stroke-width: 2.5; }
+@media (pointer: coarse), (max-width: 720px) {
+  .bot-portraits { grid-template-columns: repeat(6, 1fr); }
+  .bot-portraits label { min-height: 44px; }
+}
+@media (max-width: 415px) {
+  .bot-appearance { margin-inline: -6px; }
+  .bot-portraits, .bot-colors { gap: 0; }
+  .bot-colors { grid-template-columns: 70px repeat(6, 1fr); }
+}
+@media (forced-colors: active) {
+  .bot-appearance label:has(:checked) { outline: 2px solid Highlight; outline-offset: -2px; }
+  .bot-colors span { forced-color-adjust: none; }
+}
 .bot-row .management-actions > :last-child { color: var(--ui-muted); }
 @container management-panel (max-width: 620px) {
-  .bot-row .management-actions { width: 100%; padding-left: 30px; }
+  .bot-row .management-actions { width: 100%; padding-left: 34px; }
   .bot-row .management-actions > :last-child { margin-left: auto; }
 }

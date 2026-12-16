@@ -1,25 +1,25 @@
 import React from "react"
-import { ArrowRight, ArrowUpRight, LoaderCircle, Bot as BotIcon, Check, ChevronLeft, MessageSquare, Pencil, Plus, Search } from "lucide-react"
+import { ArrowRight, ArrowUpRight, LoaderCircle, Bot as BotIcon, ChevronLeft, MessageSquare, Pencil, Plus, Search } from "lucide-react"
 import type { Bot } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
-import { BotAvatar, BOT_COLORS, BOT_ICONS } from "./BotAvatar"
+import { BotAvatar, BotAvatarPicker } from "./BotAvatar"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import "./bots.css"
 
 type BotDraft = Pick<Bot, "name" | "description" | "systemPrompt" | "avatarIcon" | "avatarColor">
 const TEMPLATES: Array<BotDraft & { id: string }> = [
-  { id: "engineer", name: "Product Engineer", description: "Build and test a change.", avatarIcon: "code", avatarColor: "blue", systemPrompt: "You are a product engineer. Understand the requested outcome and inspect the relevant code before making changes. Preserve existing patterns, make focused changes, and verify the result with appropriate tests. Summarize what changed and any remaining decisions." },
-  { id: "reviewer", name: "Code Reviewer", description: "Review a pull request for regressions.", avatarIcon: "shield", avatarColor: "teal", systemPrompt: "Review changes for correctness, security, and regressions. Read the surrounding code and relevant tests. Prioritize actionable findings with file locations and concrete scenarios. Explain the impact and a practical fix. Avoid style-only feedback unless it prevents a real problem." },
-  { id: "ci", name: "CI Doctor", description: "Diagnose failing checks.", avatarIcon: "terminal", avatarColor: "amber", systemPrompt: "Investigate failing tests and builds. Reproduce the failure when possible, distinguish flaky tests from regressions, and fix the underlying cause. Keep the change focused, rerun the relevant checks, and report the result with evidence." },
-  { id: "migration", name: "Migration Engineer", description: "Plan and carry out upgrades in small, verifiable steps.", avatarIcon: "workflow", avatarColor: "violet", systemPrompt: "Help plan and execute code migrations and upgrades. Inventory affected code, identify compatibility risks, and propose incremental changes. Preserve behavior, update relevant tests and documentation, and verify each step before proceeding." },
-  { id: "docs", name: "Documentation Writer", description: "Keep guides and examples aligned with the code.", avatarIcon: "sparkles", avatarColor: "rose", systemPrompt: "Write clear, accurate documentation grounded in the current code. Start with the reader's task, provide runnable examples, and make prerequisites explicit. Check existing conventions and links. Do not invent functionality or claim unverified behavior." },
-  { id: "custom", name: "", description: "", avatarIcon: "bot", avatarColor: "slate", systemPrompt: "" },
+  { id: "custom", name: "", description: "", avatarIcon: "moyai", avatarColor: "original", systemPrompt: "" },
+  { id: "engineer", name: "Product Engineer", description: "Build and test a change.", avatarIcon: "cat", avatarColor: "original", systemPrompt: "You are a product engineer. Understand the requested outcome and inspect the relevant code before making changes. Preserve existing patterns, make focused changes, and verify the result with appropriate tests. Summarize what changed and any remaining decisions." },
+  { id: "reviewer", name: "Code Reviewer", description: "Review a pull request for regressions.", avatarIcon: "chip", avatarColor: "original", systemPrompt: "Review changes for correctness, security, and regressions. Read the surrounding code and relevant tests. Prioritize actionable findings with file locations and concrete scenarios. Explain the impact and a practical fix. Avoid style-only feedback unless it prevents a real problem." },
+  { id: "ci", name: "CI Doctor", description: "Diagnose failing checks.", avatarIcon: "desktop", avatarColor: "original", systemPrompt: "Investigate failing tests and builds. Reproduce the failure when possible, distinguish flaky tests from regressions, and fix the underlying cause. Keep the change focused, rerun the relevant checks, and report the result with evidence." },
+  { id: "migration", name: "Migration Engineer", description: "Plan and carry out upgrades in small, verifiable steps.", avatarIcon: "disk", avatarColor: "original", systemPrompt: "Help plan and execute code migrations and upgrades. Inventory affected code, identify compatibility risks, and propose incremental changes. Preserve behavior, update relevant tests and documentation, and verify each step before proceeding." },
+  { id: "docs", name: "Documentation Writer", description: "Keep guides and examples aligned with the code.", avatarIcon: "mug", avatarColor: "original", systemPrompt: "Write clear, accurate documentation grounded in the current code. Start with the reader's task, provide runnable examples, and make prerequisites explicit. Check existing conventions and links. Do not invent functionality or claim unverified behavior." },
 ]
 
 function BotEditor({ open, onClose, bot, onSaved }: { open: boolean; onClose: () => void; bot?: Bot; onSaved: (bot: Bot) => void }) {
   const [step, setStep] = React.useState(bot ? 1 : 0)
-  const [templateId, setTemplateId] = React.useState("engineer")
+  const [templateId, setTemplateId] = React.useState(TEMPLATES[0].id)
   const [search, setSearch] = React.useState("")
   const [draft, setDraft] = React.useState<BotDraft>(bot ?? TEMPLATES[0])
   const [busy, setBusy] = React.useState(false)
@@ -52,7 +52,7 @@ function BotEditor({ open, onClose, bot, onSaved }: { open: boolean; onClose: ()
           if (templateId !== t.id) { setTemplateId(t.id); setDraft(t) }
           setStep(1)
         }}>
-          {t.id === "custom" ? <span className="bot-avatar"><Plus size={21} /></span> : <BotAvatar bot={t} />}
+          <BotAvatar bot={t} />
           <span><strong>{t.name || "Start from scratch"}</strong>{t.description && <small>{t.description}</small>}</span>
           <ArrowRight size={15} />
         </button>)}
@@ -60,13 +60,15 @@ function BotEditor({ open, onClose, bot, onSaved }: { open: boolean; onClose: ()
       </div>
     </div> : <form id="bot-editor" className="management-form" onSubmit={save}>
         {error && <ErrorNotice>{error}</ErrorNotice>}
-        <Field label="Name"><input autoFocus required maxLength={80} value={draft.name} onChange={e => setDraft({ ...draft, name: e.target.value })} /></Field>
+        <div className="bot-identity">
+          <BotAvatar bot={draft} />
+          <Field label="Name"><input autoFocus required maxLength={80} value={draft.name} onChange={e => setDraft({ ...draft, name: e.target.value })} /></Field>
+        </div>
+        <BotAvatarPicker bot={draft} onChange={appearance => setDraft({ ...draft, ...appearance })} />
         <Field label="Description"><input maxLength={240} value={draft.description} onChange={e => setDraft({ ...draft, description: e.target.value })} /></Field>
-        <Field label="Instructions"><textarea rows={6} value={draft.systemPrompt} onChange={e => setDraft({ ...draft, systemPrompt: e.target.value })} /></Field>
+        <Field label="Instructions"><textarea rows={4} value={draft.systemPrompt} onChange={e => setDraft({ ...draft, systemPrompt: e.target.value })} /></Field>
         <details className="management-details">
-          <summary>Appearance and task limits</summary>
-        <div className="bot-appearance"><span className="bot-field-label">Icon & color</span><div className="bot-icon-options" role="group" aria-label="Bot icon">{Object.entries(BOT_ICONS).map(([key, Icon]) => <button type="button" key={key} className={draft.avatarIcon === key ? "selected" : ""} aria-label={`${key} icon`} aria-pressed={draft.avatarIcon === key} onClick={() => setDraft({ ...draft, avatarIcon: key as Bot["avatarIcon"] })}><Icon size={20} /></button>)}</div>
-        <div className="bot-color-options" role="group" aria-label="Bot color">{BOT_COLORS.map((color) => <button key={color} type="button" className={`bot-color-${color} ${draft.avatarColor === color ? "selected" : ""}`} aria-label={`${color} color`} aria-pressed={draft.avatarColor === color} onClick={() => setDraft({ ...draft, avatarColor: color })}><span />{draft.avatarColor === color && <Check size={12} />}</button>)}</div></div>
+          <summary>Background tasks</summary>
           <Field label="Concurrent tasks" hint="Includes automations. Set to 0 for chat only.">
             <input type="number" min={0} required value={limit} onChange={event => setLimit(event.target.value)} />
           </Field>
