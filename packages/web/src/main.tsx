@@ -55,12 +55,17 @@ function App({ account, onAccountChange, initialDraft }: {
   }, [])
   const [sessions, setSessions] = React.useState<Session[]>([])
   // Navigating away also discards any skill waiting for this chat's editor.
-  const [{ id: activeSessionId, pendingSkill }, setChat] = React.useState<{
+  const [{ id: activeSessionId, pendingSkill }, setChatState] = React.useState<{
     id: string | null
     pendingSkill?: SkillRef
   }>(() => ({ id: parseSessionId(window.location.pathname) }))
   const activeSessionIdRef = React.useRef(activeSessionId)
-  activeSessionIdRef.current = activeSessionId
+  const creationGeneration = React.useRef(0)
+  const setChat = React.useCallback((chat: { id: string | null; pendingSkill?: SkillRef }) => {
+    if (activeSessionIdRef.current !== chat.id) creationGeneration.current++
+    activeSessionIdRef.current = chat.id
+    setChatState(chat)
+  }, [])
   const pendingSkillRef = React.useRef(pendingSkill)
   pendingSkillRef.current = pendingSkill
   const navigateSession = React.useCallback((
@@ -75,7 +80,7 @@ function App({ account, onAccountChange, initialDraft }: {
     } else {
       window.history.pushState(window.history.state, "", nextUrl)
     }
-  }, [])
+  }, [setChat])
   const [activeSession, setActiveSession] = React.useState<Session | null>(null)
   const newSession = React.useRef<{ session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] } | null>(null)
   const addSkill = (skill: SkillRef) => {
@@ -150,7 +155,7 @@ function App({ account, onAccountChange, initialDraft }: {
     }
     window.addEventListener("popstate", onPopState)
     return () => window.removeEventListener("popstate", onPopState)
-  }, [])
+  }, [setChat])
 
   const selectTab = (tab: NavTab) => {
     setMobileOpen(false)
@@ -345,7 +350,7 @@ function App({ account, onAccountChange, initialDraft }: {
           setApprovals([])
         }
         navigateSession(detail.session.id)
-      })
+      }, creationGeneration)
       void refreshSessions().catch(() => setSessionError("Couldn’t update recent sessions."))
     } else {
       const sessionId = activeSessionId
@@ -429,7 +434,7 @@ function App({ account, onAccountChange, initialDraft }: {
             onSelectSession={(id) => { navigateSession(id); void refreshSessions() }}
             onViewBots={() => setActiveTab("bots")}
             pendingSkill={pendingSkill}
-            onSkillInserted={() => setChat(current => current.pendingSkill ? { id: current.id } : current)}
+            onSkillInserted={() => setChatState(current => current.pendingSkill ? { id: current.id } : current)}
             mentionsEnabled={Boolean(account?.skillsEnabled && !activeSession?.botId)}
             onOpenSlackSettings={openSlackSettings}
             allowToolChoice={account?.gatewaySignIn}

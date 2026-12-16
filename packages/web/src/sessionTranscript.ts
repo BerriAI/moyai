@@ -6,9 +6,11 @@ export async function openCreatedSession<S extends { id: string }>(
   create: () => Promise<{ session: S; event?: SessionEvent | null; run?: Run | null }>,
   activeSessionId: () => string | null,
   open: (detail: { session: S; events: SessionEvent[]; runs: Run[]; approvals: Approval[] }) => void,
+  generation: { current: number },
 ) {
+  const submitted = ++generation.current
   const { session, event, run } = await create()
-  if (activeSessionId() !== null) return
+  if (submitted !== generation.current || activeSessionId() !== null) return
   open({ session, events: event ? [event] : [], runs: run ? [run] : [], approvals: [] })
 }
 
