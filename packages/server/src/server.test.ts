@@ -528,13 +528,14 @@ describe("@moyai/server end-to-end lifecycle", () => {
       assert.equal(linked.linkedFromSessionId, session.id)
       assert.equal(linked.latestCheckpointKey, paused?.latestCheckpointKey)
 
+      const promptsBeforeHandoff = capturedPrompts.length
       const stopped = await server.app.inject({
         method: "POST",
         url: `/api/sessions/${linked.id}/messages`,
         payload: { content: "Pause during handoff" },
       })
       assert.equal(stopped.statusCode, 202)
-      for (let i = 0; i < 40 && !capturedPrompts.at(-1)?.user.endsWith("Pause during handoff"); i++) {
+      for (let i = 0; i < 40 && capturedPrompts.length === promptsBeforeHandoff; i++) {
         await new Promise((r) => setTimeout(r, 50))
       }
       assert.match(capturedPrompts.at(-1)!.user, /\[Moyai Harness Handoff\][\s\S]+Pause during handoff/)
@@ -583,9 +584,10 @@ describe("@moyai/server end-to-end lifecycle", () => {
         payload: { content: "Second turn without handoff" },
       })
       assert.equal(linkedTurn2.statusCode, 202)
+      const linkedRun2 = linkedTurn2.json().run.id
       for (let i = 0; i < 40; i++) {
         const cur = await server.store.getSession(linked.id)
-        if (cur?.status === "idle" && capturedPrompts.at(-1)?.user === "Second turn without handoff") break
+        if (cur?.status === "idle" && (await server.store.getRun(linkedRun2))?.finishedAt) break
         await new Promise((r) => setTimeout(r, 50))
       }
       assert.equal(capturedPrompts.at(-1)!.user, "Second turn without handoff")
