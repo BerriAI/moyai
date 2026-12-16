@@ -488,11 +488,15 @@ export class SessionOrchestrator {
     return this.sandboxes.connect?.(session.sandboxId) ?? { endpoint: session.sandboxEndpoint }
   }
 
+  private async assertTurnOwnership(store: PostgresStore, runId: string, recovery: Recovery): Promise<void> {
+    recovery.signal.throwIfAborted()
+    if (!await store.ownsTurn(runId, recovery.workerId)) throw new LostOwnership()
+  }
+
   private async writeRun<T>(run: Run, recovery: Recovery | undefined, apply: (store: Store) => Promise<T>): Promise<T> {
     if (!recovery) return apply(this.store)
     return this.durable!.withSession(run.sessionId, async tx => {
-      recovery.signal.throwIfAborted()
-      if (!await tx.ownsTurn(run.id, recovery.workerId)) throw new LostOwnership()
+      await this.assertTurnOwnership(tx, run.id, recovery)
       return apply(tx)
     })
   }
@@ -745,7 +749,7 @@ export class SessionOrchestrator {
                   ? await this.storage.getDownloadUrl(session.latestCheckpointKey)
                   : null
                 const body = await this.runnerRequest(session, run, blueprint, actor, traceparent, download, secrets)
-                await this.writeRun(run, recovery, async () => {})
+                await this.durable!.withSession(sessionId, tx => this.assertTurnOwnership(tx, run.id, recovery))
                 response = await postTurn(body)
               }
               // The runner has discarded the cursor or reservation. Never replay it elsewhere.
