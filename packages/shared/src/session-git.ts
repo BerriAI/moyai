@@ -48,3 +48,10 @@ export type SessionGitStatus = z.infer<typeof SessionGitStatus>
 
 export const SessionGitBinding = z.object({ sessionId: z.string().min(1), writerEpoch: z.number().int().positive() })
 export const RunnerGitPush = SessionGitBinding.merge(selection).extend({ token: z.string().min(1) })
+
+/** Full file patches stay well above the 8 KiB transcript previews but bounded in memory. */
+export const SESSION_GIT_PATCH_LIMITS = { maxBytes: 1024 * 1024 }
+export const SessionGitFilePatch = z.object({
+  patch: z.string().max(Math.ceil(SESSION_GIT_PATCH_LIMITS.maxBytes / 3) * 4 + 4).regex(/^[A-Za-z0-9+/]+={0,2}$/),
+})
+export type SessionGitFilePatch = z.infer<typeof SessionGitFilePatch>

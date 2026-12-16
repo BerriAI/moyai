@@ -13,7 +13,9 @@ import {
   type Run,
   type Session,
   type OpenSessionPullRequest,
+  SESSION_GIT_PATCH_LIMITS,
   SESSION_GIT_TIMEOUTS,
+  SessionGitFilePatch,
   SessionGitStatus,
   type SessionEvent,
   type SessionEventKind,
@@ -907,6 +909,20 @@ export class SessionOrchestrator {
       return { ...repo, openPullRequest }
     }))
     return { ...parsed.data, repositories }
+  }
+
+  async gitFilePatch(session: Session, path: string, file: string): Promise<Buffer> {
+    if (!session.sandboxId || !session.sandboxEndpoint || !["idle", "failed"].includes(session.status)) {
+      throw new GitHubAccessError("The session workspace is not ready. Try again shortly.", 409)
+    }
+    const query = new URLSearchParams({ sessionId: session.id, writerEpoch: String(session.writerEpoch), path, file })
+    const body = await this.gitRequest(session, `/git/patch?${query}`)
+    const parsed = SessionGitFilePatch.safeParse(body)
+    const patch = parsed.success ? Buffer.from(parsed.data.patch, "base64") : null
+    if (!patch?.length || patch.length > SESSION_GIT_PATCH_LIMITS.maxBytes) {
+      throw new GitHubAccessError("The session workspace returned an invalid file patch.")
+    }
+    return patch
   }
 
   async openPullRequest(session: Session, input: OpenSessionPullRequest) {
