@@ -39,12 +39,14 @@ export interface DirectoryUser {
   passwordHash: string | null
   disabled: boolean
   sessionEpoch: number
+  /** Gateway grants this person holds, one per team they signed in with. */
+  grantIds: string[]
   createdAt: string
   lastSignInAt: string | null
 }
 
 export type UserPatch = Partial<Pick<DirectoryUser, "email" | "name" | "role" | "teamId" | "passwordHash" | "disabled" | "lastSignInAt">>
-  & { revokeSessions?: boolean }
+  & { revokeSessions?: boolean; addGrantId?: string }
 
 export interface StoredSetting {
   value: Record<string, unknown>
@@ -812,7 +814,7 @@ export class PostgresStore implements Store {
   }
 
   async updateUser(id: string, patch: UserPatch): Promise<DirectoryUser | null> {
-    const { revokeSessions, lastSignInAt, ...fields } = patch
+    const { revokeSessions, addGrantId, lastSignInAt, ...fields } = patch
     return this.withAdminLock(async tx => {
       const removesAdmin = (patch.role !== undefined && patch.role !== "admin") || patch.disabled === true
       const wasActiveAdmin = removesAdmin && isActiveAdmin(await tx.getUser(id))
@@ -820,6 +822,7 @@ export class PostgresStore implements Store {
         ...fields,
         ...(lastSignInAt !== undefined ? { lastSignInAt: lastSignInAt ? new Date(lastSignInAt) : null } : {}),
         ...(revokeSessions ? { sessionEpoch: sql`${usersTable.sessionEpoch} + 1` } : {}),
+        ...(addGrantId ? { grantIds: sql`array_append(array_remove(${usersTable.grantIds}, ${addGrantId}), ${addGrantId})` } : {}),
       }).where(eq(usersTable.id, id)).returning().catch((error: { code?: string }) => {
         if (error.code === "23505") throw new DirectoryConflict(DUPLICATE_EMAIL)
         throw error
@@ -1140,8 +1143,13 @@ export class MemoryStore implements Store {
   async updateUser(id: string, patch: UserPatch): Promise<DirectoryUser | null> {
     const current = this.users.get(id)
     if (!current) return null
-    const { revokeSessions, ...fields } = patch
-    const next = { ...current, ...fields, sessionEpoch: current.sessionEpoch + (revokeSessions ? 1 : 0) }
+    const { revokeSessions, addGrantId, ...fields } = patch
+    const next = {
+      ...current,
+      ...fields,
+      sessionEpoch: current.sessionEpoch + (revokeSessions ? 1 : 0),
+      grantIds: addGrantId ? [...current.grantIds.filter(id => id !== addGrantId), addGrantId] : current.grantIds,
+    }
     this.assertUniqueEmail(next)
     this.users.set(id, next)
     if (isActiveAdmin(current) && !(await this.hasActiveAdmin())) {

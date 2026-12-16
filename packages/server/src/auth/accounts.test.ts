@@ -217,6 +217,7 @@ describe("accounts, roles and settings", () => {
     assert.equal((await call("GET", "/api/admin/users", admin)).json().users.length, 2)
 
     await call("PATCH", `/api/admin/users/${aliceRow.id}`, admin, { disabled: false })
+    assert.equal((await call("GET", "/api/me", alice)).statusCode, 401)
     const ssoAdmin = cookieFrom(await signInWithSso(), "__Host-moyai_session")
     assert.equal((await call("GET", "/api/settings/team", ssoAdmin)).json().id, "team-beta")
     const adaId = (await call("GET", "/api/me", admin)).json().user.id
@@ -224,10 +225,15 @@ describe("accounts, roles and settings", () => {
     assert.equal((await call("DELETE", "/api/admin/sso", ssoAdmin)).statusCode, 409)
     assert.equal((await call("GET", "/api/auth/config")).json().ssoSignIn, true)
     await call("PATCH", `/api/admin/users/${adaId}`, ssoAdmin, { role: "admin" })
+    assert.equal((await call("DELETE", `/api/admin/users/${aliceRow.id}`, admin)).statusCode, 200)
+    assert.equal((await call("GET", "/api/me", ssoAdmin)).statusCode, 401)
+    assert.deepEqual((await call("GET", "/api/admin/users", admin)).json().users.map((u: { email: string }) => u.email), ["ada@example.test"])
 
+    const beforeReconnect = cookieFrom(await signInWithSso(), "__Host-moyai_session")
+    assert.equal((await call("GET", "/api/me", beforeReconnect)).statusCode, 200)
     assert.equal((await call("DELETE", "/api/admin/sso", admin)).statusCode, 200)
     assert.equal((await call("GET", "/api/auth/config")).json().ssoSignIn, false)
     await call("PUT", "/api/admin/sso", admin, { issuer: idpIssuer, clientId: "moyai-web" })
-    assert.equal((await call("GET", "/api/me", ssoAdmin)).statusCode, 401)
+    assert.equal((await call("GET", "/api/me", beforeReconnect)).statusCode, 401)
   })
 })

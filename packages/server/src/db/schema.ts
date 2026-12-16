@@ -138,6 +138,7 @@ export const usersTable = pgTable("users", {
   passwordHash: text("password_hash"),
   disabled: boolean("disabled").notNull().default(false),
   sessionEpoch: integer("session_epoch").notNull().default(0),
+  grantIds: text("grant_ids").array().notNull().default([]),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   lastSignInAt: timestamp("last_sign_in_at", { withTimezone: true }),
 })
@@ -303,6 +304,7 @@ CREATE TABLE IF NOT EXISTS users (
   password_hash TEXT,
   disabled BOOLEAN NOT NULL DEFAULT FALSE,
   session_epoch INTEGER NOT NULL DEFAULT 0,
+  grant_ids TEXT[] NOT NULL DEFAULT '{}',
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   last_sign_in_at TIMESTAMPTZ
 );

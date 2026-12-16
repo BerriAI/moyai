@@ -41,6 +41,7 @@ function App({ account, onAccountChange }: { account?: GatewayAccount; onAccount
 
   const [selectedHarness, setSelectedHarnessState] = React.useState("claude-code")
   const [selectedModel, setSelectedModel] = React.useState(account ? "" : "claude-opus-4-6")
+  const accountId = account?.id
   const [sessionError, setSessionError] = React.useState("")
   const [modelError, setModelError] = React.useState("")
   const modelFor = (harness: string) => {
@@ -103,7 +104,7 @@ function App({ account, onAccountChange }: { account?: GatewayAccount; onAccount
           return b.id.localeCompare(a.id)
         })
         setModels(sorted)
-        if (account && !sorted.length) setModelError("Your team has no available models in LiteLLM Gateway.")
+        if (accountId && !sorted.length) setModelError("Your team has no available models in LiteLLM Gateway.")
         const preferred = sorted[0]
         if (preferred) {
           setSelectedModel(preferred.id)
@@ -112,7 +113,7 @@ function App({ account, onAccountChange }: { account?: GatewayAccount; onAccount
       }),
       refreshSessions(),
     ]).catch((error) => setModelError(error.message))
-  }, [refreshSessions, account])
+  }, [refreshSessions, accountId])
 
   React.useEffect(() => {
     if (!activeSessionId) {

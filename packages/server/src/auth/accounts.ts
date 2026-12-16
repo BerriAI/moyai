@@ -122,9 +122,13 @@ export class Accounts {
 
   async recordSignIn(identity: AuthUser): Promise<void> {
     const user = await this.store.ensureUser(this.member(identity))
-    if (user.disabled) throw new AccountError("Your Moyai account is disabled. Ask an admin to restore access.", 403)
+    if (user.disabled) {
+      await this.store.updateGatewayGrant(identity.id, async () => null)
+      throw new AccountError("Your Moyai account is disabled. Ask an admin to restore access.", 403)
+    }
     await this.store.updateUser(user.id, {
       email: identity.email, name: identity.name, teamId: identity.teamId, lastSignInAt: new Date().toISOString(),
+      addGrantId: identity.id,
     })
   }
 
@@ -158,13 +162,20 @@ export class Accounts {
     }
     const updated = await this.store.updateUser(id, patch)
     if (!updated) throw new AccountError("User not found.", 404)
-    if (change.disabled) await this.store.updateGatewayGrant(id, async () => null)
+    if (change.disabled) await this.revokeGrants(updated)
     return publicUser(updated)
   }
 
   async deleteUser(id: string): Promise<void> {
-    if (!(await this.store.deleteUser(id))) throw new AccountError("User not found.", 404)
-    await this.store.updateGatewayGrant(id, async () => null)
+    const current = await this.store.getUser(id)
+    if (!current || !(await this.store.deleteUser(id))) throw new AccountError("User not found.", 404)
+    await this.revokeGrants(current)
+  }
+
+  private async revokeGrants(user: DirectoryUser) {
+    for (const grantId of new Set([user.id, ...user.grantIds])) {
+      await this.store.updateGatewayGrant(grantId, async () => null)
+    }
   }
 
   async updateProfile(id: string, name: string): Promise<MoyaiUser> {
@@ -202,6 +213,7 @@ export class Accounts {
       passwordHash: await hashPassword(input.password),
       disabled: false,
       sessionEpoch: 0,
+      grantIds: [],
       createdAt: new Date().toISOString(),
       lastSignInAt: null,
     }
@@ -217,6 +229,7 @@ export class Accounts {
       passwordHash: null,
       disabled: false,
       sessionEpoch: 0,
+      grantIds: [],
       createdAt: new Date().toISOString(),
       lastSignInAt: null,
     }
