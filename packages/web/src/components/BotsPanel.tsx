@@ -1,5 +1,5 @@
 import React from "react"
-import { ArrowRight, ArrowUpRight, LoaderCircle, Bot as BotIcon, ChevronLeft, MessageSquare, Pencil, Plus, Search } from "lucide-react"
+import { ArrowRight, ArrowUpRight, LoaderCircle, Bot as BotIcon, ChevronLeft, MessageSquare, Pencil, Plus, Search, Trash2 } from "lucide-react"
 import type { Bot } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
@@ -145,6 +145,19 @@ export function BotsPanel({ onOpenSession }: { onOpenSession: (id: string) => vo
   const [error, setError] = React.useState("")
   const [editing, setEditing] = React.useState<Bot | "new" | null>(null)
   const [active, setActive] = React.useState<Bot | null>(null)
+  const [deleting, setDeleting] = React.useState<Bot | null>(null)
+  const [deleteBusy, setDeleteBusy] = React.useState(false)
+  const [deleteError, setDeleteError] = React.useState("")
+  const remove = async () => {
+    if (!deleting || deleteBusy) return
+    setDeleteBusy(true); setDeleteError("")
+    try {
+      await api.deleteBot(deleting.id)
+      setBots(old => old.filter(b => b.id !== deleting.id))
+      setDeleting(null)
+      window.dispatchEvent(new Event("moyai:bots-updated"))
+    } catch (e) { setDeleteError(errorMessage(e)) } finally { setDeleteBusy(false) }
+  }
   const load = React.useCallback(async () => {
     setLoading(true); setError("")
     try { setBots((await api.listBots()).bots) } catch (e) { setError(errorMessage(e)) } finally { setLoading(false) }
@@ -177,6 +190,7 @@ export function BotsPanel({ onOpenSession }: { onOpenSession: (id: string) => vo
               </Button>
             </> : <span className="management-status">Disabled</span>}
             <Button variant="ghost" size="icon" aria-label={`Edit ${bot.name}`} title="Edit bot" onClick={() => setEditing(bot)}><Pencil /></Button>
+            <Button variant="ghost" size="icon" aria-label={`Delete ${bot.name}`} title="Delete bot" onClick={() => { setDeleteError(""); setDeleting(bot) }}><Trash2 /></Button>
           </div>
         </article>)}</div>
         {!filtered.length && <EmptyState icon={Search} title="No matching bots" description="Try a different name or description." />}
@@ -187,6 +201,14 @@ export function BotsPanel({ onOpenSession }: { onOpenSession: (id: string) => vo
         window.dispatchEvent(new Event("moyai:bots-updated"))
       }} />}
     <BotTaskDialog bot={active} onClose={() => setActive(null)} onOpenSession={onOpenSession} />
+    <ManagementDialog open={Boolean(deleting)} onOpenChange={value => { if (!value && !deleteBusy) setDeleting(null) }}
+      title="Delete bot?" footer={<>
+        <Button autoFocus variant="ghost" disabled={deleteBusy} onClick={() => setDeleting(null)}>Cancel</Button>
+        <Button variant="destructive" disabled={deleteBusy} onClick={() => void remove()}>{deleteBusy ? "Deleting…" : "Delete bot"}</Button>
+      </>}>
+      {deleteError && <ErrorNotice>{deleteError}</ErrorNotice>}
+      <p>“{deleting?.name}” will be removed, along with its instructions. Existing sessions are kept.</p>
+    </ManagementDialog>
   </div></div>
 }
 
