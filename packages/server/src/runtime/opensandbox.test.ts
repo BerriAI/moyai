@@ -6,13 +6,15 @@ import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
-import { Sandbox, SandboxManager } from "@alibaba-group/opensandbox"
+import { Sandbox, SandboxApiException, SandboxManager } from "@alibaba-group/opensandbox"
 import { DEFAULT_BLUEPRINTS } from "@moyai/shared"
 import { createRunnerApp } from "@moyai/runner"
 import { loadConfig } from "../config.js"
 import { createSandboxProvider, OpenSandboxProvider } from "./opensandbox.js"
 import { runnerBindKeys } from "./runner-bind.fixture.js"
 import { LocalWarmSlots } from "./warm-slots.js"
+
+const idleActivity = { activeTurns: 0, backgroundProcesses: 0, canRelease: true, writerEpoch: 0, sessionId: null }
 
 describe("OpenSandbox ready timeout configuration", () => {
   it("defaults openSandboxReadyTimeoutSeconds to 180 and validates overrides", () => {
@@ -70,6 +72,32 @@ describe("OpenSandbox ready timeout configuration", () => {
     assert.equal(capturedCreateOptions?.env?.OTEL_METRICS_EXPORTER, "none")
 
   })
+})
+
+it("cancels the OpenSandbox checkpoint lease renewal request", { timeout: 5000 }, async t => {
+  let received!: () => void
+  const requested = new Promise<void>(resolve => { received = resolve })
+  let disconnected!: () => void
+  const closed = new Promise<void>(resolve => { disconnected = resolve })
+  const api = createServer((req, res) => {
+    assert.match(req.url ?? "", /\/sandboxes\/sandbox-1\/renew-expiration$/)
+    res.once("close", disconnected)
+    received()
+  })
+  api.listen(0, "127.0.0.1")
+  await once(api, "listening")
+  t.after(() => { api.close(); api.closeAllConnections() })
+  const address = api.address()
+  assert.ok(address && typeof address !== "string")
+  const provider = new OpenSandboxProvider(loadConfig({ OPENSANDBOX_DOMAIN: `127.0.0.1:${address.port}` }))
+  t.after(() => provider.close())
+
+  const abort = new AbortController()
+  const renewal = assert.rejects(provider.renew("sandbox-1", 450, abort.signal))
+  await requested
+  abort.abort()
+  await renewal
+  await closed
 })
 
 it("provisions relay and S3 origins when binding a static runner", async t => {
@@ -206,6 +234,65 @@ describe("OpenSandbox rollout recovery", () => {
 })
 
 describe("OpenSandbox warm capacity", () => {
+  it("waits for a 17-runner ready reserve, and waits for refill rather than cold-creating on overflow", async t => {
+    const provider = new OpenSandboxProvider(loadConfig({
+      OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+      MOYAI_OPENSANDBOX_READY_RESERVE: "17",
+    }))
+    const blueprint = DEFAULT_BLUEPRINTS[0]
+    let yieldCreate!: () => void
+    const allowRefill = new Promise<void>(resolve => { yieldCreate = resolve })
+    t.after(async () => { yieldCreate(); await provider.close() })
+    const sandbox = (id: string) => ({
+      id, close: async () => {}, getEndpoint: async () => ({ endpoint: "http://runner.test" }),
+    }) as unknown as Sandbox
+    let created = 0
+    t.mock.method(Sandbox, "create", async () => {
+      const id = ++created
+      if (id > 17) await allowRefill
+      return sandbox(`warm-${id}`)
+    })
+    t.mock.method(Sandbox, "connect", async ({ sandboxId }: { sandboxId: string }) => sandbox(sandboxId))
+    t.mock.method(SandboxManager.prototype, "renewSandbox", async () => {})
+    t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
+    t.mock.method(globalThis, "fetch", async (url: string) => url.endsWith("/activity")
+      ? Response.json({ canStartTurn: true })
+      : new Response(null, { status: 200 }))
+    provider.warmup(blueprint)
+    assert.equal(await provider.ready(), false)
+    const stop = Date.now() + 1000
+    while (!await provider.ready() && Date.now() < stop) await delay(5)
+    assert.equal(await provider.ready(), true)
+    const results = await Promise.all(Array.from({ length: 17 }, (_, i) => provider.allocate(`session-${i}`, blueprint)))
+    assert.equal(new Set(results.map(result => result.sandboxId)).size, 17)
+    assert.ok(results.every(result => result.fromWarmPool))
+    assert.equal(await provider.ready(), true)
+    const cancellation = new AbortController()
+    const cancelled = provider.allocate("cancelled", blueprint, cancellation.signal)
+    cancellation.abort(new Error("cancelled overflow"))
+    await assert.rejects(cancelled, { name: "AbortError", cause: cancellation.signal.reason })
+    const overflow = provider.allocate("overflow", blueprint)
+    assert.equal(await Promise.race([overflow.then(() => "claimed"), delay(25, "queued")]), "queued")
+    yieldCreate()
+    assert.equal((await overflow).fromWarmPool, true)
+  })
+
+  it("reports quota rejection while keeping the new generation unready", async t => {
+    const provider = new OpenSandboxProvider(loadConfig({
+      OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+      MOYAI_OPENSANDBOX_READY_RESERVE: "17",
+    }))
+    t.after(() => provider.close())
+    t.mock.method(Sandbox, "create", async () => {
+      throw new SandboxApiException({ statusCode: 403, message: "exceeded quota: devin" })
+    })
+    provider.warmup(DEFAULT_BLUEPRINTS[0])
+    const stop = Date.now() + 1000
+    while (!(await provider.status()).warmRefillError && Date.now() < stop) await delay(5)
+    assert.equal((await provider.status()).warmRefillError, "quota_rejected")
+    assert.equal(await provider.ready(), false)
+  })
+
   it("defaults to two, permits disabling, and rejects unbounded capacity", () => {
     assert.equal(loadConfig({}).openSandboxWarmPoolMin, 2)
     assert.equal(loadConfig({}).openSandboxWarmPoolMax, 10)
@@ -241,7 +328,8 @@ describe("OpenSandbox warm capacity", () => {
     const renew = t.mock.method(SandboxManager.prototype, "renewSandbox", async () => {})
     const kill = t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
     const fetch = t.mock.method(globalThis, "fetch", async (url: string) =>
-      new Response(null, { status: url.endsWith("/acp/prewarm") ? 503 : 200 }))
+      url.endsWith("/activity") ? Response.json(idleActivity)
+        : new Response(null, { status: url.endsWith("/acp/prewarm") ? 503 : 200 }))
 
     async function ready() {
       const end = Date.now() + 500
@@ -444,6 +532,227 @@ describe("OpenSandbox warm capacity", () => {
     assert.deepEqual(kill.mock.calls.map(call => call.arguments[0]), ["surplus"])
     ready()
     await flush()
+    assert.equal((await provider.status()).warmAvailable, 1)
+  })
+
+  it("refills free slots while retrying a failed idle sandbox retirement", async t => {
+    t.mock.timers.enable({ apis: ["Date", "setInterval"] })
+    const slots = new LocalWarmSlots()
+    const freeSlot = (await slots.reserve(2, 120_000))!
+    const expired = { ...(await slots.reserve(2, 120_000))!, sandboxId: "expired" }
+    await slots.record(expired)
+    await slots.publish(expired, 1000)
+    await slots.free(freeSlot)
+    t.mock.timers.tick(1000)
+
+    const provider = new OpenSandboxProvider(loadConfig({
+      OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+      MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "2",
+    }), undefined, slots)
+    t.after(() => provider.close())
+    let killFails = true
+    const kill = t.mock.method(SandboxManager.prototype, "killSandbox", async (id: string) => {
+      if (id === expired.sandboxId && killFails) throw new Error("kill failed")
+    })
+    const warn = t.mock.method(console, "warn", () => {})
+    let created = 0
+    t.mock.method(Sandbox, "create", async () => ({
+      id: `warm-${++created}`, close: async () => {},
+      getEndpoint: async () => ({ endpoint: "http://runner.test" }),
+    }) as unknown as Sandbox)
+    t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 200 }))
+    const flush = () => new Promise(resolve => setImmediate(resolve))
+
+    provider.warmup(DEFAULT_BLUEPRINTS[0])
+    await flush()
+    assert.equal(kill.mock.calls[0]?.arguments[0], expired.sandboxId)
+    assert.equal((await provider.status()).warmAvailable, 1)
+    assert.ok(warn.mock.callCount() > 0)
+    assert.equal(await slots.reserve(2, 120_000), undefined)
+
+    killFails = false
+    t.mock.timers.tick(1000)
+    await flush()
+    assert.equal((await provider.status()).warmAvailable, 2)
+  })
+
+  for (const failure of ["connect", "probe", "renew", "all"] as const) {
+    it(`retries warm attachments after ${failure} failure within the claim limit`, async t => {
+      const provider = new OpenSandboxProvider(loadConfig({
+        OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+        MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "4",
+      }))
+      t.after(() => provider.close())
+      const sandbox = (id: string) => ({
+        id, close: async () => {},
+        getEndpoint: async () => ({ endpoint: `http://${id}.test` }),
+      }) as unknown as Sandbox
+      let created = 0
+      t.mock.method(Sandbox, "create", async () => sandbox(`warm-${++created}`))
+      const connect = t.mock.method(Sandbox, "connect", async ({ sandboxId }: { sandboxId: string }) => {
+        if (failure === "all" || (failure === "connect" && sandboxId === "warm-1")) throw new Error("connect failed")
+        return sandbox(sandboxId)
+      })
+      let allocating = false
+      t.mock.method(globalThis, "fetch", async (url: string) =>
+        url.endsWith("/activity") ? Response.json(idleActivity) : new Response(null, {
+          status: failure === "probe" && allocating && url === "http://warm-1.test/health" ? 503 : 200,
+        }))
+      t.mock.method(SandboxManager.prototype, "renewSandbox", async (id: string) => {
+        if (failure === "renew" && id === "warm-1") throw new Error("renew failed")
+      })
+      const kill = t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
+      const blueprint = DEFAULT_BLUEPRINTS[0]
+
+      provider.warmup(blueprint)
+      await new Promise(resolve => setImmediate(resolve))
+      assert.equal((await provider.status()).warmAvailable, 4)
+      allocating = true
+      const result = await provider.allocate("session", blueprint)
+      const failed = failure === "all" ? ["warm-1", "warm-2", "warm-3"] : ["warm-1"]
+      assert.deepEqual(kill.mock.calls.map(call => call.arguments[0]), failed)
+      assert.deepEqual(connect.mock.calls.map(call => call.arguments[0].sandboxId),
+        failure === "all" ? failed : ["warm-1", "warm-2"])
+      assert.equal(result.fromWarmPool, failure !== "all")
+      if (failure !== "all") assert.equal(result.sandboxId, "warm-2")
+    })
+  }
+
+  for (const hang of ["connect", "health", "activity", "renew"] as const) {
+    it(`falls back to a cold create when a warm ${hang} stalls past the shared attach deadline`, async t => {
+      const provider = new OpenSandboxProvider(loadConfig({
+        OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+        MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "3",
+        MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: "1",
+      }))
+      t.after(() => provider.close())
+      const sandbox = (id: string) => ({
+        id, close: async () => {},
+        getEndpoint: async () => ({ endpoint: `http://${id}.test` }),
+      }) as unknown as Sandbox
+      const stall = (signal?: AbortSignal | null) => new Promise<never>((_, reject) => {
+        const abort = () => reject(signal?.reason ?? new Error("stalled"))
+        if (signal?.aborted) abort()
+        else signal?.addEventListener("abort", abort, { once: true })
+      })
+      let warmCreates = 0
+      const blueprint = DEFAULT_BLUEPRINTS[0]
+      t.mock.method(Sandbox, "create", async (options: Parameters<typeof Sandbox.create>[0]) =>
+        sandbox(options.timeoutSeconds === blueprint.idleTimeoutSeconds ? `warm-${++warmCreates}` : "cold"))
+      const connect = t.mock.method(Sandbox, "connect",
+        ({ sandboxId, signal }: { sandboxId: string; signal?: AbortSignal }) =>
+          hang === "connect" ? stall(signal) : Promise.resolve(sandbox(sandboxId)))
+      let allocating = false
+      t.mock.method(globalThis, "fetch", (url: string, init?: RequestInit) =>
+        allocating && url === `http://warm-1.test/${hang}`
+          ? stall(init?.signal) : Promise.resolve(
+            url.endsWith("/activity") ? Response.json(idleActivity) : new Response(null, { status: 200 })))
+      t.mock.method(SandboxManager.prototype, "renewSandbox",
+        () => hang === "renew" ? new Promise(() => {}) : Promise.resolve())
+      const kill = t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
+
+      // AbortSignal.timeout timers are unref'ed and everything else is mocked,
+      // so hold the event loop open while the attach deadline elapses.
+      const keepAlive = setInterval(() => {}, 1000)
+      t.after(() => clearInterval(keepAlive))
+
+      provider.warmup(blueprint)
+      await new Promise(resolve => setImmediate(resolve))
+      assert.equal((await provider.status()).warmAvailable, 3)
+      allocating = true
+      const started = performance.now()
+      const result = await provider.allocate("session", blueprint)
+      const elapsed = performance.now() - started
+      assert.equal(result.fromWarmPool, false)
+      assert.equal(result.sandboxId, "cold")
+      assert.ok(elapsed < 2500, `shared 1s attach deadline took ${elapsed}ms`)
+      assert.deepEqual(kill.mock.calls.map(call => call.arguments[0]), ["warm-1"])
+      if (hang === "connect") assert.equal(connect.mock.callCount(), 1)
+    })
+  }
+
+  it("serves a warm hit without awaiting demand bookkeeping and refills once it lands", async t => {
+    t.mock.timers.enable({ apis: ["Date", "setInterval"] })
+    const slots = new LocalWarmSlots()
+    const provider = new OpenSandboxProvider(loadConfig({
+      OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+      MOYAI_OPENSANDBOX_WARM_POOL_MIN: "1",
+      MOYAI_OPENSANDBOX_WARM_POOL_MAX: "3",
+    }), undefined, slots)
+    let releaseDemand!: () => void
+    const demandGate = new Promise<void>(resolve => { releaseDemand = resolve })
+    t.after(async () => {
+      releaseDemand()
+      await provider.close()
+    })
+    const recordAllocation = slots.recordAllocation.bind(slots)
+    t.mock.method(slots, "recordAllocation", async (limit: number) => {
+      await demandGate
+      return recordAllocation(limit)
+    })
+    const sandbox = (id: string) => ({
+      id, close: async () => {},
+      getEndpoint: async () => ({ endpoint: "http://runner.test" }),
+    }) as unknown as Sandbox
+    let warmCreates = 0
+    t.mock.method(Sandbox, "create", async () => sandbox(`warm-${++warmCreates}`))
+    t.mock.method(Sandbox, "connect", async ({ sandboxId }: { sandboxId: string }) => sandbox(sandboxId))
+    t.mock.method(SandboxManager.prototype, "renewSandbox", async () => {})
+    t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
+    t.mock.method(globalThis, "fetch", async (url: string) =>
+      url.endsWith("/activity") ? Response.json(idleActivity) : new Response(null, { status: 200 }))
+    const flush = () => new Promise(resolve => setImmediate(resolve))
+
+    provider.warmup(DEFAULT_BLUEPRINTS[0])
+    await flush()
+    assert.equal((await provider.status()).warmAvailable, 1)
+
+    const result = await provider.allocate("session", DEFAULT_BLUEPRINTS[0])
+    assert.equal(result.fromWarmPool, true)
+    await flush()
+    assert.equal(warmCreates, 2)
+    assert.equal((await provider.status()).warmAvailable, 1)
+
+    releaseDemand()
+    await flush()
+    assert.equal(warmCreates, 3)
+    assert.equal((await provider.status()).warmAvailable, 2)
+  })
+
+  it("preserves refill backoff while an ambiguous create holds the last reservation", async t => {
+    t.mock.timers.enable({ apis: ["Date", "setInterval"] })
+    const config = loadConfig({ OPENSANDBOX_DOMAIN: "opensandbox.example.internal", MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "1" })
+    const slots = new LocalWarmSlots()
+    const provider = new OpenSandboxProvider(config, undefined, slots)
+    t.after(() => provider.close())
+    const reserve = slots.reserve.bind(slots)
+    t.mock.method(slots, "reserve", (size: number, _holdMs: number, compatibility: string) =>
+      reserve(size, 1500, compatibility))
+    let attempts = 0
+    t.mock.method(Sandbox, "create", async () => {
+      if (++attempts <= 2) throw new Error("create outcome unknown")
+      return { id: "warm", close: async () => {}, getEndpoint: async () => ({ endpoint: "http://runner.test" }) } as unknown as Sandbox
+    })
+    t.mock.method(console, "warn", () => {})
+    t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
+    t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 200 }))
+    const flush = () => new Promise(resolve => setImmediate(resolve))
+    const tick = async () => {
+      t.mock.timers.tick(1000)
+      await flush()
+    }
+
+    provider.warmup(DEFAULT_BLUEPRINTS[0])
+    await flush()
+    assert.equal(attempts, 1)
+    await tick()
+    assert.equal(attempts, 1)
+    await tick()
+    assert.equal(attempts, 2)
+    await tick()
+    assert.equal(attempts, 2)
+    await tick()
+    assert.equal(attempts, 3)
     assert.equal((await provider.status()).warmAvailable, 1)
   })
 

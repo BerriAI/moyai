@@ -10,7 +10,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import type { ToolCallUpdate } from "@agentclientprotocol/sdk/unstable"
 import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
-import { RunnerStreamEventSchema, TOOL_ACTIVITY_LIMITS, DEFAULT_HARNESSES, RunnerTurnRequestSchema, type RunnerStreamEvent } from "@moyai/shared"
+import { RunnerStreamEventSchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, DEFAULT_HARNESSES, RunnerTurnRequestSchema, type RunnerStreamEvent } from "@moyai/shared"
 import { AcpBridge, normalizePlanEntries, normalizeToolActivity, ToolActivityOutput } from "./acp-bridge.js"
 import { GitHubCredentialLease } from "./github-credentials.js"
 import { createRunnerApp } from "./index.js"
@@ -136,16 +136,16 @@ createInterface({ input: process.stdin }).on("line", async line => {
         credential,
         childEnv: process.env.GH_TOKEN ?? null })
     }
-    if (text === "progress") {
+    if (text === "progress" || text === "unfinished progress") {
       send({ method: "session/update", params: { sessionId: params.sessionId, update: {
         sessionUpdate: "tool_call", toolCallId: "prog-1", title: "Bash", kind: "execute", status: "in_progress",
         rawInput: { command: "npm test" },
       } } })
       send({ method: "session/update", params: { sessionId: params.sessionId, update: {
         sessionUpdate: "tool_call_update", toolCallId: "prog-1", status: "in_progress",
-        rawOutput: { stdout: "running suite 1\\n" },
+        rawOutput: text === "progress" ? { stdout: "running suite 1\\n" } : { stdout: "partial output", stderr: "diagnostic tail" },
       } } })
-      send({ method: "session/update", params: { sessionId: params.sessionId, update: {
+      if (text === "progress") send({ method: "session/update", params: { sessionId: params.sessionId, update: {
         sessionUpdate: "tool_call_update", toolCallId: "prog-1", status: "completed",
         rawOutput: { stdout: "running suite 1\\nall passed\\n" },
       } } })
@@ -173,6 +173,71 @@ createInterface({ input: process.stdin }).on("line", async line => {
     active = id
     const update = update => send({ method: "session/update", params: { sessionId: params.sessionId, update } })
     const chunk = (text, messageId) => update({ sessionUpdate: "agent_message_chunk", messageId, content: { type: "text", text } })
+    const thought = text => update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text } })
+    if (text.startsWith("thought-timer:")) {
+      const secret = text.slice("thought-timer:".length)
+      const split = Math.floor(secret.length / 2)
+      for (let i = 0; i < 50; i++) thought("think ")
+      thought(secret.slice(0, split))
+      await new Promise(resolve => setTimeout(resolve, 600))
+      thought(secret.slice(split) + " before answering")
+      chunk("Answer")
+      reply({ stopReason: "end_turn" })
+      return
+    }
+    if (text.startsWith("thought-overlap:")) {
+      const secret = text.slice("thought-overlap:".length)
+      thought("Checking " + secret.slice(0, -2))
+      await new Promise(resolve => setTimeout(resolve, 600))
+      thought(secret.slice(-2) + " before answering")
+      reply({ stopReason: "end_turn" })
+      return
+    }
+    if (text.startsWith("thought-exit:")) {
+      thought("Buffered thought")
+      if (text.endsWith("error")) send({ id, error: { code: -32603, message: "fixture failed" } })
+      else if (text.endsWith("complete")) reply({ stopReason: "end_turn" })
+      else update({ sessionUpdate: "plan", entries: [{ content: "Cancel now", status: "in_progress", priority: "medium" }] })
+      return
+    }
+    if (text.startsWith("thought-prefix:")) {
+      const secret = text.slice("thought-prefix:".length)
+      thought("key " + secret + " tail " + secret.slice(0, Math.floor(secret.length / 2)))
+      reply({ stopReason: "end_turn" })
+      return
+    }
+    if (text.startsWith("thought-limit:")) {
+      thought(text.slice("thought-limit:".length))
+      await new Promise(resolve => setTimeout(resolve, 400))
+      reply({ stopReason: "end_turn" })
+      return
+    }
+    if (text === "steady-progress") {
+      for (let i = 1; i <= 5; i++) {
+        await new Promise(resolve => setTimeout(resolve, 120))
+        update({ sessionUpdate: "tool_call", toolCallId: "step-" + i, title: "Step " + i, status: "pending" })
+        update({ sessionUpdate: "tool_call_update", toolCallId: "step-" + i, status: "completed" })
+        chunk("step-" + i)
+      }
+      reply({ stopReason: "end_turn" })
+      return
+    }
+    if (text === "runaway-progress") {
+      const interval = setInterval(() => chunk("tick "), 80)
+      interval.unref()
+      return
+    }
+    if (text === "relay-stream") {
+      const res = await fetch(process.env.ANTHROPIC_BASE_URL + "/v1/messages", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: process.env.ANTHROPIC_MODEL, messages: [{ role: "user", content: "stream" }] }),
+      })
+      const body = await res.text()
+      chunk(body)
+      reply({ stopReason: "end_turn" })
+      return
+    }
     if (text === "segmented" || text === "tool only") {
       if (text === "segmented") chunk("Running tests.")
       else chunk("  ")
@@ -380,7 +445,10 @@ describe("ACP process reuse", () => {
 
   it("starts cold when a turn without a computer grant needs a different spawn-time MCP timeout", async t => {
     const bridge = new AcpBridge({ maxProcesses: 2 })
-    t.after(() => bridge.close())
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => { await bridge.close(); await provider.shutdown(); trace.disable() })
     const oldLog = process.env.ACP_TEST_LOG
     const oldTimeout = process.env.MCP_TOOL_TIMEOUT
     process.env.ACP_TEST_LOG = log
@@ -400,7 +468,55 @@ describe("ACP process reuse", () => {
     assert.deepEqual(active.map(line => line.method), ["initialize", "session/new", "session/set_model", "session/prompt"])
     assert.notEqual(active[0].pid, prepared.pid)
     assert.ok(active.every(line => line.mcpToolTimeout === undefined))
+    const acp = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.acp")
+    assert.equal(acp?.attributes["moyai.acp.prewarm.rejection"], "mcp_timeout_mismatch")
     await waitForExit(prepared.pid)
+  })
+
+  it("adopts the prepared Claude PID on a computer-capable runner without computer or image grants", async t => {
+    const env = { ACP_TEST_LOG: log, MOCK_CONFIG_OPTIONS: "1", MOYAI_ACP_PREWARM: "true" }
+    const previous = { ACP_TEST_LOG: process.env.ACP_TEST_LOG, MOCK_CONFIG_OPTIONS: process.env.MOCK_CONFIG_OPTIONS,
+      MCP_TOOL_TIMEOUT: process.env.MCP_TOOL_TIMEOUT, MOYAI_ACP_PREWARM: process.env.MOYAI_ACP_PREWARM }
+    Object.assign(process.env, env)
+    delete process.env.MCP_TOOL_TIMEOUT
+    t.after(() => {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    })
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    const app = createRunnerApp({ workspaceDir: await mkdtemp(join(root, "workspace-")), computer: true })
+    t.after(async () => { await app.close(); await provider.shutdown(); trace.disable() })
+    const req = { ...request(), env: { ACP_TEST_LOG: log, MOCK_CONFIG_OPTIONS: "1" }, modelId: "claude-requested",
+      gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
+    const prewarm = await app.inject({ method: "POST", url: "/acp/prewarm" })
+    assert.equal(prewarm.statusCode, 200, prewarm.body)
+    assert.equal(prewarm.json().prewarmed, true)
+    const idle = await messages()
+    const prepared = idle.findLast(line => line.command === claude.command)!
+    assert.equal(prepared.method, "_providers/models")
+    exporter.reset()
+
+    const response = await app.inject({ method: "POST", url: "/turns", payload: req })
+    assert.equal(response.statusCode, 200, response.body)
+    assert.match(response.body, /"type":"complete"/)
+    const active = (await messages()).slice(idle.length)
+    const spans = exporter.getFinishedSpans()
+    const acp = spans.find(span => span.name === "moyai.runner.acp")!
+    const outcome = acp.attributes["moyai.acp.cache.outcome"]
+    const initializes = spans.filter(span => span.name === "moyai.runner.acp.initialize").length
+    t.diagnostic(JSON.stringify({ traceId: acp.spanContext().traceId, preparedPid: prepared.pid,
+      turnPid: active.at(-1)?.pid, outcome, initializes, spans: spans.map(span => span.name) }))
+    assert.equal(outcome, "prewarmed")
+    assert.equal(initializes, 0)
+    assert.deepEqual(active.map(line => line.method),
+      ["moyai/health", "session/new", "session/set_config_option", "session/prompt"])
+    assert.ok(active.every(line => line.pid === prepared.pid && line.mcpToolTimeout === undefined))
+    assert.equal(prepared.mcpToolTimeout, undefined)
+    assert.equal(active[2].model, req.modelId)
   })
 
   it("configures a different first-turn model on the same prepared Claude adapter before prompting", async t => {
@@ -664,6 +780,94 @@ describe("ACP process reuse", () => {
     ])
   })
 
+  it("batches thought chunks without newlines while the prompt is still running and holds split secrets", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const secret = randomUUID()
+    const events: RunnerStreamEvent[] = []
+    await withRedactedSecrets([secret], () => bridge.runTurn(
+      { ...request(), prompt: "thought-timer:" + secret }, root, new AbortController().signal, event => events.push(event),
+    ))
+    const output = events.filter(e => e.type === "thought_delta" || e.type === "delta")
+    assert.deepEqual(output, [
+      { type: "thought_delta", text: "think ".repeat(50) },
+      { type: "thought_delta", text: "[REDACTED] before answering" },
+      { type: "delta", text: "Answer" },
+    ])
+  })
+
+  for (const exit of ["complete", "error", "cancel"]) {
+    it(`flushes buffered thought on prompt ${exit}`, async t => {
+      const bridge = new AcpBridge()
+      t.after(() => bridge.close())
+      const controller = new AbortController()
+      const events: RunnerStreamEvent[] = []
+      const turn = bridge.runTurn({ ...request(), prompt: "thought-exit:" + exit }, root, controller.signal, event => {
+        events.push(event)
+        if (event.type === "plan") controller.abort()
+      })
+      if (exit === "complete") await turn
+      else await assert.rejects(turn, exit === "cancel" ? { name: "AbortError" } : /fixture failed/)
+      assert.deepEqual(events.filter(e => e.type === "thought_delta"), [{ type: "thought_delta", text: "Buffered thought" }])
+      if (exit === "complete") assert.equal(events.at(-2)?.type, "thought_delta")
+    })
+  }
+
+  it("keeps streaming thoughts after overlapping secrets split across updates", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const shortSecret = randomUUID()
+    const longSecret = shortSecret + "XYZ"
+    const events: RunnerStreamEvent[] = []
+    await withRedactedSecrets([shortSecret, longSecret], () => bridge.runTurn(
+      { ...request(), prompt: "thought-overlap:" + longSecret }, root, new AbortController().signal, event => events.push(event),
+    ))
+    assert.deepEqual(events.filter(e => e.type === "thought_delta"), [
+      { type: "thought_delta", text: "Checking " },
+      { type: "thought_delta", text: "[REDACTED] before answering" },
+    ])
+  })
+
+  it("emits an uncompleted secret prefix on the terminal flush while still redacting full secrets", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const secret = randomUUID()
+    const events: RunnerStreamEvent[] = []
+    await withRedactedSecrets([secret], () => bridge.runTurn(
+      { ...request(), prompt: "thought-prefix:" + secret }, root, new AbortController().signal, event => events.push(event),
+    ))
+    assert.deepEqual(events.filter(e => e.type === "thought_delta"), [
+      { type: "thought_delta", text: `key [REDACTED] tail ${secret.slice(0, Math.floor(secret.length / 2))}` },
+    ])
+  })
+
+  it("keeps a thought that fits the stream limit untruncated across the terminal flush", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const text = "x".repeat(THOUGHT_STREAM_LIMITS.maxBytes)
+    const events: RunnerStreamEvent[] = []
+    await bridge.runTurn({ ...request(), prompt: "thought-limit:" + text }, root, new AbortController().signal, event => events.push(event))
+    const thoughtText = events.flatMap(e => e.type === "thought_delta" ? [e.text] : []).join("")
+    assert.equal(thoughtText, text)
+  })
+
+  it("redacts a secret cut short by the thought capture limit", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const secret = randomUUID().repeat(4)
+    const prefix = secret.slice(0, secret.length / 2)
+    const captureLimit = 2 * THOUGHT_STREAM_LIMITS.maxBytes
+    const repeated = `${secret} `.repeat(Math.floor((captureLimit - prefix.length) / (secret.length + 1)))
+    const text = repeated.padEnd(captureLimit - prefix.length) + secret
+    const events: RunnerStreamEvent[] = []
+    await withRedactedSecrets([secret], () => bridge.runTurn(
+      { ...request(), prompt: "thought-limit:" + text }, root, new AbortController().signal, event => events.push(event),
+    ))
+    const thoughtText = events.flatMap(e => e.type === "thought_delta" ? [e.text] : []).join("")
+    assert.ok(!thoughtText.includes(prefix))
+    assert.ok(thoughtText.endsWith("[REDACTED]\n[… truncated]"))
+  })
+
   it("cancels a prompt, keeps a responsive process, and never replays a dispatched prompt", async t => {
     const bridge = new AcpBridge({ promptTimeoutMs: 500 })
     t.after(() => bridge.close())
@@ -680,10 +884,70 @@ describe("ACP process reuse", () => {
       ["session/cancel", pid], ["moyai/health", pid], ["session/prompt", pid],
     ])
     const mark = (await messages()).length
-    await assert.rejects(bridge.runTurn(hang, root, new AbortController().signal, () => {}), /timed out during prompt/)
+    await assert.rejects(bridge.runTurn(hang, root, new AbortController().signal, () => {}), /timed out during prompt \(no activity\)/)
     assert.deepEqual((await messages()).slice(mark).map(line => line.method), ["moyai/health", "session/prompt"])
     await turn(bridge, { ...req, runId: "after-timeout", nativeSessionId })
     assert.notEqual((await messages()).at(-1)!.pid, pid)
+  })
+
+  it("keeps active prompts alive past promptTimeoutMs, pauses during approval, and enforces maxPromptDurationMs", async t => {
+    const bridge = new AcpBridge({ promptTimeoutMs: 250 })
+    t.after(() => bridge.close())
+    const req = request()
+
+    // Active tool/delta updates spaced well below promptTimeoutMs outlast the inactivity window.
+    const steadyEvents: RunnerStreamEvent[] = []
+    await bridge.runTurn({ ...req, runId: "steady", prompt: "steady-progress" }, root, new AbortController().signal, event => {
+      steadyEvents.push(event)
+    })
+    const steadyComplete = steadyEvents.find(event => event.type === "complete")
+    assert.equal(steadyComplete?.type, "complete")
+    assert.equal(steadyComplete.text, "step-1\n\nstep-2\n\nstep-3\n\nstep-4\n\nstep-5")
+
+    // Waiting on human approval pauses the inactivity timeout.
+    const approvalEvents: RunnerStreamEvent[] = []
+    await bridge.runTurn({ ...req, runId: "approval-wait", prompt: "approve:slow-human" }, root, new AbortController().signal, event => {
+      approvalEvents.push(event)
+      if (event.type === "approval_request") {
+        setTimeout(() => bridge.resolveApproval(event.approvalId, true), 400)
+      }
+    })
+    assert.ok(approvalEvents.some(event => event.type === "complete"))
+
+    // Gateway relay traffic also refreshes the inactivity window before ACP emits updates.
+    const upstream = createServer((_req, reply) => {
+      reply.writeHead(200, { "content-type": "text/plain" })
+      let count = 0
+      const timer = setInterval(() => {
+        count++
+        reply.write(`chunk-${count} `)
+        if (count === 4) {
+          clearInterval(timer)
+          reply.end()
+        }
+      }, 120)
+    })
+    await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+    t.after(() => new Promise<void>(resolve => upstream.close(() => resolve())))
+    const port = (upstream.address() as { port: number }).port
+    const relayEvents: RunnerStreamEvent[] = []
+    await bridge.runTurn(
+      { ...req, runId: "relay-stream", prompt: "relay-stream", gatewayBaseUrl: `http://127.0.0.1:${port}/api/internal/gateway/v1` },
+      root,
+      new AbortController().signal,
+      event => relayEvents.push(event),
+    )
+    const relayComplete = relayEvents.find(event => event.type === "complete")
+    assert.equal(relayComplete?.type, "complete")
+    assert.equal(relayComplete.text.trim(), "chunk-1 chunk-2 chunk-3 chunk-4")
+
+    // A runaway active prompt is still bounded by maxPromptDurationMs.
+    const capped = new AcpBridge({ promptTimeoutMs: 250, maxPromptDurationMs: 450 })
+    t.after(() => capped.close())
+    await assert.rejects(
+      capped.runTurn({ ...req, runId: "runaway", prompt: "runaway-progress" }, root, new AbortController().signal, () => {}),
+      /timed out during prompt \(exceeded max duration\)/,
+    )
   })
 
   it("isolates users and sessions, evicts at capacity, and shuts down all remaining processes", async t => {
@@ -939,6 +1203,20 @@ describe("ACP process reuse", () => {
     }
   })
 
+  it("flushes buffered diagnostics before completing a turn with unfinished tools", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const events: RunnerStreamEvent[] = []
+    await bridge.runTurn({ ...request(), prompt: "unfinished progress" }, root, new AbortController().signal,
+      event => events.push(event))
+    const update = events.findLast(event => event.type === "tool_call" && event.callId === "prog-1")
+    assert.ok(update?.type === "tool_call")
+    assert.deepEqual(update.details, {
+      kind: "execute", command: "npm test", output: "partial output", stderr: "diagnostic tail",
+    })
+    assert.equal(events.at(-1)?.type, "complete")
+  })
+
   it("keeps the missing native ID until a recovery prompt succeeds with history", async t => {
     const bridge = new AcpBridge({ idleMs: 60_000 })
     t.after(() => bridge.close())
@@ -995,6 +1273,33 @@ describe("ACP process reuse", () => {
       assert.ok(nativeEvent?.type === "native_session")
       await turn(bridge, { ...req, runId: "after-recovery", nativeSessionId: nativeEvent.nativeSessionId, restoreUrl: null, prompt: "continue normally" })
     }
+  })
+
+  it("sends a handoff prompt without a history prefix and publishes its native session before the prompt", async t => {
+    const bridge = new AcpBridge({ idleMs: 60_000 })
+    t.after(() => bridge.close())
+    const req = {
+      ...request(),
+      nativeSessionId: null,
+      priorContext: "handoff" as const,
+      history: [
+        { role: "user" as const, content: "earlier question" },
+        { role: "assistant" as const, content: "earlier answer" },
+      ],
+      prompt: "[Moyai Harness Handoff] Prior conversation: earlier question, earlier answer. User request: continue after switch",
+    }
+    const events: RunnerStreamEvent[] = []
+    await assert.rejects(bridge.runTurn({ ...req, prompt: "stop before recovery completes" }, root,
+      new AbortController().signal, event => events.push(event)), /ACP stopped with max_tokens/)
+    const started = events.find(event => event.type === "native_session")
+    assert.ok(started?.type === "native_session", "the new native session must be published even when its first prompt fails")
+
+    // The adapter echoes its prompt, so an exact match proves that no history was prepended.
+    assert.equal(await turn(bridge, { ...req, runId: "retry", nativeSessionId: started.nativeSessionId }), started.nativeSessionId)
+    assert.ok(await turn(bridge, { ...req, runId: "fresh" }), "a new native session must be published")
+    const replaced = await turn(bridge, { ...req, runId: "lost", nativeSessionId: "missing-native" })
+    assert.ok(replaced)
+    assert.notEqual(replaced, "missing-native")
   })
 
   it("surfaces actionable gateway error and logs bounded redacted stderr on opaque Internal error", async (t) => {
@@ -1060,6 +1365,57 @@ test("normalizes command input and console output split across ACP updates", asy
     const event = RunnerStreamEventSchema.parse({ type: "tool_result", callId: "shell", output: "", details: final })
     assert.equal(event.type, "tool_result")
     assert.deepEqual(event.details, final)
+  })
+})
+
+test("flushes a non-terminal output tail and redacts stderr across ACP updates", async () => {
+  const secret = randomUUID()
+  await withRedactedSecrets([secret], async () => {
+    for (const content of [false, true]) {
+      const stderrBuffer = new ToolActivityOutput()
+      const inlineOutput = new ToolActivityOutput()
+      const started = normalizeToolActivity({
+        toolCallId: "shell", kind: "execute", status: "in_progress",
+      }, undefined, undefined, stderrBuffer, inlineOutput)
+      const output = "first line\nlast line"
+      const progress = normalizeToolActivity({
+        toolCallId: "shell", status: "in_progress",
+        ...(content ? { content: [{ type: "content", content: { type: "text", text: output } }] } : {}),
+        rawOutput: content ? undefined : { stdout: output },
+      }, started, undefined, stderrBuffer, inlineOutput)
+      assert.equal(progress.output, "first line\n")
+      const result = normalizeToolActivity(
+        { toolCallId: "shell", status: "completed" }, progress, undefined, stderrBuffer, inlineOutput)
+      assert.equal(result.output, output)
+    }
+    const stderrBuffer = new ToolActivityOutput()
+    const progress = normalizeToolActivity({
+      toolCallId: "shell", kind: "execute", status: "in_progress", rawOutput: { stderr: secret.slice(0, 8) },
+    }, undefined, undefined, stderrBuffer)
+    assert.equal(progress.stderr, undefined)
+    const result = normalizeToolActivity({
+      toolCallId: "shell", status: "failed", rawOutput: { stderr: secret.slice(8) + "\n" },
+    }, progress, undefined, stderrBuffer)
+    assert.equal(result.stderr, "[REDACTED]\n")
+  })
+})
+
+test("redacts a split stderr credential even when the second chunk repeats the prefix", () => {
+  const prefix = "example-"
+  const tail = prefix + randomUUID()
+  withRedactedSecrets([prefix + tail], () => {
+    const buffer = new ToolActivityOutput()
+    const progress = normalizeToolActivity({
+      toolCallId: "shell", kind: "execute", status: "in_progress", rawOutput: { stderr: prefix },
+    }, undefined, undefined, buffer)
+    const next = normalizeToolActivity({
+      toolCallId: "shell", status: "in_progress", rawOutput: { stderr: tail + "\n" },
+    }, progress, undefined, buffer)
+    assert.equal(next.stderr, "[REDACTED]\n")
+    const final = normalizeToolActivity({
+      toolCallId: "shell", status: "failed", rawOutput: { stderr: prefix + tail + "\nfinished" },
+    }, next, undefined, buffer)
+    assert.equal(final.stderr, "[REDACTED]\nfinished")
   })
 })
 

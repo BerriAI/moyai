@@ -2,6 +2,7 @@ import { createHmac, randomBytes, randomUUID } from "node:crypto"
 import { EventEmitter } from "node:events"
 import { SpanKind, SpanStatusCode } from "@opentelemetry/api"
 import { SandboxApiException } from "@alibaba-group/opensandbox"
+import { Agent } from "undici"
 import {
   DEFAULT_BLUEPRINTS,
   DEFAULT_HARNESSES,
@@ -25,14 +26,17 @@ import {
 } from "@moyai/shared"
 import { selectedSkills } from "../gateway/skills.js"
 import type { AppConfig } from "../config.js"
-import { PostgresStore, type SessionCommand, type Store } from "../db/store.js"
+import { PostgresStore, type DeliveredTurn, type SessionCommand, type Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
-import { currentTracestate, extractTraceContext, injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
+import { currentTracestate, extractTraceContext, getTracer, injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
 import { leaseSeconds, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
 import type { CheckpointStorage } from "./storage.js"
+import {
+  CHECKPOINT_LEASE_RENEWAL_WINDOW_MS, checkpointAbandonedAfterMs, checkpointRunnerBudgetMs,
+} from "./checkpoint-policy.js"
 import { GitHubAccess, GitHubAccessError } from "../github.js"
-import { SecretBox, WorkspaceAccessRevoked, workspaceDirection } from "../workspace/messages.js"
+import { SecretBox, WorkspaceAccessRevoked, workspaceDirection, workspaceInputs } from "../workspace/messages.js"
 import { workspaceReply } from "../workspace/reply.js"
 import { admitTask, chatSettings, reportTask, taskError, taskKey, type TaskRequest } from "./tasks.js"
 import { delegationAccess } from "./delegation-access.js"
@@ -96,6 +100,21 @@ interface Recovery {
 
 class LostOwnership extends Error {}
 class RunnerBusy extends Error {}
+function withPreSubmitSpan<T>(stage: string, run: () => Promise<T>): Promise<T> {
+  return getTracer().startActiveSpan(`moyai.session.${stage}`, async span => {
+    try {
+      const result = await run()
+      span.setStatus({ code: SpanStatusCode.OK })
+      return result
+    } catch (error) {
+      span.setStatus({ code: SpanStatusCode.ERROR })
+      throw error
+    } finally {
+      span.end()
+    }
+  })
+}
+
 class SandboxAllocationFailed extends Error {
   constructor(cause: unknown) {
     super(cause instanceof Error ? cause.message : String(cause), { cause })
@@ -106,6 +125,9 @@ export class RunnerDisconnected extends Error {
     super("Runner stream disconnected")
   }
 }
+
+// The runner responds only after bundling and upload. The AbortSignal bounds the whole request.
+export const checkpointDispatcher = new Agent({ headersTimeout: 0, bodyTimeout: 0 })
 
 const unavailable = "Runner result unavailable. Review the workspace and any external actions before retrying."
 const sandboxReclaimed = "The sandbox was reclaimed. The next turn will restore the last checkpoint if one exists."
@@ -587,6 +609,7 @@ export class SessionOrchestrator {
       sandboxEndpoint: null,
       writerEpoch: 0,
       latestCheckpointKey: null,
+      checkpointNativeSessionId: null,
       latestEventSeq: 0,
       lastActiveAt: now,
       createdAt: now,
@@ -731,9 +754,8 @@ export class SessionOrchestrator {
     const claim = await this.durable!.withSession(command.sessionId, async (tx, session) => {
       const run = await tx.getRun(command.runId)
       if (!run || run.finishedAt || run.sessionId !== session.id) return
-      // A worker may disappear during the upload. The runner request has a
-      // 90-second deadline, after which an abandoned checkpoint can be superseded.
-      if (session.status === "checkpointing" && Date.now() - Date.parse(session.updatedAt) < 120_000) {
+      // The abandonment clock covers both lease renewal and the storage-derived runner deadline.
+      if (session.status === "checkpointing" && Date.now() - Date.parse(session.updatedAt) < checkpointAbandonedAfterMs(this.storage, !!this.sandboxes.renew)) {
         throw new Error("Checkpoint in progress")
       }
       const state = await tx.claimTurn(run.id, workerId)
@@ -784,16 +806,27 @@ export class SessionOrchestrator {
       const current = await tx.getRun(run.id)
       if (!current || current.finishedAt) return
       if (reclaimed && currentSession.sandboxId === session.sandboxId && currentSession.writerEpoch === session.writerEpoch) {
-        await tx.updateSession(session.id, {
-          sandboxId: null,
-          sandboxEndpoint: null,
-          ...(!currentSession.latestCheckpointKey ? { nativeSessionId: null } : {}),
-        })
+        await tx.updateSession(session.id, lostWorkspace(currentSession))
         await this.record(tx, session.id, run.id, "sandbox_released", { sandboxId: session.sandboxId })
       }
       const reason = timedOut ? "The turn activity timed out" : "The turn activity was cancelled"
       await this.finishRun(tx, current, "failed", `${reason}. Review the workspace and any external actions before retrying.`)
     })
+  }
+
+  async failClosedWorkflowTurn(command: DeliveredTurn, status: string) {
+    if (!this.durable) return
+    const running = await this.durable.withSession(command.sessionId, async (tx, session) => {
+      if (!await tx.hasSubmittedWorkflowTurn(command)) return
+      const run = await tx.getRun(command.runId)
+      if (!run || run.finishedAt || run.sessionId !== session.id) return
+      await this.finishRun(tx, run, "failed", `The session workflow ended (${status}) before the turn finished.`, {
+        preserveSessionStatus: true,
+      })
+      await tx.reconcileSessionStatusFromNewestRun(session.id)
+      if (run.status !== "queued") return session
+    })
+    if (running) await this.interruptRunner(running, command.runId)
   }
 
   private async interruptRunner(session: Session, runId: string): Promise<void> {
@@ -964,13 +997,13 @@ export class SessionOrchestrator {
         await this.writeRun(run, recovery, store => store.updateSession(sessionId, { status: "allocating" }))
         let allocated: Awaited<ReturnType<SandboxProvider["allocate"]>>
         try {
-          allocated = await this.sandboxes.allocate(sessionId, blueprint)
+          allocated = await this.sandboxes.allocate(sessionId, blueprint, recovery?.signal)
         } catch (error) {
           throw new SandboxAllocationFailed(error)
         }
         target = allocated
         try {
-          session = await this.writeRun(run, recovery, async store => {
+          session = await withPreSubmitSpan("bind_persist", () => this.writeRun(run, recovery, async store => {
             const writerEpoch = await store.incrementWriterEpoch(sessionId)
             const bound = await store.updateSession(sessionId, {
               sandboxId: allocated.sandboxId, sandboxEndpoint: allocated.endpoint, writerEpoch, status: "running",
@@ -982,7 +1015,7 @@ export class SessionOrchestrator {
               sandboxId: allocated.sandboxId, fromWarmPool: allocated.fromWarmPool, profile: allocated.profile, writerEpoch,
             })
             return bound!
-          })
+          }))
         } catch (error) {
           const current = await this.store.getSession(sessionId)
           if (current?.sandboxId !== allocated.sandboxId) {
@@ -993,10 +1026,10 @@ export class SessionOrchestrator {
       } else {
         target = await this.runner(session)
         const { sandboxId, writerEpoch } = session
-        await this.writeRun(run, recovery, async store => {
+        await withPreSubmitSpan("bind_persist", () => this.writeRun(run, recovery, async store => {
           await store.updateSession(sessionId, { status: "running" })
           await store.updateRun(run.id, { sandboxId, writerEpoch })
-        })
+        }))
       }
       if (session.latestCheckpointKey && restore) {
         restoreUrl = await this.storage.getDownloadUrl(session.latestCheckpointKey)
@@ -1020,7 +1053,7 @@ export class SessionOrchestrator {
         () => this.turnContext(run)),
       withSpan("moyai.github.workspace_context",
         { "moyai.session_id": sessionId, "moyai.user_id": userId },
-        () => this.github.workspaceContext(session.userId)),
+        () => withPreSubmitSpan("build_request.github_context", () => this.github.workspaceContext(session.userId))),
     ])
     const steeringKey = source && !session.botId ? this.steeringKey(session, run.id) : undefined
     if (steeringKey) secrets.push(steeringKey)
@@ -1031,15 +1064,15 @@ export class SessionOrchestrator {
     // authenticated actor and can always continue without an optional connector.
     const [workspace, access, handoff] = await Promise.all([
       withSpan("moyai.sandbox.workspace_tools", { "moyai.session_id": sessionId }, () =>
-        this.workspaceTools?.(session, run, actor, source).catch(error => {
+        withPreSubmitSpan("build_request.slack_auth", async () => this.workspaceTools?.(session, run, actor, source).catch(error => {
           if (error instanceof WorkspaceAccessRevoked) throw error
           return undefined
-        }) ?? Promise.resolve(undefined)),
+        }))),
       withSpan("moyai.gateway.runner_access", { "moyai.session_id": sessionId, "moyai.user_id": userId }, () =>
-        this.gateway.runnerAccess(
+        withPreSubmitSpan("build_request.gateway_access", () => this.gateway.runnerAccess(
           userId, run.id, traceparent, allowTools, actor.loginRevision ?? undefined,
           allowTools && mentions ? selectedSkills(mentions) : undefined,
-        )),
+        ))),
       withSpan("moyai.sandbox.handoff", { "moyai.session_id": sessionId, "moyai.run_id": run.id }, () =>
         this.buildHarnessHandoff(session, run, before)),
     ])
@@ -1072,8 +1105,9 @@ export class SessionOrchestrator {
       delegation, hindsight,
       computerKey: allowTools && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
       prompt: [repositories.promptPrefix, bot?.systemPrompt, connectorHint, handoff.prompt].filter(Boolean).join("\n\n"),
-      history, harness, modelId: run.modelId, nativeSessionId: session.nativeSessionId,
-      slackToken: workspace?.slackToken, steeringKey,
+      history, priorContext: handoff.priorContext,
+      harness, modelId: run.modelId, nativeSessionId: session.nativeSessionId,
+      slackToken: workspace?.slackToken, steeringKey, inputFiles: workspaceInputs(source, this.box),
       streamMessages: reply?.streamMessages, replyServer: reply?.replyServer,
       gatewayBaseUrl: access.gatewayBaseUrl, gatewayApiKey: access.gatewayApiKey,
       gatewayImageToken: access.gatewayImageToken,
@@ -1101,6 +1135,7 @@ export class SessionOrchestrator {
       })
       : await store.appendEvent(sessionId, run.id, failed ? "error" : "status", { message: text, status, ...(submitted && { submitted }) })
     await store.updateRun(run.id, { status, error: failed ? text : null, finishedAt: new Date().toISOString() })
+    await store.expirePendingApprovals(run.id)
     if (!preserveSessionStatus) await store.updateSession(sessionId, { status: failed ? "failed" : "idle" })
     const report = await reportTask(store, run, status, text)
     // Publish only once the run and session are saved, so a refresh the event triggers sees the run finished.
@@ -1150,12 +1185,8 @@ export class SessionOrchestrator {
           }
           if (reclaimed) {
             const session = await store.getSession(sessionId)
-            if (session?.sandboxId === reclaimed.sandboxId && session?.writerEpoch === reclaimed.writerEpoch) {
-              await store.updateSession(sessionId, {
-                sandboxId: null,
-                sandboxEndpoint: null,
-                nativeSessionId: null,
-              })
+            if (session && session.sandboxId === reclaimed.sandboxId && session.writerEpoch === reclaimed.writerEpoch) {
+              await store.updateSession(sessionId, lostWorkspace(session))
               await this.record(store, sessionId, run.id, "sandbox_released", { sandboxId: reclaimed.sandboxId })
             }
           }
@@ -1194,7 +1225,8 @@ export class SessionOrchestrator {
               { "moyai.session_id": sessionId, "moyai.sandbox.id": sandboxId },
               () => this.sandboxes.renew!(sandboxId, leaseSeconds(blueprint)))
           }
-          await renew().catch(() => console.warn(`Could not renew sandbox ${sandboxId}. Retrying on next interval.`))
+          await withPreSubmitSpan("lease_renew.initial", renew)
+            .catch(() => console.warn(`Could not renew sandbox ${sandboxId}. Retrying on next interval.`))
           renewal = setInterval(() => {
             void renew().catch(() => console.warn(`Could not renew sandbox ${sandboxId}. Retrying on next interval.`))
           }, 60_000)
@@ -1206,36 +1238,38 @@ export class SessionOrchestrator {
         let admissionScope = recovery?.turnAdmissionScope
         if (!recovery?.submitted) {
           let effectiveRestoreUrl = restoreUrl
+          const checkActivity = () => withPreSubmitSpan("activity_probe", () => this.sandboxes.checkActivity(endpoint, headers))
           if (recovery) {
-            const activity = await withSpan("moyai.sandbox.check_activity",
-              { "moyai.session_id": sessionId, "moyai.sandbox.id": sandboxId, "moyai.recovery": true },
-              () => this.sandboxes.checkActivity(endpoint, headers)).catch(err => {
+            const activity = await checkActivity().catch(err => {
               throw new RunnerBusy(err instanceof Error ? err.message : String(err))
             })
-            if (!(activity.canStartTurn ?? activity.canRelease)) throw new RunnerBusy(activity.reason ?? "Runner is still busy")
+            if (!(activity.canStartTurn ?? activity.canRelease)) {
+              // Runner is busy because it belongs to a different session (or has an orphaned run
+              // with no session). Retrying won't help — fail the run immediately.
+              if (activity.sessionId !== run.sessionId) {
+                await finish("failed", `Runner is not available for this session. Please retry.`)
+                return
+              }
+              throw new RunnerBusy(activity.reason ?? "Runner is still busy")
+            }
             admissionScope = activity.turnAdmissionScope
             if (activity.needsRestore && !effectiveRestoreUrl && session.latestCheckpointKey) {
               effectiveRestoreUrl = await this.storage.getDownloadUrl(session.latestCheckpointKey)
             }
           } else if (!effectiveRestoreUrl && session.latestCheckpointKey) {
-            const activity = await withSpan("moyai.sandbox.check_activity",
-              { "moyai.session_id": sessionId, "moyai.sandbox.id": sandboxId, "moyai.recovery": false },
-              () => this.sandboxes.checkActivity(endpoint, headers))
+            const activity = await checkActivity()
             if (activity.needsRestore) {
               effectiveRestoreUrl = await this.storage.getDownloadUrl(session.latestCheckpointKey)
             }
           }
-          turnBody = await withSpan("moyai.sandbox.runner_request",
-            { "moyai.session_id": sessionId, "moyai.run_id": run.id },
+          turnBody = await withPreSubmitSpan("build_request",
             () => this.runnerRequest(session, run, blueprint, actor, traceparent, effectiveRestoreUrl, secrets))
           if (recovery) {
-            await withSpan("moyai.sandbox.mark_submitted",
-              { "moyai.session_id": sessionId, "moyai.run_id": run.id },
-              () => this.writeRun(run, recovery!, async store => {
-                if (store instanceof PostgresStore) {
-                  await store.markSubmitted(run.id, admissionScope ?? null, Boolean(effectiveRestoreUrl))
-                }
-              }))
+            await withPreSubmitSpan("submit_write", () => this.writeRun(run, recovery, async store => {
+              if (store instanceof PostgresStore) {
+                await store.markSubmitted(run.id, admissionScope ?? null, Boolean(effectiveRestoreUrl))
+              }
+            }))
           }
           submitted = true
         }
@@ -1276,7 +1310,8 @@ export class SessionOrchestrator {
                 const download = recovery.restore && session.latestCheckpointKey
                   ? await this.storage.getDownloadUrl(session.latestCheckpointKey)
                   : null
-                const body = await this.runnerRequest(session, run, blueprint, actor, traceparent, download, secrets)
+                const body = await withPreSubmitSpan("build_request",
+                  () => this.runnerRequest(session, run, blueprint, actor, traceparent, download, secrets))
                 await this.durable!.withSession(sessionId, tx => this.assertTurnOwnership(tx, run.id, recovery))
                 response = await postTurn(body)
               }
@@ -1360,6 +1395,13 @@ export class SessionOrchestrator {
               }
               await this.writeRun(run, recovery, async store => {
                 const { type, ...payload } = event
+                if (event.type === "status" && event.code === "checkpoint_missing" && session.latestCheckpointKey) {
+                  const current = await store.getSession(sessionId)
+                  if (current?.latestCheckpointKey === session.latestCheckpointKey &&
+                      current.sandboxId === sandboxId && current.writerEpoch === session.writerEpoch) {
+                    await store.updateSession(sessionId, { latestCheckpointKey: null, nativeSessionId: null })
+                  }
+                }
                 if (type === "native_session") {
                   await store.updateSession(sessionId, { nativeSessionId: event.nativeSessionId })
                 } else if (type === "message") {
@@ -1489,10 +1531,12 @@ export class SessionOrchestrator {
       { "moyai.approval_id": approvalId, "moyai.approval.approved": approved, "moyai.user_id": userId },
       async (span) => {
         const approval = await this.store.getApproval(approvalId)
-        if (!approval) throw new Error(`Approval ${approvalId} not found`)
+        if (!approval) throw Object.assign(new Error(`Approval ${approvalId} not found`), { statusCode: 404 })
         span.setAttribute("moyai.session_id", approval.sessionId)
         span.setAttribute("moyai.run_id", approval.runId)
-        if (approval.status !== "pending") throw new Error("Approval already decided")
+        if (approval.status !== "pending") throw Object.assign(new Error("Approval already decided"), { statusCode: 409 })
+        const run = await this.store.getRun(approval.runId)
+        if (run?.finishedAt) throw Object.assign(new Error("Approval is no longer active"), { statusCode: 409 })
         const session = await this.store.getSession(approval.sessionId)
         if (!session?.sandboxEndpoint) throw new Error("Session sandbox is not active")
 
@@ -1501,7 +1545,7 @@ export class SessionOrchestrator {
             const updated = await tx.changeApproval(approval, session, {
               status: approved ? "approved" : "denied", decidedBy: userId, decidedAt: new Date().toISOString(),
             })
-            if (!updated) throw new Error("Approval is no longer active")
+            if (!updated) throw Object.assign(new Error("Approval is no longer active"), { statusCode: 409 })
             const traceHeaders = injectTraceHeaders()
             await tx.enqueue(
               { id: approvalId, sessionId: session.id, runId: approval.runId, kind: "approval" },
@@ -1524,7 +1568,7 @@ export class SessionOrchestrator {
           decidedBy: userId,
           decidedAt: new Date().toISOString(),
         })
-        if (!updated) throw new Error("Approval is no longer active")
+        if (!updated) throw Object.assign(new Error("Approval is no longer active"), { statusCode: 409 })
         try {
           const res = await fetch(approveUrl, {
             method: "POST",
@@ -1645,7 +1689,7 @@ export class SessionOrchestrator {
               current.sandboxId !== session.sandboxId || current.latestEventSeq !== session.latestEventSeq) {
             throw new Error("Session changed during checkpoint probe")
           }
-          await tx.updateSession(sessionId, { sandboxId: null, sandboxEndpoint: null, status: "paused" })
+          await tx.updateSession(sessionId, { ...lostWorkspace(current), status: "paused" })
         })
         await this.sandboxes.release(session.sandboxId, session.sandboxEndpoint, sessionId)
         await this.emitEvent(sessionId, null, "sandbox_released", { sandboxId: session.sandboxId })
@@ -1667,8 +1711,31 @@ export class SessionOrchestrator {
         return current.status
       })
       try {
-        const res = await fetch(`${endpoint}/checkpoint`, {
-          method: "POST", signal: AbortSignal.timeout(90_000),
+        const budgetMs = checkpointRunnerBudgetMs(this.storage)
+        if (this.sandboxes.renew) {
+          // Cover the whole request plus the recovery margin so normal lease expiry cannot reap the
+          // sandbox mid-checkpoint. Never shorten the regular lease.
+          const seconds = Math.max(
+            leaseSeconds(this.getBlueprint(session.blueprintId)),
+            Math.ceil(checkpointAbandonedAfterMs(this.storage, true) / 1000),
+          )
+          // Bounded by the renewal window, which recoverTurn adds to the abandonment clock. A wedged
+          // provider call aborts the checkpoint before any runner request is sent.
+          const renewal = new AbortController()
+          const timeout = new Error("Timed out renewing the sandbox lease before checkpoint")
+          const timer = setTimeout(() => renewal.abort(timeout), CHECKPOINT_LEASE_RENEWAL_WINDOW_MS)
+          try {
+            await Promise.race([
+              this.sandboxes.renew(session.sandboxId, seconds, renewal.signal),
+              new Promise<never>((_, reject) => renewal.signal.addEventListener("abort", () =>
+                reject(renewal.signal.reason), { once: true })),
+            ])
+          } finally {
+            clearTimeout(timer)
+          }
+        }
+        const options = {
+          method: "POST", signal: AbortSignal.timeout(budgetMs), dispatcher: checkpointDispatcher,
           headers: injectTraceHeaders({ ...headers, "content-type": "application/json" }), redirect: "error",
           body: JSON.stringify({
             sessionId: session.id,
@@ -1676,11 +1743,14 @@ export class SessionOrchestrator {
             uploadUrl,
             nativeStatePaths: harness.nativeStatePaths,
           }),
+        } satisfies RequestInit & { dispatcher: Agent }
+        const res = await fetch(`${endpoint}/checkpoint`, options).catch(err => {
+          if (fork) throw new Error("Could not switch agents: the runner did not complete the workspace checkpoint.", { cause: err })
+          throw err
         })
         if (!res.ok) {
-          throw new Error(
-            `Checkpoint failed (${res.status}): ${redactTokens(await res.text().catch(() => ""), uploadUrl)}`,
-          )
+          const detail = `Checkpoint failed (${res.status}): ${redactTokens(await res.text().catch(() => ""), uploadUrl)}`
+          throw new Error(fork ? `Could not switch agents: ${detail}` : detail)
         }
         moyaiMetrics.checkpointLatencyMs.record(Date.now() - started, {
           harness: harness.id,
@@ -1721,7 +1791,12 @@ export class SessionOrchestrator {
       if (current.status !== "checkpointing" || current.writerEpoch !== session.writerEpoch ||
           current.sandboxId !== session.sandboxId) throw new LostOwnership()
       if (publish) await publish(store, current)
-      await store.updateSession(session.id, patch, this.storage.requiresArchive)
+      // The archive holds this harness's native state as of now; record which session that is
+      // in the same write that publishes the key.
+      await store.updateSession(session.id, {
+        ...patch,
+        ...(patch.latestCheckpointKey ? { checkpointNativeSessionId: current.nativeSessionId } : {}),
+      }, this.storage.requiresArchive)
     }
     return this.store.withSession(session.id, finish)
   }
@@ -1760,7 +1835,10 @@ export class SessionOrchestrator {
     const publish = async (store: Store, current: Session, checkpointKey: string | null) => {
       await store.createSession(linked)
       if (checkpointKey) {
-        await store.updateSession(linked.id, { latestCheckpointKey: checkpointKey }, this.storage.requiresArchive)
+        // The archive's native state belongs to the source harness, so the fork cannot resume from it.
+        await store.updateSession(
+          linked.id, { latestCheckpointKey: checkpointKey, checkpointNativeSessionId: null }, this.storage.requiresArchive,
+        )
       }
       await store.copyTranscript(current, linked.id, transcriptKinds, sourceHarnessName)
       await store.appendEvent(linked.id, null, "status", {
@@ -1809,7 +1887,7 @@ export class SessionOrchestrator {
     session: Session,
     run: Run,
     before: number,
-  ): Promise<{ prompt: string; workspaceFiles: Record<string, string> }> {
+  ): Promise<{ prompt: string; workspaceFiles: Record<string, string>; priorContext?: "handoff" }> {
     if (!session.linkedFromSessionId) {
       return { prompt: run.prompt, workspaceFiles: {} }
     }
@@ -1931,6 +2009,8 @@ export class SessionOrchestrator {
 
     return {
       prompt: injectedPrompt,
+      // The transcript is inline above; the runner must not prepend the history as well.
+      priorContext: "handoff",
       workspaceFiles: {
         [handoffPath]: header + omission + tail.text,
       },
@@ -1960,8 +2040,7 @@ export class SessionOrchestrator {
         ? await store.hasUnfinishedRun(current.id)
         : (await store.listRuns(current.id)).some(run => !run.finishedAt)) return false
       await store.updateSession(current.id, {
-        sandboxId: null,
-        sandboxEndpoint: null,
+        ...lostWorkspace(current),
         status: current.latestCheckpointKey ? "paused" : "failed",
       })
       return true
@@ -1997,6 +2076,19 @@ export class SessionOrchestrator {
       }
     }
     return released
+  }
+}
+
+/**
+ * Unbinds a workspace that was lost without a fresh checkpoint. The next turn restores the latest
+ * checkpoint, so only the native session that checkpoint captured can be resumed. Null starts a
+ * new native session, to which the runner replays the conversation history.
+ */
+function lostWorkspace(session: Session): Pick<Session, "sandboxId" | "sandboxEndpoint" | "nativeSessionId"> {
+  return {
+    sandboxId: null,
+    sandboxEndpoint: null,
+    nativeSessionId: session.latestCheckpointKey ? session.checkpointNativeSessionId ?? null : null,
   }
 }
 
