@@ -15,3 +15,17 @@ export async function refreshRecentSessions<T>(
   setSessions(sessions)
   setRecentSessionsError("")
 }
+
+export async function refreshSessionDetailAndList(
+  sessionRefreshRef: { current: number },
+  cancelled: () => boolean,
+  refreshDetail: (revision: number, accept: () => boolean) => Promise<void>,
+  refreshList: (accept: () => boolean) => Promise<void>,
+) {
+  const revision = ++sessionRefreshRef.current
+  const acceptDetail = () => !cancelled() && revision === sessionRefreshRef.current
+  await Promise.all([
+    refreshDetail(revision, acceptDetail),
+    refreshList(() => !cancelled()),
+  ])
+}

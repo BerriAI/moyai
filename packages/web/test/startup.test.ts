@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { runStartupFetches } from "../src/startup"
-import { RECENT_SESSIONS_ERROR, refreshRecentSessions, sessionAlertMessage } from "../src/sessionAlerts"
+import { RECENT_SESSIONS_ERROR, refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "../src/sessionAlerts"
 
 test("sessions failure preserves models and selection", async () => {
   let onModelErrorCalled = false
@@ -78,4 +78,36 @@ test("a cancelled recent sessions refresh preserves the existing warning and lis
   )
   accept = false
   await pending
+})
+
+test("a detail-only revision increment does not drop the pending recent sessions refresh", async () => {
+  let resolveDetail!: () => void
+  let resolveList!: (value: { sessions: string[] }) => void
+  const sessionRefreshRef = { current: 0 }
+  let recentSessionsError = RECENT_SESSIONS_ERROR
+  let sessions = ["old"]
+
+  const pending = refreshSessionDetailAndList(
+    sessionRefreshRef,
+    () => false,
+    (revision, accept) => {
+      assert.equal(revision, 1)
+      assert.equal(accept(), true)
+      return new Promise<void>((resolve) => { resolveDetail = resolve })
+    },
+    (accept) => refreshRecentSessions(
+      () => new Promise<{ sessions: string[] }>((resolve) => { resolveList = resolve }),
+      accept,
+      (fresh) => { sessions = fresh },
+      (message) => { recentSessionsError = message },
+    ),
+  )
+
+  sessionRefreshRef.current += 1
+  resolveList({ sessions: ["new"] })
+  resolveDetail()
+  await pending
+
+  assert.deepEqual(sessions, ["new"])
+  assert.equal(recentSessionsError, "")
 })

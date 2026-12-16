@@ -23,7 +23,7 @@ import { applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initia
 import { buildSessionUrl, parseSessionId } from "./sessionRoute"
 import { draftSessionOptions, modelForHarness, selectDraftDefaults, selectDraftHarness, sortModels } from "./modelSelection"
 import { runStartupFetches } from "./startup"
-import { RECENT_SESSIONS_ERROR, refreshRecentSessions, sessionAlertMessage } from "./sessionAlerts"
+import { RECENT_SESSIONS_ERROR, refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
 
 const Settings = React.lazy(() => import("./components/Settings"))
 const emptyTimeline = createSessionTimeline().snapshot()
@@ -267,32 +267,35 @@ function App({ account, onAccountChange, initialDraft }: {
         if (!cancelled) void syncSession()
       }, 250)
     }
-    const syncSession = coalesceSessionRefresh(async () => {
-      const revision = ++sessionRefreshRef.current
-      const accept = () => !cancelled && revision === sessionRefreshRef.current
-      await Promise.all([api.getSession(activeSessionId, true).then((fresh) => {
-        if (cancelled) return
-        applySessionRevision(revision, appliedSessionRevision, () => {
-          applySessionState(fresh)
-          if (
-            expectFinishedRunId &&
-            revision > expectFinishedRevision &&
-            !fresh.runs.some(r => r.id === expectFinishedRunId && !r.finishedAt)
-          ) {
-            expectFinishedRunId = null
-            terminalRetriesLeft = 0
-            clearTimeout(terminalRetryTimer)
-            terminalRetryTimer = undefined
-          }
+    const syncSession = coalesceSessionRefresh(() => refreshSessionDetailAndList(
+      sessionRefreshRef,
+      () => cancelled,
+      async (revision, accept) => {
+        await api.getSession(activeSessionId, true).then((fresh) => {
+          if (cancelled) return
+          applySessionRevision(revision, appliedSessionRevision, () => {
+            applySessionState(fresh)
+            if (
+              expectFinishedRunId &&
+              revision > expectFinishedRevision &&
+              !fresh.runs.some(r => r.id === expectFinishedRunId && !r.finishedAt)
+            ) {
+              expectFinishedRunId = null
+              terminalRetriesLeft = 0
+              clearTimeout(terminalRetryTimer)
+              terminalRetryTimer = undefined
+            }
+          })
+          if (expectFinishedRunId && revision > expectFinishedRevision) scheduleTerminalRetry()
+        }).catch(() => {
+          if (accept()) setSessionError("Couldn’t refresh this session.")
+          if (expectFinishedRunId && revision > expectFinishedRevision) scheduleTerminalRetry()
         })
-        if (expectFinishedRunId && revision > expectFinishedRevision) scheduleTerminalRetry()
-      }).catch(() => {
-        if (!cancelled && revision === sessionRefreshRef.current) setSessionError("Couldn’t refresh this session.")
-        if (expectFinishedRunId && revision > expectFinishedRevision) scheduleTerminalRetry()
-      }), refreshSessions(accept).catch(() => {
+      },
+      (accept) => refreshSessions(accept).catch(() => {
         if (accept()) setRecentSessionsError(RECENT_SESSIONS_ERROR)
-      })])
-    }, () => cancelled)
+      }),
+    ), () => cancelled)
 
     const initial = newSession.current
     newSession.current = null
