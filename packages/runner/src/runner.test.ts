@@ -13,14 +13,39 @@ import {
   RunnerTurnRequestSchema, type RunnerStreamEvent,
 } from "@moyai/shared"
 import { AcpBridge, gatewayMcpServers, turnMcpServers } from "./acp-bridge.js"
+import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
-import { checkpointOrigins, checkpointUploadDispatcher, createWorkspaceBundle, downloadBundle, extractWorkspaceBundle, uploadBundle } from "./workspace.js"
+import { CheckpointObjectMissing, checkpointOrigins, checkpointUploadDispatcher, createWorkspaceBundle, downloadBundle, extractWorkspaceBundle, uploadBundle } from "./workspace.js"
 import { createRunnerApp } from "./index.js"
 
 const bundleAndExtract = (source: string, target: string, extraPaths: string[] = []) =>
   createWorkspaceBundle(source, extraPaths, bundle => extractWorkspaceBundle(target, bundle))
 
 describe("@moyai/runner", () => {
+  it("distinguishes a missing checkpoint object from other HTTP download failures", async t => {
+    const responses: Record<string, [number, string]> = {
+      "/relay": [404, '{"error":"Checkpoint not found"}'],
+      "/s3": [404, "<Error><Code>NoSuchKey</Code></Error>"],
+      "/unrouted": [404, '{"error":"Not found"}'],
+      "/busy": [503, '{"error":"Checkpoint not found"}'],
+      "/denied": [401, '{"error":"Unauthorized"}'],
+    }
+    const server = createServer((req, res) => {
+      const [status, body] = responses[req.url!]!
+      res.writeHead(status).end(body)
+    })
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+    t.after(() => new Promise<void>(resolve => server.close(() => resolve())))
+    const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+    const allowed = checkpointOrigins([url])
+    const download = (path: string) => downloadBundle(url + path, allowed, async () => {})
+    await assert.rejects(download("/relay"), CheckpointObjectMissing)
+    await assert.rejects(download("/s3"), CheckpointObjectMissing)
+    for (const path of ["/unrouted", "/busy", "/denied"]) {
+      await assert.rejects(download(path), new RegExp(`Checkpoint download failed \\(${responses[path][0]}\\)`))
+    }
+  })
+
   it("does not publish a native session ID before initial model configuration succeeds", async t => {
     const workspace = await mkdtemp(join(tmpdir(), "moyai-acp-setup-"))
     const originalPath = process.env.PATH
@@ -647,6 +672,47 @@ createInterface({ input: process.stdin }).on("line", line => {
       },
     })
     assert.equal(response.statusCode, 409)
+  })
+
+  it("sends the product context as the gateway-direct system message with preserved handoff context", async t => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-gateway-direct-"))
+    t.after(() => rm(workspaceDir, { recursive: true, force: true }))
+    let body: { messages?: Array<{ role: string; content: string }> } | undefined
+    const gateway = createServer(async (req, res) => {
+      const chunks: Buffer[] = []
+      for await (const chunk of req) chunks.push(chunk)
+      body = JSON.parse(Buffer.concat(chunks).toString())
+      res.writeHead(200, { "content-type": "text/event-stream" })
+      res.end('data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n')
+    })
+    await new Promise<void>(resolve => gateway.listen(0, "127.0.0.1", resolve))
+    t.after(() => { gateway.closeAllConnections(); gateway.close() })
+    const { port } = gateway.address() as { port: number }
+    const request = RunnerTurnRequestSchema.parse({
+      sessionId: "session", runId: "run", writerEpoch: 1, prompt: "current request", modelId: "model",
+      harness: { ...DEFAULT_HARNESSES[0], command: "moyai-test-nonexistent-adapter" },
+      gatewayBaseUrl: `http://127.0.0.1:${port}/v1`, gatewayApiKey: "",
+      attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session", "x-moyai-run-id": "run", "x-moyai-harness-id": "claude-code" },
+      history: [
+        { role: "user", content: "earlier question" },
+        { role: "assistant", content: "earlier answer" },
+      ],
+      workspaceFiles: { ".moyai/handoff-context.md": "Earlier harness summary" },
+    })
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const events: RunnerStreamEvent[] = []
+    await bridge.runTurn(request, workspaceDir, new AbortController().signal, event => events.push(event))
+    assert.deepEqual(body?.messages, [
+      {
+        role: "system",
+        content: `${MOYAI_PRODUCT_PROMPT}\n\nPrior session handoff context:\nEarlier harness summary`,
+      },
+      { role: "user", content: "earlier question" },
+      { role: "assistant", content: "earlier answer" },
+      { role: "user", content: "current request" },
+    ])
+    assert.deepEqual(events.at(-1), { type: "complete", text: "ok" })
   })
 
   it("serves health and activity endpoints", async () => {

@@ -6,6 +6,31 @@ import { PostgresStore } from "../db/store.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
+it("fills the next reserve without blocking or taking the serving generation's slots", { skip: !databaseUrl }, async t => {
+  const db = new pg.Pool({ connectionString: databaseUrl })
+  const store = new PostgresStore(db)
+  const pool = randomUUID()
+  t.after(async () => {
+    await db.query("DELETE FROM sandbox_warm_slots WHERE pool LIKE $1", [pool + "%"])
+    await store.close()
+  })
+  await store.init()
+  const a = store.warmSlots(pool).forGeneration!("old")
+  const b = store.warmSlots(pool).forGeneration!("next")
+  const anotherB = store.warmSlots(pool).forGeneration!("next")
+  const old = { ...(await a.reserve(1, 5000, "old"))!, sandboxId: "old-ready" }
+  assert.equal(await a.record(old), true)
+  assert.equal(await a.publish(old, 4000), true)
+  const next = { ...(await b.reserve(1, 5000, "next"))!, sandboxId: "next-ready" }
+  assert.equal(await b.record(next), true)
+  assert.equal(await anotherB.reserve(1, 5000, "next"), undefined)
+  assert.equal(await b.count(1, "next"), 0)
+  assert.equal(await a.count(1, "old"), 1)
+  assert.equal(await b.publish(next, 4000), true)
+  assert.deepEqual(await anotherB.take(1, "next"), next)
+  assert.deepEqual(await a.take(1, "old"), old)
+})
+
 it("enforces shared warm capacity and claims each sandbox at most once", { skip: !databaseUrl }, async t => {
   const db = new pg.Pool({ connectionString: databaseUrl, max: 4 })
   const store = new PostgresStore(db)
@@ -278,8 +303,8 @@ it("reproduces the rollout miss: an unexpired previous-generation slot blocks a 
   const store = new PostgresStore(db)
   const pool = randomUUID()
   t.after(async () => {
-    await db.query("DELETE FROM sandbox_warm_slots WHERE pool = $1 OR pool LIKE $2", [pool, `${pool}@%`])
-    await db.query("DELETE FROM sandbox_warm_generations WHERE pool = $1 OR pool LIKE $2", [pool, `${pool}@%`])
+    await db.query("DELETE FROM sandbox_warm_slots WHERE pool = $1 OR pool LIKE $2", [pool, `${pool}/warm/%`])
+    await db.query("DELETE FROM sandbox_warm_generations WHERE pool = $1 OR pool LIKE $2", [pool, `${pool}/warm/%`])
     await db.query("DELETE FROM sandbox_warm_cleanup WHERE pool = $1", [pool])
     await store.close()
   })
@@ -320,8 +345,8 @@ it("prewarms the next generation's minimum while the previous fills every slot, 
   const store = new PostgresStore(db)
   const pool = randomUUID()
   t.after(async () => {
-    await db.query("DELETE FROM sandbox_warm_slots WHERE pool = $1 OR pool LIKE $2", [pool, `${pool}@%`])
-    await db.query("DELETE FROM sandbox_warm_generations WHERE pool = $1 OR pool LIKE $2", [pool, `${pool}@%`])
+    await db.query("DELETE FROM sandbox_warm_slots WHERE pool = $1 OR pool LIKE $2", [pool, `${pool}/warm/%`])
+    await db.query("DELETE FROM sandbox_warm_generations WHERE pool = $1 OR pool LIKE $2", [pool, `${pool}/warm/%`])
     await db.query("DELETE FROM sandbox_warm_cleanup WHERE pool = $1", [pool])
     await db.query("DELETE FROM sandbox_warm_demand WHERE pool = $1", [pool])
     await store.close()
@@ -380,12 +405,12 @@ it("prewarms the next generation's minimum while the previous fills every slot, 
   // no live registration follows suit while the next generation is untouched.
   await db.query(`INSERT INTO sandbox_warm_slots (pool, slot, owner, replica, compatibility, sandbox_id, expires_at)
     VALUES ($1, 1, 'legacy', 'replica', 'legacy-compat', 'legacy-idle', clock_timestamp() + interval '1 minute')`, [pool])
-  await db.query("UPDATE sandbox_warm_generations SET last_seen_at = '-infinity' WHERE pool = $1", [`${pool}@gen-previous`])
+  await db.query("UPDATE sandbox_warm_generations SET last_seen_at = '-infinity' WHERE pool = $1", [`${pool}/warm/gen-previous`])
   const reclaimed = await next.trim(bounds, "gen-next")
   assert.deepEqual(reclaimed.map(entry => entry.sandboxId).sort(), ["legacy-idle", "serving-2"])
   assert.equal(await next.count(bounds.max, "gen-next"), 2, "the next generation's reserve survives the reclaim")
   for (const entry of reclaimed) await next.free(entry)
   assert.deepEqual(await next.trim(bounds, "gen-next"), [])
   assert.equal((await db.query("SELECT count(*)::int AS count FROM sandbox_warm_slots WHERE pool = $1 OR pool = $2",
-    [pool, `${pool}@gen-previous`])).rows[0].count, 0)
+    [pool, `${pool}/warm/gen-previous`])).rows[0].count, 0)
 })

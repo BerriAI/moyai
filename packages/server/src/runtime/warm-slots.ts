@@ -17,7 +17,7 @@ export interface WarmSlots {
    * reserve while the previous one still serves, but allocation demand stays
    * shared so a new generation refills to the current burst level.
    */
-  forGeneration(generation: string): WarmSlots
+  forGeneration?(generation: string): WarmSlots
   recordAllocation(limit: number): Promise<void>
   target(bounds: WarmPoolBounds): Promise<number>
   reserve(size: number, holdMs: number, compatibility?: string): Promise<{ slot: number; owner: string } | undefined>
@@ -39,7 +39,7 @@ export class PostgresWarmSlots implements WarmSlots {
   // warm its minimum while the previous generation still holds every slot.
   private readonly slotPool: string
   constructor(private readonly db: pg.Pool, private readonly pool: string, private readonly generation = "") {
-    this.slotPool = generation ? `${pool}@${generation}` : pool
+    this.slotPool = generation ? `${pool}/warm/${generation}` : pool
   }
 
   forGeneration(generation: string): WarmSlots {
@@ -198,11 +198,11 @@ export class PostgresWarmSlots implements WarmSlots {
       INSERT INTO sandbox_warm_cleanup (pool, owner, slot, sandbox_id, expires_at)
       SELECT $1, owner, slot, sandbox_id, expires_at FROM removed
       WHERE sandbox_id IS NOT NULL AND expires_at > statement_timestamp()`,
-    [this.pool, `${escapeLike(this.pool)}@%`, this.slotPool])
+    [this.pool, `${escapeLike(this.pool)}/warm/%`, this.slotPool])
     await tx.query(`
       DELETE FROM sandbox_warm_generations
       WHERE (pool = $1 OR pool LIKE $2) AND last_seen_at <= statement_timestamp() - interval '1 day'`,
-    [this.pool, `${escapeLike(this.pool)}@%`])
+    [this.pool, `${escapeLike(this.pool)}/warm/%`])
   }
 
   private async drainCleanup(tx: pg.PoolClient) {

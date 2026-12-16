@@ -6,10 +6,12 @@ import { execFileSync } from "node:child_process"
 import { createServer as createHttpServer } from "node:http"
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { delimiter, join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
+import { brotliCompressSync, brotliDecompressSync, gzipSync, gunzipSync } from "node:zlib"
 import pg from "pg"
 import { createRunnerApp } from "@moyai/runner"
+import type { RunnerTurnRequest } from "@moyai/shared"
 import { Sandbox, SandboxApiException } from "@alibaba-group/opensandbox"
 import { loadConfig } from "./config.js"
 import { PostgresStore } from "./db/store.js"
@@ -28,6 +30,151 @@ import {
 } from "./runtime/checkpoint-policy.js"
 import type { CheckpointStorage } from "./runtime/storage.js"
 import { runnerBindKeys } from "./runtime/runner-bind.fixture.js"
+
+describe("built web delivery", () => {
+  async function fixture(t: TestContext) {
+    const dir = await mkdtemp(join(tmpdir(), "moyai-static-"))
+    const html = "<!doctype html><title>Moyai</title>"
+    const script = "console.log('Built Moyai');\n".repeat(100)
+    const css = "body { background: black; }\n".repeat(100)
+    await mkdir(join(dir, "assets"))
+    try {
+      await Promise.all([
+        writeFile(join(dir, "index.html"), html),
+        writeFile(join(dir, "index.html.br"), brotliCompressSync(html)),
+        writeFile(join(dir, "assets", "index-DrSoQojV.js"), script),
+        writeFile(join(dir, "assets", "index-DrSoQojV.js.br"), brotliCompressSync(script)),
+        writeFile(join(dir, "assets", "index-DrSoQojV.js.gz"), gzipSync(script)),
+        writeFile(join(dir, "assets", "index-C592Uv4Q.css"), css),
+        writeFile(join(dir, "assets", "index-C592Uv4Q.css.gz"), gzipSync(css)),
+        writeFile(join(dir, "assets", "appearance.js"), "document.documentElement.dataset.theme = 'dark'"),
+        writeFile(join(dir, "api"), html),
+      ])
+      const server = await createServer({ config: loadConfig({
+        MOYAI_STATIC_DIR: dir, MOYAI_CHECKPOINT_STORAGE: "local",
+        MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false",
+      }) })
+      t.after(async () => {
+        await server.close()
+        await rm(dir, { recursive: true, force: true })
+      })
+      return { server, html, script, css }
+    } catch (error) {
+      await rm(dir, { recursive: true, force: true })
+      throw error
+    }
+  }
+
+  it("revalidates HTML and only marks fingerprinted JS and CSS as immutable", async t => {
+    const { server, html } = await fixture(t)
+    for (const url of ["/", "/index.html", "/settings?tab=models"]) {
+      const response = await server.app.inject({ url })
+      assert.equal(response.statusCode, 200)
+      assert.equal(response.body, html)
+      assert.equal(response.headers["cache-control"], "no-cache")
+      assert.equal(response.headers.vary, "Origin, Accept-Encoding")
+      assert.equal(response.headers["content-encoding"], undefined)
+      const { etag, "last-modified": modified } = response.headers
+      assert.ok(typeof etag === "string" && typeof modified === "string")
+      const conditional = await server.app.inject({ url, headers: { "if-none-match": etag } })
+      assert.equal(conditional.statusCode, 304)
+      assert.equal(conditional.body, "")
+      assert.equal(conditional.headers["cache-control"], "no-cache")
+      assert.equal(conditional.headers.vary, "Origin, Accept-Encoding")
+      assert.equal((await server.app.inject({ url, headers: { "if-modified-since": modified } })).statusCode, 304)
+    }
+
+    for (const path of ["index-DrSoQojV.js", "index-C592Uv4Q.css"]) {
+      const response = await server.app.inject({ url: "/assets/" + path })
+      assert.equal(response.statusCode, 200)
+      assert.equal(response.headers["cache-control"], "public, max-age=31536000, immutable")
+    }
+    const appearance = await server.app.inject({ url: "/assets/appearance.js" })
+    assert.equal(appearance.statusCode, 200)
+    assert.equal(appearance.headers["cache-control"], "public, max-age=0")
+  })
+
+  it("negotiates precompressed bytes without exposing alternate file URLs", async t => {
+    const { server, html, script, css } = await fixture(t)
+    const url = "/assets/index-DrSoQojV.js"
+    for (const [path, accept, encoding, type, source, decode] of [
+      [url, "gzip, br", "br", "application/javascript", script, brotliDecompressSync],
+      [url, "br;q=0, gzip;q=0.7", "gzip", "application/javascript", script, gunzipSync],
+      ["/assets/index-C592Uv4Q.css", "br, gzip", "gzip", "text/css", css, gunzipSync],
+      ["/settings", "br", "br", "text/html", html, brotliDecompressSync],
+    ] as const) {
+      const response = await server.app.inject({ url: path, headers: { "accept-encoding": accept } })
+      assert.equal(response.statusCode, 200)
+      assert.equal(response.headers["content-encoding"], encoding)
+      assert.match(String(response.headers["content-type"]), new RegExp("^" + type))
+      assert.equal(response.headers.vary, "Origin, Accept-Encoding")
+      assert.equal(decode(response.rawPayload).toString(), source)
+      const etag = response.headers.etag
+      assert.ok(typeof etag === "string")
+      const conditional = await server.app.inject({
+        url: path, headers: { "accept-encoding": accept, "if-none-match": etag },
+      })
+      assert.equal(conditional.statusCode, 304)
+      assert.equal(conditional.body, "")
+      assert.equal(conditional.headers.vary, "Origin, Accept-Encoding")
+      const identity = await server.app.inject({ url: path, headers: { "if-none-match": etag } })
+      assert.equal(identity.statusCode, 200)
+      assert.equal(identity.body, source)
+      assert.notEqual(identity.headers.etag, etag)
+    }
+    for (const accept of ["gzip;q=0, br;q=0", "identity, br;q=0.5", "zstd"]) {
+      const response = await server.app.inject({ url, headers: { "accept-encoding": accept } })
+      assert.equal(response.statusCode, 200)
+      assert.equal(response.headers["content-encoding"], undefined)
+      assert.equal(response.body, script)
+    }
+    const unacceptable = await server.app.inject({ url, headers: { "accept-encoding": "*;q=0" } })
+    assert.equal(unacceptable.statusCode, 406)
+    assert.equal(unacceptable.headers.vary, "Origin, Accept-Encoding")
+    const failedPrecondition = await server.app.inject({
+      url, headers: { "accept-encoding": "br", "if-match": '"stale"' },
+    })
+    assert.equal(failedPrecondition.statusCode, 412)
+    assert.equal(failedPrecondition.headers["content-encoding"], undefined)
+    for (const path of [url + ".gz", url + ".br", "/index.html.br", "/assets/missing", "/missing.js"]) {
+      const response = await server.app.inject({ url: path, headers: { "accept-encoding": "br, gzip" } })
+      assert.equal(response.statusCode, 404)
+      assert.equal(response.headers["content-encoding"], undefined)
+    }
+  })
+
+  it("does not apply static caching or compression to API responses and live event streams", async t => {
+    const { server } = await fixture(t)
+    const headers = { "accept-encoding": "br, gzip" }
+    for (const [url, status] of [["/api/health", 200], ["/api/missing", 404], ["/api", 404], ["/hooks/missing", 404]] as const) {
+      const response = await server.app.inject({ url, headers })
+      assert.equal(response.statusCode, status)
+      assert.match(String(response.headers["content-type"]), /^application\/json/)
+      assert.equal(response.headers["content-encoding"], undefined)
+      assert.doesNotMatch(String(response.headers["cache-control"]), /immutable/)
+      assert.doesNotMatch(String(response.headers.vary), /accept-encoding/i)
+    }
+
+    const session = await server.orchestrator.createSession({ userId: "user-dev", harnessId: "codex" })
+    await server.store.appendEvent(session.id, null, "user_message", { text: "A streamed event" })
+    const address = await server.app.listen({ host: "127.0.0.1", port: 0 })
+    const response = await fetch(`${address}/api/sessions/${session.id}/events`, {
+      headers, signal: AbortSignal.timeout(5000),
+    })
+    assert.equal(response.status, 200)
+    assert.equal(response.headers.get("content-type"), "text/event-stream")
+    assert.equal(response.headers.get("cache-control"), "no-cache")
+    assert.equal(response.headers.get("content-encoding"), null)
+    assert.equal(response.headers.get("vary"), null)
+    const reader = response.body!.getReader()
+    try {
+      const { value } = await reader.read()
+      assert.match(Buffer.from(value!).toString(), /data: .*A streamed event/)
+    } finally {
+      await reader.cancel()
+    }
+  })
+})
 
 it("distinguishes a workspace finishing a turn from an available workspace with no repositories", async t => {
   const runner = createHttpServer((_req, res) => {
@@ -93,8 +240,9 @@ async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise
     runner.app.addHook("preHandler", async (request, reply) => {
       if (request.method === "POST" && request.url === "/checkpoint") await onCheckpoint?.()
       if (request.method !== "POST" || request.url !== "/turns") return
-      const { prompt } = request.body as { prompt: string }
-      const stream = runnerStreams.get(prompt)
+      const turn = request.body as RunnerTurnRequest
+      turn.harness.command = "fixture-gateway-direct"
+      const stream = runnerStreams.get(turn.prompt)
       if (stream) return reply.type("application/x-ndjson").send(stream.map(event => JSON.stringify(event) + "\n").join(""))
     })
     runner.endpoint = await runner.app.listen({ port: 0, host: "127.0.0.1" })
@@ -154,7 +302,8 @@ async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise
     return response.json().session.id as string
   }
 
-  return { server, prompts, failures, runnerStreams, workspaceFor, createSource, send, switchToCodex }
+  return { server, prompts, failures, runnerStreams, workspaceFor, createSource, send, switchToCodex,
+    checkpointDir: join(directory, "checkpoints") }
 }
 
 // A runner that accepts every checkpoint and reset, and answers each submitted turn with the next scripted stream.
@@ -270,6 +419,43 @@ describe("@moyai/server end-to-end lifecycle", () => {
       }
     })
   }
+
+  it("uses the fake gateway even when claude-code-acp is on PATH", async t => {
+    const bin = await mkdtemp(join(tmpdir(), "moyai-fixture-bin-"))
+    const path = process.env.PATH
+    t.after(async () => {
+      if (path === undefined) delete process.env.PATH
+      else process.env.PATH = path
+      await rm(bin, { recursive: true, force: true })
+    })
+    await writeFile(join(bin, "claude-code-acp"), "#!/bin/sh\necho 'unexpected native claude-code-acp' >&2\nexit 1\n", { mode: 0o755 })
+    process.env.PATH = [bin, path].filter(Boolean).join(delimiter)
+
+    const { createSource, prompts } = await harnessSwitchFixture(t)
+    await createSource("Use the fake gateway")
+    assert.deepEqual(prompts, ["Use the fake gateway"])
+  })
+
+  it("continues in a fresh workspace when the saved checkpoint is missing", async t => {
+    const { server, checkpointDir, createSource, send, workspaceFor } = await harnessSwitchFixture(t)
+    const sessionId = await createSource("Start work")
+    await writeFile(join(await workspaceFor(sessionId), "work.txt"), "Previous work")
+    await server.store.updateSession(sessionId, { nativeSessionId: "old-native-session" })
+    const { checkpointKey } = await server.orchestrator.checkpointAndRelease(sessionId)
+    await rm(join(checkpointDir, checkpointKey))
+
+    const run = await send(sessionId, "Continue")
+    const events = (await server.store.listEvents(sessionId)).filter(event => event.runId === run.id)
+    const warnings = events.filter(event => event.kind === "status" && event.payload.code === "checkpoint_missing")
+    assert.equal(warnings.length, 1)
+    assert.match(String(warnings[0].payload.message), /Workspace lost:.*fresh workspace/)
+    const answer = events.find(event => event.kind === "assistant_message")
+    assert.ok(answer && warnings[0].seq < answer.seq)
+    const resumed = await server.store.getSession(sessionId)
+    assert.equal(resumed?.latestCheckpointKey, null)
+    assert.ok(resumed?.nativeSessionId && resumed.nativeSessionId !== "old-native-session")
+    await assert.rejects(access(join(await workspaceFor(sessionId), "work.txt")), { code: "ENOENT" })
+  })
 
   it("refreshes session state without reloading the transcript or run history", async t => {
     const server = await createServer({
@@ -505,6 +691,11 @@ describe("@moyai/server end-to-end lifecycle", () => {
 
     const { privateKey, publicKey } = runnerBindKeys()
     const runner = createRunnerApp({ workspaceDir: wsDir, bindPublicKey: publicKey })
+    runner.addHook("preHandler", async request => {
+      if (request.method !== "POST" || request.url !== "/turns") return
+      const turn = request.body as RunnerTurnRequest
+      turn.harness.command = "fixture-gateway-direct"
+    })
     let rejectCheckpoint = false
     let heldCheckpoint: { reached: () => void; release: Promise<void> } | undefined
     runner.addHook("onRequest", async (request, reply) => {
@@ -2077,5 +2268,110 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(final?.sandboxId, "replacement")
     assert.equal(final?.sandboxEndpoint, "http://replacement.invalid")
     assert.equal(final?.status, "running")
+  })
+})
+
+describe("stale approval expiry", () => {
+  it("listApprovals returns expired for a pending approval whose run has already finished", async t => {
+    const server = await createServer({
+      config: loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_CHECKPOINT_STORAGE: "local" }),
+    })
+    t.after(() => server.close())
+    const session = await server.orchestrator.createSession({ userId: "user-dev" })
+    const run = await server.store.createRun({
+      id: `run-stale-${session.id}`, sessionId: session.id, operationKey: "op-stale",
+      status: "completed", prompt: "hello", harnessId: session.harnessId, modelId: session.modelId,
+      sandboxId: null, writerEpoch: 0, traceId: null, error: null,
+      startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(),
+    })
+    // Simulate a pre-fix row: approval is still "pending" even though the run has finished
+    await server.store.createApproval({
+      id: `ap-stale-${session.id}`, sessionId: session.id, runId: run.id,
+      toolName: "write_file", summary: "Write config", input: {},
+      status: "pending", decidedBy: null, decidedAt: null, createdAt: new Date().toISOString(),
+    })
+    // Reset session status so createApproval's side-effect doesn't interfere
+    await server.store.updateSession(session.id, { status: "idle" })
+
+    const storeList = await server.store.listApprovals(session.id)
+    assert.equal(storeList.find(a => a.id === `ap-stale-${session.id}`)?.status, "expired",
+      "store.listApprovals must coerce stale pending approval to expired")
+
+    const list = await server.app.inject({ url: "/api/approvals" })
+    assert.equal(list.statusCode, 200)
+    const listed = (list.json().approvals as Array<{ id: string; status: string }>)
+      .find(a => a.id === `ap-stale-${session.id}`)
+    assert.equal(listed?.status, "expired", "GET /api/approvals must return expired for stale approval")
+
+    const detail = await server.app.inject({ url: `/api/sessions/${session.id}` })
+    assert.equal(detail.statusCode, 200)
+    const detailApproval = (detail.json().approvals as Array<{ id: string; status: string }>)
+      .find(a => a.id === `ap-stale-${session.id}`)
+    assert.equal(detailApproval?.status, "expired", "session detail approvals must show expired for stale approval")
+  })
+
+  it("decide on a stale pending approval returns 409 instead of 500", async t => {
+    const server = await createServer({
+      config: loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_CHECKPOINT_STORAGE: "local" }),
+    })
+    t.after(() => server.close())
+    const session = await server.orchestrator.createSession({ userId: "user-dev" })
+    const run = await server.store.createRun({
+      id: `run-decide-${session.id}`, sessionId: session.id, operationKey: "op-decide",
+      status: "completed", prompt: "hello", harnessId: session.harnessId, modelId: session.modelId,
+      sandboxId: null, writerEpoch: 0, traceId: null, error: null,
+      startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(),
+    })
+    await server.store.createApproval({
+      id: `ap-decide-${session.id}`, sessionId: session.id, runId: run.id,
+      toolName: "bash", summary: "Run build", input: {},
+      status: "pending", decidedBy: null, decidedAt: null, createdAt: new Date().toISOString(),
+    })
+    await server.store.updateSession(session.id, { status: "idle" })
+
+    const decide = await server.app.inject({
+      method: "POST", url: `/api/approvals/ap-decide-${session.id}/decide`,
+      payload: { approved: true },
+    })
+    assert.equal(decide.statusCode, 409, `expected 409 but got ${decide.statusCode}: ${decide.body}`)
+    assert.match(decide.json().error, /no longer active/, "error message should mention approval is no longer active")
+  })
+
+  it("finishRun expires pending approvals on the completed run", async t => {
+    const runner = createHttpServer(async (req, res) => {
+      const chunks: Buffer[] = []
+      for await (const chunk of req) chunks.push(Buffer.from(chunk))
+      res.writeHead(200, { "content-type": "application/x-ndjson" })
+      res.write(JSON.stringify({ type: "approval_request", approvalId: `ap-finish-run`, toolName: "bash", summary: "Run tests", input: {} }) + "\n")
+      res.end(JSON.stringify({ type: "complete", text: "Done" }) + "\n")
+    })
+    await new Promise<void>(resolve => runner.listen(0, "127.0.0.1", resolve))
+    t.after(() => new Promise<void>(resolve => runner.close(() => resolve())))
+    const address = runner.address()
+    assert.ok(address && typeof address !== "string")
+    const endpoint = `http://127.0.0.1:${address.port}`
+    const server = await createServer({
+      config: loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_SANDBOX_ENDPOINTS: endpoint }),
+    })
+    t.after(() => server.close())
+
+    const session = await server.orchestrator.createSession({ userId: "user-dev" })
+    await server.store.updateSession(session.id, { sandboxId: "sb-approval", sandboxEndpoint: endpoint })
+    const response = await server.app.inject({
+      method: "POST", url: `/api/sessions/${session.id}/messages`, payload: { content: "Run tests" },
+    })
+    assert.equal(response.statusCode, 202, response.body)
+    const runId = response.json().run.id
+
+    for (let i = 0; i < 100; i++) {
+      if ((await server.store.getApproval("ap-finish-run"))?.status === "expired") break
+      await delay(20)
+    }
+    const finishedRun = await server.store.getRun(runId)
+    assert.ok(finishedRun?.finishedAt, "run must have finished")
+
+    const approval = await server.store.getApproval("ap-finish-run")
+    assert.equal(approval?.status, "expired",
+      "pending approval must be expired once its run finishes")
   })
 })
