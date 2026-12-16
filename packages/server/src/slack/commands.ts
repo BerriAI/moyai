@@ -5,7 +5,7 @@ import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { SessionBusy, type SessionOrchestrator } from "../runtime/lifecycle.js"
 import type { SenderProfile, WorkspaceMessages, WorkspaceReply, WorkspaceSessions } from "../workspace/messages.js"
 import type { Admission, SlackCommand, SlackRequest } from "./inbox.js"
-import { profileLine, profileListReply, profileNamePattern, switchPickerReply, type SessionProfile, type SlackProfiles } from "./profiles.js"
+import { agentPickerReply, modelPickerReply, profileLine, profileListReply, profileNamePattern, type SessionProfile, type SlackProfiles } from "./profiles.js"
 import type { SlackThreadEvents } from "./thread.js"
 
 export type SlackWorkspaceSessions = WorkspaceSessions
@@ -14,19 +14,17 @@ export type SlackModelCatalog = LiteLLMGateway["listModels"]
 
 export const slackCommandHelp = [
   "Commands for this thread:",
-  "• `@Moyai /model` — show this session’s agent and model",
+  "• `@Moyai /model` — show this session’s agent and model, with a dropdown to pick another model",
   "• `@Moyai /model <model-id>` — use another model from the next turn",
-  "• `@Moyai /agent` — show the agent and the ones available",
+  "• `@Moyai /agent` — one button per agent, tap to switch (alias `/harness`)",
   "• `@Moyai /agent <agent> [model-id]` — switch the coding agent; the thread continues in a linked session",
-  "• `@Moyai /switch` — agent buttons and a model dropdown to set each directly",
-  "• `@Moyai /switch <agent> <model-id>` — set the agent and model together in one command",
   "• `@Moyai /profile` — your saved agent × model profiles as one-tap buttons",
   "• `@Moyai /profile save <name>`, `/profile <name>`, `/profile delete <name>` — save, apply, or delete a profile",
   "• `@Moyai /allow @teammate` and `@Moyai /revoke @teammate` — change who can steer",
   "• `@Moyai /help` — show this list",
 ].join("\n")
 
-const commandKeywords = new Set(["model", "agent", "harness", "switch", "profile", "profiles", "help", "commands", "allow", "revoke"])
+const commandKeywords = new Set(["model", "agent", "harness", "profile", "profiles", "help", "commands", "allow", "revoke"])
 const profileOps: Record<string, "save" | "delete"> = { save: "save", delete: "delete", remove: "delete", rm: "delete" }
 const modelIdMax = 512
 
@@ -54,10 +52,6 @@ export function parseSlackCommand(rawText: string, botUserId: string): SlackComm
     if (action === "model" && args.length <= 1) return { action: "model", modelId: args[0] }
     if ((action === "agent" || action === "harness") && args.length <= 2) {
       return { action: "agent", harnessId: args[0], modelId: args[1] }
-    }
-    if (action === "switch") {
-      if (!args.length) return { action: "picker" }
-      if (args.length <= 2) return { action: "agent", harnessId: args[0], modelId: args[1] }
     }
     if (action === "profile" || action === "profiles") {
       if (!args.length) return { action: "profile", op: "list" }
@@ -213,8 +207,7 @@ export class SlackSessionCommands {
   ): Promise<string | WorkspaceReply | null | undefined> {
     const { installation, threadTs } = request
     let { command } = request
-    if (command && command.action !== "model" && command.action !== "agent"
-      && command.action !== "profile" && command.action !== "picker") {
+    if (command && command.action !== "model" && command.action !== "agent" && command.action !== "profile") {
       return slackCommandHelp
     }
     if (!threadTs) return
@@ -229,13 +222,16 @@ export class SlackSessionCommands {
       command = resolved
     }
     if (!command) return
-    if (command.action === "picker") return this.switchPicker(threadTs, sender, session)
     if (command.action === "profile") return this.profile(request, sender, session, command)
     const current = `This session runs ${this.harnessName(session.harnessId)} with model \`${session.modelId}\`.`
     if (command.action === "model") {
-      return command.modelId ? this.setModel(session.id, session.modelId, command.modelId) : current
+      return command.modelId ? this.setModel(session.id, session.modelId, command.modelId) : this.modelPicker(threadTs, sender, session, current)
     }
-    if (!command.harnessId) return `${current} Available agents: ${this.available()}.`
+    if (!command.harnessId) {
+      return agentPickerReply(`${current} Available agents: ${this.available()}.`, threadTs,
+        { harnessId: session.harnessId, modelId: session.modelId },
+        this.harnesses().map(({ id, name }) => ({ id, name })), id => this.harnessName(id))
+    }
     const target = this.findHarness(command.harnessId)
     if (!target) return `I don’t know the agent \`${command.harnessId}\`. Available agents: ${this.available()}.`
     if (target.id === session.harnessId) {
@@ -271,23 +267,18 @@ export class SlackSessionCommands {
     return `Switched to ${target.name} with model \`${linked.modelId}\` in a linked session${withLink(this.sessionLink(linked.id))}.${suffix}`
   }
 
-  /** Renders the direct controls: one button per agent, one dropdown for the model. */
-  private async switchPicker(threadTs: string | undefined, sender: SenderProfile, session: Session): Promise<string | WorkspaceReply> {
-    if (!threadTs) return "Switching agents isn’t available here."
+  /** The model control: a dropdown of the owner's catalog, falling back to text without one. */
+  private async modelPicker(threadTs: string, sender: SenderProfile, session: Session, fallback: string): Promise<string | WorkspaceReply> {
     let models: string[] = []
     try {
       const catalog = await this.listModels?.(sender.account.userId, sender.account.revision)
       models = [...new Set(catalog?.map(model => model.id))].sort((a, b) => a.localeCompare(b, "en"))
     } catch {
-      // The picker still renders agent buttons without the model catalog.
+      // Without the catalog the command still reports the current model.
     }
-    return switchPickerReply(
-      threadTs,
-      { harnessId: session.harnessId, modelId: session.modelId },
-      this.harnesses().map(({ id, name }) => ({ id, name })),
-      models,
-      id => this.harnessName(id),
-    )
+    if (!models.length) return fallback
+    return modelPickerReply(fallback, threadTs,
+      { harnessId: session.harnessId, modelId: session.modelId }, models, id => this.harnessName(id))
   }
 
   /** Applies an agent button or model dropdown pick for the thread owner. */

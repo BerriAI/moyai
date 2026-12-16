@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import { MemoryStore } from "../db/store.js"
 import { SecretBox } from "../workspace/messages.js"
-import { parseSlackClick, profileLimit, profileListReply, SlackProfiles, switchPickerReply } from "./profiles.js"
+import { agentPickerReply, modelPickerReply, parseSlackClick, profileLimit, profileListReply, SlackProfiles } from "./profiles.js"
 
 const box = new SecretBox("test-only-session-secret-32-characters")
 
@@ -43,27 +43,31 @@ test("the profile list renders one-tap buttons with the active profile highlight
   assert.equal((profileListReply("1700.100", { harnessId: "codex", modelId: "m1" }, {}, id => id).blocks as unknown[]).length, 2)
 })
 
-test("the switch picker renders one control for the agent and one for the model", () => {
+test("the agent picker renders one button per agent with the active one highlighted", () => {
   const harnesses = [{ id: "claude-code", name: "Claude Code" }, { id: "codex", name: "Codex" }]
-  const reply = switchPickerReply("1700.100", { harnessId: "codex", modelId: "m1" }, harnesses, ["m1", "m2"], id => id)
-  const blocks = reply.blocks as Array<Record<string, any>>
-  const agents = blocks.find(block => block.block_id === "moyai_pick:1700.100")!
+  const reply = agentPickerReply("fallback", "1700.100", { harnessId: "codex", modelId: "m1" }, harnesses, id => id)
+  assert.equal(reply.text, "fallback")
+  const agents = (reply.blocks as Array<Record<string, any>>).find(block => block.block_id === "moyai_pick:1700.100")!
   assert.deepEqual(agents.elements.map((e: any) => [e.action_id, e.value, e.text.text, e.style]), [
     ["pick_agent_0", "claude-code", "🧠 Claude Code", undefined],
     ["pick_agent_1", "codex", "🌀 Codex", "primary"],
   ])
-  const models = blocks.find(block => block.block_id === "moyai_pick_model:1700.100")!
+})
+
+test("the model picker renders a dropdown within Slack's option limits", () => {
+  const reply = modelPickerReply("fallback", "1700.100", { harnessId: "codex", modelId: "m1" }, ["m1", "m2"], id => id)
+  assert.equal(reply.text, "fallback")
+  const models = (reply.blocks as Array<Record<string, any>>).find(block => block.block_id === "moyai_pick_model:1700.100")!
   const select = models.elements[0]
   assert.equal(select.action_id, "pick_model")
   assert.deepEqual(select.options.map((option: any) => option.value), ["m1", "m2"])
   assert.equal(select.initial_option.value, "m1")
-  // Without a model catalog the agent buttons still render.
-  const bare = switchPickerReply("1700.100", { harnessId: "codex", modelId: "m1" }, harnesses, [], id => id)
-  assert.equal((bare.blocks as Array<Record<string, unknown>>).some(block => block.block_id === "moyai_pick_model:1700.100"), false)
-  // Oversized ids cannot exceed Slack's option-value limit.
-  const long = switchPickerReply("1700.100", { harnessId: "codex", modelId: "m1" }, harnesses, ["x".repeat(151), "m1"], id => id)
+  // Oversized ids cannot exceed Slack's option-value limit; an empty catalog falls back to text.
+  const long = modelPickerReply("fallback", "1700.100", { harnessId: "codex", modelId: "m1" }, ["x".repeat(151), "m1"], id => id)
   const longSelect = (long.blocks as Array<Record<string, any>>).find(block => block.block_id === "moyai_pick_model:1700.100")!
   assert.deepEqual(longSelect.elements[0].options.map((option: any) => option.value), ["m1"])
+  assert.deepEqual(modelPickerReply("fallback", "1700.100", { harnessId: "codex", modelId: "m1" }, ["x".repeat(151)], id => id),
+    { text: "fallback" })
 })
 
 test("only a well-formed click on this server's controls is accepted", () => {

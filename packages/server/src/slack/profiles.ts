@@ -118,27 +118,14 @@ export function profileListReply(
   return { text, blocks }
 }
 
-/** Direct control: one button per agent and a model dropdown for the thread owner. */
-export function switchPickerReply(
+/** The agent control: one button per agent; the tapped agent takes over the thread in a linked session. */
+export function agentPickerReply(
+  text: string,
   threadTs: string,
   current: SessionProfile,
   harnesses: Array<{ id: string; name: string }>,
-  models: string[],
   harnessName: (id: string) => string,
 ): WorkspaceReply {
-  const text = [
-    `Now running ${profileLine("", current, harnessName)}.`,
-    `Agents: ${harnesses.map(harness => `${harnessEmoji(harness.id)} \`${harness.id}\``).join(", ")}.`,
-    "Tap an agent or pick a model below — it applies from the next turn.",
-  ].join("\n")
-  const options = models
-    .filter(id => id.length <= selectValueMax)
-    .slice(0, selectOptionLimit)
-    .map(id => ({
-      text: { type: "plain_text", text: id.length > selectTextMax ? `…${id.slice(-selectTextMax + 1)}` : id },
-      value: id,
-    }))
-  const active = options.find(option => option.value === current.modelId)
   const blocks: unknown[] = [
     { type: "section", text: { type: "mrkdwn", text: `Now running ${profileLine("", current, harnessName)}.` } },
     {
@@ -152,9 +139,31 @@ export function switchPickerReply(
         ...(harness.id === current.harnessId ? { style: "primary" } : {}),
       })),
     },
+    { type: "context", elements: [{ type: "mrkdwn", text: "Tap an agent to switch — the thread continues in a linked session." }] },
   ]
-  if (options.length) {
-    blocks.push({
+  return { text, blocks }
+}
+
+/** The model control: a dropdown of the owner's catalog; a pick applies from the next turn. */
+export function modelPickerReply(
+  text: string,
+  threadTs: string,
+  current: SessionProfile,
+  models: string[],
+  harnessName: (id: string) => string,
+): WorkspaceReply {
+  const options = models
+    .filter(id => id.length <= selectValueMax)
+    .slice(0, selectOptionLimit)
+    .map(id => ({
+      text: { type: "plain_text", text: id.length > selectTextMax ? `…${id.slice(-selectTextMax + 1)}` : id },
+      value: id,
+    }))
+  if (!options.length) return { text }
+  const active = options.find(option => option.value === current.modelId)
+  const blocks: unknown[] = [
+    { type: "section", text: { type: "mrkdwn", text: `Now running ${profileLine("", current, harnessName)}.` } },
+    {
       type: "actions",
       block_id: `${pickModelBlock}:${threadTs}`,
       elements: [{
@@ -164,12 +173,9 @@ export function switchPickerReply(
         options,
         ...(active ? { initial_option: active } : {}),
       }],
-    })
-  }
-  blocks.push({
-    type: "context",
-    elements: [{ type: "mrkdwn", text: "One tap applies from the next turn. `@Moyai /switch <agent> <model-id>` sets both at once." }],
-  })
+    },
+    { type: "context", elements: [{ type: "mrkdwn", text: "A pick applies from the next turn." }] },
+  ]
   return { text, blocks }
 }
 

@@ -31,14 +31,7 @@ test("a malformed known command asks for usage instead of starting a turn", () =
   assert.deepEqual(parseSlackCommand("<@U1> /help me", bot), { action: "help" })
 })
 
-test("switch and profile mentions parse into session commands", () => {
-  assert.deepEqual(
-    parseSlackCommand("<@U1> /switch codex openai/gpt-5", bot),
-    { action: "agent", harnessId: "codex", modelId: "openai/gpt-5" },
-  )
-  assert.deepEqual(parseSlackCommand("<@U1> /switch", bot), { action: "picker" })
-  assert.deepEqual(parseSlackCommand("<@U1> /switch codex", bot), { action: "agent", harnessId: "codex", modelId: undefined })
-  assert.deepEqual(parseSlackCommand("<@U1> /switch a b c", bot), { action: "help" })
+test("profile mentions parse into session commands", () => {
   assert.deepEqual(parseSlackCommand("<@U1> /profile", bot), { action: "profile", op: "list" })
   assert.deepEqual(parseSlackCommand("<@U1> /profiles", bot), { action: "profile", op: "list" })
   assert.deepEqual(parseSlackCommand("<@U1> /profile Fast", bot), { action: "profile", op: "apply", name: "fast" })
@@ -56,6 +49,7 @@ test("prompts, other bots and unknown slash text never become commands", () => {
   assert.equal(parseSlackCommand("<@U1> allow everyone", bot), undefined)
   assert.equal(parseSlackCommand("<@U1> model trains are fun", bot), undefined)
   assert.equal(parseSlackCommand("<@U1> switch to codex", bot), undefined)
+  assert.equal(parseSlackCommand("<@U1> /switch codex gpt-5", bot), undefined)
   assert.equal(parseSlackCommand("<@U1> profile me", bot), undefined)
   assert.equal(parseSlackCommand("<@U1> /loop check the deploy", bot), undefined)
   assert.equal(parseSlackCommand("<@U1> run the tests", bot), undefined)

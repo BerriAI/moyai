@@ -2245,7 +2245,7 @@ test("the owner can switch the agent and the thread follows the linked session",
 test("the owner saves, lists, applies and deletes agent × model profiles", async t => {
   const { send, reply, store, starts, turns, delivered, root } = await sharedThread(t)
   const source = (await store.getSession(starts[0].sessionId))!
-  assert.match((await send(reply("1700.101", "/switch codex", "U2")))!, /Switching agents isn’t available here/)
+  assert.match((await send(reply("1700.101", "/agent codex", "U2")))!, /Switching agents isn’t available here/)
   assert.match((await send(reply("1700.102", "/profile save fast", "U3")))!, /Only the session owner/)
   assert.match((await send(reply("1700.103", "/profile save fast", "U2")))!, /Saved `fast` → 🧠 Claude Code · `anthropic\/claude-fable-5`/)
   assert.match((await send(reply("1700.104", "/profile", "U2")))!, /Now running 🧠 Claude Code/)
@@ -2259,12 +2259,12 @@ test("the owner saves, lists, applies and deletes agent × model profiles", asyn
   await store.updateSession(source.id, { modelId: "test/drifted" })
   assert.match((await send(reply("1700.105", "/profile fast", "U2")))!, /Switching to `anthropic\/claude-fable-5`/)
   assert.equal((await store.getSession(source.id))!.modelId, "anthropic/claude-fable-5")
-  // /switch sets the agent and model together in one command.
+  // /agent with both arguments sets the agent and model together in one command.
   turns.switchHarness = async params => store.createSession({
     ...source, id: `sess-${randomUUID()}`, harnessId: params.harnessId,
     modelId: params.modelId ?? source.modelId, linkedFromSessionId: source.id,
   })
-  assert.match((await send(reply("1700.106", "/switch codex test/model-y", "U2")))!,
+  assert.match((await send(reply("1700.106", "/agent codex test/model-y", "U2")))!,
     /Switched to Codex with model `test\/model-y`.*continues there/)
   assert.match((await send(reply("1700.107", "/profile save beast", "U2")))!, /Saved `beast` → 🌀 Codex · `test\/model-y`/)
   assert.match((await send(reply("1700.108", "/profile delete fast", "U2")))!, /Deleted profile `fast`/)
@@ -2272,17 +2272,17 @@ test("the owner saves, lists, applies and deletes agent × model profiles", asyn
   assert.equal(starts.length, 1)
 })
 
-test("the /switch picker offers an agent control and a model control that apply directly", async t => {
+test("bare /agent and /model render controls that apply directly", async t => {
   const { send, reply, store, starts, turns, workspace, responses, delivered, root } = await sharedThread(t,
     async () => ["anthropic/claude-fable-5", "openai/gpt-5"].map(id => ({ id, provider: "litellm" })))
   const source = (await store.getSession(starts[0].sessionId))!
-  assert.match((await send(reply("1700.101", "/switch", "U2")))!, /Now running 🧠 Claude Code/)
-  const blocks = delivered.at(-1)!.blocks as Array<Record<string, unknown>>
-  const agents = blocks.find(block => block.block_id === `moyai_pick:${root}`)!
+  assert.match((await send(reply("1700.101", "/agent", "U2")))!, /Available agents: `claude-code`, `codex`/)
+  const agents = (delivered.at(-1)!.blocks as Array<Record<string, unknown>>).find(block => block.block_id === `moyai_pick:${root}`)!
   const buttons = agents.elements as Array<{ value: string; style?: string }>
   assert.deepEqual(buttons.map(button => button.value), ["claude-code", "codex", "hermes", "custom"])
   assert.equal(buttons[0].style, "primary")
-  const models = blocks.find(block => block.block_id === `moyai_pick_model:${root}`)!
+  assert.match((await send(reply("1700.102", "/model", "U2")))!, /model `anthropic\/claude-fable-5`/)
+  const models = (delivered.at(-1)!.blocks as Array<Record<string, unknown>>).find(block => block.block_id === `moyai_pick_model:${root}`)!
   const select = (models.elements as Array<{ action_id: string; options: Array<{ value: string }>; initial_option: { value: string } }>)[0]
   assert.equal(select.action_id, "pick_model")
   assert.deepEqual(select.options.map(option => option.value), ["anthropic/claude-fable-5", "openai/gpt-5"])
@@ -2364,7 +2364,7 @@ test("a one-tap profile button applies the saved agent and model for the owner o
     ...source, id: `sess-${randomUUID()}`, harnessId: params.harnessId,
     modelId: params.modelId ?? source.modelId, linkedFromSessionId: source.id,
   })
-  await send(reply("1700.102", "/switch codex test/model-y", "U2"))
+  await send(reply("1700.102", "/agent codex test/model-y", "U2"))
   await send(reply("1700.103", "/profile save beast", "U2"))
   await workspace.handleInteraction(click("U2", "base", "1700.903"))
   const linked = (await store.listSessions()).filter(session => session.id !== source.id)
