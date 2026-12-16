@@ -1,12 +1,13 @@
 import { fileURLToPath } from "node:url"
 import { ApplicationFailure, Context } from "@temporalio/activity"
-import { Client } from "@temporalio/client"
+import { Client, defaultPayloadConverter } from "@temporalio/client"
 import { NativeConnection, Worker } from "@temporalio/worker"
 import type { AppConfig } from "../config.js"
 import type { PostgresStore, SessionCommand } from "../db/store.js"
 import { RunnerDisconnected, type SessionOrchestrator } from "./lifecycle.js"
 import type { AutomationScheduler } from "../routes/automations.js"
 import { startScheduleRelay } from "./schedules.js"
+import { startOutbox } from "./outbox.js"
 import { sessionCommand, sessionWorkflow } from "./session-workflow.js"
 
 export async function startSessionWorker(config: AppConfig, store: PostgresStore, sessions: SessionOrchestrator, scheduler: AutomationScheduler) {
@@ -65,26 +66,21 @@ export async function startSessionWorker(config: AppConfig, store: PostgresStore
     process.kill(process.pid, "SIGTERM")
   })
 
-  async function relay() {
-    const commands = await store.pendingCommands()
-    await Promise.all(commands.map(async command => {
-      await client.workflow.signalWithStart(sessionWorkflow, {
-        workflowId: command.sessionId, taskQueue, args: [],
-        signal: sessionCommand, signalArgs: [command],
-      })
-      await store.markDelivered(command.id)
+  const stopOutbox = startOutbox(store, async command => {
+    // The high-level client generates a fresh request ID on every call.
+    // Keep it stable across a lost response or crash before DB acknowledgement.
+    await connection.withDeadline(Date.now() + 3000, () => client.workflowService.signalWithStartWorkflowExecution({
+      namespace, identity: client.workflow.options.identity,
+      requestId: command.id,
+      workflowId: command.sessionId,
+      workflowType: { name: sessionWorkflow.name },
+      taskQueue: { name: taskQueue },
+      signalName: sessionCommand.name,
+      signalInput: { payloads: [defaultPayloadConverter.toPayload(command)] },
     }))
-  }
-  let pending: Promise<void> | undefined
-  function tick() {
-    if (pending) return
-    pending = relay().catch(() => console.warn("Moyai will retry pending session commands"))
-      .finally(() => { pending = undefined })
-  }
-  tick()
-  const timer = setInterval(tick, 500)
+  })
   return async () => {
-    clearInterval(timer)
+    const pending = stopOutbox()
     if (worker.getState() === "RUNNING") worker.shutdown()
     await Promise.allSettled([pending, running, stopSchedules()])
     await connection.close()
