@@ -24,6 +24,18 @@ function renderDeployment(sets) {
   return renderTemplate("deployment", sets)
 }
 
+it("wires per-blueprint reserve settings to the readiness gate", () => {
+  const defaults = renderDeployment([])
+  assert.doesNotMatch(defaults, /MOYAI_OPENSANDBOX_READY_RESERVES|path: \/readyz/)
+  const deployment = renderDeployment([
+    "opensandbox.domain=opensandbox.example.test",
+    "opensandbox.readyReserves.portable-default=17",
+    "opensandbox.readyReserves.fast-sandbox-kvm=6",
+  ])
+  assert.match(deployment, /name: MOYAI_OPENSANDBOX_READY_RESERVES\n\s+value: ".*fast-sandbox-kvm.*6.*portable-default.*17/)
+  assert.match(deployment, /readinessProbe:\n\s+httpGet:\n\s+path: \/readyz/)
+})
+
 it("references an existing runner bind signing Secret only when configured", () => {
   assert.doesNotMatch(renderDeployment([]), /MOYAI_RUNNER_BIND_PRIVATE_KEY/)
   assert.match(renderDeployment(["runnerBind.existingSecret=runner-bind", "runnerBind.secretKey=signing.pem"]),

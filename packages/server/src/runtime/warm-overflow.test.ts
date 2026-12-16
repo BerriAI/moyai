@@ -24,7 +24,7 @@ it("keeps an overflowing turn queued and recoverable until a compatible ready ru
     MOYAI_OPENSANDBOX_WARM_POOL_MIN: "1",
     MOYAI_OPENSANDBOX_WARM_POOL_MAX: "1",
   })
-  const provider = new OpenSandboxProvider(config, undefined, store.warmSlots(warmPool))
+  const provider = new OpenSandboxProvider(config, undefined, () => store.warmSlots(warmPool))
   const sessions = new SessionOrchestrator(config, store, provider, {} as never, new LiteLLMGateway(config))
   const blueprint = sessions.getBlueprint()
   const releases: (() => void)[] = []
