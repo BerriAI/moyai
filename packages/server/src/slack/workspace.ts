@@ -141,17 +141,20 @@ async function testSlackToken(botToken: string): Promise<SlackBotIdentity> {
   }
 }
 
-export async function deliverSlackReply(botToken: string, target: PendingReply, text: string) {
-  let formatted = text
+function formatSlackReply(text: string) {
   try {
-    formatted = slackifyMarkdown(text).trimEnd() || text
+    return slackifyMarkdown(text).trimEnd() || text
   } catch {
     // An unparseable link must not prevent delivery of the reply.
+    return text
   }
+}
+
+export async function deliverSlackReply(botToken: string, target: PendingReply, text: string) {
   await new WebClient(botToken, { timeout: 10_000, retryConfig: { retries: 0 } }).chat.postMessage({
     channel: target.channel,
     ...(target.threadTs ? { thread_ts: target.threadTs } : {}),
-    text: formatted,
+    text: formatSlackReply(text),
   })
 }
 
@@ -160,7 +163,7 @@ async function deliverEphemeralReply(botToken: string, target: PendingReply, tex
     channel: target.channel,
     user: target.senderId,
     ...(target.threadTs ? { thread_ts: target.threadTs } : {}),
-    text,
+    text: formatSlackReply(text),
   })
 }
 
@@ -394,7 +397,7 @@ export class SlackWorkspace {
     const url = new URL(`${this.publicUrl}/`)
     url.hash = `slack_profile_link=${payload}.${this.profileLinkSignature(payload)}`
     await this.deliverEphemeral(botToken, target,
-      `<${url}|Link your Slack profile to Moyai>. Sign in if prompted, confirm the link, then mention me again. This link expires shortly.`)
+      `[Link your Slack profile to Moyai](<${url}>). Sign in if prompted, confirm the link, then mention me again. This link expires shortly.`)
   }
 
   async confirmProfileLink(token: string, user?: Pick<AuthUser, "id" | "teamId">) {
