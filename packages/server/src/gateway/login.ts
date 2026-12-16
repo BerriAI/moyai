@@ -6,6 +6,7 @@ import { z } from "zod"
 import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
+import { timeMcpDpop, timeMcpGrant } from "./mcp-timing.js"
 import { gatewayRoot, loopback, signInEndpoint } from "./url.js"
 
 const FLOW_SECONDS = 600
@@ -241,7 +242,11 @@ export class GatewayLogin implements DelegatedGatewayLogin {
     return this.seal("session", { userId, revision })
   }
 
-  private async grant(userId: string, revision?: string, scope?: "sender"): Promise<Grant> {
+  private grant(userId: string, revision?: string, scope?: "sender"): Promise<Grant> {
+    return timeMcpGrant(() => this.lookupGrant(userId, revision, scope))
+  }
+
+  private async lookupGrant(userId: string, revision?: string, scope?: "sender"): Promise<Grant> {
     const purpose = `grant:${userId}`
     const current = this.open<Grant>(purpose, await this.store.getGatewayGrant(userId))
     if (!current?.user.subject || current.expires <= Date.now() ||
@@ -293,7 +298,8 @@ export class GatewayLogin implements DelegatedGatewayLogin {
     const headers = new Headers(init.headers)
     const token = grant.accessToken
     headers.set("authorization", `${grant.bound ? "DPoP" : "Bearer"} ${token}`)
-    if (grant.bound) headers.set("dpop", dpopProof(grant.privateKey, init.method ?? "GET", this.issuer + path.split("?")[0], token))
+    if (grant.bound) headers.set("dpop", timeMcpDpop(() =>
+      dpopProof(grant.privateKey, init.method ?? "GET", this.issuer + path.split("?")[0], token)))
     const signal = onUpstreamRequest?.() ?? init.signal
     return fetch(this.root + path, { ...init, headers, signal, redirect: "error" })
   }

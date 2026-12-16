@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { once } from "node:events"
 import { Readable } from "node:stream"
-import { after, before, describe, it } from "node:test"
+import { after, before, describe, it, type TestContext } from "node:test"
 import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { loadConfig } from "../config.js"
@@ -372,5 +372,111 @@ describe("gateway-relay SSE stream timing", () => {
     // No relay span should be created for rejected requests.
     const relaySpan = exporter.getFinishedSpans().find(s => s.name === "moyai.gateway.model_request")
     assert.equal(relaySpan, undefined)
+  })
+
+  async function requestMcp(t: TestContext, reply: () => Response) {
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const { app, store } = server
+    const login = new GatewayLogin(config, store)
+    const gateway = new LiteLLMGateway(config, delegated(login, store))
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      if (url === `${issuer}/token`) return Response.json(token)
+      assert.equal(url, `${issuer}/mcp`)
+      return reply()
+    })
+    const { url, flow } = await login.begin()
+    const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
+    const user = await login.identify(cookie)
+    const session = await server.orchestrator.createSession({ userId: user.id })
+    const run = await store.createRun({
+      id: "mcp-timing-run", sessionId: session.id, operationKey: "mcp-timing", status: "running", prompt: "stream",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    const access = await gateway.runnerAccess(user.id, run.id, "mcp-traceparent", true)
+    exporter.reset()
+    return app.inject({
+      method: "POST", url: "/api/internal/gateway/mcp",
+      headers: { authorization: `Bearer ${access.gatewayMcpToken}` },
+      payload: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+    })
+  }
+
+  it("parents delegated lookup, DPoP, and upstream first-byte and EOF spans to the MCP request", { timeout: 5000 }, async (t) => {
+    function gate() {
+      let resolve!: () => void
+      const promise = new Promise<void>(done => { resolve = done })
+      return { promise, resolve }
+    }
+    const firstRead = gate()
+    const secondRead = gate()
+    const sendFirst = gate()
+    const sendEof = gate()
+    const payload = '{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}'
+    try {
+      let sent = false
+      const response = requestMcp(t, () => new Response(new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          if (!sent) {
+            firstRead.resolve()
+            await sendFirst.promise
+            sent = true
+            controller.enqueue(new TextEncoder().encode(payload))
+          } else {
+            secondRead.resolve()
+            await sendEof.promise
+            controller.close()
+          }
+        },
+      }, { highWaterMark: 0 }), { headers: { "content-type": "application/json" } }))
+      const checkpoint = async (read: Promise<void>) =>
+        Promise.race([read, response.then(() => assert.fail("response ended before the expected upstream read"))])
+      const finished = () => exporter.getFinishedSpans().filter(span => span.name.startsWith("moyai.gateway.mcp_"))
+      await checkpoint(firstRead.promise)
+      const beforeFirst = finished()
+      sendFirst.resolve()
+      await checkpoint(secondRead.promise)
+      const beforeEof = finished()
+      sendEof.resolve()
+      const result = await response
+
+      assert.equal(result.statusCode, 200)
+      assert.equal(result.body, payload)
+      assert.deepEqual(beforeFirst.map(span => span.name).sort(), [
+        "moyai.gateway.mcp_dpop", "moyai.gateway.mcp_grant", "moyai.gateway.mcp_grant",
+      ])
+      assert.deepEqual(beforeEof.filter(span => !beforeFirst.includes(span)).map(span => span.name), [
+        "moyai.gateway.mcp_upstream_first_byte",
+      ])
+      const spans = finished()
+      const parent = spans.find(span => span.name === "moyai.gateway.mcp_request")
+      assert.ok(parent)
+      const complete = spans.find(span => span.name === "moyai.gateway.mcp_upstream_complete")
+      assert.ok(complete)
+      assert.deepEqual(complete.attributes, { "moyai.gateway.outcome": "complete" })
+      for (const span of spans.filter(span => span !== parent)) {
+        assert.equal(span.parentSpanId, parent.spanContext().spanId)
+        assert.equal(span.spanContext().traceId, parent.spanContext().traceId)
+        assert.deepEqual(span.events, [])
+        const attributes: Record<string, string> = span.name === "moyai.gateway.mcp_upstream_first_byte" ? { "moyai.gateway.outcome": "first_byte" }
+          : span === complete ? { "moyai.gateway.outcome": "complete" } : {}
+        assert.deepEqual(span.attributes, attributes)
+      }
+    } finally {
+      sendFirst.resolve()
+      sendEof.resolve()
+    }
+  })
+
+  it("finishes MCP upstream timing without a first byte for a bodyless response", async (t) => {
+    const response = await requestMcp(t, () => new Response(null, { status: 204 }))
+    assert.equal(response.statusCode, 204)
+    const spans = exporter.getFinishedSpans()
+    for (const phase of ["first_byte", "complete"]) {
+      const span = spans.find(span => span.name === `moyai.gateway.mcp_upstream_${phase}`)
+      assert.ok(span)
+      assert.deepEqual(span.attributes, { "moyai.gateway.outcome": "empty" })
+    }
   })
 })
