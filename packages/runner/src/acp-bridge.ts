@@ -818,7 +818,7 @@ export class AcpBridge {
     signal: AbortSignal,
     reportCache: (outcome: CacheOutcome) => void,
     reportPrewarmRejection: (reason: PrewarmRejection) => void,
-    useGatewayRelay: boolean,
+    canClaimPrewarm: boolean,
     relayBase?: string,
     leaseGit = false,
   ): Promise<LiveProcess> {
@@ -854,7 +854,7 @@ export class AcpBridge {
         const { entry } = prepared
         const rejection = entry.disposal || entry.connection.signal.aborted || entry.child.exitCode !== null || entry.child.signalCode !== null
           ? "dead" : entry.busy ? "not_ready"
-          : !useGatewayRelay ? "relay_ineligible" : req.nativeSessionId ? "resume_ineligible"
+          : !canClaimPrewarm ? "relay_ineligible" : req.nativeSessionId ? "resume_ineligible"
           : prepared.workspace !== resolve(cwd) ? "workspace_mismatch"
           : JSON.stringify(prepared.harness) !== JSON.stringify(req.harness) ? "harness_mismatch"
           : prewarmEnvironmentMismatch(prepared.env, withoutGitHubCredentials(relaySpawnEnvironment(
@@ -1024,8 +1024,10 @@ export class AcpBridge {
         }
         if (turnScoped) reportCache("turn_scoped")
         const gatewayBase = stripTrailingSlashes(req.gatewayBaseUrl)
+        const hasGitCredentials = hasGitHubCredentials(req.env)
+        const prewarmEligible = !turnScoped || (req.harness.command === "hermes" && !hasGitCredentials)
         const useGatewayRelay = Boolean(req.gatewayModelMetadata) || (gatewayBase.endsWith("/api/internal/gateway/v1") &&
-          (!turnScoped || (req.harness.command === "hermes" && !hasGitHubCredentials(req.env) && this.prepared.has(req.harness.id))))
+          (!turnScoped || (prewarmEligible && this.prepared.has(req.harness.id))))
         if (useGatewayRelay) assertHttpUrl(gatewayBase)
         const traceHeaders = (): Record<string, string> => {
           const headers = injectRunnerTraceHeaders()
@@ -1037,7 +1039,7 @@ export class AcpBridge {
         const upstreamMcp = turnMcpServers(req, { mcpCapabilities: { http: true } }, turnScoped ? acpTraceHeaders : {})
           .filter((server): server is Extract<McpServer, { type: "http" }> => "type" in server && server.type === "http")
         const relayBase = useGatewayRelay || (!turnScoped && upstreamMcp.length) ? await this.relay.listen() : undefined
-        const leaseGit = !turnScoped && hasGitHubCredentials(req.env)
+        const leaseGit = !turnScoped && hasGitCredentials
 
         let isOpenAiDirect = false
         try {
@@ -1084,7 +1086,7 @@ export class AcpBridge {
         }
         for (let attempt = 0; ; attempt++) {
           const entry = await this.acquire(key, fingerprint, directGatewayKey, { ...req, nativeSessionId }, cwd, workspaceRoot,
-            environment, signal, reportCache, reportPrewarmRejection, useGatewayRelay, relayBase, leaseGit)
+            environment, signal, reportCache, reportPrewarmRejection, useGatewayRelay && prewarmEligible, relayBase, leaseGit)
           entry.stderrTail = ""
           const relaySecret = entry.relay && new URL(entry.relay.url).pathname.slice(1)
           if (relaySecret) addSecret?.(relaySecret)
