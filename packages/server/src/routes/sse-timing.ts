@@ -18,7 +18,11 @@ function classify(frame: Buffer) {
   if (type === "message_start") return { kind: "message_start" }
   const block = type === "content_block_start" ? body?.content_block?.type
     : type === "content_block_delta" ? body?.delta?.type : undefined
-  if (block === "thinking" || block === "thinking_delta") return { kind: "thinking" }
+  if (block === "thinking" || block === "thinking_delta") return {
+    kind: "thinking",
+    thinkingStart: block === "thinking",
+    thinkingDelta: block === "thinking_delta",
+  }
   if (block === "tool_use" || block === "input_json_delta") return { kind: "tool_use" }
   if (block === "text" || block === "text_delta") return {
     kind: "text",
@@ -36,12 +40,13 @@ export function observeAnthropicSse(source: Readable, span: Span): Readable {
   let firstBytes = false
   let firstEvent = false
   let firstContent = false
-  let firstThinking = false
+  let firstThinkingStart = false
+  let firstThinkingDelta = false
   let firstText = false
 
   const inspect = (chunk: Buffer, receivedAt: number) => {
     for (let offset = 0; offset < chunk.length;) {
-      if (firstEvent && firstContent && firstThinking && firstText) return
+      if (firstEvent && firstContent && firstThinkingStart && firstThinkingDelta && firstText) return
       const lf = chunk.indexOf(10, offset)
       const end = lf === -1 ? chunk.length : lf
       if (end > offset) lastLineByte = chunk[end - 1]
@@ -62,8 +67,12 @@ export function observeAnthropicSse(source: Readable, span: Span): Readable {
               firstContent = true
               span.addEvent("sse.first_content", attrs, receivedAt)
             }
-            if (!firstThinking && kind === "thinking") {
-              firstThinking = true
+            if (!firstThinkingStart && event.thinkingStart) {
+              firstThinkingStart = true
+              span.addEvent("sse.first_thinking_block_start", receivedAt)
+            }
+            if (!firstThinkingDelta && event.thinkingDelta) {
+              firstThinkingDelta = true
               span.addEvent("sse.first_thinking", receivedAt)
             }
             if (!firstText && event.textDelta) {

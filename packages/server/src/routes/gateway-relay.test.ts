@@ -64,7 +64,8 @@ describe("gateway-relay SSE stream timing", () => {
     // third adds a nonempty text_delta.
     const fragment1 = "event: message_start\ndata: "
     const fragment2 = '{"type":"message_start"}\n\nevent: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}\n\n'
-    const fragment3 = 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}\n\n'
+    const fragment3 = 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"private"}}\n\n' +
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Hello"}}\n\n'
     const fullSse = fragment1 + fragment2 + fragment3
 
     t.mock.method(globalThis, "fetch", async (url: string) => {
@@ -109,7 +110,9 @@ describe("gateway-relay SSE stream timing", () => {
     const relaySpan = exporter.getFinishedSpans().find(s => s.name === "moyai.gateway.model_request")
     assert.ok(relaySpan, "relay span not found")
     const eventNames = relaySpan.events.map(e => e.name)
-    assert.deepEqual(eventNames, ["sse.first_bytes", "sse.first_event", "sse.first_content", "sse.first_thinking", "sse.first_text_delta"])
+    assert.deepEqual(eventNames, [
+      "sse.first_bytes", "sse.first_event", "sse.first_content", "sse.first_thinking_block_start", "sse.first_thinking", "sse.first_text_delta",
+    ])
 
     const firstEvent = relaySpan.events.find(e => e.name === "sse.first_event")
     assert.equal(firstEvent?.attributes?.["sse.event.kind"], "message_start")
@@ -117,6 +120,7 @@ describe("gateway-relay SSE stream timing", () => {
     // No SSE body content, model names, thought text, or auth values must appear in span attributes or events.
     const spanJson = JSON.stringify({ attributes: relaySpan.attributes, events: relaySpan.events })
     assert.ok(!spanJson.includes("Hello"), "text_delta content must not appear in telemetry")
+    assert.ok(!spanJson.includes("private"), "thinking_delta content must not appear in telemetry")
     assert.ok(!spanJson.includes("sse-access"), "access token must not appear in telemetry")
   })
 
@@ -322,6 +326,35 @@ describe("gateway-relay SSE stream timing", () => {
     failing.destroy(expected)
     assert.deepEqual(await error, [expected])
     errorSpan.end()
+  })
+
+  it("timestamps the thinking block start separately from its first delta", async () => {
+    exporter.reset()
+    const source = new Readable({ read() {} })
+    const span = trace.getTracer("test").startSpan("thinking")
+    const stream = observeAnthropicSse(source, span)
+    const ended = once(stream, "end")
+    stream.resume()
+
+    const start = once(stream, "data")
+    source.push('data: {"type":"content_block_start","content_block":{"type":"thinking"}}\n\n')
+    await start
+    const between = performance.timeOrigin + performance.now()
+    const delta = once(stream, "data")
+    source.push('data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"private"}}\n\n')
+    await delta
+    source.push(null)
+    await ended
+    span.end()
+
+    const events = exporter.getFinishedSpans().find(item => item.name === "thinking")!.events
+    const time = (name: string) => {
+      const event = events.find(item => item.name === name)
+      assert.ok(event, name)
+      return event.time[0] * 1000 + event.time[1] / 1e6
+    }
+    assert.ok(time("sse.first_thinking_block_start") <= between)
+    assert.ok(time("sse.first_thinking") > between)
   })
 
   it("ignores unauthenticated requests without touching SSE inspection state", async (t) => {
