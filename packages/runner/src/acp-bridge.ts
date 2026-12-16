@@ -742,7 +742,7 @@ export class AcpBridge {
     return init
   }
 
-  async prewarm(workspaceDir: string, computer: boolean, signal: AbortSignal): Promise<boolean> {
+  async prewarm(workspaceDir: string, computer: boolean, signal: AbortSignal, waitFor?: readonly string[]): Promise<boolean> {
     if (this.closed || this.processes.size || this.prepared.size) return false
     const candidates = DEFAULT_HARNESSES.filter(harness => PREWARM_MODELS.has(harness.id))
     const available = await Promise.all(candidates.map(harness => isCommandAvailable(harness.command)))
@@ -750,11 +750,18 @@ export class AcpBridge {
     const relayBase = await this.relay.listen()
     signal.throwIfAborted()
     if (this.closed || this.processes.size || this.prepared.size) return false
-    const results = await Promise.allSettled(candidates
+    const preparations = candidates
       .filter((_, index) => available[index])
       .slice(0, this.maxProcesses)
-      .map(harness => this.prepare(harness, PREWARM_MODELS.get(harness.id)!, cwd, computer, signal, relayBase)))
-    return results.some(result => result.status === "fulfilled" && result.value)
+      .map(harness => ({
+        id: harness.id,
+        ready: this.prepare(harness, PREWARM_MODELS.get(harness.id)!, cwd, computer, signal, relayBase).catch(() => false),
+      }))
+    if (waitFor) {
+      const preferred = await Promise.all(preparations.filter(({ id }) => waitFor.includes(id)).map(({ ready }) => ready))
+      if (preferred.some(Boolean)) return true
+    }
+    return (await Promise.all(preparations.map(({ ready }) => ready))).some(Boolean)
   }
 
   private async prepare(harness: AcpTurn["harness"], model: string, cwd: string, computer: boolean, signal: AbortSignal, relayBase: string): Promise<boolean> {

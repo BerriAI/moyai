@@ -44,6 +44,9 @@ createInterface({ input: process.stdin }).on("line", async line => {
   }) + "\\n")
   const reply = result => send({ id, result })
   if (method === "initialize") {
+    if (basename(process.argv[1]) === "hermes" && process.env.ACP_TEST_SLOW_HERMES === "1") {
+      await new Promise(resolve => setTimeout(resolve, 1200))
+    }
     const flag = join(process.cwd(), "fault")
     const fault = fs.existsSync(flag) && fs.readFileSync(flag, "utf8")
     if (fault) {
@@ -655,6 +658,32 @@ describe("ACP process reuse", () => {
       }
     })
     assert.equal(exitedBeforeNewSession, true)
+  })
+
+  it("publishes prewarm readiness after Claude and Codex without waiting for Hermes", async t => {
+    const hermes = join(root, "hermes")
+    await writeFile(hermes, adapter, { mode: 0o700 })
+    t.after(() => rm(hermes))
+    const env = { ACP_TEST_LOG: log, MOYAI_ACP_PREWARM: "true", ACP_TEST_SLOW_HERMES: "1" }
+    for (const [key, value] of Object.entries(env)) {
+      const previous = process.env[key]
+      process.env[key] = value
+      t.after(() => {
+        if (previous === undefined) delete process.env[key]
+        else process.env[key] = previous
+      })
+    }
+    const app = createRunnerApp({ workspaceDir: await mkdtemp(join(root, "workspace-")) })
+    t.after(() => app.close())
+    const before = (await messages()).length
+    const start = performance.now()
+    const response = await app.inject({ method: "POST", url: "/acp/prewarm" })
+    t.diagnostic(`prewarm HTTP response: ${Math.round(performance.now() - start)}ms`)
+    assert.equal(response.statusCode, 200, response.body)
+    assert.equal(response.json().prewarmed, true)
+    const idle = (await messages()).slice(before)
+    assert.equal(idle.filter(line => line.method === "session/new" && line.command !== "hermes").length, 2)
+    assert.ok(!idle.some(line => line.method === "session/new" && line.command === "hermes"))
   })
 
   it("adopts the prepared Claude PID on a computer-capable runner without computer or image grants", async t => {
