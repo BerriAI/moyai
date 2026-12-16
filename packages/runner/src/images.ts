@@ -4,7 +4,9 @@ import { join } from "node:path"
 import type { FastifyInstance } from "fastify"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js"
-import { GeneratedImageName, ImageRequestSchema, type RunnerStreamEvent, type RunnerTurnRequest } from "@moyai/shared"
+import { z } from "zod"
+import { GATEWAY_REQUEST_BYTES, GeneratedImageName, ImageRequestSchema, type RunnerStreamEvent, type RunnerTurnRequest } from "@moyai/shared"
+import { openAttachment } from "./attachments.js"
 import { configuredRelay, configuredServer } from "./relay.js"
 
 type Emit = (event: RunnerStreamEvent) => void
@@ -13,17 +15,34 @@ function failure(text: string) {
   return { isError: true, content: [{ type: "text" as const, text }] }
 }
 
+async function readReference(workspace: string, path: string, budget: number) {
+  const { handle, size } = await openAttachment(workspace, path)
+  try {
+    if (!size || 4 * Math.ceil(size / 3) > budget) return
+    const bytes = Buffer.alloc(size)
+    if ((await handle.read(bytes)).bytesRead === size) return bytes.toString("base64")
+  } finally { await handle.close() }
+}
+
 function imageMcp(endpoint: string, credential: string, workspace: string, signal: AbortSignal, emit: Emit) {
   const server = new McpServer({ name: "images", version: "1.0.0" })
   server.registerTool("generate_image", {
     description: "Generate one image using LiteLLM. Saves a workspace file and shows a private preview in Moyai. Use the path for further work or an explicit attachment. Before retrying, check for an existing result and resolve the cause of the failure.",
     inputSchema: {
-      ...ImageRequestSchema.shape,
+      ...ImageRequestSchema.omit({ referenceBase64: true }).shape,
+      reference_image: z.string().min(1).optional().describe("Workspace path to a PNG, JPEG or WebP to edit or use as a visual reference."),
       image_model: ImageRequestSchema.shape.image_model.describe("Only if requested, the name of a direct image deployment. Defaults to the current model’s image tool or an available image deployment."),
     },
-  }, async (input, extra) => {
+  }, async ({ prompt, quality, image_model, reference_image }, extra) => {
     const active = AbortSignal.any([signal, extra.signal])
     try {
+      const input: z.infer<typeof ImageRequestSchema> = { prompt, quality, image_model }
+      if (reference_image) {
+        const budget = GATEWAY_REQUEST_BYTES - Buffer.byteLength(JSON.stringify({ ...input, referenceBase64: "" }))
+        input.referenceBase64 = await readReference(workspace, reference_image, budget).catch(() => undefined)
+        if (!input.referenceBase64) return failure("Choose a readable workspace image that fits in the gateway request.")
+      }
+      active.throwIfAborted()
       const response = await fetch(endpoint, {
         method: "POST", body: JSON.stringify(input), redirect: "error", signal: active,
         headers: { authorization: `Bearer ${credential}`, "content-type": "application/json" },
@@ -31,6 +50,7 @@ function imageMcp(endpoint: string, credential: string, workspace: string, signa
       const name = GeneratedImageName.safeParse(response.headers.get("x-moyai-image"))
       if (!response.ok || !name.success) {
         await response.body?.cancel()
+        if (reference_image && response.status === 400) return failure("Use a PNG, JPEG or WebP reference image.")
         if (response.status === 401 || response.status === 403) return failure("This account or model cannot generate images. Check your LiteLLM access.")
         if (response.status === 429) return failure("LiteLLM’s image limit was reached.")
         return failure("LiteLLM couldn’t generate the image. Check Moyai for a result and retry only if you can resolve the failure without creating a duplicate.")
