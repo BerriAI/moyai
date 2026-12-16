@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import { performance } from "node:perf_hooks"
+import { setTimeout as delay } from "node:timers/promises"
 import { describe, it } from "node:test"
 import pg from "pg"
 import type { SessionEvent } from "@moyai/shared"
@@ -49,7 +50,68 @@ class PushMemoryStore extends MemoryStore {
   }
 }
 
+class InspectablePushMemoryStore extends PushMemoryStore {
+  readonly reads: Array<{ afterSeq: number; limit?: number; throughSeq?: number }> = []
+  private holdFirstRead = false
+  private firstReadGate: Promise<void> | null = null
+  private releaseFirstReadGate: (() => void) | null = null
+  private replayGate: Promise<void> | null = null
+  private releaseReplayGate: (() => void) | null = null
+
+  pauseFirstReadSnapshot(): void {
+    this.holdFirstRead = true
+    this.firstReadGate = new Promise<void>(resolve => { this.releaseFirstReadGate = resolve })
+  }
+
+  releaseFirstRead(): void {
+    this.releaseFirstReadGate?.()
+    this.firstReadGate = null
+    this.releaseFirstReadGate = null
+  }
+
+  pauseReplayReads(): void {
+    this.replayGate = new Promise<void>(resolve => { this.releaseReplayGate = resolve })
+  }
+
+  releaseReplayReads(): void {
+    this.releaseReplayGate?.()
+    this.replayGate = null
+    this.releaseReplayGate = null
+  }
+
+  override async listEvents(sessionId: string, afterSeq = 0, limit?: number, throughSeq?: number): Promise<SessionEvent[]> {
+    this.reads.push({ afterSeq, limit, throughSeq })
+    const snapshot = await super.listEvents(sessionId, afterSeq, limit, throughSeq)
+    if (this.holdFirstRead) {
+      this.holdFirstRead = false
+      await this.firstReadGate
+      return snapshot
+    }
+    if (throughSeq !== undefined && this.replayGate) {
+      await this.replayGate
+      return snapshot
+    }
+    return snapshot
+  }
+}
+
+async function waitUntil(predicate: () => boolean, message: string): Promise<void> {
+  for (let attempt = 0; attempt < 200 && !predicate(); attempt++) await delay(5)
+  assert.ok(predicate(), message)
+}
+
 describe("SessionOrchestrator.watchEvents push catch-up", () => {
+  it("rejects invalid cursors before creating a watcher or reading events", async () => {
+    const store = new InspectablePushMemoryStore()
+    const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "false" })
+    const orchestrator = new SessionOrchestrator(config, store, {} as never, {} as never, {} as never)
+    const session = await orchestrator.createSession({ userId: "u1", title: "invalid cursor" })
+    for (const cursor of [0.5, -1, NaN, Infinity, 2_147_483_648]) {
+      assert.throws(() => orchestrator.watchEvents(session.id, cursor, () => {}, () => {}), RangeError)
+    }
+    assert.deepEqual(store.reads, [])
+  })
+
   it("delivers cross-process events immediately via store push notifications and cleans up on unsubscribe", async () => {
     const store = new PushMemoryStore()
     const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "false" })
@@ -93,6 +155,171 @@ describe("SessionOrchestrator.watchEvents push catch-up", () => {
     assert.equal(received.length, 3)
   })
 
+  it("coalesces one live catch-up across viewers and releases the shared subscription after the last watcher", async () => {
+    const store = new InspectablePushMemoryStore()
+    store.pauseFirstReadSnapshot()
+    const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "false" })
+    const orchestrator = new SessionOrchestrator(config, store, {} as never, {} as never, {} as never)
+    const session = await orchestrator.createSession({ userId: "u1", title: "fan-out" })
+
+    const left: number[] = []
+    const right: number[] = []
+    let resolveDone!: () => void
+    const done = new Promise<void>(resolve => { resolveDone = resolve })
+    const onError = (error: unknown) => assert.fail(error instanceof Error ? error.message : String(error))
+
+    const maybeDone = () => {
+      if (left.length === 2 && right.length === 2) resolveDone()
+    }
+
+    const unsubLeft = orchestrator.watchEvents(session.id, 0, evt => {
+      left.push(evt.seq)
+      maybeDone()
+    }, onError)
+    const unsubRight = orchestrator.watchEvents(session.id, 0, evt => {
+      right.push(evt.seq)
+      maybeDone()
+    }, onError)
+
+    await waitUntil(() => store.reads.length === 1, "expected one shared read while the first catch-up is in flight")
+    assert.equal(store.listenerCount(session.id), 1)
+
+    await store.appendEvent(session.id, "run-1", "assistant_delta", { text: "hello " })
+    await store.appendEvent(session.id, "run-1", "assistant_message", { text: "hello" })
+    store.releaseFirstRead()
+    await done
+
+    assert.deepEqual(left, [1, 2])
+    assert.deepEqual(right, [1, 2])
+    assert.deepEqual(store.reads.map(read => read.afterSeq), [0, 0])
+    assert.equal(store.listenerCount(session.id), 1)
+
+    unsubLeft()
+    assert.equal(store.listenerCount(session.id), 1)
+    unsubRight()
+    assert.equal(store.listenerCount(session.id), 0)
+  })
+
+  it("pages historical catch-up without truncating the replay", async () => {
+    const store = new InspectablePushMemoryStore()
+    const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "false" })
+    const orchestrator = new SessionOrchestrator(config, store, {} as never, {} as never, {} as never)
+    const session = await orchestrator.createSession({ userId: "u1", title: "paged replay" })
+
+    for (let seq = 1; seq <= 205; seq++) {
+      await store.appendEvent(session.id, "run-1", "assistant_delta", { seq })
+    }
+
+    const received: number[] = []
+    let resolveDone!: () => void
+    const done = new Promise<void>(resolve => { resolveDone = resolve })
+
+    const unsubscribe = orchestrator.watchEvents(
+      session.id,
+      0,
+      (evt) => {
+        received.push(evt.seq)
+        if (received.length === 205) resolveDone()
+      },
+      (error) => assert.fail(error instanceof Error ? error.message : String(error)),
+    )
+
+    await done
+    unsubscribe()
+
+    assert.deepEqual(received, Array.from({ length: 205 }, (_, index) => index + 1))
+    assert.deepEqual(store.reads, [
+      { afterSeq: 0, limit: 100, throughSeq: undefined },
+      { afterSeq: 100, limit: 100, throughSeq: undefined },
+      { afterSeq: 200, limit: 100, throughSeq: undefined },
+    ])
+  })
+
+  it("keeps viewers with different cursors ordered and exact without starving the live tail", async () => {
+    const store = new InspectablePushMemoryStore()
+    store.pauseReplayReads()
+    const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "false" })
+    const orchestrator = new SessionOrchestrator(config, store, {} as never, {} as never, {} as never)
+    const session = await orchestrator.createSession({ userId: "u1", title: "cursor split" })
+
+    for (let seq = 1; seq <= 150; seq++) {
+      await store.appendEvent(session.id, "run-1", "assistant_delta", { seq })
+    }
+
+    const oldest: number[] = []
+    const sameCursor: number[] = []
+    const nearLive: number[] = []
+    const live: number[] = []
+    const onError = (error: unknown) => assert.fail(error instanceof Error ? error.message : String(error))
+
+    const unsubLive = orchestrator.watchEvents(session.id, 150, evt => { live.push(evt.seq) }, onError)
+    const unsubOldest = orchestrator.watchEvents(session.id, 0, evt => { oldest.push(evt.seq) }, onError)
+    const unsubSameCursor = orchestrator.watchEvents(session.id, 0, evt => { sameCursor.push(evt.seq) }, onError)
+    const unsubNearLive = orchestrator.watchEvents(session.id, 149, evt => { nearLive.push(evt.seq) }, onError)
+
+    await store.appendEvent(session.id, "run-1", "assistant_message", { text: "tail", seq: 151 })
+    await waitUntil(() => live.length === 1, "expected the up-to-date watcher to receive the new tail event first")
+    assert.deepEqual(live, [151])
+    assert.deepEqual(oldest, [])
+    assert.deepEqual(nearLive, [])
+    assert.equal(store.reads.filter(read => read.throughSeq !== undefined).length, 1)
+
+    store.releaseReplayReads()
+    await waitUntil(() => oldest.length === 151 && nearLive.length === 2, "expected both replaying watchers to catch up")
+
+    await store.appendEvent(session.id, "run-1", "assistant_message", { text: "tail-2", seq: 152 })
+    await waitUntil(() => oldest.length === 152 && nearLive.length === 3 && live.length === 2,
+      "expected all viewers to receive the next live event")
+
+    unsubLive()
+    unsubOldest()
+    unsubSameCursor()
+    unsubNearLive()
+
+    assert.deepEqual(oldest, Array.from({ length: 152 }, (_, index) => index + 1))
+    assert.deepEqual(sameCursor, oldest)
+    assert.deepEqual(nearLive, [150, 151, 152])
+    assert.deepEqual(live, [151, 152])
+  })
+
+  it("does not move the live frontier when a viewer requests a future cursor", async () => {
+    const store = new InspectablePushMemoryStore()
+    const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "false" })
+    const orchestrator = new SessionOrchestrator(config, store, {} as never, {} as never, {} as never)
+    const session = await orchestrator.createSession({ userId: "u1", title: "future cursor" })
+    const live: number[] = []
+    const expected: number[] = []
+    const onError = (error: unknown) => assert.fail(error instanceof Error ? error.message : String(error))
+    const unsubLive = orchestrator.watchEvents(session.id, 0, evt => { live.push(evt.seq) }, onError)
+    const unsubFuture = orchestrator.watchEvents(session.id, 2, evt => { expected.push(evt.seq) }, onError)
+
+    for (let seq = 1; seq <= 3; seq++) await store.appendEvent(session.id, "run-1", "assistant_delta", { seq })
+    await waitUntil(() => expected.length === 1, "expected the future viewer to receive events after its cursor")
+
+    unsubLive()
+    unsubFuture()
+    assert.deepEqual(live, [1, 2, 3])
+    assert.deepEqual(expected, [3])
+    assert.ok(store.reads.every(read => read.throughSeq === undefined))
+  })
+
+  it("uses the committed tail when the first viewer requests a future cursor", async t => {
+    const store = new InspectablePushMemoryStore()
+    const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "false" })
+    const orchestrator = new SessionOrchestrator(config, store, {} as never, {} as never, {} as never)
+    const session = await orchestrator.createSession({ userId: "u1", title: "future cursor first" })
+    for (let seq = 1; seq <= 150; seq++) await store.appendEvent(session.id, "run-1", "assistant_delta", { seq })
+    const live: number[] = []
+    const onError = (error: unknown) => assert.fail(String(error))
+    t.after(orchestrator.watchEvents(session.id, 200, () => assert.fail("future viewer received an early event"), onError))
+    await waitUntil(() => store.reads.length > 0, "expected the initial live read")
+    t.after(orchestrator.watchEvents(session.id, 150, event => live.push(event.seq), onError))
+    await store.appendEvent(session.id, "run-1", "assistant_delta", { seq: 151 })
+    await waitUntil(() => live.length === 1, "expected the tail viewer to receive the live event")
+    assert.deepEqual(live, [151])
+    assert.ok(store.reads.every(read => read.afterSeq >= 150 && read.throughSeq === undefined))
+  })
+
   it("falls back to 500ms polling when push notifications are disconnected", async () => {
     const store = new PushMemoryStore()
     store.pushConnected = false
@@ -114,12 +341,19 @@ describe("SessionOrchestrator.watchEvents push catch-up", () => {
       (err) => { throw err },
     )
 
-    await store.appendEvent(session.id, "run-1", "assistant_delta", { text: "via poll" })
-    await done
-
-    assert.equal(received.length, 1)
-    assert.equal(received[0].payload.text, "via poll")
-    unsub()
+    const deadline = new AbortController()
+    try {
+      await store.appendEvent(session.id, "run-1", "assistant_delta", { text: "via poll" })
+      await Promise.race([
+        done,
+        delay(2_000, undefined, { signal: deadline.signal }).then(() => assert.fail("fallback poll did not deliver the event")),
+      ])
+      assert.equal(received.length, 1)
+      assert.equal(received[0].payload.text, "via poll")
+    } finally {
+      deadline.abort()
+      unsub()
+    }
   })
 
   it("starts the Postgres notification listener with one pool connection", { skip: !process.env.MOYAI_TEST_DATABASE_URL }, async (t) => {

@@ -149,6 +149,21 @@ describe("@moyai/server end-to-end lifecycle", () => {
     t.diagnostic(`Session refresh: 808 events / ${Buffer.byteLength(detail.body)} bytes before; 0 events / ${Buffer.byteLength(state.body)} bytes after`)
   })
 
+  it("rejects invalid afterSeq and Last-Event-ID cursors before opening SSE", async t => {
+    const server = await createServer({
+      config: loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
+    })
+    t.after(() => server.close())
+    const { session } = (await server.app.inject({ method: "POST", url: "/api/sessions" })).json()
+    const url = `/api/sessions/${session.id}/events`
+    for (const cursor of ["0.5", "-1", "Infinity", "abc", "2147483648"]) {
+      const query = await server.app.inject({ url: `${url}?afterSeq=${cursor}`, headers: { "last-event-id": "2" } })
+      const header = await server.app.inject({ url: `${url}?afterSeq=2`, headers: { "last-event-id": cursor } })
+      assert.equal(query.statusCode, 400)
+      assert.equal(header.statusCode, 400)
+    }
+  })
+
   it("starts prewarming the default blueprint on listen without waiting for the runner", async t => {
     let start!: (image: unknown) => void
     const started = new Promise(resolve => { start = resolve })

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import pg from "pg"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
-import { and, asc, desc, eq, gt, isNotNull, isNull, sql } from "drizzle-orm"
+import { and, asc, desc, eq, gt, isNotNull, isNull, lte, sql } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
 import type {
   Approval,
@@ -117,7 +117,7 @@ export interface Store {
     kind: SessionEventKind,
     payload: Record<string, unknown>,
   ): Promise<SessionEvent>
-  listEvents(sessionId: string, afterSeq?: number): Promise<SessionEvent[]>
+  listEvents(sessionId: string, afterSeq?: number, limit?: number, throughSeq?: number): Promise<SessionEvent[]>
   /** Optional cross-process push notification when a session appends an event. */
   subscribeEvents?(sessionId: string, onNotify: () => void): () => void
   /** Whether the cross-process event push channel is currently connected. */
@@ -723,12 +723,16 @@ export class PostgresStore implements Store {
     return { id, sessionId, runId, seq: Number(row.seq), kind, payload, createdAt: toIso(row.created_at as Date) }
   }
 
-  async listEvents(sessionId: string, afterSeq = 0): Promise<SessionEvent[]> {
-    const rows = await this.db
+  async listEvents(sessionId: string, afterSeq = 0, limit?: number, throughSeq?: number): Promise<SessionEvent[]> {
+    const filter = throughSeq === undefined
+      ? and(eq(sessionEventsTable.sessionId, sessionId), gt(sessionEventsTable.seq, afterSeq))
+      : and(eq(sessionEventsTable.sessionId, sessionId), gt(sessionEventsTable.seq, afterSeq), lte(sessionEventsTable.seq, throughSeq))
+    const query = this.db
       .select()
       .from(sessionEventsTable)
-      .where(and(eq(sessionEventsTable.sessionId, sessionId), gt(sessionEventsTable.seq, afterSeq)))
+      .where(filter)
       .orderBy(asc(sessionEventsTable.seq))
+    const rows = limit === undefined ? await query : await query.limit(limit)
     return rows.map((r) => ({
       id: r.id,
       sessionId: r.sessionId,
@@ -1216,8 +1220,9 @@ export class MemoryStore implements Store {
     this.events.set(sessionId, list)
     return evt
   }
-  async listEvents(sessionId: string, afterSeq = 0): Promise<SessionEvent[]> {
-    return (this.events.get(sessionId) ?? []).filter((e) => e.seq > afterSeq)
+  async listEvents(sessionId: string, afterSeq = 0, limit?: number, throughSeq?: number): Promise<SessionEvent[]> {
+    const events = (this.events.get(sessionId) ?? []).filter((e) => e.seq > afterSeq && (throughSeq === undefined || e.seq <= throughSeq))
+    return limit === undefined ? events : events.slice(0, limit)
   }
 
   async createApproval(a: Approval): Promise<Approval> {

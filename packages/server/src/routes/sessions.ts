@@ -7,7 +7,7 @@ import {
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { SkillsHub } from "../gateway/skills.js"
-import type { SessionOrchestrator } from "../runtime/lifecycle.js"
+import { isEventCursor, type SessionOrchestrator } from "../runtime/lifecycle.js"
 import { getRequestUser } from "../auth/auth.js"
 
 const AUTO_TITLE_MAX_UNITS = 64
@@ -171,8 +171,12 @@ export function registerSessionRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
     const query = request.query as { afterSeq?: string }
-    const headerCursor = request.headers["last-event-id"]
-    const afterSeq = Math.max(Number(query.afterSeq) || 0, Number(headerCursor) || 0)
+    const cursors = [query.afterSeq, request.headers["last-event-id"]].map(value => value === undefined ? 0
+      : typeof value === "string" && /^\d+$/.test(value) ? Number(value) : NaN)
+    if (!cursors.every(isEventCursor)) {
+      return reply.code(400).send({ error: "Event cursor must be a non-negative 32-bit integer" })
+    }
+    const afterSeq = Math.max(...cursors)
 
     const session = await store.getSession(id)
     if (!session) return reply.status(404).send({ error: "Session not found" })
