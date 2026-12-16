@@ -247,6 +247,12 @@ export async function uploadBundle(url: string, bundle: WorkspaceBundle, allowed
   }
 }
 
+export class CheckpointObjectMissing extends Error {
+  constructor() {
+    super("Checkpoint not found")
+  }
+}
+
 export async function downloadBundle<T>(
   url: string,
   allowed: ReadonlySet<string>,
@@ -258,7 +264,11 @@ export async function downloadBundle<T>(
   if (parsed.protocol === "file:") {
     signal?.throwIfAborted()
     const path = fileURLToPath(parsed)
-    return use({ path, bytes: (await stat(path)).size })
+    const info = await stat(path).catch(error => {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new CheckpointObjectMissing()
+      throw error
+    })
+    return use({ path, bytes: info.size })
   }
   const target = trustedCheckpointUrl(parsed, allowed)
   const scratch = await mkdtemp(join(tmpdir(), "moyai-restore-"))
@@ -266,7 +276,11 @@ export async function downloadBundle<T>(
   try {
     const res = await fetch(target, { redirect: "error", signal })
     if (!res.ok || !res.body) {
-      throw new Error(`Checkpoint download failed (${res.status}): ${await res.text()}`)
+      const body = await res.text()
+      if (res.status === 404 && (
+        body === '{"error":"Checkpoint not found"}' || /<Error>\s*<Code>NoSuchKey<\/Code>/.test(body)
+      )) throw new CheckpointObjectMissing()
+      throw new Error(`Checkpoint download failed (${res.status}): ${body}`)
     }
     await pipeline(res.body, createWriteStream(path), { signal })
     return await use({ path, bytes: (await stat(path)).size })

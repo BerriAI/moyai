@@ -207,6 +207,8 @@ test("ends durable admission retries when the runner stays busy", { skip: !datab
   const f = await incidentFixture(t, true)
   const pod = f.healthy("sandbox-1")
   pod.activity.canRelease = false
+  pod.activity.sessionId = f.session.id
+  pod.activity.writerEpoch = 1
   f.pods.set("http://pod-1.test", pod)
   const { run } = await f.sessions.startTurn({ sessionId: f.session.id, userId: f.session.userId, prompt: "Not submitted" })
   const command = { id: run.id, runId: run.id, sessionId: f.session.id, kind: "turn" as const }
