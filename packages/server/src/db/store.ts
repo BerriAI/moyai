@@ -144,6 +144,7 @@ export interface Store {
   copyTranscript(source: Session, targetId: string, kinds: readonly SessionEventKind[], harnessName: string): Promise<void>
   latestSwitch(sessionId: string): Promise<SessionEvent["payload"] | undefined>
   turnStart(sessionId: string, runId: string): Promise<{ seq: number; mentions: unknown; source?: unknown } | undefined>
+  latestUserMessage(sessionId: string, runId: string): Promise<{ text: string; source?: unknown } | undefined>
   recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff"): Promise<TranscriptContext>
 
   // Approvals
@@ -877,6 +878,15 @@ export class PostgresStore implements Store {
     return result.rows[0]
   }
 
+  async latestUserMessage(sessionId: string, runId: string) {
+    const result = await this.db.execute<{ text: string; source?: unknown }>(sql`
+      SELECT payload->>'text' AS text, payload->'source' AS source FROM session_events
+      WHERE session_id = ${sessionId} AND run_id = ${runId} AND kind = 'user_message'
+      ORDER BY seq DESC LIMIT 1
+    `)
+    return result.rows[0]
+  }
+
   async recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff") {
     // Only model history and handoff follow the server-authored context reference.
     // Include the expanded prompt in the budget, without exposing it in copied events.
@@ -1506,6 +1516,11 @@ export class MemoryStore implements Store {
   async turnStart(sessionId: string, runId: string) {
     const event = this.events.get(sessionId)?.find(e => e.runId === runId && e.kind === "user_message")
     if (event) return { seq: event.seq, mentions: event.payload.mentions, source: event.payload.source }
+  }
+
+  async latestUserMessage(sessionId: string, runId: string) {
+    const event = this.events.get(sessionId)?.findLast(e => e.runId === runId && e.kind === "user_message")
+    if (typeof event?.payload.text === "string") return { text: event.payload.text, source: event.payload.source }
   }
 
   async recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff") {
