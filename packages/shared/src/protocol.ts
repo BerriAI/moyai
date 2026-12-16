@@ -43,6 +43,21 @@ export type ConversationMessage = z.infer<typeof ConversationMessageSchema>
 
 export const McpEndpointSchema = z.object({ url: z.string().url(), token: z.string().trim().min(1) })
 
+// Only these public explanations may cross from the image relay to the agent.
+export const imageFailureReasons = {
+  catalog: "LiteLLM could not list the available image models.",
+  no_model: "No authorized model advertises the requested image operation. Check the model catalog and access.",
+  no_image: "The Responses endpoint returned no image generation result. Check the model’s image tool support.",
+  invalid_image: "LiteLLM returned an unreadable image. Expected inline PNG, JPEG or WebP data.",
+  invalid_reference: "Use a PNG, JPEG or WebP reference image.",
+  rejected: "LiteLLM rejected the image request. Check the model and image parameters.",
+  denied: "This account or model cannot generate images. Check LiteLLM access.",
+  rate_limit: "LiteLLM’s image rate limit was reached.",
+  timeout: "The image request timed out. Delivery is unknown.",
+  upstream: "The image provider failed to process the request.",
+  transport: "Moyai could not complete the image request to LiteLLM.",
+} as const
+
 export const ImageRequestSchema = z.object({
   prompt: z.string().trim().min(1),
   image_model: z.string().trim().min(1).optional(),

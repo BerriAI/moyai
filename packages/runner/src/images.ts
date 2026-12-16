@@ -5,7 +5,7 @@ import type { FastifyInstance } from "fastify"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js"
 import { z } from "zod"
-import { GATEWAY_REQUEST_BYTES, GeneratedImageName, ImageRequestSchema, type RunnerStreamEvent, type RunnerTurnRequest } from "@moyai/shared"
+import { GATEWAY_REQUEST_BYTES, GeneratedImageName, imageFailureReasons, ImageRequestSchema, type RunnerStreamEvent, type RunnerTurnRequest } from "@moyai/shared"
 import { openAttachment } from "./attachments.js"
 import { configuredRelay, configuredServer } from "./relay.js"
 
@@ -50,10 +50,15 @@ function imageMcp(endpoint: string, credential: string, workspace: string, signa
       const name = GeneratedImageName.safeParse(response.headers.get("x-moyai-image"))
       if (!response.ok || !name.success) {
         await response.body?.cancel()
+        const reason = response.headers.get("x-moyai-image-error")
+        if (reason && Object.hasOwn(imageFailureReasons, reason)) {
+          const detail = imageFailureReasons[reason as keyof typeof imageFailureReasons]
+          return failure(`Image request failed (HTTP ${response.status}). ${detail} Don’t retry without asking.`)
+        }
         if (reference_image && response.status === 400) return failure("Use a PNG, JPEG or WebP reference image.")
         if (response.status === 401 || response.status === 403) return failure("This account or model cannot generate images. Check your LiteLLM access.")
         if (response.status === 429) return failure("LiteLLM’s image limit was reached.")
-        return failure("LiteLLM couldn’t generate the image. Don’t retry without asking.")
+        return failure(`Moyai’s image relay returned no image (HTTP ${response.status}). Don’t retry without asking.`)
       }
       active.throwIfAborted()
       emit({ type: "generated_image", name: name.data })

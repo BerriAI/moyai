@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 import type { z } from "zod"
-import type { ImageRequestSchema } from "@moyai/shared"
+import { imageFailureReasons, type ImageRequestSchema } from "@moyai/shared"
 import { SignInRequired, type DelegatedGatewayLogin, type LoginRef } from "./login.js"
 
 interface Deployment {
@@ -10,11 +10,13 @@ interface Deployment {
 }
 
 export class ImageError extends Error {
-  constructor(readonly statusCode: number, message: string) { super(message) }
+  constructor(readonly statusCode: number, readonly reason: keyof typeof imageFailureReasons) {
+    super(imageFailureReasons[reason])
+  }
 }
 
-const unavailable = () => new ImageError(502, "LiteLLM didn’t return a usable image.")
-const denied = () => new ImageError(403, "Image generation is unavailable for this account or model.")
+const unavailable = () => new ImageError(502, "invalid_image")
+const denied = () => new ImageError(403, "no_model")
 
 type Request = (path: string, init: RequestInit) => Promise<Response>
 
@@ -22,21 +24,24 @@ type Request = (path: string, init: RequestInit) => Promise<Response>
 // Responses tools on the chat deployment without a separate image model.
 async function imageModel(request: Request, chat: string, requested: string | undefined, edit: boolean) {
   const lookup = (path: string) => request(path, { signal: AbortSignal.timeout(4000) })
-  const deployments = await lookup("/model/info").then(async response => {
-    if (!response.ok) {
-      await response.body?.cancel()
-      return []
-    }
-    return (await response.json() as { data?: Deployment[] }).data ?? []
-  }).catch(error => {
-    if (error instanceof SignInRequired) throw error
-    return []
-  })
+  // Some inference gateways serve only the versioned routes.
+  let info = await lookup("/model/info")
+  if (info.status === 404) {
+    await info.body?.cancel()
+    info = await lookup("/v1/model/info")
+  }
+  let deployments: Deployment[] = []
+  if (info.ok) {
+    deployments = (await info.json() as { data?: Deployment[] }).data ?? []
+  } else {
+    await info.body?.cancel()
+    if (info.status !== 404) throw new ImageError(info.status >= 400 ? info.status : 502, "catalog")
+  }
   const active = deployments.filter(d => d.model_name === chat)
   const hosted = active.some(({ model_info: info }) =>
     !info?.blocked && (info?.mode === "responses" ||
       info?.supported_endpoints?.some(path => path === "/v1/responses" || path === "/responses")))
-  if (!requested && (!active.length || hosted)) return
+  if (!requested && hosted) return
   const endpoint = edit ? "/images/edits" : "/images/generations"
   const candidates = deployments.filter(({ model_info: info }) => {
     if (info?.mode !== "image_generation" || info.blocked) return false
@@ -44,18 +49,23 @@ async function imageModel(request: Request, chat: string, requested: string | un
     if (!info.supported_endpoints?.length) return !edit
     return info.supported_endpoints.some(path => path === endpoint || path === "/v1" + endpoint)
   })
-  if (!candidates.length) throw denied()
 
   // /model/info can contain deployments invisible to this identity. Intersect
   // with the caller's own list, preserving the order returned by the gateway.
   const response = await lookup("/v1/models")
   if (!response.ok) {
     await response.body?.cancel()
-    throw denied()
+    throw new ImageError(response.status >= 400 ? response.status : 502, "catalog")
   }
-  const models = (await response.json() as { data: { id: string }[] }).data
-  const selected = models.find(({ id }) => id && id !== "default" && !id.includes("*") &&
-    (!requested || id === requested) && candidates.some(d => d.model_name === id))
+  const models = (await response.json() as { data: { id: string; mode?: string }[] }).data
+  const known = new Set(deployments.map(d => d.model_name))
+  const selected = models.find(({ id, mode }) => {
+    if (!id || id === "default" || id.includes("*") || (requested && id !== requested)) return false
+    // A model list alone proves generation support, never edits. Respect
+    // explicit blocks and endpoint restrictions when metadata exists.
+    if (!known.has(id)) return !edit && mode === "image_generation"
+    return candidates.some(d => d.model_name === id)
+  })
   if (!selected) throw denied()
   // The edits adapter forwards response_format even with drop_params.
   // GPT Image always returns bytes and rejects that field, including behind an alias.
@@ -69,8 +79,11 @@ async function imageModel(request: Request, chat: string, requested: string | un
 async function readImage(response: Response, direct: boolean) {
   if (!response.ok || !response.body) {
     await response.body?.cancel()
-    if ([401, 403].includes(response.status)) throw denied()
-    if (response.status === 429) throw new ImageError(429, "LiteLLM’s image limit was reached.")
+    const status = response.status
+    if (status === 401 || status === 403) throw new ImageError(status, "denied")
+    if (status === 429) throw new ImageError(status, "rate_limit")
+    if (status === 408 || status === 504) throw new ImageError(status, "timeout")
+    if (status >= 400) throw new ImageError(status, status < 500 ? "rejected" : "upstream")
     throw unavailable()
   }
   const chunks: Uint8Array[] = []
@@ -86,6 +99,7 @@ async function readImage(response: Response, direct: boolean) {
     output?: Array<{ type: string; result?: string }>
   }
   const encoded = direct ? data.data?.[0]?.b64_json : data.output?.find(item => item.type === "image_generation_call")?.result
+  if (!direct && !encoded) throw new ImageError(502, "no_image")
   const image = decodeRaster(encoded)
   if (!image) throw unavailable()
   return { name: `image-${randomUUID()}.${image.format}`, bytes: image.bytes, type: `image/${image.format}` }
@@ -118,7 +132,7 @@ export async function generateImage(
   try {
     const { prompt, quality, image_model, referenceBase64 } = input
     const reference = decodeRaster(referenceBase64)
-    if (referenceBase64 !== undefined && !reference) throw new ImageError(400, "Invalid reference image.")
+    if (referenceBase64 !== undefined && !reference) throw new ImageError(400, "invalid_reference")
     const direct = await imageModel(request, chat, image_model, Boolean(reference))
     // Exactly one generation request. A refusal or timeout must not trigger
     // a second charge, a model switch, or a retry under a different account.
@@ -154,6 +168,8 @@ export async function generateImage(
     return await readImage(response, Boolean(direct))
   } catch (error) {
     if (error instanceof SignInRequired || error instanceof ImageError) throw error
-    throw unavailable()
+    if (error instanceof DOMException && error.name === "TimeoutError") throw new ImageError(504, "timeout")
+    if (error instanceof SyntaxError) throw unavailable()
+    throw new ImageError(502, "transport")
   }
 }

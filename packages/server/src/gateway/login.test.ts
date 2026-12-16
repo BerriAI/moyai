@@ -377,6 +377,9 @@ describe("delegated LiteLLM sign-in", () => {
     let team = token.team_id
     let hosted = true
     let direct = false
+    let missingInfo = false
+    let noImage = false
+    let listOnly = false
     let editKey = "example/legacy"
     let refused = false
     let invalid = false
@@ -386,7 +389,9 @@ describe("delegated LiteLLM sign-in", () => {
       if (url === issuer + "/token") return Response.json({ ...token, team_id: team })
       if (url === issuer + "/revoke") return new Response()
       checkProof(init, url, token.access_token)
-      if (url === issuer + "/model/info") return Response.json({ data: [
+      if (missingInfo && url === issuer + "/model/info") return new Response(null, { status: 404 })
+      if (listOnly && url === issuer + "/v1/model/info") return new Response(null, { status: 404 })
+      if (url === issuer + "/model/info" || url === issuer + "/v1/model/info") return Response.json({ data: [
         { model_name: "chat", model_info: { supported_endpoints: hosted ? ["/v1/responses"] : [] } },
         { model_name: "art", model_info: { mode: "image_generation", supported_endpoints: ["/v1/images/generations"] } },
         { model_name: "edit", model_info: { key: editKey, mode: "image_generation", supported_endpoints: ["/v1/images/edits"] } },
@@ -396,10 +401,11 @@ describe("delegated LiteLLM sign-in", () => {
       if (url === issuer + "/v1/models") {
         infoDeadline?.abort()
         init.signal?.throwIfAborted()
-        return Response.json({ data: [{ id: "chat" }, { id: "blocked" }, ...(direct ? [{ id: "art" }, { id: "edit" }] : [])] })
+        return Response.json({ data: [{ id: "chat" }, { id: "blocked" }, ...(direct ? [{ id: "art", mode: "image_generation" }, { id: "edit" }] : [])] })
       }
       const body = init.body instanceof FormData ? init.body : JSON.parse(String(init.body))
       calls.push({ path: url.slice(issuer.length), body, headers: new Headers(init.headers) })
+      if (noImage) return Response.json({ output: [{ type: "message", text: "private text" }] })
       if (refused) return new Response("private details", { status: 403 })
       if (invalid || (url.endsWith("/images/generations") && body.response_format !== "b64_json")) {
         return Response.json({ data: [{ url: "https://example.test/image.png" }] })
@@ -533,9 +539,30 @@ describe("delegated LiteLLM sign-in", () => {
     assert.equal((await relay()).statusCode, 403)
     assert.equal(calls.length, 9)
     await store.updateRun("one", { status: "running" })
+    late = false
+    missingInfo = true
+    assert.equal((await relay(reference)).statusCode, 200)
+    assert.equal(calls.at(-1)?.path, "/v1/images/edits")
+    listOnly = true
+    assert.equal((await relay()).statusCode, 200)
+    assert.equal(calls.at(-1)?.path, "/v1/images/generations")
+    assert.equal((await relay(reference)).statusCode, 403, "mode alone cannot authorize edits")
+    assert.equal((await relay({ image_model: "hidden" })).statusCode, 403)
+    direct = false
+    const unavailable = await relay()
+    assert.equal(unavailable.statusCode, 403)
+    assert.equal(unavailable.headers["x-moyai-image-error"], "no_model")
+    assert.equal(calls.length, 11, "never send image requests to chat without capability evidence")
+    listOnly = false
+    hosted = true
+    noImage = true
+    const empty = await relay()
+    assert.equal(empty.statusCode, 502)
+    assert.equal(empty.headers["x-moyai-image-error"], "no_image")
+    assert.doesNotMatch(empty.body, /private text/)
     await login.logout(cookie)
     assert.equal((await relay()).statusCode, 401)
-    assert.equal(calls.length, 9)
+    assert.equal(calls.length, 12)
     await store.deleteSession(session.id)
     assert.equal(await store.getImage(session.id, name), undefined)
   })

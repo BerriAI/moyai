@@ -3,7 +3,7 @@ import type { FastifyInstance, FastifyRequest } from "fastify"
 import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace } from "@opentelemetry/api"
 import { z } from "zod"
 import { GATEWAY_REQUEST_BYTES, ImageRequestSchema, SkillName, SkillRefSchema } from "@moyai/shared"
-import { generateImage } from "../gateway/images.js"
+import { generateImage, ImageError } from "../gateway/images.js"
 import type { Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import type { DelegatedGatewayLogin, LoginRef } from "../gateway/login.js"
@@ -334,6 +334,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
           stream.once("close", () => endSpan())
           return reply.type(type).header("x-accel-buffering", "no").send(stream)
         } catch (err) {
+          if (err instanceof ImageError) reply.header("x-moyai-image-error", err.reason)
           endSpan(err)
           throw err
         }
