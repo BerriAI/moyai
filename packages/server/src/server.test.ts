@@ -146,6 +146,18 @@ async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise
 }
 
 describe("@moyai/server end-to-end lifecycle", () => {
+  it("defaults new sessions to Claude Code with Fable 5 when no harness or model is supplied", async t => {
+    const server = await createServer({
+      config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
+    })
+    t.after(() => server.close())
+    const response = await server.app.inject({ method: "POST", url: "/api/sessions" })
+    assert.equal(response.statusCode, 201, response.body)
+    const { session } = response.json()
+    assert.equal(session.harnessId, "claude-code")
+    assert.equal(session.modelId, "anthropic/claude-fable-5")
+  })
+
   it("refreshes session state without reloading the transcript or run history", async t => {
     const server = await createServer({
       config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
