@@ -45,7 +45,8 @@ export const McpEndpointSchema = z.object({ url: z.string().url(), token: z.stri
 
 // Only these public explanations may cross from the image relay to the agent.
 export const imageFailureReasons = {
-  catalog: "LiteLLM could not list the available image models.",
+  catalog: "LiteLLM could not list the available image models. No image request was sent.",
+  catalog_timeout: "The LiteLLM model lookup timed out. No image request was sent.",
   no_model: "No authorized model advertises the requested image operation. Check the model catalog and access.",
   no_image: "The Responses endpoint returned no image generation result. Check the model’s image tool support.",
   invalid_image: "LiteLLM returned an unreadable image. Expected inline PNG, JPEG or WebP data.",

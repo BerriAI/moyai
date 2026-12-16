@@ -377,6 +377,7 @@ describe("delegated LiteLLM sign-in", () => {
     let team = token.team_id
     let hosted = true
     let direct = false
+    let catalogFailure: "timeout" | "malformed" | undefined
     let missingInfo = false
     let noImage = false
     let listOnly = false
@@ -389,6 +390,10 @@ describe("delegated LiteLLM sign-in", () => {
       if (url === issuer + "/token") return Response.json({ ...token, team_id: team })
       if (url === issuer + "/revoke") return new Response()
       checkProof(init, url, token.access_token)
+      if (catalogFailure && url === issuer + "/v1/model/info") {
+        if (catalogFailure === "timeout") throw new DOMException("deadline", "TimeoutError")
+        return new Response("private details")
+      }
       if (missingInfo && url === issuer + "/model/info") return new Response(null, { status: 404 })
       if (listOnly && url === issuer + "/v1/model/info") return new Response(null, { status: 404 })
       if (url === issuer + "/model/info" || url === issuer + "/v1/model/info") return Response.json({ data: [
@@ -566,6 +571,16 @@ describe("delegated LiteLLM sign-in", () => {
     assert.equal(empty.statusCode, 502)
     assert.equal(empty.headers["x-moyai-image-error"], "no_image")
     assert.doesNotMatch(empty.body, /private text/)
+    catalogFailure = "timeout"
+    const timedOut = await relay()
+    assert.equal(timedOut.statusCode, 504)
+    assert.equal(timedOut.headers["x-moyai-image-error"], "catalog_timeout")
+    catalogFailure = "malformed"
+    const malformed = await relay()
+    assert.equal(malformed.statusCode, 502)
+    assert.equal(malformed.headers["x-moyai-image-error"], "catalog")
+    assert.doesNotMatch(malformed.body, /private details/)
+    assert.equal(calls.length, 12, "catalog failures never start generation")
     await login.logout(cookie)
     assert.equal((await relay()).statusCode, 401)
     assert.equal(calls.length, 12)

@@ -32,7 +32,8 @@ async function imageModel(request: Request, chat: string, requested: string | un
   }
   let deployments: Deployment[] = []
   if (info.ok) {
-    deployments = (await info.json() as { data?: Deployment[] }).data ?? []
+    deployments = (await info.json() as { data: Deployment[] }).data
+    if (!Array.isArray(deployments)) throw new ImageError(502, "catalog")
   } else {
     await info.body?.cancel()
     if (info.status !== 404) throw new ImageError(info.status >= 400 ? info.status : 502, "catalog")
@@ -135,7 +136,11 @@ export async function generateImage(
     const { prompt, quality, image_model, referenceBase64 } = input
     const reference = decodeRaster(referenceBase64)
     if (referenceBase64 !== undefined && !reference) throw new ImageError(400, "invalid_reference")
-    const direct = await imageModel(request, chat, image_model, Boolean(reference))
+    const direct = await imageModel(request, chat, image_model, Boolean(reference)).catch(error => {
+      if (error instanceof SignInRequired || error instanceof ImageError) throw error
+      if (error instanceof DOMException && error.name === "TimeoutError") throw new ImageError(504, "catalog_timeout")
+      throw new ImageError(502, "catalog")
+    })
     // Exactly one generation request. A refusal or timeout must not trigger
     // a second charge, a model switch, or a retry under a different account.
     if (direct && reference) {
