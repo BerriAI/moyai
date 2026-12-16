@@ -178,9 +178,9 @@ createInterface({ input: process.stdin }).on("line", async line => {
     send({ id, error: { code: -32601, message: "Method not found" } })
   } else if (method === "session/prompt") {
     let text = params.prompt[0].text
-    const userPrompt = text.split("\\n\\n").at(-1)
-    if (userPrompt === "list attached Slack file tools" || userPrompt === "list attached Slack and delegation tools") {
-      const withDelegation = userPrompt === "list attached Slack and delegation tools"
+    const toolProbe = join(process.cwd(), "list-attached-tools")
+    if (fs.existsSync(toolProbe)) {
+      const withDelegation = fs.readFileSync(toolProbe, "utf8") === "slack-and-delegation"
       if (!slackFiles) process.exit(1)
       const response = await fetch(slackFiles, {
         method: "POST",
@@ -869,6 +869,7 @@ describe("ACP process reuse", () => {
     })
     const workspaceDir = await mkdtemp(join(root, "slack-workspace-"))
     await writeFile(join(workspaceDir, "attach-mcp"), refuseDelegation ? "refuse-delegation" : refuse ? "gated-refuse" : "attach")
+    await writeFile(join(workspaceDir, "list-attached-tools"), github ? "slack-and-delegation" : "slack-files")
     const app = createRunnerApp({ workspaceDir })
     t.after(() => app.close())
     await app.listen({ host: "127.0.0.1", port: 0 })
@@ -876,7 +877,7 @@ describe("ACP process reuse", () => {
     assert.deepEqual((await app.inject({ method: "POST", url: "/acp/prewarm" })).json(), { prewarmed: true })
     const admissionScope = (await app.inject("/activity")).json().turnAdmissionScope
     const req = { ...request(), modelId: "anthropic/claude-fable-5",
-      prompt: github ? "list attached Slack and delegation tools" : "list attached Slack file tools", slackToken: randomUUID(),
+      prompt: "Continue the Slack turn", slackToken: randomUUID(),
       ...(github && {
         delegation: { url: `http://127.0.0.1:${(upstream.address() as { port: number }).port}/api/internal/delegation/first`, token },
         env: { GH_TOKEN: token, GITHUB_TOKEN: token },
