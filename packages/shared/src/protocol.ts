@@ -74,6 +74,7 @@ export type RunnerTurnRequest = z.infer<typeof RunnerTurnRequestSchema>
 
 export const RUNNER_TURN_SCOPE_HEADER = "x-moyai-runner-turn-scope"
 export const RUNNER_SCOPED_TURN_CONTENT_TYPE = "application/vnd.moyai.scoped-turn+json"
+export const RUNNER_TURN_INTERRUPTED_HEADER = "x-moyai-runner-turn-interrupted"
 
 export const RunnerSteerRequestSchema = z.object({
   sessionId: z.string().min(1),

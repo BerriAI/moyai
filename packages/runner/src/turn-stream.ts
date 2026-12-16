@@ -13,6 +13,7 @@ export class TurnStream {
   private bytes = 0
   private response?: { stream: ServerResponse; keepalive: NodeJS.Timeout }
   private finished = false
+  private completedLine?: string
 
   constructor(
     readonly runId: string,
@@ -20,6 +21,10 @@ export class TurnStream {
     readonly epoch: number,
     private readonly keepaliveMs = KEEPALIVE_MS,
   ) {}
+
+  completedResult(): unknown {
+    if (this.completedLine) return JSON.parse(this.completedLine)
+  }
 
   attach(response: ServerResponse, after: number) {
     if (!Number.isSafeInteger(after) || after < this.dropped || after > this.dropped + this.lines.length) {
@@ -47,6 +52,7 @@ export class TurnStream {
       for (const secret of secrets) value = value.replaceAll(secret, "[REDACTED]")
       return value
     }) + "\n"
+    if (event.type === "complete") this.completedLine = line
     this.lines.push(line)
     this.bytes += Buffer.byteLength(line)
     while (this.bytes > MAX_REPLAY_BYTES) {

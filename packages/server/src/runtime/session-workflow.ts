@@ -78,8 +78,8 @@ export async function sessionWorkflow(queue: SessionCommand[] = []): Promise<voi
     if (command.sessionId !== workflowInfo().workflowId) return
     if (command.kind === "turn") queue.push(command)
     else {
-      const interrupted = await deliverControl(command)
-      if (interrupted === true && active?.runId === command.runId && patched("cancel-finalized-turn")) {
+      const finalized = await deliverControl(command)
+      if (finalized === true && active?.runId === command.runId && patched("cancel-finalized-turn")) {
         active.stopped = true
         active.scope.cancel()
       }
