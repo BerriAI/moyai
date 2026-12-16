@@ -298,6 +298,7 @@ ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS login_revision TEXT;
 ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS traceparent TEXT;
 ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS tracestate TEXT;
 ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS turn_admission_scope TEXT;
+ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS admission_failures INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS workflow_run_id TEXT;
 ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS reconcile_after TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS session_commands_reconcile ON session_commands (reconcile_after NULLS FIRST, seq)

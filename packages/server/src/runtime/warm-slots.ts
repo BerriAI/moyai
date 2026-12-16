@@ -11,7 +11,13 @@ const postgresTarget = `$2::integer + LEAST($3::integer - $2::integer, (
 ))`
 
 export interface WarmSlots {
-  forGeneration?(compatibility: string): WarmSlots
+  /**
+   * A view of the shared pool scoped to one immutable runner generation. Slot
+   * capacity is independent per generation so the next generation can warm its
+   * reserve while the previous one still serves, but allocation demand stays
+   * shared so a new generation refills to the current burst level.
+   */
+  forGeneration?(generation: string): WarmSlots
   recordAllocation(limit: number): Promise<void>
   target(bounds: WarmPoolBounds): Promise<number>
   reserve(size: number, holdMs: number, compatibility?: string): Promise<{ slot: number; owner: string } | undefined>
@@ -24,12 +30,20 @@ export interface WarmSlots {
   count(size: number, compatibility?: string): Promise<number>
 }
 
+const escapeLike = (value: string) => value.replace(/[\\%_]/g, char => `\\${char}`)
+
 export class PostgresWarmSlots implements WarmSlots {
   private readonly replica = randomUUID()
-  constructor(private readonly db: pg.Pool, private readonly pool: string) {}
+  // Slot numbers only contend within one slot space: a generation-scoped
+  // instance reserves in its own partition, so the next runner generation can
+  // warm its minimum while the previous generation still holds every slot.
+  private readonly slotPool: string
+  constructor(private readonly db: pg.Pool, private readonly pool: string, private readonly generation = "") {
+    this.slotPool = generation ? `${pool}/warm/${generation}` : pool
+  }
 
-  forGeneration(compatibility: string) {
-    return new PostgresWarmSlots(this.db, `${this.pool}/warm/${compatibility}`)
+  forGeneration(generation: string): WarmSlots {
+    return new PostgresWarmSlots(this.db, this.pool, generation)
   }
 
   async recordAllocation(limit: number) {
@@ -66,7 +80,7 @@ export class PostgresWarmSlots implements WarmSlots {
       ON CONFLICT (pool, slot) DO UPDATE SET owner = EXCLUDED.owner, expires_at = EXCLUDED.expires_at,
         available_until = NULL, sandbox_id = NULL, replica = EXCLUDED.replica, compatibility = EXCLUDED.compatibility
       WHERE sandbox_warm_slots.expires_at <= clock_timestamp()
-      RETURNING slot`, [this.pool, owner, holdMs, size, this.replica, compatibility])
+      RETURNING slot`, [this.slotPool, owner, holdMs, size, this.replica, compatibility])
     if (rows[0]) return { slot: rows[0].slot, owner }
   }
 
@@ -74,7 +88,7 @@ export class PostgresWarmSlots implements WarmSlots {
     const result = await this.db.query(`
       UPDATE sandbox_warm_slots SET available_until = clock_timestamp() + $5 * interval '1 millisecond'
       WHERE pool = $1 AND slot = $2 AND owner = $3 AND sandbox_id = $4 AND expires_at > clock_timestamp()
-      RETURNING slot`, [this.pool, entry.slot, entry.owner, entry.sandboxId, availableMs])
+      RETURNING slot`, [this.slotPool, entry.slot, entry.owner, entry.sandboxId, availableMs])
     return result.rowCount === 1
   }
 
@@ -82,7 +96,7 @@ export class PostgresWarmSlots implements WarmSlots {
     const result = await this.db.query(`
       UPDATE sandbox_warm_slots SET sandbox_id = $4
       WHERE pool = $1 AND slot = $2 AND owner = $3 AND expires_at > clock_timestamp()`,
-      [this.pool, entry.slot, entry.owner, entry.sandboxId])
+      [this.slotPool, entry.slot, entry.owner, entry.sandboxId])
     return result.rowCount === 1
   }
 
@@ -96,17 +110,17 @@ export class PostgresWarmSlots implements WarmSlots {
       )
       DELETE FROM sandbox_warm_slots AS slots USING candidate
       WHERE slots.pool = $1 AND slots.slot = candidate.slot
-      RETURNING candidate.slot, candidate.owner, candidate.sandbox_id AS "sandboxId"`, [this.pool, size, compatibility])
+      RETURNING candidate.slot, candidate.owner, candidate.sandbox_id AS "sandboxId"`, [this.slotPool, size, compatibility])
     return rows[0]
   }
 
   async free(entry: Pick<WarmSlot, "slot" | "owner">) {
     await this.db.query(`
       WITH removed AS (
-        DELETE FROM sandbox_warm_slots WHERE pool = $1 AND slot = $2 AND owner = $3
+        DELETE FROM sandbox_warm_slots WHERE pool = $1 AND slot = $3 AND owner = $4
       )
-      DELETE FROM sandbox_warm_cleanup WHERE pool = $1 AND slot = $2 AND owner = $3`,
-    [this.pool, entry.slot, entry.owner])
+      DELETE FROM sandbox_warm_cleanup WHERE pool = $2 AND slot = $3 AND owner = $4`,
+    [this.slotPool, this.pool, entry.slot, entry.owner])
   }
 
   async retire(all: boolean, entry?: WarmSlot, preparingOwners: readonly string[] = []) {
@@ -117,7 +131,7 @@ export class PostgresWarmSlots implements WarmSlots {
           OR (NOT $3 AND $4::text IS NULL AND available_until <= clock_timestamp()))
         AND ($4::text IS NULL OR owner = $4)
         AND NOT (owner = ANY($5::text[]))
-      RETURNING slot, owner, sandbox_id AS "sandboxId"`, [this.pool, this.replica, all, entry?.owner ?? null, preparingOwners])
+      RETURNING slot, owner, sandbox_id AS "sandboxId"`, [this.slotPool, this.replica, all, entry?.owner ?? null, preparingOwners])
     return rows
   }
 
@@ -126,34 +140,34 @@ export class PostgresWarmSlots implements WarmSlots {
     try {
       await tx.query("BEGIN")
       await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 747150))", [this.pool])
-      // Registration is only a liveness heartbeat. Authority comes from the
-      // explicit activation below, so a compatibility key first seen late can
-      // register as a desired candidate but never outrank the live pool.
-      await tx.query(`
-        INSERT INTO sandbox_warm_generations (pool, compatibility, last_seen_at)
-        VALUES ($1, $2, clock_timestamp())
-        ON CONFLICT (pool, compatibility) DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at`,
-      [this.pool, compatibility])
-      const { rows: [active] } = await tx.query<{ compatibility: string }>(`
-        SELECT compatibility FROM sandbox_warm_generations
-        WHERE pool = $1 AND activated_at IS NOT NULL
-          AND last_seen_at > statement_timestamp() - interval '2 minutes'
-        ORDER BY activated_at DESC LIMIT 1`, [this.pool])
       let retired: WarmSlot[] = []
-      // A compatibility hash identifies a spec but doesn't order deployments:
-      // cutover is explicit. A desired candidate keeps heartbeating and takes
-      // over only after the active generation stops heartbeating (its pods
-      // were replaced or rolled back), so a trim never retires a live pool
-      // and reserve() never fences the replicas that are still serving it.
-      if (!active || active.compatibility === compatibility) {
-        // activated_at is a tenure heartbeat, not a first-seen rank: the
-        // generation exercising authority refreshes it on every trim, so a
-        // deposed key that comes back to life never outranks the incumbent
-        // with a stale activation stamp from an earlier takeover.
+      if (this.generation) {
+        // A generation-scoped slot space holds a single compatibility, so its
+        // registration is a liveness heartbeat, not an election: overlapping
+        // generations stay registered side by side while both still serve.
         await tx.query(`
-          UPDATE sandbox_warm_generations SET activated_at = clock_timestamp()
-          WHERE pool = $1 AND compatibility = $2`, [this.pool, compatibility])
-        retired = await this.trimActive(tx, { min, max }, compatibility)
+          INSERT INTO sandbox_warm_generations (pool, compatibility, last_seen_at)
+          VALUES ($1, $2, clock_timestamp())
+          ON CONFLICT (pool, compatibility) DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at`,
+        [this.slotPool, compatibility])
+        retired = await this.trimGeneration(tx, { min, max }, compatibility)
+      } else {
+        await tx.query(`
+          INSERT INTO sandbox_warm_generations (pool, compatibility, last_seen_at)
+          VALUES ($1, $2, clock_timestamp())
+          ON CONFLICT (pool, compatibility) DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at`,
+        [this.pool, compatibility])
+        const { rows: [active] } = await tx.query<{ compatibility: string }>(`
+          SELECT compatibility FROM sandbox_warm_generations
+          WHERE pool = $1 AND activated_at IS NOT NULL
+            AND last_seen_at > statement_timestamp() - interval '2 minutes'
+          ORDER BY activated_at DESC LIMIT 1`, [this.pool])
+        if (!active || active.compatibility === compatibility) {
+          await tx.query(`
+            UPDATE sandbox_warm_generations SET activated_at = clock_timestamp()
+            WHERE pool = $1 AND compatibility = $2`, [this.pool, compatibility])
+          retired = await this.trimActive(tx, { min, max }, compatibility)
+        }
       }
       await tx.query("COMMIT")
       return retired
@@ -163,6 +177,69 @@ export class PostgresWarmSlots implements WarmSlots {
     } finally {
       tx.release()
     }
+  }
+
+  private async reclaimQuiescent(tx: pg.PoolClient) {
+    // A slot row stays protected while a live instance heartbeats its slot
+    // space with the row's compatibility; the rest of the pool family is
+    // reclaimed and its still-live sandboxes are queued for cleanup. Pending
+    // creates without a sandbox ID are left to expire on their own.
+    await tx.query(`
+      WITH stale AS (
+        SELECT pool, slot, owner FROM sandbox_warm_slots
+        WHERE (pool = $1 OR pool LIKE $2) AND pool <> $3
+          AND (sandbox_id IS NOT NULL OR expires_at <= statement_timestamp())
+          AND NOT EXISTS (
+            SELECT 1 FROM sandbox_warm_generations AS gen
+            WHERE gen.pool = sandbox_warm_slots.pool AND gen.compatibility = sandbox_warm_slots.compatibility
+              AND gen.last_seen_at > statement_timestamp() - interval '2 minutes')
+        FOR UPDATE SKIP LOCKED
+      ), removed AS (
+        DELETE FROM sandbox_warm_slots AS slots USING stale
+        WHERE slots.pool = stale.pool AND slots.slot = stale.slot AND slots.owner = stale.owner
+        RETURNING slots.owner, slots.slot, slots.sandbox_id, slots.expires_at
+      )
+      INSERT INTO sandbox_warm_cleanup (pool, owner, slot, sandbox_id, expires_at)
+      SELECT $1, owner, slot, sandbox_id, expires_at FROM removed
+      WHERE sandbox_id IS NOT NULL AND expires_at > statement_timestamp()`,
+    [this.pool, `${escapeLike(this.pool)}/warm/%`, this.slotPool])
+    await tx.query(`
+      DELETE FROM sandbox_warm_generations
+      WHERE (pool = $1 OR pool LIKE $2) AND last_seen_at <= statement_timestamp() - interval '1 day'`,
+    [this.pool, `${escapeLike(this.pool)}/warm/%`])
+  }
+
+  private async drainCleanup(tx: pg.PoolClient) {
+    await tx.query(`
+      DELETE FROM sandbox_warm_cleanup WHERE pool = $1 AND expires_at <= statement_timestamp()`, [this.pool])
+    const { rows } = await tx.query<WarmSlot>(`
+      UPDATE sandbox_warm_cleanup SET retry_at = statement_timestamp() + interval '10 seconds'
+      WHERE pool = $1 AND retry_at <= statement_timestamp()
+      RETURNING slot, owner, sandbox_id AS "sandboxId"`, [this.pool])
+    return rows
+  }
+
+  private async trimGeneration(tx: pg.PoolClient, { min, max }: WarmPoolBounds, compatibility: string) {
+    await this.reclaimQuiescent(tx)
+    const incompatible = await this.drainCleanup(tx)
+    const { rows } = await tx.query<WarmSlot>(`
+      WITH surplus AS MATERIALIZED (
+        SELECT slot, owner FROM sandbox_warm_slots
+        WHERE pool = $6 AND compatibility = $4 AND sandbox_id IS NOT NULL
+          AND expires_at > statement_timestamp() AND available_until > statement_timestamp()
+        ORDER BY slot OFFSET (${postgresTarget})
+      ), locked AS (
+        SELECT slots.slot, slots.owner FROM sandbox_warm_slots AS slots
+        JOIN surplus USING (slot, owner)
+        WHERE slots.pool = $6
+          AND slots.expires_at > statement_timestamp() AND slots.available_until > statement_timestamp()
+        FOR UPDATE OF slots SKIP LOCKED
+      )
+      UPDATE sandbox_warm_slots AS slots SET available_until = NULL, replica = $5
+      FROM locked WHERE slots.pool = $6 AND slots.slot = locked.slot AND slots.owner = locked.owner
+      RETURNING slots.slot, slots.owner, slots.sandbox_id AS "sandboxId"`,
+    [this.pool, min, max, compatibility, this.replica, this.slotPool])
+    return [...incompatible, ...rows]
   }
 
   private async trimActive(tx: pg.PoolClient, { min, max }: WarmPoolBounds, compatibility: string) {
@@ -180,12 +257,7 @@ export class PostgresWarmSlots implements WarmSlots {
       INSERT INTO sandbox_warm_cleanup (pool, owner, slot, sandbox_id, expires_at)
       SELECT $1, owner, slot, sandbox_id, expires_at FROM removed
       WHERE sandbox_id IS NOT NULL AND expires_at > statement_timestamp()`, [this.pool, compatibility])
-    await tx.query(`
-      DELETE FROM sandbox_warm_cleanup WHERE pool = $1 AND expires_at <= statement_timestamp()`, [this.pool])
-    const { rows: incompatible } = await tx.query<WarmSlot>(`
-      UPDATE sandbox_warm_cleanup SET retry_at = statement_timestamp() + interval '10 seconds'
-      WHERE pool = $1 AND retry_at <= statement_timestamp()
-      RETURNING slot, owner, sandbox_id AS "sandboxId"`, [this.pool])
+    const incompatible = await this.drainCleanup(tx)
     const { rows } = await tx.query<WarmSlot>(`
       WITH surplus AS MATERIALIZED (
         SELECT slot, owner FROM sandbox_warm_slots
@@ -209,7 +281,7 @@ export class PostgresWarmSlots implements WarmSlots {
     const { rows } = await this.db.query<{ count: number }>(`
       SELECT count(*)::integer AS count FROM sandbox_warm_slots
       WHERE pool = $1 AND slot <= $2 AND sandbox_id IS NOT NULL
-        AND expires_at > clock_timestamp() AND available_until > clock_timestamp() AND compatibility = $3`, [this.pool, size, compatibility])
+        AND expires_at > clock_timestamp() AND available_until > clock_timestamp() AND compatibility = $3`, [this.slotPool, size, compatibility])
     return rows[0].count
   }
 }
@@ -217,6 +289,12 @@ export class PostgresWarmSlots implements WarmSlots {
 export class LocalWarmSlots implements WarmSlots {
   private readonly slots = new Map<number, { owner: string; compatibility: string; expiresAt: number; sandboxId?: string; availableUntil?: number }>()
   private allocations: number[] = []
+
+  forGeneration(_generation: string): WarmSlots {
+    // A process-local pool only ever holds the one generation this process
+    // creates, so the base instance already is that generation's slot space.
+    return this
+  }
 
   async recordAllocation(limit: number) {
     if (limit <= 0) return
