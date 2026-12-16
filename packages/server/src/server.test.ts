@@ -159,7 +159,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
   })
 
   it("drains active HTTP requests and ends session event streams on shutdown", async () => {
-    const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "false" })
+    const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_TEMPORAL_ENABLED: "false" })
     const server = await createServer({ config })
     let start!: () => void
     let release!: () => void
