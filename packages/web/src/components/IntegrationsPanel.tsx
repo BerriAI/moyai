@@ -62,7 +62,7 @@ export function CopyValue({ value, label, multiline = false }: { value: string; 
   )
 }
 
-export function IntegrationsPanel({ githubReturn, onGitHubReturnHandled, gatewaySignIn = false, onCreateAutomation, onOpenAdmin }: { githubReturn?: { result: string | null; error: string | null }; onGitHubReturnHandled?: () => void; gatewaySignIn?: boolean; onCreateAutomation: (provider: IntegrationProvider) => void; onOpenAdmin?: () => void }) {
+export function IntegrationsPanel({ githubReturn, onGitHubReturnHandled, gatewaySignIn = false, onCreateAutomation, onOpenSlackSettings }: { githubReturn?: { result: string | null; error: string | null }; onGitHubReturnHandled?: () => void; gatewaySignIn?: boolean; onCreateAutomation: (provider: IntegrationProvider) => void; onOpenSlackSettings?: () => void }) {
   const [mcps, setMcps] = React.useState<GatewayMcpServer[]>([])
   const [slack, setSlack] = React.useState<Awaited<ReturnType<typeof api.slackBot>> | "error">()
   const [gatewayBaseUrl, setGatewayBaseUrl] = React.useState("")
@@ -148,9 +148,9 @@ export function IntegrationsPanel({ githubReturn, onGitHubReturnHandled, gateway
               <div className="integration-section-header">
                 <div className="flex items-center gap-3">
                   <span className="integration-icon integration-icon-slack"><Hash size={19} /></span>
-                  <div><h2>Slack</h2><p>{onOpenAdmin ? "Connect Slack from the Admin tab." : "A workspace admin needs to connect Slack first."}</p></div>
+                  <div><h2>Slack</h2><p>{onOpenSlackSettings ? "Connect Slack from workspace settings." : "A workspace admin needs to connect Slack first."}</p></div>
                 </div>
-                {onOpenAdmin && <Button variant="outline" onClick={onOpenAdmin}>Open Admin <ArrowUpRight size={13} /></Button>}
+                {onOpenSlackSettings && <Button variant="outline" onClick={onOpenSlackSettings}>Open Slack settings <ArrowUpRight size={13} /></Button>}
               </div>
             </section>)}
 

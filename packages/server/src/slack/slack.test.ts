@@ -22,7 +22,7 @@ const config = loadConfig({
   MOYAI_SESSION_SECRET: "test-only-session-secret-32-characters", MOYAI_PUBLIC_URL: "https://moyai.example.test",
 })
 const appCreds = { clientId: "client-id-1", clientSecret: "client-secret-value", signingSecret: "signing-secret-value" }
-const user = { id: "litellm-member", teamId: "team" }
+const user = { id: "litellm-member", subject: "litellm-person", teamId: "team" }
 
 function slackEvent(
   text: string,
@@ -425,7 +425,12 @@ test("signed HTTP Events API verifies signatures, answers url_verification, and 
     async (_botToken, target, text) => { delivered.push({ channel: target.channel, text }) },
     undefined,
     async () => {},
+    async id => {
+      assert.equal(id, "user-dev")
+      return active
+    },
   )
+  let active = true
   const app = Fastify({ logger: false })
   await app.register(fastifyCookie)
   registerSlackRoutes(app, devConfig, workspace)
@@ -464,6 +469,22 @@ test("signed HTTP Events API verifies signatures, answers url_verification, and 
     assert.equal(starts.length, 1)
     assert.equal(starts[0].prompt, "hello")
     assert.equal(delivered.at(-1)?.text, "events-api-answer")
+
+    const key = `slack:sender:${installation}:U2`
+    const box = new SecretBox(devConfig.sessionSecret)
+    await store.updateGatewayGrant(key, async raw => {
+      const saved = box.open<{ account: { directoryId?: string } }>(key, raw)!
+      delete saved.account.directoryId
+      return box.seal(key, saved)
+    })
+    active = false
+    const after = JSON.stringify(slackEvent("<@U1> again", "im", "U2", { ts: "1700000000.000200", type: "message" }))
+    assert.equal((await app.inject({ method: "POST", url: "/hooks/slack/events", headers: signSlackBody(appCreds.signingSecret, after), payload: after })).statusCode, 200)
+    for (let i = 0; i < 40 && delivered.length < 3; i++) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    assert.equal(starts.length, 1)
+    assert.notEqual(delivered.at(-1)?.text, "events-api-answer")
   } finally {
     await workspace.close()
     await app.close()
@@ -489,10 +510,17 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
   const workspace = new SlackWorkspace(
     store, devConfig, {
       createSession: sessions.createSession.bind(sessions), startTurn, watchEvents: sessions.watchEvents.bind(sessions),
-    }, undefined,
+    }, {
+      account: async userId => ({ user: { id: userId, email: "dev@example.test", name: "Dev", role: "member", teamId: "team-default" }, revision }),
+      hasActiveGrant: async (_userId, expected) => expected === revision,
+    },
     async () => ({ workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Moyai" }),
     async () => ({ botToken: "oauth-bot-token" }),
+    undefined, undefined, undefined, undefined,
+    async () => active,
   )
+  let active = true
+  let revision = "password:0:team-default"
   const calls = t.mock.method(WebClient.prototype, "apiCall", async (_method: string, _body?: Record<string, unknown>) => ({ ok: true }))
   const app = Fastify()
   const unauthenticated = Fastify()
@@ -557,6 +585,15 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
     assert.equal(starts.length, 1)
     assert.equal(starts[0].userId, "user-dev")
     assert.equal(starts[0].interactive, false)
+
+    active = false
+    await offer("U2", "1700.300", "1700.300")
+    assert.equal(starts.length, 1)
+    active = true
+
+    revision = "password:1:team-default"
+    await offer("U2", "1700.400", "1700.400")
+    assert.equal(starts.length, 1)
 
     const next = await offer("U3")
     await offer("U4", "1700.200", "1700.200")

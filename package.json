@@ -19,6 +19,7 @@
   },
   "devDependencies": {
     "@types/node": "^24.10.0",
+    "fflate": "0.8.2",
     "tsx": "^4.19.2",
     "typescript": "^5.9.3"
   }

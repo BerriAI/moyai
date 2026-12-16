@@ -1,12 +1,15 @@
 import assert from "node:assert/strict"
 import { createHash, createPublicKey, verify } from "node:crypto"
 import { describe, it } from "node:test"
+import { zipSync, strToU8 } from "fflate"
 import type { RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { createServer } from "../index.js"
 import { LiteLLMGateway } from "./litellm.js"
 import { GatewayLogin, SignInRequired } from "./login.js"
+import { AccountLogin } from "../auth/account-login.js"
+import type { Store } from "../db/store.js"
 
 const issuer = "https://gateway.example.test"
 const publicUrl = "https://moyai.example.test"
@@ -41,6 +44,9 @@ function checkProof(init: RequestInit, htu: string, access?: string) {
   assert.equal(headers.get("authorization"), access ? `DPoP ${access}` : null)
   return { jwk, jti: payload.jti }
 }
+
+const delegated = (login: GatewayLogin, store: Store) =>
+  new AccountLogin(config, store, { startPath: login.startPath, callbackPath: login.callbackPath, current: async () => login })
 
 describe("delegated LiteLLM sign-in", () => {
   it("requires an explicit gateway URL when the auth mode is litellm", () => {
@@ -88,7 +94,7 @@ describe("delegated LiteLLM sign-in", () => {
   it("rotates once across concurrent callers, signs each request and refuses a changed team", async (t) => {
     const store = new MemoryStore()
     const login = new GatewayLogin(config, store)
-    const gateway = new LiteLLMGateway(config, login)
+    const gateway = new LiteLLMGateway(config, delegated(login, store))
     const { url, flow } = await login.begin()
     const params = new URL(url).searchParams
     const proofs: ReturnType<typeof checkProof>[] = []
@@ -138,12 +144,88 @@ describe("delegated LiteLLM sign-in", () => {
     await assert.rejects(gateway.runnerAccess(user.id, "run-b", "trace"), SignInRequired)
   })
 
+  it("lets the first person signed in through LiteLLM claim the admin role, which follows them across teams", async (t) => {
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const login = new GatewayLogin(config, server.store)
+    let team = "engineering"
+    t.mock.method(globalThis, "fetch", async () => Response.json({ ...token, team_id: team, user_role: "internal_user" }))
+    const signIn = async () => {
+      const { url, flow } = await login.begin()
+      return { [login.sessionCookie]: await login.finish(flow, new URL(url).searchParams.get("state"), "code") }
+    }
+    const first = await signIn()
+    assert.equal((await server.app.inject({ url: "/api/auth/config" })).json().setupRequired, true)
+    assert.equal((await server.app.inject({ url: "/api/me", cookies: first })).json().user.role, "member")
+    const claimed = await server.app.inject({ method: "POST", url: "/api/auth/setup", cookies: first, headers: { origin: publicUrl } })
+    assert.equal(claimed.json().user.role, "admin")
+    assert.equal((await server.app.inject({ url: "/api/auth/config" })).json().setupRequired, false)
+    assert.equal((await server.app.inject({ method: "POST", url: "/api/auth/setup", cookies: first, headers: { origin: publicUrl } })).statusCode, 409)
+    team = "finance"
+    const second = await signIn()
+    const me = (await server.app.inject({ url: "/api/me", cookies: second })).json().user
+    assert.deepEqual([me.role, me.teamId], ["admin", "finance"])
+  })
+
+  it("resolves password accounts for background work alongside LiteLLM sign-ins", async () => {
+    const store = new MemoryStore()
+    const sessions = delegated(new GatewayLogin(config, store), store)
+    await store.createUser({
+      id: "user-pat", email: "pat@example.test", name: "Pat", role: "member", teamId: "team-a", passwordHash: "hash",
+      disabled: false, sessionEpoch: 0, grantIds: [], createdAt: new Date().toISOString(), lastSignInAt: null,
+    })
+    const { revision, user } = await sessions.account("user-pat")
+    assert.equal(user.teamId, "team-a")
+    assert.deepEqual([await sessions.hasActiveGrant("user-pat", revision), await sessions.hasActiveGrant("user-pat", "stale")], [true, false])
+    await store.updateUser("user-pat", { teamId: "team-b" })
+    assert.equal(await sessions.hasActiveGrant("user-pat", revision), false)
+    const moved = (await sessions.account("user-pat")).revision
+    await store.updateUser("user-pat", { disabled: true })
+    assert.equal(await sessions.hasActiveGrant("user-pat", moved), false)
+    assert.equal(await sessions.hasActiveGrant("user-unknown"), false)
+  })
+
+  it("checks a LiteLLM sign-in for background work without renewing it", async (t) => {
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const login = new GatewayLogin(config, server.store)
+    const sessions = delegated(login, server.store)
+    t.mock.method(globalThis, "fetch", async () => Response.json(token))
+    const { url, flow } = await login.begin()
+    const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
+    const { id } = await login.identify(cookie)
+    const { revision } = await sessions.account(id)
+    await server.store.updateGatewayGrant(id, async (sealed) => {
+      const grant = login.open<{ renewAt: number }>(`grant:${id}`, sealed)!
+      return login.seal(`grant:${id}`, { ...grant, renewAt: Date.now() - 1000 })
+    })
+    t.mock.method(globalThis, "fetch", async () => { throw new Error("gateway unavailable") })
+    assert.equal(await sessions.hasActiveGrant(id, revision), true)
+    assert.equal(await sessions.hasActiveGrant(id, "stale"), false)
+  })
+
+  it("asks people to sign in again when a saved grant predates per-person directory keys", async (t) => {
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const login = new GatewayLogin(config, server.store)
+    t.mock.method(globalThis, "fetch", async () => Response.json(token))
+    const { url, flow } = await login.begin()
+    const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
+    const { id } = await login.identify(cookie)
+    await server.store.updateGatewayGrant(id, async (sealed) => {
+      const grant = login.open<{ user: { subject?: string } }>(`grant:${id}`, sealed)!
+      delete grant.user.subject
+      return login.seal(`grant:${id}`, grant)
+    })
+    await assert.rejects(login.identify(cookie), SignInRequired)
+  })
+
   it("keeps team sessions separate and ends runner access at logout", async (t) => {
     const server = await createServer({ config })
     t.after(() => server.close())
     const { app, store } = server
     const login = new GatewayLogin(config, store)
-    const gateway = new LiteLLMGateway(config, login)
+    const gateway = new LiteLLMGateway(config, delegated(login, store))
     let team = "engineering"
     let revocations = 0
     let forwardedModel: string | undefined
@@ -236,7 +318,7 @@ describe("delegated LiteLLM sign-in", () => {
     t.after(() => server.close())
     const { app, store } = server
     const login = new GatewayLogin(config, store)
-    const gateway = new LiteLLMGateway(config, login)
+    const gateway = new LiteLLMGateway(config, delegated(login, store))
     const proofs = new Set<string>()
     const upstream = "private-session-id"
     const stream = 'event: message\ndata: {"jsonrpc":"2.0","id":1,"result":{}}\n\n'
@@ -341,7 +423,7 @@ describe("delegated LiteLLM sign-in", () => {
     t.after(() => server.close())
     const { app, store, orchestrator } = server
     const login = new GatewayLogin(config, store)
-    const gateway = new LiteLLMGateway(config, login)
+    const gateway = new LiteLLMGateway(config, delegated(login, store))
     const endpoint = "https://runner.example.test"
     let rejectDecision = true
     let resumedStatus: number | undefined
@@ -407,8 +489,162 @@ describe("delegated LiteLLM sign-in", () => {
     const flow = await login.begin()
     t.mock.method(globalThis, "fetch", async () => Response.json({ ...token, token_type: "Bearer" }))
     await assert.rejects(login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code"), SignInRequired)
-    const expired = login.seal("run", { expires: Date.now() - 1 })
+    const expired = delegated(login, store).seal("run", { expires: Date.now() - 1 })
     const relay = await app.inject({ method: "POST", url: "/api/internal/gateway/v1/messages", headers: { "x-api-key": expired }, payload: {} })
     assert.equal(relay.statusCode, 401)
+  })
+})
+
+describe("delegated LiteLLM Skills Hub", () => {
+  const root = issuer + "/skill-hub/skills"
+  const skill = {
+    id: "a", name: "ops-handoff", description: "Team format", visibility: "private",
+    version: "1", updated_at: "2026-10-12", download_url: "https://example.invalid/ignored", content_url: "unused",
+  }
+  const ref = { id: skill.id, name: skill.name, version: skill.version, updatedAt: skill.updated_at }
+  const pack = (text: string) => zipSync({ "SKILL.md": strToU8(text), "notes.txt": strToU8("notes") })
+
+  it("browses and previews only through the user's signed requests and does not expose upstream errors", async t => {
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const login = new GatewayLogin(config, server.store)
+    const flow = await login.begin()
+    let status = 200
+    let zip = pack("Follow the template")
+    const paths: string[] = []
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      if (url === issuer + "/token") return Response.json(token)
+      paths.push(url)
+      checkProof(init, url.split("?")[0], token.access_token)
+      if (status !== 200) return new Response("upstream detail", { status })
+      if (url === root + "/ops-handoff/archive") return new Response(zip)
+      if (url === root + "/ops-handoff") return Response.json(skill)
+      assert.equal(url, root + "?query=team+%26+ops&offset=2")
+      return Response.json({ skills: [{ name: "old plugin" }, skill], next_offset: 4 })
+    })
+    const session = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code")
+    const { id } = await login.identify(session)
+    const get = (path: string) => server.app.inject({ url: "/api/skills" + path, cookies: { [login.sessionCookie]: session } })
+    const me = await server.app.inject({ url: "/api/me", cookies: { [login.sessionCookie]: session } })
+    assert.equal(me.json().skillsEnabled, true)
+    assert.equal(me.json().skillsHubUrl, issuer + "/ui/skills")
+    assert.equal((await server.app.inject({ url: "/api/skills" })).statusCode, 401)
+    const list = await get("?query=team+%26+ops&offset=2")
+    assert.deepEqual(list.json(), { skills: [{ ...ref, description: skill.description, visibility: "private", portable: true }], nextOffset: 4 })
+    const preview = await get("/ops-handoff")
+    assert.equal(preview.headers["cache-control"], "private, no-store")
+    const detail = preview.json()
+    assert.equal(detail.instructions, "Follow the template")
+    assert.deepEqual(detail.files, ["SKILL.md", "notes.txt"])
+    assert.deepEqual(paths.slice(1), [root + "/ops-handoff", root + "/ops-handoff/archive", root + "/ops-handoff"])
+    const hub = new LiteLLMGateway(config, login).skills
+    zip = pack("Replaced")
+    const auth = { userId: id, revision: (await login.account(id)).revision }
+    await assert.rejects(hub.archive(auth, detail.skill), { statusCode: 409 })
+    for (status of [401, 403, 404, 429, 503]) {
+      const result = await get("/ops-handoff")
+      assert.equal(result.statusCode, status === 401 ? 403 : status === 503 ? 502 : status)
+      assert.doesNotMatch(result.body, /upstream detail/)
+    }
+    const count = paths.length
+    const shared = new LiteLLMGateway({ ...config, authMode: "dev" })
+    await assert.rejects(shared.skills.list(id, "", 0), { statusCode: 403 })
+    assert.equal(paths.length, count)
+  })
+
+  it("binds archives to a live run and never lets inference or connector credentials read skills", async t => {
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const { app, store } = server
+    const login = new GatewayLogin(config, store)
+    const sessions = delegated(login, store)
+    const gateway = new LiteLLMGateway(config, sessions)
+    const flow = await login.begin()
+    let version = "1"
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      if (url === issuer + "/token") return Response.json(token)
+      if (url === issuer + "/revoke") return new Response()
+      if (url === root + "/ops-handoff") return Response.json({ ...skill, version })
+      assert.equal(url, root + "/ops-handoff/archive")
+      return new Response(pack("Instructions"))
+    })
+    const cookie = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code")
+    const { id: userId } = await login.identify(cookie)
+    const session = await server.orchestrator.createSession({ userId })
+    const run = await store.createRun({
+      id: "one", sessionId: session.id, operationKey: "one", status: "running", prompt: "hello",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    const access = await gateway.runnerAccess(userId, run.id, "trace", true, undefined, [])
+    const key = access.skills!.token
+    const relay = (credential: string, path = "/v1/skills") => app.inject({
+      method: "POST", url: "/api/internal/gateway" + path, payload: { action: "load", skill: ref },
+      headers: { authorization: "Bearer " + credential },
+    })
+    const download = await relay(key)
+    assert.equal(download.statusCode, 200)
+    assert.equal(download.headers["content-type"], "application/zip")
+    for (const other of [access.gatewayApiKey, access.gatewayMcpToken!, sessions.seal("run-skills", { expires: 0 })]) {
+      assert.equal((await relay(other)).statusCode, 401)
+    }
+    for (const path of ["/v1/responses", "/mcp"]) assert.equal((await relay(key, path)).statusCode, 401)
+    version = "2"
+    assert.equal((await relay(key)).statusCode, 409)
+    await login.logout(cookie)
+    assert.equal((await relay(key)).statusCode, 401)
+    await store.updateRun(run.id, { status: "completed" })
+    assert.equal((await relay(key)).statusCode, 403)
+  })
+
+  it("preserves mentions for replay but only attaches the current web draft to the runner", async t => {
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const { app, store } = server
+    const login = new GatewayLogin(config, store)
+    const flow = await login.begin()
+    const turns: RunnerTurnRequest[] = []
+    let lookups = 0
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      if (url === issuer + "/token") return Response.json(token)
+      if (url === root + "/ops-handoff") { lookups++; return Response.json(skill) }
+      assert.equal(url, "https://runner.example/turns")
+      const request = JSON.parse(String(init.body)) as RunnerTurnRequest
+      turns.push(request)
+      return new Response(JSON.stringify({ type: "complete", text: request.skills?.token ?? "done" }) + "\n")
+    })
+    const cookie = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code")
+    const { id: userId } = await login.identify(cookie)
+    const session = await server.orchestrator.createSession({ userId })
+    await store.updateSession(session.id, { sandboxId: "sandbox", sandboxEndpoint: "https://runner.example" })
+    const send = (content: string, mentions?: object[]) => app.inject({
+      method: "POST", url: `/api/sessions/${session.id}/messages`, cookies: { [login.sessionCookie]: cookie },
+      payload: { content, mentions },
+    })
+    const mention = { kind: "skill", start: 0, skill: ref }
+    assert.equal((await send("plain", [mention])).statusCode, 400)
+    assert.equal((await send("/ops-handoff", [mention, mention])).statusCode, 400)
+    const stale = { ...mention, skill: { ...ref, version: "0" } }
+    assert.equal((await send("/ops-handoff", [stale])).statusCode, 409)
+    assert.equal((await send("/ops-handoff /ops-handoff", [stale, { ...mention, start: 13 }])).statusCode, 409)
+    const mentions = [mention, { kind: "connector", start: 19, name: "Calendar" }]
+    const turn = async (content: string, items?: object[]) => {
+      const response = await send(content, items)
+      assert.equal(response.statusCode, 202)
+      const { run } = response.json()
+      for (let i = 0; i < 100 && !(await store.getRun(run.id))?.finishedAt; i++) await new Promise(resolve => setTimeout(resolve, 5))
+      assert.equal((await store.getRun(run.id))?.status, "completed")
+    }
+    await turn("/ops-handoff using @Calendar", mentions)
+    const before = lookups
+    await turn("What about tomorrow?")
+    assert.equal(lookups, before)
+    assert.deepEqual(turns.map(turn => turn.skills?.selected), [[ref], []])
+    assert.match(turns[0].prompt, /selected these LiteLLM connectors.*Calendar/)
+    assert.doesNotMatch(turns[1].prompt, /selected these LiteLLM connectors/)
+    assert.notEqual(turns[0].skills?.token, turns[1].skills?.token)
+    const events = await store.listEvents(session.id)
+    assert.deepEqual(events.find(e => e.kind === "user_message")?.payload.mentions, mentions)
+    assert.deepEqual(events.filter(e => e.kind === "assistant_message").map(e => e.payload.text), ["[REDACTED]", "[REDACTED]"])
   })
 })

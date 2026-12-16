@@ -1,0 +1,89 @@
+import assert from "node:assert/strict"
+import { readFile, stat } from "node:fs/promises"
+import { join } from "node:path"
+import { it } from "node:test"
+import Fastify from "fastify"
+import { zipSync, strToU8 } from "fflate"
+import { Client } from "@modelcontextprotocol/sdk/client/index.js"
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
+import { DEFAULT_HARNESSES, RunnerTurnRequestSchema } from "@moyai/shared"
+import { turnMcpServers } from "./acp-bridge.js"
+import { registerSkills } from "./skills.js"
+
+const ref = { name: "handoff", id: "one", version: "1", updatedAt: null }
+const archive = Buffer.from(zipSync({ "SKILL.md": strToU8("Use notes.txt"), "notes.txt": strToU8("Test notes") }))
+
+it("offers lazy discovery, isolates credentials and cleans up selected files at turn end", async t => {
+  const app = Fastify()
+  const calls: unknown[] = []
+  let offline = false
+  app.post("/api/internal/gateway/v1/skills", async (request, reply) => {
+    assert.equal(request.headers.authorization, "Bearer example-skills")
+    calls.push(request.body)
+    if (offline) return reply.code(503).send("upstream detail")
+    if ((request.body as { action: string }).action === "search") {
+      return { skills: [{ ...ref, description: "Shift notes", portable: true }, { name: "legacy", portable: false }], nextOffset: 5 }
+    }
+    return reply.type("application/zip").send(archive)
+  })
+  const root = await app.listen({ port: 0, host: "localhost" })
+  t.after(() => app.close())
+  const runner = Fastify()
+  const skills = registerSkills(runner, root + "/")
+  t.after(async () => { await skills.end(); await runner.close() })
+  await runner.listen({ port: 0, host: "localhost" })
+  const request = RunnerTurnRequestSchema.parse({
+    sessionId: "example", runId: "first", writerEpoch: 1, prompt: "Prepare a handoff",
+    harness: DEFAULT_HARNESSES[0], modelId: "test", gatewayApiKey: "example-model",
+    gatewayBaseUrl: root + "/api/internal/gateway/v1",
+    attribution: { "x-moyai-user-id": "sample", "x-moyai-session-id": "example", "x-moyai-run-id": "first", "x-moyai-harness-id": "claude-code" },
+  })
+  const controller = new AbortController()
+  assert.equal(await skills.begin(request, controller.signal), undefined)
+  const authorized = { ...request, skills: { token: "example-skills", selected: [] } }
+  const wrongServer = { ...authorized, gatewayBaseUrl: "https://other.example/api/internal/gateway/v1" }
+  assert.equal(await skills.begin(wrongServer, controller.signal), undefined)
+  await assert.rejects(skills.begin({ ...wrongServer, skills: { ...authorized.skills, selected: [ref] } }, controller.signal), /MOYAI_PUBLIC_URL/)
+  const first = await skills.begin(authorized, controller.signal)
+  const local = first!.skillServer!
+  assert.equal(first?.prompt, request.prompt)
+  assert.notEqual(local.token, authorized.skills.token)
+  assert.deepEqual(turnMcpServers({ ...request, skillServer: local }), [])
+  assert.deepEqual(turnMcpServers({ ...request, skillServer: local }, { mcpCapabilities: { http: true } }).map(s => s.name), ["skills"])
+  assert.ok(!("skillServer" in RunnerTurnRequestSchema.parse({ ...authorized, skillServer: local })))
+  const client = new Client({ name: "test", version: "1" })
+  t.after(() => client.close())
+  const headers = { authorization: "Bearer " + local.token }
+  await client.connect(new StreamableHTTPClientTransport(new URL(local.url), { requestInit: { headers } }))
+  assert.deepEqual((await client.listTools()).tools.map(tool => tool.name), ["search_skills", "load_skill"])
+  assert.equal(calls.length, 0)
+  const search = await client.callTool({ name: "search_skills", arguments: { query: "handoff", offset: 2 } })
+  assert.deepEqual(calls, [{ action: "search", query: "handoff", offset: 2 }])
+  assert.deepEqual(search.content, [{ type: "text", text: JSON.stringify({ skills: [{ name: "handoff", description: "Shift notes" }], nextOffset: 5 }) }])
+  const load = () => client.callTool({ name: "load_skill", arguments: { name: "handoff" } })
+  offline = true
+  const error = await load()
+  assert.equal(error.isError, true)
+  assert.doesNotMatch(JSON.stringify(error), /upstream detail|example-skills/)
+  offline = false
+  const loaded = await load()
+  assert.deepEqual(await load(), loaded)
+  assert.equal(calls.length, 3)
+  const directory = /Directory: (.+)/.exec((loaded.content as { text: string }[])[0].text)![1]
+  assert.equal(await readFile(join(directory, "notes.txt"), "utf8"), "Test notes")
+  const probe = () => runner.inject({ method: "POST", url: "/skills/mcp", headers, payload: {} })
+  controller.abort()
+  assert.equal((await probe()).statusCode, 403)
+  await skills.end()
+  await assert.rejects(stat(directory), { code: "ENOENT" })
+
+  const selected = { ...request, skills: { ...authorized.skills, selected: [ref] } }
+  const second = await skills.begin(selected, new AbortController().signal)
+  assert.deepEqual(calls.at(-1), { action: "load", skill: ref })
+  assert.match(second!.prompt, /Use notes\.txt\n\nUser request:\nPrepare a handoff/)
+  assert.notEqual(second?.skillServer?.token, local.token)
+  assert.equal((await probe()).statusCode, 403)
+  await skills.end()
+  offline = true
+  await assert.rejects(skills.begin(selected, new AbortController().signal), /Select it again/)
+})

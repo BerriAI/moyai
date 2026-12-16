@@ -6,6 +6,10 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
+    "./skill-archive": {
+      "types": "./dist/skill-archive.d.ts",
+      "import": "./dist/skill-archive.js"
+    },
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
@@ -17,6 +21,11 @@
     "test": "node --import tsx --test src/*.test.ts"
   },
   "dependencies": {
+    "crc-32": "1.2.2",
+    "yauzl": "3.4.0",
     "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/yauzl": "3.4.0"
   }
 }

@@ -5,6 +5,9 @@ import type { AuthUser } from "../auth/auth.js"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { SignInRequired, type GatewayLogin } from "../gateway/login.js"
+
+/** Resolves the Moyai account behind a linked sender, whether it signs in with a password or through LiteLLM. */
+export type SenderLogin = Pick<GatewayLogin, "account" | "hasActiveGrant">
 import { SessionBusy, type SessionOrchestrator } from "../runtime/lifecycle.js"
 
 export class WorkspaceError extends Error {
@@ -76,6 +79,8 @@ interface LinkedAccount {
   userId: string
   teamId: string | null
   revision?: string
+  /** The person's directory key, checked before each turn so disabled or removed people lose Slack access. Older links fall back to `userId`, which the directory also matches by recorded sign-in IDs. */
+  directoryId?: string
 }
 interface SenderLink {
   code?: string
@@ -121,7 +126,8 @@ export class WorkspaceMessages {
     private readonly store: Store,
     config: Pick<AppConfig, "sessionSecret" | "publicUrl" | "defaultModel">,
     private readonly sessions: WorkspaceSessions,
-    private readonly login?: GatewayLogin,
+    private readonly login?: SenderLogin,
+    private readonly isActive?: (directoryId: string) => Promise<boolean>,
   ) {
     this.sessionSecret = config.sessionSecret
     this.box = new SecretBox(config.sessionSecret)
@@ -131,7 +137,7 @@ export class WorkspaceMessages {
 
   // Codes travel only from the bot DM to an authenticated browser. Consume once
   // under the grant lock, binding the sender to this user and team.
-  async link(installation: string, code: string, user: Pick<AuthUser, "id" | "teamId">, allowTools: boolean) {
+  async link(installation: string, code: string, user: Pick<AuthUser, "id" | "teamId" | "subject">, allowTools: boolean) {
     assertWorkspaceEncryptionSecret(this.sessionSecret)
     const [sender] = code.split(".")
     const key = `${this.channel.id}:sender:${installation}:${sender}`
@@ -145,9 +151,14 @@ export class WorkspaceMessages {
     })
   }
 
-  private async resolveAccount(user: Pick<AuthUser, "id" | "teamId">): Promise<LinkedAccount> {
+  private async resolveAccount(user: Pick<AuthUser, "id" | "teamId" | "subject">): Promise<LinkedAccount> {
     const revision = this.login ? (await this.login.account(user.id)).revision : undefined
-    return { userId: user.id, teamId: user.teamId, revision }
+    return { userId: user.id, teamId: user.teamId, revision, directoryId: user.subject ?? user.id }
+  }
+
+  private async accountActive(account: LinkedAccount) {
+    if (this.isActive && !(await this.isActive(account.directoryId ?? account.userId))) return false
+    return !this.login || !account.revision || this.login.hasActiveGrant(account.userId, account.revision)
   }
 
   async issueProfileLink(installation: string, sender: string, expiresAt: number) {
@@ -156,7 +167,7 @@ export class WorkspaceMessages {
     let pending: NonNullable<SenderLink["profileLink"]> | undefined
     await this.store.updateGatewayGrant(key, async raw => {
       const current = this.box.open<SenderLink>(key, raw)
-      if (current?.account && (!this.login || current.account.revision)) return raw
+      if (current?.account && (!this.login || current.account.revision) && await this.accountActive(current.account)) return raw
       if (current?.profileLink && current.profileLink.expiresAt > Date.now()) {
         pending = current.profileLink
         return raw
@@ -331,6 +342,7 @@ export class WorkspaceMessages {
     const key = `${this.channel.id}:sender:${installation}:${senderId}`
     const current = this.box.open<SenderLink>(key, await this.store.getGatewayGrant(key))
     if (current?.account?.userId !== userId || current.account.revision !== revision) return false
+    if (!(await this.accountActive(current.account))) throw new SignInRequired("This Moyai account is disabled or was removed.")
     if (this.login && !(await this.login.hasActiveGrant(userId, revision))) throw new SignInRequired()
     return true
   }
@@ -428,7 +440,7 @@ export class WorkspaceMessages {
       }
       if (!context.followUpOnly) context.progress?.("queued")
       const link = this.box.open<SenderLink>(key, await this.store.getGatewayGrant(key))
-      if (!link?.account || (this.login && !link.account.revision)) {
+      if (!link?.account || (this.login && !link.account.revision) || !(await this.accountActive(link.account))) {
         if (context.followUpOnly || !await dedupe()) return
         if (context.offerProfileLink && await context.offerProfileLink().then(() => true, () => false)) return
         return instruction

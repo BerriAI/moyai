@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { Mentions } from "./skills.js"
 import { RuntimeProfileSchema } from "./catalog.js"
 
 export const SessionStatusSchema = z.enum([
@@ -120,6 +121,7 @@ export type Approval = z.infer<typeof ApprovalSchema>
 export const CreateSessionInputSchema = z.object({
   title: z.string().min(1).max(200).optional(),
   prompt: z.string().optional(),
+  mentions: Mentions.optional(),
   harnessId: z.string().default("claude-code"),
   blueprintId: z.string().default("portable-default"),
   modelId: z.string().optional(),
@@ -132,6 +134,7 @@ export type CreateSessionInput = z.infer<typeof CreateSessionInputSchema>
 
 export const SendMessageInputSchema = z.object({
   content: z.string().min(1),
+  mentions: Mentions.optional(),
   modelId: z.string().optional(),
   operationKey: z.string().optional(),
 })

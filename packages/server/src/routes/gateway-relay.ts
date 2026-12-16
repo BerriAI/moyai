@@ -1,6 +1,8 @@
 import { Readable } from "node:stream"
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace } from "@opentelemetry/api"
+import { z } from "zod"
+import { SkillName, SkillRefSchema } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import type { DelegatedGatewayLogin, LoginRef } from "../gateway/login.js"
@@ -12,6 +14,17 @@ interface RunAccess extends LoginRef {
   expires: number
 }
 
+const skillsPath = "/v1/skills"
+const skillRequest = z.discriminatedUnion("action", [
+  z.object({ action: z.literal("search"), query: z.string(), offset: z.number().int().nonnegative() }),
+  z.object({ action: z.literal("load"), skill: z.union([SkillName, SkillRefSchema]) }),
+])
+
+function relayPurpose(path: string) {
+  if (path === skillsPath) return "run-skills"
+  return path === "/mcp" ? "run-mcp" : "run"
+}
+
 export function extractGatewayRelayTraceparent(
   request: FastifyRequest,
   login: DelegatedGatewayLogin,
@@ -21,8 +34,7 @@ export function extractGatewayRelayTraceparent(
   const authorization = request.headers.authorization
   const token = authorization?.startsWith("Bearer ") ? authorization.slice(7) : request.headers["x-api-key"]
   if (typeof token !== "string") return undefined
-  const mcp = path === "/api/internal/gateway/mcp"
-  const access = login.open<RunAccess>(mcp ? "run-mcp" : "run", token)
+  const access = login.open<RunAccess>(relayPurpose(path.slice("/api/internal/gateway".length)), token)
   if (!access || access.expires <= Date.now()) return undefined
   return access.traceparent || undefined
 }
@@ -35,7 +47,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
   app.get("/api/internal/gateway/mcp", async (_request, reply) =>
     reply.code(405).header("allow", "POST, DELETE").send())
 
-  for (const path of ["/v1/models", "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens", "/mcp"]) {
+  for (const path of ["/v1/models", "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens", "/mcp", skillsPath]) {
     const catalog = path === "/v1/models"
     const mcp = path === "/mcp"
     app.route({
@@ -45,7 +57,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
       async handler(request, reply) {
         const authorization = request.headers.authorization
         const token = authorization?.startsWith("Bearer ") ? authorization.slice(7) : request.headers["x-api-key"]
-        const access = typeof token === "string" && login.open<RunAccess>(mcp ? "run-mcp" : "run", token)
+        const access = typeof token === "string" && login.open<RunAccess>(relayPurpose(path), token)
         if (!access || access.expires <= Date.now()) return reply.code(401).send({ error: "Invalid run credential" })
         const run = await store.getRun(access.runId)
         const session = run && await store.getSession(run.sessionId)
@@ -54,6 +66,16 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
         if (!run || !session || (run.status !== "running" && !closing) || session.userId !== access.userId
           || run.writerEpoch !== session.writerEpoch || run.sandboxId !== session.sandboxId) {
           return reply.code(403).send({ error: "This run is no longer active." })
+        }
+
+        if (path === skillsPath) {
+          reply.header("cache-control", "private, no-store")
+          const input = skillRequest.parse(request.body)
+          if (input.action === "search") {
+            return gateway.skills.list(access.userId, input.query, input.offset, access.revision)
+          }
+          const archive = await gateway.skills.archive(access, input.skill)
+          return reply.type("application/zip").send(archive)
         }
 
         // Prefer the active HTTP server span (already parented to incoming traceparent

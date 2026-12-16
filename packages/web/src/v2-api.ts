@@ -14,6 +14,14 @@ import type {
   Session,
   SessionEvent,
   SlackStatus,
+  AuthOptions,
+  MoyaiUser,
+  SsoSettingsView,
+  TeamView,
+  UserRole,
+  Mention,
+  SkillDetail,
+  SkillPage,
 } from "@moyai/shared"
 
 export type { GitHubRepository, GitHubStatus } from "@moyai/shared"
@@ -61,7 +69,26 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  authConfig: () => req<{ mode: string; oidcEnabled?: boolean; oidcIssuer?: string | null }>("/api/auth/config"),
+  authConfig: () => req<AuthOptions>("/api/auth/config"),
+  setup: (body: { name: string; email: string; password: string }) =>
+    req<{ user: MoyaiUser }>("/api/auth/setup", { method: "POST", body: JSON.stringify(body) }),
+  claimAdmin: () => req<{ user: MoyaiUser }>("/api/auth/setup", { method: "POST" }),
+  passwordSignIn: (email: string, password: string) =>
+    req<{ user: MoyaiUser }>("/api/auth/password", { method: "POST", body: JSON.stringify({ email, password }) }),
+  team: () => req<TeamView>("/api/settings/team"),
+  updateProfile: (name: string) => req<{ user: MoyaiUser }>("/api/settings/profile", { method: "PATCH", body: JSON.stringify({ name }) }),
+  changePassword: (currentPassword: string, password: string) =>
+    req<{ ok: true }>("/api/settings/password", { method: "POST", body: JSON.stringify({ currentPassword, password }) }),
+  listUsers: () => req<{ users: MoyaiUser[] }>("/api/admin/users"),
+  createUser: (body: { name: string; email: string; role: UserRole; teamId: string | null; password: string }) =>
+    req<{ user: MoyaiUser }>("/api/admin/users", { method: "POST", body: JSON.stringify(body) }),
+  updateUser: (id: string, change: { name?: string; role?: UserRole; teamId?: string | null; disabled?: boolean; password?: string }) =>
+    req<{ user: MoyaiUser }>(`/api/admin/users/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(change) }),
+  deleteUser: (id: string) => req<{ ok: true }>(`/api/admin/users/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  ssoSettings: () => req<SsoSettingsView>("/api/admin/sso"),
+  saveSso: (body: { issuer: string; clientId: string; clientSecret?: string; removeClientSecret?: boolean; scopes?: string; teamClaim?: string; audience?: string }) =>
+    req<SsoSettingsView>("/api/admin/sso", { method: "PUT", body: JSON.stringify(body) }),
+  clearSso: () => req<SsoSettingsView>("/api/admin/sso", { method: "DELETE" }),
   startGatewayLogin: () => req<{ url: string }>("/api/auth/litellm/start", { method: "POST" }),
   startOidcLogin: () => req<{ url: string }>("/api/auth/oidc/start", { method: "POST" }),
   logout: async () => {
@@ -85,6 +112,11 @@ export const api = {
   models: () => req<{ models: ModelItem[] }>("/api/models"),
   runtimeStatus: () => req<{ pool: PoolStatus }>("/api/runtime/status"),
 
+  listSkills: (query: string, offset: number, signal: AbortSignal) =>
+    req<SkillPage>(`/api/skills?${new URLSearchParams({ query, offset: String(offset) })}`, { signal }),
+  skill: (name: string, signal: AbortSignal) =>
+    req<SkillDetail>(`/api/skills/${encodeURIComponent(name)}`, { signal }),
+
   listSessions: () => req<{ sessions: Session[] }>("/api/sessions"),
   getSession: (id: string) =>
     req<{ session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] }>(
@@ -93,6 +125,7 @@ export const api = {
   createSession: (body: {
     title?: string
     prompt?: string
+    mentions?: Mention[]
     harnessId: string
     blueprintId?: string
     modelId: string
@@ -101,10 +134,10 @@ export const api = {
   computer: (id: string, command?: ComputerAction) =>
     req<ComputerState>(`/api/sessions/${id}/computer`, command && { method: "POST", body: JSON.stringify(command) }),
   deleteSession: (id: string) => req<{ ok: boolean }>(`/api/sessions/${id}`, { method: "DELETE" }),
-  sendMessage: (sessionId: string, content: string, modelId?: string) =>
+  sendMessage: (sessionId: string, content: string, modelId?: string, mentions?: Mention[]) =>
     req<{ run: Run; deduplicated: boolean }>(`/api/sessions/${sessionId}/messages`, {
       method: "POST",
-      body: JSON.stringify({ content, modelId, operationKey: `op-${crypto.randomUUID()}` }),
+      body: JSON.stringify({ content, modelId, mentions, operationKey: `op-${crypto.randomUUID()}` }),
     }),
   interruptSession: (sessionId: string) =>
     req<{ ok: boolean }>(`/api/sessions/${sessionId}/interrupt`, { method: "POST" }),
@@ -157,7 +190,7 @@ export const api = {
     req<{ slackUserId: string; workspace: string }>("/api/integrations/slack/profile-link/preview", { method: "POST", body: JSON.stringify({ token }) }),
   confirmSlackProfileLink: (token: string) =>
     req("/api/integrations/slack/profile-link", { method: "POST", body: JSON.stringify({ token }) }),
-  listGatewayMcps: () => req<{ mcps: GatewayMcpServer[]; gatewayBaseUrl: string }>("/api/integrations/mcps"),
+  listGatewayMcps: (signal?: AbortSignal) => req<{ mcps: GatewayMcpServer[]; gatewayBaseUrl: string }>("/api/integrations/mcps", { signal }),
   triggerStatus: () => req<TriggerStatus>("/api/integrations/triggers/status"),
   listConnections: () => req<{ connections: Connection[] }>("/api/connections"),
   createConnection: (body: { provider: Connection["provider"]; displayName: string; scope?: Connection["scope"] }) =>

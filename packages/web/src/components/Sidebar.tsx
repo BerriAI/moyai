@@ -1,6 +1,7 @@
 import React from "react"
 import {
   Bot as BotIcon,
+  BookOpen,
   Clock,
   Link2,
   LogOut,
@@ -20,7 +21,7 @@ import type { GatewayAccount } from "./GatewaySignIn"
 import { currentAppearance, setAppearance } from "../appearance"
 import "./sidebar.css"
 
-export type NavTab = "sessions" | "bots" | "automations" | "integrations" | "admin"
+export type NavTab = "sessions" | "bots" | "automations" | "integrations" | "skills" | "settings"
 
 interface SidebarProps {
   account?: GatewayAccount
@@ -135,7 +136,8 @@ export function Sidebar({
               ["bots", "Bots", BotIcon],
               ["automations", "Automations", Clock],
               ["integrations", "Integrations", Plug],
-              ...(account?.role === "admin" ? [["admin", "Admin", Settings] as const] : []),
+              ...(account?.skillsEnabled ? [["skills", "Skills", BookOpen] as const] : []),
+              ...(account ? [["settings", "Settings", Settings] as const] : []),
             ] as const
           ).map(([id, label, Icon]) => (
             <Button

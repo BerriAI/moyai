@@ -95,7 +95,7 @@ export class GitHubConnections {
   canManage(userId: string | undefined, admin: boolean, settings: AppSettings | null): boolean {
     return Boolean(userId && (admin || (settings
       ? settings.ownerId === userId
-      : this.config.authMode === "oidc" && !this.overrideConfigured)))
+      : this.config.authMode === "accounts" && !this.overrideConfigured)))
   }
 
   private assertCanManage(user: AuthUser, settings: AppSettings | null): void {

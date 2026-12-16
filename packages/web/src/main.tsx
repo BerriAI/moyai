@@ -1,14 +1,16 @@
 import React from "react"
 import { createRoot } from "react-dom/client"
-import { preferredHarness, type Approval, type HarnessEntry, type Session, type SessionEvent } from "@moyai/shared"
+import { preferredHarness, type Approval, type HarnessEntry, type Session, type SessionEvent, type Mention, type SkillRef } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
 import "./product-shell.css"
 import { initializeAppearance } from "./appearance"
-import { GatewaySignIn, type GatewayAccount } from "./components/GatewaySignIn"
+import { GatewaySignIn, type AccountUpdate, type GatewayAccount } from "./components/GatewaySignIn"
 import { readSlackProfileLink, SlackProfileLink } from "./components/SlackProfileLink"
 import { Sidebar, type NavTab } from "./components/Sidebar"
+import type { SettingsSection } from "./components/Settings"
 import { SidebarToggle } from "./brand"
+import { SkillsPanel } from "./components/Skills"
 import { SessionView } from "./components/SessionView"
 import {
   AutomationsPanel,
@@ -17,11 +19,11 @@ import {
 } from "./components/Panels"
 import { api, subscribeSessionEvents, type ModelItem } from "./v2-api"
 
-const WorkspaceIntegrations = React.lazy(() => import("./components/WorkspaceIntegrations"))
+const Settings = React.lazy(() => import("./components/Settings"))
 
 initializeAppearance()
 
-function App({ account }: { account?: GatewayAccount }) {
+function App({ account, onAccountChange }: { account?: GatewayAccount; onAccountChange: AccountUpdate }) {
   const [githubReturn, setGitHubReturn] = React.useState(() => {
     const params = new URLSearchParams(window.location.search)
     return { result: params.get("github"), error: params.get("github_error") }
@@ -29,14 +31,15 @@ function App({ account }: { account?: GatewayAccount }) {
   const [automationTrigger, setAutomationTrigger] = React.useState<"slack" | "webhook" | undefined>()
   const [collapsed, setCollapsed] = React.useState(false)
   const [mobileOpen, setMobileOpen] = React.useState(false)
+  const slackReturn = React.useMemo(() => {
+    const params = new URLSearchParams(window.location.search)
+    return account?.role === "admin" && (params.has("slack") || params.has("slack_error"))
+  }, [account])
   const [activeTab, setActiveTab] = React.useState<NavTab>(() => {
     if (githubReturn.result || githubReturn.error) return "integrations"
-    if (account?.role === "admin") {
-      const params = new URLSearchParams(window.location.search)
-      if (params.has("slack") || params.has("slack_error")) return "admin"
-    }
-    return "sessions"
+    return slackReturn ? "settings" : "sessions"
   })
+  const [settingsSection, setSettingsSection] = React.useState<SettingsSection>(slackReturn ? "slack" : "profile")
   React.useEffect(() => {
     const url = new URL(window.location.href)
     if (!url.searchParams.has("github") && !url.searchParams.has("github_error")) return
@@ -45,8 +48,17 @@ function App({ account }: { account?: GatewayAccount }) {
     window.history.replaceState(window.history.state, "", url)
   }, [])
   const [sessions, setSessions] = React.useState<Session[]>([])
-  const [activeSessionId, setActiveSessionId] = React.useState<string | null>(null)
+  // Navigating away also discards any skill waiting for this chat's editor.
+  const [{ id: activeSessionId, pendingSkill }, setChat] = React.useState<{
+    id: string | null
+    pendingSkill?: SkillRef
+  }>({ id: null })
   const [activeSession, setActiveSession] = React.useState<Session | null>(null)
+  const addSkill = (skill: SkillRef) => {
+    const selected = activeSession?.id === activeSessionId ? activeSession : sessions.find(s => s.id === activeSessionId)
+    setChat({ id: selected && !selected.botId ? selected.id : null, pendingSkill: skill })
+    setActiveTab("sessions")
+  }
   const [events, setEvents] = React.useState<SessionEvent[]>([])
   const [approvals, setApprovals] = React.useState<Approval[]>([])
   const [harnesses, setHarnesses] = React.useState<HarnessEntry[]>([])
@@ -54,6 +66,7 @@ function App({ account }: { account?: GatewayAccount }) {
 
   const [selectedHarness, setSelectedHarnessState] = React.useState("claude-code")
   const [selectedModel, setSelectedModel] = React.useState(account ? "" : "claude-opus-4-6")
+  const accountId = account?.id
   const [sessionError, setSessionError] = React.useState("")
   const [modelError, setModelError] = React.useState("")
   const modelFor = (harness: string) => {
@@ -79,12 +92,12 @@ function App({ account }: { account?: GatewayAccount }) {
   }, [activeTab])
 
   const selectTab = (tab: NavTab) => {
-    setActiveTab(tab)
     setMobileOpen(false)
+    setActiveTab(tab)
   }
 
   const selectSession = (id: string | null) => {
-    setActiveSessionId(id)
+    setChat({ id })
     setMobileOpen(false)
   }
 
@@ -116,7 +129,7 @@ function App({ account }: { account?: GatewayAccount }) {
           return b.id.localeCompare(a.id)
         })
         setModels(sorted)
-        if (account && !sorted.length) setModelError("Your team has no available models in LiteLLM Gateway.")
+        if (accountId && !sorted.length) setModelError("Your team has no available models in LiteLLM Gateway.")
         const preferred = sorted[0]
         if (preferred) {
           setSelectedModel(preferred.id)
@@ -125,7 +138,7 @@ function App({ account }: { account?: GatewayAccount }) {
       }),
       refreshSessions(),
     ]).catch((error) => setModelError(error.message))
-  }, [refreshSessions, account])
+  }, [refreshSessions, accountId])
 
   React.useEffect(() => {
     if (!activeSessionId) {
@@ -182,7 +195,7 @@ function App({ account }: { account?: GatewayAccount }) {
     }).catch(error => {
       if (cancelled) return
       setSessionError(error.message)
-      setActiveSessionId(null)
+      setChat({ id: null })
       void refreshSessions()
     })
 
@@ -192,20 +205,20 @@ function App({ account }: { account?: GatewayAccount }) {
     }
   }, [activeSessionId, refreshSessions])
 
-  const handleSubmitPrompt = async (prompt: string) => {
+  const handleSubmitPrompt = async (prompt: string, mentions?: Mention[]) => {
     if (account && !selectedModel) throw new Error(modelError || "Waiting for your LiteLLM models.")
     if (!activeSessionId) {
       const res = await api.createSession({
-        prompt,
+        prompt, mentions,
         harnessId: selectedHarness,
         modelId: selectedModel,
         operationKey: `op-${crypto.randomUUID()}`,
       })
       await refreshSessions()
-      setActiveSessionId(res.session.id)
-      return
+      setChat({ id: res.session.id })
+    } else {
+      await api.sendMessage(activeSessionId, prompt, activeSession?.isBotChat ? undefined : selectedModel, mentions)
     }
-    await api.sendMessage(activeSessionId, prompt, activeSession?.isBotChat ? undefined : selectedModel)
   }
 
   return (
@@ -224,7 +237,7 @@ function App({ account }: { account?: GatewayAccount }) {
         onDeleteSession={async (id) => {
           try {
             await api.deleteSession(id)
-            if (activeSessionId === id) setActiveSessionId(null)
+            if (activeSessionId === id) setChat({ id: null })
             await refreshSessions()
           } catch (error) {
             setSessionError(error instanceof Error ? error.message : "Could not delete this session.")
@@ -237,7 +250,9 @@ function App({ account }: { account?: GatewayAccount }) {
         </div>
         {modelError && <div className="action-toast" role="alert">{modelError}<button onClick={() => location.reload()}>Retry</button></div>}
         {sessionError && <div className="action-toast" role="alert">{sessionError}<button onClick={() => setSessionError("")}>Dismiss</button></div>}
-        {activeTab === "sessions" && (activeSession?.id ?? null) === activeSessionId && (
+        {/* Keep the draft and undo history when browsing the skill library. */}
+        {(activeTab === "sessions" || activeTab === "skills") && (activeSession?.id ?? null) === activeSessionId &&
+        <React.Activity mode={activeTab === "sessions" ? "visible" : "hidden"}>
           <SessionView
             key={activeSessionId}
             session={activeSession}
@@ -248,8 +263,11 @@ function App({ account }: { account?: GatewayAccount }) {
             models={models}
             selectedHarness={selectedHarness}
             selectedModel={selectedModel}
-            onSelectSession={(id) => { setActiveSessionId(id); void refreshSessions() }}
+            onSelectSession={(id) => { setChat({ id }); void refreshSessions() }}
             onViewBots={() => setActiveTab("bots")}
+            pendingSkill={pendingSkill}
+            onSkillInserted={() => setChat({ id: activeSessionId })}
+            onViewSkills={account?.skillsEnabled && !activeSession?.botId ? () => selectTab("skills") : undefined}
             onManageRepositories={() => setActiveTab("integrations")}
             onChangeHarness={setSelectedHarness}
             onChangeModel={setSelectedModel}
@@ -273,7 +291,7 @@ function App({ account }: { account?: GatewayAccount }) {
               if (!activeSessionId) return
               const res = await api.switchHarness(activeSessionId, harnessId, modelFor(harnessId))
               await refreshSessions()
-              setActiveSessionId(res.session.id)
+              setChat({ id: res.session.id })
             }}
             onDecideApproval={async (approvalId, approved) => {
               await api.decideApproval(approvalId, approved)
@@ -283,12 +301,13 @@ function App({ account }: { account?: GatewayAccount }) {
               }
             }}
           />
-        )}
+        </React.Activity>}
+        {activeTab === "skills" && account?.skillsEnabled && <SkillsPanel onUse={addSkill} hubUrl={account.skillsHubUrl} />}
         {activeTab === "bots" && (
           <BotsPanel
             onOpenSession={(id) => {
               setActiveTab("sessions")
-              setActiveSessionId(id)
+              setChat({ id })
               void refreshSessions()
             }}
           />
@@ -300,15 +319,15 @@ function App({ account }: { account?: GatewayAccount }) {
             onNavigateIntegrations={() => setActiveTab("integrations")}
             onOpenSession={(id) => {
               setActiveTab("sessions")
-              setActiveSessionId(id)
+              setChat({ id })
               void refreshSessions()
             }}
           />
         )}
-        {activeTab === "integrations" && <IntegrationsPanel githubReturn={githubReturn} onGitHubReturnHandled={() => setGitHubReturn(current => current.error ? { ...current, error: null } : current)} gatewaySignIn={Boolean(account?.gatewaySignIn)} onCreateAutomation={(provider) => { setAutomationTrigger(provider); setActiveTab("automations") }} onOpenAdmin={account?.role === "admin" ? () => selectTab("admin") : undefined} />}
-        {activeTab === "admin" && account?.role === "admin" && (
-          <React.Suspense fallback={<p role="status">Loading workspace integrations…</p>}>
-            <WorkspaceIntegrations />
+        {activeTab === "integrations" && <IntegrationsPanel githubReturn={githubReturn} onGitHubReturnHandled={() => setGitHubReturn(current => current.error ? { ...current, error: null } : current)} gatewaySignIn={Boolean(account?.gatewaySignIn)} onCreateAutomation={(provider) => { setAutomationTrigger(provider); setActiveTab("automations") }} onOpenSlackSettings={account?.role === "admin" ? () => { setSettingsSection("slack"); selectTab("settings") } : undefined} />}
+        {activeTab === "settings" && account && (
+          <React.Suspense fallback={<p role="status">Loading settings…</p>}>
+            <Settings account={account} onAccountChange={onAccountChange} section={settingsSection} onSelectSection={setSettingsSection} />
           </React.Suspense>
         )}
       </main>
@@ -318,9 +337,9 @@ function App({ account }: { account?: GatewayAccount }) {
 
 function Root({ initialSlackToken }: { initialSlackToken: string | null }) {
   const [slackToken, setSlackToken] = React.useState(initialSlackToken)
-  return <GatewaySignIn>{account => slackToken
+  return <GatewaySignIn>{(account, update) => slackToken
     ? <SlackProfileLink token={slackToken} onDone={() => setSlackToken(null)} />
-    : <App account={account} />}</GatewaySignIn>
+    : <App account={account} onAccountChange={update} />}</GatewaySignIn>
 }
 
 createRoot(document.getElementById("root")!).render(<Root initialSlackToken={readSlackProfileLink()} />)

@@ -26,7 +26,7 @@ function stripTrailingSlashes(value: string): string {
   return out
 }
 
-function assertHttpUrl(raw: string, options?: { allowlist?: boolean }): URL {
+export function assertHttpUrl(raw: string, options?: { allowlist?: boolean }): URL {
   const parsed = new URL(raw)
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error(`Unsupported URL protocol: ${parsed.protocol}`)
@@ -77,10 +77,11 @@ export function gatewayMcpServers(
 }
 
 // Local endpoints are supplied by the runner after parsing the wire request.
-type AcpTurn = RunnerTurnRequest & { computer?: { url: string; token: string } }
+type LocalServer = { url: string; token: string }
+type AcpTurn = RunnerTurnRequest & { computer?: LocalServer; skillServer?: LocalServer & { instructions: string } }
 
 export function turnMcpServers(
-  req: Pick<AcpTurn, "gatewayMcpToken" | "gatewayBaseUrl" | "delegation" | "hindsight" | "computer">,
+  req: Pick<AcpTurn, "gatewayMcpToken" | "gatewayBaseUrl" | "delegation" | "hindsight" | "computer" | "skillServer">,
   capabilities?: AgentCapabilities,
   traceHeaders: Record<string, string> = injectRunnerTraceHeaders(),
 ): McpServer[] {
@@ -92,10 +93,10 @@ export function turnMcpServers(
       extraTraceHeaders.push({ name, value })
     }
   }
-  if (req.computer) {
-    mcpServers.push({
-      name: "computer", type: "http", url: req.computer.url,
-      headers: [{ name: "Authorization", value: `Bearer ${req.computer.token}` }, ...extraTraceHeaders],
+  for (const [name, server] of [["computer", req.computer], ["skills", req.skillServer]] as const) {
+    if (server) mcpServers.push({
+      name, type: "http", url: server.url,
+      headers: [{ name: "Authorization", value: `Bearer ${server.token}` }, ...extraTraceHeaders],
     })
   }
   if (req.delegation) {
@@ -445,7 +446,9 @@ export class AcpBridge {
                   promptSpan = span
                   promptContext = context.active()
                   return agent.request<PromptResponse>(methods.agent.session.prompt, {
-                    sessionId: sessionId!, prompt: [{ type: "text", text: req.prompt }],
+                    sessionId: sessionId!,
+                    prompt: [{ type: "text", text: req.skillServer && caps?.mcpCapabilities?.http
+                      ? `${req.skillServer.instructions}\n\n${req.prompt}` : req.prompt }],
                   })
                 },
               )

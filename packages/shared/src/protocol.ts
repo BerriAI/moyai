@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { SkillSelection } from "./skills.js"
 import { HarnessEntrySchema } from "./catalog.js"
 
 export const AttributionHeadersSchema = z.object({
@@ -32,6 +33,7 @@ export const RunnerTurnRequestSchema = z.object({
   gatewayBaseUrl: z.string(),
   gatewayApiKey: z.string(),
   gatewayMcpToken: z.string().optional(),
+  skills: z.object({ token: z.string().min(1), selected: SkillSelection }).optional(),
   delegation: McpEndpointSchema.optional(),
   hindsight: McpEndpointSchema.optional(),
   attribution: AttributionHeadersSchema,
