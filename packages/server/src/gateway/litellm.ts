@@ -35,7 +35,7 @@ export class LiteLLMGateway {
       gatewayBaseUrl: `${relayBase}/api/internal/gateway/v1`,
       gatewayApiKey: login.seal("run", access),
       gatewayMcpToken: allowMcp ? login.seal("run-mcp", access) : undefined,
-      skills: skills && { selected: skills, token: login.seal("run-skills", access) },
+      skills: allowMcp ? { selected: skills ?? [], token: login.seal("run-skills", access) } : undefined,
       teamId: user.teamId,
     }
   }
