@@ -1853,17 +1853,14 @@ describe("stale approval expiry", () => {
     assert.equal(response.statusCode, 202, response.body)
     const runId = response.json().run.id
 
-    // Wait for the run to finish
     for (let i = 0; i < 100; i++) {
-      const run = await server.store.getRun(runId)
-      if (run?.finishedAt) break
+      if ((await server.store.getApproval("ap-finish-run"))?.status === "expired") break
       await delay(20)
     }
     const finishedRun = await server.store.getRun(runId)
     assert.ok(finishedRun?.finishedAt, "run must have finished")
 
-    const approvals = await server.store.listApprovals(session.id)
-    const approval = approvals.find(a => a.id === "ap-finish-run")
+    const approval = await server.store.getApproval("ap-finish-run")
     assert.equal(approval?.status, "expired",
       "pending approval must be expired once its run finishes")
   })
