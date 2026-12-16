@@ -8,7 +8,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
-import { it, type TestContext } from "node:test"
+import { after, it, type TestContext } from "node:test"
 import { createRunnerApp } from "@moyai/runner"
 import { runnerBindKeys } from "./runner-bind.fixture.js"
 import type { Run, RunnerTurnRequest, Session, SessionEvent } from "@moyai/shared"
@@ -26,17 +26,23 @@ const enabled = Boolean(databaseUrl && temporalAddress)
 // Webpack-bundling the workflow code on every Worker.create dominates replica
 // startup; bundle it once per test process and share the file with every fork.
 let workflowBundle: Promise<string> | undefined
+let workflowBundleDir: string | undefined
 function prebundledWorkflows(): Promise<string> {
   return workflowBundle ??= (async () => {
     const { code } = await bundleWorkflowCode({
       workflowsPath: fileURLToPath(new URL("./session-workflow.ts", import.meta.url)),
     })
-    const dir = await mkdtemp(join(tmpdir(), "moyai-workflow-bundle-"))
-    const codePath = join(dir, "session-workflow.bundle.js")
+    workflowBundleDir = await mkdtemp(join(tmpdir(), "moyai-workflow-bundle-"))
+    const codePath = join(workflowBundleDir, "session-workflow.bundle.js")
     await writeFile(codePath, code)
     return codePath
   })()
 }
+
+after(async () => {
+  await workflowBundle?.catch(() => {})
+  if (workflowBundleDir) await rm(workflowBundleDir, { recursive: true, force: true })
+})
 
 async function fixture(t: TestContext, holdFirstExecution = false, loseFirstResult = false, stallFirstStream = false,
   allocationGate?: Promise<void>, address = temporalAddress,

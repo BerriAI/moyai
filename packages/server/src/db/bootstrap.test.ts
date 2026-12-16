@@ -8,9 +8,8 @@ import { PostgresStore } from "./store.js"
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
 // Deadlock regressions: the schema bootstrap must never hold locks on two tables at
-// once. A transaction that locks a table the bootstrap reaches late (bots, or rows of
-// checkpoint_archives) and then reads one it altered early (sessions) would otherwise
-// form a lock cycle, and Postgres aborts one side with 40P01.
+// once. Task admission and checkpoint sweeping take locks in a different order
+// from bootstrap; one bootstrap transaction can therefore form a lock cycle.
 async function isolatedDatabase(t: TestContext) {
   const database = `moyai_bootstrap_${randomUUID().replaceAll("-", "")}`
   const admin = new pg.Pool({ connectionString: databaseUrl })
@@ -35,6 +34,29 @@ async function isolatedDatabase(t: TestContext) {
   return { pool, connectionString }
 }
 
+async function waitForBootstrapLock(pool: pg.Pool, client: pg.PoolClient, relation: string) {
+  const { rows: [{ pid }] } = await client.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")
+  const deadline = Date.now() + 5_000
+  do {
+    const { rows } = await pool.query(`
+      SELECT 1 FROM pg_stat_activity a
+      JOIN pg_locks l ON l.pid = a.pid
+      WHERE a.datname = current_database() AND a.wait_event_type = 'Lock'
+        AND l.relation = $2::regclass AND NOT l.granted
+        AND $1 = ANY(pg_blocking_pids(a.pid))
+    `, [pid, relation])
+    if (rows.length) return
+    await delay(20)
+  } while (Date.now() < deadline)
+  assert.fail(`Schema bootstrap did not wait for the test transaction's lock on ${relation}`)
+}
+
+async function beginLockingTransaction(client: pg.PoolClient) {
+  await client.query("BEGIN")
+  // Make the test query see a deadlock before bootstrap can hide it with a retry.
+  await client.query("SET LOCAL deadlock_timeout = '50ms'")
+}
+
 it("bootstraps without deadlocking a task admission that holds the bot lock", { skip: !databaseUrl }, async t => {
   const { pool, connectionString } = await isolatedDatabase(t)
   await pool.query("INSERT INTO bots (id, name, owner_id) VALUES ('bot-deadlock', 'b', 'owner')")
@@ -43,10 +65,10 @@ it("bootstraps without deadlocking a task admission that holds the bot lock", { 
   const rival = new PostgresStore(connectionString)
   try {
     // withTaskLock admission: lock the bot, then read sessions by task key.
-    await client.query("BEGIN")
+    await beginLockingTransaction(client)
     await client.query("SELECT id FROM bots WHERE id = 'bot-deadlock' FOR UPDATE")
     const bootstrapping = rival.init()
-    await delay(500)
+    await waitForBootstrapLock(pool, client, "bots")
     const found = await client.query("SELECT id FROM sessions WHERE task_key = 'missing'")
     assert.equal(found.rows.length, 0)
     await client.query("COMMIT")
@@ -67,13 +89,13 @@ it("bootstraps without deadlocking a checkpoint sweep that holds archive row loc
   try {
     // PostgresCheckpointStore.sweepBatches: row-lock candidates, then delete them
     // while re-checking references against sessions.
-    await client.query("BEGIN")
+    await beginLockingTransaction(client)
     await client.query(`SELECT key FROM checkpoint_archives c
       WHERE c.created_at < clock_timestamp() - interval '1 day'
         AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.latest_checkpoint_key = c.key)
       ORDER BY c.created_at LIMIT 50 FOR UPDATE SKIP LOCKED`)
     const bootstrapping = rival.init()
-    await delay(500)
+    await waitForBootstrapLock(pool, client, "sessions")
     const deleted = await client.query(`DELETE FROM checkpoint_archives a
       WHERE a.key = 'sweep-deadlock'
         AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.latest_checkpoint_key = a.key)
