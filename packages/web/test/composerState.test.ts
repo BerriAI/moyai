@@ -1,9 +1,42 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { acceptsSubmission, composerBlocked, composerControls } from "../src/components/composerState"
+import { acceptsSubmission, composerBlocked, composerControls, submissionRefusal } from "../src/components/composerState"
 
 const idle = { running: false, busy: false, submitting: false, checkpointing: false, queuesFollowUps: true }
 const noQueue = { ...idle, queuesFollowUps: false }
+const unknownQueue = { ...idle, queuesFollowUps: undefined }
+
+test("submits a follow-up while running when queue support is still unknown, letting the server decide", () => {
+  assert.equal(acceptsSubmission("also update the docs", { ...unknownQueue, running: true }), true)
+})
+
+test("keeps Send visible while running when queue support is still unknown", () => {
+  const controls = composerControls("queued follow-up", { ...unknownQueue, running: true })
+  assert.deepEqual(controls.stop, { visible: true, disabled: false })
+  assert.deepEqual(controls.send, { visible: true, disabled: false })
+})
+
+test("explains a refused follow-up while running without queue support instead of staying silent", () => {
+  const refusal = submissionRefusal("also update the docs", { ...noQueue, running: true })
+  assert.ok(refusal)
+  assert.match(refusal, /stop the task or wait/i)
+})
+
+test("gives no refusal reason when the submission is accepted or already evident in the UI", () => {
+  assert.equal(submissionRefusal("hi", { ...idle, running: true }), null)
+  assert.equal(submissionRefusal("hi", { ...unknownQueue, running: true }), null)
+  assert.equal(submissionRefusal("hi", { ...noQueue, running: true }, true), null)
+  assert.equal(submissionRefusal("   ", { ...noQueue, running: true }), null)
+  assert.equal(submissionRefusal("hi", { ...noQueue, running: true, submitting: true }), null)
+  assert.equal(submissionRefusal("hi", { ...noQueue, running: true, busy: true }), null)
+})
+
+test("composer with unknown queue support behaves normally while idle", () => {
+  assert.equal(acceptsSubmission("hello", unknownQueue), true)
+  const controls = composerControls("hello", unknownQueue)
+  assert.equal(controls.stop.visible, false)
+  assert.deepEqual(controls.send, { visible: true, disabled: false })
+})
 
 test("accepts a follow-up while a turn is running so it queues on the server", () => {
   assert.equal(acceptsSubmission("also update the docs", { ...idle, running: true }), true)
