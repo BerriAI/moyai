@@ -2,13 +2,23 @@ import { randomUUID } from "node:crypto"
 import type pg from "pg"
 
 export type WarmSlot = { slot: number; owner: string; sandboxId: string }
+type WarmPoolBounds = { min: number; max: number }
+
+const demandWindowMs = 60_000
+const postgresTarget = `$2::integer + LEAST($3::integer - $2::integer, (
+  SELECT count(*)::integer FROM sandbox_warm_demand AS demand, unnest(demand.allocations) AS allocation
+  WHERE demand.pool = $1 AND allocation > statement_timestamp() - ${demandWindowMs} * interval '1 millisecond'
+))`
 
 export interface WarmSlots {
+  recordAllocation(limit: number): Promise<void>
+  target(bounds: WarmPoolBounds): Promise<number>
   reserve(size: number, holdMs: number, compatibility?: string): Promise<{ slot: number; owner: string } | undefined>
   record(entry: WarmSlot): Promise<boolean>
   publish(entry: WarmSlot, availableMs: number): Promise<boolean>
   take(size: number, compatibility?: string): Promise<WarmSlot | undefined>
-  retire(all: boolean, entry?: WarmSlot): Promise<WarmSlot[]>
+  retire(all: boolean, entry?: WarmSlot, preparingOwners?: readonly string[]): Promise<WarmSlot[]>
+  trim(bounds: WarmPoolBounds, compatibility?: string): Promise<WarmSlot[]>
   free(entry: Pick<WarmSlot, "slot" | "owner">): Promise<void>
   count(size: number, compatibility?: string): Promise<number>
 }
@@ -16,6 +26,23 @@ export interface WarmSlots {
 export class PostgresWarmSlots implements WarmSlots {
   private readonly replica = randomUUID()
   constructor(private readonly db: pg.Pool, private readonly pool: string) {}
+
+  async recordAllocation(limit: number) {
+    if (limit <= 0) return
+    await this.db.query(`
+      INSERT INTO sandbox_warm_demand (pool, allocations) VALUES ($1, ARRAY[clock_timestamp()])
+      ON CONFLICT (pool) DO UPDATE SET allocations = ARRAY(
+        SELECT allocation FROM unnest(array_append(sandbox_warm_demand.allocations, clock_timestamp())) AS allocation
+        ORDER BY allocation DESC LIMIT $2
+      )`, [this.pool, limit])
+  }
+
+  async target({ min, max }: WarmPoolBounds) {
+    if (min === max) return min
+    const { rows } = await this.db.query<{ target: number }>(
+      `SELECT ${postgresTarget} AS target`, [this.pool, min, max])
+    return rows[0].target
+  }
 
   async reserve(size: number, holdMs: number, compatibility = "") {
     const owner = randomUUID()
@@ -68,14 +95,35 @@ export class PostgresWarmSlots implements WarmSlots {
       [this.pool, entry.slot, entry.owner])
   }
 
-  async retire(all: boolean, entry?: WarmSlot) {
+  async retire(all: boolean, entry?: WarmSlot, preparingOwners: readonly string[] = []) {
     const { rows } = await this.db.query<WarmSlot>(`
       UPDATE sandbox_warm_slots SET available_until = NULL, replica = $2
       WHERE pool = $1 AND sandbox_id IS NOT NULL AND expires_at > clock_timestamp()
         AND ((replica = $2 AND ($3 OR available_until IS NULL OR available_until <= clock_timestamp()))
           OR (NOT $3 AND $4::text IS NULL AND available_until <= clock_timestamp()))
         AND ($4::text IS NULL OR owner = $4)
-      RETURNING slot, owner, sandbox_id AS "sandboxId"`, [this.pool, this.replica, all, entry?.owner ?? null])
+        AND NOT (owner = ANY($5::text[]))
+      RETURNING slot, owner, sandbox_id AS "sandboxId"`, [this.pool, this.replica, all, entry?.owner ?? null, preparingOwners])
+    return rows
+  }
+
+  async trim({ min, max }: WarmPoolBounds, compatibility = "") {
+    const { rows } = await this.db.query<WarmSlot>(`
+      WITH surplus AS MATERIALIZED (
+        SELECT slot, owner FROM sandbox_warm_slots
+        WHERE pool = $1 AND compatibility = $4 AND sandbox_id IS NOT NULL
+          AND expires_at > statement_timestamp() AND available_until > statement_timestamp()
+        ORDER BY slot OFFSET (${postgresTarget})
+      ), locked AS (
+        SELECT slots.slot, slots.owner FROM sandbox_warm_slots AS slots
+        JOIN surplus USING (slot, owner)
+        WHERE slots.pool = $1 AND slots.replica = $5
+          AND slots.expires_at > statement_timestamp() AND slots.available_until > statement_timestamp()
+        FOR UPDATE OF slots SKIP LOCKED
+      )
+      UPDATE sandbox_warm_slots AS slots SET available_until = NULL
+      FROM locked WHERE slots.pool = $1 AND slots.slot = locked.slot AND slots.owner = locked.owner
+      RETURNING slots.slot, slots.owner, slots.sandbox_id AS "sandboxId"`, [this.pool, min, max, compatibility, this.replica])
     return rows
   }
 
@@ -90,6 +138,21 @@ export class PostgresWarmSlots implements WarmSlots {
 
 export class LocalWarmSlots implements WarmSlots {
   private readonly slots = new Map<number, { owner: string; compatibility: string; expiresAt: number; sandboxId?: string; availableUntil?: number }>()
+  private allocations: number[] = []
+
+  async recordAllocation(limit: number) {
+    if (limit <= 0) return
+    this.allocations.push(Date.now())
+    if (this.allocations.length > limit) this.allocations.splice(0, this.allocations.length - limit)
+  }
+
+  private refillTarget({ min, max }: WarmPoolBounds, now: number) {
+    return min + Math.min(max - min, this.allocations.filter(time => time > now - demandWindowMs).length)
+  }
+
+  async target(bounds: WarmPoolBounds) {
+    return this.refillTarget(bounds, Date.now())
+  }
 
   async reserve(size: number, holdMs: number, compatibility = "") {
     const now = Date.now()
@@ -129,16 +192,27 @@ export class LocalWarmSlots implements WarmSlots {
     if (this.slots.get(entry.slot)?.owner === entry.owner) this.slots.delete(entry.slot)
   }
 
-  async retire(all: boolean, target?: WarmSlot) {
+  async retire(all: boolean, target?: WarmSlot, preparingOwners: readonly string[] = []) {
     const claimed: WarmSlot[] = []
     const now = Date.now()
     for (const [slot, entry] of this.slots) {
       if (!entry.sandboxId || entry.expiresAt <= now || (!all && (entry.availableUntil ?? 0) > now)) continue
       if (target && entry.owner !== target.owner) continue
+      if (preparingOwners.includes(entry.owner)) continue
       entry.availableUntil = undefined
       claimed.push({ slot, owner: entry.owner, sandboxId: entry.sandboxId })
     }
     return claimed
+  }
+
+  async trim(bounds: WarmPoolBounds, compatibility = "") {
+    const now = Date.now()
+    const ready = [...this.slots].filter(([, entry]) => entry.sandboxId && entry.expiresAt > now
+      && (entry.availableUntil ?? 0) > now && entry.compatibility === compatibility)
+    return ready.sort(([a], [b]) => a - b).slice(this.refillTarget(bounds, now)).map(([slot, entry]) => {
+      entry.availableUntil = undefined
+      return { slot, owner: entry.owner, sandboxId: entry.sandboxId! }
+    })
   }
 
   async count(size: number, compatibility = "") {

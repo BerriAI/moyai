@@ -117,8 +117,20 @@ spec:
             - name: MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS
               value: {{ .Values.opensandbox.readyTimeoutSeconds | quote }}
             {{- end }}
+            {{- if ne .Values.opensandbox.warmPoolSize nil }}
             - name: MOYAI_OPENSANDBOX_WARM_POOL_SIZE
               value: {{ .Values.opensandbox.warmPoolSize | quote }}
+            {{- end }}
+            {{- if ne .Values.opensandbox.warmPoolMin nil }}
+            - name: MOYAI_OPENSANDBOX_WARM_POOL_MIN
+              value: {{ .Values.opensandbox.warmPoolMin | quote }}
+            {{- end }}
+            {{- if ne .Values.opensandbox.warmPoolMax nil }}
+            - name: MOYAI_OPENSANDBOX_WARM_POOL_MAX
+              value: {{ .Values.opensandbox.warmPoolMax | quote }}
+            {{- end }}
+            - name: MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES
+              value: {{ .Values.opensandbox.warmPoolMaxConcurrentCreates | quote }}
             {{- with .Values.opensandbox.blueprintResources }}
             - name: MOYAI_BLUEPRINT_RESOURCES
               value: {{ . | mustToJson | quote }}

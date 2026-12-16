@@ -1306,8 +1306,8 @@ export class SessionOrchestrator {
     const injectedPrompt = [
       `[Moyai Harness Handoff]`,
       `This session was switched from a previous ${sourceHarnessName} session ("${source.title}", id: ${source.id}).`,
-      `The prior conversation transcript has been written to \`${handoffPath}\` in your workspace${stateNote}.`,
-      `Read \`${handoffPath}\` (and inspect the previous harness state directory if needed) to carry over context before answering the user's request below.`,
+      `The prior conversation transcript has been written to \`${handoffPath}\` at the workspace root${stateNote}.`,
+      `Read \`${handoffPath}\` from the workspace root (and inspect the previous harness state directory if needed) to carry over context before answering the user's request below.`,
       ``,
       `User request:`,
       run.prompt,

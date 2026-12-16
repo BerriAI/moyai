@@ -150,6 +150,10 @@ export const appSettingsTable = pgTable("app_settings", {
 })
 
 export const BOOTSTRAP_SQL = `
+CREATE TABLE IF NOT EXISTS sandbox_warm_demand (
+  pool TEXT PRIMARY KEY,
+  allocations TIMESTAMPTZ[] NOT NULL
+);
 CREATE TABLE IF NOT EXISTS sandbox_warm_slots (
   pool TEXT NOT NULL,
   slot INTEGER NOT NULL,
