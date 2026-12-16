@@ -10,6 +10,7 @@ import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { brotliCompressSync, brotliDecompressSync, gzipSync, gunzipSync } from "node:zlib"
+import { CHECKPOINT_UPLOAD_MARGIN_MS } from "@moyai/shared"
 import pg from "pg"
 import { createRunnerApp } from "@moyai/runner"
 import type { RunnerTurnRequest } from "@moyai/shared"
@@ -697,7 +698,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(await started, "portable-default")
   })
 
-  it("sends the default portable memory and CPU with an OpenSandbox create request", async t => {
+  async function sandboxCreatePayload(t: TestContext, blueprintResources?: object, blueprintId?: string) {
     const requests: Request[] = []
     t.mock.method(globalThis, "fetch", async (...args: Parameters<typeof fetch>) => {
       const request = new Request(...args)
@@ -713,14 +714,44 @@ describe("@moyai/server end-to-end lifecycle", () => {
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
       MOYAI_OPENSANDBOX_WARM_POOL_MIN: "0",
       MOYAI_OPENSANDBOX_WARM_POOL_MAX: "0",
+      ...(blueprintResources ? { MOYAI_BLUEPRINT_RESOURCES: JSON.stringify(blueprintResources) } : {}),
     })
     const server = await createServer({ config })
     t.after(() => server.close())
-    const blueprint = server.orchestrator.getBlueprint()
+    const blueprint = server.orchestrator.getBlueprint(blueprintId)
     await assert.rejects(server.sandboxes.allocate("sess-default", blueprint), /test sandbox unavailable/)
     assert.equal(requests.length, 1)
-    const payload = await requests[0].json() as { resourceLimits: unknown }
-    assert.deepEqual(payload.resourceLimits, { cpu: "500m", memory: "4Gi" })
+    return await requests[0].json() as Record<string, unknown>
+  }
+
+  it("sends the default portable memory and CPU with an OpenSandbox create request", async t => {
+    const payload = await sandboxCreatePayload(t)
+    assert.deepEqual(payload.resourceLimits, { cpu: "1", memory: "4Gi" })
+    assert.deepEqual(payload.resourceRequests, { cpu: "500m", memory: "4Gi" })
+  })
+
+  it("leaves resourceRequests absent for blueprints without a CPU request", async t => {
+    const payload = await sandboxCreatePayload(t, undefined, "fast-sandbox-kvm")
+    assert.deepEqual(payload.resourceLimits, { cpu: "2", memory: "4Gi" })
+    assert.equal("resourceRequests" in payload, false)
+  })
+
+  it("keeps a legacy cpu-only override requesting its explicit limit by omitting resourceRequests", async t => {
+    const payload = await sandboxCreatePayload(t, { "portable-default": { cpu: 2 } })
+    assert.deepEqual(payload.resourceLimits, { cpu: "2", memory: "4Gi" })
+    assert.equal("resourceRequests" in payload, false)
+  })
+
+  it("keeps the default portable CPU request under a memory-only override", async t => {
+    const payload = await sandboxCreatePayload(t, { "portable-default": { memory: "32Gi" } })
+    assert.deepEqual(payload.resourceLimits, { cpu: "1", memory: "32Gi" })
+    assert.deepEqual(payload.resourceRequests, { cpu: "500m", memory: "32Gi" })
+  })
+
+  it("sends an explicit cpuRequest override alongside an overridden limit", async t => {
+    const payload = await sandboxCreatePayload(t, { "portable-default": { cpu: 4, cpuRequest: "1" } })
+    assert.deepEqual(payload.resourceLimits, { cpu: "4", memory: "4Gi" })
+    assert.deepEqual(payload.resourceRequests, { cpu: "1", memory: "4Gi" })
   })
 
   it("defaults to Temporal and requires Postgres for session recovery", async () => {
@@ -746,9 +777,34 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const portable = server.orchestrator.getBlueprint("portable-default")
     const kvm = server.orchestrator.getBlueprint("fast-sandbox-kvm")
     assert.equal(portable.cpuLimit, "4")
+    assert.equal(portable.cpuRequest, undefined)
     assert.equal(portable.memoryLimit, "32Gi")
     assert.equal(kvm.cpuLimit, "2")
+    assert.equal(kvm.cpuRequest, undefined)
     assert.equal(kvm.memoryLimit, "16Gi")
+  })
+
+  it("applies an explicit cpuRequest override to the blueprint", async t => {
+    const config = loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
+      MOYAI_TEMPORAL_ENABLED: "false",
+      MOYAI_BLUEPRINT_RESOURCES: JSON.stringify({ "portable-default": { cpuRequest: "250m" } }),
+    })
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const portable = server.orchestrator.getBlueprint("portable-default")
+    assert.equal(portable.cpuLimit, "1")
+    assert.equal(portable.cpuRequest, "250m")
+    assert.equal(portable.memoryLimit, "4Gi")
+  })
+
+  it("rejects CPU requests above the blueprint's effective limit", () => {
+    const parse = (cpuRequest: string, cpu?: number) => loadConfig({
+      MOYAI_BLUEPRINT_RESOURCES: JSON.stringify({ "portable-default": { cpu, cpuRequest } }),
+    })
+    assert.throws(() => parse("1001m"), /CPU request must not exceed the CPU limit/)
+    assert.throws(() => parse("501m", 0.5), /CPU request must not exceed the CPU limit/)
+    assert.equal(parse("1001m", 1.001).blueprintResources?.["portable-default"]?.cpuRequest, "1001m")
   })
 
   it("runs a turn on a warm sandbox, deduplicates by operationKey, checkpoints/releases, resumes, and switches harness", async t => {
@@ -1916,6 +1972,37 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const opts = (checkpointDispatcher as unknown as Record<symbol, { headersTimeout?: number, bodyTimeout?: number }>)[sym]
     assert.equal(opts.headersTimeout, 0)
     assert.equal(opts.bodyTimeout, 0)
+  })
+
+  it("reserves time for upload before the runner checkpoint request expires", async t => {
+    const { server, createSource } = await harnessSwitchFixture(t)
+    const sourceIds = [
+      await createSource("Start on Claude Code"),
+      await createSource("Another Claude Code session"),
+    ]
+    const orchestrator = server.orchestrator as unknown as { storage: CheckpointStorage }
+    const local = orchestrator.storage
+    const relay: CheckpointStorage = { ...local, checkpointTransferTimeoutMs: CHECKPOINT_TRANSFER_TIMEOUT_MS }
+    const realFetch = globalThis.fetch
+    const archiveBudgets: unknown[] = []
+    const deadlines: number[] = []
+    const timeout = AbortSignal.timeout.bind(AbortSignal)
+    t.mock.method(AbortSignal, "timeout", (ms: number) => { deadlines.push(ms); return timeout(ms) })
+    t.mock.method(globalThis, "fetch", (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      if (String(input).endsWith("/checkpoint")) {
+        const { archiveBudgetMs } = JSON.parse(String(init?.body)) as { archiveBudgetMs?: number }
+        archiveBudgets.push(archiveBudgetMs)
+      }
+      return realFetch(input, init)
+    })
+
+    await server.orchestrator.checkpointAndRelease(sourceIds[0]!)
+    orchestrator.storage = relay
+    await server.orchestrator.checkpointAndRelease(sourceIds[1]!)
+
+    assert.deepEqual(archiveBudgets, [local, relay].map(storage =>
+      checkpointRunnerBudgetMs(storage) - (storage.checkpointTransferTimeoutMs ?? 0) - CHECKPOINT_UPLOAD_MARGIN_MS))
+    assert.ok(deadlines.includes(checkpointRunnerBudgetMs(relay)), "the request retains the full relay transfer window")
   })
 
   it("resumes only the checkpointed native session after an interrupted turn loses its sandbox", { skip: !process.env.MOYAI_TEST_DATABASE_URL }, async t => {

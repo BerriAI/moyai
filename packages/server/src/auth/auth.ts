@@ -100,7 +100,8 @@ export function registerProxyApiAuthentication(
     if (request.method === "POST" && [
       "/api/internal/slack", "/api/internal/slack/download", "/api/internal/slack/upload", "/api/internal/slack/attachments",
     ].includes(path)) return
-    // The delegation MCP server authenticates a single active bot turn.
+    // These MCP handlers authenticate their own run-scoped tokens.
+    if (request.method === "POST" && path === "/api/internal/session-lookup/:runId") return
     if (path === "/api/internal/delegation/:runId") return
     // Model and MCP relays authenticate a run capability separately from browser sessions.
     if (isUserScopedAuth(config) && path.startsWith("/api/internal/gateway/")) return

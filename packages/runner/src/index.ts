@@ -96,6 +96,7 @@ function collectTurnSecrets(req: {
   steeringKey?: string
   slackToken?: string
   delegation?: { token?: string }
+  sessionLookup?: { token?: string }
   hindsight?: { token?: string }
   env?: Record<string, string>
 }): string[] {
@@ -108,6 +109,7 @@ function collectTurnSecrets(req: {
   if (req.steeringKey) secrets.push(req.steeringKey)
   if (req.slackToken) secrets.push(req.slackToken)
   if (req.delegation?.token) secrets.push(req.delegation.token)
+  if (req.sessionLookup?.token) secrets.push(req.sessionLookup.token)
   if (req.hindsight?.token) secrets.push(req.hindsight.token)
   for (const [key, value] of Object.entries(process.env)) {
     if (isEnvironmentSecret(key, value)) secrets.push(value)
@@ -231,7 +233,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     resetting = true
     try {
       // An idle sandbox has no turn grants yet. Keep the default spawn environment.
-      const prewarmed = await bridge.prewarm(workspaceDir, false, AbortSignal.timeout(18_000))
+      const prewarmed = await bridge.prewarm(workspaceDir, false, AbortSignal.timeout(18_000), ["claude-code", "codex"])
       return { prewarmed }
     } finally {
       resetting = false
@@ -491,8 +493,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   })
 
   app.post("/checkpoint", async (request, reply) => {
+    const receivedAt = performance.now()
     if (pushing) throw new StaleWriterError("The workspace is busy.")
     const parsed = RunnerCheckpointRequestSchema.parse(request.body)
+    const archiveDeadline = parsed.archiveBudgetMs === undefined ? undefined : receivedAt + parsed.archiveBudgetMs
     if (resetting || !activity.getActivity().canRelease) throw new StaleWriterError("Workspace busy")
     if (computer?.busy) throw new StaleWriterError("The desktop is in use")
     if (isRestorePending()) {
@@ -515,7 +519,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
               () => uploadBundle(parsed.uploadUrl, bundle, allowedOrigins),
             )
             return bundle.bytes
-          })
+          }, archiveDeadline)
         },
       )
       return reply.send({ ok: true, bytes })
