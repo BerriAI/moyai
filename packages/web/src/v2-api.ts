@@ -35,6 +35,8 @@ export type { GitHubRepository, GitHubStatus } from "@moyai/shared"
 export interface ModelItem {
   id: string
   provider: string
+  /** True for LiteLLM auto routers, which pick the underlying model per request. */
+  isAutoRouter?: boolean
 }
 
 export interface SessionDefaults {
@@ -264,6 +266,42 @@ export const api = {
 }
 
 export type StreamState = "connecting" | "open" | "reconnecting" | "closed"
+
+export function subscribeSessions(
+  onSessions: (sessions: Session[]) => void,
+  onStateChange?: (state: StreamState) => void,
+): () => void {
+  let closedByCaller = false
+  let openedOnce = false
+  onStateChange?.("connecting")
+  const es = new EventSource("/api/sessions/stream")
+  es.onopen = () => {
+    if (closedByCaller) return
+    openedOnce = true
+    onStateChange?.("open")
+  }
+  es.onerror = () => {
+    if (closedByCaller) return
+    if (es.readyState === EventSource.CLOSED) {
+      onStateChange?.("closed")
+    } else if (openedOnce || es.readyState === EventSource.CONNECTING) {
+      onStateChange?.("reconnecting")
+    }
+  }
+  es.onmessage = (msg) => {
+    if (closedByCaller) return
+    try {
+      const data = JSON.parse(msg.data) as { sessions?: unknown }
+      if (Array.isArray(data?.sessions)) onSessions(data.sessions as Session[])
+    } catch {
+      // ignore malformed frames
+    }
+  }
+  return () => {
+    closedByCaller = true
+    es.close()
+  }
+}
 
 export function subscribeSessionEvents(
   sessionId: string,

@@ -136,7 +136,7 @@ export class GatewaySettings {
     }
   }
 
-  request(connection: Connection, path: string, init: RequestInit, onUpstreamRequest?: () => void): Promise<Response> {
+  request(connection: Connection, path: string, init: RequestInit, onUpstreamRequest?: () => AbortSignal | void): Promise<Response> {
     if (!connection.token) throw new AccountError("No service account token is configured for the AI gateway.", 503)
     const headers = new Headers(init.headers)
     headers.set("authorization", `Bearer ${connection.token}`)
@@ -146,8 +146,8 @@ export class GatewaySettings {
     } catch {
       throw new AccountError("The AI gateway URL is not valid.", 503)
     }
-    onUpstreamRequest?.()
-    return fetch(target, { ...init, headers, redirect: "error" })
+    const signal = onUpstreamRequest?.() ?? init.signal
+    return fetch(target, { ...init, headers, signal, redirect: "error" })
   }
 
   /** Resolves a relative request path under the validated gateway root, keeping any configured path prefix and never leaving it. */

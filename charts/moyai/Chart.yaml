@@ -2,6 +2,6 @@ apiVersion: v2
 name: moyai
 description: Moyai v2 — Self-hosted orchestration layer for ACP coding harnesses on OpenSandbox
 type: application
-version: 2.1.0
+version: 2.2.0
 appVersion: "2.0.0"
 kubeVersion: ">=1.30.0-0"
