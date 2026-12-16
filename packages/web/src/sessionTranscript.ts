@@ -389,6 +389,12 @@ export async function applySubmittedRun(
   applySessionRevision(++issued.current, applied, () => addRun(run))
 }
 
+export function interruptibleRunId(runs: readonly Run[], sessionId: string | null | undefined) {
+  if (!sessionId) return
+  return runs.find(run => run.sessionId === sessionId && !run.finishedAt &&
+    (run.status === "running" || run.status === "waiting_approval"))?.id
+}
+
 export function coalesceSessionRefresh(refresh: () => Promise<void>, isClosed: () => boolean) {
   let inFlight = false
   let pending = false
