@@ -97,6 +97,14 @@ function isDeletedSandbox(error: unknown): boolean {
     error.error.code !== "KUBERNETES::POD_IP_NOT_AVAILABLE"
 }
 
+const transcriptKinds: readonly SessionEventKind[] = [
+  "user_message", "assistant_delta", "assistant_message", "tool_call", "tool_result",
+  "task_started", "task_result", "status", "error", "harness_switched",
+]
+const conversationKinds: readonly SessionEventKind[] = ["user_message", "assistant_message"]
+const contextCharLimit = 64_000
+const handoffTruncation = "[Earlier transcript content omitted for length.]"
+
 export class SessionBusy extends Error {
   readonly statusCode = 409
   constructor() { super("This session is busy. Check its progress or pending approvals in Moyai.") }
@@ -537,9 +545,10 @@ export class SessionOrchestrator {
     const operationKey = params.operationKey ?? `op-${randomUUID()}`
     const existing = await store.findRunByOperationKey(session.id, operationKey)
     if (existing) return { run: existing, event: undefined, actor: undefined, deduplicated: true }
+    if (!this.durable && session.status === "checkpointing") throw new SessionBusy()
     // With Temporal disabled there is no workflow to serialize these runs.
     // Check under the same session row lock that commits the queued run.
-    if (!this.durable && store instanceof PostgresStore && await store.hasUnfinishedRun(session.id)) {
+    if (!this.durable && await store.hasUnfinishedRun(session.id)) {
       throw new SessionBusy()
     }
     if (session.botId && params.mentions?.length) throw taskError(400, "Mentions require a chat session.")
@@ -580,13 +589,8 @@ export class SessionOrchestrator {
   }
 
   async startTurn(params: TurnInput): Promise<{ run: Run; deduplicated: boolean; event?: SessionEvent }> {
-    const enqueue = async (store: Store, session: Session | null) => {
-      if (!session) throw new Error(`Session ${params.sessionId} not found`)
-      return this.enqueueTurn(store, session, params)
-    }
-    const { run, event, actor, deduplicated } = this.store instanceof PostgresStore
-      ? await this.store.withSession(params.sessionId, enqueue)
-      : await enqueue(this.store, await this.store.getSession(params.sessionId))
+    const { run, event, actor, deduplicated } = await this.store.withSession(params.sessionId,
+      (store, session) => this.enqueueTurn(store, session, params))
     if (deduplicated) return { run, deduplicated: true }
     if (!this.durable && actor) {
       if (event) this.bus.emit(`session:${run.sessionId}`, event)
@@ -759,7 +763,7 @@ export class SessionOrchestrator {
   ) {
     const { sessionId } = run
     const { userId, teamId, interactive } = actor
-    const { events, history, mentions } = await this.turnContext(run)
+    const { history, mentions, before } = await this.turnContext(run)
     const allowTools = interactive && !session.botId
     const access = await this.gateway.runnerAccess(
       userId, run.id, traceparent, allowTools, actor.loginRevision ?? undefined,
@@ -770,7 +774,7 @@ export class SessionOrchestrator {
       userId, teamId: this.gateway.login ? access.teamId : teamId,
       sessionId, runId: run.id, harnessId: harness.id, traceparent, tracestate: currentTracestate(),
     })
-    const handoff = await this.buildHarnessHandoff(session, run, events)
+    const handoff = await this.buildHarnessHandoff(session, run, before)
     const connectors = new Set(mentions?.flatMap(item => item.kind === "connector" ? [item.name] : []))
     const connectorHint = access.gatewayMcpToken && connectors.size
       ? "The user selected these LiteLLM connectors for this request: " + JSON.stringify([...connectors])
@@ -1090,24 +1094,21 @@ export class SessionOrchestrator {
   }
 
   private async turnContext(run: Run) {
-    let mentions: Mention[] | undefined
+    const prompt = await this.store.turnStart(run.sessionId, run.id)
+    const before = prompt?.seq ?? 0
+    const mentions = prompt?.mentions ? Mentions.parse(prompt.mentions) : undefined
     const history: Array<{ role: "user" | "assistant"; content: string }> = []
-    const events = await this.store.listEvents(run.sessionId)
-    const prior = new Set<string | null>([null])
-    for (const event of events) {
-      if (event.runId === run.id) {
-        // Read only the current message, including after a durable worker restart.
-        if (event.kind === "user_message" && event.payload.mentions) mentions = Mentions.parse(event.payload.mentions)
-        break
-      }
-      if (event.kind === "user_message") prior.add(event.runId)
+    let remaining = contextCharLimit
+    const { events } = await this.store.recentTranscript(run.sessionId, before, conversationKinds, contextCharLimit, "history")
+    for (let i = events.length - 1; i >= 0; i--) {
+      const { kind, payload } = events[i]
+      if (typeof payload.text !== "string") continue
+      if (remaining <= 0) break
+      const content = payload.text.length > remaining ? payload.text.slice(-remaining) : payload.text
+      remaining -= content.length
+      history.push({ role: kind === "user_message" ? "user" : "assistant", content })
     }
-    for (const event of events) {
-      if (!prior.has(event.runId) || typeof event.payload.text !== "string") continue
-      if (event.kind === "user_message") history.push({ role: "user", content: event.payload.text })
-      if (event.kind === "assistant_message") history.push({ role: "assistant", content: event.payload.text })
-    }
-    return { events, history, mentions }
+    return { history: history.reverse(), mentions, before }
   }
 
   async deleteSession(sessionId: string) {
@@ -1274,9 +1275,12 @@ export class SessionOrchestrator {
    * Checkpoints workspace + native harness state to durable storage and releases the sandbox.
    * Checks the active-work probe first and retains the sandbox if checkpointing fails.
    */
-  async checkpointAndRelease(sessionId: string): Promise<{ checkpointKey: string }> {
+  async checkpointAndRelease(sessionId: string, fork?: {
+    source: Session
+    publish: (store: Store, source: Session, checkpointKey: string) => Promise<void>
+  }): Promise<{ checkpointKey: string }> {
     return withSpan("moyai.sandbox.checkpoint", { "moyai.session_id": sessionId }, async () => {
-      const session = await this.store.getSession(sessionId)
+      const session = fork?.source ?? await this.store.getSession(sessionId)
       if (!session || !session.sandboxId || !session.sandboxEndpoint) {
         throw new Error(`Session ${sessionId} has no active sandbox to checkpoint`)
       }
@@ -1287,17 +1291,14 @@ export class SessionOrchestrator {
         throw Object.assign(new Error(activity.reason ?? "Cannot release sandbox while work is active"), { statusCode: 409 })
       }
       if (activity.needsRestore) {
-        if (this.durable) {
-          await this.durable.withSession(sessionId, async (tx, current) => {
-            if (!["idle", "failed"].includes(current.status) || current.writerEpoch !== session.writerEpoch ||
-                current.sandboxId !== session.sandboxId || current.latestEventSeq !== session.latestEventSeq) {
-              throw new Error("Session changed during checkpoint probe")
-            }
-            await tx.updateSession(sessionId, { sandboxId: null, sandboxEndpoint: null, status: "paused" })
-          })
-        } else {
-          await this.store.updateSession(sessionId, { sandboxId: null, sandboxEndpoint: null, status: "paused" })
-        }
+        if (fork) throw new Error("The workspace is unavailable for a fresh checkpoint. Resume the session before switching agents.")
+        await this.store.withSession(sessionId, async (tx, current) => {
+          if (!["idle", "failed"].includes(current.status) || current.writerEpoch !== session.writerEpoch ||
+              current.sandboxId !== session.sandboxId || current.latestEventSeq !== session.latestEventSeq) {
+            throw new Error("Session changed during checkpoint probe")
+          }
+          await tx.updateSession(sessionId, { sandboxId: null, sandboxEndpoint: null, status: "paused" })
+        })
         await this.sandboxes.release(session.sandboxId, session.sandboxEndpoint, sessionId)
         await this.emitEvent(sessionId, null, "sandbox_released", { sandboxId: session.sandboxId })
         return { checkpointKey: session.latestCheckpointKey ?? "" }
@@ -1308,17 +1309,15 @@ export class SessionOrchestrator {
       const uploadUrl = await this.storage.getUploadUrl(checkpointKey)
       const started = Date.now()
 
-      if (this.durable) {
-        await this.durable.withSession(sessionId, async (tx, current) => {
-          if (!["idle", "failed"].includes(current.status) || current.writerEpoch !== session.writerEpoch ||
-              current.sandboxId !== session.sandboxId || current.latestEventSeq !== session.latestEventSeq) {
-            throw new Error("Session changed during checkpoint probe")
-          }
-          await tx.updateSession(sessionId, { status: "checkpointing" })
-        })
-      } else {
-        await this.store.updateSession(sessionId, { status: "checkpointing" })
-      }
+      const previousStatus = await this.store.withSession(sessionId, async (tx, current) => {
+        if (!["idle", "failed"].includes(current.status) || current.writerEpoch !== session.writerEpoch ||
+            current.sandboxId !== session.sandboxId || current.sandboxEndpoint !== session.sandboxEndpoint ||
+            current.latestEventSeq !== session.latestEventSeq || (fork && await tx.hasUnfinishedRun(sessionId, false))) {
+          throw new SessionBusy()
+        }
+        await tx.updateSession(sessionId, { status: "checkpointing" })
+        return current.status
+      })
       try {
         const res = await fetch(`${endpoint}/checkpoint`, {
           method: "POST", signal: AbortSignal.timeout(90_000),
@@ -1335,39 +1334,48 @@ export class SessionOrchestrator {
             `Checkpoint failed (${res.status}): ${redactTokens(await res.text().catch(() => ""), uploadUrl)}`,
           )
         }
+        moyaiMetrics.checkpointLatencyMs.record(Date.now() - started, {
+          harness: harness.id,
+          profile: session.runtimeProfile,
+        })
+
+        await this.finishCheckpoint(session, {
+          latestCheckpointKey: checkpointKey,
+          sandboxId: null,
+          sandboxEndpoint: null,
+          status: "paused",
+        }, fork && (async (store, current) => {
+          if (current.latestEventSeq !== session.latestEventSeq) throw new SessionBusy()
+          await fork.publish(store, current, checkpointKey)
+        }))
       } catch (err) {
-        // Persistence-failure retention: keep sandbox bound so work is never lost!
-        await this.finishCheckpoint(session, { status: "idle" })
+        if (!(err instanceof LostOwnership)) await this.finishCheckpoint(session, { status: previousStatus })
         throw err
       }
 
-      moyaiMetrics.checkpointLatencyMs.record(Date.now() - started, {
-        harness: harness.id,
-        profile: session.runtimeProfile,
-      })
-
       const sandboxId = session.sandboxId
-      await this.finishCheckpoint(session, {
-        latestCheckpointKey: checkpointKey,
-        sandboxId: null,
-        sandboxEndpoint: null,
-        status: "paused",
-      })
-      await this.sandboxes.release(sandboxId, session.sandboxEndpoint, sessionId)
-
-      await this.emitEvent(sessionId, null, "sandbox_checkpointed", { checkpointKey })
-      await this.emitEvent(sessionId, null, "sandbox_released", { sandboxId })
+      const sandboxEndpoint = session.sandboxEndpoint
+      const release = async () => {
+        await this.sandboxes.release(sandboxId, sandboxEndpoint, sessionId)
+        await this.emitEvent(sessionId, null, "sandbox_checkpointed", { checkpointKey })
+        await this.emitEvent(sessionId, null, "sandbox_released", { sandboxId })
+      }
+      if (fork) await release().catch(() => console.warn(`Could not finish sandbox cleanup after switching session ${sessionId}.`))
+      else await release()
       return { checkpointKey }
     })
   }
 
-  private async finishCheckpoint(session: Session, patch: Partial<Session>) {
-    if (!this.durable) return this.store.updateSession(session.id, patch)
-    return this.durable.withSession(session.id, async (tx, current) => {
+  private async finishCheckpoint(
+    session: Session, patch: Partial<Session>, publish?: (store: Store, session: Session) => Promise<void>,
+  ) {
+    const finish = async (store: Store, current: Session) => {
       if (current.status !== "checkpointing" || current.writerEpoch !== session.writerEpoch ||
           current.sandboxId !== session.sandboxId) throw new LostOwnership()
-      return tx.updateSession(session.id, patch)
-    })
+      if (publish) await publish(store, current)
+      await store.updateSession(session.id, patch)
+    }
+    return this.store.withSession(session.id, finish)
   }
 
   /**
@@ -1384,20 +1392,13 @@ export class SessionOrchestrator {
     const source = await this.store.getSession(params.sessionId)
     if (!source) throw new Error(`Session ${params.sessionId} not found`)
 
-    // Checkpoint source workspace if active so linked session inherits files
-    let checkpointKey = source.latestCheckpointKey
-    if (source.sandboxId && source.sandboxEndpoint && source.status === "idle") {
-      try {
-        const result = await this.checkpointAndRelease(source.id)
-        checkpointKey = result.checkpointKey
-      } catch {
-        // continue with previous checkpoint if active
-      }
+    if (["allocating", "running", "waiting_approval", "checkpointing"].includes(source.status)) {
+      throw new SessionBusy()
     }
-
-    const linked = await this.createSession({
+    const account = await this.gateway.login?.account(params.userId)
+    const linked = this.newSession({
       userId: params.userId,
-      teamId: source.teamId,
+      teamId: account ? account.user.teamId : source.teamId,
       title: `${source.title} (${params.harnessId})`,
       harnessId: params.harnessId,
       blueprintId: params.blueprintId ?? source.blueprintId,
@@ -1406,40 +1407,44 @@ export class SessionOrchestrator {
       linkedFromSessionId: source.id,
     })
 
-    if (checkpointKey) {
-      await this.store.updateSession(linked.id, { latestCheckpointKey: checkpointKey })
-    }
-
     const sourceHarnessName = this.harnesses.get(source.harnessId)?.name ?? source.harnessId
     const targetHarnessName = this.harnesses.get(params.harnessId)?.name ?? params.harnessId
-    const priorEvents = await this.store.listEvents(source.id)
-    for (const ev of priorEvents) {
-      if (
-        ev.kind === "user_message" ||
-        ev.kind === "assistant_message" ||
-        ev.kind === "tool_call" ||
-        ev.kind === "tool_result" ||
-        ev.kind === "error"
-      ) {
-        const payload =
-          ev.kind === "assistant_message"
-            ? {
-                ...ev.payload,
-                harnessId: ev.payload.harnessId ?? source.harnessId,
-                harnessName: ev.payload.harnessName ?? sourceHarnessName,
-              }
-            : ev.payload
-        await this.emitEvent(linked.id, null, ev.kind, payload)
-      }
+    const publish = async (store: Store, current: Session, checkpointKey: string | null) => {
+      await store.createSession({ ...linked, latestCheckpointKey: checkpointKey })
+      await store.copyTranscript(current, linked.id, transcriptKinds, sourceHarnessName)
+      await store.appendEvent(linked.id, null, "status", {
+        message: `Switched agent from ${sourceHarnessName} to ${targetHarnessName}`,
+      })
+      await store.appendEvent(source.id, null, "harness_switched", {
+        linkedSessionId: linked.id,
+        targetHarnessId: params.harnessId,
+      })
     }
-    await this.emitEvent(linked.id, null, "status", {
-      message: `Switched agent from ${sourceHarnessName} to ${targetHarnessName}`,
-    })
-
-    await this.emitEvent(source.id, null, "harness_switched", {
-      linkedSessionId: linked.id,
-      targetHarnessId: params.harnessId,
-    })
+    if (source.sandboxId) {
+      await this.checkpointAndRelease(source.id, { source, publish })
+    } else {
+      const fork = async (store: Store, current: Session) => {
+        const previous = await store.latestSwitch(source.id)
+        if (typeof previous?.linkedSessionId === "string") {
+          const existing = await store.getSession(previous.linkedSessionId)
+          if (existing?.linkedFromSessionId === source.id) {
+            if (existing.userId === linked.userId && existing.harnessId === linked.harnessId && existing.modelId === linked.modelId &&
+                existing.blueprintId === linked.blueprintId) return existing
+            throw taskError(409, "This session already switched agents. Continue from the linked session.")
+          }
+        }
+        if (source.status !== current.status || source.latestEventSeq !== current.latestEventSeq ||
+            current.sandboxId || source.latestCheckpointKey !== current.latestCheckpointKey ||
+            await store.hasUnfinishedRun(source.id, false)) throw new SessionBusy()
+        if (!current.latestCheckpointKey && current.writerEpoch > 0) {
+          throw taskError(409, "Cannot switch agents: the source workspace is unavailable and has no checkpoint.")
+        }
+        await publish(store, current, current.latestCheckpointKey)
+      }
+      const existing = await this.store.withSession(source.id, fork)
+      if (existing) return existing
+    }
+    this.bus.emit(`session:${source.id}`)
     return (await this.store.getSession(linked.id))!
   }
 
@@ -1452,13 +1457,12 @@ export class SessionOrchestrator {
   private async buildHarnessHandoff(
     session: Session,
     run: Run,
-    events: SessionEvent[],
+    before: number,
   ): Promise<{ prompt: string; workspaceFiles: Record<string, string> }> {
     if (!session.linkedFromSessionId) {
       return { prompt: run.prompt, workspaceFiles: {} }
     }
-    const runs = await this.store.listRuns(session.id)
-    if (runs.some(other => other.status === "completed")) {
+    if (await this.store.hasCompletedRun(session.id)) {
       return { prompt: run.prompt, workspaceFiles: {} }
     }
 
@@ -1470,7 +1474,7 @@ export class SessionOrchestrator {
     const sourceHarness = this.harnesses.get(source.harnessId)
     const sourceHarnessName = sourceHarness?.name ?? source.harnessId
     const statePaths = sourceHarness?.nativeStatePaths ?? []
-
+    const { events, truncated } = await this.store.recentTranscript(session.id, before, transcriptKinds, contextCharLimit, "handoff")
     const transcriptLines: string[] = [
       `# Prior Session Handoff`,
       ``,
@@ -1484,25 +1488,64 @@ export class SessionOrchestrator {
       ``,
     ]
 
-    let hasMessages = false
-    for (const evt of events) {
-      if (evt.runId !== null) continue
-      if (evt.kind === "user_message") {
-        hasMessages = true
-        transcriptLines.push(`### User`, ``, String(evt.payload.text ?? ""), ``)
-      } else if (evt.kind === "assistant_message") {
-        hasMessages = true
-        const harnessName = evt.payload.harnessName ?? sourceHarnessName
-        transcriptLines.push(`### Assistant (${harnessName})`, ``, String(evt.payload.text ?? ""), ``)
-      } else if (evt.kind === "tool_call") {
-        hasMessages = true
-        transcriptLines.push(`> Tool call: ${String(evt.payload.name ?? "tool")}`, ``)
+    const entries: string[] = []
+    const finishedTasks = new Set(events.filter(e => e.kind === "task_result").map(e => e.payload.taskId))
+    const tools = new Map<unknown, string>()
+    let streaming: { name: string; text: string } | undefined
+    function flushStreaming() {
+      if (streaming?.text.trim()) entries.push(`### Assistant (${streaming.name})\n\n${streaming.text}\n`)
+      streaming = undefined
+    }
+    for (const { kind, payload } of events) {
+      const text = String(payload.text ?? payload.message ?? "")
+      const name = String(payload.harnessName ?? sourceHarnessName)
+      if (kind === "assistant_delta") {
+        streaming ??= { name, text: "" }
+        streaming.text += text
+        continue
+      }
+      flushStreaming()
+      switch (kind) {
+        case "assistant_message":
+          entries.push(`### Assistant (${name})\n\n${text}\n`)
+          break
+        case "user_message":
+          tools.clear()
+          entries.push(`### User\n\n${text}\n`)
+          break
+        case "tool_call":
+          if (tools.has(payload.callId)) break
+          tools.set(payload.callId, String(payload.name ?? "tool"))
+          entries.push(`> Tool call: ${tools.get(payload.callId)}\n`)
+          break
+        case "tool_result":
+          if (tools.has(payload.callId)) {
+            entries.push(`> Tool ${payload.isError ? "failed" : "completed"}: ${tools.get(payload.callId)}\n`)
+          }
+          break
+        case "task_started":
+        case "task_result":
+          if (kind === "task_started" && finishedTasks.has(payload.taskId)) break
+          entries.push(`### Background task: ${String(payload.title ?? "")}\n\n${text || String(payload.status ?? "Started")}\n`)
+          break
+        case "status":
+        case "error":
+        case "harness_switched":
+          if (text) entries.push(text + "\n")
+          else if (kind === "harness_switched") entries.push("Agent switched\n")
+          break
       }
     }
-
-    if (!hasMessages) {
-      transcriptLines.push(`(No prior conversation messages recorded.)`, ``)
-    }
+    flushStreaming()
+    if (!entries.length) entries.push("(No prior conversation messages recorded.)")
+    const header = transcriptLines.join("\n").slice(0, 4096)
+    const overhead = header.length + handoffTruncation.length + 2
+    let start = entries.length
+    let remaining = contextCharLimit - overhead
+    while (start && remaining >= entries[start - 1].length + 1) remaining -= entries[--start].length + 1
+    const clipped = start && remaining > 0 ? entries[start - 1].slice(-remaining) : ""
+    const tail = clipped + entries.slice(start).join("\n")
+    const omission = truncated || start > 0 ? handoffTruncation + "\n\n" : ""
 
     const handoffPath = ".moyai/handoff-context.md"
     const stateNote =
@@ -1512,7 +1555,7 @@ export class SessionOrchestrator {
 
     const injectedPrompt = [
       `[Moyai Harness Handoff]`,
-      `This session was switched from a previous ${sourceHarnessName} session ("${source.title}", id: ${source.id}).`,
+      `This session was switched from a previous ${sourceHarnessName} session ("${source.title.slice(0, 200)}", id: ${source.id}).`,
       `The prior conversation transcript has been written to \`${handoffPath}\` at the workspace root${stateNote}.`,
       `Read \`${handoffPath}\` from the workspace root (and inspect the previous harness state directory if needed) to carry over context before answering the user's request below.`,
       ``,
@@ -1523,7 +1566,7 @@ export class SessionOrchestrator {
     return {
       prompt: injectedPrompt,
       workspaceFiles: {
-        [handoffPath]: transcriptLines.join("\n"),
+        [handoffPath]: header + omission + tail,
       },
     }
   }
