@@ -7,13 +7,14 @@ import {
   SendMessageInputSchema,
   SwitchHarnessInputSchema,
   type Run,
+  type Session,
   type SessionEvent,
 } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { SkillsHub } from "../gateway/skills.js"
 import { isEventCursor, type SessionOrchestrator } from "../runtime/lifecycle.js"
-import { getRequestUser } from "../auth/auth.js"
+import { getRequestUser, type Authenticator } from "../auth/auth.js"
 
 // A web retry can replay a workspace run. Both responses must show only the
 // authored text, keeping any additional execution context inside the runner.
@@ -40,6 +41,7 @@ export function registerSessionRoutes(
   store: Store,
   orchestrator: SessionOrchestrator,
   skills: SkillsHub,
+  authenticate: Authenticator,
 ): void {
   const eventStreams = new Set<ServerResponse>()
   let draining = false
@@ -96,21 +98,77 @@ export function registerSessionRoutes(
       }
     }
 
-    const unsubscribe = orchestrator.watchSessions(
+    let closed = false
+    let unsubscribe = () => {}
+    let heartbeat: NodeJS.Timeout | null = null
+    const close = () => {
+      if (closed) return
+      closed = true
+      eventStreams.delete(reply.raw)
+      if (heartbeat) clearInterval(heartbeat)
+      unsubscribe()
+      if (!reply.raw.writableEnded) reply.raw.end()
+    }
+
+    const verifyViewer = async (): Promise<boolean> => {
+      try {
+        const viewer = await authenticate(request)
+        return Boolean(viewer && viewer.id === user.id)
+      } catch {
+        return false
+      }
+    }
+
+    let pendingSessions: Session[] | null = null
+    let flushing = false
+    let initialSent = false
+    const flushSessions = async () => {
+      if (flushing || closed) return
+      flushing = true
+      try {
+        while (pendingSessions && !closed) {
+          const next = pendingSessions
+          pendingSessions = null
+          if (initialSent && !(await verifyViewer())) {
+            close()
+            return
+          }
+          if (closed || reply.raw.writableEnded) return
+          initialSent = true
+          sendSse({ sessions: next })
+        }
+      } finally {
+        flushing = false
+      }
+    }
+
+    unsubscribe = orchestrator.watchSessions(
       user.id,
-      sessions => sendSse({ sessions }),
-      () => { reply.raw.end() },
+      sessions => {
+        if (closed) return
+        pendingSessions = sessions
+        void flushSessions()
+      },
+      () => { close() },
     )
 
-    const heartbeat = setInterval(() => {
-      if (!reply.raw.writableEnded) reply.raw.write(": ping\n\n")
+    let heartbeatChecking = false
+    heartbeat = setInterval(() => {
+      if (closed || heartbeatChecking) return
+      heartbeatChecking = true
+      void verifyViewer().then(valid => {
+        if (closed) return
+        if (!valid) {
+          close()
+          return
+        }
+        if (!reply.raw.writableEnded) reply.raw.write(": ping\n\n")
+      }).finally(() => {
+        heartbeatChecking = false
+      })
     }, 15_000)
 
-    reply.raw.on("close", () => {
-      eventStreams.delete(reply.raw)
-      clearInterval(heartbeat)
-      unsubscribe()
-    })
+    reply.raw.on("close", close)
 
     return reply
   })

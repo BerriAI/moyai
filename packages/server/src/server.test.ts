@@ -14,9 +14,11 @@ import { createRunnerApp } from "@moyai/runner"
 import type { RunnerTurnRequest } from "@moyai/shared"
 import { Sandbox, SandboxApiException } from "@alibaba-group/opensandbox"
 import { loadConfig } from "./config.js"
-import { PostgresStore } from "./db/store.js"
+import { MemoryStore, PostgresStore } from "./db/store.js"
 import { LiteLLMGateway } from "./gateway/litellm.js"
 import { createServer, type MoyaiServer } from "./index.js"
+import { registerSessionRoutes } from "./routes/sessions.js"
+import Fastify from "fastify"
 import {
   SessionOrchestrator,
   checkpointDispatcher,
@@ -2271,6 +2273,50 @@ describe("@moyai/server end-to-end lifecycle", () => {
     t.after(() => server.close())
     const res = await server.app.inject({ method: "GET", url: "/api/sessions/stream" })
     assert.equal(res.statusCode, 401)
+  })
+
+  it("closes GET /api/sessions/stream without sending updates after login is revoked", async t => {
+    const config = loadConfig({
+      MOYAI_AUTH_MODE: "dev",
+      MOYAI_CHECKPOINT_STORAGE: "local",
+      MOYAI_TEMPORAL_ENABLED: "false",
+    })
+    const store = new MemoryStore()
+    await store.init()
+    const orchestrator = new SessionOrchestrator(config, store, {} as never, {} as never, {} as never)
+    let revoked = false
+    const app = Fastify()
+    registerSessionRoutes(app, config, store, orchestrator, {} as never, async () =>
+      revoked ? null : { id: "user-dev", email: "dev@moyai.local", name: "Developer", role: "admin", teamId: null },
+    )
+    t.after(async () => {
+      await app.close()
+      await store.close()
+    })
+
+    const address = await app.listen({ host: "127.0.0.1", port: 0 })
+    const controller = new AbortController()
+    t.after(() => controller.abort())
+    const response = await fetch(`${address}/api/sessions/stream`, { signal: controller.signal })
+    assert.equal(response.status, 200)
+
+    const reader = response.body!.getReader()
+    const decoder = new TextDecoder()
+    const firstChunk = await reader.read()
+    assert.equal(firstChunk.done, false)
+    const initialText = decoder.decode(firstChunk.value, { stream: true })
+    assert.match(initialText, /"sessions":\[\]/)
+
+    revoked = true
+    await orchestrator.createSession({ userId: "user-dev", title: "Secret after password reset" })
+
+    let remaining = ""
+    while (true) {
+      const { value, done } = await reader.read()
+      if (value) remaining += decoder.decode(value, { stream: true })
+      if (done) break
+    }
+    assert.equal(remaining.includes("Secret after password reset"), false)
   })
 
   it("preserves a replacement binding during deleted-sandbox cleanup without Temporal", { skip: !databaseUrl, timeout: 5000 }, async t => {
