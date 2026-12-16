@@ -311,7 +311,7 @@ describe("ACP process reuse", () => {
       if (error.code !== "ENOENT") throw error
       return ""
     })).trim().split("\n").filter(Boolean)
-      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; systemPrompt?: { mode: string; content: Array<{ type: string; text: string }> }; mcpNames?: string[]; mcpToolTimeout?: string; mcpStartupWait?: string; turnContext?: Record<string, string>; envSession?: string; envRun?: string; envTrace?: string; hasGitCredentials: boolean; usesGatewayRelay: boolean })
+      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; systemPrompt?: { mode: string; content: Array<{ type: string; text: string }> }; mcpNames?: string[]; mcpToolTimeout?: string; mcpStartupWait?: string; turnContext?: Record<string, string>; envSession?: string; envRun?: string; envTrace?: string })
   }
 
   function request() {
@@ -496,8 +496,8 @@ describe("ACP process reuse", () => {
     const prompt = (await messages()).slice(start + idle.length).find(line => line.method === "session/prompt")
     assert.ok(prompt)
     assert.notEqual(prompt.pid, prepared.pid)
-    assert.equal(prompt.hasGitCredentials, true)
-    assert.equal(prompt.usesGatewayRelay, true)
+    assert.ok("hasGitCredentials" in prompt && prompt.hasGitCredentials === true)
+    assert.ok("usesGatewayRelay" in prompt && prompt.usesGatewayRelay === true)
   })
 
   it("separates ACP phases without splitting a word around a tool result", async t => {
