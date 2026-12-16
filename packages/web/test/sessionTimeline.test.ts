@@ -605,3 +605,23 @@ test("an incomplete continuation cannot repeat the start of its phase after a di
     assert.deepEqual(rows(events), ["Checking.", ["Read"], "Hello", "Finish", " world!"])
   }
 })
+
+test("a final answer can start with the same sentence as an earlier update", () => {
+  for (const segments of [undefined, ["Checking. All clear."], ["Checking.", "Checking. All clear."]]) {
+    assert.deepEqual(rows([
+      event("assistant_delta", { text: "Checking." }),
+      event("tool_call", { name: "Read", callId: "a" }),
+      event("assistant_delta", { text: "Checking. All" }),
+      event("assistant_message", { text: "Checking. All clear.", segments }),
+    ]), ["Checking.", ["Read"], "Checking. All clear."])
+  }
+})
+
+test("a shared opening alone cannot prove the last phase contains a prior update", () => {
+  assert.deepEqual(rows([
+    event("assistant_delta", { text: "Saved." }),
+    event("user_message", { text: "What changed?" }),
+    event("assistant_delta", { text: "Old draft" }),
+    event("assistant_message", { text: "Saved. Three files changed.", segments: ["Saved. Three files changed."] }),
+  ]), ["Saved.", "What changed?", "Saved. Three files changed."])
+})

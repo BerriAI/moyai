@@ -106,24 +106,29 @@ function finalParts(event: SessionEvent, messages: Message[], atTail: boolean, s
   if (typeof answer !== "string" || !answer.trim() || answer === existing.at(-1) ||
     answer === existing.join("") || answer === joinTextSegments(existing)) return existing
 
-  // The last ACP phase may span several inserts. Match whole rows at its
-  // start, keeping whitespace inside the phase even when it has no own row.
-  const prior = atTail ? streamed.slice(0, -1) : streamed
-  const joined = prior.join("")
-  for (const full of parts.length > 1 ? [parts.join(""), answer] : [answer]) {
+  // A final answer can intentionally repeat an earlier sentence. The live
+  // continuation is stronger evidence than a match against a previous row.
+  const tail = atTail ? existing.at(-1) : undefined
+  if (tail && answer.startsWith(tail)) return [...prefix, answer]
+
+  // A direction can split a phase. Strip only complete rows when the final
+  // text continues the stream through the current insertion point.
+  if (tail) {
+    const joined = streamed.join("")
     let offset = 0
-    for (const row of prior) {
-      if (joined.length - offset < full.length && row.trim() && full.startsWith(joined.slice(offset))) {
-        const rest = full.slice(joined.length - offset)
-        if (atTail && rest.startsWith(existing.at(-1)!)) return [...prefix, rest]
-        if (rest.trim() && /^\s/.test(rest)) return [...prefix, rest.trimStart()]
+    for (const row of streamed) {
+      if (joined.length - offset <= answer.length && answer.startsWith(joined.slice(offset))) {
+        return [...prefix, answer.slice(joined.length - offset - tail.length)]
       }
       offset += row.length
     }
   }
-  for (const prior of [joinTextSegments(prefix), prefix.join("")]) {
-    if (prior && answer.startsWith(prior) && /^\s/.test(answer.slice(prior.length))) {
-      return [...prefix, answer.slice(prior.length).trimStart()]
+  // Legacy completions can concatenate all progress with a corrected answer.
+  if (!parts.length) {
+    for (const prior of [joinTextSegments(prefix), prefix.join("")]) {
+      if (prior && answer.startsWith(prior) && /^\s/.test(answer.slice(prior.length))) {
+        return [...prefix, answer.slice(prior.length).trimStart()]
+      }
     }
   }
   return [...prefix, answer]
