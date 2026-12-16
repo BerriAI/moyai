@@ -18,6 +18,7 @@ import {
 } from "@moyai/shared"
 import { computerToolName } from "./computer/events.js"
 import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
+import { BACKGROUND_WAIT_INSTRUCTIONS } from "./background-wait.js"
 import { AcpRelay, type AcpRelaySession } from "./acp-relay.js"
 import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, withGitHubCredentials, withoutGitHubCredentials } from "./github-credentials.js"
 import { getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
@@ -1546,6 +1547,7 @@ export class AcpBridge {
                     entry.capabilities?.sessionCapabilities?.systemPrompt ? null : MOYAI_PRODUCT_PROMPT,
                     req.workspaceInstructions,
                     req.skillServer && entry.capabilities?.mcpCapabilities?.http ? req.skillServer.instructions : null,
+                    req.additionalServers?.wait && entry.capabilities?.mcpCapabilities?.http ? BACKGROUND_WAIT_INSTRUCTIONS : null,
                     cwd !== workspaceRoot ? [
                       `Moyai workspace root: ${workspaceRoot} (separate from the repository working directory).`,
                       `Resolve Moyai workspace-relative paths against this root, not the current repository. Use absolute paths for workspace metadata, prior harness state, and checkout destinations (for example, ${join(workspaceRoot, ".moyai/handoff-context.md")}, ${join(workspaceRoot, ".moyai/repositories.json")}, and ${join(workspaceRoot, "repositories/<owner>/<name>")}).`,
