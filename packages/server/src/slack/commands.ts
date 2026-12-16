@@ -1,6 +1,7 @@
-import { DEFAULT_HARNESSES, SLACK_COMMAND_KEYWORDS } from "@moyai/shared"
+import { DEFAULT_HARNESSES, FEEDBACK_EXPECTATIONS_MAX, SLACK_COMMAND_KEYWORDS, stripFeedbackQuotes } from "@moyai/shared"
 import type { Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
+import { captureSessionFeedback, FEEDBACK_ACK, FEEDBACK_USAGE } from "../session-feedback.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { SessionBusy, type SessionOrchestrator } from "../runtime/lifecycle.js"
 import type { SenderProfile, WorkspaceMessages, WorkspaceSessions } from "../workspace/messages.js"
@@ -18,6 +19,7 @@ export const slackCommandHelp = [
   "• `@Moyai /agent` — show the agent and the ones available",
   "• `@Moyai /agent <agent> [model-id]` — switch the coding agent; the thread continues in a linked session",
   "• `@Moyai /allow @teammate` and `@Moyai /revoke @teammate` — change who can steer",
+  "• `@Moyai /feedback <what you expected>` — flag this session for admin review",
   "• `@Moyai /help` — show this list",
 ].join("\n")
 
@@ -40,6 +42,11 @@ export function parseSlackCommand(rawText: string, botUserId: string): SlackComm
     const target = rest.length === 1 ? /^<@([A-Z0-9]+)>$/i.exec(rest[0]) : null
     if (target) return { action, target: target[1] }
     return slash ? { action: "help" } : undefined
+  }
+  if (action === "feedback") {
+    // Free text: keep the raw remainder (an empty one gets a usage reply).
+    if (!slash) return
+    return { action: "feedback", expectations: stripFeedbackQuotes(mention[2].trim().slice(keyword.length)) }
   }
   if (!slash) return
   // Slack may wrap a pasted identifier in code formatting.
@@ -195,6 +202,10 @@ export class SlackSessionCommands {
   ): Promise<string | null | undefined> {
     const { installation, channel, threadTs } = request
     let { command } = request
+    if (command?.action === "feedback") {
+      return session ? this.recordFeedback(session, command.expectations, sender.senderId)
+        : "Start a session in this thread first."
+    }
     if (command && (command.action !== "model" && command.action !== "agent")) return slackCommandHelp
     if (!threadTs) return
     if (!session) {
@@ -238,6 +249,14 @@ export class SlackSessionCommands {
     if (rebound) await this.threads.watch(installation, channel, threadTs, linked.id, sender.senderId)
     const suffix = rebound ? " This thread now continues there." : ` Follow it in Moyai; this thread stays on the previous session.`
     return `Switched to ${target.name} with model \`${linked.modelId}\` in a linked session${withLink(this.sessionLink(linked.id))}.${suffix}`
+  }
+
+  /** Files a /feedback report for this thread's session. Any linked sender in the thread may report. */
+  async recordFeedback(session: Session, expectations: string, reporter: string) {
+    const trimmed = expectations.trim().slice(0, FEEDBACK_EXPECTATIONS_MAX)
+    if (!trimmed) return FEEDBACK_USAGE
+    await captureSessionFeedback(this.store, session, { expectations: trimmed, reporter, surface: "slack" })
+    return FEEDBACK_ACK
   }
 
   private async setModel(sessionId: string, currentModelId: string, modelId: string) {

@@ -139,7 +139,7 @@ export function slackVisibleText(text: string, botUserId?: string) {
     .replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&")
 }
 
-export const SLACK_COMMAND_KEYWORDS = ["model", "agent", "harness", "help", "commands", "allow", "revoke"] as const
+export const SLACK_COMMAND_KEYWORDS = ["model", "agent", "harness", "help", "commands", "allow", "revoke", "feedback"] as const
 
 export const SLACK_COMMANDS_SUMMARY =
   "Slack thread commands require tagging @Moyai first: " +
@@ -147,7 +147,8 @@ export const SLACK_COMMANDS_SUMMARY =
   "`@Moyai /model <model-id>` (switch model from the next turn), " +
   "`@Moyai /agent` (show current and available agents; alias `/harness`), " +
   "`@Moyai /agent <agent> [model-id]` (switch coding agent into a linked session; alias `/harness`), " +
-  "`@Moyai /allow @teammate` and `@Moyai /revoke @teammate` (change who can steer), and " +
+  "`@Moyai /allow @teammate` and `@Moyai /revoke @teammate` (change who can steer), " +
+  "`@Moyai /feedback <what you expected>` (flag this session for admin review with what should have happened), and " +
   "`@Moyai /help` (list commands; alias `/commands`). " +
   "Only the session owner can change the model, agent, or steering access; the owner can also switch models or agents in plain English (for example, `@Moyai switch model to <model>` or `@Moyai use <agent>`), and send `link` or `unlink` in a DM to manage Slack profile linking."
 
