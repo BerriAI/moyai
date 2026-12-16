@@ -831,7 +831,10 @@ export class AcpBridge {
           continue
         }
         if (current.busy) throw new Error("ACP session already has an active turn")
-        const invalidation = current.cwd !== cwd || current.fingerprint !== fingerprint ? "config_changed"
+        const canRebindCheckout = useGatewayRelay && req.harness.command === "claude-code-acp"
+          && current.cwd === workspaceRoot && cwd !== workspaceRoot
+          && Boolean(current.sessionId && current.capabilities?.sessionCapabilities?.resume)
+        const invalidation = (current.cwd !== cwd && !canRebindCheckout) || current.fingerprint !== fingerprint ? "config_changed"
           : current.directGatewayKey !== directGatewayKey ? "credential_changed"
           : current.sessionId !== req.nativeSessionId ? "session_changed"
           : current.connection.signal.aborted || current.child.exitCode !== null || current.child.signalCode !== null
@@ -1093,6 +1096,7 @@ export class AcpBridge {
           const modelBaseUrl = useGatewayRelay ? entry.relay!.gatewayUrl : req.gatewayBaseUrl
           const modelApiKey = useGatewayRelay ? "<RUNNER_RELAY>" : req.gatewayApiKey
           const agent = entry.connection.agent
+          const rebindingCheckout = entry.cwd !== cwd
           let promptSent = false
           let reusable = false
           const segments: string[] = []
@@ -1397,7 +1401,7 @@ export class AcpBridge {
                     throw error
                   }
                 })
-                if (entry.initialized && !entry.capabilities) {
+                if (rebindingCheckout || (entry.initialized && !entry.capabilities)) {
                   clearTimeout(requestTimer)
                   requestTimer = timeout("setup", this.setupTimeoutMs)
                 }
@@ -1406,13 +1410,13 @@ export class AcpBridge {
               // A handoff prompt already embeds the prior conversation. It needs no history prefix, and
               // every retry carries it again, so a new native session can be published before the prompt.
               const promptHasContext = req.priorContext === "handoff"
-              if (!sessionId || !entry.capabilities) {
-                const init = entry.initialized ?? await this.initialize(entry, req.harness.id)
-                const caps = init.agentCapabilities ?? {}
+              if (rebindingCheckout || !sessionId || !entry.capabilities) {
+                const init = rebindingCheckout ? undefined : entry.initialized ?? await this.initialize(entry, req.harness.id)
+                const caps = init?.agentCapabilities ?? entry.capabilities ?? {}
                 if (req.harness.command === "codex-acp" && caps?.providers && !isOpenAiDirect) {
                   await configureCodexProvider(agent, modelBaseUrl, modelApiKey, turnScoped ? acpTraceHeaders : {})
                 } else {
-                  const auth = init.authMethods?.find(m => ["api-key", "openai-api-key", "codex-api-key"].includes(m.id))
+                  const auth = init?.authMethods?.find(m => ["api-key", "openai-api-key", "codex-api-key"].includes(m.id))
                   if (auth && modelApiKey) {
                     await withRunnerSpan(
                       "moyai.runner.acp.authenticate",
@@ -1466,6 +1470,7 @@ export class AcpBridge {
                       throw new Error("Adapter cannot restore this conversation. Start a new session to continue.")
                     }
                   } catch (resumeError) {
+                    if (rebindingCheckout && attempt === 0 && !signal.aborted && !this.closed) return false
                     if (!isNativeSessionNotFound(resumeError)) throw resumeError
                     await createNewSession()
                     recoveringNativeSession = !promptHasContext
@@ -1508,12 +1513,15 @@ export class AcpBridge {
                   }
                 }
                 entry.capabilities = caps
-                const steering = init._meta?.steering
-                entry.supportsSteering = Boolean(steering && typeof steering === "object" && "supported" in steering && steering.supported === true)
+                if (init) {
+                  const steering = init._meta?.steering
+                  entry.supportsSteering = Boolean(steering && typeof steering === "object" && "supported" in steering && steering.supported === true)
+                }
                 entry.initialized = undefined
                 entry.prewarmModel = undefined
                 entry.preparedSession = undefined
                 entry.sessionId = sessionId
+                entry.cwd = cwd
               }
               if (req.replyServer && (!entry.capabilities?.mcpCapabilities?.http || !upstreamMcp.some(server => server.name === req.replyServer))) {
                 emit({ type: "status", code: "reply_unavailable", message: "Reply tools are unavailable for this turn." })

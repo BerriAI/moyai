@@ -921,6 +921,58 @@ describe("ACP process reuse", () => {
     assert.equal(setup?.setupCwd, workspace)
   })
 
+  it("rebinds a gateway-relayed Claude conversation to the sole checkout without reinitializing", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const workspace = await mkdtemp(join(root, "workspace-"))
+    const repo = join(workspace, "repositories", "example", "project")
+    await mkdir(repo, { recursive: true })
+    const req = { ...request(), gatewayBaseUrl: "https://gateway.example/api/internal/gateway/v1",
+      workspaceInstructions: "Follow project instructions." }
+    const nativeSessionId = await turn(bridge, req, workspace, "Follow project instructions.\n\nhello")
+    const initial = (await messages()).at(-1)!
+    assert.ok(nativeSessionId)
+
+    execFileSync("git", ["init", "--quiet", repo])
+    const offset = (await messages()).length
+    const events: RunnerStreamEvent[] = []
+    const resumed = { ...req, runId: "after-clone", nativeSessionId }
+    await bridge.runTurn(resumed, workspace, new AbortController().signal, event => events.push(event))
+    assert.equal(events.at(-1)?.type, "complete")
+    const calls = (await messages()).slice(offset)
+    const setup = calls.find(line => line.method === "session/resume")
+    assert.equal(setup?.pid, initial.pid)
+    assert.equal(setup?.nativeId, nativeSessionId)
+    assert.equal(setup?.setupCwd, repo)
+    assert.equal(setup?.processCwd, workspace)
+    assert.equal(calls.some(line => line.method === "initialize"), false)
+    assert.equal(calls.at(-1)?.pid, initial.pid)
+  })
+
+  it("starts a new adapter after a clone when Claude supports only session load", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const workspace = await mkdtemp(join(root, "workspace-"))
+    const repo = join(workspace, "repositories", "example", "project")
+    await mkdir(repo, { recursive: true })
+    const req = { ...request(), gatewayBaseUrl: "https://gateway.example/api/internal/gateway/v1",
+      env: { ACP_TEST_LOG: log, ACP_TEST_LOAD_ONLY: "1" } }
+    const nativeSessionId = await turn(bridge, req, workspace)
+    const initial = (await messages()).at(-1)!
+
+    execFileSync("git", ["init", "--quiet", repo])
+    const offset = (await messages()).length
+    const events: RunnerStreamEvent[] = []
+    await bridge.runTurn({ ...req, runId: "after-clone", nativeSessionId }, workspace,
+      new AbortController().signal, event => events.push(event))
+    assert.equal(events.at(-1)?.type, "complete")
+    const setup = (await messages()).slice(offset).find(line => line.method === "session/load")
+    assert.notEqual(setup?.pid, initial.pid)
+    assert.equal(setup?.nativeId, nativeSessionId)
+    assert.equal(setup?.setupCwd, repo)
+    assert.equal(setup?.processCwd, repo)
+  })
+
   it("runs from the workspace when an owner directory is unreadable", {
     skip: process.platform === "win32" || process.getuid?.() === 0,
   }, async t => {
