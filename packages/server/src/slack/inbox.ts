@@ -107,6 +107,10 @@ export class SlackInbox {
     }
     void this.dispatch(ticket.request, { linkId: ticket.linkId, current, admitted })
       .then(() => this.signal.aborted ? undefined : admitted())
-      .catch(() => { /* A failed handoff is retried after the claim expires. */ })
+      .catch(() => {
+        // Errors can include private message text or Slack credentials.
+        const kind = ticket.request.direct ? "dm" : ticket.request.isMention ? "mention" : "reply"
+        console.warn("Slack inbox dispatch failed", { kind, admitted: done })
+      })
   }
 }

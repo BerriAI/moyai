@@ -206,7 +206,10 @@ export class WorkspaceMessages {
 
   async profile(installation: string, senderId: string): Promise<SenderProfile | undefined> {
     const key = `${this.channel.id}:sender:${installation}:${senderId}`
-    const link = this.sender(key, await this.store.getGatewayGrant(key))
+    return this.activeProfile(senderId, this.sender(key, await this.store.getGatewayGrant(key)))
+  }
+
+  private async activeProfile(senderId: string, link: SenderLink | null): Promise<SenderProfile | undefined> {
     const account = link?.account
     if (!account || !link.linkId || (this.login && !account.revision) || !await this.accountActive(account)) return
     if (this.login) {
@@ -505,8 +508,11 @@ export class WorkspaceMessages {
         await this.updateThreadStarts(threadStartKey, claim, true)
       }
       if (!context.followUpOnly) context.progress?.("queued")
-      const author = await this.profile(installation, sender.id)
-      if (context.linkId !== undefined && context.linkId !== (author?.linkId ?? null)) return
+      // A replaced link must never inherit queued input. An unchanged link
+      // with an expired sign-in still needs the private reconnect prompt.
+      const link = this.sender(key, await this.store.getGatewayGrant(key))
+      if (context.linkId !== undefined && context.linkId !== (link?.linkId ?? null)) return
+      const author = await this.activeProfile(sender.id, link)
       if (!author) {
         if (context.followUpOnly || !await dedupe()) return
         if (context.offerProfileLink && await context.offerProfileLink().then(() => true, () => false)) return
