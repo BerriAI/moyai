@@ -240,12 +240,14 @@ export class WorkspaceMessages {
   private async activeProfile(senderId: string, link: SenderLink | null): Promise<SenderProfile | undefined> {
     const account = link?.account
     if (!account || !link.linkId || (this.login && !account.revision) || !await this.accountActive(account)) return
+    let revision = account.revision
     if (this.login) {
-      const { user } = await this.login.account(account.userId, account.revision)
+      const { user, revision: current } = await this.login.account(account.userId, account.revision, "sender")
       if (user.id !== account.userId || user.teamId !== account.teamId) return
+      revision = current
     }
     return {
-      senderId, linkId: link.linkId, account, allowTools: !!link.allowTools, allowChannelTools: !!link.allowChannelTools,
+      senderId, linkId: link.linkId, account: { ...account, revision }, allowTools: !!link.allowTools, allowChannelTools: !!link.allowChannelTools,
       allowOrganization: !!link.allowOrganization, policyId: link.policyId ?? link.linkId,
     }
   }
@@ -269,8 +271,9 @@ export class WorkspaceMessages {
       }
     }
     if (match && this.login) {
-      const { user } = await this.login.account(owner.userId, match.loginRevision)
+      const { user, revision } = await this.login.account(owner.userId, match.loginRevision, "sender")
       if (user.id !== owner.userId || user.teamId !== owner.teamId) return
+      match.loginRevision = revision
     }
     return match
   }
@@ -364,13 +367,13 @@ export class WorkspaceMessages {
   }
 
   private async resolveAccount(user: Pick<AuthUser, "id" | "teamId" | "subject">): Promise<LinkedAccount> {
-    const revision = this.login ? (await this.login.account(user.id)).revision : undefined
-    return { userId: user.id, teamId: user.teamId, revision, directoryId: user.subject ?? user.id }
+    const account = await this.login?.account(user.id, undefined, "sender")
+    return { userId: user.id, teamId: user.teamId, revision: account?.senderRevision ?? account?.revision, directoryId: user.subject ?? user.id }
   }
 
   private async accountActive(account: LinkedAccount) {
     if (this.isActive && !(await this.isActive(account.directoryId ?? account.userId))) return false
-    return !this.login || !account.revision || this.login.hasActiveGrant(account.userId, account.revision)
+    return !this.login || !account.revision || this.login.hasActiveGrant(account.userId, account.revision, "sender")
   }
 
   async issueProfileLink(installation: string, sender: string, expiresAt: number) {
@@ -497,10 +500,10 @@ export class WorkspaceMessages {
     return admission
   }
 
-  private async canDeliver(installation: string, senderId: string, userId: string, revision?: string) {
+  private async canDeliver(installation: string, senderId: string, linkId: string, userId: string, revision?: string) {
     const key = `${this.channel.id}:sender:${installation}:${senderId}`
-    const current = this.box.open<SenderLink>(key, await this.store.getGatewayGrant(key))
-    if (current?.account?.userId !== userId || current.account.revision !== revision) return false
+    const current = this.sender(key, await this.store.getGatewayGrant(key))
+    if (current?.account?.userId !== userId || current.linkId !== linkId) return false
     if (!(await this.accountActive(current.account))) throw new SignInRequired("This Moyai account is disabled or was removed.")
     if (this.login && !(await this.login.hasActiveGrant(userId, revision))) throw new SignInRequired()
     return true
@@ -616,7 +619,7 @@ export class WorkspaceMessages {
         || (session.writerEpoch === 0 && !(await this.store.listRuns(session.id)).length))) {
         threadContext = await context.loadThreadContext().catch(() => undefined)
         if (signal.aborted || await context.isCurrentInstallation?.() === false
-          || !await this.canDeliver(installation, owner.senderId, userId, revision)) return
+          || !await this.canDeliver(installation, owner.senderId, owner.linkId, userId, revision)) return
         const current = await this.store.getSession(session.id)
         if (!current || current.userId !== userId || current.teamId !== session.teamId) return
         session = current
@@ -637,7 +640,7 @@ export class WorkspaceMessages {
             if (session.status === "checkpointing" || session.status === "waiting_approval") throw new SessionBusy()
             if (await route.allowed?.() === false
               || await this.profileId(installation, owner.senderId) !== owner.linkId
-              || !await this.canDeliver(installation, owner.senderId, userId, revision)
+              || !await this.canDeliver(installation, owner.senderId, owner.linkId, userId, revision)
               || await context.isCurrentInstallation?.() === false || signal.aborted) return
             const source = context.source && { ...context.source, ...route.source, linkId: owner.linkId,
               ...(message.inputs && { inputs: this.box.seal("workspace:inputs", message.inputs) }) }
@@ -669,7 +672,7 @@ export class WorkspaceMessages {
         if (Date.now() >= deadline) throw new SessionBusy()
         await delay(1000, undefined, { signal }).catch(() => {})
         if (signal.aborted || await context.isCurrentInstallation?.() === false
-          || !await this.canDeliver(installation, owner.senderId, userId, revision)) return
+          || !await this.canDeliver(installation, owner.senderId, owner.linkId, userId, revision)) return
         const current = await this.store.getSession(session.id)
         if (!current || current.userId !== userId || current.teamId !== teamId) return
         if (this.login && (await this.login.account(userId, revision)).user.teamId !== current.teamId) return
