@@ -79,12 +79,26 @@ export const RunnerApprovalDecisionSchema = z.object({
 })
 export type RunnerApprovalDecision = z.infer<typeof RunnerApprovalDecisionSchema>
 
+export const TOOL_ACTIVITY_LIMITS = { command: 2048, output: 8192, path: 512, editText: 4096, edits: 8 } as const
+export const ToolActivityDetailsSchema = z.object({
+  kind: z.enum(["execute", "edit"]).optional(),
+  command: z.string().max(TOOL_ACTIVITY_LIMITS.command).optional(),
+  output: z.string().max(TOOL_ACTIVITY_LIMITS.output).optional(),
+  edits: z.array(z.object({
+    path: z.string().min(1).max(TOOL_ACTIVITY_LIMITS.path),
+    oldText: z.string().max(TOOL_ACTIVITY_LIMITS.editText).nullable(),
+    newText: z.string().max(TOOL_ACTIVITY_LIMITS.editText),
+  })).max(TOOL_ACTIVITY_LIMITS.edits).optional(),
+  editsTruncated: z.boolean().optional(),
+})
+export type ToolActivityDetails = z.infer<typeof ToolActivityDetailsSchema>
+
 export const RunnerStreamEventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("native_session"), nativeSessionId: z.string() }),
   z.object({ type: z.literal("delta"), text: z.string() }),
   z.object({ type: z.literal("message"), text: z.string() }),
-  z.object({ type: z.literal("tool_call"), callId: z.string(), name: z.string(), input: z.record(z.unknown()) }),
-  z.object({ type: z.literal("tool_result"), callId: z.string(), output: z.string(), isError: z.boolean().default(false) }),
+  z.object({ type: z.literal("tool_call"), callId: z.string(), name: z.string(), input: z.record(z.unknown()), details: ToolActivityDetailsSchema.optional() }),
+  z.object({ type: z.literal("tool_result"), callId: z.string(), output: z.string(), isError: z.boolean().default(false), details: ToolActivityDetailsSchema.optional() }),
   z.object({ type: z.literal("approval_request"), approvalId: z.string(), toolName: z.string(), summary: z.string(), input: z.record(z.unknown()) }),
   z.object({ type: z.literal("status"), message: z.string() }),
   z.object({ type: z.literal("interrupted") }),

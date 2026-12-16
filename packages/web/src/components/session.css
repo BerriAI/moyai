@@ -56,17 +56,33 @@
 }
 
 .session-activity, .working { color: var(--ui-muted); font-size: 13px; }
-.session-activity summary, .session-activity li, .working { display: flex; align-items: center; gap: 8px; }
-.session-activity summary { width: fit-content; min-height: 32px; font-weight: 450; list-style: none; }
+.session-activity summary, .tool-heading, .tool-caption, .working { display: flex; align-items: center; gap: 8px; }
+.session-activity summary { width: fit-content; min-height: 32px; font-weight: 450; list-style: none; cursor: pointer; }
 .session-activity summary::-webkit-details-marker { display: none; }
 .session-activity summary span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session-activity summary { max-width: 100%; }
-.activity-body { overflow-y: auto; max-height: min(30dvh, 240px); scrollbar-width: thin; overscroll-behavior: contain; }
-.session-activity summary:hover, .session-activity[open] summary { color: var(--ui-foreground); }
-.session-activity[open] summary > svg:last-child { transform: rotate(90deg); }
+.activity-body:not(:has(.tool-card[open])) { overflow-y: auto; max-height: min(30dvh, 240px); scrollbar-width: thin; overscroll-behavior: contain; }
+.session-activity summary:hover, .session-activity[open] > summary { color: var(--ui-foreground); }
+.session-activity[open] > summary > svg:last-child, .tool-card[open] > summary > svg:last-child { transform: rotate(90deg); }
 .activity-body p { margin-block: 8px; max-width: 78ch; }
 .session-activity ol { display: grid; gap: 9px; list-style: none; margin: 12px 0; padding: 0; }
 .session-activity li[data-state="failed"] { color: var(--ui-danger); }
+.tool-card, .tool-heading { border: 1px solid var(--ui-border); border-radius: 9px; padding: 0 10px; min-width: 0; }
+.tool-heading, .tool-card > summary { min-height: 34px; }
+.tool-card > summary { width: 100%; }
+.tool-card > summary > svg, .tool-caption > svg, .changed-files summary svg { flex: none; }
+.tool-status { margin-inline-start: auto; font-size: 12px; }
+.tool-preview { margin: 0 0 9px; border-radius: 7px; overflow: hidden; background: var(--ui-secondary); color: var(--ui-foreground); }
+.tool-caption { padding: 7px 10px; border-bottom: 1px solid var(--ui-border); color: var(--ui-muted); }
+.tool-preview pre { padding: 8px 10px; margin: 0; max-height: 220px; overflow: auto; scrollbar-width: thin; font-size: 12px; line-height: 1.6; }
+.changed-files { position: relative; }
+.changed-files[open] > summary > svg:last-child { transform: none; }
+.changed-files ul {
+  position: absolute; z-index: 3; right: 0; top: 100%; margin: 4px 0 0; padding: 8px 12px;
+  width: max-content; max-width: min(75vw, 420px); max-height: 240px; overflow: auto; overflow-wrap: anywhere;
+  border: 1px solid var(--ui-border); border-radius: 9px; background: var(--ui-background); box-shadow: var(--ui-shadow);
+}
+.changed-files li { padding-block: 4px; }
 .approval-request { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
 .approval-request h2 { white-space: pre-wrap; }
 .approval-request p { margin-top: 5px; font-size: 15px; }

@@ -160,6 +160,10 @@ describe("@moyai/server end-to-end lifecycle", () => {
         (e: { kind: string }) => e.kind === "assistant_message",
       )
       assert.equal(assistantMsg.payload.text, "Hello from Moyai v2!")
+      const metadata = (
+        await server.app.inject({ method: "GET", url: `/api/sessions/${session.id}?metadataOnly=true` })
+      ).json()
+      assert.deepEqual(metadata, { session: detail.session, approvals: detail.approvals, events: [], runs: [] })
 
       // 5. Checkpoint & release sandbox
       const cpRes = await server.app.inject({

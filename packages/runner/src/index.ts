@@ -74,6 +74,9 @@ function collectTurnSecrets(req: {
   if (req.computerKey) secrets.push(req.computerKey)
   if (req.delegation?.token) secrets.push(req.delegation.token)
   if (req.hindsight?.token) secrets.push(req.hindsight.token)
+  for (const [key, value] of Object.entries(process.env)) {
+    if (SECRET_ENV_KEY_RE.test(key) && value) secrets.push(value)
+  }
   if (req.env) {
     secrets.push(...scopedGitHubTokens(req.env.MOYAI_GITHUB_REPO_TOKENS))
     for (const [key, value] of Object.entries(req.env)) {
