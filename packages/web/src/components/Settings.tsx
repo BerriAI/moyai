@@ -576,7 +576,7 @@ function SsoSettings() {
             </Field>
               {settings.hasClientSecret && <label className="management-check"><input type="checkbox" name="removeClientSecret" /> Remove the saved secret</label>}
             </div>
-            <Field label="Team claim" hint="The ID token claim that holds the LiteLLM team ID.">
+            <Field label="Team claim" hint="Your identity provider must include this claim in the ID token with the LiteLLM team ID.">
               <input className="management-input" name="teamClaim" defaultValue={settings.teamClaim} required />
             </Field>
           </div>
