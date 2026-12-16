@@ -336,6 +336,7 @@ function SsoSettings() {
   const [saveError, setSaveError] = React.useState("")
   const [saved, setSaved] = React.useState("")
   const [confirmRemove, setConfirmRemove] = React.useState(false)
+  const [removeError, setRemoveError] = React.useState("")
   const [editing, setEditing] = React.useState(false)
 
   async function save(event: React.FormEvent<HTMLFormElement>) {
@@ -354,8 +355,8 @@ function SsoSettings() {
   }
 
   async function remove() {
-    setBusy(true)
-    try { setData(await api.clearSso()); setConfirmRemove(false); setSaved(""); setEditing(false) } catch (err) { setSaveError(errorMessage(err)) } finally { setBusy(false) }
+    setBusy(true); setRemoveError("")
+    try { setData(await api.clearSso()); setConfirmRemove(false); setSaved(""); setEditing(false) } catch (err) { setRemoveError(errorMessage(err)) } finally { setBusy(false) }
   }
 
   return <section className="settings-section">
@@ -403,7 +404,7 @@ function SsoSettings() {
         <footer className="settings-card-footer">
           <span role="status" className="management-muted">{saved}</span>
           {!settings.configured && <Button type="button" variant="outline" disabled={busy} onClick={() => { setEditing(false); setSaveError("") }}>Cancel</Button>}
-          {settings.configured && <Button type="button" variant="outline" disabled={busy} onClick={() => setConfirmRemove(true)}>Turn off SSO</Button>}
+          {settings.configured && <Button type="button" variant="outline" disabled={busy} onClick={() => { setRemoveError(""); setConfirmRemove(true) }}>Turn off SSO</Button>}
           <Button type="submit" disabled={busy}>{busy ? "Checking…" : settings.configured ? "Save changes" : "Enable SSO"}</Button>
         </footer>
       </form>
@@ -411,7 +412,7 @@ function SsoSettings() {
     {confirmRemove && <ManagementDialog open onOpenChange={open => { if (!open && !busy) setConfirmRemove(false) }} title="Turn off single sign-on?"
       description="People who use SSO are signed out and can no longer sign in until you turn it back on. Password accounts keep working."
       footer={<><Button variant="outline" disabled={busy} onClick={() => setConfirmRemove(false)}>Cancel</Button><Button variant="destructive" disabled={busy} onClick={() => void remove()}>Turn off SSO</Button></>}>
-      <p className="management-muted">Your saved settings are removed.</p>
+      {removeError ? <ErrorNotice>{removeError}</ErrorNotice> : <p className="management-muted">Your saved settings are removed.</p>}
     </ManagementDialog>}
   </section>
 }
