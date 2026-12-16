@@ -130,6 +130,7 @@ export const ToolActivityDetailsSchema = z.object({
     path: z.string().min(1).max(TOOL_ACTIVITY_LIMITS.path),
     oldText: z.string().max(TOOL_ACTIVITY_LIMITS.editText).nullable(),
     newText: z.string().max(TOOL_ACTIVITY_LIMITS.editText),
+    truncated: z.boolean().optional(),
   })).max(TOOL_ACTIVITY_LIMITS.edits).optional(),
   editsTruncated: z.boolean().optional(),
 })

@@ -53,6 +53,29 @@ function activityText(value: string, limit: number) {
   return truncateActivity(plainActivityText(value), limit)
 }
 
+function editActivityText(oldText: string | null, newText: string) {
+  const before = oldText === null ? null : plainActivityText(oldText)
+  const after = plainActivityText(newText)
+  const limit = TOOL_ACTIVITY_LIMITS.editText
+  if (Buffer.byteLength(before ?? "") <= limit && Buffer.byteLength(after) <= limit) {
+    return { oldText: before, newText: after }
+  }
+  if (before === null || before === after) {
+    return { oldText: before === null ? null : truncateActivity(before, limit), newText: truncateActivity(after, limit), truncated: true }
+  }
+  const length = Math.min(before.length, after.length)
+  let prefix = 0
+  while (prefix < length && before[prefix] === after[prefix]) prefix++
+  let suffix = 0
+  while (suffix < length - prefix && before[before.length - suffix - 1] === after[after.length - suffix - 1]) suffix++
+  const leading = before.slice(Math.max(0, prefix - 256), prefix).split("\n").slice(-3).join("\n")
+    .replace(/^[\uDC00-\uDFFF]/, "")
+  const trailing = before.slice(before.length - suffix, before.length - suffix + Math.min(suffix, 256))
+    .split("\n").slice(0, 3).join("\n").replace(/[\uD800-\uDBFF]$/, "")
+  const window = (text: string) => truncateActivity(text.slice(prefix - leading.length, text.length - suffix + trailing.length), limit)
+  return { oldText: window(before), newText: window(after), truncated: true }
+}
+
 function field(value: unknown, key: string): unknown {
   if (value && typeof value === "object" && key in value) return (value as Record<string, unknown>)[key]
 }
@@ -182,6 +205,7 @@ export function normalizeToolActivity(
   const snapshot = terminalText(update, "terminal_output")
   const exit = update._meta?.terminal_exit
   const terminalExitCode = textField(exit, "terminal_id") === update.toolCallId ? integerField(exit, "exit_code") : undefined
+  const exitCode = terminalExitCode ?? integerField(raw, "exit_code") ?? integerField(raw, "exitCode")
   const canInferExecute = update.kind == null && !details.kind
   if (canInferExecute && (command?.trim() || stdout || stderr || delta || snapshot || terminalExitCode !== undefined)) details.kind = "execute"
   const blocks = Array.isArray(update.content) ? update.content : []
@@ -201,11 +225,7 @@ export function normalizeToolActivity(
         details.editsTruncated = true
         continue
       }
-      edits.set(path, {
-        path,
-        oldText: typeof block.oldText === "string" ? activityText(block.oldText, limits.editText) : null,
-        newText: activityText(block.newText, limits.editText),
-      })
+      edits.set(path, { path, ...editActivityText(typeof block.oldText === "string" ? block.oldText : null, block.newText) })
     } else if ((details.kind === "execute" || canInferExecute) && block.type === "content" && block.content?.type === "text"
       && typeof block.content.text === "string") {
       const text = block.content.text
@@ -223,30 +243,30 @@ export function normalizeToolActivity(
     if (rawPath && rawNew !== undefined) {
       const path = activityText(rawPath, limits.path)
       if (path) {
-        edits.set(path, {
-          path,
-          oldText: rawOld !== undefined ? activityText(rawOld, limits.editText) : null,
-          newText: activityText(rawNew, limits.editText),
-        })
+        edits.set(path, { path, ...editActivityText(rawOld ?? null, rawNew) })
         isProvisional = true
       }
     }
   }
   if (edits.size) details.edits = [...edits.values()]
   if (isProvisional) provisionalEdits.add(details)
-  if (details.kind === "execute") {
-    if (command?.trim()) details.command = activityText(command, limits.command)
-    const final = update.status === "completed" || update.status === "failed"
-    if (delta) terminal?.append(delta)
-    else if (snapshot) terminal?.appendSnapshot(snapshot, final)
+  if (canInferExecute && !details.kind && exitCode !== undefined) details.kind = "execute"
+  const execute = details.kind === "execute"
+  if (execute || (canInferExecute && !details.kind && !details.path && update.status === "failed")) {
     const result = typeof raw === "string" ? raw : textField(raw, "output") || stdout
     const error = stderr || (update.status === "failed" ? textField(raw, "error") : undefined)
     if (error) details.stderr = activityText(error, limits.output)
-    const exitCode = terminalExitCode ?? integerField(raw, "exit_code") ?? integerField(raw, "exitCode")
-    if (exitCode !== undefined) details.exitCode = exitCode
     const inProgress = update.status === "in_progress"
-    const terminalOutput = final ? terminal?.preview() : inProgress ? terminal?.preview(false) : undefined
-    let preview = terminalOutput || output.preview(!inProgress)
+    let preview: string | undefined
+    if (execute) {
+      if (command?.trim()) details.command = activityText(command, limits.command)
+      if (exitCode !== undefined) details.exitCode = exitCode
+      const final = update.status === "completed" || update.status === "failed"
+      if (delta) terminal?.append(delta)
+      else if (snapshot) terminal?.appendSnapshot(snapshot, final)
+      const terminalOutput = final ? terminal?.preview() : inProgress ? terminal?.preview(false) : undefined
+      preview = terminalOutput || output.preview(!inProgress)
+    }
     if (!preview && result) {
       if (inProgress) {
         const rawPreview = new ToolActivityOutput()

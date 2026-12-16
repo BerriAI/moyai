@@ -1005,6 +1005,21 @@ test("infers shell activity from an omitted kind without exposing other tool out
   assert.deepEqual(normalizeToolActivity({ toolCallId: "read", kind: "read", content, rawInput: { cmd: "private" } }), {})
 })
 
+test("keeps kindless failure diagnostics without inferring execute from plain output", () => {
+  const failed = { toolCallId: "unknown", status: "failed" as const }
+  assert.deepEqual(normalizeToolActivity({ ...failed, rawOutput: { exit_code: 1, output: "partial", error: "failed" } }),
+    { kind: "execute", exitCode: 1, output: "partial", stderr: "failed" })
+  assert.deepEqual(normalizeToolActivity({ ...failed, rawOutput: { exitCode: 2 } }), { kind: "execute", exitCode: 2 })
+  assert.deepEqual(normalizeToolActivity({ ...failed, rawOutput: { output: "partial", error: "failed" } }),
+    { output: "partial", stderr: "failed" })
+  assert.deepEqual(normalizeToolActivity({ ...failed, rawOutput: "failed" }), { output: "failed" })
+  assert.deepEqual(normalizeToolActivity({ toolCallId: "unknown", status: "completed", rawOutput: "file contents" }), {})
+  assert.deepEqual(normalizeToolActivity({ ...failed, rawOutput: { output: "file contents" } }, { path: "file.txt" }),
+    { path: "file.txt" })
+  assert.deepEqual(normalizeToolActivity({ ...failed, rawOutput: { output: "file contents" } }, { kind: "edit" }),
+    { kind: "edit" })
+})
+
 test("redacts joined ACP content blocks before emitting a bounded preview", async () => {
   const secret = ["sensitive", "content", "fragment"].join("-").repeat(3)
   const first = secret.slice(0, 32)
@@ -1066,6 +1081,35 @@ test("bounds UTF-8 bytes and limits diffs while retaining the latest preview per
   assert.equal(final.editsTruncated, true)
   assert.ok(Buffer.byteLength(final.edits![1].newText) <= TOOL_ACTIVITY_LIMITS.editText)
   assert.match(final.edits![1].newText, /… truncated\]$/)
+})
+
+test("windows edit previews around changes past the byte limit", () => {
+  const prefix = "unchanged leading line\n".repeat(300) + "context before\n"
+  const suffix = "\ncontext after\n" + "unchanged trailing line\n".repeat(300)
+  const details = normalizeToolActivity({ toolCallId: "edit", kind: "edit", content: [
+    { type: "diff", path: "file.txt", oldText: prefix + "old value" + suffix, newText: prefix + "new value" + suffix },
+    { type: "diff", path: "long-line.txt", oldText: "😀".repeat(2049) + "a", newText: "😀".repeat(2049) + "b" },
+    { type: "diff", path: "identical.txt", oldText: prefix, newText: prefix },
+  ] })
+  const event = RunnerStreamEventSchema.parse({ type: "tool_result", callId: "edit", output: "", details })
+  assert.equal(event.type, "tool_result")
+  const [file, longLine, identical] = event.details!.edits!
+  assert.match(file.oldText!, /context before\nold value\ncontext after/)
+  assert.match(file.newText, /context before\nnew value\ncontext after/)
+  const provisional = normalizeToolActivity({ toolCallId: "edit", kind: "edit",
+    rawInput: { file_path: "file.txt", old_string: prefix + "old value" + suffix, new_string: prefix + "new value" + suffix },
+  })
+  assert.deepEqual(provisional.edits, [file])
+  assert.match(longLine.oldText!, /😀a$/)
+  assert.match(longLine.newText, /😀b$/)
+  assert.equal(identical.oldText, identical.newText)
+  for (const edit of [file, longLine, identical]) {
+    assert.equal(edit.truncated, true)
+    for (const preview of [edit.oldText!, edit.newText]) {
+      assert.ok(Buffer.byteLength(preview) <= TOOL_ACTIVITY_LIMITS.editText)
+      assert.equal(preview, Buffer.from(preview).toString())
+    }
+  }
 })
 
 test("normalizes Codex terminal output deltas without exposing unrelated metadata or split secrets", async () => {

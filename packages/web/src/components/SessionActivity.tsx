@@ -24,7 +24,7 @@ function LiveOutputPre({ output, live, label = "Output" }: { output: string; liv
   >{output}</pre>
 }
 
-function EditPreview({ path, oldText, newText }: NonNullable<NonNullable<ToolStep["details"]>["edits"]>[number]) {
+function EditPreview({ path, oldText, newText, truncated }: NonNullable<NonNullable<ToolStep["details"]>["edits"]>[number]) {
   const before = oldText ? oldText.split("\n") : []
   const after = newText ? newText.split("\n") : []
   let start = 0
@@ -37,12 +37,13 @@ function EditPreview({ path, oldText, newText }: NonNullable<NonNullable<ToolSte
   return <div className="tool-preview">
     <div className="tool-caption"><FileCode size={14} aria-hidden /><code>{path}</code></div>
     <pre className="approval-diff" tabIndex={0} aria-label={`Changes to ${path}`}>
-      {start > 0 && `  ${before[start - 1]}\n`}
+      {before.slice(Math.max(start - 2, 0), start).map(line => `  ${line}\n`).join("")}
       {removed.length > 0 && <span data-change="-">{removed.map(line => "- " + line).join("\n")}{"\n"}</span>}
       {added.length > 0 && <span data-change="+">{added.map(line => "+ " + line).join("\n")}{"\n"}</span>}
-      {end > 0 && `  ${before[before.length - end]}\n`}
-      {!removed.length && !added.length && "No text changes"}
+      {before.slice(before.length - end, before.length - Math.max(end - 2, 0)).map(line => `  ${line}\n`).join("")}
+      {!truncated && !removed.length && !added.length && "No text changes"}
     </pre>
+    {truncated && <p>Edit preview truncated.</p>}
   </div>
 }
 
