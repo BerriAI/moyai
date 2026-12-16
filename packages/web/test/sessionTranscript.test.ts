@@ -271,12 +271,74 @@ test("an acknowledged settlement retires instead of outliving its run", () => {
   // the run, so it settles and the guard stays for the next stale response.
   assert.equal(settleSessionSnapshot(omitted(), settlements, 5).session.status, "idle")
   assert.equal(settlements.size, 1)
-  // A request issued after the event saw the persisted run: omitted now means
-  // finished. The snapshot still settles once, then the guard retires so it
-  // can never speak for a later run's terminal status.
+  // A request issued after the event saw the persisted run, but its session row
+  // is still stale-live: the snapshot settles and the guard stays.
   assert.equal(settleSessionSnapshot(omitted(), settlements, 6).session.status, "idle")
+  assert.equal(settlements.size, 1)
+  // Once a later-issued snapshot also reports a coherent raw session row, the
+  // guard retires so it can never speak for a later run's terminal status.
+  const confirmed = {
+    session: { id: "session", status: "idle" as const },
+    runs: [] as Run[],
+    approvals: [],
+  }
+  assert.equal(settleSessionSnapshot(confirmed, settlements, 7), confirmed)
   assert.equal(settlements.size, 0)
-  assert.equal(settleSessionSnapshot(omitted(), settlements, 7).session.status, "running")
+  assert.equal(settleSessionSnapshot(omitted(), settlements, 8).session.status, "running")
+})
+
+test("a stale-live raw session row keeps the idle override for the next stale snapshot", () => {
+  const settlements = new Map<string, FinishedRunSettlement>()
+  recordInterruptedRun(settlements, interruption("run-1"), 1)
+  const stale = () => ({
+    session: { id: "session", status: "allocating" as const },
+    runs: [] as Run[],
+    approvals: [],
+  })
+  // A refresh issued after the event omits the finished run, but its session
+  // row was read stale: allocating with no live run to drive it is not a
+  // coherent raw status, so the response settles without retiring the guard.
+  assert.equal(settleSessionSnapshot(stale(), settlements, 2).session.status, "idle")
+  // A second equally stale response must settle the same way instead of
+  // bringing allocating back with no pending settlement left to explain it.
+  assert.equal(settleSessionSnapshot(stale(), settlements, 3).session.status, "idle")
+  // A snapshot whose own live run explains the status is coherent: it retires
+  // the guard and the live session keeps its controls.
+  const liveNext = {
+    session: { id: "session", status: "allocating" as const },
+    runs: [run("run-2", "queued")],
+    approvals: [],
+  }
+  assert.equal(settleSessionSnapshot(liveNext, settlements, 4), liveNext)
+  assert.equal(settlements.size, 0)
+  assert.equal(settleSessionSnapshot(stale(), settlements, 5).session.status, "allocating")
+})
+
+test("a stale snapshot never retires a later failure's marker past its interruption", () => {
+  const settlements = new Map<string, FinishedRunSettlement>()
+  recordInterruptedRun(settlements, interruption("run-1"), 1)
+  recordInterruptedRun(settlements, {
+    id: "event-9", seq: 9, sessionId: "session", runId: "run-2", kind: "error",
+    payload: { message: "Adapter crashed." }, createdAt: "2026-12-16T10:05:00.000Z",
+  }, 2)
+  // A later-issued snapshot still shows run-1 unfinished while omitting the
+  // failed run-2. run-1's settlement stays for being unfinished; run-2's
+  // marker must stay with it — the raw running row is not coherent once the
+  // client-settled interruption stops counting as live.
+  const raced = {
+    session: { id: "session", status: "running" as const },
+    runs: [run("run-1", "running")],
+    approvals: [],
+  }
+  assert.equal(settleSessionSnapshot(raced, settlements, 3).session.status, "running")
+  // The next stale row still belongs to run-2, whose authoritative status only
+  // a refresh can report; it must not borrow run-1's idle override.
+  const stale = {
+    session: { id: "session", status: "running" as const },
+    runs: [] as Run[],
+    approvals: [],
+  }
+  assert.equal(settleSessionSnapshot(stale, settlements, 4).session.status, "running")
 })
 
 test("a terminal retry only ends on a snapshot that explains the session status", () => {
