@@ -41,7 +41,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
     model: params?.value, systemPrompt: params?.systemPrompt, mcpNames: params?.mcpServers?.map(server => server.name), mcpToolTimeout: process.env.MCP_TOOL_TIMEOUT,
     mcpStartupWait: process.env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS, turnContext: params?._meta?.moyai,
     envSession: process.env.MOYAI_SESSION_ID, envRun: process.env.MOYAI_RUN_ID, envTrace: process.env.TRACEPARENT,
-    hasGitCredentials: Boolean(process.env.GH_TOKEN && process.env.GH_TOKEN === process.env.GITHUB_TOKEN),
+    hasGitCredentials: fs.existsSync(process.env.MOYAI_GITHUB_CREDENTIAL_FILE || ""),
     usesGatewayRelay: process.env.OPENAI_API_KEY === "<RUNNER_RELAY>",
   }) + "\\n")
   const reply = result => send({ id, result })
