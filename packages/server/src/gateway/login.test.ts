@@ -389,6 +389,7 @@ describe("delegated LiteLLM sign-in", () => {
     let team = token.team_id
     let hosted = true
     let direct = false
+    let editKey = "example/legacy"
     let refused = false
     let invalid = false
     let late = false
@@ -399,23 +400,24 @@ describe("delegated LiteLLM sign-in", () => {
       checkProof(init, url, token.access_token)
       if (url === issuer + "/model/info") return Response.json({ data: [
         { model_name: "chat", model_info: { supported_endpoints: hosted ? ["/v1/responses"] : [] } },
-        { model_name: "art", model_info: { mode: "image_generation" } },
+        { model_name: "art", model_info: { mode: "image_generation", supported_endpoints: ["/v1/images/generations"] } },
+        { model_name: "edit", model_info: { key: editKey, mode: "image_generation", supported_endpoints: ["/v1/images/edits"] } },
         { model_name: "blocked", model_info: { mode: "image_generation", blocked: true } },
         { model_name: "hidden", model_info: { mode: "image_generation" } },
       ] })
       if (url === issuer + "/v1/models") {
         infoDeadline?.abort()
         init.signal?.throwIfAborted()
-        return Response.json({ data: [{ id: "chat" }, { id: "blocked" }, ...(direct ? [{ id: "art" }] : [])] })
+        return Response.json({ data: [{ id: "chat" }, { id: "blocked" }, ...(direct ? [{ id: "art" }, { id: "edit" }] : [])] })
       }
-      const body = JSON.parse(String(init.body))
+      const body = init.body instanceof FormData ? init.body : JSON.parse(String(init.body))
       calls.push({ path: url.slice(issuer.length), body, headers: new Headers(init.headers) })
       if (refused) return new Response("private details", { status: 403 })
       if (invalid || (url.endsWith("/images/generations") && body.response_format !== "b64_json")) {
         return Response.json({ data: [{ url: "https://example.test/image.png" }] })
       }
       if (late) await store.updateRun("one", { status: "interrupted" })
-      return Response.json(url.endsWith("/images/generations")
+      return Response.json(url.includes("/images/")
         ? { data: [{ b64_json: png }] }
         : { output: [{ type: "reasoning" }, { type: "image_generation_call", result: png }] })
     })
@@ -495,14 +497,57 @@ describe("delegated LiteLLM sign-in", () => {
     assert.doesNotMatch(denied.body, /private details/)
     assert.equal(calls.length, 4)
     refused = false
+    for (const input of [{ reference_image: "file.png" }, { referenceBase64: "https://example.org/a.png" },
+      { referenceBase64: Buffer.from("not a picture").toString("base64") }, { referenceBase64: png + "\n" }]) {
+      assert.equal((await relay(input)).statusCode, 400)
+    }
+    const reference = { prompt: "Fold this boat", quality: "medium", referenceBase64: png }
+    assert.equal((await relay({ ...reference, image_model: "art" })).statusCode, 403)
+    assert.equal(calls.length, 4)
+    assert.equal((await relay(reference)).statusCode, 200)
+    assert.equal(calls[4].path, "/v1/responses")
+    assert.deepEqual(calls[4].body, {
+      model: "chat", input: [{ role: "user", content: [
+        { type: "input_text", text: reference.prompt }, { type: "input_image", image_url: "data:image/png;base64," + png },
+      ] }], store: false, tools: [{ type: "image_generation", quality: "medium" }],
+      tool_choice: { type: "image_generation" }, max_tool_calls: 1,
+    })
+    hosted = false
+    const edited = await relay(reference)
+    assert.equal(edited.statusCode, 200)
+    assert.equal(edited.rawPayload.toString("base64"), png)
+    assert.equal(calls[5].path, "/v1/images/edits")
+    assert.equal(calls[5].headers.get("content-type"), null, "fetch sets the multipart boundary")
+    assert.equal(calls[5].headers.get("x-moyai-user-id"), userId)
+    const form = calls[5].body
+    assert.ok(form instanceof FormData)
+    assert.equal(form.get("model"), "edit")
+    assert.equal(form.get("prompt"), reference.prompt)
+    assert.equal(form.get("quality"), "medium")
+    assert.equal(form.get("response_format"), "b64_json")
+    assert.equal(form.get("drop_params"), "true")
+    const file = form.get("image")
+    assert.ok(file instanceof File)
+    assert.equal(file.type, "image/png")
+    assert.equal(Buffer.from(await file.arrayBuffer()).toString("base64"), png)
+    assert.equal((await store.getSession(session.id))!.modelId, "chat")
+    editKey = "openai/gpt-image-1"
+    assert.equal((await relay({ ...reference, image_model: "edit" })).statusCode, 200)
+    const gptForm = calls.at(-1)!.body
+    assert.ok(gptForm instanceof FormData)
+    assert.equal(gptForm.has("response_format"), false, "GPT Image rejects this field even behind an alias")
+    refused = true
+    assert.equal((await relay(reference)).statusCode, 403)
+    assert.equal(calls.length, 8, "no retry or fallback on a refused edit")
+    refused = false
     late = true
+    assert.equal((await relay(reference)).statusCode, 403)
     assert.equal((await relay()).statusCode, 403)
-    assert.equal((await relay()).statusCode, 403)
-    assert.equal(calls.length, 5)
+    assert.equal(calls.length, 9)
     await store.updateRun("one", { status: "running" })
     await login.logout(cookie)
     assert.equal((await relay()).statusCode, 401)
-    assert.equal(calls.length, 5)
+    assert.equal(calls.length, 9)
     await store.deleteSession(session.id)
     assert.equal(await store.getImage(session.id, name), undefined)
   })
