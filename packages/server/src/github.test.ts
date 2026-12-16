@@ -500,19 +500,20 @@ function githubFixture(options: { missing?: boolean; suspended?: boolean; wrongO
   return { github, calls }
 }
 
-describe("organization GitHub App access", () => {
-  it("refreshes an active turn across proxy replicas and denies a revoked installation without minting a replacement", async t => {
+describe("GitHub App turn credential refresh", () => {
+  for (const authMode of ["proxy", "litellm"] as const) it(`refreshes an active ${authMode} turn across replicas and rejects revoked access`, async t => {
     const store = new MemoryStore()
     const options = { count: 1, suspended: false }
-    const proxyConfig = { ...config, authMode: "proxy" as const, authProxySecret: randomBytes(32).toString("base64url") }
-    const { github } = githubFixture(options, store, proxyConfig)
-    const { github: replica, calls } = githubFixture(options, store, proxyConfig)
+    const secretKey = authMode === "proxy" ? "authProxySecret" : "sessionSecret"
+    const authConfig = { ...config, authMode, [secretKey]: randomBytes(32).toString("base64url") }
+    const { github } = githubFixture(options, store, authConfig)
+    const { github: replica, calls } = githubFixture(options, store, authConfig)
     const { github: otherDeployment, calls: otherCalls } = githubFixture(options, store, {
-      ...proxyConfig, authProxySecret: randomBytes(32).toString("base64url"),
+      ...authConfig, [secretKey]: randomBytes(32).toString("base64url"),
     })
     const app = Fastify()
     t.after(() => app.close())
-    registerGitHubRoutes(app, proxyConfig, replica)
+    registerGitHubRoutes(app, authConfig, replica)
     const sandboxes = {
       async allocate() { return { sandboxId: "bound-sandbox", endpoint: "http://fixture-runner", fromWarmPool: true, profile: "portable" as const } },
       async release() {}, async close() {},
@@ -520,12 +521,14 @@ describe("organization GitHub App access", () => {
       status() { return { provider: "warm-endpoints" as const, profile: "portable" as const, warmAvailable: 1, boundActive: 0, totalCapacity: 1 } },
     }
     const storage = { async getUploadUrl() { return "file:///unused" }, async getDownloadUrl() { return "file:///unused" } }
-    const orchestrator = new SessionOrchestrator(proxyConfig, store, sandboxes, storage, new LiteLLMGateway(proxyConfig), github)
+    const orchestrator = new SessionOrchestrator(authConfig, store, sandboxes, storage, new LiteLLMGateway(config), github)
+    const userId = authMode === "litellm" ? "test-team-grant" : "user-test"
     const user = await store.createUser({
       id: "user-test", email: "user@example.com", name: "Test User", role: "member", teamId: null,
-      passwordHash: null, disabled: false, sessionEpoch: 0, grantIds: [], createdAt: new Date(now).toISOString(), lastSignInAt: null,
+      passwordHash: null, disabled: false, sessionEpoch: 0, grantIds: authMode === "litellm" ? [userId] : [],
+      createdAt: new Date(now).toISOString(), lastSignInAt: null,
     })
-    const session = await orchestrator.createSession({ userId: user.id })
+    const session = await orchestrator.createSession({ userId })
     let report!: () => void
     let reject!: (reason: unknown) => void
     const exercised = new Promise<void>((resolve, fail) => { report = resolve; reject = fail })
@@ -557,18 +560,20 @@ describe("organization GitHub App access", () => {
       }
       return new Response(JSON.stringify({ type: "complete", text: "Done." }) + "\n")
     })
-    await orchestrator.startTurn({ sessionId: session.id, userId: user.id, prompt: "Work here" })
+    await orchestrator.startTurn({ sessionId: session.id, userId, prompt: "Work here" })
     await exercised
     assert.equal(result?.denied, 403, "a revoked grant must deny refresh")
     assert.equal(result.active, 200, "an active grant must allow refresh")
     assert.equal(result.minted, 0)
     assert.deepEqual(result.scope, { repository_ids: [1], permissions: { contents: "write", pull_requests: "write" } })
-    assert.equal(result.foreignDenied, true, "a replica with a different proxy secret must reject the capability")
+    assert.equal(result.foreignDenied, true, "a replica with a different deployment secret must reject the capability")
     assert.equal(otherCalls.length, 0)
     assert.equal(result.deleted, 403, "a deleted user must not be able to refresh")
     assert.equal(result.mintedAfterDeletion, 0)
   })
+})
 
+describe("organization GitHub App access", () => {
   it("posts the exact review command and finds only matching comments from the configured actor", async () => {
     const bodies: string[] = []
     const github = new GitHubAccess(config, async (input, init) => {

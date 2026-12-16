@@ -5,6 +5,7 @@ import type { AppConfig } from "./config.js"
 import { MemoryStore, type Store } from "./db/store.js"
 import { GitHubAccessError, GitHubConnections, githubDeploymentSecret, needsTokenRefresh, type AppKey, type Install } from "./github-connections.js"
 import type { AuthUser } from "./auth/auth.js"
+import { isActiveDirectoryUser } from "./auth/accounts.js"
 import { withSpan } from "./telemetry.js"
 import { SecretBox } from "./workspace/messages.js"
 import { RUN_CREDENTIAL_TTL_MS } from "./runtime/turn-limits.js"
@@ -710,11 +711,10 @@ export class GitHubAccess {
     const active = async () => {
       const run = await this.store.getRun(access.runId)
       const session = run && await this.store.getSession(run.sessionId)
-      const user = await this.store.getUser(access.userId)
       return run?.status === "running" && !run.finishedAt && run.sessionId === access.sessionId &&
         run.writerEpoch === access.writerEpoch && run.sandboxId === access.sandboxId &&
         session?.writerEpoch === access.writerEpoch && session.sandboxId === access.sandboxId && session.userId === access.userId &&
-        !!user && !user.disabled && access.expires > this.now()
+        await isActiveDirectoryUser(this.store, access.userId) && access.expires > this.now()
     }
     if (!await active()) return null
     const currentApp = async () => {
