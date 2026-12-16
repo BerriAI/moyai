@@ -140,7 +140,7 @@ export function GatewaySignIn({ children }: {
         try { sessionStorage.setItem(signInDraft, draft) }
         catch { throw new Error("This browser can’t keep your draft through sign-in. Copy it, then clear the field to continue.") }
       }
-      savePendingSessionId(location.pathname)
+      savePendingSessionId(draft ? "/" : location.pathname)
       location.assign(url)
     } catch (err) {
       setError(errorMessage(err))
