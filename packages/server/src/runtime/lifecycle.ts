@@ -710,7 +710,7 @@ export class SessionOrchestrator {
   }
 
   private async record(store: Store, sessionId: string, runId: string, kind: SessionEventKind, payload: Record<string, unknown>) {
-    if (this.durable) return store.appendEvent(sessionId, runId, kind, payload)
+    if (this.durable || store !== this.store) return store.appendEvent(sessionId, runId, kind, payload)
     return this.emitEvent(sessionId, runId, kind, payload)
   }
 
@@ -1043,14 +1043,20 @@ export class SessionOrchestrator {
     const { sessionId } = run
     const failed = status === "failed"
     if (failed) moyaiMetrics.runFailures.add(1, { harness: run.harnessId })
-    if (status === "completed") await this.record(store, sessionId, run.id, "assistant_message", {
-      text, ...(usage ? { usage } : {}), ...(segments && segments.length > 1 ? { segments } : {}),
-    })
-    else await this.record(store, sessionId, run.id, failed ? "error" : "status", { message: text, status, ...(submitted && { submitted }) })
+    const terminal = status === "completed"
+      ? await store.appendEvent(sessionId, run.id, "assistant_message", {
+        text, ...(usage ? { usage } : {}), ...(segments && segments.length > 1 ? { segments } : {}),
+      })
+      : await store.appendEvent(sessionId, run.id, failed ? "error" : "status", { message: text, status, ...(submitted && { submitted }) })
     await store.updateRun(run.id, { status, error: failed ? text : null, finishedAt: new Date().toISOString() })
     if (!preserveSessionStatus) await store.updateSession(sessionId, { status: failed ? "failed" : "idle" })
     const report = await reportTask(store, run, status, text)
-    if (report && !this.durable) this.bus.emit(`session:${report.sessionId}`, report)
+    // Publish only once the run and session are saved, so a refresh the event triggers sees the run finished.
+    // Inside a transaction, its commit notifies viewers instead.
+    if (!this.durable && store === this.store) {
+      this.bus.emit(`session:${sessionId}`, terminal)
+      if (report) this.bus.emit(`session:${report.sessionId}`, report)
+    }
     if (this.durable && store instanceof PostgresStore) await store.finishTurn(run.id)
   }
 
@@ -1082,7 +1088,7 @@ export class SessionOrchestrator {
         reclaimed?: Session,
         allowCancelledAllocationFailure = false,
       ): Promise<boolean> => {
-        const finished = await this.writeRun(run, recovery, async store => {
+        const apply = async (store: Store) => {
           const current = await store.getRun(run.id)
           if (!current || current.finishedAt) {
             if (current?.status === "failed") {
@@ -1103,7 +1109,11 @@ export class SessionOrchestrator {
           }
           await this.finishRun(store, current, status, text, { ...completion, submitted })
           return true
-        }, allowCancelledAllocationFailure)
+        }
+        // Commit the terminal event with the finished run and session, so its notification never precedes them.
+        const finished = !recovery && this.store instanceof PostgresStore
+          ? await this.store.withSession(sessionId, tx => apply(tx))
+          : await this.writeRun(run, recovery, apply, allowCancelledAllocationFailure)
         if (finished && status === "failed") {
           span.setStatus({ code: SpanStatusCode.ERROR, message: text })
         }
