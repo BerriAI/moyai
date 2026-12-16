@@ -128,6 +128,8 @@ The chart uses one Moyai image for the server and for OpenSandbox runners. The D
 
 To supply the Custom ACP harness, extend the runner image with an ACP v1 stdio executable named `moyai-custom-acp` on `PATH` and point `opensandbox.sandboxImage` at that image. Selecting Custom ACP in the UI does not install a package or configure a command. Moyai launches the executable with no arguments per turn because a custom adapter may rely on turn IDs and trace context in its process environment.
 
+Set `opensandbox.readyReserve` to keep a fixed reserve of ready runners for the default blueprint (17–100). The deployment waits for the new image's reserve before routing traffic to it; budget for two reserves during a rolling upgrade. Turns over reserve capacity queue until a warm runner is available instead of cold-creating. For a 20-runner reserve and a 16-turn burst, budget for 56 sandboxes during an image rollout: 224 GiB of sandbox requests at 4 GiB each, plus existing sessions and cluster headroom. Check CPU quota and schedulable node capacity separately before enabling it.
+
 To cache the runner image on Kubernetes sandbox nodes before sessions start, set `sandboxImagePrepull.enabled: true`. Set its `nodeSelector`, `affinity`, and `tolerations` to match where sandbox Pods can run, and optionally set `priorityClassName` and `resources`. The DaemonSet uses the same runner image as the server's OpenSandbox configuration and rolls out when that reference changes. Prefer an immutable tag or a digest-pinned `opensandbox.sandboxImage`: republishing a mutable tag does not trigger a rollout. A custom image must provide `/bin/true` for the init container.
 
 If the runner registry requires credentials, set `sandboxImagePrepull.imagePullSecrets` to a list of `{name: <secret-name>}` entries for registry Secrets in the Helm release namespace.
@@ -247,7 +249,7 @@ Open **Settings → Slack → Connect Slack**. If your deployment already has a 
 
 Moyai verifies incoming Slack events and stores the app credentials and OAuth tokens encrypted in PostgreSQL. If Slack asks you to verify the request URL, retry under **Event Subscriptions** after saving the credentials in Moyai. **Disconnect** removes the stored installation and stops delivery.
 
-Mention Moyai or send a DM. For longer tasks, Moyai acknowledges the request and replies when it needs your input or has a result. Click `[↗]` on a reply to follow the work in Moyai. You can ask follow-ups without another mention.
+Mention Moyai or send a DM. For longer tasks, Moyai acknowledges the request and replies when it needs your input or has a result. Click `[↗︎]` on a reply to follow the work in Moyai. You can ask follow-ups without another mention.
 
 To share files, attach a screenshot and ask Moyai to review it or ask for a demo recording in the thread. For an existing Slack app, an admin can add the `files:read` and `files:write` bot scopes under **OAuth & Permissions** and reinstall the app. Text still works without these scopes.
 
