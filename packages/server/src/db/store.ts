@@ -215,6 +215,7 @@ const LISTENER_PROBE_TIMEOUT_MS = 2_000
 export class PostgresStore implements Store {
   private pool: pg.Pool
   private db: NodePgDatabase<Record<string, unknown>>
+  private readonly transactional: boolean
   private readonly eventListeners = new Map<string, Set<() => void>>()
   private readonly sessionListListeners = new Map<string, Set<() => void>>()
   private readonly eventDisconnectListeners = new Set<() => void>()
@@ -229,6 +230,7 @@ export class PostgresStore implements Store {
   constructor(connection: string | pg.Pool, db?: NodePgDatabase<Record<string, unknown>>) {
     this.pool = typeof connection === "string" ? new pg.Pool({ connectionString: connection, max: 10 }) : connection
     this.db = db ?? drizzle(this.pool)
+    this.transactional = db !== undefined
   }
 
   warmSlots(pool: string) {
@@ -363,7 +365,7 @@ export class PostgresStore implements Store {
   }
 
   private async notifyUserSessions(db: typeof this.db, userId: string): Promise<void> {
-    if (db === this.db) {
+    if (!this.transactional && db === this.db) {
       await db.execute(sql`SELECT pg_notify(${USER_SESSIONS_CHANNEL}, ${userId})`).catch(() => {})
       return
     }

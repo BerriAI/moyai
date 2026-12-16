@@ -186,11 +186,13 @@ function App({ account, onAccountChange, initialDraft }: {
   const openSlackSettings = account?.role === "admin" ? () => openSettings("slack") : undefined
   const openGitHubSettings = () => openSettings("github")
 
-  const sessionListVersionRef = React.useRef(0)
+  const sessionListRequestSeqRef = React.useRef(0)
+  const sessionListAppliedSeqRef = React.useRef(0)
   const refreshSessions = React.useCallback(async () => {
-    const version = ++sessionListVersionRef.current
+    const seq = ++sessionListRequestSeqRef.current
     const res = await api.listSessions()
-    if (sessionListVersionRef.current !== version) return
+    if (seq <= sessionListAppliedSeqRef.current) return
+    sessionListAppliedSeqRef.current = seq
     setSessions(res.sessions)
   }, [])
 
@@ -224,12 +226,12 @@ function App({ account, onAccountChange, initialDraft }: {
       ? undefined
       : subscribeSessions((nextSessions) => {
           if (cancelled) return
-          sessionListVersionRef.current += 1
+          sessionListAppliedSeqRef.current = ++sessionListRequestSeqRef.current
           setSessions(nextSessions)
         })
     return () => {
       cancelled = true
-      sessionListVersionRef.current += 1
+      sessionListAppliedSeqRef.current = ++sessionListRequestSeqRef.current
       unsubscribeSessions?.()
     }
   }, [refreshSessions, accountId, gatewayRevision])
