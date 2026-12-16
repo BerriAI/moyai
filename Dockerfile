@@ -37,7 +37,23 @@ RUN --mount=type=cache,target=/root/.npm \
 COPY packages ./packages
 RUN npm run build
 
-FROM node AS moyai
+FROM node AS sandbox-tools
+COPY packages/runner/claude-acp-0.118.0.patch packages/runner/src/claude-acp-prepared-mcp.mjs /opt/moyai/
+RUN --mount=type=cache,target=/root/.npm \
+    apt-get update && apt-get install -y --no-install-recommends ca-certificates patch && \
+    npm install -g --no-audit --no-fund \
+      @agentclientprotocol/claude-agent-acp@0.118.0 \
+      @agentclientprotocol/codex-acp@2.16.0 \
+      @anthropic-ai/claude-code@2.1.348 \
+      @openai/codex@0.178.0 \
+      open-computer-use@1.1.7 && \
+    adapter="$(npm root -g)/@agentclientprotocol/claude-agent-acp" && \
+    patch -d "$adapter" -p1 --forward --fuzz=0 < /opt/moyai/claude-acp-0.118.0.patch && \
+    cp /opt/moyai/claude-acp-prepared-mcp.mjs "$adapter/dist/v1/moyai-prepared-mcp.mjs" && \
+    ln -sf /usr/local/bin/claude-agent-acp /usr/local/bin/claude-code-acp && \
+    rm -rf /var/lib/apt/lists/*
+
+FROM sandbox-tools AS moyai
 COPY --from=hermes /opt/hermes-python /opt/hermes-python
 COPY --from=hermes /opt/hermes /opt/hermes
 COPY --from=hermes /opt/hermes-src /opt/hermes-src
@@ -53,16 +69,6 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
       fonts-liberation fonts-noto-color-emoji fonts-noto-cjk \
       dbus-x11 at-spi2-core python3-gi gir1.2-atspi-2.0 python3-pyatspi \
       xdotool xclip mousepad
-COPY packages/runner/patch-claude-acp.mjs /opt/moyai/patch-claude-acp.mjs
-RUN --mount=type=cache,target=/root/.npm \
-    npm install -g --no-audit --no-fund \
-      @agentclientprotocol/claude-agent-acp@0.118.0 \
-      @agentclientprotocol/codex-acp@2.16.0 \
-      @anthropic-ai/claude-code@2.1.348 \
-      @openai/codex@0.178.0 \
-      open-computer-use@1.1.7 && \
-    node /opt/moyai/patch-claude-acp.mjs "$(npm root -g)/@agentclientprotocol/claude-agent-acp" && \
-    ln -sf /usr/local/bin/claude-agent-acp /usr/local/bin/claude-code-acp
 # Do not prompt to save a person's credentials in a shared session.
 RUN mkdir -p /etc/chromium/policies/managed && printf '%s\n' \
     '{"PasswordManagerEnabled":false,"AutofillCreditCardEnabled":false,"AutofillAddressEnabled":false}' \

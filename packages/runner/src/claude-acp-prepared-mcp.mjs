@@ -1,0 +1,42 @@
+export async function attachPreparedMcp(agent, params, { sdkMcpServers, computeSessionFingerprint, internalError }) {
+  const refuse = { attached: false }
+  if (typeof params?.sessionId !== "string" || !Object.hasOwn(agent.sessions, params.sessionId)) return refuse
+  const { sessionId, mcpServers: servers } = params
+  const session = agent.sessions[sessionId]
+  if (session.queryClosed || session.tornDown || session.resumedFromHistory ||
+    session.creationParams?.mcpServers?.length !== 0 || session.turnQueue?.length ||
+    typeof session.query?.setMcpServers !== "function" || !Array.isArray(servers) || !servers.length ||
+    !servers.every(server => server?.type === "http" && typeof server.name === "string" &&
+      /^[a-z][a-z0-9_-]*$/.test(server.name) && typeof server.url === "string" &&
+      Array.isArray(server.headers) && server.headers.length === 0)) return refuse
+
+  agent.assertNoChildSession(sessionId, "configure MCP for")
+  const names = new Set(servers.map(server => server.name))
+  const prefix = /^http:\/\/127\.0\.0\.1:\d+\/[a-zA-Z0-9_-]{43}\/mcp\//.exec(servers[0].url)?.[0]
+  if (!prefix || names.size !== servers.length || servers.some(server => server.url !== prefix + server.name)) return refuse
+
+  const { configs, unserved } = await sdkMcpServers(servers)
+  if (unserved.length) return refuse
+  try {
+    const before = await session.query.mcpServerStatus()
+    if (before.some(server => names.has(server.name))) return refuse
+
+    const result = await session.query.setMcpServers(configs)
+    const after = await session.query.mcpServerStatus()
+    const added = new Set(result.added)
+    const existing = new Set(before.map(server => server.name))
+    if (agent.sessions[sessionId] !== session || Object.keys(result.errors).length || result.removed.length ||
+      result.added.length !== names.size || !servers.every(({ name, url }) =>
+        added.has(name) && after.some(server => server.name === name && server.status === "connected" &&
+          server.config?.type === "http" && server.config.url === url)) ||
+      after.some(server => !names.has(server.name) && !existing.has(server.name))) {
+      throw new Error("Incomplete MCP attachment")
+    }
+    session.creationParams = { ...session.creationParams, mcpServers: servers }
+    session.sessionFingerprint = computeSessionFingerprint(session.creationParams)
+    return { attached: true, servers: [...names] }
+  } catch {
+    await agent.teardownSession(sessionId)
+    throw internalError(undefined, "Could not attach the authorized MCP servers")
+  }
+}
