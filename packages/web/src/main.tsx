@@ -82,6 +82,11 @@ function App({ account, onAccountChange, initialDraft }: {
     navigateSession(targetId, { pendingSkill: skill })
     setActiveTab("sessions")
   }
+  React.useEffect(() => {
+    if (pendingSkill && activeSession?.id === activeSessionId && activeSession.botId) {
+      navigateSession(null, { pendingSkill })
+    }
+  }, [pendingSkill, activeSession, activeSessionId, navigateSession])
   const [timeline, setTimeline] = React.useState(emptyTimeline)
   const [runs, setRuns] = React.useState<Run[]>([])
   const [approvals, setApprovals] = React.useState<Approval[]>([])
@@ -186,8 +191,6 @@ function App({ account, onAccountChange, initialDraft }: {
           preferredModelApplied.current = true
           setSelectedModel(preferred.id)
           setSelectedHarnessState(preferredHarness(preferred.id))
-        } else {
-          preferredModelApplied.current = false
         }
       }).catch((error) => {
         if (cancelled) return
