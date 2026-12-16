@@ -87,6 +87,12 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   }
   const authenticate = createAuthenticator(config, accounts, sessionLogin)
   await store.init()
+  const seeded = sso && config.ssoSeed ? await sso.seed(config.ssoSeed) : undefined
+  if (seeded === "unreachable") {
+    console.warn("Single sign-on from MOYAI_SSO_ISSUER was not saved: the issuer's OpenID Connect discovery could not be read.")
+  } else if (seeded === "needs-password-admin") {
+    console.warn("Single sign-on from MOYAI_SSO_ISSUER was not saved: add an admin who signs in with a password before switching identity providers.")
+  }
 
   const storage = deps.storage ?? createCheckpointStorage(config)
   const countBound = async () => store instanceof PostgresStore

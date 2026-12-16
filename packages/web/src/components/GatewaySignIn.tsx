@@ -25,6 +25,15 @@ function claimsSetup(mode: AuthOptions["mode"]) {
   return mode === "proxy" || mode === "litellm"
 }
 
+/**
+ * With single sign-on ready, visitors go straight to the identity provider. `?local` keeps the password form
+ * reachable for admins, and a sign-in notice (cancelled, failed, signed out) stops a redirect loop.
+ */
+function straightToSso(options: AuthOptions) {
+  const params = new URLSearchParams(location.search)
+  return options.mode === "accounts" && options.ssoSignIn && !params.has("local") && !params.has("signin")
+}
+
 const SIGNIN_MESSAGES: Record<string, string> = {
   cancelled: "Sign-in cancelled.",
   failed: "Sign-in failed. Please try again.",
@@ -47,7 +56,17 @@ export function GatewaySignIn({ children }: { children: (account: GatewayAccount
     setOptions(config)
     const signedIn = config.mode === "accounts" || config.mode === "litellm" || config.mode === "proxy"
     const response = await fetch("/api/me").catch(() => null)
-    if (signedIn && response?.status === 401) return setStatus(config.setupRequired && config.mode === "accounts" ? "setup" : "login")
+    if (signedIn && response?.status === 401) {
+      if (config.setupRequired && config.mode === "accounts") return setStatus("setup")
+      if (straightToSso(config)) {
+        try {
+          return location.replace((await api.startOidcLogin()).url)
+        } catch (err) {
+          setError(errorMessage(err))
+        }
+      }
+      return setStatus("login")
+    }
     if (signedIn && !response?.ok) throw new Error()
     if (response?.ok) {
       const { user, signIn, skillsEnabled, skillsHubUrl } = await response.json()
@@ -125,12 +144,13 @@ export function GatewaySignIn({ children }: { children: (account: GatewayAccount
   </div></main>
 
   const sso = options?.ssoSignIn
-  const password = options?.passwordSignIn
+  const signedOut = new URLSearchParams(location.search).get("signin") === "signed_out"
+  const password = options?.passwordSignIn && (!sso || options.mode !== "accounts" || new URLSearchParams(location.search).has("local"))
   return <main className="center"><div className="login">
     <MoyaiBrand />
     <div className="login-heading">
       <h1>Sign in to Moyai</h1>
-      <p className="muted">{options?.mode === "litellm"
+      <p className="muted">{signedOut ? "You’re signed out." : options?.mode === "litellm"
         ? "Use your team’s models and tools through LiteLLM Gateway."
         : sso ? "Continue with your organization’s identity provider." : "Sign in with your Moyai account."}</p>
     </div>

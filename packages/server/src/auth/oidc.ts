@@ -80,6 +80,7 @@ interface OidcGrant {
 interface VerifiedIdToken {
   sub: string
   email: string | null
+  emailVerified: boolean
   name: string | null
   teamId: string | null
   exp: number
@@ -381,7 +382,7 @@ export class OidcLogin implements DelegatedGatewayLogin {
         : null
     const teamId = extractTeamClaim(claims, this.teamClaim)
 
-    return { sub: (claims.sub as string).trim(), email, name, teamId, exp: claims.exp as number }
+    return { sub: (claims.sub as string).trim(), email, emailVerified: claims.email_verified === true, name, teamId, exp: claims.exp as number }
   }
 
   private buildTokenState(
@@ -541,6 +542,7 @@ export class OidcLogin implements DelegatedGatewayLogin {
       role: "member",
       teamId,
       subject: `oidc-${digest(JSON.stringify([this.issuer, verified.sub]))}`,
+      emailVerified: verified.emailVerified,
     }
     const tokens = this.hasGatewayExchange ? this.buildTokenState(tokenRes, verified.exp) : null
     const grant: OidcGrant = {
