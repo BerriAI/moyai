@@ -855,7 +855,7 @@ test("explicit sends replay once and never suppress a later assistant message", 
   const turn = await start()
   assert.ok(turn.slackToken)
   assert.equal(turn.replyServer, undefined)
-  assert.match(turn.prompt, /Skip routine progress updates/)
+  assert.match(turn.prompt, /Skip progress updates/)
   controls.stream = [{ type: "complete", text: "Results " + turn.slackToken }]
   assert.equal((await rpc(1, "read_thread", {}, "wrong")).statusCode, 403)
   assert.match((await call(1, "read_thread", {})).content[0].text, /Thread context/)
