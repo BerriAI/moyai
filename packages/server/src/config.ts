@@ -184,6 +184,22 @@ const ConfigSchema = z.object({
 }).refine(config => !(config.openSandboxReadyReserve && config.openSandboxReadyReserves), {
   path: ["openSandboxReadyReserves"],
   message: "Cannot set both MOYAI_OPENSANDBOX_READY_RESERVE and MOYAI_OPENSANDBOX_READY_RESERVES",
+}).superRefine((config, ctx) => {
+  const reserves = config.openSandboxReadyReserves
+  if (!reserves) return
+  if (!config.openSandboxDomain?.trim()) {
+    ctx.addIssue({
+      code: "custom", path: ["openSandboxReadyReserves"],
+      message: "MOYAI_OPENSANDBOX_READY_RESERVES requires OPENSANDBOX_DOMAIN",
+    })
+  }
+  for (const blueprint of DEFAULT_BLUEPRINTS) {
+    if (reserves[blueprint.id] !== undefined) continue
+    ctx.addIssue({
+      code: "custom", path: ["openSandboxReadyReserves", blueprint.id],
+      message: `Blueprint "${blueprint.id}" must have an entry in MOYAI_OPENSANDBOX_READY_RESERVES`,
+    })
+  }
 })
 
 export type AppConfig = z.infer<typeof ConfigSchema>

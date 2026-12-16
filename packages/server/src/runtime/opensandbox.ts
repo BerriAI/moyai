@@ -216,7 +216,7 @@ interface BlueprintPool {
   reserve?: number          // undefined = warm-pool-max mode; positive = reserve mode
   generationSlots: Promise<WarmSlots>
   compatibility: Promise<string>
-  refillTask?: Promise<void>
+  preparing: number
   retryAt: number
   failures: number
   failureGeneration: number
@@ -246,6 +246,8 @@ export class OpenSandboxProvider implements SandboxProvider {
   private readonly adapterFactory: TracedSandboxFactory
   private readonly preparing = new Map<string, Promise<void>>()
   private readonly pools = new Map<string, BlueprintPool>()
+  private readonly refillQueue = new Set<BlueprintPool>()
+  private refillTask?: Promise<void>
   private readonly bindPublicKey?: string
   private checkpointOrigins?: Promise<string[]>
   private timer?: ReturnType<typeof setInterval>
@@ -280,7 +282,7 @@ export class OpenSandboxProvider implements SandboxProvider {
     const generationSlots = compatibility.then(gen => baseSlots.forGeneration?.(gen) ?? baseSlots)
     const pool: BlueprintPool = {
       blueprint, reserve, generationSlots, compatibility,
-      retryAt: 0, failures: 0, failureGeneration: 0, reserveReady: false,
+      preparing: 0, retryAt: 0, failures: 0, failureGeneration: 0, reserveReady: false,
     }
     this.pools.set(blueprint.id, pool)
     if (!this.timer) {
@@ -309,13 +311,33 @@ export class OpenSandboxProvider implements SandboxProvider {
   }
 
   private refillPool(pool: BlueprintPool): void {
-    if (this.closed || pool.refillTask || Date.now() < pool.retryAt) return
-    pool.refillTask = this.fill(pool).catch(error => this.backoffPool(pool, error)).finally(() => {
-      pool.refillTask = undefined
-      this.requestPoolRefill(pool)
+    if (this.closed || Date.now() < pool.retryAt) return
+    this.refillQueue.add(pool)
+    this.dispatchRefills()
+  }
+
+  private dispatchRefills(): void {
+    const limit = this.config.openSandboxWarmPoolMaxConcurrentCreates
+    if (this.closed || this.refillTask || !this.refillQueue.size || this.preparing.size >= limit) return
+    this.refillTask = this.drainRefills(limit).finally(() => {
+      this.refillTask = undefined
+      this.dispatchRefills()
     })
   }
 
+  private async drainRefills(limit: number): Promise<void> {
+    while (!this.closed && this.preparing.size < limit) {
+      const pool = this.refillQueue.values().next().value
+      if (!pool) return
+      this.refillQueue.delete(pool)
+      if (Date.now() < pool.retryAt) continue
+      try {
+        if (await this.fill(pool)) this.refillQueue.add(pool)
+      } catch (error) {
+        this.backoffPool(pool, error)
+      }
+    }
+  }
   private backoffPool(pool: BlueprintPool, error: unknown) {
     pool.lastRefillError = refillError(error)
     pool.failureGeneration++
@@ -324,22 +346,7 @@ export class OpenSandboxProvider implements SandboxProvider {
     console.warn(`OpenSandbox warm pool refill failed for ${pool.blueprint.id} (${pool.lastRefillError}); retrying with backoff.`)
   }
 
-  // When a create permit frees, hand it to the next eligible pool in insertion order
-  // (starting after finishedPool) so no single pool monopolises the shared budget.
-  private requestPoolRefill(finishedPool: BlueprintPool) {
-    const pools = [...this.pools.values()]
-    if (!pools.length) return
-    const idx = pools.indexOf(finishedPool)
-    for (let i = 1; i <= pools.length; i++) {
-      const pool = pools[(idx + i) % pools.length]
-      if (!pool.refillTask && Date.now() >= pool.retryAt) {
-        this.refillPool(pool)
-        return
-      }
-    }
-  }
-
-  private async fill(pool: BlueprintPool) {
+  private async fill(pool: BlueprintPool): Promise<boolean> {
     const { blueprint } = pool
     const fillGeneration = pool.failureGeneration
     const compatibility = await pool.compatibility
@@ -355,19 +362,16 @@ export class OpenSandboxProvider implements SandboxProvider {
     }
     // Keep an ambiguous create reserved until its server-side TTL has elapsed.
     const holdSeconds = blueprint.idleTimeoutSeconds + this.connectionConfig.requestTimeoutSeconds + 30
-    const limit = this.config.openSandboxWarmPoolMaxConcurrentCreates
-    if (this.closed || Date.now() < pool.retryAt || this.preparing.size >= limit) return
+    if (this.closed || Date.now() < pool.retryAt) return false
     const resolvedTarget = await slots.target(bounds)
-    let launched = 0
-    while (!this.closed && Date.now() >= pool.retryAt && this.preparing.size < limit && launched < limit) {
-      const reserved = await slots.reserve(resolvedTarget, holdSeconds * 1000, compatibility)
-      if (!reserved) break
+    const reserved = await slots.reserve(resolvedTarget, holdSeconds * 1000, compatibility)
+    if (reserved) {
       if (this.closed || Date.now() < pool.retryAt) {
         await slots.free(reserved)
-        break
+        return false
       }
-      launched++
       const failureGeneration = pool.failureGeneration
+      pool.preparing++
       const preparation = this.prepareIdle(blueprint, reserved, slots).then(() => {
         if (failureGeneration === pool.failureGeneration) {
           pool.failures = 0
@@ -375,17 +379,21 @@ export class OpenSandboxProvider implements SandboxProvider {
         }
       }, error => this.backoffPool(pool, error)).finally(() => {
         this.preparing.delete(reserved.owner)
-        this.requestPoolRefill(pool)
+        pool.preparing--
+        this.refillPool(pool)
+        this.dispatchRefills()
       })
       this.preparing.set(reserved.owner, preparation)
+      return true
     }
     // Clear a stale error when another replica has already filled the reserve.
-    if (pool.lastRefillError && !this.preparing.size &&
+    if (pool.lastRefillError && !pool.preparing &&
         await slots.count(resolvedTarget, compatibility) >= resolvedTarget &&
         fillGeneration === pool.failureGeneration) {
       pool.failures = 0
       pool.lastRefillError = undefined
     }
+    return false
   }
 
   private async prepareIdle(blueprint: Blueprint, reserved: Omit<WarmSlot, "sandboxId">, slots: WarmSlots) {
@@ -738,7 +746,7 @@ export class OpenSandboxProvider implements SandboxProvider {
     this.closed = true
     clearInterval(this.timer)
     this.shutdown.abort()
-    await Promise.all([...this.pools.values()].map(pool => pool.refillTask))
+    await this.refillTask
     await Promise.all(this.preparing.values())
     for (const pool of this.pools.values()) {
       try {

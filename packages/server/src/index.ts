@@ -115,7 +115,8 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     ? store.countBoundSandboxes()
     : (await store.listSessions()).filter(session => session.sandboxId).length
   const slotsFactory = config.openSandboxDomain && store instanceof PostgresStore
-    ? (blueprintId: string) => store.warmSlots(blueprintId)
+    ? (blueprintId: string) => store.warmSlots(blueprintId === "portable-default"
+      ? config.internalUrl : `${config.internalUrl}/blueprint/${blueprintId}`)
     : undefined
   const sandboxes = deps.sandboxes ?? createSandboxProvider(config, countBound, slotsFactory)
   const gateway = new LiteLLMGateway(config, gatewayLogin, gatewaySettings)
@@ -144,17 +145,9 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     abandonedTimer = setInterval(() => void orchestrator.recoverAbandonedRuns().catch(() => {}), 60_000)
     abandonedTimer.unref()
   }
-  const usesReserves = Boolean(
-    config.openSandboxReadyReserve ||
-    (config.openSandboxReadyReserves && Object.keys(config.openSandboxReadyReserves).length > 0),
-  )
-  if (config.openSandboxReadyReserves && Object.keys(config.openSandboxReadyReserves).length > 0) {
-    for (const blueprintId of Object.keys(config.openSandboxReadyReserves)) {
-      sandboxes.warmup?.(orchestrator.getBlueprint(blueprintId))
-    }
-  } else {
-    sandboxes.warmup?.(orchestrator.getBlueprint())
-  }
+  const usesReserves = Boolean(config.openSandboxReadyReserve || config.openSandboxReadyReserves)
+  const warmBlueprints = config.openSandboxReadyReserves ? orchestrator.listBlueprints() : [orchestrator.getBlueprint()]
+  for (const blueprint of warmBlueprints) sandboxes.warmup?.(blueprint)
   const isReady = async () => await sandboxes.ready?.().catch(() => false) ?? true
   const workerStartup = new AbortController()
   let stopWorker: (() => Promise<void>) | undefined
