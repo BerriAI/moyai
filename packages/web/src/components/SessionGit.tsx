@@ -1,6 +1,6 @@
 import React from "react"
 import { ExternalLink, GitBranch, GitPullRequest } from "lucide-react"
-import type { Session, SessionGitRepository } from "@moyai/shared"
+import { canUseSessionGit, type Session, type SessionGitRepository } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { ErrorNotice, errorMessage, Field, ManagementDialog } from "./ManagementUI"
@@ -9,7 +9,7 @@ import { currentPullRequest, draftPullRequestState, matchesPullRequest, pullRequ
 
 export function SessionGit({ session, completedTurn, busy }: { session: Session; completedTurn?: string; busy: boolean }) {
   const { id, sandboxId, status, writerEpoch } = session
-  const ready = Boolean(sandboxId) && (status === "idle" || status === "failed")
+  const ready = Boolean(sandboxId) && canUseSessionGit(status)
   const [{ repositories, truncated, failed }, setGitStatus] = React.useReducer(updateGitStatus,
     { repositories: [], truncated: false, failed: false })
   const [path, setPath] = React.useState("")

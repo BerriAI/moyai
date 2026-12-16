@@ -20,6 +20,7 @@ import {
   workspacePreparationPayload,
   SessionGitBinding,
   type RunnerStreamEvent,
+  type RunnerTurnRequest,
 } from "@moyai/shared"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
 import { TurnStream } from "./turn-stream.js"
@@ -30,7 +31,7 @@ import { registerSkills } from "./skills.js"
 import { registerImages } from "./images.js"
 import { registerBackgroundWait } from "./background-wait.js"
 import { registerComputer } from "./computer/routes.js"
-import { prepareInputs } from "./attachments.js"
+import { prepareInputs, type ReadCapture } from "./attachments.js"
 import { registerSlackFiles, slackInputs } from "./slack-files.js"
 import { prepareWorkspace, workspacePreparationState } from "./workspace-preparation.js"
 import { AcpBridge } from "./acp-bridge.js"
@@ -56,6 +57,15 @@ import {
 
 export { initRunnerTelemetry, shutdownRunnerTelemetry } from "./telemetry.js"
 
+export interface ComputerHandle {
+  readonly busy: boolean
+  readonly hasHumanControl: boolean
+  readCapture: ReadCapture
+  reset(): Promise<void>
+  begin(req: RunnerTurnRequest, signal: AbortSignal): { url: string; token: string } | undefined
+  end(): Promise<void>
+}
+
 export interface RunnerOptions {
   workspaceDir?: string
   port?: number
@@ -64,6 +74,8 @@ export interface RunnerOptions {
   bindPublicKey?: string
   allowedCheckpointOrigins?: string[]
   preparationTimeoutMs?: number
+  /** @internal For testing only — overrides the internal computer with a stub. */
+  _computer?: ComputerHandle
 }
 
 const SECRET_ENV_KEY_RE = /(?:TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL|AUTH|DATABASE_URL|DB_URL)/i
@@ -142,7 +154,9 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const skills = registerSkills(app)
   const images = registerImages(app, workspaceDir)
   const waits = registerBackgroundWait(app, workspaceDir)
-  const computer = (options.computer ?? process.env.MOYAI_COMPUTER_ENABLED === "true") ? registerComputer(app) : undefined
+  const computer = options._computer !== undefined
+    ? options._computer
+    : (options.computer ?? process.env.MOYAI_COMPUTER_ENABLED === "true") ? registerComputer(app) : undefined
   const attachments = registerSlackFiles(app, workspaceDir, computer?.readCapture)
   let turn: TurnStream | undefined
   let steering: TurnSteering | undefined
@@ -357,9 +371,14 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   app.post("/git/push", async (request, reply) => {
     const parsed = RunnerGitPush.safeParse(request.body)
     if (!parsed.success) return reply.status(400).send({ error: "Invalid branch push request." })
-    if (!ownsGitWorkspace(parsed.data.sessionId, parsed.data.writerEpoch) ||
-        !activity.getActivity().canRelease || computer?.busy) {
-      throw new StaleWriterError("Wait for the session to finish working before opening a pull request.")
+    if (pushing) throw new StaleWriterError("A branch push is already in progress.")
+    const { sessionId, writerEpoch, runId } = parsed.data
+    if (!ownsGitWorkspace(sessionId, writerEpoch)) throw new StaleWriterError("The workspace changed. Try again.")
+    if (runId !== undefined && !activity.isRunActive(runId)) {
+      throw new StaleWriterError("This run is no longer active.")
+    }
+    if (runId === undefined ? computer?.busy : computer?.hasHumanControl) {
+      throw new StaleWriterError("A person is using the desktop. Wait for them to finish and try again.")
     }
     pushing = true
     const operation = "git-push"

@@ -18,6 +18,7 @@ import {
   type Session,
   type OpenSessionPullRequest,
   SESSION_GIT_PATCH_LIMITS,
+  canUseSessionGit,
   SESSION_GIT_TIMEOUTS,
   SessionGitFilePatch,
   SessionGitStatus,
@@ -49,7 +50,6 @@ import { PullRequestReviewLoop } from "./pr-review-loop.js"
 import { admitTask, chatSettings, reportTask, taskError, taskKey, type TaskRequest } from "./tasks.js"
 import { delegationAccess, sessionLookupAccess } from "./delegation-access.js"
 import { steer, type Direction } from "./steering.js"
-import { taskFollowupPrefix } from "./tasks.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 import { RUN_CREDENTIAL_TTL_MS } from "./turn-limits.js"
 
@@ -1189,7 +1189,7 @@ export class SessionOrchestrator {
   }
 
   async gitStatus(session: Session, path?: string): Promise<SessionGitStatus> {
-    if (!session.sandboxId || !session.sandboxEndpoint || !["idle", "failed"].includes(session.status)) {
+    if (!session.sandboxId || !session.sandboxEndpoint || !canUseSessionGit(session.status)) {
       throw new GitHubAccessError("The session workspace is not ready. Try again shortly.", 409)
     }
     const query = new URLSearchParams({ sessionId: session.id, writerEpoch: String(session.writerEpoch) })
@@ -1230,7 +1230,7 @@ export class SessionOrchestrator {
     const opened = await this.github.openSessionPullRequest(session.userId, input, async token => {
       const current = await this.store.getSession(session.id)
       if (!current || current.sandboxId !== session.sandboxId || current.writerEpoch !== session.writerEpoch ||
-          !["idle", "failed"].includes(current.status)) {
+          !canUseSessionGit(current.status)) {
         throw new SessionBusy()
       }
       await this.gitRequest(session, "/git/push", {
@@ -1242,6 +1242,37 @@ export class SessionOrchestrator {
       })
     })
     // Review tracking must not undo an opened pull request; the next push retries the triggers.
+    await this.pullRequestReviews.trackPullRequest(session, input, opened.url).catch(() => {})
+    return opened
+  }
+
+  /**
+   * Agent-initiated PR path: called from the open_pull_request MCP tool during an active run.
+   * Does not require idle/failed session status — the agent IS the running turn.
+   * Fences: sandbox and writer epoch must match the run's binding; session must have an active sandbox.
+   */
+  async openPullRequestFromRun(run: Run, input: OpenSessionPullRequest): Promise<{ url: string }> {
+    const session = await this.store.getSession(run.sessionId)
+    if (!session || !session.sandboxId || !session.sandboxEndpoint) {
+      throw new GitHubAccessError("Session workspace is not active.", 409)
+    }
+    if (!run.sandboxId || run.sandboxId !== session.sandboxId || run.writerEpoch !== session.writerEpoch) {
+      throw new GitHubAccessError("Session workspace has changed. Commit on the current branch and try again.", 409)
+    }
+    const opened = await this.github.openSessionPullRequest(session.userId, { ...input, updateExisting: true }, async token => {
+      const current = await this.store.getSession(session.id)
+      if (!current || current.sandboxId !== session.sandboxId || current.writerEpoch !== session.writerEpoch) {
+        throw new GitHubAccessError("Session workspace changed before push. Try again.", 409)
+      }
+      await this.gitRequest(session, "/git/push", {
+        method: "POST",
+        body: JSON.stringify({
+          sessionId: session.id, writerEpoch: session.writerEpoch, path: input.path,
+          repository: input.repository, branch: input.branch, commit: input.commit, token,
+          runId: run.id,
+        }),
+      })
+    })
     await this.pullRequestReviews.trackPullRequest(session, input, opened.url).catch(() => {})
     return opened
   }
@@ -1458,9 +1489,11 @@ export class SessionOrchestrator {
     const botId = session.isBotChat || session.taskKey ? session.botId : null
     const bot = botId ? await this.store.getBot(botId) : null
     if (botId && !bot?.enabled) throw new Error("Bot is unavailable")
-    const delegation = session.isBotChat && bot?.maxChildSessions && !run.operationKey.startsWith(taskFollowupPrefix)
-      ? delegationAccess(this.config, run.id) : undefined
-    if (delegation) secrets.push(delegation.token)
+    // Always provide delegation so the open_pull_request tool is available to all coding sessions.
+    // The endpoint still gates delegate_task behind the bot-chat check.
+    const delegation = delegationAccess(this.config, run.id)
+    secrets.push(delegation.token)
+    const delegationPayload = (session.isBotChat && bot?.maxChildSessions) || repositories.promptPrefix ? delegation : undefined
     // Interactive turns can look up the owner's other sessions: the same scope the owner already sees.
     const sessionLookup = allowTools ? sessionLookupAccess(this.config, run.id) : undefined
     if (sessionLookup) secrets.push(sessionLookup.token)
@@ -1478,7 +1511,7 @@ export class SessionOrchestrator {
     const body = JSON.stringify({
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
       workspacePreparation,
-      delegation, sessionLookup, hindsight,
+      delegation: delegationPayload, sessionLookup, hindsight,
       computerKey: allowTools && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
       workspaceInstructions,
       prompt: [repositories.promptPrefix, bot?.systemPrompt, connectorHint, handoff.prompt].filter(Boolean).join("\n\n"),

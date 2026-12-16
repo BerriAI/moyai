@@ -196,7 +196,7 @@ describe("built web delivery", () => {
   })
 })
 
-it("distinguishes a workspace finishing a turn from an available workspace with no repositories", async t => {
+it("allows Git status during a turn but rejects a checkpointing workspace", async t => {
   const runner = createHttpServer((_req, res) => {
     res.writeHead(200, { "content-type": "application/json" })
     res.end(JSON.stringify({ repositories: [], truncated: false }))
@@ -211,14 +211,16 @@ it("distinguishes a workspace finishing a turn from an available workspace with 
   })
   t.after(() => server.close())
   const session = await server.orchestrator.createSession({ userId: "user-dev", harnessId: "codex" })
-  await server.store.updateSession(session.id, { sandboxId: "workspace", sandboxEndpoint: endpoint, status: "running" })
+  await server.store.updateSession(session.id, { sandboxId: "workspace", sandboxEndpoint: endpoint, status: "checkpointing" })
   const url = `/api/sessions/${session.id}/git`
   const unavailable = await server.app.inject({ url })
   assert.equal(unavailable.statusCode, 409, unavailable.body)
-  await server.store.updateSession(session.id, { status: "idle" })
-  const empty = await server.app.inject({ url })
-  assert.equal(empty.statusCode, 200, empty.body)
-  assert.deepEqual(empty.json(), { repositories: [], truncated: false })
+  for (const status of ["running", "waiting_approval", "idle", "failed"] as const) {
+    await server.store.updateSession(session.id, { status })
+    const empty = await server.app.inject({ url })
+    assert.equal(empty.statusCode, 200, empty.body)
+    assert.deepEqual(empty.json(), { repositories: [], truncated: false })
+  }
 })
 
 it("uses GitHub rather than the workspace catalog for the session Git default branch", async t => {

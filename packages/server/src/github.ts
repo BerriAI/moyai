@@ -439,17 +439,29 @@ export class GitHubAccess {
     if (input.branch === base || input.branch === repo.default_branch) {
       throw new GitHubAccessError("Create a feature branch and commit your changes before opening a pull request.", 422)
     }
-    const pullRequestNumber = z.object({ number: z.number().int().positive() })
-    const findOpenPullRequest = async (base?: string) => {
-      const existing = pullRequestNumber.array().safeParse(await this.openPullRequestsForHead(repoPath, token, repo.owner.login, input.branch, base))
+    const prSchema = z.object({ number: z.number().int().positive(), base: z.object({ ref: z.string() }) })
+    const body = withMoyaiPrAttribution(input.body)
+    const findOpenPullRequest = async (baseFilter?: string) => {
+      const existing = prSchema.array().safeParse(await this.openPullRequestsForHead(repoPath, token, repo.owner.login, input.branch, baseFilter))
       if (!existing.success) throw new GitHubAccessError("GitHub returned invalid pull request details.")
-      return existing.data[0]?.number
+      return existing.data[0]
     }
     if (input.updateExisting) {
-      const existing = await findOpenPullRequest()
+      const existing = input.updateDescription
+        ? await findOpenPullRequest(base) ?? await findOpenPullRequest()
+        : await findOpenPullRequest()
       if (existing !== undefined) {
-        await push(token)
-        return prUrl(existing)
+        if (input.updateDescription) {
+          if (existing.base.ref !== base) {
+            throw new GitHubAccessError(`The existing pull request targets ${existing.base.ref}, not ${base}. Retarget it manually before updating the description.`, 422)
+          }
+          await push(token)
+          const patched = await this.request(`${repoPath}/pulls/${existing.number}`, token, "PATCH", JSON.stringify({ title: input.title, body }))
+          if (!patched.ok) throw pullRequestError(patched.status)
+        } else {
+          await push(token)
+        }
+        return prUrl(existing.number)
       }
     }
     if (input.baseBranch !== undefined) {
@@ -464,18 +476,27 @@ export class GitHubAccess {
     }
     await push(token)
     const created = await this.request(`${repoPath}/pulls`, token, "POST", JSON.stringify({
-      title: input.title, body: withMoyaiPrAttribution(input.body), head: input.branch, base, draft: input.draft ?? false,
+      title: input.title, body, head: input.branch, base, draft: input.draft ?? false,
     }))
     if (created.status === 422) {
       const validation = await created.text().catch(() => "")
       if (/pull request already exists/i.test(validation)) {
         const existing = await findOpenPullRequest(base)
-        if (existing !== undefined) return prUrl(existing)
+        if (existing !== undefined) {
+          if (input.updateDescription) {
+            if (existing.base.ref !== base) {
+              throw new GitHubAccessError(`The existing pull request targets ${existing.base.ref}, not ${base}. Retarget it manually before updating the description.`, 422)
+            }
+            const patched = await this.request(`${repoPath}/pulls/${existing.number}`, token, "PATCH", JSON.stringify({ title: input.title, body }))
+            if (!patched.ok) throw pullRequestError(patched.status)
+          }
+          return prUrl(existing.number)
+        }
       }
       throw pullRequestError(422, validation)
     }
     if (!created.ok) throw pullRequestError(created.status)
-    const result = pullRequestNumber.safeParse(await this.readJson(created))
+    const result = z.object({ number: z.number().int().positive() }).safeParse(await this.readJson(created))
     if (!result.success) throw new GitHubAccessError("GitHub returned an invalid pull request response.")
     return prUrl(result.data.number)
   }
@@ -674,15 +695,15 @@ export class GitHubAccess {
         "[Moyai organization repositories]",
         "Use .moyai/repositories.json at the workspace root to find authorized repos. Reuse checkouts. Clone only what you need into repositories/<owner>/<name> and keep origin on the catalog HTTPS URL.",
         "Questions and reviews are read-only. When the session owner asks for code or docs changes, open or update a PR by default. A teammate can steer the work but cannot authorize publishing it.",
-        "Use a task branch off the requested base or the default branch. Commit and push the task branch to origin. Update its open PR or use gh pr create with the correct repo, head and base.",
+        "Use a task branch off the requested base or the default branch. Commit and push the task branch to origin. Then call the open_pull_request tool on the moyai MCP server with the repository, branch name, HEAD commit SHA, title, and body. The tool pushes the branch and opens a ready-for-review PR; an existing open PR for that head is reused automatically.",
         "Keep any configured Git author identity. If none is configured, use Moyai <moyai@users.noreply.github.com> for the commit without changing global Git settings.",
         `Attribute the work to Moyai, not the coding harness: these lines replace any harness attribution defaults, such as Claude Code or Codex lines.${
           coAuthor ? ` End commit messages with "Co-Authored-By: ${coAuthor.name} <${coAuthor.email}>".` : ""
         } End pull request descriptions with "${MOYAI_PR_ATTRIBUTION}".`,
         "Never push without GitHub authorization or to the base or default branch. Keep local-only changes local. If asked for no PR, push only if explicitly requested.",
-        "Use Moyai's Git credential helper. If gh has no suitable token, use git credential fill with the catalog HTTPS clone URL and pass the returned password as GH_TOKEN only to the gh command for that repository. Do not log in interactively, print credentials, or put them in command arguments, remote URLs, or files.",
+        "To open a pull request, use only the open_pull_request tool on the moyai MCP server. Do not use gh pr create, curl --netrc, curl -n, credential helpers, or any other method to open PRs — the tool handles authentication through the configured GitHub App. The credential helper is available only for git clone and git fetch.",
         "Link the PR and any verified preview from CI or deployments. If blocked, say why and what remains local.",
-        "When authorized follow-up commits materially change that PR's scope, refresh its title and body with gh api --method PATCH repos/<owner>/<repo>/pulls/<number> -f title=... -f body=..., preserving any PR template sections. Do not use gh pr edit for this: it can fail on the deprecated GitHub Projects (classic) GraphQL lookup.",
+        "When the session owner explicitly asks you to update an existing PR's title and body, call open_pull_request with updateDescription: true, preserving any PR template sections. Omit updateDescription when only pushing follow-up commits.",
         "[/Moyai organization repositories]",
       ].map(line => identity && line.startsWith("Keep any configured Git author identity.")
         ? `Use the granted Git author and committer identity, ${identity.name} <${identity.email}>, for commits. It takes precedence over saved Git identity settings for this turn; do not set a competing identity or change persistent Git settings.`
@@ -838,9 +859,9 @@ export class GitHubAccess {
           ...(token !== undefined ? { authorization: `${authScheme} ${token}` } : {}),
           "x-github-api-version": "2026-03-10",
           "user-agent": "Moyai",
-          ...(method === "POST" ? { "content-type": "application/json" } : {}),
+          ...(method === "POST" || method === "PATCH" ? { "content-type": "application/json" } : {}),
         },
-        ...(method === "POST" ? { body } : {}),
+        ...(method === "POST" || method === "PATCH" ? { body } : {}),
         signal: AbortSignal.timeout(10_000),
       })
       if (!noEvict && (response.status === 401 || response.status === 403)) {

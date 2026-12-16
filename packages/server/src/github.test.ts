@@ -806,10 +806,10 @@ describe("organization GitHub App access", () => {
     assert.match(promptPrefix, /Questions and reviews are read-only/)
     assert.match(promptPrefix, /session owner asks.*open or update a PR by default/)
     assert.match(promptPrefix, /teammate.*cannot authorize publishing/)
-    assert.match(promptPrefix, /Update its open PR or use gh pr create/)
+    assert.match(promptPrefix, /open_pull_request tool on the moyai MCP server/)
     assert.match(promptPrefix, /Never push without GitHub authorization or to the base or default branch/)
     assert.match(promptPrefix, /local-only changes local.*no PR, push only if explicitly requested/)
-    assert.match(promptPrefix, /git credential fill with the catalog HTTPS clone URL/)
+    assert.match(promptPrefix, /Do not use gh pr create.*credential helpers/)
     assert.match(promptPrefix, /Link the PR and any verified preview/)
   })
 
@@ -1345,7 +1345,7 @@ describe("organization GitHub App access", () => {
 
   it("tells authorized turns how to refresh a pull request after its scope changes", async () => {
     const { promptPrefix } = await githubFixture().github.workspaceContext()
-    assert.match(promptPrefix, /materially change that PR's scope, refresh its title and body with gh api --method PATCH repos\/<owner>\/<repo>\/pulls\/<number>.*preserving any PR template sections/)
-    assert.match(promptPrefix, /Do not use gh pr edit for this.*deprecated GitHub Projects \(classic\) GraphQL lookup/)
+    assert.match(promptPrefix, /open_pull_request with updateDescription: true.*preserving any PR template sections/)
+    assert.doesNotMatch(promptPrefix, /gh api --method PATCH/)
   })
 })
