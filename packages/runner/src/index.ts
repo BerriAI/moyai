@@ -31,7 +31,7 @@ import { prepareInputs } from "./attachments.js"
 import { registerSlackFiles, slackInputs } from "./slack-files.js"
 import { AcpBridge } from "./acp-bridge.js"
 import { scopedGitHubTokens } from "./github-credentials.js"
-import { GitPushError, pushWorkspaceBranch, workspaceRepositories } from "./session-git.js"
+import { GitPatchError, GitPushError, pushWorkspaceBranch, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
 import {
   initRunnerTelemetry,
   redactRunnerError,
@@ -218,6 +218,26 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       return reply.status(503).send({ error: "Couldn't read the checkout's Git status; try again." })
     }
     return status
+  })
+
+  app.get("/git/patch", async (request, reply) => {
+    const query = request.query as { sessionId?: string; writerEpoch?: string; path?: unknown; file?: unknown }
+    const parsed = SessionGitBinding.safeParse({ ...query, writerEpoch: Number(query.writerEpoch) })
+    if (!parsed.success) return reply.status(400).send({ error: "Invalid workspace binding." })
+    if (typeof query.path !== "string" || typeof query.file !== "string") {
+      return reply.status(400).send({ error: "Invalid file selection." })
+    }
+    const { sessionId, writerEpoch } = parsed.data
+    if (!ownsGitWorkspace(sessionId, writerEpoch)) throw new StaleWriterError("The workspace changed. Try again.")
+    let patch: Buffer
+    try {
+      patch = await workspaceFilePatch(resolve(workspaceDir), query.path, query.file)
+    } catch (error) {
+      if (error instanceof GitPatchError) return reply.status(error.statusCode).send({ error: error.message })
+      throw error
+    }
+    if (!ownsGitWorkspace(sessionId, writerEpoch)) throw new StaleWriterError("The workspace changed. Try again.")
+    return { patch: patch.toString("base64") }
   })
 
   app.post("/git/push", async (request, reply) => {

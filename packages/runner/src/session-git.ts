@@ -4,7 +4,7 @@ import { copyFile, lstat, mkdtemp, open, opendir, readFile, realpath, rm } from 
 import { tmpdir } from "node:os"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import { promisify } from "node:util"
-import { GitHubRepoName, SESSION_GIT_TIMEOUTS, type RunnerGitPush, type SessionGitRepository, type SessionGitStatus } from "@moyai/shared"
+import { GitHubRepoName, SESSION_GIT_PATCH_LIMITS, SESSION_GIT_TIMEOUTS, type RunnerGitPush, type SessionGitRepository, type SessionGitStatus } from "@moyai/shared"
 import { z } from "zod"
 import { withGitHubCredentials } from "./github-credentials.js"
 
@@ -122,13 +122,17 @@ async function inspectRepo(
   }
 }
 
+function invalidRelativePath(path: string) {
+  return isAbsolute(path) || path.includes("\\") || path.split("/").some(part => !part || part === "." || part === "..")
+}
+
 async function withCheckout<T>(root: string, path: string, use: (cwd: string) => Promise<T>): Promise<T | undefined> {
   const actualRoot = await realpath(root).catch(() => undefined)
   if (!actualRoot) return
   const prefix = actualRoot.endsWith(sep) ? actualRoot : actualRoot + sep
   let cwd = actualRoot
   if (path !== ".") {
-    if (isAbsolute(path) || path.includes("\\") || path.split("/").some(part => !part || part === "." || part === "..")) return
+    if (invalidRelativePath(path)) return
     const candidate = resolve(actualRoot, path)
     if (!candidate.startsWith(prefix)) return
     const actualCwd = await realpath(candidate).catch(() => undefined)
@@ -193,6 +197,62 @@ export async function workspaceRepositories(root: string, path?: string): Promis
     repositories.push(...batch.filter(repo => repo !== null))
   }
   return { repositories: repositories.slice(0, 20), truncated: truncated || signal.aborted || repositories.length > 20 }
+}
+
+export class GitPatchError extends Error {
+  constructor(message: string, readonly statusCode: number) { super(message) }
+}
+
+const PATCH_DIFF_FLAGS = ["--no-ext-diff", "--no-textconv", "--no-color", "--no-renames"]
+
+async function fileDiff(cwd: string, file: string, signal: AbortSignal): Promise<Buffer> {
+  const read = async (args: string[], patchOnExit1 = false): Promise<Buffer> => {
+    try {
+      const { stdout } = await exec("git", ["-c", "core.fsmonitor=false", "--no-optional-locks", ...args], {
+        cwd, env: gitEnv, timeout: SESSION_GIT_TIMEOUTS.commandMs, signal,
+        maxBuffer: SESSION_GIT_PATCH_LIMITS.maxBytes, encoding: "buffer",
+      })
+      return stdout
+    } catch (error) {
+      const failure = error as { code?: unknown; stdout?: Buffer }
+      if (failure.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+        throw new GitPatchError("This file's patch is larger than 1 MiB. Commit and push the branch to review it on GitHub.", 413)
+      }
+      if (patchOnExit1 && failure.code === 1 && Buffer.isBuffer(failure.stdout)) return failure.stdout
+      throw error
+    }
+  }
+  // An unborn HEAD (no commits yet) still has stageable changes; diff those against the empty tree.
+  // `--quiet --verify` exits 1 only for an unverifiable ref; other failures must stay errors.
+  const base = await read(["rev-parse", "--quiet", "--verify", "HEAD"]).then(() => "HEAD", error => {
+    if ((error as { code?: unknown }).code !== 1) throw error
+    return undefined
+  }) ?? (await read(["hash-object", "-t", "tree", "/dev/null"])).toString("latin1").trim()
+  // Repo-local Git config stays untrusted: no external diff drivers, textconv or rename detection.
+  const tracked = await read(["diff", ...PATCH_DIFF_FLAGS, base, "--", `:(literal)${file}`])
+  if (tracked.length) return tracked
+  // `git diff HEAD` skips untracked files; render exactly that entry against /dev/null.
+  const untracked = await read(["ls-files", "--others", "--exclude-standard", "-z", "--", `:(literal)${file}`])
+  if (untracked.equals(Buffer.from(`${file}\0`))) {
+    const created = await read(["diff", ...PATCH_DIFF_FLAGS, "--no-index", "--", "/dev/null", file], true)
+    if (created.length) return created
+  }
+  throw new GitPatchError("This file has no changes in this checkout.", 404)
+}
+
+export async function workspaceFilePatch(root: string, path: string, file: string): Promise<Buffer> {
+  if (file.length > 1024 || invalidRelativePath(file)) throw new GitPatchError("Invalid file path.", 400)
+  const signal = AbortSignal.timeout(SESSION_GIT_TIMEOUTS.scanMs)
+  let patch: Buffer | undefined
+  try {
+    patch = await withCheckout(root, path, async cwd =>
+      await repositoryIdentity(cwd, signal) ? fileDiff(cwd, file, signal) : undefined)
+  } catch (error) {
+    if (error instanceof GitPatchError) throw error
+    throw new GitPatchError("Couldn't read the file's changes; try again.", 503)
+  }
+  if (!patch) throw new GitPatchError("The checkout changed. Refresh the Git status and try again.", 409)
+  return patch
 }
 
 export class GitPushError extends Error {
