@@ -12,6 +12,7 @@ import type { SettingsSection } from "./components/Settings"
 import { MoyaiBrand, SidebarToggle } from "./brand"
 import { SkillsPanel } from "./components/Skills"
 import { SessionView } from "./components/SessionView"
+import { activeOrQueuedRunId } from "./components/composerState"
 import { createSessionTimeline } from "./components/sessionTimeline"
 import {
   AutomationsPanel,
@@ -576,8 +577,10 @@ function App({ account, onAccountChange }: {
             selectedHarness={selectedHarness}
             selectedModel={selectedModel}
             queued={runs.some(r => r.sessionId === activeSessionId && (r.status === "queued" || r.status === "running") && !r.finishedAt)}
+            activeRunId={activeOrQueuedRunId(runs, activeSessionId)}
             queuesFollowUps={queuesFollowUps}
-            followUpRuns={activeSessionId ? computeFollowUpRuns(runs, activeSessionId) : undefined}
+            followUpRuns={activeSessionId ? computeFollowUpRuns(runs, activeSessionId, timeline.runQueueStates) : undefined}
+            runningRunId={activeSessionId ? runs.find(r => r.sessionId === activeSessionId && r.status === "running" && !r.finishedAt)?.id : undefined}
             compactionStartedAt={timeline.compactions.get(runs.find(run =>
               run.sessionId === activeSessionId && run.status === "running" && !run.finishedAt)?.id ?? "")?.startedAt}
             streamState={streamState}
@@ -630,6 +633,14 @@ function App({ account, onAccountChange }: {
               await api.decideApproval(approvalId, approved)
               dismissApproval(approvalId)
             }}
+            onSendNow={queuesFollowUps ? async (activeRunId, queuedRunId) => {
+              if (!activeSessionId) return
+              try {
+                await api.sendNow(activeSessionId, activeRunId, queuedRunId)
+              } catch {
+                if (activeSessionIdRef.current === activeSessionId) setSessionError("Couldn’t send the queued message now.")
+              }
+            } : undefined}
           />
         </React.Activity>}
         {activeTab === "skills" && account?.skillsEnabled && <SkillsPanel onUse={addSkill} hubUrl={account.skillsHubUrl} />}

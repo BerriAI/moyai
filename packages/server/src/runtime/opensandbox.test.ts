@@ -1,4 +1,4 @@
-import { describe, it } from "node:test"
+import { describe, it, type TestContext } from "node:test"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { once } from "node:events"
@@ -1135,28 +1135,50 @@ it("claims a warm sandbox while another blueprint is still unready", { timeout: 
 
 const rolloutDatabaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
+function rolloutCleanup(t: TestContext, db: pg.Pool, store: PostgresStore, pool: string, release?: () => void, namespaced = false) {
+  const providers: OpenSandboxProvider[] = []
+  t.after(async () => {
+    try {
+      release?.()
+      for (const provider of providers.reverse()) await provider.close()
+      if (namespaced) {
+        for (const table of ["sandbox_warm_slots", "sandbox_warm_generations", "sandbox_warm_cleanup", "sandbox_warm_demand"]) {
+          await db.query(`DELETE FROM ${table} WHERE pool LIKE $1`, [`${pool}/%`])
+        }
+        return
+      }
+      await db.query("DELETE FROM sandbox_warm_slots WHERE pool LIKE $1", [`${pool}%`])
+      await db.query("DELETE FROM sandbox_warm_generations WHERE pool LIKE $1", [`${pool}%`])
+      await db.query("DELETE FROM sandbox_warm_cleanup WHERE pool = $1", [pool])
+      await db.query("DELETE FROM sandbox_warm_demand WHERE pool = $1", [pool])
+    } finally {
+      await store.close()
+    }
+  })
+  return providers
+}
+
 it("overlaps both ready generations until the new reserve meets capacity, queueing turns that arrive early",
-  { skip: !rolloutDatabaseUrl }, async t => {
+  { skip: !rolloutDatabaseUrl, timeout: 30000 }, async t => {
     const db = new pg.Pool({ connectionString: rolloutDatabaseUrl, max: 4 })
     const store = new PostgresStore(db)
     const pool = `rollout-${randomUUID()}`
     const blueprint = DEFAULT_BLUEPRINTS[0]
-    t.after(async () => {
-      await db.query("DELETE FROM sandbox_warm_slots WHERE pool LIKE $1", [`${pool}%`])
-      await db.query("DELETE FROM sandbox_warm_generations WHERE pool LIKE $1", [`${pool}%`])
-      await db.query("DELETE FROM sandbox_warm_cleanup WHERE pool LIKE $1", [`${pool}%`])
-      await db.query("DELETE FROM sandbox_warm_demand WHERE pool LIKE $1", [`${pool}%`])
-      await store.close()
-    })
+    let releaseNext!: () => void
+    let markNextStarted!: () => void
+    const nextReleased = new Promise<void>(resolve => { releaseNext = resolve })
+    const nextStarted = new Promise<void>(resolve => { markNextStarted = resolve })
+    const providers = rolloutCleanup(t, db, store, pool, releaseNext)
     await store.init()
-    const pending: (() => void)[] = []
-    let gateNext = true
     let coldCreates = 0
     t.mock.method(Sandbox, "create", async (options: Parameters<typeof Sandbox.create>[0]) => {
       if (options.timeoutSeconds !== blueprint.idleTimeoutSeconds) coldCreates++
       const generation = options.image === "registry.example.test/moyai:next" ? "next" : "previous"
       const id = `${generation}-${randomUUID().slice(0, 8)}`
-      if (generation === "next" && gateNext) await new Promise<void>(resolve => pending.push(resolve))
+      if (generation === "next") {
+        markNextStarted()
+        await nextReleased
+      }
       return {
         id, close: async () => {},
         getEndpoint: async () => ({ endpoint: `http://${id}.test` }),
@@ -1182,11 +1204,7 @@ it("overlaps both ready generations until the new reserve meets capacity, queuei
       loadConfig({ ...environment, MOYAI_SANDBOX_IMAGE: "registry.example.test/moyai:previous" }), undefined, () => store.warmSlots(pool))
     const next = new OpenSandboxProvider(
       loadConfig({ ...environment, MOYAI_SANDBOX_IMAGE: "registry.example.test/moyai:next" }), undefined, () => store.warmSlots(pool))
-    t.after(async () => {
-      pending.splice(0).forEach(resolve => resolve())
-      await next.close()
-      await previous.close()
-    })
+    providers.push(previous, next)
     const settle = async (provider: OpenSandboxProvider, expected: number) => {
       const until = Date.now() + 15_000
       while ((await provider.status()).warmAvailable !== expected && Date.now() < until) await delay(10)
@@ -1200,7 +1218,7 @@ it("overlaps both ready generations until the new reserve meets capacity, queuei
 
     // The new generation prewarms independently and stays gated meanwhile.
     next.warmup(blueprint)
-    await delay(50)
+    await nextStarted
     assert.equal(await next.ready(), false)
     assert.equal((await previous.status()).warmAvailable, 17, "the serving generation keeps its ready reserve")
 
@@ -1215,14 +1233,9 @@ it("overlaps both ready generations until the new reserve meets capacity, queuei
     assert.equal(served.fromWarmPool, true)
     assert.match(served.sandboxId, /^previous-/)
 
-    gateNext = false
-    const until = Date.now() + 15_000
-    while (!(await next.ready()) && Date.now() < until) {
-      pending.splice(0).forEach(resolve => resolve())
-      await delay(10)
-    }
-    assert.equal(await next.ready(), true)
+    releaseNext()
     await settle(next, 17)
+    assert.equal(await next.ready(), true)
     await settle(previous, 17)
     assert.equal(coldCreates, 0, "the overlapping rollout never created a sandbox on an allocation path")
     assert.ok(kill.mock.calls.every(call => !String(call.arguments[0]).startsWith("previous-")),
@@ -1235,13 +1248,7 @@ it("isolates a legacy pool's holds per generation so a rollout prewarms without 
     const store = new PostgresStore(db)
     const pool = `legacy-${randomUUID()}`
     const blueprint = DEFAULT_BLUEPRINTS[0]
-    t.after(async () => {
-      await db.query("DELETE FROM sandbox_warm_slots WHERE pool LIKE $1", [`${pool}%`])
-      await db.query("DELETE FROM sandbox_warm_generations WHERE pool LIKE $1", [`${pool}%`])
-      await db.query("DELETE FROM sandbox_warm_cleanup WHERE pool LIKE $1", [`${pool}%`])
-      await db.query("DELETE FROM sandbox_warm_demand WHERE pool LIKE $1", [`${pool}%`])
-      await store.close()
-    })
+    const providers = rolloutCleanup(t, db, store, pool)
     await store.init()
     let coldCreates = 0
     t.mock.method(Sandbox, "create", async (options: Parameters<typeof Sandbox.create>[0]) => {
@@ -1273,10 +1280,7 @@ it("isolates a legacy pool's holds per generation so a rollout prewarms without 
       loadConfig({ ...environment, MOYAI_SANDBOX_IMAGE: "registry.example.test/moyai:previous" }), undefined, () => store.warmSlots(pool))
     const next = new OpenSandboxProvider(
       loadConfig({ ...environment, MOYAI_SANDBOX_IMAGE: "registry.example.test/moyai:next" }), undefined, () => store.warmSlots(pool))
-    t.after(async () => {
-      await next.close()
-      await previous.close()
-    })
+    providers.push(previous, next)
     const settle = async (provider: OpenSandboxProvider, expected: number) => {
       const until = Date.now() + 10_000
       while ((await provider.status()).warmAvailable !== expected && Date.now() < until) await delay(10)
@@ -1315,13 +1319,13 @@ it("warms the next immutable generation's full minimum while the previous one se
     const db = new pg.Pool({ connectionString: rolloutDatabaseUrl, max: 4 })
     const store = new PostgresStore(db)
     const pool = `rollout-${randomUUID()}`
-    await store.init()
     const blueprint = DEFAULT_BLUEPRINTS[0]
     let coldCreates = 0
     let nextCreates = 0
     let releaseNext!: () => void
     const stageNext = new Promise<void>(resolve => { releaseNext = resolve })
-    t.after(() => releaseNext())
+    const providers = rolloutCleanup(t, db, store, pool, releaseNext, true)
+    await store.init()
     t.mock.method(Sandbox, "create", async (options: Parameters<typeof Sandbox.create>[0]) => {
       const creating = DEFAULT_BLUEPRINTS.find(entry => entry.id === options.metadata?.["moyai.blueprint"])
       if (options.timeoutSeconds !== creating?.idleTimeoutSeconds) coldCreates++
@@ -1347,15 +1351,7 @@ it("warms the next immutable generation's full minimum while the previous one se
       loadConfig({ ...environment, MOYAI_SANDBOX_IMAGE: "registry.example.test/moyai:next" }), undefined, slots)
     const peer = new OpenSandboxProvider(
       loadConfig({ ...environment, MOYAI_SANDBOX_IMAGE: "registry.example.test/moyai:next" }), undefined, slots)
-    t.after(async () => {
-      await peer.close()
-      await next.close()
-      await previous.close()
-      for (const table of ["sandbox_warm_slots", "sandbox_warm_generations", "sandbox_warm_cleanup", "sandbox_warm_demand"]) {
-        await db.query(`DELETE FROM ${table} WHERE pool LIKE $1`, [`${pool}/%`])
-      }
-      await store.close()
-    })
+    providers.push(previous, next, peer)
     const settle = async (provider: OpenSandboxProvider, expected: number) => {
       await waitForReserve(async () => (await provider.status()).warmAvailable === expected)
       assert.equal((await provider.status()).warmAvailable, expected)
