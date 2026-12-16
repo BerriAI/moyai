@@ -1,5 +1,6 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
 import { once } from "node:events"
 import { createServer } from "node:http"
 import { mkdtemp, rm } from "node:fs/promises"
@@ -9,7 +10,9 @@ import { setTimeout as delay } from "node:timers/promises"
 import { Sandbox, SandboxManager } from "@alibaba-group/opensandbox"
 import { DEFAULT_BLUEPRINTS } from "@moyai/shared"
 import { createRunnerApp } from "@moyai/runner"
+import pg from "pg"
 import { loadConfig } from "../config.js"
+import { PostgresStore } from "../db/store.js"
 import { createSandboxProvider, OpenSandboxProvider } from "./opensandbox.js"
 import { runnerBindKeys } from "./runner-bind.fixture.js"
 import { LocalWarmSlots } from "./warm-slots.js"
@@ -716,3 +719,75 @@ describe("OpenSandbox warm capacity", () => {
     assert.equal(reserve.mock.callCount(), 3)
   })
 })
+
+const rolloutDatabaseUrl = process.env.MOYAI_TEST_DATABASE_URL
+
+it("warms the next immutable generation's full minimum while the previous one serves every slot",
+  { skip: !rolloutDatabaseUrl }, async t => {
+    const db = new pg.Pool({ connectionString: rolloutDatabaseUrl, max: 4 })
+    const store = new PostgresStore(db)
+    const pool = `rollout-${randomUUID()}`
+    t.after(async () => {
+      await db.query("DELETE FROM sandbox_warm_slots WHERE pool LIKE $1", [`${pool}%`])
+      await db.query("DELETE FROM sandbox_warm_generations WHERE pool LIKE $1", [`${pool}%`])
+      await db.query("DELETE FROM sandbox_warm_cleanup WHERE pool = $1", [pool])
+      await db.query("DELETE FROM sandbox_warm_demand WHERE pool = $1", [pool])
+      await store.close()
+    })
+    await store.init()
+    const blueprint = DEFAULT_BLUEPRINTS[0]
+    let coldCreates = 0
+    t.mock.method(Sandbox, "create", async (options: Parameters<typeof Sandbox.create>[0]) => {
+      if (options.timeoutSeconds !== blueprint.idleTimeoutSeconds) coldCreates++
+      const generation = options.image === "registry.example.test/moyai:next" ? "next" : "previous"
+      return fakeRolloutSandbox(`${generation}-${randomUUID().slice(0, 8)}`)
+    })
+    t.mock.method(Sandbox, "connect", async ({ sandboxId }: { sandboxId: string }) => fakeRolloutSandbox(sandboxId))
+    t.mock.method(SandboxManager.prototype, "renewSandbox", async () => {})
+    const kill = t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
+    t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 200 }))
+    const environment = {
+      OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+      MOYAI_OPENSANDBOX_WARM_POOL_MIN: "2",
+      MOYAI_OPENSANDBOX_WARM_POOL_MAX: "2",
+    }
+    const previous = new OpenSandboxProvider(
+      loadConfig({ ...environment, MOYAI_SANDBOX_IMAGE: "registry.example.test/moyai:previous" }), undefined, store.warmSlots(pool))
+    const next = new OpenSandboxProvider(
+      loadConfig({ ...environment, MOYAI_SANDBOX_IMAGE: "registry.example.test/moyai:next" }), undefined, store.warmSlots(pool))
+    t.after(async () => {
+      await next.close()
+      await previous.close()
+    })
+    const settle = async (provider: OpenSandboxProvider, expected: number) => {
+      const until = Date.now() + 10_000
+      while ((await provider.status()).warmAvailable !== expected && Date.now() < until) await delay(10)
+      assert.equal((await provider.status()).warmAvailable, expected)
+    }
+
+    // The previous generation fills every slot of the configured minimum.
+    previous.warmup(blueprint)
+    await settle(previous, 2)
+
+    // The next generation prewarms its whole minimum in the same pool without
+    // claiming or evicting a single previous lease.
+    next.warmup(blueprint)
+    await settle(next, 2)
+    assert.equal((await previous.status()).warmAvailable, 2, "the serving generation keeps its ready reserve")
+
+    const served = await previous.allocate("session-serving", blueprint)
+    assert.equal(served.fromWarmPool, true)
+    assert.match(served.sandboxId, /^previous-/)
+    await settle(previous, 2)
+    await settle(next, 2)
+    assert.equal(coldCreates, 0, "the overlapping rollout never created a sandbox on an allocation path")
+    assert.ok(kill.mock.calls.every(call => !String(call.arguments[0]).startsWith("previous-")),
+      "warming the next generation never retires the serving generation's sandboxes")
+  })
+
+function fakeRolloutSandbox(id: string) {
+  return {
+    id, close: async () => {},
+    getEndpoint: async () => ({ endpoint: `http://${id}.test` }),
+  } as unknown as Sandbox
+}
