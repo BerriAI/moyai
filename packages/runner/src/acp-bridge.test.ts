@@ -1206,6 +1206,38 @@ describe("ACP process reuse", () => {
     assert.equal(calls.at(-1)?.pid, initial.pid)
   })
 
+  it("preserves prewarmed Claude capabilities when the workspace path uses a different spelling", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const previousLog = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_LOG = log
+    t.after(() => {
+      if (previousLog === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = previousLog
+    })
+    const workspace = await mkdtemp(join(root, "workspace-"))
+    const before = (await messages()).length
+    assert.equal(await bridge.prewarm(workspace + "/.", false, AbortSignal.timeout(3000)), true)
+    const prepared = (await messages()).slice(before).find(line => line.command === claude.command && line.method === "session/new")!
+    const req = { ...request(), gatewayBaseUrl: "https://gateway.example/api/internal/gateway/v1" }
+    const nativeSessionId = await turn(bridge, req, workspace)
+    assert.equal(nativeSessionId, `native-${prepared.pid}`)
+
+    const repo = join(workspace, "repositories", "example", "project")
+    await mkdir(repo, { recursive: true })
+    execFileSync("git", ["init", "--quiet", repo])
+    const offset = (await messages()).length
+    const events: RunnerStreamEvent[] = []
+    await bridge.runTurn({ ...req, runId: "after-clone", nativeSessionId }, workspace,
+      new AbortController().signal, event => events.push(event))
+    assert.equal(events.at(-1)?.type, "complete")
+    const calls = (await messages()).slice(offset)
+    const resume = calls.find(line => line.method === "session/resume")
+    assert.equal(resume?.pid, prepared.pid)
+    assert.equal(resume?.setupCwd, repo)
+    assert.equal(calls.some(line => line.method === "initialize"), false)
+  })
+
   it("restarts Claude in the checkout when the warm adapter rejects the rebound resume", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
