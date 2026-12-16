@@ -11,13 +11,20 @@ const workspaceGitConfig = ".moyai-gitconfig"
 
 function excludeWorkspaceGitConfig(workspaceRoot: string): void {
   if (!lstatSync(join(workspaceRoot, ".git"), { throwIfNoEntry: false })) return
-  const exclude = execFileSync("git", ["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"], {
-    cwd: workspaceRoot,
-    env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
-    encoding: "utf8",
-    timeout: 2_000,
-    stdio: ["ignore", "pipe", "ignore"],
-  }).replace(/\n$/, "")
+  let exclude: string
+  try {
+    exclude = execFileSync("git", ["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"], {
+      cwd: workspaceRoot,
+      env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
+      encoding: "utf8",
+      timeout: 2_000,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).replace(/\n$/, "")
+  } catch {
+    // A .git entry Git itself cannot resolve (e.g. an empty .git directory) is
+    // not a checkout to exclude from; leave the metadata as-is and skip.
+    return
+  }
   const pattern = `/${workspaceGitConfig}`
   mkdirSync(dirname(exclude), { recursive: true })
   const current = readFileSync(exclude, { encoding: "utf8", flag: "a+" })
