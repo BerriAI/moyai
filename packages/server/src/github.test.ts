@@ -5,7 +5,7 @@ import Fastify from "fastify"
 import { GitHubAccess } from "./github.js"
 import { loadConfig } from "./config.js"
 import { registerGitHubRoutes } from "./routes/github.js"
-import { MemoryStore } from "./db/store.js"
+import { MemoryStore, PostgresStore } from "./db/store.js"
 import { SessionOrchestrator } from "./runtime/lifecycle.js"
 import { LiteLLMGateway } from "./gateway/litellm.js"
 import { createAuthenticator, registerProxyApiAuthentication, registerProxyOriginProtection } from "./auth/auth.js"
@@ -14,6 +14,7 @@ import { registerAuthRoutes } from "./routes/auth.js"
 import { RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER, workspacePreparationPayload, type RunnerTurnRequest } from "@moyai/shared"
 
 const now = Date.parse("2026-12-14T12:00:00Z")
+const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 const keys = generateKeyPairSync("rsa", { modulusLength: 2048 })
 const privateKey = keys.privateKey.export({ type: "pkcs8", format: "pem" }).toString()
 const config = loadConfig({
@@ -601,6 +602,65 @@ describe("organization GitHub App access", () => {
     assert.equal(probes, 2)
     const statuses = (await store.listEvents(session.id)).filter(event => event.runId === run.id && event.kind === "status")
     assert.equal(statuses.filter(event => event.payload.message === "Setup skipped: runner does not support workspace setup.").length, 1)
+  })
+
+  it("records the legacy runner setup skip once when recovering lost admission", { skip: !databaseUrl }, async t => {
+    const { github } = githubFixture()
+    const store = new PostgresStore(databaseUrl!)
+    let sessionId: string | undefined
+    t.after(async () => {
+      try { if (sessionId) await store.deleteSession(sessionId) } finally { await store.close() }
+    })
+    await store.init()
+    const { privateKey } = generateKeyPairSync("ed25519")
+    const configured = loadConfig({
+      MOYAI_TEMPORAL_ENABLED: "true",
+      DATABASE_URL: databaseUrl,
+      MOYAI_RUNNER_BIND_PRIVATE_KEY: privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
+      MOYAI_BLUEPRINT_PREPARE_COMMANDS: JSON.stringify({ "portable-default": ["printf setup"] }),
+    })
+    const scope = "fixture-admission-scope"
+    const endpoint = "http://fixture-runner"
+    const sandboxes = {
+      async allocate() { return { sandboxId: "bound-sandbox", endpoint, fromWarmPool: true, profile: "portable" as const } },
+      async release() {}, async close() {},
+      async checkActivity() {
+        return { activeTurns: 0, backgroundProcesses: 0, canRelease: true, writerEpoch: 0, sessionId: null, turnAdmissionScope: scope }
+      },
+      status() { return { provider: "warm-endpoints" as const, profile: "portable" as const, warmAvailable: 1, boundActive: 0, totalCapacity: 1 } },
+    }
+    const storage = { async getUploadUrl() { return "file:///unused" }, async getDownloadUrl() { return "file:///unused" } }
+    const worker = () => new SessionOrchestrator(configured, store, sandboxes, storage, new LiteLLMGateway(configured), github)
+    const firstWorker = worker()
+    const { id } = await firstWorker.createSession({ userId: "user-test" })
+    sessionId = id
+    const { run } = await firstWorker.startTurn({ sessionId, userId: "user-test", prompt: "Work here" })
+    const command = { id: run.id, kind: "turn", sessionId, runId: run.id } as const
+    const controller = new AbortController()
+    const crashed = new Error("Worker lost before runner admission")
+    const calls: string[] = []
+    t.mock.method(globalThis, "fetch", async (input: string, init: RequestInit) => {
+      calls.push(init.method ?? "GET")
+      assert.equal(new Headers(init.headers).get(RUNNER_TURN_SCOPE_HEADER), scope)
+      if (init.method !== "POST") {
+        assert.equal(new URL(input).pathname, `/turns/${run.id}/events`)
+        return new Response(null, { status: 404 })
+      }
+      assert.equal(input, endpoint + "/turns")
+      assert.equal((JSON.parse(init.body as string) as RunnerTurnRequest).workspacePreparation, undefined)
+      if (calls.length === 1) {
+        controller.abort(crashed)
+        throw crashed
+      }
+      return new Response('{"type":"complete","text":"Done."}\n')
+    })
+    await assert.rejects(firstWorker.recoverTurn(command, controller.signal), error => error === crashed)
+    await worker().recoverTurn(command, new AbortController().signal)
+    assert.deepEqual(calls, ["POST", "GET", "POST"])
+    assert.equal((await store.getRun(run.id))?.status, "completed")
+    const events = await store.listEvents(sessionId)
+    assert.equal(events.filter(event => event.runId === run.id && event.kind === "status" &&
+      event.payload.message === "Setup skipped: runner does not support workspace setup.").length, 1)
   })
 
   it("passes the full catalog and refreshed credentials to warm turns without persisting tokens", async t => {
