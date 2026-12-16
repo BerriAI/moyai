@@ -12,6 +12,7 @@ import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { RunnerStreamEventSchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, DEFAULT_HARNESSES, RunnerTurnRequestSchema, type RunnerStreamEvent } from "@moyai/shared"
 import { AcpBridge, normalizePlanEntries, normalizeToolActivity, ToolActivityOutput } from "./acp-bridge.js"
+import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
 import { GitHubCredentialLease } from "./github-credentials.js"
 import { createRunnerApp } from "./index.js"
 import { withRedactedSecrets } from "./telemetry.js"
@@ -37,7 +38,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
   }
   fs.appendFileSync(process.env.ACP_TEST_LOG, JSON.stringify({
     pid: process.pid, command: basename(process.argv[1]), method, nativeId: params?.sessionId, processCwd: process.cwd(), setupCwd: params?.cwd,
-    model: params?.value, mcpNames: params?.mcpServers?.map(server => server.name), mcpToolTimeout: process.env.MCP_TOOL_TIMEOUT,
+    model: params?.value, systemPrompt: params?.systemPrompt, mcpNames: params?.mcpServers?.map(server => server.name), mcpToolTimeout: process.env.MCP_TOOL_TIMEOUT,
     mcpStartupWait: process.env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS, turnContext: params?._meta?.moyai, nodeEnv: process.env.NODE_ENV,
     envSession: process.env.MOYAI_SESSION_ID, envRun: process.env.MOYAI_RUN_ID, envTrace: process.env.TRACEPARENT,
   }) + "\\n")
@@ -51,7 +52,12 @@ createInterface({ input: process.stdin }).on("line", async line => {
       return
     }
     reply({ protocolVersion: 1, agentCapabilities: {
-      sessionCapabilities: { resume: {} }, mcpCapabilities: { http: true },
+      sessionCapabilities: {
+        ...(process.env.ACP_TEST_LOAD_ONLY === "1" ? {} : { resume: {} }),
+        ...(process.env.ACP_TEST_NO_SYSTEM_PROMPT === "1" ? {} : { systemPrompt: {} }),
+      },
+      ...(process.env.ACP_TEST_LOAD_ONLY === "1" ? { loadSession: true } : {}),
+      mcpCapabilities: { http: true },
       ...(process.env.ACP_TEST_PROVIDERS === "1" ? { providers: {} } : {}),
     } })
   } else if (method === "providers/set") {
@@ -68,7 +74,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
       ? [{ id: "model", category: "model", type: "select", currentValue: "default", options: [{ value: "default", name: "Default" }] }]
       : undefined
     reply({ sessionId: "native-" + process.pid, ...(configOptions ? { configOptions } : {}) })
-  } else if (method === "session/resume") {
+  } else if (method === "session/resume" || method === "session/load") {
     if (params?.sessionId === "missing-native") {
       send({ id, error: { code: -32002, message: "Resource not found" } })
       return
@@ -303,7 +309,7 @@ describe("ACP process reuse", () => {
       if (error.code !== "ENOENT") throw error
       return ""
     })).trim().split("\n").filter(Boolean)
-      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; mcpNames?: string[]; mcpToolTimeout?: string; mcpStartupWait?: string; nodeEnv?: string; turnContext?: Record<string, string>; envSession?: string; envRun?: string; envTrace?: string })
+      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; systemPrompt?: { mode: string; content: Array<{ type: string; text: string }> }; mcpNames?: string[]; mcpToolTimeout?: string; mcpStartupWait?: string; nodeEnv?: string; turnContext?: Record<string, string>; envSession?: string; envRun?: string; envTrace?: string })
   }
 
   function request() {
@@ -364,7 +370,7 @@ describe("ACP process reuse", () => {
       assert.deepEqual(JSON.parse(init.body as string).messages, [
         {
           role: "system",
-          content: `You are running inside a Moyai sandbox using the ${req.harness.name} harness.\n\n${workspaceInstructions}\n\nPrior session handoff context:\nPrevious work.`,
+          content: `${MOYAI_PRODUCT_PROMPT}\n\n${workspaceInstructions}\n\nPrior session handoff context:\nPrevious work.`,
         },
         { role: "user", content: req.prompt },
       ])
@@ -1506,6 +1512,57 @@ describe("ACP process reuse", () => {
     const replaced = await turn(bridge, { ...req, runId: "lost", nativeSessionId: "missing-native" })
     assert.ok(replaced)
     assert.notEqual(replaced, "missing-native")
+  })
+
+  it("appends the product system prompt on session/new, session/resume and native-session recovery", async t => {
+    const expected = { mode: "append", content: [{ type: "text" as const, text: MOYAI_PRODUCT_PROMPT }] }
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const req = request()
+    // turn() asserts the adapter echo matches req.prompt exactly, so no second copy rode along in the turn.
+    const nativeSessionId = await turn(bridge, req)
+    assert.deepEqual((await messages()).findLast(line => line.method === "session/new")?.systemPrompt, expected)
+
+    const resumer = new AcpBridge()
+    t.after(() => resumer.close())
+    await turn(resumer, { ...req, runId: "resume", nativeSessionId })
+    assert.deepEqual((await messages()).findLast(line => line.method === "session/resume")?.systemPrompt, expected)
+
+    const recoverer = new AcpBridge()
+    t.after(() => recoverer.close())
+    const mark = (await messages()).length
+    await turn(recoverer, { ...req, runId: "recover", nativeSessionId: "missing-native" })
+    const recovery = (await messages()).slice(mark)
+    assert.deepEqual(recovery.map(line => line.method),
+      ["initialize", "session/resume", "session/new", "session/set_model", "session/prompt"])
+    assert.deepEqual(recovery[1].systemPrompt, expected)
+    assert.deepEqual(recovery[2].systemPrompt, expected)
+  })
+
+  it("appends the product system prompt when restoring through session/load", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const env = { ACP_TEST_LOG: log, ACP_TEST_LOAD_ONLY: "1" }
+    const req = { ...request(), env }
+    const nativeSessionId = await turn(bridge, req)
+    const loader = new AcpBridge()
+    t.after(() => loader.close())
+    await turn(loader, { ...req, runId: "load", nativeSessionId })
+    const loaded = (await messages()).findLast(line => line.method === "session/load")
+    assert.equal(loaded?.nativeId, nativeSessionId)
+    assert.deepEqual(loaded?.systemPrompt, { mode: "append", content: [{ type: "text", text: MOYAI_PRODUCT_PROMPT }] })
+  })
+
+  it("falls back to turn context for the product prompt when the adapter does not advertise systemPrompt", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const env = { ACP_TEST_LOG: log, ACP_TEST_NO_SYSTEM_PROMPT: "1" }
+    const req = { ...request(), env }
+    const expected = `${MOYAI_PRODUCT_PROMPT}\n\n${req.prompt}`
+    const nativeSessionId = await turn(bridge, req, root, expected)
+    assert.equal((await messages()).findLast(line => line.method === "session/new")?.systemPrompt, undefined)
+    // Warm reuse keeps delivering the fallback copy with each turn.
+    await turn(bridge, { ...req, runId: "warm", nativeSessionId }, root, expected)
   })
 
   it("surfaces actionable gateway error and logs bounded redacted stderr on opaque Internal error", async (t) => {
