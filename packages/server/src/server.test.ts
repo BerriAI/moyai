@@ -1853,6 +1853,9 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const relay: CheckpointStorage = { ...local, checkpointTransferTimeoutMs: CHECKPOINT_TRANSFER_TIMEOUT_MS }
     const realFetch = globalThis.fetch
     const archiveBudgets: unknown[] = []
+    const deadlines: number[] = []
+    const timeout = AbortSignal.timeout.bind(AbortSignal)
+    t.mock.method(AbortSignal, "timeout", (ms: number) => { deadlines.push(ms); return timeout(ms) })
     t.mock.method(globalThis, "fetch", (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
       if (String(input).endsWith("/checkpoint")) {
         const { archiveBudgetMs } = JSON.parse(String(init?.body)) as { archiveBudgetMs?: number }
@@ -1866,7 +1869,8 @@ describe("@moyai/server end-to-end lifecycle", () => {
     await server.orchestrator.checkpointAndRelease(sourceIds[1]!)
 
     assert.deepEqual(archiveBudgets, [local, relay].map(storage =>
-      checkpointRunnerBudgetMs(storage) - CHECKPOINT_UPLOAD_MARGIN_MS))
+      checkpointRunnerBudgetMs(storage) - (storage.checkpointTransferTimeoutMs ?? 0) - CHECKPOINT_UPLOAD_MARGIN_MS))
+    assert.ok(deadlines.includes(checkpointRunnerBudgetMs(relay)), "the request retains the full relay transfer window")
   })
 
   it("resumes only the checkpointed native session after an interrupted turn loses its sandbox", { skip: !process.env.MOYAI_TEST_DATABASE_URL }, async t => {

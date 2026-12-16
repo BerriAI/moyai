@@ -2215,7 +2215,7 @@ export class SessionOrchestrator {
             writerEpoch: session.writerEpoch,
             uploadUrl,
             nativeStatePaths: harness.nativeStatePaths,
-            archiveBudgetMs: budgetMs - CHECKPOINT_UPLOAD_MARGIN_MS,
+            archiveBudgetMs: budgetMs - (this.storage.checkpointTransferTimeoutMs ?? 0) - CHECKPOINT_UPLOAD_MARGIN_MS,
           }),
         } satisfies RequestInit & { dispatcher: Agent }
         const res = await fetch(`${endpoint}/checkpoint`, options).catch(err => {
