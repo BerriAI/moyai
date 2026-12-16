@@ -5,9 +5,12 @@ import { getSignedUrl } from "@aws-sdk/s3-request-presigner"
 import { getEndpointFromInstructions } from "@smithy/core/endpoints"
 import type { AppConfig } from "../config.js"
 import { checkpointSecret, signCheckpointUrl } from "./checkpoint-auth.js"
+import { CHECKPOINT_TRANSFER_TIMEOUT_MS } from "./checkpoint-postgres.js"
 
 export interface CheckpointStorage {
   readonly requiresArchive?: boolean
+  /** Longest time the backend lets one upload run; callers must wait at least this long for the runner. */
+  readonly checkpointTransferTimeoutMs?: number
   getUploadUrl(key: string): Promise<string>
   getDownloadUrl(key: string): Promise<string>
 }
@@ -63,6 +66,7 @@ export function createCheckpointStorage(config: AppConfig): CheckpointStorage {
     while (baseUrl.endsWith("/")) baseUrl = baseUrl.slice(0, -1)
     return {
       requiresArchive: backend === "postgres",
+      checkpointTransferTimeoutMs: backend === "postgres" ? CHECKPOINT_TRANSFER_TIMEOUT_MS : undefined,
       async getUploadUrl(key: string): Promise<string> {
         if (secret) return signCheckpointUrl(baseUrl, key, "PUT", secret)
         return `${baseUrl}/api/internal/checkpoints/${encodeURIComponent(key)}`

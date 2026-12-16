@@ -105,11 +105,12 @@ function PlanList({ entries, running }: { entries: PlanEntry[]; running: boolean
   </ul>
 }
 
-export const SessionActivity = memo(function SessionActivity({ tools, omitted, notes, thought, plan, reasoningTokens, running }: {
+export const SessionActivity = memo(function SessionActivity({ tools, omitted, notes, thought, thinking, plan, reasoningTokens, running }: {
   notes: string[]
   tools: ToolStep[]
   omitted: number
   thought?: string
+  thinking?: boolean
   plan?: PlanEntry[]
   reasoningTokens?: number
   running: boolean
@@ -121,7 +122,7 @@ export const SessionActivity = memo(function SessionActivity({ tools, omitted, n
   const planSummary = plan?.length ? `${completedSteps}/${plan.length} steps` : ""
   const summary = pending ? `Using ${pending.name}` : total ? `${total} tool call${total === 1 ? "" : "s"}` : planSummary ? "Plan" : notes.length ? "Progress" : ""
   const tokens = reasoningTokens ? `${number.format(reasoningTokens)} reasoning token${reasoningTokens === 1 ? "" : "s"}` : ""
-  const streamingThought = Boolean(running && thought && !pending)
+  const streamingThought = running && thinking
   const thoughtNode = thought ? <details className="thought-disclosure">
     <summary>
       {streamingThought && <LoaderCircle className="spinning" size={13} aria-hidden />}

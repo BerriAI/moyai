@@ -184,7 +184,8 @@ async function upload(
     signal.throwIfAborted()
     const completed = await current.bot.files.completeUploadExternal({
       files: [{ id: ticket.file_id, title: filename }], channel_id: channel,
-      ...(threadTs && { thread_ts: threadTs }), initial_comment: text,
+      ...(threadTs && { thread_ts: threadTs }),
+      initial_comment: current.sessionLink ? [text, current.sessionLink].filter(Boolean).join(" ") : text,
     })
     if (!completed.ok || !completed.files?.some(file => file.id === ticket.file_id)) {
       throw new Error("Slack did not confirm delivery.")

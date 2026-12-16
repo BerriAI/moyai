@@ -4,6 +4,8 @@ import "./sign-in.css"
 import type { AuthOptions, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { MoyaiBrand } from "../brand"
+import liteLLMBlue from "../assets/litellm-logo-blue.png"
+import liteLLMWhite from "../assets/litellm-logo-white.png"
 import { buildSessionUrl, consumePendingSessionId, savePendingSessionId } from "../sessionRoute"
 import { api } from "../v2-api"
 import { ErrorNotice, Field, errorMessage } from "./ManagementUI"
@@ -45,20 +47,10 @@ const SIGNIN_MESSAGES: Record<string, string> = {
 
 export type AccountUpdate = (patch: Partial<GatewayAccount>) => void
 
-// A draft crosses the SSO redirect in this tab only. Never submit it during sign-in.
-const signInDraft = "moyai:sign-in-draft"
-
 export function GatewaySignIn({ children }: {
-  children: (account: GatewayAccount | undefined, update: AccountUpdate, draft: string) => React.ReactNode
+  children: (account: GatewayAccount | undefined, update: AccountUpdate) => React.ReactNode
 }) {
-  const [draft, setDraft] = React.useState(() => {
-    try { return sessionStorage.getItem(signInDraft) ?? "" }
-    catch { return "" }
-  })
   const [emailLogin, setEmailLogin] = React.useState(() => new URLSearchParams(location.search).has("local"))
-  React.useEffect(() => {
-    try { sessionStorage.removeItem(signInDraft) } catch { /* Storage is optional. */ }
-  }, [])
   const [status, setStatus] = React.useState<"loading" | "ready" | "login" | "setup" | "error">("loading")
   const [options, setOptions] = React.useState<AuthOptions>()
   const [account, setAccount] = React.useState<GatewayAccount>()
@@ -110,7 +102,6 @@ export function GatewaySignIn({ children }: {
     if (status !== "ready") return
     const onSessionEnded = () => {
       setAccount(undefined)
-      setDraft("")
       setStatus("login")
     }
     window.addEventListener("moyai-session-ended", onSessionEnded)
@@ -136,13 +127,8 @@ export function GatewaySignIn({ children }: {
     setError("")
     try {
       const { url } = options?.mode === "litellm" ? await api.startGatewayLogin() : await api.startOidcLogin()
-      if (draft) {
-        try { sessionStorage.setItem(signInDraft, draft) }
-        catch { throw new Error("This browser can’t keep your draft through sign-in. Copy it, then clear the field to continue.") }
-      }
       const isRetry = new URLSearchParams(location.search).has("signin")
-      if (draft) savePendingSessionId("/")
-      else if (!isRetry || location.pathname !== "/") savePendingSessionId(location.pathname)
+      if (!isRetry || location.pathname !== "/") savePendingSessionId(location.pathname)
       location.assign(url)
     } catch (err) {
       setError(errorMessage(err))
@@ -150,7 +136,7 @@ export function GatewaySignIn({ children }: {
     }
   }
 
-  if (status === "ready") return children(account, updateAccount, draft)
+  if (status === "ready") return children(account, updateAccount)
   if (status === "loading") return <main className="center" aria-busy="true"><MoyaiBrand /></main>
   if (status === "error") return <main className="center"><div className="login">
     <MoyaiBrand />
@@ -189,40 +175,44 @@ export function GatewaySignIn({ children }: {
   const params = new URLSearchParams(location.search)
   const signedOut = params.get("signin") === "signed_out"
   const password = options?.passwordSignIn && (!sso || options.mode !== "accounts" || params.has("local"))
-  if (sso && (!emailLogin || !password)) return <main className="sign-in">
-    <MoyaiBrand />
-    <section className="sign-in-draft">
-      <h1>{signedOut ? "You’re signed out." : "What are we building?"}</h1>
+  const showSso = sso && (!emailLogin || !password)
+  const showPassword = password && !showSso
+  return <main className="sign-in">
+    <section className="sign-in-content">
+      <header>
+        <h1><MoyaiBrand /></h1>
+        {signedOut && <p className="muted">You’re signed out.</p>}
+        {!sso && !password
+          ? <p className="muted">Sign in through your organization’s access proxy.</p>
+          : !signedOut && <p className="muted">Sign in to your workspace</p>}
+      </header>
       {error && <ErrorNotice>{error}</ErrorNotice>}
-      <div className="composer">
-        <textarea rows={4} value={draft} placeholder="Describe a task or ask a question…"
-          aria-label="Optional draft" onChange={event => setDraft(event.target.value)} disabled={busy} />
-        <div className="sign-in-actions">
-          {password && <Button variant="ghost" onClick={() => { setError(""); setEmailLogin(true) }} disabled={busy}>Sign in with email</Button>}
-          <Button size="lg" onClick={() => void startSso()} disabled={busy}>
-            {busy ? "Signing in…" : options.mode === "litellm" ? "Continue with LiteLLM" : "Continue with SSO"}
-            <ArrowRight aria-hidden />
-          </Button>
-        </div>
-      </div>
+      {showSso && <div className="sign-in-actions">
+        <Button size="lg" onClick={() => void startSso()} disabled={busy}>
+          {busy ? "Signing in…" : options.mode === "litellm" ? "Continue with LiteLLM" : "Continue with SSO"}
+          <ArrowRight aria-hidden />
+        </Button>
+        {password && <Button variant="outline" onClick={() => { setError(""); setEmailLogin(true) }} disabled={busy}>Sign in with email</Button>}
+      </div>}
+      {showPassword && <div className="sign-in-actions">
+        <form className="login-form" onSubmit={event => {
+          event.preventDefault()
+          const form = new FormData(event.currentTarget)
+          void run(() => api.passwordSignIn(String(form.get("email")), String(form.get("password"))))
+        }}>
+          <Field label="Email"><input className="management-input" name="email" type="email" autoComplete="username" required maxLength={254} autoFocus /></Field>
+          <Field label="Password"><input className="management-input" name="password" type="password" autoComplete="current-password" required maxLength={256} /></Field>
+          <Button size="lg" type="submit" disabled={busy}>{busy ? "Signing in…" : "Sign in"}</Button>
+        </form>
+        {sso && <Button variant="ghost" disabled={busy} onClick={() => { setError(""); setEmailLogin(false) }}>
+          <ArrowLeft aria-hidden />Back to sign in
+        </Button>}
+      </div>}
     </section>
+    <footer>
+      Powered by
+      <img className="moyai-brand-mark-dark" src={liteLLMWhite} alt="LiteLLM" />
+      <img className="moyai-brand-mark-light" src={liteLLMBlue} alt="LiteLLM" />
+    </footer>
   </main>
-  return <main className="center"><div className="login">
-    <MoyaiBrand />
-    <h1>{signedOut ? "You’re signed out." : "Sign in to Moyai"}</h1>
-    {error && <ErrorNotice>{error}</ErrorNotice>}
-    {password && <form className="login-form" onSubmit={event => {
-      event.preventDefault()
-      const form = new FormData(event.currentTarget)
-      void run(() => api.passwordSignIn(String(form.get("email")), String(form.get("password"))))
-    }}>
-      <Field label="Email"><input className="management-input" name="email" type="email" autoComplete="username" required maxLength={254} autoFocus /></Field>
-      <Field label="Password"><input className="management-input" name="password" type="password" autoComplete="current-password" required maxLength={256} /></Field>
-      <Button className="login-submit" type="submit" disabled={busy}>{busy ? "Signing in…" : "Sign in"}</Button>
-    </form>}
-    {sso && <Button variant="ghost" disabled={busy} onClick={() => { setError(""); setEmailLogin(false) }}>
-      <ArrowLeft />Back to sign in
-    </Button>}
-    {!sso && !password && <p className="muted">Sign in through your organization’s access proxy.</p>}
-  </div></main>
 }

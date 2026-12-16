@@ -9,11 +9,15 @@ import { slackTimeline, type SlackMessageView } from "./slackTimeline"
 
 export const SlackSessions = React.createContext<ReadonlySet<string>>(new Set())
 
-export function SlackOrigins({ sessions, children }: { sessions: Session[]; children: React.ReactNode }) {
+export function useSlackSessions(sessions: Session[], activeSessionId: string | null) {
   const [ids, setIds] = React.useState(new Set<string>())
-  const key = React.useMemo(() => sessions.map(s => s.id).sort().join(), [sessions])
+  const key = React.useMemo(() => {
+    const ids = new Set(sessions.map(s => s.id))
+    if (activeSessionId) ids.add(activeSessionId)
+    return [...ids].sort().join()
+  }, [sessions, activeSessionId])
   React.useEffect(() => {
-    if (!key) return
+    if (!key) { setIds(new Set()); return }
     let request: AbortController | undefined
     let timer: ReturnType<typeof setTimeout>
     function sync() {
@@ -43,25 +47,21 @@ export function SlackOrigins({ sessions, children }: { sessions: Session[]; chil
       window.removeEventListener("moyai-slack-changed", sync)
     }
   }, [key])
-  return <SlackSessions.Provider value={ids}>{children}</SlackSessions.Provider>
+  return ids
 }
 
-export function useSlackThread(sessionId: string, events: SessionEvent[]) {
-  const connected = React.useContext(SlackSessions).has(sessionId)
-  const [page, setPage] = React.useState<SlackThreadPage>()
-  const [failed, setFailed] = React.useState(false)
+export function useSlackThread(sessionId: string | null, connected: boolean) {
+  const [thread, setThread] = React.useState<{ id: string; page?: SlackThreadPage; failed: boolean }>()
   const reader = React.useRef<ReturnType<typeof slackHistory> | undefined>(undefined)
-  const seen = React.useRef(0)
-  const retry = () => { void reader.current?.() }
+  const retry = React.useCallback(() => { void reader.current?.() }, [])
 
   React.useEffect(() => {
-    if (!connected) return
+    if (!connected || !sessionId) return
     const controller = new AbortController()
     const { signal } = controller
-    seen.current = events.at(-1)?.seq ?? 0
     reader.current = slackHistory(
       (cursor, oldest) => api.slackThread(sessionId, signal, cursor, oldest),
-      (data, error) => { setPage(data); setFailed(error) },
+      (page, failed) => setThread({ id: sessionId, page, failed }),
       signal,
     )
     retry()
@@ -70,27 +70,22 @@ export function useSlackThread(sessionId: string, events: SessionEvent[]) {
     return () => {
       controller.abort()
       reader.current = undefined
-      setPage(undefined)
-      setFailed(false)
+      setThread(undefined)
       document.removeEventListener("visibilitychange", onVisible)
     }
-  }, [connected, sessionId])
+  }, [connected, sessionId, retry])
 
-  React.useEffect(() => {
-    if (!reader.current) return
-    let oldest: string | undefined
-    for (let i = events.length - 1; i >= 0 && events[i].seq > seen.current; i--) {
-      const { kind, payload } = events[i]
-      if (kind !== "conversation_changed" || typeof payload.ts !== "string" || payload.mirrored) continue
-      if (!oldest || Number(payload.ts) < Number(oldest)) oldest = payload.ts
+  const changed = React.useCallback(({ kind, payload }: SessionEvent) => {
+    if (kind === "conversation_changed" && typeof payload.ts === "string" && !payload.mirrored) {
+      void reader.current?.(payload.ts)
     }
-    seen.current = events.at(-1)?.seq ?? 0
-    if (oldest) void reader.current(oldest)
-  }, [events])
+  }, [])
 
-  const merged = React.useMemo(() => connected || events.some(event => event.payload.source)
-    ? slackTimeline(events, connected ? page : undefined) : events, [connected, events, page])
-  return { merged, failed: connected && failed, retry }
+  const current = connected && thread?.id === sessionId ? thread : undefined
+  const project = React.useCallback((events: SessionEvent[]) =>
+    current?.page || events.some(event => event.payload.source) ? slackTimeline(events, current?.page) : events,
+  [current?.page])
+  return { project, changed, failed: current?.failed, retry }
 }
 
 export function SlackMessage({ message, sessionId }: { message: SlackMessageView; sessionId: string }) {

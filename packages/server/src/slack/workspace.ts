@@ -210,31 +210,32 @@ export interface SlackTarget {
   senderId: string
 }
 
-export function formatSlackReply(text: string) {
+export function formatSlackReply(text: string, link?: string) {
+  let formatted = text
   try {
-    return slackifyMarkdown(text).trimEnd() || text
+    formatted = slackifyMarkdown(text).trimEnd() || text
   } catch {
     // An unparseable link must not prevent delivery of the reply.
-    return text
   }
+  return link ? `${formatted} ${link}` : formatted
 }
 
-export async function deliverSlackReply(botToken: string, target: SlackTarget, text: string): Promise<string | void> {
+export async function deliverSlackReply(botToken: string, target: SlackTarget, text: string, link?: string): Promise<string | void> {
   const sent = await new WebClient(botToken, slackClientOptions).chat.postMessage({
     channel: target.channel,
     ...(target.threadTs ? { thread_ts: target.threadTs } : {}),
-    text: formatSlackReply(text),
+    text: formatSlackReply(text, link),
     unfurl_links: false, unfurl_media: false,
   })
   return sent.ts
 }
 
-async function deliverEphemeralReply(botToken: string, target: SlackTarget, text: string) {
+async function deliverEphemeralReply(botToken: string, target: SlackTarget, text: string, link?: string) {
   await new WebClient(botToken, slackClientOptions).chat.postEphemeral({
     channel: target.channel,
     user: target.senderId,
     ...(target.threadTs ? { thread_ts: target.threadTs } : {}),
-    text: formatSlackReply(text),
+    text: formatSlackReply(text, link),
   })
 }
 
@@ -326,7 +327,7 @@ export class SlackWorkspace {
     this.redirectUrl = `${this.publicUrl}/api/admin/integrations/slack/oauth/callback`
     this.messages = new WorkspaceMessages({ id: "slack", name: "Slack" }, store, config, sessions, login, isActive)
     this.threads = new SlackThreadEvents(store, this.box, this.messages)
-    this.notices = new SlackNotices(store, this.box, this, this.publicUrl, this.notifyRequester.bind(this))
+    this.notices = new SlackNotices(store, this.box, this, this.notifyRequester.bind(this))
     this.steering = new SlackSteering(store, this.box, this.messages, this.threads, installation => this.botClient(installation))
     this.inbox = new SlackInbox(store, this.box, this.abort.signal, async (request, admission) => {
       const settings = await this.current()
@@ -720,17 +721,24 @@ export class SlackWorkspace {
     return { ...base, ...(await lookupSlackUser(botToken, data.slackUserId)) }
   }
 
-  async prepareReply(installation: string) {
-    const token = await this.activeBotToken(installation)
-    if (!token) throw new WorkspaceError("Slack is disconnected.", 409)
-    return (target: SlackTarget, text: string) => this.deliver(token, target, text)
+  sessionLink(sessionId: string) {
+    const url = URL.parse(this.publicUrl)
+    if (!url || (url.protocol !== "https:" && url.protocol !== "http:")) return
+    return `<${url.origin}/sessions/${encodeURIComponent(sessionId)}|[↗]>`
   }
 
-  private async notifyRequester(installation: string, target: SlackTarget, text: string) {
+  async prepareReply(installation: string, sessionId: string) {
     const token = await this.activeBotToken(installation)
     if (!token) throw new WorkspaceError("Slack is disconnected.", 409)
-    if (target.channel.startsWith("D")) await this.deliver(token, target, text)
-    else await this.deliverEphemeral(token, target, text)
+    return (target: SlackTarget, text: string) => this.deliver(token, target, text, this.sessionLink(sessionId))
+  }
+
+  private async notifyRequester(installation: string, target: SlackTarget, text: string, sessionId?: string) {
+    const token = await this.activeBotToken(installation)
+    if (!token) throw new WorkspaceError("Slack is disconnected.", 409)
+    const link = sessionId && this.sessionLink(sessionId)
+    if (target.channel.startsWith("D")) await this.deliver(token, target, text, link)
+    else await this.deliverEphemeral(token, target, text, link)
   }
 
   async handleEvent(payload: unknown, verified?: SlackSettings): Promise<void> {
