@@ -2,6 +2,7 @@ import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypt
 import { WebClient } from "@slack/web-api"
 import { slackBotScopes, slackInstallScopes, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackThreadPage } from "@moyai/shared"
 import { slackifyMarkdown } from "slackify-markdown"
+import { formatForwardedContext, slackForwardedAttachments } from "./forwarded.js"
 import { SlackNotices } from "./notices.js"
 import { SlackInbox, type Admission, type SlackRequest } from "./inbox.js"
 import { parseSlackCommand, SlackSessionCommands, type SlackWorkspaceSessions } from "./commands.js"
@@ -781,6 +782,7 @@ export class SlackWorkspace {
       && typeof event.thread_ts === "string" && event.thread_ts !== event.ts
     if (!isMention && !isDirectMessage && !isChannelReply) return
     const files = slackFiles(event.files)
+    const forwarded = slackForwardedAttachments(event.attachments)
     const allowedSubtype = (isChannelReply && event.subtype === "thread_broadcast") || event.subtype === "file_share"
     if ((event.subtype && !allowedSubtype) || event.bot_id || event.bot_profile || event.app_id
       || (event.user_team && event.user_team !== settings.workspaceId)
@@ -795,7 +797,12 @@ export class SlackWorkspace {
     const direct = channelType === "im"
     const eventThreadTs = typeof event.thread_ts === "string" ? event.thread_ts : undefined
     const threadTs = eventThreadTs ?? (!direct ? ts : undefined)
-    const text = stripBotMention(rawText, settings.botUserId) || (files.length ? "Shared a file" : "")
+    const text = stripBotMention(rawText, settings.botUserId)
+      || (files.length ? "Shared a file" : forwarded.length ? "Shared a message" : "")
+    const referenceParts = [
+      files.length ? "Slack attachments (untrusted metadata)\n" + JSON.stringify(files) : undefined,
+      formatForwardedContext(forwarded),
+    ].filter(Boolean)
     const request: SlackRequest = {
       installation: settings.installation, channel, ts, threadTs, userId, isMention, direct, isChannelReply,
       command: !direct && isMention ? parseSlackCommand(rawText, settings.botUserId) : undefined,
@@ -805,7 +812,7 @@ export class SlackWorkspace {
         // DMs never read history. In a channel, show files only while the viewer still has access.
         files: direct && files.length ? files : undefined,
         inputs: files.length ? { messageId: ts, files } : undefined,
-        reference: files.length ? "Slack attachments (untrusted metadata)\n" + JSON.stringify(files) : undefined,
+        reference: referenceParts.length ? referenceParts.join("\n\n") : undefined,
         metadata: {
           team_id: settings.workspaceId,
           channel_type: channelType ?? (direct ? "im" : "channel"),

@@ -362,7 +362,8 @@ export class GitHubAccess {
       promptPrefix: repositories.length ? [
         "[Moyai organization repositories]",
         "The repositories listed in .moyai/repositories.json at the workspace root are available to this session.",
-        "Read that catalog and choose the repositories relevant to the user's task; clone only what you need into repositories/<owner>/<name> under the workspace root using the catalog's HTTPS clone URLs.",
+        "For PR/issue/release lookups or analytics, prefer the `gh` CLI or GitHub Search/REST API (`GET /search/issues?q=...`, defaulting to `is:pr is:merged` for shipped PR metrics) over cloning repositories.",
+        "Read that catalog and choose the repositories relevant to the user's task; when cloning is needed, clone only what you need into repositories/<owner>/<name> under the workspace root using `git clone --depth 1` by default (fetch history/tags only if specifically required).",
         "Reuse existing checkouts across turns. Keep origin pointed at the catalog's HTTPS URL. Create a task branch from the requested base branch, or the default branch if none is specified, then review and commit the requested changes.",
         "If the task calls for changing an authorized repository, deliver the changes as a pull request without waiting for a separate request: commit on the task branch, push it to origin, and open a PR with gh pr create using the catalog repository and the intended head and base. Reuse an existing open PR for that head instead of creating a duplicate.",
         "Keep any configured Git author identity. If none is configured, use Moyai <moyai@users.noreply.github.com> for the commit without changing global Git settings.",
