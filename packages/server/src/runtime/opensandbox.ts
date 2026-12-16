@@ -283,6 +283,7 @@ export class OpenSandboxProvider implements SandboxProvider {
   private readonly preparing = new Map<string, Promise<void>>()
   private readonly pools = new Map<string, BlueprintPool>()
   private readonly cleanupQueue = new Set<BlueprintPool>()
+  private readonly cleaning = new Map<BlueprintPool, Promise<void>>()
   private readonly refillQueue = new Set<BlueprintPool>()
   private refillTask?: Promise<void>
   private readonly bindPublicKey?: string
@@ -317,6 +318,7 @@ export class OpenSandboxProvider implements SandboxProvider {
     const compatibility = this.creationSpec(blueprint).then(
       spec => createHash("sha256").update(JSON.stringify(spec)).digest("hex"))
     const generationSlots = compatibility.then(gen => baseSlots.forGeneration?.(gen) ?? baseSlots)
+    void generationSlots.catch(() => {})
     const pool: BlueprintPool = {
       blueprint, reserve, generationSlots, compatibility,
       preparing: 0, retryAt: 0, failures: 0, failureGeneration: 0, reserveReady: false,
@@ -349,7 +351,7 @@ export class OpenSandboxProvider implements SandboxProvider {
 
   private refillPool(pool: BlueprintPool): void {
     if (this.closed || Date.now() < pool.retryAt) return
-    this.cleanupQueue.add(pool)
+    if (!this.cleaning.has(pool)) this.cleanupQueue.add(pool)
     this.refillQueue.add(pool)
     this.dispatchRefills()
   }
@@ -411,10 +413,17 @@ export class OpenSandboxProvider implements SandboxProvider {
     const expired = await slots.retire(false, undefined, [...this.preparing.keys()])
     const surplus = await slots.trim(this.poolBounds(pool), compatibility)
     const cleanup = new Map([...expired, ...surplus].map(entry => [entry.owner, entry]))
-    const retired = await Promise.allSettled([...cleanup.values()].map(entry => this.retire(entry, slots)))
-    if (retired.some(result => result.status === "rejected")) {
-      console.warn(`OpenSandbox idle cleanup failed for ${pool.blueprint.id}; retrying on the next refill.`)
-    }
+    if (!cleanup.size) return
+    const cleaning = Promise.allSettled([...cleanup.values()].map(entry => this.retire(entry, slots))).then(retired => {
+      if (retired.some(result => result.status === "rejected")) {
+        console.warn(`OpenSandbox idle cleanup failed for ${pool.blueprint.id}; retrying on the next refill.`)
+      }
+      if (retired.some(result => result.status === "fulfilled")) this.refillQueue.add(pool)
+    }).finally(() => {
+      this.cleaning.delete(pool)
+      this.dispatchRefills()
+    })
+    this.cleaning.set(pool, cleaning)
   }
 
   private async fill(pool: BlueprintPool): Promise<boolean> {
@@ -635,10 +644,13 @@ export class OpenSandboxProvider implements SandboxProvider {
       async (span) => {
         if (this.closed) throw new Error("Sandbox provider is closed")
         const metric = { blueprint: blueprint.id, profile: blueprint.runtimeProfile }
-        const pool = this.pools.get(blueprint.id)
-        if (this.config.openSandboxReadyReserves && !pool) {
-          throw new Error(`Blueprint "${blueprint.id}" has no entry in MOYAI_OPENSANDBOX_READY_RESERVES`)
+        if (this.config.openSandboxReadyReserves && !this.pools.has(blueprint.id)) {
+          if (!Object.hasOwn(this.config.openSandboxReadyReserves, blueprint.id)) {
+            throw new Error(`Blueprint "${blueprint.id}" has no entry in MOYAI_OPENSANDBOX_READY_RESERVES`)
+          }
+          this.warmup(blueprint)
         }
+        const pool = this.pools.get(blueprint.id)
         const reserve = pool?.reserve
         const max = reserve ?? this.config.openSandboxWarmPoolMax
         // A durable caller parks the turn as queued and retries through its
@@ -828,6 +840,7 @@ export class OpenSandboxProvider implements SandboxProvider {
     this.shutdown.abort()
     await this.refillTask
     await Promise.all(this.preparing.values())
+    await Promise.all(this.cleaning.values())
     for (const pool of this.pools.values()) {
       try {
         const slots = await pool.generationSlots

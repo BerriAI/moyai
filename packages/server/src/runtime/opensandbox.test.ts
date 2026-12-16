@@ -1165,6 +1165,52 @@ it("retires expired idle sandboxes while another blueprint holds every create pe
 
 const rolloutDatabaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
+it("starts the configured reserve for allocation before explicit warmup", async t => {
+  const [portable] = DEFAULT_BLUEPRINTS
+  const provider = new OpenSandboxProvider(loadConfig({
+    ...reserveEnvironment, MOYAI_OPENSANDBOX_WARM_POOL_OVERFLOW: "queue",
+  }))
+  t.after(() => provider.close())
+  t.mock.method(Sandbox, "create", async () => { throw new Error("reserve warming") })
+  await assert.rejects(
+    provider.allocate("startup-followup", portable, undefined, { queueOnOverflow: true }),
+    WarmPoolExhausted,
+  )
+})
+
+it("refills another blueprint while an idle sandbox deletion stalls", { timeout: 4000 }, async t => {
+  const [portable, fast] = DEFAULT_BLUEPRINTS
+  const fastSlots = new LocalWarmSlots()
+  const expired = { ...(await fastSlots.reserve(2, 120_000))!, sandboxId: "expired-fast" }
+  await fastSlots.record(expired)
+  await fastSlots.publish(expired, 0)
+  const provider = new OpenSandboxProvider(loadConfig(reserveEnvironment), undefined,
+    id => id === fast.id ? fastSlots : new LocalWarmSlots())
+  let releaseDeletion!: () => void
+  let deletionStarted!: () => void
+  const deletion = new Promise<void>(resolve => { releaseDeletion = resolve })
+  const deleting = new Promise<void>(resolve => { deletionStarted = resolve })
+  t.after(async () => { releaseDeletion(); await provider.close() })
+  t.mock.method(SandboxManager.prototype, "killSandbox", async (id: string) => {
+    if (id === expired.sandboxId) {
+      deletionStarted()
+      await deletion
+    }
+  })
+  let creationStarted!: () => void
+  const creation = new Promise<void>(resolve => { creationStarted = resolve })
+  t.mock.method(Sandbox, "create", async (options: Parameters<typeof Sandbox.create>[0]) => {
+    const id = options.metadata!["moyai.blueprint"]
+    if (id === portable.id) creationStarted()
+    return fakeRolloutSandbox(`${id}-warming`)
+  })
+  t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 200 }))
+  provider.warmup(fast)
+  await deleting
+  provider.warmup(portable)
+  assert.equal(await Promise.race([creation.then(() => "created"), delay(750, "blocked")]), "created")
+})
+
 function rolloutCleanup(t: TestContext, db: pg.Pool, store: PostgresStore, pool: string, release?: () => void, namespaced = false) {
   const providers: OpenSandboxProvider[] = []
   t.after(async () => {
