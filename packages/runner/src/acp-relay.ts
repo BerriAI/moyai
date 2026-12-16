@@ -46,6 +46,7 @@ async function mcpBody(request: IncomingMessage): Promise<string> {
 
 export class AcpRelaySession {
   private active?: ActiveTurn
+  private cleanup?: Promise<void>
   private readonly routes = new Map<string, Route>()
 
   constructor(readonly url: string, private readonly remove: () => void) {}
@@ -69,15 +70,29 @@ export class AcpRelaySession {
     if (this.active) this.active.traceHeaders = headers
   }
 
-  end(): void {
+  end(): Promise<void> | undefined {
     const turn = this.active
+    if (!turn) return this.cleanup
     this.active = undefined
-    turn?.abort.abort()
+    turn.abort.abort()
+    if (!turn.sessions.size) return
+    const signal = AbortSignal.timeout(750)
+    this.cleanup = Promise.allSettled([...turn.sessions].map(async ([name, session]) => {
+      const id = await session
+      const endpoint = turn.mcp.get(name)
+      if (!id || !endpoint) return
+      const headers = new Headers({ ...endpoint.headers, ...turn.traceHeaders })
+      headers.set("mcp-session-id", id)
+      const response = await fetch(endpoint.url, { method: "DELETE", headers, signal, redirect: "error" })
+      await response.body?.cancel()
+    })).then(() => { this.cleanup = undefined })
+    return this.cleanup
   }
 
-  close(): void {
-    this.end()
+  close(): Promise<void> | undefined {
+    const cleanup = this.end()
     this.remove()
+    return cleanup
   }
 
   private async connectMcp(
@@ -229,7 +244,8 @@ export class AcpRelay {
   async close(): Promise<void> {
     if (!this.listening) return
     await this.listening.catch(() => {})
-    for (const session of this.sessions.values()) session.close()
+    const cleanup = [...this.sessions.values()].map(session => session.close())
+    await Promise.all(cleanup)
     if (!this.server.listening) return
     await new Promise<void>(resolve => {
       this.server.close(() => resolve())

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
+import { randomUUID } from "node:crypto"
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { createServer } from "node:http"
 import { tmpdir } from "node:os"
@@ -7,6 +8,8 @@ import { delimiter, join } from "node:path"
 import { after, before, describe, it, test } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import type { ToolCallUpdate } from "@agentclientprotocol/sdk/unstable"
+import { trace } from "@opentelemetry/api"
+import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { RunnerStreamEventSchema, TOOL_ACTIVITY_LIMITS, DEFAULT_HARNESSES, RunnerTurnRequestSchema, type RunnerStreamEvent } from "@moyai/shared"
 import { AcpBridge, normalizeToolActivity } from "./acp-bridge.js"
 import { createRunnerApp } from "./index.js"
@@ -20,8 +23,13 @@ const { createInterface } = require("node:readline")
 const send = value => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...value }) + "\\n")
 let active
 let mcp, mcpId
+let approval
 createInterface({ input: process.stdin }).on("line", async line => {
-  const { id, method, params } = JSON.parse(line)
+  const { id, method, params, result } = JSON.parse(line)
+  if (id === "approve") {
+    if (result?.outcome?.outcome === "selected") send({ id: approval, result: { stopReason: "end_turn" } })
+    return
+  }
   fs.appendFileSync(process.env.ACP_TEST_LOG, JSON.stringify({
     pid: process.pid, method, nativeId: params?.sessionId, processCwd: process.cwd(), setupCwd: params?.cwd,
   }) + "\\n")
@@ -48,8 +56,20 @@ createInterface({ input: process.stdin }).on("line", async line => {
     reply({ ...(configOptions ? { configOptions } : {}) })
   } else if (method === "session/set_model") {
     reply({})
+  } else if (method === "moyai/health") {
+    const flag = join(process.cwd(), "hang-when-probed")
+    if (fs.existsSync(flag)) { fs.unlinkSync(flag); return }
+    send({ id, error: { code: -32601, message: "Method not found" } })
   } else if (method === "session/prompt") {
     let text = params.prompt[0].text
+    if (text.startsWith("approve:")) {
+      approval = id
+      send({ id: "approve", method: "session/request_permission", params: {
+        sessionId: params.sessionId, toolCall: { toolCallId: "tool", title: text.slice(8) },
+        options: [{ optionId: "yes", name: "Approve", kind: "allow_once" }],
+      } })
+      return
+    }
     if (text === "proxy") {
       const request = (method, sessionId) => fetch(mcp, {
         method: "POST",
@@ -194,7 +214,7 @@ describe("ACP process reuse", () => {
     assert.deepEqual(events.at(-1), { type: "complete", text: "", usage: undefined })
   })
 
-  it("goes directly to prompt and replaces the adapter for model, credentials and harness changes", async t => {
+  it("probes before a warm prompt and replaces the adapter for model, credentials and harness changes", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
     const req = request()
@@ -203,7 +223,9 @@ describe("ACP process reuse", () => {
     assert.deepEqual(initial.map(line => line.method), ["initialize", "session/new", "session/set_model", "session/prompt"])
     const resumed = { ...req, runId: "follow-up", nativeSessionId }
     await turn(bridge, resumed)
-    assert.deepEqual((await messages()).slice(initial.length).map(line => [line.method, line.pid]), [["session/prompt", initial[0].pid]])
+    assert.deepEqual((await messages()).slice(initial.length).map(line => [line.method, line.pid]), [
+      ["moyai/health", initial[0].pid], ["session/prompt", initial[0].pid],
+    ])
     for (const change of [
       { modelId: "other" },
       { gatewayApiKey: "<ROTATED_API_KEY>" },
@@ -272,6 +294,43 @@ describe("ACP process reuse", () => {
     assert.equal(setup?.setupCwd, workspace)
   })
 
+  it("replaces an idle adapter that hangs without sending it the prompt", async t => {
+    const bridge = new AcpBridge({ setupTimeoutMs: 500 })
+    t.after(() => bridge.close())
+    const req = request()
+    const nativeSessionId = await turn(bridge, req)
+    const initial = await messages()
+    const pid = initial.at(-1)!.pid
+    await writeFile(join(root, "hang-when-probed"), "")
+    await turn(bridge, { ...req, runId: "after-idle-hang", nativeSessionId })
+    const recent = (await messages()).slice(initial.length)
+    assert.deepEqual(recent.map(line => line.method), ["moyai/health", "initialize", "session/resume", "session/set_model", "session/prompt"])
+    assert.equal(recent[0].pid, pid)
+    assert.notEqual(recent.at(-1)!.pid, pid)
+    assert.equal(recent[2].nativeId, nativeSessionId)
+    await waitForExit(pid)
+  })
+
+  it("redacts the current turn's rotated credential from approval spans on a reused adapter", async t => {
+    const bridge = new AcpBridge()
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => { await bridge.close(); await provider.shutdown(); trace.disable() })
+    const req = request()
+    const nativeSessionId = await withRedactedSecrets([randomUUID()], () => turn(bridge, req))
+    const pid = (await messages()).at(-1)!.pid
+    const rotated = randomUUID()
+    await withRedactedSecrets([rotated], () => bridge.runTurn({
+      ...req, runId: "approve", nativeSessionId, prompt: "approve:" + rotated,
+    }, root, new AbortController().signal, event => {
+      if (event.type === "approval_request") assert.ok(bridge.resolveApproval(event.approvalId, true))
+    }))
+    assert.equal((await messages()).at(-1)!.pid, pid)
+    const approval = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.approval")
+    assert.equal(approval?.attributes["moyai.tool.name"], "[REDACTED]")
+  })
+
   it("cancels a prompt, keeps a responsive process, and never replays a dispatched prompt", async t => {
     const bridge = new AcpBridge({ promptTimeoutMs: 500 })
     t.after(() => bridge.close())
@@ -284,12 +343,12 @@ describe("ACP process reuse", () => {
       if (event.type === "delta") abort.abort()
     }), { name: "AbortError" })
     await turn(bridge, { ...req, runId: "after-cancel", nativeSessionId })
-    assert.deepEqual((await messages()).slice(-2).map(line => [line.method, line.pid]), [
-      ["session/cancel", pid], ["session/prompt", pid],
+    assert.deepEqual((await messages()).slice(-3).map(line => [line.method, line.pid]), [
+      ["session/cancel", pid], ["moyai/health", pid], ["session/prompt", pid],
     ])
     const mark = (await messages()).length
     await assert.rejects(bridge.runTurn(hang, root, new AbortController().signal, () => {}), /timed out during prompt/)
-    assert.deepEqual((await messages()).slice(mark).map(line => line.method), ["session/prompt"])
+    assert.deepEqual((await messages()).slice(mark).map(line => line.method), ["moyai/health", "session/prompt"])
     await turn(bridge, { ...req, runId: "after-timeout", nativeSessionId })
     assert.notEqual((await messages()).at(-1)!.pid, pid)
   })
@@ -340,14 +399,15 @@ describe("ACP process reuse", () => {
       }
       const chunks: Buffer[] = []
       for await (const chunk of request) chunks.push(chunk)
-      const method = JSON.parse(Buffer.concat(chunks).toString()).method
-      calls.push({ auth, trace, method })
+      const method = request.method === "DELETE" ? "DELETE" : JSON.parse(Buffer.concat(chunks).toString()).method
       const sessionId = "upstream-session:" + auth
       if (method === "initialize") reply.setHeader("mcp-session-id", sessionId)
       else if (request.headers["mcp-session-id"] !== sessionId) {
         reply.writeHead(403).end()
         return
       }
+      calls.push({ auth, trace, method })
+      if (method === "DELETE") { reply.writeHead(204).end(); return }
       reply.end(auth)
     })
     await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
@@ -376,6 +436,7 @@ describe("ACP process reuse", () => {
           auth: `Bearer ${gatewayMcpToken}`, trace: traceparent, method,
         })),
         { auth: `Bearer ${gatewayApiKey}`, trace: traceparent, method: "models" },
+        { auth: `Bearer ${gatewayMcpToken}`, trace: traceparent, method: "DELETE" },
       ])
       await assert.rejects(readFile(output.gitFile), { code: "ENOENT" })
       assert.equal((await fetch(output.gateway + "/models")).status, 403)

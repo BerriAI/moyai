@@ -26,6 +26,7 @@ const ALLOWED_HARNESS_COMMANDS = new Set([
   "moyai-custom-acp",
 ])
 const REUSABLE_HARNESS_COMMANDS = new Set(["claude-agent-acp", "claude-code-acp", "codex-acp"])
+const ACP_HEALTH_TIMEOUT_MS = 750
 
 const TRUNCATED = "\n[… truncated]"
 const MAX_ACTIVE_TOOLS = 128
@@ -215,6 +216,7 @@ type TurnHandlers = {
 type LiveProcess = {
   command: string
   fingerprint: string
+  directGatewayKey?: string
   connection: ClientConnection
   child: ChildProcessWithoutNullStreams
   exited: Promise<void>
@@ -320,21 +322,23 @@ export class AcpBridge {
   private dispose(entry: LiveProcess): Promise<void> {
     if (entry.disposal) return entry.disposal
     clearTimeout(entry.idleTimer)
-    entry.relay?.close()
+    const relayClosed = entry.relay?.close()
     entry.git?.close()
     entry.connection.close()
     signalHarness(entry.child, "SIGTERM")
     const force = setTimeout(() => signalHarness(entry.child, "SIGKILL"), 1000)
-    entry.disposal = entry.exited.finally(() => {
+    const exited = entry.exited.finally(() => {
       clearTimeout(force)
       if (process.platform !== "win32") signalHarness(entry.child, "SIGKILL")
     })
+    entry.disposal = Promise.all([exited, relayClosed]).then(() => {})
     return entry.disposal
   }
 
   private async acquire(
     key: string,
     fingerprint: string,
+    directGatewayKey: string | undefined,
     req: AcpTurn,
     workspaceDir: string,
     environment: (relay: AcpRelaySession | undefined, git: GitHubCredentialLease | undefined) => NodeJS.ProcessEnv,
@@ -352,7 +356,8 @@ export class AcpBridge {
           continue
         }
         if (current.busy) throw new Error("ACP session already has an active turn")
-        if (current.fingerprint !== fingerprint || current.sessionId !== req.nativeSessionId ||
+        if (current.fingerprint !== fingerprint || current.directGatewayKey !== directGatewayKey ||
+            current.sessionId !== req.nativeSessionId ||
             current.connection.signal.aborted || current.child.exitCode !== null || current.child.signalCode !== null) {
           await this.dispose(current)
           continue
@@ -392,7 +397,7 @@ export class AcpBridge {
         .onRequest(methods.client.session.requestPermission, async ({ params }) =>
           entry.handlers?.permission(params) ?? { outcome: { outcome: "cancelled" } })
         .connect(ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout)))
-      entry = { command: req.harness.command, fingerprint, child, exited, connection, busy: true, sessionId: req.nativeSessionId, relay, git }
+      entry = { command: req.harness.command, fingerprint, directGatewayKey, child, exited, connection, busy: true, sessionId: req.nativeSessionId, relay, git }
       this.processes.set(key, entry)
       child.once("error", () => void this.dispose(entry))
       void exited.then(() => {
@@ -535,15 +540,16 @@ export class AcpBridge {
           throw new Error(`Harness command '${req.harness.command}' is not in the certified allowlist`)
         }
 
+        const directGatewayKey = useGatewayRelay ? undefined : req.gatewayApiKey
         const fingerprint = createHmac("sha256", this.fingerprintKey).update(JSON.stringify([
-          cwd, req.harness, req.modelId, req.gatewayBaseUrl, useGatewayRelay ? undefined : req.gatewayApiKey,
+          cwd, req.harness, req.modelId, req.gatewayBaseUrl,
           Object.entries(turnScoped ? req.env : withoutGitHubCredentials(req.env)).sort(([left], [right]) => left.localeCompare(right)),
           upstreamMcp.map(server => server.name), leaseGit,
           turnScoped ? req.runId : undefined,
         ])).digest("hex")
         let nativeSessionId = req.nativeSessionId
         for (let attempt = 0; ; attempt++) {
-          const entry = await this.acquire(key, fingerprint, { ...req, nativeSessionId }, cwd, environment, signal, relayBase, leaseGit)
+          const entry = await this.acquire(key, fingerprint, directGatewayKey, { ...req, nativeSessionId }, cwd, environment, signal, relayBase, leaseGit)
           const relaySecret = entry.relay && new URL(entry.relay.url).pathname.slice(1)
           if (relaySecret) addSecret?.(relaySecret)
           const modelBaseUrl = useGatewayRelay ? entry.relay!.gatewayUrl : req.gatewayBaseUrl
@@ -573,8 +579,8 @@ export class AcpBridge {
           const cancelPermissions = () => {
             for (const id of pending) this.resolveApproval(id, false)
           }
-          entry.handlers = {
-            update: withRedactedSecrets([relaySecret], () => AsyncLocalStorage.bind((params: SessionNotification) => {
+          entry.handlers = withRedactedSecrets([relaySecret], () => ({
+            update: AsyncLocalStorage.bind((params: SessionNotification) => {
               // session/load may replay history before the current prompt starts.
               if (!streamingPrompt || params?.sessionId !== sessionId || !params?.update) return
               const { update } = params
@@ -656,8 +662,8 @@ export class AcpBridge {
                 tool.span.end()
               }
               emit({ type: "tool_result", callId, output: "", details: tool?.details, isError })
-            })),
-            permission: async params => {
+            }),
+            permission: AsyncLocalStorage.bind(async (params: RequestPermissionRequest): Promise<RequestPermissionResponse> => {
               const once = params.options.find(option => option.kind === "allow_once")
               if (!once || signal.aborted || !streamingPrompt || params.sessionId !== sessionId) {
                 return { outcome: { outcome: "cancelled" } }
@@ -672,7 +678,7 @@ export class AcpBridge {
                     "moyai.session_id": req.sessionId,
                     "moyai.run_id": req.runId,
                     "moyai.approval_id": approvalId,
-                    "moyai.tool.name": redactRunnerText(toolName, [relaySecret]),
+                    "moyai.tool.name": redactRunnerText(toolName),
                   },
                 },
                 promptContext,
@@ -691,8 +697,8 @@ export class AcpBridge {
               return { outcome: approved && !signal.aborted
                 ? { outcome: "selected", optionId: once.optionId }
                 : { outcome: "cancelled" } }
-            },
-          }
+            }),
+          }))
 
           const expire = () => void this.dispose(entry)
           let timedOut: "setup" | "prompt" | undefined
@@ -700,7 +706,8 @@ export class AcpBridge {
             timedOut = phase
             expire()
           }, ms)
-          let requestTimer = timeout("setup", this.setupTimeoutMs)
+          let requestTimer = timeout("setup", entry.capabilities
+            ? Math.min(this.setupTimeoutMs, ACP_HEALTH_TIMEOUT_MS) : this.setupTimeoutMs)
           const onAbort = () => {
             cancelPermissions()
             if (!promptSent || !sessionId) {
@@ -717,7 +724,12 @@ export class AcpBridge {
               entry.relay?.begin(useGatewayRelay ? { url: gatewayBase,
                 headers: { Authorization: `Bearer ${req.gatewayApiKey}` } } : undefined, upstreamMcp, acpTraceHeaders, signal)
               entry.git?.begin(req.env)
-              if (!sessionId || !entry.capabilities) {
+              if (sessionId && entry.capabilities) {
+                // A JSON-RPC method-not-found response also proves the transport is responsive.
+                await agent.request("moyai/health", {}).catch((error: unknown) => {
+                  if ((error as { code?: number } | null)?.code !== -32601) throw error
+                })
+              } else {
                 const init = await withRunnerSpan(
                   "moyai.runner.acp.initialize",
                   { "moyai.harness_id": req.harness.id },
@@ -871,7 +883,7 @@ export class AcpBridge {
               }
               throw error
             } finally {
-              entry.relay?.end()
+              const relayClosed = entry.relay?.end()
               entry.git?.end()
               signal.removeEventListener("abort", onAbort)
               clearTimeout(requestTimer)
@@ -887,6 +899,7 @@ export class AcpBridge {
               activeApprovalSpans.clear()
               clearTimeout(cancelTimer)
               cancelPermissions()
+              await relayClosed
               if (!reusable || turnScoped || entry.connection.signal.aborted) {
                 await this.dispose(entry)
               } else {
