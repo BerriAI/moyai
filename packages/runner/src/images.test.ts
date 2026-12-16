@@ -118,6 +118,11 @@ it("gives HTTP adapters a turn-local image tool, a file path and no image bytes"
   assert.doesNotMatch(failed, /upstream detail/)
   failureReason = "private-detail"
   assert.doesNotMatch(JSON.stringify(await generate()), /private-detail|upstream detail/)
+  failureReason = undefined
+  const unclassifiedFailure = await generate()
+  assert.equal(unclassifiedFailure.isError, true)
+  assert.match(JSON.stringify(unclassifiedFailure), /resolve the failure without creating a duplicate/)
+  assert.equal(calls, 8)
   const probe = () => runner.inject({ method: "POST", url: "/images/mcp", headers, payload: {} })
   controller.abort()
   assert.equal((await probe()).statusCode, 403)

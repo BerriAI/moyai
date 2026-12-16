@@ -4,7 +4,7 @@ import type { Run } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import type { SecretBox, TurnNotice } from "../workspace/messages.js"
 import type { SlackTarget, SlackWorkspace } from "./workspace.js"
-import { replyInPlace, type Destination } from "./reply.js"
+import { recordReplyRefusal, replyInPlace, type Destination } from "./reply.js"
 
 interface Watch extends Destination {
   retryAt?: number
@@ -77,6 +77,7 @@ export class SlackNotices {
         current.through = claimed.through
         current.pendingDirection = claimed.pendingDirection
         current.issue = claimed.issue
+        current.refusal = claimed.refusal
         current.legacyOffset = claimed.legacyOffset
         current.retryAt = claimed.retryAt
         delete current.lease
@@ -91,7 +92,12 @@ export class SlackNotices {
     const session = await this.store.getSession(run.sessionId)
     if (!session || session.status === "archived") return
     const sender = await this.workspace.messages.linkedSender(watch.installation, session, watch.target.senderId)
-    if (sender?.linkId !== watch.linkId) return
+    if (sender?.linkId !== watch.linkId) {
+      if (watch.nativeReply && (notice === "completed" || notice === "message")) {
+        await recordReplyRefusal(this.store, session, runId, watch, "sender_unlinked")
+      }
+      return
+    }
     const notify = (text: string) => this.deliver(watch.installation, watch.target, text, session.id)
     if (notice === "completed" || notice === "message") {
       if (run.status === "interrupted" || run.status === "failed") return
