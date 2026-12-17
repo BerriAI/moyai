@@ -157,12 +157,22 @@ export class Accounts {
     }
     await this.store.updateUser(user.id, {
       // A password account keeps its own email and name.
-      ...(user.passwordHash ? {} : { email: identity.email, name: identity.name }),
+      ...(user.passwordHash ? {} : { email: await this.adoptableEmail(user, identity), name: identity.name }),
       // The identity provider assigns the team, but a missing team claim must not clear a password account's team.
       ...(!user.passwordHash || identity.teamId !== null ? { teamId: identity.teamId } : {}),
       lastSignInAt: new Date().toISOString(),
       addGrantId: identity.id,
     })
+  }
+
+  /**
+   * An SSO row follows email changes at the identity provider, except that it never adopts a password
+   * account's email: taking it would make the next sign-in merge the row into that account.
+   */
+  private async adoptableEmail(user: DirectoryUser, identity: AuthUser): Promise<string> {
+    if (user.email.trim().toLowerCase() === identity.email.trim().toLowerCase()) return identity.email
+    if (this.config.authMode === "accounts" && await this.store.findSignInAccount(identity.email)) return user.email
+    return identity.email
   }
 
   /**

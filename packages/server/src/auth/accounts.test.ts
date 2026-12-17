@@ -961,19 +961,27 @@ describe("accounts, roles and settings", () => {
       [await accounts.isActive("oidc-mo"), await accounts.isActive("oidc-mo-old"), await accounts.isActive("oidc-mo-alpha")],
       [true, true, true])
 
-    // An SSO row whose stored email differs is not merged when the IdP email changes to a password account's.
+    // An SSO row whose stored email differs is not merged when the IdP email changes to a password account's,
+    // and the row never adopts that email, so repeated sign-ins stay separate too.
     await store.ensureUser({
       id: "oidc-sam", email: "sam@example.test", name: "Sam", role: "member", teamId: null,
       passwordHash: null, disabled: false, sessionEpoch: 0, grantIds: [],
       createdAt: new Date().toISOString(), lastSignInAt: null,
     })
-    await accounts.recordSignIn({
+    const samWithMoEmail = {
       id: "oidc-sam-alpha", subject: "oidc-sam", email: "mo@example.test", name: "Sam",
-      role: "member", teamId: null, emailVerified: true,
-    })
-    assert.ok(await store.getUser("oidc-sam"))
+      role: "member" as const, teamId: null, emailVerified: true,
+    }
+    await accounts.recordSignIn(samWithMoEmail)
+    assert.equal((await store.getUser("oidc-sam"))?.email, "sam@example.test")
+    await accounts.recordSignIn(samWithMoEmail)
+    assert.equal((await store.getUser("oidc-sam"))?.email, "sam@example.test")
     assert.deepEqual((await store.getUser("user-mo"))?.grantIds?.sort(), ["oidc-mo", "oidc-mo-alpha", "oidc-mo-old"])
     assert.equal((await accounts.listUsers()).length, 2)
+
+    // An email change to a non-conflicting address still follows the identity provider.
+    await accounts.recordSignIn({ ...samWithMoEmail, email: "sam-next@example.test" })
+    assert.equal((await store.getUser("oidc-sam"))?.email, "sam-next@example.test")
 
     // A disabled password account absorbs its duplicate so no SSO session outlives the block,
     // but the sign-in stays rejected and nothing is re-enabled.
