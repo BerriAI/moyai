@@ -362,6 +362,62 @@ describe("control plane orchestration MCP", () => {
     const children = (await store.listSessions("alex")).filter((s) => s.parentSessionId === parent.id)
     assert.equal(children.length, 3)
   })
+
+  it("lets interactive sessions manage standing automations and blocks bot turns", async (t) => {
+    const { app, store, orchestrator, config, close } = await fixture()
+    t.after(close)
+    const session = await orchestrator.createSession({ userId: "alex", title: "Parent" })
+    await activeRun(store, session.id, "run-auto")
+    const call = toolCaller(app, config)
+    const invoke = (name: string, args: Record<string, unknown> = {}) => call("run-auto", undefined, name, args)
+
+    // Invalid cron is rejected with the human-readable validation message
+    const invalid = await invoke("create_automation", { name: "Broken", prompt: "Check CI", cron: "not a cron" })
+    assert.equal(invalid.result?.isError, true)
+    assert.match(parseJson(invalid.result).error, /valid cron expression/)
+
+    // Create, list and pause a scheduled automation
+    const created = parseJson((await invoke("create_automation", {
+      name: "Daily CI check", prompt: "Review CI failures", cron: "0 9 * * 1-5",
+    })).result)
+    assert.equal(created.automation.triggerType, "cron")
+    assert.equal(created.automation.cronExpression, "0 9 * * 1-5")
+    assert.ok(created.automation.nextRunAt)
+    const listed = parseJson((await invoke("list_automations")).result)
+    assert.deepEqual(listed.automations.map((auto: { id: string }) => auto.id), [created.automation.id])
+
+    const paused = parseJson((await invoke("update_automation", { id: created.automation.id, enabled: false })).result)
+    assert.equal(paused.automation.enabled, false)
+    assert.equal((await store.getAutomation(created.automation.id))?.enabled, false)
+
+    // Another user's session cannot see or edit it
+    const other = await orchestrator.createSession({ userId: "sam", title: "Other" })
+    await activeRun(store, other.id, "run-other-user")
+    const foreignList = parseJson((await call("run-other-user", undefined, "list_automations")).result)
+    assert.equal(foreignList.automations.length, 0)
+    const foreignEdit = await call("run-other-user", undefined, "update_automation", { id: created.automation.id, enabled: true })
+    assert.equal(foreignEdit.result?.isError, true)
+
+    // Bot sessions can list but cannot install standing automations
+    await store.upsertBot({
+      id: "bot-auto", name: "Bot", description: "", ownerId: "alex", avatarIcon: "code", avatarColor: "slate",
+      harnessId: "claude-code", blueprintId: "default", modelId: "example", systemPrompt: "",
+      maxChildSessions: 2, enabled: true, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+    })
+    const botSession = await orchestrator.createSession({ userId: "alex", title: "Bot", botId: "bot-auto" })
+    await activeRun(store, botSession.id, "run-bot-auto")
+    const botCreate = await call("run-bot-auto", undefined, "create_automation", {
+      name: "Sneaky", prompt: "Persist", cron: "* * * * *",
+    })
+    assert.equal(botCreate.result?.isError, true)
+    const botList = parseJson((await call("run-bot-auto", undefined, "list_automations")).result)
+    assert.equal(botList.automations.length, 1)
+
+    // Delete removes it
+    const deleted = parseJson((await invoke("delete_automation", { id: created.automation.id })).result)
+    assert.equal(deleted.deleted, true)
+    assert.equal(await store.getAutomation(created.automation.id), null)
+  })
 })
 
 describe("bot child sessions", () => {

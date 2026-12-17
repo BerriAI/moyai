@@ -96,6 +96,19 @@ export function AutomationsPanel({ onOpenSession, initialTrigger, onInitialTrigg
     finally { setLoading(false) }
   }, [])
   React.useEffect(() => { void load() }, [load])
+  // Automations can also be created conversationally from any session, so keep
+  // this view live instead of a snapshot from mount time.
+  React.useEffect(() => {
+    const refresh = () => { if (!document.hidden) void load() }
+    const timer = setInterval(refresh, 30000)
+    window.addEventListener("focus", refresh)
+    document.addEventListener("visibilitychange", refresh)
+    return () => {
+      clearInterval(timer)
+      window.removeEventListener("focus", refresh)
+      document.removeEventListener("visibilitychange", refresh)
+    }
+  }, [load])
   React.useEffect(() => {
     void api.listBots().then(({ bots }) => setBots(bots)).catch(() => setBotsError("Bots could not be loaded. You can still use the default agent."))
   }, [])
@@ -208,7 +221,7 @@ export function AutomationsPanel({ onOpenSession, initialTrigger, onInitialTrigg
       </div>}
       {loading ? <p className="management-muted" role="status">Loading automations…</p>
         : !items.length && !error ? <EmptyState icon={CalendarClock} title="No automations yet"
-          description="Run a task on a schedule, Slack mention, or webhook." />
+          description="Run a task on a schedule, Slack mention, or webhook. Ask Moyai in any session to set one up — it appears here live." />
         : !shown.length && !error ? <EmptyState icon={Search} title="No matching automations" description="Try another name or filter.">
             <Button variant="outline" onClick={() => { setSearch(""); setFilter("all") }}>Clear filters</Button>
           </EmptyState>

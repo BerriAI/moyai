@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js"
-import { GitHubRepoName, type Session, type SessionEvent } from "@moyai/shared"
+import { AutomationSchema, GitHubRepoName, type Automation, type Session, type SessionEvent } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { acpPeerToken, validOrchestration } from "../runtime/delegation-access.js"
+import { saveAutomation, validateSchedule, type AutomationScheduler } from "./automations.js"
 import { hookVerificationRequired } from "./integrations.js"
 import { botContext, sameChildSettings, taskFollowupPrefix } from "../runtime/tasks.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
@@ -24,6 +25,7 @@ const ORCHESTRATION_INSTRUCTIONS = [
   "Use create_session to spawn a child session with its own sandbox, send_message to steer a running child mid-turn or start its next turn, get_session to check status and get its direct sandbox ACP endpoint, read_session to inspect its transcript, interrupt_session to stop an active turn, and delete_session to remove an idle child.",
   "Use list_bots and delegate_to_bot to hand work to configured bots.",
   "Use schedule_task for a requested future check or recurring heartbeat and watch for GitHub events. Return after scheduling. List and cancel tasks in this session only. Never create a recurring task unless requested.",
+  "Use create_automation, list_automations, update_automation, run_automation and delete_automation to manage the owner's standing automations: standalone background tasks that run on a cron schedule, Slack mention, or webhook, independent of this session. Create or change an automation only when the user asks, and confirm the resulting schedule back to them.",
   "For direct sandbox-to-sandbox ACP calls, call get_session to obtain the target's acp.url and Bearer token, then POST JSON-RPC 2.0 methods (initialize, session/status, session/steer, session/cancel) or GET acp.eventsUrl.",
 ].join(" ")
 
@@ -91,6 +93,7 @@ export function registerOrchestration(
   config: AppConfig,
   store: Store,
   orchestrator: SessionOrchestrator,
+  scheduler: AutomationScheduler,
 ) {
   app.post<{ Params: { runId: string } }>("/api/internal/orchestration/:runId", async (request, reply) => {
     const { runId } = request.params
@@ -510,6 +513,161 @@ export function registerOrchestration(
       } catch (error) {
         return textResult({ error: error instanceof Error ? error.message : String(error) }, true)
       }
+    })
+
+    const schedulerTimezone = () => Intl.DateTimeFormat().resolvedOptions().timeZone
+    const automationSummary = (auto: Automation) => ({
+      id: auto.id,
+      name: auto.name,
+      enabled: auto.enabled,
+      triggerType: auto.triggerType,
+      cronExpression: auto.cronExpression,
+      webhookProvider: auto.webhookProvider,
+      prompt: auto.prompt,
+      botId: auto.botId,
+      harnessId: auto.harnessId,
+      lastRunAt: auto.lastRunAt,
+      nextRunAt: scheduler.nextRun(auto.id, auto),
+    })
+    const ownedAutomation = async (id: string) => {
+      const auto = await store.getAutomation(id)
+      return auto && auto.ownerId === caller.userId ? auto : null
+    }
+    // A background or bot turn must not install standing work that would
+    // outlive it with the owner's permissions.
+    const automationWriteBlocked = restricted
+      ? "Bot and background sessions cannot manage automations. Ask the owner to request this from an interactive session."
+      : null
+
+    server.registerTool("list_automations", {
+      title: "List automations",
+      description: "List the owner's standing automations with their schedules, triggers, last runs and next runs.",
+      inputSchema: {},
+    }, async () => {
+      const automations = (await store.listAutomations()).filter((auto) => auto.ownerId === caller.userId)
+      return textResult({
+        schedulerTimezone: schedulerTimezone(),
+        automations: automations.map(automationSummary),
+      })
+    })
+
+    server.registerTool("create_automation", {
+      title: "Create automation",
+      description: "Create a standing automation: a prompt that runs in fresh sessions on a cron schedule, Slack mention, or webhook, independent of this session, until paused or deleted. It appears live in the owner's Automations panel. Create one only when the user asks, and confirm the schedule back to them.",
+      inputSchema: {
+        name: z.string().trim().min(1).max(160).describe("Short human-readable name."),
+        prompt: z.string().trim().min(1).describe("Self-contained instructions for each run. Runs start without this session's context."),
+        trigger: z.enum(["schedule", "slack_mention", "webhook"]).optional().describe("Defaults to schedule (cron)."),
+        cron: z.string().trim().min(1).optional().describe("Five-field cron for schedule triggers, e.g. 0 9 * * 1-5. Runs in the scheduler timezone returned by list_automations."),
+        botId: z.string().trim().min(1).optional().describe("Run with an enabled bot (from list_bots). Defaults to the standard agent."),
+        enabled: z.boolean().optional().describe("Defaults to true. Pass false to create it paused."),
+      },
+    }, async ({ name, prompt, trigger = "schedule", cron, botId, enabled }) => {
+      if (automationWriteBlocked) return textResult({ error: automationWriteBlocked }, true)
+      const now = new Date().toISOString()
+      const parsed = AutomationSchema.safeParse({
+        id: `auto-${randomUUID()}`,
+        name,
+        ownerId: caller.userId,
+        botId: botId ?? null,
+        triggerType: trigger === "schedule" ? "cron" : "webhook",
+        cronExpression: trigger === "schedule" ? cron ?? null : null,
+        webhookProvider: trigger === "schedule" ? null : trigger === "slack_mention" ? "slack" : "webhook",
+        prompt,
+        harnessId: caller.harnessId,
+        blueprintId: caller.blueprintId,
+        maxConcurrency: 1,
+        enabled: enabled ?? true,
+        lastRunAt: null,
+        createdAt: now,
+        updatedAt: now,
+      })
+      if (!parsed.success) {
+        return textResult({ error: "Check the automation name, instructions, and trigger settings." }, true)
+      }
+      const auto = parsed.data
+      const invalid = validateSchedule(auto)
+      if (invalid) return textResult({ error: invalid }, true)
+      try {
+        await saveAutomation(store, auto)
+      } catch (error) {
+        return textResult({ error: error instanceof Error ? error.message : String(error) }, true)
+      }
+      if (auto.triggerType === "cron") scheduler.schedule(auto)
+      return textResult({ automation: automationSummary(auto), schedulerTimezone: schedulerTimezone() })
+    })
+
+    server.registerTool("update_automation", {
+      title: "Update automation",
+      description: "Update one of the owner's automations: rename it, change its instructions or schedule, switch bots, or pause/resume it. Change one only when the user asks.",
+      inputSchema: {
+        id: z.string().trim().min(1).describe("Automation id (from list_automations)."),
+        name: z.string().trim().min(1).max(160).optional(),
+        prompt: z.string().trim().min(1).optional().describe("New self-contained instructions for each run."),
+        cron: z.string().trim().min(1).optional().describe("New five-field cron. Setting this makes the automation schedule-triggered."),
+        botId: z.string().nullable().optional().describe("Enabled bot id to run with, or null for the standard agent."),
+        enabled: z.boolean().optional().describe("false pauses the automation, true resumes it."),
+      },
+    }, async ({ id, name, prompt, cron, botId, enabled }) => {
+      if (automationWriteBlocked) return textResult({ error: automationWriteBlocked }, true)
+      const current = await ownedAutomation(id)
+      if (!current) return textResult({ error: "Automation not found." }, true)
+      const revision = new Date(Math.max(Date.now(), Date.parse(current.updatedAt) + 1)).toISOString()
+      const auto: Automation = {
+        ...current,
+        ...(name !== undefined ? { name } : {}),
+        ...(prompt !== undefined ? { prompt } : {}),
+        ...(cron !== undefined ? { triggerType: "cron" as const, cronExpression: cron, webhookProvider: null } : {}),
+        ...(botId !== undefined ? { botId } : {}),
+        ...(enabled !== undefined ? { enabled } : {}),
+        updatedAt: revision,
+      }
+      const invalid = validateSchedule(auto)
+      if (invalid) return textResult({ error: invalid }, true)
+      try {
+        const saved = await saveAutomation(store, auto, current.updatedAt)
+        if (!saved) return textResult({ error: "Automation changed concurrently. List automations and retry." }, true)
+        scheduler.schedule(saved)
+        return textResult({ automation: automationSummary(saved) })
+      } catch (error) {
+        return textResult({ error: error instanceof Error ? error.message : String(error) }, true)
+      }
+    })
+
+    server.registerTool("run_automation", {
+      title: "Run automation now",
+      description: "Trigger one of the owner's automations immediately in a fresh session, outside its schedule.",
+      inputSchema: {
+        id: z.string().trim().min(1).describe("Automation id (from list_automations)."),
+      },
+    }, async ({ id }) => {
+      if (automationWriteBlocked) return textResult({ error: automationWriteBlocked }, true)
+      const auto = await ownedAutomation(id)
+      if (!auto) return textResult({ error: "Automation not found." }, true)
+      if (auto.botId && !(await store.getBot(auto.botId))?.enabled) {
+        return textResult({ error: "The selected bot is unavailable. Update this automation to choose another bot." }, true)
+      }
+      try {
+        const sessionId = await scheduler.trigger(auto)
+        if (!sessionId) return textResult({ error: "Task limit reached. Try again when a session finishes." }, true)
+        return textResult({ sessionId })
+      } catch (error) {
+        return textResult({ error: error instanceof Error ? error.message : String(error) }, true)
+      }
+    })
+
+    server.registerTool("delete_automation", {
+      title: "Delete automation",
+      description: "Delete one of the owner's automations. Running sessions it already started continue. Delete one only when the user asks; prefer update_automation with enabled false to pause.",
+      inputSchema: {
+        id: z.string().trim().min(1).describe("Automation id (from list_automations)."),
+      },
+    }, async ({ id }) => {
+      if (automationWriteBlocked) return textResult({ error: automationWriteBlocked }, true)
+      if (!(await ownedAutomation(id))) return textResult({ error: "Automation not found." }, true)
+      const deleted = await store.deleteAutomation(id)
+      if (!config.temporalEnabled) await scheduler.syncAll()
+      return textResult({ id, deleted })
     })
 
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })

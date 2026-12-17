@@ -15,7 +15,7 @@ const EditableAutomationSchema = AutomationSchema.pick({
   prompt: true, harnessId: true, blueprintId: true, maxConcurrency: true, enabled: true,
 }).partial()
 
-function validateSchedule(auto: Automation): string | null {
+export function validateSchedule(auto: Automation): string | null {
   if (!auto.name.trim()) return "Give this automation a name."
   if (!auto.prompt.trim()) return "Add instructions for each run."
   if (auto.triggerType === "webhook") {
@@ -121,23 +121,25 @@ export class AutomationScheduler {
   }
 }
 
+export function saveAutomation(store: Store, auto: Automation, revision?: string) {
+  const botId = auto.botId
+  if (!botId) return store.upsertAutomation(auto, revision)
+  return store.withTaskLock(botId, revision ? auto.id : null, async tx => {
+    const bot = await tx.getBot(botId)
+    if (!bot || (auto.enabled && !bot.enabled)) {
+      throw Object.assign(new Error("Choose an available bot."), { statusCode: 400 })
+    }
+    return tx.upsertAutomation(auto, revision)
+  })
+}
+
 export function registerAutomationRoutes(
   app: FastifyInstance,
   config: AppConfig,
   store: Store,
   scheduler: AutomationScheduler,
 ): void {
-  const save = (auto: Automation, revision?: string) => {
-    const botId = auto.botId
-    if (!botId) return store.upsertAutomation(auto, revision)
-    return store.withTaskLock(botId, revision ? auto.id : null, async tx => {
-      const bot = await tx.getBot(botId)
-      if (!bot || (auto.enabled && !bot.enabled)) {
-        throw Object.assign(new Error("Choose an available bot."), { statusCode: 400 })
-      }
-      return tx.upsertAutomation(auto, revision)
-    })
-  }
+  const save = (auto: Automation, revision?: string) => saveAutomation(store, auto, revision)
 
   app.get("/api/automations", async (request, reply) => {
     const user = getRequestUser(request, config)
