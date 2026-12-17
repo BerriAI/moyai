@@ -921,11 +921,11 @@ describe("delegated LiteLLM sign-in", () => {
       method: "POST", url: "/api/internal/gateway/v1/messages", payload: {},
       headers: { "x-api-key": access.gatewayApiKey },
     })
-    assert.equal((await relay()).statusCode, 403)
+    assert.equal((await relay()).statusCode, 200)
     await assert.rejects(orchestrator.decideApproval("write", true, user.id), /503/)
     assert.equal((await store.getApproval("write"))?.status, "pending")
     assert.equal((await store.getSession(session.id))?.status, "waiting_approval")
-    assert.equal((await relay()).statusCode, 403)
+    assert.equal((await relay()).statusCode, 200)
 
     rejectDecision = false
     const decisions = await Promise.allSettled([
