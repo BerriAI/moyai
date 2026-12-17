@@ -108,3 +108,16 @@ test("folders reveal the active session, keep unrecognized IDs visible and do no
   assert.doesNotMatch(search, /folder-link/)
   assert.match(search, /Actions for Release/)
 })
+
+test("pinned sessions inside folders surface above folders instead of being hidden", () => {
+  const pinnedInFolder = { ...first, id: "pinned-work", folderId: "work", title: "Urgent pin", pinned: true }
+  const unpinnedInFolder = { ...first, id: "other-work", folderId: "work", title: "Backlog item" }
+  const markup = renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([pinnedInFolder, unpinnedInFolder], new Set()),
+    folders: [{ id: "work", name: "Work" }],
+    selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+  }))
+  assert.match(markup, /<summary>Pinned/)
+  assert.ok(markup.indexOf("Urgent pin") < markup.indexOf("folder-link"))
+  assert.doesNotMatch(markup, /Backlog item/)
+})

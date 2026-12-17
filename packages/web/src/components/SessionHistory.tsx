@@ -115,14 +115,31 @@ export function SessionHistory({ rows, folders = [], flat, ...actions }: Actions
   rows: Row[]; flat?: boolean; folders?: SessionFolder[]
 }) {
   if (flat || !folders.length) return <DayGroups rows={rows} flat={flat} {...actions} />
+  const byId = new Map(rows.map(row => [row.session.id, row]))
+  const isPinnedBranch = (row: Row): boolean => {
+    const seen = new Set<string>()
+    let current: Row | undefined = row
+    while (current && !seen.has(current.session.id)) {
+      if (current.session.pinned) return true
+      seen.add(current.session.id)
+      current = current.session.parentSessionId ? byId.get(current.session.parentSessionId) : undefined
+    }
+    return false
+  }
+  const pinned: Row[] = []
   const groups = new Map(folders.map(folder => [folder.id, [] as Row[]]))
   const recent: Row[] = []
   for (const row of rows) {
+    if (isPinnedBranch(row)) {
+      pinned.push(row)
+      continue
+    }
     const group = row.session.folderId && groups.get(row.session.folderId)
     if (group) group.push(row)
     else recent.push(row)
   }
   return <>
+    {pinned.length > 0 && <DayGroups rows={pinned} {...actions} />}
     {folders.map(folder => <FolderGroup key={folder.id} folder={folder} rows={groups.get(folder.id)!} {...actions} />)}
     <DayGroups rows={recent} {...actions} />
   </>
