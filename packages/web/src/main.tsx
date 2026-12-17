@@ -478,7 +478,7 @@ function App({ account, onAccountChange }: {
 
   const handleSubmitPrompt = async (prompt: string, mentions?: Mention[]) => {
     // /flag files a report about this session instead of starting a turn.
-    const expectations = feedbackCommand(prompt)
+    const expectations = feedbackCommand(prompt, mentions)
     if (expectations !== undefined) {
       setFeedbackNotice("")
       if (!activeSessionId) throw new Error("Open the session that went wrong, then send /flag there.")

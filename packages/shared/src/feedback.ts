@@ -1,6 +1,7 @@
 import { z } from "zod"
 import { joinTextSegments } from "./protocol.js"
 import type { Session, SessionEvent } from "./sessions.js"
+import type { Mention } from "./skills.js"
 
 export const FeedbackStatusSchema = z.enum(["new", "triaged", "exported", "resolved"])
 export type FeedbackStatus = z.infer<typeof FeedbackStatusSchema>
@@ -40,11 +41,16 @@ export function summarizeFeedback({ trajectory: _trajectory, ...summary }: Sessi
   return summary
 }
 
-export function feedbackCommand(prompt: string): string | undefined {
+export function feedbackCommand(prompt: string, mentions?: readonly Mention[]): string | undefined {
   const trimmed = prompt.trim()
   const [command] = trimmed.split(/\s/, 1)
   // "/feedback" stays as a hidden alias of the documented "/flag".
-  return command === "/flag" || command === "/feedback" ? stripFeedbackQuotes(trimmed.slice(command.length)) : undefined
+  if (command !== "/flag" && command !== "/feedback") return undefined
+  // A skill mention at the leading token means a skill named "flag" or
+  // "feedback" was picked from the hub, not the command typed.
+  const leading = prompt.length - prompt.trimStart().length
+  if (mentions?.some(mention => mention.kind === "skill" && mention.start === leading)) return undefined
+  return stripFeedbackQuotes(trimmed.slice(command.length))
 }
 
 export function stripFeedbackQuotes(text: string): string {
