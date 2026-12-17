@@ -59,6 +59,11 @@ export function chatSettings(bot: Bot) {
   return { title: bot.name, botId: bot.id, harnessId: bot.harnessId, blueprintId: bot.blueprintId, modelId: bot.modelId, isBotChat: true }
 }
 
+export function sameChildSettings(session: Session, settings: NonNullable<TaskRequest["child"]>) {
+  return session.title === settings.title && session.harnessId === settings.harnessId &&
+    session.blueprintId === settings.blueprintId && session.modelId === settings.modelId
+}
+
 // The same scheduled occurrence or MCP request may be delivered to another replica.
 // Scope its key to the initiating user and conversation, never to an adapter process.
 export function botChildKey(parentId: string, operationKey: string) {

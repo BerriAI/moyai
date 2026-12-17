@@ -7,7 +7,7 @@ import { z } from "zod"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { acpPeerToken, validOrchestration } from "../runtime/delegation-access.js"
-import { botContext, taskFollowupPrefix } from "../runtime/tasks.js"
+import { botContext, sameChildSettings, taskFollowupPrefix } from "../runtime/tasks.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 
 const MAX_LIST_LIMIT = 50
@@ -150,6 +150,21 @@ export function registerOrchestration(
           ...settings,
           ...(operationKey ? { conversation: { key: `orch-create:${caller.id}:${operationKey}` } } : {}),
         })
+        if (operationKey) {
+          if (!sameChildSettings(child, settings)) {
+            return textResult({
+              error: `operationKey "${operationKey}" was already used with different create_session parameters.`,
+            }, true)
+          }
+          if (!prompt) {
+            const existingRuns = await store.listRuns(child.id)
+            if (existingRuns.some((r) => r.operationKey === `orch-create:${operationKey}`)) {
+              return textResult({
+                error: `operationKey "${operationKey}" was already used with a prompt.`,
+              }, true)
+            }
+          }
+        }
         let initialRun: { id: string; status: string } | null = null
         let deduplicated = false
         if (prompt) {
@@ -163,6 +178,11 @@ export function registerOrchestration(
             interactive: !caller.botId,
           })
           if (started) {
+            if (operationKey && started.deduplicated && started.run.prompt !== prompt) {
+              return textResult({
+                error: `operationKey "${operationKey}" was already used with a different prompt.`,
+              }, true)
+            }
             initialRun = { id: started.run.id, status: started.run.status }
             deduplicated = started.deduplicated
           }
