@@ -43,7 +43,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
   const passwordAccounts = account?.mode === "accounts" || account?.mode === "litellm"
   const organization: Array<[SettingsSection, string, LucideIcon]> = [
     ...(directory ? [["members", "Users", UsersRound] as [SettingsSection, string, LucideIcon]] : []),
-    ...(directory ? [["teams", "Workspaces", Tag] as [SettingsSection, string, LucideIcon]] : []),
+    ...(directory ? [["teams", "Teams", Tag] as [SettingsSection, string, LucideIcon]] : []),
     ...(account?.mode === "accounts" ? [["sso", "Single sign-on", KeyRound] as [SettingsSection, string, LucideIcon]] : []),
     ...(account?.mode === "accounts" ? [["gateway", "AI Gateway", Server] as [SettingsSection, string, LucideIcon]] : []),
     ...(directory ? [["harnesses", "Harnesses", Blocks] as [SettingsSection, string, LucideIcon]] : []),
@@ -233,7 +233,7 @@ function TeamAgents() {
   return <>
     <div className="settings-subheading">
       <h2>Agents your team can use</h2>
-      <p>Set by an admin in Workspaces. Models come from your team’s LiteLLM grant.</p>
+      <p>Set by an admin under Settings → Teams. Models come from your team’s LiteLLM grant.</p>
     </div>
     {error && <ErrorNotice>{error}</ErrorNotice>}
     {!data && !error && <p role="status">Loading team agents…</p>}
@@ -436,7 +436,7 @@ function HarnessSettings({ onChanged }: { onChanged: () => Promise<void> }) {
 
   return <section className="settings-section">
     <PanelHeader title="Harnesses"
-      description="Choose which coding agents people can use org-wide. A disabled agent disappears from pickers, and new sessions, switches, and turns on it are rejected. At least one agent stays enabled. Per-team access lives in Workspaces." />
+      description="Choose which coding agents people can use org-wide. A disabled agent disappears from pickers, and new sessions, switches, and turns on it are rejected. At least one agent stays enabled. Per-team access lives in Teams." />
     {(error || saveError) && <ErrorNotice>{error || saveError}</ErrorNotice>}
     {!data && !error && <p role="status">Loading harnesses…</p>}
     {data && <div className="settings-card">
@@ -469,8 +469,8 @@ function TeamsSettings({ onAliasSaved, onCatalogChange }: {
   const { data, error, refresh } = useLoad(api.listTeams)
   const teams = data?.teams ?? []
   return <section className="settings-section">
-    <PanelHeader title="Workspaces"
-      description="Each team is a workspace: name it, and choose which coding agents it can use. Models stay governed by the team’s LiteLLM grant." />
+    <PanelHeader title="Teams"
+      description="Name each team and choose which coding agents it can use. Models stay governed by the team’s LiteLLM grant." />
     {error && <ErrorNotice>{error}<Button variant="ghost" onClick={refresh}>Retry</Button></ErrorNotice>}
     {data && !teams.length && <EmptyState icon={Tag} title="No teams yet"
       description="Teams appear here once a user belongs to one, from SSO or from the Users page." />}
