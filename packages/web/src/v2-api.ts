@@ -25,6 +25,7 @@ import type {
   MoyaiUser,
   SessionFeedbackSummary,
   SsoSettingsView,
+  TeamSummary,
   TeamView,
   UserRole,
   Mention,
@@ -113,7 +114,11 @@ export const api = {
   updateProfile: (name: string) => req<{ user: MoyaiUser }>("/api/settings/profile", { method: "PATCH", body: JSON.stringify({ name }) }),
   changePassword: (currentPassword: string, password: string) =>
     req<{ ok: true }>("/api/settings/password", { method: "POST", body: JSON.stringify({ currentPassword, password }) }),
-  listUsers: () => req<{ users: MoyaiUser[] }>("/api/admin/users"),
+  listUsers: () => req<{ users: MoyaiUser[]; teamAliases: Record<string, string> }>("/api/admin/users"),
+  listTeams: () => req<{ teams: TeamSummary[] }>("/api/admin/teams"),
+  saveTeamAlias: (teamId: string, alias: string | null) =>
+    req<{ team: { id: string; alias: string | null } }>("/api/admin/teams/alias",
+      { method: "PUT", body: JSON.stringify({ teamId, alias }) }),
   createUser: (body: { name: string; email: string; role: UserRole; teamId: string | null; password: string }) =>
     req<{ user: MoyaiUser }>("/api/admin/users", { method: "POST", body: JSON.stringify(body) }),
   updateUser: (id: string, change: { name?: string; role?: UserRole; teamId?: string | null; disabled?: boolean; password?: string }) =>
