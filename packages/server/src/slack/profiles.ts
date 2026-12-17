@@ -20,17 +20,6 @@ const selectOptionLimit = 100
 const selectValueMax = 150
 const selectTextMax = 75
 
-// Tiles bundled with the web app; Slack fetches them from the public URL.
-const harnessLogoFiles = new Set(["claude-code", "codex", "hermes", "custom"])
-
-/** Resolves a harness id to its logo tile URL; unknown harnesses get the generic terminal mark. */
-export function harnessLogoUrl(baseUrl: string, harnessId: string) {
-  const file = harnessLogoFiles.has(harnessId) ? harnessId : "custom"
-  return `${baseUrl}/harness-logos/${file}.png`
-}
-
-export type HarnessLogo = (harnessId: string) => string
-
 function profilesKey(installation: string, userId: string) {
   return `slack:profiles:${installation}:${userId}`
 }
@@ -94,15 +83,10 @@ function plainText(text: string) {
   return { type: "plain_text" as const, text: text.length > selectTextMax ? `…${text.slice(-selectTextMax + 1)}` : text }
 }
 
-function logoElement(logo: HarnessLogo, harnessId: string, harnessName: (id: string) => string) {
-  return { type: "image", image_url: logo(harnessId), alt_text: harnessName(harnessId) }
-}
-
-function nowRunning(current: SessionProfile, harnessName: (id: string) => string, logo: HarnessLogo) {
+function nowRunning(current: SessionProfile, harnessName: (id: string) => string) {
   return {
     type: "section",
     text: { type: "mrkdwn", text: `Now running *${harnessName(current.harnessId)}* · \`${current.modelId}\`` },
-    accessory: logoElement(logo, current.harnessId, harnessName),
   }
 }
 
@@ -206,7 +190,6 @@ export function profileListReply(
   current: SessionProfile,
   profiles: Record<string, SessionProfile>,
   harnessName: (id: string) => string,
-  logo: HarnessLogo,
 ): WorkspaceReply {
   const names = Object.keys(profiles).sort((a, b) => a.localeCompare(b, "en"))
   const summary = `Now running ${profileLine("", current, harnessName)}.`
@@ -220,18 +203,17 @@ export function profileListReply(
   ].join("\n")
   if (!names.length) {
     return { text, blocks: [
-      nowRunning(current, harnessName, logo),
+      nowRunning(current, harnessName),
       { type: "context", elements: [{ type: "mrkdwn", text: hint }] },
     ] }
   }
   const active = names.find(name =>
     profiles[name].harnessId === current.harnessId && profiles[name].modelId === current.modelId)
   const blocks = [
-    nowRunning(current, harnessName, logo),
+    nowRunning(current, harnessName),
     ...names.map(name => ({
       type: "context",
       elements: [
-        logoElement(logo, profiles[name].harnessId, harnessName),
         { type: "mrkdwn", text: profileLine(name, profiles[name], harnessName) },
       ],
     })),
@@ -247,12 +229,11 @@ export function agentPickerReply(
   current: SessionProfile,
   harnesses: Agent[],
   harnessName: (id: string) => string,
-  logo: HarnessLogo,
 ): WorkspaceReply {
   const active = harnesses.find(agent => agent.id === current.harnessId)
   const hint = "Search for an agent, then tap Save to continue in a linked session."
   return { text, blocks: [
-    nowRunning(current, harnessName, logo),
+    nowRunning(current, harnessName),
     ...picker(pickAgentBlock, threadTs, active && option(active.id, active.name), hint),
   ] }
 }
@@ -264,13 +245,12 @@ export function modelPickerReply(
   current: SessionProfile,
   models: string[],
   harnessName: (id: string) => string,
-  logo: HarnessLogo,
 ): WorkspaceReply {
   if (!models.some(selectable)) return { text }
   const active = selectable(current.modelId) && models.includes(current.modelId) ? modelOption(current.modelId) : undefined
   const hint = "Search by provider or model, then tap Save to switch on the next turn."
   return { text, blocks: [
-    nowRunning(current, harnessName, logo),
+    nowRunning(current, harnessName),
     ...picker(pickModelBlock, threadTs, active, hint),
   ] }
 }
