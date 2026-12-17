@@ -17,7 +17,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "pretypecheck": "tsc -b ../shared",
-    "typecheck": "tsc -p tsconfig.json --noEmit && tsc --noEmit --allowJs --checkJs --strict --skipLibCheck --target ES2023 --module NodeNext src/claude-acp-prepared-mcp.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc --noEmit --allowJs --checkJs --strict --skipLibCheck --target ES2023 --module NodeNext src/claude-acp-prepared-mcp.mjs src/claude-acp-steer-background.mjs",
     "test": "node --import tsx --test src/*.test.ts src/*.test.mjs",
     "start": "node dist/index.js"
   },
@@ -41,6 +41,7 @@
     "zod": "^3.24.2"
   },
   "devDependencies": {
+    "@agentclientprotocol/claude-agent-acp": "0.118.0",
     "@agentclientprotocol/codex-acp": "2.16.1",
     "@types/ws": "8.18.2"
   }
