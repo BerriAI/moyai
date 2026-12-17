@@ -41,7 +41,7 @@ describe("team aliases", () => {
     assert.deepEqual((await call("GET", "/api/admin/teams", admin)).json(),
       { teams: [{ id: "team-alpha", alias: null, memberCount: 1 }] })
 
-    const saved = await call("PUT", "/api/admin/teams/team-alpha/alias", admin, { alias: "  Platform Engineering  " })
+    const saved = await call("PUT", "/api/admin/teams/alias", admin, { teamId: "team-alpha", alias: "  Platform Engineering  " })
     assert.equal(saved.statusCode, 200)
     assert.deepEqual(saved.json(), { team: { id: "team-alpha", alias: "Platform Engineering" } })
 
@@ -55,7 +55,7 @@ describe("team aliases", () => {
     const me = (await call("GET", "/api/me", member)).json()
     assert.deepEqual([me.user.teamId, me.teamAlias], ["team-alpha", "Platform Engineering"])
 
-    const cleared = await call("PUT", "/api/admin/teams/team-alpha/alias", admin, { alias: null })
+    const cleared = await call("PUT", "/api/admin/teams/alias", admin, { teamId: "team-alpha", alias: null })
     assert.equal(cleared.statusCode, 200)
     assert.equal((await call("GET", "/api/settings/team", member)).json().alias, null)
     assert.equal((await call("GET", "/api/me", member)).json().teamAlias, null)
@@ -67,23 +67,59 @@ describe("team aliases", () => {
     const { call, admin, member } = await moyai(t)
 
     assert.equal((await call("GET", "/api/admin/teams", member)).statusCode, 403)
-    assert.equal((await call("PUT", "/api/admin/teams/team-alpha/alias", member, { alias: "Mine now" })).statusCode, 403)
+    assert.equal((await call("PUT", "/api/admin/teams/alias", member, { teamId: "team-alpha", alias: "Mine now" })).statusCode, 403)
     assert.equal((await call("GET", "/api/settings/team", member)).json().alias, null)
 
     for (const alias of ["", "   ", "x".repeat(121)] as const) {
-      assert.equal((await call("PUT", "/api/admin/teams/team-alpha/alias", admin, { alias })).statusCode, 400, JSON.stringify(alias))
+      assert.equal((await call("PUT", "/api/admin/teams/alias", admin, { teamId: "team-alpha", alias })).statusCode, 400, JSON.stringify(alias))
     }
-    assert.equal((await call("PUT", "/api/admin/teams/team-alpha/alias", admin, {})).statusCode, 400)
-    assert.equal((await call("PUT", "/api/admin/teams/team-alpha/alias", admin, { alias: "Fine", extra: true })).statusCode, 400)
+    assert.equal((await call("PUT", "/api/admin/teams/alias", admin, { teamId: "team-alpha" })).statusCode, 400)
+    assert.equal((await call("PUT", "/api/admin/teams/alias", admin, { teamId: "team-alpha", alias: "Fine", extra: true })).statusCode, 400)
     assert.equal((await call("GET", "/api/settings/team", member)).json().alias, null)
   })
 
   it("keeps an alias for a team that has no members yet", async (t) => {
     const { call, admin } = await moyai(t)
-    assert.equal((await call("PUT", "/api/admin/teams/team-beta/alias", admin, { alias: "Beta Crew" })).statusCode, 200)
+    assert.equal((await call("PUT", "/api/admin/teams/alias", admin, { teamId: "team-beta", alias: "Beta Crew" })).statusCode, 200)
     assert.deepEqual((await call("GET", "/api/admin/teams", admin)).json(), { teams: [
       { id: "team-alpha", alias: null, memberCount: 1 },
       { id: "team-beta", alias: "Beta Crew", memberCount: 0 },
     ] })
+  })
+
+  it("preserves aliases from concurrent saves", async (t) => {
+    const { call, admin } = await moyai(t)
+    const writes = await Promise.all([
+      call("PUT", "/api/admin/teams/alias", admin, { teamId: "team-alpha", alias: "Alpha" }),
+      call("PUT", "/api/admin/teams/alias", admin, { teamId: "team-beta", alias: "Beta" }),
+    ])
+    assert.deepEqual(writes.map(response => response.statusCode), [200, 200])
+    assert.deepEqual((await call("GET", "/api/admin/users", admin)).json().teamAliases,
+      { "team-alpha": "Alpha", "team-beta": "Beta" })
+  })
+
+  it("treats object prototype names as literal team IDs", async (t) => {
+    const { call, admin } = await moyai(t)
+    const me = (await call("GET", "/api/me", admin)).json().user
+    for (const teamId of ["constructor", "__proto__"]) {
+      assert.equal((await call("PATCH", `/api/admin/users/${me.id}`, admin, { teamId })).statusCode, 200)
+      assert.equal((await call("GET", "/api/me", admin)).json().teamAlias, null)
+      assert.equal((await call("PUT", "/api/admin/teams/alias", admin, { teamId, alias: "Example team" })).statusCode, 200)
+      assert.equal((await call("GET", "/api/me", admin)).json().teamAlias, "Example team")
+      const { teamAliases } = (await call("GET", "/api/admin/users", admin)).json()
+      assert.ok(Object.hasOwn(teamAliases, teamId))
+      assert.equal(teamAliases[teamId], "Example team")
+      assert.equal((await call("PUT", "/api/admin/teams/alias", admin, { teamId, alias: null })).statusCode, 200)
+      assert.equal((await call("GET", "/api/me", admin)).json().teamAlias, null)
+    }
+  })
+
+  it("saves aliases for team IDs longer than a router parameter permits", async (t) => {
+    const { call, admin } = await moyai(t)
+    const teamId = "platform/研究".repeat(20)
+    const saved = await call("PUT", "/api/admin/teams/alias", admin, { teamId, alias: "Platform" })
+    assert.equal(saved.statusCode, 200)
+    assert.deepEqual(saved.json(), { team: { id: teamId, alias: "Platform" } })
+    assert.equal((await call("GET", "/api/admin/users", admin)).json().teamAliases[teamId], "Platform")
   })
 })

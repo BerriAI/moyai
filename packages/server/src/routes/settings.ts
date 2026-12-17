@@ -13,7 +13,6 @@ import { readTeamAliases, TeamAliasInput, writeTeamAlias } from "../team-aliases
 
 const Role = z.enum(["admin", "member"])
 const TeamId = z.string().trim().max(255).transform(value => value || null).nullable()
-const TeamIdentifier = z.string().trim().min(1).max(255)
 const NewUser = z.object({ email: Email, name: DisplayName, role: Role, teamId: TeamId.default(null), password: Password })
 const UserChange = z.object({
   name: DisplayName.optional(),
@@ -58,13 +57,12 @@ export function registerSettingsRoutes(
       const [users, aliases] = await Promise.all([accounts.listUsers(), readTeamAliases(store)])
       const counts = new Map<string, number>()
       for (const user of users) if (user.teamId) counts.set(user.teamId, (counts.get(user.teamId) ?? 0) + 1)
-      const ids = [...new Set([...counts.keys(), ...Object.keys(aliases)])].sort()
-      return { teams: ids.map(id => ({ id, alias: aliases[id] ?? null, memberCount: counts.get(id) ?? 0 })) }
+      const ids = [...new Set([...counts.keys(), ...aliases.keys()])].sort()
+      return { teams: ids.map(id => ({ id, alias: aliases.get(id) ?? null, memberCount: counts.get(id) ?? 0 })) }
     })
 
-    routes.put<{ Params: { teamId: string } }>("/api/admin/teams/:teamId/alias", async request => {
-      const teamId = TeamIdentifier.parse(request.params.teamId)
-      const { alias } = TeamAliasInput.parse(request.body)
+    routes.put("/api/admin/teams/alias", async request => {
+      const { teamId, alias } = TeamAliasInput.parse(request.body)
       await writeTeamAlias(store, teamId, alias)
       return { team: { id: teamId, alias } }
     })
@@ -83,7 +81,7 @@ export function registerSettingsRoutes(
 
     routes.get("/api/admin/users", async () => ({
       users: await accounts.listUsers(),
-      teamAliases: await readTeamAliases(store),
+      teamAliases: Object.fromEntries(await readTeamAliases(store)),
     }))
 
     routes.post("/api/admin/users", async (request, reply) => {

@@ -12,7 +12,7 @@ import { SidebarPane } from "./Sidebar"
 import { SearchSelect } from "./SearchSelect"
 import { GitHubAccess } from "./GitHubAccess"
 import { SlackAccess } from "./SlackAccount"
-import { teamLabel, userSearchText } from "../teamDisplay"
+import { teamAliasFor, teamLabel, userSearchText } from "../teamDisplay"
 import "./settings.css"
 
 const WorkspaceIntegrations = React.lazy(() => import("./WorkspaceIntegrations"))
@@ -74,7 +74,9 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
         {active === "team" && <TeamSettings />}
         {active === "roles" && <RolesSettings />}
         {active === "members" && admin && <UsersSettings currentUserId={account?.subject ?? account?.id} passwordAccounts={passwordAccounts} />}
-        {active === "teams" && admin && <TeamsSettings />}
+        {active === "teams" && admin && <TeamsSettings onAliasSaved={({ id, alias }) => {
+          if (id === account?.teamId) onAccountChange({ teamAlias: alias })
+        }} />}
         {active === "sso" && admin && <SsoSettings />}
         {active === "gateway" && admin && account?.mode === "accounts" &&
           <GatewaySettings onSave={onGatewayChange} signedInWithSso={account.signIn === "sso"} />}
@@ -266,7 +268,7 @@ function UsersSettings({ currentUserId, passwordAccounts }: { currentUserId?: st
     setActionError("")
     try {
       const { user: next } = await api.updateUser(user.id, update)
-      setData({ users: users.map(row => row.id === next.id ? next : row) })
+      setData(current => current && { ...current, users: current.users.map(row => row.id === next.id ? next : row) })
     } catch (err) { setActionError(errorMessage(err)) }
   }
 
@@ -286,7 +288,7 @@ function UsersSettings({ currentUserId, passwordAccounts }: { currentUserId?: st
           <td><Person user={user} you={user.id === currentUserId} /></td>
           <td>{user.teamId
             ? <span className="settings-team">{teamLabel(user.teamId, teamAliases)}
-                {teamAliases[user.teamId] && <small className="settings-team-id">{user.teamId}</small>}</span>
+                {teamAliasFor(user.teamId, teamAliases) && <small className="settings-team-id">{user.teamId}</small>}</span>
             : <span className="settings-muted-cell">None</span>}</td>
           <td>
             <SearchSelect<UserRole> compact label={`Role for ${user.name}`} value={user.role}
@@ -312,14 +314,14 @@ function UsersSettings({ currentUserId, passwordAccounts }: { currentUserId?: st
         </tr>)}</tbody>
       </table>
     </div> : <EmptyState icon={UsersRound} title="No matching users" description="Try another name, email, or team." />)}
-    <datalist id="settings-teams">{teams.map(team => <option key={team} value={team} label={teamAliases[team]} />)}</datalist>
+    <datalist id="settings-teams">{teams.map(team => <option key={team} value={team} label={teamAliasFor(team, teamAliases)} />)}</datalist>
     {dialog?.kind === "add" && <UserEditor passwordAccounts={passwordAccounts} onClose={() => setDialog(null)} onSaved={() => { setDialog(null); void refresh() }} />}
-    {dialog?.kind === "edit" && <UserEditor user={dialog.user} passwordAccounts={passwordAccounts} onClose={() => setDialog(null)} onSaved={() => { setDialog(null); void refresh() }} />}
+    {dialog?.kind === "edit" && <UserEditor user={dialog.user} teamAlias={teamAliasFor(dialog.user.teamId, teamAliases)} passwordAccounts={passwordAccounts} onClose={() => setDialog(null)} onSaved={() => { setDialog(null); void refresh() }} />}
     {dialog?.kind === "remove" && <RemoveUser user={dialog.user} onClose={() => setDialog(null)} onRemoved={() => { setDialog(null); void refresh() }} />}
   </section>
 }
 
-function UserEditor({ user, passwordAccounts, onClose, onSaved }: { user?: MoyaiUser; passwordAccounts: boolean; onClose: () => void; onSaved: () => void }) {
+function UserEditor({ user, teamAlias, passwordAccounts, onClose, onSaved }: { user?: MoyaiUser; teamAlias?: string; passwordAccounts: boolean; onClose: () => void; onSaved: () => void }) {
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
   const sso = user?.signIn === "sso"
@@ -351,7 +353,8 @@ function UserEditor({ user, passwordAccounts, onClose, onSaved }: { user?: Moyai
       <Field label="Full name"><input name="name" defaultValue={user?.name} required maxLength={160} autoFocus /></Field>
       <Field label="Email"><input name="email" type="email" defaultValue={user?.email} required={!user} disabled={Boolean(user)} maxLength={254} /></Field>
       <Field label="Team" hint={sso ? "Comes from the identity provider’s group claim." : "The LiteLLM team ID this person uses."}>
-        <input name="teamId" list="settings-teams" defaultValue={user?.teamId ?? ""} disabled={sso} maxLength={255} placeholder="e.g. team-platform" />
+        <input name="teamId" list={sso ? undefined : "settings-teams"} defaultValue={(sso ? teamAlias : undefined) ?? user?.teamId ?? ""} disabled={sso} maxLength={255} placeholder="e.g. team-platform" />
+        {sso && teamAlias && <small className="settings-team-id">{user?.teamId}</small>}
       </Field>
       <Field label="Role">
         <SearchSelect<UserRole> label="Role" options={roles} value={role} onChange={setRole} />
@@ -380,7 +383,7 @@ function RemoveUser({ user, onClose, onRemoved }: { user: MoyaiUser; onClose: ()
   </ManagementDialog>
 }
 
-function TeamsSettings() {
+function TeamsSettings({ onAliasSaved }: { onAliasSaved: (team: Pick<TeamSummary, "id" | "alias">) => void }) {
   const { data, error, refresh } = useLoad(api.listTeams)
   const teams = data?.teams ?? []
   return <section className="settings-section">
@@ -392,13 +395,16 @@ function TeamsSettings() {
     {teams.length > 0 && <div className="settings-card">
       <table className="settings-table">
         <thead><tr><th>Alias</th><th>Team ID</th><th>Members</th></tr></thead>
-        <tbody>{teams.map(team => <TeamAliasRow key={team.id} team={team} onSaved={refresh} />)}</tbody>
+        <tbody>{teams.map(team => <TeamAliasRow key={team.id} team={team} onSaved={saved => {
+          onAliasSaved(saved)
+          return refresh()
+        }} />)}</tbody>
       </table>
     </div>}
   </section>
 }
 
-function TeamAliasRow({ team, onSaved }: { team: TeamSummary; onSaved: () => Promise<void> | void }) {
+function TeamAliasRow({ team, onSaved }: { team: TeamSummary; onSaved: (saved: Pick<TeamSummary, "id" | "alias">) => Promise<void> }) {
   const [alias, setAlias] = React.useState(team.alias ?? "")
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
@@ -408,8 +414,8 @@ function TeamAliasRow({ team, onSaved }: { team: TeamSummary; onSaved: () => Pro
     if (!changed || busy) return
     setBusy(true); setError("")
     try {
-      await api.saveTeamAlias(team.id, alias.trim() || null)
-      await onSaved()
+      const { team: saved } = await api.saveTeamAlias(team.id, alias.trim() || null)
+      await onSaved(saved)
     } catch (err) { setError(errorMessage(err)) } finally { setBusy(false) }
   }
   return <tr>

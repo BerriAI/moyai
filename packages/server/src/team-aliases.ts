@@ -11,29 +11,28 @@ export const MAX_TEAM_ALIAS_LENGTH = 120
 export const TeamAlias = z.string().trim()
   .min(1, "Use a non-empty alias, or clear it to show the team ID.")
   .max(MAX_TEAM_ALIAS_LENGTH, `Use at most ${MAX_TEAM_ALIAS_LENGTH} characters.`)
-export const TeamAliasInput = z.object({ alias: TeamAlias.nullable() }).strict()
+export const TeamAliasInput = z.object({ teamId: z.string().min(1), alias: TeamAlias.nullable() }).strict()
 
-const StoredAliases = z.record(z.string(), z.string().trim().min(1).max(MAX_TEAM_ALIAS_LENGTH))
+const StoredAliases = z.array(z.tuple([z.string(), TeamAlias]))
 
 type SettingsReader = Pick<Store, "getSetting">
 
-export async function readTeamAliases(store: SettingsReader): Promise<Record<string, string>> {
-  const value = (await store.getSetting(TEAM_ALIASES_KEY))?.value
-  return StoredAliases.safeParse(value?.aliases).data ?? {}
+export async function readTeamAliases(store: SettingsReader): Promise<Map<string, string>> {
+  const aliases = (await store.getSetting(TEAM_ALIASES_KEY))?.value.aliases
+  if (!aliases || typeof aliases !== "object" || Array.isArray(aliases)) return new Map()
+  return new Map(StoredAliases.safeParse(Object.entries(aliases)).data)
 }
 
 export async function teamAlias(store: SettingsReader, teamId: string | null | undefined): Promise<string | null> {
   if (!teamId) return null
-  return (await readTeamAliases(store))[teamId] ?? null
+  return (await readTeamAliases(store)).get(teamId) ?? null
 }
 
-/** Sets or, with null, clears one team's alias. Returns the aliases after the change. */
-export async function writeTeamAlias(store: Store, teamId: string, alias: string | null): Promise<Record<string, string>> {
-  return store.withDirectoryLock(async tx => {
+export async function writeTeamAlias(store: Store, teamId: string, alias: string | null): Promise<void> {
+  await store.withDirectoryLock(async tx => {
     const aliases = await readTeamAliases(tx)
-    if (alias === null) delete aliases[teamId]
-    else aliases[teamId] = alias
-    await tx.putSetting(TEAM_ALIASES_KEY, Object.keys(aliases).length ? { aliases } : null)
-    return aliases
+    if (alias === null) aliases.delete(teamId)
+    else aliases.set(teamId, alias)
+    await tx.putSetting(TEAM_ALIASES_KEY, aliases.size ? { aliases: Object.fromEntries(aliases) } : null)
   })
 }

@@ -1,6 +1,6 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
-import { teamLabel, userSearchText } from "../src/teamDisplay"
+import { teamAliasFor, teamLabel, userSearchText } from "../src/teamDisplay"
 
 describe("team display", () => {
   it("shows the alias when set and falls back to the raw team id", () => {
@@ -18,5 +18,15 @@ describe("team display", () => {
     assert.ok(userSearchText(grace, aliases).includes("grace@example.test"))
     assert.ok(!userSearchText({ ...grace, teamId: null }, aliases).includes("platform"))
     assert.ok(userSearchText(grace).includes("team-alpha"))
+  })
+
+  it("only reads aliases from the map's own keys", () => {
+    const user = { name: "Grace", email: "grace@example.test", teamId: "constructor" }
+    assert.equal(teamAliasFor(user.teamId, {}), undefined)
+    assert.equal(teamLabel(user.teamId), "constructor")
+    assert.ok(!userSearchText(user).includes("[native code]"))
+    const aliases = Object.fromEntries([["__proto__", "Platform"]])
+    assert.equal(teamAliasFor("__proto__", aliases), "Platform")
+    assert.equal(teamLabel("__proto__", aliases), "Platform")
   })
 })
