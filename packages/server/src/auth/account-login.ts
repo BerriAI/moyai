@@ -3,6 +3,7 @@ import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { SignInRequired, type AccountScope, type DelegatedGatewayLogin } from "../gateway/login.js"
 import { gatewayRoot, signInEndpoint } from "../gateway/url.js"
+import { isDirectProvider } from "../gateway/identity.js"
 import type { AuthUser } from "./auth.js"
 import { AccountError, directoryId } from "./accounts.js"
 import type { GatewaySettings } from "../gateway/settings.js"
@@ -122,6 +123,12 @@ export class AccountLogin implements DelegatedGatewayLogin {
     if (this.gateway) {
       const connection = await this.gateway.current()
       if (!connection) throw Object.assign(new Error("An administrator has not configured the AI gateway."), { statusCode: 503 })
+      if (isDirectProvider(connection.url)) {
+        const headers = new Headers(init.headers)
+        headers.delete("x-litellm-tags")
+        if (headers.get("user-agent") === "Moyai") headers.delete("user-agent")
+        init = { ...init, headers }
+      }
       if (connection.method === "service-account") {
         if (!password) {
           const login = await this.login()

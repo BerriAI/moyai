@@ -218,7 +218,7 @@ describe("accounts, roles and settings", () => {
     assert.deepEqual(team.members.map((m: { email: string }) => m.email), ["grace@example.test"])
     await call("POST", "/api/admin/users", admin, { name: "Solo", email: "solo@example.test", role: "member", password: memberPassword })
     const solo = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "solo@example.test", password: memberPassword }), "__Host-moyai_account")
-    assert.deepEqual((await call("GET", "/api/settings/team", solo)).json(), { id: null, members: [] })
+    assert.deepEqual((await call("GET", "/api/settings/team", solo)).json(), { id: null, alias: null, members: [] })
 
     const promoted = await call("PATCH", `/api/admin/users/${grace.id}`, admin, { role: "admin" })
     assert.equal(promoted.json().user.role, "admin")
@@ -284,6 +284,51 @@ describe("accounts, roles and settings", () => {
     assert.deepEqual((await call("GET", "/api/harnesses", member)).json().defaults, fallback)
   })
 
+  it("lets only admins disable harnesses and always keeps at least one enabled", async t => {
+    const { call, cookieFrom, store } = await moyai(t)
+    const path = "/api/admin/settings/harnesses"
+    assert.equal((await call("GET", path)).statusCode, 401)
+    assert.equal((await call("PUT", path, {}, { disabledHarnessIds: ["codex"] })).statusCode, 401)
+    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
+    await call("POST", "/api/admin/users", admin, { name: "Grace", email: "grace@example.test", role: "member", password: memberPassword })
+    const member = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "grace@example.test", password: memberPassword }), "__Host-moyai_account")
+    assert.equal((await call("GET", path, member)).statusCode, 403)
+    assert.equal((await call("PUT", path, member, { disabledHarnessIds: ["codex"] })).statusCode, 403)
+
+    const initial = await call("GET", path, admin)
+    assert.equal(initial.statusCode, 200)
+    assert.deepEqual(initial.json(), {
+      disabledHarnessIds: [],
+      harnesses: [
+        { id: "claude-code", name: "Claude Code", description: "Anthropic Claude Code via Zed ACP v1 stdio adapter", disabled: false },
+        { id: "codex", name: "Codex", description: "OpenAI Codex via ACP v1 stdio adapter", disabled: false },
+        { id: "hermes", name: "Hermes", description: "Hermes coding harness via native ACP v1 stdio mode", disabled: false },
+        { id: "custom", name: "Custom ACP Harness", description: "Bring your own ACP v1 compliant coding harness", disabled: false },
+      ],
+    })
+
+    assert.equal((await call("PUT", path, admin, { disabledHarnessIds: ["warp"] })).statusCode, 400)
+    const everything = await call("PUT", path, admin, { disabledHarnessIds: ["claude-code", "codex", "hermes", "custom"] })
+    assert.equal(everything.statusCode, 400)
+    assert.match(everything.json().error, /At least one agent harness must stay enabled\./)
+    const duplicated = await call("PUT", path, admin,
+      { disabledHarnessIds: ["claude-code", "codex", "hermes", "custom", "claude-code"] })
+    assert.equal(duplicated.statusCode, 400)
+    assert.equal(await store.getSetting("disabled_harnesses"), null)
+
+    const saved = await call("PUT", path, admin, { disabledHarnessIds: ["hermes", "codex", "codex"] })
+    assert.equal(saved.statusCode, 200)
+    assert.deepEqual(saved.json().disabledHarnessIds, ["codex", "hermes"])
+    assert.deepEqual((await store.getSetting("disabled_harnesses"))?.value, { disabledHarnessIds: ["hermes", "codex"] })
+    assert.deepEqual((await call("GET", path, admin)).json().disabledHarnessIds, ["codex", "hermes"])
+    const catalog = await call("GET", "/api/harnesses", member)
+    assert.deepEqual(catalog.json().harnesses.map((harness: { id: string }) => harness.id), ["claude-code", "custom"])
+
+    assert.equal((await call("PUT", path, admin, { disabledHarnessIds: [] })).statusCode, 200)
+    assert.equal(await store.getSetting("disabled_harnesses"), null)
+    assert.equal((await call("GET", "/api/harnesses", member)).json().harnesses.length, 4)
+  })
+
   it("infers the harness from the deployment or saved model unless an admin sets a harness", async t => {
     for (const [defaultModel, harnessId] of [
       ["openai/gpt-5.4", "codex"],
@@ -305,6 +350,22 @@ describe("accounts, roles and settings", () => {
       await assertEffective({ modelId, harnessId: harnessId === "codex" ? "claude-code" : "codex" })
       assert.equal((await call("PUT", path, admin, { harnessId })).statusCode, 200)
       await assertEffective({ modelId, harnessId })
+    }
+  })
+
+  it("keeps the effective default enabled after saving a configured or model-inferred disabled harness", async t => {
+    const { call, cookieFrom } = await moyai(t)
+    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
+    assert.equal((await call("PUT", "/api/admin/settings/harnesses", admin, { disabledHarnessIds: ["codex"] })).statusCode, 200)
+    for (const harnessId of ["codex", null]) {
+      const modelId = "openai/gpt-5.4"
+      const saved = await call("PUT", "/api/admin/settings/session-defaults", admin, { harnessId, modelId })
+      assert.equal(saved.statusCode, 200)
+      assert.equal(saved.json().harnessId, harnessId)
+      const catalog = await call("GET", "/api/harnesses", admin)
+      assert.equal(catalog.statusCode, 200)
+      assert.deepEqual(catalog.json().defaults, { harnessId: "claude-code", modelId })
+      assert.ok(catalog.json().harnesses.some((harness: { id: string }) => harness.id === catalog.json().defaults.harnessId))
     }
   })
 
@@ -626,6 +687,37 @@ describe("accounts, roles and settings", () => {
     const run = await login.account(id, linked)
     assert.equal(run.revision, `${linked}:${(await gateway.current())?.revision}`)
     assert.equal(await login.hasActiveGrant(id, run.revision), true)
+  })
+
+  it("attributes catalog, relay and connection test requests only to saved LiteLLM gateways", async (t) => {
+    const store = new MemoryStore()
+    const { id } = await new Accounts(config, store).setup({
+      name: "Ada", email: "ada@example.test", password: adminPassword,
+    })
+    const settings = new GatewaySettings(config, store)
+    const login = new AccountLogin(config, store, { startPath: "", callbackPath: "", current: async () => null }, settings)
+    const gateway = new LiteLLMGateway(config, login, settings)
+    const requests: Array<{ url: string; tags: string | null; agent: string | null }> = []
+    t.mock.method(globalThis, "fetch", async (input: URL, init?: RequestInit) => {
+      const headers = new Headers(init?.headers)
+      requests.push({ url: String(input), tags: headers.get("x-litellm-tags"), agent: headers.get("user-agent") })
+      return Response.json({ data: [] })
+    })
+
+    for (const url of ["https://api.openai.com", "https://api.anthropic.com", gatewayUrl]) {
+      await settings.save({ url: url + "/v1", method: "service-account", token: randomUUID() })
+      await gateway.listModels(id)
+      await login.request(id, "/v1/chat/completions", { headers: gateway.buildAttributionHeaders({
+        userId: id, sessionId: "session", runId: "run", harnessId: "codex",
+      }) })
+      assert.deepEqual(await settings.test(async () => assert.fail("unexpected token exchange")), { modelCount: 0 })
+      const tagged = url === gatewayUrl
+      assert.deepEqual(requests.splice(0), [
+        { url: url + "/v1/models", tags: tagged ? "moyai" : null, agent: tagged ? "Moyai" : null },
+        { url: url + "/v1/chat/completions", tags: tagged ? "moyai,moyai-harness:codex" : null, agent: tagged ? "Moyai" : null },
+        { url: url + "/v1/models", tags: tagged ? "moyai" : null, agent: tagged ? "Moyai" : null },
+      ])
+    }
   })
 
   it("sends service account requests only beneath the configured gateway root", async (t) => {
