@@ -618,7 +618,8 @@ export class OidcLogin implements DelegatedGatewayLogin {
     }
     const gatewayRejected = (tokens: OidcTokenState) =>
       tokens.rejectedByGateway || tokens.bearerToken === rejectedBearer
-    const shouldRenew = (tokens: OidcTokenState) => gatewayRejected(tokens) || tokens.renewAt <= Date.now()
+    const shouldRenew = (tokens: OidcTokenState) =>
+      tokens.renewAt <= Date.now() || (scope !== "browser" && gatewayRejected(tokens))
     if (!current.tokens || !shouldRenew(current.tokens)) return current
 
     let refreshed: OidcGrant | null = null

@@ -1167,6 +1167,17 @@ describe("OIDC recovery during a running turn", () => {
       if (gatewayExpires) {
         assert.equal((await post()).statusCode, 200)
         now += 60_000 // Still well before the local JWT renewal time.
+        if (mode === "gateway-outage") {
+          const append = store.appendEvent.bind(store)
+          t.mock.method(store, "appendEvent", async (...args: Parameters<typeof append>) => {
+            const event = await append(...args)
+            if (event.payload.code === "auth_retry") {
+              assert.equal((await oidc.identify(cookie)).id, user.id)
+              assert.equal(refreshes, 1, "Browser identification should not try early gateway renewal")
+            }
+            return event
+          })
+        }
         if (mode === "gateway-reused-bearer") {
           const append = store.appendEvent.bind(store)
           let waiting!: () => void
