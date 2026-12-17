@@ -12,6 +12,7 @@ import { SearchSelect } from "./SearchSelect"
 import { SessionStatus, sessionStatus } from "./SessionStatus"
 import { lastUserPrompt, type SessionTimeline } from "./sessionTimeline"
 import { SessionGit } from "./SessionGit"
+import { SessionGoal } from "./SessionGoal"
 import { SlackSessions } from "./SlackThread"
 import { SlackAccess } from "./SlackAccount"
 import type { PromptEditor } from "./PromptInput"
@@ -351,6 +352,7 @@ export function SessionView({
       </header>
       <div className={`workspace${computer.expanded && computer.open ? " computer-expanded" : ""}${filesOpen && filesExpanded && !computer.open ? " files-expanded" : ""}`}>
         <div className="chat">
+          {session.goal && <SessionGoal goal={session.goal} />}
           <Transcript key={session.id} session={session} sessions={sessions} timeline={timeline} approvals={approvals}
             harnesses={harnesses} media={computer.state?.media} running={running} queued={isQueued}
             followUpRuns={followUpRuns} activeRunId={runningRunId}

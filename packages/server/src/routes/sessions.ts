@@ -235,14 +235,23 @@ export function registerSessionRoutes(
     const session = await store.getSession(id)
     if (!session) return reply.status(404).send({ error: "Session not found" })
     const metadataOnly = (request.query as { metadataOnly?: string }).metadataOnly === "true"
-    const [events, runs, approvals, context] = await Promise.all([
+    const [events, runs, approvals, context, goal] = await Promise.all([
       metadataOnly ? [] : store.listEvents(id, 0),
       // The event snapshot may predate a just-queued run or be omitted entirely.
       store.listRuns(id, { unfinishedOnly: metadataOnly, authored: true }),
       store.listApprovals(id),
       botContext(store, session),
+      store.sessionGoal(id),
     ])
-    return { session: { ...session, sandboxEndpoint: null, botPersonalTools: context?.personal }, events, approvals, runs }
+    return {
+      session: {
+        ...session, sandboxEndpoint: null, botPersonalTools: context?.personal,
+        goal: goal && goal.state !== "cancelled" ? {
+          objective: goal.objective, criteria: goal.criteria, state: goal.state, note: goal.note,
+          ticks: goal.ticks, maxTicks: goal.maxTicks, expiresAt: goal.expiresAt, updatedAt: goal.updatedAt,
+        } : null,
+      }, events, approvals, runs,
+    }
   })
 
   app.get<{ Params: { id: string; name: string } }>("/api/sessions/:id/images/:name", async (request, reply) => {
