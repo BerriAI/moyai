@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { BotAvatar } from "./BotAvatar"
 import { botTemplates } from "./botTemplates"
-import { Field } from "./ManagementUI"
+import { ErrorNotice, Field } from "./ManagementUI"
 import "./bots.css"
 
 const presets = [
@@ -93,15 +93,18 @@ export function BotWelcome({ session, busy, perform, focusComposer }: {
   focusComposer: () => void
 }) {
   const [bot, setBot] = React.useState<Bot | null>()
+  const [failed, setFailed] = React.useState(false)
+  const [attempt, retry] = React.useReducer(n => n + 1, 0)
   const [editing, setEditing] = React.useState<Setup>()
   const [status, setStatus] = React.useState<"initial" | "skipped" | "saved">("initial")
   React.useEffect(() => {
     let active = true
+    setFailed(false)
     void api.listBots().then(({ bots }) => {
       if (active) setBot(bots.find(item => item.id === session.botId) ?? null)
-    }).catch(() => { if (active) setBot(null) })
+    }).catch(() => { if (active) setFailed(true) })
     return () => { active = false }
-  }, [session.botId])
+  }, [session.botId, attempt])
 
   const owner = bot?.enabled && bot.ownerId === session.userId
   const choose = owner && !editing && !bot.systemPrompt.trim() && status === "initial"
@@ -126,6 +129,9 @@ export function BotWelcome({ session, busy, perform, focusComposer }: {
           <p>{specialty.firstTask}</p>
         </>}
       </div>
+      {failed && <ErrorNotice>
+        Couldn’t load bot setup. <Button variant="outline" size="sm" onClick={retry}>Retry</Button>
+      </ErrorNotice>}
       {choose && <>
         <div className="bot-specialties">
           {specialties.map(item => <button key={item.title} onClick={() => setEditing({ bot, specialty: item })}>

@@ -66,13 +66,43 @@ test("the new-session composer holds a typed draft until models finish loading",
   assert.equal(input.value, "")
 })
 
-test("only the owner can turn a welcome choice into instructions, without submitting a chat message", async t => {
+function botChat() {
   const now = new Date().toISOString()
   const bot = BotSchema.parse({ id: "scout", name: "Scout", ownerId: "alex", createdAt: now, updatedAt: now })
   const chat = (userId: string) => SessionSchema.parse({
     id: userId, userId, botId: bot.id, title: bot.name, isBotChat: true, harnessId: bot.harnessId,
     modelId: bot.modelId, blueprintId: bot.blueprintId, createdAt: now, updatedAt: now, lastActiveAt: now,
   })
+  return { bot, chat }
+}
+
+test("a failed bot lookup offers a retry that restores setup without losing the draft", async t => {
+  const { bot, chat } = botChat()
+  let attempts = 0
+  t.mock.method(globalThis, "fetch", async (path: string) => {
+    if (path !== "/api/bots") return Response.json({ available: false })
+    if (++attempts === 1) throw new Error("Connection interrupted")
+    return Response.json({ bots: [bot] })
+  })
+  const { window, container, form, render } = await sessionView(t)
+  await render(false, chat(bot.ownerId))
+  const retry = container.querySelector<HTMLButtonElement>('.bot-welcome [role="alert"] button')
+  assert.equal(retry?.textContent, "Retry")
+  assert.equal(container.querySelector(".bot-specialties"), null)
+  const input = form().querySelector("textarea")!
+  await act(() => {
+    Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")!.set!.call(input, "Keep my draft")
+    input.dispatchEvent(new window.Event("input", { bubbles: true }))
+  })
+  await act(async () => retry!.click())
+  assert.equal(attempts, 2)
+  assert.equal(container.querySelector('.bot-welcome [role="alert"]'), null)
+  assert.match(container.textContent, /What should I specialize in/)
+  assert.equal(form().querySelector("textarea")!.value, "Keep my draft")
+})
+
+test("only the owner can turn a welcome choice into instructions, without submitting a chat message", async t => {
+  const { bot, chat } = botChat()
   const patches: Partial<typeof bot>[] = []
   t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
     if (path === "/api/bots") return Response.json({ bots: [bot] })
