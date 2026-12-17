@@ -1355,6 +1355,8 @@ describe("organization GitHub App access", () => {
       assert.match(request.workspaceInstructions ?? "", /smallest reproduction that proves it before heavy environment setup/)
       assert.match(request.workspaceInstructions ?? "", /Do not repeat a timed-out install unless the approach changes/)
       assert.match(request.workspaceInstructions ?? "", /Answer like a teammate/)
+      assert.match(request.workspaceInstructions ?? "", /Put detailed verification in the PR description or attached artifacts/)
+      assert.match(request.workspaceInstructions ?? "", /attach visual proof/)
       assert.match(request.prompt, /Review checkout behavior$/)
     }
     const persisted = JSON.stringify({ sessions: await store.listSessions(), runs: await store.listRuns(session.id), events: await store.listEvents(session.id) })
@@ -1367,6 +1369,8 @@ describe("organization GitHub App access", () => {
   it("tells authorized turns how to refresh a pull request after its scope changes", async () => {
     const { promptPrefix } = await githubFixture().github.workspaceContext()
     assert.match(promptPrefix, /open_pull_request with updateDescription: true.*preserving any PR template sections/)
+    assert.match(promptPrefix, /Keep PR descriptions brief and high-signal/)
+    assert.match(promptPrefix, /share captured screenshots or recordings in the conversation alongside the PR link/)
     assert.doesNotMatch(promptPrefix, /gh api --method PATCH/)
   })
 })
