@@ -15,7 +15,10 @@ import type {
   Run,
   Session,
   OpenSessionPullRequest,
+  SessionGitChanges,
   SessionGitStatus,
+  SessionWorkspaceFile,
+  SessionWorkspaceListing,
   SessionEvent,
   SlackProfileLinkPreview,
   SlackThreadPage,
@@ -190,6 +193,20 @@ export const api = {
       return load()
     }
   },
+  sessionGitChanges: (id: string, path: string, signal?: AbortSignal) =>
+    req<SessionGitChanges>(`/api/sessions/${id}/git/changes?${new URLSearchParams({ path })}`, { signal }),
+  sessionGitPatch: async (id: string, path: string, file: string, from?: string, signal?: AbortSignal) => {
+    const res = await fetch(`/api/sessions/${id}/git/patch?${new URLSearchParams({ path, file, ...(from === undefined ? {} : { from }) })}`, { signal })
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}))
+      throw new ApiError((body as { error?: string }).error ?? `Request failed (${res.status})`, res.status)
+    }
+    return res.text()
+  },
+  workspaceFiles: (id: string, dir: string, signal?: AbortSignal) =>
+    req<SessionWorkspaceListing>(`/api/sessions/${id}/workspace/files?${new URLSearchParams({ dir })}`, { signal }),
+  workspaceFile: (id: string, file: string, signal?: AbortSignal) =>
+    req<SessionWorkspaceFile>(`/api/sessions/${id}/workspace/file?${new URLSearchParams({ file })}`, { signal }),
   openPullRequest: (id: string, input: OpenSessionPullRequest) =>
     req<{ url: string }>(`/api/sessions/${id}/pull-requests`, { method: "POST", body: JSON.stringify(input) }),
   createSession: (body: {
@@ -244,6 +261,9 @@ export const api = {
       body: JSON.stringify({ approved }),
     }),
 
+  botSlack: (id: string) => req<{ available: boolean; owner?: boolean; name?: string | null }>(`/api/bots/${encodeURIComponent(id)}/slack`),
+  addBotToSlack: (id: string, sessionId: string) => req<{ url: string } | { name: string }>(
+    `/api/bots/${encodeURIComponent(id)}/slack`, { method: "POST", body: JSON.stringify({ sessionId }) }),
   listBots: () => req<{ bots: Bot[] }>("/api/bots"),
   createBot: (body: Partial<Bot> & { name: string }) =>
     req<{ bot: Bot }>("/api/bots", { method: "POST", body: JSON.stringify(body) }),
@@ -251,10 +271,10 @@ export const api = {
     req<{ bot: Bot }>(`/api/bots/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
   deleteBot: (id: string) => req<{ ok: boolean }>(`/api/bots/${id}`, { method: "DELETE" }),
   openBotChat: (botId: string) => req<{ session: Session }>(`/api/bots/${botId}/chat`, { method: "POST" }),
-  delegateBot: (botId: string, prompt: string, operationKey: string, parentSessionId?: string) =>
+  delegateBot: (botId: string, prompt: string, operationKey: string, parentSessionId?: string, mentions?: Mention[]) =>
     req<{ session: Session; run: Run }>(`/api/bots/${botId}/delegate`, {
       method: "POST",
-      body: JSON.stringify({ prompt, operationKey, parentSessionId }),
+      body: JSON.stringify({ prompt, operationKey, parentSessionId, mentions }),
     }),
 
   listAutomations: () => req<{ automations: Automation[]; schedulerTimezone?: string; nextRuns?: Record<string, string | null> }>("/api/automations"),

@@ -3,7 +3,7 @@ import { Check, ChevronDown, Search } from "lucide-react"
 import { Popover } from "radix-ui"
 import "./search-select.css"
 
-type Choice<T extends string> = { value: T; label: string; disabled?: boolean }
+type Choice<T extends string> = { value: T; label: string; icon?: React.ReactNode; disabled?: boolean }
 
 interface SearchSelectProps<T extends string> {
   label: string
@@ -23,7 +23,8 @@ export function SearchSelect<T extends string>({
   const [query, setQuery] = React.useState("")
   const [highlight, setHighlight] = React.useState<T>()
   const list = React.useId()
-  const selected = options.find(option => option.value === value)?.label ?? value
+  const current = options.find(option => option.value === value)
+  const selected = current?.label ?? value
   const filtered = options.filter(option => option.label.toLowerCase().includes(query.trim().toLowerCase()))
   const enabled = filtered.filter(option => !option.disabled)
   const active = enabled.find(option => option.value === highlight) ?? enabled[0]
@@ -66,6 +67,7 @@ export function SearchSelect<T extends string>({
           event.currentTarget.click()
         }
       }}>
+      {current?.icon && <span className="select-icon" aria-hidden>{current.icon}</span>}
       <span>{selected || label}</span><ChevronDown size={14} aria-hidden />
     </Popover.Trigger>
     <Popover.Portal>
@@ -85,7 +87,10 @@ export function SearchSelect<T extends string>({
                 if (event.pointerType === "mouse" && !option.disabled) setHighlight(option.value)
               }}
               onMouseDown={event => event.preventDefault()} onClick={() => choose(option)}>
-              <span>{option.label}</span>
+              <span className="select-label">
+                {option.icon && <span className="select-icon" aria-hidden>{option.icon}</span>}
+                {option.label}
+              </span>
               {option.value === value && <Check size={15} aria-hidden />}
             </button>
           ))}

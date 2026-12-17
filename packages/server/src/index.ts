@@ -236,7 +236,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerFeedbackRoutes(app, config, store)
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
-  registerBotRoutes(app, config, store, orchestrator)
+  registerBotRoutes(app, config, store, orchestrator, gateway.skills)
   registerDelegation(app, config, store, orchestrator)
   registerOrchestration(app, config, store, orchestrator)
   registerSessionLookup(app, config, store)
@@ -255,6 +255,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerGitHubHook(app, config, store, orchestrator.pullRequestReviews)
   // PR wakes queued behind busy sessions survive restarts; re-arm their delivery watchers.
   app.addHook("onReady", async () => {
+    orchestrator.wakes.start()
     void orchestrator.pullRequestReviews.resumePendingWakes().catch(() => {})
   })
 
@@ -318,6 +319,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     clearInterval(abandonedTimer)
     orchestrator.stopIdleReaper()
     scheduler.stopAll()
+    await orchestrator.wakes.stop()
     const timeout = setTimeout(() => {
       app.server.closeAllConnections()
       for (const socket of upgradeSockets) socket.destroy()

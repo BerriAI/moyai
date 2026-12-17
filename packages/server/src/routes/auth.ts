@@ -44,21 +44,24 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
   app.get("/api/me", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    const [account, gateway, alias, preference] = await Promise.all([
-      accounts?.me(user),
+    const account = await accounts?.me(user)
+    const [gateway, alias, preference] = await Promise.all([
       gatewaySettings?.current(),
       store && teamAlias(store, user.teamId),
-      store?.getSetting(modelPreferenceKey(directoryId(user))),
+      store?.getSetting(modelPreferenceKey(account?.id ?? directoryId(user))),
     ])
+    // A password account can also sign in through SSO; capabilities follow the session, not the stored account.
+    const signIn = account ? (user.subject ? "sso" as const : account.signIn) : null
     return {
       user,
+      directoryId: account?.id ?? null,
       teamAlias: alias ?? null,
       preferredModelId: ModelPreferenceInput.safeParse(preference?.value).data?.modelId,
-      signIn: account?.signIn ?? null,
+      signIn,
       // A service account can supply models and skills without delegating the user's own tools.
       gatewaySignIn: Boolean(user.subject && (config.authMode === "litellm" || gateway?.method === "token-exchange")),
       skillsEnabled: gatewaySettings
-        ? Boolean(gateway && (account?.signIn === "sso" || supportsPasswordSkills(gateway)))
+        ? Boolean(gateway && (signIn === "sso" || supportsPasswordSkills(gateway)))
         : skillsEnabled,
       skillsHubUrl: gatewaySettings ? (gateway ? gateway.url + "/ui/skills" : undefined) : login?.skillsHubUrl,
     }
@@ -68,7 +71,8 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const preference = ModelPreferenceInput.parse(request.body)
-    await store.putSetting(modelPreferenceKey(directoryId(user)), preference)
+    const account = await accounts?.me(user)
+    await store.putSetting(modelPreferenceKey(account?.id ?? directoryId(user)), preference)
     return { ok: true }
   })
 

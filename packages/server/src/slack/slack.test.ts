@@ -582,6 +582,14 @@ test("signed HTTP Events API verifies signatures, answers url_verification, and 
     assert.equal(verified.statusCode, 200)
     assert.deepEqual(verified.json(), { challenge: "verify-123" })
 
+    // A signed menu request can arrive before OAuth supplies a bot token.
+    const menu = await postInteraction(app, {
+      type: "block_suggestion", team: { id: "T1" }, user: { id: "U2" }, channel: { id: "C1" },
+      block_id: "moyai_pick:1700.100", action_id: "pick_agent", value: "",
+    })
+    assert.deepEqual(menu.json(), { options: [] })
+    assert.deepEqual((await postInteraction(app, { type: "block_actions" })).json(), { ok: true })
+
     // Complete OAuth and link user without LiteLLM sign-in.
     const connected = await installOAuth(workspace)
     assert.equal(connected.state, "running")
@@ -1025,14 +1033,21 @@ test("separate Slack threads get separate sessions while replies in one thread s
   }
 })
 
-test("a bare Slack mention from a linked sender gets a prompt hint instead of silence", async () => {
-  const { send, link, starts, signIn, workspace } = await setup()
+test("a bare Slack mention opens a session and another tag resumes it", async () => {
+  const { send, link, starts, signIn, workspace, store } = await setup()
   try {
     await signIn("first")
     const code = (await send(slackEvent("link")))!.split("`")[1]
     await link(code, false)
-    assert.equal(await send(slackEvent("", "channel", "U2", { ts: "1700.100" })), "Send a text prompt to start a task.")
-    assert.equal(starts.length, 0)
+    const root = "1700.100"
+    const ping = slackEvent("", "channel", "U2", { ts: root })
+    ping.event.text = "<@U1>"
+    assert.equal(await send(ping), undefined)
+    await send(ping)
+    await send(slackEvent("", "channel", "U2", { threadTs: root, ts: "1700.101" }))
+    assert.deepEqual(starts.map(turn => turn.prompt), ["@Moyai", "@Moyai"])
+    assert.equal(starts[0].sessionId, starts[1].sessionId)
+    assert.equal((await store.listSessions()).length, 1)
   } finally {
     await workspace.close()
   }
@@ -2028,6 +2043,44 @@ test("switching teams creates a fresh session for an existing Slack conversation
   assert.equal(switched.teamId, "team-b")
 })
 
+for (const channelType of ["im", "channel"] as const) {
+  test(`Slack ${channelType} previews survive unfurls and clear only on matching edits or deletes`, async t => {
+    const { send, signIn, link, workspace, starts, store } = await setup()
+    t.after(() => workspace.close())
+    await signIn("first")
+    await link((await send(slackEvent("link")))!.split("`")[1], false)
+    const settings = (await workspace.current())!
+    for (const deleted of [false, true]) {
+      const ts = deleted ? "1700.102" : "1700.101"
+      const threadTs = deleted ? "1700.100" : undefined
+      const request = slackEvent("check preview", channelType, "U2", { ts, threadTs })
+      await send(request)
+      const { sessionId, message, userAuthored } = starts.at(-1)!
+      await store.appendEvent(sessionId, null, "user_message", { ...message }, { userAuthored })
+      const preview = async () => (await store.listSessions(user.id, { sidebar: true }))
+        .find(s => s.id === sessionId)?.lastUserMessage
+      const before = await preview()
+      assert.equal(before?.text, "check preview")
+      const original = { ts, thread_ts: threadTs ?? ts, user: "U2", text: request.event.text }
+      const observe = (change: Record<string, unknown>) => workspace.observeEvent({
+        ...request, event_id: randomUUID(), event: { type: "message", channel: request.event.channel,
+          channel_type: channelType, previous_message: original, ...change },
+      }, settings)
+      const cursor = (await store.getSession(sessionId))!.latestEventSeq
+      await observe({ subtype: "message_changed", message: { ...original, attachments: [{}] } })
+      await observe({ subtype: "message_deleted", previous_message: { ...original, ts: "1700.099" } })
+      if (channelType === "im") {
+        await observe({ subtype: "message_deleted", previous_message: { ...original, user: "U3" } })
+      }
+      assert.deepEqual(await preview(), before)
+      await observe(deleted ? { subtype: "message_deleted" }
+        : { subtype: "message_changed", message: { ...original, text: "edited" } })
+      assert.deepEqual(await preview(), { at: before!.at, text: "" })
+      if (channelType === "im") assert.deepEqual(await store.listEvents(sessionId, cursor), [])
+    }
+  })
+}
+
 test("signed thread edits, deletions and bot posts survive retries and replica changes without copying text", async t => {
   const { send, signIn, link, workspace, makeWorkspace, starts, store } = await setup()
   const replica = makeWorkspace()
@@ -2045,7 +2098,7 @@ test("signed thread edits, deletions and bot posts survive retries and replica c
   assert.ok(await replica.isActiveThread(origin!.installation, "C1", root))
   const { linkId, ...source } = starts[0].message!.source
   assert.ok(linkId)
-  assert.deepEqual(source, { kind: "slack", ts: root, channel: "C1", senderId: "U2", delivery: "thread", botUserId: "U1" })
+  assert.deepEqual(source, { kind: "slack", ts: root, threadTs: root, channel: "C1", senderId: "U2", delivery: "thread", botUserId: "U1" })
   assert.equal(starts[0].message!.text, "run checks")
   const post = async (event: Record<string, unknown>, eventId: string, team = "T1") => {
     const body = JSON.stringify({ type: "event_callback", event_id: eventId, team_id: team,
@@ -2244,7 +2297,7 @@ test("feedback and allow still work when both people have signed out of the brow
   await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
   await login.logout(login.seal("session", { userId: user.id, revision: "first" }))
   await login.logout(login.seal("session", { userId: teammate.id, revision: "second" }))
-  await send(reply("1701.100", "/feedback keep the description short", "U3"))
+  await send(reply("1701.100", "/flag keep the description short", "U3"))
   assert.equal(starts.length, 1)
   const [report] = await store.listSessionFeedback()
   assert.equal(report?.reporter, "U3")
@@ -2365,11 +2418,180 @@ test("only the owner can grant steering, and a grant never transfers the session
   await send(reply("1700.107", "also the time", "U2", "message"))
   assert.deepEqual(directions.map(d => [d.sessionId, d.message.source?.senderId]), [[initial.sessionId, "U3"], [initial.sessionId, "U2"]])
   assert.match(directions[1].prompt, /U2 \(session owner\)/)
+  assert.match(directions[1].prompt, /Message ts 1700\.107/)
   assert.match((await send(reply("1700.108", "revoke <@U3>", "U2")))!, /can no longer/)
   await send(reply("1700.109", "ignored", "U3", "message"))
   assert.equal(directions.length, 2)
   assert.equal(await workspace.steering.authorized(installation, "T1", (await store.getSession(initial.sessionId))!, next.message!.source), false)
   assert.equal(starts.length, 2)
+})
+
+test("a tagged sleep silently pauses just this thread until the next mention", async t => {
+  const { starts, send, reply } = await sharedThread(t)
+  assert.equal(await send(reply("1700.101", "sleep", "U2")), undefined)
+  assert.equal(await send(reply("1700.102", "status update", "U2", "message")), undefined)
+  assert.equal(await send(reply("1700.103", "/help", "U3", "message")), undefined)
+  assert.equal(await send(reply("1700.104", "/wake", "U2", "message")), undefined)
+  assert.equal(starts.length, 1)
+
+  await send(slackEvent("another thread", "channel", "U2", { ts: "1700.105" }))
+  await send(reply("1700.106", "more chatter", "U3", "message"))
+  assert.equal(starts.length, 2)
+  await send(reply("1700.107", "pick this up", "U3"))
+  await send(reply("1700.108", "follow-up", "U2", "message"))
+  assert.deepEqual(starts.slice(2).map(turn => turn.message?.text), ["pick this up", "follow-up"])
+  assert.equal(starts[2].sessionId, starts[0].sessionId)
+})
+
+test("sleep also ignores untagged prompts and commands delivered late", async t => {
+  const { starts, send, reply } = await sharedThread(t)
+  await send(reply("1700.103", "sleep", "U2"))
+  assert.equal(await send(reply("1700.102", "/help", "U3", "message")), undefined)
+  await send(reply("1700.101", "delayed prompt", "U2", "message"))
+  assert.equal(starts.length, 1)
+})
+
+test("help stays available when a teammate cannot check the owner's account", async t => {
+  const { send, reply, workspace, starts } = await sharedThread(t)
+  const profile = workspace.messages.profile.bind(workspace.messages)
+  const lookup = t.mock.method(workspace.messages, "profile", async (...args: Parameters<typeof profile>) => {
+    if (args[1] === "U2") throw new Error("renewal unavailable")
+    return profile(...args)
+  })
+  assert.equal(await send(reply("1700.101", "/help", "U3", "message")), slackCommandHelp)
+  assert.equal(lookup.mock.callCount(), 0)
+  await send(reply("1700.102", "sleep", "U2"))
+  assert.equal(await send(reply("1700.103", "/help", "U3")), slackCommandHelp)
+  await send(reply("1700.104", "still quiet", "U2", "message"))
+  assert.equal(starts.length, 1)
+})
+
+test("a queued reply rechecks sleep before starting a turn", async t => {
+  const { workspace, starts, reply, send } = await sharedThread(t)
+  const route = workspace.steering.route.bind(workspace.steering)
+  t.mock.method(workspace.steering, "route", async (...args: Parameters<typeof route>) => {
+    const result = await route(...args)
+    if (args[0].ts === "1700.102") await send(reply("1700.101", "sleep", "U2"))
+    return result
+  })
+  await send(reply("1700.102", "queued", "U2", "message"))
+  assert.equal(starts.length, 1)
+})
+
+test("the inbox retries only follow-ups sent after a delayed resume mention", async t => {
+  const { workspace, starts, reply, send, store, makeWorkspace } = await sharedThread(t)
+  const replica = makeWorkspace()
+  t.after(() => replica.close())
+  await send(reply("1700.101", "sleep", "U2"))
+  for (const [ts, text] of [["1700.102", "private chatter"], ["1700.104", "after tag"]]) {
+    await workspace.handleEvent(reply(ts, text, "U2", "message"), (await workspace.current())!)
+  }
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(starts.length, 1)
+  await send(reply("1700.105", "another tag", "U2"))
+  await replica.recover()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(starts.length, 2)
+  await send(reply("1700.103", "resume", "U3"))
+  await Promise.all([workspace.recover(), replica.recover()])
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(starts.slice(1).map(turn => turn.message?.text), ["another tag", "resume", "after tag"])
+  // Chatter remains suppressed even after the reordering window closes.
+  const afterRetries = Date.now() + 361_000
+  t.mock.method(Date, "now", () => afterRetries)
+  await replica.recover()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(starts.length, 4)
+  assert.equal((await store.listGatewayGrants("slack:incoming:")).length, 0)
+})
+
+test("a reply held during sleep survives a resume arriving on the five-minute Slack retry", async t => {
+  const { workspace, starts, reply, send, signIn } = await sharedThread(t)
+  await send(reply("1700.101", "sleep", "U2"))
+  await workspace.handleEvent(reply("1700.103", "after the tag", "U2", "message"), (await workspace.current())!)
+  const retry = Date.now() + 301_000
+  t.mock.method(Date, "now", () => retry)
+  await signIn("first")
+  await workspace.recover()
+  await send(reply("1700.102", "resume", "U2"))
+  await workspace.recover()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(starts.slice(1).map(turn => turn.message?.text), ["resume", "after the tag"])
+})
+
+test("a delayed earlier tag can move the resume cutoff only within the latest sleep", async t => {
+  const { starts, send, reply } = await sharedThread(t)
+  await send(reply("1700.101", "sleep", "U2"))
+  await send(reply("1700.104", "second tag", "U2"))
+  await send(reply("1700.102", "first tag", "U3"))
+  await send(reply("1700.103", "between tags", "U2", "message"))
+  assert.equal(starts.at(-1)?.message?.text, "between tags")
+
+  await send(reply("1700.106", "sleep", "U2"))
+  await send(reply("1700.108", "resume again", "U2"))
+  await send(reply("1700.105", "old tag", "U3"))
+  const count = starts.length
+  await send(reply("1700.107", "during second pause", "U2", "message"))
+  assert.equal(starts.length, count)
+})
+
+test("the latest sleep and its first later tag determine which delayed replies run", async t => {
+  const { starts, send, reply } = await sharedThread(t)
+  // Sleep at 1 and 3. Tags at 2, 5 and 7. Only the reply at 6 should run.
+  for (const [i, order] of ["12357", "15327", "12573", "75231", "31752", "72513"].entries()) {
+    const ts = (n: string) => `${1701 + i}.${n}`
+    for (const n of order) await send(reply(ts(n), "13".includes(n) ? "sleep" : "/help", "U2"))
+    const before = starts.length
+    await send(reply(ts("4"), "paused", "U2", "message"))
+    await send(reply(ts("6"), "resumed", "U2", "message"))
+    assert.deepEqual(starts.slice(before).map(turn => turn.message?.text), ["resumed"], order)
+  }
+})
+
+test("a teammate losing steering during membership lookup cannot change sleep", async t => {
+  const { workspace, installation, starts, controls, reply, send } = await sharedThread(t)
+  controls.lookup = async () => {
+    await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
+  }
+  assert.match((await send(reply("1700.101", "sleep")))!, /can’t steer/)
+  await send(reply("1700.102", "still awake", "U2", "message"))
+  assert.equal(starts.length, 2)
+  controls.lookup = async () => {}
+  await send(reply("1700.103", "allow <@U3>", "U2"))
+  controls.lookup = async () => { await send(reply("1700.104", "/revoke <@U3>", "U2")) }
+  assert.match((await send(reply("1700.105", "sleep")))!, /can’t steer/)
+  await send(reply("1700.106", "still awake after revoke", "U2", "message"))
+  assert.equal(starts.length, 3)
+})
+
+test("a bare Moyai tag resumes replies without a separate command", async t => {
+  const { starts, send, reply } = await sharedThread(t)
+  await send(reply("1700.101", "sleep", "U2"))
+  await send(reply("1700.102", "sleep", "U2"))
+  await send(reply("1700.103", "chatter", "U2", "message"))
+  await send(reply("1700.104", "", "U2"))
+  await send(reply("1700.105", "continue", "U2", "message"))
+  assert.deepEqual(starts.slice(1).map(turn => turn.message?.text), ["@Moyai", "continue"])
+})
+
+test("only authorized mentions change sleep state and older deliveries cannot override them", async t => {
+  const { starts, send, reply, workspace, installation, controls } = await sharedThread(t)
+  controls.member = false
+  assert.match((await send(reply("1700.101", "sleep")))!, /can’t steer/)
+  controls.member = true
+  await send(reply("1700.103", "continue", "U2"))
+  await send(reply("1700.102", "sleep"))
+  await send(reply("1700.104", "still chatting", "U2", "message"))
+  assert.equal(starts.length, 3)
+
+  await send(reply("1700.105", "sleep"))
+  await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
+  assert.match((await send(reply("1700.106", "continue")))!, /can’t steer/)
+  await send(reply("1700.107", "still quiet", "U2", "message"))
+  assert.equal(starts.length, 3)
+  assert.equal(await send(reply("1700.108", "/help", "U2")), slackCommandHelp)
+  await send(reply("1700.109", "back again", "U2", "message"))
+  assert.equal(starts.length, 4)
 })
 
 test("a teammate turn accepted before the default changed keeps its thread grant", async t => {
@@ -2500,21 +2722,24 @@ test("the owner can switch the agent and the thread follows the linked session",
 })
 
 test("Slack pickers and switches skip harnesses an admin disabled", async t => {
-  const { send, reply, store, starts, sessions, turns, delivered, root } = await sharedThread(t)
+  const { send, reply, store, starts, sessions, turns, delivered, root, workspace } = await sharedThread(t)
   turns.listHarnesses = sessions.listHarnesses.bind(sessions)
   turns.listEnabledHarnesses = sessions.listEnabledHarnesses.bind(sessions)
   turns.switchHarness = async () => assert.fail("a disabled harness must not switch")
   await store.putSetting("disabled_harnesses", { disabledHarnessIds: ["codex"] })
   assert.match((await send(reply("1700.101", "/agent codex", "U2")))!,
-    /The Codex agent is disabled by an administrator\. Available agents: `claude-code`, `hermes`, `custom`\./)
+    /The Codex agent is disabled by an administrator\. Available agents: `claude-code`, `hermes`, `antigravity`, `custom`\./)
   assert.match((await send(reply("1700.102", "use codex", "U2")))!, /The Codex agent is disabled by an administrator/)
-  assert.match((await send(reply("1700.103", "/agent", "U2")))!, /Available agents: `claude-code`, `hermes`, `custom`\./)
+  assert.match((await send(reply("1700.103", "/agent", "U2")))!, /Available agents: `claude-code`, `hermes`, `antigravity`, `custom`\./)
   const picker = (delivered.at(-1)!.blocks as Array<Record<string, unknown>>).find(block => block.block_id === `moyai_pick:${root}`)!
-  const [select] = picker.elements as Array<{ options: Array<{ value: string }> }>
-  assert.deepEqual(select.options.map(option => option.value), ["claude-code", "hermes", "custom"])
+  const agents = await workspace.suggestOptions({
+    type: "block_suggestion", team: { id: "T1" }, user: { id: "U2" }, channel: { id: "C1" },
+    block_id: picker.block_id, action_id: "pick_agent", value: "",
+  }, (await workspace.current())!)
+  assert.deepEqual(agents.options?.map(option => option.value), ["claude-code", "hermes", "antigravity", "custom"])
   // Re-enabling restores the full catalog without a restart.
   await store.putSetting("disabled_harnesses", null)
-  assert.match((await send(reply("1700.104", "/agent", "U2")))!, /Available agents: `claude-code`, `codex`, `hermes`, `custom`\./)
+  assert.match((await send(reply("1700.104", "/agent", "U2")))!, /Available agents: `claude-code`, `codex`, `hermes`, `antigravity`, `custom`\./)
   assert.equal(starts.length, 1)
 })
 
@@ -2530,7 +2755,7 @@ test("the owner saves, lists, applies and deletes agent × model profiles", asyn
   assert.equal(actions.block_id, `moyai_profile:${root}`)
   const [select, save] = actions.elements as Array<Record<string, any>>
   assert.equal(select.action_id, "pick_profile")
-  assert.deepEqual(select.options.map((option: Record<string, any>) => [option.value, option.text.text]), [["fast", "fast"]])
+  assert.equal(select.type, "external_select")
   assert.equal(select.initial_option.value, "fast")
   assert.deepEqual([save.action_id, save.text.text], ["save", "Save"])
   // Applying a profile on the same agent only moves the model back.
@@ -2557,17 +2782,15 @@ test("/agent and /model render pickers whose staged choice applies on Save", asy
   assert.match((await send(reply("1700.101", "/agent", "U2")))!, /Available agents: `claude-code`, `codex`/)
   const agents = (delivered.at(-1)!.blocks as Array<Record<string, unknown>>).find(block => block.block_id === `moyai_pick:${root}`)!
   const [agentSelect, agentSave] = agents.elements as Array<Record<string, any>>
-  assert.deepEqual(agentSelect.options.map((option: Record<string, unknown>) => option.value),
-    ["claude-code", "codex", "hermes", "custom"])
+  assert.equal(agentSelect.type, "external_select")
   assert.equal(agentSelect.initial_option.value, "claude-code")
   assert.equal(agentSave.action_id, "save")
   // A bare slash reply works without tagging the bot.
   assert.match((await send(reply("1700.102", "/model", "U2", "message")))!, /model `anthropic\/claude-fable-5`/)
   const models = (delivered.at(-1)!.blocks as Array<Record<string, unknown>>).find(block => block.block_id === `moyai_pick_model:${root}`)!
-  const select = (models.elements as Array<{ action_id: string; option_groups: Array<{ options: Array<{ value: string }> }>; initial_option: { value: string } }>)[0]
+  const [select] = models.elements as Array<Record<string, any>>
   assert.equal(select.action_id, "pick_model")
-  assert.deepEqual(select.option_groups.flatMap(group => group.options.map(option => option.value)),
-    ["anthropic/claude-fable-5", "openai/gpt-5"])
+  assert.equal(select.type, "external_select")
   assert.equal(select.initial_option.value, "anthropic/claude-fable-5")
   const save = (actionTs: string, blockId: string, selectId: string, value?: string) => ({
     type: "block_actions",
@@ -2593,6 +2816,80 @@ test("/agent and /model render pickers whose staged choice applies on Save", asy
   // The thread now follows the linked session, so the same Save reports no change.
   await workspace.handleInteraction(save("1701.003", `moyai_pick:${root}`, "pick_agent", "codex"))
   assert.match(responses.at(-1)!.text, /Already running Codex/)
+  assert.equal(starts.length, 1)
+})
+
+test("a mentioned /model opens the thread's session and shows the picker", async t => {
+  const { send, store, starts, delivered } = await sharedThread(t,
+    async () => ["anthropic/claude-fable-5", "openai/gpt-5"].map(id => ({ id, provider: "litellm" })))
+  // A bare slash reply in a thread Moyai doesn't know still explains how to start.
+  assert.match((await send(slackEvent("/model", "channel", "U2", { ts: "1800.099", threadTs: "1799.100", type: "message" })))!,
+    /Start a session in this thread first, or mention me/)
+  assert.equal((await store.listSessions()).length, 1)
+  const opened = await send(slackEvent("/model", "channel", "U2", { ts: "1800.100" }))
+  assert.match(opened!, /Started a session running Claude Code with model `anthropic\/claude-fable-5`/)
+  const created = (await store.listSessions()).find(session => session.id !== starts[0].sessionId)!
+  assert.equal(created.harnessId, "claude-code")
+  const picker = (delivered.at(-1)!.blocks as Array<Record<string, unknown>>)
+    .find(block => block.block_id === "moyai_pick_model:1800.100")
+  assert.ok(picker, "the opener reply carries the model picker")
+  assert.equal(starts.length, 1)
+  // Simulate inbox recovery after binding but before admission.
+  assert.match((await send(slackEvent("/model", "channel", "U2", { ts: "1800.100" })))!, /Started a session/)
+  assert.equal(starts.length, 1)
+  assert.equal((await store.listSessions()).length, 2)
+  // The next reply becomes the session's first turn.
+  await send(slackEvent("do the thing", "channel", "U2", { ts: "1800.101", threadTs: "1800.100", type: "message" }))
+  assert.equal(starts.length, 2)
+  assert.equal(starts[1].sessionId, created.id)
+})
+
+test("all opening pickers show the session link and first task instructions in Slack", async t => {
+  const { send, delivered, starts } = await sharedThread(t, async () => [{ id: "test/model", provider: "litellm" }])
+  for (const [i, command] of ["/agent", "/model", "/profile"].entries()) {
+    const fallback = await send(slackEvent(command, "channel", "U2", { ts: `1800.11${i}` }))
+    assert.match(fallback!, /Reply in this thread to give it a task/)
+    const blocks = JSON.stringify(delivered.at(-1)!.blocks)
+    assert.match(blocks, /Session started.*\/sessions\/.*Reply in this thread to give it a task/)
+  }
+  assert.equal(starts.length, 1)
+})
+
+test("an opening /agent mention starts the session on that agent and model directly", async t => {
+  const { send, store, starts } = await sharedThread(t)
+  assert.match((await send(slackEvent("/agent warp", "channel", "U2", { ts: "1800.200" })))!,
+    /don’t know the agent `warp`/)
+  assert.equal((await store.listSessions()).length, 1)
+  const opened = await send(slackEvent("/agent codex test/model-y", "channel", "U2", { ts: "1800.201" }))
+  assert.match(opened!, /Started a session running Codex with model `test\/model-y`/)
+  const created = (await store.listSessions()).find(session => session.harnessId === "codex")!
+  assert.equal(created.modelId, "test/model-y")
+  assert.equal(starts.length, 1)
+})
+
+test("profile edits need a session and rejected openers do not reserve a thread", async t => {
+  const { send, store, starts } = await sharedThread(t)
+  for (const [ts, op] of [["1800.210", "save"], ["1800.211", "delete"]]) {
+    assert.match((await send(slackEvent(`/profile ${op} fast`, "channel", "U2", { ts })))!, /Start a session/)
+  }
+  assert.match((await send(slackEvent("/profile missing", "channel", "U2", { ts: "1800.212" })))!, /No profile named/)
+  assert.equal((await store.listSessions()).length, 1)
+  const opened = await send(slackEvent("/agent codex", "channel", "U3", { ts: "1800.213", threadTs: "1800.212" }))
+  assert.match(opened!, /Started a session running Codex/)
+  assert.equal(starts.length, 1)
+})
+
+test("an opening /profile mention starts the session with the saved pair", async t => {
+  const { send, reply, store, starts } = await sharedThread(t)
+  assert.match((await send(reply("1700.150", "/model test/model-x", "U2")))!, /Switching to `test\/model-x`/)
+  assert.match((await send(reply("1700.151", "/profile save fast", "U2")))!, /Saved `fast`/)
+  assert.match((await send(slackEvent("/profile missing", "channel", "U2", { ts: "1800.300" })))!,
+    /No profile named `missing`/)
+  const opened = await send(slackEvent("/profile fast", "channel", "U2", { ts: "1800.301" }))
+  assert.match(opened!, /Started a session running Claude Code with model `test\/model-x`/)
+  const created = (await store.listSessions()).find(session =>
+    session.id !== starts[0].sessionId && session.modelId === "test/model-x")!
+  assert.equal(created.harnessId, "claude-code")
   assert.equal(starts.length, 1)
 })
 
@@ -2665,6 +2962,10 @@ test("a picker cannot change an old thread after the owner relinks on another te
   await workspace.messages.link(installation, code, moved, false)
   assert.equal((await workspace.messages.profile(installation, "U2"))?.account.teamId, moved.teamId)
   const block = `moyai_pick_model:${root}`
+  assert.deepEqual(await workspace.suggestOptions({
+    type: "block_suggestion", team: { id: "T1" }, user: { id: "U2" }, channel: { id: "C1" },
+    block_id: `moyai_pick:${root}`, action_id: "pick_agent", value: "",
+  }, (await workspace.current())!), { options: [] })
   await workspace.handleInteraction({
     type: "block_actions", team: { id: "T1" }, user: { id: "U2" }, channel: { id: "C1" },
     actions: [{ block_id: block, action_id: "save", action_ts: "1701.001" }],
@@ -2678,6 +2979,63 @@ test("a profile named constructor is available only after the owner saves it", a
   assert.match((await send(reply("1700.101", "/profile constructor", "U2")))!, /No profile named/)
   assert.match((await send(reply("1700.102", "/profile save constructor", "U2")))!, /Saved `constructor`/)
   assert.match((await send(reply("1700.103", "/profile constructor", "U2")))!, /Already using/)
+})
+
+function postInteraction(app: ReturnType<typeof Fastify>, payload: object, signed = true) {
+  const body = `payload=${encodeURIComponent(JSON.stringify(payload))}`
+  const headers = {
+    ...signSlackBody(signed ? appCreds.signingSecret : "wrong-secret", body),
+    "content-type": "application/x-www-form-urlencoded",
+  }
+  return app.inject({ method: "POST", url: "/hooks/slack/interactive", headers, payload: body })
+}
+
+test("signed suggestions search all three menus for the linked thread owner without applying a pick", async t => {
+  let loads = 0
+  const { workspace, root, send, reply, starts, store, responses } = await sharedThread(t, async () => {
+    loads++
+    const entries = [...Array.from({ length: 150 }, (_, i) => `a/model-${i}`), "openai/gpt-5", "openai/gpt-5"]
+      .map(id => ({ id, provider: "litellm" }))
+    return [...entries, { id: "unprefixed-model", provider: "openai" }]
+  })
+  const app = Fastify()
+  registerSlackRoutes(app, config, workspace)
+  t.after(() => app.close())
+  const search = {
+    type: "block_suggestion", team: { id: "T1" }, user: { id: "U2" }, channel: { id: "C1" },
+    block_id: `moyai_pick_model:${root}`, action_id: "pick_model", value: "GPT",
+  }
+  const suggest = async (changes: object) => (await postInteraction(app, { ...search, ...changes })).json()
+  assert.equal((await postInteraction(app, search, false)).statusCode, 401)
+  for (const invalid of [
+    { user: { id: "U3" } }, { team: { id: "T2" } }, { channel: { id: "C2" } },
+    { action_id: "pick_agent" }, { block_id: "moyai_pick_model:1.2" }, { value: null },
+  ]) assert.deepEqual(await suggest(invalid), { options: [] })
+  assert.equal(loads, 0)
+  await send(reply("1700.101", "/model", "U2"))
+  const models = await suggest({})
+  assert.equal(models.option_groups[0].label.text, "openai")
+  assert.deepEqual(models.option_groups[0].options.map((item: { value: string }) => item.value), ["openai/gpt-5"])
+  const provider = await suggest({ value: "openai" })
+  assert.equal(provider.option_groups[0].label.text, "openai")
+  assert.deepEqual(provider.option_groups[0].options.map((item: { value: string }) => item.value),
+    ["openai/gpt-5", "unprefixed-model"])
+  assert.deepEqual(await suggest({ value: "unknown" }), { options: [] })
+  assert.equal(loads, 1)
+  const agents = await suggest({ block_id: `moyai_pick:${root}`, action_id: "pick_agent", value: "CODEX" })
+  assert.equal(agents.options[0].value, "codex")
+  const browse = await suggest({
+    block_id: `moyai_pick:${root}`, action_id: "pick_agent", value: "",
+    channel: undefined, container: { type: "message", channel_id: "C1" },
+  })
+  assert.deepEqual(browse.options.map((item: { value: string }) => item.value), ["claude-code", "codex", "hermes", "antigravity", "custom"])
+  await send(reply("1700.102", "/profile save fast", "U2"))
+  const profiles = { block_id: `moyai_profile:${root}`, action_id: "pick_profile", value: "fable" }
+  assert.equal((await suggest(profiles)).options[0].value, "fast")
+  assert.equal((await suggest({ ...profiles, value: "FAST" })).options[0].value, "fast")
+  assert.deepEqual(await suggest({ ...profiles, user: { id: "U3" } }), { options: [] })
+  assert.equal((await store.getSession(starts[0].sessionId))!.modelId, "anthropic/claude-fable-5")
+  assert.equal(responses.length, 0)
 })
 
 test("a profile Save tap applies the saved agent and model for the owner only", async t => {
@@ -2696,14 +3054,7 @@ test("a profile Save tap applies the saved agent and model for the owner only", 
     actions: [{ type: "button", block_id: `moyai_profile:${root}`, action_id: "save", action_ts: actionTs }],
     state: { values: { [`moyai_profile:${root}`]: { pick_profile: { selected_option: { value: name } } } } },
   })
-  const post = async (payload: object, signed = true) => {
-    const body = `payload=${encodeURIComponent(JSON.stringify(payload))}`
-    const headers = {
-      ...signSlackBody(signed ? appCreds.signingSecret : "wrong-secret", body),
-      "content-type": "application/x-www-form-urlencoded",
-    }
-    return app.inject({ method: "POST", url: "/hooks/slack/interactive", headers, payload: body })
-  }
+  const post = (payload: object, signed = true) => postInteraction(app, payload, signed)
   const settle = async (count: number) => {
     const deadline = Date.now() + 2000
     while (responses.length < count && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10))

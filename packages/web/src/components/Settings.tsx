@@ -8,6 +8,7 @@ import type { AccountUpdate, GatewayAccount } from "./GatewaySignIn"
 import { CopyValue, EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import { Initials } from "../brand"
 import { SidebarPane } from "./Sidebar"
+import { HarnessLogo } from "./HarnessLogo"
 import { SearchSelect } from "./SearchSelect"
 import { GitHubAccess } from "./GitHubAccess"
 import { SlackAccess } from "./SlackAccount"
@@ -74,7 +75,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
         {active === "profile" && <ProfileSettings account={account} onAccountChange={onAccountChange} />}
         {active === "team" && <TeamSettings />}
         {active === "roles" && <RolesSettings />}
-        {active === "members" && admin && <UsersSettings currentUserId={account?.subject ?? account?.id} passwordAccounts={passwordAccounts} />}
+        {active === "members" && admin && <UsersSettings currentUserId={account?.directoryId ?? account?.subject ?? account?.id} passwordAccounts={passwordAccounts} />}
         {active === "teams" && admin && <TeamsSettings onAliasSaved={({ id, alias }) => {
           if (id === account?.teamId) onAccountChange({ teamAlias: alias })
         }} />}
@@ -416,7 +417,8 @@ function HarnessSettings({ onChanged }: { onChanged: () => Promise<void> }) {
         <tbody>{rows.map(harness => {
           const lastEnabled = !harness.disabled && enabledCount === 1
           return <tr key={harness.id} className={harness.disabled ? "settings-disabled" : undefined}>
-            <td><div className="settings-person"><span><strong>{harness.name}</strong><small>{harness.description}</small></span></div></td>
+            <td><div className="settings-person"><HarnessLogo harnessId={harness.id} label={`${harness.name} logo`} size={18} />
+              <span><strong>{harness.name}</strong><small>{harness.description}</small></span></div></td>
             <td>
               <label className="management-check" title={lastEnabled ? "At least one agent must stay enabled." : undefined}>
                 <input type="checkbox" checked={!harness.disabled} disabled={busy || lastEnabled}
@@ -528,7 +530,7 @@ function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {
             <SearchSelect label="Default harness" value={(draft.harnessId === undefined ? data.harnessId : draft.harnessId) ?? ""}
               disabled={busy} onChange={harnessId => edit({ harnessId })}
               options={[{ value: "", label: "Automatic (based on model)" },
-                ...harnesses.map(harness => ({ value: harness.id, label: harness.name }))]} />
+                ...harnesses.map(harness => ({ value: harness.id, label: harness.name, icon: <HarnessLogo harnessId={harness.id} size={15} /> }))]} />
           </Field>
           <Field label="Default model">
             <SearchSelect label="Default model" value={(draft.modelId === undefined ? data.modelId : draft.modelId) ?? ""}
@@ -571,10 +573,10 @@ function FeedbackSettings() {
 
   return <section className="settings-section">
     <PanelHeader title="Feedback"
-      description="Sessions people flagged with /feedback, each frozen with what the reporter expected. Download a report as a Harbor bundle to rerun it as an eval." />
+      description="Sessions people flagged with /flag, each frozen with what the reporter expected. Download a report as a Harbor bundle to rerun it as an eval." />
     {(error || actionError) && <ErrorNotice>{error || actionError}</ErrorNotice>}
     {data && !rows.length && <EmptyState icon={MessageSquareWarning} title="No feedback yet"
-      description="When a session goes wrong, send /feedback <what you expected> in the session or in its Slack thread." />}
+      description="When a session goes wrong, send /flag <what you expected> in the session or in its Slack thread." />}
     {rows.length > 0 && <div className="settings-card">
       <table className="settings-table">
         <thead><tr><th>Session</th><th>What was expected</th><th>Reported by</th><th>When</th><th>Status</th><th><span className="sr-only">Export</span></th></tr></thead>
