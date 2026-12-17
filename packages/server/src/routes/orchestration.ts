@@ -115,10 +115,25 @@ export function registerOrchestration(
       },
     }, async ({ title, prompt, harnessId, blueprintId, modelId, operationKey }) => {
       try {
+        if (operationKey) {
+          const children = (await store.listSessions(caller.userId)).filter((s) => s.parentSessionId === caller.id)
+          for (const existing of children) {
+            const runs = await store.listRuns(existing.id)
+            const matched = runs.find((r) => r.operationKey === operationKey)
+            if (matched) {
+              return textResult({
+                session: summarizeSession(existing),
+                run: { id: matched.id, status: matched.status },
+                deduplicated: true,
+              })
+            }
+          }
+        }
         const child = await orchestrator.createSession({
           userId: caller.userId,
           teamId: caller.teamId,
           parentSessionId: caller.id,
+          botId: caller.botId,
           title: title ?? (prompt ? prompt.slice(0, 80) : "Child session"),
           harnessId: harnessId ?? caller.harnessId,
           blueprintId: blueprintId ?? caller.blueprintId,
@@ -126,16 +141,21 @@ export function registerOrchestration(
         })
         let initialRun: { id: string; status: string } | null = null
         if (prompt) {
-          const started = await orchestrator.startWebTurn({
-            sessionId: child.id,
-            prompt,
-            modelId: child.modelId,
-            operationKey: operationKey ?? `orch-create-${randomUUID()}`,
-            userId: caller.userId,
-            teamId: caller.teamId,
-            interactive: true,
-          })
-          if (started) initialRun = { id: started.run.id, status: started.run.status }
+          try {
+            const started = await orchestrator.startWebTurn({
+              sessionId: child.id,
+              prompt,
+              modelId: child.modelId,
+              operationKey: operationKey ?? `orch-create-${randomUUID()}`,
+              userId: caller.userId,
+              teamId: caller.teamId,
+              interactive: !caller.botId,
+            })
+            if (started) initialRun = { id: started.run.id, status: started.run.status }
+          } catch (startError) {
+            await orchestrator.deleteSession(child.id).catch(() => {})
+            throw startError
+          }
         }
         const fresh = await store.getSession(child.id) ?? child
         return textResult({ session: summarizeSession(fresh), run: initialRun })

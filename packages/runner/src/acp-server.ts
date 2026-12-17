@@ -51,6 +51,7 @@ export function registerAcpServer(
   },
 ) {
   let binding: AcpPeerBinding | undefined
+  const recordedOperations = new Set<string>()
 
   const authorize = (request: FastifyRequest, reply: FastifyReply): AcpPeerBinding | undefined => {
     if (!binding) {
@@ -127,10 +128,15 @@ export function registerAcpServer(
           "No active steerable turn on this sandbox. Use orchestration send_message to start a new turn.",
         )
       }
+      const opKey = steerInput.data.operationKey ?? `acp-${randomUUID()}`
       const outcome = await steering.submit(
-        steerInput.data.operationKey ?? `acp-${randomUUID()}`,
+        opKey,
         steerInput.data.text,
       )
+      if (outcome === "injected" && !recordedOperations.has(opKey)) {
+        recordedOperations.add(opKey)
+        deps.currentTurn()?.emit({ type: "peer_direction", operationKey: opKey, text: steerInput.data.text }, [])
+      }
       return rpcResult(id, {
         outcome,
         runId: active.activeRunId,
@@ -163,12 +169,15 @@ export function registerAcpServer(
     const headerAfter = request.headers["last-event-id"]
     const rawAfter = query.after ?? (typeof headerAfter === "string" ? headerAfter : "0")
     const after = Number.isFinite(Number(rawAfter)) ? Math.max(0, Math.floor(Number(rawAfter))) : 0
-    stream.attach(reply.raw, after)
+    stream.attachObserver(reply.raw, after)
     reply.hijack()
   })
 
   return {
     bind(next: AcpPeerBinding) {
+      if (!binding || binding.sessionId !== next.sessionId || binding.writerEpoch !== next.writerEpoch) {
+        recordedOperations.clear()
+      }
       binding = { ...next }
     },
     finishRun(runId: string) {
@@ -178,6 +187,7 @@ export function registerAcpServer(
     },
     clear() {
       binding = undefined
+      recordedOperations.clear()
     },
   }
 }

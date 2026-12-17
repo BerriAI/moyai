@@ -167,6 +167,15 @@ describe("control plane orchestration MCP", () => {
     })
     const bots = parseJson((await call("run-parent", undefined, "list_bots")).result)
     assert.deepEqual(bots.bots.map((b: { id: string }) => b.id), ["bot-enabled"])
+
+    // A bot caller's child inherits botId and cannot escape descendant-only scope to read unrelated sessions
+    const botSession = await orchestrator.createSession({ userId: "alex", title: "Bot Parent", botId: "bot-enabled" })
+    await activeRun(store, botSession.id, "run-bot-parent")
+    const botChildRes = parseJson((await call("run-bot-parent", undefined, "create_session", { title: "Bot Child" })).result)
+    assert.equal(botChildRes.session.botId, "bot-enabled")
+    await activeRun(store, botChildRes.session.id, "run-bot-child")
+    const escapedRead = await call("run-bot-child", undefined, "get_session", { sessionId: parent.id })
+    assert.equal(escapedRead.result?.isError, true)
   })
 
   it("delivers orchestration MCP + peer ACP token to child turns and allows mid-turn steering of children", async (t) => {
@@ -220,8 +229,18 @@ describe("control plane orchestration MCP", () => {
     const created = parseJson((await call("run-parent", undefined, "create_session", {
       title: "Steerable Child",
       prompt: "Start working on feature X",
+      operationKey: "op-child-unique-1",
     })).result)
     const childId = created.session.id as string
+
+    // Retrying create_session with the same operationKey deduplicates instead of creating a duplicate child
+    const retried = parseJson((await call("run-parent", undefined, "create_session", {
+      title: "Steerable Child",
+      prompt: "Start working on feature X",
+      operationKey: "op-child-unique-1",
+    })).result)
+    assert.equal(retried.session.id, childId)
+    assert.equal(retried.deduplicated, true)
 
     // Wait until the child turn reaches the runner
     for (let i = 0; i < 50 && turns.length === 0; i++) {

@@ -145,6 +145,64 @@ describe("sandbox peer ACP adapter", () => {
     })
     assert.equal(afterClear.statusCode, 403)
   })
+
+  it("streams /acp/events to peer observers without disconnecting the control-plane stream", async (t) => {
+    const app = Fastify({ logger: false })
+    const activity = new ActivityTracker()
+    const turn = new TurnStream("run-obs", "sess-obs", 1)
+    const peer = registerAcpServer(app, {
+      activity,
+      currentTurn: () => turn,
+      currentSteering: () => undefined,
+    })
+    await app.listen({ host: "127.0.0.1", port: 0 })
+    t.after(() => app.close())
+
+    const addr = app.server.address()
+    assert.ok(addr && typeof addr !== "string")
+    const token = randomBytes(16).toString("hex")
+    activity.bind("sess-obs", 1)
+    activity.startRun("run-obs")
+    peer.bind({
+      sessionId: "sess-obs",
+      writerEpoch: 1,
+      token,
+      harnessId: "claude-code",
+      nativeSessionId: null,
+      activeRunId: "run-obs",
+    })
+
+    // Simulate primary control-plane stream attached to TurnStream
+    const primaryChunks: string[] = []
+    let primaryEnded = false
+    const fakePrimary = {
+      destroyed: false,
+      writableEnded: false,
+      writableNeedDrain: false,
+      writeHead() {},
+      flushHeaders() {},
+      write(chunk: string) { primaryChunks.push(chunk) },
+      end() { primaryEnded = true },
+      once() {},
+    } as unknown as import("node:http").ServerResponse
+    turn.attach(fakePrimary, 0)
+    turn.emit({ type: "status", message: "started" }, [])
+
+    // Connect peer observer via GET /acp/events
+    const res = await fetch(`http://127.0.0.1:${addr.port}/acp/events`, {
+      headers: { authorization: `Bearer ${token}` },
+    })
+    assert.equal(res.status, 200)
+    assert.equal(primaryEnded, false, "Peer /acp/events must not disconnect the control-plane stream")
+
+    turn.emit({ type: "complete", text: "done" }, [])
+    turn.finish()
+    const peerBody = await res.text()
+    assert.ok(peerBody.includes("started"))
+    assert.ok(peerBody.includes("done"))
+    assert.equal(primaryEnded, true)
+    assert.ok(primaryChunks.join("").includes("done"))
+  })
 })
 
 describe("built-in orchestration skill", () => {

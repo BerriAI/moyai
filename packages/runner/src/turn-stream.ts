@@ -12,6 +12,7 @@ export class TurnStream {
   private dropped = 0
   private bytes = 0
   private response?: { stream: ServerResponse; keepalive: NodeJS.Timeout }
+  private readonly observers = new Set<{ stream: ServerResponse; keepalive: NodeJS.Timeout }>()
   private finished = false
   private completedLine?: string
   private nativeSessionLine?: string
@@ -52,6 +53,26 @@ export class TurnStream {
     })
   }
 
+  /** Attach a passive observer (e.g. peer sandbox ACP) without displacing the control-plane stream. */
+  attachObserver(response: ServerResponse, after: number) {
+    if (!Number.isSafeInteger(after) || after < this.dropped || after > this.dropped + this.lines.length) {
+      throw new StaleWriterError("Runner replay cursor unavailable. Review the workspace before continuing.")
+    }
+    response.writeHead(200, { "content-type": "application/x-ndjson", "cache-control": "no-cache" })
+    response.flushHeaders()
+    for (let i = after - this.dropped; i < this.lines.length; i++) response.write(this.lines[i])
+    if (this.finished) return response.end()
+    const keepalive = setInterval(() => {
+      if (!response.destroyed && !response.writableEnded && !response.writableNeedDrain) response.write("\n")
+    }, this.keepaliveMs).unref()
+    const observer = { stream: response, keepalive }
+    this.observers.add(observer)
+    response.once("close", () => {
+      clearInterval(keepalive)
+      this.observers.delete(observer)
+    })
+  }
+
   emit(event: RunnerStreamEvent, secrets: string[]) {
     const line = JSON.stringify(event, (_key, value) => {
       if (typeof value !== "string") return value
@@ -68,11 +89,22 @@ export class TurnStream {
     }
     this.response?.stream.write(line)
     this.response?.keepalive.refresh()
+    for (const observer of this.observers) {
+      if (!observer.stream.destroyed && !observer.stream.writableEnded) {
+        observer.stream.write(line)
+        observer.keepalive.refresh()
+      }
+    }
   }
 
   finish() {
     this.finished = true
     this.endResponse()
+    for (const observer of this.observers) {
+      clearInterval(observer.keepalive)
+      observer.stream.end()
+    }
+    this.observers.clear()
   }
 
   private endResponse() {

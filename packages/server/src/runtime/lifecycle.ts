@@ -2018,6 +2018,15 @@ export class SessionOrchestrator {
                   await store.updateSession(sessionId, { nativeSessionId: event.nativeSessionId })
                 } else if (type === "message") {
                   await this.record(store, sessionId, run.id, "assistant_segment", payload)
+                } else if (type === "peer_direction") {
+                  const id = steeringOperationId(sessionId, event.operationKey)
+                  if (await store.recordWebhookDelivery(id, "steering")) {
+                    await this.record(store, sessionId, run.id, "user_message", {
+                      text: event.text,
+                      direction: true,
+                      source: { transport: "acp_peer", operationKey: event.operationKey },
+                    })
+                  }
                 } else {
                   if (event.type === "approval_request") {
                     await store.createApproval({
