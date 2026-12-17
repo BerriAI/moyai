@@ -1,5 +1,5 @@
 import React from "react"
-import { ChevronDown, Link2, MessageSquare, Slack, Trash2 } from "lucide-react"
+import { ChevronDown, GitBranch, Link2, MessageSquare, Slack, Trash2 } from "lucide-react"
 import type { Session } from "@moyai/shared"
 import { sessionStatus } from "./SessionStatus"
 
@@ -32,6 +32,32 @@ export function filterHistoryRows(rows: Row[], term: string) {
     [session.title, title, session.lastUserMessage?.text ?? ""].some(value => value.toLowerCase().includes(term))) : rows
 }
 
+function SessionRow({ row: { session, title, preview, isSlack, day, clock }, child, selected, onOpen, onDelete }: {
+  row: Row; child?: boolean; selected: string | null; onOpen(id: string): void; onDelete(session: Session): void
+}) {
+  const Source = child ? GitBranch : isSlack ? Slack : MessageSquare
+  const status = sessionStatus[session.status]
+  const quiet = session.status === "paused" || session.status === "idle"
+  return <div className="sidebar-session">
+    <button className="sidebar-session-link" onClick={() => onOpen(session.id)}
+      aria-current={selected === session.id ? "page" : undefined}
+      title={[session.title, preview, status, day, clock].filter(Boolean).join(" · ")}>
+      <span className="session-byline">
+        <Source size={11} aria-hidden />{child ? "Child" : isSlack ? "Slack" : "Moyai"}
+        {session.linkedFromSessionId && <Link2 size={11} aria-label="Linked session" />}
+        {quiet ? <span className="sr-only">{status}</span> :
+          <span className="session-state" data-status={session.status}>{status}</span>}
+        <time dateTime={session.lastUserMessage?.at ?? session.createdAt}
+          aria-label={`${session.lastUserMessage ? "Last message" : "Created"} ${day}, ${clock}`}>{clock}</time>
+      </span>
+      <span className="session-title">{title}</span>
+      {preview && <span className="session-preview">{preview}</span>}
+    </button>
+    <button className="sidebar-session-delete" aria-label={`Delete session: ${session.title}`}
+      onClick={() => onDelete(session)}><Trash2 size={14} /></button>
+  </div>
+}
+
 export function SessionHistory({ rows, selected, onOpen, onDelete }: {
   rows: Row[]; selected: string | null; onOpen(id: string): void; onDelete(session: Session): void
 }) {
@@ -39,36 +65,38 @@ export function SessionHistory({ rows, selected, onOpen, onDelete }: {
   const yesterday = new Date(today)
   yesterday.setDate(today.getDate() - 1)
   const labels = new Map([[date.format(today), "Today"], [date.format(yesterday), "Yesterday"]])
+  // Group child sessions under their parent; a child whose parent is not listed stays top-level.
+  const listed = new Set(rows.map(row => row.session.id))
+  const children = new Map<string, Row[]>()
   const days = new Map<string, Row[]>()
   for (const row of rows) {
+    const parentId = row.session.parentSessionId
+    if (parentId && parentId !== row.session.id && listed.has(parentId)) {
+      if (!children.has(parentId)) children.set(parentId, [])
+      children.get(parentId)!.push(row)
+      continue
+    }
     if (!days.has(row.day)) days.set(row.day, [])
     days.get(row.day)!.push(row)
   }
+  // Grandchildren flatten into the nearest top-level ancestor's group, one indent deep.
+  const descendants = (id: string, seen: Set<string>): Row[] => {
+    if (seen.has(id)) return []
+    seen.add(id)
+    return (children.get(id) ?? []).flatMap(row => [row, ...descendants(row.session.id, seen)])
+  }
+  const rowProps = { selected, onOpen, onDelete }
   return <>{Array.from(days, ([day, items]) => (
     <details className="session-day" key={day} open>
       <summary>{labels.get(day) ?? day}<ChevronDown size={12} aria-hidden /></summary>
-      {items.map(({ session, title, preview, isSlack, clock }) => {
-        const Source = isSlack ? Slack : MessageSquare
-        const status = sessionStatus[session.status]
-        const quiet = session.status === "paused" || session.status === "idle"
-        return <div key={session.id} className="sidebar-session">
-          <button className="sidebar-session-link" onClick={() => onOpen(session.id)}
-            aria-current={selected === session.id ? "page" : undefined}
-            title={[session.title, preview, status, day, clock].filter(Boolean).join(" · ")}>
-            <span className="session-byline">
-              <Source size={11} aria-hidden />{isSlack ? "Slack" : "Moyai"}
-              {session.linkedFromSessionId && <Link2 size={11} aria-label="Linked session" />}
-              {quiet ? <span className="sr-only">{status}</span> :
-                <span className="session-state" data-status={session.status}>{status}</span>}
-              <time dateTime={session.lastUserMessage?.at ?? session.createdAt}
-                aria-label={`${session.lastUserMessage ? "Last message" : "Created"} ${day}, ${clock}`}>{clock}</time>
-            </span>
-            <span className="session-title">{title}</span>
-            {preview && <span className="session-preview">{preview}</span>}
-          </button>
-          <button className="sidebar-session-delete" aria-label={`Delete session: ${session.title}`}
-            onClick={() => onDelete(session)}><Trash2 size={14} /></button>
-        </div>
+      {items.map(row => {
+        const nested = descendants(row.session.id, new Set())
+        return <React.Fragment key={row.session.id}>
+          <SessionRow row={row} {...rowProps} />
+          {nested.length > 0 && <div className="session-children" role="group" aria-label={`Child sessions of ${row.session.title}`}>
+            {nested.map(childRow => <SessionRow key={childRow.session.id} row={childRow} child {...rowProps} />)}
+          </div>}
+        </React.Fragment>
       })}
     </details>
   ))}</>
