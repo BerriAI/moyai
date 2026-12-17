@@ -5,6 +5,11 @@
   padding: 28px 32px 48px;
 }
 
+.settings-content .an-panel {
+  overflow: visible;
+  padding: 0;
+}
+
 .an-inner {
   max-width: 1240px;
   margin: 0 auto;

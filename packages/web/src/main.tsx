@@ -37,7 +37,6 @@ import { ErrorBoundary } from "./components/ErrorBoundary"
 import { installChunkReloadHandlers, isChunkLoadError, reloadOnceOnChunkError, type ChunkReloadDeps } from "./chunkReload"
 
 const Settings = React.lazy(() => import("./components/Settings"))
-const UsageAnalyticsPanel = React.lazy(() => import("./components/UsageAnalyticsPanel"))
 const emptyTimeline = createSessionTimeline().snapshot()
 const initialDefaults = { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" }
 
@@ -691,17 +690,6 @@ function App({ account, onAccountChange }: {
             }}
           />
         )}
-        {activeTab === "analytics" && (
-          <React.Suspense fallback={<p role="status">Loading usage analytics…</p>}>
-            <UsageAnalyticsPanel
-              onOpenSession={(id) => {
-                setActiveTab("sessions")
-                navigateSession(id)
-                void refreshSessions().catch(() => {})
-              }}
-            />
-          </React.Suspense>
-        )}
         {activeTab === "integrations" && (
           <IntegrationsPanel
             onOpenSlackSettings={openSlackSettings}
@@ -715,6 +703,11 @@ function App({ account, onAccountChange }: {
             <Settings account={account} onAccountChange={onAccountChange} section={settingsSection} onSelectSection={setSettingsSection}
               harnesses={harnesses} models={models} modelsError={modelError}
               onCatalogChange={refreshHarnessCatalog}
+              onOpenSession={(id) => {
+                setActiveTab("sessions")
+                navigateSession(id)
+                void refreshSessions().catch(() => {})
+              }}
               onGatewayChange={settings => {
                 setGatewayRevision(settings.updatedAt)
                 onAccountChange({
