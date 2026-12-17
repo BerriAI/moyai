@@ -41,6 +41,12 @@ test("nests child sessions under their parent; orphans stay top-level", () => {
   assert.match(topLevel, /Build the dashboard/)
   assert.doesNotMatch(topLevel, /Write the API layer</)
   assert.match(markup, /Stray child/)
+  // Search results stay flat so the first visible row is the one Enter opens (results[0]).
+  const flatMarkup = renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([parent, child, orphan], new Set()), flat: true, selected: null, onOpen() {}, onDelete() {},
+  }))
+  assert.doesNotMatch(flatMarkup, /class="session-children"/)
+  assert.ok(flatMarkup.indexOf("Write the API layer") < flatMarkup.indexOf("Build the dashboard"))
 })
 
 test("keeps Slack formatting out of the title and avoids repeating an automatic title", () => {

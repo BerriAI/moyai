@@ -58,20 +58,21 @@ function SessionRow({ row: { session, title, preview, isSlack, day, clock }, chi
   </div>
 }
 
-export function SessionHistory({ rows, selected, onOpen, onDelete }: {
-  rows: Row[]; selected: string | null; onOpen(id: string): void; onDelete(session: Session): void
+export function SessionHistory({ rows, flat = false, selected, onOpen, onDelete }: {
+  rows: Row[]; flat?: boolean; selected: string | null; onOpen(id: string): void; onDelete(session: Session): void
 }) {
   const today = new Date()
   const yesterday = new Date(today)
   yesterday.setDate(today.getDate() - 1)
   const labels = new Map([[date.format(today), "Today"], [date.format(yesterday), "Yesterday"]])
   // Group child sessions under their parent; a child whose parent is not listed stays top-level.
+  // Search results stay flat so the displayed order matches the ranked order Enter opens.
   const listed = new Set(rows.map(row => row.session.id))
   const children = new Map<string, Row[]>()
   const days = new Map<string, Row[]>()
   for (const row of rows) {
     const parentId = row.session.parentSessionId
-    if (parentId && parentId !== row.session.id && listed.has(parentId)) {
+    if (!flat && parentId && parentId !== row.session.id && listed.has(parentId)) {
       if (!children.has(parentId)) children.set(parentId, [])
       children.get(parentId)!.push(row)
       continue
@@ -92,7 +93,7 @@ export function SessionHistory({ rows, selected, onOpen, onDelete }: {
       {items.map(row => {
         const nested = descendants(row.session.id, new Set())
         return <React.Fragment key={row.session.id}>
-          <SessionRow row={row} {...rowProps} />
+          <SessionRow row={row} child={flat && Boolean(row.session.parentSessionId)} {...rowProps} />
           {nested.length > 0 && <div className="session-children" role="group" aria-label={`Child sessions of ${row.session.title}`}>
             {nested.map(childRow => <SessionRow key={childRow.session.id} row={childRow} child {...rowProps} />)}
           </div>}

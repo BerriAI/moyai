@@ -179,7 +179,7 @@ export function Sidebar({
       </label>
       <div className="session-list">
         {!results.length && <p role="status">{term ? "No matching sessions" : "No sessions yet"}</p>}
-        <SessionHistory key={term ? "search" : "recent"} rows={results}
+        <SessionHistory key={term ? "search" : "recent"} rows={results} flat={Boolean(term)}
           selected={activeTab === "sessions" ? activeSessionId : null} onOpen={open} onDelete={setDeleting} />
       </div>
     </SidebarPane>}
