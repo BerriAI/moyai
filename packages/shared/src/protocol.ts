@@ -102,6 +102,8 @@ export const RunnerTurnRequestSchema = z.object({
   gatewayBaseUrl: z.string(),
   gatewayApiKey: z.string(),
   gitHubRefresh: z.object({ capability: z.string().min(1), expiresAt: z.number().finite(), repositories: z.array(z.string()) }).optional(),
+  // Per-turn grant for minting workload identity OIDC tokens from inside the sandbox.
+  workloadIdentity: z.object({ url: z.string().min(1), capability: z.string().min(1), expiresAt: z.number().finite() }).optional(),
   gatewayModelMetadata: z.object({ nonChat: z.array(z.string()), policy: ModelPolicySchema.optional() }).optional(),
   gatewayMcpToken: z.string().optional(),
   gatewayImageToken: z.string().min(1).optional(),

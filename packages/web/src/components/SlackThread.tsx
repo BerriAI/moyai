@@ -2,6 +2,7 @@ import { slackMessageUrl } from "@moyai/shared"
 import React from "react"
 import { Slack } from "lucide-react"
 import { Attachment } from "./Attachment"
+import { Markdown } from "./Markdown"
 import type { Session, SessionEvent, SlackThreadPage } from "@moyai/shared"
 import { api } from "../v2-api"
 import { accessDenied, slackHistory } from "./slackHistory"
@@ -100,7 +101,7 @@ export function SlackMessage({ message, sessionId }: { message: SlackMessageView
       </time>}
       {edited && <span>Edited</span>}
     </a>
-    {text}
+    <Markdown text={text} breaks />
     {!!message.files?.length && <div className="message-attachments">
       {message.files.map(file => {
         const src = `/api/integrations/slack/threads/${encodeURIComponent(sessionId)}/files/${encodeURIComponent(ts)}/${encodeURIComponent(file.id)}`
