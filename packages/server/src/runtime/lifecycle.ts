@@ -172,6 +172,8 @@ function isUnusableSandbox(error: unknown): boolean {
   return error instanceof StaleSandboxError || isDeletedSandbox(error)
 }
 
+class StaleRunnerIdentity extends StaleSandboxError {}
+
 const transcriptKinds: readonly SessionEventKind[] = [
   "generated_image",
   "user_message", "assistant_delta", "thought_delta", "plan", "assistant_message", "tool_call", "tool_result",
@@ -1440,11 +1442,11 @@ export class SessionOrchestrator {
       : activity.sandboxId === session.sandboxId
     if (!matches || (activity.sessionId !== null && activity.sessionId !== session.id) ||
         activity.writerEpoch > session.writerEpoch) {
-      throw new StaleSandboxError(session.sandboxId!, "its endpoint no longer serves this workspace")
+      throw new StaleRunnerIdentity(session.sandboxId!, "its endpoint no longer serves this workspace")
     }
   }
 
-  private async clearStaleBinding(session: Session, run: Run, recovery?: Recovery) {
+  private async clearStaleBinding(session: Session, run: Run, release: boolean, recovery?: Recovery) {
     const clear = async (store: Store) => {
       const current = await store.getSession(session.id)
       if (!current || current.sandboxId !== session.sandboxId || current.writerEpoch !== session.writerEpoch) {
@@ -1455,7 +1457,7 @@ export class SessionOrchestrator {
       return unbound!
     }
     const unbound = await (recovery ? this.writeRun(run, recovery, clear) : this.store.withSession(session.id, clear))
-    this.releaseStaleSandbox(session)
+    if (release) this.releaseStaleSandbox(session)
     return unbound
   }
 
@@ -1729,6 +1731,7 @@ export class SessionOrchestrator {
         status: "completed" | "interrupted" | "failed", text: string, completion?: { usage?: Record<string, number>; segments?: string[] },
         reclaimed?: Session,
         allowCancelledAllocationFailure = false,
+        releaseReclaimed = true,
       ): Promise<boolean> => {
         let released: Session | undefined
         const apply = async (store: Store) => {
@@ -1754,7 +1757,7 @@ export class SessionOrchestrator {
         const finished = !recovery
           ? await this.store.withSession(sessionId, tx => apply(tx))
           : await this.writeRun(run, recovery, apply, allowCancelledAllocationFailure)
-        if (finished && released) this.releaseStaleSandbox(released)
+        if (finished && released && releaseReclaimed) this.releaseStaleSandbox(released)
         reapAfterTurn = Boolean(finished && !released && followup?.run.sessionId !== sessionId)
         if (finished && status === "failed") {
           span.setStatus({ code: SpanStatusCode.ERROR, message: text })
@@ -1811,7 +1814,7 @@ export class SessionOrchestrator {
             const candidate = boundSession ?? current
             if (submitted || replacement || !candidate.sandboxId || !isUnusableSandbox(error)) throw error
             recovery?.signal.throwIfAborted()
-            current = await this.clearStaleBinding(candidate, run, recovery)
+            current = await this.clearStaleBinding(candidate, run, !(error instanceof StaleRunnerIdentity), recovery)
           }
         }
         const { session, target, leaseRenewed } = workspace
@@ -2116,7 +2119,8 @@ export class SessionOrchestrator {
           ? candidate : undefined)
         if (candidate?.sandboxId && isUnusableSandbox(error)) {
           const failure = submitted ? await this.diagnoseRunnerLoss(binding, recovery?.signal) : undefined
-          await finish("failed", failure ?? (submitted ? sandboxReclaimed : admissionUnavailable), undefined, candidate)
+          await finish("failed", failure ?? (submitted ? sandboxReclaimed : admissionUnavailable), undefined, candidate,
+            false, !(error instanceof StaleRunnerIdentity))
           return
         }
         if (submitted && error instanceof Error) {
@@ -2395,7 +2399,7 @@ export class SessionOrchestrator {
       if ((activity.sessionId != null && activity.sessionId !== session.id) ||
           (activity.sandboxId !== undefined && activity.sandboxId !== session.sandboxId) ||
           activity.writerEpoch > session.writerEpoch) {
-        throw new StaleSandboxError(session.sandboxId, "its endpoint no longer serves this workspace")
+        throw new StaleRunnerIdentity(session.sandboxId, "its endpoint no longer serves this workspace")
       }
       if (!activity.canRelease) {
         throw Object.assign(new Error(activity.reason ?? "Cannot release sandbox while work is active"), { statusCode: 409 })

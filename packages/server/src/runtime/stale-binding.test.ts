@@ -346,14 +346,12 @@ for (const [description, sandboxId, sessionId] of [
     assert.equal(retry.status, "completed", retry.error ?? undefined)
     assert.deepEqual(intruder.turns, [])
     assert.deepEqual(replacement.turns, ["Retry against the wrong runner"])
+    assert.equal(f.kill.mock.callCount(), 0)
   })
 }
 
 test("fails without submitting if the replacement runner is also invalid", async t => {
   const f = await incidentFixture(t)
-  const pendingKills: Array<() => void> = []
-  f.kill.mock.mockImplementation(() => new Promise<void>(resolve => pendingKills.push(resolve)))
-  t.after(() => { for (const resolve of pendingKills) resolve() })
   const wrongRunner = f.healthy("wrong-sandbox")
   f.pods.set("http://pod-1.test", wrongRunner)
   f.pods.set("http://pod-2.test", wrongRunner)
@@ -363,7 +361,7 @@ test("fails without submitting if the replacement runner is also invalid", async
   assert.equal(f.allocations(), 2)
   assert.deepEqual(wrongRunner.turns, [])
   assert.equal((await f.store.getSession(f.session.id))?.sandboxId, null)
-  assert.deepEqual(f.kill.mock.calls.map(call => call.arguments), [["sandbox-1"], ["sandbox-2"]])
+  assert.equal(f.kill.mock.callCount(), 0)
 })
 
 test("re-restores the checkpoint when a pre-submit failure strands a fresh binding", async t => {
