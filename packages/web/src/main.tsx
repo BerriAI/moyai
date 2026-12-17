@@ -47,7 +47,6 @@ function App({ account, onAccountChange }: {
     const params = new URLSearchParams(window.location.search)
     return { result: params.get("github"), error: params.get("github_error") }
   })
-  const [automationTrigger, setAutomationTrigger] = React.useState<"slack" | "webhook" | undefined>()
   const [sessionsCollapsed, setSessionsCollapsed] = React.useState(false)
   const [settingsCollapsed, setSettingsCollapsed] = React.useState(false)
   const [mobileOpen, setMobileOpen] = React.useState(false)
@@ -680,9 +679,6 @@ function App({ account, onAccountChange }: {
         )}
         {activeTab === "automations" && (
           <AutomationsPanel
-            initialTrigger={automationTrigger}
-            onInitialTriggerConsumed={() => setAutomationTrigger(undefined)}
-            onNavigateIntegrations={() => setActiveTab("integrations")}
             onOpenSession={(id) => {
               setActiveTab("sessions")
               navigateSession(id)
@@ -695,7 +691,7 @@ function App({ account, onAccountChange }: {
             onOpenSlackSettings={openSlackSettings}
             onOpenGitHubSettings={openGitHubSettings}
             gatewaySignIn={Boolean(account?.gatewaySignIn)}
-            onCreateAutomation={(provider) => { setAutomationTrigger(provider); setActiveTab("automations") }}
+            onViewAutomations={() => setActiveTab("automations")}
           />
         )}
         {activeTab === "settings" && account && (

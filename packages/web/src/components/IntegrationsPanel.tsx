@@ -31,11 +31,11 @@ interface IntegrationsPanelProps {
   onOpenGitHubSettings: () => void
   gatewaySignIn?: boolean
   onOpenSlackSettings?: () => void
-  onCreateAutomation: (provider: IntegrationProvider) => void
+  onViewAutomations: () => void
 }
 
 export function IntegrationsPanel({
-  onOpenGitHubSettings, gatewaySignIn, onCreateAutomation, onOpenSlackSettings,
+  onOpenGitHubSettings, gatewaySignIn, onViewAutomations, onOpenSlackSettings,
 }: IntegrationsPanelProps) {
   const [mcps, setMcps] = React.useState<GatewayMcpServer[]>([])
   const [dashboardUrl, setDashboardUrl] = React.useState<string>()
@@ -187,7 +187,7 @@ export function IntegrationsPanel({
 
       <ManagementDialog open={Boolean(trigger)} onOpenChange={open => { if (!open) setSelectedTrigger(null) }}
         title={trigger?.name ?? "Automation trigger"}
-        footer={<Button onClick={() => { if (selectedTrigger) onCreateAutomation(selectedTrigger) }}><Plus />New automation</Button>}>
+        footer={<Button onClick={onViewAutomations}>View automations</Button>}>
         {trigger && <div className="integration-details">
           {triggersLoading ? <p role="status">Checking verification…</p> : !selectedStatus ?
             <ErrorNotice>Verification unavailable.<Button variant="ghost" onClick={() => void refreshTriggers()}>Retry</Button></ErrorNotice> : <>

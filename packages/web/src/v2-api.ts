@@ -288,8 +288,6 @@ export const api = {
     }),
 
   listAutomations: () => req<{ automations: Automation[]; schedulerTimezone?: string; nextRuns?: Record<string, string | null> }>("/api/automations"),
-  createAutomation: (body: Partial<Automation> & { name: string; prompt: string }) =>
-    req<{ automation: Automation }>("/api/automations", { method: "POST", body: JSON.stringify(body) }),
   updateAutomation: (id: string, body: Partial<Automation>) =>
     req<{ automation: Automation }>(`/api/automations/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
   runAutomation: (id: string) =>
