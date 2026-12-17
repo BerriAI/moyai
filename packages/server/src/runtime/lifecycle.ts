@@ -101,6 +101,10 @@ interface TurnActor {
 }
 
 type QueuedFollowup = { run: Run; actor?: TurnActor; event?: SessionEvent }
+type RunFinalization = [
+  run: Run, status: "completed" | "interrupted" | "failed", text: string,
+  options?: { preserveSessionStatus?: boolean; usage?: Record<string, number>; submitted?: boolean; segments?: string[] },
+]
 
 interface Recovery {
   workerId: string
@@ -1018,7 +1022,7 @@ export class SessionOrchestrator {
   async recoverTurn(command: SessionCommand, signal: AbortSignal) {
     if (!await this.durable?.hasCommand(command)) return
     const workerId = randomUUID()
-    const claim = await this.durable!.withSession(command.sessionId, async (tx, session) => {
+    const claim = await this.withRunFinalization(command.sessionId, async (tx, session, finish) => {
       const run = await tx.getRun(command.runId)
       if (!run || run.finishedAt || run.sessionId !== session.id) return
       // The abandonment clock covers both lease renewal and the storage-derived runner deadline.
@@ -1030,7 +1034,7 @@ export class SessionOrchestrator {
       if (!state.submitted) {
         if (await tx.hasDeliveredInterrupt(run.id)) {
           signal.throwIfAborted()
-          await this.finishRun(tx, run, "interrupted", "Run interrupted by user")
+          await finish(run, "interrupted", "Run interrupted by user")
           return
         }
         await tx.updateRun(run.id, { status: "running" })
@@ -1055,11 +1059,11 @@ export class SessionOrchestrator {
     const sameBinding = run.sandboxId === session.sandboxId && run.writerEpoch === session.writerEpoch
     const failure = sameBinding ? await this.diagnoseRunnerLoss(session) : undefined
     if (sameBinding && !failure && session.sandboxId && session.sandboxEndpoint) await this.fenceRunner(session, command.runId)
-    await this.durable.withSession(command.sessionId, async tx => {
+    await this.withRunFinalization(command.sessionId, async (tx, _session, finish) => {
       if (!await tx.ownsTurn(command.runId, workerId)) return
       const run = await tx.getRun(command.runId)
       if (!run || run.finishedAt || run.sessionId !== command.sessionId) return
-      await this.finishRun(tx, run, "failed", failure ?? unavailable, { submitted: true })
+      await finish(run, "failed", failure ?? unavailable, { submitted: true })
     })
   }
 
@@ -1088,7 +1092,7 @@ export class SessionOrchestrator {
     const { session, run, submitted } = binding
     const reclaimed = submitted && run.sandboxId === session.sandboxId && run.writerEpoch === session.writerEpoch
       && await this.fenceRunner(session, run.id)
-    await durable.withSession(command.sessionId, async (tx, currentSession) => {
+    await this.withRunFinalization(command.sessionId, async (tx, currentSession, finish) => {
       if (!await tx.ownsTurn(run.id, workerId)) return
       const current = await tx.getRun(run.id)
       if (!current || current.finishedAt) return
@@ -1097,7 +1101,7 @@ export class SessionOrchestrator {
         await this.record(tx, session.id, run.id, "sandbox_released", { sandboxId: session.sandboxId })
       }
       const reason = timedOut ? "The turn activity timed out" : "The turn activity was cancelled"
-      await this.finishRun(tx, current, timedOut ? "failed" : "interrupted", `${reason}. Review the workspace and any external actions before retrying.`)
+      await finish(current, timedOut ? "failed" : "interrupted", `${reason}. Review the workspace and any external actions before retrying.`)
     })
   }
 
@@ -1124,11 +1128,11 @@ export class SessionOrchestrator {
 
   async failClosedWorkflowTurn(command: DeliveredTurn, status: string) {
     if (!this.durable) return
-    const running = await this.durable.withSession(command.sessionId, async (tx, session) => {
+    const running = await this.withRunFinalization(command.sessionId, async (tx, session, finish) => {
       if (!await tx.hasSubmittedWorkflowTurn(command)) return
       const run = await tx.getRun(command.runId)
       if (!run || run.finishedAt || run.sessionId !== session.id) return
-      await this.finishRun(tx, run, "failed", `The session workflow ended (${status}) before the turn finished.`, {
+      await finish(run, "failed", `The session workflow ended (${status}) before the turn finished.`, {
         preserveSessionStatus: true,
       })
       await tx.reconcileSessionStatusFromNewestRun(session.id)
@@ -1624,12 +1628,24 @@ export class SessionOrchestrator {
     }
   }
 
-  private async finishRun(
-    store: Store, run: Run, status: "completed" | "interrupted" | "failed", text: string,
-    { preserveSessionStatus, usage, submitted, segments }: {
-      preserveSessionStatus?: boolean; usage?: Record<string, number>; submitted?: boolean; segments?: string[]
-    } = {},
-  ) {
+  private async withRunFinalization<T>(sessionId: string, write: (
+    store: PostgresStore, session: Session,
+    finish: (...args: RunFinalization) => Promise<QueuedFollowup | undefined>,
+  ) => Promise<T>): Promise<T> {
+    let reap = false
+    const result = await this.durable!.withSession(sessionId, (tx, session) =>
+      write(tx, session, async (...args) => {
+        const followup = await this.finishRun(tx, ...args)
+        reap = followup?.run.sessionId !== sessionId
+        return followup
+      }))
+    if (reap) void this.reapAfterTurn(sessionId)
+    return result
+  }
+
+  private async finishRun(store: Store, ...[run, status, text, {
+    preserveSessionStatus, usage, submitted, segments,
+  } = {}]: RunFinalization) {
     const { sessionId } = run
     const failed = status === "failed"
     if (failed) moyaiMetrics.runFailures.add(1, { harness: run.harnessId })
@@ -1739,7 +1755,7 @@ export class SessionOrchestrator {
           ? await this.store.withSession(sessionId, tx => apply(tx))
           : await this.writeRun(run, recovery, apply, allowCancelledAllocationFailure)
         if (finished && released) this.releaseStaleSandbox(released)
-        reapAfterTurn = Boolean(finished && !released && !followup)
+        reapAfterTurn = Boolean(finished && !released && followup?.run.sessionId !== sessionId)
         if (finished && status === "failed") {
           span.setStatus({ code: SpanStatusCode.ERROR, message: text })
         }
@@ -1858,7 +1874,7 @@ export class SessionOrchestrator {
             // A Stop can also be delivered after the claim while the request is being built.
             // Check again in the same transaction that would mark the turn submitted.
             let stopped = false
-            await withPreSubmitSpan("submit_write", () => this.writeRun(run, recovery, async store => {
+            const finished = await withPreSubmitSpan("submit_write", () => this.writeRun(run, recovery, async store => {
               if (!(store instanceof PostgresStore)) return
               const current = await store.getRun(run.id)
               if (!current || current.finishedAt) {
@@ -1866,12 +1882,13 @@ export class SessionOrchestrator {
                 return
               }
               if (await store.hasDeliveredInterrupt(run.id)) {
-                await this.finishRun(store, current, "interrupted", "Run interrupted by user")
+                followup = await this.finishRun(store, current, "interrupted", "Run interrupted by user")
                 stopped = true
-                return
+                return true
               }
               await store.markSubmitted(run.id, admissionScope ?? null, Boolean(effectiveRestoreUrl))
             }))
+            if (finished) reapAfterTurn = followup?.run.sessionId !== sessionId
             if (stopped) return
           }
           submitted = true
@@ -2128,7 +2145,7 @@ export class SessionOrchestrator {
         clearInterval(renewal)
         await response?.body?.cancel().catch(() => {})
         this.dispatchTaskFollowup(followup)
-        if (reapAfterTurn) await this.reapAfterTurn(sessionId)
+        if (reapAfterTurn) void this.reapAfterTurn(sessionId)
       }
     }, { parentContext })
   }
@@ -2191,14 +2208,14 @@ export class SessionOrchestrator {
     const session = await this.store.getSession(sessionId)
     if (!session) return false
     if (this.durable) {
-      return this.durable.withSession(sessionId, async (tx, current) => {
+      return this.withRunFinalization(sessionId, async (tx, current, finish) => {
         const run = (await tx.openTurn(sessionId))?.run
         if (!run) return false
         if (run.status === "queued") {
           // A turn parked while waiting for warm capacity left the session
           // allocating with no runner bound; release that status with the run.
           const parkedAllocating = current.status === "allocating" && !current.sandboxId
-          await this.finishRun(tx, run, "interrupted", "Run interrupted by user", { preserveSessionStatus: !parkedAllocating })
+          await finish(run, "interrupted", "Run interrupted by user", { preserveSessionStatus: !parkedAllocating })
           return true
         }
         await this.enqueueInterrupt(tx, current, run.id)
@@ -2327,25 +2344,23 @@ export class SessionOrchestrator {
           if (typeof ok !== "boolean") throw new Error("Unexpected interrupt response")
           const completion = result === undefined ? undefined : RunnerStreamEventSchema.parse(result)
           if (completion && completion.type !== "complete") throw new Error("Unexpected interrupt result")
-          const delivered = await durable.withSession(session.id, async (tx, current) => {
+          return this.withRunFinalization(session.id, async (tx, current, finish) => {
             const active = await tx.getRun(run.id)
-            if (!active || active.sessionId !== current.id) return {}
-            if (active.finishedAt) return { delivered: true }
+            if (!active || active.sessionId !== current.id) return
+            if (active.finishedAt) return true
             if (active.sandboxId !== run.sandboxId || active.writerEpoch !== run.writerEpoch ||
                 current.sandboxId !== run.sandboxId || current.writerEpoch !== run.writerEpoch) {
               throw new Error("Runner binding changed during interrupt")
             }
-            if (ok) return {}
+            if (ok) return
             if (completion) {
               if (typeof nativeSessionId === "string" && nativeSessionId !== current.nativeSessionId) {
                 await tx.updateSession(session.id, { nativeSessionId })
               }
-              await this.finishRun(tx, active, "completed", completion.text, completion)
-            } else await this.finishRun(tx, active, "interrupted", "Run interrupted by user")
-            return { delivered: true, finalized: true }
+              await finish(active, "completed", completion.text, completion)
+            } else await finish(active, "interrupted", "Run interrupted by user")
+            return true
           })
-          if (delivered.finalized) void this.reapAfterTurn(session.id)
-          return delivered.delivered
         } else if (command.kind === "approval") {
           const approval = await this.store.getApproval(command.id)
           if (!approval || approval.runId !== run.id || approval.status === "pending") return

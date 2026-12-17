@@ -13,7 +13,7 @@ import { brotliCompressSync, brotliDecompressSync, gzipSync, gunzipSync } from "
 import { CHECKPOINT_UPLOAD_MARGIN_MS } from "@moyai/shared"
 import pg from "pg"
 import { createRunnerApp } from "@moyai/runner"
-import type { RunnerTurnRequest } from "@moyai/shared"
+import type { RunnerTurnRequest, Session } from "@moyai/shared"
 import { Sandbox, SandboxApiException } from "@alibaba-group/opensandbox"
 import { NativeConnection, Worker } from "@temporalio/worker"
 import { loadConfig } from "./config.js"
@@ -862,6 +862,43 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal((await server.store.getSession(sessionId))?.status, "paused")
     assert.ok((await server.store.listEvents(sessionId)).some(event => event.kind === "sandbox_released"))
   })
+
+  for (const path of ["interruptSession", "recoverTurn"] as const) {
+    it(`reaps a zero-idle-timeout sandbox when ${path} finishes a queued turn`, async t => {
+      const { server, createSource } = await harnessSwitchFixture(t)
+      const sessionId = await createSource("Start work")
+      const [previous] = await server.store.listRuns(sessionId)
+      const run = await server.store.createRun({
+        ...previous!, id: "queued-stop", operationKey: "queued-stop", status: "queued", finishedAt: null,
+      })
+      await server.store.appendEvent(sessionId, run.id, "user_message", { text: "Queued work" })
+      const orchestrator = server.orchestrator as unknown as { durable: object; config: ReturnType<typeof loadConfig> }
+      orchestrator.durable = {
+        hasCommand: async () => true,
+        withSession: (id: string, fn: (tx: Store, session: Session) => Promise<unknown>) =>
+          server.store.withSession(id, (tx, session) => fn(Object.assign(tx, {
+            claimTurn: async () => ({ submitted: false }),
+            hasDeliveredInterrupt: async () => true,
+          }), session)),
+      }
+      orchestrator.config.blueprintIdleTimeouts = { "portable-default": 0 }
+
+      if (path === "interruptSession") {
+        assert.equal(await server.orchestrator.interruptSession(sessionId), true)
+      } else {
+        await server.orchestrator.recoverTurn(
+          { kind: "turn", id: run.id, runId: run.id, sessionId }, new AbortController().signal,
+        )
+      }
+      assert.equal((await server.store.getRun(run.id))?.status, "interrupted")
+      for (let attempt = 0; attempt < 150; attempt++) {
+        if ((await server.store.listEvents(sessionId)).some(event => event.kind === "sandbox_released")) break
+        await delay(20)
+      }
+      assert.equal((await server.store.getSession(sessionId))?.status, "paused")
+      assert.ok((await server.store.listEvents(sessionId)).some(event => event.kind === "sandbox_released"))
+    })
+  }
 
   it("continues in a fresh workspace when the saved checkpoint is missing", async t => {
     const { server, checkpointDir, createSource, send, workspaceFor } = await harnessSwitchFixture(t)
