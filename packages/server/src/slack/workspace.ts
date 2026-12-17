@@ -803,9 +803,12 @@ export class SlackWorkspace {
   }
 
   // A DM persists where an ephemeral is lost on reload. The link is already saved, so Slack never holds or fails it.
-  announceLink(installation: string, slackUserId: string) {
+  announceLink(installation: string, slackUserId: string, reason: "link" | "sign-in" = "link") {
+    const text = reason === "sign-in"
+      ? "✅ You’re signed back in to Moyai. Please resend your message where you first sent it."
+      : "✅ You’re successfully connected to Moyai."
     void this.activeBotToken(installation)
-      .then(botToken => botToken && this.deliver(botToken, { channel: slackUserId, senderId: slackUserId }, "✅ You’re successfully connected to Moyai."))
+      .then(botToken => botToken && this.deliver(botToken, { channel: slackUserId, senderId: slackUserId }, text))
       .catch(() => console.warn("Slack link confirmation failed"))
   }
 

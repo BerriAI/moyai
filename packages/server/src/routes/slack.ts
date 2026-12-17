@@ -27,6 +27,7 @@ const preferences = z.object({
 const profileLink = z.object({
   token: z.string().max(1024).regex(/^[\w-]+\.[\w-]+$/), allowTools: z.boolean().optional(),
 }).strict()
+const signInLink = z.object({ token: z.string().max(1024).regex(/^[\w-]+$/) }).strict()
 
 function readProfileLink(body: unknown) {
   const parsed = profileLink.safeParse(body)
@@ -272,6 +273,14 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
       const { allowOrganization, sender } = await slack.messages.link(settings.installation, code, getRequestUser(request, config)!, allowTools, allowChannelTools)
       slack.announceLink(settings.installation, sender)
       return { ok: true, allowOrganization }
+    })
+    routes.post("/api/integrations/slack/sign-in", { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } }, async request => {
+      const settings = await slack.current()
+      const parsed = signInLink.safeParse(request.body)
+      if (!settings?.botToken || !parsed.success) throw invalidProfileLink()
+      const sender = await slack.messages.confirmSignIn(settings.installation, parsed.data.token, getRequestUser(request, config)!)
+      if (sender) slack.announceLink(settings.installation, sender, "sign-in")
+      return { ok: true }
     })
     routes.post("/api/integrations/slack/profile-link/preview", { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } }, async request => {
       return slack.confirmProfileLink(readProfileLink(request.body).token)

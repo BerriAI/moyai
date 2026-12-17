@@ -421,10 +421,48 @@ export class WorkspaceMessages {
     return !this.login || !account.revision || this.login.hasActiveGrant(account.userId, account.revision, scope)
   }
 
-  async hasProfileBinding(installation: string, senderId: string) {
+  private async boundLinkId(installation: string, senderId: string) {
     const key = `${this.channel.id}:sender:${installation}:${senderId}`
-    const account = this.sender(key, await this.store.getGatewayGrant(key))?.account
-    return Boolean(account && (!this.login || account.revision) && await this.accountActive(account, "binding"))
+    const link = this.sender(key, await this.store.getGatewayGrant(key))
+    const account = link?.account
+    if (account && (!this.login || account.revision) && await this.accountActive(account, "binding")) return link.linkId
+  }
+
+  async hasProfileBinding(installation: string, senderId: string) {
+    return Boolean(await this.boundLinkId(installation, senderId))
+  }
+
+  // This identifies the prompt, never the person signing in. Only the original
+  // sender's active account can acknowledge it after the browser returns.
+  private async signInPrompt(installation: string, senderId: string, expectedLinkId?: string | null) {
+    const linkId = await this.boundLinkId(installation, senderId)
+    if (!linkId || (expectedLinkId !== undefined && linkId !== expectedLinkId)) return
+    const token = this.box.seal(`${this.channel.id}:sign-in:${installation}`, {
+      senderId, linkId, nonce: randomUUID(), expiresAt: Date.now() + 5 * 60_000,
+    })
+    const url = `${this.publicUrl}/#${this.channel.id}_sign_in=${token}`
+    return `Your ${this.channel.name} profile is still linked. [Sign in to Moyai](<${url}>) with the same account, then send your message again. This link expires in five minutes.`
+  }
+
+  async confirmSignIn(installation: string, token: string, user: Pick<AuthUser, "id" | "teamId">) {
+    const pending = this.box.open<{ senderId: string; linkId: string; nonce: string; expiresAt: number }>(
+      `${this.channel.id}:sign-in:${installation}`, token,
+    )
+    if (!pending || pending.expiresAt <= Date.now()) throw invalidProfileLink()
+    const sender = await this.linkedSender(installation, { userId: user.id, teamId: user.teamId }, pending.senderId)
+    if (!sender || sender.linkId !== pending.linkId) {
+      throw new WorkspaceError("Sign in with the Moyai account linked to your Slack profile, then reopen the link.", 403)
+    }
+    // The login lookup above may renew credentials. Recheck the link under
+    // the sender lock before claiming the confirmation on any replica.
+    const key = `${this.channel.id}:sender:${installation}:${sender.senderId}`
+    let first = false
+    await this.store.updateGatewayGrant(key, async (raw, tx) => {
+      if (this.sender(key, raw)?.linkId !== pending.linkId || pending.expiresAt <= Date.now()) throw invalidProfileLink()
+      first = await tx.recordWebhookDelivery(`${this.channel.id}:sign-in:${pending.nonce}`, this.channel.id)
+      return raw
+    })
+    return first ? sender.senderId : undefined
   }
 
   async issueProfileLink(
@@ -633,7 +671,6 @@ export class WorkspaceMessages {
       return `Open ${this.publicUrl} → Integrations → Link ${this.channel.name}. Paste this private code within five minutes: \`${code}\``
     }
     const instruction = "Send me `link` in a direct message to connect your Moyai account."
-    const signIn = `Your ${this.channel.name} profile is still linked. Sign in to Moyai at ${this.publicUrl} with the same account, then try again.`
     // Follow-ups share a single admission queue, including directions from teammates.
     const threadStartKey = `${this.channel.id}:starting:${installation}:${context.conversation.id}`
     const queueKey = `${this.channel.id}:follow-ups:${installation}:${context.conversation.id}`
@@ -688,7 +725,8 @@ export class WorkspaceMessages {
       const author = await this.activeProfile(sender.id, link)
       if (!author) {
         if (context.followUpOnly || !await dedupe()) return
-        if (link?.account && await this.hasProfileBinding(installation, sender.id)) return signIn
+        const signIn = link?.account && await this.signInPrompt(installation, sender.id, link.linkId)
+        if (signIn) return signIn
         if (context.offerProfileLink && await context.offerProfileLink().then(() => true, () => false)) return
         return instruction
       }
@@ -861,7 +899,7 @@ export class WorkspaceMessages {
       if (error instanceof WatchError || error instanceof WorkspaceAccessRevoked) return
       if (error instanceof SignInRequired) {
         if (context.followUpOnly) return
-        return await this.hasProfileBinding(installation, sender.id) ? signIn : instruction
+        return await this.signInPrompt(installation, sender.id, context.linkId) ?? instruction
       }
       if (error instanceof SessionBusy) return error.message
       // An inbox owns this event until admission succeeds. Let it retry

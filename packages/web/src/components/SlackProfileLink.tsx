@@ -6,22 +6,65 @@ import { Initials, MoyaiBrand } from "../brand"
 import { api } from "../v2-api"
 import { ErrorNotice, errorMessage } from "./ManagementUI"
 
-const storageKey = "moyai-slack-profile-link"
+const profileKey = "moyai-slack-profile-link"
+const signInKey = "moyai-slack-sign-in"
 
-export function readSlackProfileLink() {
-  const token = new URLSearchParams(location.hash.slice(1)).get("slack_profile_link")
-  try {
-    if (!token) return sessionStorage.getItem(storageKey)
-    sessionStorage.setItem(storageKey, token)
-  } catch {
-    // This tab may not have browser storage.
+// Keep the private fragment in this tab through the identity provider redirect.
+export function readSlackReturn() {
+  const hash = new URLSearchParams(location.hash.slice(1))
+  const signIn = hash.get("slack_sign_in")
+  const token = signIn || hash.get("slack_profile_link")
+  if (token) {
+    history.replaceState(history.state, "", location.pathname + location.search)
+    try {
+      sessionStorage.removeItem(signIn ? profileKey : signInKey)
+      sessionStorage.setItem(signIn ? signInKey : profileKey, token)
+    } catch {
+      // Without storage the link can still work in an authenticated tab.
+    }
+    return { signIn: !!signIn, token }
   }
-  if (token) history.replaceState(history.state, "", location.pathname + location.search)
-  return token
+  try {
+    const pending = sessionStorage.getItem(signInKey)
+    if (pending) {
+      sessionStorage.removeItem(signInKey)
+      if (!new URLSearchParams(location.search).has("signin")) return { signIn: true, token: pending }
+    }
+    const link = sessionStorage.getItem(profileKey)
+    return link ? { signIn: false, token: link } : null
+  } catch {
+    return null
+  }
+}
+
+export function SlackSignIn({ token, account, onDone }: { token: string; account?: string; onDone: () => void }) {
+  const [confirmed, setConfirmed] = React.useState(false)
+  const [error, setError] = React.useState("")
+
+  React.useEffect(() => {
+    try { sessionStorage.removeItem(signInKey) } catch {}
+    void api.confirmSlackSignIn(token).then(() => setConfirmed(true)).catch(error => setError(errorMessage(error)))
+  }, [token])
+
+  return <main className="center">
+    <section className="login slack-confirm">
+      <MoyaiBrand />
+      <div className="login-heading">
+        <h1>{confirmed ? "Signed in to Moyai" : "Slack sign-in"}</h1>
+        {account && <p className="muted">{account}</p>}
+      </div>
+      {error ? <ErrorNotice>{error}</ErrorNotice> : <p role="status">{confirmed
+        ? "Return to Slack and resend your message where you first sent it."
+        : "Checking your Slack connection…"}</p>}
+      <div className="slack-confirm-actions">
+        <Button onClick={onDone}>Return to Moyai</Button>
+      </div>
+    </section>
+  </main>
 }
 
 function clearSlackProfileLink() {
-  try { sessionStorage.removeItem(storageKey) } catch {}
+  try { sessionStorage.removeItem(profileKey) } catch {}
 }
 
 function SlackIdentity({ profile }: { profile: SlackProfileLinkPreview }) {

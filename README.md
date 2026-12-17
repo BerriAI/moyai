@@ -281,6 +281,8 @@ To share files, attach a screenshot and ask Moyai to review it or ask for a demo
 
 Invite Moyai to a channel and @mention it with a task. Follow the private link to sign in and confirm your Slack profile. Moyai picks up your latest mention if it’s a task you haven’t edited or deleted, and reads what was added under it in the thread. Agent prompts like `/review` resume automatically. Send Slack controls like `/model` again after linking. You can also send `link` in a DM and paste the five-minute code into **Integrations → Link Slack**. Either way, Moyai confirms the connection in a DM. Send `unlink` in a DM to disconnect.
 
+If your profile is already linked and Moyai asks you to sign in again, open the private link within five minutes. Sign in with the same Moyai account. The browser and a Slack DM confirm you’re signed back in. Resend your message in the original conversation.
+
 Linked teammates in the channel can direct your session by default. To keep a session to yourself, choose **Only me** under **Who can steer my Slack threads**; then reply `@Moyai allow @teammate` or `@Moyai revoke @teammate` to change access in one thread. Teammates work in your session with your enabled tools. You keep control of approvals.
 
 A thread's session also takes slash commands in a mention. `@Moyai /model` shows the session's agent and model, `@Moyai /model <model-id>` uses another model from the next turn, and `@Moyai /agent <agent> [model-id]` switches the coding agent — the thread continues in a linked session. `@Moyai /help` lists the commands. Only the session owner can change the agent or model; other slash text still reaches the coding agent as a prompt.

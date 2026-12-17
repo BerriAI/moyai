@@ -6,7 +6,7 @@ import "@/theme.css"
 import "./style.css"
 import { initializeAppearance } from "./appearance"
 import { GatewaySignIn, type AccountUpdate, type GatewayAccount } from "./components/GatewaySignIn"
-import { readSlackProfileLink, SlackProfileLink } from "./components/SlackProfileLink"
+import { readSlackReturn, SlackProfileLink, SlackSignIn } from "./components/SlackProfileLink"
 import { SlackSessions, useSlackSessions, useSlackThread } from "./components/SlackThread"
 import { Sidebar, type NavTab } from "./components/Sidebar"
 import type { SettingsSection } from "./components/Settings"
@@ -715,13 +715,14 @@ function App({ account, onAccountChange }: {
   )
 }
 
-function Root({ initialSlackToken }: { initialSlackToken: string | null }) {
+function Root({ initialSlack }: { initialSlack: ReturnType<typeof readSlackReturn> }) {
   React.useLayoutEffect(initializeAppearance, [])
-  const [slackToken, setSlackToken] = React.useState(initialSlackToken)
-  return <GatewaySignIn>{(account, update) => slackToken
-    ? <SlackProfileLink token={slackToken} account={account?.email || account?.name}
-        allowToolChoice={account?.gatewaySignIn} onDone={() => setSlackToken(null)} />
-    : <App account={account} onAccountChange={update} />}</GatewaySignIn>
+  const [slack, setSlack] = React.useState(initialSlack)
+  return <GatewaySignIn>{(account, update) => {
+    if (!slack) return <App account={account} onAccountChange={update} />
+    const props = { token: slack.token, account: account?.email || account?.name, onDone: () => setSlack(null) }
+    return slack.signIn ? <SlackSignIn {...props} /> : <SlackProfileLink {...props} allowToolChoice={account?.gatewaySignIn} />
+  }}</GatewaySignIn>
 }
 
 const chunkReloadDeps: ChunkReloadDeps = {
@@ -737,6 +738,6 @@ installChunkReloadHandlers(window, chunkReloadDeps)
 
 createRoot(document.getElementById("root")!).render(
   <ErrorBoundary onError={(error) => { if (isChunkLoadError(error)) reloadOnceOnChunkError(chunkReloadDeps) }}>
-    <Root initialSlackToken={readSlackProfileLink()} />
+    <Root initialSlack={readSlackReturn()} />
   </ErrorBoundary>,
 )
