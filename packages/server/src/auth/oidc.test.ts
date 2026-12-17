@@ -1085,7 +1085,7 @@ describe("OIDC recovery during a running turn", () => {
   for (const mode of [
     "silent", "expired", "rejected", "opaque", "outage", "new-login",
     "logout", "revoked", "interrupted", "different-team", "upstream-401",
-    "gateway-expired", "gateway-still-expired", "gateway-expired-no-refresh",
+    "gateway-expired", "gateway-still-expired", "gateway-expired-no-refresh", "gateway-outage", "gateway-reused-bearer",
   ] as const) {
     it(`keeps the active model request bound to its owner (${mode})`, { timeout: 10_000 }, async t => {
       const key = makeKeyPair("ES256", "example-run")
@@ -1096,7 +1096,9 @@ describe("OIDC recovery during a running turn", () => {
       let currentToken = ""
       let team = "example-team"
       const gatewayExpires = mode.startsWith("gateway-")
-      const renewable = ["rejected", "opaque", "outage", "silent", "gateway-expired", "gateway-still-expired"].includes(mode)
+      const renewable = ["rejected", "opaque", "outage", "silent", "gateway-expired", "gateway-still-expired",
+        "gateway-outage", "gateway-reused-bearer"].includes(mode)
+      let signIns = 0
       t.mock.method(Date, "now", () => now)
       t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
         if (url === `${idpIssuer}/.well-known/openid-configuration`) return Response.json(discoveryDoc())
@@ -1106,9 +1108,11 @@ describe("OIDC recovery during a running turn", () => {
             refreshes++
             if (mode === "rejected") return Response.json({ error: "invalid_grant" }, { status: 400 })
             if (mode === "opaque") return Response.json({ access_token: "example-opaque" })
+            if (mode === "gateway-outage" && refreshes === 1) return new Response(null, { status: 503 })
+            if (mode === "gateway-reused-bearer") return Response.json({ access_token: "example-opaque" })
             // Both the optional metadata lookup and model authorization attempt renewal.
             if (mode === "outage" && refreshes <= 2) return new Response(null, { status: 503 })
-          }
+          } else signIns++
           currentToken = signJwt(key, baseClaims(nonce, Math.floor(now / 1000), { groups: [team] }))
           return Response.json({ id_token: currentToken, ...(renewable && { refresh_token: "example-refresh" }) })
         }
@@ -1117,7 +1121,11 @@ describe("OIDC recovery during a running turn", () => {
         requests++
         assert.ok(new Headers(init?.headers).get("authorization") === `Bearer ${currentToken}`)
         if (mode === "upstream-401") return Response.json({ error: "Unauthorized" }, { status: 401 })
-        if (gatewayExpires && requests > 1 && (!refreshes || mode === "gateway-still-expired")) {
+        if (gatewayExpires && requests > 1 && (
+          !refreshes || mode === "gateway-still-expired" ||
+          (mode === "gateway-outage" && refreshes === 1) ||
+          (mode === "gateway-reused-bearer" && signIns === 1)
+        )) {
           return Response.json({ error: { message: "Token Expired", type: "auth_error" } }, { status: 401 })
         }
         return new Response("data: done\n\n", { headers: { "content-type": "text/event-stream" } })
@@ -1159,11 +1167,39 @@ describe("OIDC recovery during a running turn", () => {
       if (gatewayExpires) {
         assert.equal((await post()).statusCode, 200)
         now += 60_000 // Still well before the local JWT renewal time.
+        if (mode === "gateway-reused-bearer") {
+          const append = store.appendEvent.bind(store)
+          let waiting!: () => void
+          const status = new Promise<void>(resolve => { waiting = resolve })
+          t.mock.method(store, "appendEvent", async (...args: Parameters<typeof append>) => {
+            const event = await append(...args)
+            if (event.payload.code === "auth_required") waiting()
+            return event
+          })
+          const result = post()
+          await Promise.race([status, result.then(() => assert.fail("The request did not wait for a new sign-in"))])
+          assert.equal(requests, 2)
+          assert.equal(refreshes, 1)
+          await assert.rejects(oidc.identify(cookie), SignInRequired)
+          assert.equal(refreshes, 1)
+          now += 1_000
+          await signIn(cookie)
+          const response = await result
+          assert.equal(response.statusCode, 200)
+          assert.match(response.body, /data: done/)
+          assert.equal(requests, 3)
+          return
+        }
         const response = await post()
-        assert.equal(response.statusCode, mode === "gateway-expired" ? 200 : 401)
-        if (mode === "gateway-expired") assert.match(response.body, /data: done/)
+        const recovered = mode === "gateway-expired" || mode === "gateway-outage"
+        assert.equal(response.statusCode, recovered ? 200 : 401)
+        if (recovered) assert.match(response.body, /data: done/)
         else assert.equal(response.json().error.message, "Token Expired")
-        assert.equal(refreshes, renewable ? 1 : 0)
+        if (mode === "gateway-outage") {
+          const codes = (await store.listEvents(session.id)).map(event => event.payload.code).filter(Boolean)
+          assert.deepEqual(codes, ["auth_retry", "auth_resumed"])
+        }
+        assert.equal(refreshes, mode === "gateway-outage" ? 2 : renewable ? 1 : 0)
         assert.equal(requests, renewable ? 3 : 2)
         return
       }

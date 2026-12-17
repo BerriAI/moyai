@@ -73,6 +73,7 @@ interface OidcTokenState {
   bearerToken: string
   refreshToken: string | null
   renewAt: number
+  rejectedByGateway?: true
 }
 
 interface OidcGrant extends GrantIdentity {
@@ -615,11 +616,13 @@ export class OidcLogin implements DelegatedGatewayLogin {
     if (!current || !matchesGrant(current, userId, revision, scope) || needsSignIn(current)) {
       throw new SignInRequired("Sign in with your organization identity provider again.")
     }
-    const shouldRenew = (tokens: OidcTokenState) =>
-      tokens.bearerToken === rejectedBearer || tokens.renewAt <= Date.now()
+    const gatewayRejected = (tokens: OidcTokenState) =>
+      tokens.rejectedByGateway || tokens.bearerToken === rejectedBearer
+    const shouldRenew = (tokens: OidcTokenState) => gatewayRejected(tokens) || tokens.renewAt <= Date.now()
     if (!current.tokens || !shouldRenew(current.tokens)) return current
 
     let refreshed: OidcGrant | null = null
+    let unavailable = false
     await this.store.updateGatewayGrant(userId, async (encrypted) => {
       const saved = this.open<OidcGrant>(purpose, encrypted)
       if (!saved || !saved.tokens || saved.revision !== current.revision || !matchesGrant(saved, userId, revision, scope)) {
@@ -666,6 +669,9 @@ export class OidcLogin implements DelegatedGatewayLogin {
           return null
         }
         const nextTokens = this.buildTokenState(tokenRes, idExp, saved.tokens)
+        if (gatewayRejected(saved.tokens) && nextTokens.bearerToken === saved.tokens.bearerToken) {
+          throw new ReauthenticationRequired()
+        }
         refreshed = { ...saved, tokens: nextTokens }
         return this.seal(purpose, refreshed)
       } catch (error) {
@@ -675,9 +681,14 @@ export class OidcLogin implements DelegatedGatewayLogin {
           return this.seal(purpose, { ...saved, tokens: null, awaitingSignIn: true })
         }
         if (error instanceof SignInRequired) return null
+        if (gatewayRejected(saved.tokens)) {
+          unavailable = true
+          return this.seal(purpose, { ...saved, tokens: { ...saved.tokens, rejectedByGateway: true } })
+        }
         throw new RenewalUnavailable()
       }
     })
+    if (unavailable) throw new RenewalUnavailable()
     if (!refreshed) throw new SignInRequired("Sign in with your organization identity provider again.")
     return refreshed
   }
@@ -728,17 +739,11 @@ export class OidcLogin implements DelegatedGatewayLogin {
     const error = sanitizeGatewayError(await readGatewayErrorText(response.clone().body))
     if (error.message !== "Token Expired") return response
 
-    try {
-      signal?.throwIfAborted()
-      const renewed = await this.grant(userId, grant.revision, undefined, grant.tokens.bearerToken)
-      if (!renewed.tokens || renewed.tokens.bearerToken === grant.tokens.bearerToken) return response
-      void response.body?.cancel().catch(() => {})
-      return send(renewed.tokens.bearerToken)
-    } catch (error) {
-      if (error instanceof RenewalUnavailable) return response
-      void response.body?.cancel().catch(() => {})
-      throw error
-    }
+    void response.body?.cancel().catch(() => {})
+    signal?.throwIfAborted()
+    const renewed = await this.grant(userId, grant.revision, undefined, grant.tokens.bearerToken)
+    if (!renewed.tokens) throw new SignInRequired("Sign in with your organization identity provider again.")
+    return send(renewed.tokens.bearerToken)
   }
 
   private async revoke(grant: OidcGrant) {
