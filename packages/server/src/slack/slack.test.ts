@@ -2638,6 +2638,17 @@ test("a mentioned /model opens the thread's session and shows the picker", async
   assert.equal(starts[1].sessionId, created.id)
 })
 
+test("all opening pickers show the session link and first task instructions in Slack", async t => {
+  const { send, delivered, starts } = await sharedThread(t, async () => [{ id: "test/model", provider: "litellm" }])
+  for (const [i, command] of ["/agent", "/model", "/profile"].entries()) {
+    const fallback = await send(slackEvent(command, "channel", "U2", { ts: `1800.11${i}` }))
+    assert.match(fallback!, /Reply in this thread to give it a task/)
+    const blocks = JSON.stringify(delivered.at(-1)!.blocks)
+    assert.match(blocks, /Session started.*\/sessions\/.*Reply in this thread to give it a task/)
+  }
+  assert.equal(starts.length, 1)
+})
+
 test("an opening /agent mention starts the session on that agent and model directly", async t => {
   const { send, store, starts } = await sharedThread(t)
   assert.match((await send(slackEvent("/agent warp", "channel", "U2", { ts: "1800.200" })))!,

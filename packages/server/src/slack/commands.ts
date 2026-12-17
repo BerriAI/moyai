@@ -272,22 +272,31 @@ export class SlackSessionCommands {
     request: SlackRequest, sender: SenderProfile, session: Session, command: OpeningCommand,
   ): Promise<string | WorkspaceReply> {
     const catalog = await this.harnessCatalog()
+    const link = withLink(this.sessionLink(session.id))
     const started = `Started a session running ${this.harnessName(catalog, session.harnessId)} with model ` +
-      `\`${session.modelId}\`${withLink(this.sessionLink(session.id))}.`
-    const task = `${started} Reply in this thread to give it a task.`
+      `\`${session.modelId}\`${link}.`
+    const hint = "Reply in this thread to give it a task."
+    const task = `${started} ${hint}`
+    // Slack shows blocks instead of the fallback text when a picker is available.
+    const ready = (reply: string | WorkspaceReply) => {
+      if (typeof reply === "string" || !reply.blocks) return reply
+      const text = `Session started${link}. ${hint}`
+      return { ...reply, blocks: [...reply.blocks, { type: "section", text: { type: "mrkdwn", text } }] }
+    }
     const { threadTs } = request
     if (!threadTs) return task
     const current = { harnessId: session.harnessId, modelId: session.modelId }
     if (command.action === "model") {
-      return command.modelId ? task : this.modelPicker(threadTs, sender, session, catalog, started)
+      return command.modelId ? task : ready(await this.modelPicker(threadTs, sender, session, catalog, task))
     }
     if (command.action === "agent") {
       if (command.harnessId) return task
-      return agentPickerReply(`${started} Available agents: ${this.available(catalog)}.`, threadTs, current,
-        catalog.enabled.map(({ id, name }) => ({ id, name })), id => this.harnessName(catalog, id))
+      return ready(agentPickerReply(`${task} Available agents: ${this.available(catalog)}.`, threadTs, current,
+        catalog.enabled.map(({ id, name }) => ({ id, name })), id => this.harnessName(catalog, id)))
     }
     if (command.op === "apply") return task
-    return this.profile(request, sender, session, catalog, command)
+    const list = await this.profile(request, sender, session, catalog, command)
+    return typeof list === "string" ? `${task} ${list}` : ready({ ...list, text: `${task}\n${list.text}` })
   }
 
   private async resolveChatSwitch(catalog: HarnessCatalog, chat: ChatSwitch, sender: SenderProfile, currentModel: string) {
