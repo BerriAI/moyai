@@ -6,7 +6,7 @@ import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { SessionBusy, type SessionOrchestrator } from "../runtime/lifecycle.js"
 import type { SenderProfile, WorkspaceMessages, WorkspaceReply, WorkspaceSessions } from "../workspace/messages.js"
 import type { Admission, SlackCommand, SlackRequest } from "./inbox.js"
-import { agentPickerReply, modelPickerReply, profileLine, profileListReply, profileNamePattern, type HarnessLogo, type SessionProfile, type SlackProfiles } from "./profiles.js"
+import { agentPickerReply, modelPickerReply, profileLine, profileListReply, profileNamePattern, type SessionProfile, type SlackProfiles } from "./profiles.js"
 import type { SlackThreadEvents } from "./thread.js"
 
 export type SlackWorkspaceSessions = WorkspaceSessions
@@ -24,7 +24,15 @@ export const slackCommandHelp = [
   "• `/allow @teammate` and `/revoke @teammate` — change who can steer",
   "• `/feedback <what you expected>` — flag this session for admin review",
   "• `/help` — show this list",
+  "No session yet? Mention me with `/model`, `/agent` or `/profile` to start one with that setup.",
 ].join("\n")
+
+type OpeningCommand = SlackCommand & { action: "model" | "agent" | "profile" }
+
+/** Commands that may open this thread's session when mentioned before one exists. */
+export function opensSession(command: SlackCommand | undefined): command is OpeningCommand {
+  return command?.action === "model" || command?.action === "agent" || command?.action === "profile"
+}
 
 const commandKeywords = new Set<string>(SLACK_COMMAND_KEYWORDS)
 const profileOps = new Map<string, "save" | "delete">([
@@ -145,7 +153,6 @@ export class SlackSessionCommands {
     private readonly threads: SlackThreadEvents,
     private readonly sessions: SlackWorkspaceSessions,
     private readonly sessionLink: (sessionId: string) => string | undefined,
-    private readonly logo: HarnessLogo,
     private readonly listModels?: SlackModelCatalog,
     private readonly profiles?: SlackProfiles,
   ) {}
@@ -176,6 +183,7 @@ export class SlackSessionCommands {
   prepare(request: SlackRequest, sender: SenderProfile, isCurrent?: Admission["current"]) {
     const chat = !request.command ? chatSwitch(request.message.text) : undefined
     if (!request.command && !chat) return
+    const opening = request.isMention && opensSession(request.command) ? request.command : undefined
     return {
       configure: (session?: Session) => this.run(request, sender, session, chat, isCurrent),
       openingSettings: chat && request.isMention ? async (defaultModel: string) => {
@@ -184,8 +192,56 @@ export class SlackSessionCommands {
         return command.action === "agent"
           ? { harnessId: command.harnessId, modelId: command.modelId ?? defaultModel }
           : { modelId: command.modelId }
-      } : undefined,
+      } : opening ? async () => this.openingSelection(request, sender, opening) : undefined,
+      openingCommand: opening ? (session: Session) => this.openThread(request, sender, session, opening) : undefined,
     }
+  }
+
+  /** Resolves the settings a mentioned command asks for, before this thread's session exists. */
+  private async openingSelection(
+    request: SlackRequest, sender: SenderProfile, command: OpeningCommand,
+  ): Promise<Partial<Pick<Session, "harnessId" | "modelId">> | string> {
+    if (command.action === "model") {
+      if (!command.modelId) return {}
+      if (command.modelId.length > modelIdMax) return "That model id is too long."
+      return { modelId: command.modelId }
+    }
+    if (command.action === "agent") {
+      if (!command.harnessId) return {}
+      const target = this.findHarness(command.harnessId)
+      if (!target) return `I don’t know the agent \`${command.harnessId}\`. Available agents: ${this.available()}.`
+      if (command.modelId && command.modelId.length > modelIdMax) return "That model id is too long."
+      return { harnessId: target.id, ...(command.modelId ? { modelId: command.modelId } : {}) }
+    }
+    if (command.op !== "apply") return {}
+    if (!this.profiles) return "Profiles aren’t available here."
+    const profile = await this.profiles.get(request.installation, sender.account.userId, command.name)
+    if (!profile) return `No profile named \`${command.name}\`. Send \`/profile\` to see yours.`
+    const target = this.findHarness(profile.harnessId)
+    if (!target) return `This profile uses the agent \`${profile.harnessId}\`, which isn’t available anymore.`
+    return { harnessId: target.id, modelId: profile.modelId }
+  }
+
+  /** Replies for a command that just opened this thread's session with its settings applied. */
+  private async openThread(
+    request: SlackRequest, sender: SenderProfile, session: Session, command: OpeningCommand,
+  ): Promise<string | WorkspaceReply> {
+    const started = `Started a session running ${this.harnessName(session.harnessId)} with model ` +
+      `\`${session.modelId}\`${withLink(this.sessionLink(session.id))}.`
+    const task = `${started} Reply in this thread to give it a task.`
+    const { threadTs } = request
+    if (!threadTs) return task
+    const current = { harnessId: session.harnessId, modelId: session.modelId }
+    if (command.action === "model") {
+      return command.modelId ? task : this.modelPicker(threadTs, sender, session, started)
+    }
+    if (command.action === "agent") {
+      if (command.harnessId) return task
+      return agentPickerReply(`${started} Available agents: ${this.available()}.`, threadTs, current,
+        this.harnesses().map(({ id, name }) => ({ id, name })), id => this.harnessName(id))
+    }
+    if (command.op === "apply") return task
+    return this.profile(request, sender, session, command)
   }
 
   private async resolveChatSwitch(chat: ChatSwitch, sender: SenderProfile, currentModel: string) {
@@ -231,7 +287,11 @@ export class SlackSessionCommands {
     }
     if (!threadTs) return
     if (!session) {
-      return command ? "Start a session in this thread first." : undefined
+      // A mentioned /model, /agent or /profile opens the session instead (openingCommand).
+      if (!command || (request.isMention && opensSession(command))) return
+      return opensSession(command)
+        ? "Start a session in this thread first, or mention me with the command (like `@Moyai /model`) to start one."
+        : "Start a session in this thread first."
     }
     if (chat) {
       const resolved = await this.resolveChatSwitch(chat, sender, session.modelId)
@@ -249,7 +309,7 @@ export class SlackSessionCommands {
     if (!command.harnessId) {
       return agentPickerReply(`${current} Available agents: ${this.available()}.`, threadTs,
         { harnessId: session.harnessId, modelId: session.modelId },
-        this.harnesses().map(({ id, name }) => ({ id, name })), id => this.harnessName(id), this.logo)
+        this.harnesses().map(({ id, name }) => ({ id, name })), id => this.harnessName(id))
     }
     const target = this.findHarness(command.harnessId)
     if (!target) return `I don’t know the agent \`${command.harnessId}\`. Available agents: ${this.available()}.`
@@ -308,7 +368,7 @@ export class SlackSessionCommands {
     }
     if (!models.length) return fallback
     return modelPickerReply(fallback, threadTs,
-      { harnessId: session.harnessId, modelId: session.modelId }, models, id => this.harnessName(id), this.logo)
+      { harnessId: session.harnessId, modelId: session.modelId }, models, id => this.harnessName(id))
   }
 
   /** Applies an agent button or model dropdown pick for the thread owner. */
@@ -361,7 +421,7 @@ export class SlackSessionCommands {
       return this.applyProfile(request, sender.senderId, session, profile, sender.account.revision)
     }
     const profiles = await this.profiles.all(installation, userId)
-    return profileListReply(threadTs, { harnessId: session.harnessId, modelId: session.modelId }, profiles, name, this.logo)
+    return profileListReply(threadTs, { harnessId: session.harnessId, modelId: session.modelId }, profiles, name)
   }
   private async setModel(sessionId: string, currentModelId: string, modelId: string) {
     if (modelId.length > modelIdMax) return "That model id is too long."

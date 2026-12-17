@@ -111,6 +111,8 @@ export interface ConversationRoute {
   source?: Record<string, string>
   configure?(session?: Session): Promise<string | WorkspaceReply | null | undefined>
   openingSettings?(defaultModel: string): Promise<Partial<Pick<Session, "harnessId" | "modelId">> | string | undefined>
+  /** Replies for a command that opens the conversation's session itself; no turn is started. */
+  openingCommand?(session: Session): Promise<string | WorkspaceReply | null | undefined>
   allowed?(): Promise<boolean>
   beforeSubmit?(runId: string): Promise<() => Promise<void>>
 }
@@ -712,6 +714,10 @@ export class WorkspaceMessages {
             configure = route.configure
             await registerFollowUp()
             await release()
+          } else if (route.openingCommand) {
+            // The command's work was creating this session; reply without a turn.
+            await context.onSession?.(session.id, owner.senderId)
+            return await route.openingCommand(session) ?? undefined
           }
         }
       }

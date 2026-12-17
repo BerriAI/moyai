@@ -168,6 +168,7 @@ export const SLACK_COMMANDS_SUMMARY =
   "`/allow @teammate` and `/revoke @teammate` (change who can steer), " +
   "`/feedback <what you expected>` (flag this session for admin review), and " +
   "`/help` (list commands; alias `/commands`). " +
+  "In a thread without a session yet, mentioning the bot with `/model`, `/agent <agent> [model-id]`, or `/profile <name>` (for example `@Moyai /model`) starts a session with that setup. " +
   "Only the session owner can change the model, agent, or steering access; the owner can also switch models or agents in plain English (for example, `@Moyai switch model to <model>` or `@Moyai use <agent>`), and send `link` or `unlink` in a DM to manage Slack profile linking."
 
 export function slackMessageUrl(channel: string, ts: string, threadTs?: string) {

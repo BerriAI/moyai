@@ -4,7 +4,7 @@ import type { Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import { WorkspaceError, type ConversationRoute, type SecretBox, type SenderProfile, type WorkspaceMessages } from "../workspace/messages.js"
-import type { SlackSessionCommands } from "./commands.js"
+import { opensSession, type SlackSessionCommands } from "./commands.js"
 import type { Admission, SlackRequest } from "./inbox.js"
 import { checkMembership, type SlackThreadEvents } from "./thread.js"
 
@@ -55,7 +55,8 @@ export class SlackSteering {
     let thread = await this.read(id)
     if (thread) return thread
     const existing = await this.threads.owner(installation, channel, threadTs)
-    if (!existing && (!isMention || command || !request.message.text.trim())) return
+    // A mentioned /model, /agent or /profile opens a session; other commands need one first.
+    if (!existing && (!isMention || (command && !opensSession(command)) || !request.message.text.trim())) return
     // Serialize competing first mentions across replicas before creating a
     // private session. Never silently hand an existing thread to a new author.
     await this.store.updateGatewayGrant(id, async raw => {
@@ -147,7 +148,11 @@ export class SlackSteering {
     const steers = command?.action === "allow" || command?.action === "revoke"
     const thread = await this.thread(request, sender)
     if (!thread || !threadTs) {
-      if (command) return "Start a session in this thread first."
+      if (command) {
+        return opensSession(command)
+          ? "Start a session in this thread first, or mention me with the command (like `@Moyai /model`) to start one."
+          : "Start a session in this thread first."
+      }
       // A mention without text never opens a thread; answer instead of staying silent.
       if (isMention && !request.message.text.trim()) return "Send a text prompt to start a task."
       return
