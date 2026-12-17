@@ -206,7 +206,7 @@ export interface Store {
   latestSwitch(sessionId: string): Promise<SessionEvent["payload"] | undefined>
   turnStart(sessionId: string, runId: string): Promise<{ seq: number; mentions: unknown; source?: unknown; taskOrigin?: unknown } | undefined>
   pendingTaskFollowup(sessionId: string): Promise<SessionEvent["payload"] | undefined>
-  latestUserMessage(sessionId: string, runId: string): Promise<{ text: string; source?: unknown } | undefined>
+  latestUserMessage(sessionId: string, runId: string): Promise<{ seq: number; text: string; source?: unknown } | undefined>
   recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff"): Promise<TranscriptContext>
 
   // Approvals
@@ -1277,8 +1277,8 @@ export class PostgresStore implements Store {
   }
 
   async latestUserMessage(sessionId: string, runId: string) {
-    const result = await this.db.execute<{ text: string; source?: unknown }>(sql`
-      SELECT payload->>'text' AS text, payload->'source' AS source FROM session_events
+    const result = await this.db.execute<{ seq: number; text: string; source?: unknown }>(sql`
+      SELECT seq, payload->>'text' AS text, payload->'source' AS source FROM session_events
       WHERE session_id = ${sessionId} AND run_id = ${runId} AND kind = 'user_message'
       ORDER BY seq DESC LIMIT 1
     `)
@@ -2145,7 +2145,7 @@ export class MemoryStore implements Store {
 
   async latestUserMessage(sessionId: string, runId: string) {
     const event = this.events.get(sessionId)?.findLast(e => e.runId === runId && e.kind === "user_message")
-    if (typeof event?.payload.text === "string") return { text: event.payload.text, source: event.payload.source }
+    if (typeof event?.payload.text === "string") return { seq: event.seq, text: event.payload.text, source: event.payload.source }
   }
 
   async recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff") {
