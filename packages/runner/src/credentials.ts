@@ -77,7 +77,7 @@ function tools(workspace: string, access: Access, signal: AbortSignal, protect: 
     }
   }
   server.registerTool("request_credential", {
-    description: "Ask the owner privately for a credential. Target is the shell variable or gateway MCP server ID. Wait for attach or skip.",
+    description: "Resolve a shell variable or gateway MCP server ID. Reuses an attachment or a single eligible saved credential. Otherwise asks the owner privately. Returns attached or skipped.",
     inputSchema: { use: CredentialUse, target: CredentialTarget, reason: z.string().min(1).max(300) },
   }, (input, extra) => respond(async () => {
     const active = AbortSignal.any([signal, extra.signal, AbortSignal.timeout(305_000)])

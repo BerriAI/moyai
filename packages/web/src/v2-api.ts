@@ -117,7 +117,7 @@ const credentialsPath = (session?: string) => session ? `/api/sessions/${encodeU
 
 export const api = {
   credentials: (session?: string) => req<CredentialView>(credentialsPath(session)),
-  pendingCredential: (session: string) => req<{ request?: CredentialRequest }>(`${credentialsPath(session)}?pending=true`),
+  pendingCredential: (session: string) => req<{ request?: CredentialRequest; attachedCount: number }>(`${credentialsPath(session)}?pending=true`),
   attachCredential: (session: string, data: object) => req(credentialsPath(session), { method: "POST", body: JSON.stringify(data) }),
   removeCredential: (session: string, id?: string) => req(credentialsPath(session) + (id ? `/${id}` : ""), { method: "DELETE" }),
   deleteCredential: (id: string) => req(`/api/credentials/${id}`, { method: "DELETE" }),

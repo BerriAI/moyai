@@ -8,7 +8,7 @@ import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { callConnector, principal, scoped, unavailable } from "../gateway/credentials.js"
 import type { GatewaySettings } from "../gateway/settings.js"
-import { SessionCredentials, supportsCredentials } from "../runtime/credential-attachments.js"
+import { attachCredential, resolveCredential, sameDestination, SessionCredentials, supportsCredentials } from "../runtime/credential-attachments.js"
 import { validCredentialAccess } from "../runtime/delegation-access.js"
 import { teamAlias } from "../team-aliases.js"
 
@@ -79,8 +79,9 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
     const session = request.params.id
     if (request.query.pending === "true") {
       await owner(request, session)
-      const pending = (await sessions.read(session))?.request
-      return { request: pending && pending.deadline > Date.now() ? pending : undefined }
+      const state = await sessions.read(session)
+      const pending = state?.request
+      return { request: pending && pending.deadline > Date.now() ? pending : undefined, attachedCount: state?.attached.length ?? 0 }
     }
     return view(request, session)
   })
@@ -107,12 +108,11 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
       if ("id" in input && (!saved || saved.temporary)) unavailable()
       const details = "id" in input ? saved! : input
       validateTarget(details)
-      if (decision && (pending?.target !== details.target || pending.use !== details.use)) unavailable(409)
-      const previous = state.attached.find(item => item.target === details.target && item.use === details.use)
+      if (decision && (!pending || !sameDestination(pending, details))) unavailable(409)
+      const previous = state.attached.find(item => sameDestination(item, details))
       if (previous) {
         const existing = await scoped(settings, { ...actor, credential: previous.id }, { action: "list" })
         if (existing.items?.length) unavailable(409, "Remove the current credential for this destination first.")
-        state.attached = state.attached.filter(item => item.id !== previous.id)
       }
       const credential = "id" in input ? input.id : (await scoped(settings, actor, {
         action: "create", name: input.name, value: input.value, scope: input.scope,
@@ -126,9 +126,8 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
         }
         unavailable(409, "This session has ended.")
       }
-      state.attached.push({ id: credential, target: details.target, use: details.use, temporary: details.temporary })
-      state.lastActive = Date.now()
-      if (decision) delete state.request
+      attachCredential(state, { id: credential, target: details.target, use: details.use, temporary: details.temporary })
+      if (pending && sameDestination(pending, details)) delete state.request
       await tx.appendEvent(session, pending?.run ?? null, "status", { message: `Credential attached for ${details.target}.` })
       return { id: credential }
     })
@@ -136,7 +135,7 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
   app.delete<{ Params: { id: string; credential?: string } }>(`${route}/:credential?`, async request => {
     const session = request.params.id
     const actor = await owner(request, session)
-    await sessions.revoke(session, actor.user, id.optional().parse(request.params.credential))
+    await sessions.revoke(session, actor.user, { remove: id.optional().parse(request.params.credential) })
     return { ok: true }
   })
   app.route<{ Params: { credential: string } }>({ method: ["PATCH", "DELETE"], url: "/api/credentials/:credential",
@@ -162,27 +161,35 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
     const account = await login.account(session.userId)
     if (account.user.teamId !== actor.team || session.teamId !== actor.team) unavailable()
     const { use, target } = input
-    const state = await sessions.read(session.id)
-    let item = state?.attached.find(item => item.target === target && item.use === use)
-    if (item && input.action === "request") {
-      const { items } = await scoped(settings, { ...actor, credential: item.id }, { action: "list", use, target })
-      if (!items?.length) {
-        await sessions.revoke(session.id, actor.user, item.id)
-        item = undefined
-      }
-    }
-    if (input.action === "poll") {
-      if (state?.request?.id === input.request && state.request.deadline > Date.now()) return { status: "waiting" }
-      return { status: item ? "attached" : "skipped" }
-    }
-    if (input.action === "request" && !item) {
-      return sessions.change(session.id, actor.user, async state => {
+    if (input.action === "request") {
+      return sessions.change(session.id, actor.user, async (state, tx) => {
         if (state.ending) unavailable()
-        if (state.attached.some(item => item.target === target && item.use === use)) return { status: "attached" }
+        if (state.request?.run === runId && sameDestination(state.request, input)) {
+          return { status: "waiting", request: state.request.id }
+        }
+        const { items } = await scoped(settings, actor, { action: "list", use, target })
+        if (!items) unavailable(502)
+        const current = await tx.getSession(session.id, "update")
+        if (!current || !supportsCredentials(current) || current.writerEpoch !== run.writerEpoch ||
+          current.sandboxId !== run.sandboxId || (await tx.getRun(runId))?.status !== "running") unavailable()
+        const match = resolveCredential(state, input, items)
+        if (match) {
+          if (!state.attached.some(item => item.id === match.id)) {
+            attachCredential(state, match)
+            await tx.appendEvent(session.id, runId, "status", { message: `Automatically attached a saved credential for ${target}.` })
+          }
+          return { status: "attached" }
+        }
         if (state.request?.run === runId) unavailable(409, "Another credential is pending.")
         state.request = { id: randomUUID(), run: runId, use, target, reason: input.reason, deadline: Date.now() + 300_000 }
         return { status: "waiting", request: state.request.id }
       })
+    }
+    const state = await sessions.read(session.id)
+    const item = state?.attached.find(item => sameDestination(item, input))
+    if (input.action === "poll") {
+      if (state?.request?.id === input.request && state.request.deadline > Date.now()) return { status: "waiting" }
+      return { status: item ? "attached" : "skipped" }
     }
     if (!item || !state || Date.now() - Math.max(state.lastActive, Date.parse(session.lastActiveAt)) >= 86_400_000) unavailable()
     const credentialId = item.id
@@ -191,7 +198,6 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
       return callConnector(config, login, gatewaySettings, session.userId, context,
         { server_id: target, name: input.name, arguments: input.arguments })
     }
-    if (input.action === "request") return { status: "attached" }
     if (input.action === "check") {
       if (credentialId !== input.credential) unavailable()
       await scoped(settings, context, { action: "check", use, target })
