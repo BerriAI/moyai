@@ -158,13 +158,13 @@ function App({ account, onAccountChange }: {
   const modelFor = (harness: string) => modelForHarness(models, harness)
   const setSelectedHarness = (harness: string) => {
     if (activeSessionId) setSessionChoice({ harnessId: harness, modelId: modelFor(harness) ?? selectedModel })
-    else setDraftChoice(previous => selectDraftHarness(models, harness, previous))
+    else setDraftChoice(previous => selectDraftHarness(models, harness, previous ?? draft))
   }
   const setSelectedModel = (modelId: string) => {
     if (activeSessionId) setSessionChoice({ harnessId: selectedHarness, modelId })
-    else setDraftChoice(current => ({ ...current, modelId }))
-    if (!account) return
     // The pick is also this person's starting model for new web and Slack sessions.
+    setDraftChoice(current => ({ ...current, modelId }))
+    if (!account) return
     onAccountChange({ preferredModelId: modelId })
     api.saveModelPreference(modelId).catch(() => setSessionError("Couldn’t save your model choice for future sessions."))
   }
