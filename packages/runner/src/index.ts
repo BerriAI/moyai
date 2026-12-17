@@ -847,7 +847,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           const imageServer = images.begin(parsed, controller.signal, emit)
           if (imageServer) additionalServers.images = imageServer
           delete parsed.gatewayImageToken
-          const credentialServer = credentials.begin(parsed.credentialAccess, controller.signal)
+          const credentialServer = credentials.begin(parsed.credentialAccess, parsed.runId, controller.signal)
           if (credentialServer) additionalServers.credentials = credentialServer
           delete parsed.credentialAccess
           const waitServer = waits.begin(controller.signal)

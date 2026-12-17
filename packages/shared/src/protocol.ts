@@ -114,7 +114,7 @@ export const RunnerTurnRequestSchema = z.object({
   replyServer: z.string().min(1).optional(),
   delegation: McpEndpointSchema.optional(),
   sessionLookup: McpEndpointSchema.optional(),
-  credentialAccess: McpEndpointSchema.extend({ services: CredentialService.array().optional() }).optional(),
+  credentialAccess: McpEndpointSchema.pick({ token: true }).extend({ services: CredentialService.array().optional() }).optional(),
   orchestration: McpEndpointSchema.optional(),
   hindsight: McpEndpointSchema.optional(),
   acpPeerToken: z.string().min(1).optional(),

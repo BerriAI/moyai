@@ -4,6 +4,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { CredentialQuestion, type RunnerTurnRequest } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
+import { configuredServer } from "./relay.js"
 
 type Access = NonNullable<RunnerTurnRequest["credentialAccess"]>
 const responseSchema = z.object({
@@ -11,7 +12,7 @@ const responseSchema = z.object({
   placeholder: z.literal("moyai-placeholder").optional(),
 })
 
-function tools(access: Access, signal: AbortSignal) {
+function tools(access: Access, endpoint: URL, signal: AbortSignal) {
   const server = new McpServer({ name: "credentials", version: "1.0.0" })
   const services = access.services?.map(service => {
     const operation = service.use === "tool" ? service.tools.join(", ") : `${service.method} https://${service.host}${service.path}`
@@ -24,7 +25,7 @@ function tools(access: Access, signal: AbortSignal) {
     inputSchema: CredentialQuestion,
   }, async (input, extra) => {
     try {
-      const response = await fetch(access.url, {
+      const response = await fetch(endpoint, {
         method: "POST", redirect: "error", signal: AbortSignal.any([signal, extra.signal, AbortSignal.timeout(20_000)]),
         headers: { "content-type": "application/json", authorization: `Bearer ${access.token}` }, body: JSON.stringify(input),
       })
@@ -38,7 +39,7 @@ function tools(access: Access, signal: AbortSignal) {
   return server
 }
 
-export function registerCredentials(app: FastifyInstance) {
+export function registerCredentials(app: FastifyInstance, server = configuredServer()) {
   let current: { token: string; controller: AbortController; signal: AbortSignal; server: () => McpServer } | undefined
   app.post("/credentials/mcp", async (request, reply) => {
     if (!current || current.signal.aborted || request.headers.authorization !== `Bearer ${current.token}`) return reply.code(403).send()
@@ -50,14 +51,18 @@ export function registerCredentials(app: FastifyInstance) {
     finally { await server.close() }
   })
   return {
-    begin(access: Access | undefined, abort: AbortSignal) {
-      const address = app.server.address()
-      if (!access || !address || typeof address === "string") return
+    begin(access: Access | undefined, runId: string, abort: AbortSignal) {
       current?.controller.abort()
+      current = undefined
+      const address = app.server.address()
+      if (!access || !server || !address || typeof address === "string") return
+      if (!/^run-[a-f0-9-]{36}$/.test(runId)) return
+      const endpoint = new URL(server)
+      endpoint.pathname = `/api/internal/credentials/${runId}`
       const controller = new AbortController()
       const signal = AbortSignal.any([abort, controller.signal])
       const token = randomBytes(32).toString("hex")
-      current = { token, controller, signal, server: () => tools(access, signal) }
+      current = { token, controller, signal, server: () => tools(access, endpoint, signal) }
       return { url: `http://localhost:${address.port}/credentials/mcp`, token }
     },
     end() {

@@ -6,7 +6,7 @@ import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { isDirectProvider } from "./identity.js"
 import type { GatewaySettings } from "./settings.js"
-import { gatewayRoot } from "./url.js"
+import { gatewayRoot, stripTrailingSlashes } from "./url.js"
 
 export function unavailable(statusCode = 403, message = "Credential unavailable."): never {
   throw Object.assign(new Error(message), { statusCode })
@@ -47,7 +47,7 @@ export function credentialGateway(config: AppConfig, gateway?: GatewaySettings):
     key: Buffer.concat([Buffer.from("302e020100300506032b656e04220420", "hex"), seed]) })
   const jwk = createPublicKey(privateKey).export({ format: "jwk" })
   const publicKey = Buffer.from(jwk.x!, "base64url").toString("hex")
-  const installation = createHash("sha256").update(`${config.publicUrl.replace(/\/+$/, "")}@${publicKey}`).digest("hex")
+  const installation = createHash("sha256").update(`${stripTrailingSlashes(config.publicUrl)}@${publicKey}`).digest("hex")
   let cached: { url: string; expires: number; result: Promise<Connection> } | undefined
 
   async function discover(url: string): Promise<Connection> {

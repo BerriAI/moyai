@@ -21,7 +21,7 @@ function validToken(expected: string, authorization?: string) {
 }
 
 export function credentialAccess(config: AppConfig, runId: string) {
-  return runScopedAccess(config, "credentials", runId)
+  return { token: runScopedAccess(config, "credentials", runId).token }
 }
 
 export function validCredentialAccess(config: AppConfig, runId: string, authorization?: string) {
