@@ -169,16 +169,15 @@ export function registerOrchestration(
         const fresh = (await store.getSession(child.id).catch(() => null)) ?? child
         return textResult({ session: summarizeSession(fresh), run: initialRun })
       } catch (error) {
-        let childCleanedUp = !createdChildId
-        if (createdChildId) {
-          try {
-            await orchestrator.deleteSession(createdChildId)
-            childCleanedUp = true
-          } catch {
-            childCleanedUp = false
-          }
+        let runCommitted = false
+        if (createdChildId && operationKey) {
+          const runs = await store.listRuns(createdChildId).catch(() => [])
+          runCommitted = runs.some((r) => r.operationKey === operationKey)
         }
-        if (reservedHere && reservationId && childCleanedUp) {
+        if (createdChildId && !runCommitted) {
+          await orchestrator.deleteSession(createdChildId).catch(() => {})
+        }
+        if (reservedHere && reservationId && !runCommitted) {
           await store.deleteWebhookDelivery(reservationId).catch(() => {})
         }
         return textResult({ error: error instanceof Error ? error.message : String(error) }, true)
