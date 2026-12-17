@@ -1089,10 +1089,11 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
-for (const mode of ["web", "skill", "slack-oidc", "slack-password"] as const) it(
+for (const mode of ["first", "web", "skill", "skill-slack", "slack-oidc", "slack-password"] as const) it(
   mode.startsWith("slack")
     ? `preserves the sender revision for a queued ${mode} turn`
-    : `dispatches a queued web follow-up after the same OIDC account signs in again${mode === "skill" ? " with a selected skill and Slack tools" : ""}`,
+    : mode === "skill-slack" ? "preserves Slack tools for a queued browser turn with a selected skill"
+    : `dispatches a queued ${mode === "first" ? "first browser prompt" : "web follow-up"} after the same OIDC account signs in again${mode === "skill" ? " with a selected skill" : ""}`,
   { skip: !databaseUrl }, async t => {
   const store = new PostgresStore(databaseUrl!)
   t.after(() => store.close())
@@ -1106,14 +1107,15 @@ for (const mode of ["web", "skill", "slack-oidc", "slack-password"] as const) it
   }, settings)
   const gateway = new LiteLLMGateway(config, accountLogin)
   const fromSlack = mode.startsWith("slack")
-  const withSkill = mode === "skill"
+  const withSkill = mode === "skill" || mode === "skill-slack"
   const sender = { kind: "slack", senderId: "sender", channel: "D1", linkId: "link" }
   const installation = "installation"
-  let senderRevision = ""
+  const senderKey = `slack:sender:${installation}:${sender.senderId}`
+  const messages = new WorkspaceMessages({ id: "slack", name: "Slack" }, store, config, {} as never, accountLogin.senderLogin)
   const slack = new SlackTools(store, testSecret, {
     current: async () => ({ botToken: "test-value", installation, workspaceId: "workspace", botUserId: "bot" }),
     threadFor: async () => fromSlack ? { ...sender, installation } : undefined,
-    messages: { linkedSender: async () => ({ ...sender, loginRevision: senderRevision }) },
+    messages,
   } as never)
   const sandboxEndpoint = "http://runner.test"
   const orchestrator = new SessionOrchestrator(config, store, {
@@ -1164,12 +1166,18 @@ for (const mode of ["web", "skill", "slack-oidc", "slack-password"] as const) it
     })
   }
   const userId = mode === "slack-password" ? passwordUser : (await signIn()).id
-  const { revision } = await accountLogin.account(userId)
+  const { user, revision } = await accountLogin.account(userId)
   const senderAccount = await accountLogin.senderLogin.account(userId, undefined, "sender")
-  senderRevision = senderAccount.senderRevision ?? senderAccount.revision
+  const senderRevision = senderAccount.senderRevision ?? senderAccount.revision
   if (mode === "slack-password") assert.notEqual(revision, senderRevision)
   const session = await orchestrator.createSession({ userId })
   try {
+    if (fromSlack || withSkill) {
+      const box = new SecretBox(config.sessionSecret)
+      await store.updateGatewayGrant(senderKey, async () => box.seal(senderKey, {
+        linkId: sender.linkId, account: { userId, teamId: user.teamId, revision: senderRevision },
+      }))
+    }
     const prompt = withSkill ? "/example" : "Follow up"
     const selection = withSkill ? await new SkillsHub(login).select(userId, prompt, [{
       kind: "skill", start: 0, skill: { id: "skill-id", name: "example", version: "v1", updatedAt: null },
@@ -1178,24 +1186,27 @@ for (const mode of ["web", "skill", "slack-oidc", "slack-password"] as const) it
     const input = { sessionId: session.id, userId, prompt, operationKey: "queued-oidc-turn", interactive: true, ...selection }
     const started = fromSlack
       ? await orchestrator.startTurn({ ...input, loginRevision: senderRevision, message: { text: prompt, source: sender } })
-      : await orchestrator.startWebTurn(input)
+      : mode === "first" ? await orchestrator.startTurn(input) : await orchestrator.startWebTurn(input)
     assert.ok(started)
     const { run } = started
     assert.equal(run.status, "queued")
-    if (!fromSlack) {
+    if (!fromSlack && mode !== "skill-slack") {
       assert.equal((await signIn()).id, userId)
-      assert.notEqual((await login.account(userId)).revision, revision)
+      const currentRevision = (await login.account(userId)).revision
+      assert.notEqual(currentRevision, revision)
+      if (withSkill) assert.equal((await messages.linkedSender(installation, session))?.loginRevision, currentRevision)
     }
     await orchestrator.recoverTurn({ id: run.id, runId: run.id, sessionId: session.id, kind: "turn" }, new AbortController().signal)
     const completed = await store.getRun(run.id)
     assert.equal(completed?.status, "completed", completed?.error ?? undefined)
     assert.equal(submitted, true)
-    if (fromSlack || withSkill) assert.equal(slackGranted, true)
-    if (withSkill) {
+    assert.equal(slackGranted, fromSlack || mode === "skill-slack")
+    if (mode === "skill") {
       await assert.rejects(orchestrator.startWebTurn({ ...input, operationKey: "stale-skill-followup" }), SignInRequired)
     }
   } finally {
     await store.deleteSession(session.id)
+    await store.updateGatewayGrant(senderKey, async () => null)
     await store.updateGatewayGrant(userId, async () => null)
     if (mode === "slack-password") await store.deleteUser(userId)
   }

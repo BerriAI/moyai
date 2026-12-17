@@ -1061,7 +1061,7 @@ export class SessionOrchestrator {
   private async admitTurn(params: TurnInput, steeringId?: string): Promise<{ run: Run; deduplicated: boolean; event?: SessionEvent } | undefined> {
     let queuedLoginRevision: string | undefined
     if (this.durable && this.gateway.login && params.interactive) {
-      if (steeringId && !params.message) {
+      if (params.message?.source.kind !== "slack") {
         const { revision, queuedRevision } = await this.gateway.login.account(params.userId, params.loginRevision, "queue")
         params = { ...params, loginRevision: params.loginRevision ?? revision }
         queuedLoginRevision = queuedRevision
