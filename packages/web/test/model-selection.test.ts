@@ -1,6 +1,20 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { draftAwaitingModels, draftSessionOptions, modelForHarness, selectDraftDefaults, selectDraftHarness, sortModels } from "../src/modelSelection.js"
+import { draftAwaitingModels, draftSessionOptions, modelForHarness, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels } from "../src/modelSelection.js"
+
+test("uses the refreshed catalog default for both the picker and submission after disabling a draft agent", () => {
+  const models = [{ id: "anthropic/claude-fable-5" }, { id: "openai/gpt-5.4" }]
+  const defaults = { harnessId: "claude-code", modelId: models[0].id }
+  const codexChoice = selectDraftHarness(models, "codex")
+  const harnesses = [{ id: "claude-code" }]
+  assert.equal(retainEnabledDraftChoice([...harnesses, { id: "codex" }], codexChoice), codexChoice)
+  const draftChoice = retainEnabledDraftChoice(harnesses, codexChoice)
+  const selection = selectDraftDefaults(models, defaults, draftChoice)
+  assert.deepEqual(selection, defaults)
+  assert.deepEqual(draftSessionOptions(models, selection.modelId, draftChoice, defaults, true, ""), defaults)
+  const modelChoice = { modelId: models[1].id }
+  assert.equal(retainEnabledDraftChoice(harnesses, modelChoice), modelChoice)
+})
 
 test("submits a selected model without a harness when the harness request is unavailable", () => {
   const modelId = "openai/gpt-5.5"

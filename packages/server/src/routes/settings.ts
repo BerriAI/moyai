@@ -9,6 +9,8 @@ import type { AccountLogin } from "../auth/account-login.js"
 import { DisplayName, Email, Password } from "./auth.js"
 import type { Store } from "../db/store.js"
 import { deploymentSessionDefaults, readSessionDefaults, SESSION_DEFAULTS_KEY, SessionDefaultsInput } from "../session-defaults.js"
+import { DISABLED_HARNESSES_KEY, DisabledHarnessesInput, readDisabledHarnesses } from "../harness-policy.js"
+import { DEFAULT_HARNESSES } from "@moyai/shared"
 import { readTeamAliases, TeamAliasInput, writeTeamAlias } from "../team-aliases.js"
 
 const Role = z.enum(["admin", "member"])
@@ -49,6 +51,22 @@ export function registerSettingsRoutes(
         await tx.putSetting(SESSION_DEFAULTS_KEY, harnessId || modelId ? { harnessId, modelId } : null)
         return { harnessId, modelId, fallback: deploymentSessionDefaults(config) }
       })
+    })
+
+    const harnessesPath = "/api/admin/settings/harnesses"
+    const harnessesView = (disabled: ReadonlySet<string>) => ({
+      harnesses: DEFAULT_HARNESSES.map(({ id, name, description }) => ({ id, name, description, disabled: disabled.has(id) })),
+      disabledHarnessIds: DEFAULT_HARNESSES.filter(({ id }) => disabled.has(id)).map(({ id }) => id),
+    })
+    routes.get(harnessesPath, async () => harnessesView(await readDisabledHarnesses(store)))
+    routes.put(harnessesPath, async (request, reply) => {
+      const input = DisabledHarnessesInput.parse(request.body)
+      const disabled = new Set(input.disabledHarnessIds)
+      if (disabled.size >= DEFAULT_HARNESSES.length) {
+        return reply.code(400).send({ error: "At least one agent harness must stay enabled." })
+      }
+      await store.putSetting(DISABLED_HARNESSES_KEY, disabled.size ? { disabledHarnessIds: [...disabled] } : null)
+      return harnessesView(disabled)
     })
 
     routes.get("/api/settings/team", async request => accounts.team(getRequestUser(request, config)!.teamId))

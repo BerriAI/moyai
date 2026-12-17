@@ -53,6 +53,11 @@ export interface SessionDefaultsView {
   fallback: SessionDefaults
 }
 
+export interface HarnessSettingsView {
+  harnesses: Array<{ id: string; name: string; description: string; disabled: boolean }>
+  disabledHarnessIds: string[]
+}
+
 export interface PoolStatus {
   provider: string
   profile: string
@@ -132,6 +137,9 @@ export const api = {
   saveGateway: (body: GatewaySettingsInput) =>
     req<GatewaySettingsView>("/api/admin/integrations/gateway", { method: "PUT", body: JSON.stringify(body) }),
   testGateway: () => req<{ modelCount: number }>("/api/admin/integrations/gateway/test", { method: "POST" }),
+  harnessSettings: () => req<HarnessSettingsView>("/api/admin/settings/harnesses"),
+  saveHarnessSettings: (disabledHarnessIds: string[]) =>
+    req<HarnessSettingsView>("/api/admin/settings/harnesses", { method: "PUT", body: JSON.stringify({ disabledHarnessIds }) }),
   sessionDefaults: () => req<SessionDefaultsView>("/api/admin/settings/session-defaults"),
   saveSessionDefaults: (body: Partial<Pick<SessionDefaultsView, "harnessId" | "modelId">>) =>
     req<SessionDefaultsView>("/api/admin/settings/session-defaults", { method: "PUT", body: JSON.stringify(body) }),
