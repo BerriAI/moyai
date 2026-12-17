@@ -13,16 +13,37 @@ type Access = { ts: string; id?: string; linkId?: string; ownerLinkId?: string; 
 interface Thread {
   owner: Owner
   access: Record<string, Access>
-  lastMention?: { ts: string; asleep: boolean; sleptAt?: string; resumedAt?: string }
+  sleptAt?: string
+  resumeTags?: string[]
 }
 
 function key(installation: string, channel: string, ts: string) {
   return `slack:steering:${installation}:${channel}:${ts}`
 }
 
+function isAsleep(thread: Thread | null | undefined) {
+  return !!thread?.sleptAt && !thread.resumeTags?.length
+}
+
 function ignoresReply(thread: Thread | null | undefined, ts: string) {
-  const mention = thread?.lastMention
-  return !!mention && (mention.asleep || Number(ts) <= Number(mention.resumedAt))
+  return isAsleep(thread) || (!!thread?.sleptAt && Number(ts) <= Number(thread.resumeTags?.[0]))
+}
+
+// Slack can deliver a sleep after several later tags. Keep the first tag
+// after the latest sleep plus recent tags covering Slack's retry window.
+function applyMention(thread: Thread, ts: string, sleep: boolean) {
+  if (thread.sleptAt && Number(ts) <= Number(thread.sleptAt)) return
+  const tags = thread.resumeTags ?? []
+  if (sleep) {
+    thread.sleptAt = ts
+    thread.resumeTags = tags.filter(tag => Number(tag) > Number(ts))
+    return
+  }
+  if (tags.includes(ts)) return
+  tags.push(ts)
+  tags.sort((a, b) => Number(a) - Number(b))
+  const cutoff = Number(tags.at(-1)) - 5 * 60
+  thread.resumeTags = tags.filter((tag, i) => i === 0 || Number(tag) >= cutoff)
 }
 
 function isOwner(owner: Owner, sender: SenderProfile) {
@@ -149,7 +170,7 @@ export class SlackSteering {
 
   async asleep(installation: string, channel: string, threadTs?: string) {
     if (!threadTs || channel.startsWith("D")) return false
-    return (await this.read(key(installation, channel, threadTs)))?.lastMention?.asleep === true
+    return isAsleep(await this.read(key(installation, channel, threadTs)))
   }
 
   async ignoresReply(request: SlackRequest) {
@@ -179,19 +200,7 @@ export class SlackSteering {
         }
       }
       allowed = true
-      const previous = thread.lastMention
-      const asleep = command?.action === "sleep"
-      if (previous && Number(previous.ts) >= Number(ts)) {
-        // An older tag cannot toggle sleep. It can establish that replies
-        // resumed earlier within the most recent pause.
-        if (asleep || !previous.sleptAt || !previous.resumedAt
-          || Number(ts) <= Number(previous.sleptAt) || Number(ts) >= Number(previous.resumedAt)) return raw
-        previous.resumedAt = ts
-      } else {
-        const sleptAt = asleep ? ts : previous?.sleptAt
-        const resumedAt = asleep ? undefined : previous?.asleep ? ts : previous?.resumedAt
-        thread.lastMention = { ts, asleep, sleptAt, resumedAt }
-      }
+      applyMention(thread, ts, command?.action === "sleep")
       return this.box.seal(id, thread)
     })
     return allowed

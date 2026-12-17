@@ -2450,11 +2450,20 @@ test("the inbox retries only follow-ups sent after a delayed resume mention", as
   }
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(starts.length, 1)
-  await send(reply("1700.103", "resume", "U3"))
   await send(reply("1700.105", "another tag", "U2"))
+  await replica.recover()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(starts.length, 2)
+  await send(reply("1700.103", "resume", "U3"))
   await Promise.all([workspace.recover(), replica.recover()])
   await new Promise(resolve => setImmediate(resolve))
-  assert.deepEqual(starts.slice(1).map(turn => turn.message?.text), ["resume", "another tag", "after tag"])
+  assert.deepEqual(starts.slice(1).map(turn => turn.message?.text), ["another tag", "resume", "after tag"])
+  // Chatter remains suppressed even after the reordering window closes.
+  const afterLease = Date.now() + 61_000
+  t.mock.method(Date, "now", () => afterLease)
+  await replica.recover()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(starts.length, 4)
   assert.equal((await store.listGatewayGrants("slack:incoming:")).length, 0)
 })
 
@@ -2472,6 +2481,19 @@ test("a delayed earlier tag can move the resume cutoff only within the latest sl
   const count = starts.length
   await send(reply("1700.107", "during second pause", "U2", "message"))
   assert.equal(starts.length, count)
+})
+
+test("the latest sleep and its first later tag determine which delayed replies run", async t => {
+  const { starts, send, reply } = await sharedThread(t)
+  // Sleep at 1 and 3. Tags at 2, 5 and 7. Only the reply at 6 should run.
+  for (const [i, order] of ["12357", "15327", "12573", "75231", "31752", "72513"].entries()) {
+    const ts = (n: string) => `${1701 + i}.${n}`
+    for (const n of order) await send(reply(ts(n), "13".includes(n) ? "sleep" : "/help", "U2"))
+    const before = starts.length
+    await send(reply(ts("4"), "paused", "U2", "message"))
+    await send(reply(ts("6"), "resumed", "U2", "message"))
+    assert.deepEqual(starts.slice(before).map(turn => turn.message?.text), ["resumed"], order)
+  }
 })
 
 test("a teammate losing steering during membership lookup cannot change sleep", async t => {

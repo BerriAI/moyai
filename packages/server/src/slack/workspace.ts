@@ -955,7 +955,7 @@ export class SlackWorkspace {
       if (!await this.inbox.starting(settings.installation, channel, threadTs)
         && !await this.threads.owner(settings.installation, channel, threadTs)) return
     }
-    const waitingForMention = isChannelReply && await this.steering.asleep(settings.installation, channel, threadTs)
+    const waitingForMention = isChannelReply && await this.steering.ignoresReply(request)
     await this.inbox.receive(request, linkId, waitingForMention)
   }
 
@@ -1061,7 +1061,7 @@ export class SlackWorkspace {
   }
 
   async recover() {
-    await this.inbox.recover(request => this.steering.asleep(request.installation, request.channel, request.threadTs))
+    await this.inbox.recover(request => this.steering.ignoresReply(request))
     await this.notices.recover(this.abort.signal)
     await this.interactions.recover()
   }

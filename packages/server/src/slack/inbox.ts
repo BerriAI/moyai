@@ -90,15 +90,19 @@ export class SlackInbox {
     for (const row of pending) await this.store.updateGatewayGrant(row.key, async () => null)
   }
 
-  async recover(asleep: (request: SlackRequest) => Promise<boolean>) {
+  async recover(ignoresReply: (request: SlackRequest) => Promise<boolean>) {
     for (const { key, encrypted } of await this.store.listGatewayGrants(prefix)) {
       if (this.signal.aborted) return
       const ticket = this.box.open<Ticket>(key, encrypted)
       if (!ticket) continue
-      if (ticket.until > Date.now() && (!ticket.waitingForMention || await asleep(ticket.request))) continue
+      // A later tag can arrive before the one that preceded this reply.
+      // Release only replies whose own timestamp is past the resume cutoff.
+      const muted = ticket.waitingForMention && await ignoresReply(ticket.request)
+      if (ticket.until > Date.now() && (!ticket.waitingForMention || muted)) continue
       let claimed = false
       await this.store.updateGatewayGrant(key, async raw => {
         if (raw !== encrypted) return raw
+        if (muted) return null
         delete ticket.waitingForMention
         ticket.owner = randomUUID()
         ticket.until = Date.now() + leaseMs
