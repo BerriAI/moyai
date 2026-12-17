@@ -877,7 +877,9 @@ export class SessionOrchestrator {
         }
         const run = await store.findRunByOperationKey(previous.id, key)
         if (run) {
-          if (run.prompt !== input.prompt) throw taskError(409, "Task key already used for a different request.")
+          // Concurrent activations share the prepared task key. startWebTurn
+          // checks the client message key after this transaction releases its lock.
+          if (!input.prepared && run.prompt !== input.prompt) throw taskError(409, "Task key already used for a different request.")
           return { session: previous, run, deduplicated: true }
         }
         if (!input.child && previous.id !== input.prepared?.id) throw taskError(409, "Task key already used.")
@@ -1005,7 +1007,7 @@ export class SessionOrchestrator {
   async startWebTurn(params: TurnInput & { operationKey: string; parentRunId?: string }) {
     const session = await this.store.getSession(params.sessionId)
     if (session?.taskKey && session.parentSessionId && session.botId && !session.automationId) {
-      const initial = await this.store.findRunByOperationKey(session.id, session.taskKey)
+      let initial = await this.store.findRunByOperationKey(session.id, session.taskKey)
       if (!initial) {
         const bot = await this.store.getBot(session.botId)
         if (!bot?.enabled) throw taskError(409, "Bot unavailable.")
@@ -1013,9 +1015,13 @@ export class SessionOrchestrator {
           ...params, bot, prepared: session, parentSessionId: session.parentSessionId,
         })
         if (!result) throw taskError(429, "This bot has reached its background task limit.")
-        return result
+        if (!result.deduplicated) return result
+        initial = result.run
       }
-      if (await firstTaskMessageKey(this.store, initial) === params.operationKey) return { run: initial, deduplicated: true }
+      if (await firstTaskMessageKey(this.store, initial) === params.operationKey) {
+        if (initial.prompt !== params.prompt) throw taskError(409, "Message key already used for a different request.")
+        return { run: initial, deduplicated: true }
+      }
     }
     return this.admitTurn(params, steeringOperationId(params.sessionId, params.operationKey))
   }
