@@ -271,14 +271,9 @@ export class WorkspaceMessages {
     return matches
   }
 
-  async senderLink(installation: string, senderId: string) {
-    const key = `${this.channel.id}:sender:${installation}:${senderId}`
-    const sender = this.sender(key, await this.store.getGatewayGrant(key))
-    return { linkId: sender?.linkId ?? null, pendingMessageId: sender?.profileLink?.latest?.messageId }
-  }
-
   async profileId(installation: string, senderId: string) {
-    return (await this.senderLink(installation, senderId)).linkId
+    const key = `${this.channel.id}:sender:${installation}:${senderId}`
+    return this.sender(key, await this.store.getGatewayGrant(key))?.linkId ?? null
   }
 
   async profile(installation: string, senderId: string): Promise<SenderProfile | undefined> {
@@ -797,8 +792,7 @@ export class WorkspaceMessages {
             await context.onSession?.(current.id, owner.senderId)
           }
           session = current
-          // Recovery can find the opening turn committed before the inbox
-          // released its replies. Complete that admission without a second turn.
+          // A restart can find this turn committed with its inbox ticket still open.
           if (await this.hasSeen(installation, message.id) || await this.hasConversationRun(session, message.id)) {
             await context.admitted?.()
             return

@@ -16,7 +16,7 @@ function threadKey(installation: string, channel: string, threadTs: string) {
 }
 
 // Slack also sends message_changed when it unfurls a link.
-function textChanged(message: object, previous: unknown) {
+export function textChanged(message: object, previous: unknown) {
   if (previous && typeof previous === "object" && "text" in previous && "text" in message) {
     return message.text !== previous.text
   }

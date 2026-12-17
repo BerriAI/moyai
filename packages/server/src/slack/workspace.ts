@@ -9,7 +9,7 @@ import { SlackInteractions } from "./interactions.js"
 import { parseSlackCommand, SlackSessionCommands, type SlackModelCatalog, type SlackWorkspaceSessions } from "./commands.js"
 import { parseSlackClick, parseSlackSuggestion, SlackProfiles, type SlackClick } from "./profiles.js"
 import { SlackSteering } from "./steering.js"
-import { checkMembership, replyPage, slackFiles, SlackThreadEvents, slackThreadContext, type SlackThread } from "./thread.js"
+import { checkMembership, replyPage, slackFiles, SlackThreadEvents, slackThreadContext, textChanged, type SlackThread } from "./thread.js"
 import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
@@ -432,8 +432,10 @@ export class SlackWorkspace {
     if (settings.workspaceId && payload.team_id === settings.workspaceId
       && typeof payload.event_id === "string" && isRecord(payload.event)) {
       const { channel, subtype, previous_message: previous, message, deleted_ts: deletedTs } = payload.event
-      if (typeof channel === "string" && (subtype === "message_changed" || subtype === "message_deleted")) {
-        const changed = subtype === "message_changed" ? message : previous
+      // A link preview is a message_changed too. Only new text withdraws a message.
+      const edited = subtype === "message_changed" && isRecord(message) && textChanged(message, previous)
+      if (typeof channel === "string" && (edited || subtype === "message_deleted")) {
+        const changed = edited ? message : previous
         const ts = subtype === "message_deleted" && typeof deletedTs === "string" ? deletedTs
           : isRecord(changed) ? changed.ts : undefined
         if (typeof ts === "string") await this.inbox.cancel(settings.installation, channel, ts)
@@ -797,6 +799,21 @@ export class SlackWorkspace {
     return { ...base, ...(await lookupSlackUser(botToken, data.slackUserId)) }
   }
 
+  // Slack is the record of what the sender added while linking, so an edit,
+  // a deletion or a link preview needs no handling here. Each reply then takes
+  // the same path as a live one, and its receipt keeps a repeat to one turn.
+  private async replayReplies({ installation, channel, threadTs, ts, userId }: SlackRequest, settings: SlackSettings) {
+    const token = await this.activeBotToken(installation)
+    if (!token || !threadTs) return
+    const client = new WebClient(token, { ...slackClientOptions, timeout: 2_000 })
+    const { messages = [] } = await client.conversations.replies({ channel, ts: threadTs, oldest: ts, limit: 200 })
+    for (const reply of messages) {
+      if (reply.user !== userId || Number(reply.ts) <= Number(ts)) continue
+      const event = { ...reply, channel, channel_type: "channel" }
+      await this.handleEvent({ type: "event_callback", team_id: settings.workspaceId, event }, settings)
+    }
+  }
+
   sessionLink(sessionId: string) {
     const url = URL.parse(this.publicUrl)
     if (!url || (url.protocol !== "https:" && url.protocol !== "http:")) return
@@ -960,20 +977,13 @@ export class SlackWorkspace {
       },
     }
     if (!verified) return this.dispatch(request, settings)
-    const sender = await this.messages.senderLink(settings.installation, userId)
-    let { linkId } = sender
+    const linkId = await this.messages.profileId(settings.installation, userId)
     if (isChannelReply) {
-      if (!threadTs || (!linkId && !sender.pendingMessageId)) return
-      const opening = await this.inbox.opening(request, sender)
-      // An established thread can continue while a different user signs in.
-      if (opening?.collectingReplies
-        && (opening.sender === userId || !await this.threads.owner(settings.installation, channel, threadTs))) {
-        if ((opening.needsLink || !linkId) && !this.commands.canResume(request)) return
-        if (await this.inbox.holdReply(opening.messageId, request, linkId)) return
-      }
-      // Confirmation may have completed while we waited for the opener.
-      if (!linkId) linkId = await this.messages.profileId(settings.installation, userId)
-      if (!linkId || (!opening && !await this.threads.owner(settings.installation, channel, threadTs))) return
+      if (!linkId || !threadTs) return
+      // Leave unrelated channel traffic out of the inbox. A starting mention
+      // can still be waiting on another replica before its binding exists.
+      if (!await this.inbox.starting(settings.installation, channel, threadTs)
+        && !await this.threads.owner(settings.installation, channel, threadTs)) return
     }
     const waitingForMention = isChannelReply && await this.steering.ignoresReply(request)
     await this.inbox.receive(request, linkId, waitingForMention)
@@ -1028,7 +1038,11 @@ export class SlackWorkspace {
         ...(isChannelReply && { intent: "reply" }),
       },
       linkId: admission?.linkId,
-      admitted: admission?.admitted,
+      // The ticket stays until the replies are in the inbox, so a restart repeats this.
+      admitted: admission?.resumed ? async () => {
+        await this.replayReplies(request, settings).catch(() => {})
+        await admission.admitted()
+      } : admission?.admitted,
       route: !direct && threadTs ? sender => this.steering.route(request, settings.workspaceId!, sender, admission?.current) : undefined,
       onQueued,
       notifyTurn: async (runId, notice) => {
