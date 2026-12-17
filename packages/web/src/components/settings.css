@@ -68,3 +68,5 @@
   .settings-actions-cell { position: absolute; right: 0; top: 0; }
   .settings-permissions :is(th, td) { padding-inline: 6px; font-size: 13px; }
 }
+
+.workload-subject-keys { display: flex; flex-wrap: wrap; gap: 4px 16px; }

@@ -56,11 +56,13 @@ export class AccountLogin implements DelegatedGatewayLogin {
   }
 
   async begin() { return (await this.login()).begin() }
-  async finish(cookie: string | undefined, state: unknown, code: unknown) { return (await this.login()).finish(cookie, state, code) }
+  async finish(cookie: string | undefined, state: unknown, code: unknown, previousSession?: string) {
+    return (await this.login()).finish(cookie, state, code, previousSession)
+  }
   async identify(cookie?: string) { return (await this.login()).identify(cookie) }
 
-  async logout(cookie?: string) {
-    await (await this.provider.current())?.logout(cookie)
+  async logout(cookie?: string, exceptSession?: string) {
+    await (await this.provider.current())?.logout(cookie, exceptSession)
   }
 
   async revokeGrant(cookie: string) {

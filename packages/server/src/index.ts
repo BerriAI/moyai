@@ -49,6 +49,8 @@ import { registerSlackTools } from "./slack/tools.js"
 import { SlackWorkspace } from "./slack/workspace.js"
 import { GitHubAccess } from "./github.js"
 import { registerGitHubHook, registerGitHubRoutes } from "./routes/github.js"
+import { createWorkloadIdentity } from "./auth/workload-identity.js"
+import { registerWorkloadIdentityRoutes } from "./routes/workload-identity.js"
 import { registerStaticWeb } from "./static-web.js"
 import {
   applicationOrigin, createAuthenticator, registerProxyApiAuthentication, registerProxyOriginProtection, usesDirectory, validateDeploymentAuth,
@@ -125,10 +127,12 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const sandboxes = deps.sandboxes ?? createSandboxProvider(config, countBound, warmSlots)
   const gateway = new LiteLLMGateway(config, gatewayLogin, gatewaySettings)
   const github = deps.github ?? new GitHubAccess(config, fetch, Date.now, store)
+  const workloadIdentity = createWorkloadIdentity(config, store)
   let tools: SlackTools | undefined
   const orchestrator = new SessionOrchestrator(
     config, store, sandboxes, storage, gateway, github,
     async (...args) => tools?.forTurn(...args),
+    workloadIdentity,
   )
   const slack = config.databaseUrl
     ? new SlackWorkspace(
@@ -258,6 +262,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   }
   registerGitHubRoutes(app, config, github)
   registerGitHubHook(app, config, store, orchestrator.pullRequestReviews)
+  registerWorkloadIdentityRoutes(app, config, workloadIdentity)
   // PR wakes queued behind busy sessions survive restarts; re-arm their delivery watchers.
   app.addHook("onReady", async () => {
     orchestrator.wakes.start()

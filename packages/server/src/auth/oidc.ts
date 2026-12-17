@@ -6,7 +6,7 @@ import { z } from "zod"
 import type { AuthUser } from "./auth.js"
 import type { Store } from "../db/store.js"
 import {
-  SESSION_SECONDS, SignInRequired, RenewalUnavailable, matchesGrant, endBrowserSession,
+  SESSION_SECONDS, SignInRequired, RenewalUnavailable, carryBrowserRevisions, matchesGrant, endBrowserSession,
   type AccountScope, type DelegatedGatewayLogin, type GrantIdentity, type LoginRef,
 } from "../gateway/login.js"
 import { gatewayRoot, signInEndpoint, stripTrailingSlashes } from "../gateway/url.js"
@@ -538,7 +538,7 @@ export class OidcLogin implements DelegatedGatewayLogin {
     return { url: `${metadata.authorizationEndpoint}?${params}`, flow, maxAge: FLOW_SECONDS }
   }
 
-  async finish(cookie: string | undefined, state: unknown, code: unknown): Promise<string> {
+  async finish(cookie: string | undefined, state: unknown, code: unknown, previousSession?: string): Promise<string> {
     const flow = this.open<OidcFlow>("oidc-flow", cookie)
     if (!flow || flow.expires <= Date.now() || state !== flow.state || typeof code !== "string" || !code || code.length > 4096) {
       throw new SignInRequired("Sign in with your organization identity provider again.")
@@ -590,6 +590,9 @@ export class OidcLogin implements DelegatedGatewayLogin {
       tokens,
     }
 
+    const replaced = previousSession ? this.open<LoginRef>("session", previousSession) : null
+    const excludeRevision = replaced?.userId === user.id ? replaced.revision : undefined
+
     let previous: OidcGrant | null = null
     await this.store.updateGatewayGrant(user.id, async (current) => {
       previous = this.open<OidcGrant>(`oidc-grant:${user.id}`, current)
@@ -597,6 +600,7 @@ export class OidcLogin implements DelegatedGatewayLogin {
           && previous.user.id === user.id && previous.user.teamId === user.teamId) {
         grant.senderRevision = previous.senderRevision ?? previous.revision
         grant.runRevision = previous.runRevision ?? previous.revision
+        grant.browserRevisions = carryBrowserRevisions(previous, excludeRevision)
       }
       return this.seal(`oidc-grant:${user.id}`, grant)
     })
@@ -751,8 +755,8 @@ export class OidcLogin implements DelegatedGatewayLogin {
     }
   }
 
-  logout(cookie?: string) {
-    return endBrowserSession(this.store, this, "oidc-grant", cookie)
+  logout(cookie?: string, exceptSession?: string) {
+    return endBrowserSession(this.store, this, "oidc-grant", cookie, exceptSession)
   }
 
   async revokeGrant(cookie: string) {

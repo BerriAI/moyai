@@ -43,6 +43,13 @@
 .recent-sessions-toolbar { display: flex; flex: 1; min-width: 0; }
 .recent-sessions-toolbar .sidebar-link { flex: 1; }
 .recent-sessions .session-list { margin-top: 2px; }
+/* Overlays the pane's right edge without widening the sidebar. */
+.sidebar-resizer {
+  flex: none; width: 5px; margin-left: -5px; cursor: col-resize; touch-action: none;
+  border-radius: 2px; transition: background .15s ease .1s;
+}
+.sidebar-resizer:hover, .sidebar-resizer:focus-visible, .sidebar-resizer[data-dragging] { background: var(--ui-accent); }
+.sidebar-resizer:focus-visible { outline: none; }
 .sidebar-search { cursor: text; color: var(--ui-muted); }
 .sidebar-search input { width: 100%; min-width: 0; height: 34px; padding: 0; background: none; outline: 0; }
 .sidebar-search input::placeholder { color: inherit; }
