@@ -9,7 +9,10 @@ import type { AccountLogin } from "../auth/account-login.js"
 import { DisplayName, Email, Password } from "./auth.js"
 import type { Store } from "../db/store.js"
 import { deploymentSessionDefaults, readSessionDefaults, SESSION_DEFAULTS_KEY, SessionDefaultsInput } from "../session-defaults.js"
-import { DISABLED_HARNESSES_KEY, DisabledHarnessesInput, readDisabledHarnesses } from "../harness-policy.js"
+import {
+  DISABLED_HARNESSES_KEY, DisabledHarnessesInput, readDisabledHarnesses,
+  readTeamHarnessPolicies, TeamHarnessPolicyInput, writeTeamHarnessPolicy,
+} from "../harness-policy.js"
 import { DEFAULT_HARNESSES } from "@moyai/shared"
 import { readTeamAliases, TeamAliasInput, writeTeamAlias } from "../team-aliases.js"
 
@@ -70,6 +73,38 @@ export function registerSettingsRoutes(
     })
 
     routes.get("/api/settings/team", async request => accounts.team(getRequestUser(request, config)!.teamId))
+
+    // The agents the caller's team can use, with why a disabled one is off.
+    routes.get("/api/settings/team/harnesses", async request => {
+      const teamId = getRequestUser(request, config)!.teamId
+      const [org, policies] = await Promise.all([readDisabledHarnesses(store), readTeamHarnessPolicies(store)])
+      const team = (teamId && policies.get(teamId)) || new Set<string>()
+      return {
+        harnesses: DEFAULT_HARNESSES.map(({ id, name, description }) => ({
+          id, name, description, orgDisabled: org.has(id), teamDisabled: !org.has(id) && team.has(id),
+        })),
+      }
+    })
+
+    const teamHarnessesPath = "/api/admin/settings/team-harnesses"
+    const teamHarnessesView = async () => {
+      const [org, policies] = await Promise.all([readDisabledHarnesses(store), readTeamHarnessPolicies(store)])
+      return {
+        harnesses: DEFAULT_HARNESSES.map(({ id, name, description }) => ({ id, name, description, orgDisabled: org.has(id) })),
+        disabledByTeam: Object.fromEntries([...policies].map(([teamId, ids]) => [teamId, [...ids]])),
+      }
+    }
+    routes.get(teamHarnessesPath, teamHarnessesView)
+    routes.put(teamHarnessesPath, async (request, reply) => {
+      const input = TeamHarnessPolicyInput.parse(request.body)
+      const org = await readDisabledHarnesses(store)
+      const disabled = new Set([...input.disabledHarnessIds, ...org])
+      if (disabled.size >= DEFAULT_HARNESSES.length) {
+        return reply.code(400).send({ error: "At least one agent must stay enabled for every team." })
+      }
+      await store.withDirectoryLock(tx => writeTeamHarnessPolicy(tx, input.teamId, input.disabledHarnessIds))
+      return teamHarnessesView()
+    })
 
     routes.get("/api/admin/teams", async () => {
       const [users, aliases] = await Promise.all([accounts.listUsers(), readTeamAliases(store)])

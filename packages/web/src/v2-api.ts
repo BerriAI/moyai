@@ -61,6 +61,15 @@ export interface HarnessSettingsView {
   disabledHarnessIds: string[]
 }
 
+export interface TeamHarnessesView {
+  harnesses: Array<{ id: string; name: string; description: string; orgDisabled: boolean; teamDisabled: boolean }>
+}
+
+export interface TeamHarnessPoliciesView {
+  harnesses: Array<{ id: string; name: string; description: string; orgDisabled: boolean }>
+  disabledByTeam: Record<string, string[]>
+}
+
 export interface PoolStatus {
   provider: string
   profile: string
@@ -140,6 +149,11 @@ export const api = {
   saveGateway: (body: GatewaySettingsInput) =>
     req<GatewaySettingsView>("/api/admin/integrations/gateway", { method: "PUT", body: JSON.stringify(body) }),
   testGateway: () => req<{ modelCount: number }>("/api/admin/integrations/gateway/test", { method: "POST" }),
+  teamHarnesses: () => req<TeamHarnessesView>("/api/settings/team/harnesses"),
+  teamHarnessPolicies: () => req<TeamHarnessPoliciesView>("/api/admin/settings/team-harnesses"),
+  saveTeamHarnessPolicy: (teamId: string, disabledHarnessIds: string[]) =>
+    req<TeamHarnessPoliciesView>("/api/admin/settings/team-harnesses",
+      { method: "PUT", body: JSON.stringify({ teamId, disabledHarnessIds }) }),
   harnessSettings: () => req<HarnessSettingsView>("/api/admin/settings/harnesses"),
   saveHarnessSettings: (disabledHarnessIds: string[]) =>
     req<HarnessSettingsView>("/api/admin/settings/harnesses", { method: "PUT", body: JSON.stringify({ disabledHarnessIds }) }),

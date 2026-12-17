@@ -67,3 +67,10 @@
   .settings-actions-cell { position: absolute; right: 0; top: 0; }
   .settings-permissions :is(th, td) { padding-inline: 6px; font-size: 13px; }
 }
+
+.settings-subheading { display: grid; gap: 2px; margin-bottom: -8px; }
+.settings-subheading h2 { font-size: 15px; font-weight: 600; letter-spacing: -0.01em; }
+.settings-subheading p { color: var(--ui-muted); font-size: 13px; }
+.settings-agent-col { text-align: center; width: 96px; }
+th.settings-agent-col { text-align: center; }
+.settings-agent-head { display: inline-flex; align-items: center; gap: 6px; }
