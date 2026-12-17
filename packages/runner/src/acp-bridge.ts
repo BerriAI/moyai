@@ -520,7 +520,7 @@ function configureCodexProvider(
 }
 
 export function turnMcpServers(
-  req: Pick<AcpTurn, "gatewayMcpToken" | "gatewayBaseUrl" | "delegation" | "sessionLookup" | "hindsight" | "computer" | "skillServer" | "additionalServers">,
+  req: Pick<AcpTurn, "gatewayMcpToken" | "gatewayBaseUrl" | "delegation" | "sessionLookup" | "orchestration" | "hindsight" | "computer" | "skillServer" | "additionalServers">,
   capabilities?: AgentCapabilities,
   traceHeaders: Record<string, string> = injectRunnerTraceHeaders(),
 ): McpServer[] {
@@ -557,6 +557,16 @@ export function turnMcpServers(
     mcpServers.push({
       name: "sessions", type: "http", url: parsed.href,
       headers: [{ name: "Authorization", value: `Bearer ${req.sessionLookup.token}` }, ...extraTraceHeaders],
+    })
+  }
+  if (req.orchestration) {
+    const parsed = assertHttpUrl(req.orchestration.url, { allowlist: false })
+    if (!/^\/api\/internal\/orchestration\/[^/]+$/.test(parsed.pathname) || parsed.search || parsed.hash) {
+      throw new Error("Invalid orchestration MCP path")
+    }
+    mcpServers.push({
+      name: "orchestration", type: "http", url: parsed.href,
+      headers: [{ name: "Authorization", value: `Bearer ${req.orchestration.token}` }, ...extraTraceHeaders],
     })
   }
   if (req.hindsight) {

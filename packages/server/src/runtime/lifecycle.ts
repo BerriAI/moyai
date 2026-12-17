@@ -49,7 +49,7 @@ import { SecretBox, WorkspaceAccessRevoked, workspaceDirection, workspaceInputs 
 import { workspaceReply } from "../workspace/reply.js"
 import { PullRequestReviewLoop } from "./pr-review-loop.js"
 import { admitTask, chatSettings, reportTask, taskError, taskKey, type TaskRequest } from "./tasks.js"
-import { delegationAccess, sessionLookupAccess } from "./delegation-access.js"
+import { acpPeerToken, delegationAccess, orchestrationAccess, sessionLookupAccess } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 import { RUN_CREDENTIAL_TTL_MS } from "./turn-limits.js"
@@ -1576,6 +1576,11 @@ export class SessionOrchestrator {
     // Interactive turns can look up the owner's other sessions: the same scope the owner already sees.
     const sessionLookup = allowTools ? sessionLookupAccess(this.config, run.id) : undefined
     if (sessionLookup) secrets.push(sessionLookup.token)
+    // Every session (top-level, child, and bot) gets the orchestration MCP and a peer ACP token for parity.
+    const orchestration = orchestrationAccess(this.config, run.id)
+    secrets.push(orchestration.token)
+    const peerAcp = acpPeerToken(this.config, sessionId, session.writerEpoch)
+    secrets.push(peerAcp)
     const hindsight = botId ? this.config.hindsightMcp?.[session.userId]?.[botId] : undefined
     if (hindsight) secrets.push(hindsight.token)
     const testServices = this.testServiceEnv(blueprint.id, bot, session.userId)
@@ -1590,7 +1595,7 @@ export class SessionOrchestrator {
     const body = JSON.stringify({
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
       workspacePreparation,
-      delegation: delegationPayload, sessionLookup, hindsight,
+      delegation: delegationPayload, sessionLookup, orchestration, hindsight, acpPeerToken: peerAcp,
       computerKey: allowTools && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
       workspaceInstructions,
       prompt: [repositories.promptPrefix, bot?.systemPrompt, connectorHint, handoff.prompt].filter(Boolean).join("\n\n"),
@@ -2048,6 +2053,16 @@ export class SessionOrchestrator {
                   await store.updateSession(sessionId, { nativeSessionId: event.nativeSessionId })
                 } else if (type === "message") {
                   await this.record(store, sessionId, run.id, "assistant_segment", payload)
+                } else if (type === "peer_direction") {
+                  const id = steeringOperationId(sessionId, event.operationKey)
+                  if (await store.recordWebhookDelivery(id, "steering")) {
+                    await this.record(store, sessionId, run.id, "user_message", {
+                      text: event.text,
+                      steered: true,
+                      direction: true,
+                      source: { transport: "acp_peer", operationKey: event.operationKey },
+                    })
+                  }
                 } else {
                   if (event.type === "approval_request") {
                     await store.createApproval({
