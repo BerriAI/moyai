@@ -1455,22 +1455,16 @@ export class SessionOrchestrator {
       return unbound!
     }
     const unbound = await (recovery ? this.writeRun(run, recovery, clear) : this.store.withSession(session.id, clear))
-    void this.releaseStaleSandbox(session)
+    this.releaseStaleSandbox(session)
     return unbound
   }
 
-  private async releaseStaleSandbox(session: Session) {
+  private releaseStaleSandbox(session: Session) {
     const { sandboxId, sandboxEndpoint } = session
     if (!sandboxId) return
-    try {
-      const bound = this.store instanceof PostgresStore
-        ? await this.store.hasSandboxBinding(sandboxId)
-        : (await this.store.listSessions()).some(current => current.sandboxId === sandboxId)
-      if (bound || this.sandboxes.hasLocalWarmSandbox?.(sandboxId)) return
-      await this.sandboxes.release(sandboxId, sandboxEndpoint ?? undefined, session.id)
-    } catch (error) {
+    void this.sandboxes.release(sandboxId, sandboxEndpoint ?? undefined, session.id).catch(error => {
       if (!isDeletedSandbox(error)) console.warn(`Could not release stale sandbox ${sandboxId}.`)
-    }
+    })
   }
 
   private prepareGitHubContext(session: Session, actor: TurnActor) {
@@ -1760,7 +1754,7 @@ export class SessionOrchestrator {
         const finished = !recovery
           ? await this.store.withSession(sessionId, tx => apply(tx))
           : await this.writeRun(run, recovery, apply, allowCancelledAllocationFailure)
-        if (finished && released) void this.releaseStaleSandbox(released)
+        if (finished && released) this.releaseStaleSandbox(released)
         reapAfterTurn = Boolean(finished && !released && followup?.run.sessionId !== sessionId)
         if (finished && status === "failed") {
           span.setStatus({ code: SpanStatusCode.ERROR, message: text })
@@ -2848,7 +2842,7 @@ export class SessionOrchestrator {
     } catch (error) {
       if (isUnusableSandbox(error)) {
         if (await this.forgetDeletedSandbox(s).catch(() => false)) {
-          if (!isDeletedSandbox(error)) await this.releaseStaleSandbox(s)
+          // A warm claim may not have persisted its new owner yet. Let the lease expire.
           await this.emitEvent(s.id, null, "sandbox_released", { sandboxId: s.sandboxId }).catch(() => {
             console.warn(`Could not publish sandbox release for session ${s.id}.`)
           })

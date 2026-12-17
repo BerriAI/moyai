@@ -253,7 +253,7 @@ test("the idle reaper forgets a Terminated sandbox without renewing it", async t
   assert.equal(f.renew.mock.callCount(), 0)
 })
 
-test("the idle reaper releases a legacy sandbox bound to a different session without checkpointing it", async t => {
+test("the idle reaper clears a legacy sandbox binding without checkpointing, killing, or renewing it", async t => {
   const f = await incidentFixture(t)
   f.podBySandbox.set("sandbox-1", "http://pod-1.test")
   const runner = f.healthy("sandbox-1", "sess-previous-owner", 1)
@@ -277,12 +277,12 @@ test("the idle reaper releases a legacy sandbox bound to a different session wit
 
   assert.equal(checkpoints, 0)
   assert.equal(f.renew.mock.callCount(), 0)
-  assert.equal(f.kill.mock.callCount(), 1)
+  assert.equal(f.kill.mock.callCount(), 0)
   assert.equal((await f.store.getSession(f.session.id))?.sandboxId, null)
 })
 
 for (const durable of [false, true]) {
-  for (const owner of ["another session", "a warm slot"]) {
+  for (const owner of ["another session", "a warm slot", "a warm claim awaiting its session binding"]) {
     test(`the idle reaper preserves a stale sandbox still held by ${owner} (${durable ? "postgres" : "memory"})`, {
       skip: durable && !databaseUrl,
     }, async t => {
@@ -306,8 +306,13 @@ for (const durable of [false, true]) {
         const slots = f.store instanceof PostgresStore ? f.store.warmSlots(randomUUID()) : f.slots
         const reserved = await slots.reserve(1, 60_000)
         assert.ok(reserved)
-        assert.equal(await slots.record({ ...reserved, sandboxId }), true)
+        const entry = { ...reserved, sandboxId }
+        assert.equal(await slots.record(entry), true)
         f.beforeStoreClose.push(() => slots.free(reserved))
+        if (owner === "a warm claim awaiting its session binding") {
+          assert.equal(await slots.publish(entry, 30_000), true)
+          assert.deepEqual(await slots.take(1), entry)
+        }
       }
 
       await f.sessions.reapIdleSessions()
