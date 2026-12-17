@@ -300,7 +300,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     litellmSeedBase,
     gatewayLoginRegistration: env.MOYAI_GATEWAY_LOGIN_REGISTRATION || undefined,
     litellmApiKey: env.LITELLM_API_KEY,
-    gatewayRequestTagsEnabled: env.MOYAI_GATEWAY_REQUEST_TAGS_ENABLED?.trim().toLowerCase(),
+    gatewayRequestTagsEnabled: env.MOYAI_GATEWAY_REQUEST_TAGS_ENABLED?.trim().toLowerCase() || undefined,
     gatewayExtraRequestTags: parseIdList(env.MOYAI_GATEWAY_EXTRA_REQUEST_TAGS),
     anthropicApiKey: env.ANTHROPIC_API_KEY,
     defaultModel: env.MOYAI_DEFAULT_MODEL,

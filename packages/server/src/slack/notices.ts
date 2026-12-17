@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { WebAPIRateLimitedError } from "@slack/web-api"
+import { watchTurn } from "./turn-watch.js"
 import type { Run } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import type { SecretBox, TurnNotice } from "../workspace/messages.js"
@@ -25,12 +26,11 @@ export class SlackNotices {
     private store: Store,
     private box: SecretBox,
     private workspace: SlackWorkspace,
-    private deliver: (installation: string, target: SlackTarget, text: string, sessionId: string) => Promise<void>,
+    private deliver: (installation: string, target: SlackTarget, text: string, sessionId: string, managedBotId?: string) => Promise<void | "deferred">,
   ) {}
 
   async watch(tx: Store, runId: string, watch: Watch) {
-    const key = `slack:turn:${runId}:watch`
-    await tx.updateGatewayGrant(key, async () => this.box.seal(key, watch))
+    await watchTurn(tx, this.box, runId, watch)
   }
 
   // The live receiver and restart recovery share a claim. Never hold a database
@@ -62,8 +62,8 @@ export class SlackNotices {
     const heartbeat = setInterval(() => void renew().catch(() => {}), leaseMs / 2)
     let sent = false
     try {
-      await this.send(runId, claimed, notice, renew)
-      sent = true
+      // A muted private notice remains eligible for recovery while still relevant.
+      sent = await this.send(runId, claimed, notice, renew) !== "deferred"
     } catch (error) {
       if (!(error instanceof WebAPIRateLimitedError)) throw error
       claimed.retryAt = Date.now() + error.retryAfter * 1000
@@ -98,7 +98,7 @@ export class SlackNotices {
       }
       return
     }
-    const notify = (text: string) => this.deliver(watch.installation, watch.target, text, session.id)
+    const notify = (text: string) => this.deliver(watch.installation, watch.target, text, session.id, watch.managedBotId)
     if (notice === "completed" || notice === "message") {
       if (run.status === "interrupted" || run.status === "failed") return
       if (!watch.nativeReply) return
@@ -106,16 +106,16 @@ export class SlackNotices {
       // Report delivery problems once, privately, when the turn ends.
       if (notice !== "completed") return
       if (watch.issue === "missing_scope") {
-        await notify("Open the answer in Moyai. Ask an admin to reinstall the Slack app with channel access.")
+        return notify("Open the answer in Moyai. Ask an admin to reinstall the Slack app with channel access.")
       } else if (watch.issue === "unavailable") {
-        await notify(messages.reply_unavailable)
+        return notify(messages.reply_unavailable)
       }
     } else if (typeof notice === "object") {
       const approval = await this.store.getApproval(notice.approvalId)
       if (run.finishedAt || approval?.runId !== runId || approval.status !== "pending") return
-      await notify("Review the pending approval in Moyai.")
+      return notify("Review the pending approval in Moyai.")
     } else {
-      await notify(messages[notice])
+      return notify(messages[notice])
     }
   }
 

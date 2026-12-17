@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto"
 import { setTimeout as sleep } from "node:timers/promises"
 import { z } from "zod"
 import type { OpenSessionPullRequest, Session } from "@moyai/shared"
+import type { WatchEvent } from "./session-wakes.js"
 import type { PullRequestReviewer, SessionPullRequest, Store } from "../db/store.js"
 
 export const GREPTILE_TRIGGER = "@greptileai"
@@ -163,7 +164,10 @@ export class PullRequestReviewLoop {
     private readonly store: Store,
     private readonly github: PullRequestGateway,
     private readonly sessions: SessionWaker,
-    private readonly options: { retryDelaysMs?: readonly number[]; idlePollMs?: number; conflictPollMs?: number; triggerLeaseMs?: number } = {},
+    private readonly options: {
+      retryDelaysMs?: readonly number[]; idlePollMs?: number; conflictPollMs?: number; triggerLeaseMs?: number
+      notify?: (event: WatchEvent) => Promise<Set<string>>
+    } = {},
   ) {}
 
   // Bounded retries for transient failures (busy sessions, flaky GitHub reads). The last
@@ -288,6 +292,9 @@ export class PullRequestReviewLoop {
     const parsed = PullRequestEvent.safeParse(payload)
     if (!parsed.success) return { handled: false }
     const { action, repository, pull_request } = parsed.data
+    if (action === "closed") await this.options.notify?.({
+      event: "closed", repository: repository.full_name, prNumber: pull_request.number, detail: "", deliveryId: "",
+    })
     const row = await this.store.getSessionPullRequest(repository.full_name, pull_request.number)
     if (!row) return { handled: false }
     if (action === "closed") {
@@ -329,14 +336,13 @@ export class PullRequestReviewLoop {
     const prNumber = pull_request?.number ?? (issue?.pull_request ? issue.number : undefined)
     if (prNumber === undefined) return { handled: false }
     const row = await this.store.getSessionPullRequest(repository.full_name, prNumber)
-    if (!row || row.status !== "open") return { handled: false }
     const author = comment?.user.login ?? review?.user.login ?? parsed.data.sender?.login
     const body = comment?.body ?? review?.body ?? ""
     if (!author || !body?.trim()) return { handled: false }
     // A comment pinned to an earlier commit is stale; verdicts always apply to the tracked head.
     const commitId = comment?.commit_id ?? review?.commit_id
-    if (commitId && commitId !== row.headSha) return { handled: false }
     if (author === GREPTILE_AUTHOR || author === BUGBOT_AUTHOR) {
+      if (!row || row.status !== "open" || (commitId && commitId !== row.headSha)) return { handled: false }
       const reviewed = reviewedSha(body, row.headSha.toLowerCase())
       if (!commitId && reviewed && reviewed !== row.headSha.toLowerCase()) return { handled: false }
       const reviewer = author === GREPTILE_AUTHOR ? "greptile" : "bugbot"
@@ -358,27 +364,44 @@ export class PullRequestReviewLoop {
     if (lowered.includes(GREPTILE_TRIGGER) || lowered.includes(BUGBOT_TRIGGER)) return { handled: false }
     const appSlug = await this.github.appSlug().catch(() => null)
     if (appSlug && author === `${appSlug}[bot]`) return { handled: false }
-    return { handled: true, woke: await this.wake(row, eventId, `${author} commented:\n${excerpt(body)}`) }
+    const detail = `${author} commented:\n${excerpt(body)}`
+    const watching = await this.options.notify?.({
+      event: "pr_comment", repository: repository.full_name, prNumber, head: commitId, detail, deliveryId: eventId, trackedSessionId: row?.sessionId,
+    })
+    // An explicit watch supplies the instructions for this session. Don't also
+    // enqueue the default auto-fix turn for the same delivery.
+    if (!row || row.status !== "open" || (commitId && commitId !== row.headSha) || watching?.has(row.sessionId)) {
+      return { handled: !!watching?.size }
+    }
+    return { handled: true, woke: await this.wake(row, eventId, detail) }
   }
 
   private async onCheck(event: string, payload: Record<string, unknown>, eventId: string): Promise<{ handled: boolean; woke?: boolean }> {
     const parsed = CheckEvent.safeParse(payload)
     if (!parsed.success || parsed.data.action !== "completed") return { handled: false }
     const check = event === "check_run" ? parsed.data.check_run : parsed.data.check_suite
-    if (!check?.conclusion || !FAILING_CONCLUSIONS.has(check.conclusion)) return { handled: false }
+    if (!check?.conclusion) return { handled: false }
     const name = check.name ?? check.app?.name ?? event
     let woke = false
-    for (const { number } of check.pull_requests) {
-      const row = await this.store.getSessionPullRequest(parsed.data.repository.full_name, number)
+    let watched = false
+    const detail = `CI check "${name}" concluded ${check.conclusion} on commit ${check.head_sha}.`
+    const numbers = check.pull_requests.length ? check.pull_requests.map(pr => pr.number) : [undefined]
+    for (const number of numbers) {
+      const row = number && FAILING_CONCLUSIONS.has(check.conclusion)
+        ? await this.store.getSessionPullRequest(parsed.data.repository.full_name, number) : null
+      const watching = event === "check_run" && !check.name ? undefined : await this.options.notify?.({
+        event: "ci_completed", repository: parsed.data.repository.full_name, prNumber: number, trackedSessionId: row?.sessionId,
+        checkName: event === "check_run" ? check.name : undefined, head: check.head_sha, detail, deliveryId: eventId,
+      })
+      if (watching?.size) watched = true
       if (!row || row.status === "closed" || check.head_sha !== row.headSha) continue
       // A failing check on the head commit reopens a loop both reviewers had passed.
       const open = row.status === "clean" ? await this.store.updateSessionPullRequest(
         row.repository, row.prNumber, { status: "open" }, row) : row
-      if (!open) continue
-      woke = await this.wake(open, eventId,
-        `CI check "${name}" concluded ${check.conclusion} on commit ${check.head_sha}.`) || woke
+      if (!open || watching?.has(open.sessionId)) continue
+      woke = await this.wake(open, eventId, detail) || woke
     }
-    return { handled: woke, woke }
+    return { handled: woke || watched, woke }
   }
 
   // A transient failure throws, failing the delivery so GitHub retries it. A busy session

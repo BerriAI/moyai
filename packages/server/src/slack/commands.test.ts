@@ -4,6 +4,11 @@ import { parseSlackCommand } from "./commands.js"
 
 const bot = "U1"
 
+test("command identifiers only lose surrounding code formatting", () => {
+  assert.deepEqual(parseSlackCommand("/model ```one`two```", bot), { action: "model", modelId: "one`two" })
+  assert.deepEqual(parseSlackCommand("/model ```", bot), { action: "help" })
+})
+
 test("thread mentions parse into session commands", () => {
   assert.deepEqual(parseSlackCommand("<@U1> allow <@U3>", bot), { action: "allow", target: "U3" })
   assert.deepEqual(parseSlackCommand("<@U1> /revoke <@U3>", bot), { action: "revoke", target: "U3" })
@@ -23,26 +28,38 @@ test("thread mentions parse into session commands", () => {
   )
 })
 
-test("/feedback keeps the raw expectation text, minus one layer of quotes", () => {
+test("/flag keeps the raw expectation text, minus one layer of quotes", () => {
   assert.deepEqual(
-    parseSlackCommand("<@U1> /feedback it should have opened a PR, not pushed to main", bot),
+    parseSlackCommand("<@U1> /flag it should have opened a PR, not pushed to main", bot),
     { action: "feedback", expectations: "it should have opened a PR, not pushed to main" },
   )
   assert.deepEqual(
-    parseSlackCommand('<@U1> /feedback "it should have opened a PR"', bot),
+    parseSlackCommand('<@U1> /flag "it should have opened a PR"', bot),
     { action: "feedback", expectations: "it should have opened a PR" },
   )
   assert.deepEqual(
-    parseSlackCommand("<@U1> /feedback expected <https://x|the deploy> to pass", bot),
+    parseSlackCommand("<@U1> /flag expected <https://x|the deploy> to pass", bot),
     { action: "feedback", expectations: "expected <https://x|the deploy> to pass" },
   )
   // Empty expectations become a usage reply downstream instead of a turn.
-  assert.deepEqual(parseSlackCommand("<@U1> /feedback", bot), { action: "feedback", expectations: "" })
-  assert.deepEqual(parseSlackCommand("/feedback keep the description short", bot), {
+  assert.deepEqual(parseSlackCommand("<@U1> /flag", bot), { action: "feedback", expectations: "" })
+  assert.deepEqual(parseSlackCommand("/flag keep the description short", bot), {
     action: "feedback", expectations: "keep the description short",
   })
+  // /feedback stays as a hidden alias.
+  assert.deepEqual(parseSlackCommand("<@U1> /feedback it should have opened a PR", bot), {
+    action: "feedback", expectations: "it should have opened a PR",
+  })
   // Without the slash this is a prompt, matching the other keywords.
-  assert.equal(parseSlackCommand("<@U1> feedback the run looks wrong", bot), undefined)
+  assert.equal(parseSlackCommand("<@U1> flag the run looks wrong", bot), undefined)
+})
+
+test("only a bot mention followed by sleep pauses a thread", () => {
+  assert.deepEqual(parseSlackCommand("<@U1> sleep", bot), { action: "sleep" })
+  assert.deepEqual(parseSlackCommand("  <@U1>  Sleep  ", bot), { action: "sleep" })
+  for (const text of ["sleep", "<@U2> sleep", "<@U1> sleep on it", "/sleep", "<@U1> /sleep", "/wake", "<@U1> /wake", "<@U1> wake"]) {
+    assert.equal(parseSlackCommand(text, bot), undefined, text)
+  }
 })
 
 test("a malformed known command asks for usage instead of starting a turn", () => {

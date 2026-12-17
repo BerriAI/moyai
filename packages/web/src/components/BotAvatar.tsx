@@ -17,10 +17,10 @@ function presetFor(icon: Bot["avatarIcon"]): BotAvatarPreset {
 }
 
 export function BotAvatar({ bot }: { bot: Appearance }) {
-  return <svg className="bot-avatar" data-bot-color={bot.avatarColor} viewBox="0 0 40 40"
-    aria-hidden="true" strokeLinecap="round" strokeLinejoin="round">
-    {portraits[presetFor(bot.avatarIcon)] ?? portraits.moyai}
-  </svg>
+  const src = portraits[presetFor(bot.avatarIcon)] ?? portraits.moyai
+  return <span className="bot-avatar" data-bot-color={bot.avatarColor} aria-hidden="true">
+    <img src={src} alt="" draggable={false} decoding="async" />
+  </span>
 }
 
 function label(value: string) {

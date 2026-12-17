@@ -476,6 +476,75 @@ it("downloads a session file patch as an attachment for its owner and keeps the 
   assert.equal(invalid.statusCode, 400, invalid.body)
 })
 
+it("proxies workspace browsing and changed files to the runner for the session owner", async t => {
+  const requests: string[] = []
+  const runner = createHttpServer((req, res) => {
+    requests.push(req.url ?? "")
+    const url = new URL(req.url ?? "/", "http://127.0.0.1")
+    res.setHeader("content-type", "application/json")
+    if (url.pathname === "/git/changes") {
+      return void res.end(JSON.stringify({ files: [{ file: "src/app.ts", status: "modified" }], truncated: false }))
+    }
+    if (url.pathname === "/workspace/list") {
+      return void res.end(JSON.stringify({ entries: [{ name: "src", kind: "dir" }, { name: "README.md", kind: "file", size: 12 }], truncated: false }))
+    }
+    if (url.pathname === "/workspace/file") {
+      if (url.searchParams.get("file") === "missing.txt") {
+        res.statusCode = 404
+        return void res.end(JSON.stringify({ error: "This file does not exist in the workspace." }))
+      }
+      return void res.end(JSON.stringify({ content: Buffer.from("hello\n").toString("base64"), size: 6, truncated: false, binary: false }))
+    }
+    res.end(JSON.stringify({ repositories: [], truncated: false }))
+  })
+  await new Promise<void>(resolve => runner.listen(0, "127.0.0.1", resolve))
+  t.after(() => new Promise<void>(resolve => runner.close(() => resolve())))
+  const address = runner.address()
+  assert.ok(address && typeof address !== "string")
+  const endpoint = `http://127.0.0.1:${address.port}`
+  const server = await createServer({
+    config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SANDBOX_ENDPOINTS: endpoint }),
+  })
+  t.after(() => server.close())
+
+  const foreign = await server.orchestrator.createSession({ userId: "user-other", harnessId: "codex" })
+  await server.store.updateSession(foreign.id, { sandboxId: "workspace", sandboxEndpoint: endpoint, status: "idle" })
+  const denied = await server.app.inject({ url: `/api/sessions/${foreign.id}/workspace/files` })
+  assert.equal(denied.statusCode, 404, denied.body)
+  assert.deepEqual(requests, [])
+
+  const session = await server.orchestrator.createSession({ userId: "user-dev", harnessId: "codex" })
+  await server.store.updateSession(session.id, { sandboxId: "workspace", sandboxEndpoint: endpoint, status: "running", writerEpoch: 3 })
+
+  const changes = await server.app.inject({ url: `/api/sessions/${session.id}/git/changes?path=.` })
+  assert.equal(changes.statusCode, 200, changes.body)
+  assert.deepEqual(changes.json(), { files: [{ file: "src/app.ts", status: "modified" }], truncated: false })
+  assert.equal(changes.headers["cache-control"], "private, no-store")
+
+  const listing = await server.app.inject({ url: `/api/sessions/${session.id}/workspace/files?dir=repositories` })
+  assert.equal(listing.statusCode, 200, listing.body)
+  assert.deepEqual(listing.json(), { entries: [{ name: "src", kind: "dir" }, { name: "README.md", kind: "file", size: 12 }], truncated: false })
+
+  const file = await server.app.inject({ url: `/api/sessions/${session.id}/workspace/file?file=README.md` })
+  assert.equal(file.statusCode, 200, file.body)
+  assert.deepEqual(file.json(), { content: Buffer.from("hello\n").toString("base64"), size: 6, truncated: false, binary: false })
+
+  const missing = await server.app.inject({ url: `/api/sessions/${session.id}/workspace/file?file=missing.txt` })
+  assert.equal(missing.statusCode, 404, missing.body)
+
+  const binding = new URLSearchParams({ sessionId: session.id, writerEpoch: "3" })
+  assert.deepEqual(requests, [
+    `/git/changes?${new URLSearchParams({ sessionId: session.id, writerEpoch: "3", path: "." })}`,
+    `/workspace/list?${new URLSearchParams({ sessionId: session.id, writerEpoch: "3", dir: "repositories" })}`,
+    `/workspace/file?${binding}&file=README.md`,
+    `/workspace/file?${binding}&file=missing.txt`,
+  ])
+
+  await server.store.updateSession(session.id, { status: "checkpointing" })
+  const unavailable = await server.app.inject({ url: `/api/sessions/${session.id}/workspace/files` })
+  assert.equal(unavailable.statusCode, 409, unavailable.body)
+})
+
 async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise<void>, databaseUrl?: string, gatewayApiKey?: string, blueprintIdleTimeouts?: string) {
   const directory = await mkdtemp(join(tmpdir(), "moyai-switch-"))
   const { privateKey, publicKey } = runnerBindKeys()
@@ -1273,7 +1342,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
       // 1. Catalog endpoints
       const harnessesRes = await server.app.inject({ method: "GET", url: "/api/harnesses" })
       assert.equal(harnessesRes.statusCode, 200)
-      assert.equal(harnessesRes.json().harnesses.length, 4)
+      assert.equal(harnessesRes.json().harnesses.length, 5)
 
       // 2. Create session with initial prompt + operationKey
       const createRes = await server.app.inject({
@@ -1664,6 +1733,10 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const explicit = await create({ title: explicitTitle, prompt: splitPrompt })
     assert.equal(explicit.session.title, explicitTitle)
     assert.equal(explicit.run?.prompt, splitPrompt)
+    const list = await server.app.inject({ method: "GET", url: "/api/sessions" })
+    const row = list.json().sessions.find((item: { id: string }) => item.id === explicit.session.id)
+    assert.equal(row.lastUserMessage.text, splitPrompt)
+    assert.equal(row.title, explicitTitle)
   })
 
   it("reinjects the handoff when the first target turn fails before starting a native session", async t => {

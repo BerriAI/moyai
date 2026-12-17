@@ -140,6 +140,27 @@ export const DEFAULT_HARNESSES: HarnessEntry[] = [
     description: "Hermes coding harness via native ACP v1 stdio mode",
   },
   {
+    id: "antigravity",
+    slug: "antigravity",
+    name: "Antigravity",
+    version: "1.5.32",
+    adapterType: "acp",
+    command: "agy",
+    args: ["acp"],
+    nativeStatePaths: [".antigravity"],
+    capabilities: {
+      acpVersion: "1",
+      supportsLoadSession: true,
+      supportsResume: true,
+      supportsInterrupt: true,
+      supportsPermissions: true,
+      supportsStreaming: true,
+      supportsComputerUse: false,
+    },
+    certified: true,
+    description: "Google Antigravity CLI (agy) via native ACP v1 stdio mode",
+  },
+  {
     id: "custom",
     slug: "custom",
     name: "Custom ACP Harness",
@@ -210,5 +231,7 @@ export function looksLikeAutoRouterModel(modelId: string) {
 
 export function preferredHarness(modelId: string) {
   if (looksLikeAutoRouterModel(modelId)) return "claude-code"
-  return /claude|fable|opus|sonnet/i.test(modelId) ? "claude-code" : "codex"
+  if (/claude|fable|opus|sonnet/i.test(modelId)) return "claude-code"
+  if (/gemini|antigravity/i.test(modelId)) return "antigravity"
+  return "codex"
 }

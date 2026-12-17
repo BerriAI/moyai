@@ -1,0 +1,178 @@
+import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
+import { it } from "node:test"
+import { loadConfig } from "../config.js"
+import { MemoryStore, PostgresStore, type Store } from "../db/store.js"
+import { GitHubAccessError } from "../github.js"
+import { LiteLLMGateway } from "../gateway/litellm.js"
+import { SessionOrchestrator } from "./lifecycle.js"
+import { WarmEndpointPoolProvider } from "./opensandbox.js"
+import { createCheckpointStorage } from "./storage.js"
+import { SessionWakes } from "./session-wakes.js"
+
+const database = process.env.MOYAI_TEST_DATABASE_URL
+
+function fixture(store: Store) {
+  const config = loadConfig({
+    MOYAI_TEMPORAL_ENABLED: String(store instanceof PostgresStore),
+    MOYAI_CHECKPOINT_STORAGE: "local",
+  })
+  return new SessionOrchestrator(config, store, new WarmEndpointPoolProvider([]),
+    createCheckpointStorage(config), new LiteLLMGateway(config))
+}
+
+async function setup(store: Store) {
+  const sessions = fixture(store)
+  const session = await sessions.createSession({ userId: randomUUID() })
+  const run = await store.createRun({
+    id: randomUUID(), sessionId: session.id, operationKey: randomUUID(), status: "running",
+    prompt: "Check this every morning", harnessId: session.harnessId, modelId: session.modelId,
+    sandboxId: null, writerEpoch: 1, traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+  })
+  return { sessions, session, run }
+}
+
+it("coalesces missed heartbeats, handles daylight saving changes and rejects stale callers", async () => {
+  const store = new MemoryStore()
+  const { session, run } = await setup(store)
+  let calls = 0
+  const wakes = new SessionWakes(store, { async sessionPullRequestDetails() { throw new Error() } },
+    async () => () => { calls++ })
+  const trigger = { cron: "0 9 * * *", timezone: "America/Los_Angeles" }
+  const saved = await wakes.schedule(session, run, "Review the release", trigger, new Date("2027-03-12T15:00:00Z"))
+  assert.equal(saved.dueAt, "2027-03-12T17:00:00.000Z")
+  const now = new Date("2027-03-14T16:30:00Z")
+  await wakes.tick(now)
+  assert.equal(calls, 0)
+  await store.updateRun(run.id, { finishedAt: new Date().toISOString(), status: "completed" })
+  await assert.rejects(wakes.cancel(session, run, saved.id), /ended/)
+  await Promise.all([wakes.tick(now), wakes.tick(now)])
+  assert.equal(calls, 1)
+  assert.equal((await store.sessionWakes({ sessionId: session.id }))[0].dueAt, "2027-03-15T16:00:00.000Z")
+  await store.updateSession(session.id, { status: "archived" })
+  await wakes.tick(new Date("2027-03-16T12:00:00Z"))
+  assert.equal(calls, 1)
+  assert.deepEqual(await store.sessionWakes({ sessionId: session.id }), [])
+})
+
+it("persists timers across restart and atomically queues one durable command across replicas", { skip: !database }, async t => {
+  const original = new PostgresStore(database!)
+  const first = new PostgresStore(database!)
+  const second = new PostgresStore(database!)
+  await original.init()
+  const { sessions, session, run } = await setup(original)
+  t.after(async () => {
+    try { await first.deleteSession(session.id) }
+    finally { await Promise.all([first.close(), second.close()]) }
+  })
+  const now = new Date()
+  const at = new Date(now.getTime() + 60_000).toISOString()
+  try {
+    await sessions.wakes.schedule(session, run, "Review pending changes", { at }, now)
+    await sessions.wakes.schedule(session, run, "Future check", { delaySeconds: 120 }, now)
+    await original.updateRun(run.id, { finishedAt: now.toISOString(), status: "completed" })
+  } finally { await original.close() }
+  await Promise.all([fixture(first).wakes.tick(new Date(at)), fixture(second).wakes.tick(new Date(at))])
+  const turns = await first.listRuns(session.id, { unfinishedOnly: true })
+  assert.equal(turns.length, 1)
+  assert.ok(turns[0].prompt.includes("Review pending changes"))
+  assert.ok(await second.hasCommand({ kind: "turn", id: turns[0].id, runId: turns[0].id, sessionId: session.id }))
+  assert.equal((await second.sessionWakes({ sessionId: session.id })).length, 1)
+  await first.deleteSession(session.id)
+  assert.deepEqual(await second.sessionWakes({ sessionId: session.id }), [])
+})
+
+it("lets the owner manage Slack tasks on web without exposing private tasks to Slack", async () => {
+  const store = new MemoryStore()
+  const { sessions, session, run } = await setup(store)
+  const web = await store.createRun({ ...run, id: randomUUID(), operationKey: randomUUID() })
+  await store.appendEvent(session.id, web.id, "user_message", { userId: session.userId, text: "My timers" })
+  const source = { kind: "slack", senderId: "U1", linkId: randomUUID(), delivery: "thread", threadTs: "1.1" }
+  await store.appendEvent(session.id, run.id, "user_message", { text: "Check today", source })
+  const { wakes } = sessions
+  const repeat = { cron: "0 9 * * *" }
+  const shared = await wakes.schedule(session, run, "Check today", repeat)
+  const personal = await wakes.schedule(session, web, "Check today", repeat)
+  assert.notEqual(personal.id, shared.id)
+  for (const identity of [{ senderId: "U2" }, { linkId: randomUUID() }]) {
+    const other = await store.createRun({ ...run, id: randomUUID(), operationKey: randomUUID() })
+    await store.appendEvent(session.id, other.id, "user_message", { text: "Check today", source: { ...source, ...identity } })
+    assert.deepEqual((await wakes.list(session, other)).tasks, [])
+    await assert.rejects(wakes.cancel(session, other, shared.id), /No such scheduled task/)
+    const separate = await wakes.schedule(session, other, "Check today", repeat)
+    assert.notEqual(separate.id, shared.id)
+    await wakes.cancel(session, other, separate.id)
+  }
+  assert.equal((await wakes.schedule(session, run, "Check today", repeat)).id, shared.id)
+  assert.deepEqual((await wakes.list(session, run)).tasks.map(t => t.id), [shared.id])
+  assert.deepEqual((await wakes.list(session, web)).tasks.map(t => t.destination), ["slack", "session"])
+  await assert.rejects(wakes.cancel(session, run, personal.id), /No such scheduled task/)
+  const worker = await store.createRun({ ...run, id: randomUUID(), operationKey: randomUUID() })
+  await assert.rejects(wakes.cancel(session, worker, shared.id), /No such scheduled task/)
+  await store.appendEvent(session.id, worker.id, "user_message", { background: true, text: "Review timers" })
+  await assert.rejects(wakes.cancel(session, worker, shared.id), /No such scheduled task/)
+  await wakes.cancel(session, web, shared.id)
+  assert.deepEqual((await wakes.list(session, run)).tasks, [])
+  assert.deepEqual((await wakes.list(session, web)).tasks.map(t => t.id), [personal.id])
+})
+
+it("retires inaccessible PRs and backs off on transient failures without blocking local cleanup", async () => {
+  const store = new MemoryStore()
+  const { session, run } = await setup(store)
+  let fail = false
+  const wakes = new SessionWakes(store, {
+    async sessionPullRequestDetails(_userId, _repository, prNumber) {
+      if (fail) throw new GitHubAccessError("Lookup failed", prNumber)
+      return { state: "open", headSha: "a".repeat(40), mergeable: true, mergeableState: "clean" }
+    },
+  }, async () => () => assert.fail("Unexpected wake"))
+  for (const prNumber of [403, 404, 429, 502]) {
+    const watch = { repository: "example/project", prNumber, event: "pr_comment" as const }
+    await wakes.watch(session, run, "Check the PR", watch)
+    await wakes.notify({ ...watch, detail: "Comment", deliveryId: randomUUID() })
+  }
+  await store.updateRun(run.id, { finishedAt: new Date().toISOString(), status: "completed" })
+  const now = new Date()
+  fail = true
+  await wakes.tick(now)
+  assert.deepEqual((await store.sessionWakes({ sessionId: session.id })).map(w => w.watch?.prNumber), [429, 502])
+  assert.equal((await store.sessionWakes({ due: now.toISOString() })).length, 0)
+  await store.updateSession(session.id, { status: "archived" })
+  await wakes.tick(new Date(now.getTime() + 60_000))
+  assert.deepEqual(await store.sessionWakes({ sessionId: session.id }), [])
+})
+
+it("a slow batch of PR checks leaves timers free and stops claiming work on shutdown", async () => {
+  const store = new MemoryStore()
+  const { session, run } = await setup(store)
+  let calls = 0
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const initial = new Date()
+  let timerFired = false
+  const wakes = new SessionWakes(store, {
+    async sessionPullRequestDetails() {
+      if (++calls > 8) await gate
+      return { state: "open", headSha: "a".repeat(40), mergeable: true, mergeableState: "clean" }
+    },
+  }, async (_, __, wake) => () => { if (!wake.watch) timerFired = true })
+  for (let prNumber = 1; prNumber <= 8; prNumber++) {
+    const watch = { repository: "example/project", prNumber, event: "pr_comment" as const }
+    await wakes.watch(session, run, "Check the PR", watch)
+    await wakes.notify({ ...watch, detail: "Comment", deliveryId: randomUUID() })
+  }
+  await wakes.schedule(session, run, "Check again", { delaySeconds: 60 }, initial)
+  await store.updateRun(run.id, { finishedAt: new Date().toISOString(), status: "completed" })
+  const tick = wakes.tick(new Date(initial.getTime() + 90_000))
+  try {
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(calls, 12)
+    assert.ok(timerFired)
+  } finally {
+    const stopped = wakes.stop()
+    release()
+    await Promise.all([tick, stopped])
+  }
+  assert.equal(calls, 12)
+  assert.equal((await store.sessionWakes({ due: new Date().toISOString() })).length, 8)
+})
