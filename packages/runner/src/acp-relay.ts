@@ -358,11 +358,19 @@ export class AcpRelaySession {
   }
 }
 
-async function relayArtifactUpload(target: string, query: string, request: IncomingMessage, reply: ServerResponse) {
+async function relayArtifactUpload(target: string, path: string, query: string, request: IncomingMessage, reply: ServerResponse) {
+  const upstream = new URL(target)
+  const pathname = upstream.pathname.slice(0, -artifactUploadPath.length) + path
+  upstream.pathname = pathname
+  if (upstream.pathname !== pathname) {
+    reply.writeHead(404).end()
+    return
+  }
+  upstream.search = query
   const abort = new AbortController()
   reply.once("close", () => abort.abort())
   const contentType = request.headers["content-type"]
-  const response = await fetch(target + query, {
+  const response = await fetch(upstream, {
     method: "POST",
     headers: contentType ? { "content-type": contentType } : {},
     body: Readable.toWeb(request), duplex: "half", signal: abort.signal, redirect: "error",
@@ -382,7 +390,7 @@ export class AcpRelay {
       if (res.headersSent) res.destroy()
       else if (!res.destroyed) res.writeHead(502).end()
     }
-    if (path === artifactUploadPath) {
+    if (path.startsWith("/") && !path.startsWith("//") && path.endsWith(artifactUploadPath)) {
       if (req.method !== "POST") {
         res.writeHead(405, { allow: "POST" }).end()
         return
@@ -394,7 +402,7 @@ export class AcpRelay {
         res.writeHead(404).end()
         return
       }
-      void relayArtifactUpload(target, url.slice(path.length), req, res).catch(fail)
+      void relayArtifactUpload(target, path, url.slice(path.length), req, res).catch(fail)
       return
     }
     const [, secret, ...parts] = path.split("/")

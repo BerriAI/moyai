@@ -26,6 +26,7 @@ interface RunAccess extends LoginRef {
 const imagesPath = "/v1/images/generations"
 const skillsPath = "/v1/skills"
 const artifactUploadPath = "/public/artifact/upload"
+const gatewayRelayPrefix = "/api/internal/gateway"
 const MAX_UPSTREAM_ERROR_BYTES = 4096
 const MAX_ERROR_MESSAGE_CHARS = 300
 
@@ -112,13 +113,22 @@ export function extractGatewayRelayTraceparent(
   return access.traceparent || undefined
 }
 
+export function rewriteArtifactUploadUrl(url: string) {
+  const path = url.split("?", 1)[0]
+  if (!path.startsWith("/") || path.startsWith("//") || !path.endsWith(artifactUploadPath)) return url
+  const prefix = path.startsWith(gatewayRelayPrefix + "/") ? gatewayRelayPrefix : ""
+  return prefix + artifactUploadPath + url.slice(path.length)
+}
+
 function registerArtifactUploadRelay(app: FastifyInstance, gateway: LiteLLMGateway) {
   void app.register(async scope => {
     scope.removeAllContentTypeParsers()
     scope.addContentTypeParser("*", (_request, payload, done) => done(null, payload))
-    for (const path of [artifactUploadPath, `/api/internal/gateway${artifactUploadPath}`]) {
+    for (const prefix of ["", gatewayRelayPrefix]) {
+      const path = prefix + artifactUploadPath
       scope.all<{ Body: Readable }>(path, async (request, reply) => {
         reply.header("cache-control", "no-store")
+        const requestedPath = request.originalUrl.split("?", 1)[0]
         if (request.method !== "POST") return reply.header("allow", "POST").code(405).send()
         const query = request.url.slice(path.length)
         const ids = new URLSearchParams(query).getAll("upload_id")
@@ -146,7 +156,12 @@ function registerArtifactUploadRelay(app: FastifyInstance, gateway: LiteLLMGatew
           const { gatewayBaseUrl } = await gateway.endpoints()
           if (!gatewayBaseUrl || isDirectProvider(gatewayBaseUrl)) return reply.code(404).send({ error: "Artifact uploads are unavailable." })
           const root = gatewayRoot(gatewayBaseUrl, "LiteLLM gateway", { allowHttp: true })
-          const response = await fetch(root + artifactUploadPath + query, {
+          const upstream = new URL(root + artifactUploadPath)
+          if (requestedPath !== path && requestedPath !== prefix + upstream.pathname) {
+            return reply.code(404).send({ error: "Artifact upload path not found." })
+          }
+          upstream.search = query
+          const response = await fetch(upstream, {
             method: "POST", headers: { "content-type": contentType },
             body: Readable.toWeb(Readable.from(upload())), duplex: "half", signal: abort.signal, redirect: "error",
           } as RequestInit)
