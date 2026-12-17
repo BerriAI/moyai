@@ -256,6 +256,19 @@ export class WorkspaceMessages {
     return link
   }
 
+  // Compare the stored link and policy under the same transaction as a steering
+  // change. Avoid login renewal or other network calls while holding the lock.
+  async profileUnchanged(tx: Store, installation: string, profile: SenderProfile) {
+    const key = `${this.channel.id}:sender:${installation}:${profile.senderId}`
+    let matches = false
+    await tx.updateGatewayGrant(key, async raw => {
+      const link = this.sender(key, raw)
+      matches = link?.linkId === profile.linkId && (link.policyId ?? link.linkId) === profile.policyId
+      return raw
+    })
+    return matches
+  }
+
   async profileId(installation: string, senderId: string) {
     const key = `${this.channel.id}:sender:${installation}:${senderId}`
     return this.sender(key, await this.store.getGatewayGrant(key))?.linkId ?? null

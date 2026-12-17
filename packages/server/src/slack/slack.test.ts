@@ -2789,6 +2789,174 @@ test("only the owner can grant steering, and a grant never transfers the session
   assert.equal(starts.length, 2)
 })
 
+test("a tagged sleep silently pauses just this thread until the next mention", async t => {
+  const { starts, send, reply } = await sharedThread(t)
+  assert.equal(await send(reply("1700.101", "sleep", "U2")), undefined)
+  assert.equal(await send(reply("1700.102", "status update", "U2", "message")), undefined)
+  assert.equal(await send(reply("1700.103", "/help", "U3", "message")), undefined)
+  assert.equal(await send(reply("1700.104", "/wake", "U2", "message")), undefined)
+  assert.equal(starts.length, 1)
+
+  await send(slackEvent("another thread", "channel", "U2", { ts: "1700.105" }))
+  await send(reply("1700.106", "more chatter", "U3", "message"))
+  assert.equal(starts.length, 2)
+  await send(reply("1700.107", "pick this up", "U3"))
+  await send(reply("1700.108", "follow-up", "U2", "message"))
+  assert.deepEqual(starts.slice(2).map(turn => turn.message?.text), ["pick this up", "follow-up"])
+  assert.equal(starts[2].sessionId, starts[0].sessionId)
+})
+
+test("sleep also ignores untagged prompts and commands delivered late", async t => {
+  const { starts, send, reply } = await sharedThread(t)
+  await send(reply("1700.103", "sleep", "U2"))
+  assert.equal(await send(reply("1700.102", "/help", "U3", "message")), undefined)
+  await send(reply("1700.101", "delayed prompt", "U2", "message"))
+  assert.equal(starts.length, 1)
+})
+
+test("help stays available when a teammate cannot check the owner's account", async t => {
+  const { send, reply, workspace, starts } = await sharedThread(t)
+  const profile = workspace.messages.profile.bind(workspace.messages)
+  const lookup = t.mock.method(workspace.messages, "profile", async (...args: Parameters<typeof profile>) => {
+    if (args[1] === "U2") throw new Error("renewal unavailable")
+    return profile(...args)
+  })
+  assert.equal(await send(reply("1700.101", "/help", "U3", "message")), slackCommandHelp)
+  assert.equal(lookup.mock.callCount(), 0)
+  await send(reply("1700.102", "sleep", "U2"))
+  assert.equal(await send(reply("1700.103", "/help", "U3")), slackCommandHelp)
+  await send(reply("1700.104", "still quiet", "U2", "message"))
+  assert.equal(starts.length, 1)
+})
+
+test("a queued reply rechecks sleep before starting a turn", async t => {
+  const { workspace, starts, reply, send } = await sharedThread(t)
+  const route = workspace.steering.route.bind(workspace.steering)
+  t.mock.method(workspace.steering, "route", async (...args: Parameters<typeof route>) => {
+    const result = await route(...args)
+    if (args[0].ts === "1700.102") await send(reply("1700.101", "sleep", "U2"))
+    return result
+  })
+  await send(reply("1700.102", "queued", "U2", "message"))
+  assert.equal(starts.length, 1)
+})
+
+test("the inbox retries only follow-ups sent after a delayed resume mention", async t => {
+  const { workspace, starts, reply, send, store, makeWorkspace } = await sharedThread(t)
+  const replica = makeWorkspace()
+  t.after(() => replica.close())
+  await send(reply("1700.101", "sleep", "U2"))
+  for (const [ts, text] of [["1700.102", "private chatter"], ["1700.104", "after tag"]]) {
+    await workspace.handleEvent(reply(ts, text, "U2", "message"), (await workspace.current())!)
+  }
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(starts.length, 1)
+  await send(reply("1700.105", "another tag", "U2"))
+  await replica.recover()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(starts.length, 2)
+  await send(reply("1700.103", "resume", "U3"))
+  await Promise.all([workspace.recover(), replica.recover()])
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(starts.slice(1).map(turn => turn.message?.text), ["another tag", "resume", "after tag"])
+  // Chatter remains suppressed even after the reordering window closes.
+  const afterRetries = Date.now() + 361_000
+  t.mock.method(Date, "now", () => afterRetries)
+  await replica.recover()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(starts.length, 4)
+  assert.equal((await store.listGatewayGrants("slack:incoming:")).length, 0)
+})
+
+test("a reply held during sleep survives a resume arriving on the five-minute Slack retry", async t => {
+  const { workspace, starts, reply, send, signIn } = await sharedThread(t)
+  await send(reply("1700.101", "sleep", "U2"))
+  await workspace.handleEvent(reply("1700.103", "after the tag", "U2", "message"), (await workspace.current())!)
+  const retry = Date.now() + 301_000
+  t.mock.method(Date, "now", () => retry)
+  await signIn("first")
+  await workspace.recover()
+  await send(reply("1700.102", "resume", "U2"))
+  await workspace.recover()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(starts.slice(1).map(turn => turn.message?.text), ["resume", "after the tag"])
+})
+
+test("a delayed earlier tag can move the resume cutoff only within the latest sleep", async t => {
+  const { starts, send, reply } = await sharedThread(t)
+  await send(reply("1700.101", "sleep", "U2"))
+  await send(reply("1700.104", "second tag", "U2"))
+  await send(reply("1700.102", "first tag", "U3"))
+  await send(reply("1700.103", "between tags", "U2", "message"))
+  assert.equal(starts.at(-1)?.message?.text, "between tags")
+
+  await send(reply("1700.106", "sleep", "U2"))
+  await send(reply("1700.108", "resume again", "U2"))
+  await send(reply("1700.105", "old tag", "U3"))
+  const count = starts.length
+  await send(reply("1700.107", "during second pause", "U2", "message"))
+  assert.equal(starts.length, count)
+})
+
+test("the latest sleep and its first later tag determine which delayed replies run", async t => {
+  const { starts, send, reply } = await sharedThread(t)
+  // Sleep at 1 and 3. Tags at 2, 5 and 7. Only the reply at 6 should run.
+  for (const [i, order] of ["12357", "15327", "12573", "75231", "31752", "72513"].entries()) {
+    const ts = (n: string) => `${1701 + i}.${n}`
+    for (const n of order) await send(reply(ts(n), "13".includes(n) ? "sleep" : "/help", "U2"))
+    const before = starts.length
+    await send(reply(ts("4"), "paused", "U2", "message"))
+    await send(reply(ts("6"), "resumed", "U2", "message"))
+    assert.deepEqual(starts.slice(before).map(turn => turn.message?.text), ["resumed"], order)
+  }
+})
+
+test("a teammate losing steering during membership lookup cannot change sleep", async t => {
+  const { workspace, installation, starts, controls, reply, send } = await sharedThread(t)
+  controls.lookup = async () => {
+    await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
+  }
+  assert.match((await send(reply("1700.101", "sleep")))!, /can’t steer/)
+  await send(reply("1700.102", "still awake", "U2", "message"))
+  assert.equal(starts.length, 2)
+  controls.lookup = async () => {}
+  await send(reply("1700.103", "allow <@U3>", "U2"))
+  controls.lookup = async () => { await send(reply("1700.104", "/revoke <@U3>", "U2")) }
+  assert.match((await send(reply("1700.105", "sleep")))!, /can’t steer/)
+  await send(reply("1700.106", "still awake after revoke", "U2", "message"))
+  assert.equal(starts.length, 3)
+})
+
+test("a bare Moyai tag resumes replies without a separate command", async t => {
+  const { starts, send, reply } = await sharedThread(t)
+  await send(reply("1700.101", "sleep", "U2"))
+  await send(reply("1700.102", "sleep", "U2"))
+  await send(reply("1700.103", "chatter", "U2", "message"))
+  await send(reply("1700.104", "", "U2"))
+  await send(reply("1700.105", "continue", "U2", "message"))
+  assert.deepEqual(starts.slice(1).map(turn => turn.message?.text), ["@Moyai", "continue"])
+})
+
+test("only authorized mentions change sleep state and older deliveries cannot override them", async t => {
+  const { starts, send, reply, workspace, installation, controls } = await sharedThread(t)
+  controls.member = false
+  assert.match((await send(reply("1700.101", "sleep")))!, /can’t steer/)
+  controls.member = true
+  await send(reply("1700.103", "continue", "U2"))
+  await send(reply("1700.102", "sleep"))
+  await send(reply("1700.104", "still chatting", "U2", "message"))
+  assert.equal(starts.length, 3)
+
+  await send(reply("1700.105", "sleep"))
+  await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
+  assert.match((await send(reply("1700.106", "continue")))!, /can’t steer/)
+  await send(reply("1700.107", "still quiet", "U2", "message"))
+  assert.equal(starts.length, 3)
+  assert.equal(await send(reply("1700.108", "/help", "U2")), slackCommandHelp)
+  await send(reply("1700.109", "back again", "U2", "message"))
+  assert.equal(starts.length, 4)
+})
+
 test("a teammate turn accepted before the default changed keeps its thread grant", async t => {
   const { workspace, installation, send, reply, starts, store } = await sharedThread(t)
   const key = `slack:sender:${installation}:U2`

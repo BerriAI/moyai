@@ -876,6 +876,7 @@ export class SlackWorkspace {
 
   private async notifyRequester(installation: string, target: SlackTarget, reply: string | WorkspaceReply, sessionId?: string, managedBotId?: string) {
     const token = await this.replyToken(installation, managedBotId)
+    if (sessionId && !managedBotId && await this.steering.asleep(installation, target.channel, target.threadTs)) return "deferred" as const
     const link = sessionId && this.sessionLink(sessionId)
     const { text, blocks } = typeof reply === "string" ? { text: reply, blocks: undefined } : reply
     try {
@@ -1032,7 +1033,8 @@ export class SlackWorkspace {
       if (!await this.inbox.starting(settings.installation, channel, threadTs)
         && !await this.threads.owner(settings.installation, channel, threadTs)) return
     }
-    await this.inbox.receive(request, linkId)
+    const waitingForMention = isChannelReply && await this.steering.ignoresReply(request)
+    await this.inbox.receive(request, linkId, waitingForMention)
   }
 
   private async dispatch(request: SlackRequest, settings: SlackSettings, admission?: Admission) {
@@ -1113,7 +1115,8 @@ export class SlackWorkspace {
       isCurrentInstallation: async () => {
         const current = await this.current()
         return Boolean(current?.botToken && current.installation === settings.installation
-          && (!admission || await admission.current()))
+          && (!admission || await admission.current())
+          && (!isChannelReply || !await this.steering.ignoresReply(request)))
       },
       loadThreadContext: !direct && threadTs && threadTs !== ts
         ? async () => {
@@ -1138,7 +1141,7 @@ export class SlackWorkspace {
   }
 
   async recover() {
-    await this.inbox.recover()
+    await this.inbox.recover(request => this.steering.ignoresReply(request))
     const settings = await this.current()
     if (settings?.botToken) {
       for (const senderId of await this.pendingMentions.senders(settings.installation)) {

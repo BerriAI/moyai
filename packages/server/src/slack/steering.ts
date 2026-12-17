@@ -4,8 +4,8 @@ import type { Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import { WorkspaceError, type ConversationRoute, type SecretBox, type SenderProfile, type WorkspaceMessages } from "../workspace/messages.js"
-import { opensSession, type SlackSessionCommands } from "./commands.js"
-import type { Admission, SlackRequest } from "./inbox.js"
+import { opensSession, slackCommandHelp, type SlackSessionCommands } from "./commands.js"
+import { mentionReorderMs, type Admission, type SlackRequest } from "./inbox.js"
 import { checkMembership, localTeammate, type SlackThreadEvents } from "./thread.js"
 
 type Owner = { senderId: string; userId: string; teamId: string | null }
@@ -13,10 +13,37 @@ type Access = { ts: string; id?: string; linkId?: string; ownerLinkId?: string; 
 interface Thread {
   owner: Owner
   access: Record<string, Access>
+  sleptAt?: string
+  resumeTags?: string[]
 }
 
 function key(installation: string, channel: string, ts: string) {
   return `slack:steering:${installation}:${channel}:${ts}`
+}
+
+function isAsleep(thread: Thread | null | undefined) {
+  return !!thread?.sleptAt && !thread.resumeTags?.length
+}
+
+function ignoresReply(thread: Thread | null | undefined, ts: string) {
+  return isAsleep(thread) || (!!thread?.sleptAt && Number(ts) <= Number(thread.resumeTags?.[0]))
+}
+
+// Slack can deliver a sleep after several later tags. Keep the first tag
+// after the latest sleep plus recent tags covering Slack's retry window.
+function applyMention(thread: Thread, ts: string, sleep: boolean) {
+  if (thread.sleptAt && Number(ts) <= Number(thread.sleptAt)) return
+  const tags = thread.resumeTags ?? []
+  if (sleep) {
+    thread.sleptAt = ts
+    thread.resumeTags = tags.filter(tag => Number(tag) > Number(ts))
+    return
+  }
+  if (tags.includes(ts)) return
+  tags.push(ts)
+  tags.sort((a, b) => Number(a) - Number(b))
+  const cutoff = Number(tags.at(-1)) - mentionReorderMs / 1000
+  thread.resumeTags = tags.filter((tag, i) => i === 0 || Number(tag) >= cutoff)
 }
 
 function isOwner(owner: Owner, sender: SenderProfile) {
@@ -141,18 +168,53 @@ export class SlackSteering {
       : `<@${target}> can no longer steer this thread.`
   }
 
+  async asleep(installation: string, channel: string, threadTs?: string) {
+    if (!threadTs || channel.startsWith("D")) return false
+    return isAsleep(await this.read(key(installation, channel, threadTs)))
+  }
+
+  async ignoresReply(request: SlackRequest) {
+    const { installation, channel, threadTs, ts } = request
+    return !!threadTs && ignoresReply(await this.read(key(installation, channel, threadTs)), ts)
+  }
+
+  // Only the latest authorized mention controls replies, even if Slack delivers it first.
+  private async recordMention(
+    request: SlackRequest, current?: Admission["current"],
+    grant?: { owner: SenderProfile; sender: SenderProfile; permissionId: string },
+  ) {
+    const { installation, channel, threadTs, ts, isMention, command } = request
+    if (!isMention || !threadTs || threadTs === ts) return true
+    const id = key(installation, channel, threadTs)
+    let allowed = false
+    await this.store.updateGatewayGrant(id, async (raw, tx) => {
+      if (await current?.(tx) === false) return raw
+      const thread = this.box.open<Thread>(id, raw)
+      if (!thread) return raw
+      if (grant) {
+        const { owner, sender, permissionId } = grant
+        if (!isOwner(thread.owner, owner) || permission(thread, owner, sender, ts) !== permissionId) return raw
+        // Membership I/O may overlap a revoke, unlink or policy change.
+        for (const profile of [owner, sender].sort((a, b) => a.senderId.localeCompare(b.senderId))) {
+          if (!await this.messages.profileUnchanged(tx, installation, profile)) return raw
+        }
+      }
+      allowed = true
+      applyMention(thread, ts, command?.action === "sleep")
+      return this.box.seal(id, thread)
+    })
+    return allowed
+  }
+
   async route(request: SlackRequest, workspaceId: string, sender: SenderProfile, current?: Admission["current"]): Promise<ConversationRoute | string | undefined> {
     const { installation, isMention, command, threadTs, ts, channel } = request
-    if (command?.action === "help") {
-      const usage = await this.sessionCommands.prepare(request, sender)?.configure()
-      return typeof usage === "string" ? usage : undefined
-    }
     const chatCommand = !command && this.sessionCommands.isChatCommand(request.message.text)
     const steers = command?.action === "allow" || command?.action === "revoke"
     const prepared = this.sessionCommands.prepare(request, sender, current)
     const thread = await this.thread(request, sender, prepared?.validateOpening)
     if (typeof thread === "string") return thread
     if (!thread || !threadTs) {
+      if (command?.action === "help") return slackCommandHelp
       if (command) {
         return opensSession(command)
           ? "Start a session in this thread first, or mention me with the command (like `@Moyai /model`) to start one."
@@ -160,13 +222,35 @@ export class SlackSteering {
       }
       return
     }
+    if (!isMention && ignoresReply(thread, ts)) return
+    if (!isMention && command?.action === "help") return slackCommandHelp
     if (isOwner(thread.owner, sender)) {
+      await this.recordMention(request, current)
+      if (command?.action === "sleep") return
+      if (command?.action === "help") return slackCommandHelp
       if (steers) return this.change(request, workspaceId, sender, current)
       return { owner: sender, ...prepared }
     }
+    const denied = `You can’t steer <@${thread.owner.senderId}>’s session. Ask them to reply with \`@Moyai allow @yourname\` in this thread.`
+    let owner: SenderProfile | undefined
+    let permissionId: string | undefined
+    try {
+      owner = await this.otherProfile(installation, thread.owner.senderId)
+      if (owner && isOwner(thread.owner, owner)) permissionId = permission(thread, owner, sender, ts)
+      // Commands return before the normal turn membership check.
+      if (isMention && (command || chatCommand)) {
+        const canSteer = owner && permissionId
+          && await this.members(installation, workspaceId, channel, owner.senderId, sender.senderId)
+          && await this.recordMention(request, current, { owner, sender, permissionId })
+        if (command?.action === "sleep") return canSteer ? undefined : denied
+      }
+    } catch (error) {
+      // Help remains available even when the separate permission check fails.
+      if (command?.action !== "help") throw error
+    }
+    if (command?.action === "help") return slackCommandHelp
     if (command?.action === "feedback") {
       // Anyone linked in the thread can report; the session itself is untouched.
-      const owner = await this.otherProfile(installation, thread.owner.senderId)
       if (!owner || !isOwner(thread.owner, owner)) return "The owner needs to reconnect this session."
       const session = await this.messages.conversationSession(
         installation, owner.senderId, owner.account.userId, `${channel}:${threadTs}`,
@@ -178,7 +262,6 @@ export class SlackSteering {
       return steers ? "Only the session owner can change who can steer."
         : "Only the session owner can change the agent or model."
     }
-    const owner = await this.otherProfile(installation, thread.owner.senderId)
     if (!owner || !isOwner(thread.owner, owner)) {
       if (!isMention) return
       if (!owner && await this.messages.hasProfileBinding(installation, thread.owner.senderId)) {
@@ -186,16 +269,15 @@ export class SlackSteering {
       }
       return "The owner needs to reconnect this session."
     }
-    const permissionId = permission(thread, owner, sender, ts)
-    if (!permissionId) {
-      if (isMention) return `You can’t steer <@${owner.senderId}>’s session. Ask them to reply with \`@Moyai allow @yourname\` in this thread.`
-      return
-    }
+    if (!permissionId) return isMention ? denied : undefined
     const source = { ownerId: owner.senderId, participantLinkId: sender.linkId, permissionId, threadTs }
     const participant = { ...source, channel, ts, senderId: sender.senderId, linkId: owner.linkId }
     return {
       owner, source,
-      allowed: () => this.authorized(installation, workspaceId, owner.account, participant),
+      allowed: async () => {
+        if (!await this.authorized(installation, workspaceId, owner.account, participant)) return false
+        return this.recordMention(request, current, { owner, sender, permissionId })
+      },
       beforeSubmit: runId => this.join(runId, participant),
     }
   }

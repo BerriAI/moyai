@@ -27,6 +27,7 @@ export const slackCommandHelp = [
   "• `/allow @teammate` and `/revoke @teammate` — change who can steer",
   "• `/flag <what you expected>` — flag this session for admin review",
   "• `/help` — show this list",
+  "Send `@Moyai sleep` to pause replies in this thread. Mention me again to resume.",
   "No session yet? Mention me with `/model`, `/agent` or `/profile` to start one with that setup.",
 ].join("\n")
 
@@ -55,6 +56,7 @@ export function parseSlackCommand(rawText: string, botUserId: string): SlackComm
   const mention = /^<@([A-Z0-9]+)>\s+(\S[\s\S]*)$/.exec(trimmed)
   if (mention && mention[1] !== botUserId) return
   const commandText = mention ? mention[2].trim() : trimmed
+  if (mention && commandText.toLowerCase() === "sleep") return { action: "sleep" }
   const [keyword, ...rest] = commandText.split(/\s+/)
   const slash = keyword.startsWith("/")
   // Without the mention, only an explicit slash form is a command.
