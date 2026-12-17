@@ -79,8 +79,9 @@ export class SlackInbox {
       await tx.recordWebhookDelivery(withdrawn(installation, channel, ts), "slack")
       return null
     })
-    // One Slack message can mention several managed apps. The shared withdrawal
-    // also covers a delayed delivery or a receive still committing on a replica.
+    // Named apps intentionally receive mentions only. Withdrawals are best effort
+    // when the workspace app sees an edit or deletion. The shared marker covers
+    // all named mentions of that message, including deliveries still in flight.
     const pending = await this.store.listGatewayGrants(`${prefix}${installation}:bot-`, `:${channel}:${ts}`)
     for (const row of pending) await this.store.updateGatewayGrant(row.key, async () => null)
   }

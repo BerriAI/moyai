@@ -312,7 +312,7 @@ export function BotSlack({ botId, sessionId }: { botId: string; sessionId: strin
     finally { setBusy(false) }
   }
   return <>
-    {status?.name ? <span className="bot-slack-name" title="Invite this bot to a channel, then mention it to start a thread.">
+    {status?.name ? <span className="bot-slack-name" title="Mention this bot in a channel to start a thread. Editing or deleting a mention may still leave the original task running.">
       <Slack size={15} />@{status.name}
     </span> : status && status.owner !== false && <Button variant="outline" size="sm" disabled={busy} onClick={() => void add()}>
       <Slack size={15} />{busy ? "Connecting…" : "Add to Slack"}
