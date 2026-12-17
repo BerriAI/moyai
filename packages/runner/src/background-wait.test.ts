@@ -8,7 +8,9 @@ import { it } from "node:test"
 import Fastify from "fastify"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
+import { Agent } from "undici"
 import { turnMcpServers } from "./acp-bridge.js"
+import { AcpRelay } from "./acp-relay.js"
 import {
   BACKGROUND_WAIT_INSTRUCTIONS,
   CODEX_BACKGROUND_WAIT_EXAMPLE,
@@ -16,6 +18,49 @@ import {
   backgroundWaitInstructions,
   registerBackgroundWait,
 } from "./background-wait.js"
+
+it("returns a resumable result before a relayed wait hits the client's HTTP deadline", { timeout: 12_000 }, async t => {
+  const workspace = await mkdtemp(join(tmpdir(), "moyai-wait-budget-"))
+  const runner = Fastify()
+  const wait = registerBackgroundWait(runner, workspace, { callBudgetMs: 500 })
+  const relay = new AcpRelay()
+  const dispatcher = new Agent({ headersTimeout: 1_250, bodyTimeout: 1_250 })
+  const client = new Client({ name: "wait-budget-test", version: "1" })
+  t.after(async () => {
+    wait.end()
+    await client.close()
+    await dispatcher.destroy()
+    await relay.close()
+    await runner.close()
+    await rm(workspace, { recursive: true, force: true })
+  })
+  await runner.listen({ port: 0, host: "localhost" })
+  const controller = new AbortController()
+  const server = wait.begin(controller.signal)!
+  const session = relay.open(await relay.listen())
+  const servers = [{ type: "http" as const, name: "wait", url: server.url,
+    headers: [{ name: "Authorization", value: `Bearer ${server.token}` }] }]
+  session.begin(undefined, servers, {}, controller.signal)
+  const [endpoint] = session.localMcp(servers)
+  assert.ok("url" in endpoint)
+  await client.connect(new StreamableHTTPClientTransport(new URL(endpoint.url), {
+    fetch: (input, init) => fetch(input, { ...init, dispatcher } as RequestInit),
+  }))
+  const call = async (timeout_seconds: number) => {
+    const result = await client.callTool({ name: "wait_for_task", arguments: { status_file: "task.status", timeout_seconds } })
+    assert.notEqual(result.isError, true)
+    const content = result.content as Array<{ text: string }>
+    return JSON.parse(content[0].text)
+  }
+
+  const pending = await call(5)
+  assert.equal(pending.outcome, "pending")
+  assert.equal(pending.remainingSeconds, 5)
+  await writeFile(join(workspace, "task.status"), "0")
+  const resumed = await call(pending.remainingSeconds)
+  assert.equal(resumed.outcome, "exited")
+  assert.equal(resumed.exitCode, 0)
+})
 
 it("waits for a wrapped background command to exit or log a pattern, bounded and turn-scoped", async t => {
   const workspace = await mkdtemp(join(tmpdir(), "moyai-wait-"))
