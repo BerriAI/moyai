@@ -828,9 +828,9 @@ export class SessionOrchestrator {
 
   private async resolveNewSession(params: NewSession, store = this.store) {
     const { harnessId, modelId } = params
-    if (harnessId !== undefined) await assertHarnessEnabled(store, harnessId)
+    if (harnessId !== undefined) await assertHarnessEnabled(store, harnessId, params.teamId)
     if (harnessId !== undefined && modelId !== undefined) return { ...params, harnessId, modelId }
-    const defaults = await resolveSessionDefaults(store, this.config)
+    const defaults = await resolveSessionDefaults(store, this.config, await readDisabledHarnesses(store, params.teamId))
     return { ...params, harnessId: harnessId ?? defaults.harnessId, modelId: modelId ?? defaults.modelId }
   }
 
@@ -988,7 +988,7 @@ export class SessionOrchestrator {
     if (session.botId && params.mentions?.length && !(await botContext(store, session))?.personal) {
       throw taskError(400, "Personal tools require your own private chat.")
     }
-    await assertHarnessEnabled(store, session.harnessId)
+    await assertHarnessEnabled(store, session.harnessId, session.teamId)
     let modelId = params.modelId ?? session.modelId
     if (session.isBotChat && session.botId) {
       const bot = await store.getBot(session.botId)
@@ -1879,9 +1879,9 @@ export class SessionOrchestrator {
       }
 
       try {
-        if (!submitted) await assertHarnessEnabled(this.store, run.harnessId)
         let current = await this.store.getSession(sessionId)
         if (!current) return
+        if (!submitted) await assertHarnessEnabled(this.store, run.harnessId, current.teamId)
         const blueprint = this.getBlueprint(current.blueprintId)
         if (this.gateway.login && current.userId !== actor.userId) throw new Error("Session owner mismatch")
         recovery?.signal.throwIfAborted()
@@ -2003,12 +2003,12 @@ export class SessionOrchestrator {
                 stopped = true
                 return true
               }
-              await assertHarnessEnabled(store, current.harnessId)
+              await assertHarnessEnabled(store, current.harnessId, session.teamId)
               await store.markSubmitted(run.id, admissionScope ?? null, Boolean(effectiveRestoreUrl))
             }))
             if (finished) reapAfterTurn = followup?.run.sessionId !== sessionId
             if (stopped) return
-          } else await assertHarnessEnabled(this.store, run.harnessId)
+          } else await assertHarnessEnabled(this.store, run.harnessId, session.teamId)
           submitted = true
         }
         await withSpan(
@@ -2054,7 +2054,7 @@ export class SessionOrchestrator {
                     scope: admissionScope, activity, probe: async () => ({ activity: await probeAdmission(), restoreUrl: download }),
                   }, recovery))
                 try {
-                  await this.writeRun(run, recovery, store => assertHarnessEnabled(store, run.harnessId))
+                  await this.writeRun(run, recovery, store => assertHarnessEnabled(store, run.harnessId, session.teamId))
                 } catch (error) {
                   if (!(error instanceof HarnessDisabledError)) throw error
                   const reclaimed = await this.fenceRunner(session, run.id)
@@ -2741,7 +2741,7 @@ export class SessionOrchestrator {
   }): Promise<Session> {
     const source = await this.store.getSession(params.sessionId)
     if (!source) throw new Error(`Session ${params.sessionId} not found`)
-    await assertHarnessEnabled(this.store, params.harnessId)
+    await assertHarnessEnabled(this.store, params.harnessId, source.teamId)
 
     if (["allocating", "running", "waiting_approval", "checkpointing"].includes(source.status)) {
       throw new SessionBusy()

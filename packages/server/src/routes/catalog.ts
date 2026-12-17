@@ -18,8 +18,8 @@ export function registerCatalogRoutes(
   config: AppConfig,
   store: Store,
 ): void {
-  app.get("/api/harnesses", async () => {
-    const disabled = await readDisabledHarnesses(store)
+  app.get("/api/harnesses", async (request) => {
+    const disabled = await readDisabledHarnesses(store, getRequestUser(request, config)?.teamId)
     return {
       harnesses: await orchestrator.listEnabledHarnesses(disabled),
       defaults: await resolveSessionDefaults(store, config, disabled),

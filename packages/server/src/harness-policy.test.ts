@@ -4,7 +4,7 @@ import type { HarnessEntry } from "@moyai/shared"
 import { loadConfig } from "./config.js"
 import { MemoryStore } from "./db/store.js"
 import { createServer } from "./index.js"
-import { DISABLED_HARNESSES_KEY, readDisabledHarnesses } from "./harness-policy.js"
+import { DISABLED_HARNESSES_KEY, TEAM_HARNESS_POLICIES_KEY, readDisabledHarnesses } from "./harness-policy.js"
 import { resolveSessionDefaults } from "./session-defaults.js"
 
 const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" })
@@ -18,6 +18,43 @@ describe("disabled harness policy", () => {
     assert.deepEqual([...await readDisabledHarnesses(store)], [])
     await store.putSetting(DISABLED_HARNESSES_KEY, { disabledHarnessIds: "codex" })
     assert.deepEqual([...await readDisabledHarnesses(store)], [])
+  })
+
+  it("merges a team's policy over the org policy and never lets either disable everything", async () => {
+    const store = new MemoryStore()
+    await store.putSetting(DISABLED_HARNESSES_KEY, { disabledHarnessIds: ["codex"] })
+    await store.putSetting(TEAM_HARNESS_POLICIES_KEY, {
+      teams: { payments: ["hermes", "warp", 7], infra: ["claude-code", "codex", "hermes", "antigravity", "custom"] },
+    })
+    assert.deepEqual([...await readDisabledHarnesses(store)], ["codex"])
+    assert.deepEqual([...await readDisabledHarnesses(store, "payments")].sort(), ["codex", "hermes"])
+    // A team policy that would leave the team with nothing is ignored; the org policy still applies.
+    assert.deepEqual([...await readDisabledHarnesses(store, "infra")], ["codex"])
+    // A team whose policy merged with the org policy disables everything falls back to the org policy too.
+    await store.putSetting(TEAM_HARNESS_POLICIES_KEY, { teams: { payments: ["claude-code", "hermes", "antigravity", "custom"] } })
+    assert.deepEqual([...await readDisabledHarnesses(store, "payments")], ["codex"])
+    assert.deepEqual([...await readDisabledHarnesses(store, "unknown-team")], ["codex"])
+  })
+
+  it("enforces a team policy on the team's sessions, switches and catalog", async t => {
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    // The dev-mode user belongs to "team-default".
+    await server.store.putSetting(TEAM_HARNESS_POLICIES_KEY, { teams: { "team-default": ["codex"] } })
+
+    const catalog = await server.app.inject("/api/harnesses")
+    assert.deepEqual((catalog.json().harnesses as HarnessEntry[]).map(harness => harness.id), ["claude-code", "hermes", "antigravity", "custom"])
+
+    const created = await server.app.inject({ method: "POST", url: "/api/sessions", payload: { harnessId: "codex" } })
+    assert.equal(created.statusCode, 400)
+    assert.match(created.json().error, /The Codex agent is disabled for your team by an administrator\./)
+
+    const source = (await server.app.inject({ method: "POST", url: "/api/sessions" })).json().session
+    const switched = await server.app.inject({
+      method: "POST", url: `/api/sessions/${source.id}/switch-harness`, payload: { harnessId: "codex" },
+    })
+    assert.equal(switched.statusCode, 400)
+    assert.match(switched.json().error, /disabled for your team/)
   })
 
   it("falls back to the first enabled harness when the default harness is disabled", async () => {

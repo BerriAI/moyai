@@ -76,7 +76,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
         {active === "team" && <TeamSettings />}
         {active === "roles" && <RolesSettings />}
         {active === "members" && admin && <UsersSettings currentUserId={account?.directoryId ?? account?.subject ?? account?.id} passwordAccounts={passwordAccounts} />}
-        {active === "teams" && admin && <TeamsSettings onAliasSaved={({ id, alias }) => {
+        {active === "teams" && admin && <TeamsSettings onCatalogChange={onCatalogChange} onAliasSaved={({ id, alias }) => {
           if (id === account?.teamId) onAccountChange({ teamAlias: alias })
         }} />}
         {active === "sso" && admin && <SsoSettings />}
@@ -224,7 +224,35 @@ function TeamSettings() {
         </tr>)}</tbody>
       </table>
     </div>}
+    {team?.id && <TeamAgents />}
   </section>
+}
+
+function TeamAgents() {
+  const { data, error } = useLoad(api.teamHarnesses)
+  return <>
+    <div className="settings-subheading">
+      <h2>Agents your team can use</h2>
+      <p>Set by an admin under Settings → Teams. Models come from your team’s LiteLLM grant.</p>
+    </div>
+    {error && <ErrorNotice>{error}</ErrorNotice>}
+    {!data && !error && <p role="status">Loading team agents…</p>}
+    {data && <div className="settings-card">
+      <table className="settings-table">
+        <thead><tr><th>Agent</th><th>Status</th></tr></thead>
+        <tbody>{data.harnesses.map(harness => {
+          const off = harness.orgDisabled || harness.teamDisabled
+          return <tr key={harness.id} className={off ? "settings-disabled" : undefined}>
+            <td><div className="settings-person"><HarnessLogo harnessId={harness.id} label={`${harness.name} logo`} size={18} />
+              <span><strong>{harness.name}</strong><small>{harness.description}</small></span></div></td>
+            <td className={off ? "settings-muted-cell" : undefined}>
+              {harness.orgDisabled ? "Disabled org-wide" : harness.teamDisabled ? "Disabled for this team" : "Enabled"}
+            </td>
+          </tr>
+        })}</tbody>
+      </table>
+    </div>}
+  </>
 }
 
 const PERMISSIONS: Array<[string, boolean]> = [
@@ -408,7 +436,7 @@ function HarnessSettings({ onChanged }: { onChanged: () => Promise<void> }) {
 
   return <section className="settings-section">
     <PanelHeader title="Harnesses"
-      description="Choose which coding agents people can use. A disabled agent disappears from pickers, and new sessions, switches, and turns on it are rejected. At least one agent stays enabled." />
+      description="Choose which coding agents people can use org-wide. A disabled agent disappears from pickers, and new sessions, switches, and turns on it are rejected. At least one agent stays enabled. Per-team access lives in Teams." />
     {(error || saveError) && <ErrorNotice>{error || saveError}</ErrorNotice>}
     {!data && !error && <p role="status">Loading harnesses…</p>}
     {data && <div className="settings-card">
@@ -434,12 +462,15 @@ function HarnessSettings({ onChanged }: { onChanged: () => Promise<void> }) {
   </section>
 }
 
-function TeamsSettings({ onAliasSaved }: { onAliasSaved: (team: Pick<TeamSummary, "id" | "alias">) => void }) {
+function TeamsSettings({ onAliasSaved, onCatalogChange }: {
+  onAliasSaved: (team: Pick<TeamSummary, "id" | "alias">) => void
+  onCatalogChange: () => Promise<void>
+}) {
   const { data, error, refresh } = useLoad(api.listTeams)
   const teams = data?.teams ?? []
   return <section className="settings-section">
     <PanelHeader title="Teams"
-      description="Give each team a readable alias. People see the alias wherever Moyai shows their team; the team ID stays the identifier." />
+      description="Name each team and choose which coding agents it can use. Models stay governed by the team’s LiteLLM grant." />
     {error && <ErrorNotice>{error}<Button variant="ghost" onClick={refresh}>Retry</Button></ErrorNotice>}
     {data && !teams.length && <EmptyState icon={Tag} title="No teams yet"
       description="Teams appear here once a user belongs to one, from SSO or from the Users page." />}
@@ -452,7 +483,63 @@ function TeamsSettings({ onAliasSaved }: { onAliasSaved: (team: Pick<TeamSummary
         }} />)}</tbody>
       </table>
     </div>}
+    {teams.length > 0 && <WorkspaceAgents teams={teams} onCatalogChange={onCatalogChange} />}
   </section>
+}
+
+function WorkspaceAgents({ teams, onCatalogChange }: { teams: TeamSummary[]; onCatalogChange: () => Promise<void> }) {
+  const { data, setData, error } = useLoad(api.teamHarnessPolicies)
+  const [busy, setBusy] = React.useState(false)
+  const [saveError, setSaveError] = React.useState("")
+  const harnesses = data?.harnesses ?? []
+
+  async function toggle(teamId: string, harnessId: string, disabled: boolean) {
+    if (!data) return
+    const next = new Set(data.disabledByTeam[teamId] ?? [])
+    if (disabled) next.add(harnessId)
+    else next.delete(harnessId)
+    setBusy(true); setSaveError("")
+    try {
+      setData(await api.saveTeamHarnessPolicy(teamId, [...next]))
+      await onCatalogChange()
+    } catch (err) { setSaveError(errorMessage(err)) } finally { setBusy(false) }
+  }
+
+  return <>
+    <div className="settings-subheading">
+      <h2>Agents by team</h2>
+      <p>A disabled agent disappears from that team’s pickers, and new sessions, switches, and turns on it are rejected. At least one agent stays enabled per team.</p>
+    </div>
+    {(error || saveError) && <ErrorNotice>{error || saveError}</ErrorNotice>}
+    {!data && !error && <p role="status">Loading team agent access…</p>}
+    {data && <div className="settings-card">
+      <table className="settings-table">
+        <thead><tr><th>Team</th>{harnesses.map(harness => <th key={harness.id} className="settings-agent-col">
+          <span className="settings-agent-head"><HarnessLogo harnessId={harness.id} size={15} />{harness.name}</span>
+        </th>)}</tr></thead>
+        <tbody>{teams.map(team => {
+          const teamDisabled = new Set(data.disabledByTeam[team.id] ?? [])
+          const enabledCount = harnesses.filter(harness => !harness.orgDisabled && !teamDisabled.has(harness.id)).length
+          return <tr key={team.id}>
+            <td><div className="settings-team"><strong>{team.alias ?? team.id}</strong>
+              {team.alias && <span className="settings-team-id">{team.id}</span>}</div></td>
+            {harnesses.map(harness => {
+              const checked = !harness.orgDisabled && !teamDisabled.has(harness.id)
+              const lastEnabled = checked && enabledCount === 1
+              return <td key={harness.id} className="settings-agent-col">
+                {harness.orgDisabled
+                  ? <span className="settings-tag" title={`${harness.name} is disabled org-wide under Harnesses.`}>Org off</span>
+                  : <input type="checkbox" checked={checked} disabled={busy || lastEnabled}
+                      title={lastEnabled ? "At least one agent must stay enabled for every team." : undefined}
+                      aria-label={`Enable ${harness.name} for ${team.alias ?? team.id}`}
+                      onChange={event => void toggle(team.id, harness.id, !event.target.checked)} />}
+              </td>
+            })}
+          </tr>
+        })}</tbody>
+      </table>
+    </div>}
+  </>
 }
 
 function TeamAliasRow({ team, onSaved }: { team: TeamSummary; onSaved: (saved: Pick<TeamSummary, "id" | "alias">) => Promise<void> }) {
