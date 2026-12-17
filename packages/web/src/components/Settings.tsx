@@ -12,6 +12,7 @@ import { SearchSelect } from "./SearchSelect"
 import { GitHubAccess } from "./GitHubAccess"
 import { SlackAccess } from "./SlackAccount"
 import { teamAliasFor, teamLabel, userSearchText } from "../teamDisplay"
+import { saveAndRefreshCatalog } from "../catalogRefresh"
 import "./settings.css"
 
 const WorkspaceIntegrations = React.lazy(() => import("./WorkspaceIntegrations"))
@@ -28,7 +29,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
   harnesses: HarnessEntry[]
   models: ModelItem[]
   modelsError: string
-  onCatalogChange: () => void
+  onCatalogChange: () => Promise<void>
   collapsed: boolean
   onCollapse: () => void
   section: SettingsSection
@@ -384,7 +385,7 @@ function RemoveUser({ user, onClose, onRemoved }: { user: MoyaiUser; onClose: ()
   </ManagementDialog>
 }
 
-function HarnessSettings({ onChanged }: { onChanged: () => void }) {
+function HarnessSettings({ onChanged }: { onChanged: () => Promise<void> }) {
   const { data, setData, error } = useLoad(api.harnessSettings)
   const [busy, setBusy] = React.useState(false)
   const [saveError, setSaveError] = React.useState("")
@@ -396,9 +397,11 @@ function HarnessSettings({ onChanged }: { onChanged: () => void }) {
     const next = rows.map(harness => harness.id === id ? { ...harness, disabled } : harness)
     setBusy(true); setSaveError(""); setSaved(false)
     try {
-      setData(await api.saveHarnessSettings(next.filter(harness => harness.disabled).map(harness => harness.id)))
+      await saveAndRefreshCatalog(
+        () => api.saveHarnessSettings(next.filter(harness => harness.disabled).map(harness => harness.id)),
+        setData, onChanged,
+      )
       setSaved(true)
-      onChanged()
     } catch (err) { setSaveError(errorMessage(err)) } finally { setBusy(false) }
   }
 
@@ -482,7 +485,7 @@ function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {
   harnesses: HarnessEntry[]
   models: ModelItem[]
   modelsError: string
-  onSave: () => void
+  onSave: () => Promise<void>
 }) {
   const { data, setData, error } = useLoad(api.sessionDefaults)
   const [draft, setDraft] = React.useState<Partial<Pick<SessionDefaultsView, "harnessId" | "modelId">>>({})
@@ -500,11 +503,11 @@ function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {
     setSaveError("")
     setSaved(false)
     try {
-      const next = await api.saveSessionDefaults(input)
-      setData(next)
-      setDraft({})
+      await saveAndRefreshCatalog(() => api.saveSessionDefaults(input), next => {
+        setData(next)
+        setDraft({})
+      }, onSave)
       setSaved(true)
-      onSave()
     } catch (err) { setSaveError(errorMessage(err)) } finally { setBusy(false) }
   }
 
@@ -568,10 +571,10 @@ function FeedbackSettings() {
 
   return <section className="settings-section">
     <PanelHeader title="Feedback"
-      description="Sessions people flagged with /feedback, each frozen with what the reporter expected. Download a report as a Harbor bundle to rerun it as an eval." />
+      description="Sessions people flagged with /flag, each frozen with what the reporter expected. Download a report as a Harbor bundle to rerun it as an eval." />
     {(error || actionError) && <ErrorNotice>{error || actionError}</ErrorNotice>}
     {data && !rows.length && <EmptyState icon={MessageSquareWarning} title="No feedback yet"
-      description="When a session goes wrong, send /feedback <what you expected> in the session or in its Slack thread." />}
+      description="When a session goes wrong, send /flag <what you expected> in the session or in its Slack thread." />}
     {rows.length > 0 && <div className="settings-card">
       <table className="settings-table">
         <thead><tr><th>Session</th><th>What was expected</th><th>Reported by</th><th>When</th><th>Status</th><th><span className="sr-only">Export</span></th></tr></thead>

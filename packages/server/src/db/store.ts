@@ -222,7 +222,7 @@ export interface Store {
   changeApproval(expected: Approval, session: Session, decision: ApprovalDecision): Promise<Approval | null>
   expirePendingApprovals(runId: string): Promise<void>
 
-  // Session feedback (/feedback reports; rows outlive their session)
+  // Session feedback (/flag reports; rows outlive their session)
   recordSessionFeedback(feedback: SessionFeedback): Promise<SessionFeedback>
   listSessionFeedback(): Promise<SessionFeedbackSummary[]>
   getSessionFeedback(id: string): Promise<SessionFeedback | null>

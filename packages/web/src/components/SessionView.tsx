@@ -158,7 +158,7 @@ export function SessionView({
     try {
       const leading = prompt.length - prompt.trimStart().length
       const mentions = draft.mentions.map(item => ({ ...item, start: item.start - leading }))
-      if (background && session?.isBotChat && session.botId && feedbackCommand(trimmed) === undefined) {
+      if (background && session?.isBotChat && session.botId && feedbackCommand(trimmed, mentions) === undefined) {
         await delegate(session.botId, trimmed, session.id, mentions)
       } else {
         await onSubmitPrompt(trimmed, mentions)
