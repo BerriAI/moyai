@@ -264,8 +264,12 @@ export class SlackToolAccess {
       || author.data.channel !== this.origin?.channel || !this.requesterIds.includes(author.data.senderId)) throw denied()
     const mentions = [...latest.text.matchAll(/<#([CG][A-Z0-9]+)(?:\|[^<>|]*)?>/g)]
     const tagged = mentions.some(match => match[1] === channel)
-    // The whole thread already shares this channel. Respect explicit redirects elsewhere.
-    if (channel === this.origin.channel && (!mentions.length || tagged)) return
+    if (channel === this.origin.channel) {
+      // The opening request can tag sources for a local summary. A later
+      // correction tagging only other channels invalidates a pending local post.
+      if (!mentions.length || tagged || (await this.store.turnStart(sessionId, runId))?.seq === latest.seq) return
+      throw new WorkspaceError("Use the destination from the latest correction.", 403)
+    }
     if (author.data.senderId !== this.binding.senderId || this.participants.size) throw denied()
     if (/^[UW]/.test(channel)) {
       const users = latest.text.matchAll(/<@([UW][A-Z0-9]+)(?:\|[^<>|]*)?>/g)
