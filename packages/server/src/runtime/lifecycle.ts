@@ -52,6 +52,12 @@ import { SecretBox, WorkspaceAccessRevoked, workspaceDirection, workspaceInputs 
 import { slackContinuation } from "../slack/turn-watch.js"
 import { workspaceReply } from "../workspace/reply.js"
 import { SessionWakes, type SessionWake } from "./session-wakes.js"
+import {
+  GOAL_CONTINUATION_PREFIX,
+  GoalService,
+  evaluateGoalAfterTurn,
+  unblockGoalForUserTurn,
+} from "./goals.js"
 import { PullRequestReviewLoop } from "./pr-review-loop.js"
 import { admitTask, botChildKey, botContext, chatSettings, firstTaskMessageKey, reportTask, sameChildSettings, taskError, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
 import { acpPeerToken, delegationAccess, orchestrationAccess, sessionLookupAccess } from "./delegation-access.js"
@@ -347,6 +353,7 @@ export class SessionOrchestrator {
   private readonly eventWatches = new Map<string, EventWatchState>()
   readonly pullRequestReviews: PullRequestReviewLoop
   readonly wakes: SessionWakes
+  readonly goals: GoalService
 
   constructor(
     private readonly config: AppConfig,
@@ -363,6 +370,9 @@ export class SessionOrchestrator {
     }
     this.box = new SecretBox(config.sessionSecret)
     this.wakes = new SessionWakes(store, this.github, (tx, session, wake) => this.enqueueWake(tx, session, wake))
+    this.goals = new GoalService(store, (sessionId, event) => {
+      if (!this.durable) this.bus.emit(`session:${sessionId}`, event)
+    })
     this.pullRequestReviews = new PullRequestReviewLoop(store, this.github, this, {
       notify: event => this.wakes.notify(event),
     })
@@ -997,14 +1007,25 @@ export class SessionOrchestrator {
       modelId = bot.harnessId === session.harnessId ? bot.modelId : session.modelId
     }
     if (modelId !== session.modelId) await store.updateSession(session.id, { modelId })
+    if (!params.followup && session.goal) {
+      const unblocked = unblockGoalForUserTurn(session.goal)
+      if (unblocked) {
+        await store.updateSession(session.id, { goal: unblocked })
+        const goalEvent = await store.appendEvent(session.id, null, "goal_updated", { goal: unblocked, action: "unblock" })
+        if (!this.durable && store === this.store) this.bus.emit(`session:${session.id}`, goalEvent)
+      }
+    }
     const run = await store.createRun({
       id: `run-${randomUUID()}`, sessionId: session.id, operationKey, status: "queued",
       prompt: params.prompt, harnessId: session.harnessId, modelId,
       sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
     })
+    const autoText = operationKey.startsWith(GOAL_CONTINUATION_PREFIX)
+      ? "Continue working toward the session goal."
+      : "Continue after the delegated task result."
     const event = await store.appendEvent(session.id, run.id, "user_message", {
-      ...(params.message ?? { text: params.followup && !operationKey.startsWith(wakePrefix) ? "Continue after the delegated task result." : params.prompt }),
+      ...(params.message ?? { text: params.followup && !operationKey.startsWith(wakePrefix) ? autoText : params.prompt }),
       ...(params.followup ? { automatic: true } : { userId: params.userId }),
       ...((params.background || params.followup) && { background: true }),
       ...(params.taskOrigin && { taskOrigin: params.taskOrigin }),
@@ -1774,11 +1795,31 @@ export class SessionOrchestrator {
     if (!preserveSessionStatus) await store.updateSession(sessionId, { status: failed ? "failed" : "idle" })
     const task = await store.getSession(sessionId)
     const { report, followup } = task ? await this.reportFinishedTask(store, task, run, status, text) : {}
-    const queued = followup ?? (task ? await this.enqueueTaskFollowup(store, task) : undefined)
+    let queued = followup ?? (task ? await this.enqueueTaskFollowup(store, task) : undefined)
+    let goalEvent: SessionEvent | undefined
+    if (!queued && task?.goal?.state === "active") {
+      const activeWakes = await store.sessionWakes({ sessionId })
+      const decision = evaluateGoalAfterTurn(task.goal, status, {
+        hasActiveWakes: activeWakes.length > 0,
+        error: failed ? text : null,
+      })
+      if (decision.kind !== "noop") {
+        await store.updateSession(sessionId, { goal: decision.goal })
+        goalEvent = await store.appendEvent(sessionId, run.id, "goal_updated", {
+          goal: decision.goal,
+          action: decision.kind === "continue" ? "continue" : "transition",
+          ...(decision.kind === "transition" ? { message: decision.message } : {}),
+        })
+        if (decision.kind === "continue") {
+          queued = await this.enqueueGoalContinuation(store, { ...task, goal: decision.goal }, run, decision.prompt)
+        }
+      }
+    }
     // Publish only once the run and session are saved, so a refresh the event triggers sees the run finished.
     // Inside a transaction, its commit notifies viewers instead.
     if (!this.durable && store === this.store) {
       this.bus.emit(`session:${sessionId}`, terminal)
+      if (goalEvent) this.bus.emit(`session:${sessionId}`, goalEvent)
       if (report) this.bus.emit(`session:${report.sessionId}`, report)
     }
     if (this.durable && store instanceof PostgresStore) await store.finishTurn(run.id)
@@ -2667,12 +2708,39 @@ export class SessionOrchestrator {
     ].filter(Boolean).join("\n\n")
     const continuation = wake.slack ? await slackContinuation(tx, this.box, session, wake.originRunId, prompt) : undefined
     if (wake.slack && !continuation) return
+    if (session.goal?.state === "waiting") {
+      const resumedGoal = unblockGoalForUserTurn(session.goal)
+      if (resumedGoal) {
+        await tx.updateSession(session.id, { goal: resumedGoal })
+        const goalEvent = await tx.appendEvent(session.id, null, "goal_updated", { goal: resumedGoal, action: "wake" })
+        if (!this.durable && tx === this.store) this.bus.emit(`session:${session.id}`, goalEvent)
+      }
+    }
     const queued = await this.enqueueTurn(tx, session, {
       sessionId: session.id, userId: session.userId, teamId: session.teamId, followup: true,
       operationKey: wakePrefix + wake.id + ":" + (wake.pending?.[0]?.deliveryId ?? wake.dueAt),
       prompt, ...continuation,
     })
     return () => this.dispatchTaskFollowup(queued)
+  }
+
+  private async enqueueGoalContinuation(store: Store, session: Session, run: Run, prompt: string) {
+    if (session.status === "checkpointing" || await store.hasUnfinishedRun(session.id)) return
+    const continuation = await slackContinuation(store, this.box, session, run.id)
+    try {
+      return await this.enqueueTurn(store, session, {
+        sessionId: session.id,
+        userId: session.userId,
+        teamId: session.teamId,
+        operationKey: `${GOAL_CONTINUATION_PREFIX}${run.id}`,
+        prompt,
+        followup: true,
+        interactive: false,
+        ...continuation,
+      })
+    } catch (error) {
+      if (!(error instanceof HarnessDisabledError)) throw error
+    }
   }
 
   private async enqueueTaskFollowup(store: Store, parent: Session) {

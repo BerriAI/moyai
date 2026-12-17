@@ -161,7 +161,7 @@ export function slackVisibleText(text: string, botUserId?: string) {
     .replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&")
 }
 
-export const SLACK_COMMAND_KEYWORDS = ["model", "agent", "harness", "profile", "profiles", "help", "commands", "allow", "revoke", "flag", "feedback"] as const
+export const SLACK_COMMAND_KEYWORDS = ["model", "agent", "harness", "profile", "profiles", "goal", "help", "commands", "allow", "revoke", "flag", "feedback"] as const
 
 export const SLACK_COMMANDS_SUMMARY =
   "Slack thread commands work as a thread reply, sent bare (`/model`) or tagged (`@Moyai /model`): " +
@@ -172,7 +172,8 @@ export const SLACK_COMMANDS_SUMMARY =
   "`/profile` (saved agent × model profiles, applied with a dropdown plus Save button; alias `/profiles`), " +
   "`/profile save <name>`, `/profile <name>`, and `/profile delete <name>` (save, apply, or delete a profile), " +
   "`/allow @teammate` and `/revoke @teammate` (change who can steer), " +
-  "`/flag <what you expected>` (flag this session for admin review; alias `/feedback`, though Slack's own /feedback command shadows the bare form), and " +
+  "`/flag <what you expected>` (flag this session for admin review; alias `/feedback`, though Slack's own /feedback command shadows the bare form), " +
+  "`/goal <objective>` (set a persistent goal with acceptance criteria; also `/goal status`, `/goal pause`, `/goal resume`, `/goal cancel`), and " +
   "`/help` (list commands; alias `/commands`). " +
   "Send `@Moyai sleep` to pause replies in this thread. Mention the bot again to resume. " +
   "In a thread without a session yet, mentioning the bot with `/model`, `/agent <agent> [model-id]`, or `/profile <name>` (for example `@Moyai /model`) starts a session with that setup. " +

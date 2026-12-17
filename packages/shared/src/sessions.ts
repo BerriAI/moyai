@@ -1,6 +1,7 @@
 import { z } from "zod"
 import { Mentions } from "./skills.js"
 import { RuntimeProfileSchema } from "./catalog.js"
+import { SessionGoalSchema } from "./goals.js"
 
 export const SessionStatusSchema = z.enum([
   "idle",
@@ -57,6 +58,7 @@ export const SessionSchema = z.object({
   latestEventSeq: z.number().int().min(0).default(0),
   // Included only in the owner's session list, including live snapshots.
   lastUserMessage: z.object({ at: z.string(), text: z.string() }).optional(),
+  goal: SessionGoalSchema.nullable().optional(),
   lastActiveAt: z.string(),
   createdAt: z.string(),
   updatedAt: z.string(),
@@ -100,6 +102,7 @@ export const SessionEventKindSchema = z.enum([
   "sandbox_released",
   "sandbox_resumed",
   "harness_switched",
+  "goal_updated",
   "status",
   "error",
 ])

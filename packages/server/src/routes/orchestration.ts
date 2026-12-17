@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js"
-import { GitHubRepoName, type Session, type SessionEvent } from "@moyai/shared"
+import { GitHubRepoName, GoalCriterionStatusSchema, type Session, type SessionEvent } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
@@ -24,6 +24,7 @@ const ORCHESTRATION_INSTRUCTIONS = [
   "Use create_session to spawn a child session with its own sandbox, send_message to steer a running child mid-turn or start its next turn, get_session to check status and get its direct sandbox ACP endpoint, read_session to inspect its transcript, interrupt_session to stop an active turn, and delete_session to remove an idle child.",
   "Use list_bots and delegate_to_bot to hand work to configured bots.",
   "Use schedule_task for a requested future check or recurring heartbeat and watch for GitHub events. Return after scheduling. List and cancel tasks in this session only. Never create a recurring task unless requested.",
+  "When this session has an active goal, use goal_update to record checkable criteria, evidence, or blockers, goal_status to inspect progress and turn budget, and goal_complete once every criterion is verified with evidence.",
   "For direct sandbox-to-sandbox ACP calls, call get_session to obtain the target's acp.url and Bearer token, then POST JSON-RPC 2.0 methods (initialize, session/status, session/steer, session/cancel) or GET acp.eventsUrl.",
 ].join(" ")
 
@@ -151,6 +152,39 @@ export function registerOrchestration(
       description: "Cancel a pending timer, recurring task or watch in this session. Already started work continues.",
       inputSchema: { id: z.string().uuid() },
     }, async ({ id }) => scheduled(() => wakes.cancel(caller, run, id)))
+
+    const goals = orchestrator.goals
+    const goalAction = async (action: () => Promise<unknown>) => {
+      try { return textResult(await action()) }
+      catch (error) { return textResult({ error: error instanceof Error ? error.message : "Goal operation failed." }, true) }
+    }
+
+    server.registerTool("goal_update", {
+      description: "Update this session's persistent goal: record or update acceptance criteria and verification evidence, mark the goal blocked when human action is required, or park it in waiting after registering a watch or schedule_task.",
+      inputSchema: {
+        criteria: z.array(z.object({
+          id: z.string().trim().min(1).max(64).optional().describe("Existing criterion ID to update (e.g. c1), or omit to add a new criterion."),
+          text: z.string().trim().min(1).max(500).optional().describe("Checkable criterion text (required when adding a new criterion)."),
+          status: GoalCriterionStatusSchema.optional().describe("Criterion verification status."),
+          evidence: z.string().trim().max(1000).optional().describe("Concrete verification evidence (command output, PR URL, test result)."),
+        })).max(30).optional(),
+        replaceCriteria: z.boolean().optional().describe("Replace the entire criteria list instead of merging by ID."),
+        state: z.enum(["active", "waiting", "blocked"]).optional().describe("Transition goal state. 'waiting' requires an active watch or schedule_task; 'blocked' requires blocker."),
+        blocker: z.string().trim().min(1).max(2000).optional().describe("Specific human action needed when state is 'blocked'."),
+      },
+    }, async (patch) => goalAction(() => goals.updateFromTurn(caller, run, patch)))
+
+    server.registerTool("goal_complete", {
+      description: "Mark this session's goal done and cancel remaining wakes. Rejected unless at least one criterion exists and every criterion is passed with verification evidence.",
+      inputSchema: {
+        summary: z.string().trim().min(1).max(4000).describe("Concise completion summary citing verified results."),
+      },
+    }, async ({ summary }) => goalAction(() => goals.completeFromTurn(caller, run, summary)))
+
+    server.registerTool("goal_status", {
+      description: "Return this session's current goal objective, criteria statuses, turn budget, and active wake count.",
+      inputSchema: {},
+    }, async () => goalAction(() => goals.statusFromTurn(caller, run)))
 
     server.registerTool("create_session", {
       title: "Create child session",

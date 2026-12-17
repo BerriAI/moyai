@@ -3,22 +3,26 @@ import type { FastifyInstance } from "fastify"
 import type { ServerResponse } from "node:http"
 import { z } from "zod"
 import {
+  CreateSessionGoalInputSchema,
   CreateSessionInputSchema,
   GeneratedImageName,
   OpenSessionPullRequest,
   SendMessageInputSchema,
   SessionFeedbackInputSchema,
+  SessionGoalActionInputSchema,
   SwitchHarnessInputSchema,
+  isLiveGoalState,
   summarizeFeedback,
   type Run,
   type Session,
   type SessionEvent,
 } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
-import { botContext, taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
+import { botContext, goalContinuationPrefix, taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import type { Store } from "../db/store.js"
 import type { SkillsHub } from "../gateway/skills.js"
-import { isEventCursor, type SessionOrchestrator } from "../runtime/lifecycle.js"
+import { isEventCursor, SessionBusy, type SessionOrchestrator } from "../runtime/lifecycle.js"
+import { buildGoalInitialPrompt, GoalError } from "../runtime/goals.js"
 import { getRequestUser, type Authenticator } from "../auth/auth.js"
 import { captureSessionFeedback } from "../session-feedback.js"
 
@@ -81,6 +85,12 @@ export function registerSessionRoutes(
       const runs = await store.listRuns(session.id)
       if (runs.some(run => !run.finishedAt)) {
         return reply.status(409).send({ error: "Stop the active turn before deleting this session." })
+      }
+    }
+    if (request.method === "DELETE" && session.goal && isLiveGoalState(session.goal.state)) {
+      const query = request.query as { force?: string } | undefined
+      if (query?.force !== "true") {
+        return reply.status(409).send({ error: "Pause or cancel the active goal before deleting this session (or pass ?force=true)." })
       }
     }
   })
@@ -198,7 +208,7 @@ export function registerSessionRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const input = CreateSessionInputSchema.parse(request.body ?? {})
 
-    if (input.operationKey?.startsWith(taskFollowupPrefix) || input.operationKey?.startsWith(wakePrefix)) return reply.code(400).send({ error: "Reserved operation key." })
+    if (input.operationKey?.startsWith(taskFollowupPrefix) || input.operationKey?.startsWith(wakePrefix) || input.operationKey?.startsWith(goalContinuationPrefix)) return reply.code(400).send({ error: "Reserved operation key." })
     if (input.botId && input.mentions?.length) return reply.code(400).send({ error: "Mentions require a chat session." })
     const selection = await skills.select(user.id, input.prompt ?? "", input.mentions)
     const session = await orchestrator.createSession({
@@ -330,7 +340,7 @@ export function registerSessionRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
     const input = SendMessageInputSchema.parse(request.body)
-    if (input.operationKey?.startsWith(taskFollowupPrefix) || input.operationKey?.startsWith(wakePrefix)) return reply.code(400).send({ error: "Reserved operation key." })
+    if (input.operationKey?.startsWith(taskFollowupPrefix) || input.operationKey?.startsWith(wakePrefix) || input.operationKey?.startsWith(goalContinuationPrefix)) return reply.code(400).send({ error: "Reserved operation key." })
     const operationKey = input.operationKey ?? `op-${randomUUID()}`
 
     const selection = await skills.select(user.id, input.content, input.mentions)
@@ -469,6 +479,58 @@ export function registerSessionRoutes(
     })
 
     return reply
+  })
+
+  app.post("/api/sessions/:id/goal", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const { id } = request.params as { id: string }
+    const parsed = CreateSessionGoalInputSchema.safeParse(request.body ?? {})
+    if (!parsed.success) {
+      return reply.status(400).send({ error: "Invalid goal input", details: parsed.error.flatten() })
+    }
+    try {
+      const { startTurn, ...goalInput } = parsed.data
+      const { session, goal } = await orchestrator.goals.setGoal(id, user.id, goalInput)
+      let run: Run | null = null
+      if (startTurn) {
+        try {
+          const started = await orchestrator.startWebTurn({
+            sessionId: id,
+            prompt: buildGoalInitialPrompt(goal),
+            operationKey: `goal-start-${randomUUID()}`,
+            userId: user.id,
+            teamId: user.teamId,
+            interactive: true,
+            userAuthored: true,
+          })
+          run = started?.run ?? null
+        } catch (error) {
+          if (!(error instanceof SessionBusy)) throw error
+        }
+      }
+      return { session: { ...session, sandboxEndpoint: null }, goal, run }
+    } catch (error) {
+      if (error instanceof GoalError) return reply.status(error.statusCode).send({ error: error.message })
+      throw error
+    }
+  })
+
+  app.patch("/api/sessions/:id/goal", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const { id } = request.params as { id: string }
+    const parsed = SessionGoalActionInputSchema.safeParse(request.body ?? {})
+    if (!parsed.success) {
+      return reply.status(400).send({ error: "Invalid goal action", details: parsed.error.flatten() })
+    }
+    try {
+      const { session, goal } = await orchestrator.goals.applyAction(id, user.id, parsed.data.action)
+      return { session: { ...session, sandboxEndpoint: null }, goal }
+    } catch (error) {
+      if (error instanceof GoalError) return reply.status(error.statusCode).send({ error: error.message })
+      throw error
+    }
   })
 
   // Approvals

@@ -409,6 +409,10 @@ function App({ account, onAccountChange }: {
         if (evt.kind === "approval_decision" && typeof evt.payload.approvalId === "string") {
           dismissApproval(evt.payload.approvalId)
         }
+        if (evt.kind === "goal_updated" && evt.payload.goal && typeof evt.payload.goal === "object") {
+          const nextGoal = evt.payload.goal as Session["goal"]
+          setActiveSession(current => current?.id === evt.sessionId ? { ...current, goal: nextGoal } : current)
+        }
         // A queued turn can still look idle when the user message arrives.
         // Durable claims publish a status event; activity is a fallback for older servers.
         const firstActivity = (evt.kind === "tool_call" || evt.kind === "assistant_delta" || evt.kind === "thought_delta" || evt.kind === "plan") && evt.runId !== lastActiveRun

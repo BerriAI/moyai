@@ -1,5 +1,6 @@
 export * from "./catalog.js"
 export * from "./feedback.js"
+export * from "./goals.js"
 export * from "./sessions.js"
 export * from "./session-git.js"
 export * from "./skills.js"

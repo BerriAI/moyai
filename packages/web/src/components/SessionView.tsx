@@ -12,6 +12,7 @@ import { SearchSelect } from "./SearchSelect"
 import { SessionStatus, sessionStatus } from "./SessionStatus"
 import { lastUserPrompt, type SessionTimeline } from "./sessionTimeline"
 import { SessionGit } from "./SessionGit"
+import { SessionGoalBar, SessionGoalButton } from "./SessionGoalBar"
 import { SlackSessions } from "./SlackThread"
 import { SlackAccess } from "./SlackAccount"
 import type { PromptEditor } from "./PromptInput"
@@ -102,6 +103,7 @@ export function SessionView({
   const computer = useComputer(harness?.capabilities.supportsComputerUse && (!session?.botId || session.botPersonalTools) ? session : null)
   const [filesOpen, setFilesOpen] = React.useState(false)
   const [filesExpanded, setFilesExpanded] = React.useState(false)
+  const [goalComposerOpen, setGoalComposerOpen] = React.useState(false)
   const [draft, setDraft] = React.useState<MessageDraft>({ text: "", mentions: [] })
   const prompt = draft.text
   const [submitting, setSubmitting] = React.useState(false)
@@ -141,6 +143,7 @@ export function SessionView({
   React.useEffect(() => {
     setFilesOpen(false)
     setFilesExpanded(false)
+    setGoalComposerOpen(false)
   }, [session?.id])
 
   // The desktop and workspace share the side panel; the desktop takes precedence when it opens.
@@ -340,6 +343,13 @@ export function SessionView({
               setFilesExpanded(false)
               setFilesOpen(!filesOpen)
             }} />}
+          {!session.isBotChat && (
+            <SessionGoalButton
+              hasGoal={Boolean(session.goal)}
+              open={goalComposerOpen}
+              onToggle={() => setGoalComposerOpen(open => !open)}
+            />
+          )}
           <ComputerButton computer={computer} />
           {session.sandboxId && session.status === "idle" &&
             <Button variant="ghost" size="sm" disabled={desktopBusy || busy}
@@ -351,6 +361,11 @@ export function SessionView({
       </header>
       <div className={`workspace${computer.expanded && computer.open ? " computer-expanded" : ""}${filesOpen && filesExpanded && !computer.open ? " files-expanded" : ""}`}>
         <div className="chat">
+          <SessionGoalBar
+            session={session}
+            composerOpen={goalComposerOpen}
+            onCloseComposer={() => setGoalComposerOpen(false)}
+          />
           <Transcript key={session.id} session={session} sessions={sessions} timeline={timeline} approvals={approvals}
             harnesses={harnesses} media={computer.state?.media} running={running} queued={isQueued}
             followUpRuns={followUpRuns} activeRunId={runningRunId}

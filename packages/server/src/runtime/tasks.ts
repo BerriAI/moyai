@@ -54,6 +54,7 @@ export async function firstTaskMessageKey(store: Store, run: Run) {
 
 export const wakePrefix = "session-wake:"
 export const taskFollowupPrefix = "delegation-result:"
+export const goalContinuationPrefix = "goal-continue:"
 
 export function taskError(statusCode: number, message: string) {
   return Object.assign(new Error(message), { statusCode })
