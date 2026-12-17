@@ -112,8 +112,9 @@ export function registerOrchestration(
         harnessId: z.string().trim().min(1).optional().describe("Harness override. Defaults to this session's harness."),
         blueprintId: z.string().trim().min(1).optional().describe("Blueprint override. Defaults to this session's blueprint."),
         modelId: z.string().trim().min(1).optional().describe("Model override. Defaults to this session's model."),
+        operationKey: z.string().trim().min(1).max(200).optional().describe("Optional idempotency key so retries reuse the same child session and initial turn instead of creating duplicates."),
       },
-    }, async ({ title, prompt, harnessId, blueprintId, modelId }) => {
+    }, async ({ title, prompt, harnessId, blueprintId, modelId, operationKey }) => {
       const settings = {
         title: title ?? (prompt ? prompt.slice(0, 80) : "Child session"),
         harnessId: harnessId ?? caller.harnessId,
@@ -128,16 +129,17 @@ export function registerOrchestration(
             return textResult({ error: "This turn cannot start background tasks." }, true)
           }
           if (!prompt) {
-            const prepared = await orchestrator.prepareBotChild(caller, bot, settings)
+            const prepared = await orchestrator.prepareBotChild(caller, bot, settings, operationKey)
             return textResult({ session: summarizeSession(prepared), run: null })
           }
           const started = await orchestrator.startTask({
             userId: caller.userId, teamId: caller.teamId, parentSessionId: caller.id, parentRunId: run.id,
-            bot, child: settings, prompt,
+            bot, child: settings, prompt, operationKey,
           })
           if (!started) return textResult({ error: "This bot has reached its background task limit." }, true)
           return textResult({
             session: summarizeSession(started.session), run: { id: started.run.id, status: started.run.status },
+            ...(started.deduplicated && { deduplicated: true }),
           })
         }
         child = await orchestrator.createSession({
@@ -146,26 +148,38 @@ export function registerOrchestration(
           parentSessionId: caller.id,
           botId: caller.botId,
           ...settings,
+          ...(operationKey ? { conversation: { key: `orch-create:${caller.id}:${operationKey}` } } : {}),
         })
         let initialRun: { id: string; status: string } | null = null
+        let deduplicated = false
         if (prompt) {
           const started = await orchestrator.startWebTurn({
             sessionId: child.id,
             prompt,
             modelId: child.modelId,
-            operationKey: `orch-create-${randomUUID()}`,
+            operationKey: operationKey ? `orch-create:${operationKey}` : `orch-create-${randomUUID()}`,
             userId: caller.userId,
             teamId: caller.teamId,
             interactive: !caller.botId,
           })
-          if (started) initialRun = { id: started.run.id, status: started.run.status }
+          if (started) {
+            initialRun = { id: started.run.id, status: started.run.status }
+            deduplicated = started.deduplicated
+          }
         }
         const fresh = (await store.getSession(child.id).catch(() => null)) ?? child
-        return textResult({ session: summarizeSession(fresh), run: initialRun })
+        return textResult({
+          session: summarizeSession(fresh),
+          run: initialRun,
+          ...(deduplicated ? { deduplicated: true } : {}),
+        })
       } catch (error) {
+        if (child && !operationKey) {
+          await orchestrator.deleteSession(child.id).catch(() => {})
+        }
         return textResult({
           error: error instanceof Error ? error.message : String(error),
-          ...(child ? { session: summarizeSession(child) } : {}),
+          ...(child && operationKey ? { session: summarizeSession(child) } : {}),
         }, true)
       }
     })
