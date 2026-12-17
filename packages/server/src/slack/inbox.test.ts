@@ -5,6 +5,33 @@ import { MemoryStore } from "../db/store.js"
 import { SecretBox } from "../workspace/messages.js"
 import { SlackInbox, type Admission, type SlackRequest } from "./inbox.js"
 
+it("reclaims a legacy resumed mention after its processing lease expires", async t => {
+  const store = new MemoryStore()
+  const box = new SecretBox(randomUUID())
+  const key = "slack:incoming:example:C1:100.1"
+  const request: SlackRequest = {
+    installation: "example", channel: "C1", ts: "100.1", threadTs: "100.1", userId: "U1",
+    direct: false, isMention: true, isChannelReply: false,
+    message: { id: "C1:100.1", text: "check", metadata: {} },
+  }
+  let now = Date.now()
+  t.mock.method(Date, "now", () => now)
+  const until = now + 60_000
+  await store.updateGatewayGrant(key, async () => box.seal(key, {
+    request, linkId: "link", resumed: true, owner: "previous-worker", until,
+  }))
+  const dispatch = t.mock.fn(async (_request: SlackRequest, _admission: Admission) => {})
+  const inbox = new SlackInbox(store, box, new AbortController().signal, dispatch)
+  await inbox.recover(async () => false)
+  assert.equal(dispatch.mock.callCount(), 0)
+
+  now = until + 1
+  await inbox.recover(async () => false)
+  assert.equal(dispatch.mock.callCount(), 1)
+  assert.deepEqual(dispatch.mock.calls[0].arguments[0], request)
+  assert.equal(dispatch.mock.calls[0].arguments[1].resumed, true)
+})
+
 it("withdraws all pending mentions of a message and rejects late mentions across replicas", async () => {
   const store = new MemoryStore()
   const box = new SecretBox(randomUUID())

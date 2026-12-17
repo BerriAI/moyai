@@ -1,7 +1,8 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
-import { WebClient, type KnownBlock, type OAuthV2AccessArguments } from "@slack/web-api"
+import { WebAPIPlatformError, WebClient, type KnownBlock, type OAuthV2AccessArguments } from "@slack/web-api"
 import { slackBotScopes, slackInstallScopes, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackThreadPage } from "@moyai/shared"
 import { slackifyMarkdown } from "slackify-markdown"
+import { definitelyRejected } from "./delivery.js"
 import { ManagedApps } from "./managed.js"
 import { SlackNotices } from "./notices.js"
 import { SlackInbox, type Admission, type SlackRequest } from "./inbox.js"
@@ -82,6 +83,15 @@ function equalSecret(actual: string, expected: string): boolean {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value)
+}
+
+function fileSetChanged(previous: unknown, next: unknown) {
+  const ids = (files: unknown) => new Set(Array.isArray(files)
+    ? files.flatMap(file => isRecord(file) && typeof file.id === "string" ? [file.id] : [])
+    : [])
+  const before = ids(previous)
+  const after = ids(next)
+  return before.size !== after.size || [...before].some(id => !after.has(id))
 }
 
 function firstNonEmpty(...values: Array<string | undefined>): string | undefined {
@@ -389,8 +399,8 @@ export class SlackWorkspace {
     if (settings.workspaceId && payload.team_id === settings.workspaceId
       && typeof payload.event_id === "string" && isRecord(payload.event)) {
       const { channel, subtype, previous_message: previous, message, deleted_ts: deletedTs } = payload.event
-      // A link preview is a message_changed too. Only new text withdraws a message.
-      const edited = subtype === "message_changed" && isRecord(message) && textChanged(message, previous)
+      const edited = subtype === "message_changed" && isRecord(message)
+        && (textChanged(message, previous) || (isRecord(previous) && fileSetChanged(previous.files, message.files)))
       if (typeof channel === "string" && (edited || subtype === "message_deleted")) {
         const changed = edited ? message : previous
         const ts = subtype === "message_deleted" && typeof deletedTs === "string" ? deletedTs
@@ -706,11 +716,13 @@ export class SlackWorkspace {
     const botToken = managedToken ?? await this.activeBotToken(installation)
     if (!botToken) throw new WorkspaceError("Slack is not connected.")
     const resume = !!admission && this.commands.canResume(request)
+    let linked = false
     const pending = await this.messages.issueProfileLink(installation, userId, Date.now() + profileLinkTtlMs, admission && {
       ts, messageId: resume ? message.id : undefined,
+      onLinked: () => { linked = true },
       reserve: (tx, link) => admission.reserve(tx, link, resume),
     })
-    if (!pending) return
+    if (!pending) return linked && resume ? "linked" as const : undefined
     const data: SlackProfileLink = { ...pending, installation, workspaceId, slackUserId: userId }
     const payload = Buffer.from(JSON.stringify(data)).toString("base64url")
     const url = new URL(`${this.publicUrl}/`)
@@ -718,8 +730,16 @@ export class SlackWorkspace {
     const target = { channel, senderId: userId, threadTs: request.managedBotId || threadTs !== ts ? threadTs : undefined }
     const next = resume ? "I’ll pick up your latest request."
       : admission && message.text.trim() ? "Send your command again in Slack." : "Then mention me with a task."
-    await this.deliverEphemeral(botToken, target,
-      `[Link your Slack profile to Moyai](<${url}>). Sign in if prompted and confirm the link. ${next} This link expires shortly.`)
+    try {
+      await this.deliverEphemeral(botToken, target,
+        `[Link your Slack profile to Moyai](<${url}>). Sign in if prompted and confirm the link. ${next} This link expires shortly.`)
+    } catch (error) {
+      const rejected = error instanceof WebAPIPlatformError && error.data.ok === false && definitelyRejected(error)
+      console.warn(rejected ? "Slack link notice rejected" : "Slack link notice delivery uncertain")
+      if (resume && rejected) await admission.withdrawOffer(pending.nonce)
+      throw error
+    }
+    console.info("Slack link notice delivered")
   }
 
   async confirmProfileLink(
@@ -920,6 +940,8 @@ export class SlackWorkspace {
 
   private async dispatch(request: SlackRequest, settings: SlackSettings, admission?: Admission) {
     const { channel, ts, threadTs, userId, direct, isMention, isChannelReply, message } = request
+    const profileLinkRefresh = admission?.resumed ? "resumed"
+      : admission?.linkId === null && isMention && !direct && this.commands.canResume(request) ? "unlinked" : undefined
     const target: SlackTarget = { channel, threadTs, senderId: userId }
     const onQueued: WorkspaceContext["onQueued"] = async (tx, runId, cursor, ownerId, linkId) => {
       if (await admission?.current(tx) === false) throw new WorkspaceAccessRevoked()
@@ -937,7 +959,7 @@ export class SlackWorkspace {
       const token = app.botToken
       const result = await this.messages.handle(installation, {
         source: { kind: "slack", channel, ts, threadTs, senderId: userId, delivery: "thread", botUserId: app.botUserId },
-        linkId: admission?.linkId, admitted: admission?.admitted, signal: this.abort.signal,
+        linkId: admission?.linkId, profileLinkRefresh, admitted: admission?.admitted, signal: this.abort.signal,
         sender: { id: userId }, message, conversation: { id: `${id}/${channel}/${threadTs}` },
         route: async owner => ({ owner, openingSettings: async () => ({
           botId: id, harnessId: bot.harnessId, modelId: bot.modelId, blueprintId: bot.blueprintId,
@@ -967,6 +989,7 @@ export class SlackWorkspace {
         ...(isChannelReply && { intent: "reply" }),
       },
       linkId: admission?.linkId,
+      profileLinkRefresh,
       admitted: admission?.admitted,
       route: !direct && threadTs ? sender => this.steering.route(request, settings.workspaceId!, sender, admission?.current) : undefined,
       onQueued,
