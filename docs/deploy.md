@@ -230,6 +230,8 @@ By default, the portable blueprint keeps a session's sandbox for 900 idle second
 
 The shared warm pool targets 2–10 idle sandboxes by default. Tune `opensandbox.warmPoolMin` and `opensandbox.warmPoolMax` within the supported 0–10 range, or set both to 0 to disable prewarming. The example enables the runner image pre-pull DaemonSet. If you use a dedicated sandbox node pool, set `sandboxImagePrepull.nodeSelector` and, if needed, `sandboxImagePrepull.tolerations` to match it. Pre-pull helps on nodes it can reach before work arrives; keep warm sandboxes ready for bursts.
 
+**OpenSandbox runner identity.** Upgraded runners reject a mismatched sandbox ID but accept requests without an ID by default so that older server replicas can finish their work. Enable `opensandbox.requireRunnerSandboxId` (or `MOYAI_OPENSANDBOX_REQUIRE_RUNNER_SANDBOX_ID=true` outside Helm) only after all server replicas and your rollback target send sandbox IDs and the runner image supports validation. This requires the ID on server requests to newly created runners; existing runners keep their original setting. Before rolling back to a server that does not send IDs, checkpoint and release strict-mode session sandboxes with the upgraded server, and drain strict-mode warm sandboxes. Turning the setting off alone does not change existing runners.
+
 **Request limits.** Each authenticated user gets 120 turn submissions, 1,200 event-stream requests, and 2,400 other API requests per minute. Unauthenticated requests default to 600 per minute per IP, with lower limits on some sign-in routes.
 
 #### Measured sizing examples

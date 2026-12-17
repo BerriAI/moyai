@@ -37,6 +37,7 @@ let active
 let mcp, mcpId
 let approval
 let codexModels = []
+let codexProvider
 createInterface({ input: process.stdin }).on("line", async line => {
   const { id, method, params, result } = JSON.parse(line)
   if (id === "approve") {
@@ -81,6 +82,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
       ...(process.env.ACP_TEST_PROVIDERS === "1" ? { providers: {} } : {}),
     } })
   } else if (method === "providers/set") {
+    codexProvider = params
     const models = await fetch(params.baseUrl + "/models", { headers: params.headers })
     if (!models.ok && models.status !== 403) {
       send({ id, error: { code: -32603, message: "Model catalog unavailable" } })
@@ -251,6 +253,23 @@ createInterface({ input: process.stdin }).on("line", async line => {
         content: [{ type: "content", content: { type: "text", text: "Permission denied: opening file" } }],
         _meta: { claudeCode: { toolResponse: { exitCode: 1 } } },
       })
+    }
+    if (text === "request-attribution") {
+      const command = basename(process.argv[1])
+      const claude = command === "claude-code-acp"
+      const base = claude ? process.env.ANTHROPIC_BASE_URL : command === "hermes" ? process.env.CUSTOM_BASE_URL :
+        command === "codex-acp" ? codexProvider.baseUrl : process.env.OPENAI_BASE_URL
+      const route = claude ? "/v1/messages" : command === "codex-acp" ? "/responses" : "/chat/completions"
+      const response = await fetch(base + route, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-litellm-tags": "adapter-tag", "user-agent": command },
+        body: "{}",
+      })
+      if (!response.ok) {
+        send({ id, error: { code: -32603, message: "Gateway request failed" } })
+        return
+      }
+      await response.text()
     }
     if (text === "gateway-error") {
       const res = await fetch(process.env.ANTHROPIC_BASE_URL + "/v1/messages", {
@@ -543,7 +562,12 @@ describe("ACP process reuse", () => {
       harness: { ...claude, command: "moyai-test-missing-adapter" },
       workspaceFiles: { ".moyai/handoff-context.md": "Previous work." },
     }
+    req.attribution["x-litellm-tags"] = "moyai,moyai-harness:claude-code"
+    req.attribution["user-agent"] = "Moyai"
     const gateway = t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+      const headers = new Headers(init.headers)
+      assert.equal(headers.get("x-litellm-tags"), "moyai,moyai-harness:claude-code")
+      assert.equal(headers.get("user-agent"), "Moyai")
       assert.deepEqual(JSON.parse(init.body as string).messages, [
         {
           role: "system",
@@ -557,6 +581,45 @@ describe("ACP process reuse", () => {
     await bridge.runTurn(req, root, new AbortController().signal, event => events.push(event))
     assert.equal(gateway.mock.callCount(), 1)
     assert.equal(events.find(event => event.type === "complete")?.text, "Result")
+  })
+
+  it("adds configured gateway identity for Claude Code, Codex, Hermes, and custom ACP turns", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const calls: Array<{ path?: string; tags?: string | string[]; agent?: string; session?: string | string[] }> = []
+    const gateway = createServer((request, response) => {
+      if (request.url === "/v1/models") {
+        response.setHeader("content-type", "application/json")
+        response.end(JSON.stringify({ data: [{ id: "model" }] }))
+        return
+      }
+      calls.push({
+        path: request.url, tags: request.headers["x-litellm-tags"], agent: request.headers["user-agent"],
+        session: request.headers["x-moyai-session-id"],
+      })
+      request.resume()
+      response.end()
+    })
+    await new Promise<void>(resolve => gateway.listen(0, "127.0.0.1", resolve))
+    t.after(() => { gateway.closeAllConnections(); gateway.close() })
+    const gatewayBaseUrl = `http://127.0.0.1:${(gateway.address() as { port: number }).port}/v1`
+    const paths = { "claude-code": "/v1/messages", codex: "/v1/responses", hermes: "/v1/chat/completions", custom: "/v1/chat/completions" }
+    for (const [id, path] of Object.entries(paths)) {
+      const harness = DEFAULT_HARNESSES.find(harness => harness.id === id)!
+      if (id === "hermes" || id === "custom") {
+        const executable = join(root, harness.command)
+        await writeFile(executable, adapter, { mode: 0o700 })
+        t.after(() => rm(executable))
+      }
+      const req = request()
+      const tags = `moyai,moyai-harness:${id},env:qa`
+      await turn(bridge, RunnerTurnRequestSchema.parse({
+        ...req, harness, gatewayBaseUrl, prompt: "request-attribution",
+        env: { ...req.env, ...(id === "codex" && { ACP_TEST_PROVIDERS: "1" }) },
+        attribution: { ...req.attribution, "x-moyai-harness-id": id, "x-litellm-tags": tags, "user-agent": "Moyai" },
+      }))
+      assert.deepEqual(calls.splice(0), [{ path, tags, agent: "Moyai", session: req.sessionId }])
+    }
   })
 
   it("cancels a stalled gateway response body when the turn is interrupted", async t => {
@@ -928,8 +991,9 @@ describe("ACP process reuse", () => {
     const events = response.body.trim().split("\n").map(line => RunnerStreamEventSchema.parse(JSON.parse(line)))
     assert.ok(events.some(event => event.type === "prepared_mcp_prompt"))
     assert.equal(events.at(-1)?.type, "complete")
+    const slackFiles = "download_file,download_profile_picture,send_file"
     assert.equal(events.find(event => event.type === "complete")?.text,
-      github ? "download_file,send_file,open_pull_request" : "download_file,send_file")
+      github ? slackFiles + ",open_pull_request" : slackFiles)
     const active = (await messages()).slice(start)
     const attached = active.filter(line => line.method === "_moyai/attach_prepared_mcp")
     assert.equal(attached.length, refuse ? 1 : 2)

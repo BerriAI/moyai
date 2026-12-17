@@ -8,7 +8,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { Sandbox, SandboxApiException, SandboxManager, type SandboxInfo } from "@alibaba-group/opensandbox"
-import { DEFAULT_BLUEPRINTS } from "@moyai/shared"
+import { DEFAULT_BLUEPRINTS, RUNNER_SANDBOX_ID_HEADER } from "@moyai/shared"
 import { createRunnerApp } from "@moyai/runner"
 import pg from "pg"
 import { loadConfig } from "../config.js"
@@ -77,6 +77,26 @@ describe("OpenSandbox ready timeout configuration", () => {
     assert.equal(capturedCreateOptions?.env?.OTEL_EXPORTER_OTLP_ENDPOINT, config.otelEndpoint)
     assert.equal(capturedCreateOptions?.env?.OTEL_METRICS_EXPORTER, "none")
 
+  })
+
+  it("always addresses requests by sandbox ID but stages strict runner enforcement", async t => {
+    const create = t.mock.method(Sandbox, "create", async (_opts: Parameters<typeof Sandbox.create>[0]) => ({
+      id: "cold-sandbox",
+      close: async () => {},
+      getEndpoint: async () => ({ endpoint: "http://runner.test" }),
+    }) as unknown as Sandbox)
+    t.mock.method(globalThis, "fetch", async () => new Response("ok"))
+
+    for (const setting of [undefined, "true"]) {
+      const provider = new OpenSandboxProvider(loadConfig({
+        OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+        MOYAI_OPENSANDBOX_REQUIRE_RUNNER_SANDBOX_ID: setting,
+      }))
+      t.after(() => provider.close())
+      const runner = await provider.allocate("session", DEFAULT_BLUEPRINTS[0])
+      assert.equal(runner.headers?.[RUNNER_SANDBOX_ID_HEADER], "cold-sandbox")
+      assert.equal(create.mock.calls.at(-1)?.arguments[0].env?.MOYAI_RUNNER_REQUIRE_SANDBOX_ID, setting ?? "false")
+    }
   })
 
   it("covers cold readiness with the initial lease before applying a zero idle timeout", async t => {

@@ -102,6 +102,9 @@ export const SlackDestination = {
   threadTs: z.string().regex(/^\d+\.\d+$/).optional().describe("Thread root timestamp. Omit to reply here."),
 }
 export const SlackDownload = z.object({ ...SlackDestination, fileId: z.string().regex(/^F[A-Z0-9]+$/) }).strict()
+export const SlackAvatar = z.object({
+  user: z.string().regex(/^[UW][A-Z0-9]+$/).describe("Slack user ID, such as a senderId from the thread."),
+}).strict()
 export const SlackUpload = z.object({
   ...SlackDestination,
   filename: z.string().min(1).refine(name => !/[\\/\p{Cc}]/u.test(name) && !name.startsWith(".")),

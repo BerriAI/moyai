@@ -68,10 +68,12 @@ describe("gateway-relay SSE stream timing", () => {
       'event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Hello"}}\n\n'
     const fullSse = fragment1 + fragment2 + fragment3
 
-    t.mock.method(globalThis, "fetch", async (url: string) => {
+    let upstreamHeaders: Headers | undefined
+    t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
       if (url === `${issuer}/token`) return Response.json(token)
       // Upstream /v1/messages — return fragmented SSE
       assert.ok(url.endsWith("/v1/messages"), `unexpected fetch url: ${url}`)
+      upstreamHeaders = new Headers(init?.headers)
       const body = new ReadableStream<Uint8Array>({
         start(ctrl) {
           ctrl.enqueue(new TextEncoder().encode(fragment1))
@@ -97,11 +99,14 @@ describe("gateway-relay SSE stream timing", () => {
     exporter.reset()
     const res = await app.inject({
       method: "POST", url: "/api/internal/gateway/v1/messages",
-      headers: { authorization: `Bearer ${access.gatewayApiKey}` },
+      headers: { authorization: `Bearer ${access.gatewayApiKey}`, "x-litellm-tags": "client-tag", "user-agent": "claude-code" },
       payload: { model: session.modelId, messages: [{ role: "user", content: "ping" }] },
     })
 
     assert.equal(res.statusCode, 200, res.body)
+    assert.equal(upstreamHeaders?.get("x-litellm-tags"), `moyai,moyai-harness:${run.harnessId}`)
+    assert.equal(upstreamHeaders?.get("user-agent"), "Moyai")
+    assert.equal(upstreamHeaders?.get("x-moyai-session-id"), session.id)
     assert.match(String(res.headers["content-type"]), /text\/event-stream/)
 
     // Wire transparency: exact bytes must be preserved.

@@ -123,6 +123,13 @@ it("gives HTTP adapters a turn-local image tool, a file path and no image bytes"
   assert.equal(unclassifiedFailure.isError, true)
   assert.match(JSON.stringify(unclassifiedFailure), /resolve the failure without creating a duplicate/)
   assert.equal(calls, 8)
+  status = 403
+  failureReason = "no_model"
+  const unsupported = JSON.stringify(await generate())
+  assert.match(unsupported, /No image request was sent/)
+  assert.doesNotMatch(unsupported, /403|blocked|denied|upstream detail/)
+  failureReason = "denied"
+  assert.match(JSON.stringify(await generate()), /HTTP 403.*LiteLLM access/)
   const probe = () => runner.inject({ method: "POST", url: "/images/mcp", headers, payload: {} })
   controller.abort()
   assert.equal((await probe()).statusCode, 403)
