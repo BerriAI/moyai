@@ -5,7 +5,9 @@
     "database": {
       "type": "object",
       "properties": {
-        "poolMax": { "type": "integer", "minimum": 2 }
+        "poolMax": { "type": "integer", "minimum": 2 },
+        "caSecretName": { "type": "string" },
+        "caSecretKey": { "type": "string", "minLength": 1 }
       }
     },
     "storage": {

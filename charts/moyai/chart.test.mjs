@@ -35,6 +35,15 @@ it("renders the database pool environment value only when configured", () => {
   assert.doesNotMatch(renderDeployment(["database.poolMax=null"]), /MOYAI_DATABASE_POOL_MAX/)
 })
 
+it("mounts only the configured PostgreSQL CA bundle read-only in the server", () => {
+  assert.doesNotMatch(renderDeployment([]), /database-tls/)
+  const sets = ["auth.mode=accounts", "database.existingSecret=moyai-db", "database.caSecretName=moyai-db"]
+  assert.match(renderDeployment(sets), /items:\n\s+- key: "ca\.pem"\n\s+path: ca\.pem/)
+  const deployment = renderDeployment([...sets, "database.caSecretKey=global-bundle.pem"])
+  assert.match(deployment, /volumes:\n\s+- name: database-tls\n\s+secret:\n\s+secretName: "moyai-db"\n\s+items:\n\s+- key: "global-bundle\.pem"\n\s+path: ca\.pem/)
+  assert.match(deployment, /volumeMounts:\n\s+- name: database-tls\n\s+mountPath: \/etc\/moyai\/database-tls\n\s+readOnly: true/)
+})
+
 describe("Moyai Helm chart node drain protection", () => {
   const serverSelector = /matchLabels:\n\s+app\.kubernetes\.io\/name: moyai\n\s+app\.kubernetes\.io\/instance: moyai\n\s+app\.kubernetes\.io\/component: server/
 
