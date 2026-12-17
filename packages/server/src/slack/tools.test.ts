@@ -42,6 +42,7 @@ async function fixture(
   const controls = {
     manifests: [] as unknown[],
     managedApproval: false,
+    beforeInstall: undefined as (() => Promise<void>) | undefined,
     channels: new Map<string, Record<string, unknown>>(),
     afterHistory: undefined as (() => void) | undefined,
     reads: [] as string[],
@@ -121,6 +122,7 @@ async function fixture(
         controls.manifests.push(args.manifest)
         return { ok: true, app_id: "A42", credentials: { signing_secret: "example-bot-signing" } }
       case "apps.managedInstall":
+        await controls.beforeInstall?.()
         if (controls.managedApproval) throw new WebAPIPlatformError({ ok: false, error: "app_approval_request_eligible" })
         return { ok: true, team_id: "T1", api_access_tokens: { bot_access_token: "example-managed" } }
       case "auth.test": return { ok: true, team_id: "T1", user_id: "U42" }
@@ -1668,7 +1670,13 @@ test("managed bot installation and signed mentions keep public threads separate 
   await assert.rejects(workspace.managed.complete(owner, "example", "wrong", auth.cookie))
   const state = new URL(auth.url).searchParams.get("state")!
   controls.managedApproval = true
+  let competing: unknown
+  controls.beforeInstall = async () => {
+    controls.beforeInstall = undefined
+    competing = await workspace.managed.start(owner, bot.id, chat.id).catch(error => error)
+  }
   await assert.rejects(workspace.managed.complete(owner, "example", state, auth.cookie), /admin approval/)
+  assert.match(String(competing), /already being added/)
   controls.managedApproval = false
   assert.deepEqual(await workspace.managed.start(owner, bot.id, chat.id), { name: bot.name })
   assert.deepEqual(await workspace.managed.start(owner, bot.id, chat.id), { name: bot.name })
