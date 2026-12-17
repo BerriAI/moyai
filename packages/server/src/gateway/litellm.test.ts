@@ -236,10 +236,10 @@ describe("gateway MCP registry", () => {
       throw new Error("unexpected request: " + url)
     })
     assert.deepEqual(await new LiteLLMGateway(config).listMcpServers(), [
-      { id: "linear", name: "linear", logoUrl: "https://gateway.example/ui/assets/logos/linear.svg", needsConnection: true },
+      { id: "linear", name: "linear", logoUrl: "https://gateway.example/ui/assets/logos/linear.svg", userConnection: "needed" },
       { id: "docs", name: "docs" },
-      { id: "notion", name: "notion", logoUrl: "https://logos.example/notion.png" },
-      { id: "crm", name: "crm", needsConnection: true },
+      { id: "notion", name: "notion", logoUrl: "https://logos.example/notion.png", userConnection: "connected" },
+      { id: "crm", name: "crm", userConnection: "needed" },
     ])
   })
 

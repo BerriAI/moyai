@@ -10,9 +10,10 @@ export const GatewayMcpServerSchema = z.object({
   transport: z.string().optional(),
   description: z.string().optional(),
   logoUrl: z.string().optional(),
-  // True when the server requires a per-user connection on the gateway that
-  // this user has not completed, so its tools are left out of sessions.
-  needsConnection: z.boolean().optional(),
+  // Per-user gateway connection state. "needed" means the user has not
+  // connected this server on the gateway, so its tools are left out of
+  // sessions. Absent for servers without per-user auth or when unknown.
+  userConnection: z.enum(["connected", "needed"]).optional(),
 })
 export type GatewayMcpServer = z.infer<typeof GatewayMcpServerSchema>
 

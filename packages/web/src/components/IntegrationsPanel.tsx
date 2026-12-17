@@ -134,13 +134,17 @@ export function IntegrationsPanel({
           <span className="management-muted">Type @ in chat</span>
         </div>
         <section aria-label="Connectors" className="integration-grid">
-          {visibleServers.map(server => <button type="button" key={server.id} className="integration-card"
-            onClick={() => setSelectedServer(server)}>
-            <ConnectorIcon name={server.name} logoUrl={server.logoUrl} />
-            <strong>{server.name}</strong>
-            {server.description && <small>{server.description}</small>}
-            {server.needsConnection && <span className="integration-connect">Connect on gateway</span>}
-          </button>)}
+          {visibleServers.map(server => <div key={server.id} className="integration-card">
+            <button type="button" className="integration-card-main" onClick={() => setSelectedServer(server)}>
+              <ConnectorIcon name={server.name} logoUrl={server.logoUrl} />
+              <strong>{server.name}</strong>
+              {server.description && <small>{server.description}</small>}
+            </button>
+            {server.userConnection && (connectUrl
+              ? <a className="integration-connect" data-state={server.userConnection} href={connectUrl} target="_blank" rel="noreferrer">
+                {server.userConnection === "needed" ? "Connect" : "Connected"}<ExternalLink size={13} /></a>
+              : server.userConnection === "needed" && <span className="integration-connect" data-state="needed">Connect on gateway</span>)}
+          </div>)}
           {!visibleServers.length && !problem && <p className="management-muted" role="status">
             {toolsLoading ? "Loading connectors…" : search ? "No matching connectors." : "No MCP servers available to this account."}
           </p>}
@@ -177,11 +181,12 @@ export function IntegrationsPanel({
         footer={<>
           <Button variant="outline" asChild><a href={dashboardUrl || MCP_DOCS} target="_blank" rel="noreferrer">
             {dashboardUrl ? "Manage in LiteLLM" : "LiteLLM setup guide"}<ExternalLink /></a></Button>
-          {selectedServer?.needsConnection && connectUrl && <Button asChild>
-            <a href={connectUrl} target="_blank" rel="noreferrer">Connect account<ExternalLink /></a></Button>}
+          {selectedServer?.userConnection && connectUrl && <Button asChild>
+            <a href={connectUrl} target="_blank" rel="noreferrer">
+              {selectedServer.userConnection === "needed" ? "Connect account" : "Manage connection"}<ExternalLink /></a></Button>}
         </>}>
         {selectedServer && <div className="integration-details">
-          {selectedServer.needsConnection && <ErrorNotice>
+          {selectedServer.userConnection === "needed" && <ErrorNotice>
             Your gateway account isn't connected to this server, so its tools are left out of sessions.
             {connectUrl ? " Connect it on the gateway, then refresh." : " Connect it on the gateway's connect page, then refresh."}
           </ErrorNotice>}

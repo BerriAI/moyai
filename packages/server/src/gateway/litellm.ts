@@ -101,11 +101,13 @@ function requiresUserOAuth(rec: Record<string, unknown>): boolean {
   return rec.auth_type === "oauth2" && rec.oauth2_flow === "authorization_code"
 }
 
-function needsUserConnection(rec: Record<string, unknown>, id: string, connected: ReadonlySet<string> | null): boolean | undefined {
-  if (rec.is_byok === true) return rec.has_user_credential === false
+function userConnectionState(rec: Record<string, unknown>, id: string, connected: ReadonlySet<string> | null): "connected" | "needed" | undefined {
+  if (rec.is_byok === true) {
+    return rec.has_user_credential === true ? "connected" : rec.has_user_credential === false ? "needed" : undefined
+  }
   // Without the credential list we cannot tell, so claim nothing.
-  if (requiresUserOAuth(rec)) return connected ? !connected.has(id) : undefined
-  return false
+  if (requiresUserOAuth(rec)) return connected ? (connected.has(id) ? "connected" : "needed") : undefined
+  return undefined
 }
 
 function policyFor(model?: ModelCapabilities): ModelPolicy | undefined {
@@ -132,13 +134,20 @@ export class LiteLLMGateway {
   }
 
   async endpoints() {
-    if (!this.settings) {
-      return { gatewayBaseUrl: this.baseUrl, dashboardUrl: this.login?.mcpDashboardUrl, connectUrl: this.login?.mcpConnectUrl }
+    if (this.settings) {
+      const connection = await this.settings.current()
+      return connection
+        ? { gatewayBaseUrl: connection.url + "/v1", dashboardUrl: connection.url + "/ui/mcp-servers", connectUrl: connection.url + "/ui/connect" }
+        : {}
     }
-    const connection = await this.settings.current()
-    return connection
-      ? { gatewayBaseUrl: connection.url + "/v1", dashboardUrl: connection.url + "/ui/mcp-servers", connectUrl: connection.url + "/ui/connect" }
-      : {}
+    // Key-based deployments point at a gateway too; only a direct provider base has no UI.
+    const root = this.login || isDirectProvider(this.baseUrl) ? undefined
+      : stripTrailingSlashes(this.baseUrl.trim()).replace(/\/v1$/, "")
+    return {
+      gatewayBaseUrl: this.baseUrl,
+      dashboardUrl: this.login?.mcpDashboardUrl ?? (root && root + "/ui/mcp-servers"),
+      connectUrl: this.login?.mcpConnectUrl ?? (root && root + "/ui/connect"),
+    }
   }
 
   /** Browser-facing gateway root, used to resolve gateway-relative connector logos. */
@@ -388,7 +397,7 @@ export class LiteLLMGateway {
             const gatewayRoot = await this.gatewayUiRoot()
             return parsed.map(({ rec, id, name }) => {
               const logoUrl = connectorLogoUrl(rec.mcp_info, gatewayRoot)
-              const needsConnection = needsUserConnection(rec, id, connected)
+              const userConnection = userConnectionState(rec, id, connected)
               return {
                 id,
                 name,
@@ -396,7 +405,7 @@ export class LiteLLMGateway {
                 ...(rec.transport ? { transport: String(rec.transport) } : {}),
                 ...(rec.description ? { description: String(rec.description) } : {}),
                 ...(logoUrl ? { logoUrl } : {}),
-                ...(needsConnection ? { needsConnection } : {}),
+                ...(userConnection ? { userConnection } : {}),
               } satisfies GatewayMcpServer
             })
           } catch (error) {
