@@ -7,7 +7,7 @@ import { getRequestUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { principal, scoped, services, signed, unavailable } from "../gateway/credentials.js"
-import type { GatewaySettings } from "../gateway/settings.js"
+import type { CredentialGateway } from "../gateway/credentials.js"
 import type { SandboxProvider } from "../runtime/opensandbox.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { attachCredential, resolveCredential, rulePath, sameDestination, SessionCredentials, supportsCredentials } from "../runtime/credential-attachments.js"
@@ -17,8 +17,9 @@ import { teamAlias } from "../team-aliases.js"
 const value = z.string().min(1).max(16384).refine(text => !!text.trim() && !/[\0\r\n]/.test(text))
 const id = z.string().uuid()
 const target = CredentialQuestion.omit({ reason: true })
+const gatewayId = z.string().regex(/^[a-f0-9]{64}$/)
 const attach = z.union([
-  target.extend({ name: z.string().trim().min(1).max(100), value, scope: CredentialAudience.default("user"),
+  target.extend({ gatewayId, name: z.string().trim().min(1).max(100), value, scope: CredentialAudience.default("user"),
     temporary: z.boolean().default(true), request: id.optional() }).strict(),
   z.object({ id, request: id.optional(), resource: CredentialQuestion.shape.resource }).strict(),
   z.object({ skip: id }).strict(),
@@ -27,8 +28,8 @@ const activeGrant = z.object({ subject: z.string(), run: z.string(), binding: z.
   timestamp: z.number().int(), nonce: z.string().regex(/^[a-f0-9]{32}$/) }).strict()
 
 export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig, store: Store,
-  login: AccountLogin, sandboxes: SandboxProvider, orchestrator: SessionOrchestrator, gatewaySettings?: GatewaySettings) {
-  const settings = config.credentials!
+  login: AccountLogin, sandboxes: SandboxProvider, orchestrator: SessionOrchestrator, settings: CredentialGateway) {
+  app.get("/api/internal/credentials/public-key", async () => ({ publicKey: settings.publicKey }))
   const sessions = new SessionCredentials(store, settings, config.sessionSecret, sandboxes)
   const route = "/api/sessions/:id/credentials"
   const sweep = setInterval(() => void sessions.sweep(resume).catch(() => console.warn("Credential sweep failed")), 60_000)
@@ -89,10 +90,11 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
     reply.header("Cache-Control", "no-store")
     const input = activeGrant.parse(request.body)
     const digest = createHash("sha256").update(JSON.stringify(request.body)).digest("hex")
-    const expected = createHmac("sha256", settings.signingKey).update(`active.${digest}`).digest()
+    const { installation, signingKey } = await settings.connection()
+    const expected = createHmac("sha256", signingKey).update(`active.${digest}`).digest()
     const supplied = Buffer.from(String(request.headers["x-scoped-signature"] ?? ""), "hex")
     if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected) ||
-        input.installation !== settings.installation || Math.abs(Date.now() / 1000 - input.timestamp) > 10) unavailable()
+        input.installation !== installation || Math.abs(Date.now() / 1000 - input.timestamp) > 10) unavailable()
     const { actor, session } = await activeRun(input.run)
     const state = await sessions.read(session.id)
     if (!state || state.user !== actor.user || state.ending || input.subject !== session.sandboxId ||
@@ -126,12 +128,12 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
   async function view(request: FastifyRequest, sessionId?: string): Promise<CredentialView> {
     const actor = await owner(request, sessionId)
     const state = sessionId ? await sessions.read(sessionId) : null
-    const [{ items }, targets] = await Promise.all([scoped(settings, actor, { action: "list" }), services(settings, actor)])
-    if (!items) unavailable(502)
+    const [{ items, gatewayId: source }, catalog] = await Promise.all([scoped(settings, actor, { action: "list" }), services(settings, actor)])
+    if (!items || source !== catalog.gatewayId) unavailable(502)
     const eligible = new Set(items.map(item => item.id))
     const attached = state?.attached.map(item => item.id).filter(id => eligible.has(id)) ?? []
     const pending = state?.request
-    return { targets: targets.filter(target => target.use === "tool" || settings.resolver), items: items.filter(item => !item.temporary || attached.includes(item.id)), attached,
+    return { gatewayId: catalog.gatewayId, targets: catalog.targets, items: items.filter(item => !item.temporary || attached.includes(item.id)), attached,
       request: pending && pending.deadline > Date.now() ? pending : undefined,
       team: await teamAlias(store, actor.team) ?? actor.team, organization: actor.organization, admin: actor.admin }
   }
@@ -177,12 +179,12 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
       const saved = "id" in input ? (await scoped(settings, { ...actor, credential: input.id }, { action: "check" })).item : undefined
       if ("id" in input && (!saved || saved.temporary)) unavailable()
       const details = "id" in input ? saved! : input
-      const target = (await services(settings, actor)).find(item => item.id === details.target && item.use === details.use)
+      const target = (await services(settings, actor)).targets.find(item => item.id === details.target && item.use === details.use)
       if (!target || (decision && pending?.policy !== target.policy) || (saved && saved.policy !== target.policy)) unavailable(409)
       if (pending && !decision && sameDestination(pending, details)) unavailable(409, "Answer the pending request first.")
       const resource = decision ? pending?.resource : input.resource
       if (target.use === "shell") {
-        if (!settings.resolver || !sandboxes.syncCredentials) unavailable(503)
+        if (!sandboxes.syncCredentials) unavailable(503)
         rulePath(target, resource)
       } else if (resource || details.env) unavailable(400)
       if (!("id" in input) && input.temporary && input.scope !== "user") unavailable(400)
@@ -196,7 +198,7 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
       const created = "id" in input ? saved! : await scoped(settings, actor, {
         action: "create", name: input.name, value: input.value, scope: input.scope,
         temporary: input.temporary, use: input.use, target: input.target, env: input.env,
-      })
+      }, input.gatewayId)
       const credential = created.id
       if (!credential || !created.version || created.policy !== target.policy) unavailable(502)
       const locked = await tx.getSession(session, "update")
@@ -229,12 +231,13 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
   app.route<{ Params: { credential: string } }>({ method: ["PATCH", "DELETE"], url: "/api/credentials/:credential",
     async handler(request) {
       const actor = await owner(request)
-      const update = request.method === "PATCH" ? z.union([z.object({ value }).strict(), z.object({ paused: z.boolean() }).strict()]).safeParse(request.body) : null
+      const update = request.method === "PATCH" ? z.union([z.object({ gatewayId, value }).strict(), z.object({ paused: z.boolean() }).strict()]).safeParse(request.body) : null
       if (update && !update.success) unavailable(400, "Check the credential update.")
       const op = !update ? { action: "delete" }
         : "paused" in update.data ? { action: update.data.paused ? "pause" : "resume" }
           : { action: "rotate", value: update.data.value }
-      await scoped(settings, { ...actor, credential: id.parse(request.params.credential) }, op)
+      await scoped(settings, { ...actor, credential: id.parse(request.params.credential) }, op,
+        update && "gatewayId" in update.data ? update.data.gatewayId : undefined)
       return { ok: true }
     },
   })
@@ -244,10 +247,10 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
     const { use, target } = input
     if (actor.team !== session.teamId) unavailable()
     const catalog = await services(settings, actor)
-    const service = catalog.find(item => item.id === target && item.use === use)
+    const service = catalog.targets.find(item => item.id === target && item.use === use)
     if (!service || (input.operation && service.operation !== input.operation)) unavailable(403, "Unregistered operation")
     if (use === "shell") {
-      if (!settings.resolver || !sandboxes.syncCredentials) unavailable(503)
+      if (!sandboxes.syncCredentials) unavailable(503)
       rulePath(service, input.resource)
     } else if (input.env || input.resource) unavailable(400)
     const result = await sessions.change(session.id, actor.user, async (state, tx) => {
@@ -296,15 +299,15 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
 
   return async (runId: string, name: string, body: object) => {
     const { run, session, actor } = await activeRun(runId)
-    const targets = await services(settings, actor)
-    const target = targets.find(t => t.use === "tool" && t.tools.includes(name))
+    // Gateways without scoped credential support still serve ordinary MCP calls.
+    // LiteLLM independently rejects unsigned calls to scoped connectors.
+    const catalog = await services(settings, actor).catch(() => undefined)
+    const target = catalog?.targets.find(t => t.use === "tool" && t.tools.includes(name))
     if (!target) return
     if ((await login.account(session.userId)).user.teamId !== actor.team) unavailable()
-    const root = gatewaySettings ? (await gatewaySettings.current({ fresh: true }))?.url : config.litellmApiUrl
-    if (root !== settings.url) unavailable(409, "The connector must use the credential gateway.")
     const result = await requestAccess(run, session, { use: "tool", target: target.id, reason: `Authorize ${name}` })
     if (result.status !== "ready" || !result.credential || !result.version) return { status: result.status }
-    const init = signed(settings, { ...actor, sandbox: session.sandboxId!, credential: result.credential, version: result.version }, "tool", body)
+    const init = signed(await settings.connection(), { ...actor, sandbox: session.sandboxId!, credential: result.credential, version: result.version }, "tool", body)
     return { status: result.status, assertion: new Headers(init.headers).get("x-scoped-assertion") }
   }
 }

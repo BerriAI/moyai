@@ -730,13 +730,13 @@ export class OpenSandboxProvider implements SandboxProvider {
 
   async syncCredentials(sandboxId: string, rules: ExchangeRule[], previousHosts?: string[]) {
     const settings = this.config.credentials
-    if (!settings?.resolver || !settings.egress?.length) throw new Error("Credential proxy not configured")
+    if (!settings?.egress?.length) throw new Error("Credential proxy not configured")
     const sandbox = await Sandbox.connect({
       sandboxId, connectionConfig: this.connectionConfig, adapterFactory: this.adapterFactory,
       skipHealthCheck: true, signal: AbortSignal.timeout(10_000),
     })
     try {
-      await syncVault(sandbox, settings.resolver, settings.egress, rules, previousHosts)
+      await syncVault(sandbox, settings.egress, rules, previousHosts)
     } finally {
       await sandbox.close()
     }

@@ -29,6 +29,7 @@ export interface CredentialRequest extends CredentialQuestion {
   deadline: number
 }
 export interface CredentialView {
+  gatewayId: string
   targets: CredentialService[]
   items: Credential[]
   attached: string[]

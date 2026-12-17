@@ -36,7 +36,7 @@ function CredentialForm({ view, busy, attach }: {
     const form = new FormData(event.currentTarget)
     const input = event.currentTarget.elements.namedItem("value") as HTMLInputElement
     input.value = ""
-    attach({ ...Object.fromEntries(form), target: target!.id, use: target!.use, scope: temporary ? "user" : scope,
+    attach({ ...Object.fromEntries(form), gatewayId: view.gatewayId, target: target!.id, use: target!.use, scope: temporary ? "user" : scope,
       env: request?.env ?? (form.get("env") || undefined), resource: request?.resource ?? (form.get("resource") || undefined),
       temporary, request: request?.id })
   }
@@ -224,7 +224,7 @@ export function SavedCredentials() {
         event.preventDefault()
         const value = String(new FormData(event.currentTarget).get("value"))
         event.currentTarget.reset()
-        void update(() => api.rotateCredential(item.id, value))
+        void update(() => api.rotateCredential(item.id, value, view.gatewayId))
       }}><ValueInput /><Button type="submit" disabled={busy}>Replace value</Button></form>}
     </div>)}
   </section>

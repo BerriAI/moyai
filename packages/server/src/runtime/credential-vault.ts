@@ -2,6 +2,7 @@ import { SandboxApiException, type Sandbox } from "@alibaba-group/opensandbox"
 import type { AppConfig } from "../config.js"
 
 export interface ExchangeRule {
+  resolver: string
   binding: string
   host: string
   method: string
@@ -11,19 +12,21 @@ export interface ExchangeRule {
 
 export function credentialNetwork(config: AppConfig) {
   const settings = config.credentials
-  if (!settings?.resolver) return {}
-  if (!settings.egress?.length) throw new Error("Set MOYAI_CREDENTIAL_EGRESS to the sandbox's allowed runtime hosts")
-  const resolver = new URL(settings.resolver).hostname
-  if (settings.egress.some(host => host === resolver || (host.startsWith("*.") && resolver.endsWith(host.slice(1))))) {
-    throw new Error("The credential resolver must be outside the sandbox allowlist")
-  }
+  if (!settings?.egress?.length) return {}
   return {
     credentialProxy: { enabled: true },
     networkPolicy: { defaultAction: "deny" as const, egress: settings.egress.map(target => ({ action: "allow" as const, target })) },
   }
 }
 
-export async function syncVault(sandbox: Sandbox, endpoint: string, baseline: string[], rules: ExchangeRule[], cleanupHosts: string[] = []) {
+export async function syncVault(sandbox: Sandbox, baseline: string[], rules: ExchangeRule[], cleanupHosts: string[] = []) {
+  for (const rule of rules) {
+    const resolver = new URL(rule.resolver).hostname
+    if (baseline.some(host => host === resolver || (host.startsWith("*.") && resolver.endsWith(host.slice(1)))) ||
+        rules.some(other => other.host === resolver || other.resolver !== rule.resolver)) {
+      throw new Error("The credential resolver must be outside the sandbox allowlist")
+    }
+  }
   const vault = sandbox.credentialVault
   const previous = await vault.get().catch(error => {
     if (error instanceof SandboxApiException && error.statusCode === 404) return undefined
@@ -32,7 +35,6 @@ export async function syncVault(sandbox: Sandbox, endpoint: string, baseline: st
   const policy = await sandbox.getEgressPolicy()
   if (policy.defaultAction !== "deny") throw new Error("Credential proxy requires a default-deny sandbox")
   const hosts = new Set(rules.map(rule => rule.host))
-  if (hosts.has(new URL(endpoint).hostname)) throw new Error("Invalid credential host")
   const missing = [...hosts].filter(host => !policy.egress?.some(rule => rule.action === "allow" && rule.target === host))
   const previousHosts = new Set([...cleanupHosts, ...(previous?.bindings.flatMap(b => b.match?.hosts ?? []) ?? [])])
   const removed = [...previousHosts].filter(host => !hosts.has(host) && !baseline.includes(host) &&
@@ -45,7 +47,7 @@ export async function syncVault(sandbox: Sandbox, endpoint: string, baseline: st
         throw new Error("Could not verify credential network rules")
       }
     }
-    const credentials = [...new Set(rules.map(rule => rule.run))].map(name => ({
+    const credentials = [...new Map(rules.map(rule => [rule.run, rule.resolver]))].map(([name, endpoint]) => ({
       name, source: { type: "exchange" as const, endpoint },
     }))
     const bindings = rules.map(rule => ({

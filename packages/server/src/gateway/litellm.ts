@@ -4,6 +4,7 @@ import { AUTO_ROUTER_MODEL_PREFIX, looksLikeAutoRouterModel } from "@moyai/share
 import type { AttributionHeaders, GatewayMcpServer, ModelPolicy, SkillRef } from "@moyai/shared"
 import { AccountError } from "../auth/accounts.js"
 import { RenewalUnavailable, SignInRequired, type DelegatedGatewayLogin } from "./login.js"
+import { credentialGateway, type CredentialGateway } from "./credentials.js"
 import { SkillsHub } from "./skills.js"
 import { stripTrailingSlashes } from "./url.js"
 import type { GatewaySettings } from "./settings.js"
@@ -80,12 +81,14 @@ function policyFor(model?: ModelCapabilities): ModelPolicy | undefined {
 }
 
 export class LiteLLMGateway {
+  readonly credentials?: CredentialGateway
   readonly skills: SkillsHub
   private readonly metadata = new Map<string, { until: number; result: Promise<Map<string, ModelCapabilities>> }>()
 
   constructor(private readonly config: AppConfig, readonly login?: DelegatedGatewayLogin, private readonly settings?: GatewaySettings) {
     if (config.authMode === "litellm" && !login) throw new SignInRequired()
     this.skills = new SkillsHub(login)
+    this.credentials = credentialGateway(config, settings)
   }
 
   get baseUrl(): string {

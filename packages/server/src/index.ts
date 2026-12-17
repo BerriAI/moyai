@@ -232,8 +232,8 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
 
   registerAuthRoutes(app, config, { login: sessionLogin, accounts, sso, skillsEnabled: Boolean(gatewayLogin), gatewaySettings, store })
   if (accounts) registerSettingsRoutes(app, config, accounts, store, sso, gatewaySettings, gatewayLogin)
-  const authorizeConnector = config.credentials && gatewayLogin
-    ? registerCredentialRoutes(app, config, store, gatewayLogin, sandboxes, orchestrator, gatewaySettings) : undefined
+  const authorizeConnector = gateway.credentials && gatewayLogin
+    ? registerCredentialRoutes(app, config, store, gatewayLogin, sandboxes, orchestrator, gateway.credentials) : undefined
   if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway, authorizeConnector)
   registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate)
   registerFeedbackRoutes(app, config, store)

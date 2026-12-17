@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 import type { Credential, CredentialRequest, CredentialService, Run, Session } from "@moyai/shared"
-import type { AppConfig } from "../config.js"
+import type { CredentialGateway } from "../gateway/credentials.js"
 import type { Store } from "../db/store.js"
 import type { SandboxProvider } from "./opensandbox.js"
 import type { ExchangeRule } from "./credential-vault.js"
@@ -99,7 +99,7 @@ export function supportsCredentials(session: Session) {
 
 export class SessionCredentials {
   private readonly box: SecretBox
-  constructor(private readonly store: Store, private readonly settings: NonNullable<AppConfig["credentials"]>, secret: string,
+  constructor(private readonly store: Store, private readonly settings: CredentialGateway, secret: string,
     private readonly sandboxes?: SandboxProvider) {
     this.box = new SecretBox(secret, "moyai-session-credentials-v1")
   }
@@ -125,7 +125,7 @@ export class SessionCredentials {
     return result!
   }
 
-  async activate(session: Session, run: Run, required?: { credential: string; version?: number; resource?: string }, catalog?: CredentialService[]) {
+  async activate(session: Session, run: Run, required?: { credential: string; version?: number; resource?: string }, catalog?: Awaited<ReturnType<typeof services>>) {
     if (!session.sandboxId) unavailable()
     const snapshot = await this.read(session.id)
     if (snapshot?.request && snapshot.request.run !== run.id) {
@@ -139,8 +139,8 @@ export class SessionCredentials {
     }
     const actor = await principal(this.store, this.settings, session.userId, session.id, run.id)
     if (session.teamId !== actor.team) unavailable()
-    const [targets, { items }] = await Promise.all([catalog ?? services(this.settings, actor), scoped(this.settings, actor, { action: "list" })])
-    if (!items || !this.sandboxes?.syncCredentials) unavailable(503)
+    const [{ targets, resolver, gatewayId }, { items, gatewayId: source }] = await Promise.all([catalog ?? services(this.settings, actor), scoped(this.settings, actor, { action: "list" })])
+    if (!items || !this.sandboxes?.syncCredentials || source !== gatewayId) unavailable(503)
     const sync = this.sandboxes.syncCredentials.bind(this.sandboxes)
     const sandbox = session.sandboxId
     await this.change(session.id, actor.user, async (state, tx) => {
@@ -152,9 +152,9 @@ export class SessionCredentials {
         if (item.use !== "shell") continue
         const target = targets.find(t => t.id === item.target && t.use === item.use && t.policy === item.policy)
         const saved = items.find(i => i.id === item.id && i.policy === item.policy)
-        if (!target || !saved || (item.alias && item.version !== saved.version)) continue
+        if (!resolver || !target || !saved || (item.alias && item.version !== saved.version)) continue
         item.version = saved.version
-        grants.push({ credential: item.id, version: saved.version, sandbox, run: run.id, epoch: session.writerEpoch,
+        grants.push({ resolver, credential: item.id, version: saved.version, sandbox, run: run.id, epoch: session.writerEpoch,
           resource: item.resource, binding: `binding-${randomUUID()}`, host: target.host, method: target.method,
           path: rulePath(target, item.resource) })
       }

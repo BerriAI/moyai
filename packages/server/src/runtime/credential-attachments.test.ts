@@ -10,7 +10,7 @@ const connector: Attachment = { ...token, id: "connector", use: "tool" }
 
 function sessions() {
   return new SessionCredentials(new MemoryStore(), {
-    url: "http://localhost", signingKey: "a".repeat(32), installation: "test",
+    publicKey: "test", connection: async () => ({ gatewayId: "local", url: "http://localhost", signingKey: "a".repeat(32), installation: "test" }),
   }, "test session secret")
 }
 
@@ -27,7 +27,7 @@ test("only a unique saved credential for the exact use and target resolves autom
 test("an authorized attachment wins and losing access blocks silent account changes", async () => {
   await sessions().change("session", "owner", async state => {
     attachCredential(state, temporary)
-    state.grants.push({ binding: "grant", credential: temporary.id, run: "run", sandbox: "s", epoch: 1, version: 1,
+    state.grants.push({ resolver: "https://gateway.example.com", binding: "grant", credential: temporary.id, run: "run", sandbox: "s", epoch: 1, version: 1,
       host: "staging.example.org", path: "/orders", method: "GET" })
     assert.equal(resolveCredential(state, token, [shared, token, temporary])?.id, temporary.id)
     assert.equal(resolveCredential(state, token, [shared]), undefined)
@@ -90,7 +90,7 @@ test("a gateway outage preserves the removal for retry and blocks access immedia
 test("replacing an attachment with an alias for the same saved ID revokes the old binding", async () => {
   await sessions().change("session", "owner", async state => {
     attachCredential(state, { ...token, env: "API_KEY" })
-    state.grants.push({ binding: "old", credential: token.id, run: "run", sandbox: "s", epoch: 1, version: 1,
+    state.grants.push({ resolver: "https://gateway.example.com", binding: "old", credential: token.id, run: "run", sandbox: "s", epoch: 1, version: 1,
       host: "staging.example.org", path: "/orders", method: "GET" })
     attachCredential(state, { ...token, env: "OTHER_KEY", alias: true })
     assert.equal(state.attached.length, 1)

@@ -122,7 +122,7 @@ export const api = {
   removeCredential: (session: string, id?: string) => req(credentialsPath(session) + (id ? `/${id}` : ""), { method: "DELETE" }),
   deleteCredential: (id: string) => req(`/api/credentials/${id}`, { method: "DELETE" }),
   pauseCredential: (id: string, paused: boolean) => req(`/api/credentials/${id}`, { method: "PATCH", body: JSON.stringify({ paused }) }),
-  rotateCredential: (id: string, value: string) => req(`/api/credentials/${id}`, { method: "PATCH", body: JSON.stringify({ value }) }),
+  rotateCredential: (id: string, value: string, gatewayId: string) => req(`/api/credentials/${id}`, { method: "PATCH", body: JSON.stringify({ value, gatewayId }) }),
   authConfig: () => req<AuthOptions>("/api/auth/config"),
   setup: (body: { name: string; email: string; password: string }) =>
     req<{ user: MoyaiUser }>("/api/auth/setup", { method: "POST", body: JSON.stringify(body) }),

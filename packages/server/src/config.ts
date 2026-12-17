@@ -153,13 +153,6 @@ const ConfigSchema = z.object({
   litellmApiBase: z.string().default("http://litellm-gateway.litellm.svc.cluster.local:4000/v1"),
   litellmApiUrl: z.string().optional(),
   credentials: z.object({
-    url: z.string().transform(value => gatewayRoot(value, "MOYAI_CREDENTIAL_GATEWAY")),
-    signingKey: z.string().min(32),
-    installation: z.string().trim().min(1).max(128),
-    resolver: z.string().url().refine(value => {
-      const url = new URL(value)
-      return url.protocol === "https:" && !url.username && !url.password && !url.search && !url.hash
-    }).optional(),
     egress: z.array(z.string().regex(/^(?:\*\.)?[a-z0-9.-]+$/)).optional(),
     organization: z.string().trim().min(1).optional(),
   }).optional(),
@@ -334,11 +327,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     checkpointMaxBytes: env.MOYAI_CHECKPOINT_MAX_BYTES?.trim() || undefined,
     localCheckpointDir: env.MOYAI_LOCAL_CHECKPOINT_DIR,
     authMode: env.MOYAI_AUTH_MODE,
-    credentials: env.MOYAI_CREDENTIAL_GATEWAY && ["accounts", "litellm"].includes(env.MOYAI_AUTH_MODE ?? "") ? {
-      url: env.MOYAI_CREDENTIAL_GATEWAY,
-      signingKey: env.MOYAI_CREDENTIAL_SIGNING_KEY,
-      installation: env.MOYAI_CREDENTIAL_INSTALLATION,
-      resolver: env.MOYAI_CREDENTIAL_RESOLVER,
+    credentials: ["accounts", "litellm"].includes(env.MOYAI_AUTH_MODE ?? "") ? {
       egress: env.MOYAI_CREDENTIAL_EGRESS?.split(",").map(s => s.trim().toLowerCase()).filter(Boolean),
       organization: env.MOYAI_CREDENTIAL_ORGANIZATION,
     } : undefined,
