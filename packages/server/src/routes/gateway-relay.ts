@@ -1,3 +1,5 @@
+import { canUseMemory, Knowledge, targetsMemory } from "../knowledge.js"
+import type { AccountLogin } from "../auth/account-login.js"
 import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
 import { withModelRenewal } from "./model-renewal.js"
@@ -111,7 +113,7 @@ export function extractGatewayRelayTraceparent(
 
 // Rebuild gateway authentication and attribution for the live run. Neither
 // model adapters nor MCP clients choose the upstream URL or identity.
-export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatewayLogin, store: Store, gateway: LiteLLMGateway) {
+export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatewayLogin & Partial<Pick<AccountLogin, "exchange">>, store: Store, gateway: LiteLLMGateway) {
   // Stream replies on the originating POST. A standalone notification stream
   // could outlive the turn and its authorization.
   app.get("/api/internal/gateway/mcp", async (_request, reply) =>
@@ -144,6 +146,23 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
         if (!run || !session || (run.status !== "running" && !closing) || session.userId !== access.userId
           || run.writerEpoch !== session.writerEpoch || run.sandboxId !== session.sandboxId) {
           return reply.code(403).send({ error: "This run is no longer active." })
+        }
+
+        const abort = new AbortController()
+        if (!closing) {
+          reply.raw.once("close", () => abort.abort())
+          if (reply.raw.destroyed) abort.abort()
+        }
+
+        if (mcp && !closing && targetsMemory(request.body)) {
+          reply.header("cache-control", "private, no-store")
+          const knowledge = new Knowledge(login.exchange ? { exchange: login.exchange.bind(login) } : undefined)
+          return knowledge.relay(access, request.body, async () => {
+            const [live, owner] = await Promise.all([store.getRun(run.id), store.getSession(session.id)])
+            return !reply.raw.destroyed && expires > Date.now() && live?.status === "running" &&
+              owner?.userId === access.userId && live.writerEpoch === owner.writerEpoch &&
+              live.sandboxId === owner.sandboxId && canUseMemory(store, session.id, run.id)
+          }, abort.signal)
         }
 
         if (path === skillsPath) {
@@ -209,11 +228,6 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
           relaySpan.end()
         }
 
-        const abort = new AbortController()
-        if (!closing) {
-          reply.raw.once("close", () => abort.abort())
-          if (reply.raw.destroyed) abort.abort()
-        }
         // SSE comments keep both the adapter and the runner's inactivity
         // watchdog alive without fabricating any model output.
         const keepAlive = () => {

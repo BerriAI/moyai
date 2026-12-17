@@ -1,7 +1,7 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { Blocks, Check, Download, Github, Slack, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
-import type { FeedbackStatus, GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SsoSettingsView, TeamSummary, TeamView, UserRole } from "@moyai/shared"
+import { Blocks, BookOpen, Check, Download, Github, Slack, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Pencil, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, Trash2, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
+import type { KnowledgeEntry, KnowledgeScope, FeedbackStatus, GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SsoSettingsView, TeamSummary, TeamView, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type ModelItem, type SessionDefaultsView } from "../v2-api"
 import type { AccountUpdate, GatewayAccount } from "./GatewaySignIn"
@@ -17,7 +17,7 @@ import "./settings.css"
 
 const WorkspaceIntegrations = React.lazy(() => import("./WorkspaceIntegrations"))
 
-export type SettingsSection = "profile" | "team" | "roles" | "members" | "teams" | "sso" | "slack" | "github" | "gateway" | "harnesses" | "session-defaults" | "feedback"
+export type SettingsSection = "profile" | "knowledge" | "team" | "roles" | "members" | "teams" | "sso" | "slack" | "github" | "gateway" | "harnesses" | "session-defaults" | "feedback"
 
 const ROLE_LABEL: Record<UserRole, string> = { admin: "Admin", member: "Member" }
 const roles = (["member", "admin"] as const).map(value => ({ value, label: ROLE_LABEL[value] }))
@@ -52,8 +52,8 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     ["github", "GitHub", Github],
   ]
   const groups: Array<{ label: string; items: Array<[SettingsSection, string, LucideIcon]> }> = [
-    { label: "Account", items: admin ? [["profile", "Profile", UserRound]] : [
-      ["profile", "Profile", UserRound], ["slack", "Slack", Slack], ["github", "GitHub", Github],
+    { label: "Account", items: admin ? [["profile", "Profile", UserRound], ["knowledge", "Knowledge", BookOpen]] : [
+      ["profile", "Profile", UserRound], ["knowledge", "Knowledge", BookOpen], ["slack", "Slack", Slack], ["github", "GitHub", Github],
     ] },
     ...(directory ? [{ label: "Team", items: [["team", "Team members", Users], ["roles", "Roles & permissions", ShieldCheck]] as Array<[SettingsSection, string, LucideIcon]> }] : []),
     ...(admin ? [{ label: "Organization", items: organization }] : []),
@@ -72,6 +72,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     <div className="management-panel" key={active}>
       <div className="panel-content settings-content">
         {active === "profile" && <ProfileSettings account={account} onAccountChange={onAccountChange} />}
+        {active === "knowledge" && <KnowledgeSettings />}
         {active === "team" && <TeamSettings />}
         {active === "roles" && <RolesSettings />}
         {active === "members" && admin && <UsersSettings currentUserId={account?.subject ?? account?.id} passwordAccounts={passwordAccounts} />}
@@ -192,6 +193,103 @@ function PasswordDialog({ onClose }: { onClose: () => void }) {
       {error && <ErrorNotice>{error}</ErrorNotice>}
     </form>
   </ManagementDialog>
+}
+
+const scopeLabel: Record<KnowledgeScope, string> = { personal: "Personal", team: "Team", org: "Organization" }
+
+function KnowledgeSettings() {
+  const [data, setData] = React.useState<Awaited<ReturnType<typeof api.knowledge>>>()
+  const [error, setError] = React.useState("")
+  const [offset, setOffset] = React.useState(0)
+  const [version, refresh] = React.useReducer(n => n + 1, 0)
+  const [search, setSearch] = React.useState("")
+  const [scope, setScope] = React.useState("all")
+  const [action, setAction] = React.useState<{ entry: KnowledgeEntry; remove: boolean }>()
+  const [busy, setBusy] = React.useState(false)
+  const [actionError, setActionError] = React.useState("")
+  const shown = data?.knowledge ?? []
+  React.useEffect(() => {
+    let active = true
+    setError("")
+    setData(undefined)
+    const timer = setTimeout(() => {
+      void api.knowledge(search.trim(), scope, offset).then(result => {
+        if (!active) return
+        if (offset && !result.knowledge.length) setOffset(0)
+        else setData(result)
+      }).catch(err => { if (active) setError(errorMessage(err)) })
+    }, search ? 250 : 0)
+    return () => { active = false; clearTimeout(timer) }
+  }, [search, scope, offset, version])
+
+  async function submit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!action) return
+    const { id } = action.entry
+    setBusy(true)
+    setActionError("")
+    try {
+      if (action.remove) await api.deleteKnowledge(id)
+      else await api.updateKnowledge(id, String(new FormData(event.currentTarget).get("content")))
+      refresh()
+      setAction(undefined)
+    } catch (err) { setActionError(errorMessage(err)) } finally { setBusy(false) }
+  }
+
+  return <section className="settings-section">
+    <PanelHeader title="Knowledge" description="Ask Moyai to remember something for future chats. Facts are personal unless you ask to share them with your team or organization." />
+    <div className="management-toolbar">
+      <SearchField value={search} onChange={value => { setOffset(0); setSearch(value.slice(0, 300)) }} placeholder="Search knowledge" />
+      <select className="management-input" aria-label="Knowledge scope" value={scope} onChange={event => {
+        setOffset(0)
+        setScope(event.target.value)
+      }}>
+        <option value="all">All scopes</option>
+        {Object.entries(scopeLabel).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+      </select>
+    </div>
+    {error && <ErrorNotice>{error} <Button variant="outline" onClick={refresh}>Retry</Button></ErrorNotice>}
+    {!data && !error && <p className="management-muted" role="status">Loading knowledge…</p>}
+    {data && !shown.length && (search.trim() || scope !== "all" ?
+      <p className="management-muted">No matching entries.</p> :
+      <EmptyState icon={BookOpen} title="Nothing remembered yet"
+        description="Try “Remember that I prefer brief PR summaries” or “Add our release process to org memory.”" />)}
+    {shown.length > 0 && <div className="settings-card">
+      <table className="settings-table">
+        <thead><tr><th>Fact</th><th>Scope</th><th>Updated</th><th><span className="sr-only">Actions</span></th></tr></thead>
+        <tbody>{shown.map(entry => <tr key={entry.id}>
+          <td className="settings-knowledge-cell">{entry.content}</td>
+          <td><span className="settings-tag">{scopeLabel[entry.scope]}{entry.scope !== "personal" && ` · ${entry.name}`}</span></td>
+          <td className="settings-muted-cell">{reportedAt(entry.updatedAt)}</td>
+          <td className="settings-actions-cell">{entry.canEdit && <>
+            <Button variant="ghost" size="icon" aria-label={`Edit ${entry.content.slice(0, 60)}`} onClick={() => setAction({ entry, remove: false })}>
+              <Pencil size={16} />
+            </Button>
+            <Button variant="ghost" size="icon" aria-label={`Remove ${entry.content.slice(0, 60)}`} onClick={() => setAction({ entry, remove: true })}>
+              <Trash2 size={16} />
+            </Button>
+          </>}</td>
+        </tr>)}</tbody>
+      </table>
+    </div>}
+    {data && (offset > 0 || data.nextOffset !== null) && <div className="management-toolbar">
+      <Button variant="outline" disabled={!offset} onClick={() => setOffset(Math.max(0, offset - 50))}>Previous</Button>
+      <span className="management-count">{offset + 1}–{offset + shown.length}</span>
+      <Button variant="outline" disabled={data.nextOffset === null} onClick={() => setOffset(data.nextOffset ?? 0)}>Next</Button>
+    </div>}
+    {action && <ManagementDialog open onOpenChange={open => { if (!open && !busy) { setAction(undefined); setActionError("") } }}
+      title={action.remove ? "Remove fact?" : "Edit fact"}
+      description={action.entry.scope === "personal" ? "Only you can see this fact." :
+        `This change applies to everyone in your ${action.entry.scope === "org" ? "organization" : "team"}.`}
+      footer={<><Button variant="outline" disabled={busy} onClick={() => { setAction(undefined); setActionError("") }}>Cancel</Button>
+        <Button type="submit" form="knowledge-form" disabled={busy}>{action.remove ? "Remove" : "Save"}</Button></>}>
+      <form id="knowledge-form" className="management-form" onSubmit={submit}>
+        {action.remove ? <p className="settings-knowledge-cell">{action.entry.content}</p> :
+          <Field label="Fact"><textarea name="content" rows={5} autoFocus required maxLength={2000} defaultValue={action.entry.content} /></Field>}
+        {actionError && <ErrorNotice>{actionError}</ErrorNotice>}
+      </form>
+    </ManagementDialog>}
+  </section>
 }
 
 function TeamSettings() {

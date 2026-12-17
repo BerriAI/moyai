@@ -51,6 +51,7 @@ import { workspaceReply } from "../workspace/reply.js"
 import { SessionWakes, type SessionWake } from "./session-wakes.js"
 import { PullRequestReviewLoop } from "./pr-review-loop.js"
 import { admitTask, botChildKey, botContext, chatSettings, firstTaskMessageKey, reportTask, sameChildSettings, taskError, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
+import { knowledgeInstructions } from "../knowledge.js"
 import { acpPeerToken, delegationAccess, orchestrationAccess, sessionLookupAccess } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
@@ -1569,7 +1570,7 @@ export class SessionOrchestrator {
   ) {
     const { sessionId } = run
     const { userId, teamId, interactive } = actor
-    const { history, mentions, before, source } = await withSpan("moyai.sandbox.turn_context",
+    const { history, mentions, before, source, taskOrigin } = await withSpan("moyai.sandbox.turn_context",
       { "moyai.session_id": sessionId, "moyai.run_id": run.id },
       () => this.turnContext(run))
     const context = await botContext(this.store, session)
@@ -1650,6 +1651,8 @@ export class SessionOrchestrator {
     // Interactive turns can look up the owner's other sessions: the same scope the owner already sees.
     const sessionLookup = allowTools ? sessionLookupAccess(this.config, run.id) : undefined
     if (sessionLookup) secrets.push(sessionLookup.token)
+    const memory = access.personalMemory && !taskOrigin &&
+      !(source && typeof source === "object" && "ownerId" in source) ? knowledgeInstructions : undefined
     // Every session (top-level, child, and bot) gets the orchestration MCP and a peer ACP token for parity.
     const orchestration = orchestrationAccess(this.config, run.id)
     secrets.push(orchestration.token)
@@ -1671,7 +1674,7 @@ export class SessionOrchestrator {
       workspacePreparation,
       delegation: delegationPayload, sessionLookup, orchestration, hindsight, acpPeerToken: peerAcp,
       computerKey: allowTools && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
-      workspaceInstructions,
+      workspaceInstructions: memory ? [workspaceInstructions, memory].join("\n\n") : workspaceInstructions,
       prompt: [repositories.promptPrefix, bot?.systemPrompt, connectorHint, handoff.prompt].filter(Boolean).join("\n\n"),
       history, priorContext: handoff.priorContext,
       harness, modelId: run.modelId, nativeSessionId: session.nativeSessionId,
@@ -2270,7 +2273,7 @@ export class SessionOrchestrator {
       remaining -= content.length
       history.push({ role: kind === "user_message" ? "user" : "assistant", content })
     }
-    return { history: history.reverse(), mentions, before, source: prompt?.source ?? undefined }
+    return { history: history.reverse(), mentions, before, source: prompt?.source ?? undefined, taskOrigin: prompt?.taskOrigin }
   }
 
   async deleteSession(sessionId: string) {

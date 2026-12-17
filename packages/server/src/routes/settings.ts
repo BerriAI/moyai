@@ -10,8 +10,9 @@ import { DisplayName, Email, Password } from "./auth.js"
 import type { Store } from "../db/store.js"
 import { deploymentSessionDefaults, readSessionDefaults, SESSION_DEFAULTS_KEY, SessionDefaultsInput } from "../session-defaults.js"
 import { DISABLED_HARNESSES_KEY, DisabledHarnessesInput, readDisabledHarnesses } from "../harness-policy.js"
-import { DEFAULT_HARNESSES } from "@moyai/shared"
+import { DEFAULT_HARNESSES, KnowledgeContent, KnowledgeScope } from "@moyai/shared"
 import { readTeamAliases, TeamAliasInput, writeTeamAlias } from "../team-aliases.js"
+import { Knowledge } from "../knowledge.js"
 
 const Role = z.enum(["admin", "member"])
 const TeamId = z.string().trim().max(255).transform(value => value || null).nullable()
@@ -129,5 +130,31 @@ export function registerSettingsRoutes(
         return gateway.test((path, init) => gatewayLogin.exchange(user.id, path, init))
       })
     }
+  })
+}
+
+export function registerKnowledgeRoutes(app: FastifyInstance, config: AppConfig, login?: Pick<AccountLogin, "exchange">) {
+  const knowledge = new Knowledge(login)
+  app.register(async routes => {
+    routes.addHook("onRequest", async (request, reply) => {
+      reply.header("cache-control", "private, no-store")
+      if (!getRequestUser(request, config)) return reply.code(401).send({ error: "Not authenticated" })
+    })
+
+    routes.get("/api/settings/knowledge", async request => {
+      const { query, offset, scope } = z.object({
+        query: z.string().trim().max(300).default(""), offset: z.coerce.number().int().nonnegative().default(0),
+        scope: KnowledgeScope.optional(),
+      }).parse(request.query)
+      return knowledge.list(getRequestUser(request, config)!.id, query, offset, scope)
+    })
+
+    routes.patch<{ Params: { id: string } }>("/api/settings/knowledge/:id", async request => {
+      const { content } = z.object({ content: KnowledgeContent }).parse(request.body)
+      return knowledge.change(getRequestUser(request, config)!.id, z.string().uuid().parse(request.params.id), content)
+    })
+
+    routes.delete<{ Params: { id: string } }>("/api/settings/knowledge/:id", async request =>
+      knowledge.change(getRequestUser(request, config)!.id, z.string().uuid().parse(request.params.id)))
   })
 }
