@@ -4,7 +4,7 @@ import { AUTO_ROUTER_MODEL_PREFIX, looksLikeAutoRouterModel } from "@moyai/share
 import type { AttributionHeaders, GatewayMcpServer, ModelPolicy, SkillRef } from "@moyai/shared"
 import { AccountError } from "../auth/accounts.js"
 import { RenewalUnavailable, SignInRequired, type DelegatedGatewayLogin } from "./login.js"
-import { credentialGateway, type CredentialGateway } from "./credentials.js"
+import { ScopedCredentials, type UserRequest } from "./credentials.js"
 import { SkillsHub } from "./skills.js"
 import { stripTrailingSlashes } from "./url.js"
 import type { GatewaySettings } from "./settings.js"
@@ -81,14 +81,14 @@ function policyFor(model?: ModelCapabilities): ModelPolicy | undefined {
 }
 
 export class LiteLLMGateway {
-  readonly credentials?: CredentialGateway
+  readonly credentials?: ScopedCredentials
   readonly skills: SkillsHub
   private readonly metadata = new Map<string, { until: number; result: Promise<Map<string, ModelCapabilities>> }>()
 
-  constructor(private readonly config: AppConfig, readonly login?: DelegatedGatewayLogin, private readonly settings?: GatewaySettings) {
+  constructor(private readonly config: AppConfig, readonly login?: DelegatedGatewayLogin, private readonly settings?: GatewaySettings, asUser?: UserRequest) {
     if (config.authMode === "litellm" && !login) throw new SignInRequired()
     this.skills = new SkillsHub(login)
-    this.credentials = credentialGateway(config, settings)
+    if (asUser && config.credentialEgress?.length) this.credentials = new ScopedCredentials(asUser)
   }
 
   get baseUrl(): string {
@@ -105,7 +105,7 @@ export class LiteLLMGateway {
     return connection ? { gatewayBaseUrl: connection.url + "/v1", dashboardUrl: connection.url + "/ui/mcp-servers" } : {}
   }
 
-  async runnerAccess(userId: string, runId: string, traceparent: string, allowMcp = false, loginRevision?: string, skills?: SkillRef[], allowCredentials = false) {
+  async runnerAccess(userId: string, runId: string, traceparent: string, allowMcp = false, loginRevision?: string, skills?: SkillRef[]) {
     if (this.settings && !(await this.settings.current())) {
       throw Object.assign(new Error("An administrator has not configured the AI gateway."), { statusCode: 503 })
     }
@@ -122,7 +122,7 @@ export class LiteLLMGateway {
       gatewayApiKey: login.seal("run", { ...access, runRevision }),
       // Password accounts have no delegated subject. Never spend a deployment key on images.
       gatewayImageToken: allowMcp && user.subject ? login.seal("run-images", { ...access, teamId: user.teamId }) : undefined,
-      gatewayMcpToken: allowMcp ? login.seal("run-mcp", { ...access, allowCredentials }) : undefined,
+      gatewayMcpToken: allowMcp ? login.seal("run-mcp", access) : undefined,
       skills: allowMcp ? { selected: skills ?? [], token: login.seal("run-skills", access) } : undefined,
       teamId: user.teamId,
     }

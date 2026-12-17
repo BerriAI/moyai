@@ -14,14 +14,11 @@ const responseSchema = z.object({
 
 function tools(access: Access, endpoint: URL, signal: AbortSignal) {
   const server = new McpServer({ name: "credentials", version: "1.0.0" })
-  const services = access.services?.map(service => {
-    const operation = service.use === "tool" ? service.tools.join(", ") : `${service.method} https://${service.host}${service.path}`
-    return `${service.id} (${service.use}, operation ${service.operation}) ${operation}`
-  })
+  const services = access.services.map(service => `${service.id}: ${service.method} https://${service.host}${service.path}`)
   server.registerTool("request_credential", {
-    description: "Request access to one registered service. Automatically reuse a single authorized match. If pending, finish this turn and wait for the owner's private decision. Use native commands only when ready. " +
-      "Supply resource only for a route containing {id}, as a numeric ID. Omit operation unless you use the exact registered name. " +
-      (services?.length ? `Registered services\n${services.join("\n")}` : ""),
+    description: "Request access to one registered service. If pending, finish this turn and wait for the owner's private decision. When ready, send the request with normal native commands: " +
+      "authentication is added on the way out, so pass the returned placeholder wherever a client requires a key. " +
+      `Supply resource only for a route containing {id}, as a numeric ID. Registered services\n${services.join("\n")}`,
     inputSchema: CredentialQuestion,
   }, async (input, extra) => {
     try {

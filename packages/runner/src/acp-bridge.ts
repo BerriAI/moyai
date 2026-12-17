@@ -1989,8 +1989,8 @@ export class AcpBridge {
                     req.workspaceInstructions,
                     req.skillServer && entry.capabilities?.mcpCapabilities?.http ? req.skillServer.instructions : null,
                     req.additionalServers?.credentials && entry.capabilities?.mcpCapabilities?.http ?
-                      "Use request_credential for a registered service when required. Give its target, optional env name, operation and resource, and reason. Never ask for a token in chat. " +
-                      "When ready, run normal native commands using the returned placeholder if the SDK requires it. Call gateway tools directly. If pending, end the turn for the owner's private decision. Respect a skip or denial." : null,
+                      "Use request_credential when a registered service needs authentication. Never ask for a token in chat. " +
+                      "If pending, end the turn for the owner's private decision. Respect a skip or denial." : null,
                     req.additionalServers?.wait && entry.capabilities?.mcpCapabilities?.http ? backgroundWaitInstructions(req.harness.command) : null,
                     cwd !== workspaceRoot ? [
                       `Moyai workspace root: ${workspaceRoot} (separate from the repository working directory).`,

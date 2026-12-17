@@ -93,7 +93,7 @@ export function registerProxyApiAuthentication(
   app.addHook("onRequest", async (request, reply) => {
     const path = request.routeOptions.url ?? request.url.split("?")[0]
     if (!path.startsWith("/api/")) return
-    if (["GET", "HEAD"].includes(request.method) && ["/api/health", "/api/auth/config", "/api/internal/credentials/public-key"].includes(path)) return
+    if (["GET", "HEAD"].includes(request.method) && ["/api/health", "/api/auth/config"].includes(path)) return
     // These relay handlers authenticate a signature bound to the key, method, and expiry.
     if (path.startsWith("/api/internal/checkpoints/")) return
     // Slack relays check the current run grant, including during input staging.
@@ -103,7 +103,7 @@ export function registerProxyApiAuthentication(
     ].includes(path)) return
     // These MCP handlers authenticate their own run-scoped tokens.
     if (request.method === "POST" && path === "/api/internal/session-lookup/:runId") return
-    if (request.method === "POST" && ["/api/internal/credentials/:runId", "/api/internal/credentials/active"].includes(path)) return
+    if (request.method === "POST" && path === "/api/internal/credentials/:runId") return
     if (request.method === "POST" && path === "/api/internal/orchestration/:runId") return
     if (path === "/api/internal/delegation/:runId") return
     if (request.method === "POST" && path === "/api/internal/github/credential") return

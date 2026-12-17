@@ -1,131 +1,71 @@
-import { createHash, createHmac, createPrivateKey, createPublicKey, diffieHellman, hkdfSync, randomBytes } from "node:crypto"
-import { CredentialDetails, CredentialService } from "@moyai/shared"
+import { CredentialService, type Credential } from "@moyai/shared"
 import { z } from "zod"
-import { findDirectoryUser } from "../auth/accounts.js"
-import type { AppConfig } from "../config.js"
-import type { Store } from "../db/store.js"
-import { isDirectProvider } from "./identity.js"
-import type { GatewaySettings } from "./settings.js"
-import { gatewayRoot, stripTrailingSlashes } from "./url.js"
+import { AccountError } from "../auth/accounts.js"
+import { SignInRequired } from "./login.js"
 
 export function unavailable(statusCode = 403, message = "Credential unavailable."): never {
   throw Object.assign(new Error(message), { statusCode })
 }
 
-export interface Principal {
-  user: string
-  admin?: boolean
-  team?: string | null
-  organization?: string | null
-  session?: string
-  run?: string
-  sandbox?: string
-  version?: number
-  credential?: string
-}
+/** Sends the request as the signed-in user. A shared deployment key must never reach these routes. */
+export type UserRequest = (userId: string, path: string, init?: RequestInit) => Promise<Response>
 
-interface Connection {
-  gatewayId: string
-  url: string
-  installation: string
-  signingKey: string
-}
-
-export type CredentialGateway = NonNullable<AppConfig["credentials"]> & {
-  publicKey: string
-  connection(): Promise<Connection>
-}
-
-const peerKey = z.object({ publicKey: z.string().regex(/^[a-f0-9]{64}$/), installation: z.string() })
-
-export function credentialGateway(config: AppConfig, gateway?: GatewaySettings): CredentialGateway | undefined {
-  if (!config.credentials) return
-  // RFC 8410 PKCS#8 wraps a 32-byte X25519 key. All replicas derive the same
-  // private key without persisting or exchanging the session secret.
-  const seed = createHmac("sha256", config.sessionSecret).update("moyai-credentials-x25519-v1").digest()
-  const privateKey = createPrivateKey({ format: "der", type: "pkcs8",
-    key: Buffer.concat([Buffer.from("302e020100300506032b656e04220420", "hex"), seed]) })
-  const jwk = createPublicKey(privateKey).export({ format: "jwk" })
-  const publicKey = Buffer.from(jwk.x!, "base64url").toString("hex")
-  const installation = createHash("sha256").update(`${stripTrailingSlashes(config.publicUrl)}@${publicKey}`).digest("hex")
-  let cached: { url: string; expires: number; result: Promise<Connection> } | undefined
-
-  async function discover(url: string): Promise<Connection> {
-    const response = await fetch(`${url}/credentials/public-key`, { redirect: "error", signal: AbortSignal.timeout(2500) })
-      .catch(() => unavailable(503, "Could not reach the AI gateway."))
-    if (!response.ok) unavailable(503, "Connect Moyai in LiteLLM Gateway to use credentials.")
-    const peer = peerKey.safeParse(await response.json().catch(() => null))
-    if (!peer.success || peer.data.installation !== installation) unavailable(503, "Check the Moyai URL connected in LiteLLM Gateway.")
-    const x = Buffer.from(peer.data.publicKey, "hex").toString("base64url")
-    const remote = createPublicKey({ format: "jwk", key: { kty: "OKP", crv: "X25519", x } })
-    const shared = diffieHellman({ privateKey, publicKey: remote })
-    const signingKey = Buffer.from(hkdfSync("sha256", shared, installation, "litellm-scoped-credentials-v1", 32)).toString("hex")
-    const gatewayId = createHash("sha256").update(`${url}@${peer.data.publicKey}`).digest("hex")
-    return { url, installation, signingKey, gatewayId }
-  }
-
-  return {
-    ...config.credentials, publicKey,
-    async connection() {
-      const base = gateway ? (await gateway.current({ fresh: true }))?.url : config.litellmApiUrl
-      if (!base || isDirectProvider(base)) unavailable(503, "Connect LiteLLM in Settings → AI Gateway to use credentials.")
-      let url: string
-      try { url = gatewayRoot(base, "AI gateway") }
-      catch { unavailable(503, "Credentials require an HTTPS gateway or a local development gateway.") }
-      if (cached?.url === url && cached.expires > Date.now()) return cached.result
-      const result = discover(url)
-      cached = { url, expires: Date.now() + 60_000, result }
-      void result.catch(() => { if (cached?.result === result) cached.expires = Date.now() + 5000 })
-      return result
-    },
-  }
-}
-
-// A service account may authorize gateway traffic. Only the current directory record determines scope.
-export async function principal(store: Store, settings: CredentialGateway, userId: string, session?: string, run?: string) {
-  const user = await findDirectoryUser(store, userId)
-  if (!user || user.disabled) unavailable()
-  return { user: user.id, team: user.teamId, organization: settings.organization ?? null,
-    admin: user.role === "admin", session, run }
-}
-
-export function signed(settings: Connection, actor: Principal, purpose: "credentials" | "tool", data: object): RequestInit {
-  const body = JSON.stringify(data)
-  const context = Buffer.from(JSON.stringify({ ...actor, installation: settings.installation,
-    nonce: randomBytes(16).toString("hex"), timestamp: Math.floor(Date.now() / 1000) })).toString("base64url")
-  const digest = createHash("sha256").update(body).digest("hex")
-  const signature = createHmac("sha256", settings.signingKey).update(`${purpose}.${context}.${digest}`).digest("hex")
-  return { method: "POST", body, redirect: "error", signal: AbortSignal.timeout(purpose === "tool" ? 60_000 : 8000),
-    headers: { "content-type": "application/json", "x-scoped-assertion": `${context}.${signature}` } }
-}
-
-const resultSchema = z.object({
-  resolver: z.string().url().refine(value => {
-    const url = new URL(value)
-    return url.protocol === "https:" && !url.username && !url.password && !url.search && !url.hash
-  }).nullish(),
-  items: CredentialDetails.array().optional(), item: CredentialDetails.optional(),
-  id: z.string().uuid().optional(), targets: CredentialService.array().optional(),
-  version: z.number().optional(), policy: z.string().optional(),
+const id = z.string().uuid()
+const saved = z.object({ id })
+const listing = z.object({
+  resolver: z.string().url().nullable(),
+  teams: z.array(z.string()),
+  targets: CredentialService.array(),
+  credentials: z.array(z.object({
+    id, name: z.string(), target: z.string(), team_id: z.string().nullable(), expires: z.string().nullable(), manage: z.boolean(),
+  }).transform(({ team_id, ...item }): Credential => ({ ...item, shared: team_id !== null }))),
 })
+const granted = z.object({
+  resolver: z.string().url().nullable(),
+  rules: z.array(z.object({ id, host: z.string(), method: z.string(), path: z.string() })),
+})
+export type ExchangeRule = z.infer<typeof granted>["rules"][number]
 
-export async function scoped(gateway: CredentialGateway, actor: Principal, operation: object, expectedGateway?: string) {
-  const settings = await gateway.connection()
-  // Compare and send on the same snapshot so an open form cannot follow a gateway change.
-  if (expectedGateway && expectedGateway !== settings.gatewayId) {
-    unavailable(409, "The AI gateway changed. Reopen Credentials and try again.")
+// LiteLLM stores each value and decides who may use it. Moyai only names the user, session and sandbox.
+export class ScopedCredentials {
+  constructor(private readonly request: UserRequest) {}
+
+  private async call<T>(schema: z.ZodType<T, z.ZodTypeDef, unknown>, userId: string, path = "", method = "GET", body?: object): Promise<T> {
+    const response = await this.request(userId, `/scoped-credentials${path}`, {
+      method, signal: AbortSignal.timeout(8000),
+      ...(body && { body: JSON.stringify(body), headers: { "content-type": "application/json" } }),
+    }).catch(error => {
+      if (error instanceof SignInRequired) throw error
+      if (error instanceof AccountError) unavailable(403, "Sign in with single sign-on to use credentials.")
+      return unavailable(503, "Couldn’t reach LiteLLM. Try again.")
+    })
+    const data = response.ok ? schema.safeParse(await response.json().catch(() => null)) : undefined
+    if (data?.success) return data.data
+    await response.body?.cancel().catch(() => undefined)
+    if (response.status === 401 || response.status === 403) unavailable(403, "Your LiteLLM account can’t use this credential.")
+    if (response.status === 400) unavailable(400, "Check the credential value.")
+    if (response.status === 404) unavailable(404, "This credential is no longer available.")
+    return unavailable(502, "Couldn’t load credentials from LiteLLM. Try again.")
   }
-  const response = await fetch(`${settings.url}/credentials/scoped`, signed(settings, actor, "credentials", operation))
-    .catch(() => unavailable(503, "Credential gateway unavailable."))
-  if (!response.ok) unavailable(response.status === 403 ? 403 : 502)
-  const parsed = resultSchema.safeParse(await response.json().catch(() => null))
-  if (!parsed.success) unavailable(502)
-  return { ...parsed.data, gatewayId: settings.gatewayId }
-}
 
-export async function services(settings: CredentialGateway, actor: Principal) {
-  const { targets, resolver, gatewayId } = await scoped(settings, actor, { action: "targets" })
-  if (!targets) unavailable(502)
-  const shell = resolver && settings.egress?.length
-  return { gatewayId, resolver, targets: shell ? targets : targets.filter(target => target.use === "tool") }
+  list(userId: string, session?: string) {
+    return this.call(listing, userId, session ? `?session_id=${encodeURIComponent(session)}` : "")
+  }
+
+  create(userId: string, body: { name: string; target: string; value: string; team_id?: string; session_id?: string }) {
+    return this.call(saved, userId, "", "POST", body)
+  }
+
+  rotate(userId: string, credential: string, value: string) {
+    return this.call(saved, userId, `/${credential}`, "PATCH", { value })
+  }
+
+  remove(userId: string, credential: string) {
+    return this.call(saved, userId, `/${credential}`, "DELETE")
+  }
+
+  /** Replaces what this user lets the sandbox use. LiteLLM drops anything the user can no longer use. */
+  grant(userId: string, sandbox: string, session: string, credentials: { id: string; resource?: string }[]) {
+    return this.call(granted, userId, `/sandboxes/${encodeURIComponent(sandbox)}`, "PUT", { session_id: session, credentials })
+  }
 }

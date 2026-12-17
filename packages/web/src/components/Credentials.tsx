@@ -1,19 +1,19 @@
 import React from "react"
-import { Building2, Clock3, KeyRound, Plus, Save, ShieldCheck, UserRound, UsersRound, X } from "lucide-react"
-import type { Credential, CredentialRequest, CredentialView } from "@moyai/shared"
+import { Clock3, KeyRound, Plus, Save, ShieldCheck, UserRound, UsersRound, X } from "lucide-react"
+import type { Credential, CredentialRequest, CredentialService, CredentialView } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import "./credentials.css"
 
 const message = (error: unknown) => error instanceof Error ? error.message : "Credential unavailable."
-const audiences = [["user", "Only me", UserRound], ["team", "Team", UsersRound], ["organization", "Organization", Building2]] as const
+const route = (target: CredentialService, resource?: string) => `${target.method} https://${target.host}${target.path.replace("{id}", resource ?? "{id}")}`
 
 function Summary({ item, view }: { item: Credential; view: CredentialView }) {
   return <div className="credential-summary">
     <strong>{item.name}</strong>
-    <small>{item.scope === "user" ? "Only me" : view[item.scope]} · {item.use === "shell" ? "Shell / SDK" : "Gateway tool"}</small>
-    <code>{item.target}{item.env ? ` · ${item.env}` : ""}</code>
-    <small>{item.paused ? "Paused" : item.expires ? `Expires ${new Date(item.expires).toLocaleString()}` : "Saved permanently"}</small>
+    <small>{item.shared ? view.team ?? "Team" : "Only me"}</small>
+    <code>{item.target}</code>
+    <small>{item.expires ? `Expires ${new Date(item.expires).toLocaleString()}` : "Saved permanently"}</small>
   </div>
 }
 
@@ -21,51 +21,46 @@ function ValueInput() {
   return <label>Value<input type="password" name="value" autoComplete="new-password" spellCheck={false} required maxLength={16384} /></label>
 }
 
-function CredentialForm({ view, busy, attach }: {
-  view: CredentialView; busy: boolean; attach: (input: object) => void
-}) {
+function ResourceInput() {
+  return <label>Resource ID<input name="resource" required pattern="[0-9]+" maxLength={32} /></label>
+}
+
+function CredentialForm({ view, busy, attach }: { view: CredentialView; busy: boolean; attach: (input: object) => void }) {
   const { request } = view
-  const [scope, setScope] = React.useState<Credential["scope"]>("user")
+  const [shared, setShared] = React.useState(false)
   const [temporary, setTemporary] = React.useState(true)
   const [selected, setSelected] = React.useState(request?.target ?? view.targets[0]?.id)
   const target = view.targets.find(item => item.id === selected)
-  const shared = scope !== "user"
-  if (!target || (request && target.policy !== request.policy)) return <p>Ask an administrator to register this integration before attaching a credential.</p>
+  if (!target) return <p>Ask an administrator to register this service before attaching a credential.</p>
   function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const form = new FormData(event.currentTarget)
     const input = event.currentTarget.elements.namedItem("value") as HTMLInputElement
     input.value = ""
-    attach({ ...Object.fromEntries(form), gatewayId: view.gatewayId, target: target!.id, use: target!.use, scope: temporary ? "user" : scope,
-      env: request?.env ?? (form.get("env") || undefined), resource: request?.resource ?? (form.get("resource") || undefined),
-      temporary, request: request?.id })
+    attach({ name: form.get("name"), value: form.get("value"), target: target!.id, temporary, shared: !temporary && shared,
+      resource: request ? undefined : form.get("resource") || undefined, request: request?.id })
   }
   return (
     <form className="credential-form" onSubmit={submit}>
       {!request && <label>Service<select value={selected} onChange={event => setSelected(event.target.value)}>
         {view.targets.map(item => <option key={item.id} value={item.id}>{item.id} · {item.host}</option>)}
       </select></label>}
-      {!request && <small>{target.use === "tool" ? `Gateway connector · ${target.host} · ${target.tools.join(", ")}` :
-        `${target.method} https://${target.host}${target.path}`}</small>}
-      {!request && target.path?.includes("{id}") && <label>Resource ID<input name="resource" required pattern="[0-9]+" maxLength={32} /></label>}
-      {!request && target.use === "shell" && <label>SDK environment variable (optional)
-        <input name="env" maxLength={128} autoComplete="off" spellCheck={false} placeholder="STAGING_API_TOKEN" />
-      </label>}
+      {!request && <small>{route(target)}</small>}
+      {!request && target.path.includes("{id}") && <ResourceInput />}
       <label>Credential name<input name="name" autoComplete="off" placeholder="Staging orders" required maxLength={100} /></label>
       <ValueInput />
       <fieldset><legend>How long should we keep it?</legend><div className="credential-options">
-        <button type="button" aria-pressed={temporary} onClick={() => { setScope("user"); setTemporary(true) }}><Clock3 size={15} />This session only</button>
+        <button type="button" aria-pressed={temporary} onClick={() => setTemporary(true)}><Clock3 size={15} />This session only</button>
         <button type="button" aria-pressed={!temporary} onClick={() => setTemporary(false)}><Save size={15} />Save permanently</button>
       </div></fieldset>
-      {!temporary && <fieldset><legend>Who can use it?</legend><div className="credential-options">
-        {audiences.map(([id, label, Icon]) => <button type="button" key={id} aria-pressed={scope === id}
-          disabled={id !== "user" && (!view[id] || !view.admin)} onClick={() => setScope(id)}>
-          <Icon size={17} />{label}{id !== "user" && <small>{view[id] || "Unavailable"}</small>}</button>)}
+      {!temporary && view.team && <fieldset><legend>Who can use it?</legend><div className="credential-options">
+        <button type="button" aria-pressed={!shared} onClick={() => setShared(false)}><UserRound size={17} />Only me</button>
+        <button type="button" aria-pressed={shared} onClick={() => setShared(true)}><UsersRound size={17} />{view.team}</button>
       </div></fieldset>}
-      <small>{temporary ? "Only you can use this. Deleted at session end or after 24 hours of inactivity."
-        : shared ? `Moyai will reuse this for ${view[scope]} members when it’s the only match.`
+      <small>{temporary ? "Only you can use this. Deleted when you remove it or delete the session, or after 24 hours without use."
+        : shared ? `Moyai will reuse this for ${view.team} members when it’s the only match.`
           : "Moyai will reuse this in future sessions when it’s the only match."}</small>
-      {target.use === "shell" && <small><ShieldCheck size={15} /> Any code in this workspace can use the approved operation during a run.</small>}
+      <small><ShieldCheck size={15} /> Any code in this workspace can use the approved operation while it is attached.</small>
       <Button type="submit" disabled={busy}>{temporary ? "Attach to session" : "Save and attach"}</Button>
     </form>
   )
@@ -118,15 +113,11 @@ export function SessionCredentials({ session, running }: { session: string; runn
   }
   const attached = view?.items.filter(item => view.attached.includes(item.id)) ?? []
   const request = view?.request
-  const requestedService = view?.targets.find(item => item.id === request?.target && item.policy === request.policy)
-  const eligible = view?.items.filter(item => !item.temporary &&
-    (!request || (item.target === request.target && item.use === request.use && item.policy === request.policy)) &&
-    (!request ? !attached.some(current => current.target === item.target && current.use === item.use) : true)) ?? []
-  const saved = eligible.filter(item => !request?.env || item.env === request.env)
-  const aliases = request?.env && !saved.length ? eligible : []
-  const choosing = request && saved.length > 0
-  const showForm = request ? !choosing : adding || (!saved.length && !attached.length)
-  const title = choosing ? "Choose a credential" : request || showForm ? "Attach credential" : "Session credentials"
+  const requested = view?.targets.find(item => item.id === request?.target)
+  const saved = view?.items.filter(item => !item.expires && !view.attached.includes(item.id) &&
+    (request ? item.target === request.target : !attached.some(current => current.target === item.target))) ?? []
+  const showForm = request ? !saved.length : adding || (!saved.length && !attached.length)
+  const title = request && saved.length ? "Choose a credential" : request || showForm ? "Attach credential" : "Session credentials"
   return <div className="credential-entry">
     {pending ? <div className="credential-request" role="status">
       <strong><KeyRound size={16} /> Credential needed</strong>
@@ -143,12 +134,9 @@ export function SessionCredentials({ session, running }: { session: string; runn
       {open && !view && !error && <small>Loading credentials…</small>}
       {open && view && <>
         {request && <p>{request.reason}</p>}
-        {request && requestedService && <section className="credential-summary">
-          <strong>{requestedService.id}</strong>
-          <code>{requestedService.use === "tool" ? `${requestedService.host} · ${requestedService.tools.join(", ")}`
-            : `${requestedService.method} https://${requestedService.host}${requestedService.path?.replace("{id}", request.resource ?? "")}`}</code>
-          {request.env && <code>{request.env}</code>}
-          {choosing && request.use === "shell" && <small>Any code in this workspace can use the approved operation during a run.</small>}
+        {request && requested && <section className="credential-summary">
+          <strong>{requested.id}</strong>
+          <code>{route(requested, request.resource)}</code>
         </section>}
         {!request && attached.length > 0 && <section className="credential-list">
           <h3>Attached to this session</h3>
@@ -157,14 +145,6 @@ export function SessionCredentials({ session, running }: { session: string; runn
             <Button size="sm" variant="ghost" disabled={busy} onClick={() => void perform(() => api.removeCredential(session, item.id))}>Remove from session</Button>
           </div>)}
           <Button variant="outline" disabled={busy} onClick={() => void perform(() => api.removeCredential(session), true)}>Remove all from session</Button>
-        </section>}
-        {aliases.length > 0 && <section className="credential-list">
-          <h3>Link a saved credential as {request?.env}</h3>
-          {aliases.map(item => <div className="credential-row" key={item.id}>
-            <Summary item={item} view={view} />
-            <Button size="sm" disabled={busy} onClick={() => void perform(() =>
-              api.attachCredential(session, { id: item.id, request: request?.id }), true)}>Link for this session</Button>
-          </div>)}
         </section>}
         {showForm && <CredentialForm key={request?.id} view={view} busy={busy}
           attach={data => void perform(() => api.attachCredential(session, data), true)} />}
@@ -179,8 +159,7 @@ export function SessionCredentials({ session, running }: { session: string; runn
             void perform(() => api.attachCredential(session, { id: item.id, request: request?.id, resource }), true)
           }}>
             <Summary item={item} view={view} />
-            {!request && view.targets.find(t => t.id === item.target)?.path?.includes("{id}") &&
-              <label>Resource ID<input name="resource" required pattern="[0-9]+" maxLength={32} /></label>}
+            {!request && view.targets.find(target => target.id === item.target)?.path.includes("{id}") && <ResourceInput />}
             <Button type="submit" size="sm" disabled={busy}>Attach to session</Button>
           </form>)}
         </section>}
@@ -213,7 +192,6 @@ export function SavedCredentials() {
       <div className="credential-row">
         <Summary item={item} view={view} />
         {item.manage && <div className="credential-actions">
-          <Button variant="outline" disabled={busy} onClick={() => void update(() => api.pauseCredential(item.id, !item.paused))}>{item.paused ? "Resume" : "Pause"}</Button>
           <Button variant="outline" disabled={busy} onClick={() => setRotating(rotating === item.id ? "" : item.id)}>{rotating === item.id ? "Cancel" : "Rotate"}</Button>
           <Button variant="ghost" disabled={busy} onClick={() => {
             if (window.confirm(`Delete ${item.name} and revoke access in all sessions?`)) void update(() => api.deleteCredential(item.id))
@@ -224,7 +202,7 @@ export function SavedCredentials() {
         event.preventDefault()
         const value = String(new FormData(event.currentTarget).get("value"))
         event.currentTarget.reset()
-        void update(() => api.rotateCredential(item.id, value, view.gatewayId))
+        void update(() => api.rotateCredential(item.id, value))
       }}><ValueInput /><Button type="submit" disabled={busy}>Replace value</Button></form>}
     </div>)}
   </section>

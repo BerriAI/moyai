@@ -20,7 +20,7 @@ test("one turn-scoped request tool returns pending immediately and filters priva
   t.after(() => broker.close())
   const credentials = registerCredentials(app, url)
   await app.listen({ host: "127.0.0.1", port: 0 })
-  const grant = { token: "private-broker", url: "http://untrusted.invalid/" }
+  const grant = { token: "private-broker", services: [{ id: "staging", host: "staging.example.com", method: "GET", path: "/orders/{id}" }] }
   const signal = new AbortController().signal
   assert.equal(credentials.begin(grant, "../other", signal), undefined)
   const access = credentials.begin(grant, runId, signal)!
@@ -29,7 +29,9 @@ test("one turn-scoped request tool returns pending immediately and filters priva
   await client.connect(new StreamableHTTPClientTransport(new URL(access.url), {
     requestInit: { headers: { authorization: `Bearer ${access.token}` } },
   }))
-  assert.deepEqual((await client.listTools()).tools.map(tool => tool.name), ["request_credential"])
+  const [tool, ...others] = (await client.listTools()).tools
+  assert.deepEqual([tool.name, others], ["request_credential", []])
+  assert.match(tool.description ?? "", /staging: GET https:\/\/staging\.example\.com\/orders\/\{id\}/)
   const input = { name: "request_credential", arguments: { target: "staging", reason: "read order" } }
   const result = await client.callTool(input)
   assert.deepEqual(result.content, [{ type: "text", text: JSON.stringify({ status: "pending" }) }])

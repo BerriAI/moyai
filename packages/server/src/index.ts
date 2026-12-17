@@ -121,7 +121,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     ? store.warmSlots(config.internalUrl)
     : undefined
   const sandboxes = deps.sandboxes ?? createSandboxProvider(config, countBound, warmSlots)
-  const gateway = new LiteLLMGateway(config, gatewayLogin, gatewaySettings)
+  const gateway = new LiteLLMGateway(config, gatewayLogin, gatewaySettings, gatewayLogin?.exchange.bind(gatewayLogin))
   const github = deps.github ?? new GitHubAccess(config, fetch, Date.now, store)
   let tools: SlackTools | undefined
   const orchestrator = new SessionOrchestrator(
@@ -230,11 +230,10 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     return reply.status(status).send({ error: message })
   })
 
-  registerAuthRoutes(app, config, { login: sessionLogin, accounts, sso, skillsEnabled: Boolean(gatewayLogin), gatewaySettings, store })
+  registerAuthRoutes(app, config, { login: sessionLogin, accounts, sso, skillsEnabled: Boolean(gatewayLogin), credentialsEnabled: Boolean(gateway.credentials), gatewaySettings, store })
   if (accounts) registerSettingsRoutes(app, config, accounts, store, sso, gatewaySettings, gatewayLogin)
-  const authorizeConnector = gateway.credentials && gatewayLogin
-    ? registerCredentialRoutes(app, config, store, gatewayLogin, sandboxes, orchestrator, gateway.credentials) : undefined
-  if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway, authorizeConnector)
+  if (orchestrator.credentials) registerCredentialRoutes(app, config, store, orchestrator, orchestrator.credentials)
+  if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
   registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate)
   registerFeedbackRoutes(app, config, store)
   registerComputerRoutes(app, config, store, orchestrator, authenticate)

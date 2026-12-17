@@ -14,7 +14,8 @@ import { RUNNER_RESET_TTL_MS, RUNNER_SANDBOX_ID_HEADER, RunnerResetSchema, type 
 import type { AppConfig } from "../config.js"
 import { injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
 import { LocalWarmSlots, type WarmSlot, type WarmSlots } from "./warm-slots.js"
-import { credentialNetwork, syncVault, type ExchangeRule } from "./credential-vault.js"
+import type { ExchangeRule } from "../gateway/credentials.js"
+import { credentialNetwork, syncVault } from "./credential-vault.js"
 import { allowedCheckpointOrigins } from "./storage.js"
 
 const CREATE_ID_LABEL = "moyai.create-id"
@@ -243,7 +244,7 @@ export class WarmPoolExhausted extends Error {
 }
 
 export interface SandboxProvider {
-  syncCredentials?(sandboxId: string, rules: ExchangeRule[], previousHosts?: string[]): Promise<void>
+  syncCredentials?(sandboxId: string, resolver: string, rules: ExchangeRule[]): Promise<void>
   warmup?(blueprint: Blueprint): void
   ready?(): Promise<boolean>
   allocate(sessionId: string, blueprint: Blueprint, signal?: AbortSignal, options?: AllocateOptions): Promise<AllocatedSandbox>
@@ -728,15 +729,14 @@ export class OpenSandboxProvider implements SandboxProvider {
     })
   }
 
-  async syncCredentials(sandboxId: string, rules: ExchangeRule[], previousHosts?: string[]) {
-    const settings = this.config.credentials
-    if (!settings?.egress?.length) throw new Error("Credential proxy not configured")
+  async syncCredentials(sandboxId: string, resolver: string, rules: ExchangeRule[]) {
+    const baseline = this.config.credentialEgress ?? []
     const sandbox = await Sandbox.connect({
       sandboxId, connectionConfig: this.connectionConfig, adapterFactory: this.adapterFactory,
       skipHealthCheck: true, signal: AbortSignal.timeout(10_000),
     })
     try {
-      await syncVault(sandbox, settings.egress, rules, previousHosts)
+      await syncVault(sandbox, baseline, resolver, rules)
     } finally {
       await sandbox.close()
     }

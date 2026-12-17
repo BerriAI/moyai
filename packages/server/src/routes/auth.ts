@@ -22,11 +22,12 @@ export interface AuthRouteOptions {
   accounts?: Accounts
   sso?: SsoConfiguration
   skillsEnabled?: boolean
+  credentialsEnabled?: boolean
   gatewaySettings?: GatewaySettings
   store?: Pick<Store, "getSetting">
 }
 
-export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { login, accounts, sso, skillsEnabled = false, gatewaySettings, store }: AuthRouteOptions = {}): void {
+export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { login, accounts, sso, skillsEnabled = false, credentialsEnabled = false, gatewaySettings, store }: AuthRouteOptions = {}): void {
   app.get("/api/health", async () => ({
     status: "ok",
     version: "2.0.0",
@@ -50,7 +51,7 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
     return {
       user,
       directoryId: account?.id ?? null,
-      credentialsEnabled: Boolean(config.credentials),
+      credentialsEnabled,
       teamAlias: store ? await teamAlias(store, user.teamId) : null,
       signIn,
       // A service account can supply models and skills without delegating the user's own tools.

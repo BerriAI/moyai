@@ -1,249 +1,176 @@
 import { randomUUID } from "node:crypto"
-import type { Credential, CredentialRequest, CredentialService, Run, Session } from "@moyai/shared"
-import type { CredentialGateway } from "../gateway/credentials.js"
+import type { CredentialQuestion, CredentialRequest, CredentialService, Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
-import type { SandboxProvider } from "./opensandbox.js"
-import type { ExchangeRule } from "./credential-vault.js"
-import { principal, scoped, services, unavailable } from "../gateway/credentials.js"
+import { unavailable, type ScopedCredentials } from "../gateway/credentials.js"
 import { SecretBox } from "../workspace/messages.js"
+import type { SandboxProvider } from "./opensandbox.js"
 
 const prefix = "credentials:session:"
-const day = 24 * 60 * 60 * 1000
-export type Attachment = Pick<Credential, "id" | "temporary" | "use" | "target">
-  & Partial<Pick<Credential, "env" | "policy" | "version">> & { resource?: string; alias?: boolean }
-type Destination = Pick<Attachment, "use" | "target" | "env">
-interface ActiveGrant extends ExchangeRule {
-  credential: string
-  sandbox: string
-  epoch: number
-  version: number
+
+interface Attachment {
+  id: string
+  target: string
   resource?: string
+  temporary: boolean
 }
-
-export function rulePath(target: CredentialService, resource?: string) {
-  if (!target.path || target.path.includes("{id}") !== !!resource || (resource && !/^\d{1,32}$/.test(resource))) {
-    unavailable(400, "Choose a valid resource for this operation.")
-  }
-  return target.path.replace("{id}", resource ?? "")
-}
-
 interface Attachments {
-  user: string
   attached: Attachment[]
-  detached?: Destination[]
   request?: CredentialRequest
-  grants: ActiveGrant[]
-  cleanupSandbox?: string
-  cleanupHosts?: string[]
-  resume?: { id: string; run: string; credential: string; version: number; deadline: number }
-  skipped?: Destination
-  lastActive: number
-  removing: string[]
-  ending?: boolean
+  /** The owner removed or skipped these. A saved value never attaches itself again, and the same run does not ask twice. */
+  declined: { target: string; run?: string }[]
+  /** The running turn is not the owner's own, so the sandbox holds nothing until the owner's next turn. */
+  withheld?: true
 }
-
-export function sameDestination(a: Destination, b: Destination) {
-  return a.use === b.use && a.target === b.target
-}
-
-// Egress removal can fail after a successful vault patch. Remember the affected
-// hosts until both changes are confirmed, even if the vault is already empty.
-function queueCleanup(state: Attachments, grants: ActiveGrant[]) {
-  if (!grants.length) return
-  state.cleanupSandbox = grants[0].sandbox
-  state.cleanupHosts = [...new Set([...(state.cleanupHosts ?? []), ...grants.map(grant => grant.host)])]
-}
-
-function discard(state: Attachments, item: Attachment) {
-  if (item.temporary) state.removing.push(item.id)
-  state.attached = state.attached.filter(entry => entry.id !== item.id)
-  if (state.resume?.credential === item.id) delete state.resume
-  if (state.request && sameDestination(state.request, item)) delete state.request
-  queueCleanup(state, state.grants.filter(grant => grant.credential === item.id))
-  state.grants = state.grants.filter(grant => grant.credential !== item.id)
-}
-
-export function attachCredential(state: Attachments, item: Attachment) {
-  const stale = state.attached.find(entry => sameDestination(entry, item))
-  if (stale) discard(state, stale)
-  state.detached = state.detached?.filter(entry => !sameDestination(entry, item))
-  if (state.skipped && sameDestination(state.skipped, item)) delete state.skipped
-  state.attached.push({ id: item.id, target: item.target, use: item.use, temporary: item.temporary,
-    policy: item.policy, version: item.version, env: item.env, resource: item.resource, alias: item.alias })
-  state.lastActive = Date.now()
-}
-
-// Only the gateway's current authorized metadata is eligible for reuse.
-export function resolveCredential(state: Attachments, destination: Destination, eligible: Attachment[]) {
-  const matches = eligible.filter(item => sameDestination(item, destination))
-  const current = state.attached.find(item => sameDestination(item, destination))
-  if (current) {
-    const authorized = matches.find(item => item.id === current.id && item.policy === current.policy)
-    if (authorized && (!current.alias || current.version === authorized.version)) {
-      if (destination.env && current.env !== destination.env) return
-      current.version = authorized.version
-      return current
-    }
-    discard(state, current)
-    state.detached = [...(state.detached ?? []), { target: destination.target, use: destination.use }]
-    return
-  }
-  if (state.detached?.some(entry => sameDestination(entry, destination))) return
-  const saved = matches.filter(item => !item.temporary && (!destination.env || destination.env === item.env))
-  if (saved.length === 1) return saved[0]
-}
+type Attach = { request?: string; resource?: string } &
+  ({ id: string } | { name: string; target: string; value: string; temporary: boolean; team?: string })
 
 export function supportsCredentials(session: Session) {
   return !session.parentSessionId && !session.botId && !session.taskKey && !session.automationId && session.status !== "archived"
 }
 
+function checkResource(targets: CredentialService[], target: string, resource?: string) {
+  const service = targets.find(item => item.id === target)
+  if (!service) unavailable(403, "This service is not registered.")
+  if (service.path.includes("{id}") !== !!resource) unavailable(400, "Choose a valid resource for this operation.")
+}
+
+// Moyai keeps which credentials a session uses and the question waiting for its owner. Values stay in LiteLLM.
 export class SessionCredentials {
   private readonly box: SecretBox
-  constructor(private readonly store: Store, private readonly settings: CredentialGateway, secret: string,
-    private readonly sandboxes?: SandboxProvider) {
+  constructor(private readonly store: Store, readonly gateway: ScopedCredentials, secret: string, private readonly sandboxes: SandboxProvider) {
     this.box = new SecretBox(secret, "moyai-session-credentials-v1")
   }
 
-  read(sessionId: string) {
+  async read(sessionId: string): Promise<Attachments> {
     const key = prefix + sessionId
-    return this.store.getGatewayGrant(key).then(data => this.box.open<Attachments>(key, data))
+    return this.box.open<Attachments>(key, await this.store.getGatewayGrant(key)) ?? { attached: [], declined: [] }
   }
 
-  async change<T>(sessionId: string, user: string, fn: (state: Attachments, tx: Store) => Promise<T>): Promise<T> {
-    const key = prefix + sessionId
-    let result: T
-    await this.store.updateGatewayGrant(key, async (data, tx) => {
-      const previous = this.box.open<Attachments>(key, data)
-      if (data && (!previous || previous.user !== user)) unavailable()
-      const state: Attachments = previous ?? { user, attached: [], grants: [], lastActive: Date.now(), removing: [] }
-      if (state.request && state.request.deadline <= Date.now()) delete state.request
-      if (state.resume && state.resume.deadline <= Date.now()) delete state.resume
-      result = await fn(state, tx)
-      return state.attached.length || state.detached?.length || state.request || state.ending || state.removing.length || state.cleanupSandbox || state.skipped
-        ? this.box.seal(key, state) : null
+  // One change at a time per session. The sandbox is updated first, so a failed update leaves the saved state as it was.
+  private async change<T>(session: Session, fn: (state: Attachments) => T, resync = false) {
+    const key = prefix + session.id
+    let result!: T
+    await this.store.updateGatewayGrant(key, async data => {
+      const state = this.box.open<Attachments>(key, data) ?? { attached: [], declined: [] }
+      const usable = () => JSON.stringify(state.withheld ? [] : state.attached.map(({ id, resource }) => ({ id, resource })))
+      const before = usable()
+      result = fn(state)
+      if (usable() !== before || (resync && state.attached.length)) await this.sync(session, JSON.parse(usable()))
+      return state.attached.length || state.request || state.declined.length || state.withheld ? this.box.seal(key, state) : null
     })
-    return result!
+    return result
   }
 
-  async activate(session: Session, run: Run, required?: { credential: string; version?: number; resource?: string }, catalog?: Awaited<ReturnType<typeof services>>) {
-    if (!session.sandboxId) unavailable()
-    const snapshot = await this.read(session.id)
-    if (snapshot?.request && snapshot.request.run !== run.id) {
-      await this.change(session.id, snapshot.user, async state => {
-        if (state.request?.id === snapshot.request?.id) delete state.request
-      })
+  /** Lets the session's sandbox use these, and nothing else. LiteLLM is told first, so a removal holds even if the sandbox update fails. */
+  private async sync(session: Session, credentials: { id: string; resource?: string }[]) {
+    if (!session.sandboxId) return
+    const { resolver, rules } = await this.gateway.grant(session.userId, session.sandboxId, session.id, credentials)
+    if (!this.sandboxes.syncCredentials || (rules.length && !resolver)) unavailable(503, "Credentials are not set up on this deployment.")
+    await this.sandboxes.syncCredentials(session.sandboxId, resolver ?? "", rules)
+  }
+
+  private async discard(session: Session, items: Attachment[]) {
+    for (const item of items) {
+      if (item.temporary) await this.gateway.remove(session.userId, item.id).catch(() => console.warn("A session credential will expire instead of being deleted now"))
     }
-    if (!snapshot?.attached.some(item => item.use === "shell") && !snapshot?.grants.length) {
-      if (required) unavailable()
-      return
+  }
+
+  /** Called as the owner's own turn starts. Returns the services the agent may ask for. */
+  async begin(session: Session, runId: string) {
+    const { resolver, targets, credentials } = await this.gateway.list(session.userId, session.id)
+    if (!resolver || !targets.length) return
+    const state = await this.read(session.id)
+    if (state.attached.length || state.request || state.withheld) {
+      await this.change(session, latest => {
+        if (latest.request?.run !== runId) delete latest.request
+        latest.attached = latest.attached.filter(item => credentials.some(credential => credential.id === item.id))
+        delete latest.withheld
+      }, true)
     }
-    const actor = await principal(this.store, this.settings, session.userId, session.id, run.id)
-    if (session.teamId !== actor.team) unavailable()
-    const [{ targets, resolver, gatewayId }, { items, gatewayId: source }] = await Promise.all([catalog ?? services(this.settings, actor), scoped(this.settings, actor, { action: "list" })])
-    if (!items || !this.sandboxes?.syncCredentials || source !== gatewayId) unavailable(503)
-    const sync = this.sandboxes.syncCredentials.bind(this.sandboxes)
-    const sandbox = session.sandboxId
-    await this.change(session.id, actor.user, async (state, tx) => {
-      const current = await tx.getSession(session.id)
-      if (state.ending || current?.sandboxId !== sandbox || current.writerEpoch !== session.writerEpoch ||
-          !supportsCredentials(current) || (await tx.getRun(run.id))?.status !== "running") unavailable()
-      const grants: ActiveGrant[] = []
-      for (const item of state.attached) {
-        if (item.use !== "shell") continue
-        const target = targets.find(t => t.id === item.target && t.use === item.use && t.policy === item.policy)
-        const saved = items.find(i => i.id === item.id && i.policy === item.policy)
-        if (!resolver || !target || !saved || (item.alias && item.version !== saved.version)) continue
-        item.version = saved.version
-        grants.push({ resolver, credential: item.id, version: saved.version, sandbox, run: run.id, epoch: session.writerEpoch,
-          resource: item.resource, binding: `binding-${randomUUID()}`, host: target.host, method: target.method,
-          path: rulePath(target, item.resource) })
+    return targets
+  }
+
+  /** Called as any other turn starts in the session: someone else's message, a scheduled wake, a task result. */
+  async withhold(session: Session) {
+    if (!(await this.read(session.id)).withheld) await this.change(session, state => { state.withheld = true })
+  }
+
+  /** The agent asks for a service. An attached or single saved match is ready at once. Otherwise the owner decides. */
+  async request(session: Session, runId: string, input: CredentialQuestion) {
+    const { targets, credentials } = await this.gateway.list(session.userId, session.id)
+    checkResource(targets, input.target, input.resource)
+    const usable = credentials.filter(item => item.target === input.target)
+    return this.change(session, state => {
+      const current = state.attached.find(item => item.target === input.target)
+      const declined = state.declined.filter(item => item.target === input.target)
+      const saved = usable.filter(item => !item.expires)
+      const chosen = usable.find(item => item.id === current?.id) ?? (!declined.length && saved.length === 1 ? saved[0] : undefined)
+      state.attached = state.attached.filter(item => item !== current)
+      if (chosen) {
+        state.attached.push({ id: chosen.id, target: input.target, resource: input.resource, temporary: !!chosen.expires })
+        return "ready" as const
       }
-      if (required && !grants.some(grant => grant.credential === required.credential && grant.version === required.version &&
-          grant.resource === required.resource)) unavailable()
-      const previousHosts = state.grants.filter(grant => grant.sandbox === sandbox).map(grant => grant.host)
-      if (state.cleanupSandbox === sandbox) previousHosts.push(...(state.cleanupHosts ?? []))
-      await sync(sandbox, grants, previousHosts)
-      const latest = await tx.getSession(session.id)
-      if (!latest || latest.sandboxId !== sandbox || latest.writerEpoch !== session.writerEpoch ||
-          (await tx.getRun(run.id))?.status !== "running") unavailable()
-      state.grants = grants
-      delete state.cleanupSandbox
-      delete state.cleanupHosts
+      if (declined.some(item => item.run === runId)) return "skipped" as const
+      state.request = { ...input, run: runId, id: state.request?.target === input.target ? state.request.id : randomUUID() }
+      return "pending" as const
     })
   }
 
-  // Record the revocation first. A gateway outage leaves a durable retry but no usable reference.
-  async revoke(session: string, user: string, reason: "end" | "idle" | { remove: string | undefined } = "end") {
-    await this.change(session, user, async state => {
-      // A user removal blocks automatic fallback to any saved value for this destination.
-      if (typeof reason === "object") {
-        const removed = state.attached.filter(item => !reason.remove || item.id === reason.remove)
-        state.detached ??= []
-        for (const { use, target } of removed) state.detached.push({ use, target })
-        if (reason.remove) {
-          if (removed[0]) discard(state, removed[0])
-          return
-        }
-      }
-      if (reason === "end") delete state.detached
-      queueCleanup(state, state.grants)
-      delete state.resume
-      delete state.skipped
-      state.ending = true
-      state.attached = []
-      state.grants = []
+  async skip(session: Session, request: string) {
+    await this.change(session, state => {
+      const pending = state.request
+      if (pending?.id !== request) unavailable(409, "This request has ended.")
+      state.declined.push({ target: pending.target, run: pending.run })
       delete state.request
     })
-    await this.flush(session, user)
   }
 
-  private async flush(session: string, user: string) {
-    await this.change(session, user, async (state, tx) => {
-      if (state.ending) {
-        await scoped(this.settings, { user, session }, { action: "end" })
-        state.ending = false
-      } else {
-        for (const credential of state.removing) {
-          await scoped(this.settings, { user, session, credential }, { action: "remove" })
-        }
-      }
-      state.removing = []
-      if (state.cleanupSandbox && (await tx.getSession(session))?.sandboxId === state.cleanupSandbox) {
-        if (!this.sandboxes?.syncCredentials) unavailable(503)
-        await this.sandboxes.syncCredentials(state.cleanupSandbox, state.grants, state.cleanupHosts)
-      }
-      delete state.cleanupSandbox
-      delete state.cleanupHosts
+  /** The owner attaches a saved credential or adds a new one. Returns the question this answered. */
+  async attach(session: Session, input: Attach) {
+    const pending = (await this.read(session.id)).request
+    if (input.request && pending?.id !== input.request) unavailable(409, "This request has ended.")
+    const answered = input.request ? pending : undefined
+    const { targets, credentials } = await this.gateway.list(session.userId, session.id)
+    const saved = "id" in input ? credentials.find(item => item.id === input.id && !item.expires) : undefined
+    const target = "id" in input ? saved?.target : input.target
+    if (!target) unavailable(404, "This credential is no longer available.")
+    if (answered && answered.target !== target) unavailable(409, "Choose a credential for the requested service.")
+    const resource = answered ? answered.resource : input.resource
+    checkResource(targets, target, resource)
+    const temporary = "name" in input && input.temporary
+    const id = "name" in input ? (await this.gateway.create(session.userId, {
+      name: input.name, target, value: input.value, ...(temporary ? { session_id: session.id } : input.team && { team_id: input.team }),
+    })).id : input.id
+    const replaced = await this.change(session, state => {
+      const previous = state.attached.filter(item => item.target === target && item.id !== id)
+      state.attached = [...state.attached.filter(item => item.target !== target), { id, target, resource, temporary }]
+      state.declined = state.declined.filter(item => item.target !== target)
+      if (state.request?.target === target) delete state.request
+      return previous
+    }).catch(async error => {
+      if ("name" in input) await this.gateway.remove(session.userId, id).catch(() => undefined)
+      throw error
     })
+    await this.discard(session, replaced)
+    return { target, answered }
   }
 
-  async sweep(resume?: (session: string) => Promise<void>) {
-    for (const { key, encrypted } of await this.store.listGatewayGrants(prefix)) {
-      const state = this.box.open<Attachments>(key, encrypted)
-      if (!state) continue
-      const session = key.slice(prefix.length)
-      try {
-        const current = await this.store.getSession(session)
-        if (!current || !supportsCredentials(current)) {
-          await this.revoke(session, state.user)
-        } else if (state.ending || state.removing.length || state.cleanupSandbox) {
-          await this.flush(session, state.user)
-        } else if (state.attached.length && Date.now() - Math.max(state.lastActive, Date.parse(current.lastActiveAt)) >= day) {
-          await this.revoke(session, state.user, "idle")
-        } else if (state.request || (state.attached.length && Date.parse(current.lastActiveAt) > state.lastActive)) {
-          await this.change(session, state.user, async (latest, tx) => {
-            if (latest.request && ["failed", "interrupted"].includes((await tx.getRun(latest.request.run))?.status ?? "failed")) delete latest.request
-            const active = Date.parse(current.lastActiveAt)
-            if (latest.attached.length && active > latest.lastActive) {
-              await scoped(this.settings, { user: state.user, session }, { action: "renew" })
-              latest.lastActive = active
-            }
-          })
-        }
-        if (state.resume) await resume?.(session)
-      } catch {
-        console.warn("Credential cleanup deferred until the next sweep")
-      }
-    }
+  /** The owner removes one credential, or all of them, from the session. */
+  async detach(session: Session, credential?: string) {
+    const removed = await this.change(session, state => {
+      const gone = state.attached.filter(item => !credential || item.id === credential)
+      state.attached = state.attached.filter(item => !gone.includes(item))
+      state.declined.push(...gone.map(item => ({ target: item.target })))
+      if (gone.some(item => item.target === state.request?.target)) delete state.request
+      return gone
+    })
+    await this.discard(session, removed)
+  }
+
+  /** A deleted session keeps nothing. LiteLLM also expires a session-only value after 24 hours without use. */
+  async clear(session: Session) {
+    const { attached } = await this.read(session.id)
+    await this.store.updateGatewayGrant(prefix + session.id, async () => null)
+    await this.discard(session, attached)
   }
 }

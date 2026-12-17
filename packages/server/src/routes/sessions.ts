@@ -392,13 +392,6 @@ export function registerSessionRoutes(
     return { ok }
   })
 
-  if (config.credentials) {
-    app.post<{ Params: { id: string } }>("/api/sessions/:id/end", async request => {
-      await orchestrator.endSession(request.params.id)
-      return { ok: true }
-    })
-  }
-
   app.post("/api/sessions/:id/checkpoint", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })

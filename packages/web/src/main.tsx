@@ -630,13 +630,6 @@ function App({ account, onAccountChange }: {
                 throw new Error("Could not stop the active run. It may have already finished or the runner is unreachable.")
               }
             }}
-            onEndSession={async () => {
-              if (!activeSessionId) return
-              await api.endSession(activeSessionId)
-              const fresh = await api.getSession(activeSessionId, true)
-              setActiveSession(current => current?.id === fresh.session.id ? fresh.session : current)
-              await refreshSessions()
-            }}
             onCheckpoint={async () => {
               if (!activeSessionId) return
               try {
