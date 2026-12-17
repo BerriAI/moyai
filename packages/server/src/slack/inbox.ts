@@ -38,6 +38,8 @@ export interface Admission {
   admitted(): Promise<void>
 }
 const leaseMs = 60_000
+// Slack retries at five minutes. Allow one processing lease for that delivery.
+export const mentionReorderMs = 5 * 60_000 + leaseMs
 const prefix = "slack:incoming:"
 const withdrawn = (installation: string, channel: string, ts: string) =>
   `slack:withdrawn:${installation}:${channel}:${ts}`
@@ -54,7 +56,8 @@ export class SlackInbox {
 
   async receive(request: SlackRequest, linkId: string | null, waitingForMention = false) {
     const key = prefix + request.installation + ":" + request.message.id
-    const ticket: Ticket = { request, linkId, waitingForMention, owner: randomUUID(), until: Date.now() + leaseMs }
+    const until = Date.now() + (waitingForMention ? mentionReorderMs : leaseMs)
+    const ticket: Ticket = { request, linkId, waitingForMention, owner: randomUUID(), until }
     let received = false
     await this.store.updateGatewayGrant(key, async (raw, tx) => {
       if (request.managedBotId && await tx.hasWebhookDelivery(withdrawn(request.installation, request.channel, request.ts))) return raw
@@ -63,7 +66,7 @@ export class SlackInbox {
       return this.box.seal(key, ticket)
     })
     // A resume mention may arrive after a newer reply. Keep that reply in
-    // the existing inbox for one lease, without blocking the mention itself.
+    // the inbox through the retry window without blocking the mention itself.
     if (received && !waitingForMention) this.process(key, ticket)
   }
 

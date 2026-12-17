@@ -5,7 +5,7 @@ import type { Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import { WorkspaceError, type ConversationRoute, type SecretBox, type SenderProfile, type WorkspaceMessages } from "../workspace/messages.js"
 import { opensSession, slackCommandHelp, type SlackSessionCommands } from "./commands.js"
-import type { Admission, SlackRequest } from "./inbox.js"
+import { mentionReorderMs, type Admission, type SlackRequest } from "./inbox.js"
 import { checkMembership, localTeammate, type SlackThreadEvents } from "./thread.js"
 
 type Owner = { senderId: string; userId: string; teamId: string | null }
@@ -42,7 +42,7 @@ function applyMention(thread: Thread, ts: string, sleep: boolean) {
   if (tags.includes(ts)) return
   tags.push(ts)
   tags.sort((a, b) => Number(a) - Number(b))
-  const cutoff = Number(tags.at(-1)) - 5 * 60
+  const cutoff = Number(tags.at(-1)) - mentionReorderMs / 1000
   thread.resumeTags = tags.filter((tag, i) => i === 0 || Number(tag) >= cutoff)
 }
 

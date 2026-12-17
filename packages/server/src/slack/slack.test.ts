@@ -2459,12 +2459,26 @@ test("the inbox retries only follow-ups sent after a delayed resume mention", as
   await new Promise(resolve => setImmediate(resolve))
   assert.deepEqual(starts.slice(1).map(turn => turn.message?.text), ["another tag", "resume", "after tag"])
   // Chatter remains suppressed even after the reordering window closes.
-  const afterLease = Date.now() + 61_000
-  t.mock.method(Date, "now", () => afterLease)
+  const afterRetries = Date.now() + 361_000
+  t.mock.method(Date, "now", () => afterRetries)
   await replica.recover()
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(starts.length, 4)
   assert.equal((await store.listGatewayGrants("slack:incoming:")).length, 0)
+})
+
+test("a reply held during sleep survives a resume arriving on the five-minute Slack retry", async t => {
+  const { workspace, starts, reply, send, signIn } = await sharedThread(t)
+  await send(reply("1700.101", "sleep", "U2"))
+  await workspace.handleEvent(reply("1700.103", "after the tag", "U2", "message"), (await workspace.current())!)
+  const retry = Date.now() + 301_000
+  t.mock.method(Date, "now", () => retry)
+  await signIn("first")
+  await workspace.recover()
+  await send(reply("1700.102", "resume", "U2"))
+  await workspace.recover()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(starts.slice(1).map(turn => turn.message?.text), ["resume", "after the tag"])
 })
 
 test("a delayed earlier tag can move the resume cutoff only within the latest sleep", async t => {
