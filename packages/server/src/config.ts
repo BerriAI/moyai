@@ -155,6 +155,8 @@ const ConfigSchema = z.object({
   litellmSeedBase: z.string().optional(),
   gatewayLoginRegistration: z.string().optional(),
   litellmApiKey: z.string().default(""),
+  gatewayRequestTagsEnabled: z.enum(["true", "false"]).default("true").transform(value => value === "true"),
+  gatewayExtraRequestTags: z.array(z.string().regex(/^[\x20-\x7e]+$/, "Gateway tags must contain only printable ASCII characters")),
   anthropicApiKey: z.string().optional(),
   defaultModel: z.string().default("anthropic/claude-fable-5"),
 
@@ -296,6 +298,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     litellmSeedBase,
     gatewayLoginRegistration: env.MOYAI_GATEWAY_LOGIN_REGISTRATION || undefined,
     litellmApiKey: env.LITELLM_API_KEY,
+    gatewayRequestTagsEnabled: env.MOYAI_GATEWAY_REQUEST_TAGS_ENABLED?.trim().toLowerCase(),
+    gatewayExtraRequestTags: parseIdList(env.MOYAI_GATEWAY_EXTRA_REQUEST_TAGS),
     anthropicApiKey: env.ANTHROPIC_API_KEY,
     defaultModel: env.MOYAI_DEFAULT_MODEL,
     githubOrganization: env.GITHUB_ORGANIZATION,
