@@ -333,6 +333,7 @@ describe("GatewaySpendClient", () => {
       assert.equal(result.entries[1].sessionId, "sess-header")
       assert.equal(result.entries[1].spendUsd, 2.75)
     } finally {
+      server.closeAllConnections()
       server.close()
     }
   })
@@ -370,6 +371,7 @@ describe("GatewaySpendClient", () => {
       assert.equal(result.entries[0].sessionId, "sess-legacy")
       assert.equal(result.entries[0].spendUsd, 0.8)
     } finally {
+      server.closeAllConnections()
       server.close()
     }
   })
