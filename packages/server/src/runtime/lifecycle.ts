@@ -104,6 +104,7 @@ interface TurnActor {
   teamId: string | null
   interactive: boolean
   loginRevision?: string | null
+  queuedLoginRevision?: string | null
 }
 
 type QueuedFollowup = { run: Run; actor?: TurnActor; event?: SessionEvent }
@@ -966,7 +967,9 @@ export class SessionOrchestrator {
     return task ? { session: task.session, run: task.run, deduplicated: task.deduplicated } : null
   }
 
-  private async enqueueTurn(store: Store, session: Session, params: TurnInput, recoveredFollowups?: QueuedFollowup[]) {
+  private async enqueueTurn(
+    store: Store, session: Session, params: TurnInput, recoveredFollowups?: QueuedFollowup[], queuedLoginRevision?: string,
+  ) {
     const operationKey = params.operationKey ?? `op-${randomUUID()}`
     const existing = await store.findRunByOperationKey(session.id, operationKey)
     if (existing) return { run: existing, event: undefined, actor: undefined, deduplicated: true }
@@ -1023,6 +1026,7 @@ export class SessionOrchestrator {
         traceHeaders.traceparent ?? null,
         traceHeaders.tracestate ?? null,
         actor.loginRevision ?? undefined,
+        queuedLoginRevision,
       )
     }
     return { run, event, actor, deduplicated: false }
@@ -1055,13 +1059,20 @@ export class SessionOrchestrator {
   }
 
   private async admitTurn(params: TurnInput, steeringId?: string): Promise<{ run: Run; deduplicated: boolean; event?: SessionEvent } | undefined> {
+    let queuedLoginRevision: string | undefined
     if (this.durable && this.gateway.login && params.interactive) {
-      const { revision, queuedRevision } = await this.gateway.login.account(params.userId, params.loginRevision, "queue")
-      params = { ...params, loginRevision: queuedRevision ?? revision }
+      if (steeringId && !params.message) {
+        const { revision, queuedRevision } = await this.gateway.login.account(params.userId, params.loginRevision, "queue")
+        params = { ...params, loginRevision: params.loginRevision ?? revision }
+        queuedLoginRevision = queuedRevision
+      } else if (!params.loginRevision) {
+        const { revision } = await this.gateway.login.account(params.userId)
+        params = { ...params, loginRevision: revision }
+      }
     }
     const recoveredFollowups: QueuedFollowup[] = []
     const enqueue = (store: Store) => store.withSession(params.sessionId,
-      (tx, session) => this.enqueueTurn(tx, session, params, recoveredFollowups))
+      (tx, session) => this.enqueueTurn(tx, session, params, recoveredFollowups, queuedLoginRevision))
     let result: Awaited<ReturnType<typeof enqueue>> | undefined
     const deadline = Date.now() + checkpointAbandonedAfterMs(this.storage, !!this.sandboxes.renew)
     for (;;) {
@@ -1592,7 +1603,7 @@ export class SessionOrchestrator {
         }))),
       withPreSubmitSpan("build_request.gateway_access", () =>
         withSpan("moyai.gateway.runner_access", { "moyai.session_id": sessionId, "moyai.user_id": userId }, () => this.gateway.runnerAccess(
-          userId, run.id, traceparent, allowTools, actor.loginRevision ?? undefined,
+          userId, run.id, traceparent, allowTools, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined,
           allowTools && mentions ? selectedSkills(mentions) : undefined,
         ))),
       withSpan("moyai.sandbox.handoff", { "moyai.session_id": sessionId, "moyai.run_id": run.id }, () =>

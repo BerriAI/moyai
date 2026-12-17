@@ -422,9 +422,10 @@ export class PostgresStore implements Store {
     traceparent: string | null = null,
     tracestate: string | null = null,
     loginRevision?: string,
+    queuedLoginRevision?: string,
   ) {
-    await this.db.execute(sql`INSERT INTO session_commands (id, session_id, run_id, kind, user_id, team_id, interactive, traceparent, tracestate, login_revision)
-      VALUES (${command.id}, ${command.sessionId}, ${command.runId}, ${command.kind}, ${userId}, ${teamId}, ${interactive}, ${traceparent}, ${tracestate}, ${loginRevision ?? null})
+    await this.db.execute(sql`INSERT INTO session_commands (id, session_id, run_id, kind, user_id, team_id, interactive, traceparent, tracestate, login_revision, queued_login_revision)
+      VALUES (${command.id}, ${command.sessionId}, ${command.runId}, ${command.kind}, ${userId}, ${teamId}, ${interactive}, ${traceparent}, ${tracestate}, ${loginRevision ?? null}, ${queuedLoginRevision ?? null})
       ON CONFLICT (id) DO NOTHING RETURNING pg_notify(${SESSION_COMMANDS_CHANNEL}, '')`)
   }
 
@@ -686,7 +687,7 @@ export class PostgresStore implements Store {
   async claimTurn(runId: string, workerId: string, relayExpiresAt?: number) {
     const result = await this.db.execute(sql`UPDATE session_commands SET worker_id = ${workerId}
       WHERE id = ${runId} AND kind = 'turn'
-      RETURNING user_id AS "userId", team_id AS "teamId", interactive, login_revision AS "loginRevision",
+      RETURNING user_id AS "userId", team_id AS "teamId", interactive, login_revision AS "loginRevision", queued_login_revision AS "queuedLoginRevision",
         submitted, restore, turn_admission_scope AS "turnAdmissionScope", runner_cursor AS cursor, traceparent, tracestate`)
     if (result.rows.length && relayExpiresAt !== undefined) {
       await this.db.execute(sql`UPDATE runs SET relay_activity_expires_at = ${new Date(relayExpiresAt).toISOString()} WHERE id = ${runId}`)
@@ -696,6 +697,7 @@ export class PostgresStore implements Store {
       teamId: string | null
       interactive: boolean
       loginRevision: string | null
+      queuedLoginRevision: string | null
       submitted: boolean
       restore: boolean
       turnAdmissionScope: string | null

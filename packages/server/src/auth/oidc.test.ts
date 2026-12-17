@@ -8,8 +8,10 @@ import { MemoryStore, PostgresStore } from "../db/store.js"
 import { createServer } from "../index.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { SignInRequired } from "../gateway/login.js"
+import { GatewaySettings } from "../gateway/settings.js"
 import { SkillsHub } from "../gateway/skills.js"
 import { SessionOrchestrator } from "../runtime/lifecycle.js"
+import { SlackTools } from "../slack/access.js"
 import { SecretBox, WorkspaceMessages } from "../workspace/messages.js"
 import { AccountLogin } from "./account-login.js"
 import { OidcLogin, type OidcOptions } from "./oidc.js"
@@ -1087,15 +1089,32 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
-for (const withSkill of [false, true]) it(
-  `dispatches a queued web follow-up after the same OIDC account signs in again${withSkill ? " with a selected skill" : ""}`,
+for (const mode of ["web", "skill", "slack-oidc", "slack-password"] as const) it(
+  mode.startsWith("slack")
+    ? `preserves the sender revision for a queued ${mode} turn`
+    : `dispatches a queued web follow-up after the same OIDC account signs in again${mode === "skill" ? " with a selected skill and Slack tools" : ""}`,
   { skip: !databaseUrl }, async t => {
   const store = new PostgresStore(databaseUrl!)
   t.after(() => store.close())
   await store.init()
   const config = { ...accountsConfig, databaseUrl, temporalEnabled: true }
   const login = new OidcLogin(oidcWithGatewayConfig, store)
-  const gateway = new LiteLLMGateway(config, login)
+  const settings = new GatewaySettings(config, store)
+  t.mock.method(settings, "current", async () => ({ url: gatewayUrl, method: "service-account", revision: "gateway-revision" }))
+  const accountLogin = new AccountLogin(config, store, {
+    startPath: login.startPath, callbackPath: login.callbackPath, current: async () => login,
+  }, settings)
+  const gateway = new LiteLLMGateway(config, accountLogin)
+  const fromSlack = mode.startsWith("slack")
+  const withSkill = mode === "skill"
+  const sender = { kind: "slack", senderId: "sender", channel: "D1", linkId: "link" }
+  const installation = "installation"
+  let senderRevision = ""
+  const slack = new SlackTools(store, testSecret, {
+    current: async () => ({ botToken: "test-value", installation, workspaceId: "workspace", botUserId: "bot" }),
+    threadFor: async () => fromSlack ? { ...sender, installation } : undefined,
+    messages: { linkedSender: async () => ({ ...sender, loginRevision: senderRevision }) },
+  } as never)
   const sandboxEndpoint = "http://runner.test"
   const orchestrator = new SessionOrchestrator(config, store, {
     allocate: async () => ({ sandboxId: "oidc-queued-sandbox", endpoint: sandboxEndpoint, fromWarmPool: true, profile: "portable" }),
@@ -1105,12 +1124,13 @@ for (const withSkill of [false, true]) it(
       writerEpoch: 0, sessionId: null, turnAdmissionScope: "test-scope" }),
     status: () => ({ provider: "opensandbox", profile: "portable", warmAvailable: 1, boundActive: 0, totalCapacity: 1 }),
     close: async () => {},
-  }, {} as never, gateway)
+  }, {} as never, gateway, undefined, slack.forTurn)
   const key = makeKeyPair("ES256", "queued-turn")
   let nonce = ""
   let submitted = false
+  let slackGranted = false
   t.mock.method(gateway, "directModelMetadata", async () => undefined)
-  t.mock.method(globalThis, "fetch", async (url: string) => {
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
     if (url === `${idpIssuer}/.well-known/openid-configuration`) return Response.json(discoveryDoc())
     if (url === `${idpIssuer}/oauth2/jwks`) return Response.json({ keys: [key.jwk] })
     if (url === `${idpIssuer}/oauth2/token`) {
@@ -1124,6 +1144,7 @@ for (const withSkill of [false, true]) it(
     }
     if (url === `${sandboxEndpoint}/turns`) {
       submitted = true
+      slackGranted = Boolean(JSON.parse(String(init?.body)).slackToken)
       return new Response(JSON.stringify({ type: "complete", text: "Queued turn worked" }) + "\n")
     }
     throw new Error(`Unexpected fetch: ${url}`)
@@ -1134,8 +1155,19 @@ for (const withSkill of [false, true]) it(
     nonce = params.get("nonce")!
     return login.identify(await login.finish(flow.flow, params.get("state"), "code"))
   }
-  const { id: userId } = await signIn()
-  const { revision } = await login.account(userId)
+  const passwordUser = "queued-slack-password-user"
+  if (mode === "slack-password") {
+    await store.createUser({
+      id: passwordUser, email: "queued-slack@example.test", name: "Password User", role: "member",
+      teamId: null, passwordHash: "test-hash", disabled: false, sessionEpoch: 0, grantIds: [],
+      createdAt: new Date().toISOString(), lastSignInAt: null,
+    })
+  }
+  const userId = mode === "slack-password" ? passwordUser : (await signIn()).id
+  const { revision } = await accountLogin.account(userId)
+  const senderAccount = await accountLogin.senderLogin.account(userId, undefined, "sender")
+  senderRevision = senderAccount.senderRevision ?? senderAccount.revision
+  if (mode === "slack-password") assert.notEqual(revision, senderRevision)
   const session = await orchestrator.createSession({ userId })
   try {
     const prompt = withSkill ? "/example" : "Follow up"
@@ -1144,22 +1176,28 @@ for (const withSkill of [false, true]) it(
     }]) : undefined
     if (withSkill) assert.equal(selection?.loginRevision, revision)
     const input = { sessionId: session.id, userId, prompt, operationKey: "queued-oidc-turn", interactive: true, ...selection }
-    const started = await orchestrator.startWebTurn(input)
+    const started = fromSlack
+      ? await orchestrator.startTurn({ ...input, loginRevision: senderRevision, message: { text: prompt, source: sender } })
+      : await orchestrator.startWebTurn(input)
     assert.ok(started)
     const { run } = started
     assert.equal(run.status, "queued")
-    assert.equal((await signIn()).id, userId)
-    assert.notEqual((await login.account(userId)).revision, revision)
+    if (!fromSlack) {
+      assert.equal((await signIn()).id, userId)
+      assert.notEqual((await login.account(userId)).revision, revision)
+    }
     await orchestrator.recoverTurn({ id: run.id, runId: run.id, sessionId: session.id, kind: "turn" }, new AbortController().signal)
     const completed = await store.getRun(run.id)
     assert.equal(completed?.status, "completed", completed?.error ?? undefined)
     assert.equal(submitted, true)
+    if (fromSlack || withSkill) assert.equal(slackGranted, true)
     if (withSkill) {
       await assert.rejects(orchestrator.startWebTurn({ ...input, operationKey: "stale-skill-followup" }), SignInRequired)
     }
   } finally {
     await store.deleteSession(session.id)
     await store.updateGatewayGrant(userId, async () => null)
+    if (mode === "slack-password") await store.deleteUser(userId)
   }
 })
 
