@@ -283,7 +283,13 @@ export class WorkloadIdentity {
       if (!owner || owner.disabled) throw new WorkloadTokenDenied("Workload identity token request denied")
       // Sessions can be keyed by a sign-in grant id; claims use the stable
       // directory id so trust policies and audit logs see one id per person.
-      binding = { ...grant, userId: owner.id, userEmail: owner.email || undefined, teamId: owner.teamId ?? undefined }
+      // Only emails the identity provider vouched for (or an admin assigned)
+      // become claims: an unverified email could impersonate its real owner.
+      binding = {
+        ...grant, userId: owner.id,
+        userEmail: (owner.emailVerified && owner.email) || undefined,
+        teamId: owner.teamId ?? undefined,
+      }
     }
     return this.mint(binding, audience, subjectKeys ?? DEFAULT_WORKLOAD_SUBJECT_KEYS)
   }

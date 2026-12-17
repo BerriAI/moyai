@@ -61,9 +61,11 @@ export interface DirectoryUser {
   grantIds: string[]
   createdAt: string
   lastSignInAt: string | null
+  /** The identity provider vouched for `email`, or an admin assigned it. Unverified emails stay out of workload identity tokens. */
+  emailVerified?: boolean
 }
 
-export type UserPatch = Partial<Pick<DirectoryUser, "email" | "name" | "role" | "teamId" | "passwordHash" | "disabled" | "lastSignInAt">>
+export type UserPatch = Partial<Pick<DirectoryUser, "email" | "name" | "role" | "teamId" | "passwordHash" | "disabled" | "lastSignInAt" | "emailVerified">>
   & { revokeSessions?: boolean; addGrantId?: string }
 
 export interface StoredSetting {
@@ -2691,6 +2693,7 @@ function mapUser(r: typeof usersTable.$inferSelect): DirectoryUser {
     ...r,
     createdAt: toIso(r.createdAt),
     lastSignInAt: r.lastSignInAt ? toIso(r.lastSignInAt) : null,
+    emailVerified: r.emailVerified ?? undefined,
   }
 }
 

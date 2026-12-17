@@ -337,6 +337,28 @@ describe("workload identity issuer", () => {
     await assert.rejects(identity.issueTurnToken(capability, "aud"), WorkloadTokenDenied)
   })
 
+  it("never claims an email the identity provider did not vouch for", async () => {
+    const store = new MemoryStore()
+    const config = testConfig({ MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: "proxy-secret-32-characters-long!" })
+    const identity = new WorkloadIdentity(config, store)
+    await activeTurnFixture(store)
+    // An SSO member whose provider reported email_verified: false.
+    await store.createUser({
+      id: "alex", email: "victim@example.test", name: "Alex", role: "member", teamId: null, passwordHash: null,
+      disabled: false, sessionEpoch: 0, grantIds: [], createdAt: new Date().toISOString(), lastSignInAt: null,
+      emailVerified: false,
+    })
+    const { capability } = identity.turnGrant(binding)
+    const issued = await identity.issueTurnToken(capability, "aud")
+    assert.equal(issued.claims.user_email, undefined, "an unverified email never enters a token")
+    await assert.rejects(identity.issueTurnToken(capability, "aud", ["user_email"]),
+      (error: unknown) => error instanceof WorkloadTokenDenied && error.statusCode === 400)
+    // Once the provider vouches for it, the very next token carries it.
+    await store.updateUser("alex", { emailVerified: true })
+    const verified = await identity.issueTurnToken(capability, "aud", ["user_email"])
+    assert.equal(verified.claims.sub, "user_email:victim@example.test")
+  })
+
   it("claims the stable directory id when the session is keyed by a sign-in grant", async () => {
     const store = new MemoryStore()
     const config = testConfig({ MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: "proxy-secret-32-characters-long!" })

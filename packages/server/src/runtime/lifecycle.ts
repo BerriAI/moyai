@@ -1711,7 +1711,7 @@ export class SessionOrchestrator {
       const ownerTeamId = await this.workloadIdentity.ownerTeamId(session.userId, actor.teamId ?? session.teamId ?? undefined)
       const grant = this.workloadIdentity.turnGrant({
         sessionId, runId: run.id, userId: session.userId, writerEpoch: session.writerEpoch, sandboxId: session.sandboxId,
-        userEmail: owner?.email || undefined, teamId: ownerTeamId,
+        userEmail: (owner?.emailVerified && owner.email) || undefined, teamId: ownerTeamId,
       })
       workloadIdentity = { ...grant, url: new URL("/api/internal/workload-identity/token", this.config.internalUrl).toString() }
       secrets.push(grant.capability)

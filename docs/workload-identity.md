@@ -2,7 +2,7 @@
 
 Give Moyai sessions access to AWS IAM roles, GCP service accounts, HashiCorp Vault, and your own APIs without putting any static cloud credential in a sandbox. With workload identity enabled, the Moyai server acts as an OIDC issuer: every active turn can mint short-lived identity tokens (JWTs, 5-minute lifetime) signed by your deployment. Your cloud provider verifies a token against the deployment's published JWKS and exchanges it for temporary, scoped credentials. Tokens expire on their own — there is nothing to rotate or revoke when a session ends.
 
-Each token carries the session's identity: `user_id`, `user_email` (when known), `team_id` (when set), `session_id`, and `run_id`, so provider audit logs tie every cloud action to a specific Moyai session and the person who started it. Tokens can only be minted while the session's current turn is active; the per-turn capability stops working the moment the run finishes or the workspace moves to another sandbox.
+Each token carries the session's identity: `user_id`, `user_email` (only when the identity provider vouched for it or an admin assigned it), `team_id` (when set), `session_id`, and `run_id`, so provider audit logs tie every cloud action to a specific Moyai session and the person who started it. Tokens can only be minted while the session's current turn is active; the per-turn capability stops working the moment the run finishes or the workspace moves to another sandbox.
 
 ## Enable the issuer
 
@@ -70,5 +70,6 @@ After that, `aws sts get-caller-identity` works with no stored credentials: ever
 - Tokens live for 5 minutes and are audience-bound: a token minted for `sts.amazonaws.com` is useless anywhere else.
 - Minting requires the turn's sealed capability, which stops working when the run finishes or the session's writer changes. In directory deployments the claims follow the directory's current state: disabling the owner stops minting immediately, and moving them to another team changes the very next token's `team_id`.
 - Subject values must be printable ASCII without spaces; a claim value that could impersonate another `key:value` pair is rejected rather than signed.
+- `user_email` is only claimed when the email is vouched for — the identity provider reported it verified at sign-in, or an admin assigned it to a password account. An SSO email the provider did not verify never enters a token, so it cannot satisfy an email-scoped trust policy.
 - Anything running in the sandbox during a turn — including code the agent executes — can mint tokens for this session's identity. Treat the trust policy's subject and the role's permissions as the security boundary, and scope them to the least access the sessions need.
 - The deployment signing key is generated server-side, encrypted at rest with `MOYAI_SESSION_SECRET`, and never enters a sandbox. Deleting the `workload_identity_signing` row from `app_settings` rotates it (existing unexpired tokens become invalid).
