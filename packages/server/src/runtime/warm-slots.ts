@@ -294,6 +294,10 @@ export class LocalWarmSlots implements WarmSlots {
   private readonly slots = new Map<number, { owner: string; compatibility: string; expiresAt: number; sandboxId?: string; availableUntil?: number }>()
   private allocations: number[] = []
 
+  hasSandbox(sandboxId: string): boolean {
+    return [...this.slots.values()].some(slot => slot.sandboxId === sandboxId)
+  }
+
   forGeneration(_generation: string): WarmSlots {
     // A process-local pool only ever holds the one generation this process
     // creates, so the base instance already is that generation's slot space.

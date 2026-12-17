@@ -998,6 +998,15 @@ export class PostgresStore implements Store {
     return rows.map(mapSession)
   }
 
+  async hasSandboxBinding(sandboxId: string): Promise<boolean> {
+    const { rows } = await this.db.execute<{ bound: boolean }>(sql`
+      SELECT EXISTS (SELECT 1 FROM sessions WHERE sandbox_id = ${sandboxId})
+          OR EXISTS (SELECT 1 FROM sandbox_warm_slots WHERE sandbox_id = ${sandboxId})
+          OR EXISTS (SELECT 1 FROM sandbox_warm_cleanup WHERE sandbox_id = ${sandboxId}) AS bound
+    `)
+    return rows[0]!.bound
+  }
+
   async conversationPage(sessionId: string, beforeSeq: number | undefined, limit: number, maxChars: number) {
     const result = await this.db.execute(sql`
       SELECT seq, CASE WHEN kind = 'user_message' THEN 'user' ELSE 'assistant' END AS role,

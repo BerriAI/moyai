@@ -12,6 +12,7 @@ import { LiteLLMGateway } from "../gateway/litellm.js"
 import { SessionOrchestrator } from "./lifecycle.js"
 import { OpenSandboxProvider } from "./opensandbox.js"
 import { createCheckpointStorage } from "./storage.js"
+import { LocalWarmSlots } from "./warm-slots.js"
 
 test("connect consults authoritative state and rejects a Failed sandbox despite 200 lookups", async t => {
   let host!: string
@@ -76,7 +77,8 @@ async function incidentFixture(t: TestContext, durable = false) {
   })
   const store = durable ? new PostgresStore(databaseUrl!) : new MemoryStore()
   await store.init()
-  const provider = new OpenSandboxProvider(config)
+  const slots = store instanceof PostgresStore ? store.warmSlots(config.internalUrl) : new LocalWarmSlots()
+  const provider = new OpenSandboxProvider(config, undefined, slots)
   t.after(() => provider.close())
   const states = new Map<string, string>()
   const podBySandbox = new Map<string, string>()
@@ -134,8 +136,12 @@ async function incidentFixture(t: TestContext, durable = false) {
   const sessions = new SessionOrchestrator(config, store, provider, storage, new LiteLLMGateway(config))
   const userId = "owner"
   const session = await sessions.createSession({ userId })
+  const beforeStoreClose: Array<() => Promise<unknown>> = []
   t.after(async () => {
-    try { await store.deleteSession(session.id) } finally { await store.close() }
+    try {
+      for (const cleanup of beforeStoreClose) await cleanup()
+      await store.deleteSession(session.id)
+    } finally { await store.close() }
   })
   async function turn(prompt: string) {
     const { run } = await sessions.startTurn({ sessionId: session.id, userId, prompt })
@@ -144,7 +150,7 @@ async function incidentFixture(t: TestContext, durable = false) {
     assert.ok(finished?.finishedAt, "turn did not finish")
     return finished
   }
-  return { store, storage, sessions, session, states, podBySandbox, pods, healthy, turn, renew, kill, allocations: () => created }
+  return { store, storage, slots, sessions, session, states, podBySandbox, pods, healthy, turn, renew, kill, beforeStoreClose, allocations: () => created }
 }
 
 test("retries a transient non-durable activity probe without sending an unfenced prompt", async t => {
@@ -274,6 +280,48 @@ test("the idle reaper releases a legacy sandbox bound to a different session wit
   assert.equal(f.kill.mock.callCount(), 1)
   assert.equal((await f.store.getSession(f.session.id))?.sandboxId, null)
 })
+
+for (const durable of [false, true]) {
+  for (const owner of ["another session", "a warm slot"]) {
+    test(`the idle reaper preserves a stale sandbox still held by ${owner} (${durable ? "postgres" : "memory"})`, {
+      skip: durable && !databaseUrl,
+    }, async t => {
+      const f = await incidentFixture(t, durable)
+      const sandboxId = randomUUID()
+      const endpoint = "http://pod-1.test"
+      const other = await f.sessions.createSession({ userId: "other-owner" })
+      f.beforeStoreClose.push(() => f.store.deleteSession(other.id))
+      f.podBySandbox.set(sandboxId, endpoint)
+      f.pods.set(endpoint, f.healthy(sandboxId, other.id, 1))
+      await f.store.updateSession(f.session.id, {
+        status: "failed", sandboxId, sandboxEndpoint: endpoint,
+        writerEpoch: 1, lastActiveAt: new Date(0).toISOString(),
+      })
+      if (owner === "another session") {
+        await f.store.updateSession(other.id, {
+          status: "running", sandboxId, sandboxEndpoint: endpoint, writerEpoch: 1,
+        })
+        f.pods.get(endpoint)!.activity.canRelease = false
+      } else {
+        const slots = f.store instanceof PostgresStore ? f.store.warmSlots(randomUUID()) : f.slots
+        const reserved = await slots.reserve(1, 60_000)
+        assert.ok(reserved)
+        assert.equal(await slots.record({ ...reserved, sandboxId }), true)
+        f.beforeStoreClose.push(() => slots.free(reserved))
+      }
+
+      await f.sessions.reapIdleSessions()
+      await f.sessions.reapIdleSessions()
+
+      const session = await f.store.getSession(f.session.id)
+      assert.equal(session?.sandboxId, null)
+      assert.equal(session?.sandboxEndpoint, null)
+      assert.equal(f.kill.mock.callCount(), 0)
+      assert.equal(f.renew.mock.callCount(), 0)
+      if (owner === "another session") assert.equal((await f.store.getSession(other.id))?.sandboxId, sandboxId)
+    })
+  }
+}
 
 for (const [description, sandboxId, sessionId] of [
   ["another unbound sandbox", "wrong-sandbox", null],

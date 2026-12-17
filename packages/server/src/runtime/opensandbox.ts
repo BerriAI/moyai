@@ -246,6 +246,7 @@ export interface SandboxProvider {
   release(sandboxId: string, endpoint?: string, sessionId?: string): Promise<void>
   connect?(sandboxId: string): Promise<RunnerEndpoint>
   renew?(sandboxId: string, seconds: number, signal?: AbortSignal): Promise<void>
+  hasLocalWarmSandbox?(sandboxId: string): boolean
   /** Bounded, best-effort control-plane diagnosis of why a sandbox stopped serving its runner. */
   diagnoseFailure?(sandboxId: string, signal?: AbortSignal): Promise<SandboxFailureDiagnosis | undefined>
   checkActivity(endpoint: string, headers?: Record<string, string>): Promise<RunnerActivity>
@@ -355,6 +356,10 @@ export class OpenSandboxProvider implements SandboxProvider {
 
   private async warmSlots(): Promise<WarmSlots> {
     return this.generationSlots ? await this.generationSlots : this.slots
+  }
+
+  hasLocalWarmSandbox(sandboxId: string): boolean {
+    return this.slots instanceof LocalWarmSlots && this.slots.hasSandbox(sandboxId)
   }
 
   private async fill(blueprint: Blueprint) {

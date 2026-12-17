@@ -1455,16 +1455,22 @@ export class SessionOrchestrator {
       return unbound!
     }
     const unbound = await (recovery ? this.writeRun(run, recovery, clear) : this.store.withSession(session.id, clear))
-    this.releaseStaleSandbox(session)
+    void this.releaseStaleSandbox(session)
     return unbound
   }
 
-  private releaseStaleSandbox(session: Session) {
+  private async releaseStaleSandbox(session: Session) {
     const { sandboxId, sandboxEndpoint } = session
     if (!sandboxId) return
-    void this.sandboxes.release(sandboxId, sandboxEndpoint ?? undefined, session.id).catch(error => {
+    try {
+      const bound = this.store instanceof PostgresStore
+        ? await this.store.hasSandboxBinding(sandboxId)
+        : (await this.store.listSessions()).some(current => current.sandboxId === sandboxId)
+      if (bound || this.sandboxes.hasLocalWarmSandbox?.(sandboxId)) return
+      await this.sandboxes.release(sandboxId, sandboxEndpoint ?? undefined, session.id)
+    } catch (error) {
       if (!isDeletedSandbox(error)) console.warn(`Could not release stale sandbox ${sandboxId}.`)
-    })
+    }
   }
 
   private prepareGitHubContext(session: Session, actor: TurnActor) {
@@ -1754,7 +1760,7 @@ export class SessionOrchestrator {
         const finished = !recovery
           ? await this.store.withSession(sessionId, tx => apply(tx))
           : await this.writeRun(run, recovery, apply, allowCancelledAllocationFailure)
-        if (finished && released) this.releaseStaleSandbox(released)
+        if (finished && released) void this.releaseStaleSandbox(released)
         reapAfterTurn = Boolean(finished && !released && followup?.run.sessionId !== sessionId)
         if (finished && status === "failed") {
           span.setStatus({ code: SpanStatusCode.ERROR, message: text })
@@ -2392,13 +2398,13 @@ export class SessionOrchestrator {
 
       const { endpoint, headers } = await this.runner(session)
       const activity = await this.sandboxes.checkActivity(endpoint, headers)
-      if (!activity.canRelease) {
-        throw Object.assign(new Error(activity.reason ?? "Cannot release sandbox while work is active"), { statusCode: 409 })
-      }
       if ((activity.sessionId != null && activity.sessionId !== session.id) ||
           (activity.sandboxId !== undefined && activity.sandboxId !== session.sandboxId) ||
           activity.writerEpoch > session.writerEpoch) {
         throw new StaleSandboxError(session.sandboxId, "its endpoint no longer serves this workspace")
+      }
+      if (!activity.canRelease) {
+        throw Object.assign(new Error(activity.reason ?? "Cannot release sandbox while work is active"), { statusCode: 409 })
       }
       if (activity.needsRestore) {
         if (fork) throw new Error("The workspace is unavailable for a fresh checkpoint. Resume the session before switching agents.")
@@ -2842,7 +2848,7 @@ export class SessionOrchestrator {
     } catch (error) {
       if (isUnusableSandbox(error)) {
         if (await this.forgetDeletedSandbox(s).catch(() => false)) {
-          if (!isDeletedSandbox(error)) this.releaseStaleSandbox(s)
+          if (!isDeletedSandbox(error)) await this.releaseStaleSandbox(s)
           await this.emitEvent(s.id, null, "sandbox_released", { sandboxId: s.sandboxId }).catch(() => {
             console.warn(`Could not publish sandbox release for session ${s.id}.`)
           })
