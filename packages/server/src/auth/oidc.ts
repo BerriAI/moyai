@@ -720,7 +720,10 @@ export class OidcLogin implements DelegatedGatewayLogin {
         if (error instanceof SignInRequired) return null
         if (gatewayRejected(saved.tokens)) {
           unavailable = true
-          return this.seal(purpose, { ...saved, tokens: { ...saved.tokens, rejectedByGateway: true } })
+          return this.seal(purpose, {
+            ...saved, refreshingAt: firstAttempt ? undefined : saved.refreshingAt,
+            tokens: { ...saved.tokens, rejectedByGateway: true },
+          })
         }
         throw new RenewalUnavailable()
       }

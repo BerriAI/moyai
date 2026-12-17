@@ -1232,6 +1232,7 @@ describe("OIDC recovery during a running turn", () => {
     "silent", "expired", "rejected", "opaque", "outage", "new-login",
     "logout", "revoked", "interrupted", "different-team", "upstream-401",
     "gateway-expired", "gateway-still-expired", "gateway-expired-no-refresh", "gateway-outage", "gateway-reused-bearer",
+    "gateway-outage-reused-bearer", "gateway-outage-invalid-grant",
   ] as const) {
     it(`keeps the active model request bound to its owner (${mode})`, { timeout: 10_000 }, async t => {
       const key = makeKeyPair("ES256", "example-run")
@@ -1242,8 +1243,10 @@ describe("OIDC recovery during a running turn", () => {
       let currentToken = ""
       let team = "example-team"
       const gatewayExpires = mode.startsWith("gateway-")
+      const outageThenRejection = mode === "gateway-outage-reused-bearer" || mode === "gateway-outage-invalid-grant"
+      const gatewayReauthentication = mode === "gateway-reused-bearer" || outageThenRejection
       const renewable = ["rejected", "opaque", "outage", "silent", "gateway-expired", "gateway-still-expired",
-        "gateway-outage", "gateway-reused-bearer"].includes(mode)
+        "gateway-outage"].includes(mode) || gatewayReauthentication
       let signIns = 0
       t.mock.method(Date, "now", () => now)
       t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
@@ -1254,8 +1257,9 @@ describe("OIDC recovery during a running turn", () => {
             refreshes++
             if (mode === "rejected") return Response.json({ error: "invalid_grant" }, { status: 400 })
             if (mode === "opaque") return Response.json({ access_token: "example-opaque" })
-            if (mode === "gateway-outage" && refreshes === 1) return new Response(null, { status: 503 })
-            if (mode === "gateway-reused-bearer") return Response.json({ access_token: "example-opaque" })
+            if ((mode === "gateway-outage" || outageThenRejection) && refreshes === 1) return new Response(null, { status: 503 })
+            if (mode === "gateway-outage-invalid-grant") return Response.json({ error: "invalid_grant" }, { status: 400 })
+            if (gatewayReauthentication) return Response.json({ access_token: "example-opaque" })
             // Both the optional metadata lookup and model authorization attempt renewal.
             if (mode === "outage" && refreshes <= 2) return new Response(null, { status: 503 })
           } else signIns++
@@ -1270,7 +1274,7 @@ describe("OIDC recovery during a running turn", () => {
         if (gatewayExpires && requests > 1 && (
           !refreshes || mode === "gateway-still-expired" ||
           (mode === "gateway-outage" && refreshes === 1) ||
-          (mode === "gateway-reused-bearer" && signIns === 1)
+          (gatewayReauthentication && signIns === 1)
         )) {
           return Response.json({ error: { message: "Token Expired", type: "auth_error" } }, { status: 401 })
         }
@@ -1324,7 +1328,7 @@ describe("OIDC recovery during a running turn", () => {
             return event
           })
         }
-        if (mode === "gateway-reused-bearer") {
+        if (gatewayReauthentication) {
           const append = store.appendEvent.bind(store)
           let waiting!: () => void
           const status = new Promise<void>(resolve => { waiting = resolve })
@@ -1335,17 +1339,19 @@ describe("OIDC recovery during a running turn", () => {
           })
           const result = post()
           await Promise.race([status, result.then(() => assert.fail("The request did not wait for a new sign-in"))])
+          const expectedRefreshes = outageThenRejection ? 2 : 1
           assert.equal(requests, 2)
-          assert.equal(refreshes, 1)
+          assert.equal(refreshes, expectedRefreshes)
           await assert.rejects(oidc.identify(cookie), SignInRequired)
-          assert.equal((await oidc.grantStatus(user.id))?.reason, "rejected")
-          assert.equal(refreshes, 1)
+          const reason = (await oidc.grantStatus(user.id))?.reason
+          assert.equal(refreshes, expectedRefreshes)
           now += 1_000
           await signIn(cookie)
           const response = await result
           assert.equal(response.statusCode, 200)
           assert.match(response.body, /data: done/)
           assert.equal(requests, 3)
+          assert.equal(reason, "rejected")
           return
         }
         const response = await post()
