@@ -818,8 +818,15 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal((await server.store.getSession(sessionId))?.sandboxId, session.sandboxId)
   })
 
-  it("reaps a zero-idle-timeout sandbox after control finalizes an interrupt", async t => {
-    const { server, createSource } = await harnessSwitchFixture(t)
+  it("reaps a zero-idle-timeout sandbox without blocking interrupt delivery", async t => {
+    let started!: () => void
+    let resume!: () => void
+    const checkpointStarted = new Promise<void>(resolve => { started = resolve })
+    const checkpointGate = new Promise<void>(resolve => { resume = resolve })
+    const { server, createSource } = await harnessSwitchFixture(t, async () => {
+      started()
+      await checkpointGate
+    })
     const sessionId = await createSource("Start work")
     const [run] = await server.store.listRuns(sessionId)
     await server.store.updateRun(run!.id, { status: "running", finishedAt: null })
@@ -836,10 +843,22 @@ describe("@moyai/server end-to-end lifecycle", () => {
     }
     orchestrator.config.blueprintIdleTimeouts = { "portable-default": 0 }
 
-    assert.equal(await server.orchestrator.deliverControl({
+    const delivery = server.orchestrator.deliverControl({
       id: `interrupt-${run!.id}`, kind: "interrupt", runId: run!.id, sessionId,
-    }), true)
+    })
+    try {
+      assert.equal(await Promise.race([
+        Promise.all([delivery, checkpointStarted]).then(([delivered]) => delivered),
+        delay(2000, false, { ref: false }),
+      ]), true)
+    } finally {
+      resume()
+    }
     assert.equal((await server.store.getRun(run!.id))?.status, "interrupted")
+    for (let attempt = 0; attempt < 150; attempt++) {
+      if ((await server.store.listEvents(sessionId)).some(event => event.kind === "sandbox_released")) break
+      await delay(20)
+    }
     assert.equal((await server.store.getSession(sessionId))?.status, "paused")
     assert.ok((await server.store.listEvents(sessionId)).some(event => event.kind === "sandbox_released"))
   })

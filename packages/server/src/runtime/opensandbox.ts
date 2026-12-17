@@ -514,15 +514,17 @@ export class OpenSandboxProvider implements SandboxProvider {
     const budget = this.sandboxBudget()
     const initialSeconds = Math.max(seconds, this.config.openSandboxReadyTimeoutSeconds + leaseMarginSeconds)
     const sandbox = await this.create(blueprint, initialSeconds, budget)
-    try {
-      const runner = await this.readyRunner(sandbox, budget)
-      if (initialSeconds > seconds) await this.renew(sandbox.id, seconds, AbortSignal.timeout(5000))
-      return { sandbox, runner }
-    } catch (error) {
+    const runner = await this.readyRunner(sandbox, budget).catch(async error => {
       await this.manager.killSandbox(sandbox.id, AbortSignal.timeout(5000)).catch(() => {})
       await sandbox.close()
       throw error
+    })
+    if (initialSeconds > seconds) {
+      await this.renew(sandbox.id, seconds, AbortSignal.timeout(5000)).catch(() => {
+        console.warn(`Could not shorten the startup lease for sandbox ${sandbox.id}.`)
+      })
     }
+    return { sandbox, runner }
   }
 
   private async probeRunner({ endpoint, headers }: RunnerEndpoint, signal?: AbortSignal) {

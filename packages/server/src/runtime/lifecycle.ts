@@ -266,6 +266,7 @@ export class SessionBusy extends Error {
 }
 
 class SessionCheckpointing extends SessionBusy {}
+class SessionHasUnfinishedRun extends SessionBusy {}
 
 export type WorkspaceTools = (
   session: Session, run: Run, actor: TurnActor, source: unknown,
@@ -2343,7 +2344,7 @@ export class SessionOrchestrator {
             } else await this.finishRun(tx, active, "interrupted", "Run interrupted by user")
             return { delivered: true, finalized: true }
           })
-          if (delivered.finalized) await this.reapAfterTurn(session.id)
+          if (delivered.finalized) void this.reapAfterTurn(session.id)
           return delivered.delivered
         } else if (command.kind === "approval") {
           const approval = await this.store.getApproval(command.id)
@@ -2383,10 +2384,10 @@ export class SessionOrchestrator {
         if (fork) throw new Error("The workspace is unavailable for a fresh checkpoint. Resume the session before switching agents.")
         await this.store.withSession(sessionId, async (tx, current) => {
           if (!["idle", "failed"].includes(current.status) || current.writerEpoch !== session.writerEpoch ||
-              current.sandboxId !== session.sandboxId || current.latestEventSeq !== session.latestEventSeq ||
-              (idleReap && await tx.hasUnfinishedRun(sessionId))) {
+              current.sandboxId !== session.sandboxId || current.latestEventSeq !== session.latestEventSeq) {
             throw new SessionBusy()
           }
+          if (idleReap && await tx.hasUnfinishedRun(sessionId)) throw new SessionHasUnfinishedRun()
           await tx.updateSession(sessionId, { ...lostWorkspace(current), status: "paused" })
         })
         await this.sandboxes.release(session.sandboxId, session.sandboxEndpoint, sessionId)
@@ -2404,9 +2405,11 @@ export class SessionOrchestrator {
       const previousStatus = await this.store.withSession(sessionId, async (tx, current) => {
         if (!["idle", "failed"].includes(current.status) || current.writerEpoch !== session.writerEpoch ||
             current.sandboxId !== session.sandboxId || current.sandboxEndpoint !== session.sandboxEndpoint ||
-            current.latestEventSeq !== session.latestEventSeq ||
-            ((idleReap || fork || !this.durable) && await tx.hasUnfinishedRun(sessionId))) {
+            current.latestEventSeq !== session.latestEventSeq) {
           throw new SessionBusy()
+        }
+        if ((idleReap || fork || !this.durable) && await tx.hasUnfinishedRun(sessionId)) {
+          throw new SessionHasUnfinishedRun()
         }
         await tx.updateSession(sessionId, { status: "checkpointing" })
         return current.status
@@ -2824,7 +2827,8 @@ export class SessionOrchestrator {
             console.warn(`Could not publish sandbox release for session ${s.id}.`)
           })
         }
-      } else if (!(error instanceof SandboxNotReady) && blueprint) {
+      } else if (blueprint && (error instanceof SessionHasUnfinishedRun ||
+        !(error instanceof SandboxNotReady || error instanceof SessionBusy))) {
         await this.sandboxes.renew?.(s.sandboxId, leaseSeconds(blueprint, this.config)).catch(() => {})
       }
       return false

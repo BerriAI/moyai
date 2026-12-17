@@ -108,6 +108,34 @@ describe("OpenSandbox ready timeout configuration", () => {
     assert.deepEqual(renew.mock.calls[0]?.arguments, ["cold-sandbox", 180])
     assert.deepEqual(calls, ["create", "ready", "renew"])
   })
+
+  it("keeps a ready cold sandbox when shortening its startup lease fails", async t => {
+    const close = t.mock.fn(async () => {})
+    const create = t.mock.method(Sandbox, "create", async (_opts: Parameters<typeof Sandbox.create>[0]) => ({
+      id: "cold-sandbox",
+      getEndpoint: async () => ({ endpoint: "http://127.0.0.1:8788", headers: {} }),
+      close,
+    }) as unknown as Sandbox)
+    t.mock.method(globalThis, "fetch", async () => new Response("ok"))
+    const renew = t.mock.method(SandboxManager.prototype, "renewSandbox", async () => {
+      throw new Error("Lease service unavailable")
+    })
+    const kill = t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
+    const warn = t.mock.method(console, "warn", () => {})
+    const provider = new OpenSandboxProvider(loadConfig({
+      OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+      MOYAI_BLUEPRINT_IDLE_TIMEOUTS: JSON.stringify({ "portable-default": 0 }),
+    }))
+    t.after(() => provider.close())
+
+    const allocation = await provider.allocate("session", DEFAULT_BLUEPRINTS[0])
+    assert.equal(allocation.sandboxId, "cold-sandbox")
+    assert.equal(create.mock.calls[0]?.arguments[0].timeoutSeconds, 360)
+    assert.equal(renew.mock.callCount(), 1)
+    assert.equal(kill.mock.callCount(), 0)
+    assert.equal(close.mock.callCount(), 1)
+    assert.match(String(warn.mock.calls[0]?.arguments[0]), /Could not shorten the startup lease/)
+  })
 })
 
 it("cancels the OpenSandbox checkpoint lease renewal request", { timeout: 5000 }, async t => {
