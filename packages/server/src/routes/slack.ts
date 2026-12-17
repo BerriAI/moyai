@@ -1,8 +1,9 @@
-import type { FastifyInstance, FastifyRequest } from "fastify"
+import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import { getRequestUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import { SignInRequired } from "../gateway/login.js"
+import { registerSlackReceiver } from "../slack/receiver.js"
 import { serveAttachment } from "../slack/files.js"
 import type { SlackWorkspace } from "../slack/workspace.js"
 import { invalidProfileLink, WorkspaceError } from "../workspace/messages.js"
@@ -33,76 +34,12 @@ function readProfileLink(body: unknown) {
   return parsed.data
 }
 
-function trimTrailingSlashes(value: string): string {
-  let end = value.length
-  while (end > 0 && value.charCodeAt(end - 1) === 47) end--
-  return value.slice(0, end)
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value)
 }
 
 export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, slack?: SlackWorkspace) {
-  const baseUrl = trimTrailingSlashes(config.publicUrl)
-  const secureCookie = baseUrl.startsWith("https://")
-
-  // Public signed HTTP Events API webhook (Slack retries if not acknowledged within 3s).
-  app.register(async events => {
-    const rawBodies = new WeakMap<FastifyRequest, Buffer>()
-    const parseJson = events.getDefaultJsonParser("error", "error")
-    events.removeContentTypeParser("application/json")
-    events.addContentTypeParser<Buffer>("application/json", { parseAs: "buffer" }, (request, body, done) => {
-      rawBodies.set(request, body)
-      parseJson(request, body.toString("utf8"), done)
-    })
-    events.post("/hooks/slack/events", { bodyLimit: 131_072 }, async (request, reply) => {
-      if (!slack) return reply.code(401).send({ error: "Slack integration is not configured." })
-      const verified = await slack.verifySignature(request.headers, rawBodies.get(request))
-      if (!verified) return reply.code(401).send({ error: "Invalid Slack signature." })
-      const body = request.body
-      if (isRecord(body) && body.type === "url_verification" && typeof body.challenge === "string") {
-        return { challenge: body.challenge }
-      }
-      if (verified.settings?.botToken && isRecord(body) && body.type === "event_callback") {
-        await slack.observeEvent(body, verified.settings)
-        await slack.handleEvent(body, verified.settings)
-      }
-      return { ok: true }
-    })
-    // Signed interactivity webhook (block_actions). Slack posts a form whose
-    // `payload` field is JSON and expects an acknowledgement within 3s.
-    events.addContentTypeParser<Buffer>("application/x-www-form-urlencoded", { parseAs: "buffer" }, (request, body, done) => {
-      rawBodies.set(request, body)
-      try {
-        done(null, Object.fromEntries(new URLSearchParams(body.toString("utf8"))))
-      } catch (error) {
-        done(error as Error)
-      }
-    })
-    // block_actions payloads echo the full source message (up to 100 dropdown
-    // options) URL-encoded, so they run far larger than Events API bodies.
-    events.post("/hooks/slack/interactive", { bodyLimit: 1_048_576 }, async (request, reply) => {
-      if (!slack) return reply.code(401).send({ error: "Slack integration is not configured." })
-      const verified = await slack.verifySignature(request.headers, rawBodies.get(request))
-      if (!verified) return reply.code(401).send({ error: "Invalid Slack signature." })
-      const body = request.body
-      if (verified.settings?.botToken && isRecord(body) && typeof body.payload === "string") {
-        let payload: unknown
-        try {
-          payload = JSON.parse(body.payload)
-        } catch {
-          return { ok: true }
-        }
-        try {
-          await slack.acceptInteraction(payload, verified.settings)
-        } catch {
-          return reply.code(503).send({ error: "Could not accept Slack interaction." })
-        }
-      }
-      return { ok: true }
-    })
-  })
+  registerSlackReceiver(app, slack, config.slackApp?.signingSecret)
 
   app.register(async routes => {
     // Avoid reflecting credentials through parser, SDK or database errors.
@@ -128,6 +65,7 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
       })
       return
     }
+    const baseUrl = slack.publicUrl
     routes.get("/api/admin/integrations/slack", async () => {
       return slack.status()
     })
@@ -148,7 +86,7 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
       reply.setCookie(oauthStateCookie, stateCookie, {
         httpOnly: true,
         sameSite: "lax",
-        secure: secureCookie,
+        secure: baseUrl.startsWith("https://"),
         path: "/api/admin/integrations/slack/oauth/callback",
         maxAge: 600,
       })

@@ -1,4 +1,5 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
+import { InstallProvider, type InstallationStore } from "@slack/oauth"
 import { WebClient } from "@slack/web-api"
 import { slackBotScopes, slackInstallScopes, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackThreadPage } from "@moyai/shared"
 import { slackifyMarkdown } from "slackify-markdown"
@@ -38,6 +39,7 @@ export interface SlackAppCredentials {
 
 export interface SlackOAuthToken {
   botToken: string
+  installerId?: string
   refreshToken?: string
   expiresIn?: number
 }
@@ -46,19 +48,17 @@ export interface SlackBotIdentity {
   workspaceId: string
   workspace: string
   botUserId: string
+  botId?: string
   bot: string
 }
 
-export interface SlackSettings extends SlackAppCredentials {
+export interface SlackSettings extends SlackAppCredentials, Partial<SlackBotIdentity> {
   installation: string
   revision: string
   botToken?: string
+  installerId?: string
   refreshToken?: string
   tokenExpiresAt?: number
-  workspaceId?: string
-  botUserId?: string
-  workspace?: string
-  bot?: string
 }
 
 interface OAuthStatePayload {
@@ -83,10 +83,11 @@ export interface SlackOAuthExchangeParams {
   redirectUri: string
 }
 
-export interface SlackOAuthRefreshParams {
-  clientId: string
-  clientSecret: string
-  refreshToken: string
+function installProvider(settings: SlackSettings, installationStore?: InstallationStore) {
+  return new InstallProvider({
+    clientId: settings.clientId, clientSecret: settings.clientSecret,
+    stateSecret: settings.clientSecret, clientOptions: slackClientOptions, installationStore,
+  })
 }
 
 function trimTrailingSlashes(value: string): string {
@@ -170,26 +171,40 @@ async function exchangeOAuthCode({ clientId, clientSecret, code, redirectUri }: 
   }
   return {
     botToken: response.access_token,
+    installerId: response.authed_user?.id,
     ...(typeof response.refresh_token === "string" && response.refresh_token ? { refreshToken: response.refresh_token } : {}),
     ...(typeof response.expires_in === "number" && response.expires_in > 0 ? { expiresIn: response.expires_in } : {}),
   }
 }
 
-async function refreshOAuthToken({ clientId, clientSecret, refreshToken }: SlackOAuthRefreshParams): Promise<SlackOAuthToken> {
-  const response = await new WebClient(undefined, slackClientOptions).oauth.v2.access({
-    client_id: clientId,
-    client_secret: clientSecret,
-    grant_type: "refresh_token",
-    refresh_token: refreshToken,
-  }).catch(() => null)
-  if (!response?.ok || typeof response.access_token !== "string" || !response.access_token) {
-    throw new WorkspaceError("Could not refresh the Slack bot token. Reinstall the Slack app.", 502)
-  }
-  return {
-    botToken: response.access_token,
-    ...(typeof response.refresh_token === "string" && response.refresh_token ? { refreshToken: response.refresh_token } : {}),
-    ...(typeof response.expires_in === "number" && response.expires_in > 0 ? { expiresIn: response.expires_in } : {}),
-  }
+// Called inside the installation row lock. Adapt existing encrypted records to
+// @slack/oauth without introducing a second store or persisting user tokens.
+async function refreshOAuthToken(settings: SlackSettings) {
+  const { workspaceId, botToken, botUserId, refreshToken, tokenExpiresAt } = settings
+  const failed = () => new WorkspaceError("Could not refresh the Slack bot token. Reinstall the Slack app.", 502)
+  if (!workspaceId || !botToken || !botUserId || !refreshToken || !tokenExpiresAt) throw failed()
+  let rotated: { botToken: string; refreshToken: string; tokenExpiresAt: number } | undefined
+  const provider = installProvider(settings, {
+    async fetchInstallation() {
+      return {
+        authVersion: "v2", team: { id: workspaceId }, enterprise: undefined,
+        // Older installations predate the installer and bot IDs. Rotation uses the refresh token.
+        user: { id: settings.installerId ?? "", token: undefined, scopes: undefined },
+        bot: { id: settings.botId ?? "", userId: botUserId, scopes: [...slackBotScopes],
+          token: botToken, refreshToken, expiresAt: Math.floor(tokenExpiresAt / 1000) },
+      }
+    },
+    async storeInstallation({ bot }) {
+      if (!bot?.token || bot.token === botToken || !bot.refreshToken || !bot.expiresAt
+        || !Number.isSafeInteger(bot.expiresAt) || bot.expiresAt <= Date.now() / 1000) throw failed()
+      rotated = { botToken: bot.token, refreshToken: bot.refreshToken, tokenExpiresAt: bot.expiresAt * 1000 }
+    },
+  })
+  await provider.authorize({ teamId: workspaceId, enterpriseId: undefined, isEnterpriseInstall: false })
+    .catch(() => { throw failed() })
+  // The SDK can return the old token after a failed refresh. Only a stored rotation is usable.
+  if (!rotated) throw failed()
+  return rotated
 }
 
 async function testSlackToken(botToken: string): Promise<SlackBotIdentity> {
@@ -204,6 +219,7 @@ async function testSlackToken(botToken: string): Promise<SlackBotIdentity> {
     workspaceId: bot.team_id,
     workspace: bot.team || bot.team_id,
     botUserId: bot.user_id,
+    botId: bot.bot_id,
     bot: bot.user || bot.user_id,
   }
 }
@@ -346,11 +362,10 @@ export class SlackWorkspace {
   private readonly profiles: SlackProfiles
   private readonly box: SecretBox
   private readonly sessionSecret: string
-  private readonly publicUrl: string
+  readonly publicUrl: string
   private readonly providedApp?: SlackAppCredentials
   private readonly abort = new AbortController()
   private timer?: NodeJS.Timeout
-  private refreshing?: Promise<string>
 
   constructor(
     private readonly store: Store,
@@ -606,12 +621,12 @@ export class SlackWorkspace {
       revision: settings.revision,
       expiresAt: Date.now() + oauthStateTtlMs,
     }
-    const url = new URL("https://slack.com/oauth/v2/authorize")
-    url.searchParams.set("client_id", settings.clientId)
-    url.searchParams.set("scope", slackInstallScopes.join(","))
-    url.searchParams.set("redirect_uri", this.redirectUrl)
-    url.searchParams.set("state", nonce)
-    return { url: url.toString(), stateCookie: this.box.seal(oauthStateKey, statePayload) }
+    // Only the opaque nonce goes to Slack. The callback checks the encrypted
+    // cookie against both the initiating admin and the saved app revision.
+    const url = await installProvider(settings).generateInstallUrl({
+      scopes: [...slackInstallScopes], redirectUri: this.redirectUrl,
+    }, true, nonce)
+    return { url, stateCookie: this.box.seal(oauthStateKey, statePayload) }
   }
 
   async completeOAuth(userId: string, code: string, state: string, stateCookie: string | undefined): Promise<SlackStatus> {
@@ -643,6 +658,7 @@ export class SlackWorkspace {
         ...previous,
         ...identity,
         botToken: token.botToken,
+        installerId: token.installerId,
         refreshToken: token.refreshToken,
         tokenExpiresAt,
         revision: randomUUID(),
@@ -652,26 +668,10 @@ export class SlackWorkspace {
     return this.status()
   }
 
-  async verifySignature(headers: Record<string, string | string[] | undefined>, rawBody: Buffer | undefined) {
-    if (!rawBody) return null
-    const timestamp = headers["x-slack-request-timestamp"]
-    const signature = headers["x-slack-signature"]
-    if (typeof timestamp !== "string" || !/^\d+$/.test(timestamp) || typeof signature !== "string" || !/^v0=[a-f0-9]{64}$/.test(signature)) {
-      return null
-    }
-    const seconds = Number(timestamp)
-    if (!Number.isSafeInteger(seconds) || Math.abs(Date.now() / 1000 - seconds) > 300) return null
-    const settings = await this.current()
-    const signingSecret = settings?.signingSecret ?? this.providedApp?.signingSecret
-    if (!signingSecret) return null
-    const expected = `v0=${createHmac("sha256", signingSecret).update(`v0:${timestamp}:`).update(rawBody).digest("hex")}`
-    return equalSecret(signature, expected) ? { settings } : null
-  }
-
   async botClient(installation: string) {
     const token = await this.activeBotToken(installation)
     if (!token) throw new WorkspaceError("Slack is disconnected.", 409)
-    return new WebClient(token, { timeout: 10_000, retryConfig: { retries: 0 }, rejectRateLimitedCalls: true })
+    return new WebClient(token, slackClientOptions)
   }
 
   private async activeBotToken(expectedInstallation: string): Promise<string | null> {
@@ -680,15 +680,8 @@ export class SlackWorkspace {
     if (!settings.refreshToken || !settings.tokenExpiresAt || Date.now() < settings.tokenExpiresAt - refreshBufferMs) {
       return settings.botToken
     }
-    if (!this.refreshing) {
-      this.refreshing = this.rotateBotToken(expectedInstallation).finally(() => {
-        this.refreshing = undefined
-      })
-    }
-    return this.refreshing
-  }
-
-  private async rotateBotToken(expectedInstallation: string): Promise<string> {
+    // The grant lock serializes rotations even across replicas. Re-read the
+    // installation under that lock before consuming a single-use refresh token.
     let resolved: string | undefined
     await this.store.updateGatewayGrant(settingsKey, async raw => {
       const latest = this.decode(raw)
@@ -699,19 +692,9 @@ export class SlackWorkspace {
         resolved = latest.botToken
         return raw
       }
-      const rotated = await this.refreshToken({
-        clientId: latest.clientId,
-        clientSecret: latest.clientSecret,
-        refreshToken: latest.refreshToken,
-      })
+      const rotated = await this.refreshToken(latest)
       resolved = rotated.botToken
-      const next: SlackSettings = {
-        ...latest,
-        botToken: rotated.botToken,
-        refreshToken: rotated.refreshToken ?? latest.refreshToken,
-        tokenExpiresAt: rotated.expiresIn ? Date.now() + rotated.expiresIn * 1000 : undefined,
-      }
-      return this.box.seal(settingsKey, next)
+      return this.box.seal(settingsKey, { ...latest, ...rotated })
     })
     return resolved!
   }

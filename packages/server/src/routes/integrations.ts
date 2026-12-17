@@ -1,10 +1,11 @@
-import { createHmac, randomUUID, timingSafeEqual } from "node:crypto"
+import { randomUUID, timingSafeEqual } from "node:crypto"
 import { trace } from "@opentelemetry/api"
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import { ConnectionSchema, IntegrationProviderSchema } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
+import { validSlackRequest } from "../slack/receiver.js"
 import { SignInRequired } from "../gateway/login.js"
 import type { AutomationScheduler } from "./automations.js"
 import { getRequestUser, isUserScopedAuth } from "../auth/auth.js"
@@ -17,16 +18,6 @@ export function equalSecret(actual: string, expected: string): boolean {
   const actualBytes = Buffer.from(actual)
   const expectedBytes = Buffer.from(expected)
   return actualBytes.length === expectedBytes.length && timingSafeEqual(actualBytes, expectedBytes)
-}
-
-function verifySlackRequest(request: FastifyRequest, rawBody: Buffer | undefined, secret: string): boolean {
-  const timestamp = request.headers["x-slack-request-timestamp"]
-  const signature = request.headers["x-slack-signature"]
-  if (!rawBody || typeof timestamp !== "string" || !/^\d+$/.test(timestamp) || typeof signature !== "string" || !/^v0=[a-f0-9]{64}$/.test(signature)) return false
-  const seconds = Number(timestamp)
-  if (!Number.isSafeInteger(seconds) || Math.abs(Date.now() / 1000 - seconds) > 300) return false
-  const expected = `v0=${createHmac("sha256", secret).update(`v0:${timestamp}:`).update(rawBody).digest("hex")}`
-  return equalSecret(signature, expected)
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -141,7 +132,7 @@ export function registerIntegrationRoutes(
       }
       if (secret) {
         const authorized = parsedProvider.data === "slack"
-          ? verifySlackRequest(request, rawBodies.get(request), secret)
+          ? validSlackRequest(request.headers, rawBodies.get(request), secret)
           : typeof request.headers.authorization === "string" && equalSecret(request.headers.authorization, `Bearer ${secret}`)
         if (!authorized) return reply.status(401).send({ error: "Invalid trigger credentials or signature." })
       }
