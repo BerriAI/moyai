@@ -253,7 +253,7 @@ export class SlackToolAccess {
 
   // Only the latest authenticated input can select a destination. The run
   // prompt may also contain other people's messages and attachment metadata.
-  private async requireDestination(channel: string) {
+  private async requireDestination(channel: string, requestTs?: string) {
     const { sessionId, runId } = this.grant
     if (await steeringPending(this.store, this.box, sessionId, runId)) {
       throw new WorkspaceError("A correction is pending. Confirm the destination before posting.", 403)
@@ -262,13 +262,14 @@ export class SlackToolAccess {
     const author = sourceSchema.safeParse(latest?.source)
     if (!latest?.text || !author.success || author.data.linkId !== this.binding.linkId
       || author.data.channel !== this.origin?.channel || !this.requesterIds.includes(author.data.senderId)) throw denied()
+    if (requestTs && requestTs !== author.data.ts) throw new WorkspaceError("A newer Slack request superseded this post.", 403)
     const mentions = [...latest.text.matchAll(/<#([CG][A-Z0-9]+)(?:\|[^<>|]*)?>/g)]
     const tagged = mentions.some(match => match[1] === channel)
     if (channel === this.origin.channel) {
-      // The opening request can tag sources for a local summary. A later
-      // correction tagging only other channels invalidates a pending local post.
-      if (!mentions.length || tagged || (await this.store.turnStart(sessionId, runId))?.seq === latest.seq) return
-      throw new WorkspaceError("Use the destination from the latest correction.", 403)
+      // A channel tag may be context. After a redirect, distinguish a fresh
+      // local post from one planned before the new request arrived.
+      if (!mentions.length || tagged || requestTs || (await this.store.turnStart(sessionId, runId))?.seq === latest.seq) return
+      throw new WorkspaceError("Check the latest correction. If it asks to post here, include its message ts as requestTs.", 403)
     }
     if (author.data.senderId !== this.binding.senderId || this.participants.size) throw denied()
     if (/^[UW]/.test(channel)) {
@@ -289,9 +290,9 @@ export class SlackToolAccess {
 
   // Replaying a receipt does not send anything. Only fresh deliveries need
   // the current destination, checked on both sides of Slack membership I/O.
-  async checkPost(bot: WebClient, channel: string) {
+  async checkPost(bot: WebClient, channel: string, requestTs?: string) {
     if (!this.nativeReply) return
-    await this.requireDestination(channel)
+    await this.requireDestination(channel, requestTs)
     const source = await this.sourceRoom(bot, channel)
     if (source && !localRoom(source, this.binding.workspaceId)) throw denied()
     if (/^[UW]/.test(channel)) {
@@ -301,7 +302,7 @@ export class SlackToolAccess {
       if (!localRoom(room, this.binding.workspaceId)) throw denied()
     }
     await this.validate()
-    await this.requireDestination(channel)
+    await this.requireDestination(channel, requestTs)
   }
 
   // Files and explicit replies on older turns stay in the original Slack conversation.

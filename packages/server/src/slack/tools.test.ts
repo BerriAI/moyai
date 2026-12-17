@@ -1417,11 +1417,19 @@ test("missing membership scope permits a native owner reply but never a new post
 })
 
 test("a channel mentioned for context does not block posting in the current channel", async t => {
-  const { start, call, controls, sends } = await fixture(t)
+  const { start, call, controls, sends, store } = await fixture(t)
   controls.question = "Summarize <#C5|release> and post the result here"
-  await start()
+  const { sessionId, runId } = await start()
   assert.equal((await call(1, "send_message", { channel: "C1", text: "Summary" })).isError, undefined)
-  assert.deepEqual(sends.map(s => s.channel), ["C1"])
+  const source = (await store.turnStart(sessionId, runId))!.source as Record<string, string>
+  await store.appendEvent(sessionId, runId, "user_message", {
+    source: { ...source, ts: "1700.124" }, text: "Also summarize <#C6> here",
+  })
+  const post = (channel: string, requestTs: string) => call(2, "send_message", { channel, text: "Next summary", requestTs })
+  assert.ok((await post("C1", "1700.123")).isError)
+  assert.ok((await post("C5", "1700.124")).isError)
+  assert.equal((await post("C1", "1700.124")).isError, undefined)
+  assert.deepEqual(sends.map(s => s.channel), ["C1", "C1"])
 })
 
 test("an owner can select a new thread in the current channel and redirect it with a live correction", async t => {

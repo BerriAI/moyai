@@ -58,9 +58,13 @@ function slackServer(access: SlackToolAccess) {
   }))
   const text = z.string().trim().min(1)
   const message = z.object({ ...target, text })
-  const send: ToolCallback<typeof message> = ({ text, ...target }, extra) => result(async () => {
+  const requestTs = z.string().regex(/^\d+\.\d+$/).optional().describe(
+    "Message ts of the latest Slack request. Include it when posting here after a live follow-up mentions another channel for context.",
+  )
+  const input = message.extend({ requestTs })
+  const send: ToolCallback<typeof input> = ({ text, requestTs, ...target }, extra) => result(async () => {
     const { bot, channel, threadTs } = await access.postTarget(target)
-    return access.once(extra.requestId, { channel, threadTs, text }, async () => {
+    return access.once(extra.requestId, { channel, threadTs, text, requestTs }, async () => {
       // Only a leading address on a deliberate channel post is a broadcast.
       // Leave explanations, code, DMs and ordinary thread replies alone.
       const body = access.nativeReply && /^[CG]/.test(channel)
@@ -70,13 +74,13 @@ function slackServer(access: SlackToolAccess) {
       })
       if (!sent.ok || !sent.ts) throw new WorkspaceError("Slack did not confirm delivery.")
       return { channel, ts: sent.ts }
-    }, () => access.checkPost(bot, channel))
+    }, () => access.checkPost(bot, channel, requestTs))
   })
   if (access.nativeReply) {
     const channel = z.string().regex(/^[CGUW][A-Z0-9]+$/).describe("Current channel ID, tagged channel ID, or requested DM recipient’s user ID")
     server.registerTool("send_message", {
       description: "Post a new top-level message or DM only on request. Plain text replies here. For a requested @here alert, begin the channel post with <!here>.",
-      inputSchema: z.object({ channel, text }).strict(),
+      inputSchema: z.object({ channel, text, requestTs }).strict(),
     }, send)
   } else {
     server.registerTool("send_message", { description: "Send a Slack message as Moyai to an authorized destination when the task calls for Slack delivery.", inputSchema: message }, send)
