@@ -2381,30 +2381,43 @@ test("only the owner can grant steering, and a grant never transfers the session
 })
 
 test("/sleep quiets a thread until a mention or /wake", async t => {
-  const { starts, send, reply, workspace, installation } = await sharedThread(t)
+  const { starts, send, reply, workspace, installation, controls } = await sharedThread(t)
   assert.equal(starts.length, 1)
+  // A no-op /wake still records its timestamp, so an older /sleep delivered late cannot mute.
+  assert.match((await send(reply("1700.1008", "/wake", "U2", "message")))!, /wasn’t asleep/)
+  assert.match((await send(reply("1700.1005", "/sleep", "U2", "message")))!, /wasn’t asleep/)
+  await send(reply("1700.1009", "still chatting", "U2", "message"))
+  assert.equal(starts.length, 2)
   assert.match((await send(reply("1700.101", "/sleep", "U2", "message")))!, /Going quiet/)
   // Plain replies from the owner and a steering teammate no longer start turns.
   assert.equal(await send(reply("1700.102", "status update", "U2", "message")), undefined)
   assert.equal(await send(reply("1700.103", "more chatter", "U3", "message")), undefined)
-  assert.equal(starts.length, 1)
+  assert.equal(starts.length, 2)
   // Explicit slash commands still answer while asleep.
   assert.match((await send(reply("1700.104", "/sleep", "U2", "message")))!, /Already quiet/)
   // A teammate entitled to steer can wake the thread explicitly.
   assert.match((await send(reply("1700.105", "/wake", "U3", "message")))!, /awake/)
-  // An out-of-order delivery of an older /sleep cannot undo the newer wake.
-  await send(reply("1700.1045", "/sleep", "U2", "message"))
+  // An out-of-order delivery of an older /sleep cannot undo the newer wake,
+  // and its reply reports the state that actually holds.
+  assert.match((await send(reply("1700.1045", "/sleep", "U2", "message")))!, /wasn’t asleep/)
   await send(reply("1700.106", "now do the thing", "U2", "message"))
-  assert.equal(starts.length, 2)
-  // A mention wakes the thread and runs as a normal turn.
+  assert.equal(starts.length, 3)
   assert.match((await send(reply("1700.107", "/sleep", "U3", "message")))!, /Going quiet/)
+  // A reply sent before the nap began still runs when delivered late.
+  await send(reply("1700.1065", "sent before the sleep", "U2", "message"))
+  assert.equal(starts.length, 4)
   assert.equal(await send(reply("1700.108", "quiet chatter", "U3", "message")), undefined)
+  // A mention wakes the thread and runs as a normal turn.
   await send(reply("1700.109", "pick this up", "U2"))
   await send(reply("1700.110", "follow-up", "U3", "message"))
-  assert.equal(starts.length, 4)
+  assert.equal(starts.length, 6)
+  // Someone outside the channel cannot quiet the thread, even under organization steering.
+  controls.member = false
+  assert.match((await send(reply("1700.111", "/sleep", "U3")))!, /can’t steer/)
+  controls.member = true
   // Without steering access, a teammate cannot quiet someone else's thread.
   await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
-  assert.match((await send(reply("1700.111", "/sleep", "U3")))!, /can’t steer/)
+  assert.match((await send(reply("1700.112", "/sleep", "U3")))!, /can’t steer/)
 })
 
 test("a teammate turn accepted before the default changed keeps its thread grant", async t => {
