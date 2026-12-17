@@ -28,6 +28,7 @@ interface Ticket {
   linkId: string | null
   owner: string
   until: number
+  expiresAt?: number
 }
 export interface Admission {
   linkId: string | null
@@ -59,6 +60,29 @@ export class SlackInbox {
     if (received) this.process(key, ticket)
   }
 
+  async park(request: SlackRequest, save: (tx: Store) => Promise<void>) {
+    const key = prefix + request.installation + ":" + request.message.id
+    await this.store.updateGatewayGrant(key, async (raw, tx) => {
+      if (!await tx.hasWebhookDelivery(key + ":cancelled")) await save(tx)
+      return raw
+    })
+  }
+
+  async resume(request: SlackRequest, linkId: string, take: (tx: Store) => Promise<number | undefined>) {
+    const key = prefix + request.installation + ":" + request.message.id
+    let ticket: Ticket | undefined
+    await this.store.updateGatewayGrant(key, async (raw, tx) => {
+      if (this.signal.aborted) return raw
+      const cancelled = await tx.hasWebhookDelivery(key + ":cancelled")
+      if (!cancelled) await tx.recordWebhookDelivery(key, "slack")
+      const expiresAt = await take(tx)
+      if (cancelled || expiresAt === undefined || expiresAt <= Date.now()) return raw
+      ticket = { request, linkId, expiresAt, owner: randomUUID(), until: Date.now() + leaseMs }
+      return this.box.seal(key, ticket)
+    })
+    if (ticket) this.process(key, ticket)
+  }
+
   async starting(installation: string, channel: string, threadTs: string) {
     const pending = await this.store.listGatewayGrants(`${prefix}${installation}:${channel}:`)
     return pending.some(row => {
@@ -72,6 +96,7 @@ export class SlackInbox {
     await this.store.updateGatewayGrant(key, async (_raw, tx) => {
       // Out-of-order delivery must not revive the previous text.
       await tx.recordWebhookDelivery(key, "slack")
+      await tx.recordWebhookDelivery(key + ":cancelled", "slack")
       return null
     })
   }
@@ -96,25 +121,30 @@ export class SlackInbox {
   private process(key: string, ticket: Ticket) {
     let done = false
     const owns = (raw: string | null) => this.box.open<Ticket>(key, raw)?.owner === ticket.owner
+    const active = () => ticket.expiresAt === undefined || ticket.expiresAt > Date.now()
     const current: Admission["current"] = async tx => {
-      if (this.signal.aborted || done) return false
-      if (!tx && ticket.until - Date.now() > leaseMs / 2) return owns(await this.store.getGatewayGrant(key))
+      if (this.signal.aborted || done || !active()) return false
+      if (!tx && ticket.until - Date.now() > leaseMs / 2) return owns(await this.store.getGatewayGrant(key)) && active()
       // A grant change must serialize with cancellation until its transaction commits.
       let renewed = false
       await (tx ?? this.store).updateGatewayGrant(key, async raw => {
-        if (!owns(raw)) return raw
+        if (!owns(raw) || !active()) return raw
         ticket.until = Date.now() + leaseMs
         renewed = true
         return this.box.seal(key, ticket)
       })
-      return renewed
+      return renewed && active()
     }
     const admitted = async () => {
       if (done) return
       await this.store.updateGatewayGrant(key, async raw => owns(raw) ? null : raw)
       done = true
     }
-    void this.dispatch(ticket.request, { linkId: ticket.linkId, current, admitted })
+    void Promise.resolve().then(async () => {
+      if (ticket.expiresAt === undefined || await current()) {
+        await this.dispatch(ticket.request, { linkId: ticket.linkId, current, admitted })
+      }
+    })
       .then(() => this.signal.aborted ? undefined : admitted())
       .catch(() => {
         // Errors can include private message text or Slack credentials.

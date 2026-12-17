@@ -449,7 +449,9 @@ export class SlackWorkspace {
     if (settings.workspaceId && payload.team_id === settings.workspaceId
       && typeof payload.event_id === "string" && isRecord(payload.event)) {
       const { channel, subtype, previous_message: previous, message } = payload.event
-      const changed = subtype === "message_deleted" ? previous : subtype === "message_changed" ? message : null
+      const edited = subtype === "message_changed" && isRecord(previous) && isRecord(message)
+        && typeof previous.text === "string" && typeof message.text === "string" && previous.text !== message.text
+      const changed = subtype === "message_deleted" ? previous : edited ? message : null
       if (typeof channel === "string" && isRecord(changed) && typeof changed.ts === "string") {
         await this.inbox.cancel(settings.installation, channel, changed.ts)
         if (typeof changed.user === "string") {
@@ -782,7 +784,7 @@ export class SlackWorkspace {
     url.hash = `slack_profile_link=${payload}.${this.profileLinkSignature(payload)}`
     // Park plain prompts only. A command run long after it was typed would
     // change a session or record feedback the sender no longer expects.
-    const park = !request.command && Boolean(request.message.text.trim())
+    const park = !request.command && !this.commands.isChatCommand(request.message.text) && Boolean(request.message.text.trim())
     const followUp = park ? "I’ll pick up this request once you’re linked." : "Then send your request again."
     try {
       await this.deliverEphemeral(botToken, target,
@@ -795,17 +797,24 @@ export class SlackWorkspace {
     console.info("Slack link notice delivered", { channel: request.channel, ts: request.ts })
     // The notice promises to pick the request up, so park it only once the
     // notice is out. Completing the link starts it through the normal flow.
-    if (park) await this.pendingMentions.save(request)
+    if (park) {
+      await this.inbox.park(request, tx => this.pendingMentions.save(request, tx))
+      await this.resumePendingMentions(installation, target.senderId)
+    }
   }
 
-  // Starts the sender's parked mentions as if each had just arrived, then
-  // drops them. Expired entries never run.
   private async resumePendingMentions(installation: string, senderId: string) {
     const settings = await this.current()
     if (!settings?.botToken || settings.installation !== installation) return
-    for (const request of await this.pendingMentions.take(installation, senderId)) {
-      await this.dispatch(request, settings).catch(() =>
-        console.warn("Slack pending mention dispatch failed", { channel: request.channel, ts: request.ts }))
+    const requests = await this.pendingMentions.list(installation, senderId)
+    if (!requests.length) {
+      await this.pendingMentions.prune(installation, senderId)
+      return
+    }
+    const profile = await this.messages.profile(installation, senderId)
+    if (!profile) return
+    for (const request of requests) {
+      await this.inbox.resume(request, profile.linkId, tx => this.pendingMentions.take(request, tx))
     }
   }
 
@@ -1043,6 +1052,14 @@ export class SlackWorkspace {
 
   async recover() {
     await this.inbox.recover()
+    const settings = await this.current()
+    if (settings?.botToken) {
+      for (const senderId of await this.pendingMentions.senders(settings.installation)) {
+        if (this.abort.signal.aborted) return
+        await this.resumePendingMentions(settings.installation, senderId)
+          .catch(() => console.warn("Slack pending mention resume failed"))
+      }
+    }
     await this.notices.recover(this.abort.signal)
     await this.interactions.recover()
   }

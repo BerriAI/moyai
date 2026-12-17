@@ -24,9 +24,9 @@ export class SlackPendingMentions {
     return `${prefix}${installation}:${senderId}`
   }
 
-  async save(request: SlackRequest) {
+  async save(request: SlackRequest, store = this.store) {
     const key = this.key(request.installation, request.userId)
-    await this.store.updateGatewayGrant(key, async raw => {
+    await store.updateGatewayGrant(key, async raw => {
       const entries = this.active(key, raw)
       const id = `${request.channel}:${request.ts}`
       entries[id] ??= { request, expiresAt: Date.now() + pendingMentionTtlMs }
@@ -45,15 +45,39 @@ export class SlackPendingMentions {
     })
   }
 
-  /** Atomically claims the sender's unexpired pending mentions, oldest first. */
-  async take(installation: string, senderId: string): Promise<SlackRequest[]> {
+  async list(installation: string, senderId: string): Promise<SlackRequest[]> {
     const key = this.key(installation, senderId)
-    let requests: SlackRequest[] = []
-    await this.store.updateGatewayGrant(key, async raw => {
-      requests = Object.values(this.active(key, raw)).map(entry => entry.request)
-      return null
+    return Object.values(this.active(key, await this.store.getGatewayGrant(key)))
+      .map(entry => entry.request).sort((a, b) => Number(a.ts) - Number(b.ts))
+  }
+
+  async take(request: SlackRequest, tx: Store) {
+    const key = this.key(request.installation, request.userId)
+    let expiresAt: number | undefined
+    await tx.updateGatewayGrant(key, async raw => {
+      if (!raw) return raw
+      const entries = this.active(key, raw)
+      const id = `${request.channel}:${request.ts}`
+      expiresAt = entries[id]?.expiresAt
+      delete entries[id]
+      return Object.keys(entries).length ? this.box.seal(key, entries) : null
     })
-    return requests.sort((a, b) => Number(a.ts) - Number(b.ts))
+    return expiresAt
+  }
+
+  async prune(installation: string, senderId: string) {
+    const key = this.key(installation, senderId)
+    await this.store.updateGatewayGrant(key, async raw => {
+      const all = this.box.open<PendingMentions>(key, raw) ?? {}
+      const entries = this.active(key, raw)
+      if (!Object.keys(entries).length) return null
+      return Object.keys(all).length === Object.keys(entries).length ? raw : this.box.seal(key, entries)
+    })
+  }
+
+  async senders(installation: string) {
+    const scope = this.key(installation, "")
+    return (await this.store.listGatewayGrants(scope)).map(({ key }) => key.slice(scope.length))
   }
 
   private active(key: string, raw: string | null): PendingMentions {

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { createHmac, randomUUID } from "node:crypto"
-import { test } from "node:test"
+import { test, type TestContext } from "node:test"
+import { setImmediate as nextTick } from "node:timers/promises"
 import Fastify from "fastify"
 import fastifyCookie from "@fastify/cookie"
 import { RunSchema } from "@moyai/shared"
@@ -818,7 +819,11 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
   }
 })
 
-test("an unlinked mention parks once, resumes after linking, and never runs after its TTL", async t => {
+function pendingMentionWorkspace(t: TestContext, options: {
+  notice?: (text: string) => Promise<void>
+  create?: (title: string) => Promise<void>
+  start?: (prompt: string) => Promise<void>
+} = {}) {
   const devConfig = { ...config, authMode: "dev" as const }
   const store = new MemoryStore()
   const sessions = new SessionOrchestrator(
@@ -830,13 +835,17 @@ test("an unlinked mention parks once, resumes after linking, and never runs afte
   const dms: Array<{ target: SlackTarget; text: string }> = []
   let now = Date.now()
   t.mock.method(Date, "now", () => now)
-  const workspace = new SlackWorkspace(
+  const makeWorkspace = () => new SlackWorkspace(
     store, devConfig, {
-      createSession: sessions.createSession.bind(sessions),
+      async createSession(params) {
+        await options.create?.(params.title ?? "")
+        return sessions.createSession(params)
+      },
       watchEvents: sessions.watchEvents.bind(sessions),
       async startTurn(params) {
         const existing = params.operationKey ? runsByOp.get(`${params.sessionId}:${params.operationKey}`) : undefined
         if (existing) return { run: existing, deduplicated: true }
+        await options.start?.(params.prompt)
         starts.push(params)
         const run = RunSchema.parse({
           ...params, id: randomUUID(), status: "completed", modelId: devConfig.defaultModel,
@@ -858,9 +867,14 @@ test("an unlinked mention parks once, resumes after linking, and never runs afte
     async () => ({ botToken: "oauth-bot-token" }),
     undefined,
     async (_botToken, target, text) => { dms.push({ target, text }) },
-    async (_botToken, target, text) => { ephemerals.push({ target, text }) },
+    async (_botToken, target, text) => { ephemerals.push({ target, text }); await options.notice?.(text) },
     async () => {},
   )
+  return { workspace: makeWorkspace(), makeWorkspace, store, devConfig, starts, ephemerals, dms, advance: (ms: number) => { now += ms } }
+}
+
+test("an unlinked mention parks once, resumes after linking, and never runs after its TTL", async t => {
+  const { workspace, store, devConfig, starts, ephemerals, dms, advance } = pendingMentionWorkspace(t)
   try {
     await workspace.saveApp(null, appCreds)
     await installOAuth(workspace)
@@ -895,7 +909,7 @@ test("an unlinked mention parks once, resumes after linking, and never runs afte
     await workspace.handleEvent(slackEvent("stale request", "channel", "U3", { ts: "1700.200" }))
     assert.equal(ephemerals.length, 2)
     assert.ok(box.open(pendingKey("U3"), await store.getGatewayGrant(pendingKey("U3"))))
-    now += 61 * 60_000
+    advance(61 * 60_000)
     await workspace.handleEvent(slackEvent("link", "im", "U3", { ts: "1700.300" }))
     const code = dms.at(-1)!.text.split("`")[1]
     await workspace.messages.link(installation, code, { id: "user-two", subject: "user-two", teamId: "team-default" }, false)
@@ -906,6 +920,110 @@ test("an unlinked mention parks once, resumes after linking, and never runs afte
     await workspace.close()
   }
 })
+
+for (const scenario of ["link during notice", "delete during notice", "metadata update", "chat switch",
+  "delete while another run starts", "expiry while awaiting admission", "retry after restart"] as const) {
+  test(`parked mention: ${scenario}`, async t => {
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    let entered = false
+    let attempts = 0
+    const fixture = pendingMentionWorkspace(t, {
+      async notice() {
+        if (scenario !== "link during notice" && scenario !== "delete during notice") return
+        entered = true
+        await gate
+      },
+      async create(title) {
+        if ((scenario === "delete while another run starts" || scenario === "expiry while awaiting admission")
+          && title.endsWith("second request")) {
+          entered = true
+          await gate
+        }
+      },
+      async start(prompt) {
+        if (scenario === "retry after restart" && ++attempts === 1) throw new Error("Temporary failure")
+        if (scenario === "delete while another run starts" && prompt === "first request") await gate
+      },
+    })
+    const { workspace, starts, ephemerals, store, advance, makeWorkspace } = fixture
+    t.after(async () => { release(); await workspace.close() })
+    const wait = async (condition: () => boolean | Promise<boolean>) => {
+      for (let i = 0; i < 100; i++) {
+        if (await condition()) return
+        await new Promise(resolve => setTimeout(resolve, 10))
+      }
+      assert.ok(await condition(), `Timed out: ${scenario}`)
+    }
+    await workspace.saveApp(null, appCreds)
+    await installOAuth(workspace)
+    const settings = (await workspace.current())!
+    const pendingKey = `slack:pending-mention:${settings.installation}:U2`
+    const inbox = (ts: string) => `slack:incoming:${settings.installation}:C1:${ts}`
+    const first = slackEvent(scenario === "chat switch" ? "switch model to Sonnet" : "first request",
+      "channel", "U2", { ts: "1700.100" })
+    const second = slackEvent("second request", "channel", "U2", { ts: "1700.200" })
+    const observe = (event: typeof first, subtype: "message_deleted" | "message_changed") =>
+      workspace.observeEvent({ ...event, event_id: randomUUID(), event: {
+        type: "message", channel: event.event.channel, subtype, previous_message: event.event,
+        ...(subtype === "message_changed" && { message: { ...event.event, language: "en" } }),
+      } }, settings)
+    const link = async () => {
+      const token = ephemerals[0].text.match(/slack_profile_link=([^>)]+)/)![1]
+      await workspace.confirmProfileLink(token, { id: "user-dev", teamId: "team-default" })
+    }
+    await workspace.handleEvent(first, settings)
+    await wait(() => ephemerals.length === 1)
+    if (scenario === "link during notice" || scenario === "delete during notice") {
+      assert.ok(entered)
+      if (scenario === "delete during notice") await observe(first, "message_deleted")
+      await link()
+      release()
+      if (scenario === "link during notice") await wait(() => starts.length === 1)
+      else {
+        await nextTick()
+        await wait(async () => !await store.getGatewayGrant(inbox("1700.100")))
+        await workspace.recover()
+        assert.equal(await store.getGatewayGrant(pendingKey), null)
+        assert.equal(starts.length, 0)
+      }
+      return
+    }
+    await wait(async () => !await store.getGatewayGrant(inbox("1700.100")))
+    if (scenario === "chat switch") {
+      assert.match(ephemerals[0].text, /send your request again/)
+      assert.equal(await store.getGatewayGrant(pendingKey), null)
+      return
+    }
+    if (scenario === "metadata update") await observe(first, "message_changed")
+    if (scenario === "delete while another run starts" || scenario === "expiry while awaiting admission") {
+      await workspace.handleEvent(second, settings)
+      await wait(() => ephemerals.length === 2)
+      await wait(async () => !await store.getGatewayGrant(inbox("1700.200")))
+    }
+    await link()
+    if (scenario === "retry after restart") {
+      await wait(() => attempts === 1)
+      await workspace.close()
+      advance(61_000)
+      const replica = makeWorkspace()
+      t.after(() => replica.close())
+      await replica.recover()
+      await wait(() => starts.length === 1)
+    } else if (scenario === "metadata update") {
+      await wait(() => starts.length === 1)
+    } else {
+      await wait(() => entered)
+      if (scenario === "delete while another run starts") await observe(second, "message_deleted")
+      else advance(61 * 60_000)
+      release()
+      await wait(() => starts.length === 1)
+      await wait(async () => !await store.getGatewayGrant(inbox("1700.200")))
+      await nextTick()
+      assert.deepEqual(starts.map(start => start.prompt), ["first request"])
+    }
+  })
+}
 
 test("signed mentions survive logout, restart, expiry and refresh without another Slack link", async t => {
   const { workspace, store, send, starts, delivered, makeWorkspace } = await setup()
