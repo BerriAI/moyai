@@ -2367,7 +2367,7 @@ export class SessionOrchestrator {
   async checkpointAndRelease(sessionId: string, fork?: {
     source: Session
     publish: (store: Store, source: Session, checkpointKey: string) => Promise<void>
-  }): Promise<{ checkpointKey: string }> {
+  }, idleReap = false): Promise<{ checkpointKey: string }> {
     return withSpan("moyai.sandbox.checkpoint", { "moyai.session_id": sessionId }, async () => {
       const session = fork?.source ?? await this.store.getSession(sessionId)
       if (!session || !session.sandboxId || !session.sandboxEndpoint) {
@@ -2384,7 +2384,7 @@ export class SessionOrchestrator {
         await this.store.withSession(sessionId, async (tx, current) => {
           if (!["idle", "failed"].includes(current.status) || current.writerEpoch !== session.writerEpoch ||
               current.sandboxId !== session.sandboxId || current.latestEventSeq !== session.latestEventSeq ||
-              await tx.hasUnfinishedRun(sessionId)) {
+              (idleReap && await tx.hasUnfinishedRun(sessionId))) {
             throw new SessionBusy()
           }
           await tx.updateSession(sessionId, { ...lostWorkspace(current), status: "paused" })
@@ -2404,7 +2404,8 @@ export class SessionOrchestrator {
       const previousStatus = await this.store.withSession(sessionId, async (tx, current) => {
         if (!["idle", "failed"].includes(current.status) || current.writerEpoch !== session.writerEpoch ||
             current.sandboxId !== session.sandboxId || current.sandboxEndpoint !== session.sandboxEndpoint ||
-            current.latestEventSeq !== session.latestEventSeq || await tx.hasUnfinishedRun(sessionId)) {
+            current.latestEventSeq !== session.latestEventSeq ||
+            ((idleReap || fork || !this.durable) && await tx.hasUnfinishedRun(sessionId))) {
           throw new SessionBusy()
         }
         await tx.updateSession(sessionId, { status: "checkpointing" })
@@ -2813,7 +2814,7 @@ export class SessionOrchestrator {
       blueprint?.idleTimeoutSeconds ?? this.config.sandboxIdleTimeoutSeconds
     if (timeout !== 0 && now - new Date(s.lastActiveAt).getTime() < timeout * 1000) return false
     try {
-      await this.checkpointAndRelease(s.id)
+      await this.checkpointAndRelease(s.id, undefined, true)
       return true
     } catch (error) {
       if (isUnusableSandbox(error)) {
