@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button"
 import { ComputerButton, ComputerPanel } from "./ComputerPanel"
 import { ErrorNotice, errorMessage } from "./ManagementUI"
 import { Transcript } from "./Transcript"
+import { HarnessLogo } from "./HarnessLogo"
 import { SearchSelect } from "./SearchSelect"
 import { SessionStatus } from "./SessionStatus"
 import { lastUserPrompt, type SessionTimeline } from "./sessionTimeline"
@@ -221,7 +222,7 @@ export function SessionView({
         ) : <div className="composer-selects">
           {harnesses.length > 0 && <SearchSelect compact label="Agent" value={session?.harnessId ?? selectedHarness}
             disabled={blocked || running || desktopBusy} title={desktopBusy ? "Close Computer before switching agents" : undefined}
-            options={harnesses.map(h => ({ value: h.id, label: h.name }))}
+            options={harnesses.map(h => ({ value: h.id, label: h.name, icon: <HarnessLogo harnessId={h.id} size={15} /> }))}
             onChange={id => session ? void perform(() => onSwitchHarness(id)) : onChangeHarness(id)} />}
           <SearchSelect compact label="Model" value={selectedModel} disabled={blocked}
             options={models.map(m => ({ value: m.id, label: m.isAutoRouter ? `${m.id} (auto router)` : m.id }))} onChange={onChangeModel} />
