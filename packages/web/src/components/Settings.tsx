@@ -74,7 +74,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
         {active === "profile" && <ProfileSettings account={account} onAccountChange={onAccountChange} />}
         {active === "team" && <TeamSettings />}
         {active === "roles" && <RolesSettings />}
-        {active === "members" && admin && <UsersSettings currentUserId={account?.subject ?? account?.id} passwordAccounts={passwordAccounts} />}
+        {active === "members" && admin && <UsersSettings currentUserId={account?.directoryId ?? account?.subject ?? account?.id} passwordAccounts={passwordAccounts} />}
         {active === "teams" && admin && <TeamsSettings onAliasSaved={({ id, alias }) => {
           if (id === account?.teamId) onAccountChange({ teamAlias: alias })
         }} />}
