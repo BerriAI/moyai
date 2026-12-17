@@ -87,7 +87,7 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
       const verified = await slack.verifySignature(request.headers, rawBodies.get(request))
       if (!verified) return reply.code(401).send({ error: "Invalid Slack signature." })
       const body = request.body
-      if (verified.settings?.botToken && isRecord(body) && typeof body.payload === "string") {
+      if (isRecord(body) && typeof body.payload === "string") {
         let payload: unknown
         try {
           payload = JSON.parse(body.payload)
@@ -95,6 +95,7 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
           return { ok: true }
         }
         if (isRecord(payload) && payload.type === "block_suggestion") {
+          if (!verified.settings?.botToken) return { options: [] }
           // Slack needs suggestions inline within three seconds. A slow catalog
           // can finish warming for the next keystroke after this response.
           let timer: NodeJS.Timeout | undefined
@@ -109,6 +110,7 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
             clearTimeout(timer)
           }
         }
+        if (!verified.settings?.botToken) return { ok: true }
         try {
           await slack.acceptInteraction(payload, verified.settings)
         } catch {

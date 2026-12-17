@@ -582,6 +582,14 @@ test("signed HTTP Events API verifies signatures, answers url_verification, and 
     assert.equal(verified.statusCode, 200)
     assert.deepEqual(verified.json(), { challenge: "verify-123" })
 
+    // A signed menu request can arrive before OAuth supplies a bot token.
+    const menu = await postInteraction(app, {
+      type: "block_suggestion", team: { id: "T1" }, user: { id: "U2" }, channel: { id: "C1" },
+      block_id: "moyai_pick:1700.100", action_id: "pick_agent", value: "",
+    })
+    assert.deepEqual(menu.json(), { options: [] })
+    assert.deepEqual((await postInteraction(app, { type: "block_actions" })).json(), { ok: true })
+
     // Complete OAuth and link user without LiteLLM sign-in.
     const connected = await installOAuth(workspace)
     assert.equal(connected.state, "running")
