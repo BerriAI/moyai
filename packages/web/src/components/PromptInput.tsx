@@ -57,7 +57,6 @@ function useConnectors(open: boolean) {
 
 export interface PromptEditor {
   insertTrigger: (symbol: "/" | "@") => void
-  setText: (text: string) => void
 }
 
 interface PromptInputProps {
@@ -93,14 +92,6 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
         setMatch(undefined)
         setShortcut(symbol)
       })
-    },
-    setText(text) {
-      editor.update(() => {
-        const root = $getRoot()
-        root.clear()
-        root.selectEnd().insertRawText(text)
-      })
-      editor.focus()
     },
   }), [editor])
   const [match, setMatch] = React.useState<ReturnType<typeof $trigger>>()

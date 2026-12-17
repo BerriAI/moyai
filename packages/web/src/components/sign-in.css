@@ -1,48 +1,21 @@
 .center, .sign-in { display: flex; min-height: 100dvh; }
 .center { align-items: center; justify-content: center; padding: clamp(20px, 4vw, 54px); }
-.sign-in-stage {
-  background:
-    radial-gradient(640px 360px at 50% 0%, color-mix(in srgb, var(--ui-accent) 13%, transparent), transparent 72%),
-    var(--ui-background);
-}
-.sign-in-card {
-  background: var(--ui-surface);
-  border: 1px solid var(--ui-border);
-  border-radius: 18px;
-  padding: clamp(24px, 3.6vw, 36px);
-  box-shadow: 0 24px 64px -32px color-mix(in srgb, #000 45%, transparent);
-}
-.sign-in-card .management-input {
-  background: var(--ui-background);
-  border: 1px solid var(--ui-border);
-}
-html[data-theme="light"] .sign-in-card {
-  box-shadow: 0 18px 48px -28px color-mix(in srgb, #0f172a 18%, transparent);
-}
-.sign-in-lockup {
-  display: flex; align-items: center; justify-content: space-between;
-  flex-wrap: wrap; gap: 10px 12px;
-}
-.sign-in-lockup-centered { flex-direction: column; justify-content: center; gap: 10px; }
-.login { width: min(100%, 460px); }
+.login { width: min(100%, 448px); }
 .login, .login-form { display: grid; gap: 20px; }
-.login-heading h1 { font-size: 24px; letter-spacing: -.04em; font-weight: 600; }
-.login-heading p { margin-top: 6px; font-size: 14px; line-height: 1.5; }
+.login .commit-brand { margin-bottom: 12px; }
+.login-heading p { margin-top: 8px; }
 .login [data-slot=button] { min-height: 44px; }
-.sign-in { flex-direction: column; gap: 28px; padding: 32px var(--ui-gutter); }
-.sign-in-content { display: grid; grid-template-columns: minmax(0, 1fr); gap: 24px; width: min(100%, 400px); margin: auto; }
+.sign-in { flex-direction: column; gap: 32px; padding: 32px var(--ui-gutter); }
+.sign-in-content { display: grid; grid-template-columns: minmax(0, 1fr); gap: 24px; width: min(100%, 320px); margin: auto; }
 .sign-in-content header { text-align: center; }
-.sign-in-content .commit-brand { font-size: 28px; gap: 11px; }
-.sign-in-content .commit-brand img { width: 34px; height: 34px; }
-.sign-in-tagline {
-  margin-top: 14px; font-size: 15px; font-weight: 500;
-  letter-spacing: -.015em; color: var(--ui-foreground);
-}
-.sign-in-content header .muted { font-size: 13.5px; margin-top: 6px; }
+.sign-in-content .commit-brand { font-size: 34px; gap: 12px; }
+.sign-in-content .commit-brand img { width: 38px; height: 38px; }
+.sign-in-content header p { font-size: 15px; margin-top: 12px; }
 .sign-in-content .management-error { justify-self: center; }
 .sign-in-actions { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
 .sign-in-actions button { min-height: 44px; }
-.sign-in footer { display: flex; align-items: center; justify-content: center; gap: 8px; }
+.sign-in footer { display: flex; align-items: center; justify-content: center; gap: 8px; color: var(--ui-muted); font-size: 13px; }
+.sign-in footer img { height: 15px; width: auto; }
 
 .slack-confirm { overflow-wrap: anywhere; }
 .slack-identity, .slack-confirm-actions, .slack-name { display: flex; align-items: center; }

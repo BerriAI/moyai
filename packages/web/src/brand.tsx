@@ -2,29 +2,17 @@ import { PanelLeftClose, PanelLeftOpen } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import markWhite from "./assets/commit-mark-white.svg"
 import markBlue from "./assets/commit-mark-blue.svg"
-import liteLLMWhite from "./assets/litellm-logo-white.png"
-import liteLLMBlue from "./assets/litellm-logo-blue.png"
 import "./brand.css"
 
 export function CommitBrand({ onClick, compact }: { onClick?: () => void; compact?: boolean }) {
   const brand = <>
     <img className="commit-brand-mark-dark" src={markWhite} width={23} height={23} alt="" />
     <img className="commit-brand-mark-light" src={markBlue} width={23} height={23} alt="" />
-    {!compact && <span className="commit-brand-wordmark">
-      <span className="commit-brand-prefix">LiteLLM</span> Commit
-    </span>}
+    {!compact && "Commit"}
   </>
   return onClick
-    ? <button type="button" className="commit-brand" aria-label="LiteLLM Commit home" onClick={onClick}>{brand}</button>
+    ? <button type="button" className="commit-brand" aria-label="Commit home" onClick={onClick}>{brand}</button>
     : <span className="commit-brand">{brand}</span>
-}
-
-export function ByLiteLLM() {
-  return <span className="by-litellm">
-    <span>by</span>
-    <img className="commit-brand-mark-dark" src={liteLLMWhite} alt="LiteLLM" />
-    <img className="commit-brand-mark-light" src={liteLLMBlue} alt="LiteLLM" />
-  </span>
 }
 
 export function Initials({ name }: { name: string }) {

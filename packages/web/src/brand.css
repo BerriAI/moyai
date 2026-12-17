@@ -1,19 +1,12 @@
 .commit-brand {
   display: inline-flex; align-items: center; gap: 9px;
-  min-height: var(--ui-control-height); font: 640 19px/1 var(--ui-font);
-  letter-spacing: -.045em; border-radius: var(--ui-radius);
+  min-height: var(--ui-control-height); font: 640 20px/1 var(--ui-font);
+  letter-spacing: -.05em; border-radius: var(--ui-radius);
 }
 .commit-brand img { flex: none; }
-.commit-brand-wordmark { display: inline-flex; align-items: baseline; gap: .26em; white-space: nowrap; }
-.commit-brand-prefix { font-weight: 480; color: var(--ui-muted); }
 .commit-brand-mark-light { display: none; }
 html[data-theme="light"] .commit-brand-mark-dark { display: none; }
 html[data-theme="light"] .commit-brand-mark-light { display: block; }
-.by-litellm {
-  display: inline-flex; align-items: center; gap: 6px;
-  color: var(--ui-muted); font-size: 12.5px; font-weight: 470; line-height: 1;
-}
-.by-litellm img { height: 14px; width: auto; flex: none; }
 .initials {
   display: grid; place-items: center; flex: none; width: 32px; height: 32px;
   border-radius: 50%; background: var(--ui-secondary);

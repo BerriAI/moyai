@@ -3,7 +3,9 @@ import { ArrowLeft, ArrowRight } from "lucide-react"
 import "./sign-in.css"
 import type { AuthOptions, UserRole } from "@commit/shared"
 import { Button } from "@/components/ui/button"
-import { ByLiteLLM, CommitBrand } from "../brand"
+import { CommitBrand } from "../brand"
+import liteLLMBlue from "../assets/litellm-logo-blue.png"
+import liteLLMWhite from "../assets/litellm-logo-white.png"
 import { buildSessionUrl, consumePendingSessionId, savePendingSessionId } from "../sessionRoute"
 import { createSessionRecovery, straightToSso } from "../sessionRecovery"
 import { api } from "../v2-api"
@@ -36,7 +38,7 @@ function claimsSetup(mode: AuthOptions["mode"]) {
 const SIGNIN_MESSAGES: Record<string, string> = {
   cancelled: "Sign-in cancelled.",
   failed: "Sign-in failed. Please try again.",
-  disabled: "Your LiteLLM Commit account is disabled. Ask an admin to restore access.",
+  disabled: "Your Commit account is disabled. Ask an admin to restore access.",
 }
 
 export type AccountUpdate = (patch: Partial<GatewayAccount>) => void
@@ -155,16 +157,13 @@ export function GatewaySignIn({ children }: {
     <Button onClick={() => location.reload()}>Try again</Button>
   </div></main>
 
-  if (status === "setup") return <main className="center sign-in-stage"><div className="login sign-in-card">
-    <div className="sign-in-lockup">
-      <CommitBrand />
-      <ByLiteLLM />
-    </div>
+  if (status === "setup") return <main className="center"><div className="login">
+    <CommitBrand />
     <div className="login-heading">
-      <h1>Set up LiteLLM Commit</h1>
+      <h1>Set up Commit</h1>
       <p className="muted">{options && claimsSetup(options.mode)
-        ? "You’ll be the first workspace admin. Ship faster with autonomous coding agents."
-        : "Create the first admin account to start shipping with autonomous coding agents."}</p>
+        ? "You’ll be the first workspace admin."
+        : "Create the first admin account for this workspace."}</p>
     </div>
     {error && <ErrorNotice>{error}</ErrorNotice>}
     {options && claimsSetup(options.mode)
@@ -191,14 +190,10 @@ export function GatewaySignIn({ children }: {
   const password = options?.passwordSignIn && (!sso || options.mode !== "accounts" || params.has("local"))
   const showSso = sso && (!emailLogin || !password)
   const showPassword = password && !showSso
-  return <main className="sign-in sign-in-stage">
-    <section className="sign-in-content sign-in-card">
+  return <main className="sign-in">
+    <section className="sign-in-content">
       <header>
-        <div className="sign-in-lockup sign-in-lockup-centered">
-          <h1><CommitBrand /></h1>
-          <ByLiteLLM />
-        </div>
-        <p className="sign-in-tagline">Ship faster with autonomous coding agents.</p>
+        <h1><CommitBrand /></h1>
         {signedOut && <p className="muted">You’re signed out.</p>}
         {!sso && !password
           ? <p className="muted">Sign in through your organization’s access proxy.</p>
@@ -228,7 +223,9 @@ export function GatewaySignIn({ children }: {
       </div>}
     </section>
     <footer>
-      <ByLiteLLM />
+      Powered by
+      <img className="commit-brand-mark-dark" src={liteLLMWhite} alt="LiteLLM" />
+      <img className="commit-brand-mark-light" src={liteLLMBlue} alt="LiteLLM" />
     </footer>
   </main>
 }

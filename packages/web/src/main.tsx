@@ -173,7 +173,7 @@ function App({ account, onAccountChange }: {
   }, [])
 
   React.useEffect(() => {
-    if (activeTab !== "sessions") document.title = `${activeTab[0].toUpperCase()}${activeTab.slice(1)} · LiteLLM Commit`
+    if (activeTab !== "sessions") document.title = `${activeTab[0].toUpperCase()}${activeTab.slice(1)} · Commit`
   }, [activeTab])
 
   const sessionRefreshRef = React.useRef(0)
