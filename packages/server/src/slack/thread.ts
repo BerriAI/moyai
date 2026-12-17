@@ -204,8 +204,8 @@ const historyMaxMessageChars = 2_000
 
 // Slack pages oldest first. Keep the newest context that fits, while leaving
 // older messages available by timestamp through the same paged reader.
-// A request that waited for `waited` to link starts late, so it reads the
-// thread to its end. Slack stays the only record of what was added meanwhile.
+// A request that waited for `waited` to link starts late, so it also reads
+// what was sent after it. Slack stays the only record of those messages.
 export async function slackThreadContext(
   client: WebClient, channel: string, threadTs: string, messageTs: string, botUserId: string, waited?: string,
 ) {
@@ -215,24 +215,25 @@ export async function slackThreadContext(
   let cursor: string | undefined
   let partial = false
   const deadline = Date.now() + historyReadMs
+  const add = (message: SlackThreadMessage) => {
+    const { ts, text } = message
+    if (messages.has(ts) || ts === messageTs) return
+    const truncated = text.length > historyMaxMessageChars
+    const entry = { ...message, text: truncated ? `${text.slice(0, historyMaxMessageChars)}…` : text }
+    messages.set(ts, entry)
+    chars += JSON.stringify(entry).length + 1
+    partial ||= truncated
+    while (chars > historyMaxChars && messages.size > 1) {
+      const [oldest, removed] = messages.entries().next().value!
+      messages.delete(oldest)
+      chars -= JSON.stringify(removed).length + 1
+      partial = true
+    }
+  }
   try {
     do {
-      const page = await replyPage(client, channel, threadTs, botUserId, cursor, waited ? undefined : messageTs)
-      for (const message of page.messages) {
-        const { ts, text } = message
-        if (messages.has(ts) || ts === messageTs) continue
-        const truncated = text.length > historyMaxMessageChars
-        const entry = { ...message, text: truncated ? `${text.slice(0, historyMaxMessageChars)}…` : text }
-        messages.set(ts, entry)
-        chars += JSON.stringify(entry).length + 1
-        partial ||= truncated
-        while (chars > historyMaxChars && messages.size > 1) {
-          const [oldest, removed] = messages.entries().next().value!
-          messages.delete(oldest)
-          chars -= JSON.stringify(removed).length + 1
-          partial = true
-        }
-      }
+      const page = await replyPage(client, channel, threadTs, botUserId, cursor, messageTs)
+      page.messages.forEach(add)
       cursor = page.nextCursor
       if (!cursor || seen.has(cursor) || Date.now() >= deadline) {
         partial ||= page.partial || !!cursor
@@ -242,6 +243,13 @@ export async function slackThreadContext(
     } while (true)
   } catch {
     partial = true
+  }
+  // The later messages are one page read from the request itself, so a long or
+  // failed scan of the earlier thread cannot leave them out.
+  if (waited) {
+    const later = await replyPage(client, channel, threadTs, botUserId, undefined, undefined, messageTs).catch(() => undefined)
+    later?.messages.forEach(add)
+    partial ||= !later || later.partial
   }
   if (!messages.size && !partial) return
   if (!messages.size) return `${waited ? "Other" : "Earlier"} Slack messages unavailable.`

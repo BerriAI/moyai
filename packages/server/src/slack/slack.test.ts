@@ -828,9 +828,10 @@ async function pendingLink(t: import("node:test").TestContext) {
   registerSlackRoutes(app, config, receiver)
   t.after(async () => { await receiver.close(); await workspace.close(); await app.close() })
   const thread: object[] = []
-  const slack = { ready: Promise.resolve() as Promise<unknown> }
-  t.mock.method(WebClient.prototype, "apiCall", async (_method: string, args?: { user?: string }) => {
+  const slack = { ready: Promise.resolve() as Promise<unknown>, lost: "" }
+  t.mock.method(WebClient.prototype, "apiCall", async (method: string, args?: { user?: string; oldest?: string }) => {
     await slack.ready
+    if (method === "conversations.replies" && slack.lost === (args?.oldest ? "later" : "earlier")) throw new Error("Slack timeout")
     return { ok: true, messages: thread, members: ["U1", "U2", "U3"], user: { id: args?.user, team_id: "T1" } }
   })
   const reply = (text: string, ts: string, user = "U2") => thread.push({ type: "message", user, text, ts, thread_ts: "1700.101" })
@@ -968,6 +969,18 @@ test("a failed post-link turn stays in the inbox for one recovery on another rep
   assert.deepEqual(starts.map(turn => turn.prompt.split("\n").slice(2)), [['> [1700.102] U2  "follow up"', "", "resume"]])
   assert.deepEqual(await store.listGatewayGrants("slack:incoming:"), [])
 })
+
+for (const [lost, read] of [["earlier", ["Partial history · earliest visible timestamp 1700.102", '> [1700.102] U2  "follow up"']],
+  ["later", ["Other Slack messages unavailable."]]] as const) {
+  test(`a held task starts when Slack cannot return the ${lost} part of its thread`, async t => {
+    const { send, reply, confirm, starts, slack } = await pendingLink(t)
+    await send("resume", "1700.101")
+    reply("follow up", "1700.102")
+    slack.lost = lost
+    assert.equal(await confirm(), true)
+    assert.deepEqual(starts.map(turn => turn.prompt.split("\n").slice(-read.length - 2)), [[...read, "", "resume"]])
+  })
+}
 
 test("signed mentions survive logout, restart, expiry and refresh without another Slack link", async t => {
   const { workspace, store, send, starts, delivered, makeWorkspace } = await setup()
