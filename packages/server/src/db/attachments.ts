@@ -19,7 +19,6 @@ export interface AttachmentStore {
   // A file attached in the composer is a draft of its uploader until a sent message claims it for the session.
   draft(owner: Owner, file: Upload, bytes: Bytes): Promise<void>
   discard(owner: Owner, id: string): Promise<void>
-  claim(session: Session, ids: string[]): Promise<Upload[]>
   read(sessionId: string, id: string): Promise<File | undefined>
 }
 
@@ -179,7 +178,7 @@ export class MemoryAttachments implements AttachmentStore {
     if (files) this.sessions.set(targetId, new Map([...files].filter(([key]) => key.startsWith("web:"))))
   }
 
-  private drafts = new Map<string, { owner: Owner; file: Upload; created: number; parts?: Buffer[] }>()
+  private drafts = new Map<string, { owner: Owner; file: Upload; created: number; parts?: Buffer[]; reserved?: boolean }>()
 
   private trim(owner: Owner) {
     for (const [id, held] of this.drafts) if (held.created < Date.now() - draftLifetime) this.drafts.delete(id)
@@ -212,18 +211,26 @@ export class MemoryAttachments implements AttachmentStore {
     if (draft?.owner.id === owner.id && draft.owner.teamId === owner.teamId) this.drafts.delete(id)
   }
 
-  async claim(session: Session, ids: string[]) {
+  // Reserve the whole batch before yielding. Move the bytes only after the turn is saved.
+  async withClaim<T>(session: Session, ids: string[], save: (uploads: Upload[]) => Promise<T>) {
     const claimed = ids.map(id => {
       const draft = this.drafts.get(id)
-      return draft?.parts && draft.owner.id === session.userId && draft.owner.teamId === session.teamId ? draft : unavailable()
+      if (!draft?.parts || draft.reserved || draft.owner.id !== session.userId || draft.owner.teamId !== session.teamId) unavailable()
+      return draft
     })
-    const files = this.sessions.get(session.id) ?? new Map<string, Import>()
-    this.sessions.set(session.id, files)
-    for (const { file, parts } of claimed) {
-      this.drafts.delete(file.id)
-      files.set(`web:${file.id}`, Promise.resolve(parts))
+    for (const draft of claimed) draft.reserved = true
+    try {
+      const result = await save(claimed.map(draft => draft.file))
+      const files = this.sessions.get(session.id) ?? new Map<string, Import>()
+      this.sessions.set(session.id, files)
+      for (const { file, parts } of claimed) {
+        this.drafts.delete(file.id)
+        files.set(`web:${file.id}`, Promise.resolve(parts))
+      }
+      return result
+    } finally {
+      for (const draft of claimed) delete draft.reserved
     }
-    return claimed.map(draft => draft.file)
   }
 
   async read(sessionId: string, id: string) {

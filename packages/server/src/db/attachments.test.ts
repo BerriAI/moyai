@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto"
 import { Readable } from "node:stream"
 import { buffer } from "node:stream/consumers"
 import { test } from "node:test"
+import { setTimeout as delay } from "node:timers/promises"
 import { SessionSchema } from "@moyai/shared"
 import pg from "pg"
 import { MemoryStore, PostgresStore } from "./store.js"
@@ -80,3 +81,36 @@ for (const backend of ["memory", "postgres"] as const) {
     }
   })
 }
+
+test("PostgreSQL keeps a draft that finished while cleanup was waiting for it", async t => {
+  const database = process.env.MOYAI_TEST_DATABASE_URL
+  if (!database) return t.skip("MOYAI_TEST_DATABASE_URL not set")
+  const pool = new pg.Pool({ connectionString: database })
+  const store = new PostgresStore(pool)
+  const owner = { id: randomUUID(), teamId: null }
+  t.after(async () => {
+    try { await pool.query("DELETE FROM web_uploads WHERE owner_id = $1", [owner.id]) }
+    finally { await store.close() }
+  })
+  await store.init()
+  await pool.query(`INSERT INTO web_uploads (id, owner_id, name, size, created_at)
+    SELECT gen_random_uuid(), $1, i::text, 1, now() - i * interval '1 second' FROM generate_series(1, 24) i`, [owner.id])
+  const client = await pool.connect()
+  try {
+    await client.query("BEGIN")
+    const { rows: [{ pid }] } = await client.query(`UPDATE web_uploads SET chunks = 1, created_at = now()
+      WHERE owner_id = $1 AND name = '24' RETURNING pg_backend_pid() AS pid`, [owner.id])
+    const next = store.attachments.draft(owner, { id: randomUUID(), name: "new.txt", size: 1 }, {
+      size: 1, signal: new AbortController().signal, read: async () => Readable.from([Buffer.from("a")]),
+    })
+    // Wait for cleanup to rank the previous 24 drafts before publishing the oldest.
+    const deadline = Date.now() + 5000
+    while (!(await pool.query("SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))", [pid])).rowCount) {
+      if (Date.now() >= deadline) assert.fail("Cleanup did not wait for the upload")
+      await delay(10)
+    }
+    await client.query("COMMIT")
+    await next
+    assert.equal((await pool.query("SELECT 1 FROM web_uploads WHERE owner_id = $1 AND name = '24' AND chunks = 1", [owner.id])).rowCount, 1)
+  } finally { client.release(true) }
+})

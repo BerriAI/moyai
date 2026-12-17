@@ -47,6 +47,17 @@ for (const backend of ["memory", "postgres"]) test(`${backend} uploads drafts, t
   await app.inject({ method: "DELETE", url: `/api/uploads/${id}`, headers: auth("other") })
   assert.equal((await send([id, id])).statusCode, 400)
   assert.equal((await app.inject({ method: "POST", url: "/api/sessions", payload: { prompt: "read", uploadIds: [id] }, headers: owner })).statusCode, 400)
+  if (backend === "memory") {
+    t.mock.method(store, "createRun", async () => { throw new Error("Write failed") }, { times: 1 })
+    assert.equal((await send([id])).statusCode, 500)
+    const append = store.appendEvent.bind(store)
+    t.mock.method(store, "appendEvent", async (...args: Parameters<typeof append>) => {
+      await append(...args)
+      throw new Error("Failed after appending the message")
+    }, { times: 1 })
+    assert.equal((await send([id])).statusCode, 500)
+    assert.deepEqual((await app.inject({ url: "/api/sessions", headers: owner })).json().sessions, [])
+  }
   const first = await send([id])
   assert.equal(first.statusCode, 201, first.body)
   const { session, event, run } = first.json()
