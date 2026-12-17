@@ -5,7 +5,7 @@ import { ConnectionSchema, IntegrationProviderSchema } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
-import { validSlackRequest } from "../slack/receiver.js"
+import { signedSlackRequest } from "../slack/receiver.js"
 import { SignInRequired } from "../gateway/login.js"
 import type { AutomationScheduler } from "./automations.js"
 import { getRequestUser, isUserScopedAuth } from "../auth/auth.js"
@@ -132,7 +132,7 @@ export function registerIntegrationRoutes(
       }
       if (secret) {
         const authorized = parsedProvider.data === "slack"
-          ? validSlackRequest(request.headers, rawBodies.get(request), secret)
+          ? signedSlackRequest(request.headers, rawBodies.get(request))?.verify(secret)
           : typeof request.headers.authorization === "string" && equalSecret(request.headers.authorization, `Bearer ${secret}`)
         if (!authorized) return reply.status(401).send({ error: "Invalid trigger credentials or signature." })
       }

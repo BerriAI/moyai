@@ -3,19 +3,22 @@ import { App, HTTPModuleFunctions, isValidSlackRequest } from "@slack/bolt"
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import type { SlackSettings, SlackWorkspace } from "./workspace.js"
 
-export function validSlackRequest(headers: FastifyRequest["headers"], raw: Buffer | undefined, signingSecret: string) {
+export function signedSlackRequest(headers: FastifyRequest["headers"], raw: unknown) {
   const timestamp = headers["x-slack-request-timestamp"]
   const signature = headers["x-slack-signature"]
-  if (!raw || !isUtf8(raw) || typeof timestamp !== "string" || typeof signature !== "string") return false
+  if (typeof timestamp !== "string" || typeof signature !== "string" || !Buffer.isBuffer(raw) || !isUtf8(raw)) return
   // Bolt checks stale requests. Also reject future timestamps and noncanonical
   // headers before converting the timestamp to the number used by Bolt.
   const seconds = Number(timestamp)
   if (!Number.isSafeInteger(seconds) || String(seconds) !== timestamp || Math.abs(Date.now() / 1000 - seconds) > 300
-    || !/^v0=[a-f0-9]{64}$/.test(signature)) return false
-  return isValidSlackRequest({
-    signingSecret, body: raw.toString(),
-    headers: { "x-slack-request-timestamp": seconds, "x-slack-signature": signature },
-  })
+    || !/^v0=[a-f0-9]{64}$/.test(signature)) return
+  return {
+    rawBody: raw,
+    verify: (signingSecret: string) => isValidSlackRequest({
+      signingSecret, body: raw.toString(),
+      headers: { "x-slack-request-timestamp": seconds, "x-slack-signature": signature },
+    }),
+  }
 }
 
 const form = "application/x-www-form-urlencoded"
@@ -51,9 +54,10 @@ export function registerSlackReceiver(app: FastifyInstance, slack?: SlackWorkspa
 
     async function receive(request: FastifyRequest, reply: FastifyReply) {
       if (!slack) return reply.code(401).send({ error: "Slack integration is not configured." })
-      const installation = await slack.current()
+      const signed = signedSlackRequest(request.headers, request.body)
+      const installation = signed ? await slack.current() : null
       const secret = installation?.signingSecret ?? deploymentSecret
-      if (!secret || !Buffer.isBuffer(request.body) || !validSlackRequest(request.headers, request.body, secret)) {
+      if (!secret || !signed?.verify(secret)) {
         return reply.code(401).send({ error: "Invalid Slack signature." })
       }
       const interactive = request.routeOptions.url !== events
@@ -63,7 +67,7 @@ export function registerSlackReceiver(app: FastifyInstance, slack?: SlackWorkspa
       request.raw.headers["content-type"] = contentType
       let body
       try {
-        body = HTTPModuleFunctions.parseHTTPRequestBody(Object.assign(request.raw, { rawBody: request.body }))
+        body = HTTPModuleFunctions.parseHTTPRequestBody(Object.assign(request.raw, { rawBody: signed.rawBody }))
       } catch {
         if (interactive) return { ok: true }
         return reply.code(400).send()
