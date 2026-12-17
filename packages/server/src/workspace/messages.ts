@@ -360,12 +360,14 @@ export class WorkspaceMessages {
         allowOrganization: link.allowOrganization !== false,
       }
     }
+    let linkedRevision: string | undefined
     if (match && this.login) {
-      const { user, revision } = await this.login.account(owner.userId, match.loginRevision, "sender")
+      const { user, revision, senderRevision } = await this.login.account(owner.userId, match.loginRevision, "sender")
       if (user.id !== owner.userId || user.teamId !== owner.teamId) return
       match.loginRevision = revision
+      linkedRevision = senderRevision
     }
-    return match
+    return match && { ...match, senderRevision: linkedRevision }
   }
 
   async setPreferences(installation: string, user: Pick<AuthUser, "id" | "teamId">,

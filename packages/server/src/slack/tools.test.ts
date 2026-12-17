@@ -14,7 +14,7 @@ import { registerSlackRoutes } from "../routes/slack.js"
 import { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { createSandboxProvider } from "../runtime/opensandbox.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
-import { SecretBox } from "../workspace/messages.js"
+import { SecretBox, type SenderLogin } from "../workspace/messages.js"
 import { SlackTools } from "./access.js"
 import { registerSlackFiles } from "./files.js"
 import { workspaceReply } from "../workspace/reply.js"
@@ -32,6 +32,7 @@ const appCredentials = { clientId: "example-id", clientSecret: "example-secret",
 
 async function fixture(
   t: TestContext, attachment?: { id: string; name: string; url_private: string }, origin: "dm" | "channel" = "channel",
+  login?: SenderLogin,
 ) {
   const store = new MemoryStore()
   const sandboxes = createSandboxProvider(config)
@@ -79,7 +80,7 @@ async function fixture(
     },
   )
   const workspace = new SlackWorkspace(
-    store, config, sessions, undefined,
+    store, config, sessions, login,
     async () => ({ workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Moyai" }),
     async () => ({ botToken: "example-bot" }), undefined,
     async (_token, _target, text) => { notices.push(text); return "1800.100" },
@@ -1775,6 +1776,32 @@ test("a definitive rate limit allows retry but a lost response cannot duplicate 
   controls.timeout = false
   assert.match((await post(2)).content[0].text, /unconfirmed/)
   assert.equal(sends.length, 2)
+})
+
+test("a still-linked Slack turn recovers after the same account signs in again", async t => {
+  let revision = "first-sign-in"
+  const senderRevision = revision
+  let signedIn = true
+  const { start, rpc } = await fixture(t, undefined, "channel", {
+    hasActiveGrant: async (userId, expected) => signedIn && userId === actor.userId && expected === senderRevision,
+    account: async (id, expected, scope) => {
+      assert.equal(id, actor.userId)
+      assert.ok(expected === undefined || expected === senderRevision)
+      assert.equal(scope, "sender")
+      return { user: { id, teamId: actor.teamId, email: "", name: "Owner", role: "member" }, revision, senderRevision }
+    },
+  })
+  const { slackToken } = await start(false)
+  assert.ok(slackToken)
+  const read = (id: number) => rpc(id, "list_channels", {})
+  assert.equal((await read(1)).statusCode, 200)
+  signedIn = false
+  assert.equal((await read(2)).statusCode, 403)
+  revision = "second-sign-in"
+  signedIn = true
+  const recovered = await read(3)
+  assert.equal(recovered.statusCode, 200)
+  assert.match(recovered.json().result.content[0].text, /"name":"dev"/)
 })
 
 test("revoking a link during a read discards its result and relinking cannot revive the old turn", async t => {
