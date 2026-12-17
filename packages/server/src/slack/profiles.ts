@@ -46,7 +46,7 @@ export class SlackProfiles {
     await this.store.updateGatewayGrant(key, async raw => {
       const profiles = this.box.open<Record<string, SessionProfile>>(key, raw) ?? {}
       if (!Object.hasOwn(profiles, name) && Object.keys(profiles).length >= profileLimit) {
-        refusal = `You already have ${profileLimit} profiles. Delete one first with \`/profile delete <name>\`.`
+        refusal = `You already have ${profileLimit} profiles. Delete one first with \`!profile delete <name>\`.`
         return raw
       }
       profiles[name] = profile
@@ -195,7 +195,7 @@ export function profileListReply(
   const summary = `Now running ${profileLine("", current, harnessName)}.`
   const hint = names.length
     ? "Search by profile, agent or model. Tap Save to apply both settings on the next turn."
-    : "Save the current setup with `/profile save <name>`, then bring it back from this list."
+    : "Save the current setup with `!profile save <name>`, then bring it back from this list."
   const text = [
     summary,
     ...names.map(name => `• ${profileLine(name, profiles[name], harnessName)}`),

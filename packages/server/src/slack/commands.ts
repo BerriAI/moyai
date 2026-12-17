@@ -17,18 +17,18 @@ export type SlackWorkspaceSessions = WorkspaceSessions
 export type SlackModelCatalog = LiteLLMGateway["listModels"]
 
 export const slackCommandHelp = [
-  "Commands for this thread (send them bare, like `/model`, or tagged, like `@Moyai /model`):",
-  "• `/model` — show this session’s agent and model, with a dropdown and a Save button to pick another model",
-  "• `/model <model-id>` — use another model from the next turn",
-  "• `/agent` — pick an agent from a dropdown and tap Save to switch (alias `/harness`)",
-  "• `/agent <agent> [model-id]` — switch the coding agent; the thread continues in a linked session",
-  "• `/profile` — your saved agent × model profiles, with a dropdown and a Save button to apply one",
-  "• `/profile save <name>`, `/profile <name>`, `/profile delete <name>` — save, apply, or delete a profile",
-  "• `/allow @teammate` and `/revoke @teammate` — change who can steer",
-  "• `/flag <what you expected>` — flag this session for admin review",
-  "• `/help` — show this list",
+  "Commands for this thread (send them bare, like `!model`, or tagged, like `@Moyai !model`; `/` also works, but Slack’s own slash commands can swallow it):",
+  "• `!model` — show this session’s agent and model, with a dropdown and a Save button to pick another model",
+  "• `!model <model-id>` — use another model from the next turn",
+  "• `!agent` — pick an agent from a dropdown and tap Save to switch (alias `!harness`)",
+  "• `!agent <agent> [model-id]` — switch the coding agent; the thread continues in a linked session",
+  "• `!profile` — your saved agent × model profiles, with a dropdown and a Save button to apply one",
+  "• `!profile save <name>`, `!profile <name>`, `!profile delete <name>` — save, apply, or delete a profile",
+  "• `!allow @teammate` and `!revoke @teammate` — change who can steer",
+  "• `!flag <what you expected>` — flag this session for admin review",
+  "• `!help` — show this list",
   "Send `@Moyai sleep` to pause replies in this thread. Mention me again to resume.",
-  "No session yet? Mention me with `/model`, `/agent` or `/profile` to start one with that setup.",
+  "No session yet? Mention me with `!model`, `!agent` or `!profile` to start one with that setup.",
 ].join("\n")
 
 type OpeningCommand = SlackCommand & { action: "model" | "agent" | "profile" }
@@ -46,10 +46,12 @@ const profileOps = new Map<string, "save" | "delete">([
 const modelIdMax = 512
 
 /**
- * Parses a thread mention or a bare slash reply into a session command. Only
- * the keywords above are intercepted, so a slash prompt meant for the coding
- * agent still becomes a turn; a malformed known command replies with usage
- * instead of starting one.
+ * Parses a thread mention or a bare prefixed reply into a session command.
+ * `!` is the documented prefix — Slack's own slash commands intercept bare
+ * `/model`, `/flag` and `/profile` — but `/` still works for tagged or
+ * surviving forms. Only the keywords above are intercepted, so a prefixed
+ * prompt meant for the coding agent still becomes a turn; a malformed known
+ * command replies with usage instead of starting one.
  */
 export function parseSlackCommand(rawText: string, botUserId?: string): SlackCommand | undefined {
   const trimmed = rawText.trim()
@@ -58,24 +60,24 @@ export function parseSlackCommand(rawText: string, botUserId?: string): SlackCom
   const commandText = mention ? mention[2].trim() : trimmed
   if (mention && commandText.toLowerCase() === "sleep") return { action: "sleep" }
   const [keyword, ...rest] = commandText.split(/\s+/)
-  const slash = keyword.startsWith("/")
-  // Without the mention, only an explicit slash form is a command.
-  if (!mention && !slash) return
-  const action = (slash ? keyword.slice(1) : keyword).toLowerCase()
+  const prefixed = keyword.startsWith("!") || keyword.startsWith("/")
+  // Without the mention, only an explicit prefixed form is a command.
+  if (!mention && !prefixed) return
+  const action = (prefixed ? keyword.slice(1) : keyword).toLowerCase()
   if (!commandKeywords.has(action)) return
   if (action === "allow" || action === "revoke") {
     const target = rest.length === 1 ? /^<@([A-Z0-9]+)>$/i.exec(rest[0]) : null
     if (target) return { action, target: target[1] }
-    return slash ? { action: "help" } : undefined
+    return prefixed ? { action: "help" } : undefined
   }
   // "feedback" stays as a hidden alias; Slack's own /feedback slash command
   // shadows the bare form, so /flag is the documented spelling.
   if (action === "flag" || action === "feedback") {
     // Free text: keep the raw remainder (an empty one gets a usage reply).
-    if (!slash) return
+    if (!prefixed) return
     return { action: "feedback", expectations: stripFeedbackQuotes(commandText.slice(keyword.length)) }
   }
-  if (!slash) return
+  if (!prefixed) return
   // Slack may wrap a pasted identifier in code formatting.
   const args = rest.map(arg => {
     let start = 0
@@ -270,7 +272,7 @@ export class SlackSessionCommands {
     if (command.op !== "apply") return {}
     if (!this.profiles) return "Profiles aren’t available here."
     const profile = await this.profiles.get(request.installation, sender.account.userId, command.name)
-    if (!profile) return `No profile named \`${command.name}\`. Send \`/profile\` to see yours.`
+    if (!profile) return `No profile named \`${command.name}\`. Send \`!profile\` to see yours.`
     const target = this.findHarness(catalog, profile.harnessId)
     if (!target) {
       return this.disabledRefusal(catalog, profile.harnessId)
@@ -361,7 +363,7 @@ export class SlackSessionCommands {
       // A mentioned /model, /agent or /profile opens the session instead (openingCommand).
       if (!command || (request.isMention && opensSession(command))) return
       return opensSession(command)
-        ? "Start a session in this thread first, or mention me with the command (like `@Moyai /model`) to start one."
+        ? "Start a session in this thread first, or mention me with the command (like `@Moyai !model`) to start one."
         : "Start a session in this thread first."
     }
     const catalog = await this.harnessCatalog()
@@ -524,7 +526,7 @@ export class SlackSessionCommands {
       const saved: SessionProfile = { harnessId: session.harnessId, modelId: session.modelId }
       const refusal = await this.profiles.save(installation, userId, command.name, saved)
       return refusal ?? `Saved \`${command.name}\` → ${profileLine("", saved, name)}. ` +
-        `Apply it anytime with \`/profile ${command.name}\` or from the \`/profile\` list.`
+        `Apply it anytime with \`!profile ${command.name}\` or from the \`!profile\` list.`
     }
     if (command.op === "delete") {
       return await this.profiles.remove(installation, userId, command.name)
@@ -533,7 +535,7 @@ export class SlackSessionCommands {
     }
     if (command.op === "apply") {
       const profile = await this.profiles.get(installation, userId, command.name)
-      if (!profile) return `No profile named \`${command.name}\`. Send \`/profile\` to see yours.`
+      if (!profile) return `No profile named \`${command.name}\`. Send \`!profile\` to see yours.`
       return this.applyProfile(request, sender.senderId, session, profile, sender.account.revision)
     }
     const profiles = await this.profiles.all(installation, userId)
@@ -544,7 +546,7 @@ export class SlackSessionCommands {
     if (modelId === currentModelId) return `Already using \`${modelId}\`.`
     const updated = await this.store.updateSession(sessionId, { modelId })
     if (!updated) return "Start a session in this thread first."
-    return `Switching to \`${modelId}\` from the next turn. If the model id is wrong, the turn will fail — send \`/model\` to check.`
+    return `Switching to \`${modelId}\` from the next turn. If the model id is wrong, the turn will fail — send \`!model\` to check.`
   }
 }
 
