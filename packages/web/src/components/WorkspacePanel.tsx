@@ -135,7 +135,7 @@ function WorkspaceChanges({ session, ready, running, completedTurn }: {
             path={repo.path} change={change} completedTurn={completedTurn} refreshedAt={refreshedAt} />)}
         </ul>
       )}
-      {changes?.truncated && <p className="workspace-note">Additional changed files were omitted.</p>}
+      {!error && changes?.truncated && <p className="workspace-note">Additional changed files were omitted.</p>}
     </div>
   )
 }
@@ -209,6 +209,8 @@ function WorkspaceFiles({ session, ready, completedTurn }: { session: Session; r
   const [file, setFile] = React.useState<string>()
   const [loaded, setLoaded] = React.useState<{ file: string; content: SessionWorkspaceFile }>()
   const [error, setError] = React.useState("")
+  // Navigating after a failure must re-read even when the location is unchanged.
+  const [reload, setReload] = React.useState(0)
   const entries = listing && listing.dir === dir ? listing : undefined
   const content = loaded && loaded.file === file ? loaded.content : undefined
 
@@ -222,9 +224,14 @@ function WorkspaceFiles({ session, ready, completedTurn }: { session: Session; r
         setListing({ dir: target, entries: result.entries, truncated: result.truncated })
         setError("")
       })
-      .catch(err => { if (!controller.signal.aborted) setError(errorMessage(err)) })
+      .catch(err => {
+        if (controller.signal.aborted) return
+        // The failed location's previous result must not resurface as if the read had succeeded.
+        setListing(current => current?.dir === target ? undefined : current)
+        setError(errorMessage(err))
+      })
     return () => controller.abort()
-  }, [id, ready, dir, file, completedTurn])
+  }, [id, ready, dir, file, completedTurn, reload])
 
   React.useEffect(() => {
     if (!ready || !file) return
@@ -236,9 +243,13 @@ function WorkspaceFiles({ session, ready, completedTurn }: { session: Session; r
         setLoaded({ file: target, content: result })
         setError("")
       })
-      .catch(err => { if (!controller.signal.aborted) setError(errorMessage(err)) })
+      .catch(err => {
+        if (controller.signal.aborted) return
+        setLoaded(current => current?.file === target ? undefined : current)
+        setError(errorMessage(err))
+      })
     return () => controller.abort()
-  }, [id, ready, file, completedTurn])
+  }, [id, ready, file, completedTurn, reload])
 
   if (!ready) return <p className="workspace-note">The workspace is not available right now.</p>
   const segments = dir === "." ? [] : dir.split("/")
@@ -246,6 +257,7 @@ function WorkspaceFiles({ session, ready, completedTurn }: { session: Session; r
     setFile(undefined)
     setError("")
     setDir(nextDir)
+    setReload(value => value + 1)
   }
   const crumbs = [
     <button type="button" key="." onClick={() => navigate(".")}>workspace</button>,
@@ -275,6 +287,7 @@ function WorkspaceFiles({ session, ready, completedTurn }: { session: Session; r
                     else {
                       setError("")
                       setFile(target)
+                      setReload(value => value + 1)
                     }
                   }}>
                   {entry.kind === "dir" ? <Folder size={14} aria-label="Folder" />
