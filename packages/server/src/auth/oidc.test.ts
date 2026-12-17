@@ -1183,7 +1183,10 @@ for (const mode of ["first", "web", "skill", "skill-slack", "slack-oidc", "slack
       kind: "skill", start: 0, skill: { id: "skill-id", name: "example", version: "v1", updatedAt: null },
     }]) : undefined
     if (withSkill) assert.equal(selection?.loginRevision, revision)
-    const input = { sessionId: session.id, userId, prompt, operationKey: "queued-oidc-turn", interactive: true, ...selection }
+    const input = {
+      sessionId: session.id, userId, prompt, operationKey: "queued-oidc-turn", interactive: true,
+      mentions: selection?.mentions, loginRevision: selection?.loginRevision,
+    }
     const started = fromSlack
       ? await orchestrator.startTurn({ ...input, loginRevision: senderRevision, message: { text: prompt, source: sender } })
       : mode === "first" ? await orchestrator.startTurn(input) : await orchestrator.startWebTurn(input)
