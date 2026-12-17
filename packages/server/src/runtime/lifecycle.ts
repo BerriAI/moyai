@@ -2824,7 +2824,7 @@ export class SessionOrchestrator {
             console.warn(`Could not publish sandbox release for session ${s.id}.`)
           })
         }
-      } else if (!(error instanceof SandboxNotReady || error instanceof SessionBusy) && blueprint) {
+      } else if (!(error instanceof SandboxNotReady) && blueprint) {
         await this.sandboxes.renew?.(s.sandboxId, leaseSeconds(blueprint, this.config)).catch(() => {})
       }
       return false

@@ -796,19 +796,25 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.ok(events.some(event => event.runId === run.id && event.kind === "sandbox_resumed"))
   })
 
-  it("does not reap a zero-idle-timeout sandbox while a durable turn is queued", async t => {
+  it("renews without reaping a zero-idle-timeout sandbox while a durable turn is queued", async t => {
     let checkpoints = 0
     const { server, createSource } = await harnessSwitchFixture(t, async () => { checkpoints++ })
     const sessionId = await createSource("Start work")
     const session = (await server.store.getSession(sessionId))!
     const [previous] = await server.store.listRuns(sessionId)
     await server.store.createRun({ ...previous!, id: "queued-run", operationKey: "queued-operation", status: "queued", finishedAt: null })
-    const orchestrator = server.orchestrator as unknown as { durable: Store; config: ReturnType<typeof loadConfig> }
+    const orchestrator = server.orchestrator as unknown as {
+      durable: Store; config: ReturnType<typeof loadConfig>; sandboxes: SandboxProvider
+    }
     orchestrator.durable = server.store
     orchestrator.config.blueprintIdleTimeouts = { "portable-default": 0 }
+    const renewals: [string, number][] = []
+    orchestrator.sandboxes.renew = async (sandboxId, seconds) => { renewals.push([sandboxId, seconds]) }
 
     assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+    assert.equal(await server.orchestrator.reapIdleSessions(), 0)
     assert.equal(checkpoints, 0)
+    assert.deepEqual(renewals, [[session.sandboxId, 180], [session.sandboxId, 180]])
     assert.equal((await server.store.getSession(sessionId))?.sandboxId, session.sandboxId)
   })
 
