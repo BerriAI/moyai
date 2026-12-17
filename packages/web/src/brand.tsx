@@ -19,8 +19,8 @@ export function CommitBrand({ onClick, compact }: { onClick?: () => void; compac
     : <span className="commit-brand">{brand}</span>
 }
 
-export function ByLiteLLM({ pill }: { pill?: boolean }) {
-  return <span className={pill ? "by-litellm by-litellm-pill" : "by-litellm"}>
+export function ByLiteLLM() {
+  return <span className="by-litellm">
     <span>by</span>
     <img className="commit-brand-mark-dark" src={liteLLMWhite} alt="LiteLLM" />
     <img className="commit-brand-mark-light" src={liteLLMBlue} alt="LiteLLM" />

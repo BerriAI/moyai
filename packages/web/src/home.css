@@ -9,24 +9,10 @@
   width: 100%; max-width: 760px; flex: 1; margin: 0 auto;
 }
 .home-hero { align-self: end; display: grid; gap: 14px; margin-bottom: 22px; }
-.home-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px; }
+.home-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 .home-meta .commit-brand { font-size: 16px; min-height: auto; gap: 8px; }
 .home-meta .commit-brand img { width: 20px; height: 20px; }
-.home-pulse {
-  display: inline-flex; align-items: center; gap: 7px;
-  padding: 5px 10px; border-radius: 999px;
-  border: 1px solid var(--ui-border); background: var(--ui-subtle);
-  color: var(--ui-muted); font: 500 12px/1 var(--ui-font-mono); letter-spacing: -.01em;
-}
-.home-pulse-dot {
-  width: 7px; height: 7px; border-radius: 50%; flex: none;
-  background: var(--ui-success);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ui-success) 20%, transparent);
-}
-.home-pulse[data-active="true"] {
-  color: var(--ui-foreground);
-  border-color: color-mix(in srgb, var(--ui-success) 38%, var(--ui-border));
-}
+.home-meta-sep { width: 1px; height: 14px; background: var(--ui-border); }
 .home h1 {
   margin: 0; font-size: clamp(31px, 3vw, 42px);
   line-height: 1.09; letter-spacing: -.05em; font-weight: 600; text-wrap: balance;
@@ -48,7 +34,7 @@
 }
 .home-starters button {
   display: inline-flex; align-items: center; gap: 6px;
-  min-height: 32px; padding: 5px 11px; border-radius: 999px;
+  min-height: 32px; padding: 5px 11px; border-radius: var(--ui-radius);
   border: 1px solid var(--ui-border); background: var(--ui-subtle);
   color: var(--ui-muted); font-size: 12.5px; font-weight: 480;
   transition: background-color 120ms, border-color 120ms, color 120ms;

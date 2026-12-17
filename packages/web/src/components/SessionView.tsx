@@ -270,23 +270,14 @@ export function SessionView({
 
   const { files, filesTruncated } = timeline
   if (!session) {
-    const activeCount = sessions.filter(item => item.status === "running" || item.status === "waiting_approval").length
-    const pulseText = activeCount > 0
-      ? `${activeCount} active · ${sessions.length} ${sessions.length === 1 ? "session" : "sessions"}`
-      : sessions.length > 0
-        ? `${sessions.length} ${sessions.length === 1 ? "session" : "sessions"} · Ready to ship`
-        : "Ready to ship"
     return (
       <section className="home">
         <div className="home-content">
           <header className="home-hero">
             <div className="home-meta">
               <CommitBrand />
-              <ByLiteLLM pill />
-              <span className="home-pulse" data-active={activeCount > 0 ? "true" : undefined}>
-                <span className="home-pulse-dot" aria-hidden />
-                {pulseText}
-              </span>
+              <span className="home-meta-sep" aria-hidden />
+              <ByLiteLLM />
             </div>
             <h1>What are we shipping?</h1>
           </header>

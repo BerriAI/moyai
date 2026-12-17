@@ -158,7 +158,7 @@ export function GatewaySignIn({ children }: {
   if (status === "setup") return <main className="center sign-in-stage"><div className="login sign-in-card">
     <div className="sign-in-lockup">
       <CommitBrand />
-      <ByLiteLLM pill />
+      <ByLiteLLM />
     </div>
     <div className="login-heading">
       <h1>Set up LiteLLM Commit</h1>
@@ -196,7 +196,7 @@ export function GatewaySignIn({ children }: {
       <header>
         <div className="sign-in-lockup sign-in-lockup-centered">
           <h1><CommitBrand /></h1>
-          <ByLiteLLM pill />
+          <ByLiteLLM />
         </div>
         <p className="sign-in-tagline">Ship faster with autonomous coding agents.</p>
         {signedOut && <p className="muted">You’re signed out.</p>}
