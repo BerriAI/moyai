@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { execFileSync, spawn } from "node:child_process"
 import { existsSync } from "node:fs"
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
+import { appendFile, mkdir, mkdtemp, rename, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { it } from "node:test"
@@ -60,6 +60,57 @@ it("returns a resumable result before a relayed wait hits the client's HTTP dead
   const resumed = await call(pending.remainingSeconds)
   assert.equal(resumed.outcome, "exited")
   assert.equal(resumed.exitCode, 0)
+})
+
+it("resumes pattern scans across a noisy gap, log truncation, and rotation", { timeout: 12_000 }, async t => {
+  const workspace = await mkdtemp(join(tmpdir(), "moyai-wait-resume-"))
+  const runner = Fastify()
+  const wait = registerBackgroundWait(runner, workspace, { callBudgetMs: 500 })
+  const client = new Client({ name: "wait-resume-test", version: "1" })
+  t.after(async () => {
+    wait.end()
+    await client.close()
+    await runner.close()
+    await rm(workspace, { recursive: true, force: true })
+  })
+  await runner.listen({ port: 0, host: "localhost" })
+  const server = wait.begin(new AbortController().signal)!
+  await client.connect(new StreamableHTTPClientTransport(new URL(server.url), {
+    requestInit: { headers: { authorization: "Bearer " + server.token } },
+  }))
+  const logPath = join(workspace, "task.log")
+  const pattern = "ready 🚀"
+  const call = async (pending?: { remainingSeconds: number; logCursor?: unknown }) => {
+    const result = await client.callTool({
+      name: "wait_for_task",
+      arguments: {
+        log_file: "task.log", pattern, timeout_seconds: pending?.remainingSeconds ?? 5,
+        log_cursor: pending?.logCursor,
+      },
+    })
+    assert.notEqual(result.isError, true)
+    return JSON.parse((result.content as Array<{ text: string }>)[0].text)
+  }
+  const noise = "x".repeat(256 * 1024)
+  const marker = Buffer.from(pattern)
+  await writeFile(logPath, marker.subarray(0, marker.length - 2))
+  const pending = await call()
+  assert.equal(pending.outcome, "pending")
+  await appendFile(logPath, Buffer.concat([marker.subarray(marker.length - 2), Buffer.from(noise)]))
+  assert.equal((await call(pending)).outcome, "pattern_found")
+
+  await writeFile(logPath, noise)
+  const beforeTruncation = await call()
+  assert.equal(beforeTruncation.outcome, "pending")
+  await writeFile(logPath, pattern + "y".repeat(noise.length * 2))
+  assert.equal((await call(beforeTruncation)).outcome, "pattern_found")
+
+  await writeFile(logPath, noise)
+  const beforeRotation = await call()
+  assert.equal(beforeRotation.outcome, "pending")
+  await rename(logPath, join(workspace, "task.log.old"))
+  await writeFile(logPath, pattern + noise + noise)
+  assert.equal((await call(beforeRotation)).outcome, "pattern_found")
 })
 
 it("waits for a wrapped background command to exit or log a pattern, bounded and turn-scoped", async t => {
