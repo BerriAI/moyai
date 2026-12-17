@@ -65,7 +65,7 @@ function AccountMenu({ account }: { account: GatewayAccount }) {
       <DropdownMenu.Portal>
         <DropdownMenu.Content className="menu account-actions" side="top" sideOffset={6} align="start" collisionPadding={10}>
           <DropdownMenu.Label className="account-name">
-            {account.name}{account.teamId && <small>{account.teamId}</small>}
+            {account.name}{account.teamId && <small>{account.teamAlias ?? account.teamId}</small>}
           </DropdownMenu.Label>
           {account.canSignOut && <DropdownMenu.Item onSelect={() => void signOut()}><LogOut size={16} />Sign out</DropdownMenu.Item>}
         </DropdownMenu.Content>

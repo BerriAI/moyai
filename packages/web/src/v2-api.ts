@@ -25,6 +25,7 @@ import type {
   MoyaiUser,
   SessionFeedbackSummary,
   SsoSettingsView,
+  TeamSummary,
   TeamView,
   UserRole,
   Mention,
@@ -50,6 +51,11 @@ export interface SessionDefaultsView {
   harnessId: string | null
   modelId: string | null
   fallback: SessionDefaults
+}
+
+export interface HarnessSettingsView {
+  harnesses: Array<{ id: string; name: string; description: string; disabled: boolean }>
+  disabledHarnessIds: string[]
 }
 
 export interface PoolStatus {
@@ -113,7 +119,11 @@ export const api = {
   updateProfile: (name: string) => req<{ user: MoyaiUser }>("/api/settings/profile", { method: "PATCH", body: JSON.stringify({ name }) }),
   changePassword: (currentPassword: string, password: string) =>
     req<{ ok: true }>("/api/settings/password", { method: "POST", body: JSON.stringify({ currentPassword, password }) }),
-  listUsers: () => req<{ users: MoyaiUser[] }>("/api/admin/users"),
+  listUsers: () => req<{ users: MoyaiUser[]; teamAliases: Record<string, string> }>("/api/admin/users"),
+  listTeams: () => req<{ teams: TeamSummary[] }>("/api/admin/teams"),
+  saveTeamAlias: (teamId: string, alias: string | null) =>
+    req<{ team: { id: string; alias: string | null } }>("/api/admin/teams/alias",
+      { method: "PUT", body: JSON.stringify({ teamId, alias }) }),
   createUser: (body: { name: string; email: string; role: UserRole; teamId: string | null; password: string }) =>
     req<{ user: MoyaiUser }>("/api/admin/users", { method: "POST", body: JSON.stringify(body) }),
   updateUser: (id: string, change: { name?: string; role?: UserRole; teamId?: string | null; disabled?: boolean; password?: string }) =>
@@ -127,6 +137,9 @@ export const api = {
   saveGateway: (body: GatewaySettingsInput) =>
     req<GatewaySettingsView>("/api/admin/integrations/gateway", { method: "PUT", body: JSON.stringify(body) }),
   testGateway: () => req<{ modelCount: number }>("/api/admin/integrations/gateway/test", { method: "POST" }),
+  harnessSettings: () => req<HarnessSettingsView>("/api/admin/settings/harnesses"),
+  saveHarnessSettings: (disabledHarnessIds: string[]) =>
+    req<HarnessSettingsView>("/api/admin/settings/harnesses", { method: "PUT", body: JSON.stringify({ disabledHarnessIds }) }),
   sessionDefaults: () => req<SessionDefaultsView>("/api/admin/settings/session-defaults"),
   saveSessionDefaults: (body: Partial<Pick<SessionDefaultsView, "harnessId" | "modelId">>) =>
     req<SessionDefaultsView>("/api/admin/settings/session-defaults", { method: "PUT", body: JSON.stringify(body) }),

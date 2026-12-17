@@ -6,6 +6,7 @@ import type { Store } from "../db/store.js"
 import { AccountError } from "../auth/accounts.js"
 import { SecretBox } from "../workspace/messages.js"
 import { gatewayRoot } from "./url.js"
+import { gatewayIdentityHeaders } from "./identity.js"
 
 const key = "ai_gateway"
 const seedKey = "ai_gateway_seed"
@@ -120,7 +121,7 @@ export class GatewaySettings {
     const connection = await this.current({ fresh: true })
     if (!connection) throw new AccountError("Save the gateway settings before testing this connection.", 400)
     try {
-      const init = { signal: AbortSignal.timeout(4000) }
+      const init = { headers: gatewayIdentityHeaders(this.config), signal: AbortSignal.timeout(4000) }
       const response = connection.method === "service-account"
         ? await this.request(connection, "/v1/models", init)
         : await delegated("/v1/models", init)

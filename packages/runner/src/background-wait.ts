@@ -13,6 +13,36 @@ export const BACKGROUND_WAIT_INSTRUCTIONS =
   "Then call wait_for_task with the absolute status and log paths under that shell's working directory, " +
   "to pause until the command exits, the pattern appears, or the bounded timeout lapses."
 
+// Observed on Codex: jobs detached with a bare '&' or under setsid did not
+// survive their exec call's shell and were gone before writing the status
+// file, while a wrapper holding the shell open with a trailing wait completed
+// and left the status behind. The Codex recipe therefore keeps the launching
+// shell alive for the job's whole lifetime instead of detaching.
+export const CODEX_BACKGROUND_WAIT_EXAMPLE =
+  "( (cmd) > task.log 2>&1; printf '%s' $? > task.status.tmp && mv task.status.tmp task.status ) & echo bg-started; wait"
+
+export const CODEX_BACKGROUND_WAIT_INSTRUCTIONS =
+  "Never monitor a background shell command with fixed sleeps or repeated polling commands. " +
+  "Detached jobs do not outlive your exec call's shell here: jobs launched with a bare '&', or under setsid, were " +
+  "gone before they could write their exit-status file, the launch still looked successful, and a later wait could " +
+  "only time out. Do not detach; keep the launching shell alive for the job's whole lifetime: background the " +
+  "wrapped command with fresh workspace paths for the log and atomic exit-status file, confirm the launch, and hold " +
+  "the shell with a trailing wait, for example: " +
+  CODEX_BACKGROUND_WAIT_EXAMPLE + ". " +
+  "Run that wrapper with your exec tool's managed background mode when it offers one, so the call yields while the " +
+  "wrapper keeps running; otherwise run it in the foreground and let the call return when the job ends. " +
+  "Then call wait_for_task with the absolute status and log paths under that shell's working directory, " +
+  "to pause until the command exits, the pattern appears, or the bounded timeout lapses. " +
+  "A healthy quiet job writes no status until it exits, so a missing status file or an empty log is not a failure " +
+  "by itself, and an exec call that yielded with the wrapper still running has not ended. Suspect a broken launch " +
+  "only once the launching call is confirmed to have exited without leaving the status file — and even then check " +
+  "the log and the job's own effects first: the job may have run with only the status write lost, so never " +
+  "automatically rerun a command whose outcome you have not verified, and never blindly retry the wait."
+
+export function backgroundWaitInstructions(harnessCommand: string) {
+  return harnessCommand === "codex-acp" ? CODEX_BACKGROUND_WAIT_INSTRUCTIONS : BACKGROUND_WAIT_INSTRUCTIONS
+}
+
 const POLL_MS = 250
 const STATUS_BYTES = 256
 const SCAN_BYTES = 256 * 1024

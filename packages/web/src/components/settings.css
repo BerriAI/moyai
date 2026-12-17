@@ -28,6 +28,10 @@
 .settings-person em { color: var(--ui-muted); font-weight: 440; font-style: normal; font-size: 12px; }
 .settings-person small { font-size: 12.5px; }
 .settings-table .search-select { margin-left: -6px; }
+.settings-team { display: grid; gap: 2px; }
+.settings-team-id { display: block; color: var(--ui-muted); font: 12px/1.4 var(--ui-font-mono); }
+.settings-alias-form { display: flex; align-items: center; gap: 8px; max-width: 320px; }
+.settings-alias-form input { min-width: 0; }
 .settings-tag-danger, .settings-menu-danger { color: var(--ui-danger); }
 .settings-disabled .settings-person, .settings-denied { color: var(--ui-muted); }
 .settings-menu { min-width: 170px; }

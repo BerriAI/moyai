@@ -9,7 +9,7 @@ import { delimiter, dirname, join } from "node:path"
 import { pathToFileURL } from "node:url"
 import {
   CHECKPOINT_TRANSFER_TIMEOUT_MS, CHECKPOINT_UPLOAD_TIMEOUT_MS,
-  DEFAULT_HARNESSES, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER,
+  DEFAULT_HARNESSES, RUNNER_SANDBOX_ID_HEADER, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER,
   RunnerTurnRequestSchema, type RunnerStreamEvent,
 } from "@moyai/shared"
 import { AcpBridge, gatewayMcpServers, turnMcpServers } from "./acp-bridge.js"
@@ -22,6 +22,73 @@ const bundleAndExtract = (source: string, target: string, extraPaths: string[] =
   createWorkspaceBundle(source, extraPaths, bundle => extractWorkspaceBundle(target, bundle))
 
 describe("@moyai/runner", () => {
+  it("rejects workspace requests addressed to a different OpenSandbox before handling them", async t => {
+    const sandboxId = randomUUID()
+    const previous = { sandboxId: process.env.OPENSANDBOX_ID, fence: process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID }
+    process.env.OPENSANDBOX_ID = sandboxId
+    process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID = "true"
+    const app = createRunnerApp({ computer: true })
+    t.after(async () => {
+      await app.close()
+      if (previous.sandboxId === undefined) delete process.env.OPENSANDBOX_ID
+      else process.env.OPENSANDBOX_ID = previous.sandboxId
+      if (previous.fence === undefined) delete process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID
+      else process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID = previous.fence
+    })
+    for (const target of [undefined, randomUUID()]) {
+      const result = await app.inject({
+        method: "GET", url: "/activity",
+        headers: target ? { [RUNNER_SANDBOX_ID_HEADER]: target } : {},
+      })
+      assert.equal(result.statusCode, 409)
+      assert.equal(result.json().code, "STALE_WRITER")
+    }
+    for (const target of [undefined, randomUUID()]) {
+      const result = await app.inject({
+        method: "POST", url: "/checkpoint",
+        headers: target ? { [RUNNER_SANDBOX_ID_HEADER]: target } : {},
+        payload: { sessionId: "another-session", writerEpoch: 1, uploadUrl: "http://127.0.0.1:1/checkpoint" },
+      })
+      assert.equal(result.statusCode, 409)
+      assert.equal(result.json().code, "STALE_WRITER")
+    }
+    const result = await app.inject({
+      method: "GET", url: "/activity", headers: { [RUNNER_SANDBOX_ID_HEADER]: sandboxId },
+    })
+    assert.equal(result.statusCode, 200)
+    assert.equal(result.json().sessionId, null)
+    assert.equal(result.json().sandboxId, sandboxId)
+    for (const url of ["/background-wait/mcp", "/computer/mcp", "/images/mcp", "/skills/mcp", "/slack-files/mcp"]) {
+      const local = await app.inject({ method: "POST", url, payload: {}, remoteAddress: "::1" })
+      assert.equal(local.statusCode, 403, url)
+      const remote = await app.inject({ method: "POST", url, payload: {}, remoteAddress: "192.0.2.1" })
+      assert.equal(remote.statusCode, 409, url)
+      assert.equal(remote.json().code, "STALE_WRITER", url)
+    }
+  })
+
+  it("allows a headerless server during a staged rollout without accepting a wrong sandbox ID", async t => {
+    const sandboxId = randomUUID()
+    const previousId = process.env.OPENSANDBOX_ID
+    const previousFence = process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID
+    process.env.OPENSANDBOX_ID = sandboxId
+    process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID = "false"
+    t.after(() => {
+      if (previousId === undefined) delete process.env.OPENSANDBOX_ID
+      else process.env.OPENSANDBOX_ID = previousId
+      if (previousFence === undefined) delete process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID
+      else process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID = previousFence
+    })
+    const app = createRunnerApp()
+    t.after(() => app.close())
+
+    assert.equal((await app.inject("/activity")).statusCode, 200)
+    for (const [target, status] of [[randomUUID(), 409], [sandboxId, 200]] as const) {
+      const response = await app.inject({ url: "/activity", headers: { [RUNNER_SANDBOX_ID_HEADER]: target } })
+      assert.equal(response.statusCode, status)
+    }
+  })
+
   it("distinguishes a missing checkpoint object from other HTTP download failures", async t => {
     const responses: Record<string, [number, string]> = {
       "/relay": [404, '{"error":"Checkpoint not found"}'],
