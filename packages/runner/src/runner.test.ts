@@ -27,7 +27,7 @@ describe("@moyai/runner", () => {
     const previous = { sandboxId: process.env.OPENSANDBOX_ID, fence: process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID }
     process.env.OPENSANDBOX_ID = sandboxId
     process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID = "true"
-    const app = createRunnerApp()
+    const app = createRunnerApp({ computer: true })
     t.after(async () => {
       await app.close()
       if (previous.sandboxId === undefined) delete process.env.OPENSANDBOX_ID
@@ -58,6 +58,13 @@ describe("@moyai/runner", () => {
     assert.equal(result.statusCode, 200)
     assert.equal(result.json().sessionId, null)
     assert.equal(result.json().sandboxId, sandboxId)
+    for (const url of ["/background-wait/mcp", "/computer/mcp", "/images/mcp", "/skills/mcp", "/slack-files/mcp"]) {
+      const local = await app.inject({ method: "POST", url, payload: {}, remoteAddress: "::1" })
+      assert.equal(local.statusCode, 403, url)
+      const remote = await app.inject({ method: "POST", url, payload: {}, remoteAddress: "192.0.2.1" })
+      assert.equal(remote.statusCode, 409, url)
+      assert.equal(remote.json().code, "STALE_WRITER", url)
+    }
   })
 
   it("distinguishes a missing checkpoint object from other HTTP download failures", async t => {
