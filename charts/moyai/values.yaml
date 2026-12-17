@@ -78,6 +78,8 @@ opensandbox:
   #     memory: 32Gi
   #   fast-sandbox-kvm:
   #     memory: 16Gi
+  # Override session sandbox idle seconds by blueprint ID. Use 0 to checkpoint and release after a turn.
+  blueprintIdleTimeouts: {}
   # Optional comma-separated runner endpoints for static/local dev pools when OpenSandbox is not used
   staticEndpoints: ""
 
@@ -124,6 +126,10 @@ database:
   # Existing Kubernetes Secret with key DATABASE_URL (recommended for production / Aurora)
   existingSecret: ""
   secretKey: "DATABASE_URL"
+  # Optional CA bundle in an existing Secret in the release namespace.
+  # Use sslmode=verify-full&sslrootcert=/etc/moyai/database-tls/ca.pem in DATABASE_URL.
+  caSecretName: ""
+  caSecretKey: "ca.pem"
   # Non-secret URL override for local/dev only (leave empty when using existingSecret)
   url: ""
 
