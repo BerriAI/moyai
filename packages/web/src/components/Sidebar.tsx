@@ -1,7 +1,7 @@
 import React from "react"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import {
-  Bot, BookOpen, Clock3, House, LogOut, Moon, Plug, Search, Settings as SettingsIcon, SquarePen, Sun, Trash2,
+  BarChart3, Bot, BookOpen, Clock3, House, LogOut, Moon, Plug, Search, Settings as SettingsIcon, SquarePen, Sun, Trash2,
 } from "lucide-react"
 import type { Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -17,6 +17,7 @@ import "./sidebar.css"
 
 const destinations = [
   ["sessions", "Home", House],
+  ["analytics", "Usage", BarChart3],
   ["bots", "Bots", Bot],
   ["automations", "Automations", Clock3],
   ["skills", "Skills", BookOpen],

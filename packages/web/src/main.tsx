@@ -37,6 +37,7 @@ import { ErrorBoundary } from "./components/ErrorBoundary"
 import { installChunkReloadHandlers, isChunkLoadError, reloadOnceOnChunkError, type ChunkReloadDeps } from "./chunkReload"
 
 const Settings = React.lazy(() => import("./components/Settings"))
+const UsageAnalyticsPanel = React.lazy(() => import("./components/UsageAnalyticsPanel"))
 const emptyTimeline = createSessionTimeline().snapshot()
 const initialDefaults = { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" }
 
@@ -684,6 +685,17 @@ function App({ account, onAccountChange }: {
               void refreshSessions().catch(() => {})
             }}
           />
+        )}
+        {activeTab === "analytics" && (
+          <React.Suspense fallback={<p role="status">Loading usage analytics…</p>}>
+            <UsageAnalyticsPanel
+              onOpenSession={(id) => {
+                setActiveTab("sessions")
+                navigateSession(id)
+                void refreshSessions().catch(() => {})
+              }}
+            />
+          </React.Suspense>
         )}
         {activeTab === "integrations" && (
           <IntegrationsPanel
