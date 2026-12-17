@@ -110,7 +110,7 @@ export interface ConversationRoute {
   owner: SenderProfile
   source?: Record<string, string>
   configure?(session?: Session): Promise<string | WorkspaceReply | null | undefined>
-  openingSettings?(defaultModel: string): Promise<Partial<Pick<Session, "harnessId" | "modelId">> | string | undefined>
+  openingSettings?(defaultModel: string): Promise<Partial<Pick<Session, "harnessId" | "modelId" | "botId" | "blueprintId">> | string | undefined>
   /** Replies for a command that opens the conversation's session itself; no turn is started. */
   openingCommand?(session: Session): Promise<string | WorkspaceReply | null | undefined>
   allowed?(): Promise<boolean>
@@ -714,15 +714,13 @@ export class WorkspaceMessages {
             configure = route.configure
             await registerFollowUp()
             await release()
-          } else if (route.openingCommand) {
-            // The command's work was creating this session; reply without a turn.
-            await context.onSession?.(session.id, owner.senderId)
-            return await route.openingCommand(session) ?? undefined
           }
         }
       }
       let threadContext: string | undefined
       await context.onSession?.(session.id, owner.senderId)
+      // A retry after binding must repeat the setup reply, never submit the command as a task.
+      if (!configure && route.openingCommand) return await route.openingCommand(session) ?? undefined
       // A receiver can exit after creating the conversation but before
       // enqueueing its first turn. Thread notifications may already exist.
       if (context.loadThreadContext && (!session.latestEventSeq
@@ -786,7 +784,7 @@ export class WorkspaceMessages {
               prompt: [threadContext, message.reference, text].filter(Boolean).join("\n\n"), operationKey: message.id,
               interactive: Boolean(this.login && (direct ? owner.allowTools : owner.allowChannelTools)), loginRevision: revision,
             }
-            if (existing && authored && this.sessions.steerTurn) {
+            if (existing && !session.botId && authored && this.sessions.steerTurn) {
               const outcome = await this.sessions.steerTurn({
                 ...turn, message: authored, beforeSubmit: route.beforeSubmit,
                 prompt: route.source ? turn.prompt : workspaceDirection(authored.source, turn.prompt),

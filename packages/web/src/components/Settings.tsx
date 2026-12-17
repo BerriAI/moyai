@@ -571,10 +571,10 @@ function FeedbackSettings() {
 
   return <section className="settings-section">
     <PanelHeader title="Feedback"
-      description="Sessions people flagged with /feedback, each frozen with what the reporter expected. Download a report as a Harbor bundle to rerun it as an eval." />
+      description="Sessions people flagged with /flag, each frozen with what the reporter expected. Download a report as a Harbor bundle to rerun it as an eval." />
     {(error || actionError) && <ErrorNotice>{error || actionError}</ErrorNotice>}
     {data && !rows.length && <EmptyState icon={MessageSquareWarning} title="No feedback yet"
-      description="When a session goes wrong, send /feedback <what you expected> in the session or in its Slack thread." />}
+      description="When a session goes wrong, send /flag <what you expected> in the session or in its Slack thread." />}
     {rows.length > 0 && <div className="settings-card">
       <table className="settings-table">
         <thead><tr><th>Session</th><th>What was expected</th><th>Reported by</th><th>When</th><th>Status</th><th><span className="sr-only">Export</span></th></tr></thead>

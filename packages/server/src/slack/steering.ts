@@ -48,7 +48,7 @@ export class SlackSteering {
     return this.box.open<Thread>(id, await this.store.getGatewayGrant(id))
   }
 
-  private async thread(request: SlackRequest, sender: SenderProfile) {
+  private async thread(request: SlackRequest, sender: SenderProfile, validateOpening?: () => Promise<object | string>) {
     const { installation, channel, threadTs, isMention, command } = request
     if (!threadTs) return
     const id = key(installation, channel, threadTs)
@@ -57,6 +57,11 @@ export class SlackSteering {
     const existing = await this.threads.owner(installation, channel, threadTs)
     // A mentioned /model, /agent or /profile opens a session; other commands need one first.
     if (!existing && (!isMention || (command && !opensSession(command)) || !request.message.text.trim())) return
+    // Refused setup commands must not reserve an unowned thread.
+    if (!existing && validateOpening) {
+      const selection = await validateOpening()
+      if (typeof selection === "string") return selection
+    }
     // Serialize competing first mentions across replicas before creating a
     // private session. Never silently hand an existing thread to a new author.
     await this.store.updateGatewayGrant(id, async raw => {
@@ -146,7 +151,9 @@ export class SlackSteering {
     }
     const chatCommand = !command && this.sessionCommands.isChatCommand(request.message.text)
     const steers = command?.action === "allow" || command?.action === "revoke"
-    const thread = await this.thread(request, sender)
+    const prepared = this.sessionCommands.prepare(request, sender, current)
+    const thread = await this.thread(request, sender, prepared?.validateOpening)
+    if (typeof thread === "string") return thread
     if (!thread || !threadTs) {
       if (command) {
         return opensSession(command)
@@ -159,7 +166,7 @@ export class SlackSteering {
     }
     if (isOwner(thread.owner, sender)) {
       if (steers) return this.change(request, workspaceId, sender, current)
-      return { owner: sender, ...this.sessionCommands.prepare(request, sender, current) }
+      return { owner: sender, ...prepared }
     }
     if (command?.action === "feedback") {
       // Anyone linked in the thread can report; the session itself is untouched.
