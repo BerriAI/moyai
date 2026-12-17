@@ -897,7 +897,7 @@ export class WorkspaceMessages {
       if (error instanceof SignInRequired) {
         if (context.followUpOnly) return
         // A different person's expired sign-in must never hand the requester a sign-in link.
-        if (ownerId !== sender.id && await this.profile(installation, sender.id).catch(() => undefined)) return ownerSignIn
+        if (ownerId !== sender.id && await this.profile(installation, sender.id).catch(error => !(error instanceof SignInRequired))) return ownerSignIn
         return await this.signInPrompt(installation, sender.id, context.linkId) ?? instruction
       }
       if (error instanceof SessionBusy) return error.message
