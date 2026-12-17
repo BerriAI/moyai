@@ -161,7 +161,7 @@ export function slackVisibleText(text: string, botUserId?: string) {
     .replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&")
 }
 
-export const SLACK_COMMAND_KEYWORDS = ["model", "agent", "harness", "profile", "profiles", "help", "commands", "allow", "revoke", "flag", "feedback"] as const
+export const SLACK_COMMAND_KEYWORDS = ["model", "agent", "harness", "profile", "profiles", "help", "commands", "allow", "revoke", "flag", "feedback", "sleep", "wake"] as const
 
 export const SLACK_COMMANDS_SUMMARY =
   "Slack thread commands work as a thread reply, sent bare (`/model`) or tagged (`@Moyai /model`): " +
@@ -172,6 +172,7 @@ export const SLACK_COMMANDS_SUMMARY =
   "`/profile` (saved agent × model profiles, applied with a dropdown plus Save button; alias `/profiles`), " +
   "`/profile save <name>`, `/profile <name>`, and `/profile delete <name>` (save, apply, or delete a profile), " +
   "`/allow @teammate` and `/revoke @teammate` (change who can steer), " +
+  "`/sleep` (go quiet in this thread: plain replies are ignored until the next `@Moyai` mention or `/wake`), " +
   "`/flag <what you expected>` (flag this session for admin review; alias `/feedback`, though Slack's own /feedback command shadows the bare form), and " +
   "`/help` (list commands; alias `/commands`). " +
   "Only the session owner can change the model, agent, or steering access; the owner can also switch models or agents in plain English (for example, `@Moyai switch model to <model>` or `@Moyai use <agent>`), and send `link` or `unlink` in a DM to manage Slack profile linking."

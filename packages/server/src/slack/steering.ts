@@ -19,6 +19,10 @@ function key(installation: string, channel: string, ts: string) {
   return `slack:steering:${installation}:${channel}:${ts}`
 }
 
+function sleepKey(installation: string, channel: string, ts: string) {
+  return `slack:sleeping:${installation}:${channel}:${ts}`
+}
+
 function isOwner(owner: Owner, sender: SenderProfile) {
   return owner.senderId === sender.senderId && owner.userId === sender.account.userId && owner.teamId === sender.account.teamId
 }
@@ -137,6 +141,39 @@ export class SlackSteering {
       : `<@${target}> can no longer steer this thread.`
   }
 
+  /** Whether /sleep silenced this thread. Stored outside the thread grant so a nap never rotates access. */
+  private async asleep(installation: string, channel: string, threadTs: string) {
+    const id = sleepKey(installation, channel, threadTs)
+    return this.box.open<{ ts: string; asleep: boolean }>(id, await this.store.getGatewayGrant(id))?.asleep === true
+  }
+
+  // Flips the thread's sleep state. The record keeps its last timestamp so an
+  // out-of-order Slack delivery cannot revive a state a later message replaced.
+  private async toggleSleep(request: Pick<SlackRequest, "installation" | "channel" | "threadTs" | "ts">, asleep: boolean, current?: Admission["current"]) {
+    const { installation, channel, threadTs, ts } = request
+    if (!threadTs) return false
+    const id = sleepKey(installation, channel, threadTs)
+    let changed = false
+    await this.store.updateGatewayGrant(id, async (raw, tx) => {
+      if (await current?.(tx) === false) return raw
+      const existing = this.box.open<{ ts: string; asleep: boolean }>(id, raw)
+      if (Number(existing?.ts) >= Number(ts) || (existing?.asleep ?? false) === asleep) return raw
+      changed = true
+      return this.box.seal(id, { ts, asleep })
+    })
+    return changed
+  }
+
+  private async setSleep(request: SlackRequest, asleep: boolean, current?: Admission["current"]) {
+    const changed = await this.toggleSleep(request, asleep, current)
+    if (!changed) {
+      return asleep ? "Already quiet in this thread. Mention me or send `/wake` to wake me."
+        : "I wasn’t asleep in this thread."
+    }
+    return asleep ? "Going quiet in this thread: I’ll ignore plain replies until someone mentions me or sends `/wake`."
+      : "I’m awake and replying in this thread again."
+  }
+
   async route(request: SlackRequest, workspaceId: string, sender: SenderProfile, current?: Admission["current"]): Promise<ConversationRoute | string | undefined> {
     const { installation, isMention, command, threadTs, ts, channel } = request
     if (command?.action === "help") {
@@ -145,6 +182,7 @@ export class SlackSteering {
     }
     const chatCommand = !command && this.sessionCommands.isChatCommand(request.message.text)
     const steers = command?.action === "allow" || command?.action === "revoke"
+    const sleeps = command?.action === "sleep" || command?.action === "wake"
     const thread = await this.thread(request, sender)
     if (!thread || !threadTs) {
       if (command) return "Start a session in this thread first."
@@ -154,6 +192,12 @@ export class SlackSteering {
     }
     if (isOwner(thread.owner, sender)) {
       if (steers) return this.change(request, workspaceId, sender, current)
+      if (sleeps) return this.setSleep(request, command!.action === "sleep", current)
+      if (await this.asleep(installation, channel, threadTs)) {
+        // Explicit slash commands still work while asleep; plain replies stay silent.
+        if (!isMention && !command) return
+        if (isMention) await this.toggleSleep(request, false, current)
+      }
       return { owner: sender, ...this.sessionCommands.prepare(request, sender, current) }
     }
     if (command?.action === "feedback") {
@@ -166,7 +210,7 @@ export class SlackSteering {
       if (!session) return "Start a session in this thread first."
       return this.sessionCommands.recordFeedback(session, command.expectations, request)
     }
-    if (command || chatCommand) {
+    if ((command || chatCommand) && !sleeps) {
       return steers ? "Only the session owner can change who can steer."
         : "Only the session owner can change the agent or model."
     }
@@ -182,6 +226,12 @@ export class SlackSteering {
     if (!permissionId) {
       if (isMention) return `You can’t steer <@${owner.senderId}>’s session. Ask them to reply with \`@Moyai allow @yourname\` in this thread.`
       return
+    }
+    // Anyone who may steer may also quiet or wake the thread.
+    if (sleeps) return this.setSleep(request, command!.action === "sleep", current)
+    if (await this.asleep(installation, channel, threadTs)) {
+      if (!isMention) return
+      await this.toggleSleep(request, false, current)
     }
     const source = { ownerId: owner.senderId, participantLinkId: sender.linkId, permissionId, threadTs }
     const participant = { ...source, channel, ts, senderId: sender.senderId, linkId: owner.linkId }

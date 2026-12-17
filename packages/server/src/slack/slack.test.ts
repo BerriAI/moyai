@@ -2380,6 +2380,33 @@ test("only the owner can grant steering, and a grant never transfers the session
   assert.equal(starts.length, 2)
 })
 
+test("/sleep quiets a thread until a mention or /wake", async t => {
+  const { starts, send, reply, workspace, installation } = await sharedThread(t)
+  assert.equal(starts.length, 1)
+  assert.match((await send(reply("1700.101", "/sleep", "U2", "message")))!, /Going quiet/)
+  // Plain replies from the owner and a steering teammate no longer start turns.
+  assert.equal(await send(reply("1700.102", "status update", "U2", "message")), undefined)
+  assert.equal(await send(reply("1700.103", "more chatter", "U3", "message")), undefined)
+  assert.equal(starts.length, 1)
+  // Explicit slash commands still answer while asleep.
+  assert.match((await send(reply("1700.104", "/sleep", "U2", "message")))!, /Already quiet/)
+  // A teammate entitled to steer can wake the thread explicitly.
+  assert.match((await send(reply("1700.105", "/wake", "U3", "message")))!, /awake/)
+  // An out-of-order delivery of an older /sleep cannot undo the newer wake.
+  await send(reply("1700.1045", "/sleep", "U2", "message"))
+  await send(reply("1700.106", "now do the thing", "U2", "message"))
+  assert.equal(starts.length, 2)
+  // A mention wakes the thread and runs as a normal turn.
+  assert.match((await send(reply("1700.107", "/sleep", "U3", "message")))!, /Going quiet/)
+  assert.equal(await send(reply("1700.108", "quiet chatter", "U3", "message")), undefined)
+  await send(reply("1700.109", "pick this up", "U2"))
+  await send(reply("1700.110", "follow-up", "U3", "message"))
+  assert.equal(starts.length, 4)
+  // Without steering access, a teammate cannot quiet someone else's thread.
+  await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
+  assert.match((await send(reply("1700.111", "/sleep", "U3")))!, /can’t steer/)
+})
+
 test("a teammate turn accepted before the default changed keeps its thread grant", async t => {
   const { workspace, installation, send, reply, starts, store } = await sharedThread(t)
   const key = `slack:sender:${installation}:U2`

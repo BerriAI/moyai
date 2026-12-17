@@ -25,6 +25,7 @@ export const slackCommandHelp = [
   "• `/profile` — your saved agent × model profiles, with a dropdown and a Save button to apply one",
   "• `/profile save <name>`, `/profile <name>`, `/profile delete <name>` — save, apply, or delete a profile",
   "• `/allow @teammate` and `/revoke @teammate` — change who can steer",
+  "• `/sleep` — go quiet in this thread; I ignore plain replies until the next `@Moyai` mention or `/wake`",
   "• `/flag <what you expected>` — flag this session for admin review",
   "• `/help` — show this list",
 ].join("\n")
@@ -56,6 +57,11 @@ export function parseSlackCommand(rawText: string, botUserId: string): SlackComm
     const target = rest.length === 1 ? /^<@([A-Z0-9]+)>$/i.exec(rest[0]) : null
     if (target) return { action, target: target[1] }
     return slash ? { action: "help" } : undefined
+  }
+  if (action === "sleep" || action === "wake") {
+    // A keyword followed by more words ("sleep well") is conversation, not a command.
+    if (rest.length) return slash ? { action: "help" } : undefined
+    return { action }
   }
   // "feedback" stays as a hidden alias; Slack's own /feedback slash command
   // shadows the bare form, so /flag is the documented spelling.
