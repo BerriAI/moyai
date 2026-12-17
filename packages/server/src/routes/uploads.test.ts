@@ -40,8 +40,9 @@ for (const backend of ["memory", "postgres"]) test(`${backend} uploads drafts, t
   const saved = await upload("notes.md", bytes)
   assert.equal(saved.statusCode, 201, saved.body)
   const { id } = saved.json()
-  // A send that fails on one file keeps the others for its retry.
+  // A send that fails on one file keeps the others for its retry, and leaves no empty chat.
   assert.equal((await send([id, removed])).statusCode, 409)
+  assert.deepEqual((await app.inject({ url: "/api/sessions", headers: owner })).json().sessions, [])
   assert.equal((await send([id], "read", auth("other"))).statusCode, 409)
   await app.inject({ method: "DELETE", url: `/api/uploads/${id}`, headers: auth("other") })
   assert.equal((await send([id, id])).statusCode, 400)
@@ -52,10 +53,11 @@ for (const backend of ["memory", "postgres"]) test(`${backend} uploads drafts, t
   assert.deepEqual(event.payload.uploads, [{ id, name: "notes.md", size: bytes.length }])
   assert.equal((await send([id])).json().session.id, session.id)
   assert.equal((await send([id], "changed")).statusCode, 409)
-  // Files left unsent never block a new one: the 25th replaces the oldest.
+  // Files left unsent never block a new one: the 25th to load replaces the oldest. A rejected file replaces nothing.
   const crowd = auth(randomUUID())
   const left: string[] = []
   for (let i = 0; i < 25; i++) left.push((await upload("a.md", Buffer.from("a"), crowd)).json().id)
+  assert.equal((await upload("a.png", Buffer.from("a"), crowd)).statusCode, 400)
   assert.equal((await send([left[0]], "read", crowd)).statusCode, 409)
   assert.equal((await send([left[1], left[24]], "read", crowd)).statusCode, 201)
   const url = `/api/sessions/${session.id}/uploads/${id}?seq=${event.seq}`

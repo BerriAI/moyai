@@ -23,8 +23,9 @@ export interface AttachmentStore {
   read(sessionId: string, id: string): Promise<File | undefined>
 }
 
-// A closed tab cannot remove its drafts. Each person keeps their newest drafts for a day:
-// a new file replaces the oldest instead of being refused. Several tabs may hold drafts.
+// A closed tab cannot remove its drafts. Each person keeps their newest drafts for a day: a new file is never
+// refused, and replaces the oldest once it has loaded. Files still loading are counted apart, so a rejected
+// or stopped file replaces nothing. Several tabs may hold drafts.
 const maxDrafts = MAX_UPLOADS * 3
 const draftLifetime = 86_400_000
 function unavailable(): never {
@@ -57,23 +58,26 @@ async function ingest(source: Bytes, put: (data: Buffer, seq: number) => Promise
 export class PostgresAttachments implements AttachmentStore {
   constructor(private pool: pg.Pool, private db: NodePgDatabase<Record<string, unknown>>) {}
 
+  // Runs after each file starts and after it has loaded. Whichever runs last sees every file, so no lock is needed.
+  private trim(owner: Owner) {
+    return this.pool.query(`DELETE FROM web_uploads WHERE session_id IS NULL AND (
+      created_at < now() - $2 * interval '1 second' OR storage_id IN (SELECT storage_id FROM (
+        SELECT storage_id, row_number() OVER (PARTITION BY chunks IS NULL ORDER BY created_at DESC, storage_id) AS place
+        FROM web_uploads WHERE session_id IS NULL AND owner_id = $1) placed WHERE place > $3))`, [owner.id, draftLifetime / 1000, maxDrafts])
+  }
+
   async draft(owner: Owner, { id, name, size }: Upload, bytes: Bytes) {
-    // Reserve the slot in one short transaction per owner. The transfer runs outside it.
-    await this.db.transaction(async tx => {
-      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"uploads:" + owner.id}, 0))`)
-      await tx.execute(sql`INSERT INTO web_uploads (storage_id, id, owner_id, team_id, name, size)
-        VALUES (${id}, ${id}, ${owner.id}, ${owner.teamId}, ${name}, ${size})`)
-      await tx.execute(sql`DELETE FROM web_uploads WHERE session_id IS NULL AND (
-        created_at < now() - ${draftLifetime / 1000} * interval '1 second' OR storage_id IN (
-          SELECT storage_id FROM web_uploads WHERE session_id IS NULL AND owner_id = ${owner.id}
-          ORDER BY created_at DESC, storage_id OFFSET ${maxDrafts}))`)
-    })
+    await this.pool.query("INSERT INTO web_uploads (storage_id, id, owner_id, team_id, name, size) VALUES ($1, $1, $2, $3, $4, $5)",
+      [id, owner.id, owner.teamId, name, size])
     try {
+      await this.trim(owner)
       const chunks = await ingest(bytes, async (data, seq) => {
         await this.pool.query("INSERT INTO web_upload_chunks (storage_id, seq, data) VALUES ($1, $2, $3)", [id, seq, data])
       })
-      const saved = await this.pool.query("UPDATE web_uploads SET chunks = $2 WHERE storage_id = $1 AND session_id IS NULL", [id, chunks])
+      // A file's day, and its place among the person's newest, start when it has loaded.
+      const saved = await this.pool.query("UPDATE web_uploads SET chunks = $2, created_at = now() WHERE storage_id = $1 AND session_id IS NULL", [id, chunks])
       if (!saved.rowCount) unavailable()
+      await this.trim(owner)
     } catch (error) {
       await this.pool.query("DELETE FROM web_uploads WHERE storage_id = $1 AND session_id IS NULL", [id])
       // A draft replaced while it was still arriving has no row left to hold its next chunk.
@@ -176,18 +180,26 @@ export class MemoryAttachments implements AttachmentStore {
 
   private drafts = new Map<string, { owner: Owner; file: Upload; created: number; parts?: Buffer[] }>()
 
+  private trim(owner: Owner) {
+    for (const [id, held] of this.drafts) if (held.created < Date.now() - draftLifetime) this.drafts.delete(id)
+    // The map lists files in the order they started or finished loading.
+    for (const loaded of [true, false]) {
+      const mine = [...this.drafts].filter(([, held]) => held.owner.id === owner.id && !!held.parts === loaded)
+      for (const [id] of mine.slice(0, -maxDrafts)) this.drafts.delete(id)
+    }
+  }
+
   async draft(owner: Owner, file: Upload, bytes: Bytes) {
     const draft = { owner, file, created: Date.now() }
     this.drafts.set(file.id, draft)
-    for (const [id, held] of this.drafts) if (held.created < Date.now() - draftLifetime) this.drafts.delete(id)
-    // The map lists drafts oldest first.
-    const mine = [...this.drafts].filter(([, held]) => held.owner.id === owner.id)
-    for (const [id] of mine.slice(0, -maxDrafts)) this.drafts.delete(id)
+    this.trim(owner)
     try {
       const parts: Buffer[] = []
       await ingest(bytes, async data => { parts.push(data) })
       if (this.drafts.get(file.id) !== draft) unavailable()
-      this.drafts.set(file.id, { ...draft, parts })
+      this.drafts.delete(file.id)
+      this.drafts.set(file.id, { ...draft, created: Date.now(), parts })
+      this.trim(owner)
     } catch (error) {
       if (this.drafts.get(file.id) === draft) this.drafts.delete(file.id)
       throw error

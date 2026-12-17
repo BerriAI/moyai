@@ -228,6 +228,10 @@ export function registerSessionRoutes(
           operationKey: input.operationKey,
           userId: user.id,
           teamId: user.teamId,
+        }).catch(async error => {
+          // A refused first message leaves no empty chat behind.
+          await store.withSession(session.id, async (tx, current) => { if (!current.latestEventSeq) await tx.deleteSession(session.id) }).catch(() => {})
+          throw error
         })
       : null
     return reply.status(201).send({ session: { ...session, sandboxEndpoint: null }, run: started?.run ?? null, event: started?.event ?? null })
