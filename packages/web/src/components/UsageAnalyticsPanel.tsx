@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react"
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   AlertTriangle,
   ArrowUpDown,
@@ -121,7 +121,8 @@ function exportSessionsCsv(data: UsageAnalyticsResponse) {
     "Created At",
   ]
   const escapeCell = (value: string | number | null) => {
-    const str = value === null ? "" : String(value)
+    const raw = value === null ? "" : String(value)
+    const str = typeof value === "string" && /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw
     return /[",\n]/.test(str) ? `"${str.replace(/"/g, "\"\"")}"` : str
   }
   const rows = data.sessions.map(session => {
@@ -369,7 +370,15 @@ export default function UsageAnalyticsPanel({
   const [refreshing, setRefreshing] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  const load = useCallback(async (forceRefresh = false, signal?: AbortSignal) => {
+  const activeRequestRef = useRef<AbortController | null>(null)
+  const requestSeqRef = useRef(0)
+
+  const load = useCallback(async (forceRefresh = false) => {
+    activeRequestRef.current?.abort()
+    const controller = new AbortController()
+    activeRequestRef.current = controller
+    const seq = ++requestSeqRef.current
+
     if (forceRefresh) setRefreshing(true)
     else setLoading(prev => prev && !data)
     setError(null)
@@ -381,22 +390,24 @@ export default function UsageAnalyticsPanel({
         teamId: teamId || undefined,
         harnessId: harnessId || undefined,
         refresh: forceRefresh,
-      }, signal)
+      }, controller.signal)
+      if (seq !== requestSeqRef.current) return
       setData(response)
       if (!response.scope.canViewAll && scope === "all") setScope("mine")
     } catch (err) {
-      if ((err as { name?: string })?.name === "AbortError") return
+      if ((err as { name?: string })?.name === "AbortError" || seq !== requestSeqRef.current) return
       setError(err instanceof Error ? err.message : "Failed to load usage analytics")
     } finally {
-      setLoading(false)
-      setRefreshing(false)
+      if (seq === requestSeqRef.current) {
+        setLoading(false)
+        setRefreshing(false)
+      }
     }
   }, [days, scope, feature, teamId, harnessId])
 
   useEffect(() => {
-    const controller = new AbortController()
-    void load(false, controller.signal)
-    return () => controller.abort()
+    void load(false)
+    return () => activeRequestRef.current?.abort()
   }, [load])
 
   const filteredUsers = useMemo(() => {

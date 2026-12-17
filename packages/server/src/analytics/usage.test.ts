@@ -296,6 +296,55 @@ describe("UsageAnalyticsService", () => {
     assert.equal(report.summary.prsCreatedCount, 3)
     assert.equal(report.summary.prsMergedCount, 2)
   })
+
+  it("includes current-window spend from older sessions and classifies bot subagents under subagents", async () => {
+    const store = await seedAnalyticsFixture()
+    await store.createSession(makeSession({
+      id: "sess-bot-subagent",
+      userId: "user-admin",
+      teamId: "team-core",
+      title: "Delegated bot subagent",
+      botId: "bot-1",
+      parentSessionId: "sess-1",
+      createdAt: "2026-04-01T12:00:00.000Z",
+    }))
+
+    const spendClient: GatewaySpendFetcher = {
+      async fetchSpendLogs() {
+        return {
+          source: "litellm",
+          truncated: false,
+          entries: [
+            {
+              sessionId: "sess-bot-subagent",
+              userId: "user-admin",
+              teamId: "team-core",
+              model: "anthropic/claude-sonnet-4-6",
+              provider: "anthropic",
+              spendUsd: 4.5,
+              totalTokens: 45_000,
+              promptTokens: 35_000,
+              completionTokens: 10_000,
+              date: "2026-04-14",
+              tags: ["moyai"],
+            },
+          ],
+        }
+      },
+    }
+
+    const service = new UsageAnalyticsService(store, spendClient, () => NOW)
+    const report = await service.getUsage(
+      { id: "user-admin", email: "admin@example.com", name: "Alice Admin", role: "admin", teamId: "team-core" },
+      { days: 7, scope: "all", refresh: false },
+    )
+
+    assert.equal(report.summary.totalSpendUsd, 4.5)
+    const subagents = report.features.find(f => f.feature === "subagents")
+    const bots = report.features.find(f => f.feature === "bots")
+    assert.equal(subagents?.spendUsd, 4.5)
+    assert.equal(bots?.spendUsd, 0)
+  })
 })
 
 describe("GatewaySpendClient", () => {

@@ -281,6 +281,7 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
       const parsed = SpendLogsV2ResponseSchema.safeParse(raw)
       if (!parsed.success) {
         if (page === 1) return "fallback"
+        truncated = true
         break
       }
 

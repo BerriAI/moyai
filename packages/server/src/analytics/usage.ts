@@ -96,8 +96,8 @@ function sessionOrigin(session: Session): UsageAnalyticsOrigin {
 
 function sessionFeature(session: Session): UsageAnalyticsFeature {
   if (session.automationId) return "automations"
-  if (session.botId || session.isBotChat) return "bots"
   if (session.parentSessionId) return "subagents"
+  if (session.botId || session.isBotChat) return "bots"
   return "sessions"
 }
 
@@ -195,8 +195,7 @@ export class UsageAnalyticsService {
     const usersById = new Map<string, DirectoryUser>()
     for (const entry of directoryUsers) usersById.set(entry.id, entry)
 
-    const currentSessionMap = new Map<string, Session>(currentSessions.map(s => [s.id, s]))
-    const previousSessionIds = new Set(previousSessions.map(s => s.id))
+    const filteredSessionMap = new Map<string, Session>(filteredSessions.map(s => [s.id, s]))
     const sessionSpend = new Map<string, SessionSpendAccumulator>()
     const dailySpend = new Map<string, { spendUsd: number; totalTokens: number; spendByFeature: Record<UsageAnalyticsFeature, number> }>()
     const modelSpend = new Map<string, { provider: string; spendUsd: number; totalTokens: number; sessions: Set<string>; runs: number }>()
@@ -214,28 +213,24 @@ export class UsageAnalyticsService {
       const inPrevious = entry.date >= window.previousStartDate && entry.date <= window.previousEndDate
       if (!inCurrent && !inPrevious) continue
 
-      const matchedCurrentSession = entry.sessionId ? currentSessionMap.get(entry.sessionId) : undefined
-      const matchedPreviousSession = entry.sessionId ? previousSessionIds.has(entry.sessionId) : false
-
-      if (inPrevious) {
-        if (matchedPreviousSession || (isUnfilteredAllScope && this.isMoyaiLog(entry))) {
-          previousSpendUsd += entry.spendUsd
-        }
-        continue
-      }
-
-      const belongsToCurrentScope = Boolean(matchedCurrentSession) || (
+      const matchedSession = entry.sessionId ? filteredSessionMap.get(entry.sessionId) : undefined
+      const belongsToScope = Boolean(matchedSession) || (
         isUnfilteredAllScope && this.isMoyaiLog(entry) && !entry.sessionId
       )
-      if (!belongsToCurrentScope) continue
+      if (!belongsToScope) continue
+
+      if (inPrevious) {
+        previousSpendUsd += entry.spendUsd
+        continue
+      }
 
       totalSpendUsd += entry.spendUsd
       totalTokens += entry.totalTokens
       promptTokens += entry.promptTokens
       completionTokens += entry.completionTokens
 
-      const entryFeature: UsageAnalyticsFeature = matchedCurrentSession
-        ? sessionFeature(matchedCurrentSession)
+      const entryFeature: UsageAnalyticsFeature = matchedSession
+        ? sessionFeature(matchedSession)
         : "sessions"
       const dayBucket = dailySpend.get(entry.date) ?? {
         spendUsd: 0,
@@ -247,18 +242,18 @@ export class UsageAnalyticsService {
       dayBucket.spendByFeature[entryFeature] += entry.spendUsd
       dailySpend.set(entry.date, dayBucket)
 
-      if (matchedCurrentSession) {
-        const acc = sessionSpend.get(matchedCurrentSession.id) ?? {
+      if (matchedSession) {
+        const acc = sessionSpend.get(matchedSession.id) ?? {
           spendUsd: 0, totalTokens: 0, promptTokens: 0, completionTokens: 0,
         }
         acc.spendUsd += entry.spendUsd
         acc.totalTokens += entry.totalTokens
         acc.promptTokens += entry.promptTokens
         acc.completionTokens += entry.completionTokens
-        sessionSpend.set(matchedCurrentSession.id, acc)
+        sessionSpend.set(matchedSession.id, acc)
       }
 
-      const modelKey = entry.model || matchedCurrentSession?.modelId || "unknown"
+      const modelKey = entry.model || matchedSession?.modelId || "unknown"
       const modelBucket = modelSpend.get(modelKey) ?? {
         provider: entry.provider || inferProviderFromModel(modelKey),
         spendUsd: 0,
@@ -268,7 +263,7 @@ export class UsageAnalyticsService {
       }
       modelBucket.spendUsd += entry.spendUsd
       modelBucket.totalTokens += entry.totalTokens
-      if (matchedCurrentSession) modelBucket.sessions.add(matchedCurrentSession.id)
+      if (matchedSession) modelBucket.sessions.add(matchedSession.id)
       modelSpend.set(modelKey, modelBucket)
     }
 
