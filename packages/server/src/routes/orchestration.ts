@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
-import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js"
+import { serveMcp } from "@moyai/shared/mcp-http"
 import { GitHubRepoName, type Session, type SessionEvent } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
@@ -512,13 +512,6 @@ export function registerOrchestration(
       }
     })
 
-    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })
-    await server.connect(transport)
-    reply.hijack()
-    try {
-      await transport.handleRequest(request.raw, reply.raw, request.body)
-    } finally {
-      await server.close().catch(() => {})
-    }
+    return serveMcp(server, request, reply, () => {})
   })
 }
