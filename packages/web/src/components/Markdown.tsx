@@ -1,0 +1,77 @@
+import React from "react"
+import ReactMarkdown, { type Components, type UrlTransform } from "react-markdown"
+import remarkGfm from "remark-gfm"
+import remarkBreaks from "remark-breaks"
+import { Check, Copy } from "lucide-react"
+
+function CopyCodeButton({ getText }: { getText: () => string }) {
+  const [copied, setCopied] = React.useState(false)
+  React.useEffect(() => {
+    if (!copied) return
+    const timer = setTimeout(() => setCopied(false), 2000)
+    return () => clearTimeout(timer)
+  }, [copied])
+  const label = copied ? "Copied" : "Copy code"
+  return <button className="code-copy" aria-label={label} title={label} onClick={async () => {
+    try { await navigator.clipboard.writeText(getText()); setCopied(true) } catch { /* denied; keep idle state */ }
+  }}>{copied ? <Check size={13} aria-hidden /> : <Copy size={13} aria-hidden />}</button>
+}
+
+// react-markdown passes the hast element; the fence language lives on the
+// inner <code class="language-…"> node.
+function codeLanguage(node: unknown): string | undefined {
+  const child = (node as { children?: Array<{ properties?: { className?: unknown } }> } | undefined)?.children?.[0]
+  const classes = child?.properties?.className
+  const match = Array.isArray(classes)
+    ? classes.find((name): name is string => typeof name === "string" && name.startsWith("language-"))
+    : undefined
+  return match?.slice("language-".length)
+}
+
+export function CodeBlock({ node, children, ...rest }: React.ComponentProps<"pre"> & { node?: unknown }) {
+  const body = React.useRef<HTMLPreElement>(null)
+  const language = codeLanguage(node)
+  return <figure className="code-block">
+    <figcaption className="code-block-header">
+      <span>{language ?? ""}</span>
+      <CopyCodeButton getText={() => body.current?.textContent ?? ""} />
+    </figcaption>
+    <pre ref={body} {...rest}>{children}</pre>
+  </figure>
+}
+
+export function ScrollableTable({ node: _, ...rest }: React.ComponentProps<"table"> & { node?: unknown }) {
+  return <div className="table-scroll"><table {...rest} /></div>
+}
+
+// Keep readers in the app for relative links (session media downloads);
+// everything external opens in a new tab.
+export function MarkdownLink({ node: _, href, ...rest }: React.ComponentProps<"a"> & { node?: unknown }) {
+  const external = !!href && /^https?:/i.test(href)
+  return <a href={href} {...(external ? { target: "_blank", rel: "noreferrer" } : {})} {...rest} />
+}
+
+const primitives: Components = {
+  pre: CodeBlock,
+  table: ScrollableTable,
+  a: MarkdownLink,
+}
+
+const plugins = [remarkGfm]
+const chatPlugins = [remarkGfm, remarkBreaks]
+
+/**
+ * Shared Markdown renderer: GFM (tables, task lists, strikethrough,
+ * autolinks) plus the primitives above. `breaks` treats single newlines as
+ * hard breaks for chat-style text such as Slack messages.
+ */
+export const Markdown = React.memo(function Markdown({ text, urlTransform, breaks = false }: {
+  text: string
+  urlTransform?: UrlTransform
+  breaks?: boolean
+}) {
+  return <div className="markdown">
+    <ReactMarkdown remarkPlugins={breaks ? chatPlugins : plugins} urlTransform={urlTransform}
+      components={primitives}>{text}</ReactMarkdown>
+  </div>
+})
