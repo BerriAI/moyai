@@ -20,7 +20,7 @@ it("gives HTTP adapters a turn-local image tool, a file path and no image bytes"
   let status = 200
   let failureReason: string | undefined
   let calls = 0
-  let referenceBase64: string | undefined
+  let referenceBase64: string | string[] | undefined
   app.post("/api/internal/gateway/v1/images/generations", async (request, reply) => {
     calls++
     assert.equal(request.headers.authorization, "Bearer example-image")
@@ -92,6 +92,7 @@ it("gives HTTP adapters a turn-local image tool, a file path and no image bytes"
   })
   const schema = (await client.listTools()).tools[0].inputSchema.properties!
   assert.ok(schema.reference_image)
+  assert.ok(schema.reference_images)
   assert.ok(!schema.referenceBase64)
   const source = join(workspace, "source.png")
   const buffer = Buffer.from("sample reference bytes")
@@ -130,6 +131,31 @@ it("gives HTTP adapters a turn-local image tool, a file path and no image bytes"
   assert.doesNotMatch(unsupported, /403|blocked|denied|upstream detail/)
   failureReason = "denied"
   assert.match(JSON.stringify(await generate()), /HTTP 403.*LiteLLM access/)
+
+  const combine = (reference_images: string[], reference_image?: string) => client.callTool({
+    name: "generate_image", arguments: { prompt: "A paper boat", quality: "low", reference_images, reference_image },
+  })
+  status = 200
+  failureReason = undefined
+  name = `image-${randomUUID()}.png`
+  const second = Buffer.from("second reference")
+  await writeFile(source, buffer)
+  await writeFile(join(workspace, "second.png"), second)
+  referenceBase64 = [second.toString("base64"), buffer.toString("base64")]
+  const before = calls
+  const combined = await combine(["second.png", source])
+  assert.ok(!combined.isError)
+  assert.equal(calls, before + 1)
+  for (const encoded of referenceBase64) assert.ok(!JSON.stringify([combined, events]).includes(encoded))
+  assert.ok((await combine([source], "second.png")).isError)
+  assert.ok((await combine([])).isError)
+  assert.ok((await combine(Array(17).fill(source))).isError)
+  assert.ok((await combine([source, "linked.png"])).isError)
+  // Each fits alone. Together the base64 bytes fill the budget before the JSON envelope.
+  await truncate(source, GATEWAY_REQUEST_BYTES * 3 / 8)
+  assert.ok((await combine([source, source])).isError)
+  assert.equal(calls, before + 1, "never send a partial set of references")
+
   const probe = () => runner.inject({ method: "POST", url: "/images/mcp", headers, payload: {} })
   controller.abort()
   assert.equal((await probe()).statusCode, 403)
