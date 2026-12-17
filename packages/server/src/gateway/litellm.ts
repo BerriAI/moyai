@@ -140,14 +140,9 @@ export class LiteLLMGateway {
         ? { gatewayBaseUrl: connection.url + "/v1", dashboardUrl: connection.url + "/ui/mcp-servers", connectUrl: connection.url + "/ui/connect" }
         : {}
     }
-    // Key-based deployments point at a gateway too; only a direct provider base has no UI.
-    const root = this.login || isDirectProvider(this.baseUrl) ? undefined
-      : stripTrailingSlashes(this.baseUrl.trim()).replace(/\/v1$/, "")
-    return {
-      gatewayBaseUrl: this.baseUrl,
-      dashboardUrl: this.login?.mcpDashboardUrl ?? (root && root + "/ui/mcp-servers"),
-      connectUrl: this.login?.mcpConnectUrl ?? (root && root + "/ui/connect"),
-    }
+    // Key-based deployments often point at an in-cluster gateway address the
+    // browser cannot open, so only a sign-in or saved connection yields links.
+    return { gatewayBaseUrl: this.baseUrl, dashboardUrl: this.login?.mcpDashboardUrl, connectUrl: this.login?.mcpConnectUrl }
   }
 
   /** Browser-facing gateway root, used to resolve gateway-relative connector logos. */
