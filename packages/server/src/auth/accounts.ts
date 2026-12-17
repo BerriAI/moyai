@@ -144,7 +144,8 @@ export class Accounts {
   }
 
   async recordSignIn(identity: AuthUser): Promise<void> {
-    const user = (await findDirectoryUser(this.store, directoryId(identity))) ?? await this.provision(identity)
+    const found = (await findDirectoryUser(this.store, directoryId(identity))) ?? await this.provision(identity)
+    const user = await this.reconcileDuplicate(found, identity)
     if (user.disabled) {
       await this.store.updateGatewayGrant(identity.id, async () => null)
       throw new AccountError("Your Moyai account is disabled. Ask an admin to restore access.", 403)
@@ -155,10 +156,40 @@ export class Accounts {
       await this.store.updateUser(user.id, { addGrantId: subject })
     }
     await this.store.updateUser(user.id, {
-      // A password account keeps its own email and name; the identity provider still assigns the team.
+      // A password account keeps its own email and name.
       ...(user.passwordHash ? {} : { email: identity.email, name: identity.name }),
-      teamId: identity.teamId, lastSignInAt: new Date().toISOString(),
+      // The identity provider assigns the team, but a missing team claim must not clear a password account's team.
+      ...(!user.passwordHash || identity.teamId !== null ? { teamId: identity.teamId } : {}),
+      lastSignInAt: new Date().toISOString(),
       addGrantId: identity.id,
+    })
+  }
+
+  /**
+   * Merges an SSO-only duplicate row that an earlier Moyai created for a password account's email into that
+   * account, so deployments that hit the duplicate-user bug heal on the person's next SSO sign-in. Either
+   * row's disabled state still blocks the sign-in; nothing is re-enabled by merging.
+   */
+  private async reconcileDuplicate(user: DirectoryUser, identity: AuthUser): Promise<DirectoryUser> {
+    if (this.config.authMode !== "accounts" || user.passwordHash || user.disabled) return user
+    if (!identity.emailVerified || !identity.email.trim()) return user
+    if (!(await this.store.findSignInAccount(identity.email))) return user
+    return this.store.withDirectoryLock(async store => {
+      const duplicate = await store.getUser(user.id)
+      const account = await store.findSignInAccount(identity.email)
+      if (!account || !duplicate || account.id === duplicate.id) return duplicate ?? account ?? user
+      if (duplicate.disabled || account.disabled) return account.disabled ? account : duplicate
+      // Keep admin when either row held it, so removing the duplicate can never drop the last admin.
+      let merged = account
+      if (duplicate.role === "admin" && account.role !== "admin") {
+        merged = (await store.updateUser(account.id, { role: "admin" })) ?? merged
+      }
+      for (const grantId of new Set([duplicate.id, ...duplicate.grantIds, directoryId(identity)])) {
+        if (grantId === account.id) continue
+        merged = (await store.updateUser(account.id, { addGrantId: grantId })) ?? merged
+      }
+      await store.deleteUser(duplicate.id)
+      return merged
     })
   }
 
