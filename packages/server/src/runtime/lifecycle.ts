@@ -51,7 +51,7 @@ import { workspaceReply } from "../workspace/reply.js"
 import { SessionWakes, type SessionWake } from "./session-wakes.js"
 import { PullRequestReviewLoop } from "./pr-review-loop.js"
 import { admitTask, botChildKey, botContext, chatSettings, firstTaskMessageKey, reportTask, sameChildSettings, taskError, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
-import { knowledgeInstructions, knowledgeMember } from "../knowledge.js"
+import { knowledgeInstructions } from "../knowledge.js"
 import { acpPeerToken, delegationAccess, orchestrationAccess, sessionLookupAccess } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
@@ -1651,9 +1651,8 @@ export class SessionOrchestrator {
     // Interactive turns can look up the owner's other sessions: the same scope the owner already sees.
     const sessionLookup = allowTools ? sessionLookupAccess(this.config, run.id) : undefined
     if (sessionLookup) secrets.push(sessionLookup.token)
-    const member = sessionLookup && !taskOrigin ? await knowledgeMember(this.store, this.config, session, source) : undefined
-    const memory = member ? await knowledgeInstructions(this.store, member,
-      !!source && typeof source === "object" && "delivery" in source && source.delivery === "thread") : undefined
+    const memory = access.gatewayMcpToken && !taskOrigin &&
+      !(source && typeof source === "object" && "ownerId" in source) ? knowledgeInstructions : undefined
     // Every session (top-level, child, and bot) gets the orchestration MCP and a peer ACP token for parity.
     const orchestration = orchestrationAccess(this.config, run.id)
     secrets.push(orchestration.token)

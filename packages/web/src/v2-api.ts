@@ -120,9 +120,13 @@ export const api = {
   updateProfile: (name: string) => req<{ user: MoyaiUser }>("/api/settings/profile", { method: "PATCH", body: JSON.stringify({ name }) }),
   changePassword: (currentPassword: string, password: string) =>
     req<{ ok: true }>("/api/settings/password", { method: "POST", body: JSON.stringify({ currentPassword, password }) }),
-  knowledge: () => req<{ knowledge: KnowledgeEntry[] }>("/api/settings/knowledge"),
+  knowledge: (query: string, scope: string, offset: number) => {
+    const params = new URLSearchParams({ query, offset: String(offset) })
+    if (scope !== "all") params.set("scope", scope)
+    return req<{ knowledge: KnowledgeEntry[]; nextOffset: number | null }>(`/api/settings/knowledge?${params}`)
+  },
   updateKnowledge: (id: string, content: string) =>
-    req<{ entry: KnowledgeEntry }>(`/api/settings/knowledge/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ content }) }),
+    req<{ ok: true }>(`/api/settings/knowledge/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ content }) }),
   deleteKnowledge: (id: string) =>
     req<{ ok: true }>(`/api/settings/knowledge/${encodeURIComponent(id)}`, { method: "DELETE" }),
   listUsers: () => req<{ users: MoyaiUser[]; teamAliases: Record<string, string> }>("/api/admin/users"),

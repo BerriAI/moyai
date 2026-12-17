@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto"
 import pg from "pg"
 import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./attachments.js"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
-import { and, asc, desc, eq, getTableColumns, gt, isNotNull, isNull, lte, ne, or, sql } from "drizzle-orm"
+import { and, asc, desc, eq, getTableColumns, gt, isNotNull, isNull, lte, ne, sql } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
 import type { SessionWake, WakeQuery } from "../runtime/session-wakes.js"
 import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
@@ -34,7 +34,6 @@ import {
   sessionsTable,
   usersTable,
   appSettingsTable,
-  knowledgeTable,
   webhookDeliveriesTable,
 } from "./schema.js"
 
@@ -66,14 +65,6 @@ export interface DirectoryUser {
 
 export type UserPatch = Partial<Pick<DirectoryUser, "email" | "name" | "role" | "teamId" | "passwordHash" | "disabled" | "lastSignInAt">>
   & { revokeSessions?: boolean; addGrantId?: string }
-
-export type KnowledgeRow = typeof knowledgeTable.$inferSelect
-export type KnowledgeSpace = Pick<KnowledgeRow, "scope" | "scopeId">
-
-function visibleKnowledge(spaces: KnowledgeSpace[]) {
-  return or(...spaces.map(({ scope, scopeId }) =>
-    and(eq(knowledgeTable.scope, scope), eq(knowledgeTable.scopeId, scopeId)))) ?? sql`false`
-}
 
 export interface StoredSetting {
   value: Record<string, unknown>
@@ -286,10 +277,6 @@ export interface Store {
   updateUser(id: string, patch: UserPatch): Promise<DirectoryUser | null>
   deleteUser(id: string): Promise<boolean>
   hasActiveAdmin(): Promise<boolean>
-
-  searchKnowledge(spaces: KnowledgeSpace[], query: string, limit?: number): Promise<KnowledgeRow[]>
-  addKnowledge(row: KnowledgeRow): Promise<void>
-  changeKnowledge(spaces: KnowledgeSpace[], id: string, authorId: string | null, content: string | null): Promise<KnowledgeRow | undefined>
 
   getSetting(key: string): Promise<StoredSetting | null>
   putSetting(key: string, value: Record<string, unknown> | null): Promise<void>
@@ -1851,26 +1838,6 @@ export class PostgresStore implements Store {
     })
   }
 
-  async searchKnowledge(spaces: KnowledgeSpace[], query: string, limit?: number) {
-    const rows = this.db.select().from(knowledgeTable).where(and(visibleKnowledge(spaces),
-      query ? sql`strpos(lower(${knowledgeTable.content}), lower(${query})) > 0` : undefined))
-      .orderBy(desc(knowledgeTable.updatedAt), desc(knowledgeTable.id))
-    return limit === undefined ? rows : rows.limit(limit)
-  }
-
-  async addKnowledge(row: KnowledgeRow) {
-    await this.db.insert(knowledgeTable).values(row)
-  }
-
-  async changeKnowledge(spaces: KnowledgeSpace[], id: string, authorId: string | null, content: string | null) {
-    const match = and(visibleKnowledge(spaces), eq(knowledgeTable.id, id),
-      authorId === null ? undefined : eq(knowledgeTable.authorId, authorId))
-    const [row] = content === null
-      ? await this.db.delete(knowledgeTable).where(match).returning()
-      : await this.db.update(knowledgeTable).set({ content, updatedAt: new Date() }).where(match).returning()
-    return row
-  }
-
   async getSetting(key: string): Promise<StoredSetting | null> {
     const [row] = await this.db.select().from(appSettingsTable).where(eq(appSettingsTable.key, key))
     return row ? { value: row.value, updatedAt: toIso(row.updatedAt) } : null
@@ -2562,33 +2529,6 @@ export class MemoryStore implements Store {
     const othersActive = [...this.users.values()].some(u => u.id !== id && isActiveAdmin(u))
     if (isActiveAdmin(current) && !othersActive) throw new DirectoryConflict(LAST_ADMIN)
     return this.users.delete(id)
-  }
-
-  private knowledge = new Map<string, KnowledgeRow>()
-
-  async searchKnowledge(spaces: KnowledgeSpace[], query: string, limit?: number) {
-    return [...this.knowledge.values()]
-      .filter(row => spaces.some(s => s.scope === row.scope && s.scopeId === row.scopeId)
-        && row.content.toLowerCase().includes(query.toLowerCase()))
-      .sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime() || b.id.localeCompare(a.id))
-      .slice(0, limit)
-  }
-
-  async addKnowledge(row: KnowledgeRow) {
-    this.knowledge.set(row.id, row)
-  }
-
-  async changeKnowledge(spaces: KnowledgeSpace[], id: string, authorId: string | null, content: string | null) {
-    const row = this.knowledge.get(id)
-    if (!row || (authorId !== null && row.authorId !== authorId)
-      || !spaces.some(s => s.scope === row.scope && s.scopeId === row.scopeId)) return
-    if (content === null) {
-      this.knowledge.delete(id)
-      return row
-    }
-    const updated = { ...row, content, updatedAt: new Date() }
-    this.knowledge.set(id, updated)
-    return updated
   }
 
   async getSetting(key: string): Promise<StoredSetting | null> {

@@ -198,15 +198,29 @@ function PasswordDialog({ onClose }: { onClose: () => void }) {
 const scopeLabel: Record<KnowledgeScope, string> = { personal: "Personal", team: "Team", org: "Organization" }
 
 function KnowledgeSettings() {
-  const { data, setData, error } = useLoad(api.knowledge)
+  const [data, setData] = React.useState<Awaited<ReturnType<typeof api.knowledge>>>()
+  const [error, setError] = React.useState("")
+  const [offset, setOffset] = React.useState(0)
+  const [version, refresh] = React.useReducer(n => n + 1, 0)
   const [search, setSearch] = React.useState("")
   const [scope, setScope] = React.useState("all")
   const [action, setAction] = React.useState<{ entry: KnowledgeEntry; remove: boolean }>()
   const [busy, setBusy] = React.useState(false)
   const [actionError, setActionError] = React.useState("")
-  const rows = data?.knowledge ?? []
-  const query = search.trim().toLowerCase()
-  const shown = rows.filter(entry => (scope === "all" || entry.scope === scope) && entry.content.toLowerCase().includes(query))
+  const shown = data?.knowledge ?? []
+  React.useEffect(() => {
+    let active = true
+    setError("")
+    setData(undefined)
+    const timer = setTimeout(() => {
+      void api.knowledge(search.trim(), scope, offset).then(result => {
+        if (!active) return
+        if (offset && !result.knowledge.length) setOffset(0)
+        else setData(result)
+      }).catch(err => { if (active) setError(errorMessage(err)) })
+    }, search ? 250 : 0)
+    return () => { active = false; clearTimeout(timer) }
+  }, [search, scope, offset, version])
 
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -215,38 +229,37 @@ function KnowledgeSettings() {
     setBusy(true)
     setActionError("")
     try {
-      if (action.remove) {
-        await api.deleteKnowledge(id)
-        setData(current => current && { knowledge: current.knowledge.filter(row => row.id !== id) })
-      } else {
-        const content = String(new FormData(event.currentTarget).get("content"))
-        const { entry } = await api.updateKnowledge(id, content)
-        setData(current => current && { knowledge: [entry, ...current.knowledge.filter(row => row.id !== id)] })
-      }
+      if (action.remove) await api.deleteKnowledge(id)
+      else await api.updateKnowledge(id, String(new FormData(event.currentTarget).get("content")))
+      refresh()
       setAction(undefined)
     } catch (err) { setActionError(errorMessage(err)) } finally { setBusy(false) }
   }
 
   return <section className="settings-section">
     <PanelHeader title="Knowledge" description="Ask Moyai to remember something for future chats. Facts are personal unless you ask to share them with your team or organization." />
-    {error && <ErrorNotice>{error}</ErrorNotice>}
-    {data && !rows.length && <EmptyState icon={BookOpen} title="Nothing remembered yet"
-      description="Try “Remember that I prefer brief PR summaries” or “Add our release process to org memory.”" />}
-    {rows.length > 0 && <div className="management-toolbar">
-      <SearchField value={search} onChange={setSearch} placeholder="Search knowledge" />
-      <select className="management-input" aria-label="Knowledge scope" value={scope} onChange={event => setScope(event.target.value)}>
+    <div className="management-toolbar">
+      <SearchField value={search} onChange={value => { setOffset(0); setSearch(value.slice(0, 300)) }} placeholder="Search knowledge" />
+      <select className="management-input" aria-label="Knowledge scope" value={scope} onChange={event => {
+        setOffset(0)
+        setScope(event.target.value)
+      }}>
         <option value="all">All scopes</option>
         {Object.entries(scopeLabel).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
       </select>
-      <span className="management-count">{shown.length} {shown.length === 1 ? "entry" : "entries"}</span>
-    </div>}
-    {rows.length > 0 && !shown.length && <p className="management-muted">No matching entries.</p>}
+    </div>
+    {error && <ErrorNotice>{error} <Button variant="outline" onClick={refresh}>Retry</Button></ErrorNotice>}
+    {!data && !error && <p className="management-muted" role="status">Loading knowledge…</p>}
+    {data && !shown.length && (search.trim() || scope !== "all" ?
+      <p className="management-muted">No matching entries.</p> :
+      <EmptyState icon={BookOpen} title="Nothing remembered yet"
+        description="Try “Remember that I prefer brief PR summaries” or “Add our release process to org memory.”" />)}
     {shown.length > 0 && <div className="settings-card">
       <table className="settings-table">
         <thead><tr><th>Fact</th><th>Scope</th><th>Updated</th><th><span className="sr-only">Actions</span></th></tr></thead>
         <tbody>{shown.map(entry => <tr key={entry.id}>
           <td className="settings-knowledge-cell">{entry.content}</td>
-          <td><span className="settings-tag">{scopeLabel[entry.scope]}</span></td>
+          <td><span className="settings-tag">{scopeLabel[entry.scope]}{entry.scope !== "personal" && ` · ${entry.name}`}</span></td>
           <td className="settings-muted-cell">{reportedAt(entry.updatedAt)}</td>
           <td className="settings-actions-cell">{entry.canEdit && <>
             <Button variant="ghost" size="icon" aria-label={`Edit ${entry.content.slice(0, 60)}`} onClick={() => setAction({ entry, remove: false })}>
@@ -258,6 +271,11 @@ function KnowledgeSettings() {
           </>}</td>
         </tr>)}</tbody>
       </table>
+    </div>}
+    {data && (offset > 0 || data.nextOffset !== null) && <div className="management-toolbar">
+      <Button variant="outline" disabled={!offset} onClick={() => setOffset(Math.max(0, offset - 50))}>Previous</Button>
+      <span className="management-count">{offset + 1}–{offset + shown.length}</span>
+      <Button variant="outline" disabled={data.nextOffset === null} onClick={() => setOffset(data.nextOffset ?? 0)}>Next</Button>
     </div>}
     {action && <ManagementDialog open onOpenChange={open => { if (!open && !busy) { setAction(undefined); setActionError("") } }}
       title={action.remove ? "Remove fact?" : "Edit fact"}

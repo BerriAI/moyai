@@ -1,3 +1,5 @@
+import { canUseMemory, targetsMemory } from "../knowledge.js"
+import type { AccountLogin } from "../auth/account-login.js"
 import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
 import { withModelRenewal } from "./model-renewal.js"
@@ -111,7 +113,7 @@ export function extractGatewayRelayTraceparent(
 
 // Rebuild gateway authentication and attribution for the live run. Neither
 // model adapters nor MCP clients choose the upstream URL or identity.
-export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatewayLogin, store: Store, gateway: LiteLLMGateway) {
+export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatewayLogin & Partial<Pick<AccountLogin, "exchange">>, store: Store, gateway: LiteLLMGateway) {
   // Stream replies on the originating POST. A standalone notification stream
   // could outlive the turn and its authorization.
   app.get("/api/internal/gateway/mcp", async (_request, reply) =>
@@ -144,6 +146,11 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
         if (!run || !session || (run.status !== "running" && !closing) || session.userId !== access.userId
           || run.writerEpoch !== session.writerEpoch || run.sandboxId !== session.sandboxId) {
           return reply.code(403).send({ error: "This run is no longer active." })
+        }
+
+        const memory = mcp && !closing && targetsMemory(request.body)
+        if (memory && (!login.exchange || !await canUseMemory(store, session.id, run.id))) {
+          return reply.code(403).send({ error: "This turn cannot access the owner’s memory." })
         }
 
         if (path === skillsPath) {
@@ -310,7 +317,8 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
             abort.signal.throwIfAborted()
             const body = closing ? undefined : JSON.stringify(mcp ? request.body
               : applyModelPolicy(path.slice("/v1/".length), { ...request.body as object, model: run.modelId }, policy))
-            return login.request(access.userId, path, {
+            const sendRequest = memory ? login.exchange!.bind(login) : login.request.bind(login)
+            return sendRequest(access.userId, path, {
               // Give MCP DELETE a bounded chance to finish even after disconnect.
               method: request.method, headers, body, signal: closing ? AbortSignal.timeout(4000) : abort.signal,
             }, revision)

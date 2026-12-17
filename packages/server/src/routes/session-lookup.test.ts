@@ -123,56 +123,6 @@ describe("session lookup MCP", () => {
     assert.equal((await call("run-private", undefined, "search_sessions", {})).statusCode, 403)
   })
 
-  it("saves and corrects facts through MCP and recalls them in a new session", async t => {
-    const { app, store, orchestrator, config, close } = await fixture()
-    t.after(close)
-    const call = toolCaller(app, config)
-    const first = await orchestrator.createSession({ userId: "user-dev", teamId: "team-default" })
-    await activeRun(store, first.id, "save")
-    await store.appendEvent(first.id, "save", "user_message", { text: "Remember my preferences and our release day." })
-    const invoke = async (name: string, args: Record<string, unknown>) => {
-      const { result } = await call("save", undefined, name, args)
-      assert.ok(result && !result.isError)
-      return JSON.parse(result.content[0].text)
-    }
-    const mine = await invoke("remember", { content: "My preferred color is cobalt" })
-    assert.equal(mine.scope, "personal")
-    await invoke("remember", { content: "Release day is Friday", scope: "org" })
-    await invoke("update_knowledge", { id: mine.id, content: "My preferred color is teal" })
-    assert.equal((await invoke("search_knowledge", { query: "teal" })).entries[0].id, mine.id)
-    const settings = await app.inject("/api/settings/knowledge")
-    assert.equal(settings.json().knowledge.length, 2)
-    await store.updateRun("save", { status: "completed", finishedAt: new Date().toISOString() })
-    assert.equal((await call("save", undefined, "remember", { content: "too late" })).statusCode, 403)
-
-    const turns: RunnerTurnRequest[] = []
-    t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
-      if (!String(url).endsWith("/turns")) return new Response("{}", { status: 500 })
-      turns.push(JSON.parse(String(init?.body)))
-      return new Response(JSON.stringify({ type: "complete", text: "done" }) + "\n")
-    })
-    async function fresh(userId: string) {
-      const session = await orchestrator.createSession({ userId, teamId: "team-default" })
-      await store.updateSession(session.id, { sandboxId: session.id, sandboxEndpoint: "https://runner.example.test" })
-      const { run } = await orchestrator.startTurn({ interactive: true, userId, sessionId: session.id, prompt: "What is my favorite color and when do we release?" })
-      for (let i = 0; i < 200 && !(await store.getRun(run.id))?.finishedAt; i++) await new Promise(resolve => setTimeout(resolve, 5))
-      assert.equal(turns.at(-1)?.runId, run.id)
-      return turns.at(-1)!.workspaceInstructions!
-    }
-    const owner = await fresh("user-dev")
-    assert.match(owner, /teal/)
-    assert.doesNotMatch(owner, /cobalt/)
-    assert.match(owner, /Release day is Friday/)
-    const colleague = await fresh("another-member")
-    assert.match(colleague, /Release day is Friday/)
-    assert.doesNotMatch(colleague, /teal/)
-    const path = `/api/settings/knowledge/${mine.id}`
-    assert.equal((await app.inject({ method: "PATCH", url: path, payload: { content: "My color is pearl" } })).statusCode, 200)
-    assert.match(await fresh("user-dev"), /pearl/)
-    assert.equal((await app.inject({ method: "DELETE", url: path })).statusCode, 200)
-    assert.doesNotMatch(await fresh("user-dev"), /pearl/)
-  })
-
   it("hands interactive turns a working lookup endpoint and withholds it from automatic turns", async t => {
     const { app, store, orchestrator, config, close } = await fixture()
     t.after(close)
