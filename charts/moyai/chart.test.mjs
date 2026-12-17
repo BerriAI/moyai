@@ -42,6 +42,13 @@ it("renders the database pool environment value only when configured", () => {
   assert.doesNotMatch(renderDeployment(["database.poolMax=null"]), /MOYAI_DATABASE_POOL_MAX/)
 })
 
+it("makes strict OpenSandbox runner identity opt-in", () => {
+  const domain = "opensandbox.domain=opensandbox.example.test"
+  assert.match(renderDeployment([domain]), /name: MOYAI_OPENSANDBOX_REQUIRE_RUNNER_SANDBOX_ID\n\s+value: "false"/)
+  assert.match(renderDeployment([domain, "opensandbox.requireRunnerSandboxId=true"]),
+    /name: MOYAI_OPENSANDBOX_REQUIRE_RUNNER_SANDBOX_ID\n\s+value: "true"/)
+})
+
 it("renders blueprint idle timeouts including zero", () => {
   assert.doesNotMatch(renderDeployment([]), /MOYAI_BLUEPRINT_IDLE_TIMEOUTS/)
   assert.match(
