@@ -3,7 +3,7 @@ import { createHmac, randomUUID } from "node:crypto"
 import { test } from "node:test"
 import Fastify from "fastify"
 import fastifyCookie from "@fastify/cookie"
-import { RunSchema } from "@moyai/shared"
+import { BotSchema, RunSchema } from "@moyai/shared"
 import { WebClient } from "@slack/web-api"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
@@ -836,8 +836,32 @@ async function pendingLink(t: import("node:test").TestContext) {
     await new Promise(resolve => setImmediate(resolve))
     return result.resuming
   }
-  return { app, store, turns, offers, starts, send, confirm, makeWorkspace, signIn }
+  return { app, store, receiver, turns, offers, starts, send, confirm, makeWorkspace, signIn }
 }
+
+test("a resumed named mention uses the original bot and thread", async t => {
+  const { store, receiver, starts, confirm } = await pendingLink(t)
+  const settings = (await receiver.current())!
+  const now = new Date().toISOString()
+  const bot = await store.upsertBot(BotSchema.parse({
+    id: "bot-1256", ownerId: user.id, name: "Docs Bot", harnessId: "codex", createdAt: now, updatedAt: now,
+  }))
+  const key = `slack:managed:${settings.installation}:${bot.id}`
+  const box = new SecretBox(config.sessionSecret)
+  await store.updateGatewayGrant(key, async () => box.seal(key, {
+    botUserId: "U42", appId: "A42", botToken: "test-managed", name: bot.name,
+  }))
+  const mention = slackEvent("check docs", "channel", "U2", { ts: "1700.102", threadTs: "1700.101" })
+  await receiver.handleEvent({
+    ...mention, api_app_id: "A42", event: { ...mention.event, text: "<@U42> check docs" },
+  }, settings, bot.id)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(await confirm(), true)
+  assert.equal(starts.length, 1)
+  assert.equal(starts[0].message?.source.threadTs, "1700.101")
+  assert.equal(starts[0].message?.source.botUserId, "U42")
+  assert.equal((await store.getSession(starts[0].sessionId))?.botId, bot.id)
+})
 
 test("only the latest Slack task resumes when mentions finish out of order", async t => {
   const { send, confirm, starts, store } = await pendingLink(t)

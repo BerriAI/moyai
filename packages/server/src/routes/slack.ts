@@ -4,6 +4,7 @@ import { getRequestUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import { SignInRequired } from "../gateway/login.js"
 import { serveAttachment } from "../slack/files.js"
+import { managerCallback } from "@moyai/shared"
 import type { SlackWorkspace } from "../slack/workspace.js"
 import { invalidProfileLink, WorkspaceError } from "../workspace/messages.js"
 
@@ -68,6 +69,18 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
         await slack.observeEvent(body, verified.settings)
         await slack.handleEvent(body, verified.settings)
       }
+      return { ok: true }
+    })
+    events.post<{ Params: { id: string } }>("/hooks/slack/bots/:id", { bodyLimit: 131_072 }, async (request, reply) => {
+      const { id } = request.params
+      if (!slack || !/^bot-[a-f0-9-]+$/.test(id)) return reply.code(401).send()
+      const verified = await slack.verifySignature(request.headers, rawBodies.get(request), id)
+      if (!verified?.settings) return reply.code(401).send()
+      const body = request.body
+      if (isRecord(body) && body.type === "url_verification" && typeof body.challenge === "string") {
+        return { challenge: body.challenge }
+      }
+      await slack.handleEvent(body, verified.settings, id)
       return { ok: true }
     })
     // Signed interactivity webhook (block_actions and block_suggestion). Slack posts a form whose
@@ -138,6 +151,35 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
     routes.get("/api/integrations/slack/threads", async request => ({
       sessions: slack ? await slack.sessionIds(getRequestUser(request, config)!) : [],
     }))
+    const managerCookie = "moyai_bot_slack_state"
+    routes.get<{ Params: { id: string } }>("/api/bots/:id/slack", async request => {
+      if (!slack) return { available: false }
+      return { available: true, ...await slack.managed.status(getRequestUser(request, config)!, request.params.id) }
+    })
+    routes.post<{ Params: { id: string } }>("/api/bots/:id/slack", async (request, reply) => {
+      if (!slack) throw new WorkspaceError("Ask an admin to connect Slack to Moyai first.")
+      const { sessionId } = z.object({ sessionId: z.string().min(1) }).parse(request.body)
+      const result = await slack.managed.start(getRequestUser(request, config)!, request.params.id, sessionId)
+      if (!("cookie" in result)) return result
+      reply.setCookie(managerCookie, result.cookie, {
+        httpOnly: true, sameSite: "lax", secure: secureCookie, path: managerCallback, maxAge: 600,
+      })
+      return { url: result.url }
+    })
+    routes.get(managerCallback, async (request, reply) => {
+      reply.clearCookie(managerCookie, { path: managerCallback })
+      const query = z.object({ code: z.string(), state: z.string() }).safeParse(request.query)
+      const session = slack?.managed.returnSession(getRequestUser(request, config)!, request.cookies[managerCookie])
+      const back = session ? baseUrl + "/sessions/" + encodeURIComponent(session) : baseUrl + "/"
+      if (!slack || !query.success) return reply.redirect(back + "?bot_slack_error=Slack+authorization+cancelled")
+      try {
+        const id = await slack.managed.complete(getRequestUser(request, config)!, query.data.code, query.data.state, request.cookies[managerCookie])
+        return reply.redirect(baseUrl + "/sessions/" + encodeURIComponent(id))
+      } catch (error) {
+        const message = error instanceof WorkspaceError ? error.message : "Could not add this bot to Slack."
+        return reply.redirect(back + "?bot_slack_error=" + encodeURIComponent(message))
+      }
+    })
     if (!slack) {
       routes.get("/api/integrations/slack", async () => ({ available: false, bot: null, workspace: null, linked: false }))
       routes.get("/api/admin/integrations/slack", async () => {

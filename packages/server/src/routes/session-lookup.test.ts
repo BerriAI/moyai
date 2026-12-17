@@ -107,16 +107,23 @@ describe("session lookup MCP", () => {
       assert.match(denied.result!.content[0].text, /not found/i)
     }
 
-    // A finished run and a bot chat's run lose access.
+    // Finished runs and bots configured by another user cannot use private lookup.
     await store.updateRun("run-mine", { status: "completed", finishedAt: new Date().toISOString() })
     assert.equal((await call("run-mine", undefined, "search_sessions", {})).statusCode, 403)
     const bot = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Reviewer" } })).json().bot
     const chat = await orchestrator.createSession({ userId: "alex", botId: bot.id, isBotChat: true })
     await activeRun(store, chat.id, "run-bot")
     assert.equal((await call("run-bot", undefined, "search_sessions", {})).statusCode, 403)
+
+    const own = await orchestrator.createSession({ userId: bot.ownerId, botId: bot.id, isBotChat: true })
+    await activeRun(store, own.id, "run-private")
+    assert.equal((await call("run-private", undefined, "search_sessions", {})).statusCode, 200)
+    assert.equal((await call("run-private", undefined, "read_session", { sessionId: chat.id })).result?.isError, true)
+    await store.upsertBot({ ...bot, enabled: false })
+    assert.equal((await call("run-private", undefined, "search_sessions", {})).statusCode, 403)
   })
 
-  it("hands interactive turns a working lookup endpoint and withholds it from bot turns", async t => {
+  it("hands interactive turns a working lookup endpoint and withholds it from automatic turns", async t => {
     const { app, store, orchestrator, config, close } = await fixture()
     t.after(close)
     const call = toolCaller(app, config)
