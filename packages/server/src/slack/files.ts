@@ -153,7 +153,10 @@ async function fetchAvatar(url: URL, signal: AbortSignal) {
 async function avatar(access: SlackToolAccess, input: unknown, reply: FastifyReply) {
   const request = SlackAvatar.safeParse(input)
   if (!request.success) return reply.code(400).send()
-  const { bot } = await access.resolve({}, "read")
+  // Linked web chats can look up a profile without a channel. Keep the
+  // membership check for turns that do have a Slack conversation.
+  const authorize = () => access.origin ? access.resolve({}, "read") : access.clients()
+  const { bot } = await authorize()
   const result = await bot.users.info({ user: request.data.user }).catch(error => {
     if (error instanceof WebAPIPlatformError && error.data.error === "user_not_found") {
       throw new WorkspaceError("Unknown Slack user.", 404)
@@ -165,7 +168,7 @@ async function avatar(access: SlackToolAccess, input: unknown, reply: FastifyRep
   const profile = user.profile
   const source = profile?.image_original ?? profile?.image_1024 ?? profile?.image_512 ?? profile?.image_192
   if (typeof source !== "string" || !URL.canParse(source)) throw denied()
-  const signal = cancellation(reply)
+  const signal = AbortSignal.any([cancellation(reply), AbortSignal.timeout(15_000)])
   const response = await fetchAvatar(new URL(source), signal)
   if (!response.ok || !response.body ||
       (response.headers.has("content-length") && Number(response.headers.get("content-length")) > avatarLimit)) {
@@ -174,7 +177,7 @@ async function avatar(access: SlackToolAccess, input: unknown, reply: FastifyRep
   }
   const chunks: Buffer[] = []
   let size = 0
-  for await (const chunk of Readable.fromWeb(response.body)) {
+  for await (const chunk of Readable.fromWeb(response.body, { signal })) {
     size += (chunk as Buffer).length
     if (size > avatarLimit) throw denied()
     chunks.push(chunk as Buffer)
@@ -182,6 +185,8 @@ async function avatar(access: SlackToolAccess, input: unknown, reply: FastifyRep
   const image = Buffer.concat(chunks)
   const type = imageType(image)
   if (!type) throw denied()
+  await authorize()
+  signal.throwIfAborted()
   return reply.type(type).header("content-disposition", "inline")
     .header("x-moyai-extension", "." + (type === "image/jpeg" ? "jpg" : type.slice("image/".length)))
     .header("content-length", image.length).send(image)

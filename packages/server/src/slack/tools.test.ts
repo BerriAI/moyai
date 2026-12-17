@@ -894,6 +894,52 @@ test("Slack avatar downloads require a run grant in every authenticated deployme
   }
 })
 
+for (const fromSlack of [false, true]) {
+  test(`Slack avatar downloads recheck ${fromSlack ? "channel membership" : "web grants"} after transfer`, async t => {
+    const { start, app, controls, store } = await fixture(t)
+    const turn = await start(fromSlack)
+    controls.profile = { image_512: "https://avatars.slack-edge.com/example.png" }
+    const png = Buffer.from("89504e470d0a1a0a", "hex")
+    const avatar = () => app.inject({
+      method: "POST", url: "/api/internal/slack/avatar",
+      headers: { authorization: "Bearer " + turn.slackToken }, payload: { user: "U2" },
+    })
+    let revoke = false
+    t.mock.method(globalThis, "fetch", async () => {
+      if (revoke) {
+        if (fromSlack) controls.member = false
+        else await store.incrementWriterEpoch(turn.sessionId)
+      }
+      return new Response(png)
+    })
+    assert.deepEqual((await avatar()).rawPayload, png)
+    revoke = true
+    assert.equal((await avatar()).statusCode, 403)
+  })
+}
+
+test("Slack avatar downloads cancel a stalled image stream at the deadline", async t => {
+  const { start, app, controls } = await fixture(t)
+  const turn = await start()
+  controls.profile = { image_512: "https://avatars.slack-edge.com/example.png" }
+  const deadline = new AbortController()
+  t.mock.method(AbortSignal, "timeout", () => deadline.signal)
+  let cancelled = false
+  t.mock.method(globalThis, "fetch", async () => new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(Buffer.from("89504e470d0a1a0a", "hex"))
+      setImmediate(() => deadline.abort())
+    },
+    cancel() { cancelled = true },
+  })))
+  const result = await app.inject({
+    method: "POST", url: "/api/internal/slack/avatar",
+    headers: { authorization: "Bearer " + turn.slackToken }, payload: { user: "U2" },
+  })
+  assert.equal(result.statusCode, 502)
+  assert.equal(cancelled, true)
+})
+
 test("Slack avatar downloads verify every host and raster content and never send credentials", async t => {
   const { start, app, controls } = await fixture(t)
   const turn = await start()
@@ -904,7 +950,7 @@ test("Slack avatar downloads verify every host and raster content and never send
   const png = Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), Buffer.from("avatar")])
   const hops: string[] = []
   const calls: [string, boolean][] = []
-  let body: Buffer | string = png
+  let body: Buffer | string | ReadableStream<Uint8Array> = png
   let oversize = false
   t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
     assert.equal(init.redirect, "manual")
@@ -949,6 +995,17 @@ test("Slack avatar downloads verify every host and raster content and never send
   oversize = true
   assert.equal((await avatar()).statusCode, 403)
   oversize = false
+
+  let cancelled = false
+  body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(png)
+      controller.enqueue(new Uint8Array(16 * 1024 * 1024))
+    },
+    cancel() { cancelled = true },
+  })
+  assert.equal((await avatar()).statusCode, 403, "enforce the limit without content-length")
+  assert.equal(cancelled, true)
 
   controls.profile = {}
   assert.equal((await avatar()).statusCode, 403)
