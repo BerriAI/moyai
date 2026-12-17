@@ -16,7 +16,7 @@ import {
   type SessionEvent,
 } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
-import { botContext, taskFollowupPrefix } from "../runtime/tasks.js"
+import { botContext, taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import type { Store } from "../db/store.js"
 import type { SkillsHub } from "../gateway/skills.js"
 import { isEventCursor, type SessionOrchestrator } from "../runtime/lifecycle.js"
@@ -33,7 +33,15 @@ function visibleRuns(runs: Run[], events: SessionEvent[]) {
 
 const AUTO_TITLE_MAX_UNITS = 64
 
-const SessionGitPatchQuery = z.object({ path: z.string().min(1).max(512), file: z.string().min(1).max(1024) })
+const SessionGitPatchQuery = z.object({
+  path: z.string().min(1).max(512),
+  file: z.string().min(1).max(1024),
+  // The pre-rename path: pairs both sides so a staged rename diffs as edits, not a full addition.
+  from: z.string().min(1).max(1024).optional(),
+})
+const SessionGitChangesQuery = z.object({ path: z.string().min(1).max(512) })
+const WorkspaceListQuery = z.object({ dir: z.string().min(1).max(1024).default(".") })
+const WorkspaceFileQuery = z.object({ file: z.string().min(1).max(1024) })
 
 function autoTitle(prompt: string): string {
   const title = prompt.slice(0, AUTO_TITLE_MAX_UNITS)
@@ -81,7 +89,7 @@ export function registerSessionRoutes(
   app.get("/api/sessions", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    const sessions = await store.listSessions(user.id)
+    const sessions = await store.listSessions(user.id, { sidebar: true })
     return { sessions: sessions.map(session => ({ ...session, sandboxEndpoint: null })) }
   })
 
@@ -191,7 +199,7 @@ export function registerSessionRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const input = CreateSessionInputSchema.parse(request.body ?? {})
 
-    if (input.operationKey?.startsWith(taskFollowupPrefix)) return reply.code(400).send({ error: "Reserved operation key." })
+    if (input.operationKey?.startsWith(taskFollowupPrefix) || input.operationKey?.startsWith(wakePrefix)) return reply.code(400).send({ error: "Reserved operation key." })
     if (input.botId && input.mentions?.length) return reply.code(400).send({ error: "Mentions require a chat session." })
     const selection = await skills.select(user.id, input.prompt ?? "", input.mentions)
     const settings = {
@@ -217,7 +225,7 @@ export function registerSessionRoutes(
       ? await orchestrator.startTurn({
           interactive: true,
           sessionId: session.id,
-          prompt: input.prompt,
+          prompt: input.prompt, userAuthored: true,
           ...selection,
           modelId: input.modelId,
           operationKey: input.operationKey,
@@ -280,7 +288,7 @@ export function registerSessionRoutes(
     const session = await store.getSession(id)
     if (!session) return reply.status(404).send({ error: "Session not found" })
     const query = SessionGitPatchQuery.parse(request.query)
-    const patch = await orchestrator.gitFilePatch(session, query.path, query.file)
+    const patch = await orchestrator.gitFilePatch(session, query.path, query.file, query.from)
     const name = query.file.split("/").at(-1)!.replace(/[^\w.-]/g, "_").slice(0, 64) || "file"
     return reply.type("text/x-patch")
       .header("cache-control", "private, no-store")
@@ -288,6 +296,33 @@ export function registerSessionRoutes(
       .header("cross-origin-resource-policy", "same-origin")
       .header("content-disposition", `attachment; filename="${name}.patch"`)
       .send(patch)
+  })
+
+  app.get("/api/sessions/:id/git/changes", async (request, reply) => {
+    const { id } = request.params as { id: string }
+    const session = await store.getSession(id)
+    if (!session) return reply.status(404).send({ error: "Session not found" })
+    const query = SessionGitChangesQuery.parse(request.query)
+    reply.header("cache-control", "private, no-store")
+    return orchestrator.gitChanges(session, query.path)
+  })
+
+  app.get("/api/sessions/:id/workspace/files", async (request, reply) => {
+    const { id } = request.params as { id: string }
+    const session = await store.getSession(id)
+    if (!session) return reply.status(404).send({ error: "Session not found" })
+    const query = WorkspaceListQuery.parse(request.query)
+    reply.header("cache-control", "private, no-store")
+    return orchestrator.workspaceListing(session, query.dir)
+  })
+
+  app.get("/api/sessions/:id/workspace/file", async (request, reply) => {
+    const { id } = request.params as { id: string }
+    const session = await store.getSession(id)
+    if (!session) return reply.status(404).send({ error: "Session not found" })
+    const query = WorkspaceFileQuery.parse(request.query)
+    reply.header("cache-control", "private, no-store")
+    return orchestrator.workspaceFile(session, query.file)
   })
 
   app.post("/api/sessions/:id/pull-requests", async (request, reply) => {
@@ -303,13 +338,13 @@ export function registerSessionRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
     const input = SendMessageInputSchema.parse(request.body)
-    if (input.operationKey?.startsWith(taskFollowupPrefix)) return reply.code(400).send({ error: "Reserved operation key." })
+    if (input.operationKey?.startsWith(taskFollowupPrefix) || input.operationKey?.startsWith(wakePrefix)) return reply.code(400).send({ error: "Reserved operation key." })
     const operationKey = input.operationKey ?? `op-${randomUUID()}`
 
     const selection = await skills.select(user.id, input.content, input.mentions)
-    // Uploads are bound to their own run and must use its file access token.
+    // Each upload must be delivered with its own run’s access token.
     const steered = !input.uploadIds && !input.mentions?.length && await orchestrator.steerWebTurn({
-      sessionId: id, userId: user.id, teamId: user.teamId, operationKey, prompt: input.content,
+      sessionId: id, userId: user.id, teamId: user.teamId, operationKey, prompt: input.content, userAuthored: true,
       modelId: input.modelId,
     })
     if (steered) {
@@ -321,7 +356,7 @@ export function registerSessionRoutes(
       uploadIds: input.uploadIds,
       interactive: true,
       sessionId: id,
-      prompt: input.content,
+      prompt: input.content, userAuthored: true,
       ...selection,
       modelId: input.modelId,
       operationKey,

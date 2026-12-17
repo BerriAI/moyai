@@ -456,6 +456,7 @@ function harnessInvocation(command: string): { executable: string; args: string[
     case "claude-code-acp": return { executable: "claude-code-acp", args: [] }
     case "codex-acp": return { executable: "codex-acp", args: [] }
     case "hermes": return { executable: "hermes", args: ["acp"] }
+    case "agy": return { executable: "agy", args: ["acp"] }
     case "moyai-custom-acp": return { executable: "moyai-custom-acp", args: [] }
   }
 }
@@ -476,7 +477,7 @@ function spawnEnvironment(
     ...(harness.command === "codex-acp" && !overrides.CODEX_CONFIG && !process.env.CODEX_CONFIG
       ? { CODEX_CONFIG: JSON.stringify({ sandbox_workspace_write: { network_access: true } }) } : {}),
     OPENAI_BASE_URL: gateway, ANTHROPIC_BASE_URL: anthropicBase,
-    OPENAI_API_KEY: gatewayKey, CODEX_API_KEY: gatewayKey, ANTHROPIC_API_KEY: anthropicKey,
+    OPENAI_API_KEY: gatewayKey, CODEX_API_KEY: gatewayKey, ANTHROPIC_API_KEY: anthropicKey, GEMINI_API_KEY: gatewayKey,
     OPENAI_MODEL: model, ANTHROPIC_MODEL: model, MOYAI_MODEL_ID: model,
     ...(harness.command === "hermes" && moyaiGateway ? { CUSTOM_BASE_URL: gateway } : {}),
     // A user sign-in can outlive Claude Code's default one-minute tool timeout. Apply 900 s

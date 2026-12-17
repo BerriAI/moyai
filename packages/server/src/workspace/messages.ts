@@ -111,6 +111,8 @@ export interface ConversationRoute {
   source?: Record<string, string>
   configure?(session?: Session): Promise<string | WorkspaceReply | null | undefined>
   openingSettings?(defaultModel: string): Promise<Partial<Pick<Session, "harnessId" | "modelId" | "botId" | "blueprintId">> | string | undefined>
+  /** Replies for a command that opens the conversation's session itself; no turn is started. */
+  openingCommand?(session: Session): Promise<string | WorkspaceReply | null | undefined>
   allowed?(): Promise<boolean>
   beforeSubmit?(runId: string): Promise<() => Promise<void>>
 }
@@ -120,6 +122,7 @@ export interface ConversationRoute {
 export function workspaceDirection(source: Record<string, string>, text: string) {
   const { senderId, ownerId, kind } = source
   const label = kind[0].toUpperCase() + kind.slice(1) + (source.intent === "reply" ? " reply" : " message")
+  if (kind === "slack" && source.delivery === "thread") text = `Message ts ${source.ts}\n${text}`
   if (!ownerId) return `${label} from ${senderId} (session owner)\n${text}`
   return `${label} from authorized teammate ${senderId}. The session owner is ${ownerId}.\n${text}`
 }
@@ -247,6 +250,19 @@ export class WorkspaceMessages {
     // Old profile links predate link IDs. Preserve their ID while a new code is pending.
     if (link?.account && !link.linkId && raw) link.linkId = createHash("sha256").update(raw).digest("hex")
     return link
+  }
+
+  // Compare the stored link and policy under the same transaction as a steering
+  // change. Avoid login renewal or other network calls while holding the lock.
+  async profileUnchanged(tx: Store, installation: string, profile: SenderProfile) {
+    const key = `${this.channel.id}:sender:${installation}:${profile.senderId}`
+    let matches = false
+    await tx.updateGatewayGrant(key, async raw => {
+      const link = this.sender(key, raw)
+      matches = link?.linkId === profile.linkId && (link.policyId ?? link.linkId) === profile.policyId
+      return raw
+    })
+    return matches
   }
 
   async profileId(installation: string, senderId: string) {
@@ -717,6 +733,8 @@ export class WorkspaceMessages {
       }
       let threadContext: string | undefined
       await context.onSession?.(session.id, owner.senderId)
+      // A retry after binding must repeat the setup reply, never submit the command as a task.
+      if (!configure && route.openingCommand) return await route.openingCommand(session) ?? undefined
       // A receiver can exit after creating the conversation but before
       // enqueueing its first turn. Thread notifications may already exist.
       if (context.loadThreadContext && (!session.latestEventSeq
@@ -776,7 +794,7 @@ export class WorkspaceMessages {
             const turn = {
               userId, sessionId: session.id, teamId: session.teamId,
               onQueued: onQueued ? (tx: Store, id: string, cursor: number) => onQueued(tx, id, cursor, owner.senderId, owner.linkId) : undefined,
-              message: authored,
+              message: authored, userAuthored: !!authored,
               prompt: [threadContext, message.reference, text].filter(Boolean).join("\n\n"), operationKey: message.id,
               interactive: Boolean(this.login && (direct ? owner.allowTools : owner.allowChannelTools)), loginRevision: revision,
             }

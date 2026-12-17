@@ -56,6 +56,8 @@ export const SessionSchema = z.object({
   // published before this was recorded, or one inherited from another harness.
   checkpointNativeSessionId: z.string().nullable().optional(),
   latestEventSeq: z.number().int().min(0).default(0),
+  // Included only in the owner's session list, including live snapshots.
+  lastUserMessage: z.object({ at: z.string(), text: z.string() }).optional(),
   lastActiveAt: z.string(),
   createdAt: z.string(),
   updatedAt: z.string(),

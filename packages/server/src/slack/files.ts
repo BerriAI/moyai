@@ -268,6 +268,7 @@ async function upload(
       if (definitelyRejected(error)) throw error
       throw new SlackUploadError("permission_check_failed")
     })
+    await access.checkThread(current)
     signal.throwIfAborted()
     // Completion waits for Slack to process the file. Use the upload's
     // cancellation signal instead of the short metadata request timeout.
