@@ -4,7 +4,7 @@ import { test } from "node:test"
 import { signSessionToken } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
 import { createServer } from "../index.js"
-import { uploadAccess } from "../runtime/delegation-access.js"
+import { uploadToken } from "../runtime/delegation-access.js"
 
 const config = loadConfig({ MOYAI_AUTH_MODE: "local", MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_TEMPORAL_ENABLED: "false" })
 function auth(id: string) {
@@ -48,10 +48,10 @@ test("uploads validate file contents and require both session ownership and the 
   assert.equal(file.headers["x-content-type-options"], "nosniff")
   assert.match(String(file.headers["content-disposition"]), /^attachment/)
   const read = (token: string) => app.inject({
-    method: "POST", url: `/api/internal/uploads/${run.id}`, payload: { id }, headers: { authorization: `Bearer ${token}` },
+    method: "POST", url: "/api/internal/uploads", payload: { runId: run.id, id }, headers: { authorization: `Bearer ${token}` },
   })
-  const { token } = uploadAccess(config, run.id)
-  assert.equal((await read(uploadAccess(config, "another").token)).statusCode, 401)
+  const token = uploadToken(config, run.id)
+  assert.equal((await read(uploadToken(config, "another"))).statusCode, 401)
   assert.deepEqual((await read(token)).rawPayload, bytes)
   await store.updateRun(run.id, { status: "completed", finishedAt: new Date().toISOString() })
   assert.equal((await read(token)).statusCode, 403)

@@ -100,7 +100,7 @@ function collectTurnSecrets(req: {
   steeringKey?: string
   slackToken?: string
   delegation?: { token?: string }
-  uploadAccess?: { token?: string }
+  uploadToken?: string
   sessionLookup?: { token?: string }
   orchestration?: { token?: string }
   hindsight?: { token?: string }
@@ -118,7 +118,7 @@ function collectTurnSecrets(req: {
   if (req.steeringKey) secrets.push(req.steeringKey)
   if (req.slackToken) secrets.push(req.slackToken)
   if (req.delegation?.token) secrets.push(req.delegation.token)
-  if (req.uploadAccess?.token) secrets.push(req.uploadAccess.token)
+  if (req.uploadToken) secrets.push(req.uploadToken)
   if (req.sessionLookup?.token) secrets.push(req.sessionLookup.token)
   if (req.orchestration?.token) secrets.push(req.orchestration.token)
   if (req.hindsight?.token) secrets.push(req.hindsight.token)
@@ -644,7 +644,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     decisions.clear()
     const stream = new TurnStream(parsed.runId, parsed.sessionId, parsed.writerEpoch)
     const slack = slackServer(parsed.slackToken)
-    const readInput = parsed.uploadAccess ? uploadReader(parsed.uploadAccess) : slack && slackInputs(slack)
+    const readInput = parsed.uploadToken ? uploadReader(parsed.uploadToken) : slack && slackInputs(slack)
     const prepare = prepareInputs(wsRoot, controller.signal, readInput)
     const input = new TurnSteering({
       runId: parsed.runId, sessionId: parsed.sessionId, writerEpoch: parsed.writerEpoch, steeringKey: parsed.steeringKey,
@@ -664,7 +664,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     reply.hijack()
     stream.attach(reply.raw, 0)
     const secrets = collectTurnSecrets(parsed)
-    delete parsed.uploadAccess
+    const missingUploadServer = parsed.uploadToken && !readInput
+    delete parsed.uploadToken
     let terminal: RunnerStreamEvent | undefined
     const emit = (event: RunnerStreamEvent) => {
       if (event.type === "complete" || event.type === "error") terminal = event
@@ -771,6 +772,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           const local = computer?.begin(parsed, controller.signal)
           const tokens = [local, prepared?.skillServer, ...Object.values(additionalServers)].flatMap(server => server ? [server.token] : [])
           secrets.push(...tokens)
+          if (missingUploadServer) throw new Error("Set MOYAI_INTERNAL_URL or MOYAI_PUBLIC_URL on the runner to receive web attachments.")
           const inputs = parsed.inputFiles ? await prepare(prepared?.prompt ?? parsed.prompt, parsed.inputFiles) : undefined
           const turn = { ...parsed, ...prepared, ...inputs, skills: undefined, computer: local, additionalServers, steering: input,
             ...(workspaceLost ? { nativeSessionId: null } : {}) }

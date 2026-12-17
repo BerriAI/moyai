@@ -66,12 +66,11 @@ export function registerUploads(app: FastifyInstance, config: AppConfig, store: 
   app.get<{ Params: { id: string; fileId: string } }>("/api/sessions/:id/uploads/:fileId", (request, reply) =>
     serve(reply, store, request.params.id, fileId.parse(request.params.fileId)))
 
-  app.post<{ Params: { runId: string } }>("/api/internal/uploads/:runId", async (request, reply) => {
-    const { runId } = request.params
+  app.post("/api/internal/uploads", async (request, reply) => {
+    const { runId, id } = z.object({ runId: z.string().min(1), id: fileId }).parse(request.body)
     if (!validUploadAccess(config, runId, request.headers.authorization)) return reply.code(401).send()
     const run = await store.getRun(runId)
     if (!run || run.finishedAt || run.status !== "running") return reply.code(403).send()
-    const { id } = z.object({ id: fileId }).parse(request.body)
     return serve(reply, store, run.sessionId, id, runId)
   })
 }

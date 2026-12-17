@@ -170,6 +170,8 @@ A memory-only override keeps the default `500m` CPU request for `portable-defaul
 The chart's top-level `resources` sets the Moyai server size. If you use
 `opensandbox.staticEndpoints`, set resources on the runner Pods directly.
 
+For web chat attachments, set `MOYAI_INTERNAL_URL` on static runners to the Moyai server URL reachable from the runner. Include its hostname in `MOYAI_ALLOWED_GATEWAY_HOSTS` if you use an allowlist. OpenSandbox sets the internal URL automatically.
+
 For static runner pools, set `runnerBind.existingSecret` and `runnerBind.secretKey` to
 an operator-created Secret and its Ed25519 private PEM key in the server's namespace.
 Set `MOYAI_RUNNER_BIND_PUBLIC_KEY` to the matching public PEM in each static runner's

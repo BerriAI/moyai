@@ -5,6 +5,7 @@ import { lstat, open, realpath, rm, type FileHandle } from "node:fs/promises"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
+import { configuredServer } from "./relay.js"
 
 // Checkpoint rules can preserve tracked source files with sensitive names.
 // Sharing a file outside the workspace is a separate decision.
@@ -73,11 +74,15 @@ export async function saveAttachment(
 }
 
 export type ReadInput = (messageId: string, fileId: string, signal: AbortSignal) => Promise<Response>
-export function uploadReader({ url, token }: { url: string; token: string }): ReadInput {
-  return (_messageId, id, signal) => fetch(url, {
+
+// The deployment fixes the destination of the runner's credential.
+export function uploadReader(token: string): ReadInput | undefined {
+  const server = configuredServer()
+  if (!server) return
+  return (runId, id, signal) => fetch(server + "/api/internal/uploads", {
     method: "POST", redirect: "error", signal,
     headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-    body: JSON.stringify({ id }),
+    body: JSON.stringify({ runId, id }),
   })
 }
 

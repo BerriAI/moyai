@@ -20,12 +20,12 @@ function validToken(expected: string, authorization?: string) {
   return expectedHeader.length === supplied.length && timingSafeEqual(expectedHeader, supplied)
 }
 
-export function uploadAccess(config: AppConfig, runId: string) {
-  return runScopedAccess(config, "uploads", runId)
+export function uploadToken(config: AppConfig, runId: string) {
+  return runScopedAccess(config, "uploads", runId).token
 }
 
 export function validUploadAccess(config: AppConfig, runId: string, authorization?: string) {
-  return validToken(uploadAccess(config, runId).token, authorization)
+  return validToken(uploadToken(config, runId), authorization)
 }
 
 export function delegationAccess(config: AppConfig, runId: string) {
