@@ -1673,7 +1673,11 @@ test("managed bot installation and signed mentions keep public threads separate 
   assert.deepEqual(await workspace.managed.start(owner, bot.id, chat.id), { name: bot.name })
   assert.deepEqual(await workspace.managed.start(owner, bot.id, chat.id), { name: bot.name })
   assert.equal(controls.manifests.length, 1)
-  const manifest = controls.manifests[0] as { settings: { event_subscriptions: { bot_events: string[] } } }
+  const manifest = controls.manifests[0] as {
+    settings: { event_subscriptions: { bot_events: string[] } }
+    oauth_config: { scopes: { bot: string[] } }
+  }
+  assert.deepEqual(manifest.oauth_config.scopes.bot, ["app_mentions:read", "chat:write", "channels:read", "groups:read"])
   assert.deepEqual(manifest.settings.event_subscriptions.bot_events, ["app_mention"])
   const send = async (type: string, key = "example-bot-signing", appId = "A42", ts = "1700.123") => {
     const payload = JSON.stringify({

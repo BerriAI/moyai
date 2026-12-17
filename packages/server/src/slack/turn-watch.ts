@@ -11,6 +11,8 @@ export async function watchTurn(tx: Store, box: SecretBox, runId: string, watch:
 
 // An automatic continuation has no incoming event. Reuse only the originating
 // signed mention. Delivery still rechecks linkage, app identity and membership.
+// admitTask rejects a prepared Slack child without a live parent run. A
+// private start must never fall back to the last thread this bot saw.
 export async function managedContinuation(store: Store, box: SecretBox, parent: Session, parentRunId?: string) {
   const managedBotId = parent.botId
   if (!managedBotId || parent.isBotChat || parent.taskKey || !parentRunId) return

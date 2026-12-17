@@ -150,6 +150,7 @@ function SlackDialog({ status, disconnect, onSaved, onClose, onInstall, installi
         <p>In your Slack app’s OAuth &amp; Permissions, add {slackManagerScopes.join(" and ")} under User Token Scopes.
           Add this redirect URL so bot owners can authorize Slack once and install bots from chat.</p>
         <CopyValue value={botRedirect} label="Bot redirect URL" />
+        <p>Named bots receive only @mentions. Editing or deleting a mention may still leave the original task running. To stop a task, open its session in Moyai.</p>
       </details>}
       {!disconnect && <details className="management-details">
         <summary>Existing app and URL verification</summary>
