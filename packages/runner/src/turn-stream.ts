@@ -5,6 +5,7 @@ import { StaleWriterError } from "./activity.js"
 // Postgres holds committed output. Retain a bounded tail only for the interval
 // between a worker's last commit and a replacement attaching to this process.
 const MAX_REPLAY_BYTES = 8 * 1024 * 1024
+const MAX_OBSERVER_BUFFER_BYTES = 1 * 1024 * 1024
 const KEEPALIVE_MS = 20_000
 
 export class TurnStream {
@@ -23,6 +24,10 @@ export class TurnStream {
     readonly epoch: number,
     private readonly keepaliveMs = KEEPALIVE_MS,
   ) {}
+
+  isFinished(): boolean {
+    return this.finished
+  }
 
   completedResult(): unknown {
     if (this.completedLine) return JSON.parse(this.completedLine)
@@ -90,10 +95,19 @@ export class TurnStream {
     this.response?.stream.write(line)
     this.response?.keepalive.refresh()
     for (const observer of this.observers) {
-      if (!observer.stream.destroyed && !observer.stream.writableEnded) {
-        observer.stream.write(line)
-        observer.keepalive.refresh()
+      if (observer.stream.destroyed || observer.stream.writableEnded) {
+        clearInterval(observer.keepalive)
+        this.observers.delete(observer)
+        continue
       }
+      if (observer.stream.writableLength > MAX_OBSERVER_BUFFER_BYTES) {
+        clearInterval(observer.keepalive)
+        observer.stream.destroy()
+        this.observers.delete(observer)
+        continue
+      }
+      observer.stream.write(line)
+      observer.keepalive.refresh()
     }
   }
 

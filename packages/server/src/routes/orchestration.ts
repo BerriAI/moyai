@@ -116,17 +116,25 @@ export function registerOrchestration(
     }, async ({ title, prompt, harnessId, blueprintId, modelId, operationKey }) => {
       try {
         if (operationKey) {
-          const children = (await store.listSessions(caller.userId)).filter((s) => s.parentSessionId === caller.id)
-          for (const existing of children) {
-            const runs = await store.listRuns(existing.id)
-            const matched = runs.find((r) => r.operationKey === operationKey)
-            if (matched) {
-              return textResult({
-                session: summarizeSession(existing),
-                run: { id: matched.id, status: matched.status },
-                deduplicated: true,
-              })
+          const reservationId = `orch-create:${caller.id}:${operationKey}`
+          const reserved = await store.recordWebhookDelivery(reservationId, "orchestration")
+          if (!reserved) {
+            const children = (await store.listSessions(caller.userId)).filter((s) => s.parentSessionId === caller.id)
+            for (const existing of children) {
+              const runs = await store.listRuns(existing.id)
+              const matched = runs.find((r) => r.operationKey === operationKey)
+              if (matched) {
+                return textResult({
+                  session: summarizeSession(existing),
+                  run: { id: matched.id, status: matched.status },
+                  deduplicated: true,
+                })
+              }
             }
+            return textResult({
+              error: `Child creation for operationKey "${operationKey}" is already in progress or already completed.`,
+              deduplicated: true,
+            }, true)
           }
         }
         const child = await orchestrator.createSession({

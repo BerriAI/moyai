@@ -2023,6 +2023,7 @@ export class SessionOrchestrator {
                   if (await store.recordWebhookDelivery(id, "steering")) {
                     await this.record(store, sessionId, run.id, "user_message", {
                       text: event.text,
+                      steered: true,
                       direction: true,
                       source: { transport: "acp_peer", operationKey: event.operationKey },
                     })

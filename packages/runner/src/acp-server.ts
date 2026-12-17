@@ -128,18 +128,26 @@ export function registerAcpServer(
           "No active steerable turn on this sandbox. Use orchestration send_message to start a new turn.",
         )
       }
+      const turn = deps.currentTurn()
+      const targetRunId = active.activeRunId
       const opKey = steerInput.data.operationKey ?? `acp-${randomUUID()}`
       const outcome = await steering.submit(
         opKey,
         steerInput.data.text,
       )
-      if (outcome === "injected" && !recordedOperations.has(opKey)) {
+      if (
+        outcome === "injected"
+        && !recordedOperations.has(opKey)
+        && turn
+        && turn.runId === targetRunId
+        && !turn.isFinished()
+      ) {
         recordedOperations.add(opKey)
-        deps.currentTurn()?.emit({ type: "peer_direction", operationKey: opKey, text: steerInput.data.text }, [])
+        turn.emit({ type: "peer_direction", operationKey: opKey, text: steerInput.data.text }, [])
       }
       return rpcResult(id, {
         outcome,
-        runId: active.activeRunId,
+        runId: targetRunId,
         sessionId: active.sessionId,
       })
     }
@@ -183,6 +191,7 @@ export function registerAcpServer(
     finishRun(runId: string) {
       if (binding && binding.activeRunId === runId) {
         binding = { ...binding, activeRunId: null }
+        recordedOperations.clear()
       }
     },
     clear() {
