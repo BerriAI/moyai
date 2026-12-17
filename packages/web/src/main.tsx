@@ -141,8 +141,9 @@ function App({ account, onAccountChange }: {
     setDraftChoice(choice => retainEnabledDraftChoice(result.harnesses, choice))
   }), [])
   const [sessionChoice, setSessionChoice] = React.useState<SessionDefaults>(initialDefaults)
-  // A new session starts on the model this person last picked, while their gateway still offers it.
-  const draft = draftChoice ?? { modelId: models.find(model => model.id === account?.preferredModelId)?.id }
+  // A new session starts on the draft's model, else the one this person last picked, while their gateway still offers it.
+  const offered = (id?: string) => models.find(model => model.id === id)?.id
+  const draft = { ...draftChoice, modelId: offered(draftChoice?.modelId) ?? offered(account?.preferredModelId) }
   const { harnessId: selectedHarness, modelId: selectedModel } = activeSessionId
     ? sessionChoice : selectDraftDefaults(models, defaults ?? initialDefaults, draft)
   const accountId = account?.id
