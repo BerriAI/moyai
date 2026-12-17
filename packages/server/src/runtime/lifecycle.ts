@@ -1055,8 +1055,8 @@ export class SessionOrchestrator {
   }
 
   private async admitTurn(params: TurnInput, steeringId?: string): Promise<{ run: Run; deduplicated: boolean; event?: SessionEvent } | undefined> {
-    if (this.durable && this.gateway.login && params.interactive && !params.loginRevision) {
-      const { revision, queuedRevision } = await this.gateway.login.account(params.userId, undefined, "queue")
+    if (this.durable && this.gateway.login && params.interactive) {
+      const { revision, queuedRevision } = await this.gateway.login.account(params.userId, params.loginRevision, "queue")
       params = { ...params, loginRevision: queuedRevision ?? revision }
     }
     const recoveredFollowups: QueuedFollowup[] = []

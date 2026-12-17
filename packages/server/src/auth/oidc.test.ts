@@ -8,6 +8,7 @@ import { MemoryStore, PostgresStore } from "../db/store.js"
 import { createServer } from "../index.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { SignInRequired } from "../gateway/login.js"
+import { SkillsHub } from "../gateway/skills.js"
 import { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { SecretBox, WorkspaceMessages } from "../workspace/messages.js"
 import { AccountLogin } from "./account-login.js"
@@ -1086,7 +1087,9 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
-it("dispatches a queued web follow-up after the same OIDC account signs in again", { skip: !databaseUrl }, async t => {
+for (const withSkill of [false, true]) it(
+  `dispatches a queued web follow-up after the same OIDC account signs in again${withSkill ? " with a selected skill" : ""}`,
+  { skip: !databaseUrl }, async t => {
   const store = new PostgresStore(databaseUrl!)
   t.after(() => store.close())
   await store.init()
@@ -1113,6 +1116,12 @@ it("dispatches a queued web follow-up after the same OIDC account signs in again
     if (url === `${idpIssuer}/oauth2/token`) {
       return Response.json({ id_token: signJwt(key, baseClaims(nonce, Math.floor(Date.now() / 1000))) })
     }
+    if (url === `${gatewayUrl}/skill-hub/skills/example`) {
+      return Response.json({
+        id: "skill-id", name: "example", version: "v1", visibility: "private",
+        content_url: "/skill-content", download_url: "/skill-download",
+      })
+    }
     if (url === `${sandboxEndpoint}/turns`) {
       submitted = true
       return new Response(JSON.stringify({ type: "complete", text: "Queued turn worked" }) + "\n")
@@ -1129,9 +1138,13 @@ it("dispatches a queued web follow-up after the same OIDC account signs in again
   const { revision } = await login.account(userId)
   const session = await orchestrator.createSession({ userId })
   try {
-    const started = await orchestrator.startWebTurn({
-      sessionId: session.id, userId, prompt: "Follow up", operationKey: "queued-oidc-turn", interactive: true,
-    })
+    const prompt = withSkill ? "/example" : "Follow up"
+    const selection = withSkill ? await new SkillsHub(login).select(userId, prompt, [{
+      kind: "skill", start: 0, skill: { id: "skill-id", name: "example", version: "v1", updatedAt: null },
+    }]) : undefined
+    if (withSkill) assert.equal(selection?.loginRevision, revision)
+    const input = { sessionId: session.id, userId, prompt, operationKey: "queued-oidc-turn", interactive: true, ...selection }
+    const started = await orchestrator.startWebTurn(input)
     assert.ok(started)
     const { run } = started
     assert.equal(run.status, "queued")
@@ -1141,6 +1154,9 @@ it("dispatches a queued web follow-up after the same OIDC account signs in again
     const completed = await store.getRun(run.id)
     assert.equal(completed?.status, "completed", completed?.error ?? undefined)
     assert.equal(submitted, true)
+    if (withSkill) {
+      await assert.rejects(orchestrator.startWebTurn({ ...input, operationKey: "stale-skill-followup" }), SignInRequired)
+    }
   } finally {
     await store.deleteSession(session.id)
     await store.updateGatewayGrant(userId, async () => null)
