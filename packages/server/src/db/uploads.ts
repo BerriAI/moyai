@@ -19,6 +19,7 @@ export interface UploadStore {
   save(owner: Owner, upload: Upload, bytes: Buffer): Promise<void>
   remove(owner: Owner, id: string): Promise<void>
   prune(): Promise<void>
+  originalSession(session: Session, id: string): Promise<string | null>
   claim(session: Session, runId: string, ids: string[]): Promise<Upload[]>
   read(sessionId: string, id: string, runId?: string): Promise<FileData | undefined>
   copy(sessionId: string, targetId: string): Promise<void>
@@ -44,6 +45,16 @@ export class PostgresUploads implements UploadStore {
 
   async prune() {
     await this.db.execute(sql`DELETE FROM web_uploads WHERE session_id IS NULL AND ${expired}`)
+  }
+
+  // The first upload serializes retries of a new session. A transcript copy
+  // has no originating run and cannot become the target of a retry.
+  async originalSession(session: Session, id: string) {
+    const { rows } = await this.db.execute<{ session_id: string | null }>(sql`
+      SELECT session_id FROM web_uploads WHERE id = ${id} AND (session_id IS NULL OR run_id IS NOT NULL)
+        AND owner_id = ${session.userId} AND team_id IS NOT DISTINCT FROM ${session.teamId} FOR UPDATE`)
+    if (!rows.length) unavailable()
+    return rows[0].session_id
   }
 
   // Called in the transaction that enqueues the run. Throwing rolls back the entire batch.
@@ -87,6 +98,12 @@ export class MemoryUploads implements UploadStore {
     for (const [id, draft] of this.drafts) if (draft.expires <= Date.now()) this.drafts.delete(id)
   }
 
+  async originalSession(_session: Session, id: string) {
+    if (this.drafts.has(id)) return null
+    for (const [sessionId, files] of this.sessions) if (files.get(id)?.runId) return sessionId
+    return unavailable()
+  }
+
   async claim(session: Session, runId: string, ids: string[]) {
     const drafts = ids.map(id => {
       const draft = this.drafts.get(id)
@@ -109,7 +126,7 @@ export class MemoryUploads implements UploadStore {
 
   async copy(sessionId: string, targetId: string) {
     const files = this.sessions.get(sessionId)
-    if (files) this.sessions.set(targetId, new Map(files))
+    if (files) this.sessions.set(targetId, new Map(Array.from(files, ([id, { name, bytes }]) => [id, { name, bytes }])))
   }
 
   delete(sessionId: string) { this.sessions.delete(sessionId) }

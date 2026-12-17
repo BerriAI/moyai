@@ -67,7 +67,7 @@ export function registerSessionRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const session = sessionId && await store.getSession(sessionId)
-    if (!session || session.userId !== user.id) {
+    if (!session || session.userId !== user.id || (path.endsWith("/uploads/:fileId") && session.teamId !== user.teamId)) {
       return reply.status(404).send({ error: "Session not found" })
     }
     if (request.method === "DELETE" && (session.taskKey || session.isBotChat)) {

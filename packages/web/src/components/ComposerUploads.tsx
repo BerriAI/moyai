@@ -96,7 +96,10 @@ export function useComposerUploads(submitting: boolean) {
   }
 
   function paste(event: React.ClipboardEvent) {
-    const images = Array.from(event.clipboardData.files).filter(file => file.type.startsWith("image/"))
+    const { items, files } = event.clipboardData
+    const images = files.length ? Array.from(files).filter(file => file.type.startsWith("image/"))
+      : Array.from(items).filter(item => item.kind === "file" && item.type.startsWith("image/"))
+        .map(item => item.getAsFile()).filter(file => file !== null)
     if (!images.length) return
     event.preventDefault()
     event.stopPropagation()
@@ -116,7 +119,7 @@ export function useComposerUploads(submitting: boolean) {
     onDragEnterCapture: drag,
     onDragOverCapture: drag,
     onDragLeave(event: React.DragEvent) {
-      if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false)
+      if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setDragging(false)
     },
     onDropCapture(event: React.DragEvent) {
       setDragging(false)

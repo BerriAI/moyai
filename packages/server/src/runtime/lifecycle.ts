@@ -814,44 +814,55 @@ export class SessionOrchestrator {
 
   // Bind the drafts and enqueue their first turn atomically. A retry after a lost
   // response must reopen the session that consumed the files.
-  async openUploadSession(params: NewSession, input: { prompt: string; uploadIds: string[]; mentions?: Mention[]; operationKey?: string }) {
-    const account = await this.gateway.login?.account(params.userId)
+  async openUploadSession(params: NewSession, input: {
+    prompt: string; uploadIds: string[]; mentions?: Mention[]; operationKey?: string; loginRevision?: string
+  }) {
+    const account = await this.gateway.login?.account(params.userId, input.loginRevision)
     const resolved = await this.resolveNewSession(params)
     const draft = this.newSession({ ...resolved, teamId: account ? account.user.teamId : params.teamId })
-    const key = `web-upload-session:${input.uploadIds[0]}`
-    const operationKey = input.operationKey ?? key
-    let result: { session: Session; run: Run; event?: SessionEvent } | undefined
-    await this.store.updateGatewayGrant(key, async (raw, tx) => {
-      const prior = this.box.open<{ id: string }>(key, raw)
-      if (prior) {
-        const session = await tx.getSession(prior.id)
+    const operationKey = input.operationKey ?? `op-${input.uploadIds[0]}`
+    const { session, run, event, actor } = await this.store.withTaskLock(null, null, async tx => {
+      const previous = await tx.uploads.originalSession(draft, input.uploadIds[0])
+      if (previous) {
+        const session = await tx.getSession(previous)
         const run = session && await tx.findRunByOperationKey(session.id, operationKey)
         if (!session || !run || session.userId !== draft.userId || session.teamId !== draft.teamId) {
           throw taskError(409, "Attachment unavailable. Attach the file again.")
         }
-        result = { session, run }
-        return raw
+        await this.checkUploadRetry(tx, run, input)
+        return { session, run, event: undefined, actor: undefined }
       }
       const session = await tx.createSession(draft)
-      try {
-        const { run, event } = await this.enqueueTurn(tx, session, {
-          ...input, sessionId: session.id, operationKey, userId: session.userId, teamId: session.teamId,
-          interactive: true, loginRevision: account?.revision,
-        })
-        result = { session, run, event }
-        return this.box.seal(key, { id: session.id })
-      } catch (error) {
-        // MemoryStore has no transaction rollback.
-        if (tx instanceof MemoryStore) await tx.deleteSession(session.id)
-        throw error
-      }
+      const turn = await this.enqueueOpeningTurn(tx, session, {
+        ...input, sessionId: session.id, operationKey, userId: session.userId, teamId: session.teamId,
+        interactive: true, loginRevision: account?.revision,
+      })
+      return { session, ...turn }
     })
-    const { session, run, event } = result!
-    if (event && !this.durable) {
+    if (event && actor && !this.durable) {
       this.bus.emit(`session:${session.id}`, event)
-      void this.executeRun(run, { userId: session.userId, teamId: session.teamId, interactive: true, loginRevision: account?.revision })
+      void this.executeRun(run, actor)
     }
-    return { session, run, event: event ?? null }
+    return { session: { ...session, sandboxEndpoint: null }, run, event: event ?? null }
+  }
+
+  private async enqueueOpeningTurn(store: Store, session: Session, input: TurnInput) {
+    try {
+      return await this.enqueueTurn(store, session, input)
+    } catch (error) {
+      // MemoryStore has no transaction rollback when a draft is stale.
+      if (input.uploadIds && store instanceof MemoryStore) await store.deleteSession(session.id)
+      throw error
+    }
+  }
+
+  private async checkUploadRetry(store: Store, run: Run, input: { prompt: string; uploadIds?: string[] }) {
+    if (!input.uploadIds) return
+    const message = await store.turnStart(run.sessionId, run.id)
+    const sent = Upload.array().parse(message?.uploads ?? [])
+    if (input.prompt !== run.prompt || sent.length !== input.uploadIds.length || sent.some((file, i) => file.id !== input.uploadIds?.[i])) {
+      throw taskError(409, "These files were already sent with a different message.")
+    }
   }
 
   private async resolveNewSession(params: NewSession, store = this.store) {
@@ -906,6 +917,7 @@ export class SessionOrchestrator {
       if (previous) {
         const run = await store.findRunByOperationKey(previous.id, key)
         if (!run || run.prompt !== input.prompt) throw taskError(409, "Task key already used for a different request.")
+        await this.checkUploadRetry(store, run, input)
         return { session: previous, run, deduplicated: true }
       }
       if (!await admitTask(store, input)) return null
@@ -936,7 +948,7 @@ export class SessionOrchestrator {
         },
         () => store.createSession(sessionDraft),
       )
-      const { run, event } = await this.enqueueTurn(store, session, {
+      const { run, event } = await this.enqueueOpeningTurn(store, session, {
         sessionId: session.id, prompt: input.prompt, operationKey: key, userId, teamId, uploadIds: input.uploadIds,
         ...(input.parentSessionId && { taskOrigin: {
           parentRunId: input.parentRunId ?? (await store.openTurn(input.parentSessionId))?.run.id ?? null,
@@ -959,7 +971,10 @@ export class SessionOrchestrator {
   private async enqueueTurn(store: Store, session: Session, params: TurnInput, recoveredFollowups?: QueuedFollowup[]) {
     const operationKey = params.operationKey ?? `op-${randomUUID()}`
     const existing = await store.findRunByOperationKey(session.id, operationKey)
-    if (existing) return { run: existing, event: undefined, actor: undefined, deduplicated: true }
+    if (existing) {
+      await this.checkUploadRetry(store, existing, params)
+      return { run: existing, event: undefined, actor: undefined, deduplicated: true }
+    }
     if (!this.durable && session.status === "checkpointing") throw new SessionCheckpointing()
     // With Temporal disabled there is no workflow to serialize these runs.
     // Check under the same session row lock that commits the queued run.
@@ -1620,9 +1635,9 @@ export class SessionOrchestrator {
     const delegation = delegationAccess(this.config, run.id)
     secrets.push(delegation.token)
     const delegationPayload = (session.isBotChat && bot?.maxChildSessions) || repositories.promptPrefix ? delegation : undefined
-    // Interactive turns can look up the owner's other sessions: the same scope the owner already sees.
     const files = uploads && uploadAccess(this.config, run.id)
     if (files) secrets.push(files.token)
+    // Interactive turns can look up the owner's other sessions: the same scope the owner already sees.
     const sessionLookup = allowTools ? sessionLookupAccess(this.config, run.id) : undefined
     if (sessionLookup) secrets.push(sessionLookup.token)
     // Every session (top-level, child, and bot) gets the orchestration MCP and a peer ACP token for parity.

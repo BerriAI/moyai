@@ -16,9 +16,9 @@ test("uploads validate file contents and require both session ownership and the 
   const { app, orchestrator, store, close } = await createServer({ config })
   t.after(close)
   const owner = auth("owner")
-  const upload = (name: string, payload: Buffer, headers = owner) => app.inject({
+  const upload = (name: string, payload: Buffer) => app.inject({
     method: "POST", url: "/api/uploads", query: { name }, payload,
-    headers: { ...headers, "content-type": "application/vnd.moyai.upload" },
+    headers: { ...owner, "content-type": "application/vnd.moyai.upload" },
   })
   const bytes = Buffer.from("# Quarterly notes")
   for (const name of ["../hello.txt", "photo.png", "file.zip", "payload.exe"]) {
