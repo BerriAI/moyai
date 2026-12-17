@@ -25,6 +25,7 @@ interface RunAccess extends LoginRef {
 
 const imagesPath = "/v1/images/generations"
 const skillsPath = "/v1/skills"
+const geminiPath = "/v1beta/models/:modelOperation"
 const artifactUploadPath = "/public/artifact/upload"
 const gatewayRelayPrefix = "/api/internal/gateway"
 const MAX_UPSTREAM_ERROR_BYTES = 4096
@@ -189,14 +190,18 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
   app.get("/api/internal/gateway/mcp", async (_request, reply) =>
     reply.code(405).header("allow", "POST, DELETE").send())
 
-  for (const path of ["/v1/models", "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens", "/mcp", skillsPath, imagesPath]) {
+  for (const path of ["/v1/models", "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens", "/mcp", skillsPath, imagesPath, geminiPath]) {
     const catalog = path === "/v1/models"
     const mcp = path === "/mcp"
+    const gemini = path === geminiPath
     app.route({
       method: mcp ? ["POST", "DELETE"] : catalog ? "GET" : "POST",
       url: `/api/internal/gateway${path}`,
       bodyLimit: GATEWAY_REQUEST_BYTES,
       async handler(request, reply) {
+        if (gemini && !/^[\w./-]+:streamGenerateContent$/.test((request.params as { modelOperation: string }).modelOperation)) {
+          return reply.code(404).send({ error: "Unknown Gemini operation." })
+        }
         const authorization = request.headers.authorization
         const token = authorization?.startsWith("Bearer ") ? authorization.slice(7) : request.headers["x-api-key"]
         const access = typeof token === "string" && login.open<RunAccess>(relayPurpose(path), token)
@@ -216,6 +221,9 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
         if (!run || !session || (run.status !== "running" && !closing) || session.userId !== access.userId
           || run.writerEpoch !== session.writerEpoch || run.sandboxId !== session.sandboxId) {
           return reply.code(403).send({ error: "This run is no longer active." })
+        }
+        if (gemini && run.harnessId !== "antigravity") {
+          return reply.code(403).send({ error: "This run cannot use the Gemini relay." })
         }
 
         if (path === skillsPath) {
@@ -380,9 +388,11 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
             const policy = mcp || path === "/v1/messages/count_tokens" ? undefined
               : await gateway.modelPolicy(run.modelId, access.userId, revision)
             abort.signal.throwIfAborted()
+            const upstream = gemini ? `/v1beta/models/${encodeURIComponent(run.modelId)}:streamGenerateContent?alt=sse` : path
             const body = closing ? undefined : JSON.stringify(mcp ? request.body
-              : applyModelPolicy(path.slice("/v1/".length), { ...request.body as object, model: run.modelId }, policy))
-            return login.request(access.userId, path, {
+              : gemini ? applyModelPolicy("gemini/streamGenerateContent", request.body as Record<string, unknown>, policy)
+                : applyModelPolicy(path.slice("/v1/".length), { ...request.body as object, model: run.modelId }, policy))
+            return login.request(access.userId, upstream, {
               // Give MCP DELETE a bounded chance to finish even after disconnect.
               method: request.method, headers, body, signal: closing ? AbortSignal.timeout(4000) : abort.signal,
             }, revision)
