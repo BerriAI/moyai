@@ -26,8 +26,10 @@ export function deploymentSessionDefaults(config: Pick<AppConfig, "defaultModel"
   return { harnessId: preferredHarness(config.defaultModel), modelId: config.defaultModel }
 }
 
-export async function resolveSessionDefaults(store: Store, config: Pick<AppConfig, "defaultModel">) {
-  const [saved, disabled] = await Promise.all([readSessionDefaults(store), readDisabledHarnesses(store)])
+export async function resolveSessionDefaults(
+  store: Store, config: Pick<AppConfig, "defaultModel">, disabledHarnesses?: ReadonlySet<string>,
+) {
+  const [saved, disabled] = await Promise.all([readSessionDefaults(store), disabledHarnesses ?? readDisabledHarnesses(store)])
   const modelId = saved.modelId ?? config.defaultModel
   const harnessId = saved.harnessId ?? preferredHarness(modelId)
   return { harnessId: disabled.has(harnessId) ? firstEnabledHarnessId(disabled) : harnessId, modelId }

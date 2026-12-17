@@ -353,6 +353,22 @@ describe("accounts, roles and settings", () => {
     }
   })
 
+  it("keeps the effective default enabled after saving a configured or model-inferred disabled harness", async t => {
+    const { call, cookieFrom } = await moyai(t)
+    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
+    assert.equal((await call("PUT", "/api/admin/settings/harnesses", admin, { disabledHarnessIds: ["codex"] })).statusCode, 200)
+    for (const harnessId of ["codex", null]) {
+      const modelId = "openai/gpt-5.4"
+      const saved = await call("PUT", "/api/admin/settings/session-defaults", admin, { harnessId, modelId })
+      assert.equal(saved.statusCode, 200)
+      assert.equal(saved.json().harnessId, harnessId)
+      const catalog = await call("GET", "/api/harnesses", admin)
+      assert.equal(catalog.statusCode, 200)
+      assert.deepEqual(catalog.json().defaults, { harnessId: "claude-code", modelId })
+      assert.ok(catalog.json().harnesses.some((harness: { id: string }) => harness.id === catalog.json().defaults.harnessId))
+    }
+  })
+
   it("configures a service account gateway without deployment values and never exposes the token", async (t) => {
     const idp = identityProvider(t)
     const standalone = { ...config, litellmApiKey: "", litellmApiUrl: undefined }

@@ -1,7 +1,6 @@
 import { DEFAULT_HARNESSES, type HarnessEntry } from "@moyai/shared"
 import { z } from "zod"
 import type { Store } from "./db/store.js"
-import { taskError } from "./runtime/tasks.js"
 
 export const DISABLED_HARNESSES_KEY = "disabled_harnesses"
 
@@ -35,9 +34,15 @@ export function firstEnabledHarnessId(disabled: ReadonlySet<string>): string {
   return (enabled ?? DEFAULT_HARNESSES[0]).id
 }
 
+export class HarnessDisabledError extends Error {
+  readonly statusCode = 400
+
+  constructor(harnessId: string) {
+    const name = DEFAULT_HARNESSES.find(harness => harness.id === harnessId)?.name ?? harnessId
+    super(`The ${name} agent is disabled by an administrator.`)
+  }
+}
+
 export async function assertHarnessEnabled(store: Pick<Store, "getSetting">, harnessId: string): Promise<void> {
-  const disabled = await readDisabledHarnesses(store)
-  if (!disabled.has(harnessId)) return
-  const name = DEFAULT_HARNESSES.find(harness => harness.id === harnessId)?.name ?? harnessId
-  throw taskError(400, `The ${name} agent is disabled by an administrator.`)
+  if ((await readDisabledHarnesses(store)).has(harnessId)) throw new HarnessDisabledError(harnessId)
 }

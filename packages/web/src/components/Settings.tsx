@@ -2,9 +2,8 @@ import React from "react"
 import { DropdownMenu } from "radix-ui"
 import { Blocks, Check, Download, Github, Slack, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
 import type { FeedbackStatus, GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SsoSettingsView, TeamView, UserRole } from "@moyai/shared"
-import { preferredHarness } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
-import { api, type ModelItem, type SessionDefaults, type SessionDefaultsView } from "../v2-api"
+import { api, type ModelItem, type SessionDefaultsView } from "../v2-api"
 import type { AccountUpdate, GatewayAccount } from "./GatewaySignIn"
 import { CopyValue, EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import { Initials } from "../brand"
@@ -21,15 +20,14 @@ export type SettingsSection = "profile" | "team" | "roles" | "members" | "sso" |
 const ROLE_LABEL: Record<UserRole, string> = { admin: "Admin", member: "Member" }
 const roles = (["member", "admin"] as const).map(value => ({ value, label: ROLE_LABEL[value] }))
 
-export default function Settings({ account, onAccountChange, section, onSelectSection, collapsed, onCollapse, githubReturn, onGitHubReturnHandled, onGatewayChange, harnesses, models, modelsError, onSessionDefaultsChange, onHarnessesChange }: {
+export default function Settings({ account, onAccountChange, section, onSelectSection, collapsed, onCollapse, githubReturn, onGitHubReturnHandled, onGatewayChange, harnesses, models, modelsError, onCatalogChange }: {
   account?: GatewayAccount
   onAccountChange: AccountUpdate
   onGatewayChange: (settings: GatewaySettingsView) => void
   harnesses: HarnessEntry[]
   models: ModelItem[]
   modelsError: string
-  onSessionDefaultsChange: (defaults: SessionDefaults) => void
-  onHarnessesChange: () => void
+  onCatalogChange: () => void
   collapsed: boolean
   onCollapse: () => void
   section: SettingsSection
@@ -77,9 +75,9 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
         {active === "sso" && admin && <SsoSettings />}
         {active === "gateway" && admin && account?.mode === "accounts" &&
           <GatewaySettings onSave={onGatewayChange} signedInWithSso={account.signIn === "sso"} />}
-        {active === "harnesses" && admin && <HarnessSettings onChanged={onHarnessesChange} />}
+        {active === "harnesses" && admin && <HarnessSettings onChanged={onCatalogChange} />}
         {active === "session-defaults" && admin && <SessionDefaultsSettings harnesses={harnesses} models={models}
-          modelsError={modelsError} onSave={onSessionDefaultsChange} />}
+          modelsError={modelsError} onSave={onCatalogChange} />}
         {active === "feedback" && admin && <FeedbackSettings />}
         {active === "slack" && (admin
           ? <React.Suspense fallback={<p role="status">Loading Slack settings…</p>}>
@@ -421,7 +419,7 @@ function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {
   harnesses: HarnessEntry[]
   models: ModelItem[]
   modelsError: string
-  onSave: (defaults: SessionDefaults) => void
+  onSave: () => void
 }) {
   const { data, setData, error } = useLoad(api.sessionDefaults)
   const [draft, setDraft] = React.useState<Partial<Pick<SessionDefaultsView, "harnessId" | "modelId">>>({})
@@ -443,8 +441,7 @@ function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {
       setData(next)
       setDraft({})
       setSaved(true)
-      const modelId = next.modelId ?? next.fallback.modelId
-      onSave({ harnessId: next.harnessId ?? preferredHarness(modelId), modelId })
+      onSave()
     } catch (err) { setSaveError(errorMessage(err)) } finally { setBusy(false) }
   }
 
