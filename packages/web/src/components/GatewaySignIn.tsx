@@ -115,7 +115,7 @@ export function GatewaySignIn({ children }: {
     return () => {
       window.removeEventListener("moyai-session-ended", onSessionEnded)
       window.removeEventListener("pageshow", recovery.reset)
-      recovery.reset()
+      recovery.dispose()
     }
   }, [status, options])
 

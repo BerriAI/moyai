@@ -47,40 +47,40 @@ const REDIRECT_COOLDOWN_MS = 10_000
  * if navigation does not unload the page or is restored from bfcache.
  */
 export function createSessionRecovery(cooldownMs = REDIRECT_COOLDOWN_MS) {
-  let active = false
-  let generation = 0
+  let inFlight = false
+  let coolingDown = false
+  let disposed = false
   let timer: ReturnType<typeof setTimeout> | undefined
-  const reset = () => {
-    generation++
+  const clearCooldown = () => {
     if (timer !== undefined) {
       clearTimeout(timer)
       timer = undefined
     }
-    active = false
+    coolingDown = false
+  }
+  const dispose = () => {
+    disposed = true
+    clearCooldown()
   }
   const recover = async (deps: SessionRecoveryDeps): Promise<void> => {
-    if (active) return
-    active = true
-    const run = generation
-    const redirected = await recoverEndedSession({
-      ...deps,
-      replace: url => {
-        if (run === generation) deps.replace(url)
-      },
-      showLogin: () => {
-        if (run === generation) deps.showLogin()
-      },
-    })
-    if (run !== generation) return
-    if (!redirected) {
-      active = false
-      return
+    if (disposed || inFlight || coolingDown) return
+    inFlight = true
+    let redirected = false
+    try {
+      redirected = await recoverEndedSession({
+        ...deps,
+        replace: url => { if (!disposed) deps.replace(url) },
+        showLogin: () => { if (!disposed) deps.showLogin() },
+      })
+    } finally {
+      inFlight = false
     }
+    if (disposed || !redirected) return
+    coolingDown = true
     timer = setTimeout(() => {
-      if (run !== generation) return
       timer = undefined
-      active = false
+      coolingDown = false
     }, cooldownMs)
   }
-  return { recover, reset }
+  return { recover, reset: clearCooldown, dispose }
 }

@@ -97,27 +97,22 @@ test("concurrent session-ended events only start one OIDC sign-in flow and allow
   ])
   recovery.reset()
 
-  // Resetting while a recovery is in flight invalidates the stale call so it cannot clear a newer guard.
-  const resolvers: Array<{ resolve: (v: { url: string }) => void; reject: (e: Error) => void }> = []
+  // Calling reset() while a recovery is in flight never allows an overlapping startOidcLogin() request.
+  let resolveInflight!: (v: { url: string }) => void
   let inflightStarts = 0
-  const staleCheck = fakeDeps({
+  const overlapCheck = fakeDeps({
     startOidcLogin: () => {
       inflightStarts++
-      return new Promise((resolve, reject) => { resolvers.push({ resolve, reject }) })
+      return new Promise(resolve => { resolveInflight = resolve })
     },
   })
   const guarded = createSessionRecovery(10_000)
-  const stale = guarded.recover(staleCheck.deps)
+  const pending = guarded.recover(overlapCheck.deps)
   guarded.reset()
-  const current = guarded.recover(staleCheck.deps)
-  resolvers[0].reject(new Error("stale failed"))
-  await stale
-  // The stale failure must not clear the guard for `current`.
-  await guarded.recover(staleCheck.deps)
-  assert.equal(inflightStarts, 2)
-  assert.equal(staleCheck.calls.logins, 0)
-  resolvers[1].resolve({ url: "https://idp.example.test/authorize?state=current" })
-  await current
-  assert.deepEqual(staleCheck.calls.replaced, ["https://idp.example.test/authorize?state=current"])
-  guarded.reset()
+  await guarded.recover(overlapCheck.deps)
+  assert.equal(inflightStarts, 1)
+  resolveInflight({ url: "https://idp.example.test/authorize?state=only" })
+  await pending
+  assert.deepEqual(overlapCheck.calls.replaced, ["https://idp.example.test/authorize?state=only"])
+  guarded.dispose()
 })
