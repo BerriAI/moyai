@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { AuthOptions } from "@moyai/shared"
-import { recoverEndedSession, straightToSso, type SessionRecoveryDeps } from "./sessionRecovery"
+import { createSessionRecovery, recoverEndedSession, straightToSso, type SessionRecoveryDeps } from "./sessionRecovery"
 
 const ssoOptions: AuthOptions = { mode: "accounts", setupRequired: false, passwordSignIn: true, ssoSignIn: true }
 
@@ -61,4 +61,27 @@ test("straightToSso matches the page-load redirect rule", () => {
   assert.equal(straightToSso(ssoOptions, "?signin=cancelled"), false)
   assert.equal(straightToSso(ssoOptions, "?local"), false)
   assert.equal(straightToSso({ ...ssoOptions, mode: "proxy" }, ""), false)
+})
+
+test("concurrent session-ended events only start one OIDC sign-in flow", async () => {
+  let starts = 0
+  let resolveStart!: (value: { url: string }) => void
+  const { deps, calls } = fakeDeps({
+    startOidcLogin: () => {
+      starts++
+      return new Promise(resolve => { resolveStart = resolve })
+    },
+  })
+  const recover = createSessionRecovery()
+  const first = recover(deps)
+  const second = recover(deps)
+  assert.equal(starts, 1)
+  resolveStart({ url: "https://idp.example.test/authorize?state=first" })
+  await Promise.all([first, second])
+  // A third event arriving before navigation unloads also stays ignored.
+  await recover(deps)
+  assert.equal(starts, 1)
+  assert.equal(calls.saved, 1)
+  assert.deepEqual(calls.replaced, ["https://idp.example.test/authorize?state=first"])
+  assert.equal(calls.logins, 0)
 })

@@ -7,7 +7,7 @@ import { MoyaiBrand } from "../brand"
 import liteLLMBlue from "../assets/litellm-logo-blue.png"
 import liteLLMWhite from "../assets/litellm-logo-white.png"
 import { buildSessionUrl, consumePendingSessionId, savePendingSessionId } from "../sessionRoute"
-import { recoverEndedSession, straightToSso } from "../sessionRecovery"
+import { createSessionRecovery, straightToSso } from "../sessionRecovery"
 import { api } from "../v2-api"
 import { ErrorNotice, Field, errorMessage } from "./ManagementUI"
 
@@ -98,9 +98,10 @@ export function GatewaySignIn({ children }: {
   React.useEffect(() => {
     // Login attempts can also return 401. Only an active session can expire.
     if (status !== "ready") return
+    const recover = createSessionRecovery()
     const onSessionEnded = () => {
       setAccount(undefined)
-      void recoverEndedSession({
+      void recover({
         options,
         search: location.search,
         startOidcLogin: api.startOidcLogin,

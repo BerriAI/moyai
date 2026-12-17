@@ -316,6 +316,17 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     await assert.rejects(oidc.identify(laptop), SignInRequired)
     await assert.rejects(oidc.identify(tablet), SignInRequired)
     assert.equal((await oidc.identify(fresh)).id, user.id)
+
+    // Retained cookies keep their own 7-day deadline instead of inheriting a later sign-in's deadline.
+    now += 6 * 86400 * 1000
+    const later = await signIn()
+    assert.equal((await oidc.identify(fresh)).id, user.id)
+    assert.equal((await oidc.identify(later)).id, user.id)
+    now += 2 * 86400 * 1000
+    const newest = await signIn()
+    await assert.rejects(oidc.identify(fresh), SignInRequired)
+    assert.equal((await oidc.identify(later)).id, user.id)
+    assert.equal((await oidc.identify(newest)).id, user.id)
   })
 
   it("verifies RS256 and ES256 ID tokens, handles JWKS key rotation, and rejects bad claims", async (t) => {
@@ -669,16 +680,18 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
 
     const server = await serverWithSso(accountsConfig)
     try {
-      const signIn = async () => {
+      const signIn = async (existing?: { name: string; value: string }) => {
         const start = await server.app.inject({ method: "POST", url: "/api/auth/oidc/start" })
         assert.equal(start.statusCode, 200)
         const authUrl = new URL(start.json().url)
         nextNonce = authUrl.searchParams.get("nonce")!
         const flowCookie = start.cookies.find((c) => c.name === "__Host-moyai_oidc_login")!
+        const cookies: Record<string, string> = { [flowCookie.name]: flowCookie.value }
+        if (existing) cookies[existing.name] = existing.value
         const cb = await server.app.inject({
           method: "GET",
           url: `/auth/oidc/callback?code=code&state=${encodeURIComponent(authUrl.searchParams.get("state")!)}`,
-          cookies: { [flowCookie.name]: flowCookie.value },
+          cookies,
         })
         assert.equal(cb.statusCode, 303)
         assert.equal(cb.headers.location, "/")
@@ -699,6 +712,17 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
       assert.equal(first.json().user.email, "alice@example.test")
       assert.equal((await me(browser2)).statusCode, 200)
 
+      // Re-signing in on browser 1 while sending its existing session cookie keeps the new session
+      // and browser 2 signed in, drops the replaced cookie, and does not evict browser 2 after churn.
+      let currentBrowser1 = browser1
+      for (let i = 0; i < 12; i++) {
+        const previous = currentBrowser1
+        currentBrowser1 = await signIn(previous)
+        assert.equal((await me(currentBrowser1)).statusCode, 200)
+        assert.equal((await me(previous)).statusCode, 401)
+      }
+      assert.equal((await me(browser2)).statusCode, 200)
+
       // Logging out from either browser ends both sessions.
       const logout = await server.app.inject({
         method: "POST",
@@ -706,13 +730,13 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
         cookies: { [browser2.name]: browser2.value },
       })
       assert.equal(logout.statusCode, 200)
-      assert.equal((await me(browser1)).statusCode, 401)
+      assert.equal((await me(currentBrowser1)).statusCode, 401)
       assert.equal((await me(browser2)).statusCode, 401)
 
       // A fresh sign-in works and does not revive the logged-out sessions.
       const browser3 = await signIn()
       assert.equal((await me(browser3)).statusCode, 200)
-      assert.equal((await me(browser1)).statusCode, 401)
+      assert.equal((await me(currentBrowser1)).statusCode, 401)
     } finally {
       await server.close()
     }
