@@ -140,7 +140,9 @@ async function fixture(
         controls.reads.push(String(args.channel))
         controls.historyArgs.push(args)
         controls.afterHistory?.()
-        if (controls.history.length) return { ok: true, messages: controls.history }
+        if (controls.history.length) return {
+          ok: true, messages: controls.history, response_metadata: { next_cursor: args.cursor ? "" : "older:page" },
+        }
         return { ok: true, messages: [{ ts: "1700.202", user: "U3", text: "Search evidence" }] }
       case "conversations.replies":
         if (controls.unlinkOnRead) await dm("unlink")
@@ -1280,10 +1282,15 @@ test("the runner can resolve 'above' without a keyword, including after a live f
   assert.deepEqual(page.messages, [{ ts: "1700.122", threadTs: "1700.122", author: "U2", senderId: "U2", text: "@Moyai" }])
   assert.equal(controls.historyArgs[0].latest, "1700.123")
   assert.equal(controls.historyArgs[0].inclusive, false)
+  const more = () => call(5, "read_channel_history", { cursor: page.nextCursor })
+  assert.equal((await more()).isError, undefined)
+  assert.equal(controls.historyArgs[1].cursor, "older:page")
   const source = (await store.turnStart(sessionId, runId))!.source as Record<string, string>
   await store.appendEvent(sessionId, runId, "user_message", { source: { ...source, ts: "1700.125" }, text: "Check again" })
+  assert.ok((await more()).isError)
+  assert.equal(controls.historyArgs.length, 2)
   assert.equal(JSON.parse((await read(3)).content[0].text).messages[0].text, "later")
-  assert.deepEqual(controls.reads, ["C1", "C1"])
+  assert.deepEqual(controls.reads, ["C1", "C1", "C1"])
   controls.afterHistory = () => { controls.member = false }
   const revoked = await read(4)
   assert.ok(revoked.isError)
@@ -1320,6 +1327,22 @@ test("a poll can start in the current channel without a tag and its replies can 
   const votes = await call(2, "read_thread", { threadTs: receipt.ts })
   assert.deepEqual(JSON.parse(votes.content[0].text).messages.map((m: { text: string }) => m.text), [sends[0].text, "2"])
   assert.ok((await call(3, "send_message", { ...poll, channel: "C5" })).isError)
+})
+
+test("a leading here alert accepts sentence punctuation without rewriting longer names", async t => {
+  const { start, call, sends, controls } = await fixture(t)
+  controls.question = "Post an @here alert"
+  await start()
+  const cases = [
+    ["@here. Please vote", "<!here>. Please vote"],
+    ["@here?", "<!here>?"],
+    ["@here.example", "@here.example"],
+    ["@hereafter", "@hereafter"],
+  ]
+  for (const [i, [text, expected]] of cases.entries()) {
+    assert.equal((await call(i + 1, "send_message", { channel: "C1", text })).isError, undefined)
+    assert.equal(sends[i].text, expected)
+  }
 })
 
 test("shared turns can post locally but cannot redirect to another channel or DM", async t => {

@@ -26,8 +26,14 @@ function slackServer(access: SlackToolAccess) {
       inputSchema: z.object({ cursor }).strict(),
     }, ({ cursor }) => result(async () => {
       const { channel, latest } = await access.historyTarget()
+      // A live follow-up changes the history window. Slack cursors only
+      // continue the query that produced them.
+      const prefix = latest + ":"
+      if (cursor !== undefined && (!cursor.startsWith(prefix) || cursor.length === prefix.length)) {
+        throw new WorkspaceError("Restart read_channel_history without a cursor for the current request.")
+      }
       const bot = await access.channel(channel)
-      const page = await bot.conversations.history({ channel, latest, inclusive: false, limit: 10, cursor })
+      const page = await bot.conversations.history({ channel, latest, inclusive: false, limit: 10, cursor: cursor?.slice(prefix.length) })
       if (!page.ok) throw new WorkspaceError("Couldn’t read this Slack channel.")
       const { botUserId } = access.binding
       const messages = (page.messages ?? []).flatMap(message => {
@@ -37,7 +43,7 @@ function slackServer(access: SlackToolAccess) {
       })
       await access.channel(channel)
       const { nextCursor, partial } = pageInfo(page)
-      return { channel, messages, nextCursor, partial: partial || Boolean(nextCursor) }
+      return { channel, messages, nextCursor: nextCursor ? prefix + nextCursor : undefined, partial: partial || Boolean(nextCursor) }
     }))
   }
   server.registerTool("read_thread", {
@@ -58,7 +64,7 @@ function slackServer(access: SlackToolAccess) {
       // Only a leading address on a deliberate channel post is a broadcast.
       // Leave explanations, code, DMs and ordinary thread replies alone.
       const body = access.nativeReply && /^[CG]/.test(channel)
-        ? text.replace(/^@here(?=[\s,:!]|$)/, "<!here>") : text
+        ? text.replace(/^@here(?=[\s,:!?]|$|\.(?![\p{L}\p{N}_]))/u, "<!here>") : text
       const sent = await bot.chat.postMessage({
         channel, ...(threadTs && { thread_ts: threadTs }), text: formatSlackReply(body), unfurl_links: false, unfurl_media: false,
       })
