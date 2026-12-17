@@ -248,6 +248,44 @@ function claudePermissionDenial(update: ToolCall | ToolCallUpdate) {
   if (reason) return activityText(reason, TOOL_ACTIVITY_LIMITS.output)
 }
 
+function toolCallFailureReason(update: ToolCall | ToolCallUpdate, output?: string, permissionDenial?: string) {
+  if (permissionDenial) return "permission denied"
+  const raw = update.rawOutput
+  const error = field(raw, "error")
+  const signals = [
+    typeof raw === "string" ? raw : undefined,
+    typeof error === "string" ? error : textField(error, "message"),
+    textField(raw, "message"),
+    textField(raw, "output"),
+    textField(raw, "stderr"),
+    output,
+  ]
+  const blocks = Array.isArray(update.content) ? update.content : []
+  for (const block of blocks.slice(0, MAX_TOOL_CONTENT_BLOCKS)) {
+    if (block?.type === "content" && block.content?.type === "text") signals.push(block.content.text)
+  }
+  const rawContent = field(raw, "content")
+  if (Array.isArray(rawContent)) {
+    for (const block of rawContent.slice(0, MAX_TOOL_CONTENT_BLOCKS)) {
+      if (field(block, "type") === "text") signals.push(textField(block, "text"))
+    }
+  }
+  for (const signal of signals) {
+    const text = signal?.slice(0, 4096)
+    if (!text) continue
+    const httpStatus = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s+)?([45]\d{2})\b/i.exec(text)?.[1]
+    if (httpStatus) return `HTTP ${httpStatus}`
+    if (/\b(?:permission (?:denied|refused)|access denied|not authori[sz]ed|forbidden)\b/i.test(text)) return "permission denied"
+    if (/\b(?:timed out|timeout|deadline exceeded|ETIMEDOUT)\b/i.test(text)) return "request timed out"
+    if (/\b(?:aborted|cancelled|canceled|AbortError)\b/i.test(text)) return "request cancelled"
+    if (/\b(?:invalid (?:arguments?|parameters?|input)|validation (?:error|failed|failure|issues))\b/i.test(text)) return "invalid arguments"
+    if (/\b(?:not found|missing upload|upload (?:is )?missing)\b/i.test(text)) return "not found"
+    if (/\b(?:rate[ -]limit(?:ed|ing)?|limit (?:is )?exceeded|reached (?:its |the )?.{0,40}\blimit|quota exceeded|too many requests)\b/i.test(text)) return "rate or quota limit exceeded"
+    if (/\b(?:network error|fetch failed|failed to connect|connection (?:error|refused|reset|closed|failed)|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN)\b/i.test(text)) return "network error"
+  }
+  return "tool call failed"
+}
+
 const provisionalEdits = new WeakSet<ToolActivityDetails>()
 
 export function normalizeToolActivity(
@@ -1691,18 +1729,24 @@ export class AcpBridge {
                 return
               }
               const isError = update.status === "failed"
+              const denial = isError && req.harness.id === "claude-code" && tool && !tool.computer
+                ? claudePermissionDenial(update) : undefined
               if (tool) {
                 if (tool.progressTimer) {
                   clearTimeout(tool.progressTimer)
                   tool.progressTimer = undefined
                 }
                 activeTools.delete(callId)
-                tool.span.setStatus({ code: isError ? SpanStatusCode.ERROR : SpanStatusCode.OK })
+                if (isError) {
+                  const reason = toolCallFailureReason(update, tool.details?.output, denial)
+                  tool.span.setStatus({ code: SpanStatusCode.ERROR, message: reason })
+                  tool.span.recordException({ message: reason })
+                } else {
+                  tool.span.setStatus({ code: SpanStatusCode.OK })
+                }
                 tool.span.end()
               }
-              const denial = req.harness.id === "claude-code" && tool && !tool.computer && !tool.details?.output
-                ? claudePermissionDenial(update) : undefined
-              const details = denial ? { ...tool?.details, output: denial } : tool?.details
+              const details = denial && !tool?.details?.output ? { ...tool?.details, output: denial } : tool?.details
               emit({ type: "tool_result", callId, output: "", details, isError })
             }),
             permission: AsyncLocalStorage.bind(async (params: RequestPermissionRequest): Promise<RequestPermissionResponse> => {

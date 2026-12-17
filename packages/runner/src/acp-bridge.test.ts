@@ -10,7 +10,7 @@ import { after, before, describe, it, test, type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import { strToU8, zipSync } from "fflate"
 import type { ToolCallUpdate } from "@agentclientprotocol/sdk/unstable"
-import { trace } from "@opentelemetry/api"
+import { SpanStatusCode, trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { RunnerStreamEventSchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, DEFAULT_HARNESSES, RunnerTurnRequestSchema, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER, type RunnerStreamEvent } from "@moyai/shared"
 import { AcpBridge, normalizePlanEntries, normalizeToolActivity, ToolActivityOutput } from "./acp-bridge.js"
@@ -253,6 +253,15 @@ createInterface({ input: process.stdin }).on("line", async line => {
         content: [{ type: "content", content: { type: "text", text: "Permission denied: opening file" } }],
         _meta: { claudeCode: { toolResponse: { exitCode: 1 } } },
       })
+    }
+    if (text === "tool-span-outcomes") {
+      for (const [i, { name, progress, terminal }] of JSON.parse(process.env.ACP_TEST_TOOL_OUTCOMES).entries()) {
+        const toolCallId = "outcome-" + i
+        const update = value => send({ method: "session/update", params: { sessionId: params.sessionId, update: { toolCallId, ...value } } })
+        update({ sessionUpdate: "tool_call", name, title: name, kind: progress ? "execute" : "other", status: "pending" })
+        if (progress) update({ sessionUpdate: "tool_call_update", status: "in_progress", rawOutput: progress })
+        update({ sessionUpdate: "tool_call_update", status: "failed", ...terminal })
+      }
     }
     if (text === "request-attribution") {
       const command = basename(process.argv[1])
@@ -2304,6 +2313,65 @@ describe("ACP process reuse", () => {
     assert.ok(command?.type === "tool_result" && command.isError)
     assert.equal(command.details?.output, "Earlier command output")
     assert.ok(!events.some(e => e.type === "approval_request"))
+  })
+
+  it("exports only fixed reasons for failed tool calls and leaves successful spans unchanged", async t => {
+    const bridge = new AcpBridge()
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => { await bridge.close(); await provider.shutdown(); trace.disable() })
+
+    const secrets = ["sk", "session", "token", "env"].map(prefix => [prefix, randomUUID()].join("-"))
+    const sensitive = [
+      `Authorization: Bearer ${secrets[0]}`,
+      `Cookie: auth=${secrets[1]}`,
+      `token=${secrets[2]}`,
+      `MY_PRIVATE_ENV=${secrets[3]}`,
+    ]
+    const output = (message: string) => [message, ...sensitive].join("\n")
+    const content = (text: string) => [{ type: "content", content: { type: "text", text } }]
+    const cases = [
+      { name: "mcp__litellm__litellm_publish_files", reason: "not found",
+        terminal: { rawOutput: { content: [{ type: "text", text: output("Upload missing, expired, or already used.") }] } } },
+      { name: "mcp__orchestration__create_session", reason: "invalid arguments",
+        terminal: { content: content(output('{"error":"Invalid arguments for child session"}')) } },
+      { name: "mcp__moyai__open_pull_request", reason: "permission denied",
+        terminal: { content: content(output("The classifier blocked this request.")),
+          _meta: { claudeCode: { nonExecutionKind: "automode-blocked" } } } },
+      { name: "mcp__slack__read_thread", reason: "HTTP 429",
+        terminal: { rawOutput: { error: { message: output("Slack returned HTTP 429") } } } },
+      { name: "timeout", reason: "request timed out", progress: output("Deadline exceeded") },
+      { name: "cancelled", reason: "request cancelled", terminal: { rawOutput: output("Request aborted") } },
+      { name: "limit", reason: "rate or quota limit exceeded",
+        terminal: { content: content(output("This bot has reached its background task limit.")) } },
+      { name: "connection", reason: "network error", terminal: { rawOutput: output("connect ECONNREFUSED") } },
+      { name: "unknown", reason: "tool call failed", terminal: { rawOutput: output("Unexpected response") } },
+      { name: "empty", reason: "tool call failed" },
+      { name: "success", terminal: { status: "completed", rawOutput: output("HTTP 500") } },
+    ]
+    const req = request()
+    await turn(bridge, { ...req, prompt: "tool-span-outcomes",
+      env: { ...req.env, ACP_TEST_TOOL_OUTCOMES: JSON.stringify(cases.map(({ reason, ...outcome }) => outcome)) } })
+
+    const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.runner.tool_call")
+    assert.equal(spans.length, cases.length)
+    for (const { name, reason } of cases) {
+      const span = spans.find(item => item.attributes["moyai.tool.name"] === name)
+      assert.ok(span, name)
+      if (reason) {
+        assert.deepEqual(span.status, { code: SpanStatusCode.ERROR, message: reason }, name)
+        assert.deepEqual(span.events.map(event => [event.name, event.attributes?.["exception.message"]]),
+          [["exception", reason]], name)
+      } else {
+        assert.deepEqual(span.status, { code: SpanStatusCode.OK }, name)
+        assert.deepEqual(span.events, [], name)
+      }
+      const exported = JSON.stringify({ status: span.status, attributes: span.attributes, events: span.events })
+      for (const value of [...secrets, ...sensitive, "Authorization", "Cookie", "MY_PRIVATE_ENV"]) {
+        assert.ok(!exported.includes(value), `${name} exported sensitive output`)
+      }
+    }
   })
 
   it("streams redacted agent_thought_chunk and plan updates", async t => {
