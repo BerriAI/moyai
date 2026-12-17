@@ -133,7 +133,7 @@ export class SlackInbox {
       let claimed = false
       await this.store.updateGatewayGrant(key, async raw => {
         if (raw !== encrypted) return raw
-        if (ticket.waitingForLink || muted || (ticket.resumed && (ticket.expiresAt ?? ticket.until) <= Date.now())) return null
+        if (ticket.waitingForLink || muted || (ticket.expiresAt !== undefined && ticket.expiresAt <= Date.now())) return null
         delete ticket.waitingForMention
         ticket.owner = randomUUID()
         ticket.until = Math.min(Date.now() + leaseMs, ticket.expiresAt ?? Infinity)
