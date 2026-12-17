@@ -125,7 +125,7 @@ export const api = {
     req<{ user: MoyaiUser }>("/api/auth/password", { method: "POST", body: JSON.stringify({ email, password }) }),
   team: () => req<TeamView>("/api/settings/team"),
   saveModelPreference: (accountId: string, preference: ModelPreference) =>
-    req<{ ok: true }>("/api/me/model-preference", {
+    req<{ version: number }>("/api/me/model-preference", {
       method: "PUT", body: JSON.stringify({ accountId, ...preference }), keepalive: true,
     }),
   updateProfile: (name: string) => req<{ user: MoyaiUser }>("/api/settings/profile", { method: "PATCH", body: JSON.stringify({ name }) }),

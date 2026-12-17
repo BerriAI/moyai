@@ -377,7 +377,7 @@ export class SlackWorkspace {
     this.eventsUrl = `${this.publicUrl}/hooks/slack/events`
     this.interactiveUrl = `${this.publicUrl}/hooks/slack/interactive`
     this.redirectUrl = `${this.publicUrl}/api/admin/integrations/slack/oauth/callback`
-    this.messages = new WorkspaceMessages({ id: "slack", name: "Slack" }, store, config, sessions, login, isActive)
+    this.messages = new WorkspaceMessages({ id: "slack", name: "Slack" }, store, config, sessions, login, isActive, listModels)
     this.threads = new SlackThreadEvents(store, this.box, this.messages)
     this.notices = new SlackNotices(store, this.box, this, this.notifyRequester.bind(this))
     this.profiles = new SlackProfiles(store, this.box)
@@ -876,10 +876,10 @@ export class SlackWorkspace {
     }
     if (click.kind === "agent") {
       if (!click.harnessId) return respond("Pick an agent from the dropdown first, then tap Save.")
-      return respond(await this.commands.applyPick(request, click.userId, session, { harnessId: click.harnessId }, sender.account.revision))
+      return respond(await this.commands.applyPick(request, sender, session, { harnessId: click.harnessId }))
     }
     if (!click.modelId) return respond("Pick a model from the dropdown first, then tap Save.")
-    return respond(await this.commands.applyPick(request, click.userId, session, { modelId: click.modelId }, sender.account.revision))
+    return respond(await this.commands.applyPick(request, sender, session, { modelId: click.modelId }))
   }
 
   async handleEvent(payload: unknown, verified?: SlackSettings, managedBotId?: string): Promise<void> {

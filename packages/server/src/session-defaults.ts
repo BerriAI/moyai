@@ -24,6 +24,25 @@ export function modelPreferenceKey(directoryId: string) {
   return `session_model:${directoryId}`
 }
 
+type PreferenceStore = Pick<Store, "getUser" | "findUserByGrant" | "getSetting" | "putSettingIfNewer">
+
+async function readModelPreference(store: PreferenceStore, id: string) {
+  // Slack knows a person by a sign-in ID; /api/me keys the same pick by their directory row.
+  const key = modelPreferenceKey(((await store.getUser(id)) ?? await store.findUserByGrant(id))?.id ?? id)
+  return { key, saved: StoredModelPreference.safeParse((await store.getSetting(key))?.value).data }
+}
+
+/** The model this person last picked on any surface. */
+export async function preferredModel(store: PreferenceStore, id: string) {
+  return (await readModelPreference(store, id)).saved?.modelId
+}
+
+/** Makes a pick from outside the browser the person's default, ahead of every saved browser pick. */
+export async function rememberModel(store: PreferenceStore, id: string, modelId: string) {
+  const { key, saved } = await readModelPreference(store, id)
+  await store.putSettingIfNewer(key, { modelId, version: Math.max(Date.now(), (saved?.version ?? 0) + 1) })
+}
+
 export const SessionDefaultsInput = z.object({
   harnessId: HarnessId.nullable().optional(),
   modelId: ModelId.nullable().optional(),

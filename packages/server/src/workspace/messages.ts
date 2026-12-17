@@ -5,7 +5,7 @@ import type { AuthUser } from "../auth/auth.js"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { SignInRequired, type GatewayLogin } from "../gateway/login.js"
-import { resolveSessionDefaults } from "../session-defaults.js"
+import { preferredModel, rememberModel, resolveSessionDefaults } from "../session-defaults.js"
 
 /** Resolves the Moyai account behind a linked sender, whether it signs in with a password or through LiteLLM. */
 export type SenderLogin = Pick<GatewayLogin, "account" | "hasActiveGrant">
@@ -110,6 +110,7 @@ export interface ConversationRoute {
   owner: SenderProfile
   source?: Record<string, string>
   configure?(session?: Session): Promise<string | WorkspaceReply | null | undefined>
+  /** Settings for the session this message opens. Naming only a model is the person's own pick and becomes their default. */
   openingSettings?(defaultModel: string): Promise<Partial<Pick<Session, "harnessId" | "modelId" | "botId" | "blueprintId">> | string | undefined>
   /** Replies for a command that opens the conversation's session itself; no turn is started. */
   openingCommand?(session: Session): Promise<string | WorkspaceReply | null | undefined>
@@ -213,6 +214,7 @@ export class WorkspaceMessages {
     private readonly sessions: WorkspaceSessions,
     private readonly login?: SenderLogin,
     private readonly isActive?: (directoryId: string) => Promise<boolean>,
+    private readonly listModels?: (userId: string, revision?: string) => Promise<readonly { id: string }[]>,
   ) {
     this.sessionSecret = config.sessionSecret
     this.box = new SecretBox(config.sessionSecret)
@@ -408,6 +410,16 @@ export class WorkspaceMessages {
   private async resolveAccount(user: Pick<AuthUser, "id" | "teamId" | "subject">): Promise<LinkedAccount> {
     const account = await this.login?.account(user.id, undefined, "sender")
     return { userId: user.id, teamId: user.teamId, revision: account?.senderRevision ?? account?.revision, directoryId: user.subject ?? user.id }
+  }
+
+  /** Whether this person's gateway offers the model. Only such a model is used or saved as their default. */
+  private async offers({ userId, revision }: LinkedAccount, modelId: string) {
+    return !this.listModels || (await this.listModels(userId, revision).catch(() => [])).some(model => model.id === modelId)
+  }
+
+  /** Makes a model the person picked by name their default for new sessions, like the web picker. */
+  async rememberPick(account: LinkedAccount, modelId: string) {
+    if (await this.offers(account, modelId)) await rememberModel(this.store, account.directoryId ?? account.userId, modelId)
   }
 
   private async accountActive(account: LinkedAccount, scope: "sender" | "binding" = "sender") {
@@ -707,10 +719,13 @@ export class WorkspaceMessages {
       if (!session) {
         context.progress?.("starting")
         const defaults = await resolveSessionDefaults(this.store, { defaultModel: this.defaultModel })
+        const picked = await preferredModel(this.store, owner.account.directoryId ?? userId)
+        if (picked && await this.offers(owner.account, picked)) defaults.modelId = picked
         const selection = await route.openingSettings?.(defaults.modelId)
-        if (route.openingSettings && (signal.aborted || !await this.canDeliver(installation, owner.senderId, owner.linkId, userId, revision)
+        // The catalog and the opening command are slow; the link may have changed meanwhile.
+        if (signal.aborted || !await this.canDeliver(installation, owner.senderId, owner.linkId, userId, revision)
           || await this.profileId(installation, owner.senderId) !== owner.linkId
-          || await context.isCurrentInstallation?.() === false)) return
+          || await context.isCurrentInstallation?.() === false) return
         if (typeof selection === "string") return selection
         session = await this.sessions.createSession({
           userId, teamId: teamId ?? undefined, title: `${this.channel.name} · ${prompt.slice(0, 48)}`,
@@ -722,6 +737,7 @@ export class WorkspaceMessages {
             openingMessageId: message.id,
           },
         })
+        if (selection?.modelId && !selection.harnessId) await this.rememberPick(owner.account, selection.modelId)
         if (route.configure) {
           const saved = await readBinding()
           if (saved && saved.openingMessageId !== message.id) {

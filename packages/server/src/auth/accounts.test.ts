@@ -10,7 +10,7 @@ import { SsoConfiguration } from "./sso.js"
 import { createServer } from "../index.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { GatewaySettings } from "../gateway/settings.js"
-import { modelPreferenceKey, resolveSessionDefaults } from "../session-defaults.js"
+import { modelPreferenceKey, preferredModel, rememberModel, resolveSessionDefaults } from "../session-defaults.js"
 import { SecretBox, WorkspaceMessages } from "../workspace/messages.js"
 
 const publicUrl = "https://moyai.example.test"
@@ -273,7 +273,7 @@ describe("accounts, roles and settings", () => {
     const pick = { accountId, modelId, version: 2 }
     const saved = await call("PUT", path, member, pick)
     assert.equal(saved.statusCode, 200)
-    assert.deepEqual(saved.json(), { ok: true })
+    assert.deepEqual(saved.json(), { version: 2 })
     assert.equal((await call("PUT", path, admin, pick)).statusCode, 409)
     for (const invalid of [
       { modelId: " " }, { modelId: "x".repeat(513) }, { userId: "other" },
@@ -284,8 +284,10 @@ describe("accounts, roles and settings", () => {
     const replica = await moyai(t, config, store)
     const fresh = cookieFrom(await replica.call("POST", "/api/auth/password", {}, login), "__Host-moyai_account")
     // Both a late keepalive and a duplicate retry are harmless on another server.
+    // The reply carries the version that stayed, so the browser can tell its pick lost.
     for (const version of [1, 2]) {
-      assert.equal((await replica.call("PUT", path, fresh, { accountId, modelId: "older", version })).statusCode, 200)
+      const late = await replica.call("PUT", path, fresh, { accountId, modelId: "older", version })
+      assert.deepEqual([late.statusCode, late.json()], [200, { version: 2 }])
     }
     const restored = (await replica.call("GET", "/api/me", fresh)).json()
     assert.equal(restored.preferredModelId, modelId)
@@ -898,7 +900,7 @@ describe("accounts, roles and settings", () => {
 
   it("attaches an SSO sign-in to the password account with the same email instead of adding a user", async (t) => {
     const idp = identityProvider(t)
-    const { call, cookieFrom } = await moyai(t)
+    const { call, cookieFrom, store } = await moyai(t)
     const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
     await call("POST", "/api/admin/users", admin, { name: "Mo", email: "mo@example.test", password: memberPassword, role: "member", teamId: "team-alpha" })
     await call("PUT", "/api/admin/sso", admin, { issuer: idpIssuer, clientId: "moyai-web", clientSecret: "idp-client-value" })
@@ -930,6 +932,12 @@ describe("accounts, roles and settings", () => {
     const viaPassword = (await call("GET", "/api/me", cookieFrom(password, "__Host-moyai_account"))).json()
     assert.deepEqual([viaPassword.user.id, viaPassword.signIn, viaPassword.directoryId], [adminId, "password", adminId])
     assert.equal(viaPassword.preferredModelId, preference.modelId)
+    // A Slack link holds the person's sign-in IDs: it reads the web pick, and its own pick reaches the web app.
+    for (const signInId of [me.user.id, me.user.subject]) assert.equal(await preferredModel(store, signInId), preference.modelId)
+    await rememberModel(store, me.user.id, "slack/pick")
+    const afterSlack = (await call("GET", "/api/me", cookieFrom(password, "__Host-moyai_account"))).json()
+    assert.equal(afterSlack.preferredModelId, "slack/pick")
+    assert.ok(afterSlack.modelPreferenceVersion > preference.version)
 
     Object.assign(idp, { sub: "okta-mo", email: "mo@example.test", emailVerified: true, groups: ["team-alpha"] })
     const mo = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-moyai_session")
@@ -992,7 +1000,12 @@ describe("accounts, roles and settings", () => {
       id: "oidc-mo-alpha", subject: "oidc-mo", email: "MO@example.test", name: "Mo IdP",
       role: "member" as const, teamId: "team-alpha", emailVerified: true,
     }
+    await store.putSetting(modelPreferenceKey("user-mo"), { modelId: "older", version: 1 })
+    await store.putSetting(modelPreferenceKey("oidc-mo"), { modelId: "newer", version: 2 })
     await accounts.recordSignIn(identity)
+    // The model picked on the duplicate row moves with the person instead of staying behind.
+    assert.equal(await preferredModel(store, "oidc-mo-alpha"), "newer")
+    assert.equal(await store.getSetting(modelPreferenceKey("oidc-mo")), null)
 
     // One row remains: the password account, holding the duplicate's role, grants and the new team.
     assert.equal(await store.getUser("oidc-mo"), null)

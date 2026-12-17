@@ -19,7 +19,7 @@ export type SlackModelCatalog = LiteLLMGateway["listModels"]
 export const slackCommandHelp = [
   "Commands for this thread (send them bare, like `/model`, or tagged, like `@Moyai /model`):",
   "• `/model` — show this session’s agent and model, with a dropdown and a Save button to pick another model",
-  "• `/model <model-id>` — use another model from the next turn",
+  "• `/model <model-id>` — use another model from the next turn and for your new sessions",
   "• `/agent` — pick an agent from a dropdown and tap Save to switch (alias `/harness`)",
   "• `/agent <agent> [model-id]` — switch the coding agent; the thread continues in a linked session",
   "• `/profile` — your saved agent × model profiles, with a dropdown and a Save button to apply one",
@@ -366,7 +366,7 @@ export class SlackSessionCommands {
     if (command.action === "profile") return this.profile(request, sender, session, catalog, command)
     const current = `This session runs ${this.harnessName(catalog, session.harnessId)} with model \`${session.modelId}\`.`
     if (command.action === "model") {
-      return command.modelId ? this.setModel(session.id, session.modelId, command.modelId) : this.modelPicker(threadTs, sender, session, catalog, current)
+      return command.modelId ? this.setModel(session.id, session.modelId, command.modelId, sender) : this.modelPicker(threadTs, sender, session, catalog, current)
     }
     if (!command.harnessId) {
       return agentPickerReply(`${current} Available agents: ${this.available(catalog)}.`, threadTs,
@@ -472,9 +472,9 @@ export class SlackSessionCommands {
   /** Applies an agent button or model dropdown pick for the thread owner. */
   async applyPick(
     request: Pick<SlackRequest, "installation" | "channel" | "threadTs">,
-    senderId: string, session: Session, pick: { harnessId: string } | { modelId: string }, loginRevision?: string,
+    sender: SenderProfile, session: Session, pick: { harnessId: string } | { modelId: string },
   ): Promise<string> {
-    if ("modelId" in pick) return this.setModel(session.id, session.modelId, pick.modelId)
+    if ("modelId" in pick) return this.setModel(session.id, session.modelId, pick.modelId, sender)
     const catalog = await this.harnessCatalog()
     const target = this.findHarness(catalog, pick.harnessId)
     if (!target) {
@@ -484,7 +484,7 @@ export class SlackSessionCommands {
     if (target.id === session.harnessId) {
       return `Already running ${target.name} with model \`${session.modelId}\`. Tap a different agent or pick a model.`
     }
-    return this.switchTo(request, senderId, session, target, undefined, loginRevision)
+    return this.switchTo(request, sender.senderId, session, target, undefined, sender.account.revision)
   }
 
   /** Applies a saved profile for the thread owner; shared by the command and the picker's Save button. */
@@ -529,8 +529,10 @@ export class SlackSessionCommands {
     const profiles = await this.profiles.all(installation, userId)
     return profileListReply(threadTs, { harnessId: session.harnessId, modelId: session.modelId }, profiles, name)
   }
-  private async setModel(sessionId: string, currentModelId: string, modelId: string) {
+  /** A model the owner picks by name is also their default for new sessions. */
+  private async setModel(sessionId: string, currentModelId: string, modelId: string, picker?: SenderProfile) {
     if (modelId.length > modelIdMax) return "That model id is too long."
+    if (picker) await this.messages.rememberPick(picker.account, modelId)
     if (modelId === currentModelId) return `Already using \`${modelId}\`.`
     const updated = await this.store.updateSession(sessionId, { modelId })
     if (!updated) return "Start a session in this thread first."

@@ -11,6 +11,7 @@ import { GatewayLogin, SignInRequired } from "../gateway/login.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { registerSlackRoutes } from "../routes/slack.js"
 import { SessionBusy, SessionOrchestrator } from "../runtime/lifecycle.js"
+import { modelPreferenceKey, preferredModel } from "../session-defaults.js"
 import { createSandboxProvider } from "../runtime/opensandbox.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
 import { SecretBox, WorkspaceError, type WorkspaceSessions } from "../workspace/messages.js"
@@ -335,6 +336,40 @@ test("new Slack threads infer the harness from the effective model unless an adm
     const session = await store.getSession(starts.at(-1)!.sessionId)
     assert.deepEqual([session?.harnessId, session?.modelId], [harnessId, modelId])
   }
+})
+
+test("new Slack sessions start with the model their owner last picked while the gateway still offers it", async () => {
+  const picked = "openai/gpt-5.4"
+  let offered: string[] | undefined = [picked]
+  let relink: (() => Promise<unknown>) | undefined
+  const { send, link, starts, signIn, store } = await setup(undefined, undefined, undefined, config, async () => {
+    await relink?.()
+    if (!offered) throw new Error("catalog unavailable")
+    return offered.map(id => ({ id, provider: "litellm" }))
+  })
+  await signIn("first")
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  // The web picker saves under the person's directory ID, which their Slack link also carries.
+  await store.putSetting(modelPreferenceKey(user.subject), { modelId: picked, version: 1 })
+  const opened = async (channelType: "im" | "channel") => {
+    await send(slackEvent("start", channelType))
+    const session = await store.getSession(starts.at(-1)!.sessionId)
+    return [session?.harnessId, session?.modelId]
+  }
+  // Only the model follows the person; the harness stays the workspace's, as in the web picker.
+  assert.deepEqual(await opened("im"), ["claude-code", picked])
+  assert.deepEqual(await opened("channel"), ["claude-code", picked])
+  // A mistyped model opens its own thread, but the gateway does not offer it, so the default stays.
+  await send(slackEvent("/model test/typo", "channel"))
+  assert.equal(await preferredModel(store, user.subject), picked)
+  // A model the gateway dropped, or a catalog that cannot answer, starts on the workspace default.
+  for (offered of [[], undefined]) assert.deepEqual(await opened("channel"), ["claude-code", config.defaultModel])
+  // A link replaced while the catalog loads must not open a session for the old link.
+  const code = (await send(slackEvent("link")))!.split("`")[1]
+  relink = () => link(code, false)
+  await send(slackEvent("start", "channel"))
+  assert.equal(starts.length, 4)
+  assert.equal((await store.listSessions()).length, 5)
 })
 
 test("a pending or abandoned relink keeps the current account and tool choice until redemption", async () => {
@@ -1650,7 +1685,8 @@ test("Slack opening switch mentions start the first turn with the requested mode
     { text: "switch to codex", harnessId: "codex", modelId: config.defaultModel },
     { text: "switch to haiku", harnessId: "claude-code", modelId: "anthropic/claude-haiku-5-5" },
     { text: "use codex with haiku", harnessId: "codex", modelId: "anthropic/claude-haiku-5-5" },
-    { text: "switch to gpt", harnessId: "claude-code", modelId: config.defaultModel },
+    // No single model matches, so this is a prompt; the haiku picked by name above is now the owner's default.
+    { text: "switch to gpt", harnessId: "claude-code", modelId: "anthropic/claude-haiku-5-5" },
   ]
   const startTurn = turns.startTurn
   t.mock.method(turns, "startTurn", async (params: Parameters<typeof startTurn>[0]) => {
@@ -2664,9 +2700,15 @@ test("session commands show and change the model for the thread owner only", asy
   assert.equal(await send(reply("1700.102", "/help")), slackCommandHelp)
   assert.match((await send(reply("1700.103", "/model", "U2")))!, /model `anthropic\/claude-fable-5`/)
   assert.match((await send(reply("1700.104", "/model test/model-x")))!, /Only the session owner can change the agent or model/)
+  assert.equal(await preferredModel(store, user.subject), undefined)
   assert.match((await send(reply("1700.105", "/model test/model-x", "U2")))!, /Switching to `test\/model-x`/)
   assert.equal((await store.getSession(sessionId))!.modelId, "test/model-x")
+  // The owner's pick is also their default for new sessions, saved where the web picker keeps it.
+  assert.equal(await preferredModel(store, user.subject), "test/model-x")
+  await store.putSettingIfNewer(modelPreferenceKey(user.subject), { modelId: "web/pick", version: Date.now() + 60_000 })
   assert.match((await send(reply("1700.106", "/model test/model-x", "U2")))!, /Already using/)
+  // Naming the thread's current model still counts, even after a browser whose clock runs ahead.
+  assert.equal(await preferredModel(store, user.subject), "test/model-x")
   // A malformed known command replies with usage instead of starting a turn.
   assert.equal(await send(reply("1700.107", "/model one two", "U2")), slackCommandHelp)
   assert.equal(starts.length, 1)
@@ -2769,6 +2811,8 @@ test("the owner saves, lists, applies and deletes agent × model profiles", asyn
   })
   assert.match((await send(reply("1700.106", "/agent codex test/model-y", "U2")))!,
     /Switched to Codex with model `test\/model-y`.*continues there/)
+  // A profile or an agent switch sets up this thread only; neither changes the owner's default model.
+  assert.equal(await preferredModel(store, user.subject), undefined)
   assert.match((await send(reply("1700.107", "/profile save beast", "U2")))!, /Saved `beast` → Codex · `test\/model-y`/)
   assert.match((await send(reply("1700.108", "/profile delete fast", "U2")))!, /Deleted profile `fast`/)
   assert.match((await send(reply("1700.109", "/profile fast", "U2")))!, /No profile named `fast`/)
@@ -2807,6 +2851,7 @@ test("/agent and /model render pickers whose staged choice applies on Save", asy
   await workspace.handleInteraction(save("1701.001", `moyai_pick_model:${root}`, "pick_model", "openai/gpt-5"))
   assert.match(responses.at(-1)!.text, /Switching to `openai\/gpt-5`/)
   assert.equal((await store.getSession(source.id))!.modelId, "openai/gpt-5")
+  assert.equal(await preferredModel(store, user.subject), "openai/gpt-5")
   turns.switchHarness = async params => store.createSession({
     ...source, id: `sess-${randomUUID()}`, harnessId: params.harnessId,
     modelId: params.modelId ?? "openai/gpt-5", linkedFromSessionId: source.id,
@@ -2842,6 +2887,11 @@ test("a mentioned /model opens the thread's session and shows the picker", async
   await send(slackEvent("do the thing", "channel", "U2", { ts: "1800.101", threadTs: "1800.100", type: "message" }))
   assert.equal(starts.length, 2)
   assert.equal(starts[1].sessionId, created.id)
+  // Opening with the picker chose nothing yet; naming the model in the opener makes it the owner's default.
+  assert.equal(await preferredModel(store, user.subject), undefined)
+  assert.match((await send(slackEvent("/model openai/gpt-5", "channel", "U2", { ts: "1800.200" })))!,
+    /Started a session running Claude Code with model `openai\/gpt-5`/)
+  assert.equal(await preferredModel(store, user.subject), "openai/gpt-5")
 })
 
 test("all opening pickers show the session link and first task instructions in Slack", async t => {
@@ -2864,6 +2914,7 @@ test("an opening /agent mention starts the session on that agent and model direc
   assert.match(opened!, /Started a session running Codex with model `test\/model-y`/)
   const created = (await store.listSessions()).find(session => session.harnessId === "codex")!
   assert.equal(created.modelId, "test/model-y")
+  assert.equal(await preferredModel(store, user.subject), undefined)
   assert.equal(starts.length, 1)
 })
 

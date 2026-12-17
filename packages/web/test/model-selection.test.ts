@@ -46,6 +46,7 @@ test("start every pick immediately and replay only the newest unsaved version fo
       writes.push(choice)
       if (choice.modelId === "first") await first
       if (choice.modelId === "last" && writes.length === 2) throw new Error("offline")
+      return choice
     }, id => picks.push(id), () => { errors++ })
     cleanup.push(saver.subscribe())
     return { picks, pick: saver.pick }
@@ -71,10 +72,34 @@ test("start every pick immediately and replay only the newest unsaved version fo
   assert.deepEqual(tab.picks, ["first", "last", "another tab"])
 })
 
+test("send a pick again above a version Slack or a faster clock saved first, but never a replayed pick", async t => {
+  const { JSDOM } = createRequire(import.meta.url)("jsdom")
+  const { window } = new JSDOM("", { url: "https://moyai.example.test" })
+  Object.defineProperty(globalThis, "window", { configurable: true, value: window })
+  t.after(() => {
+    window.close()
+    Reflect.deleteProperty(globalThis, "window")
+  })
+  t.mock.method(Date, "now", () => 100)
+  const writes: ModelPreference[] = []
+  let stored = 500
+  const open = () => createModelPreferenceSaver("ada", 0, async (_, choice) => {
+    writes.push(choice)
+    return { version: Math.max(stored, choice.version) }
+  }, () => {}, assert.fail)
+  await open().pick("mine")
+  assert.deepEqual(writes, [{ modelId: "mine", version: 100 }, { modelId: "mine", version: 501 }])
+  // The next visit replays the cached pick once. A pick saved elsewhere since then keeps its place.
+  stored = 900
+  open().subscribe()()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(writes.slice(2), [{ modelId: "mine", version: 501 }])
+})
+
 test("without browser storage, still send selections newer than the account version", async () => {
   const writes: ModelPreference[] = []
   const version = Date.now() + 10_000
-  const saver = createModelPreferenceSaver("ada", version, async (_, choice) => writes.push(choice), () => {}, assert.fail)
+  const saver = createModelPreferenceSaver("ada", version, async (_, choice) => (writes.push(choice), choice), () => {}, assert.fail)
   await saver.pick("new")
   assert.deepEqual(writes, [{ modelId: "new", version: version + 1 }])
 })

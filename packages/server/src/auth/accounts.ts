@@ -4,7 +4,7 @@ import type { MoyaiUser, TeamView, UserRole } from "@moyai/shared"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import type { DirectoryUser, Store, UserPatch } from "../db/store.js"
 import { SESSION_SECONDS } from "../gateway/login.js"
-import { modelPreferenceKey } from "../session-defaults.js"
+import { modelPreferenceKey, StoredModelPreference } from "../session-defaults.js"
 import { teamAlias } from "../team-aliases.js"
 import { isUserScopedAuth, type AuthUser } from "./auth.js"
 
@@ -208,6 +208,10 @@ export class Accounts {
         merged = (await store.updateUser(account.id, { addGrantId: grantId })) ?? merged
       }
       await store.deleteUser(duplicate.id)
+      // The newer of the two rows' model picks stays with the person.
+      const picked = StoredModelPreference.safeParse((await store.getSetting(modelPreferenceKey(duplicate.id)))?.value).data
+      if (picked) await store.putSettingIfNewer(modelPreferenceKey(account.id), picked)
+      await store.putSetting(modelPreferenceKey(duplicate.id), null)
       return { user: merged, removed: account.disabled ? duplicate : null }
     })
     // The duplicate's sessions must not outlive the disabled account it merged into.

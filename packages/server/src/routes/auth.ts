@@ -77,8 +77,10 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
     const owner = account?.id ?? directoryId(user)
     // A different tab may have switched the browser's sign-in since this page loaded.
     if (accountId !== owner) return reply.status(409).send({ error: "Account changed. Reload to save your model." })
-    await store.putSettingIfNewer(modelPreferenceKey(owner), preference)
-    return { ok: true }
+    const key = modelPreferenceKey(owner)
+    await store.putSettingIfNewer(key, preference)
+    // A higher version tells the browser its pick lost to a clock that runs ahead of its own.
+    return { version: StoredModelPreference.parse((await store.getSetting(key))?.value).version }
   })
 
   app.post("/api/auth/login", async (request, reply) => {

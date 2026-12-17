@@ -3,7 +3,7 @@ import type { ModelPreference } from "./v2-api"
 export function createModelPreferenceSaver(
   accountId: string,
   savedVersion: number,
-  save: (accountId: string, preference: ModelPreference) => Promise<unknown>,
+  save: (accountId: string, preference: ModelPreference) => Promise<{ version: number }>,
   onChange: (modelId: string) => void,
   onError: () => void,
 ) {
@@ -20,9 +20,14 @@ export function createModelPreferenceSaver(
     } catch { /* Storage may be disabled or contain an older format. */ }
   }
 
-  async function persist(choice: ModelPreference) {
+  async function persist(choice: ModelPreference, live = false) {
     try {
-      await save(accountId, choice)
+      const saved = await save(accountId, choice)
+      // Slack or a device whose clock runs ahead saved a higher version first. This pick is newer.
+      if (live && saved.version > choice.version && choice.version === Math.max(latest, cached()?.version ?? 0)) {
+        latest = saved.version
+        await pick(choice.modelId)
+      }
     } catch {
       if (choice.version === latest) onError()
     }
@@ -35,7 +40,7 @@ export function createModelPreferenceSaver(
     const choice = { modelId, version: latest }
     try { window.localStorage.setItem(key, JSON.stringify(choice)) } catch { /* Still start the keepalive request. */ }
     onChange(modelId)
-    return persist(choice)
+    return persist(choice, true)
   }
 
   function subscribe() {
