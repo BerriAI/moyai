@@ -873,6 +873,27 @@ test("Slack downloads verify every redirect and never send credentials to delive
   assert.deepEqual(calls.at(-1), ["files.slack.com", false])
 })
 
+test("Slack avatar downloads require a run grant in every authenticated deployment", async t => {
+  const { start, controls, tools } = await fixture(t)
+  const turn = await start()
+  controls.profile = { image_512: "https://avatars.slack-edge.com/example.png" }
+  const png = Buffer.from("89504e470d0a1a0a", "hex")
+  t.mock.method(globalThis, "fetch", async () => new Response(png))
+  for (const authMode of ["accounts", "litellm", "proxy"] as const) {
+    const server = Fastify()
+    t.after(() => server.close())
+    registerProxyApiAuthentication(server, { ...config, authMode }, async () => null)
+    registerSlackFiles(server, tools)
+    const avatar = (token?: string) => server.inject({
+      method: "POST", url: "/api/internal/slack/avatar",
+      headers: token ? { authorization: "Bearer " + token } : {},
+      payload: { user: "U2" },
+    })
+    assert.equal((await avatar(turn.slackToken)).statusCode, 200, authMode)
+    assert.equal((await avatar()).statusCode, 403, authMode)
+  }
+})
+
 test("Slack avatar downloads verify every host and raster content and never send credentials", async t => {
   const { start, app, controls } = await fixture(t)
   const turn = await start()
