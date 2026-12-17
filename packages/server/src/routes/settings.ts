@@ -10,7 +10,7 @@ import { DisplayName, Email, Password } from "./auth.js"
 import type { Store } from "../db/store.js"
 import { deploymentSessionDefaults, readSessionDefaults, SESSION_DEFAULTS_KEY, SessionDefaultsInput } from "../session-defaults.js"
 import { DISABLED_HARNESSES_KEY, DisabledHarnessesInput, readDisabledHarnesses } from "../harness-policy.js"
-import { DEFAULT_HARNESSES } from "@moyai/shared"
+import { DEFAULT_HARNESSES, KnowledgeEntrySchema } from "@moyai/shared"
 import { readTeamAliases, TeamAliasInput, writeTeamAlias } from "../team-aliases.js"
 import { readKnowledge, removeKnowledge } from "../knowledge.js"
 
@@ -76,8 +76,9 @@ export function registerSettingsRoutes(
       knowledge: await readKnowledge(store, getRequestUser(request, config)!.id),
     }))
 
-    routes.delete<{ Params: { name: string } }>("/api/settings/knowledge/:name", async (request, reply) => {
-      const removed = await removeKnowledge(store, getRequestUser(request, config)!.id, request.params.name)
+    routes.delete("/api/settings/knowledge", async (request, reply) => {
+      const { name } = KnowledgeEntrySchema.pick({ name: true }).parse(request.query)
+      const removed = await removeKnowledge(store, getRequestUser(request, config)!.id, name)
       if (!removed) return reply.code(404).send({ error: "No remembered entry with that name." })
       return { ok: true }
     })

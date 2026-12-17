@@ -122,7 +122,7 @@ export const api = {
     req<{ ok: true }>("/api/settings/password", { method: "POST", body: JSON.stringify({ currentPassword, password }) }),
   knowledge: () => req<{ knowledge: StoredKnowledgeEntry[] }>("/api/settings/knowledge"),
   deleteKnowledge: (name: string) =>
-    req<{ ok: true }>(`/api/settings/knowledge/${encodeURIComponent(name)}`, { method: "DELETE" }),
+    req<{ ok: true }>(`/api/settings/knowledge?name=${encodeURIComponent(name)}`, { method: "DELETE" }),
   listUsers: () => req<{ users: MoyaiUser[]; teamAliases: Record<string, string> }>("/api/admin/users"),
   listTeams: () => req<{ teams: TeamSummary[] }>("/api/admin/teams"),
   saveTeamAlias: (teamId: string, alias: string | null) =>

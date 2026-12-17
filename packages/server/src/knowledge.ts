@@ -15,7 +15,17 @@ import type { Store } from "./db/store.js"
 export const knowledgeKey = (userId: string) => `knowledge:${userId}`
 
 const StoredEntries = z.array(StoredKnowledgeEntrySchema)
-const SnapshotEntries = z.array(KnowledgeEntrySchema).max(KNOWLEDGE_LIMITS.entries)
+// Stream redaction may expand a field after the runner clipped it.
+const SnapshotEntry = z.preprocess(value => {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value
+  const entry: Record<string, unknown> = { ...value }
+  for (const key of ["name", "type", "description", "content"] as const) {
+    const field = entry[key]
+    if (typeof field === "string" && field.includes("[REDACTED]")) entry[key] = field.slice(0, KNOWLEDGE_LIMITS[key])
+  }
+  return entry
+}, KnowledgeEntrySchema)
+const SnapshotEntries = z.array(SnapshotEntry).max(KNOWLEDGE_LIMITS.entries)
 
 type SettingsReader = Pick<Store, "getSetting">
 

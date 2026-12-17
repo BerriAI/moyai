@@ -2040,11 +2040,6 @@ export class SessionOrchestrator {
                 await finish("failed", event.message)
                 return
               }
-              if (event.type === "knowledge") {
-                // The user's knowledge, not part of the transcript. Replays merge idempotently.
-                await writeKnowledge(this.store, session.userId, sessionId, event.entries)
-                continue
-              }
               if (event.type === "tool_call" && !seenToolCalls.has(event.callId)) {
                 seenToolCalls.add(event.callId)
                 if (currentSegment) streamedSegments.push(currentSegment)
@@ -2070,7 +2065,10 @@ export class SessionOrchestrator {
                     await store.updateSession(sessionId, { latestCheckpointKey: null, nativeSessionId: null })
                   }
                 }
-                if (type === "native_session") {
+                if (type === "knowledge") {
+                  // Commit the snapshot and cursor together without adding it to the transcript.
+                  await writeKnowledge(store, session.userId, sessionId, event.entries)
+                } else if (type === "native_session") {
                   await store.updateSession(sessionId, { nativeSessionId: event.nativeSessionId })
                 } else if (type === "message") {
                   await this.record(store, sessionId, run.id, "assistant_segment", payload)

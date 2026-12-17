@@ -230,8 +230,10 @@ function KnowledgeSettings() {
             <strong>{entry.name}</strong>
             {entry.description && <small>{entry.description}</small>}
           </span></div></td>
-          <td className="settings-knowledge-cell" title={entry.content}>
-            <span className="settings-knowledge-content">{entry.content}</span>
+          <td className="settings-knowledge-cell">
+            {entry.content ? <details>
+              <summary><span className="settings-knowledge-content">{entry.content}</span></summary>
+            </details> : <span className="settings-muted-cell">—</span>}
           </td>
           <td>{entry.type ? <span className="settings-tag">{entry.type}</span> : <span className="settings-muted-cell">—</span>}</td>
           <td className="settings-muted-cell">{reportedAt(entry.updatedAt)}</td>

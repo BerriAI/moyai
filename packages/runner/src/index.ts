@@ -791,8 +791,9 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
               .catch(error => { throw redactRunnerError(error) }),
           )
           if (terminal?.type === "complete") {
-            const entries = await collectKnowledge().catch(() => [])
-            if (entries.length > 0) emit({ type: "knowledge", entries })
+            const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(2_000)])
+            const entries = await collectKnowledge(undefined, signal).catch(() => undefined)
+            if (entries && !signal.aborted) emit({ type: "knowledge", entries })
           }
         },
       ),

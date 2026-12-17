@@ -60,3 +60,18 @@ it("tolerates garbage in the stored setting", async () => {
   await store.putSetting(knowledgeKey("user-1"), { entries: [{ bogus: true }] })
   assert.deepEqual(await readKnowledge(store, "user-1"), [])
 })
+
+it("keeps redacted facts within bounds and clears only the session reporting an empty snapshot", async () => {
+  const store = new MemoryStore()
+  const time = "2026-01-01T00:00:00Z"
+  await writeKnowledge(store, "user", "other", [entry("other", time)])
+  await writeKnowledge(store, "user", "session", [
+    entry("a/b", time, { content: "[REDACTED]" + "x".repeat(KNOWLEDGE_LIMITS.content - 4) }),
+    entry("second", time),
+  ])
+  const saved = await readKnowledge(store, "user")
+  assert.equal(saved.length, 3)
+  assert.equal(saved.find(item => item.name === "a/b")?.content.length, KNOWLEDGE_LIMITS.content)
+  await writeKnowledge(store, "user", "session", [])
+  assert.deepEqual((await readKnowledge(store, "user")).map(item => item.name), ["other"])
+})

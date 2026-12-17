@@ -39,7 +39,8 @@
 .settings-allowed { color: var(--ui-success); }
 .settings-feedback-cell { max-width: 340px; }
 .settings-knowledge-cell { max-width: 420px; }
-.settings-knowledge-content {
+.settings-knowledge-cell summary { cursor: pointer; white-space: pre-wrap; overflow-wrap: anywhere; }
+.settings-knowledge-cell details:not([open]) .settings-knowledge-content {
   white-space: normal; overflow: hidden;
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
 }

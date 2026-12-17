@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { mkdir, mkdtemp, utimes, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, rm, symlink, utimes, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { it } from "node:test"
@@ -83,4 +83,19 @@ it("keeps only the newest of duplicate names and clips long content", async () =
 
 it("a sandbox without memory yields an empty snapshot", async () => {
   assert.deepEqual(await collectKnowledge(await home()), [])
+})
+
+it("distinguishes an empty scan from cancellation and failed directory reads", async () => {
+  const root = await home()
+  const dir = memory(root)
+  await mkdir(dir, { recursive: true })
+  await writeFile(join(dir, "fact.md"), "x".repeat(1_000_000))
+  assert.equal((await collectKnowledge(root))[0].content.length, KNOWLEDGE_LIMITS.content)
+  await assert.rejects(collectKnowledge(root, AbortSignal.abort()), { name: "AbortError" })
+  await rm(join(dir, "fact.md"))
+  await symlink(join(dir, "MEMORY.md"), join(dir, "ignored.md"))
+  assert.deepEqual(await collectKnowledge(root), [])
+  await rm(dir, { recursive: true })
+  await writeFile(dir, "unreadable directory")
+  await assert.rejects(collectKnowledge(root), /Invalid memory directory/)
 })
