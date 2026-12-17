@@ -2511,7 +2511,7 @@ test("the owner saves, lists, applies and deletes agent × model profiles", asyn
   assert.equal(actions.block_id, `moyai_profile:${root}`)
   const [select, save] = actions.elements as Array<Record<string, any>>
   assert.equal(select.action_id, "pick_profile")
-  assert.deepEqual(select.options.map((option: Record<string, any>) => [option.value, option.text.text]), [["fast", "fast"]])
+  assert.equal(select.type, "external_select")
   assert.equal(select.initial_option.value, "fast")
   assert.deepEqual([save.action_id, save.text.text], ["save", "Save"])
   // Applying a profile on the same agent only moves the model back.
@@ -2538,17 +2538,15 @@ test("/agent and /model render pickers whose staged choice applies on Save", asy
   assert.match((await send(reply("1700.101", "/agent", "U2")))!, /Available agents: `claude-code`, `codex`/)
   const agents = (delivered.at(-1)!.blocks as Array<Record<string, unknown>>).find(block => block.block_id === `moyai_pick:${root}`)!
   const [agentSelect, agentSave] = agents.elements as Array<Record<string, any>>
-  assert.deepEqual(agentSelect.options.map((option: Record<string, unknown>) => option.value),
-    ["claude-code", "codex", "hermes", "custom"])
+  assert.equal(agentSelect.type, "external_select")
   assert.equal(agentSelect.initial_option.value, "claude-code")
   assert.equal(agentSave.action_id, "save")
   // A bare slash reply works without tagging the bot.
   assert.match((await send(reply("1700.102", "/model", "U2", "message")))!, /model `anthropic\/claude-fable-5`/)
   const models = (delivered.at(-1)!.blocks as Array<Record<string, unknown>>).find(block => block.block_id === `moyai_pick_model:${root}`)!
-  const select = (models.elements as Array<{ action_id: string; option_groups: Array<{ options: Array<{ value: string }> }>; initial_option: { value: string } }>)[0]
+  const [select] = models.elements as Array<Record<string, any>>
   assert.equal(select.action_id, "pick_model")
-  assert.deepEqual(select.option_groups.flatMap(group => group.options.map(option => option.value)),
-    ["anthropic/claude-fable-5", "openai/gpt-5"])
+  assert.equal(select.type, "external_select")
   assert.equal(select.initial_option.value, "anthropic/claude-fable-5")
   const save = (actionTs: string, blockId: string, selectId: string, value?: string) => ({
     type: "block_actions",
@@ -2646,6 +2644,10 @@ test("a picker cannot change an old thread after the owner relinks on another te
   await workspace.messages.link(installation, code, moved, false)
   assert.equal((await workspace.messages.profile(installation, "U2"))?.account.teamId, moved.teamId)
   const block = `moyai_pick_model:${root}`
+  assert.deepEqual(await workspace.suggestOptions({
+    type: "block_suggestion", team: { id: "T1" }, user: { id: "U2" }, channel: { id: "C1" },
+    block_id: `moyai_pick:${root}`, action_id: "pick_agent", value: "",
+  }, (await workspace.current())!), { options: [] })
   await workspace.handleInteraction({
     type: "block_actions", team: { id: "T1" }, user: { id: "U2" }, channel: { id: "C1" },
     actions: [{ block_id: block, action_id: "save", action_ts: "1701.001" }],
@@ -2659,6 +2661,58 @@ test("a profile named constructor is available only after the owner saves it", a
   assert.match((await send(reply("1700.101", "/profile constructor", "U2")))!, /No profile named/)
   assert.match((await send(reply("1700.102", "/profile save constructor", "U2")))!, /Saved `constructor`/)
   assert.match((await send(reply("1700.103", "/profile constructor", "U2")))!, /Already using/)
+})
+
+function postInteraction(app: ReturnType<typeof Fastify>, payload: object, signed = true) {
+  const body = `payload=${encodeURIComponent(JSON.stringify(payload))}`
+  const headers = {
+    ...signSlackBody(signed ? appCreds.signingSecret : "wrong-secret", body),
+    "content-type": "application/x-www-form-urlencoded",
+  }
+  return app.inject({ method: "POST", url: "/hooks/slack/interactive", headers, payload: body })
+}
+
+test("signed suggestions search all three menus for the linked thread owner without applying a pick", async t => {
+  let loads = 0
+  const { workspace, root, send, reply, starts, store, responses } = await sharedThread(t, async () => {
+    loads++
+    return [...Array.from({ length: 150 }, (_, i) => `a/model-${i}`), "openai/gpt-5", "openai/gpt-5"]
+      .map(id => ({ id, provider: "litellm" }))
+  })
+  const app = Fastify()
+  registerSlackRoutes(app, config, workspace)
+  t.after(() => app.close())
+  const search = {
+    type: "block_suggestion", team: { id: "T1" }, user: { id: "U2" }, channel: { id: "C1" },
+    block_id: `moyai_pick_model:${root}`, action_id: "pick_model", value: "GPT",
+  }
+  const suggest = async (changes: object) => (await postInteraction(app, { ...search, ...changes })).json()
+  assert.equal((await postInteraction(app, search, false)).statusCode, 401)
+  for (const invalid of [
+    { user: { id: "U3" } }, { team: { id: "T2" } }, { channel: { id: "C2" } },
+    { action_id: "pick_agent" }, { block_id: "moyai_pick_model:1.2" }, { value: null },
+  ]) assert.deepEqual(await suggest(invalid), { options: [] })
+  assert.equal(loads, 0)
+  await send(reply("1700.101", "/model", "U2"))
+  const models = await suggest({})
+  assert.equal(models.option_groups[0].label.text, "openai")
+  assert.deepEqual(models.option_groups[0].options.map((item: { value: string }) => item.value), ["openai/gpt-5"])
+  assert.deepEqual(await suggest({ value: "unknown" }), { options: [] })
+  assert.equal(loads, 1)
+  const agents = await suggest({ block_id: `moyai_pick:${root}`, action_id: "pick_agent", value: "CODEX" })
+  assert.equal(agents.options[0].value, "codex")
+  const browse = await suggest({
+    block_id: `moyai_pick:${root}`, action_id: "pick_agent", value: "",
+    channel: undefined, container: { type: "message", channel_id: "C1" },
+  })
+  assert.deepEqual(browse.options.map((item: { value: string }) => item.value), ["claude-code", "codex", "hermes", "custom"])
+  await send(reply("1700.102", "/profile save fast", "U2"))
+  const profiles = { block_id: `moyai_profile:${root}`, action_id: "pick_profile", value: "fable" }
+  assert.equal((await suggest(profiles)).options[0].value, "fast")
+  assert.equal((await suggest({ ...profiles, value: "FAST" })).options[0].value, "fast")
+  assert.deepEqual(await suggest({ ...profiles, user: { id: "U3" } }), { options: [] })
+  assert.equal((await store.getSession(starts[0].sessionId))!.modelId, "anthropic/claude-fable-5")
+  assert.equal(responses.length, 0)
 })
 
 test("a profile Save tap applies the saved agent and model for the owner only", async t => {
@@ -2677,14 +2731,7 @@ test("a profile Save tap applies the saved agent and model for the owner only", 
     actions: [{ type: "button", block_id: `moyai_profile:${root}`, action_id: "save", action_ts: actionTs }],
     state: { values: { [`moyai_profile:${root}`]: { pick_profile: { selected_option: { value: name } } } } },
   })
-  const post = async (payload: object, signed = true) => {
-    const body = `payload=${encodeURIComponent(JSON.stringify(payload))}`
-    const headers = {
-      ...signSlackBody(signed ? appCreds.signingSecret : "wrong-secret", body),
-      "content-type": "application/x-www-form-urlencoded",
-    }
-    return app.inject({ method: "POST", url: "/hooks/slack/interactive", headers, payload: body })
-  }
+  const post = (payload: object, signed = true) => postInteraction(app, payload, signed)
   const settle = async (count: number) => {
     const deadline = Date.now() + 2000
     while (responses.length < count && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10))

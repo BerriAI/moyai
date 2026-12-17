@@ -70,7 +70,7 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
       }
       return { ok: true }
     })
-    // Signed interactivity webhook (block_actions). Slack posts a form whose
+    // Signed interactivity webhook (block_actions and block_suggestion). Slack posts a form whose
     // `payload` field is JSON and expects an acknowledgement within 3s.
     events.addContentTypeParser<Buffer>("application/x-www-form-urlencoded", { parseAs: "buffer" }, (request, body, done) => {
       rawBodies.set(request, body)
@@ -93,6 +93,21 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
           payload = JSON.parse(body.payload)
         } catch {
           return { ok: true }
+        }
+        if (isRecord(payload) && payload.type === "block_suggestion") {
+          // Slack needs suggestions inline within three seconds. A slow catalog
+          // can finish warming for the next keystroke after this response.
+          let timer: NodeJS.Timeout | undefined
+          try {
+            return await Promise.race([
+              slack.suggestOptions(payload, verified.settings),
+              new Promise(resolve => { timer = setTimeout(() => resolve({ options: [] }), 2500) }),
+            ])
+          } catch {
+            return { options: [] }
+          } finally {
+            clearTimeout(timer)
+          }
         }
         try {
           await slack.acceptInteraction(payload, verified.settings)

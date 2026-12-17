@@ -6,7 +6,10 @@ import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { SessionBusy, type SessionOrchestrator } from "../runtime/lifecycle.js"
 import type { SenderProfile, WorkspaceMessages, WorkspaceReply, WorkspaceSessions } from "../workspace/messages.js"
 import type { Admission, SlackCommand, SlackRequest } from "./inbox.js"
-import { agentPickerReply, modelPickerReply, profileLine, profileListReply, profileNamePattern, type HarnessLogo, type SessionProfile, type SlackProfiles } from "./profiles.js"
+import {
+  agentOptions, agentPickerReply, modelOptions, modelPickerReply, profileLine, profileListReply, profileNamePattern,
+  profileOptions, type HarnessLogo, type SessionProfile, type SlackClick, type SlackProfiles,
+} from "./profiles.js"
 import type { SlackThreadEvents } from "./thread.js"
 
 export type SlackWorkspaceSessions = WorkspaceSessions
@@ -297,15 +300,44 @@ export class SlackSessionCommands {
     return FEEDBACK_ACK
   }
 
-  /** The model control: a dropdown of the owner's catalog, falling back to text without one. */
-  private async modelPicker(threadTs: string, sender: SenderProfile, session: Session, fallback: string): Promise<string | WorkspaceReply> {
-    let models: string[] = []
+  // Warm the menu on /model and share one lookup across keystrokes. Each
+  // suggestion still checks the current Slack link and conversation owner.
+  private readonly catalogs = new Map<string, { until: number; ids: Promise<string[]> }>()
+
+  private pickerModels(sender: SenderProfile) {
+    const { userId, teamId, revision } = sender.account
+    const key = JSON.stringify([sender.linkId, userId, teamId, revision])
+    const cached = this.catalogs.get(key)
+    if (cached && cached.until > Date.now()) return cached.ids
+    if (this.catalogs.size >= 128) this.catalogs.delete(this.catalogs.keys().next().value!)
+    const ids = this.loadPickerModels(userId, revision)
+    this.catalogs.set(key, { until: Date.now() + 30_000, ids })
+    void ids.then(models => {
+      if (!models.length && this.catalogs.get(key)?.ids === ids) this.catalogs.delete(key)
+    })
+    return ids
+  }
+
+  private async loadPickerModels(userId: string, revision?: string) {
     try {
-      const catalog = await this.listModels?.(sender.account.userId, sender.account.revision)
-      models = [...new Set(catalog?.map(model => model.id))].sort((a, b) => a.localeCompare(b, "en"))
+      const catalog = await this.listModels?.(userId, revision)
+      return [...new Set(catalog?.map(model => model.id))].sort((a, b) => a.localeCompare(b, "en"))
     } catch {
-      // Without the catalog the command still reports the current model.
+      return []
     }
+  }
+
+  async suggestions(installation: string, sender: SenderProfile, kind: SlackClick["kind"], query: string) {
+    if (kind === "agent") return agentOptions(this.harnesses(), query)
+    if (kind === "profile") {
+      const profiles = await this.profiles?.all(installation, sender.account.userId)
+      return profileOptions(profiles ?? {}, query, id => this.harnessName(id))
+    }
+    return modelOptions(await this.pickerModels(sender), query)
+  }
+
+  private async modelPicker(threadTs: string, sender: SenderProfile, session: Session, fallback: string): Promise<string | WorkspaceReply> {
+    const models = await this.pickerModels(sender)
     if (!models.length) return fallback
     return modelPickerReply(fallback, threadTs,
       { harnessId: session.harnessId, modelId: session.modelId }, models, id => this.harnessName(id), this.logo)
