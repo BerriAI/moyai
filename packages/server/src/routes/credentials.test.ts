@@ -67,15 +67,18 @@ test("the owner's answer is stored in LiteLLM for this session and continues the
   assert.deepEqual([view.attached.length, view.request, view.team, JSON.stringify(view).includes("entered-by-the-owner")], [1, undefined, null, false])
 })
 
-test("an answer does not continue a turn that failed", async t => {
-  const { app, store, turns, run, ask, path } = await fixture(t)
-  await ask()
-  const { request } = (await app.inject({ url: `${path}?pending=true` })).json()
-  assert.equal((await app.inject({ method: "POST", url: path, payload: { name: "Mine", value: "entered-by-the-owner", target: "models", request: request.id } })).statusCode, 200)
-  await store.updateRun(run.id, { status: "failed", finishedAt: new Date().toISOString() })
-  await sleep(1200)
-  assert.equal(turns.length, 0)
-})
+for (const [title, status, followed] of [["a turn that failed", "failed", false], ["a turn the owner has followed with another", "completed", true]] as const) {
+  test(`an answer does not continue ${title}`, async t => {
+    const { app, store, turns, run, ask, path } = await fixture(t)
+    await ask()
+    const { request } = (await app.inject({ url: `${path}?pending=true` })).json()
+    assert.equal((await app.inject({ method: "POST", url: path, payload: { name: "Mine", value: "entered-by-the-owner", target: "models", request: request.id } })).statusCode, 200)
+    if (followed) await store.createRun({ ...run, id: "run-2", operationKey: "op-2", status: "queued", startedAt: new Date(Date.now() + 1000).toISOString() })
+    await store.updateRun(run.id, { status, finishedAt: new Date().toISOString() })
+    await sleep(1200)
+    assert.equal(turns.length, 0)
+  })
+}
 
 test("a question from an earlier turn can no longer be answered", async t => {
   const { app, store, litellm, turns, run, ask, path } = await fixture(t)
