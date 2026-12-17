@@ -1442,9 +1442,11 @@ export class AcpBridge {
           prewarmRejection = reason
           span.setAttribute("moyai.acp.prewarm.rejection", reason)
         }
+        let retryWithoutPrewarm = false
         for (let attempt = 0; ; attempt++) {
           const entry = await this.acquire(key, fingerprint, directGatewayKey, req, nativeSessionId, cwd, workspaceRoot,
-            environment, signal, reportCache, reportPrewarmRejection, useGatewayRelay && prewarmEligible, relayBase, leaseGit)
+            environment, signal, reportCache, reportPrewarmRejection, useGatewayRelay && prewarmEligible && !retryWithoutPrewarm,
+            relayBase, leaseGit)
           entry.stderrTail = ""
           const relaySecret = entry.relay && new URL(entry.relay.url).pathname.slice(1)
           if (relaySecret) addSecret?.(relaySecret)
@@ -1859,13 +1861,24 @@ export class AcpBridge {
                 let attachedMcp = Boolean(entry.earlyAttach)
                 if (!attachedMcp && preparedClaudeNeedsMcp && entry.relay && init?._meta?.moyaiPreparedMcp === true) {
                   const names = mcpServers.map(server => server.name).sort()
-                  const result = await withRunnerSpan("moyai.runner.acp.attach_prepared_mcp", {},
-                    () => agent.request<{ attached: boolean; servers?: string[] }>("_moyai/attach_prepared_mcp", {
-                      sessionId: preparedSession.sessionId, mcpServers,
-                    }).catch((error: unknown) => {
-                      if ((error as { code?: number } | null)?.code === -32601) return { attached: false } as const
-                      throw error
-                    }))
+                  let result: { attached: boolean; servers?: string[] }
+                  try {
+                    result = await withRunnerSpan("moyai.runner.acp.attach_prepared_mcp", {},
+                      () => agent.request<typeof result>("_moyai/attach_prepared_mcp", {
+                        sessionId: preparedSession.sessionId, mcpServers,
+                      }).catch((error: unknown) => {
+                        if ((error as { code?: number } | null)?.code === -32601) return { attached: false }
+                        throw new Error("Prepared MCP attachment failed")
+                      }))
+                  } catch (error) {
+                    signal.throwIfAborted()
+                    if (this.closed) throw error
+                    const message = "Could not attach MCP servers to the prepared session. Starting a fresh session; some tools may be unavailable."
+                    console.warn(`[moyai-runner] ${message} run=${req.runId}`)
+                    emit({ type: "status", message })
+                    retryWithoutPrewarm = true
+                    return false
+                  }
                   if (result?.attached !== false) {
                     if (result?.attached !== true || !Array.isArray(result.servers) ||
                       !isDeepStrictEqual([...result.servers].sort(), names)) {
